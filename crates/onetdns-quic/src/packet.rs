@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use onetdns_tls::aead::TAG_LEN;
 
+use crate::cid::MAX_CID_LEN;
 use crate::conn::MAX_RETRY_TOKEN;
 use crate::protect::{PacketKey, PacketKeys};
 use crate::varint;
@@ -69,12 +70,12 @@ pub fn destination_connection_id(pkt: &[u8], short_cid_len: usize) -> Option<&[u
             return None;
         }
         let len = *pkt.get(5)? as usize;
-        if len > 20 {
+        if len > MAX_CID_LEN {
             return None;
         }
         pkt.get(6..6usize.checked_add(len)?)
     } else {
-        if short_cid_len == 0 || short_cid_len > 20 {
+        if short_cid_len == 0 || short_cid_len > MAX_CID_LEN {
             return None;
         }
         pkt.get(1..1usize.checked_add(short_cid_len)?)
@@ -187,7 +188,8 @@ pub(crate) fn begin(
             scid,
             token,
         } => {
-            if dcid.len() > 20 || scid.len() > 20 || token.len() > MAX_RETRY_TOKEN {
+            let longest = dcid.len().max(scid.len());
+            if longest > MAX_CID_LEN || token.len() > MAX_RETRY_TOKEN {
                 return None;
             }
             buf.push(0xc0 | (kind << 4) | pn_bits);
@@ -204,7 +206,7 @@ pub(crate) fn begin(
             Some(buf.len() - LENGTH_FIELD)
         }
         Header::Short { dcid, key_phase } => {
-            if dcid.len() > 20 {
+            if dcid.len() > MAX_CID_LEN {
                 return None;
             }
             buf.push(0x40 | (if key_phase { 0x04 } else { 0 }) | pn_bits);
@@ -326,7 +328,7 @@ fn parse_long_header(pkt: &[u8]) -> Option<LongHeader> {
 fn cid_at(pkt: &[u8], pos: &mut usize) -> Option<Range<usize>> {
     let len = usize::from(*pkt.get(*pos)?);
     let start = *pos + 1;
-    if len > 20 || pkt.len() < start + len {
+    if len > MAX_CID_LEN || pkt.len() < start + len {
         return None;
     }
     *pos = start + len;

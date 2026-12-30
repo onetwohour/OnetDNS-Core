@@ -203,46 +203,56 @@ fn setting(buf: &[u8]) -> Option<(u64, usize)> {
     Some((id, id_len + value_len))
 }
 
-/// The longest piece read whole: a frame header or a setting, two varints.
-const MAX_PIECE: usize = 2 * varint::MAX_LEN;
-
-#[derive(Default)]
-struct UniIn {
-    stype: Option<u64>,
-    control: ControlIn,
-    /// The start of a piece the last data cut short. Every other byte is read where it arrives,
-    /// so a stream keeps no more than this whatever the peer sends.
-    held: [u8; MAX_PIECE],
-    held_len: usize,
+/// The start of a piece the last data cut short: a stream type, a frame header, a setting or a
+/// value, none longer than two varints. Every other byte is read where it arrives, so a stream
+/// keeps no more than this whatever the peer sends.
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    bytes: [u8; 2 * varint::MAX_LEN],
+    len: u8,
 }
 
-impl UniIn {
-    /// Hands `data` to `read`, after the bytes held from the last call. `read` takes whole pieces
-    /// and returns the bytes they take; what it leaves is held.
-    fn feed(
-        &mut self,
-        mut data: &[u8],
-        mut read: impl FnMut(&mut Self, &[u8]) -> Result<usize, H3Error>,
-    ) -> Result<(), H3Error> {
+impl Cut {
+    fn push(&mut self, byte: u8) -> &[u8] {
+        self.bytes[usize::from(self.len)] = byte;
+        self.len += 1;
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+/// The peer's control stream, after its type.
+#[derive(Default)]
+struct ControlStream {
+    at: ControlIn,
+    cut: Cut,
+}
+
+impl ControlStream {
+    fn read(&mut self, mut data: &[u8], peer: &mut PeerControl, role: Role) -> Result<(), H3Error> {
         // A byte at a time, the held piece is read exactly when its last byte comes.
-        while self.held_len > 0 {
+        while self.cut.len > 0 {
             let Some((&byte, rest)) = data.split_first() else {
                 return Ok(());
             };
             data = rest;
-            self.held[self.held_len] = byte;
-            self.held_len += 1;
-            let held = self.held;
-            if read(self, &held[..self.held_len])? > 0 {
-                self.held_len = 0;
+            if self.at.read(self.cut.push(byte), peer, role)? > 0 {
+                self.cut = Cut::default();
             }
         }
-        let used = read(self, data)?;
-        let rest = &data[used..];
-        self.held[..rest.len()].copy_from_slice(rest);
-        self.held_len = rest.len();
+        let used = self.at.read(data, peer, role)?;
+        for &byte in &data[used..] {
+            self.cut.push(byte);
+        }
         Ok(())
     }
+}
+
+/// A stream of the peer that is neither its control stream nor a QPACK stream.
+enum Other {
+    /// Its type has not come whole.
+    Start(Cut),
+    /// Of a type this side does not know, so its data is dropped.
+    Unknown,
 }
 
 /// This side's control stream and the unidirectional streams the peer opens.
@@ -254,8 +264,9 @@ pub(super) struct Control {
     peer_ctrl_sid: Option<u64>,
     peer_enc_sid: Option<u64>,
     peer_dec_sid: Option<u64>,
+    control_stream: ControlStream,
     decoder_instructions: qpack::DecoderInstructions,
-    uni_in: CountedMap<u64, UniIn>,
+    others: CountedMap<u64, Other>,
     pub(super) peer: PeerControl,
 }
 
@@ -267,14 +278,15 @@ impl Control {
             peer_ctrl_sid: None,
             peer_enc_sid: None,
             peer_dec_sid: None,
+            control_stream: ControlStream::default(),
             decoder_instructions: qpack::DecoderInstructions::default(),
-            uni_in: CountedMap::default(),
+            others: CountedMap::default(),
             peer: PeerControl::default(),
         }
     }
 
     pub(super) fn retained_payload_bytes(&self) -> usize {
-        self.uni_in.held()
+        self.others.held()
     }
 
     /// Opens the control stream and sends SETTINGS on it, once. Every setting keeps its default:
@@ -297,80 +309,80 @@ impl Control {
         self.sid
     }
 
-    /// There is one control stream per connection; a second one, or one not starting with SETTINGS,
-    /// closes the connection.
+    /// Neither the control stream nor a QPACK stream may end.
+    fn is_critical(&self, id: u64) -> bool {
+        [self.peer_ctrl_sid, self.peer_enc_sid, self.peer_dec_sid].contains(&Some(id))
+    }
+
+    /// Data of the peer's unidirectional stream `id` as it arrives.
     pub(super) fn on_uni(&mut self, id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-        let role = self.role;
-        let stream = self.uni_in.entry(id).or_default();
-        stream.feed(data, |stream, buf| {
-            let mut at = 0;
-            if stream.stype.is_none() {
-                let Some((stype, len)) = varint::read(buf) else {
-                    return Ok(0);
-                };
-                let peer_sid = match stype {
-                    UNI_PUSH if role == Role::Server => return Err(H3Error::StreamCreation),
-                    UNI_PUSH => return Err(H3Error::IdError),
-                    UNI_CONTROL => Some(&mut self.peer_ctrl_sid),
-                    UNI_QPACK_ENCODER => Some(&mut self.peer_enc_sid),
-                    UNI_QPACK_DECODER => Some(&mut self.peer_dec_sid),
-                    _ => None,
-                };
-                if let Some(peer_sid) = peer_sid {
-                    if peer_sid.is_some_and(|existing| existing != id) {
-                        return Err(H3Error::StreamCreation);
-                    }
-                    *peer_sid = Some(id);
-                }
-                stream.stype = Some(stype);
-                at = len;
+        let data = if self.is_critical(id) {
+            data
+        } else {
+            self.read_type(id, data)?
+        };
+        if self.peer_ctrl_sid == Some(id) {
+            self.control_stream.read(data, &mut self.peer, self.role)?;
+        } else if self.peer_enc_sid == Some(id) {
+            if !qpack::valid_encoder_instructions(data) {
+                return Err(H3Error::EncoderStream);
             }
-            let rest = &buf[at..];
-            at += match stream.stype {
-                Some(UNI_CONTROL) => stream.control.read(rest, &mut self.peer, role)?,
-                Some(UNI_QPACK_ENCODER) if !qpack::valid_encoder_instructions(rest) => {
-                    return Err(H3Error::EncoderStream)
-                }
-                Some(UNI_QPACK_DECODER) => {
-                    self.decoder_instructions
-                        .read(rest)
-                        .map_err(|()| H3Error::DecoderStream)?;
-                    rest.len()
-                }
-                _ => rest.len(),
-            };
-            Ok(at)
-        })?;
-        let critical = matches!(
-            stream.stype,
-            Some(UNI_CONTROL | UNI_QPACK_ENCODER | UNI_QPACK_DECODER)
-        );
+        } else if self.peer_dec_sid == Some(id) {
+            let read = self.decoder_instructions.read(data);
+            read.map_err(|()| H3Error::DecoderStream)?;
+        }
         if fin {
-            self.uni_in.remove(&id);
-            if critical {
-                return Err(H3Error::ClosedCriticalStream);
-            }
+            return self.on_end(id);
         }
         Ok(())
     }
 
-    /// Resetting the control stream or a QPACK stream is a connection error.
-    pub(super) fn on_reset(&mut self, id: u64) -> Result<(), H3Error> {
-        let critical = self.peer_ctrl_sid == Some(id)
-            || self.peer_enc_sid == Some(id)
-            || self.peer_dec_sid == Some(id)
-            || self.uni_in.get(&id).is_some_and(|stream| {
-                matches!(
-                    stream.stype,
-                    Some(UNI_CONTROL | UNI_QPACK_ENCODER | UNI_QPACK_DECODER)
-                )
-            });
-        self.uni_in.remove(&id);
-        if critical {
-            Err(H3Error::ClosedCriticalStream)
-        } else {
-            Ok(())
+    /// Reads the type stream `id` starts with, and returns the data after it.
+    fn read_type<'a>(&mut self, id: u64, data: &'a [u8]) -> Result<&'a [u8], H3Error> {
+        let mut start = match self.others.get(&id) {
+            Some(Other::Unknown) => return Ok(&[]),
+            Some(Other::Start(start)) => *start,
+            None => Cut::default(),
+        };
+        for (at, &byte) in data.iter().enumerate() {
+            if let Some((stype, _)) = varint::read(start.push(byte)) {
+                self.open(id, stype)?;
+                return Ok(&data[at + 1..]);
+            }
         }
+        self.others.insert(id, Other::Start(start));
+        Ok(&[])
+    }
+
+    /// There is one control stream and one QPACK stream of each kind per connection; a second one
+    /// closes the connection.
+    fn open(&mut self, id: u64, stype: u64) -> Result<(), H3Error> {
+        let sid = match stype {
+            UNI_PUSH if self.role == Role::Server => return Err(H3Error::StreamCreation),
+            UNI_PUSH => return Err(H3Error::IdError),
+            UNI_CONTROL => &mut self.peer_ctrl_sid,
+            UNI_QPACK_ENCODER => &mut self.peer_enc_sid,
+            UNI_QPACK_DECODER => &mut self.peer_dec_sid,
+            _ => {
+                self.others.insert(id, Other::Unknown);
+                return Ok(());
+            }
+        };
+        if sid.is_some() {
+            return Err(H3Error::StreamCreation);
+        }
+        *sid = Some(id);
+        self.others.remove(&id);
+        Ok(())
+    }
+
+    /// The peer ended or reset stream `id`.
+    pub(super) fn on_end(&mut self, id: u64) -> Result<(), H3Error> {
+        if self.is_critical(id) {
+            return Err(H3Error::ClosedCriticalStream);
+        }
+        self.others.remove(&id);
+        Ok(())
     }
 }
 

@@ -1,16 +1,47 @@
 //! Packet protection: AEAD over the payload, and header protection that masks the packet number and
 //! the low bits of the first byte with a separate key. Keys are derived with the hash of the suite
-//! TLS negotiated and expanded once, when they are installed.
+//! TLS negotiated.
+
+use std::ops::Deref;
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockEncrypt, KeyInit};
-use aes::{Aes128, Aes256};
-use onetdns_tls::aead::{aead_for_suite, Aead, AeadKey, WipedBox, TAG_LEN};
+use aes::{Aes128Enc, Aes256Enc};
+use onetdns_tls::aead::{aead_for_suite, Aead, AeadKey, TAG_LEN};
 use onetdns_tls::keyschedule::{hkdf_expand_label_into, suite_params, Hash};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The keys of AES-256-GCM and ChaCha20-Poly1305; those of AES-128-GCM are shorter.
 const MAX_KEY_LEN: usize = 32;
+
+/// SHA-384's; a secret is as long as its suite's hash.
+const MAX_SECRET_LEN: usize = Hash::Sha384.len();
+
+/// A traffic secret.
+pub struct TrafficSecret {
+    bytes: Zeroizing<[u8; MAX_SECRET_LEN]>,
+    len: u8,
+}
+
+impl TrafficSecret {
+    /// Panics when `secret` is longer than any suite's hash.
+    pub(crate) fn new(secret: &[u8]) -> Self {
+        let mut bytes = Zeroizing::new([0; MAX_SECRET_LEN]);
+        bytes[..secret.len()].copy_from_slice(secret);
+        Self {
+            bytes,
+            len: secret.len() as u8,
+        }
+    }
+}
+
+impl Deref for TrafficSecret {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
 
 /// A TLS 1.3 suite as QUIC uses it: RFC 9001 seals packets with its AEAD and derives every key with
 /// its hash.
@@ -65,9 +96,9 @@ impl Suite {
     }
 
     /// The secret of the next key phase.
-    pub fn next_secret(self, secret: &[u8]) -> Zeroizing<Vec<u8>> {
-        let mut next = Zeroizing::new(vec![0; secret.len()]);
-        self.expand(secret, "quic ku", &mut next);
+    pub fn next_secret(self, secret: &[u8]) -> TrafficSecret {
+        let mut next = TrafficSecret::new(secret);
+        self.expand(secret, "quic ku", &mut next.bytes[..secret.len()]);
         next
     }
 
@@ -104,12 +135,6 @@ impl PacketKeys {
     pub(crate) fn header_mask(&self, packet: &[u8], pn_offset: usize) -> Option<HeaderMask> {
         let sample = packet.get(pn_offset + 4..pn_offset + 20)?;
         Some(HeaderMask(self.header.mask(sample.try_into().ok()?)))
-    }
-
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.packet
-            .heap_bytes()
-            .saturating_add(self.header.heap_bytes())
     }
 }
 
@@ -184,41 +209,34 @@ impl PacketKey {
     pub(crate) fn open(&self, pn: u64, header: &[u8], sealed: &mut [u8]) -> Option<usize> {
         self.key.open_in_place(&self.nonce(pn), header, sealed).ok()
     }
-
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.key.heap_bytes()
-    }
 }
 
-/// The AES crates keep the expanded key and leave it behind when dropped, so it lives in a
-/// `WipedBox`.
+/// Holds no round keys, as [`AeadKey`] does not.
 enum HeaderKey {
-    Aes128(WipedBox<Aes128>),
-    Aes256(WipedBox<Aes256>),
+    Aes128(Zeroizing<[u8; 16]>),
+    Aes256(Zeroizing<[u8; 32]>),
     ChaCha20(Zeroizing<[u8; 32]>),
 }
 
 impl HeaderKey {
     /// Panics when the key length does not fit `aead`; the suite sets both.
     fn new(aead: Aead, key: &[u8]) -> Self {
-        const LENGTH: &str = "Header protection key length must match the AEAD";
         match aead {
-            Aead::Aes128Gcm => {
-                Self::Aes128(WipedBox::new(Aes128::new_from_slice(key).expect(LENGTH)))
-            }
-            Aead::Aes256Gcm => {
-                Self::Aes256(WipedBox::new(Aes256::new_from_slice(key).expect(LENGTH)))
-            }
-            Aead::ChaCha20Poly1305 => Self::ChaCha20(Zeroizing::new(key.try_into().expect(LENGTH))),
+            Aead::Aes128Gcm => key.try_into().map(|key| Self::Aes128(Zeroizing::new(key))),
+            Aead::Aes256Gcm => key.try_into().map(|key| Self::Aes256(Zeroizing::new(key))),
+            Aead::ChaCha20Poly1305 => key
+                .try_into()
+                .map(|key| Self::ChaCha20(Zeroizing::new(key))),
         }
+        .expect("Header protection key length must match the AEAD")
     }
 
     fn mask(&self, sample: &[u8; 16]) -> [u8; 5] {
         let mut mask = [0u8; 5];
         let mut block = GenericArray::from(*sample);
         match self {
-            Self::Aes128(aes) => aes.encrypt_block(&mut block),
-            Self::Aes256(aes) => aes.encrypt_block(&mut block),
+            Self::Aes128(key) => Aes128Enc::new((&**key).into()).encrypt_block(&mut block),
+            Self::Aes256(key) => Aes256Enc::new((&**key).into()).encrypt_block(&mut block),
             Self::ChaCha20(key) => {
                 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
                 let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
@@ -233,14 +251,6 @@ impl HeaderKey {
         }
         mask.copy_from_slice(&block[..5]);
         mask
-    }
-
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Aes128(_) => size_of::<Aes128>(),
-            Self::Aes256(_) => size_of::<Aes256>(),
-            Self::ChaCha20(_) => 0,
-        }
     }
 }
 

@@ -5,12 +5,13 @@ use onetdns_tls::{ClientConfig, ServerConfig};
 
 use crate::conn::close::PeerClose;
 use crate::conn::error::CRYPTO_BUFFER_EXCEEDED;
-use crate::conn::limits::MIN_INITIAL_DATAGRAM;
+use crate::conn::limits::{MAX_RETRY_TOKEN, MIN_INITIAL_DATAGRAM};
+use crate::conn::recovery::ack_ranges;
+use crate::conn::spaces::{APP, HANDSHAKE};
 use crate::conn::testing::{
-    client_cfg, encode_frames, established_doq_pair, forge_packet, packet_kinds, preferred_address,
-    pump, sent_frames, sent_packets, server_cfg,
+    cid, client_cfg, encode_frames, established_doq_pair, forge_packet, packet_kinds,
+    preferred_address, pump, sent_frames, sent_packets, server_cfg,
 };
-use crate::conn::HANDSHAKE;
 
 #[test]
 fn retry_path_handshake_completes_like_doq_listener() {
@@ -22,8 +23,8 @@ fn retry_path_handshake_completes_like_doq_listener() {
 
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"ORIGDCID".to_vec(),
-        b"CLNTSCID".to_vec(),
+        b"ORIGDCID",
+        b"CLNTSCID",
         TransportParams::server_defaults(),
     )
     .expect("client");
@@ -33,9 +34,9 @@ fn retry_path_handshake_completes_like_doq_listener() {
     assert!(header.token.is_empty(), "첫 Initial에는 토큰이 없어야");
     while client.take_datagram().is_some() {}
 
-    let retry_scid = b"RETRYCID".to_vec();
-    let token = retry_key.issue(ip, header.dcid, &retry_scid, 1_000);
-    let retry = build_retry(header.dcid, header.scid, &retry_scid, &token);
+    let retry_scid = b"RETRYCID";
+    let token = retry_key.issue(ip, header.dcid, retry_scid, 1_000);
+    let retry = build_retry(header.dcid, header.scid, retry_scid, &token);
     client.recv_copy(&retry).expect("클라이언트 Retry 수용");
 
     let initial2 = client.take_datagram().expect("토큰 포함 Initial 재전송");
@@ -44,23 +45,22 @@ fn retry_path_handshake_completes_like_doq_listener() {
         !header2.token.is_empty(),
         "Retry 후 Initial에는 토큰이 실려야"
     );
-    assert_eq!(header2.dcid, retry_scid.as_slice(), "새 DCID는 retry_scid");
+    assert_eq!(header2.dcid, retry_scid, "새 DCID는 retry_scid");
 
     let original_dcid = retry_key
         .validate(header2.token, ip, header2.dcid, 1_000)
         .expect("토큰 검증");
-    assert_eq!(original_dcid, b"ORIGDCID".to_vec());
+    assert_eq!(&original_dcid[..], b"ORIGDCID");
     let mut tp = TransportParams::server_defaults();
     tp.original_destination_connection_id = Some(original_dcid);
-    tp.retry_source_connection_id = Some(retry_scid.clone());
+    tp.retry_source_connection_id = Some(cid(retry_scid));
 
     // A server that sent a Retry may pick another ID in its first Initial after it, and real
     // public servers do. A different value here catches checking both parameters against one
     // value.
-    let server_scid = b"AFTERRTY".to_vec();
+    let server_scid = b"AFTERRTY";
     assert_ne!(server_scid, retry_scid);
-    let mut server =
-        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), server_scid.clone(), tp);
+    let mut server = Connection::new_server(server_cfg(vec![b"doq".to_vec()]), server_scid, tp);
 
     server
         .recv_copy(&initial2)
@@ -82,13 +82,13 @@ fn retry_path_handshake_completes_like_doq_listener() {
 fn loopback_quic_handshake_completes() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -98,10 +98,8 @@ fn loopback_quic_handshake_completes() {
     assert!(server.is_handshake_complete(), "서버 핸드셰이크 완료");
     assert!(client.is_handshake_complete(), "클라 핸드셰이크 완료");
     assert!(client.is_handshake_confirmed(), "클라 HANDSHAKE_DONE 수신");
-    assert_eq!(server.alpn(), Some(b"doq".as_slice()));
-    assert_eq!(client.alpn(), Some(b"doq".as_slice()));
-
-    assert!(server.peer_transport_params().is_some());
+    let tls = client.tls.as_ref().unwrap();
+    assert_eq!(tls.alpn(), Some(b"doq".as_slice()));
     assert!(client.peer_transport_params().is_some());
 }
 
@@ -112,15 +110,15 @@ fn loopback_quic_handshake_completes() {
 fn client_cannot_send_stateless_reset_token_parameter() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client_tp = TransportParams::server_defaults();
     client_tp.stateless_reset_token = Some([0x5a; 16]);
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         client_tp,
     )
     .unwrap();
@@ -186,13 +184,13 @@ fn sent_crypto(sender: &Connection, dgs: &[Vec<u8>]) -> [Vec<u8>; 2] {
 fn handshake_data_past_the_largest_offset_is_reported() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -224,13 +222,13 @@ fn handshake_data_past_the_largest_offset_is_reported() {
 fn handshake_data_waiting_for_a_gap_is_paid_for_by_the_handshake_budget() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -257,13 +255,13 @@ fn handshake_data_waiting_for_a_gap_is_paid_for_by_the_handshake_budget() {
 fn handshake_data_at_a_finished_level_is_only_accepted_as_retransmission() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -289,19 +287,17 @@ fn handshake_data_at_a_finished_level_is_only_accepted_as_retransmission() {
     );
 }
 
-#[test]
-/// Initial bytes after ServerHello cannot be processed once TLS has moved to the Handshake
-/// level; RFC 9001 makes this PROTOCOL_VIOLATION.
-fn bytes_left_behind_a_level_change_are_a_protocol_violation() {
+/// A client that has sent its hello, and the Initial and Handshake data the server answers it with.
+fn answered_client() -> (Connection, [Vec<u8>; 2]) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -309,9 +305,22 @@ fn bytes_left_behind_a_level_change_are_a_protocol_violation() {
         server.recv_copy(&dg).unwrap();
     }
     let flight: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
-    let [mut hello, _] = sent_crypto(&server, &flight);
-    hello.extend_from_slice(&[8, 0]);
+    let answer = sent_crypto(&server, &flight);
+    assert!(answer.iter().all(|data| !data.is_empty()));
+    (client, answer)
+}
 
+#[test]
+/// Initial bytes after ServerHello, right behind it or past a gap, cannot be processed once TLS has
+/// moved to the Handshake level; RFC 9001 makes this PROTOCOL_VIOLATION.
+fn bytes_left_behind_a_level_change_are_a_protocol_violation() {
+    let (mut client, [mut hello, _]) = answered_client();
+    hello.extend_from_slice(&[8, 0]);
+    assert_eq!(client.on_crypto(INITIAL, 0, hello), Err(QuicError::Frame));
+
+    let (mut client, [hello, _]) = answered_client();
+    let past_a_gap = hello.len() as u64 + 1;
+    assert_eq!(client.on_crypto(INITIAL, past_a_gap, vec![0]), Ok(()));
     assert_eq!(client.on_crypto(INITIAL, 0, hello), Err(QuicError::Frame));
 }
 
@@ -319,29 +328,12 @@ fn bytes_left_behind_a_level_change_are_a_protocol_violation() {
 /// RFC 9001 has such data kept until TLS reaches the level. Dropping it means waiting for a
 /// retransmission; passing it at the current level makes TLS reject it.
 fn handshake_data_ahead_of_the_tls_level_waits_for_it() {
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    let mut client = Connection::new_client(
-        client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-    while let Some(dg) = client.take_datagram() {
-        server.recv_copy(&dg).unwrap();
-    }
-    let flight: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
-    let [hello, handshake] = sent_crypto(&server, &flight);
-    assert!(!hello.is_empty() && !handshake.is_empty());
+    let (mut client, [hello, handshake]) = answered_client();
 
     // Data goes in without packets, so update the peer IDs as receiving the server's Initial
     // would; otherwise the transport parameter ID check closes the connection.
-    client.remote_cid = server.local_cid.clone();
-    client.peer_initial_scid = Some(server.local_cid.clone());
+    client.peer_cids.in_use.cid = cid(b"SERVERID");
+    client.opening.as_mut().unwrap().peer_scid = Some(cid(b"SERVERID"));
     assert_eq!(client.on_crypto(HANDSHAKE, 0, handshake), Ok(()));
     assert_eq!(client.tls_receive_level(), Level::Initial);
     assert_eq!(client.on_crypto(INITIAL, 0, hello), Ok(()));
@@ -356,14 +348,169 @@ fn handshake_data_ahead_of_the_tls_level_waits_for_it() {
 /// ClientHello. RFC 9000 drops a Retry once a server Initial has been processed.
 fn retry_after_handshake_is_ignored() {
     let (mut client, _server) = established_doq_pair();
-    let remote_before = client.remote_connection_id().to_vec();
+    let before = client.peer_cids.in_use.cid;
     let retry = crate::testing::build_retry(b"INITDCID", b"CLIENTID", b"NEWSCID1", b"token");
 
     client.recv_copy(&retry).unwrap();
-    assert_eq!(client.remote_connection_id(), remote_before.as_slice());
-    assert!(client.spaces[INITIAL].send_keys.is_none());
+    assert_eq!(client.peer_cids.in_use.cid, before);
+    assert!(client.spaces.get(INITIAL).is_none());
     assert!(client.take_datagram().is_none());
     assert!(!client.is_closed());
+}
+
+#[test]
+/// The tag shows that a Retry comes from a server that saw the client's Initial, and RFC 9000 has a
+/// client take one Retry, with a token and an ID in it.
+fn a_client_takes_one_genuine_retry() {
+    let retry = |odcid: &[u8], scid: &[u8], token_len| {
+        crate::testing::build_retry(odcid, b"CLIENTID", scid, &vec![0xab; token_len])
+    };
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    client.flush();
+    for (name, refused) in [
+        ("다른 Initial 의 태그", retry(b"OTHERCID", b"RETRYCID", 8)),
+        ("빈 ID", retry(b"INITDCID", b"", 8)),
+        ("빈 토큰", retry(b"INITDCID", b"RETRYCID", 0)),
+        (
+            "너무 긴 토큰",
+            retry(b"INITDCID", b"RETRYCID", MAX_RETRY_TOKEN + 1),
+        ),
+    ] {
+        client.recv_copy(&refused).unwrap();
+        assert_eq!(client.destination(), b"INITDCID", "{name}");
+    }
+
+    client
+        .recv_copy(&retry(b"INITDCID", b"RETRYCID", 8))
+        .unwrap();
+    assert_eq!(client.destination(), b"RETRYCID");
+    client
+        .recv_copy(&retry(b"INITDCID", b"SECONDID", 8))
+        .unwrap();
+    assert_eq!(client.destination(), b"RETRYCID");
+}
+
+#[test]
+fn a_server_takes_no_retry() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    let retry = crate::testing::build_retry(b"", b"SERVERID", b"RETRYCID", b"token");
+    server.recv_copy(&retry).unwrap();
+    assert!(server.destination().is_empty());
+}
+
+#[test]
+/// RFC 9000 authenticates the connection IDs of a handshake this way: one changed on the path is
+/// not the one the peer names.
+fn parameters_must_name_the_connection_ids_used() {
+    let naming =
+        |original: Option<&[u8]>, initial: Option<&[u8]>, retry: Option<&[u8]>| TransportParams {
+            original_destination_connection_id: original.map(cid),
+            initial_source_connection_id: initial.map(cid),
+            retry_source_connection_id: retry.map(cid),
+            ..TransportParams::server_defaults()
+        };
+    let (used, peer, retried) = (Some(&b"INITDCID"[..]), Some(&b"PEER"[..]), Some(&b"RT"[..]));
+    let other = Some(&b"OTHER"[..]);
+
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let opening = client.opening.as_mut().unwrap();
+    opening.peer_scid = peer.map(cid);
+    opening.retry_scid = retried.map(cid);
+    assert!(client.goes_with_handshake(&naming(used, peer, retried)));
+    for wrong in [
+        naming(None, peer, retried),
+        naming(other, peer, retried),
+        naming(used, None, retried),
+        naming(used, other, retried),
+        naming(used, peer, None),
+        naming(used, peer, other),
+    ] {
+        assert!(!client.goes_with_handshake(&wrong), "{wrong:?}");
+    }
+
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    server.opening.as_mut().unwrap().peer_scid = peer.map(cid);
+    assert!(server.goes_with_handshake(&naming(None, peer, None)));
+    for wrong in [
+        naming(used, peer, None),
+        naming(None, None, None),
+        naming(None, other, None),
+        naming(None, peer, retried),
+    ] {
+        assert!(!server.goes_with_handshake(&wrong), "{wrong:?}");
+    }
+}
+
+#[test]
+fn each_side_goes_by_what_the_other_announced() {
+    for (ours, theirs, idle) in [
+        (30_000, 20_000, 20_000),
+        (20_000, 30_000, 20_000),
+        (30_000, 0, 30_000),
+        (0, 30_000, 30_000),
+        (0, 0, 0),
+    ] {
+        let announced = |max_idle_timeout| TransportParams {
+            max_idle_timeout,
+            ack_delay_exponent: 5,
+            max_ack_delay: 77,
+            ..TransportParams::server_defaults()
+        };
+        let mut server = Connection::new_server(
+            server_cfg(vec![b"doq".to_vec()]),
+            b"SERVERID",
+            announced(theirs),
+        );
+        let mut client = Connection::new_client(
+            client_cfg(vec![b"doq".to_vec()]),
+            b"INITDCID",
+            b"CLIENTID",
+            announced(ours),
+        )
+        .unwrap();
+        pump(&mut client, &mut server);
+        for conn in [&client, &server] {
+            assert_eq!(conn.idle_timeout_ms, idle, "{ours}ms 와 {theirs}ms");
+            assert_eq!(conn.peer_ack_delay_exponent, 5);
+            assert_eq!(conn.peer_max_ack_delay_ms, 77);
+        }
+    }
+}
+
+#[test]
+/// TLS goes on after the parameters, as when a ticket comes, and taking them again would undo what
+/// the peer has raised since.
+fn the_peers_parameters_are_taken_once() {
+    let (mut client, [hello, handshake]) = answered_client();
+    client.opening.as_mut().unwrap().peer_scid = Some(cid(b"SERVERID"));
+    client.on_crypto(INITIAL, 0, hello).unwrap();
+    client.on_crypto(HANDSHAKE, 0, handshake).unwrap();
+    assert!(client.is_handshake_complete() && client.opening.is_some());
+
+    let raised = client.peer_max_data + 1;
+    client.peer_max_data = raised;
+    client.pump_tls();
+    assert_eq!(client.peer_max_data, raised);
 }
 
 #[test]
@@ -374,13 +521,13 @@ fn misplaced_preferred_address_is_a_transport_parameter_error() {
     client_tp.preferred_address = Some(preferred_address(b"PREFERID"));
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         client_tp,
     )
     .unwrap();
@@ -393,16 +540,13 @@ fn misplaced_preferred_address_is_a_transport_parameter_error() {
 
     let mut server_tp = TransportParams::server_defaults();
     server_tp.preferred_address = Some(preferred_address(b"PREFERID"));
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        server_tp,
-    );
-    server.local_cid.clear();
+    let mut server =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", server_tp);
+    server.local_cid = Cid::default();
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -423,13 +567,13 @@ fn server_cfg_resumable(res: &onetdns_tls::ServerResumption) -> Arc<ServerConfig
 fn obtain_session(res: &onetdns_tls::ServerResumption) -> onetdns_tls::TlsSession {
     let mut server = Connection::new_server(
         server_cfg_resumable(res),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -438,6 +582,84 @@ fn obtain_session(res: &onetdns_tls::ServerResumption) -> onetdns_tls::TlsSessio
     client
         .take_new_session()
         .expect("NewSessionTicket로 세션을 받아야")
+}
+
+fn accepting_early_data() -> onetdns_tls::ServerResumption {
+    onetdns_tls::ServerResumption {
+        max_early_data: 0xffff_ffff,
+        ..onetdns_tls::ServerResumption::secure_default()
+    }
+}
+
+/// A client that may send early data to a server with `res`, and a server that takes it if
+/// `accepts`.
+fn early_pair(accepts: bool) -> (Connection, Connection) {
+    let res = accepting_early_data();
+    let client = Connection::new_client(
+        ClientConfig {
+            session: Some(obtain_session(&res)),
+            enable_early_data: true,
+            ..client_cfg(vec![b"doq".to_vec()])
+        },
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    assert!(client.can_send_early());
+    let res = if accepts { res } else { accepting_early_data() };
+    let server = Connection::new_server(
+        server_cfg_resumable(&res),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    (client, server)
+}
+
+#[test]
+/// Until the parameters come, early data keeps to the limits the server allowed before.
+fn a_query_past_the_remembered_limits_goes_out_under_the_new_ones() {
+    let (mut client, mut server) = early_pair(true);
+    client.peer_max_streams_bidi = 1;
+    let queries = [
+        (0, b"\x00\x00 FIRST".to_vec()),
+        (4, b"\x00\x00 NEXT".to_vec()),
+    ];
+    for (stream, query) in &queries {
+        client.send_dns_message(*stream, query).unwrap();
+    }
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_stream_requests(), queries);
+}
+
+#[test]
+/// STOP_SENDING queued as early data, sent or not, reaches the server whether it takes early data
+/// or not.
+fn frames_queued_as_early_data_all_reach_the_server() {
+    for accepts in [true, false] {
+        let (mut client, mut server) = early_pair(accepts);
+        for stream in [0, 4] {
+            client.send_dns_message(stream, b"\x00\x00 QUERY").unwrap();
+        }
+        client.stop_sending(0, 1);
+        while let Some(dg) = client.take_datagram() {
+            server.recv_copy(&dg).unwrap();
+        }
+        client.stop_sending(4, 2);
+        while let Some(dg) = server.take_datagram() {
+            client.recv_copy(&dg).unwrap();
+        }
+        assert_eq!(client.early_data_accepted(), accepts);
+        let opening = client.opening.as_ref().unwrap();
+        assert!(opening.early_frames.is_empty() && opening.early_backup.is_empty());
+
+        pump(&mut client, &mut server);
+        assert_eq!(
+            client.take_resets(),
+            [(0, 1), (4, 2)],
+            "받아들임: {accepts}"
+        );
+    }
 }
 
 #[test]
@@ -449,7 +671,7 @@ fn zero_rtt_query_delivered_before_handshake_completes() {
 
     let mut server2 = Connection::new_server(
         server_cfg_resumable(&res),
-        b"SERVERI2".to_vec(),
+        b"SERVERI2",
         TransportParams::server_defaults(),
     );
     let mut cfg = client_cfg(vec![b"doq".to_vec()]);
@@ -457,8 +679,8 @@ fn zero_rtt_query_delivered_before_handshake_completes() {
     cfg.enable_early_data = true;
     let mut client2 = Connection::new_client(
         cfg,
-        b"INITDCI2".to_vec(),
-        b"CLIENTI2".to_vec(),
+        b"INITDCI2",
+        b"CLIENTI2",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -493,6 +715,7 @@ fn zero_rtt_query_delivered_before_handshake_completes() {
     pump(&mut client2, &mut server2);
     assert!(server2.is_handshake_complete() && client2.is_handshake_complete());
     assert!(server2.tls.is_none());
+    assert!(server2.opening.is_none(), "0-RTT 키를 버리지 않았습니다");
     assert!(server2.is_resumed(), "PSK 재개");
     assert!(client2.is_resumed());
     assert!(server2.early_data_accepted() && client2.early_data_accepted());
@@ -516,7 +739,7 @@ fn zero_rtt_rejected_replays_in_1rtt() {
     let res_b = onetdns_tls::ServerResumption::secure_default();
     let mut server2 = Connection::new_server(
         server_cfg_resumable(&res_b),
-        b"SERVERI3".to_vec(),
+        b"SERVERI3",
         TransportParams::server_defaults(),
     );
     let mut cfg = client_cfg(vec![b"doq".to_vec()]);
@@ -524,8 +747,8 @@ fn zero_rtt_rejected_replays_in_1rtt() {
     cfg.enable_early_data = true;
     let mut client2 = Connection::new_client(
         cfg,
-        b"INITDCI3".to_vec(),
-        b"CLIENTI3".to_vec(),
+        b"INITDCI3",
+        b"CLIENTI3",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -560,14 +783,14 @@ fn a_hello_retry_request_refuses_early_data_at_once() {
     cfg.send_key_share = false;
     let mut client = Connection::new_client(
         cfg,
-        b"INITDCI5".to_vec(),
-        b"CLIENTI5".to_vec(),
+        b"INITDCI5",
+        b"CLIENTI5",
         TransportParams::server_defaults(),
     )
     .unwrap();
     let mut server = Connection::new_server(
         server_cfg_resumable(&res),
-        b"SERVERI5".to_vec(),
+        b"SERVERI5",
         TransportParams::server_defaults(),
     );
     let (before, after) = (b"\x00\x00 BEFORE", b"\x00\x00 AFTER");
@@ -583,12 +806,12 @@ fn a_hello_retry_request_refuses_early_data_at_once() {
     assert_eq!(client.bytes_in_flight(), 0);
 
     client.send_dns_message(4, after).unwrap();
-    let used = client.spaces[APP].next_pn;
+    let used = client.spaces.app.next_pn;
     while let Some(dg) = client.take_datagram() {
         server.recv_copy(&dg).unwrap();
     }
     assert_eq!(
-        client.spaces[APP].next_pn, used,
+        client.spaces.app.next_pn, used,
         "거절된 뒤에도 0-RTT 패킷을 보냈습니다"
     );
 
@@ -607,7 +830,7 @@ fn each_held_hello_waits_until_it_is_answered() {
     for (send_key_share, hellos) in [(true, 1), (false, 2)] {
         let mut server = Connection::new_server(
             server_cfg(vec![b"doq".to_vec()]),
-            b"SERVERID".to_vec(),
+            b"SERVERID",
             TransportParams::server_defaults(),
         );
         server.hold_hellos();
@@ -617,8 +840,8 @@ fn each_held_hello_waits_until_it_is_answered() {
         };
         let mut client = Connection::new_client(
             cfg,
-            b"INITDCID".to_vec(),
-            b"CLIENTID".to_vec(),
+            b"INITDCID",
+            b"CLIENTID",
             TransportParams::server_defaults(),
         )
         .unwrap();
@@ -640,35 +863,35 @@ fn each_held_hello_waits_until_it_is_answered() {
 fn a_closed_connection_has_no_hello_to_answer() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     server.hold_hellos();
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
     pump(&mut client, &mut server);
     assert!(server.has_hello());
     server.close(0, "");
-    assert!(!server.has_hello());
+    assert!(!server.has_hello() && server.opening.is_none());
 }
 
 #[test]
 fn a_held_hello_the_server_cannot_answer_closes_the_connection() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     server.hold_hellos();
     let mut client = Connection::new_client(
         client_cfg(vec![b"other".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -700,15 +923,15 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
     cfg.enable_early_data = true;
     let mut client = Connection::new_client(
         cfg,
-        b"ORIGDCID".to_vec(),
-        b"CLNTSCID".to_vec(),
+        b"ORIGDCID",
+        b"CLNTSCID",
         TransportParams::server_defaults(),
     )
     .unwrap();
     let query = b"\x00\x00 QUERY-BEFORE-RETRY";
     client.send_dns_message(0, query).unwrap();
     let first_flight: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
-    let used = [client.spaces[INITIAL].next_pn, client.spaces[APP].next_pn];
+    let used = [client.spaces[INITIAL].next_pn, client.spaces.app.next_pn];
     assert!(
         used.iter().all(|&next| next > 0),
         "Initial 과 0-RTT 를 모두 보내지 않아 재려던 것을 재지 못했습니다: {used:?}"
@@ -716,15 +939,17 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
 
     let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
     let header = parse_initial_header(&first_flight[0]).expect("Initial 파싱");
-    let retry_scid = b"RETRYCID".to_vec();
-    let token = RetryKey::generate().issue(ip, header.dcid, &retry_scid, 1_000);
-    let retry = build_retry(header.dcid, header.scid, &retry_scid, &token);
+    let retry_scid = b"RETRYCID";
+    let token = RetryKey::generate().issue(ip, header.dcid, retry_scid, 1_000);
+    let retry = build_retry(header.dcid, header.scid, retry_scid, &token);
     client.recv_copy(&retry).unwrap();
+    assert_eq!(client.bytes_in_flight(), 0);
+    assert!(client.spaces.app.sent.is_empty());
 
     let mut tp = TransportParams::server_defaults();
-    tp.original_destination_connection_id = Some(b"ORIGDCID".to_vec());
-    tp.retry_source_connection_id = Some(retry_scid);
-    let mut server = Connection::new_server(server_cfg_resumable(&res), b"AFTERRTY".to_vec(), tp);
+    tp.original_destination_connection_id = Some(cid(b"ORIGDCID"));
+    tp.retry_source_connection_id = Some(cid(retry_scid));
+    let mut server = Connection::new_server(server_cfg_resumable(&res), b"AFTERRTY", tp);
     for dg in std::iter::from_fn(|| client.take_datagram()) {
         if packet_kinds(&dg).contains(&"Initial") {
             assert_eq!(
@@ -742,11 +967,18 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
         "Retry 앞에 보낸 0-RTT 질의를 곧바로 다시 보내지 않았습니다"
     );
     for (space, first_unused) in [INITIAL, APP].into_iter().zip(used) {
-        let state = &server.spaces[space];
-        // Bit i of recv_mask is packet largest_recv - i.
-        let lowest = state
-            .largest_recv
-            .map(|largest| largest - u64::from(u128::BITS - 1 - state.recv_mask.leading_zeros()));
+        let Some(Frame::Ack {
+            largest,
+            first_range,
+            ranges,
+            ..
+        }) = server.spaces[space].ack()
+        else {
+            panic!("{space} 공간에서 받은 패킷이 없습니다");
+        };
+        let lowest = ack_ranges(largest, first_range, &ranges)
+            .and_then(Iterator::last)
+            .map(|(low, _)| low);
         assert!(
             lowest.is_some_and(|pn| pn >= first_unused),
             "Retry 뒤에 {first_unused} 보다 작은 패킷 번호를 다시 썼습니다: {lowest:?}"
@@ -769,7 +1001,7 @@ fn resumed_connection_without_early_data() {
 
     let mut server2 = Connection::new_server(
         server_cfg_resumable(&res),
-        b"SERVERI4".to_vec(),
+        b"SERVERI4",
         TransportParams::server_defaults(),
     );
     let mut cfg = client_cfg(vec![b"doq".to_vec()]);
@@ -777,8 +1009,8 @@ fn resumed_connection_without_early_data() {
     cfg.enable_early_data = false;
     let mut client2 = Connection::new_client(
         cfg,
-        b"INITDCI4".to_vec(),
-        b"CLIENTI4".to_vec(),
+        b"INITDCI4",
+        b"CLIENTI4",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -823,7 +1055,7 @@ fn a_server_keeps_the_identity_its_client_certificate_proved() {
     };
     let mut server = Connection::new_server(
         Arc::new(server_cfg),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let client_cert =
@@ -834,8 +1066,8 @@ fn a_server_keeps_the_identity_its_client_certificate_proved() {
             client_cert: Some(client_cert),
             ..client_cfg(vec![b"doq".to_vec()])
         },
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();

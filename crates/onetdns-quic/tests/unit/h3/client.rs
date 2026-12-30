@@ -42,9 +42,8 @@ fn a_request_goes_out_with_transaction_id_0() {
     let stream = client
         .send_request("dns.example", "/dns-query", b"\x12\x34 query")
         .unwrap();
-    pump_h3(&mut client, &mut server);
     assert_eq!(
-        server.take_requests(),
+        pump_h3(&mut client, &mut server),
         vec![(stream, b"\x00\x00 query".to_vec())]
     );
 }
@@ -60,8 +59,7 @@ fn ready_responses_give_back_their_room_after_a_peak() {
             .send_request("dns.example", "/dns-query", b"\x00\x00 query")
             .unwrap();
     }
-    pump_h3(&mut client, &mut server);
-    for (id, _) in server.take_requests() {
+    for (id, _) in pump_h3(&mut client, &mut server) {
         server.send_response(id, b"\x00\x00 answer", 60).unwrap();
     }
     pump_h3(&mut client, &mut server);
@@ -84,8 +82,7 @@ fn answer_without_a_dns_message_keeps_the_connection() {
     let answered = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 answered")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 2);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 2);
 
     let page: &[u8] = b"<html>not found</html>";
     let length = page.len().to_string();
@@ -131,8 +128,7 @@ fn a_response_without_room_fails_only_that_request() {
     let answered = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 answered")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 1);
 
     let page = |status: &[u8], content_type: &[u8]| {
         let headers: [(&[u8], &[u8]); 2] = [(b":status", status), (b"content-type", content_type)];
@@ -153,8 +149,7 @@ fn a_response_without_room_fails_only_that_request() {
         let id = client
             .send_request("dns.example", "/dns-query", b"\x00\x00 query")
             .unwrap();
-        pump_h3(&mut client, &mut server);
-        assert_eq!(server.take_requests().len(), 1);
+        assert_eq!(pump_h3(&mut client, &mut server).len(), 1);
         server.conn_mut().send_stream(id, &response, fin).unwrap();
         pump_h3(&mut client, &mut server);
         assert_eq!(client.take_responses(), vec![(id, H3Response::NoRoom)]);
@@ -235,8 +230,7 @@ fn many_answers_arriving_at_once_keep_the_connection() {
             .send_request("dns.example", "/dns-query", b"\x00\x00 query")
             .unwrap();
     }
-    pump_h3(&mut client, &mut server);
-    let asked = server.take_requests();
+    let asked = pump_h3(&mut client, &mut server);
     assert_eq!(
         asked.len() as u64,
         requests,
@@ -265,8 +259,7 @@ fn a_reset_request_says_whether_the_server_processed_it() {
     let rejected = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 rejected")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 2);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 2);
 
     server
         .conn_mut()
@@ -301,8 +294,7 @@ fn a_cancelled_request_asks_the_server_to_stop_and_gives_no_result() {
     let late = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 late")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 2);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 2);
 
     server.send_response(late, b"\x00\x00 answer", 0).unwrap();
     client.cancel(unanswered);
@@ -329,8 +321,7 @@ fn a_request_cancelled_before_it_is_sent_never_reaches_the_server() {
         .send_request("dns.example", "/dns-query", b"\x00\x00 cancelled")
         .unwrap();
     client.cancel(cancelled);
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests(), []);
+    assert_eq!(pump_h3(&mut client, &mut server), []);
     assert!(!client.conn().is_closed() && !server.conn().is_closed());
 }
 
@@ -359,8 +350,7 @@ fn goaway_refuses_new_and_unprocessed_requests() {
     let unprocessed = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 unprocessed")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 2);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 2);
 
     send_goaway(&mut server, unprocessed);
     pump_h3(&mut client, &mut server);
@@ -399,8 +389,7 @@ fn a_reset_under_a_goaway_keeps_its_own_verdict() {
     let above = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 above")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 2);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 2);
 
     send_goaway(&mut server, above);
     server
@@ -436,14 +425,13 @@ fn reset_qpack_stream_closes_with_closed_critical_stream() {
         .unwrap();
     pump_h3(&mut client, &mut server);
     client.conn_mut().reset_stream(encoder, 0).unwrap();
-    let mut rejected = None;
     while let Some(dg) = client.take_datagram() {
-        if let Err(error) = server.recv_copy(&dg) {
-            rejected = Some(error);
-            break;
-        }
+        server.recv_copy(&dg).unwrap();
     }
-    assert_eq!(rejected, Some(H3Error::ClosedCriticalStream.into()));
+    assert_eq!(
+        server.next_request(usize::MAX).err(),
+        Some(H3Error::ClosedCriticalStream.into())
+    );
     while let Some(dg) = server.take_datagram() {
         client.conn_mut().recv_copy(&dg).unwrap();
     }
@@ -529,8 +517,7 @@ fn a_response_holds_its_share_until_its_request_ends() {
     let answered = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 query")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 1);
     server
         .send_response(answered, b"\x00\x00 answer", 0)
         .unwrap();
@@ -556,8 +543,7 @@ fn stream_limit_queues_settings_behind_requests() {
             Ok(expected)
         );
     }
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 2);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 2);
     assert_eq!(client.control.stream(), Some(2));
     assert_eq!(client.conn_mut().open_uni_stream(), Ok(6));
     assert!(!client.conn().is_closed());
@@ -575,9 +561,7 @@ fn one_byte_initial_stream_window_progresses_large_h3_request() {
     let stream_id = client
         .send_request("dns.example", "/dns-query", &dns)
         .unwrap();
-    pump_h3(&mut client, &mut server);
-
-    assert_eq!(server.take_requests(), vec![(stream_id, dns)]);
+    assert_eq!(pump_h3(&mut client, &mut server), vec![(stream_id, dns)]);
     assert!(!client.conn().is_closed());
     assert!(!server.conn().is_closed());
 }
@@ -590,8 +574,7 @@ fn request_before_the_handshake_waits_for_its_keys() {
     let id = client
         .send_request("dns.example", "/dns-query", dns)
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests(), vec![(id, dns.to_vec())]);
+    assert_eq!(pump_h3(&mut client, &mut server), vec![(id, dns.to_vec())]);
 }
 
 #[test]
@@ -604,8 +587,7 @@ fn h3_first_request_rides_zero_rtt() {
     let sid = c1
         .send_request("dns.example", "/dns-query", b"\x00\x00 warmup")
         .unwrap();
-    pump_h3(&mut c1, &mut s1);
-    let r = s1.take_requests();
+    let r = pump_h3(&mut c1, &mut s1);
     assert_eq!(r.len(), 1);
     s1.send_response(r[0].0, b"\x00\x00 warm-resp", 0).unwrap();
     pump_h3(&mut c1, &mut s1);
@@ -646,8 +628,7 @@ fn h3_zero_rtt_rejected_still_succeeds() {
     let sid = c1
         .send_request("dns.example", "/dns-query", b"\x00\x00 w")
         .unwrap();
-    pump_h3(&mut c1, &mut s1);
-    let r = s1.take_requests();
+    let r = pump_h3(&mut c1, &mut s1);
     s1.send_response(r[0].0, b"\x00\x00 wr", 0).unwrap();
     pump_h3(&mut c1, &mut s1);
     let _ = c1.take_responses();
@@ -659,10 +640,9 @@ fn h3_zero_rtt_rejected_still_succeeds() {
     assert!(c2.conn().can_send_early());
     let dns = b"\x00\x00 rejected early h3";
     let sid2 = c2.send_request("dns.example", "/dns-query", dns).unwrap();
-    pump_h3(&mut c2, &mut s2);
+    let reqs = pump_h3(&mut c2, &mut s2);
     assert!(c2.conn().is_handshake_complete() && s2.conn().is_handshake_complete());
     assert!(!c2.conn_mut().early_data_accepted(), "0-RTT 거부");
-    let reqs = s2.take_requests();
     assert_eq!(reqs.len(), 1, "1-RTT 재전송으로 요청 도착");
     assert_eq!(reqs[0].1, dns);
     s2.send_response(reqs[0].0, b"\x00\x00 ok", 0).unwrap();

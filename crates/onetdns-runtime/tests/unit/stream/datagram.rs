@@ -362,21 +362,21 @@ mod limit {
 
     #[test]
     fn either_kind_gives_its_memory_to_the_other() {
-        static ROOM: AtomicUsize = AtomicUsize::new(CONNECTION_BYTES);
+        static ROOM: AtomicUsize = AtomicUsize::new(2 * CONNECTION_BYTES);
         let streams = with_room(1, || ROOM.load(Ordering::SeqCst));
         let listener = streams.listen_udp(sockets::<1>(), Letters::default());
         let listener = listener.unwrap();
         let tcp = TcpListener::bind(LOOPBACK).unwrap();
         let tcp = streams.listen(vec![tcp], PlainDns::new(None)).unwrap();
-        let first = Correspondent::opened(listener.addr(), 1);
-        let mut second = TcpStream::connect(tcp.addr()).unwrap();
-        assert_eq!(first.hears(), "Overload");
-        let third = Correspondent::opened(listener.addr(), 3);
-        second
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        assert_eq!(second.read(&mut [0; 1]).unwrap(), 0);
-        assert!(third.is_connected());
+        let shared = [1, 2].map(|route| Correspondent::opened(listener.addr(), route));
+        let mut own = TcpStream::connect(tcp.addr()).unwrap();
+        for closed in &shared {
+            assert_eq!(closed.hears(), "Overload");
+        }
+        let next = [3, 4].map(|route| Correspondent::opened(listener.addr(), route));
+        own.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(own.read(&mut [0; 1]).unwrap(), 0);
+        assert!(next.iter().all(Correspondent::is_connected));
     }
 }
 

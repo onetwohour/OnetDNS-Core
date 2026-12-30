@@ -138,7 +138,7 @@ fn connection_id_frames_roundtrip() {
     roundtrip(Frame::NewConnectionId {
         sequence: 3,
         retire_prior_to: 2,
-        cid: vec![0x5a; 20],
+        cid: Cid::new(&[0x5a; 20]).unwrap(),
         reset_token: [0xc3; 16],
     });
     roundtrip(Frame::RetireConnectionId(7));

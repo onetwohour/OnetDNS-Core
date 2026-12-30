@@ -468,12 +468,12 @@ impl<'a> Loop<'a> {
 
     /// The place of a connection that closes for a new one. None when this loop has none to give.
     fn replace_one(&mut self, lack: Lack, socket: Socket) -> Option<ConnectionGuard> {
-        let place = self.close_next(lack)?;
+        let place = self.close_next(lack)?.pass_on(socket)?;
         // The memory that connections borrowed goes back a place at a time.
         if self.cx.connections.is_over() {
             self.close_next(Lack::Memory);
         }
-        place.pass_on(socket)
+        Some(place)
     }
 
     fn close_next(&mut self, lack: Lack) -> Option<ConnectionGuard> {

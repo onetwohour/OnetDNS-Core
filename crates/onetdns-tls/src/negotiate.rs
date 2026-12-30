@@ -3,6 +3,7 @@
 
 use zeroize::Zeroizing;
 
+use crate::aead;
 use crate::handshake::HandshakeMsg;
 use crate::keyschedule::Hash;
 use crate::kx::KeyExchange;
@@ -12,7 +13,7 @@ use crate::session::TlsSession;
 use crate::sys::{fill_random, random_32};
 use crate::TlsError;
 
-/// TLS 1.3 suites in preference order, over TCP and QUIC alike.
+/// TLS 1.3 suites, over TCP and QUIC alike, in preference order for a CPU with AES instructions.
 pub const TLS13_SUITES: [u16; 3] = [
     TLS_AES_128_GCM_SHA256,
     TLS_CHACHA20_POLY1305_SHA256,
@@ -71,7 +72,8 @@ pub const CLIENT_SIGNATURE_SCHEMES: [u16; 9] = [
 ];
 
 pub(crate) fn choose_suite(offered: &[u16]) -> Option<u16> {
-    TLS13_SUITES.into_iter().find(|&s| offered.contains(&s))
+    let suites = aead::preferred(TLS13_SUITES);
+    suites.into_iter().find(|suite| offered.contains(suite))
 }
 
 pub(crate) fn new_key_exchange(group: u16) -> Result<KeyExchange, TlsError> {

@@ -123,6 +123,21 @@ fn waited(poller: &Poller, timeout: Duration) -> Vec<Ready> {
     ready
 }
 
+/// Linux reports a closed socket until a child process that another test is starting lets go of it.
+fn assert_settles_on(poller: &Poller, mut expected: Vec<u32>) {
+    expected.sort_unstable();
+    let started = Instant::now();
+    loop {
+        let ready = waited(poller, Duration::from_millis(30));
+        let mut tags: Vec<u32> = ready.iter().map(|ready| ready.tag).collect();
+        tags.sort_unstable();
+        if tags == expected {
+            return;
+        }
+        assert!(started.elapsed() < SOON, "{tags:?} != {expected:?}");
+    }
+}
+
 #[test]
 fn a_poller_reports_the_ready_sockets_until_they_are_read() {
     let poller = Poller::new().unwrap();
@@ -215,13 +230,9 @@ fn a_closed_socket_ends_no_wait() {
     assert_eq!(waited(&poller, SOON).len(), 1);
     let (open, watch) = readable(4);
     drop(closed);
-    let ready = Ready {
-        socket: handle(&open),
-        tag: 4,
-    };
-    assert_eq!(waited(&poller, SOON), [ready]);
+    assert_settles_on(&poller, vec![4]);
     drop((open, watch));
-    assert_eq!(waited(&poller, Duration::from_millis(30)), []);
+    assert_settles_on(&poller, Vec::new());
 }
 
 #[test]
@@ -273,14 +284,7 @@ fn watches_dropped_in_any_order_leave_the_others_as_they_are() {
             *tag += 1000;
             watch.follow(&poller, socket, Interest::Read, *tag).unwrap();
         }
-        let mut ready: Vec<u32> = waited(&poller, SOON)
-            .iter()
-            .map(|ready| ready.tag)
-            .collect();
-        let mut expected: Vec<u32> = kept.iter().map(|(tag, ..)| *tag).collect();
-        ready.sort_unstable();
-        expected.sort_unstable();
-        assert_eq!(ready, expected);
+        assert_settles_on(&poller, kept.iter().map(|(tag, ..)| *tag).collect());
     }
 }
 

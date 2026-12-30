@@ -1,6 +1,7 @@
 //! QUIC frame encoding and parsing. Frames are read one at a time from the payload, and nothing is
 //! held for a count the peer claims, so what a packet costs grows only with its size.
 
+use crate::cid::Cid;
 use crate::varint;
 
 /// Stream IDs must stay below 2^62.
@@ -91,8 +92,8 @@ pub enum Frame {
         /// The handshake connection ID is 0.
         sequence: u64,
         retire_prior_to: u64,
-        /// 1 to 20 bytes.
-        cid: Vec<u8>,
+        /// Never empty.
+        cid: Cid,
         reset_token: [u8; 16],
     },
 
@@ -306,10 +307,7 @@ fn read_new_connection_id(c: &mut Cursor<'_>) -> Option<Frame> {
         return None;
     }
     let cid_len = usize::from(*c.take(1)?.first()?);
-    if !(1..=20).contains(&cid_len) {
-        return None;
-    }
-    let cid = c.take(cid_len)?.to_vec();
+    let cid = Cid::new(c.take(cid_len)?).filter(|cid| !cid.is_empty())?;
     let reset_token = c.take(16)?.try_into().ok()?;
     Some(Frame::NewConnectionId {
         sequence,

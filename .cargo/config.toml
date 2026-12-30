@@ -1,0 +1,8 @@
+[build]
+rustflags = [
+    # Without these two, AES-GCM runs in software on ARM.
+    "--cfg", "aes_armv8",
+    "--cfg", "polyval_armv8",
+    # The AVX2 code of poly1305 is slower on messages as short as those of DNS.
+    "--cfg", "poly1305_force_soft",
+]

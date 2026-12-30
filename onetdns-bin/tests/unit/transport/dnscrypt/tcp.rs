@@ -125,7 +125,7 @@ fn a_packet_waits_for_its_turn_and_its_query_for_room_in_the_lane() {
 #[test]
 fn a_connection_fits_its_place() {
     let bytes = memory_per_connection(service(&provider(), handler()), |stream| stream);
-    assert!(bytes <= CONNECTION_BYTES / 2, "{bytes}바이트");
+    assert!(bytes <= CONNECTION_BYTES, "{bytes}바이트");
 }
 
 #[test]

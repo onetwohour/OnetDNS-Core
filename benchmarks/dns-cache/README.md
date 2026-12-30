@@ -109,7 +109,7 @@ cp benchmarks/dns-cache/onetdns-*.toml /home/ubuntu/onetdns-bench/
 cp benchmarks/dns-cache/unbound.conf benchmarks/dns-cache/AdGuardHome.yaml \
   /home/ubuntu/onetdns-bench/
 
-RUSTFLAGS='-D warnings -C linker=rust-lld -C link-self-contained=yes' \
+CARGO_BUILD_RUSTFLAGS='-D warnings -C linker=rust-lld -C link-self-contained=yes' \
   cargo build -p onetdns --release --target x86_64-unknown-linux-musl
 cp target/x86_64-unknown-linux-musl/release/OnetDNS /home/ubuntu/onetdns-bench/
 ```

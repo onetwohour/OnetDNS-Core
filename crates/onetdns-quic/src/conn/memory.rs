@@ -1,14 +1,14 @@
-//! Bytes a connection holds, counted by capacity, so a listener can cap memory per connection.
+//! What a connection holds in separate buffers, counted by capacity, and giving back what an idle
+//! one does not need.
 
-use onetdns_core::memory::tree_bytes;
+use std::collections::VecDeque;
+
+use onetdns_core::memory::{tree_bytes, CountedMap};
 use onetdns_tls::Handshake;
 
-use super::cid::PeerCid;
-use super::close::ClosePeriod;
-use super::keys::KeyUpdate;
-use super::{Connection, SpaceState};
-use crate::params::TransportParams;
-use crate::protect::PacketKeys;
+use super::close::Closed;
+use super::handshake::Opening;
+use super::Connection;
 
 /// What a std B-tree of `len` entries from `K` to `V` holds. An empty one holds nothing only if
 /// it never held an entry, as an emptied tree keeps its root leaf.
@@ -20,138 +20,64 @@ pub(super) fn btree_retained_bytes<K, V>(len: usize) -> usize {
     first + len * each
 }
 
-fn transport_params_retained_bytes(params: &TransportParams) -> usize {
-    params
-        .original_destination_connection_id
-        .as_ref()
-        .map_or(0, Vec::capacity)
-        .saturating_add(
-            params
-                .initial_source_connection_id
-                .as_ref()
-                .map_or(0, Vec::capacity),
-        )
-        .saturating_add(
-            params
-                .retry_source_connection_id
-                .as_ref()
-                .map_or(0, Vec::capacity),
-        )
-        .saturating_add(
-            params
-                .preferred_address
-                .as_ref()
-                .map_or(0, |address| address.cid.capacity()),
-        )
-}
-
-impl SpaceState {
-    fn retained_payload_bytes(&self) -> usize {
-        self.out_crypto.capacity()
-            + self.crypto_in.retained_payload_bytes()
-            + self.send_keys.as_ref().map_or(0, PacketKeys::heap_bytes)
-            + self.recv_keys.as_ref().map_or(0, PacketKeys::heap_bytes)
-            + self.sent.retained_bytes()
-            + self.rtx.retained_bytes()
-    }
+fn queue_bytes<T>(queue: &VecDeque<T>) -> usize {
+    queue.capacity() * size_of::<T>()
 }
 
 impl Connection {
     /// Mutable payload bytes the connection holds in separate buffers, for the server listener's
     /// global budget. The struct itself is left to the listener, which knows where it keeps it.
     pub fn retained_payload_bytes(&self) -> usize {
-        let spaces = self.spaces.iter().map(SpaceState::retained_payload_bytes);
-        self.tls
+        let tls = self.tls.as_ref().map_or(0, |tls| {
+            size_of::<Handshake>() + tls.retained_payload_bytes()
+        });
+        let opening = self
+            .opening
             .as_ref()
-            .map_or(0, |tls| {
-                size_of::<Handshake>() + tls.retained_payload_bytes()
-            })
-            .saturating_add(transport_params_retained_bytes(&self.base_tp))
-            .saturating_add(
-                self.peer_tp
-                    .as_ref()
-                    .map_or(0, transport_params_retained_bytes),
-            )
-            .saturating_add(
-                self.early_peer_tp
-                    .as_ref()
-                    .map_or(0, transport_params_retained_bytes),
-            )
-            .saturating_add(self.local_cid.capacity())
-            .saturating_add(self.remote_cid.capacity())
-            .saturating_add(self.initial_dcid.capacity())
-            .saturating_add(self.peer_initial_scid.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(
-                self.peer_cids
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PeerCid>()),
-            )
-            .saturating_add(self.peer_cids.iter().fold(0usize, |sum, known| {
-                sum.saturating_add(known.cid.capacity())
-            }))
-            .saturating_add(
-                self.retiring_peer_cids
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u64>()),
-            )
-            .saturating_add(
-                self.peer_close
-                    .as_ref()
-                    .map_or(0, |close| close.reason.capacity()),
-            )
-            .saturating_add(self.alpn.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(self.client_auth_identity.as_ref().map_or(0, |id| id.len()))
-            .saturating_add(self.out_frames_app.retained_bytes())
-            .saturating_add(self.out_limits.retained_bytes())
-            .saturating_add(self.streams.held())
-            .saturating_add(
-                self.reset_streams
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u64, u64)>()),
-            )
-            .saturating_add(self.closed_recv_ranges.retained_bytes())
-            .saturating_add(
-                self.completed_streams
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u64>()),
-            )
-            .saturating_add(
-                self.readable
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u64, Vec<u8>, bool)>()),
-            )
-            .saturating_add(self.recv_payload)
-            .saturating_add(self.send_streams.retained_bytes())
-            .saturating_add(self.sealed_send_ranges.retained_bytes())
-            .saturating_add(self.opened_send_ranges.retained_bytes())
-            .saturating_add(self.closed_send_ranges.retained_bytes())
-            .saturating_add(self.stopped_send_ranges.retained_bytes())
-            .saturating_add(self.retry_token.capacity())
-            .saturating_add(self.retry_scid.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(self.initial_crypto.capacity())
-            .saturating_add(
-                self.key_update
-                    .as_ref()
-                    .map_or(0, KeyUpdate::retained_bytes),
-            )
-            .saturating_add(
-                self.early_send_keys
-                    .as_ref()
-                    .map_or(0, PacketKeys::heap_bytes),
-            )
-            .saturating_add(
-                self.early_recv_keys
-                    .as_ref()
-                    .map_or(0, PacketKeys::heap_bytes),
-            )
-            .saturating_add(self.out_frames_early.retained_bytes())
-            .saturating_add(self.early_backup.retained_bytes())
-            .saturating_add(
-                self.close_period
-                    .as_ref()
-                    .map_or(0, ClosePeriod::retained_bytes),
-            )
-            .saturating_add(spaces.sum())
+            .map_or(0, |opening| size_of::<Opening>() + opening.retained_bytes());
+        let closed = self
+            .closed
+            .as_ref()
+            .map_or(0, |closed| size_of::<Closed>() + closed.retained_bytes());
+        let handshake = tls + opening + closed;
+        let identity = self.client_auth_identity.as_ref().map_or(0, |id| id.len());
+        let received = self.streams.held()
+            + queue_bytes(&self.arrived)
+            + self.recv_payload
+            + queue_bytes(&self.reset_streams)
+            + self.ended_recv.retained_bytes();
+        let sent = self.spaces.retained_bytes()
+            + self.out_frames_app.retained_bytes()
+            + self.out_limits.retained_bytes()
+            + self.send_streams.retained_bytes()
+            + self.ended_send.retained_bytes();
+        handshake + identity + self.peer_cids.retained_bytes() + received + sent
+    }
+
+    /// Gives back the room of everything that has emptied, once nothing is in flight. An idle
+    /// client may never send another query.
+    pub(super) fn rest(&mut self) {
+        if self.bytes_in_flight > 0 {
+            return;
+        }
+        self.out_frames_app.rest();
+        self.out_limits.rest();
+        self.send_streams.rest();
+        for space in self.spaces.iter_mut() {
+            space.rest();
+        }
+        if self.streams.is_empty() {
+            self.streams = CountedMap::default();
+        }
+        if self.arrived.is_empty() {
+            self.arrived = VecDeque::new();
+        }
+        if self.reset_streams.is_empty() {
+            self.reset_streams = VecDeque::new();
+        }
+        if self.peer_cids.retiring.is_empty() {
+            self.peer_cids.retiring = Vec::new();
+        }
     }
 }
 

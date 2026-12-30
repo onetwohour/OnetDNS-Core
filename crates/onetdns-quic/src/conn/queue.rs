@@ -60,7 +60,6 @@ fn frame_heap(frame: &OutFrame) -> usize {
         OutFrame::Frame(Frame::Ack { ranges, .. }) => ranges.capacity() * size_of::<(u64, u64)>(),
         OutFrame::Frame(Frame::Crypto { data, .. }) => data.capacity(),
         OutFrame::Frame(Frame::ConnectionClose { reason, .. }) => reason.capacity(),
-        OutFrame::Frame(Frame::NewConnectionId { cid, .. }) => cid.capacity(),
         _ => 0,
     }
 }
@@ -137,6 +136,13 @@ impl FrameQueue {
 
     pub(super) fn is_empty(&self) -> bool {
         self.frames.is_empty()
+    }
+
+    /// Gives back the room of an empty queue.
+    pub(super) fn rest(&mut self) {
+        if self.is_empty() {
+            *self = FrameQueue::default();
+        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -356,6 +362,13 @@ impl SentPackets {
 
     pub(super) fn clear(&mut self) {
         *self = SentPackets::default();
+    }
+
+    /// Gives back the room of an empty list.
+    pub(super) fn rest(&mut self) {
+        if self.is_empty() {
+            self.clear();
+        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {

@@ -70,6 +70,21 @@ fn client_hello_names_only_host_names() {
 }
 
 #[test]
+fn tls12_suites_are_offered_only_where_tls12_is() {
+    for (transport_params, offered) in [(None, true), (Some(Vec::new()), false)] {
+        let config = insecure_test_client("dns.example");
+        let hello = first_hello(&config, transport_params, &[], None);
+        for suite in tls12::SUITES {
+            assert_eq!(
+                hello.cipher_suites.contains(&suite),
+                offered,
+                "{suite:#06x}"
+            );
+        }
+    }
+}
+
+#[test]
 fn client_takes_the_server_flight_in_order() {
     for missing in [
         HandshakeType::EncryptedExtensions,

@@ -420,8 +420,8 @@ impl Tls12 {
         let suite = &self.suite;
         let keys = tls12::key_material(suite, master, &self.client_random, &self.server_random);
         Ok((
-            Tls12RecordCrypto::new(suite.aead, keys.client_key, keys.client_iv)?,
-            Tls12RecordCrypto::new(suite.aead, keys.server_key, keys.server_iv)?,
+            Tls12RecordCrypto::new(suite.aead, &keys.client_key, &keys.client_iv)?,
+            Tls12RecordCrypto::new(suite.aead, &keys.server_key, &keys.server_iv)?,
         ))
     }
 
@@ -469,7 +469,7 @@ fn validate_server_hello(
     if reply.legacy_version != TLS12 {
         return Err(TlsError::ProtocolVersion);
     }
-    if !tls12::client_suites().contains(&reply.cipher_suite) {
+    if !tls12::SUITES.contains(&reply.cipher_suite) {
         return Err(TlsError::IllegalParameter);
     }
     for extension in &reply.extensions {

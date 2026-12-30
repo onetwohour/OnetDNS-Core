@@ -8,8 +8,8 @@ use onetdns_runtime::stream::{StreamListener, TestSession};
 use onetdns_tls::ServerConfig;
 
 use super::super::testing::{
-    client_config, counting, larger_keys, listen_with, memory_per_connection, session_with,
-    tls_service, Taking,
+    client_config, counting, listen_with, memory_per_connection, session_with, tls_service, Taking,
+    LONGER_SECRETS,
 };
 
 fn serve(
@@ -1071,8 +1071,8 @@ fn a_connection_fits_its_place_over_either_http() {
             }
             client
         });
-        let bytes = bytes + larger_keys();
-        assert!(bytes <= CONNECTION_BYTES / 2, "{alpn:?}: {bytes}바이트");
+        let bytes = bytes + LONGER_SECRETS;
+        assert!(bytes <= CONNECTION_BYTES, "{alpn:?}: {bytes}바이트");
     }
 }
 

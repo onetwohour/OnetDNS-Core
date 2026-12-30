@@ -12,6 +12,7 @@ mod recovery;
 mod recv;
 mod send;
 mod sending;
+mod spaces;
 mod streams;
 #[cfg(test)]
 #[path = "../tests/unit/conn/testing.rs"]
@@ -28,21 +29,20 @@ use std::sync::Arc;
 use onetdns_core::memory::CountedMap;
 use onetdns_tls::{ClientConfig, Handshake, ServerConfig};
 
-use crate::params::TransportParams;
-use crate::protect::{PacketKeys, Suite};
-use cid::PeerCid;
+use crate::cid::Cid;
+use crate::params::{TransportParams, DEFAULT_ACK_DELAY_EXPONENT, DEFAULT_MAX_ACK_DELAY_MS};
+use crate::protect::Suite;
+use cid::PeerCids;
+use close::Closed;
+use handshake::Opening;
 use keys::KeyUpdate;
-use limits::normalize_local_transport_params;
-use queue::{FrameQueue, SentPackets};
+use limits::{normalize_local_transport_params, StreamWindows};
+use queue::FrameQueue;
 use ranges::StreamRanges;
-use reassembly::CryptoIn;
 use recovery::INITIAL_WINDOW;
 use sending::SendStreams;
-use streams::StreamRecv;
-
-const INITIAL: usize = 0;
-const HANDSHAKE: usize = 1;
-const APP: usize = 2;
+use spaces::{Spaces, INITIAL};
+use streams::{RecvWindow, StreamRecv};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -50,102 +50,20 @@ pub enum Role {
     Client,
 }
 
-#[derive(Default)]
-struct SpaceState {
-    send_keys: Option<PacketKeys>,
-    recv_keys: Option<PacketKeys>,
-    next_pn: u64,
-    largest_recv: Option<u64>,
-    /// Bit i is set once packet largest_recv - i is received. Replays are checked and ACK frames
-    /// built against it.
-    recv_mask: u128,
-    ack_pending: bool,
-    send_crypto_offset: u64,
-    out_crypto: Vec<u8>,
-    crypto_in: CryptoIn,
-
-    sent: SentPackets,
-
-    rtx: FrameQueue,
-
-    /// The reference point for loss detection.
-    largest_acked: Option<u64>,
-    /// The PTO is measured from here, not from the oldest unacknowledged packet: measured from
-    /// that, the deadline would already be past right after a probe, and the exponential backoff
-    /// would do nothing.
-    last_ack_eliciting_ms: u64,
-    /// When packets not yet lost by the time threshold become lost.
-    loss_time_ms: Option<u64>,
-    /// A discarded space is never revived: rebuilding keys from a late Initial would bring a
-    /// finished handshake state back.
-    discarded: bool,
-}
-
-impl SpaceState {
-    /// Accepting a duplicate would allow replay. A bitmap covers the recent range, and older
-    /// numbers are rejected outright.
-    fn accept_packet_number(&mut self, pn: u64) -> bool {
-        let Some(largest) = self.largest_recv else {
-            self.largest_recv = Some(pn);
-            self.recv_mask = 1;
-            return true;
-        };
-        if pn > largest {
-            let shift = pn - largest;
-            self.recv_mask = if shift >= u128::BITS as u64 {
-                1
-            } else {
-                (self.recv_mask << shift) | 1
-            };
-            self.largest_recv = Some(pn);
-            return true;
-        }
-
-        let distance = largest - pn;
-        if distance >= u128::BITS as u64 {
-            return false;
-        }
-        let bit = 1u128 << distance;
-        if self.recv_mask & bit != 0 {
-            return false;
-        }
-        self.recv_mask |= bit;
-        true
-    }
-}
-
 /// One QUIC connection, sans-IO: datagrams and the current time come in, datagrams to send come
-/// out.
+/// out. Most connections are idle most of the time, so what only a handshake or a query needs is
+/// held apart and given back after it.
 pub struct Connection {
     role: Role,
 
     /// A server has it from the first Initial until the handshake ends. A client keeps it for the
     /// session tickets.
     tls: Option<Box<Handshake>>,
-    /// Shared, so large certificate material is not copied per connection, even before the Initial.
-    cfg_server: Option<Arc<ServerConfig>>,
-    /// Each ClientHello waits for `answer_hello`.
-    holds_hellos: bool,
-    base_tp: TransportParams,
-    spaces: [SpaceState; 3],
-    local_cid: Vec<u8>,
-    /// Entry peer_cid_in_use of peer_cids.
-    remote_cid: Vec<u8>,
-    /// Initial keys derive from it.
-    initial_dcid: Vec<u8>,
-    /// The source connection ID of the peer's first Initial. RFC 9000 sets the destination from it
-    /// alone and drops later Initials with another source ID; initial_source_connection_id is
-    /// checked against it too.
-    peer_initial_scid: Option<Vec<u8>>,
-    /// Connection IDs from the peer not yet retired, in sequence order. Sequence 0, and 1 when the
-    /// server sent a preferred address, are filled in when the peer's transport parameters are
-    /// accepted; after that NEW_CONNECTION_ID adds and retire_prior_to removes.
-    peer_cids: Vec<PeerCid>,
-    peer_cid_in_use: u64,
-    /// Everything below it has been retired.
-    peer_retire_prior_to: u64,
-    /// Retired, but the packet that said so is not acknowledged yet.
-    retiring_peer_cids: Vec<u64>,
+    /// None once the handshake is confirmed.
+    opening: Option<Box<Opening>>,
+    spaces: Spaces,
+    local_cid: Cid,
+    peer_cids: PeerCids,
     handshake_complete: bool,
     /// A server confirms when the handshake completes, a client when it receives HANDSHAKE_DONE.
     /// Confirmation drops the Initial and Handshake spaces and arms the application PTO.
@@ -153,30 +71,30 @@ pub struct Connection {
     /// Kept after the server TLS state is dropped.
     handshake_resumed: bool,
     handshake_early_accepted: bool,
-    closed: bool,
-    /// None means a closed connection can be dropped at once.
-    close_period: Option<ClosePeriod>,
-    diagnostic: Option<QuicDiagnostic>,
-    peer_close: Option<PeerClose>,
-    peer_tp: Option<TransportParams>,
-    alpn: Option<Vec<u8>>,
     client_auth_identity: Option<Box<str>>,
+    diagnostic: Option<QuicDiagnostic>,
+    closed: Option<Box<Closed>>,
 
     out_frames_app: FrameQueue,
     /// Frames a newer value replaces: MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA and PATH_RESPONSE.
     /// Kept apart from out_frames_app so replacing one does not walk the data waiting to go out.
     out_limits: FrameQueue,
+
+    /// Streams some of whose data has come. One that comes whole in one frame is never here.
     streams: CountedMap<u64, StreamRecv>,
-    /// Finished streams, so an ID cannot be reopened.
-    closed_recv_ranges: StreamRanges,
+    /// Streams whose data has all come or that were reset, so an ID cannot be reopened.
+    ended_recv: StreamRanges,
     reset_streams: VecDeque<(u64, u64)>,
-    /// Streams whose data has all arrived, in that order; it waits in `streams` to be taken whole.
-    completed_streams: VecDeque<u64>,
-    /// Sum of the highest offsets across streams, for flow control.
-    recv_total_highest: u64,
-    /// Held and not yet taken by the caller.
-    recv_buffered: u64,
-    local_max_data: u64,
+    /// Stream data to be taken, and whether it ends its stream: whole streams, or pieces in the
+    /// order they came.
+    arrived: VecDeque<(u64, Vec<u8>, bool)>,
+    /// What `streams` and `arrived` hold in stream data, by capacity.
+    recv_payload: usize,
+    /// Stream data waits for its stream to end and is taken whole.
+    whole_streams: bool,
+    recv_window: RecvWindow,
+    /// The window a client keeps open as its caller takes data.
+    client_window: u64,
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
     /// The peer's bidirectional streams: those opened, one past the highest number seen, and
@@ -188,47 +106,31 @@ pub struct Connection {
     sent_max_streams_bidi: u64,
     sent_max_streams_uni: u64,
 
-    /// Data handed out as it arrives and not yet taken.
-    readable: VecDeque<(u64, Vec<u8>, bool)>,
-    /// What `streams` and `readable` hold in stream data, by capacity.
-    recv_payload: usize,
-    /// Stream data waits for its stream to end and is taken whole.
-    whole_streams: bool,
     send_streams: SendStreams,
-    sealed_send_ranges: StreamRanges,
-    opened_send_ranges: StreamRanges,
-    closed_send_ranges: StreamRanges,
-    /// Streams whose sending part ended in RESET_STREAM. Their frames already queued or in flight
-    /// are dropped when next sent or resent.
-    stopped_send_ranges: StreamRanges,
+    /// Streams whose sending part takes no more data: its last is queued, or it was reset.
+    ended_send: StreamRanges,
+    /// This side's streams opened, bidirectional and unidirectional. RFC 9000 has a stream open
+    /// every lower one of its kind.
+    opened: [u64; 2],
     send_total: u64,
     peer_max_data: u64,
     peer_max_streams_bidi: u64,
     peer_max_streams_uni: u64,
-
-    /// Remembered from the previous connection, for 0-RTT.
-    early_peer_tp: Option<TransportParams>,
-    next_uni: u64,
-
-    retry_token: Vec<u8>,
-
-    /// A second Retry would loop forever.
-    retry_done: bool,
-
-    /// Transport parameters are checked against this, not remote_cid: the peer may pick another ID
-    /// in its first Initial after the Retry.
-    retry_scid: Option<Vec<u8>>,
-
-    /// Resent unchanged after a Retry.
-    initial_crypto: Vec<u8>,
+    peer_stream_windows: StreamWindows,
 
     now_ms: u64,
 
     last_activity_ms: u64,
 
+    /// The shorter of what the two sides advertise; 0 when neither does.
+    idle_timeout_ms: u64,
+
     /// An ack-eliciting packet went out since the last packet received. Only the first one
     /// restarts the idle timer, so probes to a peer that is gone cannot keep the connection open.
     sent_since_receive: bool,
+
+    peer_ack_delay_exponent: u64,
+    peer_max_ack_delay_ms: u64,
 
     srtt_ms: u64,
 
@@ -277,136 +179,102 @@ pub struct Connection {
 
     send_key_phase: bool,
     recv_key_phase: bool,
-
-    /// Bound to the peer connection ID in use. RFC 9000 forbids recognizing a reset by a retired
-    /// ID's token, so it changes along with the destination.
-    peer_reset_token: Option<[u8; 16]>,
-
-    reset_received: bool,
-
-    idle_timed_out: bool,
-
-    path_challenge_pending: Option<[u8; 8]>,
-
-    path_validated: bool,
-
-    early_send_keys: Option<PacketKeys>,
-
-    early_recv_keys: Option<PacketKeys>,
-
-    out_frames_early: FrameQueue,
-
-    /// All the early frames so far, sent or not, to go out as 1-RTT if the peer refuses them.
-    early_backup: FrameQueue,
 }
 
 impl Connection {
-    pub fn new_server(cfg: Arc<ServerConfig>, local_cid: Vec<u8>, tp: TransportParams) -> Self {
+    /// Closed from the start when `local_cid` is empty or longer than QUIC version 1 allows.
+    pub fn new_server(cfg: Arc<ServerConfig>, local_cid: &[u8], tp: TransportParams) -> Self {
         let tp = normalize_local_transport_params(tp);
-        let mut c = Self::new(Role::Server, local_cid, tp);
-        c.closed = !(1..=20).contains(&c.local_cid.len());
-        c.cfg_server = Some(cfg);
-        c
+        let local_cid = Cid::new(local_cid).filter(|cid| !cid.is_empty());
+        let mut conn = Self::new(Role::Server, local_cid.unwrap_or_default(), &tp);
+        if local_cid.is_none() {
+            conn.closed = Some(Box::default());
+        }
+        conn.opening = Some(Box::new(Opening::of_server(cfg, tp)));
+        conn
     }
 
     pub fn new_client(
         cfg: ClientConfig,
-        dcid: Vec<u8>,
-        scid: Vec<u8>,
+        dcid: &[u8],
+        scid: &[u8],
         tp: TransportParams,
     ) -> Result<Self, QuicError> {
-        if !(1..=20).contains(&dcid.len()) || scid.len() > 20 {
+        let (Some(dcid), Some(scid)) = (Cid::new(dcid), Cid::new(scid)) else {
+            return Err(QuicError::Frame);
+        };
+        if dcid.is_empty() {
             return Err(QuicError::Frame);
         }
         let mut tp = normalize_local_transport_params(tp);
-        tp.initial_source_connection_id = Some(scid.clone());
+        tp.initial_source_connection_id = Some(scid);
         let remembered = cfg
             .session
             .as_ref()
             .and_then(|session| TransportParams::decode(&session.server_transport_params));
         let tls = Handshake::client(cfg, Some(tp.encode())).map_err(QuicError::Tls)?;
-        let mut c = Self::new(Role::Client, scid, tp);
-        c.tls = Some(Box::new(tls));
+        let mut conn = Self::new(Role::Client, scid, &tp);
+        conn.client_window = tp.initial_max_data;
+        conn.tls = Some(Box::new(tls));
+        // What a server remembers to have allowed holds until its parameters come, for 0-RTT.
         if let Some(remembered) = remembered {
-            c.peer_max_data = remembered.initial_max_data;
-            c.peer_max_streams_bidi = remembered.initial_max_streams_bidi;
-            c.peer_max_streams_uni = remembered.initial_max_streams_uni;
-            c.early_peer_tp = Some(remembered);
+            conn.take_peer_limits(&remembered);
         }
-        c.install_initial_keys(&dcid);
-        c.remote_cid = dcid.clone();
-        c.initial_dcid = dcid;
-        c.pump_tls();
-        c.initial_crypto = c.spaces[INITIAL].out_crypto.clone();
-        Ok(c)
+        conn.peer_cids.in_use.cid = dcid;
+        conn.install_initial_keys(&dcid);
+        conn.opening = Some(Box::new(Opening::of_client(dcid)));
+        conn.pump_tls();
+        if let (Some(opening), Some(initial)) = (&mut conn.opening, conn.spaces.get(INITIAL)) {
+            opening.hello.clone_from(&initial.out_crypto);
+        }
+        Ok(conn)
     }
 
-    fn new(role: Role, local_cid: Vec<u8>, tp: TransportParams) -> Self {
-        let local_max_data = tp.initial_max_data;
-        let local_max_streams_bidi = tp.initial_max_streams_bidi;
-        let local_max_streams_uni = tp.initial_max_streams_uni;
+    fn new(role: Role, local_cid: Cid, tp: &TransportParams) -> Self {
         Connection {
             role,
             tls: None,
-            cfg_server: None,
-            holds_hellos: false,
-            base_tp: tp,
-            spaces: Default::default(),
+            opening: None,
+            spaces: Spaces::new(),
             local_cid,
-            remote_cid: Vec::new(),
-            initial_dcid: Vec::new(),
-            peer_initial_scid: None,
-            peer_cids: Vec::new(),
-            peer_cid_in_use: 0,
-            peer_retire_prior_to: 0,
-            retiring_peer_cids: Vec::new(),
+            peer_cids: PeerCids::default(),
             handshake_complete: false,
             handshake_confirmed: false,
             handshake_resumed: false,
             handshake_early_accepted: false,
-            closed: false,
-            close_period: None,
-            diagnostic: None,
-            peer_close: None,
-            peer_tp: None,
-            alpn: None,
             client_auth_identity: None,
+            diagnostic: None,
+            closed: None,
             out_frames_app: FrameQueue::default(),
             out_limits: FrameQueue::default(),
             streams: CountedMap::default(),
-            closed_recv_ranges: Default::default(),
+            ended_recv: StreamRanges::default(),
             reset_streams: VecDeque::new(),
-            completed_streams: VecDeque::new(),
-            recv_total_highest: 0,
-            recv_buffered: 0,
-            local_max_data,
-            local_max_streams_bidi,
-            local_max_streams_uni,
-            peer_opened_bidi: 0,
-            peer_retired_bidi: 0,
-            sent_max_streams_bidi: local_max_streams_bidi,
-            sent_max_streams_uni: local_max_streams_uni,
-            readable: VecDeque::new(),
+            arrived: VecDeque::new(),
             recv_payload: 0,
             whole_streams: true,
+            recv_window: RecvWindow::new(tp.initial_max_data),
+            client_window: 0,
+            local_max_streams_bidi: tp.initial_max_streams_bidi,
+            local_max_streams_uni: tp.initial_max_streams_uni,
+            peer_opened_bidi: 0,
+            peer_retired_bidi: 0,
+            sent_max_streams_bidi: tp.initial_max_streams_bidi,
+            sent_max_streams_uni: tp.initial_max_streams_uni,
             send_streams: SendStreams::default(),
-            sealed_send_ranges: Default::default(),
-            opened_send_ranges: Default::default(),
-            closed_send_ranges: Default::default(),
-            stopped_send_ranges: Default::default(),
+            ended_send: StreamRanges::default(),
+            opened: [0; 2],
             send_total: 0,
             peer_max_data: 0,
             peer_max_streams_bidi: 0,
             peer_max_streams_uni: 0,
-            early_peer_tp: None,
-            next_uni: 0,
-            retry_token: Vec::new(),
-            retry_done: false,
-            retry_scid: None,
-            initial_crypto: Vec::new(),
+            peer_stream_windows: StreamWindows::default(),
             now_ms: 0,
             last_activity_ms: 0,
+            idle_timeout_ms: tp.max_idle_timeout,
             sent_since_receive: false,
+            peer_ack_delay_exponent: DEFAULT_ACK_DELAY_EXPONENT,
+            peer_max_ack_delay_ms: DEFAULT_MAX_ACK_DELAY_MS,
             srtt_ms: 333,
             rttvar_ms: 166,
             first_rtt_sample_ms: None,
@@ -425,20 +293,7 @@ impl Connection {
             key_update: None,
             send_key_phase: false,
             recv_key_phase: false,
-            peer_reset_token: None,
-            reset_received: false,
-            idle_timed_out: false,
-            path_challenge_pending: None,
-            path_validated: false,
-            early_send_keys: None,
-            early_recv_keys: None,
-            out_frames_early: FrameQueue::default(),
-            early_backup: FrameQueue::default(),
         }
-    }
-
-    pub fn role(&self) -> Role {
-        self.role
     }
 }
 

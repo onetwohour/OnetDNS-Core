@@ -11,7 +11,7 @@ use onetdns_runtime::stream::Ending;
 use onetdns_runtime::Transport;
 
 use super::doh::{admit, http_freshness_secs};
-use super::quic::{Protocol, Query};
+use super::quic::{record, Protocol, Query};
 use crate::native::NativeServer;
 
 pub(super) struct Doh3 {
@@ -39,9 +39,20 @@ impl Protocol for Doh3 {
     const TRANSPORT: Transport = Transport::DoH3;
     const UNANSWERED: u64 = H3_REQUEST_CANCELLED;
 
-    fn next_query(&self, h3: &mut H3Connection, client: SocketAddr) -> Option<Query> {
+    fn next_query(
+        &self,
+        h3: &mut H3Connection,
+        client: SocketAddr,
+        ceiling: usize,
+    ) -> Option<Query> {
         loop {
-            let request = h3.next_request()?;
+            let request = match h3.next_request(ceiling) {
+                Ok(request) => request?,
+                Err(error) => {
+                    record::<Self>("quic_connection", client, error);
+                    return None;
+                }
+            };
             let stream = request.stream_id;
             match self.admit(&request, client) {
                 Ok(token) => {

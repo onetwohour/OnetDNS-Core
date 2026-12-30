@@ -19,7 +19,12 @@ impl Protocol for Doq {
     const UNANSWERED: u64 = doq::UNSPECIFIED_ERROR;
 
     /// RFC 9250 makes a query that breaks its rules fatal to the connection.
-    fn next_query(&self, conn: &mut Connection, client: SocketAddr) -> Option<Query> {
+    fn next_query(
+        &self,
+        conn: &mut Connection,
+        client: SocketAddr,
+        _ceiling: usize,
+    ) -> Option<Query> {
         while conn.next_reset().is_some() {}
         let (stream, wire) = conn.next_stream_request()?;
         if let Some((stage, reason)) = refusal(&wire).or_else(|| violation(&wire)) {

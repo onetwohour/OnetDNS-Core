@@ -6,7 +6,7 @@
 use hmac::Mac;
 use zeroize::Zeroizing;
 
-use crate::aead::{Aead, AeadKey, TAG_LEN};
+use crate::aead::{self, Aead, AeadKey, TAG_LEN};
 use crate::keyschedule::Hash;
 use crate::msg::consts::{SECP256R1, X25519};
 use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
@@ -115,34 +115,22 @@ pub fn suite_info(suite: u16) -> Option<Suite12> {
     })
 }
 
-pub fn client_suites() -> [u16; 6] {
-    use suites::*;
-    [
-        ECDHE_ECDSA_AES128_GCM_SHA256,
-        ECDHE_RSA_AES128_GCM_SHA256,
-        ECDHE_ECDSA_CHACHA20_SHA256,
-        ECDHE_RSA_CHACHA20_SHA256,
-        ECDHE_ECDSA_AES256_GCM_SHA384,
-        ECDHE_RSA_AES256_GCM_SHA384,
-    ]
-}
+/// In preference order for a CPU with AES instructions.
+pub const SUITES: [u16; 6] = [
+    suites::ECDHE_ECDSA_AES128_GCM_SHA256,
+    suites::ECDHE_RSA_AES128_GCM_SHA256,
+    suites::ECDHE_ECDSA_CHACHA20_SHA256,
+    suites::ECDHE_RSA_CHACHA20_SHA256,
+    suites::ECDHE_ECDSA_AES256_GCM_SHA384,
+    suites::ECDHE_RSA_AES256_GCM_SHA384,
+];
 
 /// Picks an offered suite the local certificate can serve.
 pub fn choose_server_suite(offered: &[u16], key_type: KeyType) -> Option<u16> {
-    use suites::*;
-    let pref = match key_type {
-        KeyType::Ecdsa => [
-            ECDHE_ECDSA_AES128_GCM_SHA256,
-            ECDHE_ECDSA_CHACHA20_SHA256,
-            ECDHE_ECDSA_AES256_GCM_SHA384,
-        ],
-        KeyType::Rsa => [
-            ECDHE_RSA_AES128_GCM_SHA256,
-            ECDHE_RSA_CHACHA20_SHA256,
-            ECDHE_RSA_AES256_GCM_SHA384,
-        ],
-    };
-    pref.into_iter().find(|s| offered.contains(s))
+    let mut suites = aead::preferred(SUITES).into_iter();
+    suites.find(|suite| {
+        offered.contains(suite) && suite_info(*suite).is_some_and(|info| info.key_type == key_type)
+    })
 }
 
 pub fn supported_groups() -> [u16; 2] {
@@ -197,11 +185,11 @@ pub fn extended_master_secret(hash: Hash, pms: &[u8], session_hash: &[u8]) -> Ve
 }
 
 pub struct KeyMaterial {
-    pub client_key: Vec<u8>,
-    pub server_key: Vec<u8>,
+    pub client_key: Zeroizing<Vec<u8>>,
+    pub server_key: Zeroizing<Vec<u8>>,
     /// Fixed part of the nonce; `fixed_iv_len` sets its length.
-    pub client_iv: Vec<u8>,
-    pub server_iv: Vec<u8>,
+    pub client_iv: Zeroizing<Vec<u8>>,
+    pub server_iv: Zeroizing<Vec<u8>>,
 }
 
 /// Whether records carry the 8-byte explicit nonce part. AES-GCM does, per RFC 5288;
@@ -235,11 +223,12 @@ pub fn key_material(
     let (client_key, rest) = kb.split_at(key_len);
     let (server_key, rest) = rest.split_at(key_len);
     let (client_iv, server_iv) = rest.split_at(iv_len);
+    let own = |part: &[u8]| Zeroizing::new(part.to_vec());
     KeyMaterial {
-        client_key: client_key.to_vec(),
-        server_key: server_key.to_vec(),
-        client_iv: client_iv.to_vec(),
-        server_iv: server_iv.to_vec(),
+        client_key: own(client_key),
+        server_key: own(server_key),
+        client_iv: own(client_iv),
+        server_iv: own(server_iv),
     }
 }
 
@@ -255,7 +244,8 @@ pub fn finished_verify_data(
 /// The nonce layout differs by cipher; see `explicit_nonce`.
 pub struct Tls12RecordCrypto {
     key: AeadKey,
-    iv: Vec<u8>,
+    /// The fixed part of the nonce, with zeros where a record carries the rest.
+    iv: [u8; 12],
     seq: u64,
 }
 
@@ -267,18 +257,16 @@ impl Drop for Tls12RecordCrypto {
 }
 
 impl Tls12RecordCrypto {
-    /// Wipes `key` once it is expanded. Internal when the key or the fixed part of the nonce does
-    /// not fit the cipher.
-    pub fn new(aead: Aead, mut key: Vec<u8>, iv: Vec<u8>) -> Result<Self, TlsError> {
-        use zeroize::Zeroize;
-        let expanded = AeadKey::new(aead, &key);
-        key.zeroize();
+    /// Internal when the key or the fixed part of the nonce does not fit the cipher.
+    pub fn new(aead: Aead, key: &[u8], iv: &[u8]) -> Result<Self, TlsError> {
         if iv.len() != fixed_iv_len(aead) {
             return Err(TlsError::Internal);
         }
+        let mut fixed = [0; 12];
+        fixed[..iv.len()].copy_from_slice(iv);
         Ok(Self {
-            key: expanded?,
-            iv,
+            key: AeadKey::new(aead, key)?,
+            iv: fixed,
             seq: 0,
         })
     }
@@ -306,15 +294,9 @@ impl Tls12RecordCrypto {
     /// `explicit` is the part carried in the record for AES-GCM, or the sequence number for
     /// ChaCha20-Poly1305.
     fn nonce(&self, explicit: &[u8; 8]) -> [u8; 12] {
-        let mut n = [0u8; 12];
-        if explicit_nonce(self.key.aead()) {
-            n[..4].copy_from_slice(&self.iv);
-            n[4..].copy_from_slice(explicit);
-        } else {
-            n.copy_from_slice(&self.iv);
-            for (byte, seq) in n[4..].iter_mut().zip(explicit) {
-                *byte ^= seq;
-            }
+        let mut n = self.iv;
+        for (byte, explicit) in n[4..].iter_mut().zip(explicit) {
+            *byte ^= explicit;
         }
         n
     }

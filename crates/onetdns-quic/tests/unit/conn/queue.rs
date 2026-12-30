@@ -275,6 +275,17 @@ fn a_packet_of_one_frame_keeps_one_range() {
 }
 
 #[test]
+fn only_an_empty_list_gives_back_its_room() {
+    let mut sent = SentPackets::default();
+    send(&mut sent, 0, vec![crypto(0, 10)]);
+    sent.rest();
+    assert!(!sent.is_empty());
+    sent.remove_range(0, 0, |_, _| {});
+    sent.rest();
+    assert_eq!(sent.retained_bytes(), 0);
+}
+
+#[test]
 fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     let mut sent = SentPackets::default();
     for pn in 0..4 {

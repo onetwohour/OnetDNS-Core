@@ -5,7 +5,8 @@ use onetdns_tls::TlsError;
 
 use super::error::{QuicError, APPLICATION_ERROR};
 use super::limits::{close_reason_room, MIN_INITIAL_DATAGRAM, PN_LEN};
-use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
+use super::spaces::{APP, HANDSHAKE, INITIAL};
+use super::{Connection, Role};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype};
 
@@ -72,6 +73,56 @@ impl ClosePeriod {
     }
 }
 
+#[derive(Default)]
+pub(super) enum Cause {
+    /// This side closed.
+    #[default]
+    Local,
+    Peer(PeerClose),
+    /// The peer sent a stateless reset.
+    Reset,
+    Idle,
+}
+
+/// How a connection closed.
+#[derive(Default)]
+pub(super) struct Closed {
+    cause: Cause,
+    /// None means the connection can be dropped at once.
+    period: Option<ClosePeriod>,
+}
+
+impl Closed {
+    /// Closed by the idle timeout, after which RFC 9000 has the state dropped without a close.
+    pub(super) fn idle() -> Self {
+        Self {
+            cause: Cause::Idle,
+            period: None,
+        }
+    }
+
+    pub(super) fn period(&self) -> Option<&ClosePeriod> {
+        self.period.as_ref()
+    }
+
+    pub(super) fn period_mut(&mut self) -> Option<&mut ClosePeriod> {
+        self.period.as_mut()
+    }
+
+    /// Ends the period once `now_ms` is past it.
+    pub(super) fn on_timeout(&mut self, now_ms: u64) {
+        self.period = (self.period.take()).filter(|period| now_ms < period.until_ms);
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        let reason = match &self.cause {
+            Cause::Peer(close) => close.reason.capacity(),
+            Cause::Local | Cause::Reset | Cause::Idle => 0,
+        };
+        reason + self.period().map_or(0, ClosePeriod::retained_bytes)
+    }
+}
+
 impl Connection {
     /// Before the handshake is confirmed, the closing side does not know which keys this side has
     /// and puts the same close in every space. RFC 9000 hides the application code and reason in
@@ -113,20 +164,21 @@ impl Connection {
                 }),
                 _ => None,
             });
-        if close.is_some() {
-            self.peer_close = close;
+        if let (Some(close), Some(closed)) = (close, &mut self.closed) {
+            closed.cause = Cause::Peer(close);
         }
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.closed.is_some()
     }
 
     /// Even after closing, the connection must receive late packets during the closing or draining
     /// period, which on_timeout ends. A caller closing the socket as well may drop it without
     /// waiting, as RFC 9000 allows, since late packets then have nowhere to arrive.
     pub fn is_terminated(&self) -> bool {
-        self.closed && self.close_period.is_none()
+        let closed = self.closed.as_ref();
+        closed.is_some_and(|closed| closed.period.is_none())
     }
 
     /// Detaches only what the closing or draining period needs: the close to send and resend to
@@ -135,10 +187,7 @@ impl Connection {
     ///
     /// None for an open connection or when the period has ended or was taken.
     pub fn take_close_period(&mut self) -> Option<ClosePeriod> {
-        if !self.closed {
-            return None;
-        }
-        self.close_period.take()
+        self.closed.as_mut()?.period.take()
     }
 
     /// Closes first and tells the peer why; dropping state without a word would leave the peer
@@ -171,9 +220,6 @@ impl Connection {
     /// The offending frame type is not tracked, so it sends 0, as RFC 9000 allows when it is
     /// unknown.
     pub(super) fn close_on_error(&mut self, error_code: u64, reason: impl std::fmt::Display) {
-        if self.closed {
-            return;
-        }
         let close = Frame::ConnectionClose {
             error_code,
             frame_type: Some(0),
@@ -185,7 +231,9 @@ impl Connection {
     /// Cut to what each close frame may carry beside this side's token, never inside a UTF-8
     /// character.
     fn close_reason(&self, reason: &str) -> Vec<u8> {
-        let mut end = reason.len().min(close_reason_room(self.retry_token.len()));
+        let mut end = reason
+            .len()
+            .min(close_reason_room(self.retry_token().len()));
         while !reason.is_char_boundary(end) {
             end -= 1;
         }
@@ -198,31 +246,33 @@ impl Connection {
     ///
     /// `in_app` goes in 1-RTT packets, `in_handshake` in Initial and Handshake packets.
     fn send_close(&mut self, in_app: Frame, in_handshake: Frame) {
-        if self.closed {
+        if self.is_closed() {
             return;
         }
         let datagram = self.build_close_datagram(&in_app, &in_handshake);
-        self.discard_unsent_frames();
-        self.enter_close_period((!datagram.is_empty()).then_some(datagram));
+        self.enter_close_period(Cause::Local, (!datagram.is_empty()).then_some(datagram));
     }
 
     /// After the peer closed or a stateless reset. RFC 9000 forbids sending anything in this
     /// period, so queued output is dropped.
-    pub(super) fn enter_draining(&mut self) {
-        self.discard_unsent_frames();
-        self.enter_close_period(None);
+    pub(super) fn enter_draining(&mut self, cause: Cause) {
+        self.enter_close_period(cause, None);
     }
 
-    fn enter_close_period(&mut self, datagram: Option<Vec<u8>>) {
-        self.closed = true;
-        self.close_period = Some(ClosePeriod {
+    fn enter_close_period(&mut self, cause: Cause, datagram: Option<Vec<u8>>) {
+        self.discard_unsent_frames();
+        let period = ClosePeriod {
             owed: datagram.is_some(),
             datagram,
             until_ms: self.close_period_end(),
             received: 0,
             received_bytes: 0,
             resent_bytes: 0,
-        });
+        };
+        self.closed = Some(Box::new(Closed {
+            cause,
+            period: Some(period),
+        }));
     }
 
     /// Three PTOs, as RFC 9000 suggests, measured without the exponential backoff: with it, a
@@ -273,7 +323,9 @@ impl Connection {
         close: &Frame,
         pad_to: usize,
     ) -> Option<Vec<u8>> {
-        self.spaces[space].send_keys.as_ref()?;
+        let state = self.spaces.get(space)?;
+        state.send_keys.as_ref()?;
+        let pn = state.next_pn;
         if space == APP && !self.one_rtt_key_ready() {
             return None;
         }
@@ -283,7 +335,7 @@ impl Connection {
             _ => self.one_rtt_header(),
         };
         let mut pkt = Vec::new();
-        let packet = packet::begin(&mut pkt, &header, self.spaces[space].next_pn, PN_LEN)?;
+        let packet = packet::begin(&mut pkt, &header, pn, PN_LEN)?;
         frame::encode(&mut pkt, close);
         if pkt.len() + TAG_LEN < pad_to {
             pkt.resize(pad_to - TAG_LEN, 0);
@@ -291,15 +343,22 @@ impl Connection {
         if space == APP {
             self.seal_one_rtt(&mut pkt, &packet);
         } else {
-            let keys = self.spaces[space].send_keys.as_ref()?;
-            packet::seal(keys, &mut pkt, &packet);
-            self.spaces[space].next_pn += 1;
+            self.spaces.get_mut(space)?.seal(&mut pkt, &packet);
         }
         Some(pkt)
     }
 
     pub fn peer_close(&self) -> Option<&PeerClose> {
-        self.peer_close.as_ref()
+        match &self.closed.as_ref()?.cause {
+            Cause::Peer(close) => Some(close),
+            Cause::Local | Cause::Reset | Cause::Idle => None,
+        }
+    }
+
+    /// Whether the peer ended the connection with a stateless reset.
+    pub fn reset_received(&self) -> bool {
+        let closed = self.closed.as_ref();
+        closed.is_some_and(|closed| matches!(closed.cause, Cause::Reset))
     }
 
     /// A closed state comes not only from the peer's CONNECTION_CLOSE but also from a stateless
@@ -308,27 +367,20 @@ impl Connection {
     ///
     /// None while open.
     pub fn close_detail(&self) -> Option<String> {
-        if !self.closed {
-            return None;
-        }
-        if let Some(close) = &self.peer_close {
-            return Some(format!(
+        Some(match &self.closed.as_ref()?.cause {
+            Cause::Peer(close) => format!(
                 "Peer closed the connection: code=0x{:x} frame={:?} reason={}",
                 close.error_code,
                 close.frame_type,
                 String::from_utf8_lossy(&close.reason)
-            ));
-        }
-        if self.reset_received {
-            return Some("Peer sent a stateless reset".to_string());
-        }
-        if self.idle_timed_out {
-            return Some("Connection timed out with no traffic".to_string());
-        }
-        if let Some(diagnostic) = self.diagnostic {
-            return Some(diagnostic.to_string());
-        }
-        Some("Closed without a reason".to_string())
+            ),
+            Cause::Reset => "Peer sent a stateless reset".to_string(),
+            Cause::Idle => "Connection timed out with no traffic".to_string(),
+            Cause::Local => match self.diagnostic {
+                Some(diagnostic) => diagnostic.to_string(),
+                None => "Closed without a reason".to_string(),
+            },
+        })
     }
 }
 

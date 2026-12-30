@@ -1,10 +1,10 @@
 use super::*;
 use crate::conn::queue::OutFrame;
+use crate::conn::spaces::APP;
 use crate::conn::testing::{
-    client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet, issued_cid,
+    cid, client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet, issued_cid,
     issued_token, new_cid, peer_sequences, preferred_address, pump, server_cfg,
 };
-use crate::conn::APP;
 use crate::frame;
 use crate::params::TransportParams;
 
@@ -13,71 +13,34 @@ fn server_reset_token_is_installed_from_transport_parameters() {
     let token = [0xa5; 16];
     let mut server_tp = TransportParams::server_defaults();
     server_tp.stateless_reset_token = Some(token);
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        server_tp,
-    );
+    let mut server =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", server_tp);
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
     pump(&mut client, &mut server);
 
-    assert_eq!(client.peer_reset_token, Some(token));
+    assert_eq!(client.peer_cids.in_use.reset_token, Some(token));
     client.recv_copy(&token).unwrap();
     assert!(client.reset_received());
     assert!(client.is_closed());
 }
 
 #[test]
-fn path_validation_challenge_response() {
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    let mut client = Connection::new_client(
-        client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-    pump(&mut client, &mut server);
-    assert!(client.is_handshake_complete() && server.is_handshake_complete());
-
-    assert!(
-        client.initiate_path_validation(),
-        "핸드셰이크 후 검증 시작 가능"
-    );
-    assert!(!client.path_validated());
-    while let Some(dg) = client.take_datagram() {
-        server.recv_copy(&dg).unwrap();
-    }
-    while let Some(dg) = server.take_datagram() {
-        client.recv_copy(&dg).unwrap();
-    }
-    assert!(
-        client.path_validated(),
-        "PATH_RESPONSE 수신 → 경로 검증 완료"
-    );
-}
-
-#[test]
 fn stateless_reset_closes_connection() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
     let token = [0x5Au8; 16];
-    client.set_peer_reset_token(token);
+    client.peer_cids.in_use.reset_token = Some(token);
     assert!(!client.is_closed());
 
     let mut dg = vec![0x40u8; 30];
@@ -144,16 +107,18 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
     deliver_frames(&mut client, &mut server, &[new_cid(1, 0)])
         .expect("재전송으로 다시 온 같은 프레임을 오류로 처리했습니다");
     assert_eq!(peer_sequences(&server), [0, 1]);
-    assert_eq!(server.remote_cid, b"CLIENTID");
+    assert_eq!(server.destination(), b"CLIENTID");
     while server.take_datagram().is_some() {}
 
     deliver_frames(&mut client, &mut server, &[new_cid(2, 2)]).unwrap();
     assert_eq!(peer_sequences(&server), [2]);
-    assert_eq!(server.remote_cid, issued_cid(2));
-    assert_eq!(server.peer_reset_token, Some(issued_token(2)));
-    assert_eq!(server.retiring_peer_cids, [0, 1]);
+    assert_eq!(server.peer_cids.in_use.cid, issued_cid(2));
+    assert_eq!(server.peer_cids.in_use.reset_token, Some(issued_token(2)));
+    assert_eq!(server.peer_cids.retiring, [0, 1]);
     let datagram = server.take_datagram().expect("버림 알림 데이터그램");
-    let mut announced: Vec<u64> = server.spaces[APP]
+    let mut announced: Vec<u64> = server
+        .spaces
+        .app
         .sent
         .kept()
         .filter_map(|frame_value| match frame_value {
@@ -169,11 +134,11 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
     );
     assert_eq!(
         &datagram[1..9],
-        issued_cid(2).as_slice(),
+        &issued_cid(2)[..],
         "버린 식별자로 계속 보냈습니다"
     );
 
-    let largest = server.spaces[APP].next_pn - 1;
+    let largest = server.spaces.app.next_pn - 1;
     let ack = Frame::Ack {
         largest,
         delay: 0,
@@ -181,12 +146,12 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
         ranges: Vec::new(),
     };
     deliver_frames(&mut client, &mut server, &[ack]).unwrap();
-    assert!(server.retiring_peer_cids.is_empty());
+    assert!(server.peer_cids.retiring.is_empty());
 
     deliver_frames(&mut client, &mut server, &[new_cid(1, 0)]).unwrap();
     assert_eq!(peer_sequences(&server), [2]);
     assert_eq!(
-        server.retiring_peer_cids,
+        server.peer_cids.retiring,
         [1],
         "이미 버린 순번으로 온 식별자를 버린다고 알리지 않았습니다"
     );
@@ -205,23 +170,78 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
 }
 
 #[test]
+/// RFC 9000 makes a sequence or an ID that comes again with other content a protocol violation.
+fn an_issued_connection_id_never_changes() {
+    let issued = |sequence, id, token| Frame::NewConnectionId {
+        sequence,
+        retire_prior_to: 0,
+        cid: issued_cid(id),
+        reset_token: issued_token(token),
+    };
+    for changed in [issued(2, 1, 1), issued(1, 2, 1), issued(1, 1, 2)] {
+        let (mut client, mut server) = established_doq_pair();
+        deliver_frames(&mut client, &mut server, &[issued(1, 1, 1)]).unwrap();
+        assert_eq!(
+            deliver_frames(&mut client, &mut server, std::slice::from_ref(&changed)),
+            Err(QuicError::Frame),
+            "{changed:?}"
+        );
+    }
+}
+
+#[test]
+fn the_smallest_sequence_left_takes_over() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_frames(&mut client, &mut server, &[new_cid(1, 0)]).unwrap();
+    deliver_frames(&mut client, &mut server, &[new_cid(2, 1)]).unwrap();
+    assert_eq!(peer_sequences(&server), [1, 2]);
+}
+
+#[test]
+/// NEW_CONNECTION_ID frames come out of order too, so an ID retired once stays retired, and it is
+/// announced once until the peer acknowledges that.
+fn a_late_connection_id_stays_retired() {
+    let (mut client, mut server) = established_doq_pair();
+    for late in [new_cid(2, 2), new_cid(3, 0), new_cid(1, 0), new_cid(1, 0)] {
+        deliver_frames(&mut client, &mut server, &[late]).unwrap();
+    }
+    assert_eq!(peer_sequences(&server), [2, 3]);
+    assert_eq!(server.peer_cids.retiring, [0, 1]);
+}
+
+#[test]
+fn retirements_the_peer_never_acknowledges_are_bounded() {
+    let (mut client, mut server) = established_doq_pair();
+    let most = 2 * PEER_CID_LIMIT;
+    for sequence in 1..=most {
+        let next = new_cid(sequence, sequence);
+        deliver_frames(&mut client, &mut server, &[next]).unwrap();
+    }
+    assert_eq!(server.peer_cids.retiring.len() as u64, most);
+    assert_eq!(
+        deliver_frames(&mut client, &mut server, &[new_cid(most + 1, most + 1)]),
+        Err(QuicError::ConnectionIdLimit)
+    );
+}
+
+#[test]
 /// RFC 9000 requires PROTOCOL_VIOLATION when a sender using a zero-length destination ID
 /// receives this frame.
 fn new_connection_id_is_refused_by_a_zero_length_sender() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        Vec::new(),
+        b"INITDCID",
+        b"",
         TransportParams::server_defaults(),
     )
     .unwrap();
     pump(&mut client, &mut server);
-    assert!(server.is_handshake_complete() && server.remote_cid.is_empty());
+    assert!(server.is_handshake_complete() && server.destination().is_empty());
     assert_eq!(
         deliver_frames(&mut client, &mut server, &[new_cid(1, 0)]),
         Err(QuicError::Frame)
@@ -235,12 +255,11 @@ fn new_connection_id_is_refused_by_a_zero_length_sender() {
 fn preferred_address_connection_id_counts_as_sequence_one() {
     let mut tp = TransportParams::server_defaults();
     tp.preferred_address = Some(preferred_address(b"PREFERID"));
-    let mut server =
-        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
+    let mut server = Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", tp);
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -251,7 +270,7 @@ fn preferred_address_connection_id_counts_as_sequence_one() {
     let repeated = Frame::NewConnectionId {
         sequence: 1,
         retire_prior_to: 0,
-        cid: b"PREFERID".to_vec(),
+        cid: cid(b"PREFERID"),
         reset_token: [0x3c; 16],
     };
     let datagram = forge_packet(&mut server, APP, &encode_frames(&[repeated]));
@@ -270,19 +289,19 @@ fn preferred_address_connection_id_counts_as_sequence_one() {
 fn client_with_zero_length_connection_id_exchanges_query() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        Vec::new(),
+        b"INITDCID",
+        b"",
         TransportParams::server_defaults(),
     )
     .unwrap();
     pump(&mut client, &mut server);
     assert!(client.is_handshake_confirmed() && server.is_handshake_complete());
-    assert!(server.remote_cid.is_empty());
+    assert!(server.destination().is_empty());
 
     deliver_query(&mut client, &mut server, 0);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();

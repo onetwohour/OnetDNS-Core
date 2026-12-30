@@ -213,7 +213,7 @@ impl<P: Protocol> Link<P> {
             initial_max_streams_uni: P::SERVER_STREAMS,
             ..TransportParams::client_defaults()
         };
-        let conn = Connection::new_client(config, random_cid(), random_cid(), params)
+        let conn = Connection::new_client(config, &random_cid(), &random_cid(), params)
             .map_err(|e| format!("QUIC 연결을 만들지 못했습니다: {e}"))?;
         Ok(Self {
             socket: connect(server)?,
@@ -252,10 +252,10 @@ impl<P: Protocol> Drop for Link<P> {
     }
 }
 
-fn random_cid() -> Vec<u8> {
+fn random_cid() -> [u8; 8] {
     let mut cid = [0; 8];
     onetdns_tls::sys::fill_random(&mut cid);
-    cid.to_vec()
+    cid
 }
 
 #[cfg(test)]

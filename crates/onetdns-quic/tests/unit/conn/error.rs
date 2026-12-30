@@ -7,8 +7,8 @@ use crate::params::TransportParams;
 fn reports_long_packet_protection_drop_without_closing_connection() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"SERVERID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .expect("client");
@@ -17,7 +17,7 @@ fn reports_long_packet_protection_drop_without_closing_connection() {
 
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     server.recv_copy(&datagram).expect("silent packet drop");
@@ -41,13 +41,13 @@ fn reports_long_packet_protection_drop_without_closing_connection() {
 fn reports_rejected_peer_transport_parameters() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"SERVERID",
+        b"CLIENTID",
         TransportParams {
             stateless_reset_token: Some([7; 16]),
             ..TransportParams::server_defaults()

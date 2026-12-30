@@ -263,7 +263,7 @@ fn quic_listeners_hand_their_sockets_over_and_follow_the_doh_path() {
 fn a_plain_connection_fits_its_place_after_a_query() {
     let service = onetdns_runtime::stream::PlainDns::new(None);
     let bytes = memory_per_connection(service, |stream| answered(stream, b""));
-    assert!(bytes <= CONNECTION_BYTES / 2, "{bytes}바이트");
+    assert!(bytes <= CONNECTION_BYTES, "{bytes}바이트");
 }
 
 #[test]

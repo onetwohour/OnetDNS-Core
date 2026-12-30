@@ -26,7 +26,7 @@ fn extract_post_request() {
         Extracted::Done(q) => {
             assert_eq!((q.wire(), q.path()), (&dns[..], &b"/dns-query"[..]));
             assert_eq!(
-                q.held(),
+                q.buf.capacity(),
                 dns.len() + q.path().len(),
                 "요청이 질의와 경로보다 많이 쥡니다"
             );
@@ -142,7 +142,7 @@ fn get_carries_the_query_in_the_dns_parameter() {
     assert_eq!(request.wire(), [0, 0, 1, 0, 0, 1]);
     assert_eq!(request.path(), path);
     assert_eq!(
-        request.held(),
+        request.buf.capacity(),
         6 + path.len(),
         "요청이 질의와 경로보다 많이 쥡니다"
     );

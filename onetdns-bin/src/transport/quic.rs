@@ -14,7 +14,7 @@ use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::{ResetKey, TOKEN_LEN};
 use onetdns_quic::retry::{parse_initial_header, RetryKey};
-use onetdns_quic::{doq, h3, packet, ClosePeriod, Connection, H3Connection, QuicError};
+use onetdns_quic::{doq, h3, packet, Cid, ClosePeriod, Connection, H3Connection, QuicError};
 use onetdns_runtime::stream::{
     Asked, DatagramService, DatagramSession, Ending, Greeting, Next, Queries, Route, QUERY_BYTES,
 };
@@ -44,9 +44,6 @@ pub(super) trait ServerConn: 'static {
     fn quic(&self) -> &Connection;
     fn quic_mut(&mut self) -> &mut Connection;
 
-    /// See [`Connection::recv_datagram`]. `room` is what the connection may grow by, which only
-    /// DoH3 needs: header compression lets a request take more room than its bytes.
-    fn recv_datagram(&mut self, datagram: &mut [u8], room: usize) -> Result<(), QuicError>;
     fn retained_payload_bytes(&self) -> usize;
     fn untaken_stream_bytes(&self) -> u64;
     fn allow_peer_data(&mut self, window: u64);
@@ -67,10 +64,6 @@ impl ServerConn for Connection {
 
     fn quic_mut(&mut self) -> &mut Connection {
         self
-    }
-
-    fn recv_datagram(&mut self, datagram: &mut [u8], _room: usize) -> Result<(), QuicError> {
-        Connection::recv_datagram(self, datagram)
     }
 
     fn retained_payload_bytes(&self) -> usize {
@@ -103,10 +96,6 @@ impl ServerConn for H3Connection {
         self.conn_mut()
     }
 
-    fn recv_datagram(&mut self, datagram: &mut [u8], room: usize) -> Result<(), QuicError> {
-        H3Connection::recv_datagram(self, datagram, room)
-    }
-
     fn retained_payload_bytes(&self) -> usize {
         H3Connection::retained_payload_bytes(self)
     }
@@ -130,8 +119,14 @@ pub(super) trait Protocol: Send + Sync + 'static {
     const UNANSWERED: u64;
 
     /// The next query that has come in whole. One that breaks the transport's rules is refused
-    /// here, which may close the connection.
-    fn next_query(&self, conn: &mut Self::Conn, client: SocketAddr) -> Option<Query>;
+    /// here, which may close the connection. `ceiling` is what the connection may come to hold,
+    /// which only DoH3 needs: header compression lets a request take more room than its bytes.
+    fn next_query(
+        &self,
+        conn: &mut Self::Conn,
+        client: SocketAddr,
+        ceiling: usize,
+    ) -> Option<Query>;
 
     /// What a query's stream carries back when `wire` answers it.
     fn frame(wire: &[u8]) -> Vec<u8>;
@@ -288,32 +283,33 @@ impl<P: Protocol> DatagramService for QuicService<P> {
     fn open(
         &self,
         route: Route,
-        mut ticket: Vec<u8>,
+        ticket: Vec<u8>,
         client: SocketAddr,
         room: usize,
         _now: Instant,
     ) -> Box<dyn DatagramSession> {
-        let cid = route.to_ne_bytes().to_vec();
-        let room = room + QuicSession::<P>::SPARE;
+        let cid = route.to_ne_bytes();
+        let ceiling = room + QuicSession::<P>::SPARE;
         let largest = Largest::default();
-        let streams = largest.streams::<P::Conn>(room).max(1);
-        let original = ticket.split_off(TOKEN_LEN);
+        let streams = largest.streams::<P::Conn>(ceiling).max(1);
+        let (token, original) = ticket.split_at(TOKEN_LEN);
         let transport = TransportParams {
             initial_max_streams_bidi: streams,
             initial_max_data: largest.data::<P::Conn>(streams, 0),
-            original_destination_connection_id: Some(original),
-            retry_source_connection_id: Some(cid.clone()),
-            stateless_reset_token: ticket.try_into().ok(),
+            original_destination_connection_id: Cid::new(original),
+            retry_source_connection_id: Cid::new(&cid),
+            stateless_reset_token: token.try_into().ok(),
             ..self.transport.clone()
         };
-        let mut quic = Connection::new_server(self.tls.load().as_arc().clone(), cid, transport);
+        let tls = self.tls.load().as_arc().clone();
+        let mut quic = Connection::new_server(tls, &cid, transport);
         quic.hold_hellos();
         Box::new(QuicSession {
             state: State::Open(Box::new(P::Conn::from_quic(quic))),
             protocol: self.protocol.clone(),
             client,
             epoch: self.epoch,
-            room,
+            ceiling,
             largest,
             waiting: None,
         })
@@ -383,8 +379,8 @@ struct QuicSession<P: Protocol> {
     protocol: Arc<P>,
     client: SocketAddr,
     epoch: Instant,
-    /// How many bytes more the connection may come to hold.
-    room: usize,
+    /// What the connection may come to hold in buffers.
+    ceiling: usize,
     largest: Largest,
     /// Has yet to find room in the lane.
     waiting: Option<Query>,
@@ -427,7 +423,7 @@ impl<P: Protocol> QuicSession<P> {
             let answered = conn.quic_mut().answer_hello();
             report::<P>(conn.quic_mut(), self.client, answered);
         }
-        let next = |conn: &mut _| self.protocol.next_query(conn, self.client);
+        let next = |conn: &mut _| self.protocol.next_query(conn, self.client, self.ceiling);
         while let Some(query) = self.waiting.take().or_else(|| next(conn)) {
             self.largest.query = self.largest.query.max(query.wire.capacity());
             let certificate = conn.quic().client_auth_identity();
@@ -487,7 +483,7 @@ impl<P: Protocol> DatagramSession for QuicSession<P> {
         match &mut self.state {
             State::Open(conn) => {
                 conn.quic_mut().set_now(now);
-                let received = conn.recv_datagram(datagram, self.room);
+                let received = conn.quic_mut().recv_datagram(datagram);
                 report::<P>(conn.quic_mut(), self.client, received);
                 self.go_on(queries)
             }
@@ -515,11 +511,13 @@ impl<P: Protocol> DatagramSession for QuicSession<P> {
     }
 
     fn allow(&mut self, room: usize) {
-        self.room = room + Self::SPARE.saturating_sub(self.kept());
+        let kept = self.kept();
+        self.ceiling = room + kept.max(Self::SPARE);
         if let State::Open(conn) = &mut self.state {
             // Nothing would tell an idle client of room that comes later, so it may ask once.
             let least = u64::from(conn.quic().is_delivered());
-            let streams = self.largest.streams::<P::Conn>(self.room).max(least);
+            let streams = self.largest.streams::<P::Conn>(self.ceiling - kept);
+            let streams = streams.max(least);
             conn.quic_mut().allow_peer_streams(streams);
             let unfinished = conn.untaken_stream_bytes();
             conn.allow_peer_data(self.largest.data::<P::Conn>(streams, unfinished));

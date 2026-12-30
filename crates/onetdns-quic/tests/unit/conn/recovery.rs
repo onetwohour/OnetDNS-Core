@@ -1,10 +1,10 @@
 use super::*;
 use crate::conn::queue::StreamRange;
 use crate::conn::testing::{
-    client_cfg, deliver_query, established_doq_pair, install_application_keys, pump, server_cfg,
+    client_cfg, deliver_query, established_doq_pair, keyed_server, pump, server_cfg,
 };
 use crate::frame;
-use crate::params::TransportParams;
+use crate::params::{TransportParams, DEFAULT_MAX_ACK_DELAY_MS};
 
 #[test]
 /// While all of an answer is in flight, the packets in flight keep at least
@@ -23,7 +23,7 @@ fn packets_carrying_an_answer_keep_at_least_their_sent_bytes() {
         !server.send_streams.has_unsent(),
         "답을 한꺼번에 보내지 못했습니다"
     );
-    let kept = server.spaces[APP].sent.retained_bytes();
+    let kept = server.spaces.app.sent.retained_bytes();
     let least = Connection::sent_packets_bytes(answer.len() + 2);
     assert!(
         kept >= least,
@@ -37,8 +37,8 @@ fn each_timeout_leaves_a_later_deadline() {
     let new_client = || {
         Connection::new_client(
             client_cfg(vec![b"doq".to_vec()]),
-            b"INITDCID".to_vec(),
-            b"CLIENTID".to_vec(),
+            b"INITDCID",
+            b"CLIENTID",
             TransportParams::server_defaults(),
         )
         .unwrap()
@@ -47,7 +47,7 @@ fn each_timeout_leaves_a_later_deadline() {
     waiting.flush();
     let mut answering = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = new_client();
@@ -87,11 +87,11 @@ fn each_timeout_leaves_a_later_deadline() {
 fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let largest = 1u64 << 60;
-    conn.spaces[APP].next_pn = largest + 1;
+    conn.spaces.app.next_pn = largest + 1;
 
     assert_eq!(conn.on_ack(APP, largest, 0, largest, &[]), Ok(()));
     assert_eq!(
@@ -113,10 +113,10 @@ fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
 fn ack_cannot_claim_an_unsent_packet() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
-    conn.spaces[APP].next_pn = 1;
+    conn.spaces.app.next_pn = 1;
 
     assert_eq!(conn.on_ack(APP, 1, 0, 0, &[]), Err(QuicError::Frame));
 }
@@ -146,17 +146,11 @@ fn only_padding_ack_and_close_do_not_elicit_acks() {
 #[test]
 /// Otherwise loss would make congestion worse.
 fn retransmissions_respect_congestion_window() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    install_application_keys(&mut conn, &[7; 32]);
-    conn.remote_cid = b"CLIENTID".to_vec();
+    let mut conn = keyed_server();
     conn.cwnd = MAX_DATAGRAM as u64;
     let chunk = 900;
     conn.send_streams.add(0, vec![0; 32 * chunk], false);
-    conn.spaces[APP].rtx = (0..32)
+    conn.spaces.app.rtx = (0..32)
         .map(|i| StreamRange {
             id: 0,
             offset: i * chunk as u64,
@@ -168,12 +162,14 @@ fn retransmissions_respect_congestion_window() {
     conn.flush();
 
     assert!(conn.bytes_in_flight <= conn.cwnd + MAX_DATAGRAM as u64);
-    assert!(conn.spaces[APP].sent.len() <= 2);
+    assert!(conn.spaces.app.sent.len() <= 2);
     // A range cut to fit a packet leaves its rest queued, so the ranges still cover the data once.
-    let mut outstanding: Vec<(u64, usize)> = conn.spaces[APP]
+    let mut outstanding: Vec<(u64, usize)> = conn
+        .spaces
+        .app
         .sent
         .kept()
-        .chain(conn.spaces[APP].rtx.iter())
+        .chain(conn.spaces.app.rtx.iter())
         .map(|frame| match frame {
             OutFrame::Stream(range) => (range.offset, range.len),
             OutFrame::Frame(other) => panic!("{other:?} 를 다시 보내려 합니다"),
@@ -192,13 +188,13 @@ fn retransmissions_respect_congestion_window() {
 fn loss_recovery_retransmits_dropped_query() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -232,13 +228,13 @@ fn loss_recovery_retransmits_dropped_query() {
 fn ack_processing_updates_rtt_and_clears_inflight() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -253,7 +249,7 @@ fn ack_processing_updates_rtt_and_clears_inflight() {
 fn ack_delay_is_removed_without_going_below_minimum_rtt() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
 
@@ -262,6 +258,36 @@ fn ack_delay_is_removed_without_going_below_minimum_rtt() {
 
     assert_eq!(conn.min_rtt_ms, 50);
     assert_eq!(conn.srtt_ms, 53);
+}
+
+#[test]
+/// RFC 9002 subtracts it for application data, up to the `max_ack_delay` the peer announced, and
+/// ignores it for Initial and Handshake packets. Rounded up, it would take off more than was
+/// reported.
+fn only_the_ack_delay_the_peer_may_take_comes_off_the_rtt() {
+    let cases = [
+        (APP, 0, 0),
+        (APP, 10_000, 80),
+        (APP, 10_124, 80),
+        (APP, 1 << 40, 100),
+        (HANDSHAKE, 10_000, 0),
+    ];
+    for (space, reported, taken_off) in cases {
+        let mut conn = keyed_server();
+        conn.peer_ack_delay_exponent = 3;
+        conn.peer_max_ack_delay_ms = 100;
+        conn.update_rtt(1, 0);
+        conn.srtt_ms = 800;
+        conn.spaces[space].next_pn = 1;
+        conn.track_sent(space, 0, true, 100);
+        conn.set_now(800);
+        conn.on_ack(space, 0, reported, 0, &[]).unwrap();
+        assert_eq!(
+            conn.srtt_ms,
+            (7 * 800 + 800 - taken_off) / 8,
+            "{space} 공간에서 {reported} 로 알린 지연"
+        );
+    }
 }
 
 #[test]
@@ -333,13 +359,13 @@ fn only_data_the_burst_credit_holds_back_grows_an_underused_window() {
 fn congestion_window_is_reduced_once_per_recovery_period() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     conn.cwnd = 16 * MAX_DATAGRAM as u64;
     conn.now_ms = 200;
-    conn.spaces[APP].sent.push_with(0, 100, 1000, []);
-    conn.spaces[APP].largest_acked = Some(3);
+    conn.spaces.app.sent.push_with(0, 100, 1000, []);
+    conn.spaces.app.largest_acked = Some(3);
     conn.detect_lost(APP);
     let once = conn.cwnd;
     assert!(
@@ -348,8 +374,8 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
     );
 
     conn.now_ms = 201;
-    conn.spaces[APP].sent.push_with(1, 150, 1000, []);
-    conn.spaces[APP].largest_acked = Some(4);
+    conn.spaces.app.sent.push_with(1, 150, 1000, []);
+    conn.spaces.app.largest_acked = Some(4);
     conn.detect_lost(APP);
 
     assert_eq!(conn.cwnd, once);
@@ -360,7 +386,7 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
 fn window_after_losing(packet_numbers: &[u64], first_sample_ms: u64, ptos: u64) -> u64 {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     conn.cwnd = 16 * MAX_DATAGRAM as u64;
@@ -371,12 +397,12 @@ fn window_after_losing(packet_numbers: &[u64], first_sample_ms: u64, ptos: u64) 
     let last = packet_numbers.len() as u64 - 1;
     for (index, &pn) in packet_numbers.iter().enumerate() {
         let time_ms = 100 + span * index as u64 / last.max(1);
-        conn.spaces[APP].sent.push_with(pn, time_ms, 1000, []);
+        conn.spaces.app.sent.push_with(pn, time_ms, 1000, []);
         conn.bytes_in_flight += 1000;
     }
     conn.now_ms = 100 + span + 1;
     // Three later packets acknowledged: the packet threshold declares every one of them lost.
-    conn.spaces[APP].largest_acked = packet_numbers.last().map(|pn| pn + 3);
+    conn.spaces.app.largest_acked = packet_numbers.last().map(|pn| pn + 3);
     conn.detect_lost(APP);
     conn.cwnd
 }
@@ -452,7 +478,7 @@ fn ack_of_ack_only_packets_detects_earlier_loss() {
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
     while server.take_datagram().is_some() {}
-    let lost = server.spaces[APP].sent.iter().last().expect("응답 패킷").pn;
+    let lost = server.spaces.app.sent.iter().last().expect("응답 패킷").pn;
 
     for _ in 0..3 {
         client.out_frames_app.push(Frame::Ping);
@@ -461,9 +487,11 @@ fn ack_of_ack_only_packets_detects_earlier_loss() {
         }
         while server.take_datagram().is_some() {}
     }
-    let largest = server.spaces[APP].next_pn - 1;
+    let largest = server.spaces.app.next_pn - 1;
     assert!(
-        server.spaces[APP]
+        server
+            .spaces
+            .app
             .sent
             .iter()
             .all(|packet| packet.pn <= lost),
@@ -538,7 +566,8 @@ fn pto_requeues_only_what_its_probes_carry() {
     server.send_dns_message(0, &[0x5a; 8_000]).unwrap();
     while server.take_datagram().is_some() {}
     let carrying = |conn: &Connection| {
-        conn.spaces[APP]
+        conn.spaces
+            .app
             .sent
             .iter()
             .filter(|packet| packet.time_ms == 1_000 && !packet.frames.is_empty())
@@ -564,7 +593,7 @@ fn pto_requeues_only_what_its_probes_carry() {
 fn probe_without_live_frames_sends_a_ping() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let range = |id, offset, len, fin| StreamRange {
@@ -576,7 +605,7 @@ fn probe_without_live_frames_sends_a_ping() {
     conn.send_streams.add(1, b"stopped".to_vec(), false);
     conn.send_streams.stop(1);
     conn.send_streams.add(5, b"live".to_vec(), false);
-    conn.spaces[APP].sent.push_with(
+    conn.spaces.app.sent.push_with(
         0,
         0,
         100,
@@ -584,17 +613,18 @@ fn probe_without_live_frames_sends_a_ping() {
     );
     conn.queue_probe(APP);
     assert_eq!(
-        conn.spaces[APP].rtx.iter().collect::<Vec<_>>(),
+        conn.spaces.app.rtx.iter().collect::<Vec<_>>(),
         [&range(5, 0, 4, false).into()]
     );
 
-    conn.spaces[APP].rtx.clear();
-    conn.spaces[APP]
+    conn.spaces.app.rtx.clear();
+    conn.spaces
+        .app
         .sent
         .push_with(1, 0, 100, [range(1, 7, 0, true).into()]);
     conn.queue_probe(APP);
     assert_eq!(
-        conn.spaces[APP].rtx.iter().collect::<Vec<_>>(),
+        conn.spaces.app.rtx.iter().collect::<Vec<_>>(),
         [&OutFrame::Frame(Frame::Ping)]
     );
 }
@@ -741,7 +771,9 @@ fn time_threshold_loss_fires_without_another_ack() {
     }
     while server.take_datagram().is_some() {}
 
-    let due = server.spaces[APP]
+    let due = server
+        .spaces
+        .app
         .loss_time_ms
         .expect("시간 기준을 기다리는 패킷에 판정 시각이 걸려야 합니다");
     assert!(
@@ -798,8 +830,8 @@ fn only_the_first_packet_sent_after_a_receive_restarts_the_idle_timer() {
 fn only_the_application_pto_waits_for_the_peers_ack_delay() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -813,8 +845,27 @@ fn only_the_application_pto_waits_for_the_peers_ack_delay() {
     );
 
     let (_, mut server) = established_doq_pair();
-    server.peer_tp.as_mut().unwrap().max_ack_delay = 200;
+    server.peer_max_ack_delay_ms = 200;
     assert_eq!(server.base_pto_ms(), server.space_pto_ms(INITIAL) + 200);
+}
+
+#[test]
+/// Before that the peer may lack the keys of these packets, so a probe would draw no answer.
+fn the_application_pto_waits_for_the_handshake_to_be_confirmed() {
+    let mut conn = keyed_server();
+    conn.track_sent(APP, 0, true, 100);
+    assert_eq!(conn.next_timeout_ms(), conn.idle_deadline_ms());
+    conn.handshake_confirmed = true;
+    assert_eq!(conn.next_timeout_ms(), Some(conn.base_pto_ms()));
+}
+
+#[test]
+fn a_connection_without_an_idle_timeout_never_times_out() {
+    let mut conn = keyed_server();
+    conn.idle_timeout_ms = 0;
+    assert_eq!(conn.next_timeout_ms(), None);
+    conn.on_timeout(u64::MAX);
+    assert!(!conn.is_closed());
 }
 
 #[test]
@@ -844,8 +895,7 @@ fn the_pto_keeps_doubling_until_the_idle_timeout() {
 fn negotiated_idle_timeout_closes_and_discards_pending_output() {
     let mut tp = TransportParams::server_defaults();
     tp.max_idle_timeout = 100;
-    let mut conn =
-        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
+    let mut conn = Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", tp);
     conn.out_frames_app.push(Frame::Ping);
     conn.send_stream(1, b"pending", true).unwrap();
     assert!(conn.send_streams.has_unsent());
@@ -906,7 +956,7 @@ fn an_answer_is_delivered_only_once_the_peer_acknowledged_it() {
     while let Some(ack) = client.take_datagram() {
         server.recv_copy(&ack).unwrap();
     }
-    assert!(!server.spaces[APP].rtx.is_empty());
+    assert!(!server.spaces.app.rtx.is_empty());
     assert!(
         !server.is_delivered(),
         "잃은 패킷에 실렸다가 아직 다시 나가지 않은 답을 전한 것으로 봤습니다"

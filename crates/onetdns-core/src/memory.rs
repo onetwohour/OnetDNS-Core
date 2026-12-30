@@ -163,6 +163,10 @@ impl<K: Eq + Hash, V> CountedMap<K, V> {
     where
         K: Borrow<Q>,
     {
+        // The map would hash the key first.
+        if self.map.is_empty() {
+            return None;
+        }
         self.note();
         self.map.remove(key)
     }

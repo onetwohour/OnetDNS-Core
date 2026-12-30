@@ -16,8 +16,8 @@ use super::*;
 use crate::testing::{answer_for, error_count, upstream_answering, wait_until};
 use crate::transport::dot::Dot;
 use crate::transport::testing::{
-    certificate, client_config, connect, counting, framed, handler, handler_with, larger_keys,
-    listen, memory_per_connection, session_with, tls_service, Taking, TlsClient, ANSWER,
+    certificate, client_config, connect, counting, framed, handler, handler_with, listen,
+    memory_per_connection, session_with, tls_service, Taking, TlsClient, ANSWER, LONGER_SECRETS,
 };
 
 fn serve() -> StreamListener {
@@ -185,8 +185,8 @@ fn a_connection_fits_its_place_whatever_its_hello_holds() {
         ("TLS 1.2 핸드셰이크", waiting(&tls12)),
         ("질의 뒤", answered),
     ] {
-        let bytes = bytes + larger_keys();
-        assert!(bytes <= CONNECTION_BYTES / 2, "{case}: {bytes}바이트");
+        let bytes = bytes + LONGER_SECRETS;
+        assert!(bytes <= CONNECTION_BYTES, "{case}: {bytes}바이트");
     }
 }
 

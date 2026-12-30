@@ -18,7 +18,7 @@ use crate::testing::{protect_long, protect_short};
 fn keys_follow_the_negotiated_suite() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let secret: Vec<u8> = (0..48).collect();
@@ -52,7 +52,7 @@ fn keys_follow_the_negotiated_suite() {
 
     server.install_secrets(pair(Level::Application));
     server.update_send_key();
-    let send = server.spaces[APP].send_keys.as_ref().unwrap();
+    let send = server.spaces.app.send_keys.as_ref().unwrap();
     let mut sealed = protect_short(send, b"CLIENTID", 0, 4, b"updated", true);
     let mut expected = suite.keys(&secret);
     expected.packet = suite.packet_key(&suite.next_secret(&secret));
@@ -116,7 +116,7 @@ fn send_key_is_updated_at_its_packet_limit() {
             return None;
         }
         let mut pkt = Vec::new();
-        let pn = conn.spaces[APP].next_pn;
+        let pn = conn.spaces.app.next_pn;
         let packet = packet::begin(&mut pkt, &conn.one_rtt_header(), pn, PN_LEN)?;
         pkt.push(ftype::PING as u8);
         conn.seal_one_rtt(&mut pkt, &packet);
@@ -150,7 +150,7 @@ fn send_key_is_updated_at_its_packet_limit() {
 fn spent_key_that_may_not_change_stops_the_connection() {
     let (mut client, _server) = established_doq_pair();
     client.key_update.as_mut().unwrap().sealed = client.suite.confidentiality_limit() - 1;
-    client.spaces[APP].largest_acked = None;
+    client.spaces.app.largest_acked = None;
     client.send_dns_message(0, &[0; 2000]).unwrap();
     assert_eq!(client.take_datagram(), None);
     assert!(client.is_closed());
@@ -202,7 +202,7 @@ fn failed_authentications_past_the_integrity_limit_close_the_connection() {
 fn integrity_limit_follows_the_negotiated_aead() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let secret = Secret {
@@ -230,50 +230,49 @@ fn integrity_limit_follows_the_negotiated_aead() {
 }
 
 #[test]
+/// The first packet of a phase opens with the key made ahead, and the next with the key then in
+/// use, so each phase carries two queries.
 fn key_update_rotates_and_keeps_data_flowing() {
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    let mut streams = (4..).step_by(4);
+    for update in 1..=3 {
+        let before = client.send_key_phase;
+        assert!(client.initiate_key_update(), "{update}번째 키 업데이트");
+        assert_ne!(client.send_key_phase, before, "송신 페이즈 토글");
+        for stream in streams.by_ref().take(2) {
+            deliver_query(&mut client, &mut server, stream);
+            server.send_dns_message(stream, b"\x00\x00 ANSWER").unwrap();
+            while let Some(dg) = server.take_datagram() {
+                client.recv_copy(&dg).unwrap();
+            }
+            let answer = (stream, b"\x00\x00 ANSWER".to_vec());
+            assert_eq!(client.take_stream_requests(), [answer]);
+        }
+        for phase in [
+            server.recv_key_phase,
+            server.send_key_phase,
+            client.recv_key_phase,
+        ] {
+            assert_eq!(phase, client.send_key_phase, "{update}번째 키 업데이트");
+        }
+    }
+}
+
+#[test]
+/// RFC 9002 has the backoff start over with them; it counted timeouts of packets that are gone.
+fn discarded_keys_take_their_pto_backoff_along() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
-    pump(&mut client, &mut server);
-    assert!(client.is_handshake_complete() && server.is_handshake_complete());
-    deliver_query(&mut client, &mut server, 0);
-
-    let before = client.send_key_phase;
-    assert!(client.initiate_key_update(), "확인 후 키 업데이트 허용");
-    assert_ne!(client.send_key_phase, before, "송신 페이즈 토글");
-
-    client.send_dns_message(4, b"\xAB\xCD Q2-after-KU").unwrap();
-    while let Some(dg) = client.take_datagram() {
-        server.recv_copy(&dg).unwrap();
-    }
-    let reqs = server.take_stream_requests();
-    assert_eq!(reqs.len(), 1, "키 업데이트 후에도 질의 도착");
-    assert_eq!(reqs[0].1, b"\xAB\xCD Q2-after-KU");
-    assert_eq!(
-        server.recv_key_phase, client.send_key_phase,
-        "서버 수신 페이즈가 따라옴"
-    );
-
-    server.send_dns_message(4, b"\xAB\xCD R2").unwrap();
-    while let Some(dg) = server.take_datagram() {
-        client.recv_copy(&dg).unwrap();
-    }
-    let resps = client.take_stream_requests();
-    assert_eq!(resps.len(), 1);
-    assert_eq!(resps[0].1, b"\xAB\xCD R2");
-    assert_eq!(
-        client.recv_key_phase, client.send_key_phase,
-        "서버도 다음 단계 키로 답해야 합니다"
-    );
+    client.flush();
+    client.pto_count = 3;
+    client.discard_space(INITIAL);
+    assert_eq!((client.pto_count, client.bytes_in_flight), (0, 0));
 }
 
 #[test]
@@ -283,12 +282,10 @@ fn confirmed_handshake_discards_initial_and_handshake_spaces() {
     let (client, server) = established_doq_pair();
     for conn in [&client, &server] {
         for space in [INITIAL, HANDSHAKE] {
-            let state = &conn.spaces[space];
-            assert!(state.discarded, "{:?} 쪽 {space} 공간", conn.role);
-            assert!(state.send_keys.is_none() && state.recv_keys.is_none());
-            assert!(state.sent.is_empty() && state.rtx.is_empty());
+            let state = conn.spaces.get(space);
+            assert!(state.is_none(), "{:?} 쪽 {space} 공간", conn.role);
         }
-        let app_in_flight: u64 = conn.spaces[APP].sent.iter().map(|packet| packet.size).sum();
+        let app_in_flight: u64 = conn.spaces.app.sent.iter().map(|packet| packet.size).sum();
         assert_eq!(conn.bytes_in_flight, app_in_flight);
     }
 }
@@ -297,24 +294,23 @@ fn confirmed_handshake_discards_initial_and_handshake_spaces() {
 fn late_initial_does_not_restore_discarded_keys() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
     let first_flight = client.take_datagram().expect("첫 Initial");
     server.recv_copy(&first_flight).unwrap();
     pump(&mut client, &mut server);
-    assert!(server.spaces[INITIAL].discarded);
+    assert!(server.spaces.get(INITIAL).is_none());
 
     server.recv_copy(&first_flight).unwrap();
-    assert!(server.spaces[INITIAL].recv_keys.is_none());
-    assert!(server.spaces[INITIAL].send_keys.is_none());
+    assert!(server.spaces.get(INITIAL).is_none());
     assert!(!server.is_closed());
     assert!(server.take_datagram().is_none());
 }

@@ -1,12 +1,12 @@
 //! Loss recovery and congestion control: acknowledgments, RTT, lost packets, and timers.
 
-use super::close::ClosePeriod;
+use super::close::{ClosePeriod, Closed};
 use super::error::QuicError;
 use super::limits::MAX_DATAGRAM;
 use super::queue::{OutFrame, SentPackets};
-use super::{Connection, APP, HANDSHAKE, INITIAL};
+use super::spaces::{APP, HANDSHAKE, INITIAL};
+use super::Connection;
 use crate::frame::Frame;
-use crate::params::DEFAULT_MAX_ACK_DELAY_MS;
 
 /// Packets a PTO may send beyond the congestion window, the two RFC 9002 allows: one lost datagram
 /// need not wait for the next PTO, and the overshoot stays bounded.
@@ -27,10 +27,15 @@ impl Connection {
     /// Lists the packet with the frames kept while it was built. A frame kept to resend makes its
     /// packet ack-eliciting, so a packet that is not has none.
     pub(super) fn track_sent(&mut self, space: usize, pn: u64, ack_eliciting: bool, size: u64) {
+        let Some(state) = self.spaces.get_mut(space) else {
+            return;
+        };
         if !ack_eliciting {
-            debug_assert!(self.spaces[space].sent.building().next().is_none());
+            debug_assert!(state.sent.building().next().is_none());
             return;
         }
+        state.last_ack_eliciting_ms = self.now_ms;
+        state.sent.push(pn, self.now_ms, size);
         self.bytes_in_flight += size;
         // Credit runs out only with bytes in flight, like a full window, and `leave_flight` returns
         // it wherever the window reopens.
@@ -38,8 +43,6 @@ impl Connection {
         if !std::mem::replace(&mut self.sent_since_receive, true) {
             self.last_activity_ms = self.now_ms;
         }
-        self.spaces[space].last_ack_eliciting_ms = self.now_ms;
-        self.spaces[space].sent.push(pn, self.now_ms, size);
     }
 
     /// Bytes no longer in the network, acknowledged, lost or abandoned, may go out again at once.
@@ -56,40 +59,40 @@ impl Connection {
         first_range: u64,
         ranges: &[(u64, u64)],
     ) -> Result<(), QuicError> {
-        if largest >= self.spaces[space].next_pn {
+        let Some(state) = self.spaces.get_mut(space) else {
+            return Ok(());
+        };
+        if largest >= state.next_pn {
             return Err(QuicError::Frame);
         }
         let acked = ack_ranges(largest, first_range, ranges).ok_or(QuicError::FrameEncoding)?;
         let now = self.now_ms;
         let recovery_start = self.recovery_start_ms;
-        let retiring = &mut self.retiring_peer_cids;
+        let retiring = &mut self.peer_cids.retiring;
         let streams = &mut self.send_streams;
         let mut newly_largest_time: Option<u64> = None;
         let mut acked_bytes = 0u64;
         let mut congestion_acked_bytes = 0u64;
         for (low, high) in acked {
-            self.spaces[space]
-                .sent
-                .remove_range(low, high, |packet, frames| {
-                    for frame_value in frames {
-                        match frame_value {
-                            OutFrame::Stream(range) => streams.acked(&range),
-                            OutFrame::Frame(Frame::RetireConnectionId(sequence)) => {
-                                retiring.retain(|&retiring| retiring != sequence);
-                            }
-                            OutFrame::Frame(_) => {}
+            state.sent.remove_range(low, high, |packet, frames| {
+                for frame_value in frames {
+                    match frame_value {
+                        OutFrame::Stream(range) => streams.acked(&range),
+                        OutFrame::Frame(Frame::RetireConnectionId(sequence)) => {
+                            retiring.retain(|&retiring| retiring != sequence);
                         }
+                        OutFrame::Frame(_) => {}
                     }
-                    acked_bytes += packet.size;
-                    if recovery_start.is_none_or(|start| packet.time_ms > start) {
-                        congestion_acked_bytes += packet.size;
-                    }
-                    if packet.pn == largest {
-                        newly_largest_time = Some(packet.time_ms);
-                    }
-                });
+                }
+                acked_bytes += packet.size;
+                if recovery_start.is_none_or(|start| packet.time_ms > start) {
+                    congestion_acked_bytes += packet.size;
+                }
+                if packet.pn == largest {
+                    newly_largest_time = Some(packet.time_ms);
+                }
+            });
         }
-        let state = &mut self.spaces[space];
         let largest_advanced = state.largest_acked.is_none_or(|prev| largest > prev);
         state.largest_acked = Some(
             state
@@ -109,14 +112,8 @@ impl Connection {
         self.leave_flight(acked_bytes);
         if let Some(t) = newly_largest_time {
             let ack_delay_ms = if space == APP {
-                self.peer_tp.as_ref().map_or(0, |tp| {
-                    delay
-                        .checked_shl(tp.ack_delay_exponent as u32)
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(999)
-                        .saturating_div(1000)
-                        .min(tp.max_ack_delay)
-                })
+                let delay_us = delay.saturating_mul(1 << self.peer_ack_delay_exponent);
+                (delay_us / 1000).min(self.peer_max_ack_delay_ms)
             } else {
                 0
             };
@@ -135,16 +132,18 @@ impl Connection {
     /// into loss_time_ms so on_timeout decides then without a new ACK.
     fn detect_lost(&mut self, space: usize) {
         const PACKET_THRESHOLD: u64 = 3;
-        let Some(largest_acked) = self.spaces[space].largest_acked else {
+        let persistent_span = self
+            .base_pto_ms()
+            .saturating_mul(PERSISTENT_CONGESTION_PTOS);
+        let Some(state) = self.spaces.get_mut(space) else {
+            return;
+        };
+        let Some(largest_acked) = state.largest_acked else {
             return;
         };
         let now = self.now_ms;
         let loss_delay = (self.srtt_ms.max(self.latest_rtt_ms) * 9 / 8).max(1);
         let first_sample = self.first_rtt_sample_ms;
-        let persistent_span = self
-            .base_pto_ms()
-            .saturating_mul(PERSISTENT_CONGESTION_PTOS);
-        let state = &mut self.spaces[space];
         let rtx = &mut state.rtx;
         let mut lost_bytes = 0u64;
         let mut newest_lost_time: Option<u64> = None;
@@ -206,7 +205,9 @@ impl Connection {
     /// is confirmed; before that the peer may lack keys for those packets, or this side for the
     /// acknowledgments.
     fn pto_armed(&self, space: usize) -> bool {
-        !self.spaces[space].sent.is_empty() && (space != APP || self.handshake_confirmed)
+        let state = self.spaces.get(space);
+        (space != APP || self.handshake_confirmed)
+            && state.is_some_and(|state| !state.sent.is_empty())
     }
 
     fn pto_deadline(&self) -> Option<u64> {
@@ -214,10 +215,9 @@ impl Connection {
         [INITIAL, HANDSHAKE, APP]
             .into_iter()
             .filter(|&space| self.pto_armed(space))
-            .map(|space| {
-                self.spaces[space]
-                    .last_ack_eliciting_ms
-                    .saturating_add(self.space_pto_ms(space).saturating_mul(backoff))
+            .filter_map(|space| {
+                let sent = self.spaces.get(space)?.last_ack_eliciting_ms;
+                Some(sent.saturating_add(self.space_pto_ms(space).saturating_mul(backoff)))
             })
             .min()
     }
@@ -231,7 +231,9 @@ impl Connection {
     /// since. With nothing to resend, a PING goes out.
     fn queue_probe(&mut self, space: usize) {
         let streams = &self.send_streams;
-        let state = &mut self.spaces[space];
+        let Some(state) = self.spaces.get_mut(space) else {
+            return;
+        };
         let mut budget = usize::from(PROBE_PACKETS) * MAX_DATAGRAM;
         let mut requeued = false;
         state.sent.requeue_oldest(
@@ -261,29 +263,20 @@ impl Connection {
     /// False when closed or when no deadline is pending.
     pub fn on_timeout(&mut self, now_ms: u64) -> bool {
         self.now_ms = now_ms;
-        if self.closed {
-            if self
-                .close_period
-                .as_ref()
-                .is_some_and(|period| now_ms >= period.until_ms())
-            {
-                self.close_period = None;
-            }
+        if let Some(closed) = &mut self.closed {
+            closed.on_timeout(now_ms);
             return false;
         }
         if self.idle_deadline_ms().is_some_and(|due| now_ms >= due) {
-            self.closed = true;
-            self.idle_timed_out = true;
+            self.closed = Some(Box::new(Closed::idle()));
             self.discard_unsent_frames();
             return false;
         }
 
         let mut lost_by_time = false;
         for space in [INITIAL, HANDSHAKE, APP] {
-            if self.spaces[space]
-                .loss_time_ms
-                .is_some_and(|due| due <= now_ms)
-            {
+            let due = self.spaces.get(space).and_then(|state| state.loss_time_ms);
+            if due.is_some_and(|due| due <= now_ms) {
                 self.detect_lost(space);
                 lost_by_time = true;
             }
@@ -315,12 +308,13 @@ impl Connection {
     /// When `on_timeout` next has work: a loss timer, the PTO, the idle deadline, or the end of the
     /// closing or draining period. None when nothing is pending.
     pub fn next_timeout_ms(&self) -> Option<u64> {
-        if self.closed {
-            return self.close_period.as_ref().map(ClosePeriod::until_ms);
+        if let Some(closed) = &self.closed {
+            return closed.period().map(ClosePeriod::until_ms);
         }
-        let loss = [INITIAL, HANDSHAKE, APP]
-            .into_iter()
-            .filter_map(|space| self.spaces[space].loss_time_ms)
+        let loss = self
+            .spaces
+            .iter()
+            .filter_map(|state| state.loss_time_ms)
             .min();
         [self.idle_deadline_ms(), loss, self.pto_deadline()]
             .into_iter()
@@ -329,15 +323,13 @@ impl Connection {
     }
 
     fn idle_deadline_ms(&self) -> Option<u64> {
-        let peer_idle = self.peer_tp.as_ref().map_or(0, |tp| tp.max_idle_timeout);
-        let idle_timeout = match (self.base_tp.max_idle_timeout, peer_idle) {
-            (0, 0) => return None,
-            (0, peer) => peer,
-            (local, 0) => local,
-            (local, peer) => local.min(peer),
-        };
+        if self.idle_timeout_ms == 0 {
+            return None;
+        }
         // A shorter timeout would close a connection that is still probing a lost packet.
-        let idle_timeout = idle_timeout.max(self.base_pto_ms().saturating_mul(3));
+        let idle_timeout = self
+            .idle_timeout_ms
+            .max(self.base_pto_ms().saturating_mul(3));
         Some(self.last_activity_ms.saturating_add(idle_timeout))
     }
 
@@ -387,14 +379,11 @@ impl Connection {
     /// acknowledges Initial and Handshake packets at once.
     fn space_pto_ms(&self, space: usize) -> u64 {
         let pto = self.srtt_ms + (4 * self.rttvar_ms).max(1);
-        if space != APP {
-            return pto;
+        if space == APP {
+            pto + self.peer_max_ack_delay_ms
+        } else {
+            pto
         }
-        let max_ack_delay = self
-            .peer_tp
-            .as_ref()
-            .map_or(DEFAULT_MAX_ACK_DELAY_MS, |tp| tp.max_ack_delay);
-        pto + max_ack_delay
     }
 
     /// The peer's reported ACK delay is subtracted.
@@ -477,9 +466,7 @@ pub(super) fn is_retransmittable(f: &OutFrame) -> bool {
             | Frame::MaxStreamData { .. }
             | Frame::MaxStreams { .. }
             | Frame::HandshakeDone
-            | Frame::NewConnectionId { .. }
             | Frame::RetireConnectionId(_)
-            | Frame::PathChallenge(_)
     )
 }
 

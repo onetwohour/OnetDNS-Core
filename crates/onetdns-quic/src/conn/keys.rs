@@ -2,13 +2,13 @@
 //! finished spaces.
 
 use onetdns_tls::engine::{Level, SecretPair};
-use zeroize::Zeroizing;
 
 use super::error::QuicError;
-use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
+use super::spaces::{APP, HANDSHAKE, INITIAL};
+use super::{Connection, Role};
 use crate::initial_secrets;
 use crate::packet::{self, OpenError, Unsealed};
-use crate::protect::{PacketKey, Suite};
+use crate::protect::{PacketKey, Suite, TrafficSecret};
 
 pub(super) fn level_space(level: Level) -> usize {
     match level {
@@ -22,14 +22,14 @@ pub(super) fn level_space(level: Level) -> usize {
 /// receive key is made ahead, since making it when a packet calls for it would let the time taken
 /// to open a packet tell whether its Key Phase bit was flipped.
 pub(super) struct KeyUpdate {
-    send_secret: Zeroizing<Vec<u8>>,
+    send_secret: TrafficSecret,
     /// The number of the send key's first packet. RFC 9001 lets the key change again once the peer
     /// acknowledges a packet at or past it.
     send_start: u64,
     /// Packets the send key has sealed, which RFC 9001 caps.
     sealed: u64,
     /// The secret `next_recv` comes from.
-    next_recv_secret: Zeroizing<Vec<u8>>,
+    next_recv_secret: TrafficSecret,
     next_recv: PacketKey,
 }
 
@@ -37,7 +37,7 @@ impl KeyUpdate {
     fn new(suite: Suite, send_secret: &[u8], recv_secret: &[u8], next_pn: u64) -> Self {
         let next_recv_secret = suite.next_secret(recv_secret);
         Self {
-            send_secret: Zeroizing::new(send_secret.to_vec()),
+            send_secret: TrafficSecret::new(send_secret),
             send_start: next_pn,
             sealed: 0,
             next_recv: suite.packet_key(&next_recv_secret),
@@ -60,13 +60,6 @@ impl KeyUpdate {
         let after = suite.packet_key(&self.next_recv_secret);
         std::mem::replace(&mut self.next_recv, after)
     }
-
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.send_secret
-            .capacity()
-            .saturating_add(self.next_recv_secret.capacity())
-            .saturating_add(self.next_recv.heap_bytes())
-    }
 }
 
 impl Connection {
@@ -76,16 +69,18 @@ impl Connection {
             Role::Server => (server_secret, client_secret),
             Role::Client => (client_secret, server_secret),
         };
-        self.spaces[INITIAL].send_keys = Some(Suite::INITIAL.keys(&send));
-        self.spaces[INITIAL].recv_keys = Some(Suite::INITIAL.keys(&recv));
+        if let Some(initial) = self.spaces.get_mut(INITIAL) {
+            initial.send_keys = Some(Suite::INITIAL.keys(&send));
+            initial.recv_keys = Some(Suite::INITIAL.keys(&recv));
+        }
     }
 
     /// A suite TLS does not negotiate gets no keys, so the handshake goes no further.
     pub(super) fn install_secrets(&mut self, sp: SecretPair) {
         let space = level_space(sp.level);
-        if self.spaces[space].discarded {
+        let Some(state) = self.spaces.get_mut(space) else {
             return;
-        }
+        };
         let Some(suite) = Suite::from_tls(sp.client.suite) else {
             return;
         };
@@ -94,11 +89,10 @@ impl Connection {
             Role::Server => (&sp.server.secret, &sp.client.secret),
             Role::Client => (&sp.client.secret, &sp.server.secret),
         };
-        self.spaces[space].send_keys = Some(suite.keys(send));
-        self.spaces[space].recv_keys = Some(suite.keys(recv));
+        state.send_keys = Some(suite.keys(send));
+        state.recv_keys = Some(suite.keys(recv));
         if space == APP {
-            let next_pn = self.spaces[APP].next_pn;
-            self.key_update = Some(KeyUpdate::new(suite, send, recv, next_pn));
+            self.key_update = Some(KeyUpdate::new(suite, send, recv, state.next_pn));
         }
     }
 
@@ -109,7 +103,9 @@ impl Connection {
         let Some(update) = &self.key_update else {
             return false;
         };
-        let acknowledged = self.spaces[APP]
+        let acknowledged = self
+            .spaces
+            .app
             .largest_acked
             .is_some_and(|pn| pn >= update.send_start);
         if !self.handshake_confirmed || !acknowledged {
@@ -120,14 +116,11 @@ impl Connection {
     }
 
     fn update_send_key(&mut self) {
-        let next_pn = self.spaces[APP].next_pn;
-        let (Some(update), Some(keys)) = (
-            self.key_update.as_mut(),
-            self.spaces[APP].send_keys.as_mut(),
-        ) else {
+        let app = &mut self.spaces.app;
+        let (Some(update), Some(keys)) = (&mut self.key_update, &mut app.send_keys) else {
             return;
         };
-        keys.packet = update.next_send(self.suite, next_pn);
+        keys.packet = update.next_send(self.suite, app.next_pn);
         self.send_key_phase = !self.send_key_phase;
     }
 
@@ -144,24 +137,17 @@ impl Connection {
     /// Seals a 1-RTT packet started once [`Connection::one_rtt_key_ready`] held, and takes its
     /// number.
     pub(super) fn seal_one_rtt(&mut self, buf: &mut Vec<u8>, packet: &Unsealed) {
-        let (Some(keys), Some(update)) = (
-            self.spaces[APP].send_keys.as_ref(),
-            self.key_update.as_mut(),
-        ) else {
-            unreachable!("A ready 1-RTT key has both");
-        };
-        packet::seal(keys, buf, packet);
-        update.sealed += 1;
-        self.spaces[APP].next_pn += 1;
+        self.spaces.app.seal(buf, packet);
+        if let Some(update) = &mut self.key_update {
+            update.sealed += 1;
+        }
     }
 
     /// The peer moved to the next phase: its packets open with the next receive key from now on,
     /// and this side's send key follows unless it moved first.
     pub(super) fn commit_key_update(&mut self) {
-        let (Some(update), Some(recv)) = (
-            self.key_update.as_mut(),
-            self.spaces[APP].recv_keys.as_mut(),
-        ) else {
+        let recv = &mut self.spaces.app.recv_keys;
+        let (Some(update), Some(recv)) = (&mut self.key_update, recv) else {
             return;
         };
         recv.packet = update.take_next_recv(self.suite);
@@ -178,13 +164,11 @@ impl Connection {
         &mut self,
         pkt: &'a mut [u8],
     ) -> Result<Option<(packet::ShortPacket<'a>, bool)>, QuicError> {
-        let (Some(keys), Some(update)) = (
-            self.spaces[APP].recv_keys.as_ref(),
-            self.key_update.as_ref(),
-        ) else {
+        let app = &self.spaces.app;
+        let (Some(keys), Some(update)) = (&app.recv_keys, &self.key_update) else {
             return Ok(None);
         };
-        let largest = self.spaces[APP].largest_recv.unwrap_or(0);
+        let largest = app.largest_recv.unwrap_or(0);
         match packet::unprotect_short(
             keys,
             &update.next_recv,
@@ -215,20 +199,18 @@ impl Connection {
 
     /// At the points RFC 9001 sets: a server drops Initial when it processes its first Handshake
     /// packet, and both sides drop Handshake once the handshake is confirmed. A client drops
-    /// Initial when it sends its first Handshake packet, which flush handles.
+    /// Initial when it sends its first Handshake packet, which next_datagram handles. A server has
+    /// to drop the early data keys soon after the handshake, too.
     pub(super) fn discard_finished_spaces(&mut self) {
-        if self.role == Role::Server
-            && !self.spaces[INITIAL].discarded
-            && self.spaces[HANDSHAKE].largest_recv.is_some()
+        let handshake = self.spaces.get(HANDSHAKE);
+        if self.role == Role::Server && handshake.is_some_and(|state| state.largest_recv.is_some())
         {
             self.discard_space(INITIAL);
         }
         if self.handshake_confirmed {
-            for space in [INITIAL, HANDSHAKE] {
-                if !self.spaces[space].discarded {
-                    self.discard_space(space);
-                }
-            }
+            self.discard_space(INITIAL);
+            self.discard_space(HANDSHAKE);
+            self.opening = None;
         }
     }
 
@@ -236,10 +218,10 @@ impl Connection {
     /// flight and the PTO count resets. Otherwise retransmissions of a finished handshake would get
     /// ahead of the application PTO.
     pub(super) fn discard_space(&mut self, space: usize) {
-        let dropped = std::mem::take(&mut self.spaces[space]);
-        self.leave_flight(dropped.sent.in_flight());
-        self.spaces[space].discarded = true;
-        self.pto_count = 0;
+        if let Some(dropped) = self.spaces.discard(space) {
+            self.leave_flight(dropped.sent.in_flight());
+            self.pto_count = 0;
+        }
     }
 }
 

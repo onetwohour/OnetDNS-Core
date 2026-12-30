@@ -260,6 +260,22 @@ fn a_stopped_stream_frees_its_data_at_once() {
 }
 
 #[test]
+fn an_idle_connection_keeps_only_what_its_streams_still_owe() {
+    let mut open = SendStreams::default();
+    open.add(2, bytes(0, 5), false);
+    let (sent, _) = send(&mut open, 5).unwrap();
+    open.acked(&sent);
+    assert!(open.turns.order.capacity() > 0);
+    open.rest();
+    assert_eq!((open.len(), open.turns.order.capacity()), (1, 0));
+
+    let mut given_up = SendStreams::default();
+    given_up.abandon(4, 7);
+    given_up.rest();
+    assert_eq!(given_up.take_abandoned(false, 2), Some((4, 7)));
+}
+
+#[test]
 /// What the streams hold is no more than they count, also once streams that waited over the limit
 /// or were given up there have left.
 fn send_streams_hold_no_more_than_they_count() {

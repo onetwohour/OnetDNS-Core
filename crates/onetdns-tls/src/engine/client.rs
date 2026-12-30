@@ -1,6 +1,7 @@
 //! The client's side of the handshake.
 
 use super::{psk_binder, Common, Keys, Level, Output, Secret, EXT_QUIC_TRANSPORT_PARAMETERS};
+use crate::aead;
 use crate::cert::{
     certificate_message, certificate_verify_content, certificate_verify_message,
     server_certificate, tls13_signature_scheme_allowed, CertificateList, CertificateRequestMsg,
@@ -437,12 +438,12 @@ fn first_hello(
         extensions.push(Extension::early_data());
     }
 
-    let mut cipher_suites = TLS13_SUITES.to_vec();
+    let mut cipher_suites = aead::preferred(TLS13_SUITES).to_vec();
     if let Some(session) = session {
         cipher_suites.sort_by_key(|suite| *suite != session.suite);
     }
     if tls12 {
-        cipher_suites.extend_from_slice(&tls12::client_suites());
+        cipher_suites.extend(aead::preferred(tls12::SUITES));
     }
     ClientHello {
         legacy_version: TLS12,

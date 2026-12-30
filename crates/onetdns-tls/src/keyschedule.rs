@@ -5,6 +5,7 @@
 //! different keys when the handshake content differs.
 
 use hmac::Mac;
+use zeroize::Zeroizing;
 
 use crate::handshake::HandshakeMsg;
 use crate::msg::consts;
@@ -113,10 +114,11 @@ pub fn derive_secret(hash: Hash, secret: &[u8], label: &str, transcript_hash: &[
     hkdf_expand_label(hash, secret, label, transcript_hash, hash.len())
 }
 
-pub fn traffic_keys(hash: Hash, secret: &[u8], key_len: usize) -> (Vec<u8>, Vec<u8>) {
+pub fn traffic_keys(hash: Hash, secret: &[u8], key_len: usize) -> (Zeroizing<Vec<u8>>, [u8; 12]) {
     let key = hkdf_expand_label(hash, secret, "key", &[], key_len);
-    let iv = hkdf_expand_label(hash, secret, "iv", &[], 12);
-    (key, iv)
+    let mut iv = [0; 12];
+    hkdf_expand_label_into(hash, secret, "iv", &[], &mut iv);
+    (Zeroizing::new(key), iv)
 }
 
 pub fn traffic_update(hash: Hash, secret: &[u8]) -> Vec<u8> {
@@ -258,7 +260,6 @@ impl KeySchedule {
     /// Binds the resumption offer to the transcript; the intermediate secret is zeroed before
     /// returning.
     pub fn psk_binder(&self, truncated_ch_hash: &[u8]) -> Vec<u8> {
-        use zeroize::Zeroizing;
         let binder_key = Zeroizing::new(derive_secret(
             self.hash,
             &self.secret,

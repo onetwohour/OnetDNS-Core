@@ -1,6 +1,7 @@
 use super::*;
 use crate::record::HEADER_LEN;
 use crate::testing::{appended, library_seal, record};
+use crate::tls12::KeyType;
 
 impl RecordCrypto {
     pub(crate) fn seal(
@@ -36,7 +37,7 @@ const KEYS: [(Aead, &[u8]); 3] = [
 fn a_sealed_record_is_the_header_and_the_aead_output() {
     let iv = [0x24; 12];
     for (aead, key) in KEYS {
-        let mut sender = RecordCrypto::new(aead, key.to_vec(), iv);
+        let mut sender = RecordCrypto::new(aead, key, iv);
         for (seq, content_type) in [(0, ContentType::Handshake), (1, ContentType::Alert)] {
             let record = sender.seal(content_type, b"dns").unwrap();
             let header = [23, 3, 3, 0, 3 + 1 + 16];
@@ -60,16 +61,9 @@ fn a_key_of_the_wrong_length_is_a_local_fault() {
     }
 }
 
-#[test]
-fn a_wiped_box_drops_its_value_once() {
-    let value = std::rc::Rc::new(());
-    drop(WipedBox::new(value.clone()));
-    assert_eq!(std::rc::Rc::strong_count(&value), 1);
-}
-
-fn roundtrip(aead: Aead, key: Vec<u8>) {
+fn roundtrip(aead: Aead, key: &[u8]) {
     let iv = [0x24u8; 12];
-    let mut enc = RecordCrypto::new(aead, key.clone(), iv);
+    let mut enc = RecordCrypto::new(aead, key, iv);
     let mut dec = RecordCrypto::new(aead, key, iv);
 
     let mut seal = || enc.seal(ContentType::Handshake, b"finished-data").unwrap();
@@ -83,23 +77,23 @@ fn roundtrip(aead: Aead, key: Vec<u8>) {
 
 #[test]
 fn aes128gcm_roundtrip() {
-    roundtrip(Aead::Aes128Gcm, vec![0x11; 16]);
+    roundtrip(Aead::Aes128Gcm, &[0x11; 16]);
 }
 #[test]
 fn aes256gcm_roundtrip() {
-    roundtrip(Aead::Aes256Gcm, vec![0x22; 32]);
+    roundtrip(Aead::Aes256Gcm, &[0x22; 32]);
 }
 #[test]
 fn chacha20poly1305_roundtrip() {
-    roundtrip(Aead::ChaCha20Poly1305, vec![0x33; 32]);
+    roundtrip(Aead::ChaCha20Poly1305, &[0x33; 32]);
 }
 
 #[test]
 fn tamper_detected() {
     let key = vec![0x11; 16];
     let iv = [0u8; 12];
-    let mut enc = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
-    let mut dec = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
+    let mut enc = RecordCrypto::new(Aead::Aes128Gcm, &key, iv);
+    let mut dec = RecordCrypto::new(Aead::Aes128Gcm, &key, iv);
     let mut sealed = enc.seal(ContentType::ApplicationData, b"secret").unwrap();
     sealed[HEADER_LEN] ^= 0xFF;
     assert_eq!(dec.unseal(&sealed), Err(TlsError::Decrypt));
@@ -108,8 +102,8 @@ fn tamper_detected() {
 #[test]
 fn wrong_key_fails() {
     let iv = [0u8; 12];
-    let mut enc = RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0xAA; 32], iv);
-    let mut dec = RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0xBB; 32], iv);
+    let mut enc = RecordCrypto::new(Aead::ChaCha20Poly1305, &[0xAA; 32], iv);
+    let mut dec = RecordCrypto::new(Aead::ChaCha20Poly1305, &[0xBB; 32], iv);
     let sealed = enc.seal(ContentType::ApplicationData, b"secret").unwrap();
     assert!(dec.unseal(&sealed).is_err());
 }
@@ -119,12 +113,12 @@ fn wrong_key_fails() {
 fn protected_record_header_is_canonical() {
     let key = vec![0x11; 16];
     let iv = [0x22; 12];
-    let mut sender = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
+    let mut sender = RecordCrypto::new(Aead::Aes128Gcm, &key, iv);
     let sealed = sender.seal(ContentType::ApplicationData, b"dns").unwrap();
 
     let mut wrong_type = sealed.clone();
     wrong_type[0] = ContentType::Handshake.0;
-    let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
+    let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, &key, iv);
     assert_eq!(
         receiver.unseal(&wrong_type),
         Err(TlsError::UnexpectedMessage)
@@ -136,7 +130,7 @@ fn protected_record_header_is_canonical() {
 
     let mut wrong_version = sealed;
     wrong_version[2] = 2;
-    let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
+    let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, &key, iv);
     assert_eq!(receiver.unseal(&wrong_version), Err(TlsError::Decrypt));
 }
 
@@ -144,12 +138,12 @@ fn protected_record_header_is_canonical() {
 fn all_zero_inner_plaintext_is_unexpected() {
     let key = vec![0x11; 16];
     let iv = [0x22; 12];
-    let nonce = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv).nonce();
+    let nonce = RecordCrypto::new(Aead::Aes128Gcm, &key, iv).nonce();
     let inner = [0u8; 4];
     let aad = RecordCrypto::aad(inner.len() + TAG_LEN);
     let fragment = aead_seal(Aead::Aes128Gcm, &key, &nonce, &aad, &inner);
     let sealed = record(ContentType::ApplicationData, &fragment);
-    let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
+    let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, &key, iv);
     assert_eq!(receiver.unseal(&sealed), Err(TlsError::UnexpectedMessage));
 }
 
@@ -159,11 +153,11 @@ fn all_zero_inner_plaintext_is_unexpected() {
 fn padded_inner_plaintext_over_the_limit_is_record_overflow() {
     let key = vec![0x11; 16];
     let iv = [0x22; 12];
-    let nonce = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv).nonce();
+    let nonce = RecordCrypto::new(Aead::Aes128Gcm, &key, iv).nonce();
     let open = |inner: &[u8]| {
         let aad = RecordCrypto::aad(inner.len() + TAG_LEN);
         let fragment = aead_seal(Aead::Aes128Gcm, &key, &nonce, &aad, inner);
-        RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv)
+        RecordCrypto::new(Aead::Aes128Gcm, &key, iv)
             .unseal(&record(ContentType::ApplicationData, &fragment))
             .map(|(_, plaintext)| plaintext.len())
     };
@@ -179,7 +173,7 @@ fn padded_inner_plaintext_over_the_limit_is_record_overflow() {
 fn seq_exhaustion_fails_closed() {
     let key = vec![0x11; 32];
     let iv = [0u8; 12];
-    let mut enc = RecordCrypto::new(Aead::ChaCha20Poly1305, key, iv);
+    let mut enc = RecordCrypto::new(Aead::ChaCha20Poly1305, &key, iv);
     enc.seq = u64::MAX;
 
     assert_eq!(
@@ -194,7 +188,7 @@ fn aes_gcm_key_usage_limit_fails_closed() {
         (Aead::Aes128Gcm, vec![0x11; 16]),
         (Aead::Aes256Gcm, vec![0x22; 32]),
     ] {
-        let mut enc = RecordCrypto::new(aead, key, [0; 12]);
+        let mut enc = RecordCrypto::new(aead, &key, [0; 12]);
         enc.seq = 1 << 24;
         assert_eq!(
             enc.seal(ContentType::ApplicationData, b"x"),
@@ -206,7 +200,7 @@ fn aes_gcm_key_usage_limit_fails_closed() {
 #[test]
 /// A local fault, not the peer's.
 fn oversized_plaintext_is_rejected_before_encryption() {
-    let mut crypto = RecordCrypto::new(Aead::Aes128Gcm, vec![0x11; 16], [0; 12]);
+    let mut crypto = RecordCrypto::new(Aead::Aes128Gcm, &[0x11; 16], [0; 12]);
     assert_eq!(
         crypto.seal(
             ContentType::ApplicationData,
@@ -215,6 +209,36 @@ fn oversized_plaintext_is_rejected_before_encryption() {
         Err(TlsError::Internal)
     );
     assert_eq!(crypto.seq, 0);
+}
+
+#[test]
+fn chacha20_comes_first_on_a_cpu_without_aes_instructions() {
+    use crate::tls12::{suite_info, SUITES};
+    use Aead::*;
+    for (aes_instructions, order) in [
+        (true, [Aes128Gcm, ChaCha20Poly1305, Aes256Gcm]),
+        (false, [ChaCha20Poly1305, Aes128Gcm, Aes256Gcm]),
+    ] {
+        let suites = ranked(crate::negotiate::TLS13_SUITES, aes_instructions);
+        assert_eq!(suites.map(|suite| aead_for_suite(suite).unwrap()), order);
+        let suites = ranked(SUITES, aes_instructions).map(|suite| suite_info(suite).unwrap());
+        assert_eq!(
+            suites.map(|suite| suite.aead),
+            order.map(|aead| [aead; 2]).concat()[..]
+        );
+        let keys = suites.map(|suite| suite.key_type);
+        assert!(keys
+            .chunks(2)
+            .all(|pair| pair == [KeyType::Ecdsa, KeyType::Rsa]));
+    }
+}
+
+#[test]
+fn the_build_has_the_flags_of_the_cipher_crates() {
+    assert!(
+        cfg!(all(aes_armv8, polyval_armv8, poly1305_force_soft)),
+        "RUSTFLAGS 가 .cargo/config.toml 의 플래그를 대신했습니다"
+    );
 }
 
 #[test]

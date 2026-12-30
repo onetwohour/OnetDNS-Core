@@ -26,11 +26,11 @@ fn connections_with_sockets_of_their_own_are_as_many_as_the_descriptors() {
 
 #[test]
 fn a_connection_refused_for_memory_keeps_no_descriptor() {
-    let limiter = Arc::new(ConnectionLimiter::new(2, || CONNECTION_BYTES));
+    let limiter = Arc::new(ConnectionLimiter::new(2, || 3 * CONNECTION_BYTES));
     let first = limiter.try_acquire(Socket::Own).unwrap();
     for _ in 0..2 {
         assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Memory));
-        assert_eq!(lack(&limiter, Socket::Shared), Some(Lack::Memory));
+        assert_eq!(lack(&limiter, Socket::Shared), None);
     }
     drop(first);
     assert_eq!(lack(&limiter, Socket::Own), None);
@@ -38,7 +38,7 @@ fn a_connection_refused_for_memory_keeps_no_descriptor() {
 
 #[test]
 fn a_place_passed_on_takes_or_returns_a_descriptor() {
-    let limiter = Arc::new(ConnectionLimiter::new(1, || 2 * CONNECTION_BYTES));
+    let limiter = Arc::new(ConnectionLimiter::new(1, || 3 * CONNECTION_BYTES));
     let own = limiter.try_acquire(Socket::Own).unwrap();
     let shared = limiter.try_acquire(Socket::Shared).unwrap();
     assert!(
@@ -49,15 +49,28 @@ fn a_place_passed_on_takes_or_returns_a_descriptor() {
         .try_acquire(Socket::Shared)
         .expect("넘기지 못한 자리를 잃었습니다");
 
+    let left = || [&limiter.taken, &limiter.sockets].map(|count| count.load(Ordering::Relaxed));
     let own = own.pass_on(Socket::Own).unwrap();
+    assert_eq!(left(), [3, 1]);
     let was_own = own.pass_on(Socket::Shared).unwrap();
+    assert_eq!(left(), [2, 0]);
     let was_shared = shared.pass_on(Socket::Own).unwrap();
+    assert_eq!(left(), [3, 1]);
     assert_eq!(lack(&limiter, Socket::Shared), Some(Lack::Memory));
-    let left = || [&limiter.open, &limiter.sockets].map(|count| count.load(Ordering::Relaxed));
     drop(was_own);
-    assert_eq!(left(), [1, 1]);
+    assert_eq!(left(), [2, 1]);
     drop(was_shared);
     assert_eq!(left(), [0, 0]);
+}
+
+#[test]
+fn a_place_passed_on_to_one_that_takes_more_shows_as_over() {
+    let limiter = Arc::new(ConnectionLimiter::new(1, || 2 * CONNECTION_BYTES));
+    let [first, second] = [Socket::Shared; 2].map(|kind| limiter.try_acquire(kind).unwrap());
+    let _first = first.pass_on(Socket::Own).unwrap();
+    assert!(limiter.is_over());
+    drop(second);
+    assert!(!limiter.is_over());
 }
 
 #[test]
@@ -70,7 +83,7 @@ fn connections_take_half_the_descriptor_limit() {
 
 #[test]
 fn connections_give_back_the_memory_that_others_come_to_need() {
-    static MEMORY: AtomicUsize = AtomicUsize::new(3 * CONNECTION_BYTES);
+    static MEMORY: AtomicUsize = AtomicUsize::new(5 * CONNECTION_BYTES);
     let memory = || MEMORY.load(Ordering::Relaxed);
     let limiter = Arc::new(ConnectionLimiter::new(usize::MAX, memory));
     let three = [Socket::Own, Socket::Shared, Socket::Own];
@@ -78,7 +91,7 @@ fn connections_give_back_the_memory_that_others_come_to_need() {
     assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Memory));
     assert!(!limiter.is_over());
 
-    MEMORY.store(2 * CONNECTION_BYTES - 1, Ordering::Relaxed);
+    MEMORY.store(3 * CONNECTION_BYTES - 1, Ordering::Relaxed);
     assert!(limiter.is_over());
     drop(first);
     assert!(limiter.is_over());

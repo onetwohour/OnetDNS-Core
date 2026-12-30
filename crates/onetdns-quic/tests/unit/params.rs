@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn roundtrip_server_defaults() {
     let mut tp = TransportParams::server_defaults();
-    tp.original_destination_connection_id = Some(vec![0xde, 0xad, 0xbe, 0xef]);
-    tp.initial_source_connection_id = Some(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    tp.original_destination_connection_id = Cid::new(&[0xde, 0xad, 0xbe, 0xef]);
+    tp.initial_source_connection_id = Cid::new(&[1, 2, 3, 4, 5, 6, 7, 8]);
     let bytes = tp.encode();
     let back = TransportParams::decode(&bytes).unwrap();
     assert_eq!(back, tp);
@@ -149,11 +149,11 @@ fn large_values_the_rfc_allows_are_accepted() {
     assert_eq!(tp.active_connection_id_limit, unlimited);
 }
 
-fn preferred_address(cid: Vec<u8>) -> PreferredAddress {
+fn preferred_address(cid: &[u8]) -> PreferredAddress {
     PreferredAddress {
         ipv4: "192.0.2.1:853".parse().unwrap(),
         ipv6: "[2001:db8::1]:853".parse().unwrap(),
-        cid,
+        cid: Cid::new(cid).unwrap(),
         reset_token: [0x3c; 16],
     }
 }
@@ -161,7 +161,7 @@ fn preferred_address(cid: Vec<u8>) -> PreferredAddress {
 #[test]
 fn preferred_address_roundtrips() {
     let mut tp = TransportParams::server_defaults();
-    tp.preferred_address = Some(preferred_address(vec![7; 8]));
+    tp.preferred_address = Some(preferred_address(&[7; 8]));
     assert_eq!(TransportParams::decode(&tp.encode()).unwrap(), tp);
 }
 
@@ -171,11 +171,11 @@ fn malformed_preferred_address_is_rejected() {
     put_bytes(
         &mut empty_cid,
         id::PREFERRED_ADDRESS,
-        &preferred_address(Vec::new()).encode(),
+        &preferred_address(&[]).encode(),
     );
     assert!(TransportParams::decode(&empty_cid).is_none());
 
-    let mut value = preferred_address(vec![7; 8]).encode();
+    let mut value = preferred_address(&[7; 8]).encode();
     value.push(0);
     let mut trailing = Vec::new();
     put_bytes(&mut trailing, id::PREFERRED_ADDRESS, &value);

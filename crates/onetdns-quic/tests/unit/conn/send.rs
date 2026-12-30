@@ -15,8 +15,8 @@ use crate::params::TransportParams;
 fn client_hello_longer_than_a_packet_goes_out_at_once() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"ORIGDCID".to_vec(),
-        b"CLNTSCID".to_vec(),
+        b"ORIGDCID",
+        b"CLNTSCID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -34,11 +34,9 @@ fn client_hello_longer_than_a_packet_goes_out_at_once() {
 fn a_crypto_frame_fills_the_room_left_and_no_more() {
     let offset = 1 << 14;
     for used in 0..=FRAMES_END {
-        let mut space = SpaceState {
-            out_crypto: vec![0; FRAMES_END],
-            send_crypto_offset: offset,
-            ..SpaceState::default()
-        };
+        let mut space = SpaceState::default();
+        space.out_crypto = vec![0; FRAMES_END];
+        space.send_crypto_offset = offset;
         let mut buf = vec![0; used];
         let mut ack_eliciting = false;
         append_crypto_chunk(&mut space, &mut buf, &mut ack_eliciting, FRAMES_END);
@@ -64,13 +62,13 @@ fn a_crypto_frame_fills_the_room_left_and_no_more() {
 fn datagrams_carrying_initial_packets_are_padded_to_the_minimum() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -123,13 +121,13 @@ fn carries_initial(dg: &[u8]) -> bool {
 fn a_server_initial_that_only_acknowledges_is_not_padded() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -150,18 +148,41 @@ fn a_server_initial_that_only_acknowledges_is_not_padded() {
 }
 
 #[test]
+fn a_server_answers_with_initial_and_handshake_packets_in_one_datagram() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
+    }
+    let flight: Vec<_> = std::iter::from_fn(|| server.take_datagram())
+        .map(|dg| packet_kinds(&dg))
+        .collect();
+    assert!(flight.contains(&vec!["Initial", "Handshake"]), "{flight:?}");
+}
+
+#[test]
 /// A 1-RTT packet reads to the datagram's end, so no padding can follow it; it must go
 /// separately for the Initial datagram to be padded.
 fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -225,46 +246,14 @@ fn an_ack_repeats_what_earlier_acks_covered() {
 }
 
 #[test]
-fn ack_build_encodes_disjoint_received_ranges() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    for pn in [9, 1, 5, 2, 8] {
-        assert!(conn.spaces[APP].accept_packet_number(pn));
-    }
-
-    let Frame::Ack {
-        largest,
-        first_range,
-        ranges,
-        ..
-    } = conn.build_ack(APP).unwrap()
-    else {
-        panic!("ACK frame expected");
-    };
-    assert_eq!((largest, first_range), (9, 1));
-    assert_eq!(ranges, vec![(1, 0), (1, 1)]);
-    assert_eq!(
-        ack_ranges(largest, first_range, &ranges).map(Iterator::collect::<Vec<_>>),
-        Some(vec![(8, 9), (5, 5), (1, 2)])
-    );
-}
-
-#[test]
 /// Every other packet of the window makes the most ranges.
 fn the_longest_ack_fits_beside_the_longest_token() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
+    let mut space = SpaceState::default();
     let first = 1 << 40;
     for pn in (first..first + u64::from(u128::BITS)).step_by(2) {
-        assert!(conn.spaces[APP].accept_packet_number(pn));
+        assert!(space.accept_packet_number(pn));
     }
-    let ack = conn.build_ack(APP).unwrap();
+    let ack = space.ack().unwrap();
     let Frame::Ack { ranges, .. } = &ack else {
         panic!("ACK frame expected");
     };
@@ -278,13 +267,13 @@ fn the_longest_ack_fits_beside_the_longest_token() {
 fn large_stream_is_packetized_within_datagram_limit() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -331,13 +320,13 @@ fn coalesced_datagrams_stay_within_the_unprobed_path_limit() {
     let unprobed_path_limit = 1200;
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -347,7 +336,9 @@ fn coalesced_datagrams_stay_within_the_unprobed_path_limit() {
     while let Some(dg) = server.take_datagram() {
         client.recv_copy(&dg).unwrap();
     }
-    let advertised = client.peer_tp.as_ref().map(|tp| tp.max_udp_payload_size);
+    let advertised = client
+        .peer_transport_params()
+        .map(|tp| tp.max_udp_payload_size);
     assert!(
         advertised.is_some_and(|limit| limit > unprobed_path_limit as u64),
         "상대가 1200바이트보다 큰 크기를 알리지 않아 재려던 것을 재지 못했습니다: {advertised:?}"
@@ -528,27 +519,6 @@ fn resent_data_is_cut_to_the_room_left() {
 }
 
 #[test]
-/// An ACK that does not fit the room left stays owed for the next packet rather than being lost.
-fn an_ack_that_does_not_fit_stays_owed() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    assert!(conn.spaces[APP].accept_packet_number(7));
-    conn.spaces[APP].ack_pending = true;
-    let need = frame::encoded_len(&conn.build_ack(APP).unwrap());
-    let mut buf = Vec::new();
-    conn.append_ack(APP, &mut buf, need - 1);
-    assert!(
-        buf.is_empty() && conn.spaces[APP].ack_pending,
-        "들어가지 않는 ACK 를 버렸습니다"
-    );
-    conn.append_ack(APP, &mut buf, need);
-    assert!(buf.len() == need && !conn.spaces[APP].ack_pending);
-}
-
-#[test]
 /// A stream with only its FIN left waits for room for the frame like one with data.
 fn a_fin_alone_waits_for_room_for_its_frame() {
     let mut conn = keyed_server();
@@ -556,7 +526,7 @@ fn a_fin_alone_waits_for_room_for_its_frame() {
     let fields = frame::stream_fields(0, 0);
     let mut buf = vec![0; FRAMES_END - fields];
     conn.append_stream_frames(&mut buf, &mut false, FRAMES_END);
-    let kept = |conn: &Connection| conn.spaces[APP].sent.building().count();
+    let kept = |conn: &Connection| conn.spaces.app.sent.building().count();
     assert!(
         buf.len() == FRAMES_END - fields && kept(&conn) == 0,
         "길이 필드가 들어갈 자리 없이 FIN 을 썼습니다"
@@ -595,13 +565,13 @@ fn nothing_follows_a_short_header_packet() {
 fn no_packet_goes_ahead_of_one_that_did_not_fit() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();

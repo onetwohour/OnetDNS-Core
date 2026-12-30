@@ -60,7 +60,7 @@ fn tls_lists_match_the_code() {
     for (label, ids) in [
         ("TLS 1.3 cipher suites", TLS13_SUITES.to_vec()),
         ("TLS 1.3 key exchange", TLS13_GROUPS.to_vec()),
-        ("TLS 1.2 cipher suites", tls12::client_suites().to_vec()),
+        ("TLS 1.2 cipher suites", tls12::SUITES.to_vec()),
         ("TLS 1.2 key exchange", tls12::supported_groups().to_vec()),
         ("Server signatures", CLIENT_SIGNATURE_SCHEMES.to_vec()),
     ] {

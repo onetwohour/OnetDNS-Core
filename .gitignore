@@ -1,5 +1,6 @@
 /target
 /.*/
+!/.cargo/
 !/.github/
 /benchmarks/dns-recurse/blocklist-cache/
 /benchmarks/dns-cache/blocklist-cache/

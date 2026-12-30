@@ -77,11 +77,6 @@ impl H3DnsRequest {
         self.buf.truncate(self.wire_len);
         self.buf
     }
-
-    /// What it holds in data, by capacity.
-    pub(super) fn held(&self) -> usize {
-        self.buf.capacity()
-    }
 }
 
 /// What [`qpack::decode`] or [`qpack::decode_each`] said of a section. RFC 9204 makes a section

@@ -1,5 +1,6 @@
 //! Test fixtures: client and server configurations, connected pairs, and packet inspection.
 
+use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 
 use onetdns_tls::engine::{Level, Secret, SecretPair};
@@ -7,7 +8,9 @@ use onetdns_tls::msg::consts::TLS_AES_128_GCM_SHA256;
 use onetdns_tls::{ClientConfig, ServerConfig};
 use p256::pkcs8::DecodePrivateKey;
 
-use crate::conn::{Connection, QuicError, APP, HANDSHAKE, INITIAL, MAX_RETRY_TOKEN};
+use crate::cid::Cid;
+use crate::conn::spaces::{SpaceState, Spaces, APP, HANDSHAKE, INITIAL};
+use crate::conn::{Connection, QuicError, MAX_RETRY_TOKEN};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype, Header};
 use crate::params::TransportParams;
@@ -46,7 +49,30 @@ pub(super) fn client_cfg(alpn: Vec<Vec<u8>>) -> ClientConfig {
     }
 }
 
+pub(super) fn cid(id: &[u8]) -> Cid {
+    Cid::new(id).unwrap()
+}
+
+impl Index<usize> for Spaces {
+    type Output = SpaceState;
+
+    fn index(&self, space: usize) -> &SpaceState {
+        self.get(space).expect("버린 공간입니다")
+    }
+}
+
+impl IndexMut<usize> for Spaces {
+    fn index_mut(&mut self, space: usize) -> &mut SpaceState {
+        self.get_mut(space).expect("버린 공간입니다")
+    }
+}
+
 impl Connection {
+    /// The connection ID its packets go to.
+    pub(super) fn destination(&self) -> &[u8] {
+        &self.peer_cids.in_use.cid
+    }
+
     /// The next datagram in a buffer of its own.
     pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
         let mut out = Vec::new();
@@ -120,7 +146,9 @@ pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Fr
         }
         let rest = &mut opened[pos..];
         let (space, payload) = if first & 0x80 == 0 {
-            let keys = sender.spaces[APP]
+            let keys = sender
+                .spaces
+                .app
                 .send_keys
                 .as_ref()
                 .expect("1-RTT 송신 키가 없습니다");
@@ -129,7 +157,7 @@ pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Fr
                 &keys.packet,
                 sender.send_key_phase,
                 rest,
-                sender.remote_cid.len(),
+                sender.destination().len(),
                 0,
             )
             .expect("1-RTT 패킷을 풀지 못했습니다");
@@ -183,7 +211,7 @@ pub(super) fn forge_packet_with_bits(
         .send_keys
         .as_ref()
         .expect("송신 키가 없습니다");
-    let (dcid, scid) = (&sender.remote_cid[..], &sender.local_cid[..]);
+    let (dcid, scid) = (sender.destination(), &sender.local_cid[..]);
     let long = |ptype| Header::Long {
         ptype,
         dcid,
@@ -214,8 +242,8 @@ pub(super) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
 pub(super) fn client_after_longest_retry() -> (Connection, Vec<u8>) {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"ORIGDCID".to_vec(),
-        b"CLNTSCID".to_vec(),
+        b"ORIGDCID",
+        b"CLNTSCID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -245,24 +273,24 @@ pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
 pub(super) fn keyed_server() -> Connection {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     install_application_keys(&mut conn, &[7; 32]);
-    conn.remote_cid = b"CLIENTID".to_vec();
+    conn.peer_cids.in_use.cid = cid(b"CLIENTID");
     conn
 }
 
 pub(crate) fn established_doq_pair() -> (Connection, Connection) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -284,10 +312,10 @@ pub(super) fn deliver_query(client: &mut Connection, server: &mut Connection, st
 }
 
 /// 8 bytes, distinct per sequence; the peer reads short headers with the same length.
-pub(super) fn issued_cid(sequence: u64) -> Vec<u8> {
-    let mut cid = b"PEERCID".to_vec();
-    cid.push(sequence as u8);
-    cid
+pub(super) fn issued_cid(sequence: u64) -> Cid {
+    let mut id = *b"PEERCID_";
+    id[7] = sequence as u8;
+    cid(&id)
 }
 
 pub(super) fn issued_token(sequence: u64) -> [u8; 16] {
@@ -304,14 +332,16 @@ pub(super) fn new_cid(sequence: u64, retire_prior_to: u64) -> Frame {
 }
 
 pub(super) fn peer_sequences(conn: &Connection) -> Vec<u64> {
-    conn.peer_cids.iter().map(|known| known.sequence).collect()
+    let cids = &conn.peer_cids;
+    let spare = cids.spare.map(|spare| spare.sequence);
+    std::iter::once(cids.in_use.sequence).chain(spare).collect()
 }
 
-pub(super) fn preferred_address(cid: &[u8]) -> crate::params::PreferredAddress {
+pub(super) fn preferred_address(id: &[u8]) -> crate::params::PreferredAddress {
     crate::params::PreferredAddress {
         ipv4: "192.0.2.1:853".parse().unwrap(),
         ipv6: "[2001:db8::1]:853".parse().unwrap(),
-        cid: cid.to_vec(),
+        cid: cid(id),
         reset_token: [0x3c; 16],
     }
 }

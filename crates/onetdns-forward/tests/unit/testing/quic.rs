@@ -83,7 +83,7 @@ impl Server {
             },
             ..TransportParams::server_defaults()
         };
-        let conn = Connection::new_server(config, random_cid(), params);
+        let conn = Connection::new_server(config, &random_cid(), params);
         if h3 {
             Server::Doh3(Box::new(H3Connection::new(conn)))
         } else {
@@ -94,7 +94,7 @@ impl Server {
     fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
         match self {
             Server::Doq(conn) => conn.recv_datagram(datagram),
-            Server::Doh3(h3c) => h3c.recv_datagram(datagram, usize::MAX),
+            Server::Doh3(h3c) => h3c.conn_mut().recv_datagram(datagram),
         }
     }
 
@@ -108,7 +108,7 @@ impl Server {
     fn take_queries(&mut self) -> Vec<(u64, Vec<u8>)> {
         match self {
             Server::Doq(conn) => std::iter::from_fn(|| conn.next_stream_request()).collect(),
-            Server::Doh3(h3c) => std::iter::from_fn(|| h3c.next_request())
+            Server::Doh3(h3c) => std::iter::from_fn(|| h3c.next_request(usize::MAX).unwrap())
                 .map(|request| (request.stream_id, request.into_wire()))
                 .collect(),
         }

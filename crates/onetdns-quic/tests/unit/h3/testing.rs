@@ -75,14 +75,9 @@ pub(super) fn h3_pair_with_server_tp(
         session,
         ..Default::default()
     };
-    let server = H3Connection::new(Connection::new_server(
-        Arc::new(scfg),
-        b"SRV0".to_vec(),
-        server_tp,
-    ));
-    let client = H3Client::new(
-        Connection::new_client(ccfg, b"DCID0000".to_vec(), b"CLI0".to_vec(), h3_params()).unwrap(),
-    );
+    let server = H3Connection::new(Connection::new_server(Arc::new(scfg), b"SRV0", server_tp));
+    let client =
+        H3Client::new(Connection::new_client(ccfg, b"DCID0000", b"CLI0", h3_params()).unwrap());
     (client, server)
 }
 
@@ -90,11 +85,14 @@ pub(super) fn h3_pair() -> (H3Client, H3Connection) {
     h3_pair_with(None, None)
 }
 
-pub(super) fn pump_h3(client: &mut H3Client, server: &mut H3Connection) {
+/// Relays datagrams until neither side sends one, and returns the requests the server took.
+pub(super) fn pump_h3(client: &mut H3Client, server: &mut H3Connection) -> Vec<(u64, Vec<u8>)> {
+    let mut requests = Vec::new();
     for _ in 0..30 {
         let mut moved = false;
         while let Some(dg) = client.take_datagram() {
             server.recv_copy(&dg).unwrap();
+            requests.extend(server.take_requests());
             moved = true;
         }
         while let Some(dg) = server.take_datagram() {
@@ -105,6 +103,7 @@ pub(super) fn pump_h3(client: &mut H3Client, server: &mut H3Connection) {
             break;
         }
     }
+    requests
 }
 
 pub(super) fn request_without_path() -> Vec<u8> {

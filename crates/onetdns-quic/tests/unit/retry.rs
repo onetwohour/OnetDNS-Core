@@ -30,7 +30,7 @@ fn token_binds_ip_cid_time_and_authentication() {
     let token = key.issue(ip, b"original", b"retrycid", 100);
     assert_eq!(
         key.validate(&token, ip, b"retrycid", 100),
-        Some(b"original".to_vec())
+        Cid::new(b"original")
     );
     assert!(key
         .validate(&token, "192.0.2.11".parse().unwrap(), b"retrycid", 100)

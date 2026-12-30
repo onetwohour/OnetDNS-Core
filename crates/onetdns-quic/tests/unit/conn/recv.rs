@@ -2,9 +2,8 @@ use super::*;
 use crate::conn::limits::MIN_INITIAL_DATAGRAM;
 use crate::conn::testing::{
     client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet,
-    forge_packet_with_bits, new_cid, peer_sequences, pump, server_cfg,
+    forge_packet_with_bits, keyed_server, new_cid, peer_sequences, pump, server_cfg,
 };
-use crate::conn::SpaceState;
 use crate::frame;
 use crate::params::TransportParams;
 use crate::protect::Suite;
@@ -32,13 +31,13 @@ impl Connection {
 fn client_discards_a_server_initial_that_carries_a_token() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -49,7 +48,7 @@ fn client_discards_a_server_initial_that_carries_a_token() {
     ping.resize(MIN_INITIAL_DATAGRAM, 0);
     let keys = server.spaces[INITIAL].send_keys.as_ref().unwrap();
     let initial = |token: &[u8]| {
-        let (dcid, scid) = (&server.remote_cid, &server.local_cid);
+        let (dcid, scid) = (&server.peer_cids.in_use.cid, &server.local_cid);
         protect_long(keys, ptype::INITIAL, dcid, scid, token, 0, 4, &ping)
     };
 
@@ -64,6 +63,52 @@ fn client_discards_a_server_initial_that_carries_a_token() {
         Some(0),
         "대조군이 무효입니다. 토큰 없는 서버 Initial 도 받아들이지 않습니다"
     );
+}
+
+#[test]
+fn a_packet_that_comes_twice_is_taken_once() {
+    let (mut client, mut server) = established_doq_pair();
+    let ping = forge_packet(&mut client, APP, &encode_frames(&[Frame::Ping]));
+    server.recv_copy(&ping).unwrap();
+    assert!(
+        server.take_datagram().is_some(),
+        "대조군이 무효입니다. PING 을 확인하지 않았습니다"
+    );
+    server.recv_copy(&ping).unwrap();
+    assert!(
+        server.take_datagram().is_none(),
+        "같은 패킷을 다시 받아들였습니다"
+    );
+}
+
+#[test]
+fn padding_alone_draws_no_acknowledgment() {
+    let (mut client, mut server) = established_doq_pair();
+    let padding = forge_packet(&mut client, APP, &[0; 8]);
+    server.recv_copy(&padding).unwrap();
+    assert!(server.take_datagram().is_none());
+}
+
+#[test]
+/// Packets come out of order, so a smaller limit is an older one.
+fn limits_the_peer_sends_only_rise() {
+    let mut conn = keyed_server();
+    conn.send_stream(1, b"answer", true).unwrap();
+    for (pn, max) in [(1, 6), (2, 3)] {
+        let limits = encode_frames(&[
+            Frame::MaxData(max),
+            Frame::MaxStreamData { id: 1, max },
+            Frame::MaxStreams { uni: false, max },
+            Frame::MaxStreams { uni: true, max },
+        ]);
+        conn.process_packet(APP, pn, &limits).unwrap();
+        assert_eq!(conn.peer_max_data, 6);
+        assert_eq!(conn.send_streams.peer_max(1), 6);
+        assert_eq!(
+            (conn.peer_max_streams_bidi, conn.peer_max_streams_uni),
+            (6, 6)
+        );
+    }
 }
 
 #[test]
@@ -85,13 +130,13 @@ fn good_packets_count_no_failed_authentication() {
 fn server_ignores_one_rtt_before_handshake_completes() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -144,10 +189,90 @@ fn server_ignores_one_rtt_before_handshake_completes() {
 }
 
 #[test]
+fn a_packet_carries_only_the_frames_rfc_9000_allows_in_its_kind() {
+    use PacketKind::{Handshake, Initial, OneRtt, ZeroRtt};
+    let close = |frame_type| Frame::ConnectionClose {
+        error_code: 0,
+        frame_type,
+        reason: Vec::new(),
+    };
+    let table = [
+        (Frame::Padding(1), "IH01"),
+        (Frame::Ping, "IH01"),
+        (
+            Frame::Ack {
+                largest: 0,
+                delay: 0,
+                first_range: 0,
+                ranges: Vec::new(),
+            },
+            "IH_1",
+        ),
+        (
+            Frame::Crypto {
+                offset: 0,
+                data: Vec::new(),
+            },
+            "IH_1",
+        ),
+        (
+            Frame::Stream {
+                id: 0,
+                offset: 0,
+                fin: true,
+                data: Vec::new(),
+            },
+            "__01",
+        ),
+        (
+            Frame::ResetStream {
+                id: 0,
+                error_code: 0,
+                final_size: 0,
+            },
+            "__01",
+        ),
+        (
+            Frame::StopSending {
+                id: 0,
+                error_code: 0,
+            },
+            "__01",
+        ),
+        (Frame::MaxData(1), "__01"),
+        (Frame::MaxStreamData { id: 0, max: 1 }, "__01"),
+        (Frame::MaxStreams { uni: true, max: 1 }, "__01"),
+        (Frame::StreamDataBlocked { id: 0, limit: 0 }, "__01"),
+        (Frame::Other(frame::ftype::DATA_BLOCKED), "__01"),
+        (Frame::RetireConnectionId(0), "__01"),
+        (Frame::PathChallenge([0; 8]), "__01"),
+        (Frame::PathResponse([0; 8]), "___1"),
+        (Frame::Other(frame::ftype::NEW_TOKEN), "___1"),
+        (Frame::HandshakeDone, "___1"),
+        (close(Some(0)), "IH01"),
+        (close(None), "__01"),
+    ];
+    for (frame, kinds) in table {
+        for (kind, letter) in [
+            (Initial, 'I'),
+            (Handshake, 'H'),
+            (ZeroRtt, '0'),
+            (OneRtt, '1'),
+        ] {
+            assert_eq!(
+                kind.may_carry(&frame),
+                kinds.contains(letter),
+                "{frame:?}, {kind:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn zero_rtt_rejects_ack_and_crypto_frames() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut ack = Vec::new();
@@ -184,7 +309,7 @@ fn zero_rtt_rejects_ack_and_crypto_frames() {
 fn frame_encryption_level_and_sender_are_enforced() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut stream = Vec::new();
@@ -227,7 +352,7 @@ fn frame_encryption_level_and_sender_are_enforced() {
 fn packets_received_before_ack_keys_exist_keep_nothing_each() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut ping = Vec::new();
@@ -247,13 +372,13 @@ fn packets_received_before_ack_keys_exist_keep_nothing_each() {
 fn replayed_protected_packet_delivers_stream_only_once() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -273,31 +398,20 @@ fn replayed_protected_packet_delivers_stream_only_once() {
 }
 
 #[test]
-fn packet_number_window_accepts_reordering_once_and_drops_stale_packets() {
-    let mut space = SpaceState::default();
-    assert!(space.accept_packet_number(10));
-    assert!(space.accept_packet_number(8));
-    assert!(!space.accept_packet_number(8));
-    assert!(space.accept_packet_number(200));
-    assert!(space.accept_packet_number(199));
-    assert!(!space.accept_packet_number(10));
-}
-
-#[test]
 /// Without an acknowledgment the server never gets that packet acknowledged: its PTO keeps
 /// doubling, and a response lost later goes unnoticed.
 fn handshake_done_alone_is_acknowledged() {
     let (mut client, mut server) = established_doq_pair();
     server.out_frames_app.push(Frame::HandshakeDone);
     let datagram = server.take_datagram().expect("HANDSHAKE_DONE 데이터그램");
-    assert_eq!(server.spaces[APP].sent.len(), 1);
+    assert_eq!(server.spaces.app.sent.len(), 1);
 
     client.recv_copy(&datagram).unwrap();
     let ack = client
         .take_datagram()
         .expect("HANDSHAKE_DONE 을 받고도 확인을 보내지 않았습니다");
     server.recv_copy(&ack).unwrap();
-    assert!(server.spaces[APP].sent.is_empty());
+    assert!(server.spaces.app.sent.is_empty());
 }
 
 #[test]
@@ -311,13 +425,13 @@ fn authenticated_packet_with_reserved_bits_closes_the_connection() {
 
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -334,7 +448,7 @@ fn reserved_bits_of_an_unauthenticated_packet_are_ignored() {
     let mut datagram = forge_packet(&mut client, APP, &encode_frames(&[Frame::Ping]));
     datagram[0] ^= 0x10;
     assert_eq!(server.recv_copy(&datagram), Ok(()));
-    assert!(!server.closed, "위조한 패킷으로 연결이 닫혔습니다");
+    assert!(!server.is_closed(), "위조한 패킷으로 연결이 닫혔습니다");
 }
 
 #[test]
@@ -384,13 +498,13 @@ fn ping_initial(sender: &Connection, dcid: &[u8], scid: &[u8], pn: u64) -> Vec<u
 fn later_initial_with_another_source_id_is_discarded() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -404,17 +518,18 @@ fn later_initial_with_another_source_id_is_discarded() {
         server.spaces[INITIAL].largest_recv, largest,
         "다른 출발지 식별자로 온 Initial 을 처리했습니다"
     );
-    assert_eq!(server.remote_cid, b"CLIENTID");
+    assert_eq!(server.destination(), b"CLIENTID");
 
     client
         .recv_copy(&ping_initial(&server, b"CLIENTID", b"SERVERID", 10))
         .unwrap();
-    assert_eq!(client.remote_cid, b"SERVERID");
+    assert_eq!(client.destination(), b"SERVERID");
     client
         .recv_copy(&ping_initial(&server, b"CLIENTID", b"OTHERSID", 11))
         .unwrap();
     assert_eq!(
-        client.remote_cid, b"SERVERID",
+        client.destination(),
+        b"SERVERID",
         "두 번째 서버 Initial 이 목적지를 바꿨습니다"
     );
     assert_eq!(client.spaces[INITIAL].largest_recv, Some(10));
@@ -422,10 +537,11 @@ fn later_initial_with_another_source_id_is_discarded() {
     let retry = build_retry(b"INITDCID", b"CLIENTID", b"NEWSCID1", b"token");
     client.recv_copy(&retry).unwrap();
     assert_eq!(
-        client.remote_cid, b"SERVERID",
+        client.destination(),
+        b"SERVERID",
         "서버 Initial 을 처리한 뒤의 Retry 를 받아들였습니다"
     );
-    assert!(client.retry_scid.is_none());
+    assert!(client.opening.as_ref().unwrap().retry_scid.is_none());
 }
 
 #[test]
@@ -452,7 +568,7 @@ fn zero_rtt_carries_connection_id_and_path_challenge_frames() {
     );
     let handshake = encode_frames(&[new_cid(2, 0)]);
     assert_eq!(
-        server.process_packet_kind(HANDSHAKE, 0, &handshake, PacketKind::Handshake),
+        keyed_server().process_packet_kind(HANDSHAKE, 0, &handshake, PacketKind::Handshake),
         Err(QuicError::Frame)
     );
 }

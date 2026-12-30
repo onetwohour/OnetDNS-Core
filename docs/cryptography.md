@@ -4,7 +4,7 @@ This page lists the algorithms OnetDNS uses for each protocol and for the secret
 
 ## TLS
 
-DoT, DoH, DoH3, DoQ, the HTTPS dashboard ([`control_listen_https`](reference/administration.md#control_listen_https)) and connections to encrypted upstream servers share one TLS implementation. Lists are in order of preference.
+DoT, DoH, DoH3, DoQ, the HTTPS dashboard ([`control_listen_https`](reference/administration.md#control_listen_https)) and connections to encrypted upstream servers share one TLS implementation. Lists are in order of preference. On a CPU without AES instructions the ChaCha20-Poly1305 suites come before those with AES-128-GCM.
 
 | Item | Supported |
 | --- | --- |

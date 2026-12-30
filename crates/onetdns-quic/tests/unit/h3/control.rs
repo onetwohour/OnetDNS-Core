@@ -9,7 +9,7 @@ fn closed_unknown_uni_streams_do_not_exhaust_connection_state() {
 
     for id in (0..64).map(|n| (n << 2) | 2) {
         assert_eq!(control.on_uni(id, &stream_type, true), Ok(()));
-        assert!(control.uni_in.is_empty());
+        assert!(control.others.is_empty());
     }
 }
 
@@ -23,7 +23,7 @@ fn closing_critical_uni_stream_is_rejected() {
             control.on_uni(2, &data, true),
             Err(H3Error::ClosedCriticalStream)
         );
-        assert!(control.uni_in.is_empty());
+        assert!(control.others.is_empty());
     }
 }
 
@@ -34,12 +34,12 @@ fn resetting_critical_uni_stream_is_rejected() {
         let mut data = Vec::new();
         varint::write(&mut data, stream_type);
         assert_eq!(control.on_uni(2, &data, false), Ok(()));
-        assert_eq!(control.on_reset(2), Err(H3Error::ClosedCriticalStream));
-        assert!(control.uni_in.is_empty());
+        assert_eq!(control.on_end(2), Err(H3Error::ClosedCriticalStream));
+        assert!(control.others.is_empty());
     }
 
     let mut control = Control::new(Role::Server);
-    assert_eq!(control.on_reset(2), Ok(()));
+    assert_eq!(control.on_end(2), Ok(()));
 }
 
 #[test]
@@ -56,6 +56,45 @@ fn duplicate_critical_uni_stream_is_rejected() {
             Err(H3Error::StreamCreation)
         );
     }
+}
+
+#[test]
+fn a_stream_type_is_read_once_however_it_is_cut() {
+    // Each value is written in eight bytes, and a type the data repeats would be read as a second
+    // stream of its kind.
+    let long = |stype: u64| (stype | 0xc0 << 56).to_be_bytes();
+    for (stype, known) in [
+        (UNI_CONTROL, true),
+        (UNI_QPACK_ENCODER, true),
+        (UNI_QPACK_DECODER, true),
+        (0x21, false),
+    ] {
+        let mut control = Control::new(Role::Server);
+        let (last, start) = long(stype)
+            .split_last()
+            .map(|(l, s)| (*l, s.to_vec()))
+            .unwrap();
+        for byte in start {
+            assert_eq!(control.on_uni(2, &[byte], false), Ok(()));
+            assert_eq!(control.others.len(), 1);
+        }
+        assert_eq!(control.on_uni(2, &[last], false), Ok(()));
+        assert_eq!(control.others.is_empty(), known, "종류 {stype:#x}");
+        assert_eq!(control.is_critical(2), known, "종류 {stype:#x}");
+    }
+}
+
+#[test]
+fn data_of_an_unknown_stream_is_not_read_as_another_type() {
+    let mut control = Control::new(Role::Server);
+    for data in [&[0x21, 0x01][..], &[0x01], &[0x00, 0x00]] {
+        assert_eq!(control.on_uni(2, data, false), Ok(()));
+    }
+    assert_eq!(
+        control.on_uni(6, &control_bytes(FRAME_SETTINGS, &[]), false),
+        Ok(())
+    );
+    assert_eq!(control.on_end(2), Ok(()));
 }
 
 const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
@@ -402,7 +441,7 @@ fn open_uni_streams_hold_no_more_than_counted() {
             assert_eq!(control.on_uni(id, &data, false), Ok(()));
         }
     });
-    assert_eq!(control.uni_in.len() as u64, PEER_UNI_STREAMS);
+    assert_eq!(control.others.len() as u64, PEER_UNI_STREAMS);
     let grown = control.retained_payload_bytes() - before;
     assert!(
         kept <= grown,

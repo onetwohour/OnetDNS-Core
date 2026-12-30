@@ -30,6 +30,11 @@ edition = "2021"
 rust-version = "1.88"
 license = "GPL-3.0-only"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(aes_armv8)", "cfg(polyval_armv8)", "cfg(poly1305_force_soft)",
+] }
+
 [workspace.lints.clippy]
 type_complexity = "allow"             # 콜백 구조체(Controls)·프로토콜 상태 맵
 should_implement_trait = "allow"      # Name::from_str / Der::next 등 의도적 고유 메서드
@@ -71,7 +76,8 @@ sha2 = { version = "0.10", features = ["oid"] }
 sha1 = { version = "0.10", features = ["oid"] }
 hkdf = "0.12"
 hmac = "0.12"
-aes-gcm = "0.10"
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pem"] }
 p384 = { version = "0.14", features = ["ecdsa", "ecdh"] }
 zeroize = "1"

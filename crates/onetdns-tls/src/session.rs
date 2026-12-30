@@ -4,6 +4,9 @@
 //! Tickets are encrypted and authenticated; otherwise a client could make up resumption state and
 //! this side would trust it.
 
+use zeroize::Zeroizing;
+
+use crate::aead::{aead_open, aead_seal, Aead};
 use crate::sys::fill_random;
 
 /// Seven days, the most TLS 1.3 allows.
@@ -263,6 +266,8 @@ impl ResumptionState {
     }
 }
 
+const TICKET_AAD: &[u8] = b"onetdns-ticket-v1";
+
 pub struct Ticketer {
     key: [u8; 32],
 }
@@ -286,53 +291,23 @@ impl Ticketer {
 
     /// Opens every ticket sealed with it and forges new ones, so it goes only to a process taking
     /// over this one's listeners. Never store it.
-    pub fn key(&self) -> zeroize::Zeroizing<[u8; 32]> {
-        zeroize::Zeroizing::new(self.key)
+    pub fn key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.key)
     }
 
     pub fn seal(&self, state: &ResumptionState) -> Option<Vec<u8>> {
-        use aes_gcm::aead::{Aead, KeyInit, Payload};
-        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&self.key)
-            .expect("Session encryption key must be 32 bytes");
+        let state = Zeroizing::new(state.serialize()?);
         let mut nonce = [0u8; 12];
         fill_random(&mut nonce);
-        let mut plaintext = state.serialize()?;
-        let encrypted = cipher.encrypt(
-            (&nonce).into(),
-            Payload {
-                msg: &plaintext,
-                aad: b"onetdns-ticket-v1",
-            },
-        );
-        use zeroize::Zeroize;
-        plaintext.zeroize();
-        let ct = encrypted.ok()?;
-        let mut out = nonce.to_vec();
-        out.extend_from_slice(&ct);
-        Some(out)
+        let sealed = aead_seal(Aead::Aes256Gcm, &self.key, &nonce, TICKET_AAD, &state);
+        Some([&nonce[..], &sealed].concat())
     }
 
     /// None when authentication fails; tickets from another server or tampered ones stop here.
     pub fn open(&self, ticket: &[u8]) -> Option<ResumptionState> {
-        use aes_gcm::aead::{Aead, KeyInit, Payload};
-        if ticket.len() < 12 + 16 {
-            return None;
-        }
-        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&self.key).ok()?;
-        let nonce: [u8; 12] = ticket[..12].try_into().ok()?;
-        let mut pt = cipher
-            .decrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: &ticket[12..],
-                    aad: b"onetdns-ticket-v1",
-                },
-            )
-            .ok()?;
-        let state = ResumptionState::deserialize(&pt);
-        use zeroize::Zeroize;
-        pt.zeroize();
-        state
+        let (nonce, sealed) = ticket.split_first_chunk()?;
+        let state = aead_open(Aead::Aes256Gcm, &self.key, nonce, TICKET_AAD, sealed).ok()?;
+        ResumptionState::deserialize(&Zeroizing::new(state))
     }
 }
 

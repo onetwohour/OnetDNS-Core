@@ -67,8 +67,8 @@ fn master_and_keyblock_symmetry() {
 fn chacha20_record_follows_rfc7905() {
     let key = vec![0x5au8; 32];
     let iv: Vec<u8> = (0u8..12).collect();
-    let mut enc = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, key.clone(), iv.clone()).unwrap();
-    let mut dec = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, key.clone(), iv.clone()).unwrap();
+    let mut enc = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, &key, &iv).unwrap();
+    let mut dec = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, &key, &iv).unwrap();
 
     let first = enc.seal(ContentType::Handshake, b"finished").unwrap();
     let second = enc.seal(ContentType::ApplicationData, b"query").unwrap();
@@ -98,7 +98,7 @@ fn chacha20_record_follows_rfc7905() {
 fn aes_gcm_record_carries_its_explicit_nonce() {
     let key = vec![0x33u8; 16];
     let salt = vec![0xAB, 0xCD, 0xEF, 0x12];
-    let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.clone(), salt.clone()).unwrap();
+    let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, &key, &salt).unwrap();
     for seq in 0..2u64 {
         let record = enc.seal(ContentType::Handshake, b"dns").unwrap();
         assert_eq!(record[0], ContentType::Handshake.0);
@@ -120,7 +120,7 @@ fn aes_gcm_record_is_opened_with_the_nonce_it_carries() {
     let aad = Tls12RecordCrypto::aad(0, ContentType::ApplicationData, 3);
     let sealed = library_seal(Aead::Aes128Gcm, &key, &nonce, &aad, b"dns");
     let fragment = [&explicit[..], &sealed].concat();
-    let mut dec = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.to_vec(), salt.to_vec()).unwrap();
+    let mut dec = Tls12RecordCrypto::new(Aead::Aes128Gcm, &key, &salt).unwrap();
     assert_eq!(
         dec.unseal(&record(ContentType::ApplicationData, &fragment)),
         Ok(b"dns".to_vec())
@@ -129,9 +129,9 @@ fn aes_gcm_record_is_opened_with_the_nonce_it_carries() {
 
 #[test]
 fn record_crypto_rejects_wrong_key_or_iv_length() {
-    assert!(Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0; 32], vec![0; 4]).is_err());
-    assert!(Tls12RecordCrypto::new(Aead::Aes128Gcm, vec![0; 16], vec![0; 12]).is_err());
-    assert!(Tls12RecordCrypto::new(Aead::Aes128Gcm, vec![0; 32], vec![0; 4]).is_err());
+    assert!(Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, &[0; 32], &[0; 4]).is_err());
+    assert!(Tls12RecordCrypto::new(Aead::Aes128Gcm, &[0; 16], &[0; 12]).is_err());
+    assert!(Tls12RecordCrypto::new(Aead::Aes128Gcm, &[0; 32], &[0; 4]).is_err());
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn oversized_ciphertext_is_record_overflow() {
         (Aead::Aes128Gcm, vec![0x11; 16], vec![0; 4], 8),
         (Aead::ChaCha20Poly1305, vec![0x11; 32], vec![0; 12], 0),
     ] {
-        let mut dec = Tls12RecordCrypto::new(aead, key, iv).unwrap();
+        let mut dec = Tls12RecordCrypto::new(aead, &key, &iv).unwrap();
         let fragment = vec![0; explicit + crate::record::MAX_FRAGMENT + 1 + 16];
         let record = record(ContentType::ApplicationData, &fragment);
         assert_eq!(dec.unseal(&record), Err(TlsError::RecordOverflow));
@@ -152,8 +152,8 @@ fn oversized_ciphertext_is_record_overflow() {
 fn record_crypto_roundtrip() {
     let key = vec![0x33u8; 16];
     let salt = vec![0xAB, 0xCD, 0xEF, 0x12];
-    let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.clone(), salt.clone()).unwrap();
-    let mut dec = Tls12RecordCrypto::new(Aead::Aes128Gcm, key, salt).unwrap();
+    let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, &key, &salt).unwrap();
+    let mut dec = Tls12RecordCrypto::new(Aead::Aes128Gcm, &key, &salt).unwrap();
 
     let data = [0x5a; MAX_FRAGMENT];
     let mut seal = || enc.seal(ContentType::ApplicationData, &data).unwrap();
@@ -170,8 +170,8 @@ fn record_crypto_roundtrip() {
 fn record_crypto_tamper_and_reorder_rejected() {
     let key = vec![0x44u8; 32];
     let salt = vec![0u8; 4];
-    let mut enc = Tls12RecordCrypto::new(Aead::Aes256Gcm, key.clone(), salt.clone()).unwrap();
-    let mut dec = Tls12RecordCrypto::new(Aead::Aes256Gcm, key, salt).unwrap();
+    let mut enc = Tls12RecordCrypto::new(Aead::Aes256Gcm, &key, &salt).unwrap();
+    let mut dec = Tls12RecordCrypto::new(Aead::Aes256Gcm, &key, &salt).unwrap();
     let mut tampered = enc.seal(ContentType::ApplicationData, b"secret").unwrap();
     tampered[HEADER_LEN + 10] ^= 0xFF;
     assert!(dec.unseal(&tampered).is_err());
@@ -183,7 +183,7 @@ fn record_crypto_tamper_and_reorder_rejected() {
 #[test]
 fn seq_exhaustion_fails_closed() {
     let key = vec![0x33u8; 32];
-    let mut enc = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, key, vec![0xAB; 12]).unwrap();
+    let mut enc = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, &key, &[0xAB; 12]).unwrap();
     enc.seq = u64::MAX;
     assert_eq!(
         enc.seal(ContentType::ApplicationData, b"x"),
@@ -197,7 +197,7 @@ fn aes_gcm_key_usage_limit_fails_closed() {
         (Aead::Aes128Gcm, vec![0x11; 16]),
         (Aead::Aes256Gcm, vec![0x22; 32]),
     ] {
-        let mut enc = Tls12RecordCrypto::new(aead, key, vec![0; 4]).unwrap();
+        let mut enc = Tls12RecordCrypto::new(aead, &key, &[0; 4]).unwrap();
         enc.seq = 1 << 24;
         assert_eq!(
             enc.seal(ContentType::ApplicationData, b"x"),
@@ -209,7 +209,7 @@ fn aes_gcm_key_usage_limit_fails_closed() {
 #[test]
 /// A local fault, not the peer's.
 fn oversized_plaintext_is_rejected_before_encryption() {
-    let mut crypto = Tls12RecordCrypto::new(Aead::Aes128Gcm, vec![0x11; 16], vec![0; 4]).unwrap();
+    let mut crypto = Tls12RecordCrypto::new(Aead::Aes128Gcm, &[0x11; 16], &[0; 4]).unwrap();
     assert_eq!(
         crypto.seal(
             ContentType::ApplicationData,

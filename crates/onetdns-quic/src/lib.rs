@@ -1,6 +1,7 @@
 //! QUIC and HTTP/3, sans-IO: datagrams go in, the state advances, and datagrams to send come out.
 //! The caller does the I/O.
 
+mod cid;
 /// Connection state machine.
 pub mod conn;
 pub mod doq;
@@ -18,6 +19,7 @@ pub mod varint;
 #[path = "../tests/unit/testing.rs"]
 mod testing;
 
+pub use cid::Cid;
 pub use conn::{
     ClosePeriod, Connection, PeerClose, QuicDiagnostic, QuicError, Role, MAX_RECV_UDP_PAYLOAD,
     MIN_INITIAL_DATAGRAM,

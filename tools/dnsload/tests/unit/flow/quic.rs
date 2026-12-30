@@ -44,11 +44,11 @@ impl Server for H3Connection {
     }
 
     fn arrive(&mut self, datagram: &mut [u8]) {
-        self.recv_datagram(datagram, usize::MAX).unwrap();
+        self.conn_mut().recv_datagram(datagram).unwrap();
     }
 
     fn query(&mut self) -> Option<(u64, Vec<u8>)> {
-        let request = self.next_request()?;
+        let request = self.next_request(usize::MAX).unwrap()?;
         assert_eq!(request.path(), PATH.as_bytes());
         Some((request.stream_id, request.into_wire()))
     }
@@ -86,7 +86,7 @@ fn serve<S: Server>(socket: &UdpSocket, streams: u64, alpn: &[u8], stop: &Atomic
                 initial_max_streams_uni: streams,
                 ..TransportParams::server_defaults()
             };
-            let conn = Connection::new_server(config.clone(), random_cid(), params);
+            let conn = Connection::new_server(config.clone(), &random_cid(), params);
             (S::new(conn), Seen::default())
         });
         server.arrive(&mut buffer[..len]);

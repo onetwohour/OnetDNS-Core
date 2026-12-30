@@ -2,12 +2,13 @@ use onetdns_core::test_alloc;
 use onetdns_http2::server::MAX_DNS_MESSAGE;
 
 use super::*;
+use crate::conn::limits::StreamWindows;
 use crate::conn::queue::{OutFrame, StreamRange};
 use crate::conn::recovery::is_retransmittable;
+use crate::conn::spaces::APP;
 use crate::conn::testing::{
     client_cfg, established_doq_pair, forge_packet, keyed_server, pump, server_cfg,
 };
-use crate::conn::APP;
 use crate::doq::{DoqClient, DoqResponse, MAX_STREAM_BYTES};
 use crate::frame;
 use crate::h3::H3Client;
@@ -34,7 +35,8 @@ impl Connection {
 
 /// The ranges of the stream's data the packets awaiting acknowledgment carry, in order.
 fn sent_ranges(conn: &Connection, stream: u64) -> Vec<StreamRange> {
-    conn.spaces[APP]
+    conn.spaces
+        .app
         .sent
         .kept()
         .filter_map(|frame| match frame {
@@ -54,7 +56,7 @@ fn sent_stream_data(conn: &Connection, stream: u64) -> Vec<u8> {
 }
 
 fn sent_frames(conn: &Connection) -> Vec<&OutFrame> {
-    conn.spaces[APP].sent.kept().collect()
+    conn.spaces.app.sent.kept().collect()
 }
 
 #[test]
@@ -98,7 +100,7 @@ fn doq_messages_keep_no_more_than_their_length() {
     for pieces in [[(0, last), (last, whole)], [(1000, whole), (0, 1000)]] {
         let mut conn = Connection::new_server(
             server_cfg(vec![b"doq".to_vec()]),
-            b"SERVERID".to_vec(),
+            b"SERVERID",
             TransportParams::server_defaults(),
         );
         for (start, end) in pieces {
@@ -126,13 +128,13 @@ fn doq_messages_keep_no_more_than_their_length() {
 fn established_with_client_defaults() -> (Connection, Connection) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::client_defaults(),
     )
     .unwrap();
@@ -195,7 +197,7 @@ fn a_doq_client_lets_in_no_more_than_an_answer_per_query() {
 fn an_h3_client_keeps_room_for_every_response() {
     fn assert_room(client: &H3Client, requests: u64) {
         let conn = client.conn();
-        let room = conn.local_max_data - conn.recv_total_highest;
+        let room = conn.recv_window.limit - conn.recv_window.received;
         assert!(
             room >= requests * MAX_DNS_MESSAGE as u64 / 2,
             "요청 {requests}개를 기다리는데 창이 {room} 바이트입니다"
@@ -311,7 +313,7 @@ fn local_stream_and_flow_limits_are_non_destructive_backpressure() {
     let mut conn = keyed_server();
     let mut peer_tp = TransportParams::server_defaults();
     peer_tp.initial_max_stream_data_bidi_remote = 1024;
-    conn.peer_tp = Some(peer_tp);
+    conn.peer_stream_windows = StreamWindows::of(&peer_tp);
 
     assert_eq!(conn.open_uni_stream(), Ok(3));
     assert_eq!(conn.send_stream(1, b"response", true), Ok(()));
@@ -362,6 +364,24 @@ fn credit_in_small_steps_finishes_one_answer_before_the_next() {
     assert_eq!(conn.send_total, 12);
     assert_eq!(sent_stream_data(&conn, 1), b"abcdef");
     assert_eq!(sent_stream_data(&conn, 5), b"uvwxyz");
+}
+
+#[test]
+fn without_connection_credit_only_an_end_without_data_starts_a_packet() {
+    let mut conn = keyed_server();
+    conn.peer_max_streams_bidi = 2;
+    conn.send_stream(1, b"answer", true).unwrap();
+    let mut out = Vec::new();
+    assert!(!conn.next_datagram(&mut out));
+    assert_eq!(
+        out.capacity(),
+        0,
+        "보낼 수 없는 데이터로 패킷을 시작했습니다"
+    );
+
+    conn.send_streams.clear();
+    conn.send_stream(5, b"", true).unwrap();
+    assert!(conn.next_datagram(&mut out));
 }
 
 #[test]
@@ -470,7 +490,7 @@ fn stop_sending_resets_at_the_framed_size_and_drops_the_rest() {
 fn empty_sends_are_counted() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let before = conn.retained_payload_bytes();
@@ -499,13 +519,13 @@ fn empty_sends_are_counted() {
 fn loopback_doq_query_response() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -543,15 +563,12 @@ fn request_credit_is_never_sent_alone() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
     server_tp.initial_max_data = window;
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        server_tp,
-    );
+    let mut server =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", server_tp);
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -626,15 +643,12 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
     server_tp.initial_max_data = 32;
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        server_tp,
-    );
+    let mut server =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", server_tp);
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -656,8 +670,8 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
     }
 
     assert_eq!(server.local_max_streams_bidi, 3);
-    assert!(server.local_max_data > 32);
-    assert_eq!(server.recv_buffered, 0);
+    assert!(server.recv_window.limit > 32);
+    assert_eq!(server.recv_window.untaken, 0);
 }
 
 #[test]
@@ -666,15 +680,12 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
 fn a_stream_returns_to_the_peer_only_with_its_answer() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        server_tp,
-    );
+    let mut server =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", server_tp);
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -717,7 +728,7 @@ fn a_stream_returns_to_the_peer_only_with_its_answer() {
 fn stop_sending_after_the_answer_returns_no_second_stream() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     conn.on_stream(0, 0, true, b"\x00\x05query".to_vec())
@@ -755,7 +766,7 @@ fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
     server.take_stream_requests();
     server.send_stream(0, b"queued", false).unwrap();
     while server.take_datagram().is_some() {}
-    let space = &mut server.spaces[APP];
+    let space = &mut server.spaces.app;
     let mut lost = Vec::new();
     space
         .sent
@@ -789,14 +800,14 @@ fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
         }
         .into()
     ));
-    assert!(server.spaces[APP].rtx.is_empty());
+    assert!(server.spaces.app.rtx.is_empty());
 }
 
 #[test]
 fn stop_sending_before_response_prevents_late_stream_send() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     conn.on_stream(0, 0, false, b"request".to_vec()).unwrap();
@@ -825,7 +836,7 @@ fn stop_sending_before_response_prevents_late_stream_send() {
 fn stop_sending_skips_streams_that_already_ended() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     conn.read_streams_as_they_arrive();
@@ -919,13 +930,13 @@ fn an_abandoned_request_never_goes_out() {
 fn a_request_abandoned_before_the_limits_arrive_is_ended_with_them() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -943,7 +954,7 @@ fn a_request_abandoned_before_the_limits_arrive_is_ended_with_them() {
 fn send_side_frames_follow_stream_direction_and_limits() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     assert_eq!(conn.on_stop_sending(0, 7), Ok(()));
@@ -971,11 +982,59 @@ fn send_side_frames_follow_stream_direction_and_limits() {
 }
 
 #[test]
+/// RFC 9000 fixes the final size of a stream once it is known, and lets it be no less than what has
+/// come.
+fn the_final_size_of_a_stream_never_changes() {
+    type Step = fn(&mut Connection) -> Result<(), QuicError>;
+    let ends_at_ten: Step = |conn| conn.on_stream(0, 6, true, vec![0; 4]);
+    let sends_ten: Step = |conn| conn.on_stream(0, 0, false, vec![0; 10]);
+    let cases: [(&str, Step, Step); 6] = [
+        ("끝 너머의 데이터", ends_at_ten, |conn| {
+            conn.on_stream(0, 6, false, vec![0; 5])
+        }),
+        ("앞당긴 끝", ends_at_ten, |conn| {
+            conn.on_stream(0, 4, true, vec![0; 4])
+        }),
+        ("온 데이터보다 앞선 끝", sends_ten, |conn| {
+            conn.on_stream(0, 4, true, vec![0; 4])
+        }),
+        ("끝 너머에서 리셋", ends_at_ten, |conn| {
+            conn.on_reset_stream(0, 0, 11)
+        }),
+        ("끝 앞에서 리셋", ends_at_ten, |conn| {
+            conn.on_reset_stream(0, 0, 9)
+        }),
+        ("온 데이터보다 앞에서 리셋", sends_ten, |conn| {
+            conn.on_reset_stream(0, 0, 9)
+        }),
+    ];
+    for (name, first, second) in cases {
+        let mut conn = keyed_server();
+        first(&mut conn).unwrap();
+        assert_eq!(second(&mut conn), Err(QuicError::FinalSize), "{name}");
+    }
+}
+
+#[test]
+fn each_kind_of_peer_stream_has_its_own_limit() {
+    let mut conn = keyed_server();
+    (conn.sent_max_streams_bidi, conn.sent_max_streams_uni) = (5, 3);
+    for (kind, limit) in [(0, 5), (2, 3)] {
+        let stream = |number: u64| number << 2 | kind;
+        assert_eq!(conn.check_recv_stream(stream(limit - 1)), Ok(()));
+        assert_eq!(
+            conn.check_recv_stream(stream(limit)),
+            Err(QuicError::StreamLimit)
+        );
+    }
+}
+
+#[test]
 /// Stream ID spaces are split by role.
 fn peer_cannot_open_or_grant_credit_to_local_stream_ids() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
 
@@ -993,15 +1052,15 @@ fn peer_cannot_open_or_grant_credit_to_local_stream_ids() {
 fn receive_side_frames_follow_stream_direction_and_limits() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client_tp = TransportParams::server_defaults();
     client_tp.initial_max_streams_uni = 1;
     let mut client = Connection::new_client(
         client_cfg(vec![b"h3".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         client_tp,
     )
     .unwrap();
@@ -1036,7 +1095,7 @@ fn max_stream_data_after_send_fin_does_not_recreate_state() {
     conn.on_max_stream_data(1, 2048).unwrap();
     assert_eq!(conn.send_streams.peer_max(1), 1024);
 
-    let largest = conn.spaces[APP].next_pn - 1;
+    let largest = conn.spaces.app.next_pn - 1;
     conn.on_ack(APP, largest, 0, largest, &[]).unwrap();
     assert_eq!(conn.send_streams.len(), 0);
     conn.on_max_stream_data(1, 4096).unwrap();
@@ -1087,8 +1146,8 @@ fn reset_cycles_leave_no_per_stream_state() {
     }
     assert!(server.streams.is_empty(), "끊은 스트림의 상태가 남았습니다");
     assert_eq!(server.send_streams.len(), 0);
-    assert_eq!(server.recv_buffered, 0);
-    for ranges in [&server.closed_recv_ranges, &server.stopped_send_ranges] {
+    assert_eq!(server.recv_window.untaken, 0);
+    for ranges in [&server.ended_recv, &server.ended_send] {
         assert_eq!(
             ranges.ranges(0),
             vec![(0, cycles - 1)],
@@ -1166,8 +1225,8 @@ fn a_client_lets_the_server_open_no_bidirectional_stream() {
     let client = |params| {
         Connection::new_client(
             client_cfg(vec![b"doq".to_vec()]),
-            b"INITDCID".to_vec(),
-            b"CLIENTID".to_vec(),
+            b"INITDCID",
+            b"CLIENTID",
             params,
         )
         .unwrap()

@@ -20,7 +20,6 @@ use onetdns_runtime::stream::{
 };
 use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag};
 use onetdns_security::IpAcl;
-use onetdns_tls::aead::{Aead, AeadKey};
 use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, ServerConfig, TlsConnection, TlsError,
 };
@@ -199,13 +198,9 @@ pub(super) fn memory_per_connection<C>(
     (weigh() - before) as usize / clients.len()
 }
 
-/// What keys for AES-256 take over those for AES-128, which these clients come to use, with
-/// secrets as long as SHA-384.
-pub(super) fn larger_keys() -> usize {
-    let key = |aead, bytes| AeadKey::new(aead, bytes).unwrap().heap_bytes();
-    let larger = key(Aead::Aes256Gcm, &[0; 32]) - key(Aead::Aes128Gcm, &[0; 16]);
-    2 * (larger + 16)
-}
+/// What the traffic secrets of a suite with SHA-384 take over those with SHA-256, which these
+/// clients come to use.
+pub(super) const LONGER_SECRETS: usize = 2 * (48 - 32);
 
 pub(super) fn listen_to(service: impl Service, handler: Arc<dyn Handler>) -> StreamListener {
     listen_on(TcpListener::bind("127.0.0.1:0").unwrap(), service, handler)
@@ -259,7 +254,7 @@ pub(super) fn quic_client(alpn: &[u8], cid: &[u8], config: ClientConfig) -> Conn
         initial_max_streams_uni: h3::PEER_UNI_STREAMS,
         ..TransportParams::server_defaults()
     };
-    Connection::new_client(config, b"SERVERID".to_vec(), cid.to_vec(), transport).unwrap()
+    Connection::new_client(config, b"SERVERID", cid, transport).unwrap()
 }
 
 /// What a stream carries to POST `query` to `path`.

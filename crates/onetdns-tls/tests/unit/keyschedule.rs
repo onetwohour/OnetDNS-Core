@@ -56,7 +56,7 @@ fn key_schedule_progression_deterministic() {
 
     let (key, iv) = traffic_keys(hash, &chs, 16);
     assert_eq!(key.len(), 16);
-    assert_eq!(iv.len(), 12);
+    assert_ne!(iv, [0; 12]);
 
     let fk = finished_key(hash, &shs);
     let vd1 = finished_verify_data(hash, &fk, &th);

@@ -5,11 +5,11 @@
 //! Tokens are authenticated; a client that could forge one would skip validation.
 
 use std::net::IpAddr;
-use std::sync::OnceLock;
 
 use onetdns_tls::aead::{Aead, AeadKey, TAG_LEN};
 use sha2::{Digest, Sha256};
 
+use crate::cid::{Cid, MAX_CID_LEN};
 use crate::conn::MAX_RETRY_TOKEN;
 use crate::packet::{ptype, VERSION_1};
 
@@ -82,7 +82,7 @@ impl RetryKey {
 
     /// Returns the original destination connection ID when the token is for this address and was
     /// issued at `oldest` or later.
-    pub fn validate(&self, token: &[u8], ip: IpAddr, dcid: &[u8], oldest: u64) -> Option<Vec<u8>> {
+    pub fn validate(&self, token: &[u8], ip: IpAddr, dcid: &[u8], oldest: u64) -> Option<Cid> {
         if token.len() < 1 + 8 + 1 + 4 + 1 + 1 + TOKEN_TAG_LEN {
             return None;
         }
@@ -108,20 +108,14 @@ impl RetryKey {
         }
         let odcid_len = *body.get(pos)? as usize;
         pos += 1;
-        if odcid_len == 0 || odcid_len > 20 {
-            return None;
-        }
-        let odcid = body.get(pos..pos + odcid_len)?.to_vec();
+        let odcid = Cid::new(body.get(pos..pos + odcid_len)?)?;
         pos += odcid_len;
         let retry_len = *body.get(pos)? as usize;
         pos += 1;
-        if retry_len == 0 || retry_len > 20 || pos + retry_len != body.len() {
+        if pos + retry_len != body.len() {
             return None;
         }
-        if !ct_eq(body.get(pos..pos + retry_len)?, dcid) {
-            return None;
-        }
-        Some(odcid)
+        ct_eq(&body[pos..], dcid).then_some(odcid)
     }
 }
 
@@ -136,7 +130,7 @@ pub fn parse_initial_header(packet: &[u8]) -> Option<InitialHeader<'_>> {
     let mut pos = 5;
     let dcid_len = *packet.get(pos)? as usize;
     pos += 1;
-    if dcid_len == 0 || dcid_len > 20 {
+    if dcid_len == 0 || dcid_len > MAX_CID_LEN {
         return None;
     }
     let dcid = packet.get(pos..pos + dcid_len)?;
@@ -145,7 +139,7 @@ pub fn parse_initial_header(packet: &[u8]) -> Option<InitialHeader<'_>> {
     pos += 1;
     // A zero-length source connection ID is valid and msquic uses one by default; rejecting it
     // would drop those clients' Initial packets silently.
-    if scid_len > 20 {
+    if scid_len > MAX_CID_LEN {
         return None;
     }
     let scid = packet.get(pos..pos + scid_len)?;
@@ -188,12 +182,9 @@ pub(crate) fn write_retry(
 
 /// The Retry integrity tag of RFC 9001 over `pseudo_packet`.
 fn integrity_tag(pseudo_packet: &[u8]) -> [u8; TAG_LEN] {
-    static KEY: OnceLock<AeadKey> = OnceLock::new();
-    KEY.get_or_init(|| {
-        AeadKey::new(Aead::Aes128Gcm, &RETRY_INTEGRITY_KEY).expect("The key fits AES-128-GCM")
-    })
-    .seal_detached(&RETRY_INTEGRITY_NONCE, pseudo_packet, &mut [])
-    .expect("An empty message always seals")
+    AeadKey::new(Aead::Aes128Gcm, &RETRY_INTEGRITY_KEY)
+        .and_then(|key| key.seal_detached(&RETRY_INTEGRITY_NONCE, pseudo_packet, &mut []))
+        .expect("The key fits AES-128-GCM, and an empty message always seals")
 }
 
 /// The tag shows the sender saw the client's Initial; without this check, an off-path attacker

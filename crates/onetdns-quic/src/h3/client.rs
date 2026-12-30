@@ -155,7 +155,7 @@ impl H3Client {
         // After the control stream, so a GOAWAY that came with a reset counts for it.
         while let Some((id, error_code)) = self.conn.next_reset() {
             if id & 0x03 == 0x03 {
-                self.control.on_reset(id)?;
+                self.control.on_end(id)?;
             } else {
                 self.end_unanswered(id, error_code == H3_REQUEST_REJECTED || self.left_out(id));
             }

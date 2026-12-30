@@ -226,7 +226,7 @@ fn tls12_only_hello(cfg: &ClientConfig) -> ClientHello {
         legacy_version: TLS12,
         random: random_32(),
         session_id: random_32().to_vec(),
-        cipher_suites: tls12::client_suites().to_vec(),
+        cipher_suites: tls12::SUITES.to_vec(),
         compression_methods: vec![0],
         extensions,
     }
@@ -267,7 +267,7 @@ pub(super) fn valid_tls12_hellos() -> (ClientConfig, ClientHello, ServerHello) {
         legacy_version: TLS12,
         random: [1; 32],
         session_id: vec![2; 32],
-        cipher_suites: tls12::client_suites().to_vec(),
+        cipher_suites: tls12::SUITES.to_vec(),
         compression_methods: vec![0],
         extensions: vec![
             Extension::signature_algorithms(&[ECDSA_SECP256R1_SHA256]),

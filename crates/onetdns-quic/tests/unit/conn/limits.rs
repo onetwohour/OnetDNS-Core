@@ -23,15 +23,17 @@ fn every_stream_window_is_advertised_at_the_largest_varint() {
     tp.initial_max_streams_bidi = u64::MAX;
     tp.initial_max_streams_uni = u64::MAX;
 
-    let conn = Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
+    let conn = Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID", tp);
 
+    let opening = conn.opening.as_ref().unwrap();
+    let (_, tp) = opening.server.as_ref().unwrap();
     for window in [
-        conn.base_tp.initial_max_stream_data_bidi_local,
-        conn.base_tp.initial_max_stream_data_bidi_remote,
-        conn.base_tp.initial_max_stream_data_uni,
+        tp.initial_max_stream_data_bidi_local,
+        tp.initial_max_stream_data_bidi_remote,
+        tp.initial_max_stream_data_uni,
     ] {
         assert_eq!(window, varint::MAX);
     }
-    assert_eq!(conn.base_tp.initial_max_streams_bidi, MAX_STREAMS_LIMIT);
-    assert_eq!(conn.base_tp.initial_max_streams_uni, MAX_STREAMS_LIMIT);
+    assert_eq!(tp.initial_max_streams_bidi, MAX_STREAMS_LIMIT);
+    assert_eq!(tp.initial_max_streams_uni, MAX_STREAMS_LIMIT);
 }

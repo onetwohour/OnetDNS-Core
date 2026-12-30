@@ -5,9 +5,11 @@ use onetdns_proto::{Message, RData};
 use onetdns_runtime::stream::StreamListener;
 use onetdns_tls::{ClientConfig, ServerConfig};
 
-use crate::testing::{answer_for, query, CertifiedClient, CertifiedClients, PathTokens};
+use crate::testing::{
+    answer_for, error_count, query, CertifiedClient, CertifiedClients, PathTokens,
+};
 use crate::transport::testing::{
-    certificate, client_config, h3_post, h3_response, handler, listen_quic, quic_client,
+    certificate, client_config, counting, h3_post, h3_response, handler, listen_quic, quic_client,
     QuicClient, ANSWER,
 };
 
@@ -108,6 +110,21 @@ fn a_request_for_no_query_gets_a_status() {
         assert_eq!(status, expected, "{path} {body:?}");
         assert!(answer.is_none());
     }
+}
+
+#[test]
+fn a_broken_http3_request_closes_the_connection_and_is_counted() {
+    let _alone = counting();
+    let listener = listen(doh3_tls(), handler());
+    let before = error_count("doh3", "quic_connection");
+    let conn = quic_client(b"h3", b"CLIENTID", client_config());
+    let mut client = QuicClient::met(listener.addr(), conn);
+    let mut data_first = Vec::new();
+    h3::encode_frame(&mut data_first, h3::FRAME_DATA, b"no headers");
+    client.conn.send_stream(0, &data_first, true).unwrap();
+    let error = client.until(|conn| Some(conn.peer_close()?.error_code));
+    assert_eq!(error, H3Error::FrameUnexpected.code());
+    assert_eq!(error_count("doh3", "quic_connection"), before + 1);
 }
 
 #[test]

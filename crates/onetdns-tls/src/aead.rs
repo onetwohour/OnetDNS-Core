@@ -4,12 +4,12 @@
 //! Reusing a nonce with the same key breaks AEAD completely, so when the sequence number would
 //! overflow this fails instead of continuing.
 
-use std::mem::{ManuallyDrop, MaybeUninit};
-
+use aes::{Aes128Enc, Aes256Enc};
+use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
+use aes_gcm::{AesGcm, Nonce, Tag};
 use chacha20poly1305::ChaCha20Poly1305;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::msg::consts;
 use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
@@ -43,14 +43,43 @@ pub fn aead_for_suite(suite: u16) -> Option<Aead> {
     }
 }
 
+/// `suites`, given in preference order for a CPU with AES instructions, in that of this one.
+/// They are as many with AES-128-GCM, ChaCha20-Poly1305 and AES-256-GCM, in that order.
+pub(crate) fn preferred<const N: usize>(suites: [u16; N]) -> [u16; N] {
+    ranked(suites, has_aes_instructions())
+}
+
+/// Without the instructions ChaCha20-Poly1305 costs less than AES.
+fn ranked<const N: usize>(mut suites: [u16; N], aes_instructions: bool) -> [u16; N] {
+    if !aes_instructions {
+        suites[..N / 3 * 2].rotate_left(N / 3);
+    }
+    suites
+}
+
+/// Whether AES-GCM runs on them, both its cipher and its authentication.
+fn has_aes_instructions() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let found = is_x86_feature_detected!("aes") && is_x86_feature_detected!("pclmulqdq");
+    #[cfg(target_arch = "aarch64")]
+    let found = cfg!(all(aes_armv8, polyval_armv8))
+        && std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    let found = false;
+    found
+}
+
 pub const TAG_LEN: usize = 16;
 
-/// A key expanded once for every message under it. The AES crates keep a large expanded key and
-/// leave it behind when dropped, so it lives in a `WipedBox`; ChaCha20-Poly1305 keeps only the key
-/// and wipes it itself.
+/// Its round keys live for one message and are wiped after it.
+type Aes128Gcm = AesGcm<Aes128Enc, U12>;
+type Aes256Gcm = AesGcm<Aes256Enc, U12>;
+
+/// Holds no AES round keys: with many connections open they take longer to load than to make.
 pub enum AeadKey {
-    Aes128Gcm(WipedBox<Aes128Gcm>),
-    Aes256Gcm(WipedBox<Aes256Gcm>),
+    Aes128Gcm(Zeroizing<[u8; 16]>),
+    Aes256Gcm(Zeroizing<[u8; 32]>),
     ChaCha20Poly1305(ChaCha20Poly1305),
 }
 
@@ -59,15 +88,14 @@ impl AeadKey {
     /// peer.
     pub fn new(aead: Aead, key: &[u8]) -> Result<Self, TlsError> {
         let key = match aead {
-            Aead::Aes128Gcm => {
-                Aes128Gcm::new_from_slice(key).map(|c| Self::Aes128Gcm(WipedBox::new(c)))
-            }
-            Aead::Aes256Gcm => {
-                Aes256Gcm::new_from_slice(key).map(|c| Self::Aes256Gcm(WipedBox::new(c)))
-            }
-            Aead::ChaCha20Poly1305 => {
-                ChaCha20Poly1305::new_from_slice(key).map(Self::ChaCha20Poly1305)
-            }
+            Aead::Aes128Gcm => key
+                .try_into()
+                .map(|key| Self::Aes128Gcm(Zeroizing::new(key))),
+            Aead::Aes256Gcm => key
+                .try_into()
+                .map(|key| Self::Aes256Gcm(Zeroizing::new(key))),
+            Aead::ChaCha20Poly1305 => <&[u8; 32]>::try_from(key)
+                .map(|key| Self::ChaCha20Poly1305(ChaCha20Poly1305::new(key.into()))),
         };
         key.map_err(|_| TlsError::Internal)
     }
@@ -89,9 +117,13 @@ impl AeadKey {
     ) -> Result<[u8; TAG_LEN], TlsError> {
         let nonce = Nonce::from_slice(nonce);
         let tag = match self {
-            Self::Aes128Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
-            Self::Aes256Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
-            Self::ChaCha20Poly1305(c) => c.encrypt_in_place_detached(nonce, aad, msg),
+            Self::Aes128Gcm(key) => {
+                Aes128Gcm::new((&**key).into()).encrypt_in_place_detached(nonce, aad, msg)
+            }
+            Self::Aes256Gcm(key) => {
+                Aes256Gcm::new((&**key).into()).encrypt_in_place_detached(nonce, aad, msg)
+            }
+            Self::ChaCha20Poly1305(key) => key.encrypt_in_place_detached(nonce, aad, msg),
         }
         .map_err(|_| TlsError::Internal)?;
         Ok(tag.into())
@@ -124,51 +156,16 @@ impl AeadKey {
         let (msg, tag) = sealed.split_at_mut(len);
         let (nonce, tag) = (Nonce::from_slice(nonce), Tag::from_slice(tag));
         match self {
-            Self::Aes128Gcm(c) => c.decrypt_in_place_detached(nonce, aad, msg, tag),
-            Self::Aes256Gcm(c) => c.decrypt_in_place_detached(nonce, aad, msg, tag),
-            Self::ChaCha20Poly1305(c) => c.decrypt_in_place_detached(nonce, aad, msg, tag),
+            Self::Aes128Gcm(key) => {
+                Aes128Gcm::new((&**key).into()).decrypt_in_place_detached(nonce, aad, msg, tag)
+            }
+            Self::Aes256Gcm(key) => {
+                Aes256Gcm::new((&**key).into()).decrypt_in_place_detached(nonce, aad, msg, tag)
+            }
+            Self::ChaCha20Poly1305(key) => key.decrypt_in_place_detached(nonce, aad, msg, tag),
         }
         .map_err(|_| TlsError::Decrypt)?;
         Ok(len)
-    }
-
-    /// The heap the expanded key occupies.
-    pub fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Aes128Gcm(_) => size_of::<Aes128Gcm>(),
-            Self::Aes256Gcm(_) => size_of::<Aes256Gcm>(),
-            Self::ChaCha20Poly1305(_) => 0,
-        }
-    }
-}
-
-/// Owns a value on the heap and overwrites its bytes with zeros once it is dropped.
-pub struct WipedBox<T>(Box<ManuallyDrop<T>>);
-
-impl<T> WipedBox<T> {
-    pub fn new(value: T) -> Self {
-        Self(Box::new(ManuallyDrop::new(value)))
-    }
-}
-
-impl<T> std::ops::Deref for WipedBox<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T> Drop for WipedBox<T> {
-    fn drop(&mut self) {
-        let value: *mut ManuallyDrop<T> = &mut *self.0;
-        // SAFETY: the value is dropped here and never used again. Its bytes are only written
-        // afterwards, through `MaybeUninit` since dropping may leave them uninitialized.
-        unsafe {
-            ManuallyDrop::drop(&mut *value);
-            std::slice::from_raw_parts_mut(value.cast::<MaybeUninit<u8>>(), size_of::<T>())
-                .zeroize();
-        }
     }
 }
 
@@ -185,13 +182,11 @@ impl Drop for RecordCrypto {
 }
 
 impl RecordCrypto {
-    /// Wipes `key` once it is expanded. Panics when its length does not fit `aead`; the key
-    /// schedule takes both from one cipher suite.
-    pub fn new(aead: Aead, mut key: Vec<u8>, iv: [u8; 12]) -> Self {
-        let expanded = AeadKey::new(aead, &key);
-        key.zeroize();
+    /// Panics when the length of `key` does not fit `aead`; the key schedule takes both from one
+    /// cipher suite.
+    pub fn new(aead: Aead, key: &[u8], iv: [u8; 12]) -> Self {
         Self {
-            key: expanded.expect("Cipher key length must match the algorithm"),
+            key: AeadKey::new(aead, key).expect("Cipher key length must match the algorithm"),
             iv,
             seq: 0,
         }

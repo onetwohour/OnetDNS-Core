@@ -11,7 +11,7 @@ use crate::qpack;
 impl H3Connection {
     /// Every request [`H3Connection::next_request`] would give, as (stream, DNS query).
     pub(crate) fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
-        std::iter::from_fn(|| self.next_request())
+        std::iter::from_fn(|| self.next_request(usize::MAX).unwrap())
             .map(|r| (r.stream_id, r.into_wire()))
             .collect()
     }
@@ -23,8 +23,27 @@ impl H3Connection {
 
     /// Takes a copy of `dg` in, so the caller keeps it as it was.
     pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
-        self.recv_datagram(&mut dg.to_vec(), usize::MAX)
+        self.conn.recv_copy(dg)
     }
+}
+
+#[test]
+fn settings_go_out_with_the_first_flight() {
+    let (mut client, mut server) = h3_pair();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
+    }
+    assert!(server.take_requests().is_empty());
+    while let Some(dg) = server.take_datagram() {
+        client.conn_mut().recv_copy(&dg).unwrap();
+    }
+    let mut settings = vec![0x00];
+    encode_frame(&mut settings, crate::h3::FRAME_SETTINGS, &[]);
+    assert_eq!(
+        client.conn_mut().take_readable(),
+        vec![(3, settings, false)],
+        "서버의 첫 데이터그램들에 SETTINGS가 없습니다"
+    );
 }
 
 #[test]
@@ -38,14 +57,13 @@ fn a_request_that_refers_to_the_table_closes_the_connection() {
     encode_frame(&mut request, FRAME_HEADERS, &[0x00, 0x00, 0x80]);
     encode_frame(&mut request, FRAME_DATA, b"\x00\x00 query");
     client.conn_mut().send_stream(0, &request, true).unwrap();
-    let mut rejected = None;
     while let Some(dg) = client.take_datagram() {
-        if let Err(error) = server.recv_copy(&dg) {
-            rejected = Some(error);
-            break;
-        }
+        server.recv_copy(&dg).unwrap();
     }
-    assert_eq!(rejected, Some(H3Error::DecompressionFailed.into()));
+    assert_eq!(
+        server.next_request(usize::MAX).err(),
+        Some(H3Error::DecompressionFailed.into())
+    );
 }
 
 #[test]
@@ -110,8 +128,8 @@ fn a_request_whose_header_list_outgrows_the_room_is_rejected_unprocessed() {
         let (id, data, fin) = server.conn.next_readable().unwrap();
         assert_eq!((id, data.len(), fin), (sent, request.len(), true));
         let ceiling = server.retained_payload_bytes() + data.capacity() + excess - short;
-        server.on_request(id, data, fin, ceiling).unwrap();
-        assert_eq!(server.take_requests().len(), usize::from(taken));
+        let request = server.on_request(id, data, fin, ceiling).unwrap();
+        assert_eq!(request.is_some(), taken);
     }
     while let Some(dg) = server.take_datagram() {
         client.conn_mut().recv_copy(&dg).unwrap();
@@ -124,25 +142,13 @@ fn a_request_whose_header_list_outgrows_the_room_is_rejected_unprocessed() {
 }
 
 #[test]
-/// A request counts by the capacity of its buffer while it arrives, and stops counting once its
-/// stream is reset or the request is taken.
-fn retained_memory_counts_a_request_until_it_is_reset_or_taken() {
+/// A request counts by the capacity of its buffer while it arrives, and stops counting once it is
+/// whole or its stream is reset.
+fn retained_memory_counts_an_unfinished_request() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    let id = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert!(server.held > 0);
-    assert_eq!(server.take_requests().len(), 1);
-    assert_eq!(
-        (server.buffered, server.held),
-        (0, 0),
-        "꺼낸 요청이 남았습니다"
-    );
-
     let baseline = server.retained_payload_bytes();
-    let unfinished = id + 4;
+    let unfinished = 0;
     for _ in 0..2 {
         client
             .conn_mut()
@@ -165,26 +171,14 @@ fn retained_memory_counts_a_request_until_it_is_reset_or_taken() {
         (0, 0),
         "리셋된 요청의 버퍼가 남았습니다"
     );
-}
 
-#[test]
-/// The queue of finished requests gives back the room a burst took once they are taken.
-fn ready_requests_give_back_their_room_after_a_peak() {
-    const REQUESTS: usize = 64;
-    let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    for _ in 0..REQUESTS {
-        client
-            .send_request("dns.example", "/dns-query", b"\x00\x00 query")
-            .unwrap();
+    let request = request_without_path();
+    let (head, rest) = request.split_at(1);
+    for (part, fin) in [(head, false), (rest, true)] {
+        client.conn_mut().send_stream(4, part, fin).unwrap();
+        pump_h3(&mut client, &mut server);
+        assert_eq!((server.buffered > 0, server.held > 0), (!fin, !fin));
     }
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), REQUESTS);
-    let capacity = server.ready.capacity();
-    assert!(
-        capacity <= 4 * 2,
-        "요청 대기열이 정점의 자리 {capacity}칸을 쥐고 있습니다"
-    );
 }
 
 #[test]
@@ -221,6 +215,24 @@ fn a_request_stream_keeps_at_least_its_stream_bytes() {
 }
 
 #[test]
+fn a_stream_of_an_unknown_type_is_counted() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let http3 = |server: &H3Connection| {
+        server.retained_payload_bytes() - server.conn.retained_payload_bytes()
+    };
+    let before = http3(&server);
+    let stream = client.conn_mut().open_uni_stream().unwrap();
+    let unknown = [0x21, 0];
+    client
+        .conn_mut()
+        .send_stream(stream, &unknown, false)
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert!(http3(&server) > before);
+}
+
+#[test]
 /// RFC 9114 makes bad frame order an H3_FRAME_UNEXPECTED connection error, not a 400.
 fn request_frame_order_violation_closes_the_connection() {
     let (mut client, mut server) = h3_pair();
@@ -229,14 +241,13 @@ fn request_frame_order_violation_closes_the_connection() {
     let mut data_first = Vec::new();
     encode_frame(&mut data_first, FRAME_DATA, b"not a request");
     client.conn_mut().send_stream(0, &data_first, true).unwrap();
-    let mut rejected = None;
     while let Some(dg) = client.take_datagram() {
-        if let Err(error) = server.recv_copy(&dg) {
-            rejected = Some(error);
-            break;
-        }
+        server.recv_copy(&dg).unwrap();
     }
-    assert_eq!(rejected, Some(H3Error::FrameUnexpected.into()));
+    assert_eq!(
+        server.next_request(usize::MAX).err(),
+        Some(H3Error::FrameUnexpected.into())
+    );
     while let Some(dg) = server.take_datagram() {
         client.conn_mut().recv_copy(&dg).unwrap();
     }
@@ -271,8 +282,7 @@ fn stopped_request_stream_fails_alone() {
     let cancelled = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 cancelled")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 1);
     client
         .conn_mut()
         .stop_sending(cancelled, H3_REQUEST_CANCELLED);
@@ -286,9 +296,8 @@ fn stopped_request_stream_fails_alone() {
     let next = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 next")
         .unwrap();
-    pump_h3(&mut client, &mut server);
     assert_eq!(
-        server.take_requests(),
+        pump_h3(&mut client, &mut server),
         vec![(next, b"\x00\x00 next".to_vec())]
     );
     server.send_response(next, b"\x00\x00 answer", 60).unwrap();
@@ -307,16 +316,14 @@ fn go_away_names_the_first_request_not_seen() {
     let kept = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 kept")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 1);
 
     let raced = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 raced")
         .unwrap();
     server.go_away().unwrap();
-    pump_h3(&mut client, &mut server);
     assert!(
-        server.take_requests().is_empty(),
+        pump_h3(&mut client, &mut server).is_empty(),
         "GOAWAY 뒤에 온 요청을 처리했습니다"
     );
     assert_eq!(
@@ -345,6 +352,7 @@ fn requests_refused_by_go_away_are_rejected() {
     while let Some(datagram) = client.take_datagram() {
         server.recv_copy(&datagram).unwrap();
     }
+    assert!(server.take_requests().is_empty());
     while let Some(datagram) = server.take_datagram() {
         client.conn_mut().recv_copy(&datagram).unwrap();
     }
@@ -356,7 +364,7 @@ fn requests_refused_by_go_away_are_rejected() {
 
 #[test]
 /// A malformed request gets 400 on the spot. If the peer stopped that stream there is just
-/// nowhere to send it, and failing recv_datagram would make the caller drop the connection.
+/// nowhere to send it, and an error would close the connection.
 fn immediate_status_to_a_stopped_stream_keeps_the_connection() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -373,10 +381,8 @@ fn immediate_status_to_a_stopped_stream_keeps_the_connection() {
         .conn_mut()
         .send_stream(0, &invalid[1..], true)
         .unwrap();
-    pump_h3(&mut client, &mut server);
-
+    assert!(pump_h3(&mut client, &mut server).is_empty());
     assert!(!server.conn().is_closed());
-    assert!(server.take_requests().is_empty());
 }
 
 #[test]
@@ -413,8 +419,7 @@ fn doh3_answers_keep_out_of_shared_caches() {
     let id = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 query")
         .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
+    assert_eq!(pump_h3(&mut client, &mut server).len(), 1);
 
     server.send_response(id, b"\x00\x00 answer", 137).unwrap();
     while let Some(dg) = server.take_datagram() {
@@ -447,15 +452,11 @@ fn http3_connection_error_reaches_the_peer() {
     pump_h3(&mut client, &mut server);
 
     send_second_control_stream(client.conn_mut());
-    let mut rejected = None;
     while let Some(dg) = client.take_datagram() {
-        if let Err(error) = server.recv_copy(&dg) {
-            rejected = Some(error);
-            break;
-        }
+        server.recv_copy(&dg).unwrap();
     }
     assert_eq!(
-        rejected,
+        server.next_request(usize::MAX).err(),
         Some(H3Error::StreamCreation.into()),
         "두 번째 제어 스트림을 받아들였습니다"
     );

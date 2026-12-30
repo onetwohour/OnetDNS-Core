@@ -379,6 +379,15 @@ impl SendStreams {
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
+
+    /// Gives back the room of what has emptied. Every stream in the turn queue has an entry.
+    pub(super) fn rest(&mut self) {
+        if self.streams.is_empty() && self.abandoned.iter().all(BTreeMap::is_empty) {
+            self.clear();
+        } else if self.turns.order.is_empty() {
+            self.turns.order = VecDeque::new();
+        }
+    }
 }
 
 /// Index into `over_limit`.

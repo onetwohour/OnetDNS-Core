@@ -1,10 +1,11 @@
 //! Incoming datagrams: removing protection, rejecting replays, and handling each frame.
 
-use onetdns_tls::Handshake;
-
-use super::close::PeerClose;
+use super::cid::PeerCid;
+use super::close::{Cause, PeerClose};
 use super::error::{QuicDiagnostic, QuicError};
-use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
+use super::spaces::{APP, HANDSHAKE, INITIAL};
+use super::{Connection, Role};
+use crate::cid::Cid;
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype};
 
@@ -16,6 +17,24 @@ pub(super) enum PacketKind {
     OneRtt,
 }
 
+impl PacketKind {
+    /// Whether RFC 9000 lets a packet of this kind carry `frame`.
+    fn may_carry(self, frame: &Frame) -> bool {
+        match frame {
+            Frame::Padding(_) | Frame::Ping => true,
+            Frame::Ack { .. } | Frame::Crypto { .. } => self != Self::ZeroRtt,
+            Frame::HandshakeDone
+            | Frame::PathResponse(_)
+            | Frame::Other(frame::ftype::NEW_TOKEN) => self == Self::OneRtt,
+            Frame::ConnectionClose {
+                frame_type: Some(_),
+                ..
+            } => true,
+            _ => matches!(self, Self::ZeroRtt | Self::OneRtt),
+        }
+    }
+}
+
 impl Connection {
     /// When a connection error is returned, the connection is closed and its close is the next
     /// datagram out: RFC 9000 has connection errors reported with CONNECTION_CLOSE, so the caller
@@ -24,8 +43,8 @@ impl Connection {
     ///
     /// Packets are decrypted where they lie, so `dg` is left changed.
     pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
-        if self.closed {
-            if let Some(period) = &mut self.close_period {
+        if let Some(closed) = &mut self.closed {
+            if let Some(period) = closed.period_mut() {
                 period.answer(dg.len());
             }
             return Ok(());
@@ -46,15 +65,14 @@ impl Connection {
     #[expect(clippy::too_many_lines)]
     fn recv_packets(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         let len = dg.len();
-        if let Some(token) = self.peer_reset_token {
-            if len >= 16 && ct_eq(&dg[len - 16..], &token) {
-                self.reset_received = true;
-                self.enter_draining();
+        if let Some(token) = &self.peer_cids.in_use.reset_token {
+            if len >= 16 && ct_eq(&dg[len - 16..], token) {
+                self.enter_draining(Cause::Reset);
                 return Ok(());
             }
         }
         let mut pos = 0usize;
-        while pos < len && !self.closed {
+        while pos < len && !self.is_closed() {
             let rest = &mut dg[pos..];
             let first = rest[0];
             if first & 0x80 == 0 {
@@ -106,32 +124,25 @@ impl Connection {
                     }
                 };
 
-                if self.role == Role::Server && space == INITIAL && self.cfg_server.is_some() {
-                    if let Some(dcid) = long_header_dcid(rest) {
-                        self.initial_dcid = dcid.clone();
-                        self.install_initial_keys(&dcid);
-                        if let Some(cfg) = self.cfg_server.take() {
-                            let mut tp = self.base_tp.clone();
-                            if tp.original_destination_connection_id.is_none() {
-                                tp.original_destination_connection_id = Some(dcid);
-                            }
-                            tp.initial_source_connection_id = Some(self.local_cid.clone());
-                            let tls = Handshake::server(cfg, Some(tp.encode()))
-                                .map_err(QuicError::Tls)?;
-                            self.tls = Some(Box::new(tls));
-                        }
+                if space == INITIAL {
+                    let opening = self.opening.as_mut();
+                    if let Some((cfg, tp)) = opening.and_then(|opening| opening.server.take()) {
+                        let dcid = packet::destination_connection_id(rest, 0);
+                        self.start_server(cfg, tp, dcid.unwrap_or_default())?;
                     }
                 }
+                let state = self.spaces.get(space);
                 let keys = if ptype_val == ptype::ZERO_RTT {
-                    self.early_recv_keys.as_ref()
+                    let opening = self.opening.as_ref();
+                    opening.and_then(|opening| opening.early_keys.as_ref())
                 } else {
-                    self.spaces[space].recv_keys.as_ref()
+                    state.and_then(|state| state.recv_keys.as_ref())
                 };
                 let Some(keys) = keys else {
                     pos += packet_len;
                     continue;
                 };
-                let largest = self.spaces[space].largest_recv.unwrap_or(0);
+                let largest = state.and_then(|state| state.largest_recv).unwrap_or(0);
                 let lp = match packet::unprotect_long(keys, rest, largest) {
                     Ok(lp) => lp,
                     Err(error) => {
@@ -152,13 +163,16 @@ impl Connection {
                     // later Initials with another source ID. Anyone who knows the destination ID
                     // can derive Initial keys, so switching on every Initial would let one forged
                     // packet redirect this side's traffic.
-                    match &self.peer_initial_scid {
-                        None => {
-                            self.remote_cid = lp.scid.to_vec();
-                            self.peer_initial_scid = Some(lp.scid.to_vec());
+                    let scid = Cid::new(lp.scid);
+                    if let (Some(opening), Some(scid)) = (&mut self.opening, scid) {
+                        match opening.peer_scid {
+                            None => {
+                                opening.peer_scid = Some(scid);
+                                self.peer_cids.in_use.cid = scid;
+                            }
+                            Some(first) if first != scid => continue,
+                            Some(_) => {}
                         }
-                        Some(first) if *first != lp.scid => continue,
-                        Some(_) => {}
                     }
                 }
                 let kind = match ptype_val {
@@ -173,7 +187,7 @@ impl Connection {
                 self.process_packet_kind(space, lp.pn, lp.payload, kind)?;
             }
         }
-        if self.closed && pos < len {
+        if self.is_closed() && pos < len {
             self.take_one_rtt_close(&mut dg[pos..]);
         }
         self.discard_finished_spaces();
@@ -182,7 +196,6 @@ impl Connection {
 
     /// Frames are handled as they are read, so a packet that turns out malformed has had the frames
     /// before the bad one handled when the connection closes over it.
-    #[expect(clippy::too_many_lines)]
     pub(super) fn process_packet_kind(
         &mut self,
         space: usize,
@@ -190,7 +203,8 @@ impl Connection {
         payload: &[u8],
         kind: PacketKind,
     ) -> Result<(), QuicError> {
-        if !self.spaces[space].accept_packet_number(pn) {
+        let state = self.spaces.get_mut(space);
+        if !state.is_some_and(|state| state.accept_packet_number(pn)) {
             return Ok(());
         }
         // RFC 9000 makes a packet without frames a protocol violation.
@@ -198,155 +212,74 @@ impl Connection {
             return Err(QuicError::Frame);
         }
         let mut ack_eliciting = false;
-        for f in frame::frames(payload) {
-            match f.ok_or(QuicError::FrameEncoding)? {
-                Frame::Padding(_) => {}
+        for frame in frame::frames(payload) {
+            let frame = frame.ok_or(QuicError::FrameEncoding)?;
+            if !kind.may_carry(&frame) {
+                return Err(QuicError::Frame);
+            }
+            // Everything except ACK, PADDING and CONNECTION_CLOSE elicits an acknowledgment.
+            // Ignoring a packet with only HANDSHAKE_DONE would leave the server's packet
+            // unacknowledged forever and its PTO growing.
+            ack_eliciting |= !matches!(
+                frame,
+                Frame::Padding(_) | Frame::Ack { .. } | Frame::ConnectionClose { .. }
+            );
+            match frame {
+                Frame::Padding(_) | Frame::Ping | Frame::PathResponse(_) => {}
                 Frame::Ack {
                     largest,
                     delay,
                     first_range,
                     ranges,
-                } => {
-                    if kind == PacketKind::ZeroRtt {
-                        return Err(QuicError::Frame);
-                    }
-                    self.on_ack(space, largest, delay, first_range, &ranges)?;
-                }
-                Frame::Ping => ack_eliciting = true,
-                Frame::Crypto { offset, data } => {
-                    if kind == PacketKind::ZeroRtt {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.on_crypto(space, offset, data)?;
-                }
+                } => self.on_ack(space, largest, delay, first_range, &ranges)?,
+                Frame::Crypto { offset, data } => self.on_crypto(space, offset, data)?,
                 Frame::Stream {
                     id,
                     offset,
                     fin,
                     data,
-                } => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.on_stream(id, offset, fin, data)?;
-                }
+                } => self.on_stream(id, offset, fin, data)?,
                 Frame::ResetStream {
                     id,
                     error_code,
                     final_size,
-                } => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.on_reset_stream(id, error_code, final_size)?;
+                } => self.on_reset_stream(id, error_code, final_size)?,
+                Frame::StopSending { id, error_code } => self.on_stop_sending(id, error_code)?,
+                Frame::HandshakeDone | Frame::Other(frame::ftype::NEW_TOKEN)
+                    if self.role != Role::Client =>
+                {
+                    return Err(QuicError::Frame);
                 }
-                Frame::StopSending { id, error_code } => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.on_stop_sending(id, error_code)?;
-                }
-                Frame::HandshakeDone => {
-                    if kind != PacketKind::OneRtt || self.role != Role::Client {
-                        return Err(QuicError::Frame);
-                    }
-                    // Everything except ACK, PADDING and CONNECTION_CLOSE elicits an
-                    // acknowledgment. Ignoring a packet with only this frame would leave the
-                    // server's packet unacknowledged forever and its PTO growing.
-                    ack_eliciting = true;
-                    self.handshake_confirmed = true;
-                }
+                Frame::HandshakeDone => self.handshake_confirmed = true,
                 Frame::ConnectionClose {
                     error_code,
                     frame_type,
                     reason,
                 } => {
-                    // An application close belongs only in the application space; RFC 9000 makes
-                    // one in an Initial or Handshake packet a protocol violation.
-                    if frame_type.is_none()
-                        && matches!(kind, PacketKind::Initial | PacketKind::Handshake)
-                    {
-                        return Err(QuicError::Frame);
-                    }
-                    self.peer_close = Some(PeerClose {
+                    self.enter_draining(Cause::Peer(PeerClose {
                         error_code,
                         frame_type,
                         reason,
-                    });
-                    self.enter_draining();
+                    }));
                     break;
                 }
-                Frame::PathChallenge(data) => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.queue_superseding(Frame::PathResponse(data));
-                }
-                Frame::PathResponse(data) => {
-                    if kind != PacketKind::OneRtt {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    if self.path_challenge_pending == Some(data) {
-                        self.path_validated = true;
-                        self.path_challenge_pending = None;
-                    }
-                }
-                Frame::MaxData(max) => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.peer_max_data = self.peer_max_data.max(max);
-                }
-                Frame::MaxStreamData { id, max } => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.on_max_stream_data(id, max)?;
-                }
-                Frame::MaxStreams { uni, max } => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    let allowed = if uni {
-                        &mut self.peer_max_streams_uni
-                    } else {
-                        &mut self.peer_max_streams_bidi
-                    };
-                    if max > *allowed {
-                        *allowed = max;
-                        self.send_streams.streams_raised(uni, max);
-                        self.end_abandoned();
-                    }
-                }
-                Frame::StreamDataBlocked { id, .. } => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    if !self.recv_stream_closed(id) {
-                        self.check_recv_stream(id)?;
-                    }
-                }
+                Frame::PathChallenge(data) => self.queue_superseding(Frame::PathResponse(data)),
+                Frame::MaxData(max) => self.peer_max_data = self.peer_max_data.max(max),
+                Frame::MaxStreamData { id, max } => self.on_max_stream_data(id, max)?,
+                Frame::MaxStreams { uni, max } => self.on_max_streams(uni, max),
+                Frame::StreamDataBlocked { id, .. } => self.check_recv_stream(id)?,
                 Frame::NewConnectionId {
                     sequence,
                     retire_prior_to,
                     cid,
                     reset_token,
                 } => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                    self.on_new_connection_id(sequence, retire_prior_to, cid, reset_token)?;
+                    let issued = PeerCid {
+                        sequence,
+                        cid,
+                        reset_token: Some(reset_token),
+                    };
+                    self.on_new_connection_id(issued, retire_prior_to)?;
                 }
                 Frame::RetireConnectionId(_) => {
                     // This side issues only the handshake connection ID, and the peer sends every
@@ -356,21 +289,11 @@ impl Connection {
                     // PROTOCOL_VIOLATION for the first case and requires it for the other two.
                     return Err(QuicError::Frame);
                 }
-                Frame::Other(frame_type) => {
-                    if matches!(kind, PacketKind::Initial | PacketKind::Handshake) {
-                        return Err(QuicError::Frame);
-                    }
-                    if frame_type == frame::ftype::NEW_TOKEN
-                        && (kind != PacketKind::OneRtt || self.role != Role::Client)
-                    {
-                        return Err(QuicError::Frame);
-                    }
-                    ack_eliciting = true;
-                }
+                Frame::Other(_) => {}
             }
         }
-        if ack_eliciting {
-            self.spaces[space].ack_pending = true;
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.ack_pending |= ack_eliciting;
         }
         self.last_activity_ms = self.now_ms;
         self.sent_since_receive = false;
@@ -388,11 +311,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         d |= x ^ y;
     }
     d == 0
-}
-
-fn long_header_dcid(pkt: &[u8]) -> Option<Vec<u8>> {
-    let dcid_len = *pkt.get(5)? as usize;
-    pkt.get(6..6 + dcid_len).map(|s| s.to_vec())
 }
 
 #[cfg(test)]

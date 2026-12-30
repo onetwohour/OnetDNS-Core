@@ -658,10 +658,9 @@ fn leaves_one_unanswered<P: Protocol>(mut link: Link<P>, request: &[u8], error: 
     link.settle();
     assert_eq!(link.client.next_reset(), Some((0, error)));
     assert_eq!(link.client.next_reset(), None);
-    let whole = link.answers().into_iter().map(|answer| answer.0);
-    let parts = std::iter::from_fn(|| link.client.next_readable()).map(|data| data.0);
+    let streams = std::iter::from_fn(|| link.client.next_readable()).map(|data| data.0);
     // The server opens odd streams of its own.
-    let answered: Vec<u64> = whole.chain(parts).filter(|id| id % 2 == 0).collect();
+    let answered: Vec<u64> = streams.filter(|id| id % 2 == 0).collect();
     assert_eq!(answered, [4]);
     assert!(!link.client.is_closed());
 }
@@ -952,11 +951,14 @@ fn a_doh3_connection_stopped_in_its_handshake_closes() {
     assert!(link.client.is_closed());
 }
 
-/// How often the server allocates to answer `request` at once on a connection that has had one.
-fn allocations_for<P: Protocol>(mut link: Link<P>, request: &[u8]) -> u64 {
+/// How often the server allocates to answer `request` at once on a connection that has had one,
+/// and whose answer the client acknowledged by itself if `rested`, or else with the new request.
+fn allocations_for<P: Protocol>(mut link: Link<P>, request: &[u8], rested: bool) -> u64 {
     link.client.send_stream(0, request, true).unwrap();
     link.exchange();
-    link.exchange();
+    if rested {
+        link.exchange();
+    }
     link.client.send_stream(4, request, true).unwrap();
     let mut sent = link.client_sent();
     let mut answer = Vec::with_capacity(onetdns_quic::MIN_INITIAL_DATAGRAM);
@@ -977,19 +979,23 @@ fn allocations_for<P: Protocol>(mut link: Link<P>, request: &[u8]) -> u64 {
 
 #[test]
 /// The query and the answer, which goes out in the buffer that waits for its acknowledgment. Over
-/// DoH3 the query is read from its request into a buffer of its own.
+/// DoH3 the query is read from its request into a buffer of its own. A connection that has rested
+/// gave back its queues of data received, streams to send and packets sent, and makes them again;
+/// over DoH3 the control stream keeps the table of streams.
 fn a_query_answered_at_once_allocates_its_messages_alone() {
     let query = busy_query();
-    let request = doq::message(&query).unwrap();
-    let doq = allocations_for(Link::doq(taking(false), PLENTY), &request);
-    let request = h3_post("/dns-query", &query);
-    let doh3 = allocations_for(Link::doh3(taking(false), PLENTY), &request);
-    assert_eq!((doq, doh3), (2, 3));
+    for (rested, expected) in [(false, (2, 3)), (true, (2 + 5, 3 + 4))] {
+        let request = doq::message(&query).unwrap();
+        let doq = allocations_for(Link::doq(taking(false), PLENTY), &request, rested);
+        let request = h3_post("/dns-query", &query);
+        let doh3 = allocations_for(Link::doh3(taking(false), PLENTY), &request, rested);
+        assert_eq!((doq, doh3), expected, "쉼: {rested}");
+    }
 }
 
 /// Compares what the session gives back when it goes, `rounds` after it had `request` eight times,
-/// with what it was charged.
-fn assert_charged<P: Protocol>(mut link: Link<P>, request: &[u8], rounds: usize) {
+/// with what it was charged, its place and what it returns past that.
+fn assert_charged<P: Protocol>(mut link: Link<P>, request: &[u8], rounds: usize) -> usize {
     for index in 0..8 {
         let client = &mut link.client;
         client.send_stream(index * 4, request, true).unwrap();
@@ -997,23 +1003,26 @@ fn assert_charged<P: Protocol>(mut link: Link<P>, request: &[u8], rounds: usize)
     for _ in 0..rounds {
         link.exchange();
     }
-    let charged = CONNECTION_BYTES + link.held();
+    let over = link.held();
+    let charged = CONNECTION_BYTES + over;
     let with = test_alloc::held();
     link.session = None;
     let held = (with - test_alloc::held()) as usize;
-    assert!(
-        (charged - charged / 10..=charged).contains(&held),
-        "{held} / {charged}"
-    );
+    assert!(held <= charged, "{held} / {charged}");
+    if over > 0 {
+        assert!(held >= charged - charged / 10, "{held} / {charged}");
+    }
+    over
 }
 
 #[test]
 fn a_connection_is_charged_what_it_holds() {
     let query = busy_query();
-    for rounds in [1, 5] {
+    for (rounds, rests) in [(1, false), (5, true)] {
         let request = doq::message(&query).unwrap();
-        assert_charged(Link::doq(taking(false), PLENTY), &request, rounds);
+        let doq = assert_charged(Link::doq(taking(false), PLENTY), &request, rounds);
         let request = h3_post("/dns-query", &query);
-        assert_charged(Link::doh3(taking(false), PLENTY), &request, rounds);
+        let doh3 = assert_charged(Link::doh3(taking(false), PLENTY), &request, rounds);
+        assert_eq!([doq == 0, doh3 == 0], [rests; 2], "{doq} {doh3}");
     }
 }

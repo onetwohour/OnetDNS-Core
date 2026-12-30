@@ -1,46 +1,48 @@
-//! Connection IDs the peer issues and retires, stateless reset tokens, and path validation.
+//! The connection IDs the peer issues and retires.
 
 use super::error::QuicError;
 use super::Connection;
+use crate::cid::Cid;
 use crate::frame::Frame;
 
+/// The most a peer may have this side keep, the fewest RFC 9000 lets a side ask for: this side
+/// sends to one, and needs the other only when the peer retires that one.
+pub(super) const PEER_CID_LIMIT: u64 = 2;
+
 /// A connection ID the peer issued; this side sends to it.
+#[derive(Clone, Copy, Default)]
 pub(super) struct PeerCid {
     /// The handshake connection ID is 0.
     pub(super) sequence: u64,
-    pub(super) cid: Vec<u8>,
+    pub(super) cid: Cid,
     /// A client cannot send a reset token in its transport parameters, so the server's entry for
     /// sequence 0 has none.
     pub(super) reset_token: Option<[u8; 16]>,
 }
 
+/// The connection IDs the peer issued, [`PEER_CID_LIMIT`] at most.
+#[derive(Default)]
+pub(super) struct PeerCids {
+    /// RFC 9000 forbids recognizing a reset by a retired ID's token, so only this one's counts.
+    pub(super) in_use: PeerCid,
+    pub(super) spare: Option<PeerCid>,
+    /// Every sequence below it is retired.
+    retire_prior_to: u64,
+    /// Retired, but the packet that said so is not acknowledged yet.
+    pub(super) retiring: Vec<u64>,
+}
+
+impl PeerCids {
+    fn iter(&self) -> impl Iterator<Item = &PeerCid> {
+        std::iter::once(&self.in_use).chain(&self.spare)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.retiring.capacity() * size_of::<u64>()
+    }
+}
+
 impl Connection {
-    pub fn set_peer_reset_token(&mut self, token: [u8; 16]) {
-        self.peer_reset_token = Some(token);
-    }
-
-    pub fn reset_received(&self) -> bool {
-        self.reset_received
-    }
-
-    /// Little is sent on an unvalidated path; otherwise a spoofed migration could point this side's
-    /// traffic at someone else.
-    pub fn initiate_path_validation(&mut self) -> bool {
-        if !self.handshake_complete {
-            return false;
-        }
-        let mut data = [0u8; 8];
-        onetdns_tls::sys::fill_random(&mut data);
-        self.path_challenge_pending = Some(data);
-        self.path_validated = false;
-        self.out_frames_app.push(Frame::PathChallenge(data));
-        true
-    }
-
-    pub fn path_validated(&self) -> bool {
-        self.path_validated
-    }
-
     /// Follows RFC 9000: a larger retire_prior_to retires earlier IDs before the new one is added,
     /// and if the ID in use was retired, the smallest remaining sequence takes over. An ID arriving
     /// late with an already retired sequence is not added, only retired. The same frame again, as a
@@ -51,66 +53,50 @@ impl Connection {
     /// retirements are pending.
     pub(super) fn on_new_connection_id(
         &mut self,
-        sequence: u64,
+        issued: PeerCid,
         retire_prior_to: u64,
-        cid: Vec<u8>,
-        reset_token: [u8; 16],
     ) -> Result<(), QuicError> {
-        if self.remote_cid.is_empty() {
+        let cids = &mut self.peer_cids;
+        if cids.in_use.cid.is_empty() {
             return Err(QuicError::Frame);
         }
-        if let Some(known) = self
-            .peer_cids
+        let known = cids
             .iter()
-            .find(|known| known.sequence == sequence || known.cid == cid)
-        {
-            let repeated = known.sequence == sequence
-                && known.cid == cid
-                && known.reset_token == Some(reset_token);
+            .find(|known| known.sequence == issued.sequence || known.cid == issued.cid);
+        if let Some(known) = known {
+            let repeated = known.sequence == issued.sequence
+                && known.cid == issued.cid
+                && known.reset_token == issued.reset_token;
             return if repeated {
                 Ok(())
             } else {
                 Err(QuicError::Frame)
             };
         }
-        if sequence < self.peer_retire_prior_to {
-            return self.retire_peer_cid(sequence);
+        if issued.sequence < cids.retire_prior_to {
+            return self.retire_peer_cid(issued.sequence);
         }
-        if retire_prior_to > self.peer_retire_prior_to {
-            self.peer_retire_prior_to = retire_prior_to;
-            let mut retired = Vec::new();
-            self.peer_cids.retain(|known| {
-                let keep = known.sequence >= retire_prior_to;
-                if !keep {
-                    retired.push(known.sequence);
-                }
-                keep
-            });
-            for retired_sequence in retired {
-                self.retire_peer_cid(retired_sequence)?;
+        cids.retire_prior_to = cids.retire_prior_to.max(retire_prior_to);
+        let retired = |known: &PeerCid| known.sequence < retire_prior_to;
+        let spare = cids.spare;
+        let kept = spare.filter(|spare| !retired(spare));
+        if !retired(&cids.in_use) {
+            if kept.is_some() {
+                return Err(QuicError::ConnectionIdLimit);
             }
+            cids.spare = Some(issued);
+        } else {
+            let old = cids.in_use.sequence;
+            (cids.in_use, cids.spare) = match kept {
+                Some(kept) if kept.sequence < issued.sequence => (kept, Some(issued)),
+                kept => (issued, kept),
+            };
+            self.retire_peer_cid(old)?;
         }
-        let index = self
-            .peer_cids
-            .partition_point(|known| known.sequence < sequence);
-        self.peer_cids.insert(
-            index,
-            PeerCid {
-                sequence,
-                cid,
-                reset_token: Some(reset_token),
-            },
-        );
-        if self.peer_cid_in_use < self.peer_retire_prior_to {
-            let next = &self.peer_cids[0];
-            self.peer_cid_in_use = next.sequence;
-            self.remote_cid = next.cid.clone();
-            self.peer_reset_token = next.reset_token;
+        match spare.filter(retired) {
+            Some(spare) => self.retire_peer_cid(spare.sequence),
+            None => Ok(()),
         }
-        if self.peer_cids.len() as u64 > self.base_tp.active_connection_id_limit {
-            return Err(QuicError::ConnectionIdLimit);
-        }
-        Ok(())
     }
 
     /// The sequence is remembered until the packet carrying the retirement is acknowledged, so the
@@ -119,25 +105,17 @@ impl Connection {
     /// peer that never acknowledges could keep issuing IDs and grow this side's notices without
     /// end.
     fn retire_peer_cid(&mut self, sequence: u64) -> Result<(), QuicError> {
-        if self.retiring_peer_cids.contains(&sequence) {
+        let retiring = &mut self.peer_cids.retiring;
+        if retiring.contains(&sequence) {
             return Ok(());
         }
-        let limit = self.base_tp.active_connection_id_limit.saturating_mul(2);
-        if self.retiring_peer_cids.len() as u64 >= limit {
+        if retiring.len() as u64 >= 2 * PEER_CID_LIMIT {
             return Err(QuicError::ConnectionIdLimit);
         }
-        self.retiring_peer_cids.push(sequence);
+        retiring.push(sequence);
         self.out_frames_app
             .push(Frame::RetireConnectionId(sequence));
         Ok(())
-    }
-
-    pub fn local_connection_id(&self) -> &[u8] {
-        &self.local_cid
-    }
-
-    pub fn remote_connection_id(&self) -> &[u8] {
-        &self.remote_cid
     }
 }
 

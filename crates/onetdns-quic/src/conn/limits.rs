@@ -1,5 +1,7 @@
 //! Bounds on datagram sizes and on what a peer can make a connection buffer.
 
+use super::cid::PEER_CID_LIMIT;
+use crate::cid::MAX_CID_LEN;
 use crate::params::{TransportParams, MAX_STREAMS_LIMIT};
 use crate::varint;
 
@@ -23,10 +25,10 @@ const _: [(); 0] = [(); (MAX_RECV_UDP_PAYLOAD < 1200) as usize];
 const _: [(); 0] = [(); (MAX_RECV_UDP_PAYLOAD < MAX_DATAGRAM as u64) as usize];
 
 /// Most non-frame bytes in a long header packet, not counting an Initial token: first byte,
-/// version, two length-prefixed connection IDs of up to 20 bytes, a 2-byte length, a 4-byte packet
-/// number, and a 16-byte tag.
-pub(super) const MAX_LONG_HEADER_OVERHEAD: usize = 1 + 4 + (1 + 20) + (1 + 20) + 2 + 4 + 16;
-pub(super) const MAX_SHORT_HEADER_OVERHEAD: usize = 1 + 20 + 4 + 16;
+/// version, two length-prefixed connection IDs, a 2-byte length, a 4-byte packet number, and a
+/// 16-byte tag.
+pub(super) const MAX_LONG_HEADER_OVERHEAD: usize = 1 + 4 + 2 * (1 + MAX_CID_LEN) + 2 + 4 + 16;
+pub(super) const MAX_SHORT_HEADER_OVERHEAD: usize = 1 + MAX_CID_LEN + 4 + 16;
 
 /// Packet numbers go out in four bytes, the longest encoding, so the peer decodes them however many
 /// packets go unacknowledged.
@@ -83,7 +85,39 @@ pub(super) fn normalize_local_transport_params(mut tp: TransportParams) -> Trans
     tp.initial_max_stream_data_uni = varint::MAX;
     tp.initial_max_streams_bidi = tp.initial_max_streams_bidi.min(MAX_STREAMS_LIMIT);
     tp.initial_max_streams_uni = tp.initial_max_streams_uni.min(MAX_STREAMS_LIMIT);
+    tp.active_connection_id_limit = PEER_CID_LIMIT;
     tp
+}
+
+/// How much the peer's transport parameters let this side send on a stream of each kind.
+#[derive(Default)]
+pub(super) struct StreamWindows {
+    ours_bidi: u64,
+    peers_bidi: u64,
+    ours_uni: u64,
+}
+
+impl StreamWindows {
+    /// The parameters are named from the side that sends them.
+    pub(super) fn of(tp: &TransportParams) -> Self {
+        Self {
+            ours_bidi: tp.initial_max_stream_data_bidi_remote,
+            peers_bidi: tp.initial_max_stream_data_bidi_local,
+            ours_uni: tp.initial_max_stream_data_uni,
+        }
+    }
+
+    /// `ours` for a stream this side opened, the only ones it sends on that are
+    /// unidirectional.
+    pub(super) fn first(&self, id: u64, ours: bool) -> u64 {
+        if id & 0x02 != 0 {
+            self.ours_uni
+        } else if ours {
+            self.ours_bidi
+        } else {
+            self.peers_bidi
+        }
+    }
 }
 
 #[cfg(test)]

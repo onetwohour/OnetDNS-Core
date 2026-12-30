@@ -44,6 +44,14 @@ fn tampered_or_foreign_ticket_rejected() {
 }
 
 #[test]
+/// AES-GCM protects nothing once a key seals twice with one nonce.
+fn each_ticket_has_its_own_nonce() {
+    let ticketer = Ticketer::new();
+    let [first, second] = [(); 2].map(|()| ticketer.seal(&sample_state()).unwrap());
+    assert_ne!(first[..12], second[..12]);
+}
+
+#[test]
 fn state_alpn_none_roundtrip() {
     let t = Ticketer::from_key([9u8; 32]);
     let mut st = sample_state();

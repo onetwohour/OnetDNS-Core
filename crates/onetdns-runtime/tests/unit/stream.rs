@@ -727,7 +727,8 @@ mod limit {
 
     #[test]
     fn connections_give_places_back_one_at_a_time() {
-        static MEMORY: AtomicUsize = AtomicUsize::new(3 * CONNECTION_BYTES);
+        const TCP: usize = 2 * CONNECTION_BYTES;
+        static MEMORY: AtomicUsize = AtomicUsize::new(3 * TCP);
         let memory = || MEMORY.load(Ordering::SeqCst);
         let connections = Arc::new(ConnectionLimiter::new(usize::MAX, memory));
         let listener = listen(&limited(1, connections), PlainDns::new(None));
@@ -737,7 +738,7 @@ mod limit {
             client
         };
         let mut open: VecDeque<_> = (0..3).map(|_| connect()).collect();
-        MEMORY.store(CONNECTION_BYTES, Ordering::SeqCst);
+        MEMORY.store(TCP, Ordering::SeqCst);
         for closed in [2, 2, 1, 1] {
             open.push_back(connect());
             for mut replaced in open.drain(..closed) {

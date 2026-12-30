@@ -2,70 +2,37 @@
 
 use onetdns_tls::aead::TAG_LEN;
 
+use super::close::Cause;
 use super::limits::{MAX_DATAGRAM, MIN_INITIAL_DATAGRAM, PN_LEN};
 use super::queue::{FrameQueue, OutFrame, SentPackets};
 use super::recovery::{is_ack_eliciting, is_retransmittable};
 use super::sending::SendStreams;
-use super::{Connection, Role, SpaceState, APP, HANDSHAKE, INITIAL};
+use super::spaces::{SpaceState, APP, HANDSHAKE, INITIAL};
+use super::{Connection, Role};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype, Header, Unsealed};
 use crate::varint;
 
 impl Connection {
-    /// Acknowledges every packet in the replay window, not only those received since the last ACK,
-    /// so losing an ACK does not make the peer count packets lost.
-    fn build_ack(&self, space: usize) -> Option<Frame> {
-        let state = &self.spaces[space];
-        let largest = state.largest_recv?;
-        let mut mask = state.recv_mask;
-        let mut run = mask.trailing_ones();
-        let first_range = u64::from(run).checked_sub(1)?;
-        let mut ranges = Vec::new();
-        loop {
-            mask = mask.checked_shr(run).unwrap_or(0);
-            if mask == 0 {
-                break;
-            }
-            let gap = mask.trailing_zeros();
-            mask >>= gap;
-            run = mask.trailing_ones();
-            ranges.push((u64::from(gap - 1), u64::from(run - 1)));
-        }
-        Some(Frame::Ack {
-            largest,
-            delay: 0,
-            first_range,
-            ranges,
-        })
-    }
-
-    /// Writes the ACK the space owes when it fits before `limit`; otherwise it stays owed.
-    fn append_ack(&mut self, space: usize, buf: &mut Vec<u8>, limit: usize) {
-        if !self.spaces[space].ack_pending {
-            return;
-        }
-        if let Some(ack) = self.build_ack(space) {
-            if buf.len() + frame::encoded_len(&ack) > limit {
-                return;
-            }
-            frame::encode(buf, &ack);
-        }
-        self.spaces[space].ack_pending = false;
+    /// Goes in every Initial; empty unless the server sent a Retry.
+    pub(super) fn retry_token(&self) -> &[u8] {
+        let opening = self.opening.as_ref();
+        opening.map_or(&[], |opening| &opening.retry_token)
     }
 
     /// The header of the next long header packet of type `kind`; only an Initial writes the token.
     pub(super) fn long_header(&self, kind: u8) -> Header<'_> {
         Header::Long {
             ptype: kind,
-            dcid: &self.remote_cid,
+            dcid: &self.peer_cids.in_use.cid,
             scid: &self.local_cid,
-            token: &self.retry_token,
+            token: self.retry_token(),
         }
     }
 
     pub(super) fn one_rtt_header(&self) -> Header<'_> {
         Header::Short {
-            dcid: &self.remote_cid,
+            dcid: &self.peer_cids.in_use.cid,
             key_phase: self.send_key_phase,
         }
     }
@@ -74,7 +41,9 @@ impl Connection {
     /// congestion window uses one of the probes.
     fn build_long_packet(&mut self, space: usize, dg: &mut Datagram) -> bool {
         let window_open = self.can_send_new();
-        let state = &self.spaces[space];
+        let Some(state) = self.spaces.get(space) else {
+            return false;
+        };
         let has_frames = (window_open || self.probes > 0)
             && !(state.rtx.is_empty() && state.out_crypto.is_empty());
         if state.send_keys.is_none() || !(state.ack_pending || has_frames) {
@@ -91,9 +60,11 @@ impl Connection {
             return dg.abandon(start);
         };
         let mut ack_eliciting = false;
-        self.append_ack(space, dg.buf, FRAMES_END);
+        let Some(state) = self.spaces.get_mut(space) else {
+            return dg.abandon(start);
+        };
+        state.append_ack(dg.buf, FRAMES_END);
         if has_frames {
-            let state = &mut self.spaces[space];
             append_queued_frames(
                 &mut state.rtx,
                 dg.buf,
@@ -107,9 +78,7 @@ impl Connection {
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
         }
-        let keys = self.spaces[space].send_keys.as_ref();
-        packet::seal(keys.expect("Checked above"), dg.buf, &packet);
-        self.spaces[space].next_pn += 1;
+        state.seal(dg.buf, &packet);
         // RFC 9000 has a client pad every datagram carrying an Initial, and a server only those
         // carrying an ack-eliciting one.
         dg.padded |= space == INITIAL && (ack_eliciting || self.role == Role::Client);
@@ -125,19 +94,20 @@ impl Connection {
     /// build_long_packet.
     fn build_short_packet(&mut self, dg: &mut Datagram) -> bool {
         let window_open = self.can_send_new();
-        let state = &self.spaces[APP];
+        let stream_turn = self.has_stream_turn();
+        let state = &self.spaces.app;
         let has_frames = (window_open || self.probes > 0)
             && !(state.rtx.is_empty()
                 && state.out_crypto.is_empty()
                 && self.out_limits.is_empty()
                 && self.out_frames_app.is_empty()
-                && !self.send_streams.has_turn());
+                && !stream_turn);
         if state.send_keys.is_none() || !(state.ack_pending || has_frames) {
             return false;
         }
         if !self.one_rtt_key_ready() {
             // RFC 9001 has a connection stop once its key may seal no more packets.
-            self.enter_draining();
+            self.enter_draining(Cause::Local);
             return false;
         }
         let start = dg.buf.len();
@@ -145,13 +115,13 @@ impl Connection {
             return dg.abandon(start);
         }
         let header = self.one_rtt_header();
-        let Some(packet) = dg.begin(&header, self.spaces[APP].next_pn) else {
+        let Some(packet) = dg.begin(&header, self.spaces.app.next_pn) else {
             return dg.abandon(start);
         };
         let mut ack_eliciting = false;
-        self.append_ack(APP, dg.buf, FRAMES_END);
+        let state = &mut self.spaces.app;
+        state.append_ack(dg.buf, FRAMES_END);
         if has_frames {
-            let state = &mut self.spaces[APP];
             append_queued_frames(
                 &mut state.rtx,
                 dg.buf,
@@ -165,7 +135,7 @@ impl Connection {
                 append_queued_frames(
                     queue,
                     dg.buf,
-                    &mut self.spaces[APP].sent,
+                    &mut state.sent,
                     &mut ack_eliciting,
                     FRAMES_END,
                     &self.send_streams,
@@ -181,7 +151,7 @@ impl Connection {
         if ack_eliciting && !window_open {
             self.probes = self.probes.saturating_sub(1);
         }
-        for frame in self.spaces[APP].sent.building() {
+        for frame in self.spaces.app.sent.building() {
             if let OutFrame::Frame(Frame::MaxStreams { uni, max }) = *frame {
                 let sent = if uni {
                     &mut self.sent_max_streams_uni
@@ -197,27 +167,27 @@ impl Connection {
     }
 
     fn build_zero_rtt_packet(&mut self, dg: &mut Datagram) -> bool {
-        if !self.can_send_early()
-            || !self.can_send_new()
-            || (self.out_frames_early.is_empty() && !self.send_streams.has_turn())
-        {
+        if !self.can_send_early() || !self.can_send_new() {
+            return false;
+        }
+        let stream_turn = self.has_stream_turn();
+        let opening = self.opening.as_ref();
+        if opening.is_none_or(|opening| opening.early_frames.is_empty()) && !stream_turn {
             return false;
         }
         let start = dg.buf.len();
-        let header = Header::Long {
-            ptype: ptype::ZERO_RTT,
-            dcid: &self.remote_cid,
-            scid: &self.local_cid,
-            token: &[],
+        let header = self.long_header(ptype::ZERO_RTT);
+        let Some(packet) = dg.begin(&header, self.spaces.app.next_pn) else {
+            return dg.abandon(start);
         };
-        let Some(packet) = dg.begin(&header, self.spaces[APP].next_pn) else {
+        let Some(opening) = &mut self.opening else {
             return dg.abandon(start);
         };
         let mut ack_eliciting = false;
         append_queued_frames(
-            &mut self.out_frames_early,
+            &mut opening.early_frames,
             dg.buf,
-            &mut self.spaces[APP].sent,
+            &mut self.spaces.app.sent,
             &mut ack_eliciting,
             FRAMES_END,
             &self.send_streams,
@@ -226,9 +196,10 @@ impl Connection {
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
         }
-        let keys = self.early_send_keys.as_ref();
+        let opening = self.opening.as_ref();
+        let keys = opening.and_then(|opening| opening.early_keys.as_ref());
         packet::seal(keys.expect("can_send_early checked"), dg.buf, &packet);
-        self.spaces[APP].next_pn += 1;
+        self.spaces.app.next_pn += 1;
         let len = (dg.buf.len() - start) as u64;
         self.track_sent(APP, packet.pn(), ack_eliciting, len);
         true
@@ -239,10 +210,9 @@ impl Connection {
     pub(super) fn discard_unsent_frames(&mut self) {
         self.out_frames_app.clear();
         self.out_limits.clear();
-        self.out_frames_early.clear();
-        self.early_backup.clear();
+        self.opening = None;
         self.send_streams.clear();
-        for space in &mut self.spaces {
+        for space in self.spaces.iter_mut() {
             space.rtx.clear();
             space.sent.clear();
             space.out_crypto.clear();
@@ -252,14 +222,16 @@ impl Connection {
 
     /// Ack-eliciting data that waits only for the congestion window or the burst credit, as far as
     /// the queues tell without building a packet.
-    pub(super) fn has_unsent(&self) -> bool {
+    pub(super) fn has_unsent(&mut self) -> bool {
+        let stream_turn = self.has_stream_turn();
+        let opening = self.opening.as_ref();
         self.spaces
             .iter()
             .any(|space| !space.rtx.is_empty() || !space.out_crypto.is_empty())
             || !self.out_limits.is_empty()
             || !self.out_frames_app.is_empty()
-            || !self.out_frames_early.is_empty()
-            || self.send_total < self.peer_max_data && self.send_streams.has_turn()
+            || opening.is_some_and(|opening| !opening.early_frames.is_empty())
+            || stream_turn
     }
 
     /// Writes the next datagram into `out`, replacing what it held, and says whether there was one.
@@ -267,8 +239,8 @@ impl Connection {
     /// datagrams share a packet.
     pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
         out.clear();
-        if self.closed {
-            let period = self.close_period.as_mut();
+        if let Some(closed) = &mut self.closed {
+            let period = closed.period_mut();
             return period.is_some_and(|period| period.next_datagram(out));
         }
         self.refill_burst_credit();
@@ -284,15 +256,16 @@ impl Connection {
         // Under RFC 9001 a client drops Initial when it first sends a Handshake packet. Initial
         // packets already built still go out.
         let sent_handshake = dg.buf.len() > start;
-        if sent_handshake && self.role == Role::Client && !self.spaces[INITIAL].discarded {
+        if sent_handshake && self.role == Role::Client {
             self.discard_space(INITIAL);
         }
         while self.build_short_packet(&mut dg) {}
         // Building stops the connection when its key may seal no more packets.
-        if self.closed || dg.buf.is_empty() {
+        if self.closed.is_some() || dg.buf.is_empty() {
             dg.buf.clear();
             // A PTO's probes go with the datagrams that follow it.
             self.probes = 0;
+            self.rest();
             return false;
         }
         // Padding goes only after long header packets; receivers drop those bytes, whose fixed bit
@@ -305,7 +278,7 @@ impl Connection {
 
     /// Queues a PING, which the peer must acknowledge, for the next 1-RTT packet.
     pub fn ping(&mut self) {
-        if !self.closed {
+        if !self.is_closed() {
             self.out_frames_app.push(Frame::Ping);
         }
     }
@@ -317,11 +290,13 @@ impl Connection {
     }
 
     pub(super) fn queue_app_frame(&mut self, f: Frame) {
-        if self.can_send_early() {
-            self.early_backup.push(f.clone());
-            self.out_frames_early.push(f);
-        } else {
-            self.out_frames_app.push(f);
+        let early = self.can_send_early();
+        match &mut self.opening {
+            Some(opening) if early => {
+                opening.early_backup.push(f.clone());
+                opening.early_frames.push(f);
+            }
+            _ => self.out_frames_app.push(f),
         }
     }
 }

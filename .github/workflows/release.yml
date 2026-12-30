@@ -143,15 +143,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings"
+          # Joins the flags of .cargo/config.toml, which RUSTFLAGS would replace.
+          CARGO_BUILD_RUSTFLAGS="-D warnings"
           case "$RUNNER_OS" in
             # Link statically with the musl CRT and rust-lld that ship with the target's
             # standard library, so no C cross-compiler is needed.
-            Linux) RUSTFLAGS="$RUSTFLAGS -C linker=rust-lld -C link-self-contained=yes" ;;
+            Linux) CARGO_BUILD_RUSTFLAGS+=" -C linker=rust-lld -C link-self-contained=yes" ;;
             # Bundle the C runtime so the binary runs without the Visual C++ Redistributable.
-            Windows) RUSTFLAGS="$RUSTFLAGS -C target-feature=+crt-static" ;;
+            Windows) CARGO_BUILD_RUSTFLAGS+=" -C target-feature=+crt-static" ;;
           esac
-          export RUSTFLAGS
+          export CARGO_BUILD_RUSTFLAGS
           # The binary looks up its own executable in the release manifest by this key, and a
           # binary built without it never updates itself.
           export ONETDNS_RELEASE_TARGET="$TARGET"
@@ -167,11 +168,11 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then python=python; exe=.exe; fi
           # The recursion workload serves its root zone on port 53.
           if [ "$RUNNER_OS" = Linux ]; then sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=0; fi
-          RUSTFLAGS="$RUSTFLAGS -C profile-generate" \
+          CARGO_BUILD_RUSTFLAGS="$CARGO_BUILD_RUSTFLAGS -C profile-generate" \
             cargo build -p onetdns --release --locked --target "$TARGET" --target-dir target/pgo
           "$python" tools/pgo_train.py --emulator "$EMULATOR" \
             "target/pgo/$TARGET/release/OnetDNS$exe" target/pgo/onetdns.profdata
-          RUSTFLAGS="$RUSTFLAGS -C profile-use=$root/target/pgo/onetdns.profdata" \
+          CARGO_BUILD_RUSTFLAGS="$CARGO_BUILD_RUSTFLAGS -C profile-use=$root/target/pgo/onetdns.profdata" \
             cargo build -p onetdns --release --locked --target "$TARGET"
 
       - name: Check linkage and version

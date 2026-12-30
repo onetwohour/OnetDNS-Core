@@ -3,18 +3,20 @@ use crate::conn::testing::{client_cfg, server_cfg};
 
 #[test]
 fn constructors_reject_unsupported_connection_id_lengths() {
-    let client = Connection::new_client(
-        client_cfg(vec![b"doq".to_vec()]),
-        vec![0u8; 21],
-        b"CLIENTID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    assert!(matches!(client, Err(QuicError::Frame)));
+    for id in [&[][..], &[0; 21]] {
+        let client = Connection::new_client(
+            client_cfg(vec![b"doq".to_vec()]),
+            id,
+            b"CLIENTID",
+            TransportParams::server_defaults(),
+        );
+        assert!(matches!(client, Err(QuicError::Frame)));
 
-    let server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        vec![0u8; 21],
-        TransportParams::server_defaults(),
-    );
-    assert!(server.is_closed());
+        let server = Connection::new_server(
+            server_cfg(vec![b"doq".to_vec()]),
+            id,
+            TransportParams::server_defaults(),
+        );
+        assert!(server.is_closed());
+    }
 }

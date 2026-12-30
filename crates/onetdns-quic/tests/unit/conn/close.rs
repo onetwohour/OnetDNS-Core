@@ -22,13 +22,13 @@ use crate::params::TransportParams;
 fn closing_tells_the_peer_why() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -62,13 +62,13 @@ fn closing_tells_the_peer_why() {
 fn closing_is_not_held_back_by_the_congestion_window() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -84,10 +84,10 @@ fn closing_is_not_held_back_by_the_congestion_window() {
     );
 
     server.out_frames_app.push(Frame::Ping);
-    server.spaces[APP].rtx.push(Frame::Ping);
+    server.spaces.app.rtx.push(Frame::Ping);
     server.close(0x2, "closed while blocked");
     assert!(
-        server.out_frames_app.is_empty() && server.spaces[APP].rtx.is_empty(),
+        server.out_frames_app.is_empty() && server.spaces.app.rtx.is_empty(),
         "닫은 연결이 다시는 보내지 못할 출력을 붙들고 있습니다"
     );
     let mut delivered = false;
@@ -107,7 +107,7 @@ fn closing_is_not_held_back_by_the_congestion_window() {
 fn peer_connection_close_detail_is_retained() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut payload = Vec::new();
@@ -139,7 +139,7 @@ fn peer_connection_close_detail_is_retained() {
 fn tls_rejection_reaches_the_peer_as_a_crypto_error() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
@@ -147,8 +147,8 @@ fn tls_rejection_reaches_the_peer_as_a_crypto_error() {
             server_name: "other.example".to_string(),
             ..client_cfg(vec![b"doq".to_vec()])
         },
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -191,13 +191,13 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
     cfg.client_ca = Some(onetdns_tls::TrustStore::from_ders([ca.cert.der().as_ref()]));
     let mut server = Connection::new_server(
         Arc::new(cfg),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -220,7 +220,7 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
         Some(QuicError::Tls(TlsError::CertificateRequired))
     );
     assert!(
-        client.spaces[INITIAL].discarded,
+        client.spaces.get(INITIAL).is_none(),
         "클라이언트가 Initial 키를 버리지 않아 이 테스트가 재려던 것을 측정하지 못했습니다"
     );
     // Whether the server still has Initial keys depends on how many datagrams the client's
@@ -231,7 +231,10 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
         (APP, "1-RTT"),
     ]
     .into_iter()
-    .filter(|(space, _)| server.spaces[*space].send_keys.is_some())
+    .filter(|&(space, _)| {
+        let state = server.spaces.get(space);
+        state.is_some_and(|state| state.send_keys.is_some())
+    })
     .map(|(_, kind)| kind)
     .collect();
     assert!(
@@ -272,13 +275,13 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
 fn closing_before_the_handshake_conceals_the_application_reason() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -444,13 +447,13 @@ fn close_period_ends_after_three_probe_timeouts() {
 fn unconfirmed_pair() -> (Connection, Connection) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -464,7 +467,7 @@ fn unconfirmed_pair() -> (Connection, Connection) {
         client.is_handshake_complete()
             && client.spaces[HANDSHAKE].recv_keys.is_some()
             && server.spaces[HANDSHAKE].send_keys.is_some()
-            && server.spaces[APP].send_keys.is_some(),
+            && server.spaces.app.send_keys.is_some(),
         "Handshake 와 1-RTT 패킷을 함께 주고받을 수 없어 이 테스트가 재려던 것을 측정하지 못했습니다"
     );
     (client, server)
@@ -545,7 +548,7 @@ fn application_close_before_confirmation_keeps_its_reason() {
 fn application_close_in_handshake_packets_is_a_protocol_violation() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let application = encode_frames(&[Frame::ConnectionClose {
@@ -651,9 +654,9 @@ fn peer_errors_reach_the_peer_with_their_transport_codes() {
             encode_frames(&[
                 Frame::Stream {
                     id: 0,
-                    offset: 0,
+                    offset: 1,
                     fin: true,
-                    data: b"abc".to_vec(),
+                    data: b"bc".to_vec(),
                 },
                 Frame::Stream {
                     id: 0,
@@ -737,13 +740,13 @@ fn close_datagrams_stay_within_the_datagram_limit() {
 
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -770,8 +773,8 @@ fn close_datagrams_stay_within_the_datagram_limit() {
 fn short_client_close_is_padded_to_exactly_the_minimum() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
+        b"INITDCID",
+        b"CLIENTID",
         TransportParams::server_defaults(),
     )
     .unwrap();
@@ -786,7 +789,7 @@ fn short_client_close_is_padded_to_exactly_the_minimum() {
 fn close_reason_is_cut_on_a_character_boundary() {
     let server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
+        b"SERVERID",
         TransportParams::server_defaults(),
     );
     let room = close_reason_room(0);

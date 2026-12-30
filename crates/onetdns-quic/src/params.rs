@@ -1,8 +1,7 @@
 //! QUIC transport parameters. The peer's values are untrusted: values that would cost this side are
 //! capped, and a repeated parameter or a non-canonical encoding is rejected.
 
-use std::collections::HashSet;
-
+use crate::cid::Cid;
 use crate::varint;
 
 /// Parameter IDs from RFC 9000.
@@ -37,8 +36,8 @@ pub struct PreferredAddress {
     pub ipv4: std::net::SocketAddrV4,
     /// All zeros when unused.
     pub ipv6: std::net::SocketAddrV6,
-    /// 1 to 20 bytes.
-    pub cid: Vec<u8>,
+    /// Never empty.
+    pub cid: Cid,
     pub reset_token: [u8; 16],
 }
 
@@ -55,31 +54,29 @@ impl PreferredAddress {
         out
     }
 
-    /// None on a wrong length or a connection ID outside 1 to 20 bytes; RFC 9000 makes a
-    /// zero-length one a TRANSPORT_PARAMETER_ERROR.
+    /// None on a wrong length or a connection ID that is empty, which RFC 9000 makes a
+    /// TRANSPORT_PARAMETER_ERROR, or too long.
     fn decode(value: &[u8]) -> Option<Self> {
         let ipv4: [u8; 4] = value.get(..4)?.try_into().ok()?;
         let port4 = u16::from_be_bytes(value.get(4..6)?.try_into().ok()?);
         let ipv6: [u8; 16] = value.get(6..22)?.try_into().ok()?;
         let port6 = u16::from_be_bytes(value.get(22..24)?.try_into().ok()?);
-        let cid_len = usize::from(*value.get(24)?);
-        if !(1..=20).contains(&cid_len) || value.len() != 41 + cid_len {
-            return None;
-        }
+        let (cid, reset_token) = value.get(25..)?.split_at_checked(usize::from(value[24]))?;
+        let cid = Cid::new(cid).filter(|cid| !cid.is_empty())?;
         Some(Self {
             ipv4: std::net::SocketAddrV4::new(ipv4.into(), port4),
             ipv6: std::net::SocketAddrV6::new(ipv6.into(), port6, 0, 0),
-            cid: value[25..25 + cid_len].to_vec(),
-            reset_token: value[25 + cid_len..].try_into().ok()?,
+            cid,
+            reset_token: reset_token.try_into().ok()?,
         })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportParams {
-    pub original_destination_connection_id: Option<Vec<u8>>,
-    pub initial_source_connection_id: Option<Vec<u8>>,
-    pub retry_source_connection_id: Option<Vec<u8>>,
+    pub original_destination_connection_id: Option<Cid>,
+    pub initial_source_connection_id: Option<Cid>,
+    pub retry_source_connection_id: Option<Cid>,
     pub stateless_reset_token: Option<[u8; 16]>,
     pub max_idle_timeout: u64,
     pub max_udp_payload_size: u64,
@@ -97,8 +94,10 @@ pub struct TransportParams {
     pub preferred_address: Option<PreferredAddress>,
 }
 
+/// RFC 9000's `ack_delay_exponent` for a peer that does not send one.
+pub(crate) const DEFAULT_ACK_DELAY_EXPONENT: u64 = 3;
 /// RFC 9000's `max_ack_delay` for a peer that does not send one.
-pub const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
+pub(crate) const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
 
 impl Default for TransportParams {
     /// RFC 9000 defaults, used for parameters the peer omits.
@@ -116,7 +115,7 @@ impl Default for TransportParams {
             initial_max_stream_data_uni: 0,
             initial_max_streams_bidi: 0,
             initial_max_streams_uni: 0,
-            ack_delay_exponent: 3,
+            ack_delay_exponent: DEFAULT_ACK_DELAY_EXPONENT,
             max_ack_delay: DEFAULT_MAX_ACK_DELAY_MS,
             active_connection_id_limit: 2,
             disable_active_migration: false,
@@ -230,23 +229,26 @@ impl TransportParams {
         out
     }
 
-    /// A repeated parameter is rejected: which value applies is undefined, and implementations that
-    /// pick differently can be played against each other. Non-canonical integers are rejected for
-    /// the same reason.
+    /// A repeated parameter this side reads is rejected: which value applies is undefined, and
+    /// implementations that pick differently can be played against each other. Non-canonical
+    /// integers are rejected for the same reason.
     ///
     /// None on malformed input or an out-of-range value.
     pub fn decode(buf: &[u8]) -> Option<TransportParams> {
-        const MAX_CID_LEN: usize = 20;
-
         let mut tp = TransportParams::default();
         let mut pos = 0usize;
-        let mut seen = HashSet::new();
+        let mut seen = 0u32;
         while pos < buf.len() {
             let (pid, n) = varint::read(buf.get(pos..)?)?;
             pos = pos.checked_add(n)?;
-            if !seen.insert(pid) {
+            // Only an ID this side does not read has no bit.
+            let bit = 1u32
+                .checked_shl(u32::try_from(pid).unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            if seen & bit != 0 {
                 return None;
             }
+            seen |= bit;
             let (len, n) = varint::read(buf.get(pos..)?)?;
             pos = pos.checked_add(n)?;
             let len = usize::try_from(len).ok()?;
@@ -258,14 +260,16 @@ impl TransportParams {
                 let (value_int, consumed) = varint::read(value)?;
                 (consumed == value.len()).then_some(value_int)
             };
-            let cid =
-                || -> Option<Vec<u8>> { (value.len() <= MAX_CID_LEN).then(|| value.to_vec()) };
             match pid {
                 id::ORIGINAL_DESTINATION_CONNECTION_ID => {
-                    tp.original_destination_connection_id = Some(cid()?)
+                    tp.original_destination_connection_id = Some(Cid::new(value)?);
                 }
-                id::INITIAL_SOURCE_CONNECTION_ID => tp.initial_source_connection_id = Some(cid()?),
-                id::RETRY_SOURCE_CONNECTION_ID => tp.retry_source_connection_id = Some(cid()?),
+                id::INITIAL_SOURCE_CONNECTION_ID => {
+                    tp.initial_source_connection_id = Some(Cid::new(value)?);
+                }
+                id::RETRY_SOURCE_CONNECTION_ID => {
+                    tp.retry_source_connection_id = Some(Cid::new(value)?);
+                }
                 id::STATELESS_RESET_TOKEN => {
                     tp.stateless_reset_token = Some(value.try_into().ok()?);
                 }

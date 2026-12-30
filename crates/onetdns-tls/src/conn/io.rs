@@ -156,8 +156,7 @@ pub(super) fn record_crypto(secret: &Secret) -> Result<RecordCrypto, TlsError> {
     let (hash, key_len) = suite_params(secret.suite).ok_or(TlsError::Internal)?;
     let aead = aead_for_suite(secret.suite).ok_or(TlsError::Internal)?;
     let (key, iv) = traffic_keys(hash, &secret.secret, key_len);
-    let iv = iv.try_into().map_err(|_| TlsError::Internal)?;
-    Ok(RecordCrypto::new(aead, key, iv))
+    Ok(RecordCrypto::new(aead, &key, iv))
 }
 
 /// Waits for the next record and reads it into `buf`. `Eof` when the connection closes before the

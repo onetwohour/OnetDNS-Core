@@ -69,6 +69,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Joins the flags of .cargo/config.toml, which RUSTFLAGS would replace.
+      CARGO_BUILD_RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
@@ -88,14 +91,10 @@ jobs:
 
       - name: Test (deny compiler warnings)
         run: cargo test --workspace --no-fail-fast
-        env:
-          RUSTFLAGS: "-D warnings"
 
       - name: Build release
         if: ${{ !cancelled() }}
         run: cargo build --workspace --release
-        env:
-          RUSTFLAGS: "-D warnings"
 
   # Lightweight edge build without the dashboard. Ubuntu only.
   minimal-build:
@@ -134,7 +133,7 @@ jobs:
       - name: Test 32-bit workspace
         run: cargo test --workspace --no-fail-fast --target ${{ matrix.target }}
         env:
-          RUSTFLAGS: "-D warnings"
+          CARGO_BUILD_RUSTFLAGS: "-D warnings"
 
   # The musl targets built for releases take cfg branches no other job compiles, such as
   # 32-bit musl and ARM where c_char is unsigned. Compile them here so a break shows up
@@ -156,7 +155,7 @@ jobs:
             cargo check -p onetdns --release --locked --target "$target"
           done
         env:
-          RUSTFLAGS: "-D warnings"
+          CARGO_BUILD_RUSTFLAGS: "-D warnings"
 
   # Supply-chain gate: RustSec advisories, yanked crates, licenses and sources, checked
   # against the deny.toml policy.
@@ -235,7 +234,7 @@ jobs:
       - name: Compare ClientHello and ServerHello parsing with rustls
         run: cargo run --release --locked --manifest-path tools/tls-diff/Cargo.toml -- 10000000
         env:
-          RUSTFLAGS: "-D warnings"
+          CARGO_BUILD_RUSTFLAGS: "-D warnings"
 
   # Interop with standard clients (dig, kdig) and dnsperf. Serves a local authoritative
   # zone, so nothing outside the runner is involved.
@@ -253,7 +252,7 @@ jobs:
       - name: Build server
         run: cargo build -p onetdns --release
         env:
-          RUSTFLAGS: "-D warnings"
+          CARGO_BUILD_RUSTFLAGS: "-D warnings"
 
       - name: Write authoritative zone + config
         run: |

@@ -146,11 +146,11 @@ fn handshake_data_is_split_at_the_record_limit() {
 fn full_size_tls13_plaintext_is_accepted() {
     let key = vec![0x55; 16];
     let iv = [0x66; 12];
-    let mut sender = RecordCrypto::new(crate::Aead::Aes128Gcm, key.clone(), iv);
+    let mut sender = RecordCrypto::new(crate::Aead::Aes128Gcm, &key, iv);
     let mut wire = sender
         .seal(ContentType::ApplicationData, &vec![0x7a; MAX_FRAGMENT])
         .unwrap();
-    let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, key, iv));
+    let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, &key, iv));
     let (content_type, plaintext) = receiver.open(TlsRecord::from_wire(&mut wire)).unwrap();
     assert_eq!(content_type, ContentType::ApplicationData);
     assert_eq!(plaintext.len(), MAX_FRAGMENT);
@@ -172,7 +172,7 @@ fn authenticated_oversized_tls13_plaintext_is_rejected() {
     ];
     let fragment = crate::aead::aead_seal(crate::Aead::Aes128Gcm, &key, &iv, &aad, &inner);
     let mut wire = record(ContentType::ApplicationData, &fragment);
-    let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, key, iv));
+    let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, &key, iv));
     assert_eq!(
         receiver.open(TlsRecord::from_wire(&mut wire)),
         Err(TlsError::RecordOverflow)

@@ -365,7 +365,7 @@ impl QuicConn {
             initial_max_streams_uni: protocol.server_uni_streams(),
             ..TransportParams::client_defaults()
         };
-        let conn = Connection::new_client(cfg, random_cid(), random_cid(), transport)
+        let conn = Connection::new_client(cfg, &random_cid(), &random_cid(), transport)
             .map_err(|error| ForwardError::Io(format!("Could not create QUIC client: {error}")))?;
         let client = match protocol {
             Protocol::Doq => Client::Doq(Box::new(DoqClient::new(conn))),
@@ -700,10 +700,10 @@ fn cache_session(
 }
 
 /// A predictable connection ID lets an off-path attacker impersonate the connection.
-pub(crate) fn random_cid() -> Vec<u8> {
+pub(crate) fn random_cid() -> [u8; 8] {
     let mut cid = [0u8; 8];
     onetdns_tls::sys::fill_random(&mut cid);
-    cid.to_vec()
+    cid
 }
 
 #[cfg(test)]
