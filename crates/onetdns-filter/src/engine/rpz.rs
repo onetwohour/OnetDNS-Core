@@ -179,13 +179,22 @@ impl BlockEngine {
         !self.parts.rpz_nsdname.is_empty() || !self.parts.rpz_nsip.is_empty()
     }
 
+    /// The rule each of the answer addresses `ips` triggers. `rpz_ip_verdict` picks one of them.
+    pub fn rpz_ip_rules(
+        &self,
+        ips: impl IntoIterator<Item = IpAddr>,
+    ) -> impl Iterator<Item = &FilterVerdict> {
+        ips.into_iter()
+            .filter_map(|ip| Some(&self.parts.rpz_ip[self.rpz_ip_nets.longest(&ip)?.1].verdict))
+    }
+
     /// The rule the nameservers met while resolving `name` trigger. RPZ ranks a trigger on the
     /// query name or on an answer address in `answer_ips` above it.
-    pub fn rpz_ns_verdict(
+    pub fn rpz_ns_verdict<'n>(
         &self,
         name: &Name,
-        ns_names: &[Name],
-        ns_ips: &[IpAddr],
+        ns_names: impl IntoIterator<Item = &'n Name>,
+        ns_ips: impl IntoIterator<Item = IpAddr>,
         answer_ips: impl IntoIterator<Item = IpAddr>,
     ) -> Option<FilterVerdict> {
         let rule = self.nameserver_rule(ns_names, ns_ips)?;
@@ -203,23 +212,23 @@ impl BlockEngine {
     /// RPZ precedence: a name rule beats an address rule. Of the nameservers whose names trigger a
     /// rule, the one whose rule comes from the first zone decides, then the one last in DNSSEC
     /// canonical order.
-    fn nameserver_rule(&self, ns_names: &[Name], ns_ips: &[IpAddr]) -> Option<&FilterVerdict> {
+    fn nameserver_rule<'n>(
+        &self,
+        ns_names: impl IntoIterator<Item = &'n Name>,
+        ns_ips: impl IntoIterator<Item = IpAddr>,
+    ) -> Option<&FilterVerdict> {
         if !self.has_rpz_ns() {
             return None;
         }
         let rules = &self.parts.rpz_nsdname;
         let by_name = ns_names
-            .iter()
+            .into_iter()
             .filter_map(|ns| Some((ns, &rules[self.rpz_nsdname.triggered(ns)?])))
             .max_by(|(a, x), (b, y)| y.zone.cmp(&x.zone).then_with(|| a.canonical_cmp(b)))
             .map(|(_, rule)| &rule.verdict);
         let by_address = || {
-            address_trigger(
-                &self.rpz_nsip_nets,
-                &self.parts.rpz_nsip,
-                ns_ips.iter().copied(),
-            )
-            .map(|rule| &rule.verdict)
+            address_trigger(&self.rpz_nsip_nets, &self.parts.rpz_nsip, ns_ips)
+                .map(|rule| &rule.verdict)
         };
         by_name.or_else(by_address)
     }

@@ -11,7 +11,7 @@ use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
 
 use crate::connect::outgoing_bind;
 use crate::trust::TlsCacheScope;
-use crate::{age_answer, io_err, validate_response, ForwardError};
+use crate::{age_answer, validate_response, ForwardError};
 
 const POLL: Duration = Duration::from_millis(200);
 
@@ -260,16 +260,16 @@ pub(crate) fn open_client_connection(
     peer_uni_streams: u64,
     read_timeout: Option<Duration>,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
-    let sock = onetdns_core::upstream::udp(bind).map_err(io_err)?;
-    sock.connect(addr).map_err(io_err)?;
+    let sock = onetdns_core::upstream::udp(bind)?;
+    sock.connect(addr)?;
     let wait = match read_timeout {
         Some(timeout) => {
             let wait = RecvWait::new(timeout.min(POLL));
-            wait.install(&sock).map_err(io_err)?;
+            wait.install(&sock)?;
             Some(wait)
         }
         None => {
-            sock.set_nonblocking(true).map_err(io_err)?;
+            sock.set_nonblocking(true)?;
             None
         }
     };
@@ -319,7 +319,7 @@ pub(crate) fn flush_out<D: QuicDriven>(
         match sock.sock.send(&sock.out) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(io_err(e)),
+            Err(e) => return Err(ForwardError::from(e)),
         }
     }
     Ok(())
@@ -343,7 +343,7 @@ pub(crate) fn recv_once<D: QuicDriven>(
             Ok(true)
         }
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
-        Err(e) => Err(io_err(e)),
+        Err(e) => Err(ForwardError::from(e)),
     }
 }
 

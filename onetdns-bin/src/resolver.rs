@@ -882,7 +882,7 @@ impl JobSignals {
 pub(crate) struct PreparedBase {
     resolver: Arc<dyn native::Resolver>,
     /// For the reactor lane; None when only forwarding.
-    recursor: Option<Arc<onetdns_recurse::Recursor>>,
+    recursion: Option<Arc<native::Recursion>>,
     jobs: PendingJobs,
     /// None without DNSSEC validation.
     anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
@@ -925,13 +925,14 @@ impl RecursiveBase {
         }
 
         let anchors = plan.dnssec.then(|| recursor.anchors_handle());
-        let recursor = Arc::new(recursor);
-        let mut base: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::Recurse {
-            recursor: recursor.clone(),
+        let recursion = Arc::new(native::Recursion {
+            recursor,
             ns_rpz: Some(filter.clone()),
             block_ttl: block_ttl.clone(),
             local_ttl: local_ttl.clone(),
         });
+        let mut base: Arc<dyn native::Resolver> =
+            Arc::new(native::NativeBackend::Recurse(recursion.clone()));
         if plan.harden_below_nxdomain {
             base = Arc::new(layers::BelowNxdomainLayer::new(
                 base,
@@ -950,7 +951,7 @@ impl RecursiveBase {
         }
         Ok(PreparedBase {
             resolver: base,
-            recursor: Some(recursor),
+            recursion: Some(recursion),
             jobs,
             anchors,
         })
@@ -1010,7 +1011,7 @@ impl ResolverBase {
             BasePlan::Recurse(recurse) => self.recurse.build(recurse)?,
             BasePlan::Forward => PreparedBase {
                 resolver: self.forward(),
-                recursor: None,
+                recursion: None,
                 jobs: PendingJobs(None),
                 anchors: None,
             },
@@ -1036,7 +1037,7 @@ impl ResolverBase {
                         )
                         .map_err(|error| crate::anyhow!(error))?,
                     ),
-                    recursor: recurse.recursor,
+                    recursion: recurse.recursion,
                     jobs: recurse.jobs,
                     anchors: recurse.anchors,
                 }
@@ -1062,7 +1063,7 @@ pub(crate) struct PreparedChain {
     resolver: Arc<dyn native::Resolver>,
     cache: cache::CacheHandle,
     /// For the reactor lane; None when only forwarding.
-    recursor: Option<Arc<onetdns_recurse::Recursor>>,
+    recursion: Option<Arc<native::Recursion>>,
     /// None without DNSSEC validation.
     anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     /// None without a shared cache.
@@ -1074,7 +1075,7 @@ pub(crate) struct InstalledChain {
     pub(crate) resolver: Arc<dyn native::Resolver>,
     pub(crate) cache: cache::CacheHandle,
     /// For the reactor lane; None when only forwarding.
-    pub(crate) recursor: Option<Arc<onetdns_recurse::Recursor>>,
+    pub(crate) recursion: Option<Arc<native::Recursion>>,
     /// Client route validation uses them too.
     pub(crate) anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     /// Client routes share this client: a client per route would mean a connection pool per route,
@@ -1087,7 +1088,7 @@ impl DefaultChain {
     pub(crate) fn prepare(&self, plan: &ChainPlan) -> Result<PreparedChain, String> {
         let PreparedBase {
             resolver,
-            recursor,
+            recursion,
             jobs,
             anchors,
         } = self.base.build(plan).map_err(|error| error.to_string())?;
@@ -1106,7 +1107,7 @@ impl DefaultChain {
         Ok(PreparedChain {
             resolver,
             cache,
-            recursor,
+            recursion,
             anchors,
             shared_cache,
             jobs,
@@ -1119,7 +1120,7 @@ impl DefaultChain {
         let PreparedChain {
             resolver,
             cache,
-            recursor,
+            recursion,
             anchors,
             shared_cache,
             jobs,
@@ -1129,7 +1130,7 @@ impl DefaultChain {
         InstalledChain {
             resolver,
             cache,
-            recursor,
+            recursion,
             anchors,
             shared_cache,
         }

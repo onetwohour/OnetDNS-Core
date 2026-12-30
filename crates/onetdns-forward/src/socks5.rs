@@ -111,9 +111,9 @@ fn open(
     }) {
         return Err(proxy.error("takes a user name and a password of 1 to 255 bytes each"));
     }
-    let mut tcp = crate::connect::connect_upstream(proxy.addr, deadline).map_err(crate::io_err)?;
+    let mut tcp = crate::connect::connect_upstream(proxy.addr, deadline)?;
     negotiate(&mut tcp, proxy)?;
-    tcp.write_all(&request).map_err(crate::io_err)?;
+    tcp.write_all(&request)?;
     read_reply(&mut tcp, proxy)?;
     Ok(tcp)
 }
@@ -125,9 +125,7 @@ fn negotiate<S: Read + Write>(stream: &mut S, proxy: &Socks5Proxy) -> Result<(),
         Some(_) => USERNAME_PASSWORD,
         None => NO_AUTHENTICATION,
     };
-    stream
-        .write_all(&[VERSION, 1, method])
-        .map_err(crate::io_err)?;
+    stream.write_all(&[VERSION, 1, method])?;
     let mut choice = [0u8; 2];
     read_exact(stream, &mut choice, proxy)?;
     if choice[0] != VERSION {
@@ -161,7 +159,7 @@ fn authenticate<S: Read + Write>(
     request.extend_from_slice(user);
     request.push(password.len() as u8);
     request.extend_from_slice(password);
-    stream.write_all(&request).map_err(crate::io_err)?;
+    stream.write_all(&request)?;
     let mut status = [0u8; 2];
     read_exact(stream, &mut status, proxy)?;
     // Only the status decides; the version byte is not checked.
@@ -244,7 +242,7 @@ fn read_exact<S: Read>(
         if error.kind() == ErrorKind::UnexpectedEof {
             proxy.error("closed the connection")
         } else {
-            crate::io_err(error)
+            ForwardError::from(error)
         }
     })
 }

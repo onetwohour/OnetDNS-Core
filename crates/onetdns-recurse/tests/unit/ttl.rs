@@ -2,9 +2,9 @@ use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use onetdns_proto::Name;
+use onetdns_proto::{Name, RecordType};
 
-use crate::testing::name_key;
+use crate::testing::{name_key, ns_addr_key};
 use crate::Recursor;
 
 impl TtlLifetime {
@@ -50,9 +50,11 @@ fn configured_max_ttl_bounds_every_recursive_cache() {
     let rec = Recursor::new(vec![], Duration::from_secs(1)).with_recursive_cache_ttl_max(5);
     let zone = Name::from_str("example").unwrap();
     let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let ns = Name::from_str("ns.configured.example").unwrap();
     let key = name_key("ns.configured.example");
+    let addr_key = ns_addr_key("ns.configured.example");
 
-    rec.ns_addr_store(key.clone(), vec![address], 300);
+    rec.ns_addr_store(&ns, RecordType::A, &[address], 300);
     rec.deleg_store(&zone, &[SocketAddr::new(address, 53)], 300);
     rec.dnskey_store(key.clone(), vec![], vec![], 300);
 
@@ -60,8 +62,8 @@ fn configured_max_ttl_bounds_every_recursive_cache() {
     let configured_max = Duration::from_secs(5);
     assert!(
         rec.ns_addr_cache
-            .lock(&key)
-            .peek(&key)
+            .lock(&addr_key)
+            .peek(&addr_key)
             .unwrap()
             .lifetime
             .remaining(now)

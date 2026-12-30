@@ -3,10 +3,14 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod list;
 #[cfg(unix)]
 mod queue;
+#[cfg(windows)]
+pub use list::{Poller, Watch};
 #[cfg(unix)]
-pub use queue::{Poller, Ready, Watch};
+pub use queue::{Poller, Watch};
 
 #[cfg(unix)]
 type Entry = libc::pollfd;
@@ -38,9 +42,29 @@ unsafe extern "system" {
 }
 
 #[cfg(unix)]
-pub use std::os::fd::AsFd as AsSocket;
+pub use std::os::fd::{AsFd as AsSocket, RawFd as Handle};
 #[cfg(windows)]
-pub use std::os::windows::io::AsSocket;
+pub use std::os::windows::io::{AsSocket, RawSocket as Handle};
+
+/// The number the OS knows an open socket by. Another may get it once the socket closes.
+#[cfg(unix)]
+pub fn handle(socket: &(impl AsSocket + ?Sized)) -> Handle {
+    use std::os::fd::AsRawFd;
+    socket.as_fd().as_raw_fd()
+}
+
+#[cfg(windows)]
+pub fn handle(socket: &(impl AsSocket + ?Sized)) -> Handle {
+    use std::os::windows::io::AsRawSocket;
+    socket.as_socket().as_raw_socket()
+}
+
+/// A socket that is ready, or failed, and the tag it is watched with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ready {
+    pub socket: Handle,
+    pub tag: u32,
+}
 
 /// What a wait watches a socket for. An error state ends the wait either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +74,7 @@ pub enum Interest {
 }
 
 #[cfg(unix)]
-fn entry(fd: std::os::fd::RawFd, interest: Interest) -> Entry {
+fn entry(fd: Handle, interest: Interest) -> Entry {
     libc::pollfd {
         fd,
         events: match interest {
@@ -62,7 +86,7 @@ fn entry(fd: std::os::fd::RawFd, interest: Interest) -> Entry {
 }
 
 #[cfg(windows)]
-fn entry(socket: std::os::windows::io::RawSocket, interest: Interest) -> Entry {
+fn entry(socket: Handle, interest: Interest) -> Entry {
     Entry {
         fd: socket as usize,
         events: match interest {
@@ -73,16 +97,8 @@ fn entry(socket: std::os::windows::io::RawSocket, interest: Interest) -> Entry {
     }
 }
 
-#[cfg(unix)]
 fn watch(socket: &(impl AsSocket + ?Sized), interest: Interest) -> Entry {
-    use std::os::fd::AsRawFd;
-    entry(socket.as_fd().as_raw_fd(), interest)
-}
-
-#[cfg(windows)]
-fn watch(socket: &(impl AsSocket + ?Sized), interest: Interest) -> Entry {
-    use std::os::windows::io::AsRawSocket;
-    entry(socket.as_socket().as_raw_socket(), interest)
+    entry(handle(socket), interest)
 }
 
 /// How many entries became ready in time.

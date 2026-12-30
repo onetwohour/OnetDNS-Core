@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::ResolveOutcome;
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType};
 use std::sync::Arc;
 use std::time::Duration;
@@ -382,8 +383,8 @@ fn bench_wire_fast_path_hit() {
     }
     let cache_layer = crate::cache::CacheLayer::new(Arc::new(Noop), 1024, 8, 0, 3600, 0, 3600);
     let cache = cache_layer.handle();
-    let mut response_message = Message::parse(&response).unwrap();
-    cache.store(Some(cache.epoch()), &request, &mut response_message);
+    let mut stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
+    cache.lane_store(Some(cache.epoch()), &request, &mut stored);
     let candidate = cache.wire_candidate(scanned.key(), now).unwrap();
     let entry = WireEntryFactory::new(0, 3600)
         .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
@@ -460,7 +461,7 @@ fn bench_hits_on_one_name_from_many_threads() {
     let request_wire = request.try_encode().unwrap();
     let scanned = scan_query(&request_wire).unwrap();
     let response = response_wire(&request, 300);
-    let stored = Message::parse(&response).unwrap();
+    let stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
     let now = Uptime::now();
     struct Noop;
     impl crate::native::Resolver for Noop {
@@ -471,8 +472,9 @@ fn bench_hits_on_one_name_from_many_threads() {
     let layer = || crate::cache::CacheLayer::new(Arc::new(Noop), 1024, 8, 0, 3600, 0, 3600);
     let (wire_layer, structured_layer) = (layer(), layer());
     let (wire, structured) = (wire_layer.handle(), structured_layer.handle());
-    wire.store(Some(wire.epoch()), &request, &mut stored.clone());
-    structured.store(Some(structured.epoch()), &request, &mut stored.clone());
+    for cache in [&wire, &structured] {
+        cache.lane_store(Some(cache.epoch()), &request, &mut stored.clone());
+    }
     let candidate = wire.wire_candidate(scanned.key(), now).unwrap();
     let entry = WireEntryFactory::new(0, 3600)
         .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())

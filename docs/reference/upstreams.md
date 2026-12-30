@@ -419,13 +419,13 @@ recurse_opportunistic_encryption = true
 
 Queries authoritative servers over DoT or DoQ when they support it, as RFC 9539 describes. Certificates are not checked, so this stops eavesdropping but not an attacker on the path.
 
-After a zone's server answers a query in plaintext, the same query is asked again in the background over DoT on port 853, or over DoQ on port 853 if DoT has failed, to that server and to the zone's other servers. A server that answers this way is asked over encryption for up to three days after its last encrypted answer. A server whose encryption fails is not tried again for one day.
+After a zone's server answers a query in plaintext, the same query is asked again in the background over DoQ on port 853, or over DoT on port 853 if DoQ fails, to that server and to the zone's other servers. A server that answers this way is asked over encryption for up to three days after its last encrypted answer. A server whose encryption fails is not tried again for one day.
 
 When some of a zone's servers are known to answer over encryption, the zone is asked through them before any server is asked in plaintext, even if a plaintext server is closer. The zone is asked in plaintext when none is known yet, or when they fail or are slow, within the same query time limit. What is known is kept in memory, so after a restart the first queries to each zone go in plaintext again.
 
 On the dashboard this is the switch under DNSSEC on the Upstreams page, and root servers asked over encryption are marked DoT or DoQ in the root server list.
 
-**Requirement:** This option is meaningful only with `backend = "recurse"` or `"split"`. It turns off the fast path for recursive queries not in the cache, which sends only plain UDP.
+**Requirement:** This option is meaningful only with `backend = "recurse"` or `"split"`.
 
 ### `recurse_deny_answers`
 

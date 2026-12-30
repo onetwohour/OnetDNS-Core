@@ -445,7 +445,7 @@ fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
         .len();
     let oversized = query(1, MAX_LARGE_QUERY_BYTES - base + 1);
     assert!(layer.resolve(&oversized).is_some());
-    assert_eq!(layer.cache.len(), 0);
+    assert_eq!(layer.cache.cache.len(), 0);
     assert_eq!(layer.flights.in_flight(), 0);
 
     let longest = query(2, MAX_LARGE_QUERY_BYTES - base);
@@ -455,7 +455,7 @@ fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
     );
     assert!(layer.resolve(&longest).is_some());
     assert_eq!(
-        layer.cache.len(),
+        layer.cache.cache.len(),
         1,
         "서버가 쓰는 가장 긴 질의의 키를 캐시하지 않았습니다"
     );
@@ -492,7 +492,7 @@ fn non_query_envelopes_bypass_cache_state() {
     assert!(layer.resolve(&request).is_some());
     assert!(layer.resolve(&request).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(layer.cache.len(), 0);
+    assert_eq!(layer.cache.cache.len(), 0);
     assert_eq!(layer.flights.in_flight(), 0);
 }
 

@@ -1,12 +1,12 @@
-//! Asks a zone's servers: randomized name case, staggered attempts, and deadlines.
+//! The queries sent to a zone's servers: which server is asked next, how, and for how long.
 
+use std::cmp::Reverse;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use onetdns_forward::ForwardError;
+use onetdns_forward::Encryption;
 use onetdns_proto::{DnsClass, Edns, Header, Message, Name, Question, RecordType};
 
-use crate::response::response_usable_for_iteration;
 use crate::trace::rtrace;
 use crate::{RecurseError, Recursor};
 
@@ -18,11 +18,28 @@ pub(crate) const UNKNOWN_SERVER_PATIENCE: Duration = Duration::from_millis(400);
 /// keeps in flight, which DNSBomb-style attacks use to make answers arrive at once.
 pub(crate) const MAX_EXCHANGES_PER_QUERY: usize = 2;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Over {
+    Encrypted(Encryption),
+    /// UDP, or TCP where the network intercepts UDP 53.
+    Plain,
+    /// After a reply over UDP that was cut short or did not echo the name's case.
+    Tcp,
+}
+
 /// One exchange a query may make with a server.
 #[derive(Clone, Copy)]
-struct Rung {
-    server: SocketAddr,
-    encrypted: Option<onetdns_forward::EncryptedRoute>,
+pub(crate) struct Rung {
+    pub(crate) endpoint: SocketAddr,
+    pub(crate) over: Over,
+    /// As `Recursor::rank` gives it.
+    pub(crate) rank: (u8, u64),
+}
+
+impl Rung {
+    pub(crate) fn is_encrypted(&self) -> bool {
+        matches!(self.over, Over::Encrypted(_))
+    }
 }
 
 /// Even a near server can exceed three times its RTT from scheduling delay alone; this keeps that
@@ -33,280 +50,61 @@ const TIMEOUT_SHARES: usize = 4;
 const MIN_SERVER_TIMEOUT: Duration = Duration::from_millis(300);
 
 impl Recursor {
-    /// Asks the most responsive servers first. An answer that does not match this server's query is
-    /// skipped but kept as a last resort. With 0x20 on, the question must match case for case: that
-    /// check is what rejects forged answers. Each server gets a share of the time, or the first
-    /// could spend the whole deadline.
-    pub(crate) fn query_any(
+    /// The exchanges a query may make with the servers of `zone`, the next one last: over
+    /// encryption with those known to answer that way, then in plaintext with each, both by rank.
+    /// `NoReachableNs` when policy or address family leaves no server to ask. `NoResponse`, for
+    /// which the bin moves to `fallback_upstreams`, when every one is down.
+    pub(crate) fn rungs(
         &self,
         servers: &[SocketAddr],
-        q: &Message,
         zone: &Name,
-        deadline: Instant,
-    ) -> Result<Message, RecurseError> {
-        self.query_any_reserving(servers, q, zone, deadline, 0)
-    }
-
-    /// Like `query_any`, but reserves time for `reserve` name servers not yet resolved. After a
-    /// server's patience it asks the next while still waiting, and uses whichever usable answer
-    /// comes first: abandoning a slightly slow server would drop its answer just before it arrives,
-    /// and waiting to the end would let one slow server take the rest. Name server resolution stops
-    /// at the first usable address, so the list is short; dividing time among those few would let
-    /// one dead server keep the remaining names from being tried.
-    ///
-    /// Servers known to answer over encryption are asked that way before any server is asked in
-    /// plaintext, which follows once they fail or outlast their patience; both count against the
-    /// same deadline and in-flight cap.
-    ///
-    /// A server left unasked for want of a socket is not held against it, and without an answer
-    /// the query fails with `Busy`: the others failing then proves nothing about the name.
-    #[expect(clippy::too_many_lines)]
-    pub(crate) fn query_any_reserving(
-        &self,
-        servers: &[SocketAddr],
-        q: &Message,
-        zone: &Name,
-        deadline: Instant,
-        reserve: usize,
-    ) -> Result<Message, RecurseError> {
-        let mut fallback: Option<Message> = None;
-
-        let mut sent = q.clone();
-        self.apply_outgoing_case(&mut sent);
-
-        let ordered = self.ask_order(servers, zone)?;
-        let rungs = self.rungs(&ordered);
-
-        let per_exchange_deadline = Instant::now().checked_add(self.timeout).unwrap_or(deadline);
-        let deadline = deadline.min(per_exchange_deadline);
-        let per_server = self.per_server_timeout(ordered.len() + reserve);
-        let request = std::sync::Arc::new(sent);
-        let mut flying: [Option<(usize, onetdns_forward::AuthorityQuery)>;
-            MAX_EXCHANGES_PER_QUERY] = [const { None }; MAX_EXCHANGES_PER_QUERY];
-        let mut started: Vec<Option<Instant>> = vec![None; rungs.len()];
-        let mut skipped = vec![false; rungs.len()];
-        let mut unasked = false;
-        let mut next = 0;
-        let mut ask_next_at = Instant::now();
-
-        // Each exchange times out inside the deadline, so past it the loop only collects them.
-        loop {
-            while skipped.get(next) == Some(&true) {
-                next += 1;
-            }
-            let now = Instant::now();
-            let asking = now < deadline;
-            let in_flight = flying.iter().flatten().count();
-            if !asking && in_flight == 0 {
-                if next < rungs.len() {
-                    rtrace!(
-                        "Ran out of time before asking some of the {} servers: name={}",
-                        servers.len(),
-                        request
-                            .questions
-                            .first()
-                            .map(|q| q.name.to_ascii_lower())
-                            .unwrap_or_default()
-                    );
-                }
-                break;
-            }
-            if asking
-                && next < rungs.len()
-                && (in_flight == 0 || (now >= ask_next_at && in_flight < MAX_EXCHANGES_PER_QUERY))
-            {
-                let rung = rungs[next];
-                let attempt_timeout = per_server.min(deadline - now);
-                let query = self.start_attempt(rung, &request, attempt_timeout);
-                if let Some(slot) = flying.iter_mut().find(|slot| slot.is_none()) {
-                    *slot = Some((next, query));
-                }
-                started[next] = Some(now);
-                next += 1;
-                ask_next_at = now + self.rung_patience(rung).min(per_server);
-                continue;
-            }
-            if in_flight == 0 {
-                break;
-            }
-            let finished = flying.iter_mut().find_map(|slot| {
-                let (idx, query) = slot.as_mut()?;
-                let result = query.poll()?;
-                let idx = *idx;
-                *slot = None;
-                Some((idx, result))
-            });
-            let Some((idx, result)) = finished else {
-                let mut wake =
-                    if asking && next < rungs.len() && in_flight < MAX_EXCHANGES_PER_QUERY {
-                        ask_next_at.min(deadline)
-                    } else {
-                        deadline
-                    };
-                for (_, query) in flying.iter().flatten() {
-                    wake = wake.min(query.deadline());
-                }
-                onetdns_forward::wait_any(flying.iter().flatten().map(|(_, query)| query), wake);
+        now: Instant,
+        rungs: &mut Vec<Rung>,
+    ) -> Result<(), RecurseError> {
+        rungs.clear();
+        // Backwards, as the sort leaves equals in place.
+        for &endpoint in servers.iter().rev() {
+            let Some(rank) = self.rank(endpoint.ip(), zone, now) else {
                 continue;
             };
-            let rung = rungs[idx];
-            let s = rung.server;
-            let target = rung.encrypted.map_or(s, |route| route.endpoint);
-            let asked_at = started[idx].take().unwrap_or(now);
-            match result {
-                Ok(r) => {
-                    if self.caps_for_id && r.questions != request.questions {
-                        rtrace!(
-                            "{} did not echo the query name case; dropping: sent={}, got={}",
-                            target,
-                            request
-                                .questions
-                                .first()
-                                .map(|q| q.name.to_string())
-                                .unwrap_or_default(),
-                            r.questions
-                                .first()
-                                .map(|q| q.name.to_string())
-                                .unwrap_or_default()
-                        );
-                        if rung.encrypted.is_none() {
-                            self.infra_fail(s.ip(), zone);
-                        }
-                        ask_next_at = Instant::now();
-                        continue;
-                    }
-                    if rung.encrypted.is_some() {
-                        // The server answered; asking it again in plaintext gets the same answer.
-                        if let Some(plain) = rungs
-                            .iter()
-                            .position(|r| r.server == s && r.encrypted.is_none())
-                        {
-                            skipped[plain] = true;
-                        }
-                    }
-                    if response_usable_for_iteration(&r, &request, zone) {
-                        match rung.encrypted {
-                            // The time may include a handshake, so it is no RTT sample.
-                            Some(_) => self.infra_answered(s.ip(), zone),
-                            None => {
-                                self.infra_success(s.ip(), zone, asked_at.elapsed());
-                                // Probing the zone's other servers too finds the ones the next
-                                // query can ask over encryption.
-                                if let Some(encryption) = self.opportunistic {
-                                    encryption.probe(s.ip(), &request);
-                                    for other in ordered.iter().filter(|other| other.ip() != s.ip())
-                                    {
-                                        encryption.probe(other.ip(), &request);
-                                    }
-                                }
-                            }
-                        }
-                        self.record_unanswered(&rungs, &started);
-                        return Ok(r);
-                    }
-
-                    self.infra_protocol_error(s.ip(), zone);
-                    fallback = Some(r);
-                    ask_next_at = Instant::now();
-                }
-                Err(error) => {
-                    rtrace!(
-                        "No answer from {}: name={}, type={:?}, error={:?}",
-                        target,
-                        request
-                            .questions
-                            .first()
-                            .map(|q| q.name.to_ascii_lower())
-                            .unwrap_or_default(),
-                        request.questions.first().map(|q| q.qtype),
-                        error
-                    );
-                    // A failed encryption says nothing about the server in plaintext, which is
-                    // asked next.
-                    match error {
-                        ForwardError::Busy => unasked = true,
-                        _ if rung.encrypted.is_some() => {}
-                        ForwardError::Timeout => {
-                            let given = deadline.saturating_duration_since(asked_at);
-                            self.infra_timeout(s.ip(), zone, given.min(per_server), per_server);
-                        }
-                        _ => self.infra_fail(s.ip(), zone),
-                    }
-                    ask_next_at = Instant::now();
-                }
+            rungs.push(Rung {
+                endpoint,
+                over: Over::Plain,
+                rank,
+            });
+            let known = self.opportunistic;
+            if let Some(route) = known.and_then(|routes| routes.route(endpoint.ip())) {
+                rungs.push(Rung {
+                    endpoint: route.endpoint,
+                    over: Over::Encrypted(route.encryption),
+                    rank,
+                });
             }
         }
-        self.record_unanswered(&rungs, &started);
-        if unasked {
-            return Err(RecurseError::Busy);
+        rungs.sort_by_key(|rung| Reverse((!rung.is_encrypted(), rung.rank)));
+        if !rungs.is_empty() {
+            return Ok(());
         }
-        fallback.ok_or(RecurseError::NoResponse)
-    }
-
-    /// The servers known to answer over encryption, asked that way, then every server in
-    /// plaintext; each part in the given order.
-    fn rungs(&self, ordered: &[SocketAddr]) -> Vec<Rung> {
-        let encrypted = ordered.iter().filter_map(|&server| {
-            let route = self.opportunistic?.route(server.ip())?;
-            Some(Rung {
-                server,
-                encrypted: Some(route),
-            })
-        });
-        let plain = ordered.iter().map(|&server| Rung {
-            server,
-            encrypted: None,
-        });
-        encrypted.chain(plain).collect()
-    }
-
-    /// A new encrypted connection costs more round trips than the query alone.
-    fn rung_patience(&self, rung: Rung) -> Duration {
-        let patience = self.server_patience(rung.server.ip());
-        match rung.encrypted {
-            Some(route) => patience * route.encryption.round_trips_on_new_connection(),
-            None => patience,
+        if !servers
+            .iter()
+            .any(|server| self.server_eligible(server.ip()))
+        {
+            return Err(RecurseError::NoReachableNs);
         }
+        rtrace!(
+            "Every nameserver of {} failed repeatedly; not asking until its backoff ends",
+            zone.to_ascii_lower()
+        );
+        Err(RecurseError::NoResponse)
     }
 
-    /// Asks one server without holding the thread, so the caller can ask the next while it waits.
-    /// The transport is chosen per exchange, since UDP 53 interception may be detected
-    /// mid-resolution and a UDP query after that gets no answer.
-    fn start_attempt(
-        &self,
-        rung: Rung,
-        request: &std::sync::Arc<Message>,
-        timeout: Duration,
-    ) -> onetdns_forward::AuthorityQuery {
-        let (server, transport) = match rung.encrypted {
-            Some(route) => (route.endpoint, route.transport()),
-            None if self.authority_over_tcp() => {
-                (rung.server, onetdns_forward::AuthorityTransport::Tcp)
-            }
-            None => (rung.server, onetdns_forward::AuthorityTransport::Udp),
-        };
-        onetdns_forward::AuthorityQuery::start(
-            server,
-            request,
-            timeout,
-            transport,
-            self.caps_for_id,
-        )
-    }
-
-    /// Records the RTT of servers abandoned before answering as at least the time waited. An
-    /// encrypted wait may include a handshake, so it is no RTT sample; one that outlasted its
-    /// patience drops the encrypted route instead, so later queries do not wait on it.
-    fn record_unanswered(&self, rungs: &[Rung], started: &[Option<Instant>]) {
-        for (rung, at) in rungs.iter().zip(started) {
-            let Some(at) = at else { continue };
-            match (rung.encrypted, self.opportunistic) {
-                (None, _) => self.record_rtt_at_least(rung.server.ip(), at.elapsed()),
-                (Some(route), Some(encryption)) if at.elapsed() >= self.rung_patience(*rung) => {
-                    encryption.outlasted(route);
-                }
-                (Some(_), _) => {}
-            }
+    /// How long a server is waited on before the next is asked too. A new encrypted connection
+    /// costs more round trips than the query alone.
+    pub(crate) fn rung_patience(&self, rung: Rung) -> Duration {
+        let patience = self.server_patience(rung.endpoint.ip());
+        match rung.over {
+            Over::Encrypted(encryption) => patience * encryption.round_trips_on_new_connection(),
+            Over::Plain | Over::Tcp => patience,
         }
     }
 
@@ -319,42 +117,17 @@ impl Recursor {
         }
     }
 
-    /// How long one of `candidates` servers is waited on: the query timeout shared among them, but
-    /// among no more than `TIMEOUT_SHARES`, and never under `MIN_SERVER_TIMEOUT`.
-    pub(crate) fn per_server_timeout(&self, candidates: usize) -> Duration {
-        (self.timeout / candidates.clamp(1, TIMEOUT_SHARES) as u32).max(MIN_SERVER_TIMEOUT)
-    }
-
-    /// `NoReachableNs` when policy or address family leaves no server to ask. `NoResponse` when
-    /// every candidate is down after repeated failures: reported as a transport failure so the bin
-    /// moves to `fallback_upstreams`.
-    pub(crate) fn ask_order(
-        &self,
-        servers: &[SocketAddr],
-        zone: &Name,
-    ) -> Result<Vec<SocketAddr>, RecurseError> {
-        let eligible: Vec<SocketAddr> = servers
-            .iter()
-            .copied()
-            .filter(|server| self.server_eligible(server.ip()))
-            .collect();
-        if eligible.is_empty() {
-            return Err(RecurseError::NoReachableNs);
-        }
-        let ordered = self.order_by_infra(&eligible, zone);
-        if ordered.is_empty() {
-            rtrace!(
-                "Every nameserver of {} failed repeatedly; not asking until its backoff ends",
-                zone.to_ascii_lower()
-            );
-            return Err(RecurseError::NoResponse);
-        }
-        Ok(ordered)
+    /// The query timeout shared among the servers of `rungs` and the `lookups` that may find more.
+    pub(crate) fn per_server_timeout(&self, rungs: &[Rung], lookups: usize) -> Duration {
+        let servers = rungs.iter().filter(|rung| !rung.is_encrypted()).count();
+        let shares = (servers + lookups).clamp(1, TIMEOUT_SHARES);
+        (self.timeout / shares as u32).max(MIN_SERVER_TIMEOUT)
     }
 }
 
-/// RD is not set.
-pub(crate) fn make_query(qname: &Name, qtype: RecordType, do_bit: bool) -> Message {
+/// RD is not set. DO always is: a validating client behind this server needs the signatures even
+/// when this server does not check them, and they are left out for clients that did not set DO.
+pub(crate) fn make_query(qname: &Name, qtype: RecordType) -> Message {
     let mut m = Message {
         header: Header {
             id: 0,
@@ -373,7 +146,7 @@ pub(crate) fn make_query(qname: &Name, qtype: RecordType, do_bit: bool) -> Messa
             udp_payload: onetdns_forward::UPSTREAM_UDP_PAYLOAD,
             extended_rcode: 0,
             version: 0,
-            dnssec_ok: do_bit,
+            dnssec_ok: true,
             options: vec![],
         }
         .try_to_record()
@@ -384,45 +157,9 @@ pub(crate) fn make_query(qname: &Name, qtype: RecordType, do_bit: bool) -> Messa
 
 /// The answer echoes the case pattern, so a forger must also guess it besides the ID and port.
 pub(crate) fn randomize_name_case(name: &Name) -> Name {
-    let mut bits = onetdns_core::ephemeral_random_array::<32>();
-    let mut idx = 0usize;
-    let labels: Vec<Vec<u8>> = name
-        .labels()
-        .iter()
-        .map(|l| {
-            l.iter()
-                .map(|&b| {
-                    if b.is_ascii_alphabetic() {
-                        if idx >= bits.len() * 8 {
-                            bits = onetdns_core::ephemeral_random_array::<32>();
-                            idx = 0;
-                        }
-                        let bit = (bits[idx / 8] >> (idx % 8)) & 1;
-                        idx += 1;
-                        if bit == 1 {
-                            b.to_ascii_uppercase()
-                        } else {
-                            b.to_ascii_lowercase()
-                        }
-                    } else {
-                        b
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    Name::from_labels(labels).unwrap_or_else(|_| name.clone())
-}
-
-/// Improves upstream cache hits.
-pub(crate) fn lowercase_name(name: &Name) -> Name {
-    Name::from_labels(
-        name.labels()
-            .iter()
-            .map(|l| l.to_ascii_lowercase())
-            .collect(),
-    )
-    .unwrap_or_else(|_| name.clone())
+    // A name is at most 255 octets long, so each has a bit.
+    let bits = onetdns_core::ephemeral_random_array::<32>();
+    name.with_case(|at| bits[at / 8] >> (at % 8) & 1 == 1)
 }
 
 #[cfg(test)]

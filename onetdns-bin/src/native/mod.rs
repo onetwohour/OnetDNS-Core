@@ -15,10 +15,10 @@ use onetdns_control::Recorder;
 use onetdns_core::{
     AccessControl, ClientIndex, ClientInfo, FilterVerdict, IpNet, RateLimiter, SnapshotCell,
 };
-use onetdns_filter::{BlockEngine, SharedFilter};
+use onetdns_filter::SharedFilter;
 use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
-use onetdns_recurse::{NsContext, Recursor};
+use onetdns_recurse::{Recursor, Resolved};
 use onetdns_security::CookieKeeper;
 
 mod authority;
@@ -288,7 +288,7 @@ impl NativeFeatures {
         &mut self,
         factory: crate::cache::wire::WireEntryFactory,
         cache: crate::cache::CacheHandle,
-        resolver: Option<LaneResolver>,
+        resolver: Option<NativeBackend>,
     ) {
         self.lane_runtime = Some(Arc::new(LaneRuntime {
             factory: Some(factory),
@@ -520,9 +520,25 @@ pub enum ResolveOutcome {
 }
 
 impl ResolveOutcome {
+    pub(crate) fn into_answer(self) -> Result<(Message, Option<FilterVerdict>), ResolveFailure> {
+        match self {
+            Self::Response(answer) => Ok((answer, None)),
+            Self::NsRule(answer, rule) => Ok((answer, Some(rule))),
+            Self::Failure(failure) => Err(failure),
+        }
+    }
+
+    pub(crate) fn answer_mut(&mut self) -> Option<(&mut Message, Option<&FilterVerdict>)> {
+        match self {
+            Self::Response(answer) => Some((answer, None)),
+            Self::NsRule(answer, rule) => Some((answer, Some(rule))),
+            Self::Failure(_) => None,
+        }
+    }
+
     /// Changes the answer, keeping the rule that came with it.
     pub fn map_answer(mut self, change: impl FnOnce(&mut Message)) -> Self {
-        if let Self::Response(answer) | Self::NsRule(answer, _) = &mut self {
+        if let Some((answer, _)) = self.answer_mut() {
             change(answer);
         }
         self
@@ -701,18 +717,13 @@ impl ClientRoutes {
 /// Exported as a metric.
 pub static DNSSEC_BOGUS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-fn recurse_failure(error: onetdns_recurse::RecurseError, qname: &ApName) -> ResolveFailure {
+fn recurse_failure(error: &onetdns_recurse::RecurseError) -> ResolveFailure {
     use onetdns_recurse::RecurseError as E;
     match error {
         E::NoResponse => ResolveFailure::TransportExhausted,
-        E::NoRoots | E::NoReachableNs => {
+        E::NoReachableNs => {
             ResolveFailure::Permanent(Some(onetdns_proto::ede_code::NO_REACHABLE_AUTHORITY))
         }
-        E::Bogus => {
-            note_dnssec_bogus(qname);
-            ResolveFailure::Permanent(Some(onetdns_proto::ede_code::DNSSEC_BOGUS))
-        }
-
         E::TooManyReferrals | E::TooManyCnames | E::TooManyDnames | E::TooManyQueries => {
             ResolveFailure::Permanent(Some(onetdns_proto::ede_code::OTHER))
         }
@@ -750,21 +761,41 @@ pub(crate) fn note_dnssec_bogus(qname: &onetdns_proto::Name) {
     }
 }
 
+/// What a chain ends in. The reactor lane resolves with it too, asking the same servers.
+#[derive(Clone)]
 pub enum NativeBackend {
-    /// Shared with the reactor lane, which asks the same upstreams in the same order.
     Forward(Arc<Forwarder>),
-
-    Recurse {
-        recursor: Arc<Recursor>,
-        ns_rpz: Option<Arc<SharedFilter>>,
-        block_ttl: Arc<AtomicU32>,
-        local_ttl: Arc<AtomicU32>,
-    },
+    Recurse(Arc<Recursion>),
 }
 
 impl NativeBackend {
     pub fn forward(forwarder: Forwarder) -> Self {
         NativeBackend::Forward(Arc::new(forwarder))
+    }
+
+    /// The end of a `backend` chain, if the lane can drive it: split resolution picks per name,
+    /// which the lane does not, and the lane forwards only where `Forwarder::reactor_can_ask` says.
+    pub(crate) fn for_lane(
+        backend: onetdns_config::BackendKind,
+        recursion: Option<Arc<Recursion>>,
+        forwarder: Option<Arc<Forwarder>>,
+    ) -> Option<Self> {
+        use onetdns_config::BackendKind;
+        match backend {
+            BackendKind::Recurse => recursion.map(NativeBackend::Recurse),
+            BackendKind::Forward => forwarder
+                .filter(|forwarder| forwarder.reactor_can_ask())
+                .map(NativeBackend::Forward),
+            BackendKind::Split => None,
+        }
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Forward(one), Self::Forward(other)) => Arc::ptr_eq(one, other),
+            (Self::Recurse(one), Self::Recurse(other)) => Arc::ptr_eq(one, other),
+            _ => false,
+        }
     }
 }
 
@@ -776,46 +807,68 @@ impl Resolver for NativeBackend {
     fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
         match self {
             NativeBackend::Forward(forwarder) => forward(forwarder, request),
-            NativeBackend::Recurse {
-                recursor,
-                ns_rpz,
-                block_ttl,
-                local_ttl,
-            } => {
-                let Some(q) = request.questions.first() else {
-                    return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-                };
-                let (mut message, ns) = match recursor.resolve_with_ns_cd(
-                    &q.name,
-                    q.qtype,
-                    request.header.checking_disabled,
-                ) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return ResolveOutcome::Failure(recurse_failure(error, &q.name));
-                    }
-                };
-                message.header.id = request.header.id;
-                message.questions = request.questions.clone();
-                let mut message = recursed_answer(request, message);
-                let Some(rule) = ns_rpz.as_ref().and_then(|filter| {
-                    ns_rpz_verdict(&filter.load(), &q.name, &ns, &message.answers)
-                }) else {
-                    return ResolveOutcome::Response(message);
-                };
-                // The rule holds for the filter of this moment, so the answer lives no longer
-                // than the response the rule makes.
-                let ttl = match rule {
-                    FilterVerdict::Rewrite(_) => local_ttl,
-                    _ => block_ttl,
-                };
-                crate::resolver::layers::cap_message_ttls(
-                    &mut message,
-                    ttl.load(Ordering::Acquire),
-                );
-                ResolveOutcome::NsRule(message, rule)
-            }
+            NativeBackend::Recurse(recursion) => recursion.resolve(request),
         }
+    }
+}
+
+pub struct Recursion {
+    pub(crate) recursor: Recursor,
+    /// Holds the rules on name servers. None where they do not apply.
+    pub(crate) ns_rpz: Option<Arc<SharedFilter>>,
+    pub(crate) block_ttl: Arc<AtomicU32>,
+    pub(crate) local_ttl: Arc<AtomicU32>,
+}
+
+impl Recursion {
+    fn resolve(&self, request: &Message) -> ResolveOutcome {
+        let Some(question) = request.questions.first() else {
+            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
+        };
+        let cd = request.header.checking_disabled;
+        match self
+            .recursor
+            .resolve_query(&question.name, question.qtype, cd)
+        {
+            Ok(mut found) => {
+                let answer = std::mem::take(&mut found.message);
+                self.outcome(request, answer, &found)
+            }
+            Err(error) => ResolveOutcome::Failure(recurse_failure(&error)),
+        }
+    }
+
+    /// The recursive `answer` to `request`, as the chain passes it on, from the blocking path and
+    /// the reactor lane alike. `found` is what it came from.
+    pub(crate) fn outcome(
+        &self,
+        request: &Message,
+        answer: Message,
+        found: &Resolved,
+    ) -> ResolveOutcome {
+        if let Some(server) = found.answered_by {
+            onetdns_forward::note_response_addr(server);
+        }
+        let mut answer = recursed_answer(request, answer);
+        let rule = self.ns_rpz.as_ref().and_then(|filter| {
+            filter.load().rpz_ns_verdict(
+                &request.questions[0].name,
+                found.servers.names(),
+                found.servers.addresses(),
+                answer_ips(&answer.answers),
+            )
+        });
+        let Some(rule) = rule.filter(|rule| !matches!(rule, FilterVerdict::Allow)) else {
+            return ResolveOutcome::Response(answer);
+        };
+        // The rule holds for the filter of this moment, so the answer lives no longer than the
+        // response the rule makes.
+        let ttl = match rule {
+            FilterVerdict::Rewrite(_) => &self.local_ttl,
+            _ => &self.block_ttl,
+        };
+        crate::resolver::layers::cap_message_ttls(&mut answer, ttl.load(Ordering::Acquire));
+        ResolveOutcome::NsRule(answer, rule)
     }
 }
 
@@ -837,9 +890,11 @@ pub(crate) fn forwarded_answer(mut response: Message) -> Message {
     response
 }
 
-/// A recursive answer as the chain passes it on, from the blocking path and the reactor lane alike:
-/// without the DNSSEC records the client did not ask for, its TTLs normalized.
+/// The recursor's answer as a response to `request`, without the DNSSEC records it did not ask for,
+/// its TTLs normalized.
 pub(crate) fn recursed_answer(request: &Message, mut response: Message) -> Message {
+    response.header.id = request.header.id;
+    response.questions.clone_from(&request.questions);
     strip_dnssec_unless_requested(request, &mut response);
     normalize_response_ttls(&mut response);
     response
@@ -897,20 +952,6 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
         .retain(|record| keep(record) || Some(record.rtype) == asked);
     response.authorities.retain(keep);
     response.additionals.retain(keep);
-}
-
-/// The nameserver rule that changes the answer, unless a rule that outranks it for every client
-/// matches: one on the query name or on an answer address. Below the response cache the client is
-/// unknown, so the response policy decides whether the rule applies to it.
-fn ns_rpz_verdict(
-    engine: &BlockEngine,
-    qname: &ApName,
-    ns: &NsContext,
-    answers: &[ApRecord],
-) -> Option<FilterVerdict> {
-    engine
-        .rpz_ns_verdict(qname, &ns.names, &ns.ips, answer_ips(answers))
-        .filter(|verdict| !matches!(verdict, FilterVerdict::Allow))
 }
 
 /// Whether the value does anything.
@@ -982,47 +1023,15 @@ pub(crate) struct LaneRuntime {
     /// Shared by the wire path and the reactor lane.
     cache: crate::cache::CacheHandle,
     /// None when the reactor lane cannot resolve for this generation.
-    resolver: Option<LaneResolver>,
-}
-
-/// What resolves the reactor lane's queries: the chain's own recursive resolver or forwarder, so
-/// the lane asks the same servers the blocking path does.
-#[derive(Clone)]
-pub(crate) enum LaneResolver {
-    Recurse(Arc<Recursor>),
-    Forward(Arc<Forwarder>),
-}
-
-impl LaneResolver {
-    /// The resolver of a `backend` chain, if the lane can drive it: split resolution picks per name,
-    /// which the lane does not, and the lane forwards only where `Forwarder::reactor_can_ask` says.
-    pub(crate) fn of(
-        backend: onetdns_config::BackendKind,
-        recursor: Option<Arc<Recursor>>,
-        forwarder: Option<Arc<Forwarder>>,
-    ) -> Option<Self> {
-        use onetdns_config::BackendKind;
-        match backend {
-            BackendKind::Recurse => recursor.map(LaneResolver::Recurse),
-            BackendKind::Forward => forwarder
-                .filter(|forwarder| forwarder.reactor_can_ask())
-                .map(LaneResolver::Forward),
-            BackendKind::Split => None,
-        }
-    }
+    resolver: Option<NativeBackend>,
 }
 
 impl LaneRuntime {
     /// The same cache and wire entries, resolved by `resolver` from now on. Kept as is while the
     /// resolver stays, so the lanes on it keep their exchanges.
-    pub(crate) fn resolved_by(self: &Arc<Self>, resolver: Option<LaneResolver>) -> Arc<Self> {
+    pub(crate) fn resolved_by(self: &Arc<Self>, resolver: Option<NativeBackend>) -> Arc<Self> {
         let unchanged = match (&self.resolver, &resolver) {
-            (Some(LaneResolver::Recurse(now)), Some(LaneResolver::Recurse(next))) => {
-                Arc::ptr_eq(now, next)
-            }
-            (Some(LaneResolver::Forward(now)), Some(LaneResolver::Forward(next))) => {
-                Arc::ptr_eq(now, next)
-            }
+            (Some(now), Some(next)) => now.is(next),
             (None, None) => true,
             _ => false,
         };
@@ -1036,9 +1045,9 @@ impl LaneRuntime {
         })
     }
 
-    pub(crate) fn recursor(&self) -> Option<&Arc<Recursor>> {
+    pub(crate) fn recursion(&self) -> Option<&Arc<Recursion>> {
         match &self.resolver {
-            Some(LaneResolver::Recurse(recursor)) => Some(recursor),
+            Some(NativeBackend::Recurse(recursion)) => Some(recursion),
             _ => None,
         }
     }
@@ -1189,7 +1198,7 @@ impl NativeServer {
     /// enabled later.
     pub(crate) fn with_reactor_lane_runtime(
         self,
-        resolver: Option<LaneResolver>,
+        resolver: Option<NativeBackend>,
         cache: crate::cache::CacheHandle,
     ) -> Self {
         let mut features = (*self.features.load()).clone();

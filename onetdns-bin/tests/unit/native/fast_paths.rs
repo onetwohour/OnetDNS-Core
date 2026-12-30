@@ -795,9 +795,9 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
         "UDP fast path와 일반 응답 경로가 같은 단일 할당 payload를 사용해야 합니다"
     );
 
-    let parsed = response_cache
-        .lane_answer(&request)
-        .expect("UDP 이외 경로는 공유 wire를 필요할 때 파싱합니다");
+    let Some(ResolveOutcome::Response(parsed)) = response_cache.lane_answer(&request) else {
+        panic!("UDP 이외 경로는 공유 wire를 필요할 때 파싱합니다");
+    };
     assert_eq!(parsed.answers.len(), 1);
     assert_eq!(
         parsed.answers[0].rdata,

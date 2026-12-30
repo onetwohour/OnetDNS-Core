@@ -296,19 +296,10 @@ impl NativeCache {
         );
     }
 
-    /// An answer without a name server rule does not replace a live one with a rule: it comes
-    /// from a path or a filter that does not look for the rules, and in its place the answer would
-    /// reach every client. An answer with a rule stays no longer than the TTL of the rule's
-    /// response, clamped to the cache's TTL bounds.
     fn insert(&self, epoch: CacheEpoch, key: &CacheKey, entry: Entry) {
         let bytes = slot_bytes(key.as_slice(), &entry);
         self.table.write(key.as_slice(), |shard| {
-            let ruled = |current: &Entry| {
-                matches!(current, Entry::NsRule(_))
-                    && current.remaining_lifetime(Uptime::now()).is_some()
-            };
-            let keeps_rule = !matches!(entry, Entry::NsRule(_)) && shard.peek().is_some_and(ruled);
-            if self.is_current(epoch) && !keeps_rule {
+            if self.is_current(epoch) {
                 shard.put(key.clone(), entry, bytes);
             }
         });

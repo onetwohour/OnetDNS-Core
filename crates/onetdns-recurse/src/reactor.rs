@@ -1,9 +1,5 @@
-//! Event-driven recursive resolution: one thread runs many resolutions at once, where the sync path
-//! holds a thread per resolution. Decisions reuse the sync path's logic, so both paths give the
-//! same answer.
-//!
-//! Bugs here come from lifetimes, not decisions: if slots, deadlines, or budgets are not handed
-//! correctly between parent and child, resolutions leak or starve each other.
+//! Recursive resolution driven by socket events, many resolutions on one thread. A walk that needs
+//! a name server's address or a zone's keys waits for a slot of its own to find them.
 
 mod budget;
 mod children;
@@ -11,145 +7,126 @@ mod session;
 mod settle;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Instant;
 
-use onetdns_core::poll::{Poller, Ready};
+use onetdns_core::poll::{Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
 use onetdns_proto::{Message, Name, Record, RecordType};
 
-use crate::walk::PendingReferral;
-use crate::Recursor;
+use crate::keys::FetchedKeys;
+use crate::resolve::Resolved;
+use crate::validate::SecurityStatus;
+use crate::walk::ZoneStep;
+use crate::{RecurseError, Recursor};
 use budget::{Budgets, QueryBudget};
-use session::{Place, Session, SessionEnd, Start};
+use session::{AddressWait, Place, Session, SessionEnd};
 
-/// Identifies a submitted resolution. The caller picks it and gets it back in the completion.
+/// Identifies a submitted query. The caller picks it and gets it back in the completion.
 pub type Token = u64;
 
-pub enum Completion {
-    Answer(Token, Message),
-
-    Fail(Token, crate::RecurseError),
-
-    /// The lane cannot handle this; hand it to the sync path.
-    Retry(Token),
+pub struct Completion {
+    pub leader: Token,
+    pub merged: Vec<Token>,
+    pub result: Result<Resolved, RecurseError>,
 }
 
 pub enum SubmitOutcome {
-    /// Taken. One that could ask no server fails at the next `advance`.
+    /// Taken; it may be over already.
     Accepted,
-
-    /// Joined an identical resolution already in flight.
+    /// Joined a resolution of the same question.
     Merged,
-
     Full,
-
-    /// Only the sync path can resolve it.
-    Rejected,
 }
 
-/// Context of one client resolution: merged requests and alias-chase progress.
-struct RootCtx {
+/// A client query and the aliases followed for it.
+struct Root {
     leader: Token,
-    followers: Vec<Token>,
-
-    /// Singleflight index key. Remove it when the resolution ends, or later requests attach to an
-    /// orphaned entry.
-    sf_key: (Vec<u8>, RecordType),
-
-    /// The name the client asked for.
+    merged: Vec<Token>,
+    /// The name asked for. The session's is where its aliases led.
     qname: Name,
-
-    /// Answers gathered while following aliases.
-    acc_answers: Vec<Record>,
-    /// Wildcard proofs of the aliases that validated.
-    acc_proofs: Vec<Record>,
-    /// Counted across the whole chain.
-    cname_hops: usize,
-    dname_hops: usize,
-
-    /// DNSSEC status so far; one broken link breaks the whole chain.
-    acc_status: crate::validate::SecurityStatus,
+    /// The aliases, and the wildcard proofs of those that validated.
+    answers: Vec<Record>,
+    proofs: Vec<Record>,
+    cnames: usize,
+    dnames: usize,
+    /// Of the aliases so far.
+    status: SecurityStatus,
+    /// How `qname` was found, once its alias leads elsewhere.
+    chain: Option<Vec<ZoneStep>>,
+    /// The slot of the key fetch that runs ahead of the answer.
+    ahead: Option<usize>,
 }
 
 enum SlotKind {
-    Root(RootCtx),
-
-    /// Resolving a nameserver address for `parent`.
+    Root(Root),
+    /// Looks up an address of a name server for the slot `parent`.
     NsAddr {
         parent: usize,
+        /// The name server. The session's name is where its aliases led.
+        name: Name,
+        aliases: usize,
+        /// The least TTL of those aliases.
+        ttl: u32,
     },
-
-    /// Fetching a zone's DNSKEY, ahead of validation or for the roots in `waiters`, which stay
-    /// parked until it ends.
     Dnskey {
-        zone: Name,
+        /// The root it was started for, which may be gone.
+        root: usize,
+        /// The roots that waited for it, also those that left when their time ran out.
         waiters: Vec<usize>,
-        /// The root this fetch runs ahead for, asked for its next zone when this ends. The slot
-        /// may hold another resolution by then, which only asks that one instead.
-        ahead_of: Option<usize>,
+        /// How many still wait.
+        waiting: usize,
     },
 }
 
-/// A reply parked until the keys to validate it arrive.
-struct AwaitingKeys {
-    msg: Message,
-    terminal: crate::response::Terminal,
-
-    /// Zones already tried, so none is fetched twice. They lie on the referral path, which only
-    /// goes deeper, so the name's labels bound the fetches.
-    tried: Vec<Vec<u8>>,
+/// What a slot waits for meanwhile, its session holding no socket.
+enum Wait {
+    Address(AddressWait),
+    Keys(KeyWait),
 }
 
-/// A referral parked until its nameserver addresses arrive.
-struct Parked {
-    pending: Box<PendingReferral>,
-    /// Names not asked for yet; children start one at a time.
-    missing: std::vec::IntoIter<Name>,
-    asking: Option<(Name, RecordType)>,
-    addrs: Vec<SocketAddr>,
-
-    addr_ttl: Option<u32>,
+/// A reply that cannot be validated yet.
+struct KeyWait {
+    reply: Message,
+    fetched: Vec<Rc<FetchedKeys>>,
+    /// The slot fetching the next zone's keys.
+    fetch: usize,
 }
 
 struct Slot {
     session: Session,
     kind: SlotKind,
-    parked: Option<Parked>,
-
-    awaiting: Option<Box<AwaitingKeys>>,
-
+    wait: Option<Wait>,
     /// Levels of name server address lookups that may still nest below this slot.
     ns_budget: usize,
 }
 
-/// One event-driven lane running many resolutions at once, one per worker thread. It takes no
-/// locks, so it is never shared between threads.
+enum Call {
+    Ask,
+    Ready(Handle),
+    Timer,
+    Resume(AddressWait),
+}
+
 pub struct Reactor<'a> {
-    /// Upstream sockets it may hold at once. It has as many slots, each holding at most one.
+    /// Upstream sockets it may hold at once.
     sockets: usize,
     poller: &'a Poller,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     timers: Timers,
-
-    /// Singleflight index: query key to slot.
-    inflight: HashMap<(Vec<u8>, RecordType), usize>,
-
-    /// DNSKEY fetches in flight: zone key to slot. A zone is asked once at a time.
+    /// The roots by `query_key`.
+    inflight: HashMap<Vec<u8>, usize>,
+    /// The DNSKEY fetches by zone, so a zone is asked once at a time.
     key_fetches: HashMap<Vec<u8>, usize>,
-
+    /// Sockets beyond the one each root counts for, held by it or by the slot it waits for: those
+    /// after a session's first, and one for each key fetch no root waits for.
+    extra: usize,
     budgets: Budgets,
-
-    /// Resolutions that failed as they were submitted, handed out with the next `advance`.
-    done: Vec<Completion>,
-
-    pub merged: u64,
-    pub completed: u64,
-    pub failed: u64,
-
-    /// Resolutions handed to the sync path.
-    pub retried: u64,
+    /// Sessions that ended, not acted on yet.
+    ended: Vec<(usize, SessionEnd)>,
+    /// Queries that ended, for the caller to take.
+    pub done: Vec<Completion>,
 }
 
 impl<'a> Reactor<'a> {
@@ -162,25 +139,17 @@ impl<'a> Reactor<'a> {
             timers: Timers::default(),
             inflight: HashMap::new(),
             key_fetches: HashMap::new(),
+            extra: 0,
             budgets: Budgets::default(),
+            ended: Vec::new(),
             done: Vec::new(),
-            merged: 0,
-            completed: 0,
-            failed: 0,
-            retried: 0,
         }
     }
 
-    /// `slots` never shrinks and every emptied index goes to `free`, so this subtracts instead of
-    /// scanning; it runs for every admitted packet. `free` has no duplicates, and each slot it
-    /// names is `None`.
-    pub fn live(&self) -> usize {
-        self.slots.len() - self.free.len()
-    }
-
-    /// New resolutions take at most half the slots, so the children they wait on find the rest.
+    /// Whether a socket is left once every resolution in flight has one, so none waits for another
+    /// to end. Even a share of none resolves one query at a time.
     pub fn has_capacity(&self) -> bool {
-        self.live() < self.slot_max() / 2
+        self.inflight.len() + self.extra < self.sockets.max(1)
     }
 
     /// For a caller whose share of sockets changes; resolutions already over it run to the end.
@@ -188,193 +157,85 @@ impl<'a> Reactor<'a> {
         self.sockets = sockets;
     }
 
-    /// Slots for resolutions and their children together. Never fewer than a resolution and one
-    /// child, so a share too small for that still resolves one query at a time.
-    fn slot_max(&self) -> usize {
-        self.sockets.max(2)
-    }
-
-    /// Checked against `slot_max`, not the client limit. With one shared limit, parents fill every
-    /// slot, cannot start children, and deadlock waiting for them.
-    fn has_child_capacity(&self) -> bool {
-        self.live() < self.slot_max()
-    }
-
-    fn claim(&mut self) -> usize {
-        self.free.pop().unwrap_or_else(|| {
-            self.slots.push(None);
-            self.slots.len() - 1
-        })
-    }
-
-    fn place(&self, idx: usize) -> Place<'a> {
-        Place {
-            poller: self.poller,
-            slot: idx,
-        }
-    }
-
-    fn start_session(
-        &mut self,
-        r: &Recursor,
-        qname: Name,
-        qtype: RecordType,
-        start: Start,
-        budget: QueryBudget,
-        now: Instant,
-    ) -> Result<(usize, Session), crate::RecurseError> {
-        let idx = self.claim();
-        let started = Session::start(r, qname, qtype, start, budget, self.place(idx), now);
-        if started.is_err() {
-            self.free.push(idx);
-        }
-        started.map(|session| (idx, session))
-    }
-
-    fn fill(&mut self, idx: usize, slot: Slot) {
-        if let Some(at) = slot.session.next_wake() {
-            self.timers.arm(idx, at);
-        }
-        self.slots[idx] = Some(slot);
-    }
-
-    /// Submits a resolution, joining an identical query already in flight instead of sending it
-    /// again.
+    /// `validate` is what `Recursor::validates` says of the query.
     pub fn submit(
         &mut self,
         r: &Recursor,
         qname: Name,
         qtype: RecordType,
+        validate: bool,
         token: Token,
         now: Instant,
-        cd: bool,
     ) -> SubmitOutcome {
-        if cd && !r.ignore_cd {
-            return SubmitOutcome::Rejected;
-        }
-        // The lane sends only UDP, so the sync path takes over while authorities must be asked over
-        // TCP.
-        if r.authority_over_tcp() {
-            return SubmitOutcome::Rejected;
-        }
-        let key = (qname.canonical_key(), qtype);
-        if let Some(&leader) = self.inflight.get(&key) {
-            if let Some(slot) = self.slots[leader].as_mut() {
-                if let SlotKind::Root(root) = &mut slot.kind {
-                    if root.sf_key == key {
-                        root.followers.push(token);
-                        self.merged += 1;
-                        return SubmitOutcome::Merged;
-                    }
-                }
-            }
+        let mut key = [0; QUERY_KEY_MAX];
+        let key = query_key(&qname, qtype, validate, &mut key);
+        let same = self
+            .inflight
+            .get(key)
+            .and_then(|&idx| self.slots.get_mut(idx));
+        if let Some(Some(Slot {
+            kind: SlotKind::Root(root),
+            ..
+        })) = same
+        {
+            root.merged.push(token);
+            return SubmitOutcome::Merged;
         }
         if !self.has_capacity() {
             return SubmitOutcome::Full;
         }
-        let budget = QueryBudget::new(&self.budgets, onetdns_core::instant_after(now, r.timeout));
-        let start = Start::Closest { validated: true };
-        match self.start_session(r, qname, qtype, start, budget, now) {
-            Ok((idx, session)) => {
-                let root = RootCtx {
-                    leader: token,
-                    followers: vec![],
-                    sf_key: key.clone(),
-                    qname: session.qname.clone(),
-                    acc_answers: vec![],
-                    acc_proofs: vec![],
-                    cname_hops: 0,
-                    dname_hops: 0,
-                    acc_status: crate::validate::SecurityStatus::Secure,
-                };
-                self.fill(
-                    idx,
-                    Slot {
-                        session,
-                        kind: SlotKind::Root(root),
-                        parked: None,
-                        awaiting: None,
-                        ns_budget: r.max_ns_depth,
-                    },
-                );
-                self.inflight.insert(key, idx);
-                self.fetch_keys_ahead(r, idx, now);
-                SubmitOutcome::Accepted
-            }
-            // The sync path would fail the same way, after taking a blocking worker.
-            Err(error) => {
-                self.failed += 1;
-                self.done.push(Completion::Fail(token, error));
-                SubmitOutcome::Accepted
-            }
-        }
+        let deadline = onetdns_core::instant_after(now, r.timeout);
+        let budget = QueryBudget::new(&self.budgets, deadline);
+        let root = Root {
+            leader: token,
+            merged: Vec::new(),
+            qname: qname.clone(),
+            answers: Vec::new(),
+            proofs: Vec::new(),
+            cnames: 0,
+            dnames: 0,
+            status: SecurityStatus::Secure,
+            chain: None,
+            ahead: None,
+        };
+        let idx = self.fill(Slot {
+            session: Session::new(r, qname, qtype, validate, None, budget),
+            kind: SlotKind::Root(root),
+            wait: None,
+            ns_budget: r.max_ns_depth,
+        });
+        self.inflight.insert(key.to_vec(), idx);
+        self.run(r, idx, Call::Ask, now);
+        self.settle_all(r, now);
+        SubmitOutcome::Accepted
     }
 
-    /// Removes the singleflight entry only if it still points at `idx`; otherwise it would remove
-    /// the entry of another resolution that reused the slot.
-    fn forget_inflight(&mut self, key: &(Vec<u8>, RecordType), idx: usize) {
-        if self.inflight.get(key) == Some(&idx) {
-            self.inflight.remove(key);
-        }
-    }
-
-    /// `ready` is what the poller found. An event may be stale, its slot in other hands; every read
-    /// is non-blocking and checked, so it costs one empty read.
-    pub fn advance(
-        &mut self,
-        r: &Recursor,
-        ready: &[Ready],
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
-        out.append(&mut self.done);
+    /// `ready` is what the poller found. An event may be stale, its slot in other hands by now;
+    /// reads never block and are checked, so it costs one empty read.
+    pub fn advance(&mut self, r: &Recursor, ready: &[Ready], now: Instant) {
         for event in ready {
             let idx = event.tag as usize;
-            let place = self.place(idx);
-            let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
-                continue;
-            };
-            if let Some((resp, answered)) = slot.session.try_recv(r) {
-                let end = slot.session.on_response(r, place, resp, answered, now);
-                self.go_on(r, idx, end, now, out);
+            if let Some(Some(Slot { wait: None, .. })) = self.slots.get(idx) {
+                self.run(r, idx, Call::Ready(event.socket), now);
+                self.settle_all(r, now);
             }
         }
         while let Some(idx) = self.timers.due(now) {
-            let place = self.place(idx);
-            // While a slot waits on another, the other's timers run.
-            if let Some(slot) = self.slots[idx]
-                .as_mut()
-                .filter(|slot| slot.parked.is_none() && slot.awaiting.is_none())
-            {
-                let end = slot.session.on_timers(r, place, now);
-                self.go_on(r, idx, end, now, out);
-            }
+            self.on_timer(r, idx, now);
+            self.settle_all(r, now);
         }
     }
 
-    fn go_on(
-        &mut self,
-        r: &Recursor,
-        idx: usize,
-        end: Option<SessionEnd>,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
-        let place = self.place(idx);
+    fn on_timer(&mut self, r: &Recursor, idx: usize, now: Instant) {
         let Some(slot) = self.slots[idx].as_mut() else {
             return;
         };
-        let end = match end {
-            Some(SessionEnd::Failed(error)) => slot.session.start_over(r, place, error, now),
-            end => end,
-        };
-        if let Some(end) = end {
-            return self.settle(r, idx, end, now, out);
+        match &slot.wait {
+            None => self.run(r, idx, Call::Timer, now),
+            // The lookup has the same deadline.
+            Some(Wait::Address(_)) => {}
+            Some(Wait::Keys(_)) => self.end_key_wait(r, idx, now),
         }
-        if let Some(at) = slot.session.next_wake() {
-            self.timers.arm(idx, at);
-        }
-        self.fetch_keys_ahead(r, idx, now);
     }
 
     /// When to call `advance` again though the poller finds nothing ready. What a submit left to do
@@ -382,6 +243,76 @@ impl<'a> Reactor<'a> {
     pub fn next_wake(&self) -> Option<Instant> {
         self.timers.next_due()
     }
+
+    fn fill(&mut self, slot: Slot) -> usize {
+        match self.free.pop() {
+            Some(idx) => {
+                self.slots[idx] = Some(slot);
+                idx
+            }
+            None => {
+                self.slots.push(Some(slot));
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    fn run(&mut self, r: &Recursor, idx: usize, call: Call, now: Instant) {
+        let place = Place {
+            poller: self.poller,
+            slot: idx,
+            crowded: !self.has_capacity(),
+        };
+        let Some(Slot { session, .. }) = self.slots[idx].as_mut() else {
+            return;
+        };
+        let held = session.sockets().saturating_sub(1);
+        let end = match call {
+            Call::Ask => session.ask(r, place, now),
+            Call::Ready(socket) => session.on_ready(r, place, socket, now),
+            Call::Timer => session.on_timers(r, place, now),
+            Call::Resume(wait) => session.resume(r, place, wait, now),
+        };
+        let end = match end {
+            Some(SessionEnd::Failed(error)) => session.start_over(r, place, error, now),
+            end => end,
+        };
+        if end.is_some() {
+            session.close();
+        }
+        self.extra += session.sockets().saturating_sub(1);
+        self.extra -= held;
+        match end {
+            Some(end) => self.ended.push((idx, end)),
+            None => {
+                if let Some(at) = session.next_wake() {
+                    self.timers.arm(idx, at);
+                }
+                self.fetch_keys_ahead(r, idx, now);
+            }
+        }
+    }
+
+    fn settle_all(&mut self, r: &Recursor, now: Instant) {
+        while let Some((idx, end)) = self.ended.pop() {
+            self.settle(r, idx, end, now);
+        }
+    }
+}
+
+/// The longest name, a type, and whether the answer is validated.
+const QUERY_KEY_MAX: usize = 255 + 2 + 1;
+
+fn query_key<'a>(
+    qname: &Name,
+    qtype: RecordType,
+    validate: bool,
+    buf: &'a mut [u8; QUERY_KEY_MAX],
+) -> &'a [u8] {
+    let len = qname.canonical_key_into(buf).map_or(0, <[u8]>::len);
+    let [high, low] = qtype.0.to_be_bytes();
+    buf[len..len + 3].copy_from_slice(&[high, low, u8::from(validate)]);
+    &buf[..len + 3]
 }
 
 #[cfg(test)]

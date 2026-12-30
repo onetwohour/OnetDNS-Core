@@ -1,14 +1,13 @@
 //! Building a recursor: its settings, their defaults, and what they allow.
 
-use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use onetdns_core::memory::Holder;
 use onetdns_core::{is_globally_routable, BoundedMap, IpNet, Sharded};
 use onetdns_proto::{Message, Name, RecordType, ResponseCode};
 
-use crate::exchange::{lowercase_name, randomize_name_case};
+use crate::exchange::randomize_name_case;
 use crate::infra::{InfraKey, InfraStat, INFRA_KEY_MAX};
 use crate::response::is_within;
 use crate::Recursor;
@@ -74,7 +73,6 @@ impl Recursor {
             deleg_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
             dnskey_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
             validated_keys: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
-            background: std::sync::Mutex::new(HashSet::new()),
             #[cfg(test)]
             ipv6_route: None,
         }
@@ -177,7 +175,7 @@ impl Recursor {
     }
 
     /// Asks servers known to answer over DoT or DoQ that way first, with plaintext as the
-    /// fallback. The reactor lane asks over UDP only and must stay off while this is set.
+    /// fallback.
     pub fn with_opportunistic_encryption(
         mut self,
         encryption: Option<onetdns_forward::OpportunisticEncryption>,
@@ -186,14 +184,12 @@ impl Recursor {
         self
     }
 
-    /// The synchronous path and the reactor lane both call this; if only one did, the setting would
-    /// do nothing where the lane is enabled.
     pub(crate) fn apply_outgoing_case(&self, query: &mut Message) {
         for question in &mut query.questions {
             if self.caps_for_id {
                 question.name = randomize_name_case(&question.name);
             } else if self.lowercase_outgoing {
-                question.name = lowercase_name(&question.name);
+                question.name = question.name.to_ascii_lower_name().into_owned();
             }
         }
     }
@@ -326,19 +322,9 @@ impl Recursor {
         self
     }
 
-    /// With anchors set and CD not honoured.
-    pub(crate) fn validating(&self) -> bool {
-        !self.trust_anchors.load().is_empty()
-    }
-
-    #[cfg(any(unix, test))]
-    pub fn is_validating(&self) -> bool {
-        self.validating()
-    }
-
-    /// Shared by nested resolutions.
-    pub(crate) fn query_deadline(&self) -> Instant {
-        onetdns_core::instant_after(Instant::now(), self.timeout)
+    /// Whether the answer to a query is validated; `cd` is its CD bit.
+    pub fn validates(&self, cd: bool) -> bool {
+        (self.ignore_cd || !cd) && !self.trust_anchors.load().is_empty()
     }
 
     pub fn with_ignore_cd(mut self, ignore: bool) -> Self {

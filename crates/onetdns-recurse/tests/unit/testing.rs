@@ -1,8 +1,12 @@
 //! Test fixtures: fake authoritative servers, signed zone hierarchies, and their records.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Instant;
 
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
+
+use crate::walk::ZoneStep;
+use crate::Recursor;
 
 thread_local! {
     /// The bogus answers of this thread, which tests running beside it leave alone.
@@ -11,6 +15,36 @@ thread_local! {
 
 pub(crate) fn name_key(name: &str) -> Vec<u8> {
     Name::from_str(name).unwrap().canonical_key()
+}
+
+/// What the IPv4 addresses of the name server `name` are cached by.
+pub(crate) fn ns_addr_key(name: &str) -> Vec<u8> {
+    let mut key = name_key(name);
+    key.extend_from_slice(&RecordType::A.0.to_be_bytes());
+    key
+}
+
+/// The servers of `zone` in the order a query asks them, without those it does not ask.
+pub(crate) fn asking_order(r: &Recursor, servers: &[SocketAddr], zone: &Name) -> Vec<SocketAddr> {
+    let mut rungs = Vec::new();
+    let _ = r.rungs(servers, zone, Instant::now(), &mut rungs);
+    rungs.iter().rev().map(|rung| rung.endpoint).collect()
+}
+
+/// The step of a chain at `zone`, without evidence.
+pub(crate) fn bare_step(zone: &Name) -> ZoneStep {
+    ZoneStep {
+        zone: zone.clone(),
+        servers: vec![],
+        ns_names: vec![],
+        ds_records: vec![],
+        ds_rrsigs: vec![],
+        ds_nsec_records: vec![],
+        ds_nsec3_records: vec![],
+        ds_denial_rrsigs: vec![],
+        ds: vec![],
+        start_trust: None,
+    }
 }
 
 pub(crate) fn base(req: &Message) -> Message {
@@ -298,9 +332,91 @@ pub(crate) fn spawn_cohosted_zones(
     (SocketAddr::new(IpAddr::V4(root_ip), port), ds_queries)
 }
 
-/// A signed root that delegates `test` to `test_ip`, and the zone `test` there signed with
-/// `algorithm`, holding `records` besides its SOA and NS. `stripped` records are served without
-/// signatures, as an attacker who strips them would. Returns the root address and the root's DS.
+/// A signed root that delegates `test`, and the signed zone `test` below it.
+pub(crate) struct SignedZones {
+    root: Vec<Record>,
+    test: Vec<Record>,
+    ns: Record,
+    glue: Record,
+    /// The root's DS.
+    pub(crate) anchor: onetdns_dnssec::Ds,
+}
+
+impl SignedZones {
+    /// `test` lies at `test_ip`, is signed with `algorithm` and holds `records` besides its SOA and
+    /// NS. `stripped` records are served without signatures, as an attacker who strips them would.
+    pub(crate) fn new(
+        test_ip: &str,
+        algorithm: onetdns_dnssec::sign::SignAlgorithm,
+        records: &[Record],
+        stripped: &[Record],
+    ) -> Self {
+        use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
+        let name = |text: &str| Name::from_str(text).unwrap();
+        let soa = |apex: &str| {
+            Record::new(
+                name(apex),
+                300,
+                RData::soa(onetdns_proto::Soa {
+                    mname: name("ns.test"),
+                    rname: name("admin.test"),
+                    serial: 1,
+                    refresh: 3600,
+                    retry: 600,
+                    expire: 86_400,
+                    minimum: 300,
+                }),
+            )
+        };
+        let now = onetdns_core::unix_now();
+        let root = ZoneSigner::generate(Name::root(), [91; 32]);
+        let test = ZoneSigner::generate_with(name("test"), [92; 32], algorithm);
+        let ns = Record::new(name("test"), 3600, RData::Ns(name("ns.test")));
+        let glue = Record::new(name("ns.test"), 3600, RData::A(test_ip.parse().unwrap()));
+        let ds = test.ds().unwrap();
+        let ds = Record::new(
+            name("test"),
+            3600,
+            RData::Unknown(RecordType::DS.0, ds.rdata_bytes()),
+        );
+        let mut held = vec![soa("test"), ns.clone(), glue.clone()];
+        held.extend_from_slice(records);
+        let mut signed = sign_zone(&held, &test, now);
+        signed.extend_from_slice(stripped);
+        Self {
+            root: sign_zone(&[soa("."), ns.clone(), ds], &root, now),
+            test: signed,
+            ns,
+            glue,
+            anchor: root.ds().unwrap(),
+        }
+    }
+
+    pub(crate) fn root_answer(&self, req: &Message) -> Message {
+        let q = &req.questions[0];
+        let mut m = base(req);
+        if q.qtype == RecordType::DNSKEY && q.name.is_root() {
+            m.header.authoritative = true;
+            m.answers = rrset_at(&self.root, &Name::root(), RecordType::DNSKEY);
+        } else {
+            m.authorities.push(self.ns.clone());
+            m.authorities
+                .extend(rrset_at(&self.root, &self.ns.name, RecordType::DS));
+            m.additionals.push(self.glue.clone());
+        }
+        m
+    }
+
+    pub(crate) fn test_answer(&self, req: &Message) -> Message {
+        let q = &req.questions[0];
+        let mut m = base(req);
+        m.header.authoritative = true;
+        answer_from_zone(&self.test, &self.ns.name, &q.name, q.qtype, &mut m);
+        m
+    }
+}
+
+/// Serves the `SignedZones` of these arguments. Returns the root's address and its DS.
 pub(crate) fn spawn_signed_test_zone(
     port: u16,
     [root_ip, test_ip]: [&str; 2],
@@ -308,69 +424,21 @@ pub(crate) fn spawn_signed_test_zone(
     records: &[Record],
     stripped: &[Record],
 ) -> (SocketAddr, onetdns_dnssec::Ds) {
-    use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
-    let name = |text: &str| Name::from_str(text).unwrap();
-    let soa = |apex: &str| {
-        Record::new(
-            name(apex),
-            300,
-            RData::soa(onetdns_proto::Soa {
-                mname: name("ns.test"),
-                rname: name("admin.test"),
-                serial: 1,
-                refresh: 3600,
-                retry: 600,
-                expire: 86_400,
-                minimum: 300,
-            }),
-        )
-    };
-    let now = onetdns_core::unix_now();
-    let root = ZoneSigner::generate(Name::root(), [91; 32]);
-    let test = ZoneSigner::generate_with(name("test"), [92; 32], algorithm);
-    let ns = Record::new(name("test"), 3600, RData::Ns(name("ns.test")));
-    let glue = Record::new(name("ns.test"), 3600, RData::A(test_ip.parse().unwrap()));
-    let ds = test.ds().unwrap();
-    let ds = Record::new(
-        name("test"),
-        3600,
-        RData::Unknown(RecordType::DS.0, ds.rdata_bytes()),
-    );
-    let root_zone = sign_zone(&[soa("."), ns.clone(), ds], &root, now);
-    let mut test_records = vec![soa("test"), ns.clone(), glue.clone()];
-    test_records.extend_from_slice(records);
-    let mut test_zone = sign_zone(&test_records, &test, now);
-    test_zone.extend_from_slice(stripped);
-
-    let root_addr = spawn_authority(root_ip, port, move |req| {
-        let q = &req.questions[0];
-        let mut m = base(req);
-        if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-            m.header.authoritative = true;
-            m.answers = rrset_at(&root_zone, &Name::root(), RecordType::DNSKEY);
-        } else {
-            m.authorities.push(ns.clone());
-            m.authorities
-                .extend(rrset_at(&root_zone, &ns.name, RecordType::DS));
-            m.additionals.push(glue.clone());
-        }
-        m
-    });
-    spawn_authority(test_ip, port, move |req| {
-        let q = &req.questions[0];
-        let mut m = base(req);
-        m.header.authoritative = true;
-        answer_from_zone(&test_zone, &name("test"), &q.name, q.qtype, &mut m);
-        m
-    });
-    (root_addr, root.ds().unwrap())
+    let root = SignedZones::new(test_ip, algorithm, records, stripped);
+    let anchor = root.anchor.clone();
+    let test = std::sync::Arc::new(root);
+    let root = test.clone();
+    spawn_authority(test_ip, port, move |req| test.test_answer(req));
+    let root = spawn_authority(root_ip, port, move |req| root.root_answer(req));
+    (root, anchor)
 }
 
 fn rrset_at(zone: &[Record], owner: &Name, rtype: RecordType) -> Vec<Record> {
     zone.iter()
         .filter(|record| {
             record.name.eq_ignore_case(owner)
-                && crate::response::is_type_or_rrsig_over(record, rtype)
+                && (rtype == RecordType::ANY
+                    || crate::response::is_type_or_rrsig_over(record, rtype))
         })
         .cloned()
         .collect()

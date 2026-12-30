@@ -114,7 +114,7 @@ fn engine_cache_roundtrip_keeps_rpz_zones() {
     let engine = crate::BlockEngine::new(restored, BlockResponse::NxDomain);
     let ns = [Name::from_str("a.ns.example.").unwrap()];
     assert!(matches!(
-        engine.rpz_ns_verdict(&Name::from_str("www.example.").unwrap(), &ns, &[], []),
+        engine.rpz_ns_verdict(&Name::from_str("www.example.").unwrap(), &ns, [], []),
         Some(FilterVerdict::Block(BlockResponse::NxDomain))
     ));
 }

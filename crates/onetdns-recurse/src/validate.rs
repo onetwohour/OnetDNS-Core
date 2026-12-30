@@ -1,13 +1,13 @@
 //! DNSSEC validation of answers and denials, and the SERVFAIL a bogus answer turns into.
 
-use std::time::Instant;
+use std::rc::Rc;
 
 use onetdns_proto::{ede_code, Edns, Message, Name, Record, RecordType, ResponseCode};
 
-use crate::keys::keyed_steps;
+use crate::keys::{keyed_steps, FetchedKeys, NoTrust, ZoneTrust};
 use crate::response::Terminal;
 use crate::walk::ZoneStep;
-use crate::{RecurseError, Recursor};
+use crate::Recursor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Insecure and Bogus must stay apart: an insecure zone is answered, a bogus one gets SERVFAIL.
@@ -43,23 +43,29 @@ pub(crate) struct Validated {
 }
 
 impl Recursor {
-    /// Validates how `msg` ends for `qname`, fetching the keys of the chain it lacks.
-    pub(crate) fn validate_terminal(
+    /// Validates how `msg` ends for `qname`, with the keys cached and those `fetched` for it. The
+    /// error is a step of `chain` whose keys are neither.
+    pub(crate) fn validate_terminal<'a>(
         &self,
         qname: &Name,
         qtype: RecordType,
         terminal: Terminal,
         msg: &Message,
-        chain: &[ZoneStep],
-        deadline: Instant,
-    ) -> (SecurityStatus, Validated) {
+        chain: &'a [ZoneStep],
+        fetched: &[Rc<FetchedKeys>],
+    ) -> Result<(SecurityStatus, Validated), &'a ZoneStep> {
         if let Some(status) = self.status_without_keys(qname, qtype, terminal) {
-            return (status, Validated::default());
+            return Ok((status, Validated::default()));
         }
-        match self.validated_chain_keys(chain, deadline) {
-            Ok(keys) => self.validate_with_keys(qname, qtype, terminal, msg, chain, &keys),
-            Err(status) => (status, Validated::default()),
-        }
+        let status = match self.chain_trust(chain, fetched) {
+            Ok(ZoneTrust::Secure(keys)) => {
+                return Ok(self.validate_with_keys(qname, qtype, terminal, msg, chain, &keys));
+            }
+            Ok(ZoneTrust::Insecure) => SecurityStatus::Insecure,
+            Err(NoTrust::Bogus(code)) => SecurityStatus::Bogus(code),
+            Err(NoTrust::Missing(step)) => return Err(step),
+        };
+        Ok((status, Validated::default()))
     }
 
     /// A name configured insecure, signatures asked for themselves, which are not signed, and a
@@ -168,44 +174,34 @@ impl Recursor {
         }
     }
 
-    /// Each step's DNSKEY is fetched from that zone, except a start whose keys are already trusted;
-    /// its DS comes from the child step, where the parent's referral recorded it.
-    pub(crate) fn build_chain_links(
+    /// Down to the first step without keys, whose DS evidence decides the chain. A start whose keys
+    /// are already trusted needs none. The DS of a zone comes from the step below, where the
+    /// parent's referral recorded it.
+    pub(crate) fn build_chain_links<'a>(
         &self,
-        chain: &[ZoneStep],
-        deadline: Instant,
-    ) -> Result<Vec<onetdns_dnssec::ChainLink>, RecurseError> {
-        let mut links = Vec::with_capacity(chain.len());
+        chain: &'a [ZoneStep],
+        fetched: &[Rc<FetchedKeys>],
+    ) -> Result<Vec<onetdns_dnssec::ChainLink>, NoTrust<'a>> {
         let keyed = keyed_steps(chain).count();
-        for (i, step) in chain.iter().enumerate() {
+        let decided = &chain[..chain.len().min(keyed + 1)];
+        let mut links = Vec::with_capacity(decided.len());
+        for (i, step) in decided.iter().enumerate() {
             let (dnskeys, dnskey_rrsigs) = if step.start_trust.is_some() || i >= keyed {
                 (Vec::new(), Vec::new())
             } else {
-                self.fetch_dnskey(&step.zone, &step.servers, deadline)?
+                self.step_keys(step, fetched)?
             };
-            let (ds_records, ds_rrsigs, ds_nsec_records, ds_nsec3_records, ds_denial_rrsigs, ds) =
-                if i + 1 < chain.len() {
-                    (
-                        chain[i + 1].ds_records.clone(),
-                        chain[i + 1].ds_rrsigs.clone(),
-                        chain[i + 1].ds_nsec_records.clone(),
-                        chain[i + 1].ds_nsec3_records.clone(),
-                        chain[i + 1].ds_denial_rrsigs.clone(),
-                        chain[i + 1].ds.clone(),
-                    )
-                } else {
-                    (vec![], vec![], vec![], vec![], vec![], vec![])
-                };
+            let below = decided.get(i + 1);
             links.push(onetdns_dnssec::ChainLink {
                 zone: step.zone.clone(),
                 dnskeys,
                 dnskey_rrsigs,
-                ds_records,
-                ds_rrsigs,
-                ds_nsec_records,
-                ds_nsec3_records,
-                ds_denial_rrsigs,
-                ds,
+                ds_records: below.map_or(vec![], |step| step.ds_records.clone()),
+                ds_rrsigs: below.map_or(vec![], |step| step.ds_rrsigs.clone()),
+                ds_nsec_records: below.map_or(vec![], |step| step.ds_nsec_records.clone()),
+                ds_nsec3_records: below.map_or(vec![], |step| step.ds_nsec3_records.clone()),
+                ds_denial_rrsigs: below.map_or(vec![], |step| step.ds_denial_rrsigs.clone()),
+                ds: below.map_or(vec![], |step| step.ds.clone()),
             });
         }
         Ok(links)
@@ -215,39 +211,6 @@ impl Recursor {
     pub(crate) fn chain_has_excessive_nsec3(&self, links: &[onetdns_dnssec::ChainLink]) -> bool {
         links.iter().any(|link| {
             onetdns_dnssec::nsec3_max_iterations(&link.ds_nsec3_records) > self.nsec3_max_iterations
-        })
-    }
-
-    #[cfg(unix)]
-    /// `validate_terminal` for the event-driven path, which cannot issue synchronous queries here:
-    /// decides only when everything is cached. `None` means the caller must fetch the missing
-    /// DNSKEY first.
-    pub(crate) fn validate_terminal_without_fetch(
-        &self,
-        qname: &Name,
-        qtype: RecordType,
-        terminal: Terminal,
-        msg: &Message,
-        chain: &[ZoneStep],
-    ) -> Option<(SecurityStatus, Validated)> {
-        if let Some(status) = self.status_without_keys(qname, qtype, terminal) {
-            return Some((status, Validated::default()));
-        }
-        if self.cached_chain_trust(chain).is_none() {
-            if !chain
-                .first()
-                .is_some_and(|step| step.zone.is_root() || step.start_trust.is_some())
-            {
-                return None;
-            }
-            if self.first_chain_zone_missing_dnskey(chain, &[]).is_some() {
-                return None;
-            }
-        }
-
-        Some(match self.validated_chain_keys(chain, Instant::now()) {
-            Ok(keys) => self.validate_with_keys(qname, qtype, terminal, msg, chain, &keys),
-            Err(status) => (status, Validated::default()),
         })
     }
 }

@@ -197,14 +197,12 @@ const fn wire_and_authority(blocks: Blocks) -> Lanes {
     }
 }
 
-/// For features that filter addresses in resolved answers; both paths would send answers
-/// unfiltered. The wire path stays open: it holds only answers the normal path filtered, and a
-/// change bumps the generation so old entries are not served.
-const fn reactor_and_authority(blocks: Blocks) -> Lanes {
+/// For features that filter addresses in resolved answers. The wire path stays open: it holds only
+/// answers already filtered, and a change bumps the generation so old entries are not served.
+const fn authority(blocks: Blocks) -> Lanes {
     Lanes {
-        wire: None,
-        reactor: Some(blocks),
         authority: Some(blocks),
+        ..Lanes::OPEN
     }
 }
 
@@ -524,13 +522,13 @@ static KEYS: &[KeySpec] = &[
         recurse_opportunistic_encryption,
         Hot(Chain),
         Shared,
-        reactor(|c, _| c.recurse_opportunistic_encryption && recurses(c)),
+        Lanes::OPEN,
     ),
     key!(
         recurse_deny_answers,
         Hot(Native),
         Shared,
-        reactor_and_authority(|c, _| !c.recurse_deny_answers.is_empty()),
+        authority(|c, _| !c.recurse_deny_answers.is_empty()),
     ),
     key!(recurse_allow_answers, Hot(Native), Shared, Lanes::OPEN),
     key!(ns_recursion_limit, Hot(Chain), Shared, Lanes::OPEN),
@@ -581,7 +579,7 @@ static KEYS: &[KeySpec] = &[
         bogus_nxdomain,
         Hot(Native),
         Shared,
-        reactor_and_authority(|c, _| !c.bogus_nxdomain.is_empty()),
+        authority(|c, _| !c.bogus_nxdomain.is_empty()),
     ),
     key!(
         domain_needed,
@@ -637,7 +635,7 @@ static KEYS: &[KeySpec] = &[
         rebind_protection,
         Hot(Native),
         Shared,
-        reactor_and_authority(|c, _| c.rebind_protection),
+        authority(|c, _| c.rebind_protection),
     ),
     key!(rebind_allow, Hot(Native), Shared, Lanes::OPEN),
     key!(hide_identity, Hot(Native), Shared, Lanes::OPEN),

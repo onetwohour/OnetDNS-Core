@@ -78,14 +78,10 @@ pub(crate) fn detect_dns53_interception(
                 return;
             };
             let tcp_gives_referral = |root: SocketAddr| {
-                onetdns_forward::query_server_over(
-                    root,
-                    &probe,
-                    probe_timeout,
-                    onetdns_forward::AuthorityTransport::Tcp,
-                    false,
-                )
-                .is_ok_and(|tcp| !is_forged_root_answer(&tcp))
+                let deadline = std::time::Instant::now() + probe_timeout;
+                onetdns_forward::AuthorityExchange::tcp(root, &probe, deadline)
+                    .and_then(|exchange| exchange.run(&probe))
+                    .is_ok_and(|tcp| !is_forged_root_answer(&tcp))
             };
             let mut silent_root = None;
             'roots: for root in roots.iter().take(3) {

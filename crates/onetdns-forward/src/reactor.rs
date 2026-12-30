@@ -10,11 +10,10 @@ mod link;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{Interest, Poller, Ready, Watch};
+use onetdns_core::poll::{handle, Handle, Interest, Poller, Ready, Watch};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream;
 use onetdns_proto::Message;
@@ -23,7 +22,7 @@ use crate::forwarder::{Forwarder, UpstreamQuery, Walk};
 use crate::tcp_query::TcpExchange;
 use crate::udp::{query_socket, UDP_RECV_BUFFER};
 use crate::upstream::{Endpoint, Transport};
-use crate::{io_err, validate_response, ForwardError};
+use crate::{validate_response, ForwardError};
 use link::{LinkTry, Links, LINK};
 
 /// Identifies a submitted query. The caller picks it and gets it back in the completion.
@@ -60,9 +59,8 @@ pub struct ForwardReactor<'a> {
     /// Identical queries in flight, to the exchange that asks for all of them.
     asking: HashMap<Key, usize>,
     timers: Timers,
-    /// Ended as they were submitted, when no upstream could be asked; handed out with the next
-    /// `advance`.
-    done: Vec<Completion>,
+    /// Queries that ended, for the caller to take.
+    pub done: Vec<Completion>,
     /// Connections to the DoT, DoQ and DoH3 upstreams, shared by every exchange.
     links: Links<'a>,
 }
@@ -178,7 +176,7 @@ impl<'a> ForwardReactor<'a> {
     }
 
     /// Queries in flight, counting identical ones once.
-    pub fn live(&self) -> usize {
+    fn live(&self) -> usize {
         self.exchanges.len() - self.free.len()
     }
 
@@ -249,7 +247,7 @@ impl<'a> ForwardReactor<'a> {
             }
             Next::Over => {
                 self.free.push(slot);
-                deliver(exchange.tokens, exchange.walk.finish(), &mut self.done);
+                self.deliver(exchange.tokens, exchange.walk.finish());
                 Submit::Accepted
             }
             Next::Elsewhere => {
@@ -266,23 +264,22 @@ impl<'a> ForwardReactor<'a> {
 
     /// `ready` is what the poller found. An event may be stale, its exchange over or its descriptor
     /// reused; every read is non-blocking and checked, so it costs one empty read.
-    pub fn advance(&mut self, ready: &[Ready], now: Instant, out: &mut Vec<Completion>) {
-        out.append(&mut self.done);
+    pub fn advance(&mut self, ready: &[Ready], now: Instant) {
         for event in ready {
             if event.tag & LINK == 0 {
-                self.drive(event.tag as usize, Some(event.fd), now, out);
+                self.drive(event.tag as usize, Some(event.socket), now);
             } else {
                 self.links.drive((event.tag & !LINK) as usize, now);
             }
         }
         self.links.on_tick(now);
         while let Some(slot) = self.timers.due(now) {
-            self.drive(slot, None, now, out);
+            self.drive(slot, None, now);
         }
         // Settling can fail a link, and that wakes the exchanges on it.
         loop {
             while let Some(slot) = self.links.next_woken() {
-                self.drive(slot, None, now, out);
+                self.drive(slot, None, now);
             }
             self.links.settle();
             if !self.links.has_woken() {
@@ -300,13 +297,7 @@ impl<'a> ForwardReactor<'a> {
 
     /// Moves on the try whose `socket` is ready, or without one those on a link and those whose
     /// time is up.
-    fn drive(
-        &mut self,
-        slot: usize,
-        socket: Option<RawFd>,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
+    fn drive(&mut self, slot: usize, socket: Option<Handle>, now: Instant) {
         let Some(exchange) = self.exchanges.get_mut(slot).and_then(Option::as_mut) else {
             return;
         };
@@ -331,22 +322,22 @@ impl<'a> ForwardReactor<'a> {
                     .walk
                     .settle(&ask.forwarder, upstream, elapsed, result, &ask.request)
             {
-                self.finish(slot, Ended::Answer(answer, upstream), now, out);
+                self.finish(slot, Ended::Answer(answer, upstream), now);
                 return;
             }
         }
         if exchange.attempts.is_empty() {
             match exchange.ask_next(&mut self.links, now) {
                 Next::Asking => {}
-                Next::Over => return self.finish(slot, Ended::Over, now, out),
-                Next::Elsewhere => return self.finish(slot, Ended::Elsewhere, now, out),
+                Next::Over => return self.finish(slot, Ended::Over, now),
+                Next::Elsewhere => return self.finish(slot, Ended::Elsewhere, now),
             }
         }
         self.timers.arm(slot, exchange.wake_by());
     }
 
     /// Ends exchange `slot` for every query that asked. Tries still out are given up.
-    fn finish(&mut self, slot: usize, ended: Ended, now: Instant, out: &mut Vec<Completion>) {
+    fn finish(&mut self, slot: usize, ended: Ended, now: Instant) {
         let Some(exchange) = self.exchanges[slot].take() else {
             return;
         };
@@ -357,13 +348,30 @@ impl<'a> ForwardReactor<'a> {
         for attempt in exchange.attempts {
             attempt.close(&Err(ForwardError::Timeout), &mut self.links, now);
         }
-        match ended {
-            Ended::Answer(answer, upstream) => {
-                deliver(exchange.tokens, Ok((answer, upstream)), out)
+        let outcome = match ended {
+            Ended::Answer(answer, upstream) => Ok((answer, upstream)),
+            Ended::Over => exchange.walk.finish(),
+            Ended::Elsewhere => {
+                let tokens = exchange.tokens.into_iter();
+                return self.done.extend(tokens.map(Completion::Retry));
             }
-            Ended::Over => deliver(exchange.tokens, exchange.walk.finish(), out),
-            Ended::Elsewhere => out.extend(exchange.tokens.into_iter().map(Completion::Retry)),
-        }
+        };
+        self.deliver(exchange.tokens, outcome);
+    }
+
+    /// Hands `outcome`, an answer and the upstream that gave it, to every query in `tokens`.
+    fn deliver(&mut self, tokens: Vec<Token>, outcome: Result<(Message, usize), ForwardError>) {
+        let Some((&last, others)) = tokens.split_last() else {
+            return;
+        };
+        self.done.extend(others.iter().map(|&token| match &outcome {
+            Ok((answer, upstream)) => Completion::Answer(token, answer.clone(), *upstream),
+            Err(error) => Completion::Fail(token, error.clone()),
+        }));
+        self.done.push(match outcome {
+            Ok((answer, upstream)) => Completion::Answer(last, answer, upstream),
+            Err(error) => Completion::Fail(last, error),
+        });
     }
 }
 
@@ -404,6 +412,13 @@ impl Exchange {
 }
 
 impl Io {
+    fn udp(ask: &Ask, to: SocketAddr, poller: &Poller) -> Result<Self, ForwardError> {
+        let socket = query_socket(to, true)?;
+        poller.add(&*socket, Interest::Read, ask.tag())?;
+        socket.send_to(&ask.query.wire, to)?;
+        Ok(Io::Udp(socket))
+    }
+
     fn tcp(
         ask: &Ask,
         to: SocketAddr,
@@ -412,9 +427,7 @@ impl Io {
     ) -> Result<Self, ForwardError> {
         let tcp = TcpExchange::start(to, &ask.query.wire, ask.query.id, deadline)?;
         let mut watch = Watch::default();
-        watch
-            .follow(poller, tcp.stream(), tcp.interest(), ask.tag())
-            .map_err(io_err)?;
+        watch.follow(poller, tcp.stream(), tcp.interest(), ask.tag())?;
         Ok(Io::Tcp(tcp, watch))
     }
 }
@@ -438,15 +451,7 @@ impl Attempt {
             return Err(ForwardError::NoUpstream.into());
         };
         let io = match server.transport {
-            Transport::Udp => {
-                let socket = query_socket(to, true).map_err(io_err)?;
-                links
-                    .poller
-                    .add(&socket, Interest::Read, ask.tag())
-                    .map_err(io_err)?;
-                socket.send_to(&ask.query.wire, to).map_err(io_err)?;
-                Io::Udp(socket)
-            }
+            Transport::Udp => Io::udp(ask, to, links.poller)?,
             Transport::Tcp => Io::tcp(ask, to, deadline, links.poller)?,
             _ => Io::Link(LinkTry::start(server, ask, deadline, links, now)?),
         };
@@ -459,10 +464,10 @@ impl Attempt {
         })
     }
 
-    fn is_due(&self, socket: Option<RawFd>, now: Instant) -> bool {
-        match (socket, &self.io) {
-            (Some(fd), Io::Udp(socket)) => socket.as_raw_fd() == fd,
-            (Some(fd), Io::Tcp(tcp, _)) => tcp.stream().as_raw_fd() == fd,
+    fn is_due(&self, ready: Option<Handle>, now: Instant) -> bool {
+        match (ready, &self.io) {
+            (Some(ready), Io::Udp(socket)) => handle(&**socket) == ready,
+            (Some(ready), Io::Tcp(tcp, _)) => handle(tcp.stream()) == ready,
             (Some(_), Io::Link(_)) => false,
             (None, Io::Link(_)) => true,
             (None, _) => self.wake_by() <= now,
@@ -490,7 +495,7 @@ impl Attempt {
                 return tcp.advance(&ask.request).or_else(|| {
                     let followed =
                         watch.follow(links.poller, tcp.stream(), tcp.interest(), ask.tag());
-                    followed.err().map(|error| Err(io_err(error)))
+                    followed.err().map(|error| Err(ForwardError::from(error)))
                 });
             }
             Io::Link(link) => {
@@ -555,30 +560,9 @@ fn read_answer(
             {
                 None
             }
-            Err(error) => Some(Err(io_err(error))),
+            Err(error) => Some(Err(ForwardError::from(error))),
         }
     })
-}
-
-/// Hands `outcome`, an answer and the upstream that gave it, to every query in `tokens`.
-fn deliver(
-    tokens: Vec<Token>,
-    outcome: Result<(Message, usize), ForwardError>,
-    out: &mut Vec<Completion>,
-) {
-    let Some((&last, others)) = tokens.split_last() else {
-        return;
-    };
-    for &token in others {
-        out.push(match &outcome {
-            Ok((answer, upstream)) => Completion::Answer(token, answer.clone(), *upstream),
-            Err(error) => Completion::Fail(token, error.clone()),
-        });
-    }
-    out.push(match outcome {
-        Ok((answer, upstream)) => Completion::Answer(last, answer, upstream),
-        Err(error) => Completion::Fail(last, error),
-    });
 }
 
 #[cfg(test)]

@@ -21,12 +21,12 @@ use crate::Socks5Proxy;
 /// Drives the reactor on this thread until `want` queries have ended or `limit` has passed.
 fn run(reactor: &mut ForwardReactor, want: usize, limit: Duration) -> Vec<Completion> {
     let until = Instant::now() + limit;
-    let (mut ready, mut done) = (Vec::new(), Vec::new());
+    let mut ready = Vec::new();
     loop {
         let now = Instant::now();
-        reactor.advance(&ready, now, &mut done);
-        if done.len() >= want || now >= until {
-            return done;
+        reactor.advance(&ready, now);
+        if reactor.done.len() >= want || now >= until {
+            return std::mem::take(&mut reactor.done);
         }
         let wake = reactor.next_wake().map_or(until, |at| at.min(until));
         let left = wake.saturating_duration_since(Instant::now());
@@ -415,15 +415,16 @@ fn a_tcp_connection_is_watched_only_for_what_its_exchange_waits_for() {
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
     reactor.submit(&forwarder, &query("tcp.test"), 1, Instant::now());
-    let (mut ready, mut done, mut waits) = (Vec::new(), Vec::new(), 0);
-    while done.is_empty() {
+    let (mut ready, mut waits) = (Vec::new(), 0);
+    while reactor.done.is_empty() {
         let wake = reactor.next_wake().unwrap();
         let left = wake.saturating_duration_since(Instant::now());
         poller.wait(&mut ready, Some(left)).unwrap();
-        reactor.advance(&ready, Instant::now(), &mut done);
+        reactor.advance(&ready, Instant::now());
         waits += 1;
     }
-    assert_eq!(answer(&done[0]).1, Some(Ipv4Addr::new(10, 0, 0, 9)));
+    let (_, address, _) = answer(&reactor.done[0]);
+    assert_eq!(address, Some(Ipv4Addr::new(10, 0, 0, 9)));
     assert!(waits < 10, "답을 기다리는 동안 {waits}번 깨어났습니다");
 
     // The server has closed the connection, which is kept for the next query.
@@ -627,7 +628,7 @@ fn an_idle_link_keeps_its_timers() {
         [(1, Some(address), 0)]
     );
     let past_its_deadline = Instant::now() + Duration::from_secs(60 * 60);
-    reactor.advance(&[], past_its_deadline, &mut Vec::new());
+    reactor.advance(&[], past_its_deadline);
     assert_eq!(
         reactor.next_wake(),
         None,

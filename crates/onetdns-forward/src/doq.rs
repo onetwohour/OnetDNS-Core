@@ -15,7 +15,7 @@ use crate::quicdrive::{
     READS_PER_PUMP,
 };
 use crate::trust::TlsCacheScope;
-use crate::{io_err, ForwardError};
+use crate::ForwardError;
 
 /// One query at a time.
 pub(crate) struct DoqConn {
@@ -211,7 +211,7 @@ impl DoqConn {
         let now = self.now_ms();
         self.client.conn_mut().set_now(now);
         for _ in 0..READS_PER_PUMP {
-            let Some(n) = self.sock.try_recv(&mut buf).map_err(io_err)? else {
+            let Some(n) = self.sock.try_recv(&mut buf)? else {
                 break;
             };
             feed(&mut self.client, &mut buf[..n])?;

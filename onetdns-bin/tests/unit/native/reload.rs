@@ -341,17 +341,17 @@ fn lane_runtime_stays_while_its_resolver_stays() {
     let runtime = Arc::new(LaneRuntime {
         factory: None,
         cache: layer.handle(),
-        resolver: Some(LaneResolver::Forward(first.clone())),
+        resolver: Some(NativeBackend::Forward(first.clone())),
     });
 
-    let kept = runtime.resolved_by(Some(LaneResolver::Forward(first)));
+    let kept = runtime.resolved_by(Some(NativeBackend::Forward(first)));
     assert!(
         Arc::ptr_eq(&kept, &runtime),
         "같은 포워더인데 런타임을 바꿨다"
     );
 
     let second = forwarder();
-    let swapped = runtime.resolved_by(Some(LaneResolver::Forward(second.clone())));
+    let swapped = runtime.resolved_by(Some(NativeBackend::Forward(second.clone())));
     assert!(!Arc::ptr_eq(&swapped, &runtime));
     assert!(
         swapped.cache.ptr_eq(&runtime.cache),
@@ -359,7 +359,7 @@ fn lane_runtime_stays_while_its_resolver_stays() {
     );
     assert!(matches!(
         &swapped.resolver,
-        Some(LaneResolver::Forward(now)) if Arc::ptr_eq(now, &second)
+        Some(NativeBackend::Forward(now)) if Arc::ptr_eq(now, &second)
     ));
     assert!(runtime.resolved_by(None).resolver.is_none());
 }

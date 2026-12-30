@@ -1,379 +1,227 @@
-//! What a slot's ended session leads to: a root answers, follows an alias, fails, or goes to the
-//! sync path, and a child hands its result to its parent.
+//! What the end of a session leads to: a root waits for keys, follows an alias or answers, and a
+//! child hands on what it found.
 
+use std::rc::Rc;
 use std::time::Instant;
 
-use onetdns_proto::{Message, Name, RecordType, ResponseCode};
+use onetdns_proto::{ede_code, Message, Record, RecordType, ResponseCode};
 
-use super::session::{Session, SessionEnd, Start};
-use super::{AwaitingKeys, Completion, Parked, QueryBudget, Reactor, RootCtx, Slot, SlotKind};
-use crate::alias::alias_hop;
+use super::{
+    query_key, Call, Completion, Reactor, Root, Session, SessionEnd, Slot, SlotKind, Wait,
+    QUERY_KEY_MAX,
+};
+use crate::alias::{alias_hop, AliasHop};
+use crate::keys::FetchedKeys;
+use crate::resolve::{NameServers, Resolved};
 use crate::response::{sanitize_terminal_response, Terminal};
-use crate::validate::{bogus_servfail, SecurityStatus};
-use crate::Recursor;
+use crate::trace::rtrace;
+use crate::validate::{bogus_servfail, SecurityStatus, Validated};
+use crate::walk::{Walk, WalkStart};
+use crate::{RecurseError, Recursor};
 
-/// Result of `settle`.
-pub(super) enum Settled {
-    Answer(Message),
-    Failed(crate::RecurseError),
-    /// The lane cannot finish this; the resolver chain usually does.
-    NeedsSync,
+impl Root {
+    fn past_limit(&self, r: &Recursor, atype: RecordType) -> Option<RecurseError> {
+        let (followed, limit, error) = match atype {
+            RecordType::DNAME => (self.dnames, r.max_dnames, RecurseError::TooManyDnames),
+            _ => (self.cnames, r.max_cnames, RecurseError::TooManyCnames),
+        };
+        (followed >= limit).then_some(error)
+    }
+
+    /// Puts the aliases in front of the end they led to.
+    fn complete(&mut self, end: &mut Message) {
+        end.answers.splice(..0, std::mem::take(&mut self.answers));
+        end.authorities
+            .splice(..0, std::mem::take(&mut self.proofs));
+    }
 }
 
 impl Reactor<'_> {
-    pub(super) fn settle(
-        &mut self,
-        r: &Recursor,
-        idx: usize,
-        end: SessionEnd,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
+    pub(super) fn settle(&mut self, r: &Recursor, idx: usize, end: SessionEnd, now: Instant) {
         let Some(slot) = self.slots[idx].as_mut() else {
             return;
         };
-        slot.session.close();
-        let outcome = match end {
-            SessionEnd::NeedAddrs { missing, pending } => {
-                slot.parked = Some(Parked {
-                    pending,
-                    missing: missing.into_iter(),
-                    asking: None,
-                    addrs: vec![],
-                    addr_ttl: None,
-                });
-                return self.find_addresses(r, idx, now, out);
+        let result = match end {
+            SessionEnd::NeedAddress(wait) => {
+                slot.wait = Some(Wait::Address(wait));
+                return self.find_address(r, idx, now);
             }
-            SessionEnd::Done(answer) => Settled::Answer(answer),
-            SessionEnd::Failed(error) => Settled::Failed(error),
-            SessionEnd::NeedsSync => Settled::NeedsSync,
+            SessionEnd::Done(reply) => Ok(reply),
+            SessionEnd::Failed(error) => Err(error),
         };
-        self.finish(r, idx, outcome, now, out);
+        match (&slot.kind, result) {
+            (SlotKind::Root(_), Ok(reply)) => self.answer_root(r, idx, reply, Vec::new(), now),
+            (SlotKind::Root(_), Err(error)) => self.deliver(r, idx, Err(error)),
+            (SlotKind::NsAddr { .. }, Ok(reply)) => self.take_address(r, idx, &reply, now),
+            (&SlotKind::NsAddr { parent, .. }, Err(error)) => {
+                self.release(idx);
+                if error.is_shortage() {
+                    self.ended.push((parent, SessionEnd::Failed(error)));
+                } else {
+                    self.find_address(r, parent, now);
+                }
+            }
+            (SlotKind::Dnskey { .. }, result) => self.end_key_fetch(r, idx, result, now),
+        }
     }
 
-    /// A root may chase an alias; a child wakes its parent. Either way the singleflight entry and
-    /// the slot must be released, or the slot leaks.
-    pub(super) fn finish(
+    pub(super) fn release(&mut self, idx: usize) -> Option<Slot> {
+        let slot = self.slots[idx].take()?;
+        self.free.push(idx);
+        Some(slot)
+    }
+
+    /// `reply` is an alias to follow or the answer. Either is validated first.
+    pub(super) fn answer_root(
         &mut self,
         r: &Recursor,
         idx: usize,
-        outcome: Settled,
+        mut reply: Message,
+        fetched: Vec<Rc<FetchedKeys>>,
         now: Instant,
-        out: &mut Vec<Completion>,
     ) {
-        let Some(slot) = self.slots[idx].take() else {
+        let Some(Slot {
+            session,
+            kind: SlotKind::Root(root),
+            ..
+        }) = self.slots[idx].as_mut()
+        else {
             return;
         };
-        self.free.push(idx);
-        match slot.kind {
-            SlotKind::Root(root) => {
-                self.forget_inflight(&root.sf_key, idx);
-                match outcome {
-                    Settled::Answer(msg) => {
-                        self.answer_root(r, slot.session, root, msg, slot.ns_budget, now, out);
-                    }
-                    Settled::Failed(error) => self.fail_root(&root, &error, out),
-                    Settled::NeedsSync => self.retry_root(&root, out),
-                }
+        let Walk {
+            qname,
+            qtype,
+            chain,
+            ..
+        } = &session.walk;
+        let hop = alias_hop(&reply, qname, *qtype);
+        if let Some(error) = hop.as_ref().and_then(|hop| root.past_limit(r, hop.atype)) {
+            return self.deliver(r, idx, Err(error));
+        }
+        let (owner, rtype, terminal) = match &hop {
+            Some(hop) => (&hop.owner, hop.atype, Terminal::Answer),
+            None => (qname, *qtype, Terminal::of(&reply, qname, *qtype)),
+        };
+        let validated = if session.validate {
+            r.validate_terminal(owner, rtype, terminal, &reply, chain, &fetched)
+        } else {
+            Ok((SecurityStatus::Insecure, Validated::default()))
+        };
+        let (status, validated) = match validated {
+            Ok(validated) => validated,
+            Err(step) if now < session.budget.deadline => {
+                let start = WalkStart::at(step);
+                return self.wait_for_keys(r, idx, start, reply, fetched, now);
             }
-            SlotKind::Dnskey {
-                zone,
-                waiters,
-                ahead_of,
-            } => {
-                if let Settled::Answer(m) = outcome {
-                    r.absorb_dnskey_response(&zone, &m);
-                }
-                let key = zone.canonical_key();
-                if self.key_fetches.get(&key) == Some(&idx) {
-                    self.key_fetches.remove(&key);
-                }
-                for waiter in waiters {
-                    self.resume_key_parent(r, waiter, now, out);
-                }
-                if let Some(root) = ahead_of {
-                    self.fetch_keys_ahead(r, root, now);
-                }
+            Err(_) => (
+                SecurityStatus::Bogus(ede_code::NO_REACHABLE_AUTHORITY),
+                Validated::default(),
+            ),
+        };
+        rtrace!(
+            "Finished a walk: name={}, rcode={}, answers={}, alias_target={:?}, delegation_steps={}, status={status:?}",
+            qname.to_ascii_lower(),
+            reply.header.rcode,
+            reply.answers.len(),
+            hop.as_ref().map(|hop| hop.target.to_ascii_lower()),
+            chain.len()
+        );
+        root.status = root.status.combine(status);
+        match (root.status, hop) {
+            (SecurityStatus::Bogus(code), _) if !r.permissive => {
+                self.deliver(r, idx, Ok(bogus_servfail(&reply, code)));
             }
-            SlotKind::NsAddr { parent } => {
-                let Session { qname, qtype, .. } = &slot.session;
-                let parked = self.slots[parent]
-                    .as_mut()
-                    .and_then(|slot| slot.parked.as_mut());
-                match outcome {
-                    // The sync path follows an alias.
-                    Settled::Answer(answer) if alias_hop(&answer, qname, *qtype).is_some() => {
-                        return self.finish(r, parent, Settled::NeedsSync, now, out);
-                    }
-                    Settled::Answer(answer) => {
-                        if let Some(parked) = parked {
-                            parked.add_addresses(r, qname, &answer);
-                        }
-                    }
-                    // The name has no address to give; the next one may.
-                    Settled::Failed(error) if !error.is_shortage() => {}
-                    outcome => return self.finish(r, parent, outcome, now, out),
+            (_, Some(hop)) => self.follow_alias(r, idx, hop, reply, validated.authorities, now),
+            (_, None) => {
+                if status == SecurityStatus::Secure {
+                    reply.answers = validated.answers;
+                    reply.authorities = validated.authorities;
                 }
-                self.find_addresses(r, parent, now, out);
+                let zone = chain.last().map(|step| &step.zone);
+                sanitize_terminal_response(&mut reply, qname, *qtype, terminal, zone);
+                root.complete(&mut reply);
+                self.deliver(r, idx, Ok(reply));
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Follows the alias the answer leads on with, or completes the resolution at its end.
-    fn answer_root(
+    /// `proofs` are of the wildcard the alias in `reply` came from.
+    fn follow_alias(
         &mut self,
         r: &Recursor,
-        session: Session,
-        mut root: RootCtx,
-        msg: Message,
-        ns_budget: usize,
+        idx: usize,
+        hop: AliasHop,
+        mut reply: Message,
+        proofs: Vec<Record>,
         now: Instant,
-        out: &mut Vec<Completion>,
     ) {
-        let qtype = session.qtype;
-        let Some(mut hop) = alias_hop(&msg, &session.qname, qtype) else {
-            let terminal = Terminal::of(&msg, &session.qname, qtype);
-            self.complete_terminal(
-                r,
-                session,
-                root,
-                msg,
-                terminal,
-                Vec::new(),
-                ns_budget,
-                now,
-                out,
-            );
+        let Some(Slot {
+            session,
+            kind: SlotKind::Root(root),
+            ..
+        }) = self.slots[idx].as_mut()
+        else {
             return;
         };
-        let dname = hop.atype == RecordType::DNAME;
-        let (hops, limit, over) = if dname {
-            (
-                root.dname_hops,
-                r.max_dnames,
-                crate::RecurseError::TooManyDnames,
-            )
-        } else {
-            (
-                root.cname_hops,
-                r.max_cnames,
-                crate::RecurseError::TooManyCnames,
-            )
-        };
-        if hops >= limit {
-            self.fail_root(&root, &over, out);
-            return;
+        match hop.atype {
+            RecordType::DNAME => root.dnames += 1,
+            _ => root.cnames += 1,
         }
-        let mut status = SecurityStatus::Insecure;
-        if r.is_validating() {
-            let chain = &session.state.chain;
-            let Some((link, validated)) = r.validate_terminal_without_fetch(
-                &hop.owner,
-                hop.atype,
-                Terminal::Answer,
-                &msg,
-                chain,
-            ) else {
-                self.retry_root(&root, out);
-                return;
-            };
-            root.acc_status = root.acc_status.combine(link);
-            root.acc_proofs.extend(validated.authorities);
-            status = root.acc_status;
-        }
-        root.acc_answers.append(&mut hop.records);
-        if dname {
-            root.dname_hops += 1;
-        } else {
-            root.cname_hops += 1;
-        }
+        root.answers.extend(hop.records);
+        root.proofs.extend(proofs);
+        let qtype = session.walk.qtype;
         if qtype == RecordType::CNAME {
             // The CNAME the DNAME stands for answers the question, so its target is not asked.
-            let mut msg = msg;
-            msg.header.rcode = ResponseCode::NoError.0;
-            msg.answers.clear();
-            msg.authorities.clear();
-            self.deliver(r, root, msg, status, qtype, out);
+            reply.header.rcode = ResponseCode::NoError.0;
+            reply.answers.clear();
+            reply.authorities.clear();
+            reply
+                .additionals
+                .retain(|record| record.rtype == RecordType::OPT);
+            root.complete(&mut reply);
+            return self.deliver(r, idx, Ok(reply));
+        }
+        let chain = std::mem::take(&mut session.walk.chain);
+        root.chain.get_or_insert(chain);
+        let budget = session.budget.clone();
+        *session = Session::new(r, hop.target, qtype, session.validate, None, budget);
+        self.run(r, idx, Call::Ask, now);
+    }
+
+    fn deliver(&mut self, r: &Recursor, idx: usize, result: Result<Message, RecurseError>) {
+        let Some(Slot {
+            session,
+            kind: SlotKind::Root(root),
+            ..
+        }) = self.release(idx)
+        else {
             return;
-        }
-        self.restart_root(r, root, hop.target, session.budget, ns_budget, now, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// Finalizes the answer for its requesters, in the order the sync path does: the end is
-    /// validated and trimmed, the aliases go in front, and only then is the whole chain judged.
-    /// When validation needs keys that are missing, parks here and fetches them, since the lane
-    /// cannot query inline like the sync path.
-    pub(super) fn complete_terminal(
-        &mut self,
-        r: &Recursor,
-        session: Session,
-        root: RootCtx,
-        mut msg: Message,
-        terminal: Terminal,
-        tried: Vec<Vec<u8>>,
-        ns_budget: usize,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
-        let mut status = SecurityStatus::Insecure;
-        if r.is_validating() {
-            let chain = &session.state.chain;
-            if let Some((zone, servers)) = r.first_chain_zone_missing_dnskey(chain, &tried) {
-                let key = zone.canonical_key();
-                let in_flight = self.key_fetches.get(&key).copied();
-                if in_flight.is_some() || self.has_child_capacity() {
-                    let mut tried = tried;
-                    tried.push(key);
-                    let sf_key = root.sf_key.clone();
-                    let awaiting = AwaitingKeys {
-                        msg,
-                        terminal,
-                        tried,
-                    };
-                    let idx = self.claim();
-                    self.slots[idx] = Some(Slot {
-                        session,
-                        kind: SlotKind::Root(root),
-                        parked: None,
-                        awaiting: Some(Box::new(awaiting)),
-                        ns_budget,
-                    });
-                    self.inflight.insert(sf_key, idx);
-                    match in_flight.and_then(|fetch| self.slots[fetch].as_mut()) {
-                        Some(Slot {
-                            kind: SlotKind::Dnskey { waiters, .. },
-                            ..
-                        }) => waiters.push(idx),
-                        _ => {
-                            if !self.spawn_key_child(r, idx, zone, servers, vec![idx], now) {
-                                self.resume_key_parent(r, idx, now, out);
-                            }
-                        }
-                    }
-                    return;
-                }
-                self.retry_root(&root, out);
-                return;
+        };
+        let qtype = session.walk.qtype;
+        let mut key = [0; QUERY_KEY_MAX];
+        let key = query_key(&root.qname, qtype, session.validate, &mut key);
+        self.inflight.remove(key);
+        let result = result.map(|mut message| {
+            let header = &mut message.header;
+            header.response = true;
+            header.authoritative = false;
+            header.recursion_available = true;
+            header.authentic_data = root.status == SecurityStatus::Secure;
+            if let Some(question) = message.questions.first_mut() {
+                question.name = root.qname.clone();
+                question.qtype = qtype;
             }
-            let Some((end, validated)) = r.validate_terminal_without_fetch(
-                &session.qname,
-                session.qtype,
-                terminal,
-                &msg,
-                chain,
-            ) else {
-                self.retry_root(&root, out);
-                return;
-            };
-            if end == SecurityStatus::Secure {
-                msg.answers = validated.answers;
-                msg.authorities = validated.authorities;
+            r.apply_sentinel(&root.qname, qtype, &mut message);
+            Resolved {
+                message,
+                servers: NameServers(root.chain.unwrap_or(session.walk.chain)),
+                answered_by: session.answered_by,
             }
-            status = root.acc_status.combine(end);
-        }
-
-        sanitize_terminal_response(
-            &mut msg,
-            &session.qname,
-            session.qtype,
-            terminal,
-            session.state.chain.last().map(|step| &step.zone),
-        );
-        self.deliver(r, root, msg, status, session.qtype, out);
-    }
-
-    /// Puts the aliases in front of the end, marks the answer by the status of the whole chain,
-    /// and hands it to every requester merged into this resolution.
-    fn deliver(
-        &mut self,
-        r: &Recursor,
-        mut root: RootCtx,
-        mut msg: Message,
-        status: SecurityStatus,
-        qtype: RecordType,
-        out: &mut Vec<Completion>,
-    ) {
-        msg.header.authentic_data = false;
-        msg.header.authoritative = false;
-        root.acc_answers.append(&mut msg.answers);
-        msg.answers = root.acc_answers;
-        root.acc_proofs.append(&mut msg.authorities);
-        msg.authorities = root.acc_proofs;
-        match status {
-            SecurityStatus::Secure => msg.header.authentic_data = true,
-            SecurityStatus::Bogus(ede) if !r.permissive => msg = bogus_servfail(&msg, ede),
-            _ => {}
-        }
-        r.apply_sentinel(&root.qname, qtype, &mut msg);
-        for f in &root.followers {
-            out.push(Completion::Answer(*f, msg.clone()));
-            self.completed += 1;
-        }
-        out.push(Completion::Answer(root.leader, msg));
-        self.completed += 1;
-    }
-
-    /// Hands this resolution to the sync path.
-    fn retry_root(&mut self, root: &RootCtx, out: &mut Vec<Completion>) {
-        for f in &root.followers {
-            out.push(Completion::Retry(*f));
-            self.retried += 1;
-        }
-        out.push(Completion::Retry(root.leader));
-        self.retried += 1;
-    }
-
-    /// Fails this resolution and every request merged into it.
-    fn fail_root(
-        &mut self,
-        root: &RootCtx,
-        error: &crate::RecurseError,
-        out: &mut Vec<Completion>,
-    ) {
-        for f in &root.followers {
-            out.push(Completion::Fail(*f, error.clone()));
-            self.failed += 1;
-        }
-        out.push(Completion::Fail(root.leader, error.clone()));
-        self.failed += 1;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// Follows an alias with a new resolution in the same slot, keeping the accumulated state.
-    fn restart_root(
-        &mut self,
-        r: &Recursor,
-        root: RootCtx,
-        qname: Name,
-        budget: QueryBudget,
-        ns_budget: usize,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
-        if now >= budget.deadline {
-            self.fail_root(&root, &crate::RecurseError::NoResponse, out);
-            return;
-        }
-        let start = Start::Closest { validated: true };
-        match self.start_session(r, qname, root.sf_key.1, start, budget, now) {
-            Ok((idx, session)) => {
-                let sf_key = root.sf_key.clone();
-                self.fill(
-                    idx,
-                    Slot {
-                        session,
-                        kind: SlotKind::Root(root),
-                        parked: None,
-                        awaiting: None,
-                        ns_budget,
-                    },
-                );
-                self.inflight.insert(sf_key, idx);
-                self.fetch_keys_ahead(r, idx, now);
-            }
-            Err(error) => self.fail_root(&root, &error, out),
-        }
+        });
+        self.done.push(Completion {
+            leader: root.leader,
+            merged: root.merged,
+            result,
+        });
     }
 }

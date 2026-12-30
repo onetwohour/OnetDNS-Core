@@ -9,6 +9,7 @@ mod exchange;
 mod infra;
 mod keys;
 mod nameservers;
+pub mod reactor;
 mod resolve;
 mod response;
 mod settings;
@@ -20,16 +21,15 @@ mod ttl;
 mod validate;
 mod walk;
 
-pub use resolve::{NsContext, MAX_TOTAL_QUERIES};
+pub use resolve::{NameServers, Resolved, MAX_TOTAL_QUERIES};
 pub use settings::default_roots;
 pub use validate::{validation_bogus_total, VALIDATION_BOGUS_TOTAL};
 
-use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use onetdns_core::{BoundedMap, IpNet, Sharded};
-use onetdns_proto::{Name, RecordType};
+use onetdns_proto::Name;
 
 use infra::{InfraKey, InfraStat};
 use keys::{DnskeyEntry, ValidatedKeyEntry};
@@ -37,8 +37,6 @@ use nameservers::{DelegationEntry, NsAddrEntry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecurseError {
-    NoRoots,
-
     NoResponse,
 
     /// Referral budget spent; possibly a delegation loop.
@@ -48,14 +46,11 @@ pub enum RecurseError {
 
     TooManyDnames,
 
-    /// Side queries resolving name server addresses exceeded their budget.
+    /// `MAX_TOTAL_QUERIES` asked and still no answer.
     TooManyQueries,
 
     /// Every delegated server failed to answer or was lame; passed on to the client as is.
     NoReachableNs,
-
-    /// DNSSEC validation failed; the answer must not go out.
-    Bogus,
 
     /// A server went unasked because no socket was free, so the failure says nothing about the
     /// name or its servers.
@@ -72,14 +67,12 @@ impl RecurseError {
 impl std::fmt::Display for RecurseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            RecurseError::NoRoots => "No root server hints",
             RecurseError::NoResponse => "The queried server did not respond",
             RecurseError::TooManyReferrals => "Followed too many delegations",
             RecurseError::TooManyQueries => "Query needs too many upstream queries",
             RecurseError::TooManyCnames => "Followed too many CNAMEs",
             RecurseError::TooManyDnames => "Followed too many DNAMEs",
             RecurseError::NoReachableNs => "No reachable name server",
-            RecurseError::Bogus => "DNSSEC validation failed",
             RecurseError::Busy => "No socket was free to ask the authoritative servers",
         };
         write!(f, "{s}")
@@ -172,15 +165,7 @@ pub struct Recursor {
     /// Saves walking the whole chain each time.
     validated_keys: Sharded<BoundedMap<Vec<u8>, ValidatedKeyEntry>>,
 
-    /// Queries finishing in the background, so one is never run twice.
-    background: std::sync::Mutex<HashSet<(Vec<u8>, RecordType)>>,
-
     #[cfg(test)]
     /// Stands in for the host's IPv6 route.
     ipv6_route: Option<bool>,
 }
-
-#[cfg(unix)]
-/// Event-driven resolution lane: the same decisions as the synchronous path without holding a
-/// thread.
-pub mod reactor;

@@ -1,147 +1,44 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_proto::{Edns, RData, Record};
+use onetdns_dnssec::sign::SignAlgorithm;
+use onetdns_proto::{Edns, RData, ResponseCode};
 
-use crate::testing::{a_answer, base, dnskey_rec, ecdsa_key, referral, rrsig_rec, spawn_server};
-
-#[test]
-/// Finishing a resolution that found no free socket would need sockets too.
-fn a_resolution_short_of_sockets_is_not_finished_in_the_background() {
-    let passed = Instant::now();
-    assert!(unfinished(&Err(RecurseError::NoResponse), passed));
-    assert!(
-        !unfinished(&Err(RecurseError::Busy), passed),
-        "소켓이 없어 실패한 해석을 뒤에서 마저 풀려고 했습니다"
-    );
-}
+use crate::testing::{
+    a_answer, base, dnskey_rec, ecdsa_key, referral, rrsig_rec, spawn_server,
+    spawn_signed_test_zone, SignedZones,
+};
 
 #[test]
-fn honor_cd_scope_restores_after_request_isolation_unwind() {
-    HONOR_CD.with(|state| state.set(false));
-    let result = onetdns_core::isolation::catch_request(|| {
-        with_honor_cd(true, || {
-            assert!(honor_cd_active());
-            panic!("injected request panic");
-        });
-    });
-    assert!(result.is_err());
-    assert!(!honor_cd_active());
-}
-
-#[test]
-fn honor_cd_scope_restores_nested_parent() {
-    HONOR_CD.with(|state| state.set(false));
-    with_honor_cd(true, || {
-        assert!(honor_cd_active());
-        with_honor_cd(false, || assert!(!honor_cd_active()));
-        assert!(honor_cd_active());
-    });
-    assert!(!honor_cd_active());
-}
-
-#[test]
-fn endless_delegation_chain_is_bounded_by_total_query_budget() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let seen = Arc::new(AtomicUsize::new(0));
-    let counter = seen.clone();
-
-    const PORT: u16 = 15987;
-    let addr = spawn_server("127.0.0.40", PORT, move |req| {
-        let n = counter.fetch_add(1, Ordering::Relaxed);
-        let mut m = base(req);
-        m.header.authoritative = false;
-        if let Some(q) = req.questions.first() {
-            m.authorities.push(Record::new(
-                q.name.clone(),
-                172800,
-                RData::Ns(Name::from_str(&format!("ns{n}.chain.test.")).unwrap()),
-            ));
-        }
-        m
-    });
-
-    let rec = Recursor::new(vec![addr], Duration::from_secs(5)).with_test_loopback();
-    let name = Name::from_str("a.b.c.d.e.f.g.deep.test.").unwrap();
-
-    let mut per_query = Vec::new();
-    for _ in 0..3 {
-        let before = seen.load(Ordering::Relaxed);
-        assert!(
-            rec.resolve(&name, RecordType::A).is_err(),
-            "끝없는 위임이 성공으로 끝나면 안 된다"
-        );
-        per_query.push(seen.load(Ordering::Relaxed) - before);
-    }
-    let total = per_query.iter().copied().max().unwrap();
-
-    assert!(total > 1, "공격 형태가 재현되지 않았다(발신 {total}회)");
-    assert!(
-        total <= MAX_TOTAL_QUERIES,
-        "총 발신 질의 예산({MAX_TOTAL_QUERIES})을 넘겼다: {total}회"
-    );
-}
-
-#[test]
-/// The root ignores only the first query. The client gets a failure, but the background run
-/// caches the child delegation, so the next query does not walk from the root.
-fn an_unanswered_resolution_is_finished_in_the_background() {
+/// What a failed resolution found stays cached, so the next one has only the rest to find.
+fn a_question_asked_again_goes_on_from_the_delegations_found() {
     const PORT: u16 = 5421;
-    let root_ip = Ipv4Addr::new(127, 0, 0, 86);
-    let child_ip = Ipv4Addr::new(127, 0, 0, 87);
-    let root_sock = onetdns_core::udp::bind(SocketAddr::new(IpAddr::V4(root_ip), PORT)).unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        let mut first = true;
-        while let Ok((n, from)) = root_sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            if std::mem::take(&mut first) {
-                continue;
-            }
-            let asked = req.questions.first().unwrap().name.to_ascii_lower();
-            let resp = if asked.ends_with("bg.test") {
-                referral(&req, "bg.test", "ns.bg.test", child_ip)
-            } else {
-                let mut m = base(&req);
-                m.header.authoritative = true;
-                m
-            };
-            let _ = root_sock.send_to(&resp.try_encode().unwrap(), from);
-        }
+    let child = Ipv4Addr::new(127, 0, 0, 87);
+    let root_asked = Arc::new(AtomicUsize::new(0));
+    let asked = root_asked.clone();
+    let root = spawn_server("127.0.0.86", PORT, move |req| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        referral(req, "found.test", "ns.found.test", child)
     });
-    spawn_server(&child_ip.to_string(), PORT, move |req| {
-        a_answer(req, Ipv4Addr::new(192, 0, 2, 86))
-    });
-
-    let rec = Arc::new(
-        Recursor::new(
-            vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-            Duration::from_millis(500),
-        )
+    let rec = Recursor::new(vec![root], Duration::from_millis(500))
         .with_port(PORT)
-        .with_test_loopback(),
+        .with_test_loopback();
+    let qname = Name::from_str("host.found.test").unwrap();
+    assert_eq!(
+        rec.resolve(&qname, RecordType::A).err(),
+        Some(RecurseError::NoResponse)
     );
-    let qname = Name::from_str("host.bg.test").unwrap();
-    assert!(
-        rec.resolve_with_ns_cd(&qname, RecordType::A, false)
-            .is_err(),
-        "루트가 첫 질의에 답하지 않았으니 이 해석은 실패해야 합니다"
-    );
-
-    let zone = Name::from_str("bg.test").unwrap();
-    let until = Instant::now() + Duration::from_secs(3);
-    while rec.deleg_cached(&zone).is_none() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        rec.deleg_cached(&zone).is_some(),
-        "뒤에서 마저 돌린 해석이 위임을 캐시에 남기지 않았습니다"
+    let asked = root_asked.load(Ordering::SeqCst);
+    spawn_server(&child.to_string(), PORT, move |req| a_answer(req, child));
+    rec.resolve(&qname, RecordType::A)
+        .expect("되살아난 서버의 답을 받지 못했습니다");
+    assert_eq!(
+        root_asked.load(Ordering::SeqCst),
+        asked,
+        "이미 찾은 위임을 루트에 다시 물었습니다"
     );
 }
 
@@ -249,7 +146,7 @@ fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
         .with_port(PORT)
         .with_test_loopback();
     assert!(
-        !rec.is_validating(),
+        !rec.validates(false),
         "이 테스트는 검증하지 않는 리졸버를 전제로 합니다"
     );
 
@@ -323,43 +220,33 @@ fn iterative_walk_root_tld_auth() {
 }
 
 #[test]
-fn non_validating_recursor_strips_upstream_ad_bit() {
-    const PORT: u16 = 5399;
-    let root_ip = Ipv4Addr::new(127, 0, 0, 1);
-    let com_ip = Ipv4Addr::new(127, 0, 0, 2);
-    let auth_ip = Ipv4Addr::new(127, 0, 0, 3);
-
-    spawn_server("127.0.0.3", PORT, move |req| {
-        let mut m = a_answer(req, Ipv4Addr::new(6, 6, 6, 6));
+/// The server vouches for nothing the client did not ask for, nor for data it did not validate.
+fn an_answer_carries_only_the_records_asked_for() {
+    const ASKED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
+    let root = spawn_server("127.0.0.1", 0, |req| {
+        let mut m = a_answer(req, ASKED);
         m.header.authentic_data = true;
+        let other = Name::from_str("other").unwrap();
+        let address = Record::new(other.clone(), 300, RData::A(ASKED));
+        m.answers.push(address.clone());
+        m.authorities
+            .push(Record::new(Name::root(), 300, RData::Ns(other)));
+        m.additionals.push(address);
         m
     });
-    spawn_server("127.0.0.2", PORT, move |req| {
-        referral(req, "example.com", "ns.example.com", auth_ip)
-    });
-    spawn_server("127.0.0.1", PORT, move |req| {
-        referral(req, "com", "ns.com", com_ip)
-    });
-
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_secs(2),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
-
-    let resp = rec
-        .resolve(&Name::from_str("www.example.com").unwrap(), RecordType::A)
-        .expect("해석 성공");
-    assert_eq!(resp.answers.len(), 1);
-    assert!(
-        !resp.header.authentic_data,
-        "비검증 recursor는 업스트림 AD=1을 제거해야 함"
-    );
+    let rec = Recursor::new(vec![root], Duration::from_secs(2)).with_test_loopback();
+    let answer = answer(&rec, "example", RecordType::A);
+    assert_eq!(owners_of(&answer.answers, RecordType::A), ["example"]);
+    assert!(answer.authorities.is_empty(), "{answer:?}");
+    assert!(answer
+        .additionals
+        .iter()
+        .all(|record| record.rtype == RecordType::OPT));
+    assert!(!answer.header.authoritative && !answer.header.authentic_data);
 }
 
 #[test]
-fn resolve_with_ns_collects_delegation() {
+fn an_answer_comes_with_the_name_servers_it_was_found_through() {
     const PORT: u16 = 5393;
     let root_ip = Ipv4Addr::new(127, 0, 0, 1);
     let com_ip = Ipv4Addr::new(127, 0, 0, 2);
@@ -370,107 +257,31 @@ fn resolve_with_ns_collects_delegation() {
     spawn_server("127.0.0.2", PORT, move |req| {
         referral(req, "example.com", "ns.example.com", auth_ip)
     });
-    spawn_server("127.0.0.1", PORT, move |req| {
+    let root = spawn_server("127.0.0.1", PORT, move |req| {
         referral(req, "com", "ns.com", com_ip)
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_secs(2),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
-
-    let (resp, ns) = rec
-        .resolve_with_ns(&Name::from_str("www.example.com").unwrap(), RecordType::A)
+    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+        .with_port(PORT)
+        .with_test_loopback();
+    let qname = Name::from_str("www.example.com").unwrap();
+    let found = rec
+        .resolve_query(&qname, RecordType::A, false)
         .expect("해석 성공");
-    assert_eq!(resp.answers.len(), 1);
-    let names: Vec<String> = ns.names.iter().map(|n| n.to_ascii_lower()).collect();
-    assert!(
-        names.iter().any(|n| n == "ns.com"),
-        "NS 이름에 ns.com: {names:?}"
-    );
-    assert!(
-        names.iter().any(|n| n == "ns.example.com"),
-        "NS 이름에 ns.example.com: {names:?}"
-    );
-    assert!(
-        ns.ips.contains(&IpAddr::V4(com_ip)),
-        "NS IP에 com 글루: {:?}",
-        ns.ips
-    );
-    assert!(
-        ns.ips.contains(&IpAddr::V4(auth_ip)),
-        "NS IP에 auth 글루: {:?}",
-        ns.ips
+    assert_eq!(found.message.answers.len(), 1);
+    let names: Vec<_> = found.servers.names().map(Name::to_ascii_lower).collect();
+    assert_eq!(names, ["ns.com", "ns.example.com"]);
+    let addresses: Vec<_> = found.servers.addresses().collect();
+    assert_eq!(addresses, [root_ip, com_ip, auth_ip]);
+    assert_eq!(
+        found.answered_by,
+        Some(SocketAddr::new(auth_ip.into(), PORT))
     );
 }
 
-#[cfg(unix)]
-fn lane_completion(
-    rec: &Recursor,
-    qname: &Name,
-    qtype: RecordType,
-) -> Option<crate::reactor::Completion> {
-    use crate::reactor::{Reactor, SubmitOutcome};
-    use onetdns_core::poll::Poller;
-    let poller = Poller::new().unwrap();
-    let mut lane = Reactor::new(&poller);
-    assert!(matches!(
-        lane.submit(rec, qname.clone(), qtype, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    lane.run(rec).pop()
-}
-
-/// What the event-driven lane answers; it must agree with the sync path.
-#[cfg(unix)]
-fn lane_answer(rec: &Recursor, qname: &Name, qtype: RecordType) -> Message {
-    match lane_completion(rec, qname, qtype) {
-        Some(crate::reactor::Completion::Answer(_, msg)) => msg,
-        _ => panic!("레인이 {} 에 답하지 않았습니다", qname.to_ascii_lower()),
-    }
-}
-
-/// The sync path's answer, after checking that the lane gives the same one.
 fn answer(rec: &Recursor, qname: &str, qtype: RecordType) -> Message {
-    let qname = Name::from_str(qname).unwrap();
-    let sync = rec.resolve(&qname, qtype).expect("해석 성공");
-    #[cfg(unix)]
-    {
-        let lane = lane_answer(rec, &qname, qtype);
-        assert_eq!(
-            (lane.header.rcode, lane.header.authentic_data),
-            (sync.header.rcode, sync.header.authentic_data),
-            "{qname:?}: 레인과 동기 경로의 판정이 다릅니다"
-        );
-        assert_eq!(
-            canonical(&lane.answers),
-            canonical(&sync.answers),
-            "{qname:?}: 답이 다릅니다"
-        );
-        assert_eq!(
-            canonical(&lane.authorities),
-            canonical(&sync.authorities),
-            "{qname:?}: 권한 구획이 다릅니다"
-        );
-    }
-    sync
-}
-
-/// Each query mixes the case of its name, and the case comes back in the records.
-#[cfg(unix)]
-fn canonical(section: &[Record]) -> Vec<(String, RecordType, Vec<u8>)> {
-    section
-        .iter()
-        .map(|record| {
-            (
-                record.name.to_ascii_lower(),
-                record.rtype,
-                record.rdata.canonical(),
-            )
-        })
-        .collect()
+    rec.resolve(&Name::from_str(qname).unwrap(), qtype)
+        .expect("해석 성공")
 }
 
 #[test]
@@ -548,7 +359,6 @@ fn a_cname_to_a_missing_name_keeps_the_chain() {
 /// failure changes nothing. `nx.old.test` comes back NXDOMAIN, as from a server that followed the
 /// DNAME to a missing name.
 fn a_cname_question_under_a_dname_stops_at_the_dname() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     const PORT: u16 = 5441;
     let child_ip = Ipv4Addr::new(127, 0, 0, 167);
     spawn_server("127.0.0.166", PORT, move |req| {
@@ -588,8 +398,10 @@ fn a_cname_question_under_a_dname_stops_at_the_dname() {
         let target = name(&format!("{leading}.new.test"));
         m.answers.extend([
             Record::new(name("old.test"), 300, RData::Dname(name("new.test"))),
-            Record::new(qname, 300, RData::Cname(target)),
+            Record::new(qname, 300, RData::Cname(target.clone())),
         ]);
+        m.additionals
+            .push(Record::new(target, 300, RData::A(child_ip)));
         if leading == "nx" {
             m.header.rcode = ResponseCode::NXDomain.0;
             m.authorities.push(soa);
@@ -611,6 +423,11 @@ fn a_cname_question_under_a_dname_stops_at_the_dname() {
         assert_eq!(resp.header.rcode, ResponseCode::NoError.0, "{qname}");
         let types: Vec<RecordType> = resp.answers.iter().map(|record| record.rtype).collect();
         assert_eq!(types, [RecordType::DNAME, RecordType::CNAME], "{qname}");
+        assert!(resp.authorities.is_empty(), "{qname}");
+        assert!(
+            owners_of(&resp.additionals, RecordType::A).is_empty(),
+            "{qname}: 묻지 않은 레코드를 답에 남겼습니다"
+        );
     }
     assert_eq!(
         target_asked.load(Ordering::Relaxed),
@@ -637,10 +454,10 @@ fn a_signed_chain_keeps_its_proofs() {
     let a = |owner: &str| Record::new(name(owner), 300, RData::A(Ipv4Addr::new(192, 0, 2, 7)));
     let cname =
         |owner: &str, target: &str| Record::new(name(owner), 300, RData::Cname(name(target)));
-    let (root, anchor) = crate::testing::spawn_signed_test_zone(
+    let (root, anchor) = spawn_signed_test_zone(
         5441,
         ["127.0.0.162", "127.0.0.163"],
-        onetdns_dnssec::sign::SignAlgorithm::default(),
+        SignAlgorithm::default(),
         &[
             cname("www.test", "gone.test"),
             a("*.wild.test"),
@@ -717,19 +534,78 @@ fn a_signed_chain_keeps_its_proofs() {
 }
 
 #[test]
+fn an_insecure_alias_of_a_secure_name_is_not_answered_as_validated() {
+    const PORT: u16 = 5467;
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let address = RData::A(Ipv4Addr::new(192, 0, 2, 7));
+    let (root, anchor) = spawn_signed_test_zone(
+        PORT,
+        ["127.0.0.238", "127.0.0.239"],
+        SignAlgorithm::default(),
+        &[
+            Record::new(name("host.test"), 300, address),
+            Record::new(name("www.plain.test"), 300, RData::Cname(name("host.test"))),
+        ],
+        &[],
+    );
+    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+        .with_port(PORT)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor])
+        .with_domain_insecure(vec![name("plain.test")]);
+    for (qname, secure) in [("host.test", true), ("www.plain.test", false)] {
+        let found = answer(&rec, qname, RecordType::A);
+        assert_eq!(owners_of(&found.answers, RecordType::A), ["host.test"]);
+        assert_eq!(found.header.authentic_data, secure, "{qname}");
+    }
+}
+
+#[test]
+/// Whatever the target holds, the answer cannot be validated any more.
+fn the_target_of_a_bogus_alias_is_not_asked() {
+    const PORT: u16 = 5461;
+    let forged = Record::new(
+        Name::from_str("www.test").unwrap(),
+        300,
+        RData::Cname(Name::from_str("target.other").unwrap()),
+    );
+    let zones = SignedZones::new("127.0.0.228", SignAlgorithm::default(), &[], &[forged]);
+    let anchor = zones.anchor.clone();
+    let zones = Arc::new(zones);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (log, above) = (seen.clone(), zones.clone());
+    let root = spawn_server("127.0.0.227", PORT, move |req| {
+        let asked = req.questions[0].name.to_ascii_lower();
+        log.lock().unwrap().push(asked);
+        above.root_answer(req)
+    });
+    spawn_server("127.0.0.228", PORT, move |req| zones.test_answer(req));
+    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+        .with_port(PORT)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+    let answer = answer(&rec, "www.test", RecordType::A);
+    assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
+    let seen = seen.lock().unwrap();
+    assert!(
+        !seen.iter().any(|name| name.ends_with("other")),
+        "서명 없는 별칭의 대상을 물었습니다: {seen:?}"
+    );
+}
+
+#[test]
 /// An ML-DSA-44 signature does not fit a UDP answer, so the zone validates only if every truncated
-/// answer, its DNSKEY set included, is asked again over TCP. The lane does not speak TCP and hands
-/// such a query to the sync path.
+/// answer, its DNSKEY set included, is asked again over TCP.
 fn a_post_quantum_zone_validates_over_tcp() {
     let host = Record::new(
         Name::from_str("host.test").unwrap(),
         300,
         RData::A(Ipv4Addr::new(192, 0, 2, 8)),
     );
-    let (root, anchor) = crate::testing::spawn_signed_test_zone(
+    let (root, anchor) = spawn_signed_test_zone(
         5442,
         ["127.0.0.164", "127.0.0.165"],
-        onetdns_dnssec::sign::SignAlgorithm::MlDsa44,
+        SignAlgorithm::MlDsa44,
         std::slice::from_ref(&host),
         &[],
     );
@@ -738,15 +614,7 @@ fn a_post_quantum_zone_validates_over_tcp() {
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
 
-    #[cfg(unix)]
-    assert!(
-        matches!(
-            lane_completion(&rec, &host.name, RecordType::A),
-            Some(crate::reactor::Completion::Retry(_))
-        ),
-        "레인이 잘린 답을 동기 경로에 넘기지 않았습니다"
-    );
-    let found = rec.resolve(&host.name, RecordType::A).expect("해석 성공");
+    let found = answer(&rec, "host.test", RecordType::A);
     assert!(
         found.header.authentic_data,
         "ML-DSA-44 로 서명한 답을 검증하지 못했습니다"
@@ -755,9 +623,7 @@ fn a_post_quantum_zone_validates_over_tcp() {
         .answers
         .iter()
         .any(|record| record.name.eq_ignore_case(&host.name) && record.rdata == host.rdata));
-    let missing = rec
-        .resolve(&Name::from_str("missing.test").unwrap(), RecordType::A)
-        .expect("해석 성공");
+    let missing = answer(&rec, "missing.test", RecordType::A);
     assert_eq!(missing.header.rcode, ResponseCode::NXDomain.0);
     assert!(
         missing.header.authentic_data,
@@ -770,6 +636,6 @@ fn no_roots_errors() {
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     assert!(matches!(
         rec.resolve(&Name::from_str("x.com").unwrap(), RecordType::A),
-        Err(RecurseError::NoRoots)
+        Err(RecurseError::NoReachableNs)
     ));
 }

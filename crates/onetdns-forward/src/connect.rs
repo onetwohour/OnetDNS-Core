@@ -16,7 +16,7 @@ use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsError};
 use crate::socks5;
 use crate::trust::{RevocationCheck, TlsCacheScope};
 use crate::upstream::Endpoint;
-use crate::{io_err, ForwardError};
+use crate::ForwardError;
 
 /// What kept TLS connections and sessions are found by: where a connection goes and the policy it
 /// is made under.
@@ -169,7 +169,7 @@ pub(crate) fn connect_tls(
 ) -> Result<Connected, TlsFailure> {
     let started = Instant::now();
     let mut tcp = match endpoint {
-        Endpoint::Direct(addr) => connect_upstream(*addr, deadline).map_err(io_err),
+        Endpoint::Direct(addr) => connect_upstream(*addr, deadline).map_err(ForwardError::from),
         Endpoint::Socks5 { proxy, host, port } => socks5::connect(proxy, host, *port, deadline),
     }
     .map_err(TlsFailure::Tcp)?;

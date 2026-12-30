@@ -15,8 +15,7 @@ use crate::native::ResolveOutcome;
 #[derive(Clone)]
 pub struct CacheHandle {
     pub(super) cache: Arc<NativeCache>,
-    /// Whether answers are kept, or only failures, as in the layer it came from.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// Whether answers are kept, or only failures.
     pub(super) positive: bool,
 }
 
@@ -189,58 +188,74 @@ impl CacheHandle {
         });
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
-    /// The stored answer, or SERVFAIL while the last resolution failed recently. An answer with a
-    /// name server rule is left out: only the response policy may hand it out.
-    pub(crate) fn lane_answer(&self, request: &Message) -> Option<Message> {
-        let key = NormalizedRequestKey::from_request(request)?;
-        match self.cache.answer(key.as_slice(), request) {
-            Some(ResolveOutcome::Response(response)) => Some(response),
-            _ => self.cache.failure(key.as_slice(), request),
+    /// The stored answer, or SERVFAIL while the last resolution failed recently.
+    #[inline]
+    pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<ResolveOutcome> {
+        let answer = if self.positive {
+            self.cache.answer(key, request)
+        } else {
+            None
+        };
+        answer.or_else(|| {
+            let failure = self.cache.failure(key, request)?;
+            Some(ResolveOutcome::Response(failure))
+        })
+    }
+
+    /// Keeps the answer of `outcome`. It ends the run of failures, and goes in with its TTLs first
+    /// lowered to the caps the kept copy has, so the answer sent agrees with it. `epoch` is taken
+    /// before the resolution started; `kept` as in `NativeCache::store`.
+    pub(super) fn store(
+        &self,
+        epoch: CacheEpoch,
+        key: &FlightKey,
+        request: &Message,
+        outcome: &mut ResolveOutcome,
+        kept: bool,
+    ) {
+        let Some((response, rule)) = outcome.answer_mut() else {
+            return;
+        };
+        self.cache.forget_failure(key.as_slice());
+        if self.positive {
+            self.cache.clamp_outgoing_ttls(request, response);
+            self.cache.store(epoch, key, request, response, rule, kept);
+        }
+    }
+
+    pub(super) fn remember(&self, epoch: CacheEpoch, key: &FlightKey, outcome: &ResolveOutcome) {
+        if matches!(outcome, ResolveOutcome::Failure(failure) if failure.is_remembered()) {
+            self.cache.remember_failure(epoch, key.clone());
         }
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    /// `epoch` as in `store`.
-    pub(crate) fn lane_remember_failure(&self, epoch: Option<CacheEpoch>, request: &Message) {
-        let Some(epoch) = epoch else {
-            return;
-        };
-        if let Some(key) = NormalizedRequestKey::from_request(request) {
-            self.cache.remember_failure(epoch, key.into_owned());
+    pub(crate) fn lane_answer(&self, request: &Message) -> Option<ResolveOutcome> {
+        let key = NormalizedRequestKey::from_request(request)?;
+        self.answer(key.as_slice(), request)
+    }
+
+    /// Keeps what a lane resolved as the cache layer does. `epoch` is None for a query that joined
+    /// a resolution in flight, whose outcome the query that started it keeps.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn lane_store(
+        &self,
+        epoch: Option<CacheEpoch>,
+        request: &Message,
+        outcome: &mut ResolveOutcome,
+    ) {
+        let key = epoch.and_then(|epoch| Some((epoch, FlightKey::from_request(request)?)));
+        if let Some((epoch, key)) = key {
+            self.store(epoch, &key, request, outcome, false);
+            self.remember(epoch, &key, outcome);
+        } else if let (true, Some((response, _))) = (self.positive, outcome.answer_mut()) {
+            self.cache.clamp_outgoing_ttls(request, response);
         }
     }
 
     /// Seconds the answer stored for `key` still lasts.
     pub(crate) fn remaining_secs(&self, key: &[u8]) -> Option<u32> {
         self.cache.find(key)?.remaining_lifetime(Uptime::now())
-    }
-
-    /// Keeps `response` as the cache layer does: it ends the run of failures, and goes in with its
-    /// TTLs first lowered to the caps the kept copy has, so the answer sent agrees with it. `epoch`
-    /// is taken before the resolution that built `response` started; None for a query that joined
-    /// one in flight, whose answer the query that started it stores.
-    #[cfg(any(unix, test))]
-    pub(crate) fn store(
-        &self,
-        epoch: Option<CacheEpoch>,
-        request: &Message,
-        response: &mut Message,
-    ) {
-        let Some(key) = FlightKey::from_request(request) else {
-            return;
-        };
-        if self.positive {
-            self.cache.clamp_outgoing_ttls(request, response);
-        }
-        let Some(epoch) = epoch else {
-            return;
-        };
-        self.cache.forget_failure(key.as_slice());
-        if self.positive {
-            self.cache
-                .store(epoch, &key, request, response, None, false);
-        }
     }
 }
 

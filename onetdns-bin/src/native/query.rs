@@ -627,12 +627,9 @@ impl NativeServer {
         } else {
             self.resolve_for(&resolve_req, &scope.client)
         };
-        let (response, nameserver) = match outcome {
-            ResolveOutcome::Response(response) => (response, None),
-            ResolveOutcome::NsRule(response, rule) => (response, Some(rule)),
-            ResolveOutcome::Failure(failure) => {
-                return ControlFlow::Break(self.fail(scope, &failure));
-            }
+        let (response, nameserver) = match outcome.into_answer() {
+            Ok(answer) => answer,
+            Err(failure) => return ControlFlow::Break(self.fail(scope, &failure)),
         };
 
         ControlFlow::Continue(Resolved {
@@ -1041,12 +1038,16 @@ pub(super) struct Resolved<'r> {
 
 #[cfg(unix)]
 impl<'r> Resolved<'r> {
-    pub(super) fn new(response: Message, request: &'r Message) -> Self {
+    pub(super) fn new(
+        response: Message,
+        nameserver: Option<FilterVerdict>,
+        request: &'r Message,
+    ) -> Self {
         Resolved {
             response,
             request: Cow::Borrowed(request),
             safe_cname: None,
-            nameserver: None,
+            nameserver,
         }
     }
 }

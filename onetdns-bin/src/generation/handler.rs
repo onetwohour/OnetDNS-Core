@@ -106,7 +106,7 @@ pub(super) fn build_native_server(
     });
     let resolver::InstalledChain {
         resolver: chain,
-        recursor: lane_recursor,
+        recursion,
         anchors: recursor_anchors,
         shared_cache,
         ..
@@ -208,9 +208,9 @@ pub(super) fn build_native_server(
         }));
     }
     if let Some(ch) = cache_slot.get() {
-        let resolver =
-            native::LaneResolver::of(cfg.backend, lane_recursor, forward_slot.forwarder());
-        native_server = native_server.with_reactor_lane_runtime(resolver, ch);
+        let backend =
+            native::NativeBackend::for_lane(cfg.backend, recursion, forward_slot.forwarder());
+        native_server = native_server.with_reactor_lane_runtime(backend, ch);
     }
     let native_server = Arc::new(native_server);
     cache_slot.set_routes(route_caches);

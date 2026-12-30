@@ -1,19 +1,18 @@
-//! Blocking queries to one authoritative server, as the recursive resolver sends them, and how the
-//! question's name case is checked.
+//! The recursive resolver's queries to authoritative servers over TCP, DoT, and DoQ. None blocks,
+//! so one thread can drive many. Over UDP the resolver asks from its own sockets.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::time::{Duration, Instant};
 
-use onetdns_core::flight::Joined;
 use onetdns_core::memory::Holder;
+use onetdns_core::poll::{handle, AsSocket, Bell, Handle, Interest, Poller, Watch};
+use onetdns_core::workers::{self, Extra};
 use onetdns_proto::Message;
 
-use crate::flight::{authority_flights, AuthorityQueryKey};
-use crate::opportunistic::{self, Encryption};
-use crate::source::note_response_addr;
-use crate::tcp_query::tcp_exchange;
-use crate::udp::udp_exchange;
-use crate::{next_id, ForwardError};
+use crate::opportunistic::{self, DoqExchange, EncryptedRoute, Encryption};
+use crate::tcp_query::TcpExchange;
+use crate::{with_query_wire, ForwardError};
 
 /// The bytes each table about authoritative servers may hold. Delegations let an attacker pick the
 /// servers, so four tables split the share: RFC 9539 statuses, resumption tickets, and the servers
@@ -22,196 +21,196 @@ pub(crate) fn server_table_bytes() -> usize {
     Holder::AuthorityServers.bytes() / 4
 }
 
-#[derive(Clone, Copy, PartialEq)]
-/// Mixed case in queries makes spoofed answers harder to match, but the answer must echo the mix
-/// exactly, so it works only with upstreams that do.
-pub(crate) enum CasePolicy {
-    Normalized,
-
-    Exact,
-
-    /// Compares ignoring case but returns the caller's form.
-    MergedExact,
+/// One query over a connection. `advance` does what the socket allows and leaves the rest to the
+/// poller; call it again once its socket is ready or `wake_by` comes. The request goes out with its
+/// own ID.
+pub struct AuthorityExchange {
+    /// Before the connection, so the poller lets go of its socket first.
+    watch: Watch,
+    connection: Connection,
 }
 
-/// Queries a given server directly, as the recursive resolver does with authoritative servers.
-/// Question case is merged in the response.
-pub fn query_server(
-    server: SocketAddr,
-    request: &Message,
-    timeout: Duration,
-) -> Result<Message, ForwardError> {
-    query_server_with_case_policy(
-        server,
-        request,
-        timeout,
-        CasePolicy::Normalized,
-        AuthorityTransport::Udp,
-    )
+enum Connection {
+    Tcp(TcpExchange),
+    Doq(DoqExchange),
+    Dot(DotThread),
 }
 
-/// The answer's question case must match what was sent exactly: this is where 0x20 encoding is
-/// checked, and a case pattern different from the random one sent is treated as spoofed and
-/// dropped.
-pub fn query_server_case_sensitive(
-    server: SocketAddr,
-    request: &Message,
-    timeout: Duration,
-) -> Result<Message, ForwardError> {
-    query_server_with_case_policy(
-        server,
-        request,
-        timeout,
-        CasePolicy::Exact,
-        AuthorityTransport::Udp,
-    )
-}
-
-/// For when 0x20 encoding is off.
-pub fn query_server_case_merged(
-    server: SocketAddr,
-    request: &Message,
-    timeout: Duration,
-) -> Result<Message, ForwardError> {
-    query_server_with_case_policy(
-        server,
-        request,
-        timeout,
-        CasePolicy::MergedExact,
-        AuthorityTransport::Udp,
-    )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AuthorityTransport {
-    /// Falls back to TCP on a truncated answer.
-    Udp,
-
-    /// TCP from the start, for networks where a middlebox intercepts UDP 53 and answers itself;
-    /// there, UDP answers do not come from the authoritative server.
-    Tcp,
-
-    /// Opportunistic encryption to the server's encrypted endpoint; see `OpportunisticEncryption`.
-    Encrypted(Encryption),
-}
-
-/// `merge_case` compares ignoring case and returns the caller's form; otherwise names are
-/// lowercased.
-pub fn query_server_over(
-    server: SocketAddr,
-    request: &Message,
-    timeout: Duration,
-    transport: AuthorityTransport,
-    merge_case: bool,
-) -> Result<Message, ForwardError> {
-    let policy = if merge_case {
-        CasePolicy::MergedExact
-    } else {
-        CasePolicy::Normalized
-    };
-    query_server_with_case_policy(server, request, timeout, policy, transport)
-}
-
-fn query_server_with_case_policy(
-    server: SocketAddr,
-    request: &Message,
-    timeout: Duration,
-    policy: CasePolicy,
-    transport: AuthorityTransport,
-) -> Result<Message, ForwardError> {
-    let normalize_key_case = policy != CasePolicy::Exact;
-    let exact_wire_echo = policy != CasePolicy::Normalized;
-
-    let wire = crate::with_query_wire(request, <[u8]>::to_vec)?;
-    let joined =
-        AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize_key_case)
-            .map(|key| authority_flights().join(key));
-    let result = match joined {
-        Some(Joined::Leader(leader)) => {
-            let result = query_server_uncollapsed(
-                server,
-                request,
-                timeout,
-                exact_wire_echo,
-                wire,
-                transport,
-            );
-            leader.finish(&result);
-            result
-        }
-        Some(Joined::Follower(follower)) => {
-            follower.wait(timeout).unwrap_or(Err(ForwardError::Timeout))
-        }
-        Some(Joined::Alone) | None => {
-            return query_server_uncollapsed(
-                server,
-                request,
-                timeout,
-                exact_wire_echo,
-                wire,
-                transport,
-            );
-        }
-    };
-
-    let result = conform_authority_answer(request, policy, result);
-    if result.is_ok() {
-        note_response_addr(server);
+impl AuthorityExchange {
+    pub fn tcp(
+        server: SocketAddr,
+        request: &Message,
+        deadline: Instant,
+    ) -> Result<Self, ForwardError> {
+        let id = request.header.id;
+        with_query_wire(request, |wire| {
+            TcpExchange::start(server, wire, id, deadline)
+        })?
+        .map(|exchange| Self::over(Connection::Tcp(exchange)))
     }
-    result
-}
 
-/// Makes a shared answer this caller's: the 0x20 check under `Exact`, and its ID, opcode, and
-/// question.
-pub(crate) fn conform_authority_answer(
-    request: &Message,
-    policy: CasePolicy,
-    mut result: Result<Message, ForwardError>,
-) -> Result<Message, ForwardError> {
-    if policy == CasePolicy::Exact
-        && result
-            .as_ref()
-            .is_ok_and(|response| response.questions != request.questions)
-    {
-        result = Err(ForwardError::BadResponse);
+    pub fn encrypted(
+        route: EncryptedRoute,
+        request: &Message,
+        deadline: Instant,
+    ) -> Result<Self, ForwardError> {
+        let connection = match route.encryption {
+            Encryption::Dot => Connection::Dot(DotThread::start(route, request.clone(), deadline)?),
+            Encryption::Doq => Connection::Doq(with_query_wire(request, |wire| {
+                let timeout = deadline.saturating_duration_since(Instant::now());
+                DoqExchange::start(route.endpoint, wire, deadline, timeout)
+            })??),
+        };
+        Ok(Self::over(connection))
     }
-    if let Ok(response) = &mut result {
-        response.header.id = request.header.id;
-        response.header.opcode = request.header.opcode;
-        if policy != CasePolicy::Exact {
-            response.questions = request.questions.clone();
+
+    fn over(connection: Connection) -> Self {
+        Self {
+            watch: Watch::default(),
+            connection,
         }
     }
-    result
+
+    pub fn waits_on(&self, socket: Handle) -> bool {
+        handle(self.connection.watched().0) == socket
+    }
+
+    /// When `advance` next has something to do even if the socket stays quiet.
+    pub fn wake_by(&self) -> Instant {
+        match &self.connection {
+            Connection::Tcp(exchange) => exchange.wake_by(),
+            Connection::Doq(exchange) => exchange.wake_by(),
+            Connection::Dot(thread) => thread.deadline,
+        }
+    }
+
+    /// Some once the exchange is over; `close` it then. Until then `poller` watches its socket with
+    /// `tag`.
+    pub fn advance(
+        &mut self,
+        request: &Message,
+        poller: &Poller,
+        tag: u32,
+    ) -> Option<Result<Message, ForwardError>> {
+        let result = match &mut self.connection {
+            Connection::Tcp(exchange) => exchange.advance(request),
+            Connection::Doq(exchange) => exchange.advance(request),
+            Connection::Dot(thread) => thread.advance(),
+        };
+        result.or_else(|| {
+            let (socket, interest) = self.connection.watched();
+            let followed = self.watch.follow(poller, socket, interest, tag);
+            followed.err().map(|error| Err(error.into()))
+        })
+    }
+
+    /// The round trip a TCP connection took to open. An encrypted one measures none.
+    pub fn rtt(&self) -> Option<Duration> {
+        match &self.connection {
+            Connection::Tcp(exchange) => Some(exchange.rtt()),
+            Connection::Doq(_) | Connection::Dot(_) => None,
+        }
+    }
+
+    /// Keeps the connection for the next query when `result` is an answer. An exchange dropped
+    /// instead says nothing about the server, which may still have answered.
+    pub fn close(mut self, poller: &Poller, result: &Result<Message, ForwardError>) {
+        if let Connection::Doq(exchange) = &self.connection {
+            exchange.settle(result);
+        }
+        // A connection the poller would not let go of would wake it for whoever uses it next.
+        let kept = result.is_ok() && {
+            let (socket, _) = self.connection.watched();
+            self.watch.end(poller, socket).is_ok()
+        };
+        match self.connection {
+            Connection::Tcp(exchange) if kept => exchange.keep(),
+            Connection::Doq(exchange) if kept => exchange.keep(),
+            _ => {}
+        }
+    }
+
+    pub fn run(mut self, request: &Message) -> Result<Message, ForwardError> {
+        let poller = Poller::new()?;
+        let mut ready = Vec::new();
+        loop {
+            if let Some(result) = self.advance(request, &poller, 0) {
+                self.close(&poller, &result);
+                return result;
+            }
+            let left = self.wake_by().saturating_duration_since(Instant::now());
+            poller.wait(&mut ready, Some(left))?;
+        }
+    }
 }
 
-/// Exchanges directly, outside single-flight.
-fn query_server_uncollapsed(
-    server: SocketAddr,
-    request: &Message,
-    timeout: Duration,
-    require_exact_question_case: bool,
-    mut wire: Vec<u8>,
-    transport: AuthorityTransport,
-) -> Result<Message, ForwardError> {
-    let wire_id = next_id();
-    wire[0..2].copy_from_slice(&wire_id.to_be_bytes());
-    let mut response = match transport {
-        AuthorityTransport::Udp => udp_exchange(
-            server,
-            &wire,
-            wire_id,
-            request,
-            timeout,
-            require_exact_question_case,
-        )?,
-        AuthorityTransport::Tcp => tcp_exchange(server, &wire, wire_id, request, timeout)?,
-        AuthorityTransport::Encrypted(encryption) => {
-            opportunistic::exchange(server, encryption, &wire, wire_id, request, timeout)?
+impl Connection {
+    fn watched(&self) -> (&dyn AsSocket, Interest) {
+        match self {
+            Connection::Tcp(exchange) => (exchange.stream(), exchange.interest()),
+            Connection::Doq(exchange) => (exchange.socket(), Interest::Read),
+            Connection::Dot(thread) => (thread.bell.socket(), Interest::Read),
         }
-    };
-    response.header.id = request.header.id;
-    Ok(response)
+    }
+}
+
+/// A query over DoT, whose handshake blocks, on a thread of its own. A server that holds the
+/// connection open keeps that thread until the deadline, so it takes a place the process shares.
+struct DotThread {
+    /// Rung with the answer.
+    bell: Bell,
+    answer: Receiver<Result<Message, ForwardError>>,
+    deadline: Instant,
+}
+
+impl DotThread {
+    fn start(
+        route: EncryptedRoute,
+        request: Message,
+        deadline: Instant,
+    ) -> Result<Self, ForwardError> {
+        Self::start_in(Extra::try_new(), route, request, deadline)
+    }
+
+    fn start_in(
+        place: Option<Extra>,
+        route: EncryptedRoute,
+        request: Message,
+        deadline: Instant,
+    ) -> Result<Self, ForwardError> {
+        let place = place.ok_or(ForwardError::Busy)?;
+        let bell = Bell::new()?;
+        let addr = bell.addr();
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let (answered, answer) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("authority-dot".into())
+            .stack_size(workers::STACK_BYTES)
+            .spawn(move || {
+                let _place = place;
+                // Fails once the query is given up.
+                if answered
+                    .send(opportunistic::exchange(route, &request, timeout))
+                    .is_ok()
+                {
+                    onetdns_core::poll::ring(addr);
+                }
+            })
+            .map_err(|_| ForwardError::Busy)?;
+        Ok(Self {
+            bell,
+            answer,
+            deadline,
+        })
+    }
+
+    fn advance(&self) -> Option<Result<Message, ForwardError>> {
+        self.bell.drain();
+        self.answer
+            .try_recv()
+            .ok()
+            .or_else(|| (Instant::now() >= self.deadline).then_some(Err(ForwardError::Timeout)))
+    }
 }
 
 #[cfg(test)]

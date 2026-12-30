@@ -136,14 +136,14 @@ fn rpz_ns_matches_name_and_ip() {
     assert!(eng.has_rpz_ns());
 
     let ns = vec![name("a.evil-ns.example.")];
-    assert!(eng.nameserver_rule(&ns, &[]).is_some());
+    assert!(eng.nameserver_rule(&ns, []).is_some());
 
     assert!(eng
-        .nameserver_rule(&[], &["192.0.2.50".parse().unwrap()])
+        .nameserver_rule(&[], ["192.0.2.50".parse().unwrap()])
         .is_some());
 
     assert!(eng
-        .nameserver_rule(&[name("good.example.")], &["8.8.8.8".parse().unwrap()])
+        .nameserver_rule(&[name("good.example.")], ["8.8.8.8".parse().unwrap()])
         .is_none());
 }
 
@@ -153,8 +153,8 @@ fn rpz_nsdname_preserves_raw_name_octets() {
     let configured = Name::from_str("�").unwrap();
     let raw = Name::from_labels(vec![vec![0xff]]).unwrap();
 
-    assert!(eng.nameserver_rule(&[configured], &[]).is_some());
-    assert!(eng.nameserver_rule(&[raw], &[]).is_none());
+    assert!(eng.nameserver_rule(&[configured], []).is_some());
+    assert!(eng.nameserver_rule(&[raw], []).is_none());
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn rpz_nsip_takes_the_longest_prefix() {
     assert!(matches!(
         eng.nameserver_rule(
             &[],
-            &["192.1.1.1".parse().unwrap(), "192.0.2.9".parse().unwrap()]
+            ["192.1.1.1".parse().unwrap(), "192.0.2.9".parse().unwrap()]
         ),
         Some(FilterVerdict::Block(BlockResponse::Refused))
     ));
@@ -197,13 +197,13 @@ fn rpz_nsdname_beats_rpz_nsip() {
 
     assert!(
         matches!(
-            eng.nameserver_rule(&[name("ns.example.")], &address),
+            eng.nameserver_rule(&[name("ns.example.")], address),
             Some(FilterVerdict::Allow)
         ),
         "NS 이름 규칙이 NS 주소 규칙보다 앞서야 합니다"
     );
     assert!(matches!(
-        eng.nameserver_rule(&[name("other.example.")], &address),
+        eng.nameserver_rule(&[name("other.example.")], address),
         Some(FilterVerdict::Block(BlockResponse::NxDomain))
     ));
 }
@@ -223,7 +223,7 @@ fn rpz_nsdname_exact_owner_beats_the_nearest_wildcard() {
             FilterVerdict::Block(BlockResponse::NxDomain),
         ),
     ]);
-    let verdict = |ns: &str| eng.nameserver_rule(&[name(ns)], &[]);
+    let verdict = |ns: &str| eng.nameserver_rule(&[name(ns)], []);
 
     assert!(
         matches!(verdict("ns.evil.example."), Some(FilterVerdict::Allow)),
@@ -267,7 +267,7 @@ fn rpz_nsdname_on_several_nameservers_takes_the_last_in_canonical_order() {
     ] {
         for order in [[0, 1], [1, 0]] {
             let names = order.map(|at| name(servers[at]));
-            let verdict = eng.nameserver_rule(&names, &[]);
+            let verdict = eng.nameserver_rule(&names, []);
             assert!(
                 matches!(verdict, Some(FilterVerdict::Block(got)) if *got == expected),
                 "{names:?}: {verdict:?}"
@@ -294,20 +294,20 @@ fn rpz_nsdname_ignores_case_and_keeps_the_later_rule_on_one_owner() {
     ]);
     assert!(
         matches!(
-            eng.nameserver_rule(&[name("NS1.EVIL.example.")], &[]),
+            eng.nameserver_rule(&[name("NS1.EVIL.example.")], []),
             Some(FilterVerdict::Block(BlockResponse::Refused))
         ),
         "대소문자만 다른 규칙 중 나중 규칙이 이겨야 합니다"
     );
     assert!(matches!(
-        eng.nameserver_rule(&[name("ns.other.EXAMPLE.")], &[]),
+        eng.nameserver_rule(&[name("ns.other.EXAMPLE.")], []),
         Some(FilterVerdict::Allow)
     ));
     assert!(matches!(
-        eng.nameserver_rule(&[name("MAIL.example.")], &[]),
+        eng.nameserver_rule(&[name("MAIL.example.")], []),
         Some(FilterVerdict::Drop)
     ));
-    assert!(eng.nameserver_rule(&[name("example.net.")], &[]).is_none());
+    assert!(eng.nameserver_rule(&[name("example.net.")], []).is_none());
 }
 
 /// Blocks the answer address 192.0.2.7 and the nameserver ns.evil.example, and has triggers of
@@ -353,7 +353,7 @@ fn a_query_name_trigger_outranks_answer_and_nameserver_rules() {
             "답 주소 규칙: {asked}"
         );
         assert_eq!(
-            eng.rpz_ns_verdict(&q, &ns, &[], []).is_none(),
+            eng.rpz_ns_verdict(&q, &ns, [], []).is_none(),
             outranked,
             "NS 규칙: {asked}"
         );
@@ -419,7 +419,7 @@ fn an_answer_address_rule_outranks_a_nameserver_rule() {
     ));
     let eng = engine_with(parts);
     let (q, ns) = (name("www.example."), [name("ns.evil.example.")]);
-    let verdict = |answer: &str| eng.rpz_ns_verdict(&q, &ns, &[], [answer.parse().unwrap()]);
+    let verdict = |answer: &str| eng.rpz_ns_verdict(&q, &ns, [], [answer.parse().unwrap()]);
 
     assert!(
         verdict("192.0.2.7").is_none(),
@@ -444,7 +444,7 @@ fn an_address_takes_the_first_zones_rule() {
         let eng = zones_engine(zones);
         let ips: Vec<IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
         let answer = format!("{:?}", eng.answer_rule(ips.iter().copied()));
-        let nameserver = format!("{:?}", eng.nameserver_rule(&[], &ips));
+        let nameserver = format!("{:?}", eng.nameserver_rule(&[], ips.iter().copied()));
         assert_eq!(answer, nameserver, "{zones:?} {ips:?}");
         answer
     };
@@ -514,7 +514,7 @@ fn a_nameserver_name_takes_the_first_zones_rule() {
     ]);
     let verdict = |servers: &[&str]| {
         let names: Vec<Name> = servers.iter().map(|ns| name(ns)).collect();
-        format!("{:?}", eng.nameserver_rule(&names, &[]))
+        format!("{:?}", eng.nameserver_rule(&names, []))
     };
     assert_eq!(
         verdict(&["ns.evil.example."]),

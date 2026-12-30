@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use onetdns_proto::alias::{next_alias, MAX_ALIASES};
 use onetdns_proto::Message;
 
-use crate::authority::query_server;
 use crate::deadline::deadline_after;
+use crate::udp::udp_exchange;
+use crate::{next_id, with_query_wire};
 
 /// Connecting to an encrypted upstream needs its address, and that lookup cannot go through the
 /// upstream itself, so a separate bootstrap server is used. Only addresses on the queried name's
@@ -44,7 +45,7 @@ fn resolve_via(
     loop {
         let mut cname: Option<(Name, u32, usize)> = None;
         for (round, qtype) in [RecordType::A, RecordType::AAAA].into_iter().enumerate() {
-            let q = Message::query(0, current.clone(), qtype);
+            let mut q = Message::query(0, current.clone(), qtype);
             for (index, &server) in servers.iter().enumerate() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -54,7 +55,11 @@ fn resolve_via(
                 // others their turn.
                 let tries_left = (2 - round) * servers.len() - index;
                 let share = remaining / u32::try_from(tries_left).unwrap_or(u32::MAX);
-                let Ok(resp) = query_server(server, &q, share) else {
+                q.header.id = next_id();
+                let asked = with_query_wire(&q, |wire| {
+                    udp_exchange(server, wire, q.header.id, &q, share)
+                });
+                let Ok(Ok(resp)) = asked else {
                     continue;
                 };
                 let (address, next) = bootstrap_answer(&resp, &current, qtype, aliases_left);

@@ -12,14 +12,14 @@ use onetdns_control::{PendingResponse, RequestTimer};
 use onetdns_core::memory::queue_room;
 use onetdns_core::poll::{Poller, Ready};
 use onetdns_core::{
-    AclDecision, ClientInfo, FilterVerdict, RateDecision, RateLimiter, Snapshot, Uptime,
+    AclDecision, ClientInfo, FilterVerdict, RateDecision, RateLimiter, RewriteTarget, Snapshot,
+    Uptime,
 };
 use onetdns_filter::BlockEngine;
 use onetdns_forward::reactor::{Completion as Forwarded, ForwardReactor, Submit, Token};
 use onetdns_forward::Forwarder;
 use onetdns_proto::{DnsClass, Edns, Message, RecordType, Writer};
 use onetdns_recurse::reactor::{Completion as Recursed, Reactor, SubmitOutcome};
-use onetdns_recurse::{RecurseError, Recursor};
 use onetdns_runtime::{
     Lane, LaneDisposition, LaneSink, Now, RequestCtx, Transport, WireDisposition,
 };
@@ -30,10 +30,10 @@ use crate::native::handler::WirePacket;
 use crate::native::query::{
     answer_edns, is_client_hop_option, strip_client_hop_edns, QueryScope, Resolved,
 };
-use crate::native::response::postprocess;
+use crate::native::response::{answer_ips, postprocess};
 use crate::native::{
-    ddr_owner, forward_failure, forwarded_answer, recurse_failure, recursed_answer, InflightGuard,
-    LaneResolver, LaneRuntime, NativeFeatures, NativeServer, ResolveFailure, MAX_LARGE_QUERY_BYTES,
+    ddr_owner, forward_failure, forwarded_answer, recurse_failure, InflightGuard, LaneRuntime,
+    NativeBackend, NativeFeatures, NativeServer, Recursion, ResolveOutcome, MAX_LARGE_QUERY_BYTES,
 };
 
 static SHARES: AtomicUsize = AtomicUsize::new(0);
@@ -86,14 +86,12 @@ struct Generation<'a> {
 
 enum Engine<'a> {
     Recurse {
-        recursor: Arc<Recursor>,
+        recursion: Arc<Recursion>,
         reactor: Reactor<'a>,
-        ended: Vec<Recursed>,
     },
     Forward {
         forwarder: Arc<Forwarder>,
         reactor: ForwardReactor<'a>,
-        ended: Vec<Forwarded>,
     },
 }
 
@@ -209,8 +207,10 @@ impl<'a> ServerLane<'a> {
         let runtime = features.lane_runtime.as_ref()?;
         let mut query = server.lane_query(packet, ctx, received)?;
         let client = query.client;
-        if let Some(answer) = runtime.cache.lane_answer(&query.request) {
-            if server.rate_limiters.check(&client) == RateDecision::Throttle {
+        if let Some(outcome) = runtime.cache.lane_answer(&query.request) {
+            if query.may_redirect(&outcome)
+                || server.rate_limiters.check(&client) == RateDecision::Throttle
+            {
                 return None;
             }
             let _timer = RequestTimer::start_at(received);
@@ -220,7 +220,7 @@ impl<'a> ServerLane<'a> {
                 onetdns_forward::note_cache_hit();
             }
             let scanned = packet.shared().map(|(scanned, _)| scanned);
-            server.lane_reply(&mut query, Ok(answer), scanned, now.uptime, out);
+            server.lane_reply(&mut query, outcome, scanned, now.uptime, out);
             return Some(LaneDisposition::Respond);
         }
         let generation = self.generation(runtime)?;
@@ -267,8 +267,7 @@ impl<'a> Generation<'a> {
     }
 
     fn busy(&self) -> bool {
-        let live = self.engine.as_ref().map_or(0, |engine| engine.live());
-        live > 0 || !self.clients.is_empty()
+        !self.clients.is_empty()
     }
 
     /// Whether `start` would take a query unlike those in flight.
@@ -334,8 +333,14 @@ impl<'a> Generation<'a> {
             }
             return;
         }
-        while let Some((client, result)) = self.next_ended() {
-            let Some(mut result) = result else {
+        while let Some((client, outcome)) = self.next_ended() {
+            let Client { query, .. } = &client;
+            let outcome = outcome.map(|mut outcome| {
+                let cache = &self.runtime.cache;
+                cache.lane_store(query.epoch, &query.request, &mut outcome);
+                outcome
+            });
+            let Some(outcome) = outcome.filter(|outcome| !query.may_redirect(outcome)) else {
                 client.hand_over(server, sink);
                 continue;
             };
@@ -344,21 +349,13 @@ impl<'a> Generation<'a> {
                 packet,
                 permit: _permit,
             } = client;
-            let cache = &self.runtime.cache;
-            match &mut result {
-                Ok(answer) => cache.store(query.epoch, &query.request, answer),
-                Err(failure) if failure.is_remembered() => {
-                    cache.lane_remember_failure(query.epoch, &query.request);
-                }
-                Err(_) => {}
-            }
             let _timer = RequestTimer::start_at(query.received);
             if let Some(recorder) = server.events() {
                 recorder.record_cache(false);
             }
             let scanned = query.shared.then(|| scan_query(&packet)).flatten();
             writer.clear();
-            server.lane_reply(&mut query, result, scanned.as_ref(), Uptime::now(), writer);
+            server.lane_reply(&mut query, outcome, scanned.as_ref(), Uptime::now(), writer);
             if !writer.buf.is_empty() {
                 sink.answer(query.src, &writer.buf);
             }
@@ -368,61 +365,65 @@ impl<'a> Generation<'a> {
         }
     }
 
-    /// A query that ended, with what the synchronous path's resolver would return for it, or None
-    /// when only that path can resolve it. Notes for the query log which upstream answered.
-    fn next_ended(&mut self) -> Option<(Client<'a>, Option<Result<Message, ResolveFailure>>)> {
+    /// A query that ended, with what the end of the chain would return for it, or None when only
+    /// the synchronous path can resolve it. Notes for the query log which upstream answered.
+    fn next_ended(&mut self) -> Option<(Client<'a>, Option<ResolveOutcome>)> {
         onetdns_forward::clear_response_source();
         match self.engine.as_deref_mut()? {
-            Engine::Recurse {
-                recursor, ended, ..
-            } => {
-                let (token, result) = match ended.pop()? {
-                    Recursed::Answer(token, answer) => (token, Some(Ok(answer))),
-                    Recursed::Fail(token, error) => (token, Some(Err(error))),
-                    Recursed::Retry(token) => (token, None),
+            Engine::Recurse { recursion, reactor } => {
+                let Recursed {
+                    leader,
+                    merged,
+                    result,
+                } = reactor.done.last_mut()?;
+                let joined = merged.pop();
+                let client = self.clients.remove(&joined.unwrap_or(*leader))?;
+                let request = &client.query.request;
+                let outcome = match result {
+                    Ok(found) => {
+                        let answer = match joined {
+                            Some(_) => found.message.clone(),
+                            None => std::mem::take(&mut found.message),
+                        };
+                        recursion.outcome(request, answer, found)
+                    }
+                    Err(error) => ResolveOutcome::Failure(recurse_failure(error)),
                 };
-                let client = self.clients.remove(&token)?;
-                let result = result.map(|result| client.query.recursed(recursor, result));
-                Some((client, result))
+                if joined.is_none() {
+                    reactor.done.pop();
+                }
+                Some((client, Some(outcome)))
             }
-            Engine::Forward {
-                forwarder, ended, ..
-            } => {
-                let (token, result) = match ended.pop()? {
+            Engine::Forward { forwarder, reactor } => {
+                let (token, outcome) = match reactor.done.pop()? {
                     Forwarded::Answer(token, answer, upstream) => {
                         onetdns_forward::note_response_source(forwarder.label(upstream));
-                        (token, Some(Ok(forwarded_answer(answer))))
+                        let answer = forwarded_answer(answer);
+                        (token, Some(ResolveOutcome::Response(answer)))
                     }
-                    Forwarded::Fail(token, error) => (token, Some(Err(forward_failure(&error)))),
+                    Forwarded::Fail(token, error) => {
+                        let failure = forward_failure(&error);
+                        (token, Some(ResolveOutcome::Failure(failure)))
+                    }
                     Forwarded::Retry(token) => (token, None),
                 };
-                Some((self.clients.remove(&token)?, result))
+                Some((self.clients.remove(&token)?, outcome))
             }
         }
     }
 }
 
 impl<'a> Engine<'a> {
-    fn new(resolver: &LaneResolver, poller: &'a Poller) -> Self {
-        match resolver {
-            LaneResolver::Recurse(recursor) => Engine::Recurse {
-                recursor: recursor.clone(),
+    fn new(backend: &NativeBackend, poller: &'a Poller) -> Self {
+        match backend {
+            NativeBackend::Recurse(recursion) => Engine::Recurse {
+                recursion: recursion.clone(),
                 reactor: Reactor::new(poller),
-                ended: Vec::new(),
             },
-            LaneResolver::Forward(forwarder) => Engine::Forward {
+            NativeBackend::Forward(forwarder) => Engine::Forward {
                 forwarder: forwarder.clone(),
                 reactor: ForwardReactor::new(poller),
-                ended: Vec::new(),
             },
-        }
-    }
-
-    /// Resolutions in flight, counting merged queries once.
-    fn live(&self) -> usize {
-        match self {
-            Engine::Recurse { reactor, .. } => reactor.live(),
-            Engine::Forward { reactor, .. } => reactor.live(),
         }
     }
 
@@ -433,9 +434,7 @@ impl<'a> Engine<'a> {
                 reactor.set_sockets(sockets);
                 reactor.has_capacity()
             }
-            Engine::Forward {
-                forwarder, reactor, ..
-            } => {
+            Engine::Forward { forwarder, reactor } => {
                 reactor.set_sockets(sockets);
                 reactor.has_capacity(forwarder)
             }
@@ -444,23 +443,19 @@ impl<'a> Engine<'a> {
 
     fn submit(&mut self, request: &Message, token: Token, sockets: usize, now: Instant) -> Submit {
         match self {
-            Engine::Recurse {
-                recursor, reactor, ..
-            } => {
+            Engine::Recurse { recursion, reactor } => {
                 reactor.set_sockets(sockets);
+                let r = &recursion.recursor;
                 let question = &request.questions[0];
-                let cd = request.header.checking_disabled;
+                let validate = r.validates(request.header.checking_disabled);
                 let name = question.name.clone();
-                match reactor.submit(recursor, name, question.qtype, token, now, cd) {
+                match reactor.submit(r, name, question.qtype, validate, token, now) {
                     SubmitOutcome::Accepted => Submit::Accepted,
                     SubmitOutcome::Merged => Submit::Merged,
                     SubmitOutcome::Full => Submit::Full,
-                    SubmitOutcome::Rejected => Submit::Rejected,
                 }
             }
-            Engine::Forward {
-                forwarder, reactor, ..
-            } => {
+            Engine::Forward { forwarder, reactor } => {
                 reactor.set_sockets(sockets);
                 reactor.submit(forwarder, request, token, now)
             }
@@ -469,12 +464,10 @@ impl<'a> Engine<'a> {
 
     fn advance(&mut self, ready: &[Ready], now: Instant) {
         match self {
-            Engine::Recurse {
-                recursor,
-                reactor,
-                ended,
-            } => reactor.advance(recursor, ready, now, ended),
-            Engine::Forward { reactor, ended, .. } => reactor.advance(ready, now, ended),
+            Engine::Recurse { recursion, reactor } => {
+                reactor.advance(&recursion.recursor, ready, now);
+            }
+            Engine::Forward { reactor, .. } => reactor.advance(ready, now),
         }
     }
 
@@ -496,23 +489,19 @@ impl Client<'_> {
 }
 
 impl LaneQuery {
-    fn recursed(
-        &self,
-        recursor: &Arc<Recursor>,
-        result: Result<Message, RecurseError>,
-    ) -> Result<Message, ResolveFailure> {
-        let question = &self.request.questions[0];
-        result
-            .map(|answer| recursed_answer(&self.request, answer))
-            .map_err(|error| {
-                // Out of time, it goes on in the background, as on the synchronous path. The first
-                // to ask stands for those that joined it.
-                if matches!(error, RecurseError::NoResponse) && self.epoch.is_some() {
-                    let cd = self.request.header.checking_disabled;
-                    recursor.complete_in_background(question.name.clone(), question.qtype, cd);
-                }
-                recurse_failure(error, &question.name)
-            })
+    /// Whether a rule on the answer's addresses or name servers may give the client another name,
+    /// which only the synchronous path can resolve.
+    fn may_redirect(&self, outcome: &ResolveOutcome) -> bool {
+        let (answer, server_rule) = match outcome {
+            ResolveOutcome::Response(answer) => (answer, None),
+            ResolveOutcome::NsRule(answer, rule) => (answer, Some(rule)),
+            ResolveOutcome::Failure(_) => return false,
+        };
+        let mut rules = self
+            .filter
+            .rpz_ip_rules(answer_ips(&answer.answers))
+            .chain(server_rule);
+        rules.any(|rule| matches!(rule, FilterVerdict::Rewrite(RewriteTarget::Cname(_))))
     }
 }
 
@@ -574,10 +563,6 @@ impl NativeServer {
             Some((_, filter)) => filter.clone(),
             None => self.filter_allowing(client, &request)?,
         };
-        // The rules on the servers and addresses behind an answer may ask upstream themselves.
-        if filter.has_rpz_ns() || filter.has_rpz_ip() {
-            return None;
-        }
         Some(LaneQuery {
             src: ctx.src,
             received,
@@ -615,7 +600,7 @@ impl NativeServer {
     fn lane_reply(
         &self,
         query: &mut LaneQuery,
-        result: Result<Message, ResolveFailure>,
+        outcome: ResolveOutcome,
         scanned: Option<&ScannedQuery>,
         now: Uptime,
         out: &mut Writer,
@@ -627,12 +612,16 @@ impl NativeServer {
         let mut pending = PendingResponse::open(self.events());
         let block_ttl = self.block_ttl.load(Ordering::Acquire);
         let mut scope = QueryScope::new(request, f, block_ttl, client, query.edns.take());
-        let (response, completed) = match result {
-            Ok(answer) => match self.finish(&mut scope, f, None, Resolved::new(answer, request)) {
-                ControlFlow::Continue(response) => (response, true),
-                ControlFlow::Break(response) => (response, false),
-            },
-            Err(failure) => (self.fail(&mut scope, &failure), false),
+        let reply = match outcome.into_answer() {
+            Ok((answer, rule)) => {
+                let resolved = Resolved::new(answer, rule, request);
+                self.finish(&mut scope, f, None, resolved)
+            }
+            Err(failure) => ControlFlow::Break(self.fail(&mut scope, &failure)),
+        };
+        let (response, completed) = match reply {
+            ControlFlow::Continue(response) => (response, true),
+            ControlFlow::Break(response) => (response, false),
         };
         let Some(mut response) = response else {
             return;

@@ -2,10 +2,10 @@ use super::*;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use onetdns_core::{BlockResponse, FilterVerdict};
+use onetdns_core::FilterVerdict;
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 
-use crate::cache::entry::{NsRuleEntry, StructuredEntry};
+use crate::native::ResolveFailure;
 
 impl CacheHandle {
     /// For generation swap tests.
@@ -191,12 +191,13 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     let before = handle.epoch();
     handle.clear();
 
-    handle.store(Some(before), &request, &mut stale.clone());
+    let mut outcome = ResolveOutcome::Response(stale.clone());
+    handle.lane_store(Some(before), &request, &mut outcome);
     assert!(
         native.get(&request).is_none(),
         "비우기 전에 시작한 답이 담겼습니다"
     );
-    handle.lane_remember_failure(Some(before), &request);
+    handle.lane_store(Some(before), &request, &mut FAILED.clone());
     assert!(
         !handle.remembers_failure(&request),
         "비우기 전에 시작한 실패가 기억됐습니다"
@@ -207,14 +208,11 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
         300,
         RData::A(Ipv4Addr::new(192, 0, 2, 2)),
     );
-    handle.store(
-        Some(handle.epoch()),
-        &request,
-        &mut Message {
-            answers: vec![fresh.clone()],
-            ..stale.clone()
-        },
-    );
+    let mut outcome = ResolveOutcome::Response(Message {
+        answers: vec![fresh.clone()],
+        ..stale.clone()
+    });
+    handle.lane_store(Some(handle.epoch()), &request, &mut outcome);
     let request_wire = request.try_encode().unwrap();
     let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
     let now = Uptime::now();
@@ -237,7 +235,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     let Message { answers, .. } = native.get(&request).unwrap();
     assert_eq!(answers[0].rdata, fresh.rdata);
 
-    handle.lane_remember_failure(Some(handle.epoch()), &request);
+    handle.lane_store(Some(handle.epoch()), &request, &mut FAILED.clone());
     assert!(
         handle.remembers_failure(&request),
         "지금 세대로 시작한 실패는 기억돼야 합니다"
@@ -297,24 +295,26 @@ fn a_stored_answer_goes_out_with_the_ttls_it_is_kept_with() {
         Name::from_str("capped.example.test").unwrap(),
         RecordType::A,
     );
-    for positive in [true, false] {
+    for (positive, joined, expected) in [
+        (true, false, (60, true)),
+        (true, true, (60, false)),
+        (false, false, (300, false)),
+        (false, true, (300, false)),
+    ] {
         let native = Arc::new(NativeCache::new(16, 1, 0, 60, 0, 60));
         let handle = CacheHandle {
             cache: native.clone(),
             positive,
         };
-        let mut response = answered(&request);
-        handle.store(Some(handle.epoch()), &request, &mut response);
-        let (ttl, kept) = (response.answers[0].ttl, native.get(&request).is_some());
-        if positive {
-            assert_eq!((ttl, kept), (60, true), "상한을 넘는 TTL을 그대로 보냅니다");
-        } else {
-            assert_eq!(
-                (ttl, kept),
-                (300, false),
-                "답을 담지 않는 캐시가 답을 담거나 TTL을 바꿨습니다"
-            );
-        }
+        let epoch = (!joined).then(|| handle.epoch());
+        let mut outcome = ResolveOutcome::Response(answered(&request));
+        handle.lane_store(epoch, &request, &mut outcome);
+        let (answer, _) = outcome.answer_mut().unwrap();
+        assert_eq!(
+            (answer.answers[0].ttl, native.get(&request).is_some()),
+            expected,
+            "답을 담는 캐시 {positive}, 합쳐진 질의 {joined}"
+        );
     }
 }
 
@@ -333,14 +333,19 @@ fn a_stored_answer_ends_the_run_of_failures() {
             cache: native,
             positive,
         };
-        handle.lane_remember_failure(Some(handle.epoch()), &request);
-        handle.store(Some(handle.epoch()), &request, &mut answered(&request));
+        let epoch = Some(handle.epoch());
+        handle.lane_store(epoch, &request, &mut FAILED.clone());
+        assert!(handle.remembers_failure(&request));
+        let mut outcome = ResolveOutcome::Response(answered(&request));
+        handle.lane_store(epoch, &request, &mut outcome);
         assert!(
             !handle.remembers_failure(&request),
             "답을 받고도 실패 기록을 남겼습니다 (positive={positive})"
         );
     }
 }
+
+const FAILED: ResolveOutcome = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
 
 fn answered(request: &Message) -> Message {
     let mut response = request.clone();
@@ -353,32 +358,11 @@ fn answered(request: &Message) -> Message {
     response
 }
 
-/// Stores the answer as the recursive backend hands it up when `rule` names a name server it met.
-fn store_ruled(native: &NativeCache, request: &Message, rule: &FilterVerdict) {
-    let key = FlightKey::from_request(request).unwrap();
-    native.store(
-        native.epoch(),
-        &key,
-        request,
-        &answered(request),
-        Some(rule),
-        false,
-    );
-}
-
-fn stored_rule(native: &NativeCache, request: &Message) -> Option<FilterVerdict> {
-    let key = NormalizedRequestKey::from_request(request).unwrap();
-    match native.answer(key.as_slice(), request)? {
-        ResolveOutcome::NsRule(_, rule) => Some(rule),
-        ResolveOutcome::Response(_) | ResolveOutcome::Failure(_) => None,
-    }
-}
-
 #[test]
-fn an_answer_with_a_nameserver_rule_stays_off_the_paths_that_skip_the_response_policy() {
-    let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
+/// Only the response policy may hand the answer out, and only with the rule.
+fn a_nameserver_rule_stays_with_its_answer_and_keeps_it_off_the_wire_path() {
     let handle = CacheHandle {
-        cache: native.clone(),
+        cache: Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60)),
         positive: true,
     };
     let request = Message::query(
@@ -386,7 +370,8 @@ fn an_answer_with_a_nameserver_rule_stays_off_the_paths_that_skip_the_response_p
         Name::from_str("ruled.example.test").unwrap(),
         RecordType::A,
     );
-    store_ruled(&native, &request, &FilterVerdict::Drop);
+    let mut outcome = ResolveOutcome::NsRule(answered(&request), FilterVerdict::Drop);
+    handle.lane_store(Some(handle.epoch()), &request, &mut outcome);
 
     let request_wire = request.try_encode().unwrap();
     let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
@@ -397,68 +382,10 @@ fn an_answer_with_a_nameserver_rule_stays_off_the_paths_that_skip_the_response_p
         "규칙이 붙은 답은 wire 항목으로 승격되면 안 됩니다"
     );
     assert!(
-        handle.lane_answer(&request).is_none(),
-        "규칙이 붙은 답은 응답 정책을 거치지 않는 레인에 나가면 안 됩니다"
-    );
-    assert!(
-        matches!(stored_rule(&native, &request), Some(FilterVerdict::Drop)),
-        "캐시 적중은 답과 함께 규칙을 돌려줘야 합니다"
-    );
-}
-
-#[test]
-/// The lanes and the prefetch refresher store what they resolved without looking for the rules.
-fn a_plain_answer_does_not_replace_a_live_nameserver_rule() {
-    let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
-    let handle = CacheHandle {
-        cache: native.clone(),
-        positive: true,
-    };
-    let request = Message::query(
-        1,
-        Name::from_str("ruled.example.test").unwrap(),
-        RecordType::A,
-    );
-    store_ruled(&native, &request, &FilterVerdict::Drop);
-    handle.store(Some(handle.epoch()), &request, &mut answered(&request));
-    assert!(
-        matches!(stored_rule(&native, &request), Some(FilterVerdict::Drop)),
-        "규칙 없이 저장한 답이 살아 있는 규칙을 지우면 안 됩니다"
-    );
-
-    store_ruled(
-        &native,
-        &request,
-        &FilterVerdict::Block(BlockResponse::NxDomain),
-    );
-    assert!(
         matches!(
-            stored_rule(&native, &request),
-            Some(FilterVerdict::Block(_))
+            handle.lane_answer(&request),
+            Some(ResolveOutcome::NsRule(answer, FilterVerdict::Drop)) if answer.answers.len() == 1
         ),
-        "새로 만난 규칙은 이전 규칙을 바꿔야 합니다"
-    );
-
-    let key = FlightKey::from_request(&request).unwrap();
-    let expired = Entry::NsRule(Arc::new(NsRuleEntry {
-        answer: StructuredEntry {
-            answers: Box::new([]),
-            authorities: Box::new([]),
-            additionals: Box::new([]),
-            inserted: Uptime::now() - Duration::from_secs(2),
-            lifetime_secs: 1,
-            rcode: ResponseCode::NoError.0,
-            authentic: false,
-        },
-        rule: FilterVerdict::Drop,
-    }));
-    let bytes = slot_bytes(key.as_slice(), &expired);
-    native.write(key.as_slice(), |shard| {
-        shard.put(key.clone(), expired, bytes)
-    });
-    handle.store(Some(handle.epoch()), &request, &mut answered(&request));
-    assert!(
-        native.get(&request).is_some(),
-        "만료된 규칙 항목은 새 답에 자리를 내줘야 합니다"
+        "캐시 적중은 답과 함께 규칙을 돌려줘야 합니다"
     );
 }

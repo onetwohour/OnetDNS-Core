@@ -13,18 +13,15 @@ mod tls;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::fd::RawFd;
 use std::time::Instant;
 
-use onetdns_core::poll::{Interest, Poller, Watch};
+use onetdns_core::poll::{AsSocket, Interest, Poller, Watch};
 use onetdns_proto::Message;
 
 use super::{Ask, NotAsked};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
-use crate::{
-    age_answer, io_err, note_upstream_connect_failure, validate_response, ForwardError, Lost,
-};
+use crate::{age_answer, note_upstream_connect_failure, validate_response, ForwardError, Lost};
 use quic::QuicConn;
 use tls::TlsConn;
 
@@ -162,7 +159,7 @@ impl Conn {
         }
     }
 
-    fn polled(&self) -> (RawFd, Interest) {
+    fn polled(&self) -> (&dyn AsSocket, Interest) {
         match self {
             Conn::Quic(quic) => quic.polled(),
             Conn::Tls(tls) => tls.polled(),
@@ -270,8 +267,8 @@ impl Link {
             return;
         };
         let (socket, interest) = conn.polled();
-        if let Err(error) = self.watch.follow(poller, &socket, interest, tag) {
-            self.fail(io_err(error), woken);
+        if let Err(error) = self.watch.follow(poller, socket, interest, tag) {
+            self.fail(ForwardError::from(error), woken);
         }
     }
 

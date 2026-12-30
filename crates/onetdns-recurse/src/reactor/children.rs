@@ -1,234 +1,273 @@
-//! Side resolutions in child slots, for nameserver addresses and DNSKEY sets, each bounded by its
-//! parent's deadline and budget.
+//! What a walk cannot go on without, found in slots of their own: name server addresses and zone
+//! keys. They ask on the budget of the query they serve.
 
-use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 use std::time::Instant;
 
-use onetdns_proto::{DnsClass, Message, Name, RData, RecordType};
+use onetdns_proto::{Message, RecordType};
 
-use super::session::Start;
-use super::settle::Settled;
-use super::{AwaitingKeys, Completion, Parked, QueryBudget, Reactor, Slot, SlotKind};
-use crate::ttl::min_optional_ttl;
-use crate::walk::WalkStart;
-use crate::Recursor;
+use super::{Call, KeyWait, Reactor, Root, Session, SessionEnd, Slot, SlotKind, Wait};
+use crate::alias::alias_hop;
+use crate::keys::FetchedKeys;
+use crate::walk::{Walk, WalkStart};
+use crate::{RecurseError, Recursor};
 
-impl Reactor<'_> {
-    /// Looks up in a child slot the next address the referral parked in slot `parent` lacks. Once
-    /// one is usable or none is left to look up, the resolution goes on; if every server found
-    /// fails, the sync path resolves the names left.
-    pub(super) fn find_addresses(
-        &mut self,
-        r: &Recursor,
-        parent: usize,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
-        while let Some((name, rtype, budget, ns_budget)) = self.next_lookup(r, parent, now) {
-            if !self.has_child_capacity() {
-                return self.finish(r, parent, Settled::NeedsSync, now, out);
-            }
-            let start = Start::Closest { validated: false };
-            match self.start_session(r, name, rtype, start, budget, now) {
-                Ok((idx, session)) => {
-                    let slot = Slot {
-                        session,
-                        kind: SlotKind::NsAddr { parent },
-                        parked: None,
-                        awaiting: None,
-                        ns_budget,
-                    };
-                    return self.fill(idx, slot);
-                }
-                Err(error) if error.is_shortage() => {
-                    return self.finish(r, parent, Settled::Failed(error), now, out);
-                }
-                Err(_) => {}
-            }
-        }
-        let place = self.place(parent);
-        let Some(slot) = self.slots[parent].as_mut() else {
-            return;
+impl Slot {
+    /// The slot to look up the next address this one, `idx`, waits for. None once an address found
+    /// will do, or no name, nesting depth or time is left.
+    fn next_lookup(&mut self, r: &Recursor, idx: usize, now: Instant) -> Option<Slot> {
+        let Some(Wait::Address(wait)) = &mut self.wait else {
+            return None;
         };
-        if let Some(parked) = slot.parked.take() {
-            let end = slot.session.resume(r, place, parked, now);
-            self.go_on(r, parent, end, now, out);
-        }
-    }
-
-    /// None also once no time or nesting depth is left.
-    fn next_lookup(
-        &mut self,
-        r: &Recursor,
-        parent: usize,
-        now: Instant,
-    ) -> Option<(Name, RecordType, QueryBudget, usize)> {
-        let slot = self.slots[parent].as_mut()?;
-        let ns_budget = slot.ns_budget.checked_sub(1)?;
-        let budget = slot.session.budget_left(now)?;
-        let (name, rtype) = slot.parked.as_mut()?.next_lookup(r)?;
-        Some((name, rtype, budget, ns_budget))
-    }
-
-    /// Fetches `zone`'s DNSKEY in a child slot with the budget and name server lookup depth of slot
-    /// `from`. Without waiters it runs ahead for `from`. False when it cannot start.
-    pub(super) fn spawn_key_child(
-        &mut self,
-        r: &Recursor,
-        from: usize,
-        zone: Name,
-        servers: Vec<SocketAddr>,
-        waiters: Vec<usize>,
-        now: Instant,
-    ) -> bool {
-        let budget = self.slots[from]
-            .as_ref()
-            .and_then(|slot| slot.session.budget_left(now));
-        let started = budget.and_then(|budget| {
-            let start = Start::At(WalkStart {
-                zone: zone.clone(),
-                servers,
-                trust: None,
-            });
-            let qtype = RecordType::DNSKEY;
-            self.start_session(r, zone.clone(), qtype, start, budget, now)
-                .ok()
-        });
-        let Some((idx, session)) = started else {
-            return false;
-        };
-        let ns_budget = self.slots[from]
-            .as_ref()
-            .map(|slot| slot.ns_budget)
-            .unwrap_or(0);
-        let key = zone.canonical_key();
-        let ahead_of = waiters.is_empty().then_some(from);
-        self.fill(
-            idx,
-            Slot {
-                session,
-                kind: SlotKind::Dnskey {
-                    zone,
-                    waiters,
-                    ahead_of,
+        let Session { walk, budget, .. } = &self.session;
+        while now < budget.deadline && wait.found.is_empty() {
+            let (name, rtype) = wait.lookups.next(r)?;
+            if let Some((addrs, ttl)) = r.ns_addr_cached(&name, rtype) {
+                wait.add(r, walk, &addrs, ttl);
+                continue;
+            }
+            return Some(Slot {
+                ns_budget: self.ns_budget.checked_sub(1)?,
+                session: Session::new(r, name.clone(), rtype, false, None, budget.clone()),
+                kind: SlotKind::NsAddr {
+                    parent: idx,
+                    name,
+                    aliases: 0,
+                    ttl: u32::MAX,
                 },
-                parked: None,
-                awaiting: None,
-                ns_budget,
-            },
-        );
-        self.key_fetches.insert(key, idx);
-        true
-    }
-
-    /// Fetches the DNSKEY of the next zone a root's walk entered whose keys are neither cached nor
-    /// being fetched, so the answer finds them ready instead of asking zone by zone. As in the sync
-    /// path's `KeyPrefetch`, one fetch runs ahead per root at a time, and the next starts when it
-    /// ends; a zone it does not reach is fetched in `complete_terminal`.
-    pub(super) fn fetch_keys_ahead(&mut self, r: &Recursor, idx: usize, now: Instant) {
-        let capacity = self.has_child_capacity();
-        let Some(slot) = self.slots[idx].as_mut() else {
-            return;
-        };
-        let session = &mut slot.session;
-        let busy = session
-            .keys_ahead
-            .as_ref()
-            .is_some_and(|zone| self.key_fetches.contains_key(zone));
-        if !capacity
-            || busy
-            || !matches!(slot.kind, SlotKind::Root(_))
-            || !session.collect_ds
-            || session.keys_seen == session.state.chain.len()
-            || r.is_domain_insecure(&session.qname)
-        {
-            return;
-        }
-        let next = crate::keys::keyed_steps(&session.state.chain)
-            .enumerate()
-            .skip(session.keys_seen)
-            .find(|(_, step)| {
-                r.lacks_keys(step) && !self.key_fetches.contains_key(&step.zone.canonical_key())
+                wait: None,
             });
-        session.keys_seen = next
-            .as_ref()
-            .map_or(session.state.chain.len(), |(i, _)| i + 1);
-        let Some((_, step)) = next else {
-            return;
-        };
-        let (zone, servers) = (step.zone.clone(), step.servers.clone());
-        session.keys_ahead = Some(zone.canonical_key());
-        self.spawn_key_child(r, idx, zone, servers, Vec::new(), now);
-    }
-
-    pub(super) fn resume_key_parent(
-        &mut self,
-        r: &Recursor,
-        parent: usize,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
-        let Some(slot) = self.slots[parent].take() else {
-            return;
-        };
-        self.free.push(parent);
-        let (Some(awaiting), SlotKind::Root(root)) = (slot.awaiting, slot.kind) else {
-            return;
-        };
-        self.forget_inflight(&root.sf_key, parent);
-        let AwaitingKeys {
-            msg,
-            terminal,
-            tried,
-        } = *awaiting;
-        self.complete_terminal(
-            r,
-            slot.session,
-            root,
-            msg,
-            terminal,
-            tried,
-            slot.ns_budget,
-            now,
-            out,
-        );
+        }
+        None
     }
 }
 
-impl Parked {
-    /// The same name's next address type, else the next name's first, as the sync path asks them.
-    /// None once an address found is usable.
-    fn next_lookup(&mut self, r: &Recursor) -> Option<(Name, RecordType)> {
-        if self.addrs.iter().any(|addr| r.usable_server(addr.ip())) {
-            return None;
+impl Reactor<'_> {
+    pub(super) fn find_address(&mut self, r: &Recursor, idx: usize, now: Instant) {
+        let Some(slot) = self.slots[idx].as_mut() else {
+            return;
+        };
+        if let Some(lookup) = slot.next_lookup(r, idx, now) {
+            let lookup = self.fill(lookup);
+            self.run(r, lookup, Call::Ask, now);
+        } else if let Some(Wait::Address(wait)) = slot.wait.take() {
+            self.run(r, idx, Call::Resume(wait), now);
         }
-        self.asking = self
-            .asking
-            .take()
-            .and_then(|(name, asked)| {
-                let next = r.ns_address_types().skip_while(|t| *t != asked).nth(1)?;
-                Some((name, next))
-            })
-            .or_else(|| Some((self.missing.next()?, r.ns_address_types().next()?)));
-        self.asking.clone()
     }
 
-    /// Adds the addresses `answer` gives for the name server `name`, but not those of other names.
-    pub(super) fn add_addresses(&mut self, r: &Recursor, name: &Name, answer: &Message) {
-        let own = answer
-            .answers
-            .iter()
-            .filter(|record| record.class == DnsClass::IN && record.name.eq_ignore_case(name));
-        for record in own {
-            let ip = match &record.rdata {
-                RData::A(ip) => IpAddr::V4(*ip),
-                RData::Aaaa(ip) => IpAddr::V6(*ip),
-                _ => continue,
-            };
-            if r.server_eligible(ip) {
-                self.addrs.push(SocketAddr::new(ip, r.port));
-                self.addr_ttl = min_optional_ttl(self.addr_ttl, Some(record.ttl));
+    pub(super) fn take_address(&mut self, r: &Recursor, idx: usize, reply: &Message, now: Instant) {
+        let Some(Slot {
+            session,
+            kind: SlotKind::NsAddr { aliases, ttl, .. },
+            ..
+        }) = self.slots[idx].as_mut()
+        else {
+            return;
+        };
+        let Walk { qname, qtype, .. } = &session.walk;
+        if let Some(hop) = alias_hop(reply, qname, *qtype).filter(|_| *aliases < r.max_cnames) {
+            *aliases += 1;
+            *ttl = hop
+                .records
+                .iter()
+                .fold(*ttl, |ttl, record| ttl.min(record.ttl));
+            let budget = session.budget.clone();
+            *session = Session::new(r, hop.target, *qtype, false, None, budget);
+            return self.run(r, idx, Call::Ask, now);
+        }
+        let (addrs, own_ttl) = r.own_addrs(reply, qname, *qtype);
+        let Some(Slot {
+            session,
+            kind: SlotKind::NsAddr {
+                parent, name, ttl, ..
+            },
+            ..
+        }) = self.release(idx)
+        else {
+            return;
+        };
+        if !addrs.is_empty() {
+            let ttl = ttl.min(own_ttl);
+            r.ns_addr_store(&name, session.walk.qtype, &addrs, ttl);
+            if let Some(Slot {
+                session,
+                wait: Some(Wait::Address(wait)),
+                ..
+            }) = self.slots[parent].as_mut()
+            {
+                wait.add(r, &session.walk, &addrs, ttl);
             }
+        }
+        self.find_address(r, parent, now);
+    }
+
+    /// Fetches the keys of the zones the walk in slot `idx` enters, so the answer finds them there.
+    /// One zone at a time, or a query would hold a socket for each zone of a long signed chain.
+    pub(super) fn fetch_keys_ahead(&mut self, r: &Recursor, idx: usize, now: Instant) {
+        if !self.has_capacity() {
+            return;
+        }
+        if let Some(Slot {
+            session,
+            kind: SlotKind::Root(Root { ahead: None, .. }),
+            ..
+        }) = self.slots[idx].as_mut()
+        {
+            if let Some(start) = session.next_unkeyed(r, &self.key_fetches) {
+                let fetch = self.start_key_fetch(r, idx, start, now);
+                if let Some(root) = self.root_mut(idx) {
+                    root.ahead = fetch;
+                }
+            }
+        }
+    }
+
+    /// Asks for the keys of the zone at `start` on the budget of the root in slot `idx`, but for as
+    /// long as a query may take: others may come to wait for them too.
+    fn start_key_fetch(
+        &mut self,
+        r: &Recursor,
+        idx: usize,
+        start: WalkStart,
+        now: Instant,
+    ) -> Option<usize> {
+        let slot = self.slots[idx].as_ref()?;
+        let mut budget = slot.session.budget.clone();
+        budget.deadline = onetdns_core::instant_after(now, r.timeout);
+        let zone = start.zone.clone();
+        let key = zone.canonical_key();
+        let fetch = Slot {
+            session: Session::new(r, zone, RecordType::DNSKEY, false, Some(start), budget),
+            kind: SlotKind::Dnskey {
+                root: idx,
+                waiters: Vec::new(),
+                waiting: 0,
+            },
+            wait: None,
+            ns_budget: slot.ns_budget,
+        };
+        let fetch = self.fill(fetch);
+        self.key_fetches.insert(key, fetch);
+        self.extra += 1;
+        self.run(r, fetch, Call::Ask, now);
+        Some(fetch)
+    }
+
+    /// Keeps `reply` until the keys of the zone at `start` have come, or the time has run out.
+    pub(super) fn wait_for_keys(
+        &mut self,
+        r: &Recursor,
+        idx: usize,
+        start: WalkStart,
+        reply: Message,
+        fetched: Vec<Rc<FetchedKeys>>,
+        now: Instant,
+    ) {
+        let mut key = [0; 255];
+        let zone = start.zone.canonical_key_into(&mut key);
+        let under_way = zone.and_then(|zone| self.key_fetches.get(zone).copied());
+        let fetch = under_way.or_else(|| self.start_key_fetch(r, idx, start, now));
+        let Some(fetch) = fetch else {
+            return;
+        };
+        if let Some(Slot {
+            kind: SlotKind::Dnskey {
+                waiters, waiting, ..
+            },
+            ..
+        }) = self.slots[fetch].as_mut()
+        {
+            self.extra -= usize::from(*waiting == 0);
+            *waiting += 1;
+            waiters.push(idx);
+        }
+        if let Some(slot) = self.slots[idx].as_mut() {
+            self.timers.arm(idx, slot.session.budget.deadline);
+            slot.wait = Some(Wait::Keys(KeyWait {
+                reply,
+                fetched,
+                fetch,
+            }));
+        }
+    }
+
+    /// The timer of a root that waits for keys. After one left from before the wait, it waits on.
+    pub(super) fn end_key_wait(&mut self, r: &Recursor, idx: usize, now: Instant) {
+        let Some(slot) = self.slots[idx].as_mut() else {
+            return;
+        };
+        let Some(Wait::Keys(wait)) = slot.wait.take() else {
+            return;
+        };
+        if let Some(Slot {
+            kind: SlotKind::Dnskey { waiting, .. },
+            ..
+        }) = self.slots[wait.fetch].as_mut()
+        {
+            *waiting -= 1;
+            self.extra += usize::from(*waiting == 0);
+        }
+        self.answer_root(r, idx, wait.reply, wait.fetched, now);
+    }
+
+    pub(super) fn end_key_fetch(
+        &mut self,
+        r: &Recursor,
+        idx: usize,
+        result: Result<Message, RecurseError>,
+        now: Instant,
+    ) {
+        let Some(Slot {
+            session,
+            kind:
+                SlotKind::Dnskey {
+                    root,
+                    waiters,
+                    waiting,
+                },
+            ..
+        }) = self.slots[idx].take()
+        else {
+            return;
+        };
+        self.extra -= usize::from(waiting == 0);
+        let zone = session.walk.qname;
+        let mut key = [0; 255];
+        if let Some(key) = zone.canonical_key_into(&mut key) {
+            self.key_fetches.remove(key);
+        }
+        let shortage = result.as_ref().err().filter(|error| error.is_shortage());
+        let shortage = shortage.cloned();
+        let keys = result.ok();
+        let keys = keys.map(|reply| r.absorb_dnskey_response(&zone, &reply));
+        let keys = Rc::new(FetchedKeys { zone, keys });
+        for waiter in waiters {
+            let Some(slot) = self.slots[waiter].as_mut() else {
+                continue;
+            };
+            let waits = |wait: &mut Wait| matches!(wait, Wait::Keys(wait) if wait.fetch == idx);
+            let Some(Wait::Keys(mut wait)) = slot.wait.take_if(waits) else {
+                continue;
+            };
+            if let Some(error) = &shortage {
+                self.ended.push((waiter, SessionEnd::Failed(error.clone())));
+                continue;
+            }
+            wait.fetched.push(keys.clone());
+            self.answer_root(r, waiter, wait.reply, wait.fetched, now);
+        }
+        // Only now, as a slot that waits for another fetch in this one would look like a waiter.
+        self.free.push(idx);
+        let ran_ahead = |root: &mut Root| root.ahead.take_if(|fetch| *fetch == idx).is_some();
+        if self.root_mut(root).is_some_and(ran_ahead) {
+            self.fetch_keys_ahead(r, root, now);
+        }
+    }
+
+    fn root_mut(&mut self, idx: usize) -> Option<&mut Root> {
+        match &mut self.slots[idx].as_mut()?.kind {
+            SlotKind::Root(root) => Some(root),
+            _ => None,
         }
     }
 }

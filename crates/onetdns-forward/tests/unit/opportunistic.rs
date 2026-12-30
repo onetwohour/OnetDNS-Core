@@ -44,6 +44,23 @@ fn a_probe_past_the_cap_leaves_the_server_free_to_probe() {
     assert_eq!(FREE.load(Ordering::Relaxed), 0);
 }
 
+fn ask(route: EncryptedRoute, name: &str) -> Result<Message, ForwardError> {
+    let request = query(name);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    crate::AuthorityExchange::encrypted(route, &request, deadline)?.run(&request)
+}
+
+fn ask_doq(endpoint: SocketAddr, name: &str) -> Result<Message, ForwardError> {
+    let encryption = Encryption::Doq;
+    ask(
+        EncryptedRoute {
+            endpoint,
+            encryption,
+        },
+        name,
+    )
+}
+
 /// A closed UDP port reports nothing on Windows, so a probe reaches DoT only once DoQ has
 /// timed out.
 const PROBED: Duration = Duration::from_secs(10);
@@ -316,15 +333,13 @@ fn a_server_offering_only_dot_is_asked_over_it_after_one_probe() {
         Some(Status::Failed(_))
     ));
 
-    let response = crate::authority::query_server_over(
-        route.endpoint,
-        &query("next.test"),
-        Duration::from_secs(2),
-        route.transport(),
-        true,
-    )
-    .unwrap();
+    let started = Instant::now();
+    let response = ask(route, "next.test").unwrap();
     assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "DoT로 온 답이 기다리던 스레드를 깨우지 않았습니다"
+    );
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         1,
@@ -350,14 +365,7 @@ fn a_server_offering_doq_is_asked_over_it_before_dot_is_tried() {
         None
     );
 
-    let response = crate::authority::query_server_over(
-        route.endpoint,
-        &query("next.test"),
-        Duration::from_secs(2),
-        route.transport(),
-        true,
-    )
-    .unwrap();
+    let response = ask(route, "next.test").unwrap();
     assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
     assert_eq!(peers.load(Ordering::SeqCst), 1);
 }
@@ -381,14 +389,7 @@ fn a_new_doq_connection_resumes_with_the_query_in_early_data() {
     );
     drop(pool().take(&pooled));
 
-    let response = crate::authority::query_server_over(
-        route.endpoint,
-        &query("resumed.test"),
-        Duration::from_secs(2),
-        route.transport(),
-        true,
-    )
-    .unwrap();
+    let response = ask(route, "resumed.test").unwrap();
     assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
     assert_eq!(peers.load(Ordering::SeqCst), 2);
     assert_eq!(early.load(Ordering::SeqCst), 1);
@@ -450,38 +451,13 @@ fn statuses_and_tickets_take_their_parts() {
     );
 }
 
-fn doq_query(endpoint: SocketAddr, name: &str) -> crate::AuthorityQuery {
-    crate::AuthorityQuery::start(
-        endpoint,
-        &Arc::new(query(name)),
-        Duration::from_secs(3),
-        AuthorityTransport::Encrypted(Encryption::Doq),
-        false,
-    )
-}
-
-fn drive(asked: &mut crate::AuthorityQuery) -> Result<Message, ForwardError> {
-    loop {
-        if let Some(result) = asked.poll() {
-            return result;
-        }
-        crate::wait_any(std::iter::once(&*asked), asked.deadline());
-    }
-}
-
 #[test]
-fn a_doq_authority_query_moves_only_when_polled_and_keeps_its_connection() {
+fn an_answered_doq_exchange_keeps_its_connection_for_the_next() {
     let (endpoint, peers, _) = doq_server();
-    let mut asked = doq_query(endpoint, "doq-here.test");
-    thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        peers.load(Ordering::SeqCst),
-        0,
-        "부르지 않았는데 연결을 열었습니다. 다른 스레드가 교환을 돌립니다"
-    );
-    let response = drive(&mut asked).expect("DoQ로 답을 받아야 합니다");
-    assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
-    drive(&mut doq_query(endpoint, "doq-kept.test")).expect("DoQ로 답을 받아야 합니다");
+    for name in ["doq-here.test", "doq-kept.test"] {
+        let response = ask_doq(endpoint, name).expect("DoQ로 답을 받아야 합니다");
+        assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
+    }
     assert_eq!(
         peers.load(Ordering::SeqCst),
         1,
@@ -494,12 +470,11 @@ fn a_doq_authority_query_moves_only_when_polled_and_keeps_its_connection() {
 }
 
 #[test]
-fn a_doq_authority_query_leaves_a_silent_kept_connection_before_its_deadline() {
+fn a_doq_exchange_leaves_a_silent_kept_connection_before_its_deadline() {
     let (endpoint, peers, _) = doq_server_answering(1);
-    drive(&mut doq_query(endpoint, "first.test")).expect("첫 질의");
+    ask_doq(endpoint, "first.test").expect("첫 질의");
     let started = Instant::now();
-    drive(&mut doq_query(endpoint, "second.test"))
-        .expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
+    ask_doq(endpoint, "second.test").expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "이어 둔 연결의 침묵 한도에 깨어나지 않고 질의 기한까지 기다렸습니다"
@@ -516,21 +491,34 @@ fn a_dropped_doq_query_records_nothing_and_an_outlasted_one_drops_the_route() {
     let key = (endpoint, Encryption::Doq);
     memory_of(key.0.ip()).record(key, Outcome::Answered, Instant::now());
 
-    let mut asked = doq_query(endpoint, "dropped.test");
-    assert!(asked.poll().is_none());
+    let request = query("dropped.test");
+    let route = EncryptedRoute {
+        endpoint,
+        encryption: Encryption::Doq,
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut asked = crate::AuthorityExchange::encrypted(route, &request, deadline).unwrap();
+    let poller = onetdns_core::poll::Poller::new().unwrap();
+    assert!(asked.advance(&request, &poller, 0).is_none());
     drop(asked);
     assert!(
         matches!(status(key), Some(Status::Answered(_))),
         "버린 질의가 결과를 남겼습니다"
     );
 
-    OpportunisticEncryption::with_ports(closed_tcp_port(), endpoint.port()).outlasted(
-        EncryptedRoute {
-            endpoint,
-            encryption: Encryption::Doq,
-        },
-    );
+    OpportunisticEncryption::with_ports(closed_tcp_port(), endpoint.port()).outlasted(route);
     assert_eq!(status(key), None, "인내 시간을 넘긴 경로가 남았습니다");
+}
+
+#[test]
+fn a_shortage_on_this_side_leaves_what_is_known_of_the_server() {
+    let key = (SocketAddr::from(([192, 0, 2, 7], 853)), Encryption::Doq);
+    memory_of(key.0.ip()).record(key, Outcome::Answered, Instant::now());
+    settle(key, PROBE_TIMEOUT, Some(&ForwardError::Busy));
+    assert!(
+        matches!(status(key), Some(Status::Answered(_))),
+        "소켓이 모자라 묻지 못한 것을 서버의 실패로 적었습니다"
+    );
 }
 
 #[test]
@@ -575,18 +563,11 @@ fn a_timeout_counts_as_failure_only_with_the_probe_timeout() {
         }
     });
     let key = (endpoint, Encryption::Dot);
-    let request = query("silent.test");
-    let wire = request.try_encode().unwrap();
-    let ask = |timeout| {
-        exchange(
-            endpoint,
-            Encryption::Dot,
-            &wire,
-            request.header.id,
-            &request,
-            timeout,
-        )
+    let route = EncryptedRoute {
+        endpoint,
+        encryption: Encryption::Dot,
     };
+    let ask = |timeout| exchange(route, &query("silent.test"), timeout);
 
     memory_of(key.0.ip()).record(key, Outcome::Answered, Instant::now());
     assert!(matches!(

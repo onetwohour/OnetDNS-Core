@@ -23,8 +23,7 @@ pub(crate) fn note_shared_hit() {
 /// Caches answers and coalesces identical queries.
 pub struct CacheLayer {
     inner: Arc<dyn Resolver>,
-    cache: Arc<NativeCache>,
-    positive_enabled: bool,
+    cache: CacheHandle,
     recorder: Option<onetdns_control::Recorder>,
     flights: FlightTable<FlightKey, ResolveOutcome>,
 }
@@ -42,10 +41,12 @@ impl CacheLayer {
     ) -> Self {
         CacheLayer {
             inner,
-            cache: Arc::new(NativeCache::new(
-                capacity, shards, min_ttl, max_ttl, neg_min, neg_max,
-            )),
-            positive_enabled: true,
+            cache: CacheHandle {
+                cache: Arc::new(NativeCache::new(
+                    capacity, shards, min_ttl, max_ttl, neg_min, neg_max,
+                )),
+                positive: true,
+            },
             recorder: None,
             // A leader that panics fails its followers as a failed resolution would.
             flights: FlightTable::new(|| ResolveOutcome::Failure(ResolveFailure::Permanent(None))),
@@ -58,7 +59,7 @@ impl CacheLayer {
     }
 
     pub fn with_positive_cache(mut self, enabled: bool) -> Self {
-        self.positive_enabled = enabled;
+        self.cache.positive = enabled;
         self
     }
 
@@ -70,21 +71,12 @@ impl CacheLayer {
     }
 
     pub fn handle(&self) -> CacheHandle {
-        CacheHandle {
-            cache: self.cache.clone(),
-            positive: self.positive_enabled,
-        }
+        self.cache.clone()
     }
 
-    /// The stored answer, or SERVFAIL while the last resolution failed recently.
     #[inline]
     fn stored(&self, key: &[u8], req: &Message) -> Option<ResolveOutcome> {
-        let answer = if self.positive_enabled {
-            self.cache.answer(key, req)
-        } else {
-            None
-        };
-        let hit = answer.or_else(|| self.cache.failure(key, req).map(ResolveOutcome::Response));
+        let hit = self.cache.answer(key, req);
         if hit.is_some() {
             self.count(true);
         }
@@ -100,9 +92,7 @@ impl CacheLayer {
         self.count(false);
         let epoch = self.cache.epoch();
         let outcome = self.fetch(epoch, key, req, |req| self.inner.resolve_outcome(req));
-        if matches!(&outcome, ResolveOutcome::Failure(failure) if failure.is_remembered()) {
-            self.cache.remember_failure(epoch, key.clone());
-        }
+        self.cache.remember(epoch, key, &outcome);
         outcome
     }
 
@@ -117,16 +107,7 @@ impl CacheLayer {
         SHARED_HIT.set(false);
         let mut outcome = resolve(req);
         let kept = SHARED_HIT.take();
-        let (response, rule) = match &mut outcome {
-            ResolveOutcome::Response(response) => (response, None),
-            ResolveOutcome::NsRule(response, rule) => (response, Some(&*rule)),
-            ResolveOutcome::Failure(_) => return outcome,
-        };
-        self.cache.forget_failure(key.as_slice());
-        if self.positive_enabled {
-            self.cache.clamp_outgoing_ttls(req, response);
-            self.cache.store(epoch, key, req, response, rule, kept);
-        }
+        self.cache.store(epoch, key, req, &mut outcome, kept);
         outcome
     }
 

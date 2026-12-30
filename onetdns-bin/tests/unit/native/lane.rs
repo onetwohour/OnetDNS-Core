@@ -3,7 +3,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use onetdns_core::{BlockResponse, SnapshotCell};
+use onetdns_filter::SharedFilter;
 use onetdns_proto::{Name as ApName, RData as ApRData, Record as ApRecord, ResponseCode};
+use onetdns_recurse::Recursor;
 use onetdns_runtime::{process_datagram, Handler, SERVER_UDP_MAX};
 use onetdns_security::{CookieKeeper, IpAcl};
 
@@ -11,7 +13,7 @@ use crate::cache::wire::WireEntryFactory;
 use crate::cache::CacheHandle;
 use crate::native::response::base_response;
 use crate::native::testing::*;
-use crate::native::{CookiePolicy, OPT_COOKIE, OPT_NSID};
+use crate::native::{CookiePolicy, Resolver, OPT_COOKIE, OPT_NSID};
 
 /// Nothing answers there.
 const SILENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5399);
@@ -20,37 +22,42 @@ const SILENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5399
 /// answers 1.2.3.4 to every name.
 fn lane_server(authority: SocketAddr, filter: BlockEngine) -> (NativeServer, CacheHandle) {
     let (backend, cache) = fixed_answer_cache();
+    let filter = shared_filter(SnapshotCell::from_pointee(filter));
     let server = NativeServer::new(
-        shared_filter(SnapshotCell::from_pointee(filter)),
+        filter.clone(),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
         60,
     )
     .with_wire_fast_path(Some((WireEntryFactory::new(0, 86_400), cache.clone())))
-    .with_reactor_lane_runtime(Some(recursing_from(authority)), cache.clone());
+    .with_reactor_lane_runtime(Some(recursing_from(authority, filter)), cache.clone());
     (server, cache)
 }
 
-fn recursing_from(authority: SocketAddr) -> LaneResolver {
+fn recursing_from(authority: SocketAddr, filter: Arc<SharedFilter>) -> NativeBackend {
     let recursor = Recursor::new(vec![authority], Duration::from_millis(500))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ignore_cd(false);
-    LaneResolver::Recurse(Arc::new(recursor))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    NativeBackend::Recurse(recursion(recursor, Some(filter)))
 }
 
 fn no_rules() -> BlockEngine {
     BlockEngine::empty(BlockResponse::NxDomain)
 }
 
-/// One rule on the name servers behind an answer.
-fn name_server_rule() -> BlockEngine {
-    let block = FilterVerdict::Block(BlockResponse::NxDomain);
+fn policy_zone(zone: &str) -> BlockEngine {
     let mut parts = onetdns_filter::EngineParts::default();
-    parts
-        .rpz_nsdname
-        .push(onetdns_filter::RpzNameRule::new("evil-ns.example", true, block, 0).unwrap());
+    onetdns_filter::parse_rpz_text(zone, &mut parts);
     BlockEngine::new(parts, BlockResponse::NxDomain)
+}
+
+/// How many of the queries in flight started a resolution. The others joined one.
+fn resolutions(lane: &TestLane) -> usize {
+    let generations = lane.lane.generations.iter();
+    generations
+        .flat_map(|generation| generation.clients.values())
+        .filter(|client| client.query.epoch.is_some())
+        .count()
 }
 
 fn with_options(mut request: Message, options: &[(u16, &[u8])]) -> Message {
@@ -109,14 +116,15 @@ fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
         ],
         Duration::from_secs(1),
     ));
-    let recursor = Arc::new(Recursor::new(vec![local(5399)], Duration::from_secs(1)));
+    let recursor = Recursor::new(vec![local(5399)], Duration::from_secs(1));
+    let recursion = recursion(recursor, None);
     let of = |backend, forwarder: &Arc<Forwarder>| {
-        LaneResolver::of(backend, Some(recursor.clone()), Some(forwarder.clone()))
+        NativeBackend::for_lane(backend, Some(recursion.clone()), Some(forwarder.clone()))
     };
     for forwarder in [&plain, &quic, &over_tcp] {
         assert!(matches!(
             of(BackendKind::Forward, forwarder),
-            Some(LaneResolver::Forward(taken)) if Arc::ptr_eq(&taken, forwarder)
+            Some(NativeBackend::Forward(taken)) if Arc::ptr_eq(&taken, forwarder)
         ));
     }
     assert!(
@@ -125,7 +133,7 @@ fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
     );
     assert!(matches!(
         of(BackendKind::Recurse, &dnscrypt),
-        Some(LaneResolver::Recurse(_))
+        Some(NativeBackend::Recurse(taken)) if Arc::ptr_eq(&taken, &recursion)
     ));
     assert!(of(BackendKind::Split, &plain).is_none());
 }
@@ -146,22 +154,19 @@ fn a_lane_leaves_dropped_clients_to_the_sync_path() {
 #[test]
 /// Otherwise answers would go out as if the feature did not exist. Which settings close the gate is
 /// checked by the config key table tests.
-fn a_lane_leaves_every_query_under_a_closed_gate_safe_search_or_a_name_server_rule() {
+fn a_lane_leaves_every_query_under_a_closed_gate_or_safe_search() {
     let poller = Poller::new().unwrap();
     let submit = |server| TestLane::new(server, &poller).submit(&q("ok.example"));
     let (server, _) = lane_server(SILENT, no_rules());
     assert_eq!(
         submit(&server),
         LaneDisposition::Submitted,
-        "대조군이 무효입니다: 규칙이 없으면 레인이 맡아야 합니다"
+        "대조군이 무효입니다: 닫지 않으면 레인이 맡아야 합니다"
     );
     server.safe_search.store(true, Ordering::Relaxed);
     assert_eq!(submit(&server), LaneDisposition::Fallback);
     server.safe_search.store(false, Ordering::Relaxed);
     update_features(&server, |features| features.lanes.reactor = false);
-    assert_eq!(submit(&server), LaneDisposition::Fallback);
-
-    let (server, _) = lane_server(SILENT, name_server_rule());
     assert_eq!(submit(&server), LaneDisposition::Fallback);
 }
 
@@ -295,12 +300,77 @@ fn a_lane_takes_a_query_whose_options_end_at_this_server() {
             );
         }
     }
-    let generation = &lane.lane.generations[0];
     assert_eq!(
-        generation.engine.as_ref().unwrap().live(),
+        resolutions(&lane),
         1,
         "이 서버에서 끝나는 옵션이 같은 질의를 갈라 놓았습니다"
     );
+}
+
+#[test]
+/// The root has no keys to match the anchor, so nothing it answers validates.
+fn a_client_that_validates_for_itself_is_answered_unvalidated() {
+    let authority = spawn_parity_authority();
+    let anchor = onetdns_dnssec::Ds {
+        key_tag: 1,
+        algorithm: 13,
+        digest_type: 2,
+        digest: vec![0; 32],
+    };
+    let poller = Poller::new().unwrap();
+    for (cd, ignore_cd, answered) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let recursor = Recursor::new(vec![authority], Duration::from_secs(2))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
+            .with_trust_anchors(vec![anchor.clone()])
+            .with_ignore_cd(ignore_cd);
+        let backend = NativeBackend::Recurse(recursion(recursor, None));
+        let mut request = q("ok.");
+        request.header.checking_disabled = cd;
+        let Ok((sync, _)) = backend.resolve_outcome(&request).into_answer() else {
+            panic!("CD {cd}: 동기 경로가 답하지 못했습니다");
+        };
+        let (server, cache) = lane_server(SILENT, no_rules());
+        let server = server.with_reactor_lane_runtime(Some(backend), cache);
+        let mut lane = TestLane::new(&server, &poller);
+        assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
+        lane.finish();
+        let expected = if answered {
+            ResponseCode::NoError.0
+        } else {
+            ResponseCode::ServFail.0
+        };
+        assert_eq!(
+            [sync.header.rcode, lane.out.sent[0].header.rcode],
+            [expected; 2],
+            "CD {cd}, ignore_cd {ignore_cd}"
+        );
+    }
+}
+
+#[test]
+fn a_query_that_joins_a_resolution_gets_its_own_question_back() {
+    let (server, _) = lane_server(spawn_parity_authority(), no_rules());
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let asked = [(1, "ok."), (2, "OK.")];
+    for (id, name) in asked {
+        let query = Message::query(id, ApName::from_str(name).unwrap(), RecordType::A);
+        assert_eq!(lane.submit(&query), LaneDisposition::Submitted);
+    }
+    assert_eq!(resolutions(&lane), 1);
+    lane.finish();
+    let sent = &mut lane.out.sent;
+    sent.sort_by_key(|answer| answer.header.id);
+    for (answer, (id, name)) in sent.iter().zip(asked) {
+        let question = answer.questions[0].name.to_string();
+        assert_eq!((answer.header.id, question.as_str()), (id, name));
+        assert_eq!(addresses(answer).len(), 1);
+    }
+    assert_eq!(sent.len(), 2);
 }
 
 #[test]
@@ -324,46 +394,45 @@ fn a_query_with_ra_or_an_rcode_shares_the_answer_of_a_plain_one() {
 
 #[test]
 fn a_query_costs_one_token_whichever_path_answers_it() {
-    let limited = |filter| {
-        let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
-        let (mut server, _) = lane_server(SILENT, filter);
-        server.rate_limiters = vec![limiter.clone()];
-        (server, limiter)
-    };
+    let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
+    let (mut server, cache) = lane_server(SILENT, no_rules());
+    server.rate_limiters = vec![limiter.clone()];
     let poller = Poller::new().unwrap();
-
-    let (server, limiter) = limited(name_server_rule());
     let mut lane = TestLane::new(&server, &poller);
+    let held = || limiter.0.load(Ordering::Relaxed);
+
+    server.safe_search.store(true, Ordering::Relaxed);
     assert_eq!(lane.submit(&q("ok.example")), LaneDisposition::Fallback);
     assert_eq!(
-        limiter.0.load(Ordering::Relaxed),
+        held(),
         0,
         "동기 경로로 넘기는 질의가 레인에서 토큰을 썼습니다"
     );
+    server.safe_search.store(false, Ordering::Relaxed);
 
-    let (server, limiter) = limited(no_rules());
     update_features(&server, |features| features.inflight_max = 1);
-    let mut lane = TestLane::new(&server, &poller);
     assert_eq!(lane.submit(&q("ok.example")), LaneDisposition::Submitted);
-    assert_eq!(limiter.0.load(Ordering::Relaxed), 1);
+    assert_eq!(held(), 1);
     assert_eq!(
         lane.submit(&q("over.example")),
         LaneDisposition::Fallback,
         "max_inflight 에 닿은 레인이 질의를 더 맡았습니다"
     );
-    assert_eq!(limiter.0.load(Ordering::Relaxed), 1);
+    assert_eq!(held(), 1);
 
-    // A recursor that honors CD leaves CD queries to the synchronous path, so the engine turns them
-    // away after the lane has charged.
-    update_features(&server, |features| features.inflight_max = 0);
-    let mut unchecked = q("cd.example");
-    unchecked.header.checking_disabled = true;
-    assert_eq!(lane.submit(&unchecked), LaneDisposition::Fallback);
-    assert_eq!(
-        limiter.0.load(Ordering::Relaxed),
-        1,
-        "엔진이 거절한 질의의 토큰을 돌려주지 않았습니다"
-    );
+    // Without an upstream the engine turns the query away, after the lane has charged for it.
+    let nowhere = Forwarder::new(vec![], Duration::from_secs(1));
+    let runtime = LaneRuntime {
+        factory: None,
+        cache,
+        resolver: Some(NativeBackend::forward(nowhere)),
+    };
+    update_features(&server, |features| {
+        features.inflight_max = 0;
+        features.lane_runtime = Some(Arc::new(runtime));
+    });
+    assert_eq!(lane.submit(&q("ok.example")), LaneDisposition::Fallback);
+    assert_eq!(held(), 1, "엔진이 거절한 질의의 토큰을 돌려주지 않았습니다");
 }
 
 #[test]
@@ -559,11 +628,11 @@ fn a_lane_records_query_events_like_the_sync_path() {
             what(s),
             "{parity:?} {qname}: 레인 이벤트가 동기 경로와 다르다"
         );
-        if parity == Parity::Forward && qname == "ok." {
+        if qname == "ok." {
             assert_eq!(
                 s.upstream,
                 authority.to_string(),
-                "최종 답은 답한 업스트림을 출처로 남겨야 대조가 의미 있다"
+                "{parity:?}: 답한 서버를 출처로 남겨야 대조가 의미 있다"
             );
         }
         assert!(
@@ -592,78 +661,95 @@ fn a_lane_records_query_events_like_the_sync_path() {
     }
 }
 
-/// Answers names that begin with "tc" truncated and the rest whole.
-fn spawn_mixed_truncating_authority() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(request) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let name = &request.questions[0].name;
-            let mut response = base_response(&request);
-            response.header.authoritative = true;
-            response.header.truncated = name.to_ascii_lower().starts_with("tc");
-            let address = ApRData::A(Ipv4Addr::new(192, 0, 2, 7));
-            response
-                .answers
-                .push(ApRecord::new(name.clone(), 60, address));
-            let _ = sock.send_to(&response.try_encode().unwrap(), from);
-        }
-    });
-    addr
+#[test]
+/// The authority is at 127.0.0.1, and the addresses it gives are private ones of 192.0.2.0/24.
+fn a_lane_filters_an_answer_by_its_addresses_and_name_servers() {
+    let cases: [(&str, fn(&mut NativeFeatures)); 5] = [
+        ("32.1.2.0.192.rpz-ip CNAME .", |_| {}),
+        ("32.1.0.0.127.rpz-nsip CNAME .", |_| {}),
+        ("", |features| features.rebind_protection = true),
+        ("", |features| {
+            features.bogus_nxdomain = vec!["192.0.2.0/24".parse().unwrap()];
+        }),
+        ("", |features| {
+            features.recurse_deny_answers = vec!["192.0.2.0/24".parse().unwrap()];
+        }),
+    ];
+    let poller = Poller::new().unwrap();
+    for (at, (zone, change)) in cases.into_iter().enumerate() {
+        let (server, _) = lane_server(spawn_parity_authority(), policy_zone(zone));
+        update_features(&server, change);
+        let mut lane = TestLane::new(&server, &poller);
+        let request = q("ok.");
+        assert_eq!(lane.submit(&request), LaneDisposition::Submitted, "{at}");
+        lane.finish();
+        // The answer is kept as it was resolved, and filtered again on its way out.
+        assert_eq!(lane.submit(&request), LaneDisposition::Respond, "{at}");
+        let rcodes = lane.out.sent.iter().map(|answer| answer.header.rcode);
+        let rcodes: Vec<_> = rcodes.collect();
+        assert_eq!(rcodes, [ResponseCode::NXDomain.0; 2], "{at}");
+        assert!(!on_wire(&server, &request), "{at}");
+    }
 }
 
 #[test]
-/// The spare worker that takes it checks, counts and records it as any other query.
-fn a_query_only_the_sync_path_can_resolve_is_handed_over_as_it_came() {
-    let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
-    let (recorder, stats) = querylog_recorder();
-    let (server, cache) = lane_server(spawn_mixed_truncating_authority(), no_rules());
-    let mut server = server.with_recorder(Some(recorder));
-    server.rate_limiters = vec![limiter.clone()];
-    update_features(&server, |features| features.inflight_max = 1);
-    let request = with_options(q("tcexample."), &[(OPT_NSID, &[])]);
-    let poller = Poller::new().unwrap();
-    let mut lane = TestLane::new(&server, &poller);
-    let before = Instant::now();
-    assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
-    let after = Instant::now();
-    lane.finish();
-    assert!(
-        lane.out.sent.is_empty(),
-        "레인이 끝내지 못한 질의에 답했습니다"
-    );
-    let [(client, packet, received)] = lane.out.held.as_slice() else {
-        panic!("질의 하나를 한 번 넘겨야 합니다: {}", lane.out.held.len());
-    };
-    assert_eq!(*client, ctx().src);
-    assert_eq!(packet[..], request.try_encode().unwrap()[..]);
-    assert!(
-        (before..=after).contains(received),
-        "받은 시각을 넘기지 않으면 기록된 지연이 짧아집니다"
-    );
-    assert_eq!(limiter.0.load(Ordering::Relaxed), 0, "토큰");
-    assert_eq!(server.inflight.load(Ordering::Relaxed), 0, "max_inflight");
-    assert_eq!(stats.metrics.snapshot().cache_lookups, 0, "캐시 조회");
-    assert!(cache.lane_answer(&request).is_none(), "기억한 실패");
+/// Only the synchronous path can resolve that name. It checks, counts and records the query as any
+/// other and finds the answer kept: the one it would resolve itself, 1.2.3.4, meets no rule.
+fn a_query_a_rule_gives_another_name_is_handed_over_as_it_came() {
+    for trigger in ["32.1.2.0.192.rpz-ip", "32.1.0.0.127.rpz-nsip"] {
+        let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
+        let (recorder, stats) = querylog_recorder();
+        let filter = policy_zone(&format!("{trigger} CNAME walled.example."));
+        let (server, _) = lane_server(spawn_parity_authority(), filter);
+        let mut server = server.with_recorder(Some(recorder));
+        server.rate_limiters = vec![limiter.clone()];
+        update_features(&server, |features| features.inflight_max = 1);
+        let request = with_options(q("ok."), &[(OPT_NSID, &[])]);
+        let poller = Poller::new().unwrap();
+        let mut lane = TestLane::new(&server, &poller);
+        let before = Instant::now();
+        assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
+        let after = Instant::now();
+        lane.finish();
+        assert!(
+            lane.out.sent.is_empty(),
+            "레인이 끝내지 못한 질의에 답했습니다"
+        );
+        let [(client, packet, received)] = lane.out.held.as_slice() else {
+            panic!("질의 하나를 한 번 넘겨야 합니다: {}", lane.out.held.len());
+        };
+        assert_eq!(*client, ctx().src);
+        assert_eq!(packet[..], request.try_encode().unwrap()[..]);
+        assert!(
+            (before..=after).contains(received),
+            "받은 시각을 넘기지 않으면 기록된 지연이 짧아집니다"
+        );
+        assert_eq!(limiter.0.load(Ordering::Relaxed), 0, "토큰");
+        assert_eq!(server.inflight.load(Ordering::Relaxed), 0, "max_inflight");
+        assert_eq!(stats.metrics.snapshot().cache_lookups, 0, "캐시 조회");
 
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    assert!(process_datagram(
-        &server,
-        packet,
-        *client,
-        Now::read(),
-        &mut writer
-    ));
-    let answer = Message::parse(&writer.buf).unwrap();
-    assert_eq!(addresses(&answer), [Ipv4Addr::new(1, 2, 3, 4)]);
-    // Events arrive in order, so with this one here the ones before it are too.
-    server.handle(&q("last."), &ctx()).unwrap();
-    wait_for_event(&stats, "last.");
-    assert_eq!(stats.recent(8).len(), 2, "넘긴 질의를 두 번 기록했습니다");
+        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
+        assert!(process_datagram(
+            &server,
+            packet,
+            *client,
+            Now::read(),
+            &mut writer
+        ));
+        let answer = Message::parse(&writer.buf).unwrap();
+        let walled = ApRData::Cname(ApName::from_str("walled.example").unwrap());
+        assert_eq!(answer.answers[0].rdata, walled, "{trigger}");
+        assert_eq!(addresses(&answer), [Ipv4Addr::new(1, 2, 3, 4)]);
+        assert_eq!(
+            lane.submit(&request),
+            LaneDisposition::Fallback,
+            "캐시에 있는 답도 그 이름은 동기 경로만 찾습니다"
+        );
+        // Events arrive in order, so with this one here the ones before it are too.
+        server.handle(&q("last."), &ctx()).unwrap();
+        wait_for_event(&stats, "last.");
+        assert_eq!(stats.recent(8).len(), 2, "넘긴 질의를 두 번 기록했습니다");
+    }
 }
 
 #[test]
@@ -671,7 +757,7 @@ fn a_query_only_the_sync_path_can_resolve_is_handed_over_as_it_came() {
 /// storing into a cache cleared in between would bring back an answer from the old config, and so
 /// would a query that joins the resolution after the clear.
 fn a_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
-    let (server, cache) = lane_server(spawn_mixed_truncating_authority(), no_rules());
+    let (server, cache) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     let mut resolve = |name: &str, clear_after_submit: bool, join_after_clear: bool| {
@@ -706,7 +792,7 @@ fn a_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
 /// Tagged with the conditions at completion, an answer chosen under the old ones would go out as a
 /// hit under the new.
 fn a_lane_answer_carries_the_conditions_it_was_submitted_under() {
-    let (server, _) = lane_server(spawn_mixed_truncating_authority(), no_rules());
+    let (server, _) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     let mut resolve = |name: &str, reload_after_submit: fn(&NativeServer)| {
@@ -811,22 +897,15 @@ fn a_lane_counts_the_rule_of_each_query_it_answers_once() {
 }
 
 #[test]
-fn a_resolution_out_of_time_is_remembered_and_goes_on_in_the_background() {
-    let authority = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let limit = Duration::from_secs(5);
-    authority.set_read_timeout(Some(limit)).unwrap();
-    let (server, cache) = lane_server(authority.local_addr().unwrap(), no_rules());
+fn a_resolution_out_of_time_is_remembered() {
+    let (server, cache) = lane_server(SILENT, no_rules());
     let request = q("slow.");
-    let failed = lane_answer(&server, &request).header.rcode;
-    assert_eq!(failed, ResponseCode::ServFail.0);
-    let remembered = cache
-        .lane_answer(&request)
-        .map(|answer| answer.header.rcode);
-    assert_eq!(remembered, Some(failed), "다음 질의가 다시 기다립니다");
-    for asks in ["레인이", "뒤에서 마저 푸는 해석이"] {
-        let asked = authority.recv_from(&mut [0; 512]);
-        assert!(asked.is_ok(), "{asks} 권한 서버에 묻지 않았습니다");
-    }
+    let answer = lane_answer(&server, &request);
+    assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
+    assert!(
+        cache.remembers_failure(&request),
+        "다음 질의가 다시 기다립니다"
+    );
 }
 
 #[test]
@@ -860,7 +939,10 @@ fn a_replaced_generation_answers_its_clients_and_goes() {
         let runtime = LaneRuntime {
             factory: None,
             cache: new_cache.clone(),
-            resolver: Some(recursing_from(spawn_parity_authority())),
+            resolver: Some(recursing_from(
+                spawn_parity_authority(),
+                server.filter.clone(),
+            )),
         };
         update_features(&server, |features| {
             features.lane_runtime = Some(Arc::new(runtime));

@@ -381,6 +381,16 @@ pub(super) enum Parity {
     Forward,
 }
 
+/// `recursor` as the end of a chain, with the name server rules of `ns_rpz`.
+pub(super) fn recursion(recursor: Recursor, ns_rpz: Option<Arc<SharedFilter>>) -> Arc<Recursion> {
+    Arc::new(Recursion {
+        recursor,
+        ns_rpz,
+        block_ttl: Arc::new(AtomicU32::new(60)),
+        local_ttl: Arc::new(AtomicU32::new(60)),
+    })
+}
+
 pub(super) fn parity_server_with(
     authority: std::net::SocketAddr,
     parity: Parity,
@@ -388,30 +398,17 @@ pub(super) fn parity_server_with(
     recorder: Option<onetdns_control::Recorder>,
 ) -> NativeServer {
     let timeout = std::time::Duration::from_millis(800);
-    let (backend, lane) = match parity {
+    let backend = match parity {
         Parity::Recurse => {
-            let recursor = Arc::new(
-                onetdns_recurse::Recursor::new(vec![authority], timeout)
-                    .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
-            );
-            let backend = NativeBackend::Recurse {
-                recursor: recursor.clone(),
-                ns_rpz: None,
-                block_ttl: Arc::new(AtomicU32::new(60)),
-                local_ttl: Arc::new(AtomicU32::new(60)),
-            };
-            (backend, LaneResolver::Recurse(recursor))
+            let recursor = Recursor::new(vec![authority], timeout)
+                .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+            NativeBackend::Recurse(recursion(recursor, None))
         }
-        Parity::Forward => {
-            let forwarder = Arc::new(Forwarder::new(vec![authority], timeout));
-            (
-                NativeBackend::Forward(forwarder.clone()),
-                LaneResolver::Forward(forwarder),
-            )
-        }
+        Parity::Forward => NativeBackend::forward(Forwarder::new(vec![authority], timeout)),
     };
-    let layer = crate::cache::CacheLayer::new(Arc::new(backend), 64, 1, 0, 86_400, 0, 86_400)
-        .with_recorder(recorder);
+    let chain = Arc::new(backend.clone());
+    let layer =
+        crate::cache::CacheLayer::new(chain, 64, 1, 0, 86_400, 0, 86_400).with_recorder(recorder);
     let cache = layer.handle();
     let server = NativeServer::new(
         shared_filter(SnapshotCell::from_pointee(
@@ -423,7 +420,7 @@ pub(super) fn parity_server_with(
         60,
     );
     if with_lane {
-        server.with_reactor_lane_runtime(Some(lane), cache)
+        server.with_reactor_lane_runtime(Some(backend), cache)
     } else {
         server
     }

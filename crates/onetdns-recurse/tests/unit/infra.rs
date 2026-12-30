@@ -1,10 +1,9 @@
 use super::*;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use onetdns_proto::RecordType;
 
-use crate::exchange::make_query;
-use crate::testing::{a_answer, spawn_server};
+use crate::testing::{a_answer, asking_order, spawn_server};
 use crate::RecurseError;
 
 impl InfraKey {
@@ -25,7 +24,7 @@ fn infra_orders_fast_first_failed_last() {
     r.infra_fail(dead.ip(), &zone);
 
     assert_eq!(
-        r.order_by_infra(&[dead, slow, fast], &zone),
+        asking_order(&r, &[dead, slow, fast], &zone),
         vec![fast, slow, dead]
     );
 }
@@ -56,7 +55,7 @@ fn failed_servers_are_asked_last_until_cooldown_expires() {
     let key = InfraKey::new(failed.ip(), &zone);
     r.infra_fail(failed.ip(), &zone);
     assert_eq!(
-        r.order_by_infra(&[failed, healthy], &zone),
+        asking_order(&r, &[failed, healthy], &zone),
         vec![healthy, failed]
     );
 
@@ -65,7 +64,7 @@ fn failed_servers_are_asked_last_until_cooldown_expires() {
         infra.get_mut(&key).unwrap().last_fail =
             Instant::now().checked_sub(INFRA_FAIL_COOLDOWN + Duration::from_secs(1));
     }
-    let ordered = r.order_by_infra(&[failed, healthy], &zone);
+    let ordered = asking_order(&r, &[failed, healthy], &zone);
     assert!(ordered.contains(&failed) && ordered.contains(&healthy));
 }
 
@@ -85,29 +84,18 @@ fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
         a_answer(req, Ipv4Addr::new(192, 0, 2, 94))
     });
 
-    let recursor = Recursor::new(vec![], Duration::from_secs(2))
-        .with_port(PORT)
-        .with_test_loopback();
-    let zone = Name::from_str("recover.test").unwrap();
+    let recursor =
+        Recursor::new(vec![recovered, silent], Duration::from_secs(2)).with_test_loopback();
+    let zone = Name::root();
     recursor.infra_success(silent.ip(), &zone, Duration::from_millis(5));
     recursor.infra_fail(recovered.ip(), &zone);
     assert_eq!(
-        recursor.order_by_infra(&[recovered, silent], &zone),
+        asking_order(&recursor, &[recovered, silent], &zone),
         vec![silent, recovered]
     );
 
-    let query = make_query(
-        &Name::from_str("a.recover.test").unwrap(),
-        RecordType::A,
-        false,
-    );
     let answer = recursor
-        .query_any(
-            &[recovered, silent],
-            &query,
-            &zone,
-            recursor.query_deadline(),
-        )
+        .resolve(&Name::from_str("recover").unwrap(), RecordType::A)
         .expect("답하지 않는 서버 다음에 되살아난 서버에 묻지 않았습니다");
     assert_eq!(answer.answers.len(), 1);
     drop(silent_sock);
@@ -120,30 +108,26 @@ fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
 fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
     let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = blackhole.local_addr().unwrap();
-    let recursor = Recursor::new(vec![], Duration::from_secs(2))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let zone = Name::from_str("down.test").unwrap();
-    let query = make_query(
-        &Name::from_str("a.down.test").unwrap(),
-        RecordType::A,
-        false,
-    );
+    let recursor = Recursor::new(vec![server], Duration::from_secs(2)).with_test_loopback();
+    let zone = Name::root();
 
     for _ in 1..SERVER_DOWN_AFTER_FAILURES {
         recursor.infra_fail(server.ip(), &zone);
     }
     assert_eq!(
-        recursor.order_by_infra(&[server], &zone),
+        asking_order(&recursor, &[server], &zone),
         vec![server],
         "몇 번 실패했을 뿐인 서버는 여전히 물어야 합니다"
     );
 
     recursor.infra_fail(server.ip(), &zone);
     let started = Instant::now();
-    assert!(matches!(
-        recursor.query_any(&[server], &query, &zone, recursor.query_deadline()),
-        Err(RecurseError::NoResponse)
-    ));
+    assert_eq!(
+        recursor
+            .resolve(&Name::from_str("down").unwrap(), RecordType::A)
+            .err(),
+        Some(RecurseError::NoResponse)
+    );
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "내려간 서버에 다시 물었습니다: {:?}",
@@ -154,7 +138,7 @@ fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
 #[test]
 fn the_probe_result_decides_whether_other_queries_ask_again() {
     let r = Recursor::new(vec![], Duration::from_secs(1));
-    let ip: IpAddr = "192.0.2.54".parse().unwrap();
+    let ip: IpAddr = "8.8.8.8".parse().unwrap();
     let server = SocketAddr::new(ip, 53);
     let zone = Name::from_str("example").unwrap();
     let key = InfraKey::new(ip, &zone);
@@ -166,25 +150,25 @@ fn the_probe_result_decides_whether_other_queries_ask_again() {
         r.infra_fail(ip, &zone);
     }
     end_back_off(&r);
-    assert_eq!(r.order_by_infra(&[server], &zone), vec![server]);
+    assert_eq!(asking_order(&r, &[server], &zone), vec![server]);
     assert!(
-        r.order_by_infra(&[server], &zone).is_empty(),
+        asking_order(&r, &[server], &zone).is_empty(),
         "probe 가 끝나기 전에 다른 질의도 물었습니다"
     );
 
     r.infra.lock(&key).get_mut(&key).unwrap().probing_until =
         Instant::now().checked_sub(Duration::from_millis(1));
     assert_eq!(
-        r.order_by_infra(&[server], &zone),
+        asking_order(&r, &[server], &zone),
         vec![server],
         "결과가 오지 않은 probe 가 다음 probe 를 계속 막았습니다"
     );
 
     r.infra_fail(ip, &zone);
-    assert!(r.order_by_infra(&[server], &zone).is_empty());
+    assert!(asking_order(&r, &[server], &zone).is_empty());
     end_back_off(&r);
     assert_eq!(
-        r.order_by_infra(&[server], &zone),
+        asking_order(&r, &[server], &zone),
         vec![server],
         "실패한 probe 가 backoff 뒤의 probe 를 막았습니다"
     );
@@ -192,7 +176,7 @@ fn the_probe_result_decides_whether_other_queries_ask_again() {
     r.infra_protocol_error(ip, &zone);
     for _ in 0..2 {
         assert_eq!(
-            r.order_by_infra(&[server], &zone),
+            asking_order(&r, &[server], &zone),
             vec![server],
             "답한 서버를 계속 probe 로만 물었습니다"
         );
@@ -207,9 +191,8 @@ fn a_server_whose_back_off_ended_is_probed_by_one_query() {
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
     let server = blackhole.local_addr().unwrap();
-    let recursor = Recursor::new(vec![], Duration::from_millis(600))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let zone = Name::from_str("probe.test").unwrap();
+    let recursor = Recursor::new(vec![server], Duration::from_millis(600)).with_test_loopback();
+    let zone = Name::root();
     for _ in 0..SERVER_DOWN_AFTER_FAILURES {
         recursor.infra_fail(server.ip(), &zone);
     }
@@ -221,16 +204,12 @@ fn a_server_whose_back_off_ended_is_probed_by_one_query() {
     let waited: Vec<Duration> = std::thread::scope(|scope| {
         let queries: Vec<_> = (0..QUERIES)
             .map(|i| {
-                let query = make_query(
-                    &Name::from_str(&format!("q{i}.probe.test")).unwrap(),
-                    RecordType::A,
-                    false,
-                );
-                let (recursor, barrier, zone) = (&recursor, &barrier, &zone);
+                let qname = Name::from_str(&format!("q{i}")).unwrap();
+                let (recursor, barrier) = (&recursor, &barrier);
                 scope.spawn(move || {
                     barrier.wait();
                     let started = Instant::now();
-                    let _ = recursor.query_any(&[server], &query, zone, recursor.query_deadline());
+                    let _ = recursor.resolve(&qname, RecordType::A);
                     started.elapsed()
                 })
             })
@@ -258,7 +237,7 @@ fn a_server_whose_back_off_ended_is_probed_by_one_query() {
 /// do not push the back-off straight to the maximum.
 fn a_down_server_backs_off_exponentially() {
     let r = Recursor::new(vec![], Duration::from_millis(100));
-    let ip: IpAddr = "192.0.2.53".parse().unwrap();
+    let ip: IpAddr = "8.8.4.4".parse().unwrap();
     let server = SocketAddr::new(ip, 53);
     let zone = Name::from_str("example").unwrap();
     let key = InfraKey::new(ip, &zone);
@@ -274,20 +253,20 @@ fn a_down_server_backs_off_exponentially() {
         SERVER_DOWN_AFTER_FAILURES,
         "내려가 있는 동안의 실패를 셌습니다"
     );
-    assert!(r.order_by_infra(&[server], &zone).is_empty());
+    assert!(asking_order(&r, &[server], &zone).is_empty());
 
     let half = SERVER_DOWN_BASE / 2;
     failed_ago(&r, SERVER_DOWN_BASE + half);
-    assert_eq!(r.order_by_infra(&[server], &zone), vec![server]);
+    assert_eq!(asking_order(&r, &[server], &zone), vec![server]);
 
     r.infra_fail(ip, &zone);
     failed_ago(&r, SERVER_DOWN_BASE + half);
     assert!(
-        r.order_by_infra(&[server], &zone).is_empty(),
+        asking_order(&r, &[server], &zone).is_empty(),
         "다시 실패했는데 묻지 않는 기간이 늘지 않았습니다"
     );
     failed_ago(&r, SERVER_DOWN_BASE * 2 + half);
-    assert_eq!(r.order_by_infra(&[server], &zone), vec![server]);
+    assert_eq!(asking_order(&r, &[server], &zone), vec![server]);
 
     // Moves the check time forward rather than the failure time back: Instant counts from
     // around boot, so on a host up for less than the maximum the failure time cannot move that
@@ -311,7 +290,7 @@ fn dns_protocol_error_does_not_open_transport_cooldown() {
 
     recursor.infra_protocol_error(server.ip(), &zone);
     assert_eq!(
-        recursor.order_by_infra(&[server], &zone),
+        asking_order(&recursor, &[server], &zone),
         vec![server],
         "SERVFAIL/REFUSED/lame response must remain a DNS response, not transport outage"
     );
@@ -329,7 +308,7 @@ fn round_trip_time_is_shared_across_zones() {
 
     recursor.infra_success(slow.ip(), &child, Duration::from_millis(800));
     assert_eq!(
-        recursor.order_by_infra(&[slow, fresh], &parent),
+        asking_order(&recursor, &[slow, fresh], &parent),
         vec![fresh, slow]
     );
 }
@@ -338,23 +317,28 @@ fn round_trip_time_is_shared_across_zones() {
 /// A client could spend the query's time on a slow server of its own, then lead the query to any
 /// other server.
 fn a_server_asked_too_late_to_answer_is_not_at_fault() {
-    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = silent.local_addr().unwrap();
+    let server: SocketAddr = "8.8.8.8:53".parse().unwrap();
     let zone = Name::root();
-    let query = make_query(&Name::from_str("example").unwrap(), RecordType::A, false);
-    for (given, blamed) in [(50, false), (500, true)] {
-        let recursor = Recursor::new(vec![], Duration::from_millis(500)).with_test_loopback();
-        for _ in 0..3 {
-            let deadline = Instant::now() + Duration::from_millis(given);
-            assert_eq!(
-                recursor.query_any(&[server], &query, &zone, deadline).err(),
-                Some(RecurseError::NoResponse)
+    let per_server = Duration::from_secs(1);
+    for (waited, measured, blamed) in [(20, false, false), (200, true, false), (400, false, true)] {
+        let recursor = Recursor::new(vec![], per_server);
+        for _ in 0..SERVER_DOWN_AFTER_FAILURES {
+            recursor.infra_timeout(
+                server.ip(),
+                &zone,
+                Duration::from_millis(waited),
+                per_server,
             );
         }
         assert_eq!(
-            recursor.order_by_infra(&[server], &zone).is_empty(),
+            recursor.srtt(server.ip()).is_some(),
+            measured,
+            "기다린 {waited} ms 를 왕복 시간으로 셌는지"
+        );
+        assert_eq!(
+            asking_order(&recursor, &[server], &zone).is_empty(),
             blamed,
-            "서버에 준 시간 {given} ms"
+            "서버에 준 시간 {waited} ms"
         );
     }
 }
@@ -370,10 +354,10 @@ fn infra_failure_is_scoped_to_zone() {
     recursor.infra_fail(server.ip(), &failed_zone);
 
     assert_eq!(
-        recursor.order_by_infra(&[server, healthy], &failed_zone),
+        asking_order(&recursor, &[server, healthy], &failed_zone),
         vec![healthy, server]
     );
 
-    let other = recursor.order_by_infra(&[server, healthy], &other_zone);
+    let other = asking_order(&recursor, &[server, healthy], &other_zone);
     assert!(other.contains(&server) && other.contains(&healthy));
 }

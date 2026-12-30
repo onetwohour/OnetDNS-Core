@@ -1,205 +1,230 @@
-//! One resolution's exchanges: its own socket, the servers of the current step asked in turn, and
-//! replies matched to what was sent.
+//! One walk and its exchanges: the servers of each step asked in turn, and replies matched to what
+//! was sent.
 
-use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{Interest, Poller};
+use onetdns_core::poll::{handle, Handle, Interest, Poller, Watch};
 use onetdns_core::upstream;
+use onetdns_forward::{AuthorityExchange, EncryptedRoute, ForwardError};
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::budget::QueryBudget;
-use super::Parked;
-use crate::exchange::{make_query, MAX_EXCHANGES_PER_QUERY};
+use crate::exchange::{make_query, Over, Rung, MAX_EXCHANGES_PER_QUERY};
+use crate::keys::keyed_steps;
+use crate::nameservers::NsLookups;
 use crate::response::response_usable_for_iteration;
+use crate::trace::rtrace;
 use crate::ttl::min_optional_ttl;
-use crate::walk::{
-    IterationContext, IterationState, NextQuery, PendingReferral, StepOutcome, WalkStart,
-};
+use crate::walk::{NextQuery, PendingReferral, StepOutcome, Walk, WalkStart};
 use crate::{RecurseError, Recursor};
 
-pub(super) enum Start {
-    /// At the closest cached delegation, else the root. When the answer is `validated`, only a
-    /// delegation whose keys are known will do.
-    Closest {
-        validated: bool,
-    },
-    At(WalkStart),
-}
-
+/// Where a session's sockets are watched.
 #[derive(Clone, Copy)]
 pub(super) struct Place<'a> {
     pub(super) poller: &'a Poller,
     pub(super) slot: usize,
+    /// No socket is left for a session that already has one.
+    pub(super) crowded: bool,
 }
 
-struct Socket {
+/// A UDP socket of one walk alone, on a random port.
+struct Udp {
+    /// Before the socket, so the poller lets go of it first.
+    _watch: Watch,
     socket: upstream::Socket<UdpSocket>,
-    v6: bool,
-}
-
-/// An outstanding query to one server.
-pub(super) struct Attempt {
-    /// Kept as sent; replies are matched against it.
-    sent: Message,
-    target: SocketAddr,
-    deadline: Instant,
-    sent_at: Instant,
-}
-
-/// State of one resolution; the sync path keeps the same things in locals.
-pub(super) struct Session {
-    pub(super) qname: Name,
-    pub(super) qtype: RecordType,
-    pub(super) state: IterationState,
-    from_cache: bool,
-    plan: NextQuery,
-    /// Servers to ask at this step, in order.
-    ladder: Vec<SocketAddr>,
-    /// Index of the next server in `ladder`.
-    next_idx: usize,
-    per_server: Duration,
-    /// Outstanding exchanges. The next server is asked while earlier ones are still pending, so
-    /// there can be several; the first usable reply wins. Same rule as the sync path's
-    /// `query_any_reserving`.
-    attempts: Vec<Attempt>,
-    /// Ask the next server too if nothing usable has arrived by then.
-    ask_next_at: Instant,
-    /// A server of this step was skipped because no socket was free for its address family, so
-    /// failing the step proves nothing about the name.
-    unasked: bool,
-    /// The last reply to this step that could not be used. A minimized name still leads on from it.
-    unusable: Option<Message>,
-    /// Socket for this resolution alone, which randomizes the source port. Open from the first
-    /// query until the session ends or waits on another slot.
-    sock: Option<Socket>,
-    pub(super) budget: QueryBudget,
-    steps: usize,
-    /// Stops the walk even when referrals loop.
-    step_cap: usize,
-    /// Collect DS evidence at each delegation; set only when validating.
-    ///
-    /// Children resolving nameserver addresses turn it off: their results are not validated, and
-    /// with it on, a zone cut seen in the answer section would push the parent to the sync path to
-    /// fetch DS.
-    pub(super) collect_ds: bool,
-    /// Chain steps already looked at for a DNSKEY fetch ahead of validation; the chain only grows.
-    pub(super) keys_seen: usize,
-    /// Zone of the last fetch started ahead.
-    pub(super) keys_ahead: Option<Vec<u8>>,
 }
 
 thread_local! {
-
-    static RECV_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65_535]);
+    static RECV_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; 65_535]);
 }
 
-/// `QuotaExceeded` means no socket was to be had, so the server goes unasked.
-fn open_outgoing(
-    target: SocketAddr,
-    place: Place<'_>,
-) -> std::io::Result<upstream::Socket<UdpSocket>> {
-    let opened = upstream::udp(onetdns_forward::outgoing_bind(target)).and_then(|sock| {
-        sock.set_nonblocking(true)?;
-        place
-            .poller
-            .add(&*sock, Interest::Read, place.slot as u32)?;
-        Ok(sock)
-    });
-    if let Err(error) = &opened {
-        record_open_failure(error);
+impl Udp {
+    fn open(server: SocketAddr, place: Place<'_>) -> std::io::Result<Self> {
+        let socket = upstream::udp(onetdns_forward::outgoing_bind(server))?;
+        socket.set_nonblocking(true)?;
+        let mut watch = Watch::default();
+        watch.follow(place.poller, &*socket, Interest::Read, place.slot as u32)?;
+        Ok(Self {
+            _watch: watch,
+            socket,
+        })
     }
-    opened
+
+    /// One datagram per call, so a flood of forged ones at this port cannot keep the thread from
+    /// the other sockets; the poller reports the socket again while more wait.
+    fn receive(&self) -> Option<(Message, SocketAddr)> {
+        RECV_BUFFER.with_borrow_mut(|buf| {
+            let (n, from) = self.socket.recv_from(buf).ok()?;
+            Some((Message::parse_udp_reply(&buf[..n])?, from))
+        })
+    }
 }
 
-/// Running out of upstream sockets or file descriptors fails here first. This runs per query, so
-/// only power-of-two counts are logged.
-fn record_open_failure(error: &std::io::Error) {
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
-        onetdns_core::warn!(event = "recurse.outgoing_bind_failed", count = count, %error, "Could not open a socket for recursive queries");
+struct Attempt {
+    rung: Rung,
+    /// Kept as sent; the reply is matched against it.
+    sent: Message,
+    sent_at: Instant,
+    deadline: Instant,
+    /// When to look at it though its socket is quiet.
+    due: Instant,
+    /// None for one over the session's UDP socket.
+    connection: Option<Box<AuthorityExchange>>,
+}
+
+impl Attempt {
+    fn is_over_udp(&self) -> bool {
+        self.connection.is_none()
+    }
+}
+
+/// A walk without a server to ask, until an address is found for one.
+pub(super) struct AddressWait {
+    pub(super) lookups: NsLookups,
+    pub(super) found: Vec<SocketAddr>,
+    ttl: Option<u32>,
+    after: After,
+}
+
+enum After {
+    /// A delegation that came without a usable address.
+    Descend(Box<PendingReferral>),
+    /// Every server known failed, for this reason.
+    AskAgain(RecurseError),
+}
+
+impl AddressWait {
+    fn new(lookups: NsLookups, after: After) -> Self {
+        Self {
+            lookups,
+            found: Vec::new(),
+            ttl: None,
+            after,
+        }
+    }
+
+    /// Leaves out a server of `walk` that failed already.
+    pub(super) fn add(&mut self, r: &Recursor, walk: &Walk, addrs: &[IpAddr], ttl: u32) {
+        let failed: &[SocketAddr] = match &self.after {
+            After::AskAgain(_) => &walk.step().servers,
+            After::Descend(_) => &[],
+        };
+        let known = self.found.len();
+        let servers = addrs.iter().map(|&ip| SocketAddr::new(ip, r.port));
+        self.found
+            .extend(servers.filter(|server| !failed.contains(server)));
+        if self.found.len() > known {
+            self.ttl = min_optional_ttl(self.ttl, Some(ttl));
+        }
     }
 }
 
 pub(super) enum SessionEnd {
     Done(Message),
     Failed(RecurseError),
-
-    NeedsSync,
-    NeedAddrs {
-        missing: Vec<Name>,
-        pending: Box<PendingReferral>,
-    },
+    /// Not over: `resume` it once an address is found.
+    NeedAddress(AddressWait),
 }
 
-fn make_ctx(qname: &Name, qtype: RecordType, collect_ds: bool) -> IterationContext<'_> {
-    IterationContext {
-        qname,
-        qtype,
-        total: qname.num_labels(),
-        do_bit: true,
-        collect_ds,
-    }
+pub(super) struct Session {
+    pub(super) walk: Walk,
+    pub(super) validate: bool,
+    /// The walk began at a cached delegation.
+    from_cache: bool,
+    pub(super) budget: QueryBudget,
+    steps: usize,
+    /// One step a label and one a delegation; only answers that lead nowhere take more.
+    step_cap: usize,
+    plan: NextQuery,
+    /// The cut whose DS the step asks for.
+    ds_of: Option<Box<PendingReferral>>,
+    /// Exchanges the step has not started, the next one last.
+    left: Vec<Rung>,
+    per_server: Duration,
+    attempts: Vec<Attempt>,
+    /// When to start the next exchange beside the one under way. None while no socket is to be had
+    /// for it, until that one ends.
+    ask_next_at: Option<Instant>,
+    /// The step's last reply that could not be used.
+    unusable: Option<Message>,
+    /// The server whose reply the walk went on from last.
+    pub(super) answered_by: Option<SocketAddr>,
+    /// For IPv4 and IPv6, kept from step to step.
+    udp: [Option<Udp>; 2],
 }
 
 impl Session {
-    pub(super) fn start(
+    /// Begins at `start`, else at the closest cached delegation, else at the root. `ask` sends the
+    /// first query.
+    pub(super) fn new(
         r: &Recursor,
         qname: Name,
         qtype: RecordType,
-        start: Start,
+        validate: bool,
+        start: Option<WalkStart>,
         budget: QueryBudget,
-        place: Place<'_>,
-        now: Instant,
-    ) -> Result<Self, RecurseError> {
-        let collect_ds = r.is_validating() && !matches!(start, Start::Closest { validated: false });
-        let (start, from_cache) = match start {
-            Start::At(start) => (start, false),
-            Start::Closest { validated } => match r.cached_walk_start(&qname, qtype, validated) {
-                Some(start) => (start, true),
-                None => (WalkStart::root(r.roots.clone()), false),
-            },
+    ) -> Self {
+        let cached = match start {
+            Some(_) => None,
+            None => r.cached_walk_start(&qname, qtype, validate),
         };
-        let state = IterationState::start(start);
+        let from_cache = cached.is_some();
         let step_cap = r.max_referrals + qname.num_labels() + 2;
-        let mut s = Self {
-            qname,
-            qtype,
-            state,
+        let start = start
+            .or(cached)
+            .unwrap_or_else(|| WalkStart::root(r.roots.clone()));
+        let walk = Walk::start(qname, qtype, start, validate);
+        Self {
+            plan: walk.next_query(),
+            walk,
+            validate,
             from_cache,
-            plan: NextQuery {
-                target: 0,
-                is_final: false,
-                mname: Name::root(),
-                mtype: qtype,
-            },
-            ladder: Vec::new(),
-            next_idx: 0,
+            budget,
+            steps: 1,
+            step_cap,
+            ds_of: None,
+            left: Vec::new(),
             per_server: Duration::ZERO,
             attempts: Vec::new(),
-            ask_next_at: now,
-            unasked: false,
+            ask_next_at: None,
             unusable: None,
-            sock: None,
-            budget,
-            steps: 0,
-            step_cap,
-            collect_ds,
-            keys_seen: 0,
-            keys_ahead: None,
-        };
-        let end = match s.send_next(r, place, now) {
-            Err(SessionEnd::Failed(error)) => s.start_over(r, place, error, now),
-            sent => sent.err(),
-        };
-        match end {
-            None => Ok(s),
-            Some(SessionEnd::Failed(error)) => Err(error),
-            // A walk's first step has no name servers left to resolve and no reply to go on from.
-            Some(_) => Err(RecurseError::NoReachableNs),
+            answered_by: None,
+            udp: [None, None],
         }
+    }
+
+    pub(super) fn ask(
+        &mut self,
+        r: &Recursor,
+        place: Place<'_>,
+        now: Instant,
+    ) -> Option<SessionEnd> {
+        if !self.budget.take_query() {
+            return Some(SessionEnd::Failed(RecurseError::TooManyQueries));
+        }
+        if now >= self.budget.deadline {
+            return Some(SessionEnd::Failed(RecurseError::NoResponse));
+        }
+        self.unusable = None;
+        let (servers, zone) = (self.walk.servers(), self.walk.zone());
+        if let Err(error) = r.rungs(servers, zone, now, &mut self.left) {
+            return Some(self.exhausted(r, error, now));
+        }
+        self.per_server = r.per_server_timeout(&self.left, self.walk.lookups.left(r));
+        self.go_on_asking(r, place, now)
+    }
+
+    fn step(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Option<SessionEnd> {
+        self.steps += 1;
+        if self.steps > self.step_cap {
+            return Some(SessionEnd::Failed(RecurseError::TooManyReferrals));
+        }
+        self.plan = self.walk.next_query();
+        self.ask(r, place, now)
     }
 
     /// What `error` leads to: a walk that began at a cached delegation begins again at the root,
@@ -214,249 +239,355 @@ impl Session {
         if !self.from_cache || error.is_shortage() {
             return Some(SessionEnd::Failed(error));
         }
-        r.deleg_evict_path(&self.qname);
-        self.from_cache = false;
-        self.state = IterationState::start(WalkStart::root(r.roots.clone()));
-        self.steps = 0;
-        self.keys_seen = 0;
-        // The servers that failed know its port, and could forge what the root answers there.
+        r.deleg_evict_path(&self.walk.qname);
+        // The servers that failed know its ports, and could forge what the root answers there.
         self.close();
-        self.send_next(r, place, now).err()
+        self.walk = Walk::start(
+            std::mem::take(&mut self.walk.qname),
+            self.walk.qtype,
+            WalkStart::root(r.roots.clone()),
+            self.validate,
+        );
+        self.from_cache = false;
+        self.ds_of = None;
+        self.steps = 1;
+        self.plan = self.walk.next_query();
+        self.ask(r, place, now)
     }
 
-    /// Sends the next query, or says how the session ends when it cannot.
-    fn send_next(
+    /// Starts the exchanges that are due. The step is over once none is under way and none is left
+    /// to start.
+    fn go_on_asking(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Option<SessionEnd> {
+        if now >= self.budget.deadline {
+            self.left.clear();
+        }
+        loop {
+            let under_way = self.attempts.len();
+            let due = under_way == 0
+                || under_way < MAX_EXCHANGES_PER_QUERY
+                    && self.ask_next_at.is_some_and(|at| at <= now);
+            if !due {
+                return None;
+            }
+            let Some(rung) = self.left.pop() else {
+                return (under_way == 0)
+                    .then(|| self.step_over(r, place, now))
+                    .flatten();
+            };
+            match self.start_attempt(r, rung, place, now) {
+                Ok(()) => {
+                    self.ask_next_at = Some(now + r.rung_patience(rung).min(self.per_server));
+                }
+                Err(error) => {
+                    let failed = self.failed(r, rung, &error, Duration::ZERO, now);
+                    if failed.is_some() {
+                        return failed;
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_attempt(
+        &mut self,
+        r: &Recursor,
+        rung: Rung,
+        place: Place<'_>,
+        now: Instant,
+    ) -> Result<(), ForwardError> {
+        let server = rung.endpoint;
+        let over_udp = matches!(rung.over, Over::Plain) && !r.authority_over_tcp();
+        self.close_idle(over_udp.then_some(server));
+        let udp = &mut self.udp[family(server)];
+        if place.crowded && !self.attempts.is_empty() && !(over_udp && udp.is_some()) {
+            return Err(ForwardError::Busy);
+        }
+
+        let mut sent = make_query(&self.plan.mname, self.plan.mtype);
+        sent.header.id = u16::from_le_bytes(onetdns_core::rng::ephemeral_random_array::<2>());
+        r.apply_outgoing_case(&mut sent);
+        let time_left = self.budget.deadline.saturating_duration_since(now);
+        let deadline = now + self.per_server.min(time_left);
+        let connection = match rung.over {
+            Over::Plain if over_udp => {
+                let udp = match udp {
+                    Some(udp) => udp,
+                    closed => closed.insert(Udp::open(server, place).inspect_err(note_no_socket)?),
+                };
+                onetdns_forward::with_query_wire(&sent, |wire| udp.socket.send_to(wire, server))??;
+                None
+            }
+            Over::Plain | Over::Tcp => Some(AuthorityExchange::tcp(server, &sent, deadline)?),
+            Over::Encrypted(encryption) => {
+                let route = EncryptedRoute {
+                    endpoint: server,
+                    encryption,
+                };
+                Some(AuthorityExchange::encrypted(route, &sent, deadline)?)
+            }
+        };
+        self.attempts.push(Attempt {
+            rung,
+            sent,
+            sent_at: now,
+            deadline,
+            due: if over_udp { deadline } else { now },
+            connection: connection.map(Box::new),
+        });
+        Ok(())
+    }
+
+    /// Closes the UDP sockets no exchange is waited for on, except the one to ask `next` from.
+    fn close_idle(&mut self, next: Option<SocketAddr>) {
+        for (of, udp) in self.udp.iter_mut().enumerate() {
+            let waiting = self.attempts.iter().filter(|attempt| attempt.is_over_udp());
+            let mut servers = waiting.map(|attempt| attempt.rung.endpoint).chain(next);
+            if !servers.any(|server| family(server) == of) {
+                *udp = None;
+            }
+        }
+    }
+
+    /// An exchange ended without an answer after `given`, so the next is due.
+    fn failed(
+        &mut self,
+        r: &Recursor,
+        rung: Rung,
+        error: &ForwardError,
+        given: Duration,
+        now: Instant,
+    ) -> Option<SessionEnd> {
+        rtrace!(
+            "No answer from {}: name={}, type={:?}, error={:?}",
+            rung.endpoint,
+            self.plan.mname.to_ascii_lower(),
+            self.plan.mtype,
+            error
+        );
+        let (ip, zone) = (rung.endpoint.ip(), self.walk.zone());
+        self.ask_next_at = Some(now);
+        match error {
+            ForwardError::Busy if !self.attempts.is_empty() => {
+                self.left.push(rung);
+                self.ask_next_at = None;
+            }
+            // It says nothing about the server in plaintext, which is asked next.
+            _ if rung.is_encrypted() => {}
+            ForwardError::Busy => return Some(SessionEnd::Failed(RecurseError::Busy)),
+            ForwardError::Timeout => r.infra_timeout(ip, zone, given, self.per_server),
+            _ => r.infra_fail(ip, zone),
+        }
+        None
+    }
+
+    /// No server is left to ask, or no time.
+    fn step_over(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Option<SessionEnd> {
+        match self.unusable.take() {
+            None => Some(self.exhausted(r, RecurseError::NoResponse, now)),
+            // Servers that cannot answer a minimized name may answer the whole one.
+            Some(reply) if !self.plan.is_final => self.go_on_from(r, place, reply, now),
+            Some(_) => Some(self.exhausted(r, RecurseError::NoReachableNs, now)),
+        }
+    }
+
+    /// Every server known failed for `error`; the zone may have others whose address is not known.
+    fn exhausted(&mut self, r: &Recursor, error: RecurseError, now: Instant) -> SessionEnd {
+        if now < self.budget.deadline && self.walk.lookups.left(r) > 0 {
+            let lookups = std::mem::take(&mut self.walk.lookups);
+            SessionEnd::NeedAddress(AddressWait::new(lookups, After::AskAgain(error)))
+        } else {
+            SessionEnd::Failed(error)
+        }
+    }
+
+    /// The poller found `socket` ready. It may have closed since.
+    pub(super) fn on_ready(
         &mut self,
         r: &Recursor,
         place: Place<'_>,
+        socket: Handle,
         now: Instant,
-    ) -> Result<(), SessionEnd> {
-        self.steps += 1;
-        if self.steps > self.step_cap {
-            return Err(SessionEnd::Failed(RecurseError::TooManyReferrals));
+    ) -> Option<SessionEnd> {
+        let mut open = self.udp.iter().flatten();
+        if let Some(udp) = open.find(|udp| handle(&*udp.socket) == socket) {
+            let (reply, from) = udp.receive()?;
+            return self.on_datagram(r, place, reply, from, now);
         }
-        if !self.budget.take_query() {
-            return Err(SessionEnd::Failed(RecurseError::TooManyQueries));
-        }
-        if now >= self.budget.deadline {
-            return Err(SessionEnd::Failed(RecurseError::NoResponse));
-        }
-        self.attempts.clear();
-        self.unasked = false;
-        self.unusable = None;
-        let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
-        self.plan = self.state.next_query(&ctx);
-        let ladder = r
-            .ask_order(&self.state.servers, &self.state.zone)
-            .map_err(|error| self.exhausted(error, now))?;
-        // Names whose addresses are not resolved yet get a share too, as in `query_any_reserving`.
-        self.per_server = r.per_server_timeout(ladder.len() + self.state.unresolved_ns.len());
-        self.ladder = ladder;
-        self.next_idx = 0;
-        self.fire_next(r, place, now)
-            .map_err(|()| self.exhausted(RecurseError::NoResponse, now))
+        let waiting = self.attempts.iter_mut().find(|attempt| {
+            let connection = attempt.connection.as_ref();
+            connection.is_some_and(|connection| connection.waits_on(socket))
+        })?;
+        waiting.due = now;
+        self.on_timers(r, place, now)
     }
 
-    pub(super) fn budget_left(&self, now: Instant) -> Option<QueryBudget> {
-        (now < self.budget.deadline).then(|| self.budget.clone())
-    }
-
-    /// Gives up the socket, and with it its port and its place among the upstream sockets.
-    pub(super) fn close(&mut self) {
-        self.sock = None;
-    }
-
-    /// How the session ends once no server of this step is left to ask, or no time: `otherwise`
-    /// says why, unless one was skipped for want of a socket.
-    pub(super) fn exhausted(&self, otherwise: RecurseError, now: Instant) -> SessionEnd {
-        if self.unasked {
-            SessionEnd::Failed(RecurseError::Busy)
-        } else if self.state.unresolved_ns.is_empty() || now >= self.budget.deadline {
-            SessionEnd::Failed(otherwise)
-        } else {
-            // Some names still lack addresses. The lane cannot go back and resolve them, so the
-            // sync path takes over.
-            SessionEnd::NeedsSync
+    /// The server's address, the ID and the question must match what was sent, or the reply may be
+    /// forged. One that is cut short, or does not echo the name's case, sends the query to the same
+    /// server over TCP, which a forger cannot answer.
+    fn on_datagram(
+        &mut self,
+        r: &Recursor,
+        place: Place<'_>,
+        reply: Message,
+        from: SocketAddr,
+        now: Instant,
+    ) -> Option<SessionEnd> {
+        let at = self.attempts.iter().position(|attempt| {
+            let sent = &attempt.sent;
+            attempt.is_over_udp()
+                && attempt.rung.endpoint == from
+                && onetdns_forward::validate_response(sent, &reply, Some(sent.header.id)).is_ok()
+        })?;
+        let answered = self.attempts.swap_remove(at);
+        let rtt = now.saturating_duration_since(answered.sent_at);
+        let echoed = !r.caps_for_id || reply.questions == answered.sent.questions;
+        if echoed && !reply.header.truncated {
+            return self.on_reply(r, place, answered, reply, Some(rtt), now);
         }
-    }
-
-    /// Sends to the next server in `ladder`, moving on past one that cannot be sent to. Running out
-    /// of servers is not an error while exchanges are pending. 0x20 case mixing happens here.
-    fn fire_next(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Result<(), ()> {
-        while let Some(&target) = self.ladder.get(self.next_idx) {
-            let other_family = self
-                .sock
-                .as_ref()
-                .is_some_and(|sock| sock.v6 != target.is_ipv6());
-            if other_family && !self.attempts.is_empty() {
-                // A new socket cannot receive replies to pending exchanges, so wait for them to
-                // finish.
-                self.ask_next_at = self
-                    .attempts
-                    .iter()
-                    .map(|attempt| attempt.deadline)
-                    .max()
-                    .unwrap_or(now);
-                return Ok(());
-            }
-            self.next_idx += 1;
-            let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
-            let mut q = make_query(&self.plan.mname, self.plan.mtype, ctx.do_bit);
-            q.header.id = u16::from_le_bytes(onetdns_core::rng::ephemeral_random_array::<2>());
-            r.apply_outgoing_case(&mut q);
-            let sent = onetdns_forward::with_query_wire(&q, |wire| {
-                self.socket_for(target, place)
-                    .and_then(|sock| sock.send_to(wire, target))
-            })
-            .map_err(|_| ())?;
-            if let Err(error) = sent {
-                self.not_sent(r, target, &error);
-                continue;
-            }
-            self.attempts.push(Attempt {
-                sent: q,
-                target,
-                deadline: now
-                    + self
-                        .per_server
-                        .min(self.budget.deadline.saturating_duration_since(now)),
-                sent_at: now,
-            });
-            self.ask_next_at = now + r.server_patience(target.ip()).min(self.per_server);
-            return Ok(());
+        if echoed {
+            r.record_rtt(from.ip(), rtt);
         }
-        if self.attempts.is_empty() {
-            Err(())
-        } else {
-            Ok(())
-        }
+        self.left.push(Rung {
+            over: Over::Tcp,
+            ..answered.rung
+        });
+        self.ask_next_at = Some(now);
+        self.go_on_asking(r, place, now)
     }
 
-    /// Holds a failed send against `target`, unless no socket was free for it, which says nothing
-    /// about the server.
-    pub(super) fn not_sent(&mut self, r: &Recursor, target: SocketAddr, error: &std::io::Error) {
-        if error.kind() == ErrorKind::QuotaExceeded {
-            self.unasked = true;
-        } else {
-            r.infra_fail(target.ip(), &self.state.zone);
-        }
-    }
-
-    fn socket_for(&mut self, target: SocketAddr, place: Place<'_>) -> std::io::Result<&UdpSocket> {
-        let v6 = target.is_ipv6();
-        // One of the other family closes first, so the new one can take its place.
-        let sock = match self.sock.take().filter(|sock| sock.v6 == v6) {
-            Some(sock) => sock,
-            None => Socket {
-                socket: open_outgoing(target, place)?,
-                v6,
-            },
-        };
-        Ok(&self.sock.insert(sock).socket)
-    }
-
-    /// The step is over once no server is left and nothing is pending, or the query's time is up.
     pub(super) fn on_timers(
         &mut self,
         r: &Recursor,
         place: Place<'_>,
         now: Instant,
     ) -> Option<SessionEnd> {
-        let (zone, per_server) = (&self.state.zone, self.per_server);
-        self.attempts.retain(|attempt| {
-            let live = now < attempt.deadline;
-            if !live {
-                let given = attempt.deadline - attempt.sent_at;
-                r.infra_timeout(attempt.target.ip(), zone, given, per_server);
+        let mut at = 0;
+        while let Some(attempt) = self.attempts.get_mut(at) {
+            if attempt.due > now {
+                at += 1;
+                continue;
             }
-            live
-        });
-        let ask_next = self.attempts.is_empty()
-            || (now >= self.ask_next_at && self.attempts.len() < MAX_EXCHANGES_PER_QUERY);
-        if now < self.budget.deadline && (!ask_next || self.fire_next(r, place, now).is_ok()) {
-            return None;
+            let result = match &mut attempt.connection {
+                None => Err(ForwardError::Timeout),
+                Some(connection) => {
+                    match connection.advance(&attempt.sent, place.poller, place.slot as u32) {
+                        Some(result) => result,
+                        None => {
+                            attempt.due = connection.wake_by();
+                            at += 1;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let mut ended = self.attempts.swap_remove(at);
+            let mut rtt = None;
+            if let Some(connection) = ended.connection.take() {
+                rtt = connection.rtt();
+                connection.close(place.poller, &result);
+            }
+            let end = match result {
+                Ok(reply) => return self.on_reply(r, place, ended, reply, rtt, now),
+                Err(error) => {
+                    let given = ended.deadline.saturating_duration_since(ended.sent_at);
+                    self.failed(r, ended.rung, &error, given, now)
+                }
+            };
+            if end.is_some() {
+                return end;
+            }
         }
-        let error = match self.unusable.take() {
-            None => RecurseError::NoResponse,
-            // Servers that cannot answer a minimized name may answer the whole one.
-            Some(resp) if !self.plan.is_final && !self.unasked => {
-                return self.go_on_from(r, place, resp, now);
-            }
-            Some(_) => RecurseError::NoReachableNs,
-        };
-        Some(self.exhausted(error, now))
+        self.go_on_asking(r, place, now)
     }
 
-    /// Earliest exchange deadline or `ask_next_at`.
-    pub(super) fn next_wake(&self) -> Option<Instant> {
-        let deadline = self.attempts.iter().map(|attempt| attempt.deadline).min();
-        let ask_next = (self.next_idx < self.ladder.len()
-            && self.attempts.len() < MAX_EXCHANGES_PER_QUERY)
-            .then_some(self.ask_next_at);
-        deadline.into_iter().chain(ask_next).min()
-    }
-
-    /// The next datagram, with the exchange it answers; None when none has arrived or it answers
-    /// none. One datagram per call, so a flood of forged ones at this port cannot keep the thread
-    /// from the other sockets; the poller reports the socket again while more wait.
-    ///
-    /// Transaction ID, question, and 0x20 case must all match; this is the check that stops forged
-    /// replies.
-    pub(super) fn try_recv(&mut self, r: &Recursor) -> Option<(Message, Attempt)> {
-        let sock = &self.sock.as_ref()?.socket;
-        let (resp, from) = RECV_BUFFER.with(|buf| {
-            let mut buf = buf.borrow_mut();
-            let (n, from) = sock.recv_from(&mut buf).ok()?;
-            Some((Message::parse_udp_reply(&buf[..n])?, from))
-        })?;
-        let idx = self
-            .attempts
-            .iter()
-            .position(|Attempt { target, sent, .. }| {
-                *target == from
-                    && onetdns_forward::validate_response(sent, &resp, Some(sent.header.id)).is_ok()
-                    && (!r.caps_for_id || resp.questions == sent.questions)
-            })?;
-        Some((resp, self.attempts.swap_remove(idx)))
-    }
-
-    /// Asks the next server at once when the reply to `answered` is of no use.
-    pub(super) fn on_response(
+    fn on_reply(
         &mut self,
         r: &Recursor,
         place: Place<'_>,
-        resp: Message,
         answered: Attempt,
+        reply: Message,
+        rtt: Option<Duration>,
         now: Instant,
     ) -> Option<SessionEnd> {
-        let (ip, zone) = (answered.target.ip(), &self.state.zone);
-        // A truncated reply has empty sections, which look of no use.
-        if !resp.header.truncated && !response_usable_for_iteration(&resp, &answered.sent, zone) {
+        let (ip, zone) = (answered.rung.endpoint.ip(), self.walk.zone());
+        let encrypted = answered.rung.is_encrypted();
+        if encrypted {
+            // It would answer the same in plaintext.
+            self.left.retain(|rung| rung.endpoint.ip() != ip);
+        }
+        if !response_usable_for_iteration(&reply, &answered.sent, zone) {
             r.infra_protocol_error(ip, zone);
-            self.unusable = Some(resp);
-            self.ask_next_at = now;
-            return self.on_timers(r, place, now);
+            self.unusable = Some(reply);
+            self.ask_next_at = Some(now);
+            return self.go_on_asking(r, place, now);
         }
-        r.infra_success(ip, zone, answered.sent_at.elapsed());
-        for attempt in self.attempts.drain(..) {
-            r.record_rtt_at_least(attempt.target.ip(), attempt.sent_at.elapsed());
+        match rtt {
+            Some(rtt) => r.infra_success(ip, zone, rtt),
+            None => r.infra_answered(ip, zone),
         }
-        if resp.header.truncated {
-            return Some(SessionEnd::NeedsSync);
+        if !encrypted {
+            self.probe_encryption(r, ip, &answered.sent);
         }
-        self.go_on_from(r, place, resp, now)
+        self.give_up_the_rest(r, now);
+        self.answered_by = Some(answered.rung.endpoint);
+        self.go_on_from(r, place, reply, now)
     }
 
-    /// Advances one step; decisions come from the sync path's `advance`.
+    /// Also at the zone's other servers, which the next query may ask.
+    fn probe_encryption(&self, r: &Recursor, answered: IpAddr, request: &Message) {
+        let Some(encryption) = r.opportunistic else {
+            return;
+        };
+        encryption.probe(answered, request);
+        let under_way = self.attempts.iter().map(|attempt| &attempt.rung);
+        for rung in self.left.iter().rev().chain(under_way) {
+            if !rung.is_encrypted() {
+                encryption.probe(rung.endpoint.ip(), request);
+            }
+        }
+    }
+
+    /// Drops the exchanges still under way, noting how long each went unanswered. One over
+    /// encryption may include a handshake, so it is no RTT sample; when it outlasted its patience,
+    /// later queries do not wait on that route.
+    fn give_up_the_rest(&mut self, r: &Recursor, now: Instant) {
+        for attempt in self.attempts.drain(..) {
+            let Rung { endpoint, over, .. } = attempt.rung;
+            let waited = now.saturating_duration_since(attempt.sent_at);
+            match (over, r.opportunistic) {
+                (Over::Encrypted(encryption), Some(routes)) => {
+                    if waited >= r.rung_patience(attempt.rung) {
+                        routes.outlasted(EncryptedRoute {
+                            endpoint,
+                            encryption,
+                        });
+                    }
+                }
+                _ => {
+                    let connecting = attempt.connection.and_then(|connection| connection.rtt());
+                    let asked = waited.saturating_sub(connecting.unwrap_or_default());
+                    r.record_rtt_at_least(endpoint.ip(), asked);
+                }
+            }
+        }
+    }
+
     fn go_on_from(
         &mut self,
         r: &Recursor,
         place: Place<'_>,
-        resp: Message,
+        reply: Message,
         now: Instant,
     ) -> Option<SessionEnd> {
-        let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
-        let outcome = r.advance(&mut self.state, resp, &self.plan, &ctx);
+        let outcome = match self.ds_of.take() {
+            Some(mut cut) => {
+                let mut evidence = reply.answers;
+                evidence.extend(reply.authorities);
+                cut.ds_evidence = Some(evidence);
+                r.descend(&mut self.walk, *cut)
+            }
+            None => r.advance(&mut self.walk, reply, &self.plan),
+        };
         self.follow(r, place, outcome, now)
     }
 
@@ -469,12 +600,19 @@ impl Session {
     ) -> Option<SessionEnd> {
         match outcome {
             StepOutcome::Done(answer) => Some(SessionEnd::Done(answer)),
-            StepOutcome::Continue => self.send_next(r, place, now).err(),
-            StepOutcome::NeedNsAddrs { missing, pending } => {
-                Some(SessionEnd::NeedAddrs { missing, pending })
+            StepOutcome::Continue => self.step(r, place, now),
+            StepOutcome::NeedAddress(mut pending) => {
+                let lookups = std::mem::take(&mut pending.lookups);
+                Some(SessionEnd::NeedAddress(AddressWait::new(
+                    lookups,
+                    After::Descend(pending),
+                )))
             }
-            // The lane has no separate DS query; this rare zone cut goes to the sync path.
-            StepOutcome::NeedDs { .. } => Some(SessionEnd::NeedsSync),
+            StepOutcome::NeedDs(cut) => {
+                self.plan = NextQuery::ds(&cut.zone);
+                self.ds_of = Some(cut);
+                self.ask(r, place, now)
+            }
             StepOutcome::Failed(error) => Some(SessionEnd::Failed(error)),
         }
     }
@@ -483,15 +621,96 @@ impl Session {
         &mut self,
         r: &Recursor,
         place: Place<'_>,
-        parked: Parked,
+        wait: AddressWait,
         now: Instant,
     ) -> Option<SessionEnd> {
-        let mut pending = *parked.pending;
-        pending.addrs.extend(parked.addrs);
-        pending.address_ttl = min_optional_ttl(pending.address_ttl, parked.addr_ttl);
-        pending.unresolved = parked.missing.collect();
-        let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
-        let outcome = r.finish_referral(&mut self.state, &ctx, pending);
-        self.follow(r, place, outcome, now)
+        let AddressWait {
+            lookups,
+            found,
+            ttl,
+            after,
+        } = wait;
+        match after {
+            After::Descend(mut pending) => {
+                pending.lookups = lookups;
+                pending.addrs.extend(found);
+                pending.address_ttl = min_optional_ttl(pending.address_ttl, ttl);
+                let outcome = r.finish_referral(&mut self.walk, *pending);
+                self.follow(r, place, outcome, now)
+            }
+            After::AskAgain(error) if found.is_empty() => Some(SessionEnd::Failed(error)),
+            After::AskAgain(_) => {
+                self.walk.lookups = lookups;
+                self.walk.add_servers(&found);
+                r.deleg_extend(self.walk.zone(), &found, ttl.unwrap_or(0));
+                self.ask(r, place, now)
+            }
+        }
+    }
+
+    /// Where to ask for the keys of the next zone the walk entered, unless they are known, being
+    /// fetched, or not needed to validate the answer.
+    pub(super) fn next_unkeyed(
+        &mut self,
+        r: &Recursor,
+        fetches: &HashMap<Vec<u8>, usize>,
+    ) -> Option<WalkStart> {
+        let Walk {
+            qname,
+            chain,
+            keys_seen,
+            ..
+        } = &mut self.walk;
+        let seen = std::mem::replace(keys_seen, chain.len());
+        if !self.validate || seen == chain.len() || r.is_domain_insecure(qname) {
+            return None;
+        }
+        let mut key = [0; 255];
+        let mut under_way = |zone: &Name| {
+            let key = zone.canonical_key_into(&mut key);
+            key.is_some_and(|key| fetches.contains_key(key))
+        };
+        let (at, step) = keyed_steps(chain)
+            .enumerate()
+            .skip(seen)
+            .find(|(_, step)| r.lacks_keys(step) && !under_way(&step.zone))?;
+        *keys_seen = at + 1;
+        Some(WalkStart::at(step))
+    }
+
+    /// When to call `on_timers` though no socket is ready.
+    pub(super) fn next_wake(&self) -> Option<Instant> {
+        let may_ask = !self.left.is_empty() && self.attempts.len() < MAX_EXCHANGES_PER_QUERY;
+        let ask_next = self.ask_next_at.filter(|_| may_ask);
+        let due = self.attempts.iter().map(|attempt| attempt.due);
+        due.chain(ask_next).min()
+    }
+
+    pub(super) fn sockets(&self) -> usize {
+        let connections = self
+            .attempts
+            .iter()
+            .filter(|attempt| !attempt.is_over_udp());
+        self.udp.iter().flatten().count() + connections.count()
+    }
+
+    /// Gives up its UDP sockets, and with them their ports.
+    pub(super) fn close(&mut self) {
+        self.udp = [None, None];
+    }
+}
+
+/// Which of a session's UDP sockets reaches `server`.
+fn family(server: SocketAddr) -> usize {
+    usize::from(server.is_ipv6())
+}
+
+/// Running out of upstream sockets or file descriptors fails here first. This runs per query, so
+/// only power-of-two counts are logged.
+fn note_no_socket(error: &std::io::Error) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        onetdns_core::warn!(event = "recurse.outgoing_bind_failed", count = count, %error, "Could not open a socket for recursive queries");
     }
 }

@@ -18,7 +18,7 @@ use onetdns_proto::{Edns, Message, Name, RData, RecordType};
 
 use crate::deadline::deadline_after;
 use crate::udp::udp_roundtrip;
-use crate::{io_err, validate_response, ForwardError};
+use crate::{validate_response, ForwardError};
 
 /// The protocol draft suggests refreshing hourly; servers publish the next certificate well before
 /// the current one ends.
@@ -329,15 +329,15 @@ fn tcp_roundtrip(
     deadline: Instant,
 ) -> Result<Vec<u8>, ForwardError> {
     let len = u16::try_from(packet.len()).map_err(|_| ForwardError::BadResponse)?;
-    let mut stream = crate::connect::connect_upstream(dest, deadline).map_err(io_err)?;
+    let mut stream = crate::connect::connect_upstream(dest, deadline)?;
     let mut framed = Vec::with_capacity(2 + packet.len());
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(packet);
-    stream.write_all(&framed).map_err(io_err)?;
+    stream.write_all(&framed)?;
     let mut len = [0u8; 2];
-    stream.read_exact(&mut len).map_err(io_err)?;
+    stream.read_exact(&mut len)?;
     let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
-    stream.read_exact(&mut body).map_err(io_err)?;
+    stream.read_exact(&mut body)?;
     Ok(body)
 }
 

@@ -1,6 +1,5 @@
 //! Records query results to metrics, dnstap, and the query log.
 
-use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::time::SystemTime;
 
@@ -9,7 +8,7 @@ use onetdns_control::{
 };
 use onetdns_core::{ClientInfo, DropReason};
 use onetdns_filter::FilterClient;
-use onetdns_forward::ResponseSource;
+use onetdns_forward::{ResponseSource, SourceLabel};
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::RequestCtx;
 
@@ -205,15 +204,14 @@ impl NativeServer {
         };
         let (log, _) = client.log_stat();
         let mut flags = query_flags(request) | response_flags(resp);
-        let upstream = match &source {
+        let upstream = match source {
             Some(ResponseSource::Cache) => {
                 flags |= flag::CACHE_HIT;
-                Cow::Borrowed("")
+                None
             }
-            Some(ResponseSource::Label(label)) => Cow::Borrowed(&**label),
-            // Formatted only when the query will be logged.
-            Some(source) if log => Cow::Owned(source.to_string()),
-            _ => Cow::Borrowed(""),
+            Some(ResponseSource::Label(label)) => Some(label),
+            Some(ResponseSource::Addr(server)) => log.then(|| SourceLabel::from(server)),
+            None => None,
         };
         self.rec_rc_diag_with(
             recorder,
@@ -226,7 +224,7 @@ impl NativeServer {
             None,
             EventDiag {
                 answers: Answers::Records(&resp.answers),
-                upstream: &upstream,
+                upstream: upstream.as_deref().unwrap_or(""),
                 flags,
                 ..Default::default()
             },

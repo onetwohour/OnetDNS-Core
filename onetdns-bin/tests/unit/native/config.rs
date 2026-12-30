@@ -629,18 +629,6 @@ fn hot_settings_that_break_a_lane_close_that_lane() {
             c.backend = BackendKind::Forward;
             c.dnssec = true;
         }),
-        ("rebind_protection", |c: &mut Config| {
-            c.rebind_protection = true
-        }),
-        ("bogus_nxdomain", |c: &mut Config| {
-            c.bogus_nxdomain = vec!["192.0.2.1/32".parse().unwrap()]
-        }),
-        ("recurse_deny_answers", |c: &mut Config| {
-            c.recurse_deny_answers = vec!["192.0.2.1/32".parse().unwrap()]
-        }),
-        ("recurse_opportunistic_encryption", |c: &mut Config| {
-            c.recurse_opportunistic_encryption = true
-        }),
     ] {
         assert!(
             keys::is_hot(key),
@@ -654,6 +642,20 @@ fn hot_settings_that_break_a_lane_close_that_lane() {
             "{key}를 무중단으로 켜면 리액터 레인이 닫혀야 합니다"
         );
     }
+
+    let kept = Config {
+        backend: BackendKind::Recurse,
+        rebind_protection: true,
+        bogus_nxdomain: vec!["192.0.2.1/32".parse().unwrap()],
+        recurse_deny_answers: vec!["192.0.2.1/32".parse().unwrap()],
+        recurse_opportunistic_encryption: true,
+        ..base
+    };
+    assert_eq!(
+        evaluate_lane_gates(&kept, &facts).reactor,
+        cfg!(unix),
+        "레인이 스스로 지키는 설정이 리액터 레인을 닫았습니다"
+    );
 }
 
 #[test]
@@ -819,9 +821,6 @@ fn the_reactor_lane_closes_only_for_layers_the_backend_adds() {
             (|c: &mut Config| c.harden_below_nxdomain = true) as fn(&mut Config),
         ),
         ("aggressive_nsec", |c: &mut Config| c.aggressive_nsec = true),
-        ("recurse_opportunistic_encryption", |c: &mut Config| {
-            c.recurse_opportunistic_encryption = true
-        }),
     ] {
         let mut cfg = forwarding.clone();
         recursion_only(&mut cfg);

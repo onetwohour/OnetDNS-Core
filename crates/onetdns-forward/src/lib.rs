@@ -1,13 +1,11 @@
 //! Forwarding to upstreams over plain and encrypted transports. Each transport has its own module
 //! (doh, dot, doq, doh3); forwarder picks upstreams and fails over, reactor does the same for many
-//! queries on one thread, and authority and authority_query send the recursive resolver's queries
-//! to authoritative servers.
+//! queries on one thread, and authority asks authoritative servers for the recursive resolver.
 //!
 //! Never pass an upstream's AD bit through: that would vouch to clients for DNSSEC authenticity
 //! this server did not check.
 
 mod authority;
-mod authority_query;
 mod bootstrap;
 mod classify;
 mod connect;
@@ -17,7 +15,6 @@ mod doh;
 mod doh3;
 mod doq;
 mod dot;
-mod flight;
 mod forwarder;
 mod idle;
 pub mod odoh;
@@ -37,11 +34,7 @@ mod trust;
 mod udp;
 mod upstream;
 
-pub use authority::{
-    query_server, query_server_case_merged, query_server_case_sensitive, query_server_over,
-    AuthorityTransport,
-};
-pub use authority_query::{wait_any, AuthorityQuery};
+pub use authority::AuthorityExchange;
 pub use bootstrap::resolve_via_bootstrap;
 pub use connect::{outgoing_bind, set_query_source, trial_query_source, TrialSource};
 pub use forwarder::{Forwarder, Strategy};
@@ -50,8 +43,8 @@ pub use onetdns_tls::TrustStore;
 pub use opportunistic::{encrypted_servers, EncryptedRoute, Encryption, OpportunisticEncryption};
 pub use socks5::Socks5Proxy;
 pub use source::{
-    clear_response_source, note_cache_hit, note_response_source, take_response_source,
-    ResponseSource, SourceLabel,
+    clear_response_source, note_cache_hit, note_response_addr, note_response_source,
+    take_response_source, ResponseSource, SourceLabel,
 };
 pub use stats::{ForwardStats, UpstreamStatReport};
 pub use trust::{clear_revocation_hook, set_key_exchange_policy, set_revocation_hook};
@@ -111,6 +104,17 @@ impl std::fmt::Display for ForwardError {
 }
 
 impl std::error::Error for ForwardError {}
+
+impl From<std::io::Error> for ForwardError {
+    /// `QuotaExceeded` means `onetdns_core::upstream` had no socket to give, so nothing was sent.
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => ForwardError::Timeout,
+            ErrorKind::QuotaExceeded => ForwardError::Busy,
+            _ => ForwardError::Io(error.to_string()),
+        }
+    }
+}
 
 /// A request whose connection failed, or whose server left it unprocessed.
 pub(crate) struct Lost {
@@ -177,15 +181,6 @@ pub(crate) fn age_answer(answer: &mut Message, age: u32) {
         .chain(&mut answer.additionals);
     for record in records.filter(|record| record.rtype != RecordType::OPT) {
         record.ttl = record.ttl.saturating_sub(age);
-    }
-}
-
-/// `QuotaExceeded` means `onetdns_core::upstream` had no socket to give, so nothing was sent.
-pub(crate) fn io_err(e: std::io::Error) -> ForwardError {
-    match e.kind() {
-        ErrorKind::WouldBlock | ErrorKind::TimedOut => ForwardError::Timeout,
-        ErrorKind::QuotaExceeded => ForwardError::Busy,
-        _ => ForwardError::Io(e.to_string()),
     }
 }
 

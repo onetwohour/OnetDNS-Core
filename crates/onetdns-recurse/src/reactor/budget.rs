@@ -21,9 +21,8 @@ struct Entry {
     holders: usize,
 }
 
-/// What one client query's resolutions share, like the sync path's `Budget`: its own walk, the
-/// aliases it follows, and the children finding name server addresses and keys for them. A
-/// budget per session would let the children multiply it, as NXNSAttack does.
+/// Shared by a query's walk, the aliases it follows, and the children that find name server
+/// addresses and keys for them. With one each, they would multiply it, as NXNSAttack does.
 pub(super) struct QueryBudget {
     pub(super) deadline: Instant,
     budgets: Budgets,

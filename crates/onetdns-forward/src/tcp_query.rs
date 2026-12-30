@@ -13,7 +13,7 @@ use onetdns_proto::Message;
 use crate::connect::outgoing_bind;
 use crate::deadline::{deadline_after, kept_try_until};
 use crate::idle::{nonblocking_peer_open, shared_idle_pool, SharedIdle};
-use crate::{io_err, validate_response, ForwardError};
+use crate::{validate_response, ForwardError};
 
 type Stream = onetdns_core::upstream::Socket<TcpStream>;
 
@@ -112,6 +112,11 @@ impl TcpExchange {
         self.conn.until
     }
 
+    /// Zero until the connection opens.
+    pub(crate) fn rtt(&self) -> Duration {
+        self.conn.rtt
+    }
+
     /// Does what the socket allows without waiting. Some once the exchange is over.
     pub(crate) fn advance(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
         loop {
@@ -158,7 +163,7 @@ impl TcpExchange {
             }
             let left = self.wake_by().saturating_duration_since(Instant::now());
             let watched = [(self.stream() as &dyn AsSocket, self.interest())];
-            onetdns_core::poll::any_ready(watched, left).map_err(io_err)?;
+            onetdns_core::poll::any_ready(watched, left)?;
         }
     }
 }
@@ -172,7 +177,7 @@ impl Conn {
         if Instant::now() >= deadline {
             return Err(ForwardError::Timeout);
         }
-        let stream = onetdns_core::upstream::start_connect(upstream, bind).map_err(io_err)?;
+        let stream = onetdns_core::upstream::start_connect(upstream, bind)?;
         Ok(Conn {
             stream,
             kept: false,
@@ -192,7 +197,7 @@ impl Conn {
         if Instant::now() >= deadline {
             return Err(ForwardError::Timeout);
         }
-        self.stream.reconnect(upstream, bind).map_err(io_err)?;
+        self.stream.reconnect(upstream, bind)?;
         self.kept = false;
         self.until = deadline;
         self.step = Step::Connecting(Instant::now());
@@ -229,7 +234,7 @@ impl Conn {
         loop {
             match &mut self.step {
                 Step::Connecting(started) => {
-                    if !onetdns_core::tcp::connect_done(&self.stream).map_err(io_err)? {
+                    if !onetdns_core::tcp::connect_done(&self.stream)? {
                         return Ok(None);
                     }
                     self.rtt = started.elapsed();
@@ -279,7 +284,7 @@ fn attempt(mut io: impl FnMut() -> std::io::Result<usize>) -> Result<Option<usiz
             Ok(n) => return Ok(Some(n)),
             Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(io_err(error)),
+            Err(error) => return Err(ForwardError::from(error)),
         }
     }
 }

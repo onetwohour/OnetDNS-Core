@@ -16,11 +16,11 @@ use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, KeyExchangePolicy, TlsSession,
 };
 
-use crate::authority::{server_table_bytes, AuthorityTransport};
+use crate::authority::server_table_bytes;
 use crate::doq::{self, DoqConn};
 use crate::dot::{self, DotConn};
 use crate::idle::SharedIdle;
-use crate::ForwardError;
+use crate::{with_query_wire, ForwardError};
 
 /// How long an answer over encryption keeps a server on the encrypted path (RFC 9539 default).
 const PERSISTENCE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -79,12 +79,6 @@ impl Encryption {
 pub struct EncryptedRoute {
     pub endpoint: SocketAddr,
     pub encryption: Encryption,
-}
-
-impl EncryptedRoute {
-    pub fn transport(self) -> AuthorityTransport {
-        AuthorityTransport::Encrypted(self.encryption)
-    }
 }
 
 /// What the process remembers about servers is shared by every holder, so it survives a rebuild on
@@ -348,13 +342,11 @@ impl ProbeSlot {
     fn probe(mut self, request: &Message) {
         for _ in Encryption::ALL {
             let (endpoint, encryption) = self.key;
-            let _ = crate::authority::query_server_over(
+            let route = EncryptedRoute {
                 endpoint,
-                request,
-                PROBE_TIMEOUT,
-                AuthorityTransport::Encrypted(encryption),
-                true,
-            );
+                encryption,
+            };
+            let _ = exchange(route, request, PROBE_TIMEOUT);
             let next =
                 memory()
                     .lock_hashed(self.hash)
@@ -484,7 +476,7 @@ impl EncryptedConn {
 fn connect_dot(endpoint: SocketAddr, deadline: Instant) -> Result<Box<DotConn>, ForwardError> {
     let cfg = unauthenticated_config(endpoint, Encryption::Dot);
     let started = Instant::now();
-    let mut tcp = crate::connect::connect_upstream(endpoint, deadline).map_err(crate::io_err)?;
+    let mut tcp = crate::connect::connect_upstream(endpoint, deadline)?;
     let rtt = started.elapsed();
     let tls = client_handshake(&mut tcp, &cfg).map_err(|error| {
         if Instant::now() >= deadline {
@@ -525,30 +517,35 @@ fn connect_doq(
     )))
 }
 
-/// Records the outcome for `route` and the next probe. A kept connection that fails is taken as
-/// closed by the server, which is not a failure, and the query moves to a new one.
+/// Waits out a query over `route` on this thread, and records the outcome for `route` and the next
+/// probe. A kept connection that fails is taken as closed by the server, which is not a failure,
+/// and the query moves to a new one.
 pub(crate) fn exchange(
-    endpoint: SocketAddr,
-    encryption: Encryption,
-    wire: &[u8],
-    wire_id: u16,
+    route: EncryptedRoute,
     request: &Message,
     timeout: Duration,
 ) -> Result<Message, ForwardError> {
+    let EncryptedRoute {
+        endpoint,
+        encryption,
+    } = route;
     let deadline = crate::deadline::deadline_after(timeout);
+    let wire = with_query_wire(request, <[u8]>::to_vec)?;
     match encryption {
         Encryption::Dot => {
-            let result = ask_dot(endpoint, wire, wire_id, request, deadline);
+            let result = ask_dot(endpoint, &wire, request, deadline);
             settle((endpoint, encryption), timeout, result.as_ref().err());
             result
         }
-        Encryption::Doq => DoqExchange::start(endpoint, wire, deadline, timeout)?.run(request),
+        Encryption::Doq => DoqExchange::start(endpoint, &wire, deadline, timeout)?.run(request),
     }
 }
 
-/// `error` None for an answer. A timeout shorter than a probe's says nothing about the server.
+/// `error` None for an answer. A timeout shorter than a probe's says nothing about the server, and
+/// neither does having no socket to ask it with, which leaves the record as it is.
 fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) {
     let outcome = match error {
+        Some(ForwardError::Busy) => return,
         None => Outcome::Answered,
         Some(ForwardError::Timeout) if timeout < PROBE_TIMEOUT => Outcome::CutShort,
         Some(_) => Outcome::Failed,
@@ -581,10 +578,10 @@ fn retrying(key: &PoolKey, error: &ForwardError) {
 fn ask_dot(
     endpoint: SocketAddr,
     wire: &[u8],
-    wire_id: u16,
     request: &Message,
     deadline: Instant,
 ) -> Result<Message, ForwardError> {
+    let id = request.header.id;
     let key = (
         crate::connect::outgoing_bind(endpoint),
         endpoint,
@@ -592,7 +589,7 @@ fn ask_dot(
     );
     if let Some(EncryptedConn::Dot(mut conn)) = take_idle(&key) {
         let first_try = conn.kept_try_until(deadline);
-        match dot::roundtrip(&mut conn, wire, wire_id, request, first_try) {
+        match dot::roundtrip(&mut conn, wire, id, request, first_try) {
             Ok(response) => {
                 put_idle(key, EncryptedConn::Dot(conn));
                 return Ok(response);
@@ -601,7 +598,7 @@ fn ask_dot(
         }
     }
     let mut conn = connect_dot(endpoint, deadline)?;
-    let response = dot::roundtrip(&mut conn, wire, wire_id, request, deadline)?;
+    let response = dot::roundtrip(&mut conn, wire, id, request, deadline)?;
     put_idle(key, EncryptedConn::Dot(conn));
     Ok(response)
 }
@@ -689,7 +686,7 @@ impl DoqExchange {
         at
     }
 
-    /// Does what the socket allows without waiting. Some once the exchange is over; `close` it then.
+    /// Does what the socket allows without waiting. Some once the exchange is over.
     pub(crate) fn advance(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
         loop {
             let error = match self.step(request) {
@@ -726,16 +723,14 @@ impl DoqExchange {
         self.conn.poll_answer(asked, request)
     }
 
-    /// Records the outcome, and keeps the connection when its answer came.
-    pub(crate) fn close(self, result: &Result<Message, ForwardError>) {
-        settle(
-            (self.key.1, Encryption::Doq),
-            self.timeout,
-            result.as_ref().err(),
-        );
-        if result.is_ok() {
-            put_idle(self.key, EncryptedConn::Doq(self.conn));
-        }
+    pub(crate) fn settle(&self, result: &Result<Message, ForwardError>) {
+        let server = (self.key.1, Encryption::Doq);
+        settle(server, self.timeout, result.as_ref().err());
+    }
+
+    /// Only for a connection whose answer was read in full.
+    pub(crate) fn keep(self) {
+        put_idle(self.key, EncryptedConn::Doq(self.conn));
     }
 
     /// Waits out the exchange on this thread.
@@ -746,10 +741,13 @@ impl DoqExchange {
             }
             let left = self.wake_by().saturating_duration_since(Instant::now());
             if let Err(error) = onetdns_core::poll::readable(self.socket(), left) {
-                break Err(crate::io_err(error));
+                break Err(ForwardError::from(error));
             }
         };
-        self.close(&result);
+        self.settle(&result);
+        if result.is_ok() {
+            self.keep();
+        }
         result
     }
 }

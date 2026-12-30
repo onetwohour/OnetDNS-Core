@@ -376,24 +376,32 @@ impl Name {
     /// The derived PartialEq and Hash are case-sensitive, so names collected as hash map keys must
     /// go through this, or one name splits into several. An already lowercase name is borrowed
     /// without touching even the reference count; aggregation then only bumps a counter.
-    ///
-    /// Length octets in an uncompressed wire are 1..=63 and the end is 0, which never overlaps
-    /// ASCII uppercase (65..=90), so lowering the whole wire is safe.
     pub fn to_ascii_lower_name(&self) -> Cow<'_, Name> {
         if !self.wire.iter().any(|byte| byte.is_ascii_uppercase()) {
             return Cow::Borrowed(self);
         }
-        let lowered: Vec<u8> = self.wire.iter().map(|b| b.to_ascii_lowercase()).collect();
-        Cow::Owned(Self {
-            wire: Arc::from(lowered),
-        })
+        Cow::Owned(self.with_case(|_| false))
     }
 
-    /// Ancestor made of the rightmost `n` labels; an `n` above the actual count gives a copy of the
-    /// name.
+    /// The same name with a capital wherever `upper` says so of a letter's place in the wire form.
+    pub fn with_case(&self, upper: impl Fn(usize) -> bool) -> Self {
+        let octets = self.wire.iter().enumerate();
+        // A length octet is at most 63, below every letter.
+        let cased = octets.map(|(at, octet)| match upper(at) {
+            true => octet.to_ascii_uppercase(),
+            false => octet.to_ascii_lowercase(),
+        });
+        Self {
+            wire: cased.collect(),
+        }
+    }
+
+    /// Ancestor made of the rightmost `n` labels; the name itself when it has no more than that.
     pub fn suffix(&self, n: usize) -> Name {
-        let total = self.num_labels();
-        let mut skip = total.saturating_sub(n.min(total));
+        let mut skip = self.num_labels().saturating_sub(n);
+        if skip == 0 {
+            return self.clone();
+        }
         let mut start = 0;
         while skip != 0 {
             start += usize::from(self.wire[start]) + 1;

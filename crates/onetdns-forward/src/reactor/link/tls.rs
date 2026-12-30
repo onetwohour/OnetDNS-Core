@@ -6,13 +6,12 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::Interest;
+use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_http2::{H2Connection, H2Error, H2Response};
 use onetdns_tls::{RecordReader, TlsConnection, TlsSession, TrustStore, MAX_FRAGMENT};
 
@@ -24,7 +23,7 @@ use crate::forwarder::Forwarder;
 use crate::quicdrive::READS_PER_PUMP;
 use crate::trust::{RevocationCheck, TlsCacheScope};
 use crate::upstream::Endpoint;
-use crate::{doh, io_err, ForwardError};
+use crate::{doh, ForwardError};
 
 pub(super) struct TlsConn {
     /// Where the connection goes, and the policy it was made under.
@@ -102,7 +101,7 @@ impl TlsConn {
     ) -> Result<Self, ForwardError> {
         let key: TlsKey = (Endpoint::Direct(server.addr), server.name.into(), scope);
         let app = App::of(server.protocol);
-        let (hangup, hung) = UnixStream::pair().map_err(io_err)?;
+        let (hangup, hung) = UnixStream::pair()?;
         let (outcome, opened) = mpsc::sync_channel(1);
         let (to, forwarder, connect) = (key.clone(), forwarder.clone(), app.connect());
         let (revocation, session) = (RevocationCheck::current(), app.kept_session(&key));
@@ -176,11 +175,11 @@ impl TlsConn {
 
     /// The thread's end of the line while it connects, then the socket: watched for room to write
     /// while sealed records wait, and only then for what arrives.
-    pub(super) fn polled(&self) -> (RawFd, Interest) {
+    pub(super) fn polled(&self) -> (&dyn AsSocket, Interest) {
         match &self.state {
-            State::Connecting { hangup, .. } => (hangup.as_raw_fd(), Interest::Read),
-            State::Up(up) if up.out.is_empty() => (up.stream.as_raw_fd(), Interest::Read),
-            State::Up(up) => (up.stream.as_raw_fd(), Interest::Write),
+            State::Connecting { hangup, .. } => (hangup, Interest::Read),
+            State::Up(up) if up.out.is_empty() => (&*up.stream, Interest::Read),
+            State::Up(up) => (&*up.stream, Interest::Write),
         }
     }
 
@@ -284,7 +283,7 @@ impl TlsConn {
     /// Takes over the connection the thread made.
     fn connected(&mut self, (tcp, tls, rtt): Connected, now: Instant) -> Result<(), ForwardError> {
         let stream = tcp.into_inner();
-        stream.set_nonblocking(true).map_err(io_err)?;
+        stream.set_nonblocking(true)?;
         self.state = State::Up(Box::new(Up {
             stream,
             tls,
@@ -412,7 +411,7 @@ impl Up {
                 Ok(n) => written += n,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break Ok(()),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => break Err(io_err(error)),
+                Err(error) => break Err(ForwardError::from(error)),
             }
         };
         self.out.drain(..written);
@@ -436,7 +435,7 @@ impl Up {
                 Ok(n) => n,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(io_err(error)),
+                Err(error) => return Err(ForwardError::from(error)),
             };
             self.heard = now;
             self.records.feed(&buf[..n]);

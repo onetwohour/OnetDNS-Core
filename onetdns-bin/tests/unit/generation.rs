@@ -2,7 +2,7 @@ use super::testing::{QueryHandler, Running};
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
 
@@ -294,7 +294,7 @@ fn the_management_api_answers_over_http_and_https_together() {
 /// RFC 9539 resolvers ask authoritative servers on DoT and DoQ without checking the
 /// certificate; zones served here must answer there as they do over Do53.
 fn local_zones_answer_opportunistic_dot_and_doq() {
-    use onetdns_forward::{AuthorityTransport, Encryption};
+    use onetdns_forward::{AuthorityExchange, EncryptedRoute, Encryption};
     use onetdns_proto::{Message, Name, RData, RecordType};
 
     let dir = ScratchDir::new();
@@ -331,14 +331,14 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
         RecordType::A,
     );
     for (endpoint, encryption) in [(dot, Encryption::Dot), (doq, Encryption::Doq)] {
-        let response = onetdns_forward::query_server_over(
+        let route = EncryptedRoute {
             endpoint,
-            &query,
-            Duration::from_secs(5),
-            AuthorityTransport::Encrypted(encryption),
-            true,
-        )
-        .unwrap_or_else(|error| panic!("{encryption:?}: {error:?}"));
+            encryption,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let response = AuthorityExchange::encrypted(route, &query, deadline)
+            .and_then(|exchange| exchange.run(&query))
+            .unwrap_or_else(|error| panic!("{encryption:?}: {error:?}"));
         assert!(response.header.authoritative, "{encryption:?}");
         assert_eq!(
             response.answers.first().map(|record| &record.rdata),

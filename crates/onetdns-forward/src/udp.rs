@@ -11,7 +11,7 @@ use onetdns_proto::Message;
 use crate::connect::outgoing_bind;
 use crate::deadline::deadline_after;
 use crate::tcp_query::tcp_exchange;
-use crate::{io_err, validate_response, ForwardError};
+use crate::{validate_response, ForwardError};
 
 thread_local! {
     /// Reused per thread instead of allocated per query.
@@ -44,25 +44,15 @@ pub(crate) fn udp_exchange(
     wire_id: u16,
     request: &Message,
     timeout: Duration,
-    require_exact_question_case: bool,
 ) -> Result<Message, ForwardError> {
     // Opening a socket counts against the timeout; it can take long enough to leave the next
     // upstream no time.
     let deadline = deadline_after(timeout);
-    let mut saw_case_mismatch = false;
-    let answer = udp_roundtrip(upstream, wire, deadline, |bytes| {
+    let resp = udp_roundtrip(upstream, wire, deadline, |bytes| {
         let resp = Message::parse_udp_reply(bytes)?;
         validate_response(request, &resp, Some(wire_id)).ok()?;
-        if require_exact_question_case && resp.questions != request.questions {
-            saw_case_mismatch = true;
-            return None;
-        }
         Some(resp)
-    });
-    let resp = match answer {
-        Err(ForwardError::Timeout) if saw_case_mismatch => return Err(ForwardError::BadResponse),
-        answer => answer?,
-    };
+    })?;
     if !resp.header.truncated {
         return Ok(resp);
     }
@@ -82,14 +72,14 @@ pub(crate) fn udp_roundtrip<T>(
     deadline: Instant,
     mut accept: impl FnMut(&[u8]) -> Option<T>,
 ) -> Result<T, ForwardError> {
-    let socket = query_socket(dest, false).map_err(io_err)?;
-    socket.send_to(packet, dest).map_err(io_err)?;
+    let socket = query_socket(dest, false)?;
+    socket.send_to(packet, dest)?;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(ForwardError::Timeout);
         }
-        socket.set_read_timeout(Some(remaining)).map_err(io_err)?;
+        socket.set_read_timeout(Some(remaining))?;
         let received = UDP_RECV_BUFFER.with(|slot| -> io::Result<Option<T>> {
             let mut buf = slot.borrow_mut();
             let (n, from) = socket.recv_from(&mut buf)?;
@@ -106,7 +96,7 @@ pub(crate) fn udp_roundtrip<T>(
             // A socket timeout can end slightly early; the loop's start ends the exchange once the
             // deadline has passed.
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) => return Err(io_err(e)),
+            Err(e) => return Err(ForwardError::from(e)),
         }
     }
 }

@@ -37,6 +37,8 @@ fn each_answer_path_allocates_as_often_as_pinned() {
         !on_wire(structured.server(), "hit.test"),
         "min_ttl 이 wire 레인을 닫아야 구조화 적중을 잽니다"
     );
+    // The Windows poller keeps its own list of sockets.
+    let recursion = if cfg!(windows) { 38 } else { 35 };
     assert_eq!(
         counts,
         [
@@ -44,7 +46,7 @@ fn each_answer_path_allocates_as_often_as_pinned() {
             ("wire block", 0),
             ("forward miss", 21),
             ("structured hit", 4),
-            ("recursion miss", 43),
+            ("recursion miss", recursion),
         ],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
@@ -62,7 +64,7 @@ fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 33), ("forwarding", 19)],
+        [("recursion", 23), ("forwarding", 19)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }

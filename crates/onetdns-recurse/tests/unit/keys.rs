@@ -1,15 +1,15 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_proto::{Edns, RData, ResponseCode};
 
 use crate::testing::{
-    a_answer, base, dnskey_rec, ecdsa_key, name_key, nsec_rec, rrsig_rec, spawn_cohosted_zones,
-    spawn_server, BOGUS_ANSWERS, COHOSTED_TARGET,
+    a_answer, bare_step, base, dnskey_rec, ecdsa_key, name_key, nsec_rec, rrsig_rec,
+    spawn_cohosted_zones, spawn_server, BOGUS_ANSWERS, COHOSTED_TARGET,
 };
-use crate::walk::WalkStart;
+use crate::RecurseError;
 
 #[test]
 fn validated_key_cache_expires_and_follows_anchor_rotation() {
@@ -335,18 +335,6 @@ fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
         3600,
         RData::Ns(Name::from_str("ns.child.example").unwrap()),
     );
-    let step = |zone: &Name| ZoneStep {
-        zone: zone.clone(),
-        servers: vec![],
-        ns_names: vec![],
-        ds_records: vec![],
-        ds_rrsigs: vec![],
-        ds_nsec_records: vec![],
-        ds_nsec3_records: vec![],
-        ds_denial_rrsigs: vec![],
-        ds: vec![],
-        start_trust: None,
-    };
     for mode in [DenialMode::Nsec, DenialMode::Nsec3(Nsec3Params::default())] {
         let referral = sign_zone_with(
             std::slice::from_ref(&delegation),
@@ -363,7 +351,7 @@ fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
                     anchors: Arc::new(Vec::new()),
                     lifetime: TtlLifetime::new(3600),
                 }),
-                ..step(&parent)
+                ..bare_step(&parent)
             },
             ZoneStep {
                 ds_records,
@@ -372,24 +360,21 @@ fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
                 ds_nsec3_records,
                 ds_denial_rrsigs,
                 ds,
-                ..step(&child)
+                ..bare_step(&child)
             },
         ];
         let recursor = Recursor::new(vec![], Duration::from_secs(1)).with_dnssec_strict(true);
-        assert_eq!(
-            recursor
-                .validated_chain_keys(&chain, Instant::now() + Duration::from_secs(1))
-                .err(),
-            Some(SecurityStatus::Insecure),
+        assert!(
+            matches!(recursor.chain_trust(&chain, &[]), Ok(ZoneTrust::Insecure)),
             "{mode:?}: 위임에 DS 가 없다는 증명을 받아들이지 않았습니다"
         );
     }
 }
 
 #[test]
-/// Unlike a referral, this cut comes without DS evidence; without it the signed child zone
-/// would drop to Insecure unproven and validation would be disabled.
-fn an_answer_zone_cut_fetches_its_ds_when_validating() {
+/// The root delegates `parent.test` without a DS, where the chain of trust ends. The zones have no
+/// keys, so only a permissive validator gives the answer.
+fn the_ds_of_a_cut_below_an_unsigned_delegation_is_not_asked_for() {
     const PORT: u16 = 5414;
     let (root, ds_queries) = spawn_cohosted_zones(
         Ipv4Addr::new(127, 0, 0, 52),
@@ -403,47 +388,30 @@ fn an_answer_zone_cut_fetches_its_ds_when_validating() {
         digest_type: 2,
         digest: vec![1; 32],
     };
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
-        .with_port(PORT)
-        .with_test_loopback()
-        .with_trust_anchors(vec![anchor]);
-    let mut budget = rec.budget();
-    let qname = Name::from_str("o-o.myaddr.l.parent.test").unwrap();
-    let (resp, chain) = rec
-        .iterate_from(
-            &qname,
+    let rec = validating_recursor(root, PORT, anchor).with_dnssec_permissive(true);
+    let resp = rec
+        .resolve(
+            &Name::from_str("o-o.myaddr.l.parent.test").unwrap(),
             RecordType::A,
-            &mut budget,
-            WalkStart::root(vec![root]),
-            true,
         )
         .expect("검증을 켜도 경계를 따라 내려가야 합니다");
     assert!(resp
         .answers
         .iter()
         .any(|record| matches!(&record.rdata, RData::A(ip) if *ip == COHOSTED_TARGET)));
-    assert_eq!(ds_queries.load(std::sync::atomic::Ordering::Relaxed), 1);
-    let child = chain
-        .iter()
-        .find(|step| step.zone.to_ascii_lower() == "l.parent.test")
-        .expect("자식 영역이 체인에 있어야 합니다");
-    assert_eq!(
-        child.ds.iter().map(|ds| ds.key_tag).collect::<Vec<_>>(),
-        vec![4321],
-        "부모에게 받은 DS가 체인에 기록돼야 합니다"
-    );
+    assert_eq!(ds_queries.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 /// Each zone has its own key. The child's NS is answered authoritatively and its DS, signed
 /// with the parent key, only to DS queries. `child_ds_seed` picks the key the DS is made from;
-/// a key other than the child's gives a forged DS. Returns the root address and the root trust
-/// anchor.
+/// a key other than the child's gives a forged DS, and without one the queries for it are refused.
+/// Returns the root address and the root trust anchor.
 #[expect(clippy::too_many_lines)]
 fn spawn_signed_cohosted_zones(
     root_ip: Ipv4Addr,
     zone_ip: Ipv4Addr,
     port: u16,
-    child_ds_seed: u8,
+    child_ds_seed: Option<u8>,
 ) -> (SocketAddr, onetdns_dnssec::Ds) {
     fn name(text: &str) -> Name {
         Name::from_str(text).unwrap()
@@ -460,7 +428,6 @@ fn spawn_signed_cohosted_zones(
     let (root_sk, root_key) = ecdsa_key(71);
     let (parent_sk, parent_key) = ecdsa_key(72);
     let (child_sk, child_key) = ecdsa_key(73);
-    let (_, ds_key) = ecdsa_key(child_ds_seed);
     let anchor = onetdns_dnssec::Ds::from_dnskey(&root_key, &Name::root(), 2).unwrap();
 
     let root_dnskey = vec![dnskey_rec(".", &root_key)];
@@ -504,14 +471,17 @@ fn spawn_signed_cohosted_zones(
         RecordType::NS.0,
         &child_ns,
     );
-    let child_ds = vec![ds_rec("l.parent.test", &ds_key)];
-    let child_ds_sig = rrsig_rec(
-        &parent_sk,
-        &parent_key,
-        "parent.test",
-        RecordType::DS.0,
-        &child_ds,
-    );
+    let child_ds = child_ds_seed.map(|seed| {
+        let ds = vec![ds_rec("l.parent.test", &ecdsa_key(seed).1)];
+        let signature = rrsig_rec(
+            &parent_sk,
+            &parent_key,
+            "parent.test",
+            RecordType::DS.0,
+            &ds,
+        );
+        (ds, signature)
+    });
     let host = vec![Record::new(
         name("host.l.parent.test"),
         3600,
@@ -540,7 +510,13 @@ fn spawn_signed_cohosted_zones(
                     ));
                     (&child_ns, &child_ns_sig)
                 }
-                ("l.parent.test", RecordType::DS) => (&child_ds, &child_ds_sig),
+                ("l.parent.test", RecordType::DS) => match &child_ds {
+                    Some((ds, signature)) => (ds, signature),
+                    None => {
+                        m.header.rcode = ResponseCode::Refused.0;
+                        return m;
+                    }
+                },
                 ("host.l.parent.test", RecordType::A) => (&host, &host_sig),
                 ("l.parent.test", RecordType::A) => (&apex, &apex_sig),
                 _ => return m,
@@ -553,15 +529,15 @@ fn spawn_signed_cohosted_zones(
 }
 
 #[test]
-/// The child key is trusted only through the DS fetched from the parent, and only then does the
-/// answer get AD; without the DS the child zone drops to Insecure and AD is not set.
+/// Unlike a referral, this cut comes without DS evidence. The child key is trusted only through the
+/// DS fetched from the parent; without it the child zone would drop to Insecure unproven.
 fn a_signed_answer_zone_cut_validates_through_the_fetched_ds() {
     const PORT: u16 = 5415;
     let (root, anchor) = spawn_signed_cohosted_zones(
         Ipv4Addr::new(127, 0, 0, 54),
         Ipv4Addr::new(127, 0, 0, 55),
         PORT,
-        73,
+        Some(73),
     );
     let rec = Recursor::new(vec![root], Duration::from_secs(3))
         .with_port(PORT)
@@ -595,7 +571,7 @@ fn a_signed_answer_zone_cut_with_a_mismatched_ds_is_bogus() {
         Ipv4Addr::new(127, 0, 0, 56),
         Ipv4Addr::new(127, 0, 0, 57),
         PORT,
-        74,
+        Some(74),
     );
     let rec = Recursor::new(vec![root], Duration::from_secs(3))
         .with_port(PORT)
@@ -612,6 +588,27 @@ fn a_signed_answer_zone_cut_with_a_mismatched_ds_is_bogus() {
 }
 
 #[test]
+/// A refusal is no proof that the child has no DS, so its answer does not pass as Insecure.
+fn an_answer_zone_cut_whose_ds_is_refused_is_not_followed() {
+    const PORT: u16 = 5460;
+    let (root, anchor) = spawn_signed_cohosted_zones(
+        Ipv4Addr::new(127, 0, 0, 225),
+        Ipv4Addr::new(127, 0, 0, 226),
+        PORT,
+        None,
+    );
+    let rec = validating_recursor(root, PORT, anchor);
+    assert_eq!(
+        rec.resolve(
+            &Name::from_str("host.l.parent.test").unwrap(),
+            RecordType::A
+        )
+        .err(),
+        Some(RecurseError::NoReachableNs)
+    );
+}
+
+#[test]
 /// Asked for the child's apex, the shared server answers from the child at once, so no NS
 /// query reveals the cut. The answer's signer names the child; its DS from the parent and its
 /// DNSKEY then validate the answer. Validating with the parent's keys instead was Bogus.
@@ -624,7 +621,7 @@ fn a_signed_answer_at_a_hidden_child_apex_validates_through_its_ds() {
             Ipv4Addr::new(127, 0, 0, ip.octets()[3] - 1),
             ip,
             port,
-            child_ds_seed,
+            Some(child_ds_seed),
         );
         let rec = Recursor::new(vec![root], Duration::from_secs(3))
             .with_port(port)
@@ -848,40 +845,6 @@ fn a_validated_cached_start_still_rejects_a_mismatched_child_ds() {
     assert!(!resp.header.authentic_data);
 }
 
-#[cfg(unix)]
-#[test]
-fn reactor_lane_validates_the_child_of_a_validated_cached_start() {
-    use crate::reactor::{Completion, Reactor, SubmitOutcome};
-    use onetdns_core::poll::Poller;
-    use std::sync::atomic::Ordering;
-    let ips = ["127.0.0.116", "127.0.0.117", "127.0.0.118"];
-    let (root, anchor, root_queries, _) = spawn_three_level_signed_hierarchy(5432, ips, false);
-    let rec = warmed_recursor(root, 5432, anchor);
-    let root_before = root_queries.load(Ordering::SeqCst);
-
-    let poller = Poller::new().unwrap();
-    let mut lane = Reactor::new(&poller);
-    let qname = Name::from_str("host.sub.test").unwrap();
-    assert!(matches!(
-        lane.submit(&rec, qname, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    match lane.run(&rec).pop() {
-        Some(Completion::Answer(_, msg)) => {
-            assert_eq!(msg.header.rcode, ResponseCode::NoError.0);
-            assert!(msg.header.authentic_data, "레인이 검증한 답은 AD=1");
-        }
-        Some(Completion::Retry(_)) => panic!("레인이 검증하지 않고 동기 경로로 넘겼다"),
-        Some(Completion::Fail(..)) => panic!("해석 자체가 실패했다"),
-        None => panic!("완료 통지가 없다"),
-    }
-    assert_eq!(
-        root_queries.load(Ordering::SeqCst),
-        root_before,
-        "루트부터 다시 걸으면 안 됨"
-    );
-}
-
 /// `test`, signed below a signed root. The `test` server holds the answer for `host.test` until
 /// it is asked for the zone's DNSKEY, a second at most; the flag says whether the keys were
 /// asked before the answer went out.
@@ -1017,38 +980,6 @@ fn a_signed_zone_is_asked_for_its_keys_alongside_the_query() {
         .expect("서명된 영역 해석");
     assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
     assert!(resp.header.authentic_data, "검증된 답은 AD=1");
-    assert!(
-        keys_first.load(Ordering::SeqCst),
-        "답이 나가기 전에 영역 키를 물어야 함"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn reactor_lane_asks_a_signed_zone_for_its_keys_alongside_the_query() {
-    use crate::reactor::{Completion, Reactor, SubmitOutcome};
-    use onetdns_core::poll::Poller;
-    use std::sync::atomic::Ordering;
-    let (root, anchor, keys_first) =
-        spawn_signed_zone_holding_its_answer(5434, ["127.0.0.121", "127.0.0.122"]);
-    let rec = validating_recursor(root, 5434, anchor);
-
-    let poller = Poller::new().unwrap();
-    let mut lane = Reactor::new(&poller);
-    let qname = Name::from_str("host.test").unwrap();
-    assert!(matches!(
-        lane.submit(&rec, qname, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    match lane.run(&rec).pop() {
-        Some(Completion::Answer(_, msg)) => {
-            assert_eq!(msg.header.rcode, ResponseCode::NoError.0);
-            assert!(msg.header.authentic_data, "레인이 검증한 답은 AD=1");
-        }
-        Some(Completion::Retry(_)) => panic!("레인이 검증하지 않고 동기 경로로 넘겼다"),
-        Some(Completion::Fail(..)) => panic!("해석 자체가 실패했다"),
-        None => panic!("완료 통지가 없다"),
-    }
     assert!(
         keys_first.load(Ordering::SeqCst),
         "답이 나가기 전에 영역 키를 물어야 함"

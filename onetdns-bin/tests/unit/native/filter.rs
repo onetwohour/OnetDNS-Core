@@ -176,44 +176,6 @@ fn rpz_ip_blocks_resolved_answer_unless_a_higher_trigger_matched() {
         .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(7, 7, 7, 7))));
 }
 
-#[test]
-fn a_nameserver_rule_yields_to_rules_on_the_query_name_and_answer() {
-    let mut parts = onetdns_filter::EngineParts::default();
-    onetdns_filter::parse_rpz_text(
-        "ns.evil.example.rpz-nsdname CNAME .\n\
-         32.7.2.0.192.rpz-ip CNAME rpz-passthru.\n\
-         ok.example CNAME rpz-passthru.\n",
-        &mut parts,
-    );
-    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
-    let ns = onetdns_recurse::NsContext {
-        names: vec![ApName::from_str("ns.evil.example.").unwrap()],
-        ips: vec![],
-    };
-    let verdict = |asked: &str, ip: &str| {
-        let qname = ApName::from_str(asked).unwrap();
-        let answer = [ApRecord::new(
-            qname.clone(),
-            60,
-            ApRData::A(ip.parse().unwrap()),
-        )];
-        ns_rpz_verdict(&engine, &qname, &ns, &answer)
-    };
-
-    assert!(
-        verdict("www.example.", "192.0.2.7").is_none(),
-        "답 주소 규칙(rpz-ip)이 맞으면 NS 이름 규칙은 물러나야 합니다"
-    );
-    assert!(
-        verdict("ok.example.", "192.0.2.8").is_none(),
-        "질의 이름에 트리거가 있으면 NS 이름 규칙은 물러나야 합니다"
-    );
-    assert!(matches!(
-        verdict("www.example.", "192.0.2.8"),
-        Some(FilterVerdict::Block(BlockResponse::NxDomain))
-    ));
-}
-
 /// Hands up answers as the recursive backend does when `rule` names a name server it met: 192.0.2.81
 /// for passthru.example, 192.0.2.80 for the rest. Names under garden.example come without the rule,
 /// and so do the empty answers to AAAA queries.
@@ -344,6 +306,31 @@ fn a_nameserver_rule_applies_per_client_whoever_filled_the_cache() {
         3,
         "이름마다 한 번만 해석해야 합니다"
     );
+}
+
+#[test]
+/// The rule may be gone by the time the client asks again.
+fn an_answer_under_a_nameserver_rule_lives_no_longer_than_what_the_rule_makes_of_it() {
+    let authority = spawn_parity_authority();
+    for (action, ttl) in [(".", 7), ("garden.example.", 5), ("rpz-passthru.", 60)] {
+        let mut parts = onetdns_filter::EngineParts::default();
+        let zone = format!("32.1.0.0.127.rpz-nsip CNAME {action}");
+        onetdns_filter::parse_rpz_text(&zone, &mut parts);
+        let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+        let backend = NativeBackend::Recurse(Arc::new(Recursion {
+            recursor: Recursor::new(vec![authority], Duration::from_secs(2))
+                .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+            ns_rpz: Some(shared_filter(SnapshotCell::from_pointee(engine))),
+            block_ttl: Arc::new(AtomicU32::new(7)),
+            local_ttl: Arc::new(AtomicU32::new(5)),
+        }));
+        let outcome = backend.resolve_outcome(&q("ok."));
+        let Ok((answer, rule)) = outcome.into_answer() else {
+            panic!("{action}: 답을 받지 못했습니다");
+        };
+        assert_eq!(answer.answers[0].ttl, ttl, "{action}");
+        assert_eq!(rule.is_some(), action != "rpz-passthru.", "{action}");
+    }
 }
 
 #[test]

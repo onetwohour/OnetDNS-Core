@@ -176,7 +176,7 @@ fn main() {
             .collect();
         let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
         time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
-            black_box(engine.rpz_ns_verdict(&asked, black_box(&servers), &[], answer));
+            black_box(engine.rpz_ns_verdict(&asked, black_box(&servers), [], answer));
         });
     }
 

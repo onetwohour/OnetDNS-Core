@@ -3,6 +3,8 @@ use std::net::Ipv4Addr;
 
 use onetdns_proto::{RData, Record};
 
+use crate::testing::asking_order;
+
 impl Recursor {
     /// Stands in for the host's IPv6 route, which decides whether IPv6 name servers are used.
     pub(crate) fn with_test_ipv6_route(mut self, route: bool) -> Self {
@@ -46,18 +48,18 @@ fn default_caches_fill_the_recursion_share_and_no_more() {
 #[test]
 fn ip_family_filter_and_prefer() {
     let v4: SocketAddr = "1.2.3.4:53".parse().unwrap();
-    let v6: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+    let v6: SocketAddr = "[2001:500:2f::f]:53".parse().unwrap();
     let servers = [v4, v6];
     let zone = Name::from_str("example").unwrap();
 
     let r = Recursor::new(vec![], Duration::from_millis(50)).with_ip_family(true, false, None);
-    assert_eq!(r.order_by_infra(&servers, &zone), vec![v4]);
+    assert_eq!(asking_order(&r, &servers, &zone), vec![v4]);
 
     let r = Recursor::new(vec![], Duration::from_millis(50)).with_ip_family(false, true, None);
-    assert_eq!(r.order_by_infra(&servers, &zone), vec![v6]);
+    assert_eq!(asking_order(&r, &servers, &zone), vec![v6]);
 
     let r = Recursor::new(vec![], Duration::from_millis(50)).with_ip_family(true, true, Some(true));
-    assert_eq!(r.order_by_infra(&servers, &zone).first(), Some(&v6));
+    assert_eq!(asking_order(&r, &servers, &zone).first(), Some(&v6));
 }
 
 #[test]
@@ -144,9 +146,12 @@ fn domain_insecure_suffix_match() {
 #[test]
 fn with_dnssec_activates_validation() {
     let plain = Recursor::with_default_roots(Duration::from_secs(1));
-    assert!(!plain.validating(), "기본은 검증 비활성");
+    assert!(!plain.validates(false), "기본은 검증 비활성");
     let secure = Recursor::with_default_roots(Duration::from_secs(1)).with_dnssec();
-    assert!(secure.validating(), "with_dnssec → 루트 앵커로 검증 활성");
+    assert!(
+        secure.validates(false),
+        "with_dnssec → 루트 앵커로 검증 활성"
+    );
     assert_eq!(secure.trust_anchors.load()[0].key_tag, 20326);
 }
 
@@ -236,7 +241,7 @@ fn dnssec_strict_flag_plumbs() {
     let r = Recursor::with_default_roots(Duration::from_secs(1));
     assert!(!r.strict, "기본은 fail-closed 비활성(보수적)");
     let r = r.with_dnssec().with_dnssec_strict(true);
-    assert!(r.strict && r.validating(), "strict + 검증 활성");
+    assert!(r.strict && r.validates(false), "strict + 검증 활성");
 }
 
 #[test]

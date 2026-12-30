@@ -315,7 +315,7 @@ pub(crate) fn exchange_one(
             doh::exchange(endpoint, server_name, path, wire, request, timeout, trust)
         }
         (Transport::Udp, Endpoint::Direct(addr)) => {
-            udp_exchange(*addr, wire, wire_id, request, timeout, false)
+            udp_exchange(*addr, wire, wire_id, request, timeout)
         }
         (Transport::Tcp, Endpoint::Direct(addr)) => {
             tcp_exchange(*addr, wire, wire_id, request, timeout)

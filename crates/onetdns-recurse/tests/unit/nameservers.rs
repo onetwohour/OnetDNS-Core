@@ -1,5 +1,5 @@
 use super::*;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,14 +7,15 @@ use onetdns_proto::Record;
 
 use crate::infra::InfraKey;
 use crate::keys::ZoneTrust;
-use crate::testing::{a_answer, base, name_key, referral, spawn_server};
-use crate::walk::WalkStart;
+use crate::testing::{a_answer, base, name_key, ns_addr_key, referral, spawn_server};
+
+/// The IPv4 addresses kept for the name server `name`.
+fn addrs_cached(rec: &Recursor, name: &Name) -> Option<Vec<IpAddr>> {
+    let kept = rec.ns_addr_cached(name, RecordType::A);
+    kept.map(|(addrs, _)| addrs)
+}
 
 impl Recursor {
-    fn ns_addr_cached(&self, key: &[u8]) -> Option<Vec<IpAddr>> {
-        self.ns_addr_cached_with_ttl(key).map(|(addrs, _)| addrs)
-    }
-
     /// Drops an expired entry on the way out.
     pub(crate) fn deleg_cached(&self, zone: &Name) -> Option<Vec<SocketAddr>> {
         let mut key = [0u8; 255];
@@ -38,23 +39,22 @@ fn ns_addr_cache_reuses_until_expiry() {
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
 
-    let active = name_key("ns1.azure-dns.net.");
-    rec.ns_addr_store(active.clone(), vec![ip], 300);
-    assert_eq!(rec.ns_addr_cached(&active), Some(vec![ip]));
+    let active = Name::from_str("ns1.azure-dns.net.").unwrap();
+    rec.ns_addr_store(&active, RecordType::A, &[ip], 300);
+    assert_eq!(addrs_cached(&rec, &active), Some(vec![ip]));
+    assert!(rec.ns_addr_cached(&active, RecordType::AAAA).is_none());
 
-    {
-        let key = name_key("stale.azure-dns.net.");
-        rec.ns_addr_cache.lock(&key).put(
-            key,
-            NsAddrEntry {
-                addrs: [ip].into(),
-                lifetime: TtlLifetime::expired(),
-            },
-        );
-    }
-    let stale = name_key("stale.azure-dns.net.");
-    assert_eq!(rec.ns_addr_cached(&stale), None);
-    assert!(!rec.ns_addr_cache.lock(&stale).contains_key(&stale));
+    let key = ns_addr_key("stale.azure-dns.net.");
+    rec.ns_addr_cache.lock(&key).put(
+        key.clone(),
+        NsAddrEntry {
+            addrs: [ip].into(),
+            lifetime: TtlLifetime::expired(),
+        },
+    );
+    let stale = Name::from_str("stale.azure-dns.net.").unwrap();
+    assert_eq!(addrs_cached(&rec, &stale), None);
+    assert!(!rec.ns_addr_cache.lock(&key).contains_key(&key));
 }
 
 #[test]
@@ -70,16 +70,10 @@ fn recursive_cache_keys_preserve_raw_name_octets() {
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     let first_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     let second_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
-    rec.ns_addr_store(first.canonical_key(), vec![first_ip], 300);
-    rec.ns_addr_store(second.canonical_key(), vec![second_ip], 300);
-    assert_eq!(
-        rec.ns_addr_cached(&first.canonical_key()),
-        Some(vec![first_ip])
-    );
-    assert_eq!(
-        rec.ns_addr_cached(&second.canonical_key()),
-        Some(vec![second_ip])
-    );
+    rec.ns_addr_store(&first, RecordType::A, &[first_ip], 300);
+    rec.ns_addr_store(&second, RecordType::A, &[second_ip], 300);
+    assert_eq!(addrs_cached(&rec, &first), Some(vec![first_ip]));
+    assert_eq!(addrs_cached(&rec, &second), Some(vec![second_ip]));
 
     rec.deleg_store(&first, &[SocketAddr::new(first_ip, 53)], 300);
     rec.deleg_store(&second, &[SocketAddr::new(second_ip, 53)], 300);
@@ -101,28 +95,46 @@ fn recursive_cache_keys_preserve_raw_name_octets() {
 fn zero_ttl_ns_state_is_not_cached_and_large_entries_are_bounded() {
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     let zone = Name::from_str("example").unwrap();
-    let addresses: Vec<IpAddr> = (0..100)
-        .map(|n| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)))
-        .collect();
+    let addresses: Vec<Ipv4Addr> = (0..100).map(|n| Ipv4Addr::new(9, 9, 9, n)).collect();
     let servers: Vec<SocketAddr> = addresses
         .iter()
-        .map(|address| SocketAddr::new(*address, 53))
+        .map(|address| SocketAddr::new((*address).into(), 53))
         .collect();
 
-    let zero = name_key("ns.zero.example");
-    rec.ns_addr_store(zero.clone(), addresses.clone(), 0);
+    let ns = Name::from_str("ns.example").unwrap();
+    rec.ns_addr_store(&ns, RecordType::A, &[addresses[0].into()], 0);
     rec.deleg_store(&zone, &servers, 0);
-    assert!(rec.ns_addr_cached(&zero).is_none());
+    assert!(addrs_cached(&rec, &ns).is_none());
     assert!(rec.deleg_cached(&zone).is_none());
 
-    let large = name_key("ns.large.example");
-    rec.ns_addr_store(large.clone(), addresses, 300);
+    let mut reply = Message::default();
+    let records = addresses.iter().map(|ip| RData::A(*ip));
+    reply.answers = records
+        .map(|address| Record::new(ns.clone(), 300, address))
+        .collect();
+    let (kept, _) = rec.own_addrs(&reply, &ns, RecordType::A);
+    assert_eq!(kept.len(), MAX_CACHED_NS_ADDRS);
     rec.deleg_store(&zone, &servers, 300);
-    assert_eq!(
-        rec.ns_addr_cached(&large).unwrap().len(),
-        MAX_CACHED_NS_ADDRS
-    );
     assert_eq!(rec.deleg_cached(&zone).unwrap().len(), MAX_CACHED_NS_ADDRS);
+}
+
+#[test]
+/// They are cached by the type asked for.
+fn only_addresses_of_the_type_asked_for_are_taken() {
+    let rec = Recursor::new(vec![], Duration::from_secs(1));
+    let ns = Name::from_str("ns.example").unwrap();
+    let v4 = Ipv4Addr::new(9, 9, 9, 9);
+    let v6: Ipv6Addr = "2620:fe::fe".parse().unwrap();
+    let mut reply = Message::default();
+    reply.answers = [RData::A(v4), RData::Aaaa(v6)]
+        .map(|address| Record::new(ns.clone(), 300, address))
+        .into();
+    for (rtype, address) in [
+        (RecordType::A, IpAddr::V4(v4)),
+        (RecordType::AAAA, IpAddr::V6(v6)),
+    ] {
+        assert_eq!(rec.own_addrs(&reply, &ns, rtype).0, [address]);
+    }
 }
 
 #[test]
@@ -131,9 +143,10 @@ fn recursive_ns_state_never_outlives_authoritative_ttl() {
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     let zone = Name::from_str("example").unwrap();
     let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-    let key = name_key("ns.short.example");
+    let ns = Name::from_str("ns.short.example").unwrap();
+    let key = ns_addr_key("ns.short.example");
 
-    rec.ns_addr_store(key.clone(), vec![address], 1);
+    rec.ns_addr_store(&ns, RecordType::A, &[address], 1);
     rec.deleg_store(&zone, &[SocketAddr::new(address, 53)], 1);
 
     let ns_remaining = rec
@@ -158,7 +171,7 @@ fn recursive_ns_state_never_outlives_authoritative_ttl() {
         "{deleg_remaining:?}"
     );
 
-    rec.ns_addr_store(key.clone(), vec![address], 86_400);
+    rec.ns_addr_store(&ns, RecordType::A, &[address], 86_400);
     rec.deleg_store(&zone, &[SocketAddr::new(address, 53)], 86_400);
     let ns_remaining = rec
         .ns_addr_cache
@@ -186,7 +199,7 @@ fn recursive_ns_state_never_outlives_authoritative_ttl() {
         "{deleg_remaining:?}"
     );
 
-    rec.ns_addr_store(key.clone(), vec![address], u32::MAX);
+    rec.ns_addr_store(&ns, RecordType::A, &[address], u32::MAX);
     let full_dns_ttl = rec
         .ns_addr_cache
         .lock(&key)
@@ -247,8 +260,8 @@ fn delegation_cache_deepest_evict_and_expiry() {
 }
 
 #[test]
-/// A referral or an address answer can carry a thousand addresses under a long name. The caches
-/// keep a part of them and charge each entry what it holds.
+/// A referral can carry a thousand addresses under a long name. The caches keep a part of them and
+/// charge each entry what it holds.
 fn server_caches_charge_what_they_keep() {
     let cap = 64;
     let budget = cap * usize::from(onetdns_forward::UPSTREAM_UDP_PAYLOAD);
@@ -264,7 +277,12 @@ fn server_caches_charge_what_they_keep() {
     let zone = |index: usize| Name::from_str(&format!("z{index}.{label}.{label}.{label}")).unwrap();
     for index in 0..256 {
         rec.deleg_store(&zone(index), &servers, 300);
-        rec.ns_addr_store(zone(index).canonical_key(), addrs.clone(), 300);
+        rec.ns_addr_store(
+            &zone(index),
+            RecordType::A,
+            &addrs[..MAX_CACHED_NS_ADDRS],
+            300,
+        );
     }
     let last = zone(255);
     assert_eq!(
@@ -272,12 +290,7 @@ fn server_caches_charge_what_they_keep() {
         Some(MAX_CACHED_NS_ADDRS),
         "주소가 많은 위임을 잘라서 담지 않았습니다"
     );
-    assert_eq!(
-        rec.ns_addr_cached(&last.canonical_key())
-            .map(|addrs| addrs.len()),
-        Some(MAX_CACHED_NS_ADDRS),
-        "주소가 많은 답을 잘라서 담지 않았습니다"
-    );
+    assert!(addrs_cached(&rec, &last).is_some());
 
     // Each entry holds at least its name and the addresses it keeps.
     let name = zone(0).canonical_key().len();
@@ -301,13 +314,13 @@ fn recursive_state_caches_enforce_exact_lru_capacity() {
     let ip2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
     let rec = Recursor::new(vec![], Duration::from_secs(1)).with_ns_cache_max(2);
 
-    let ns1 = name_key("ns1.test");
-    let ns2 = name_key("ns2.test");
-    rec.ns_addr_store(ns1.clone(), vec![ip1], 300);
-    rec.ns_addr_store(ns2.clone(), vec![ip2], 300);
-    assert_eq!(rec.ns_addr_cached(&ns1), Some(vec![ip1]));
-    rec.ns_addr_store(name_key("ns3.test"), vec![ip1], 300);
-    assert!(rec.ns_addr_cached(&ns2).is_none());
+    let [ns1, ns2, ns3] =
+        ["ns1.test", "ns2.test", "ns3.test"].map(|name| Name::from_str(name).unwrap());
+    rec.ns_addr_store(&ns1, RecordType::A, &[ip1], 300);
+    rec.ns_addr_store(&ns2, RecordType::A, &[ip2], 300);
+    assert_eq!(addrs_cached(&rec, &ns1), Some(vec![ip1]));
+    rec.ns_addr_store(&ns3, RecordType::A, &[ip1], 300);
+    assert!(addrs_cached(&rec, &ns2).is_none());
     assert_eq!(
         rec.ns_addr_cache.each().map(|map| map.len()).sum::<usize>(),
         2
@@ -535,21 +548,64 @@ fn glueless_nameserver_lookup_resolves_the_next_name_when_the_first_is_dead() {
 }
 
 #[test]
-/// A name server's addresses are asked in each family in use, IPv6 only with a route for it.
+/// The names' addresses in one family are asked for before any in the other, IPv6 only with a
+/// route for it.
 fn name_server_addresses_are_asked_in_every_family_in_use() {
     const A: RecordType = RecordType::A;
     const AAAA: RecordType = RecordType::AAAA;
-    let asked = |ip4, ip6, route| {
-        Recursor::new(vec![], Duration::from_secs(1))
-            .with_ip_family(ip4, ip6, None)
-            .with_test_ipv6_route(route)
-            .ns_address_types()
-            .collect::<Vec<_>>()
+    let asked = |ip4, ip6, prefer_ip6, route| {
+        let rec = Recursor::new(vec![], Duration::from_secs(1))
+            .with_ip_family(ip4, ip6, Some(prefer_ip6))
+            .with_test_ipv6_route(route);
+        let names = ["ns1", "ns2"].map(|name| Name::from_str(name).unwrap());
+        let mut lookups = NsLookups::of(names.into());
+        let left = lookups.left(&rec);
+        let asked: Vec<_> = std::iter::from_fn(|| lookups.next(&rec))
+            .map(|(name, rtype)| (name.to_ascii_lower(), rtype))
+            .collect();
+        assert_eq!((left, lookups.left(&rec)), (asked.len(), 0));
+        asked
     };
-    assert_eq!(asked(true, true, true), [A, AAAA]);
-    assert_eq!(asked(true, true, false), [A]);
-    assert_eq!(asked(false, true, true), [AAAA]);
-    assert_eq!(asked(true, false, true), [A]);
+    let of_each = |rtype| ["ns1", "ns2"].map(|name| (name.to_string(), rtype));
+    let both = |first, then| [of_each(first), of_each(then)].concat();
+    assert_eq!(asked(true, true, false, true), both(A, AAAA));
+    assert_eq!(asked(true, true, true, true), both(AAAA, A));
+    assert_eq!(asked(true, true, true, false), of_each(A));
+    assert_eq!(asked(false, true, false, true), of_each(AAAA));
+    assert_eq!(asked(true, false, true, true), of_each(A));
+}
+
+#[test]
+fn a_name_server_with_only_an_ipv6_address_is_found() {
+    const PORT: u16 = 5444;
+    let root = spawn_server("127.0.0.183", PORT, |req| {
+        let q = &req.questions[0];
+        let asked = q.name.to_ascii_lower();
+        let mut m = base(req);
+        if asked.ends_with("target.test") {
+            m.authorities.push(Record::new(
+                Name::from_str("target.test").unwrap(),
+                3600,
+                RData::Ns(Name::from_str("ns.v6host.test").unwrap()),
+            ));
+            return m;
+        }
+        m.header.authoritative = true;
+        if asked == "ns.v6host.test" && q.qtype == RecordType::AAAA {
+            let ip = RData::Aaaa(Ipv6Addr::LOCALHOST);
+            m.answers.push(Record::new(q.name.clone(), 3600, ip));
+        }
+        m
+    });
+    spawn_server("[::1]", PORT, |req| a_answer(req, GLUELESS_TARGET));
+    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+        .with_port(PORT)
+        .with_test_loopback()
+        .with_test_ipv6_route(true);
+    let resp = rec
+        .resolve(&Name::from_str("www.target.test").unwrap(), RecordType::A)
+        .expect("IPv6 주소만 있는 네임서버를 찾지 못했습니다");
+    assert!(has_glueless_target(&resp), "{resp:?}");
 }
 
 #[test]
@@ -593,8 +649,8 @@ fn the_names_of_one_referral_share_one_lookup_depth() {
 
 #[test]
 /// The address only picks a destination and the answer is validated through the chain, so
-/// validating this lookup would only spend time fetching DNSKEYs. The walk here neither fetches
-/// keys ahead nor validates its answer, so a DNSKEY query can only come from the address lookup.
+/// validating this lookup would only spend time fetching DNSKEYs. The name asked for lies in a
+/// domain left unvalidated, so a DNSKEY query can only come from the address lookup.
 fn glueless_nameserver_lookup_does_not_validate() {
     const PORT: u16 = 5419;
     let (root, seen) = spawn_glueless_delegation(
@@ -615,18 +671,10 @@ fn glueless_nameserver_lookup_does_not_validate() {
     let rec = Recursor::new(vec![root], Duration::from_secs(3))
         .with_port(PORT)
         .with_test_loopback()
-        .with_trust_anchors(vec![anchor]);
-    let mut budget = rec.budget();
-    let qname = Name::from_str("host.target.test").unwrap();
-    let (resp, _) = rec
-        .walk(
-            &qname,
-            RecordType::A,
-            &mut budget,
-            WalkStart::root(vec![root]),
-            true,
-            None,
-        )
+        .with_trust_anchors(vec![anchor])
+        .with_domain_insecure(vec![Name::from_str("target.test").unwrap()]);
+    let resp = rec
+        .resolve(&Name::from_str("host.target.test").unwrap(), RecordType::A)
         .expect("주소를 풀어 내려가야 합니다");
     assert!(has_glueless_target(&resp), "{resp:?}");
     assert!(
@@ -638,23 +686,6 @@ fn glueless_nameserver_lookup_does_not_validate() {
         "네임서버 주소를 푸는 해석이 검증하려고 키를 물었습니다: {:?}",
         seen.lock().unwrap()
     );
-}
-
-#[test]
-/// The query may ask no more, which says nothing about the name server or the delegation.
-fn a_lookup_out_of_queries_fails_as_such_and_keeps_the_cached_path() {
-    let server: SocketAddr = "127.0.0.1:9".parse().unwrap();
-    let rec = Recursor::new(vec![server], Duration::from_secs(1)).with_test_loopback();
-    let zone = Name::from_str("zone.test").unwrap();
-    rec.deleg_store(&zone, &[server], 3600);
-    let name = Name::from_str("ns.zone.test").unwrap();
-    let mut budget = rec.budget();
-    budget.queries = 0;
-    assert_eq!(
-        rec.resolve_ns_addrs(&[name], &mut budget).err(),
-        Some(RecurseError::TooManyQueries)
-    );
-    assert!(rec.deleg_cached(&zone).is_some());
 }
 
 #[test]
@@ -732,7 +763,7 @@ fn ns_side_query_caches_only_reachable_answer_chain_addresses() {
         .iter()
         .any(|record| matches!(&record.rdata, RData::A(ip) if *ip == Ipv4Addr::new(1, 2, 3, 4))));
     assert_eq!(
-        rec.ns_addr_cached(&name_key("ns.example")),
+        addrs_cached(&rec, &Name::from_str("ns.example").unwrap()),
         Some(vec![IpAddr::V4(auth_ip)])
     );
     assert_eq!(

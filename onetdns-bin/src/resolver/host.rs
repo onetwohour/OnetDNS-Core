@@ -112,18 +112,15 @@ fn configured_backend(cfg: &Config) -> Result<Arc<dyn native::Resolver>, String>
 }
 
 fn recursive_backend(cfg: &Config) -> Arc<dyn native::Resolver> {
-    Arc::new(native::NativeBackend::Recurse {
-        recursor: Arc::new(
-            new_recursor(
-                recursor_roots(cfg),
-                Duration::from_secs(cfg.query_timeout_secs),
-            )
+    let timeout = Duration::from_secs(cfg.query_timeout_secs);
+    let recursion = native::Recursion {
+        recursor: new_recursor(recursor_roots(cfg), timeout)
             .with_recursive_cache_ttl_max(cfg.max_ttl),
-        ),
         ns_rpz: None,
         block_ttl: Arc::default(),
         local_ttl: Arc::default(),
-    })
+    };
+    Arc::new(native::NativeBackend::Recurse(Arc::new(recursion)))
 }
 
 /// How long addresses of one family wait for the other's: RFC 8305's Resolution Delay. Waiting the

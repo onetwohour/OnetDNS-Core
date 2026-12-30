@@ -1,47 +1,49 @@
 use super::*;
 use std::net::Ipv4Addr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use onetdns_proto::{RData, Record, ResponseCode};
+use onetdns_proto::{RData, Record};
 
-use crate::testing::{a_answer, base, spawn_server, spawn_tcp_server};
+use crate::testing::{a_answer, asking_order, base, referral, spawn_server, spawn_tcp_server};
 
-#[test]
-fn recursion_policy_rejection_is_not_reported_as_transport_failure() {
-    let recursor = Recursor::new(vec![], Duration::from_millis(10));
-    let blocked: SocketAddr = "127.0.0.1:53".parse().unwrap();
-    let zone = Name::root();
-    let query = make_query(&Name::from_str("example").unwrap(), RecordType::A, false);
+fn ask(recursor: &Recursor, name: &str) -> Result<Message, RecurseError> {
+    recursor.resolve(&Name::from_str(name).unwrap(), RecordType::A)
+}
 
-    assert!(matches!(
-        recursor.query_any(&[blocked], &query, &zone, recursor.query_deadline()),
-        Err(RecurseError::NoReachableNs)
-    ));
+fn address(answer: &Message) -> Ipv4Addr {
+    match answer.answers[0].rdata {
+        RData::A(ip) => ip,
+        _ => panic!("주소가 없는 답입니다: {answer:?}"),
+    }
 }
 
 #[test]
-fn authority_exchange_obeys_the_shared_resolution_deadline() {
-    let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = blackhole.local_addr().unwrap();
-    let recursor = Recursor::new(vec![], Duration::from_secs(2))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let zone = Name::root();
-    let query = make_query(&Name::from_str("example").unwrap(), RecordType::A, false);
-    let started = Instant::now();
-
-    assert!(matches!(
-        recursor.query_any(
-            &[server],
-            &query,
-            &zone,
-            Instant::now() + Duration::from_millis(80)
-        ),
-        Err(RecurseError::NoResponse)
-    ));
-    assert!(
-        started.elapsed() < Duration::from_millis(750),
-        "전체 해석 마감시각이 서버별 2초 timeout보다 우선해야 함"
+fn a_server_refused_by_policy_is_never_asked() {
+    let internal = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    internal.set_nonblocking(true).unwrap();
+    let root = internal.local_addr().unwrap();
+    let recursor = Recursor::new(vec![root], Duration::from_secs(1));
+    assert_eq!(
+        ask(&recursor, "example").err(),
+        Some(RecurseError::NoReachableNs),
+        "정책으로 막은 서버를 답하지 않은 서버로 알렸습니다"
     );
+    assert!(internal.recv_from(&mut [0; 512]).is_err());
+}
+
+#[test]
+fn a_silent_server_is_not_waited_on_past_the_time_of_the_query() {
+    let silent = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let root = silent.local_addr().unwrap();
+    let recursor = Recursor::new(vec![root], MIN_SERVER_TIMEOUT / 4).with_test_loopback();
+    let started = Instant::now();
+    assert_eq!(
+        ask(&recursor, "example").err(),
+        Some(RecurseError::NoResponse)
+    );
+    assert!(started.elapsed() < MIN_SERVER_TIMEOUT);
 }
 
 #[test]
@@ -66,19 +68,7 @@ fn caps_for_id_randomizes_but_preserves_name() {
 
 #[test]
 fn lowercase_outgoing_normalizes_name() {
-    let n = lowercase_name(&Name::from_str("WwW.Example.COM").unwrap());
-    assert_eq!(n.to_ascii_lower(), "www.example.com");
-    assert!(
-        n.labels()
-            .eq([b"www".as_slice(), b"example".as_slice(), b"com".as_slice()]),
-        "라벨 바이트가 실제 소문자"
-    );
-
-    let mut query = make_query(
-        &Name::from_str("WwW.Example.COM").unwrap(),
-        RecordType::A,
-        true,
-    );
+    let mut query = make_query(&Name::from_str("WwW.Example.COM").unwrap(), RecordType::A);
     Recursor::with_default_roots(Duration::from_secs(1))
         .with_caps_for_id(false)
         .with_lowercase_outgoing(true)
@@ -89,141 +79,91 @@ fn lowercase_outgoing_normalizes_name() {
             b"example".as_slice(),
             b"com".as_slice()
         ]),
-        "리액터 레인도 쓰는 공통 경로가 설정을 따라야 한다"
+        "소문자로 묻는 설정을 따르지 않았습니다"
     );
 }
 
 #[test]
-fn caps_for_id_rejects_wire_question_case_mismatch_end_to_end() {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = socket.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        let Ok((size, peer)) = socket.recv_from(&mut buf) else {
-            return;
-        };
-        let Ok(request) = Message::parse(&buf[..size]) else {
-            return;
-        };
-        let mut response = base(&request);
-        let original_name = request.questions[0].name.clone();
-        let mut labels: Vec<Vec<u8>> = original_name.labels().map(<[u8]>::to_vec).collect();
-        'outer: for label in &mut labels {
-            for byte in label {
-                if byte.is_ascii_alphabetic() {
-                    *byte = if byte.is_ascii_lowercase() {
-                        byte.to_ascii_uppercase()
-                    } else {
-                        byte.to_ascii_lowercase()
-                    };
-                    break 'outer;
-                }
-            }
-        }
-        response.questions[0].name = Name::from_labels(labels).unwrap();
-        response.answers.push(Record::new(
-            original_name,
-            60,
-            RData::A(Ipv4Addr::new(192, 0, 2, 80)),
-        ));
-        let _ = socket.send_to(&response.try_encode().unwrap(), peer);
+/// The forged reply over UDP has all right but the case of one letter.
+fn a_reply_that_does_not_echo_the_case_is_asked_for_over_tcp() {
+    const FORGED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 66);
+    const REAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
+    let server = spawn_server("127.0.0.224", 5459, |req| {
+        let mut forged = a_answer(req, FORGED);
+        let mut label = req.questions[0].name.labels().next().unwrap().to_vec();
+        label[0] ^= 0x20;
+        forged.questions[0].name = Name::from_labels(vec![label]).unwrap();
+        forged
     });
-
-    let recursor = Recursor::new(vec![], Duration::from_millis(500))
-        .with_caps_for_id(true)
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let zone = Name::root();
-    let request = Message::query(
-        7,
-        Name::from_str("manyletters.example").unwrap(),
-        RecordType::A,
-    );
-    assert!(matches!(
-        recursor.query_any(&[server], &request, &zone, recursor.query_deadline()),
-        Err(RecurseError::NoResponse)
-    ));
-}
-
-/// What real authorities do with large answers: without a TCP retry the delegation cannot be
-/// followed.
-fn spawn_truncating_server(
-    bind_ip: &str,
-    port: u16,
-    respond: impl Fn(&Message) -> Message + Send + Sync + 'static,
-) -> SocketAddr {
-    let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
-
-    let udp = onetdns_core::udp::bind(addr).unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = udp.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let mut m = base(&req);
-            m.header.truncated = true;
-            if let Ok(wire) = m.try_encode() {
-                let _ = udp.send_to(&wire, from);
-            }
-        }
-    });
-
-    spawn_tcp_server(addr, respond)
+    spawn_tcp_server(server, |req| a_answer(req, REAL));
+    for (caps_for_id, expected) in [(true, REAL), (false, FORGED)] {
+        let recursor = Recursor::new(vec![server], Duration::from_secs(2))
+            .with_test_loopback()
+            .with_caps_for_id(caps_for_id);
+        let answer = ask(&recursor, "example").expect("해석 성공");
+        assert_eq!(address(&answer), expected, "0x20 {caps_for_id}");
+    }
 }
 
 #[test]
-/// An answer that does not fit one UDP datagram arrives truncated; without a TCP retry the
-/// delegation cannot be followed. The retry lives in the exchange layer below; this checks it
-/// through the recursive path. The UDP side is left empty on purpose, so only a TCP retry
-/// passes.
-fn a_truncated_referral_is_refetched_over_tcp() {
+/// Without it a delegation too large for a datagram could not be followed.
+fn a_reply_cut_short_is_asked_for_over_tcp() {
     const PORT: u16 = 5405;
+    const REAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 36);
+    let of_root = |req: &Message| referral(req, "big", "ns.big", Ipv4Addr::new(127, 0, 0, 37));
+    let truncated = |mut m: Message| {
+        m.header.truncated = true;
+        m.try_encode().unwrap()
+    };
+    let cuts: [(u8, &str, fn(Message) -> Vec<u8>); 3] = [
+        (36, "TC 와 온전한 답", truncated),
+        (38, "TC 와 빈 답", |m| {
+            let mut empty = base(&m);
+            empty.header.truncated = true;
+            empty.try_encode().unwrap()
+        }),
+        (39, "TC 없이 잘린 답", |m| {
+            let whole = m.try_encode().unwrap();
+            whole[..whole.len() - 3].to_vec()
+        }),
+    ];
+    spawn_server("127.0.0.37", PORT, |req| a_answer(req, REAL));
+    for (last, how, cut) in cuts {
+        let udp = onetdns_core::udp::bind(([127, 0, 0, last], PORT)).unwrap();
+        let root = spawn_tcp_server(udp.local_addr().unwrap(), of_root);
+        std::thread::spawn(move || {
+            let mut buf = [0; 1500];
+            while let Ok((n, from)) = udp.recv_from(&mut buf) {
+                let req = Message::parse(&buf[..n]).unwrap();
+                udp.send_to(&cut(of_root(&req)), from).unwrap();
+            }
+        });
+        let recursor = Recursor::new(vec![root], Duration::from_secs(2))
+            .with_port(PORT)
+            .with_test_loopback();
+        let answer = ask(&recursor, "host.big");
+        assert_eq!(answer.as_ref().map(address), Ok(REAL), "{how}");
+    }
+}
 
-    spawn_truncating_server("127.0.0.36", PORT, move |req| {
-        let q = req.questions.first().unwrap().clone();
+#[test]
+/// The truncated reply gives a round-trip time but no answer, so it clears no failure.
+fn a_server_that_truncates_and_refuses_tcp_is_taken_out_of_rotation() {
+    let server = spawn_server("127.0.0.1", 0, |req| {
         let mut m = base(req);
-        m.authorities.push(Record::new(
-            Name::from_str("big").unwrap(),
-            3600,
-            RData::Ns(Name::from_str("ns.big").unwrap()),
-        ));
-        m.additionals.push(Record::new(
-            Name::from_str("ns.big").unwrap(),
-            3600,
-            RData::A(Ipv4Addr::new(127, 0, 0, 37)),
-        ));
-        let _ = q;
+        m.header.truncated = true;
         m
     });
-
-    spawn_server("127.0.0.37", PORT, move |req| {
-        let q = req.questions.first().unwrap().clone();
-        let mut m = base(req);
-        m.header.authoritative = true;
-        if q.name.to_ascii_lower() == "host.big" && q.qtype == RecordType::A {
-            m.answers.push(Record::new(
-                Name::from_str("host.big").unwrap(),
-                3600,
-                RData::A(Ipv4Addr::new(10, 0, 0, 36)),
-            ));
-        }
-        m
-    });
-
-    let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 36)), PORT);
-    let rec = Recursor::new(vec![root_server], Duration::from_secs(3))
-        .with_port(PORT)
-        .with_test_loopback();
-    let resp = rec
-        .resolve(&Name::from_str("host.big").unwrap(), RecordType::A)
-        .expect("절단된 위임을 TCP로 다시 받아 따라갈 수 있어야 합니다");
-    assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
-    assert!(
-        resp.answers.iter().any(
-            |record| matches!(&record.rdata, RData::A(ip) if *ip == Ipv4Addr::new(10, 0, 0, 36))
-        ),
-        "최종 답을 얻지 못했습니다"
-    );
+    let recursor = Recursor::new(vec![server], Duration::from_millis(500)).with_test_loopback();
+    for _ in 0..3 {
+        assert_eq!(
+            ask(&recursor, "example").err(),
+            Some(RecurseError::NoResponse)
+        );
+    }
+    assert!(recursor.srtt(server.ip()).is_some());
+    let asked = asking_order(&recursor, &[server], &Name::root());
+    assert!(asked.is_empty(), "TCP 로 답하지 않는 서버를 계속 묻습니다");
 }
 
 #[test]
@@ -299,20 +239,13 @@ fn a_query_waits_on_at_most_two_exchanges_at_once() {
         }
     });
 
-    let timeout = Duration::from_secs(4);
-    let rec = Recursor::new(vec![], timeout).with_test_loopback();
-    let zone = Name::from_str("cap.test").unwrap();
-    let query = make_query(
-        &Name::from_str("host.cap.test").unwrap(),
-        RecordType::A,
-        false,
-    );
-    let started = Instant::now();
-    assert!(rec
-        .query_any(&[first, second, third], &query, &zone, rec.query_deadline())
-        .is_err());
-
+    // Each server gets longer than the first two take to be asked.
+    let timeout = Duration::from_secs(3);
     let per_server = timeout / 3;
+    let rec = Recursor::new(vec![first, second, third], timeout).with_test_loopback();
+    let started = Instant::now();
+    assert!(ask(&rec, "host").is_err());
+
     let asked = asked_third
         .lock()
         .unwrap()
@@ -333,8 +266,8 @@ fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
     const FORGED: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 88);
     const REAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 88);
 
-    let switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let silent = onetdns_core::udp::bind(([127, 0, 0, 88], 5422)).unwrap();
+    let switch = Arc::new(AtomicBool::new(false));
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 88], PORT)).unwrap();
     let first = silent.local_addr().unwrap();
     let flip = switch.clone();
     std::thread::spawn(move || {
@@ -343,31 +276,17 @@ fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
             flip.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
-    let answer = |req: &Message, ip: Ipv4Addr| {
-        let mut m = base(req);
-        m.header.authoritative = true;
-        let q = req.questions.first().unwrap().clone();
-        m.answers.push(Record::new(q.name, 300, RData::A(ip)));
-        m
-    };
-    let second = spawn_server("127.0.0.89", PORT, move |req| answer(req, FORGED));
-    spawn_tcp_server(second, move |req| answer(req, REAL));
+    let second = spawn_server("127.0.0.89", PORT, |req| a_answer(req, FORGED));
+    spawn_tcp_server(second, |req| a_answer(req, REAL));
 
-    let rec = Recursor::new(vec![], Duration::from_secs(3))
+    let rec = Recursor::new(vec![first, second], Duration::from_secs(3))
         .with_test_loopback()
         .with_authority_tcp(switch);
-    let zone = Name::from_str("switch.test").unwrap();
-    let query = make_query(
-        &Name::from_str("host.switch.test").unwrap(),
-        RecordType::A,
-        false,
-    );
-    let resp = rec
-        .query_any(&[first, second], &query, &zone, rec.query_deadline())
-        .expect("둘째 서버의 답을 받아야 합니다");
-    assert!(
-        matches!(resp.answers.first().map(|r| &r.rdata), Some(RData::A(ip)) if *ip == REAL),
-        "판정이 켜진 뒤에도 UDP로 물어 가로챈 답을 받았습니다: {resp:?}"
+    let resp = ask(&rec, "host").expect("둘째 서버의 답을 받아야 합니다");
+    assert_eq!(
+        address(&resp),
+        REAL,
+        "판정이 켜진 뒤에도 UDP로 물어 가로챈 답을 받았습니다"
     );
 }
 
@@ -379,43 +298,22 @@ fn a_slow_server_is_raced_by_the_next_one() {
     const PORT: u16 = 5420;
     /// Must be shorter than the per-server timeout.
     const SLOW_DELAY: Duration = Duration::from_millis(1500);
-    let answer = |ip: Ipv4Addr| {
-        move |req: &Message| {
-            let mut m = base(req);
-            m.header.authoritative = true;
-            let q = req.questions.first().unwrap().clone();
-            m.answers.push(Record::new(q.name, 60, RData::A(ip)));
-            m
-        }
-    };
     let slow_ip = Ipv4Addr::new(127, 0, 0, 78);
     let fast_ip = Ipv4Addr::new(127, 0, 0, 79);
-    let slow = spawn_server(&slow_ip.to_string(), PORT, {
-        let respond = answer(slow_ip);
-        move |req: &Message| {
-            std::thread::sleep(SLOW_DELAY);
-            respond(req)
-        }
+    let slow = spawn_server(&slow_ip.to_string(), PORT, move |req| {
+        std::thread::sleep(SLOW_DELAY);
+        a_answer(req, slow_ip)
     });
-    let fast = spawn_server(&fast_ip.to_string(), PORT, answer(fast_ip));
+    let fast = spawn_server(&fast_ip.to_string(), PORT, move |req| {
+        a_answer(req, fast_ip)
+    });
 
-    let rec = Recursor::new(vec![], Duration::from_secs(4)).with_test_loopback();
-    let zone = Name::from_str("race.test").unwrap();
-    let query = make_query(
-        &Name::from_str("host.race.test").unwrap(),
-        RecordType::A,
-        false,
-    );
+    let rec = Recursor::new(vec![slow, fast], Duration::from_secs(4)).with_test_loopback();
     let started = Instant::now();
-    let resp = rec
-        .query_any(&[slow, fast], &query, &zone, rec.query_deadline())
-        .expect("둘째 서버의 답을 받아야 합니다");
+    let resp = ask(&rec, "host").expect("둘째 서버의 답을 받아야 합니다");
     let elapsed = started.elapsed();
 
-    assert!(
-        matches!(resp.answers.first().map(|r| &r.rdata), Some(RData::A(ip)) if *ip == fast_ip),
-        "{resp:?}"
-    );
+    assert_eq!(address(&resp), fast_ip);
     assert!(
         elapsed >= UNKNOWN_SERVER_PATIENCE && elapsed < SLOW_DELAY,
         "둘째 서버에 물은 시점이 기대와 다릅니다: {elapsed:?}"
@@ -425,15 +323,19 @@ fn a_slow_server_is_raced_by_the_next_one() {
             .is_some_and(|ms| u128::from(ms) >= UNKNOWN_SERVER_PATIENCE.as_millis()),
         "답을 기다리다 만 서버의 왕복 시간이 기록되지 않았습니다"
     );
-    assert_eq!(rec.order_by_infra(&[slow, fast], &zone), vec![fast, slow]);
+    assert_eq!(
+        asking_order(&rec, &[slow, fast], &Name::root()),
+        vec![fast, slow]
+    );
 }
 
 mod opportunistic_encryption {
     use super::*;
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use onetdns_forward::OpportunisticEncryption;
+    use onetdns_proto::ResponseCode;
     use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig};
 
     const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
@@ -460,62 +362,103 @@ mod opportunistic_encryption {
         (addr, asked)
     }
 
-    /// Counts the queries it receives; while `silent` is set it keeps connections but
-    /// answers nothing. The certificate names nothing the client knows.
-    fn dot_server(ip: Ipv4Addr, silent: Arc<AtomicBool>) -> (u16, Arc<AtomicUsize>) {
-        let ck = rcgen::generate_simple_self_signed(vec!["unrelated.test".to_string()]).unwrap();
-        let (sign_scheme, sign) = signer_from_pkcs8_der(&ck.key_pair.serialize_der()).unwrap();
-        let cfg = Arc::new(ServerConfig {
-            cert_chain: vec![ck.cert.der().to_vec()],
-            sign_scheme,
-            sign,
-            alpn: vec![b"dot".to_vec()],
-            client_ca: None,
-            resumption: None,
-            key_exchange: Default::default(),
-        });
-        let listener = TcpListener::bind((ip, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let asked = Arc::new(AtomicUsize::new(0));
-        let counted = asked.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let (cfg, silent, counted) = (cfg.clone(), silent.clone(), counted.clone());
-                std::thread::spawn(move || {
-                    let Ok(mut tls) = server_handshake(&mut stream, &cfg) else {
-                        return;
-                    };
-                    let mut buf = Vec::new();
-                    loop {
-                        let framed_len = |buf: &[u8]| {
-                            (buf.len() >= 2)
-                                .then(|| 2 + usize::from(u16::from_be_bytes([buf[0], buf[1]])))
-                        };
-                        while framed_len(&buf).is_none_or(|len| buf.len() < len) {
-                            match tls.read_app(&mut stream) {
-                                Ok(chunk) if !chunk.is_empty() => buf.extend_from_slice(&chunk),
-                                _ => return,
-                            }
-                        }
-                        let len = framed_len(&buf).unwrap();
-                        let req = Message::parse(&buf[2..len]).unwrap();
-                        buf.drain(..len);
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        if silent.load(Ordering::SeqCst) {
-                            continue;
-                        }
-                        let out = answer(&req).try_encode().unwrap();
-                        let mut framed = (out.len() as u16).to_be_bytes().to_vec();
-                        framed.extend_from_slice(&out);
-                        if tls.write_app(&mut stream, &framed).is_err() {
-                            return;
-                        }
+    /// What a DoT server does with a query.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Answer,
+        Refuse,
+        /// The connection stays open.
+        Silence,
+        HangUp,
+    }
+
+    struct DotServer {
+        port: u16,
+        reply: Arc<Mutex<Reply>>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl DotServer {
+        /// It answers every query. Its certificate names nothing the client knows.
+        fn start(ip: Ipv4Addr) -> Self {
+            let ck =
+                rcgen::generate_simple_self_signed(vec!["unrelated.test".to_string()]).unwrap();
+            let (sign_scheme, sign) = signer_from_pkcs8_der(&ck.key_pair.serialize_der()).unwrap();
+            let cfg = Arc::new(ServerConfig {
+                cert_chain: vec![ck.cert.der().to_vec()],
+                sign_scheme,
+                sign,
+                alpn: vec![b"dot".to_vec()],
+                client_ca: None,
+                resumption: None,
+                key_exchange: Default::default(),
+            });
+            let listener = TcpListener::bind((ip, 0)).unwrap();
+            let server = Self {
+                port: listener.local_addr().unwrap().port(),
+                reply: Arc::new(Mutex::new(Reply::Answer)),
+                asked: Arc::new(AtomicUsize::new(0)),
+            };
+            let (reply, asked) = (server.reply.clone(), server.asked.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (cfg, reply, asked) = (cfg.clone(), reply.clone(), asked.clone());
+                    std::thread::spawn(move || Self::serve(stream, &cfg, &reply, &asked));
+                }
+            });
+            server
+        }
+
+        fn serve(
+            mut stream: TcpStream,
+            cfg: &ServerConfig,
+            reply: &Mutex<Reply>,
+            asked: &AtomicUsize,
+        ) {
+            let Ok(mut tls) = server_handshake(&mut stream, cfg) else {
+                return;
+            };
+            let mut buf = Vec::new();
+            loop {
+                let framed_len = |buf: &[u8]| {
+                    (buf.len() >= 2).then(|| 2 + usize::from(u16::from_be_bytes([buf[0], buf[1]])))
+                };
+                while framed_len(&buf).is_none_or(|len| buf.len() < len) {
+                    match tls.read_app(&mut stream) {
+                        Ok(chunk) if !chunk.is_empty() => buf.extend_from_slice(&chunk),
+                        _ => return,
                     }
-                });
+                }
+                let len = framed_len(&buf).unwrap();
+                let req = Message::parse(&buf[2..len]).unwrap();
+                buf.drain(..len);
+                asked.fetch_add(1, Ordering::SeqCst);
+                let out = match *reply.lock().unwrap() {
+                    Reply::Answer => answer(&req),
+                    Reply::Refuse => {
+                        let mut refusal = base(&req);
+                        refusal.header.rcode = ResponseCode::Refused.0;
+                        refusal
+                    }
+                    Reply::Silence => continue,
+                    Reply::HangUp => return,
+                };
+                let out = out.try_encode().unwrap();
+                let mut framed = (out.len() as u16).to_be_bytes().to_vec();
+                framed.extend_from_slice(&out);
+                if tls.write_app(&mut stream, &framed).is_err() {
+                    return;
+                }
             }
-        });
-        (port, asked)
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        fn switch_to(&self, reply: Reply) {
+            *self.reply.lock().unwrap() = reply;
+        }
     }
 
     fn closed_udp_port(ip: Ipv4Addr) -> u16 {
@@ -541,46 +484,77 @@ mod opportunistic_encryption {
         done()
     }
 
-    fn ask(rec: &Recursor, servers: &[SocketAddr]) -> Result<Message, RecurseError> {
-        let zone = Name::from_str("adot.test").unwrap();
-        let query = make_query(
-            &Name::from_str("host.adot.test").unwrap(),
-            RecordType::A,
-            false,
-        );
-        rec.query_any(servers, &query, &zone, rec.query_deadline())
-    }
-
-    fn recursor(encryption: OpportunisticEncryption) -> Recursor {
-        Recursor::new(vec![], Duration::from_secs(4))
+    fn recursor(servers: Vec<SocketAddr>, encryption: OpportunisticEncryption) -> Recursor {
+        Recursor::new(servers, Duration::from_secs(4))
             .with_test_loopback()
             .with_opportunistic_encryption(Some(encryption))
     }
 
-    #[test]
-    /// The first answer comes in plaintext and starts a probe, which moves on to DoT since DoQ
-    /// is closed; once DoT answers, the server is asked over it only.
-    fn a_server_offering_dot_is_asked_over_it_after_a_probe() {
-        let ip = Ipv4Addr::new(127, 0, 0, 150);
-        let (server, plain_asked) = plain_server(ip);
-        let (dot_port, dot_asked) = dot_server(ip, Arc::new(AtomicBool::new(false)));
-        let encryption = OpportunisticEncryption::with_ports(dot_port, closed_udp_port(ip));
-        let rec = recursor(encryption);
-
-        ask(&rec, &[server]).unwrap();
-        assert_eq!(plain_asked.load(Ordering::SeqCst), 1);
+    /// The first answer comes in plaintext and starts a probe, which moves on to DoT since DoQ is
+    /// closed.
+    fn learn_route(rec: &Recursor, encryption: OpportunisticEncryption, server: SocketAddr) {
+        ask(rec, "host").unwrap();
         assert!(wait_until(PROBED, || encryption
             .route(server.ip())
             .is_some()));
+    }
 
-        let response = ask(&rec, &[server]).unwrap();
-        assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
-        assert_eq!(plain_asked.load(Ordering::SeqCst), 1, "asked over DoT only");
+    #[test]
+    fn a_server_offering_dot_is_asked_over_it_after_a_probe() {
+        let ip = Ipv4Addr::new(127, 0, 0, 150);
+        let (server, plain_asked) = plain_server(ip);
+        let dot = DotServer::start(ip);
+        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let rec = recursor(vec![server], encryption);
+
+        learn_route(&rec, encryption, server);
+        assert_eq!(plain_asked.load(Ordering::SeqCst), 1);
+        let mut rungs = Vec::new();
+        rec.rungs(&[server], &Name::root(), Instant::now(), &mut rungs)
+            .unwrap();
+        assert_eq!(rungs.len(), 2);
         assert_eq!(
-            dot_asked.load(Ordering::SeqCst),
-            2,
-            "the probe, then the query"
+            rec.per_server_timeout(&rungs, 0),
+            rec.timeout,
+            "한 서버에 묻는 두 방법이 시간을 나눠 받았습니다"
         );
+
+        let response = ask(&rec, "host").unwrap();
+        assert_eq!(address(&response), ANSWER);
+        assert_eq!(plain_asked.load(Ordering::SeqCst), 1, "asked over DoT only");
+        assert_eq!(dot.asked(), 2, "the probe, then the query");
+    }
+
+    #[test]
+    fn a_server_that_refuses_over_dot_is_not_asked_again_in_plaintext() {
+        let ip = Ipv4Addr::new(127, 0, 0, 240);
+        let (server, plain_asked) = plain_server(ip);
+        let dot = DotServer::start(ip);
+        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let rec = recursor(vec![server], encryption);
+        learn_route(&rec, encryption, server);
+        dot.switch_to(Reply::Refuse);
+        assert_eq!(ask(&rec, "host").err(), Some(RecurseError::NoReachableNs));
+        assert_eq!(plain_asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    /// The other server answers, so the one whose DoT broke is not asked in plaintext.
+    fn a_dot_connection_that_breaks_is_not_held_against_the_server() {
+        let ip = Ipv4Addr::new(127, 0, 0, 241);
+        let (server, _) = plain_server(ip);
+        let (other, _) = plain_server(Ipv4Addr::new(127, 0, 0, 242));
+        let dot = DotServer::start(ip);
+        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let rec = recursor(vec![server, other], encryption);
+        learn_route(&rec, encryption, server);
+        rec.record_rtt(ip.into(), Duration::from_secs(1));
+        dot.switch_to(Reply::HangUp);
+        let rank = || rec.rank(ip.into(), &Name::root(), Instant::now());
+        let (before, dot_before) = (rank(), dot.asked());
+        ask(&rec, "host").unwrap();
+        assert!(dot.asked() > dot_before);
+        assert_eq!(rank(), before);
     }
 
     #[test]
@@ -600,17 +574,17 @@ mod opportunistic_encryption {
             }
         });
         let encryption = OpportunisticEncryption::with_ports(dot_port, closed_udp_port(ip));
-        let rec = recursor(encryption);
+        let rec = recursor(vec![server], encryption);
 
         for _ in 0..5 {
-            let response = ask(&rec, &[server]).unwrap();
-            assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
+            let response = ask(&rec, "host").unwrap();
+            assert_eq!(address(&response), ANSWER);
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(plain_asked.load(Ordering::SeqCst), 5);
         assert!(wait_until(PROBED, || accepts.load(Ordering::SeqCst) == 1));
         for _ in 0..3 {
-            ask(&rec, &[server]).unwrap();
+            ask(&rec, "host").unwrap();
         }
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(accepts.load(Ordering::SeqCst), 1, "DoT is probed once");
@@ -624,25 +598,18 @@ mod opportunistic_encryption {
     fn a_silent_encrypted_server_is_raced_in_plaintext_within_the_budget() {
         let ip = Ipv4Addr::new(127, 0, 0, 152);
         let (server, plain_asked) = plain_server(ip);
-        let silent = Arc::new(AtomicBool::new(false));
-        let (dot_port, dot_asked) = dot_server(ip, silent.clone());
-        let encryption = OpportunisticEncryption::with_ports(dot_port, closed_udp_port(ip));
-        let rec = recursor(encryption);
+        let dot = DotServer::start(ip);
+        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let rec = recursor(vec![server], encryption);
 
-        ask(&rec, &[server]).unwrap();
-        assert!(wait_until(PROBED, || encryption
-            .route(server.ip())
-            .is_some()));
-        silent.store(true, Ordering::SeqCst);
-        let (plain_before, dot_before) = (
-            plain_asked.load(Ordering::SeqCst),
-            dot_asked.load(Ordering::SeqCst),
-        );
+        learn_route(&rec, encryption, server);
+        dot.switch_to(Reply::Silence);
+        let (plain_before, dot_before) = (plain_asked.load(Ordering::SeqCst), dot.asked());
 
         let started = Instant::now();
-        let response = ask(&rec, &[server]).unwrap();
+        let response = ask(&rec, "host").unwrap();
         let elapsed = started.elapsed();
-        assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
+        assert_eq!(address(&response), ANSWER);
         let patience = rec.server_patience(server.ip())
             * onetdns_forward::Encryption::Dot.round_trips_on_new_connection();
         assert!(
@@ -650,7 +617,7 @@ mod opportunistic_encryption {
             "{elapsed:?}"
         );
         assert_eq!(plain_asked.load(Ordering::SeqCst), plain_before + 1);
-        assert_eq!(dot_asked.load(Ordering::SeqCst), dot_before + 1);
+        assert_eq!(dot.asked(), dot_before + 1);
         assert_eq!(
             encryption.route(server.ip()),
             None,
@@ -666,28 +633,20 @@ mod opportunistic_encryption {
         let dot_ip = Ipv4Addr::new(127, 0, 0, 154);
         let (plain_only, plain_only_asked) = plain_server(plain_ip);
         let (encrypting, encrypting_plain_asked) = plain_server(dot_ip);
-        let (dot_port, dot_asked) = dot_server(dot_ip, Arc::new(AtomicBool::new(false)));
-        let encryption = OpportunisticEncryption::with_ports(dot_port, closed_udp_port(dot_ip));
-        let rec = recursor(encryption);
-        let zone = [plain_only, encrypting];
+        let dot = DotServer::start(dot_ip);
+        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(dot_ip));
+        let rec = recursor(vec![plain_only, encrypting], encryption);
         let plain_asked = || {
             plain_only_asked.load(Ordering::SeqCst) + encrypting_plain_asked.load(Ordering::SeqCst)
         };
 
-        ask(&rec, &zone).unwrap();
-        assert!(wait_until(PROBED, || encryption
-            .route(encrypting.ip())
-            .is_some()));
+        learn_route(&rec, encryption, encrypting);
         assert_eq!(encryption.route(plain_only.ip()), None);
         let plain_before = plain_asked();
 
-        let response = ask(&rec, &zone).unwrap();
-        assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
+        let response = ask(&rec, "host").unwrap();
+        assert_eq!(address(&response), ANSWER);
         assert_eq!(plain_asked(), plain_before, "nothing in plaintext");
-        assert_eq!(
-            dot_asked.load(Ordering::SeqCst),
-            2,
-            "the probe, then the query"
-        );
+        assert_eq!(dot.asked(), 2, "the probe, then the query");
     }
 }

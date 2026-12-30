@@ -3,8 +3,12 @@ use std::net::Ipv4Addr;
 
 use onetdns_proto::{Name, RData, RecordType};
 
-use crate::authority::query_server;
 use crate::testing::{answer_for, answer_once, assert_port_free, query};
+
+fn ask(server: SocketAddr, request: &Message, timeout: Duration) -> Result<Message, ForwardError> {
+    let wire = request.try_encode().unwrap();
+    udp_exchange(server, &wire, request.header.id, request, timeout)
+}
 
 #[test]
 fn a_query_socket_is_opened_in_the_mode_asked_for() {
@@ -40,17 +44,7 @@ fn a_query_socket_is_opened_in_the_mode_asked_for() {
 #[test]
 fn an_answered_exchange_lets_go_of_its_port() {
     let (server, asked) = answer_once(Ipv4Addr::new(203, 0, 113, 9));
-    let request = query("port.example");
-    let wire = request.try_encode().unwrap();
-    udp_exchange(
-        server,
-        &wire,
-        request.header.id,
-        &request,
-        Duration::from_secs(1),
-        false,
-    )
-    .expect("답이 와야 합니다");
+    ask(server, &query("port.example"), Duration::from_secs(1)).expect("답이 와야 합니다");
     assert_port_free(asked.join().unwrap().port());
 }
 
@@ -80,7 +74,7 @@ fn invalid_udp_flood_cannot_extend_query_deadline() {
         RecordType::A,
     );
     let started = Instant::now();
-    let result = query_server(addr, &request, Duration::from_millis(120));
+    let result = ask(addr, &request, Duration::from_millis(120));
     assert!(matches!(result, Err(ForwardError::Timeout)));
     assert!(started.elapsed() < Duration::from_millis(350));
     server.join().unwrap();
@@ -115,7 +109,7 @@ fn udp_query_ignores_valid_looking_response_from_wrong_source() {
         std::thread::sleep(Duration::from_millis(50));
     });
 
-    let response = query_server(server, &query("source.example"), Duration::from_secs(1)).unwrap();
+    let response = ask(server, &query("source.example"), Duration::from_secs(1)).unwrap();
     assert!(matches!(
         &response.answers[0].rdata,
         RData::A(ip) if *ip == Ipv4Addr::new(203, 0, 113, 67)

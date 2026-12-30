@@ -1,203 +1,107 @@
 use super::*;
-use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::net::TcpListener;
+use std::sync::atomic::Ordering;
 
-use onetdns_proto::{Name, RData};
+use crate::testing::{query, spawn_tcp_answerer, AfterAnswer};
 
-use crate::testing::{answer_for, query};
-
-#[test]
-/// Lowercasing would remove the spoofing defense.
-fn case_sensitive_authority_queries_do_not_collapse_or_rewrite_questions() {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = socket.local_addr().unwrap();
-    let exchanges = Arc::new(AtomicUsize::new(0));
-    let server_exchanges = exchanges.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = socket.recv_from(&mut buf) {
-            let Ok(request) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            server_exchanges.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(50));
-            let response = answer_for(&request, Ipv4Addr::new(198, 51, 100, 54));
-            let _ = socket.send_to(&response.try_encode().unwrap(), from);
-        }
-    });
-
-    let start = Arc::new(Barrier::new(3));
-    let mut handles = Vec::new();
-    for (id, name) in [(0x3001, "MiXeD.Example"), (0x3002, "mIxEd.Example")] {
-        let start = start.clone();
-        handles.push(std::thread::spawn(move || {
-            let request = query(name);
-            let mut request = request;
-            request.header.id = id;
-            start.wait();
-            (
-                request.clone(),
-                query_server_case_sensitive(server, &request, Duration::from_secs(2)).unwrap(),
-            )
-        }));
-    }
-
-    start.wait();
-    let pairs = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(exchanges.load(Ordering::SeqCst), 2);
-    for (request, response) in pairs {
-        assert_eq!(
-            request.questions[0].name.labels(),
-            response.questions[0].name.labels()
-        );
-    }
+fn ask_over_tcp(server: SocketAddr) -> Result<Message, ForwardError> {
+    let request = query("zone.example");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    AuthorityExchange::tcp(server, &request, deadline)?.run(&request)
 }
 
 #[test]
-fn case_sensitive_authority_query_rejects_case_mismatch() {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = socket.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        if let Ok((n, from)) = socket.recv_from(&mut buf) {
-            let request = Message::parse(&buf[..n]).unwrap();
-            let mut response = answer_for(&request, Ipv4Addr::new(198, 51, 100, 55));
-            response.questions[0].name =
-                Name::from_str(&response.questions[0].name.to_ascii_lower()).unwrap();
-            let _ = socket.send_to(&response.try_encode().unwrap(), from);
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    });
-
-    let request = query("MiXeD.Example");
-    assert!(matches!(
-        query_server_case_sensitive(server, &request, Duration::from_secs(1)),
-        Err(ForwardError::BadResponse)
-    ));
-}
-
-#[test]
-fn case_sensitive_authority_query_ignores_mismatch_before_valid_response() {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = socket.local_addr().unwrap();
-    let worker = std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        let (n, from) = socket.recv_from(&mut buf).unwrap();
-        let request = Message::parse(&buf[..n]).unwrap();
-        let mut mismatch = answer_for(&request, Ipv4Addr::new(198, 51, 100, 56));
-        mismatch.questions[0].name =
-            Name::from_str(&mismatch.questions[0].name.to_ascii_lower()).unwrap();
-        socket
-            .send_to(&mismatch.try_encode().unwrap(), from)
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        socket
-            .send_to(
-                &answer_for(&request, Ipv4Addr::new(198, 51, 100, 57))
-                    .try_encode()
-                    .unwrap(),
-                from,
-            )
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-    });
-
-    let request = query("MiXeD.Example");
-    let response = query_server_case_sensitive(server, &request, Duration::from_secs(1)).unwrap();
+fn an_answered_tcp_exchange_keeps_its_connection_for_the_next() {
+    let (server, accepted) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
+    for _ in 0..2 {
+        ask_over_tcp(server).expect("TCP로 답을 받아야 합니다");
+    }
     assert_eq!(
-        response.questions[0].name.labels(),
-        request.questions[0].name.labels()
+        accepted.load(Ordering::SeqCst),
+        1,
+        "답을 다 읽은 연결을 다음 질의에 쓰지 않았습니다"
     );
-    assert!(matches!(
-        &response.answers[0].rdata,
-        RData::A(ip) if *ip == Ipv4Addr::new(198, 51, 100, 57)
-    ));
-    worker.join().unwrap();
 }
 
 #[test]
-fn case_merged_authority_queries_collapse_across_case_and_keep_caller_case() {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = socket.local_addr().unwrap();
-    let exchanges = Arc::new(AtomicUsize::new(0));
-    let server_exchanges = exchanges.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = socket.recv_from(&mut buf) {
-            let Ok(request) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            server_exchanges.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(150));
-            let response = answer_for(&request, Ipv4Addr::new(198, 51, 100, 58));
-            let _ = socket.send_to(&response.try_encode().unwrap(), from);
+fn a_tcp_exchange_leaves_a_silent_kept_connection_before_its_deadline() {
+    let (server, accepted) = spawn_tcp_answerer(AfterAnswer::Ignore);
+    ask_over_tcp(server).expect("첫 질의");
+    let started = Instant::now();
+    ask_over_tcp(server).expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "이어 둔 연결의 첫 시도 기한에 깨어나지 않고 질의 기한까지 기다렸습니다"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_kept_connection_wakes_the_poller_no_more() {
+    let (server, _) = spawn_tcp_answerer(AfterAnswer::Close);
+    let request = query("zone.example");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let poller = Poller::new().unwrap();
+    let mut ready = Vec::new();
+    let mut exchange = AuthorityExchange::tcp(server, &request, deadline).unwrap();
+    let result = loop {
+        if let Some(result) = exchange.advance(&request, &poller, 0) {
+            break result;
         }
-    });
-
-    let start = Arc::new(Barrier::new(3));
-    let mut handles = Vec::new();
-    for (id, name) in [(0x4001u16, "MiXeD.Example"), (0x4002, "mIxEd.Example")] {
-        let start = start.clone();
-        handles.push(std::thread::spawn(move || {
-            let mut request = query(name);
-            request.header.id = id;
-            start.wait();
-            (
-                request.clone(),
-                query_server_case_merged(server, &request, Duration::from_secs(2)).unwrap(),
-            )
-        }));
-    }
-    start.wait();
-    let pairs: Vec<_> = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .collect();
-
-    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-    for (request, response) in pairs {
-        assert_eq!(request.header.id, response.header.id);
-        assert_eq!(
-            request.questions[0].name.labels(),
-            response.questions[0].name.labels()
-        );
-    }
+        let left = deadline.saturating_duration_since(Instant::now());
+        poller.wait(&mut ready, Some(left)).unwrap();
+    };
+    result.as_ref().expect("TCP로 답을 받아야 합니다");
+    exchange.close(&poller, &result);
+    let quiet = Duration::from_millis(200);
+    poller.wait(&mut ready, Some(quiet)).unwrap();
+    assert_eq!(ready, [], "서버가 닫은 연결이 계속 poller를 깨웁니다");
 }
 
 #[test]
-fn case_merged_authority_query_ignores_forged_lowercase_echo() {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = socket.local_addr().unwrap();
-    let worker = std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        let (n, from) = socket.recv_from(&mut buf).unwrap();
-        let request = Message::parse(&buf[..n]).unwrap();
-        let mut forged = answer_for(&request, Ipv4Addr::new(198, 51, 100, 59));
-        forged.questions[0].name =
-            Name::from_str(&forged.questions[0].name.to_ascii_lower()).unwrap();
-        socket.send_to(&forged.try_encode().unwrap(), from).unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        socket
-            .send_to(
-                &answer_for(&request, Ipv4Addr::new(198, 51, 100, 60))
-                    .try_encode()
-                    .unwrap(),
-                from,
-            )
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-    });
-
-    let request = query("MiXeD.Example");
-    let response = query_server_case_merged(server, &request, Duration::from_secs(1)).unwrap();
-
+fn a_connection_without_its_answer_is_not_kept() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = silent.local_addr().unwrap();
+    let request = query("zone.example");
+    let soon = Instant::now() + Duration::from_millis(50);
+    let unanswered = AuthorityExchange::tcp(server, &request, soon).unwrap();
     assert!(matches!(
-        &response.answers[0].rdata,
-        RData::A(ip) if *ip == Ipv4Addr::new(198, 51, 100, 60)
+        unanswered.run(&request),
+        Err(ForwardError::Timeout)
     ));
-    worker.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let next = AuthorityExchange::tcp(server, &request, deadline).unwrap();
+    assert_eq!(
+        next.wake_by(),
+        deadline,
+        "답을 받지 못한 연결을 다음 질의에 썼습니다"
+    );
+}
+
+#[test]
+fn a_dot_thread_is_not_waited_for_past_the_deadline() {
+    let (_answered, answer) = sync_channel(1);
+    let thread = DotThread {
+        bell: Bell::new().unwrap(),
+        answer,
+        deadline: Instant::now(),
+    };
+    assert!(matches!(thread.advance(), Some(Err(ForwardError::Timeout))));
+}
+
+#[test]
+fn dot_without_a_thread_place_fails_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = EncryptedRoute {
+        endpoint: listener.local_addr().unwrap(),
+        encryption: Encryption::Dot,
+    };
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let thread = DotThread::start_in(None, route, query("capped.example"), deadline);
+    assert!(matches!(thread, Err(ForwardError::Busy)));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "스레드 자리가 없는데 기다렸습니다"
+    );
 }

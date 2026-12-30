@@ -4,23 +4,19 @@ use std::net::SocketAddr;
 
 use onetdns_proto::{DnsClass, Message, Name, Record, RecordType, ResponseCode};
 
-use crate::exchange::make_query;
-use crate::keys::{extract_ds, KeyPrefetch, ValidatedKeyEntry};
-use crate::nameservers::MAX_CACHED_NS_ADDRS;
-use crate::resolve::Budget;
+use crate::keys::{extract_ds, ValidatedKeyEntry};
+use crate::nameservers::{NsLookups, MAX_CACHED_NS_ADDRS};
 use crate::response::{
     answer_zone_cut, extract_referral, hidden_zone_cut, is_authoritative_negative, is_closer,
     is_dname_yxdomain, is_relevant_positive, is_terminal_response, is_within,
-    response_usable_for_iteration, strip_out_of_bailiwick_dnames,
+    strip_out_of_bailiwick_dnames,
 };
 use crate::trace::rtrace;
-use crate::ttl::min_optional_ttl;
 use crate::{RecurseError, Recursor};
 
-pub(crate) struct IterationState {
-    pub(crate) zone: Name,
-
-    pub(crate) servers: Vec<SocketAddr>,
+pub(crate) struct Walk {
+    pub(crate) qname: Name,
+    pub(crate) qtype: RecordType,
 
     /// Labels settled so far: how far minimization has got.
     depth: usize,
@@ -28,12 +24,23 @@ pub(crate) struct IterationState {
     /// Turned off, falling back to the full name, when a server rejects minimization.
     minimize: bool,
 
-    /// Steps from the root, the material for the DNSSEC chain.
+    /// Steps from the root, the material for the DNSSEC chain. The last is the zone asked now, so
+    /// there is always one.
     pub(crate) chain: Vec<ZoneStep>,
 
-    /// Name servers of the current zone whose addresses are not resolved yet. Resolution stops once
-    /// one address is usable; more are resolved one at a time only when those all fail to answer.
-    pub(crate) unresolved_ns: Vec<Name>,
+    /// How many of that zone's servers failed before more were found.
+    failed: usize,
+
+    /// For the current zone's name servers without a known address. Only made once every server
+    /// known fails to answer.
+    pub(crate) lookups: NsLookups,
+
+    /// Collect each delegation's DS evidence. Off without validation, which spares the copies, and
+    /// from the first delegation without a supported DS down, as the chain of trust ends there.
+    collect_ds: bool,
+
+    /// Steps of the chain already looked at for keys to fetch.
+    pub(crate) keys_seen: usize,
 }
 
 pub(crate) struct NextQuery {
@@ -45,22 +52,19 @@ pub(crate) struct NextQuery {
     pub(crate) mtype: RecordType,
 }
 
-pub(crate) struct IterationContext<'a> {
-    pub(crate) qname: &'a Name,
-    pub(crate) qtype: RecordType,
-    pub(crate) total: usize,
-    /// Always true: clients asking with DO=1 need signatures even when this server does not
-    /// validate, and a validating stub behind it would get nothing to check otherwise. Signatures
-    /// are kept and stripped on the way to clients without DO.
-    pub(crate) do_bit: bool,
-    /// Only for building the chain of trust; without validation the per-delegation copies are
-    /// skipped.
-    pub(crate) collect_ds: bool,
+impl NextQuery {
+    pub(crate) fn ds(zone: &Name) -> Self {
+        Self {
+            target: zone.num_labels(),
+            is_final: true,
+            mname: zone.clone(),
+            mtype: RecordType::DS,
+        }
+    }
 }
 
-/// A referral paused on a glueless delegation until the name server addresses are resolved.
 pub(crate) struct PendingReferral {
-    zone: Name,
+    pub(crate) zone: Name,
     resp: Message,
     ns_names: Vec<Name>,
 
@@ -70,9 +74,9 @@ pub(crate) struct PendingReferral {
     /// DS and its denial proof fetched from the parent, only for cuts revealed in an answer
     /// section. A referral carries DS evidence in its authority section, an authoritative answer
     /// does not; without it a signed zone would drop to Insecure unproven.
-    ds_evidence: Option<Vec<Record>>,
-    /// Moved to the iteration state after descending.
-    pub(crate) unresolved: Vec<Name>,
+    pub(crate) ds_evidence: Option<Vec<Record>>,
+    /// For the zone's name servers without glue.
+    pub(crate) lookups: NsLookups,
 }
 
 pub(crate) enum StepOutcome {
@@ -80,17 +84,11 @@ pub(crate) enum StepOutcome {
 
     Continue,
 
-    NeedNsAddrs {
-        missing: Vec<Name>,
-        pending: Box<PendingReferral>,
-    },
+    /// No name server came with an address; look them up, then `finish_referral`.
+    NeedAddress(Box<PendingReferral>),
 
-    /// A cut revealed in an answer section; ask the parent for the DS first. Only when validating.
-    NeedDs {
-        /// No glue, so their addresses are unknown.
-        missing: Vec<Name>,
-        pending: Box<PendingReferral>,
-    },
+    /// A cut revealed in an answer section; ask the current zone for the DS, then `descend`.
+    NeedDs(Box<PendingReferral>),
 
     Failed(RecurseError),
 }
@@ -110,20 +108,30 @@ impl WalkStart {
             trust: None,
         }
     }
+
+    /// To ask the zone of `step` for what it holds itself.
+    pub(crate) fn at(step: &ZoneStep) -> Self {
+        Self {
+            zone: step.zone.clone(),
+            servers: step.servers.clone(),
+            trust: None,
+        }
+    }
 }
 
-impl IterationState {
-    /// Also creates the chain's first step.
-    pub(crate) fn start(start: WalkStart) -> Self {
+impl Walk {
+    /// `validate` collects what the chain is validated with.
+    pub(crate) fn start(qname: Name, qtype: RecordType, start: WalkStart, validate: bool) -> Self {
         let WalkStart {
             zone,
             servers,
             trust,
         } = start;
+        let insecure = trust.as_ref().is_some_and(ValidatedKeyEntry::is_insecure);
         let depth = zone.num_labels();
         let chain = vec![ZoneStep {
-            zone: zone.clone(),
-            servers: servers.clone(),
+            zone,
+            servers,
             ns_names: vec![],
             ds_records: vec![],
             ds_rrsigs: vec![],
@@ -134,29 +142,54 @@ impl IterationState {
             start_trust: trust,
         }];
         Self {
-            zone,
-            servers,
+            qname,
+            qtype,
             depth,
             minimize: true,
             chain,
-            unresolved_ns: Vec::new(),
+            failed: 0,
+            lookups: NsLookups::default(),
+            collect_ds: validate && !insecure,
+            keys_seen: 0,
+        }
+    }
+
+    pub(crate) fn step(&self) -> &ZoneStep {
+        self.chain.last().expect("a walk is always at a zone")
+    }
+
+    pub(crate) fn zone(&self) -> &Name {
+        &self.step().zone
+    }
+
+    /// The zone's servers not known to fail.
+    pub(crate) fn servers(&self) -> &[SocketAddr] {
+        &self.step().servers[self.failed..]
+    }
+
+    /// Goes on with servers `found` for the zone once those known had failed.
+    pub(crate) fn add_servers(&mut self, found: &[SocketAddr]) {
+        if let Some(step) = self.chain.last_mut() {
+            self.failed = step.servers.len();
+            step.servers.extend(found);
         }
     }
 
     /// While minimizing, asks NS with one more label each time; sending the full name at once would
     /// tell every server on the path what the client is after.
-    pub(crate) fn next_query(&self, ctx: &IterationContext<'_>) -> NextQuery {
+    pub(crate) fn next_query(&self) -> NextQuery {
+        let total = self.qname.num_labels();
         let target = if self.minimize {
-            (self.depth + 1).min(ctx.total)
+            (self.depth + 1).min(total)
         } else {
-            ctx.total
+            total
         };
-        let is_final = target >= ctx.total;
+        let is_final = target >= total;
         NextQuery {
             target,
             is_final,
-            mname: ctx.qname.suffix(target),
-            mtype: if is_final { ctx.qtype } else { RecordType::NS },
+            mname: self.qname.suffix(target),
+            mtype: if is_final { self.qtype } else { RecordType::NS },
         }
     }
 }
@@ -181,6 +214,14 @@ pub(crate) struct ZoneStep {
     pub(crate) start_trust: Option<ValidatedKeyEntry>,
 }
 
+impl ZoneStep {
+    /// Whether the delegation has a DS to validate the zone's keys with. Past the first one without
+    /// it the chain of trust is Insecure.
+    pub(crate) fn has_supported_ds(&self) -> bool {
+        !self.ds_records.is_empty() && self.ds.iter().any(onetdns_dnssec::ds_is_supported)
+    }
+}
+
 impl Recursor {
     /// The deepest cached delegation for `qname`, with the keys a chain starting there is validated
     /// from. When validating, a zone whose keys are not established cannot be a start: the chain
@@ -192,7 +233,7 @@ impl Recursor {
         validate: bool,
     ) -> Option<WalkStart> {
         let (zone, servers) = self.deepest_cached_delegation(qname, qtype)?;
-        let trust = if validate && self.validating() {
+        let trust = if validate {
             let mut key = [0u8; 255];
             Some(self.validated_key_entry(
                 zone.canonical_key_into(&mut key)?,
@@ -208,186 +249,6 @@ impl Recursor {
         })
     }
 
-    /// Starting from the root every time multiplies queries, so a cached delegation is tried first;
-    /// if that fails, the path is evicted and the walk restarts at the root. With `validate` false
-    /// it collects no DS and does not require validated keys for a cached start.
-    pub(crate) fn iterate(
-        &self,
-        qname: &Name,
-        qtype: RecordType,
-        budget: &mut Budget,
-        validate: bool,
-    ) -> Result<(Message, Vec<ZoneStep>), RecurseError> {
-        if let Some(start) = self.cached_walk_start(qname, qtype, validate) {
-            let zone = start.zone.clone();
-            rtrace!(
-                "Starting from cached delegation {} ({} servers): name={}",
-                zone.to_ascii_lower(),
-                start.servers.len(),
-                qname.to_ascii_lower()
-            );
-            match self.iterate_from(qname, qtype, budget, start, validate) {
-                Ok(v) => return Ok(v),
-                Err(e) if e.is_shortage() => return Err(e),
-                Err(e) => {
-                    rtrace!(
-                        "Query from cached delegation {} failed ({:?}); dropping that path and retrying from the root",
-                        zone.to_ascii_lower(),
-                        e
-                    );
-                    self.deleg_evict_path(qname);
-                }
-            }
-        }
-        self.iterate_from(
-            qname,
-            qtype,
-            budget,
-            WalkStart::root(self.roots.clone()),
-            validate,
-        )
-    }
-
-    /// When validating, the keys of each zone entered are fetched alongside the walk; returning
-    /// waits for those fetches, so validation finds the keys cached. The walk drops its queue when
-    /// it ends, which lets the fetching thread finish.
-    pub(crate) fn iterate_from(
-        &self,
-        qname: &Name,
-        qtype: RecordType,
-        budget: &mut Budget,
-        start: WalkStart,
-        validate: bool,
-    ) -> Result<(Message, Vec<ZoneStep>), RecurseError> {
-        std::thread::scope(|scope| {
-            let keys = (validate && !self.is_domain_insecure(qname)).then_some(KeyPrefetch {
-                scope,
-                recursor: self,
-                queue: None,
-                seen: 0,
-            });
-            self.walk(qname, qtype, budget, start, validate, keys)
-        })
-    }
-
-    /// One query per turn, then a step down, an address lookup, or the end. Minimization needs the
-    /// referral budget plus the label count in turns, which caps them; `finish_referral` counts the
-    /// delegations followed.
-    pub(crate) fn walk(
-        &self,
-        qname: &Name,
-        qtype: RecordType,
-        budget: &mut Budget,
-        start: WalkStart,
-        validate: bool,
-        mut keys: Option<KeyPrefetch<'_, '_>>,
-    ) -> Result<(Message, Vec<ZoneStep>), RecurseError> {
-        let ctx = IterationContext {
-            qname,
-            qtype,
-            total: qname.num_labels(),
-            do_bit: true,
-            collect_ds: validate,
-        };
-        let mut state = IterationState::start(start);
-
-        for _ in 0..(self.max_referrals + ctx.total + 2) {
-            if let Some(keys) = keys.as_mut() {
-                keys.ask(&state.chain, budget.deadline);
-            }
-            let plan = state.next_query(&ctx);
-
-            if budget.queries == 0 {
-                rtrace!(
-                    "Used up the total outgoing query budget: name={}",
-                    qname.to_ascii_lower()
-                );
-                return Err(RecurseError::TooManyQueries);
-            }
-            budget.queries -= 1;
-
-            let query = make_query(&plan.mname, plan.mtype, ctx.do_bit);
-            let resp = loop {
-                let error = match self.query_any_reserving(
-                    &state.servers,
-                    &query,
-                    &state.zone,
-                    budget.deadline,
-                    state.unresolved_ns.len(),
-                ) {
-                    // Servers that cannot answer a minimized name may answer the whole one.
-                    Ok(r)
-                        if !plan.is_final
-                            || response_usable_for_iteration(&r, &query, &state.zone) =>
-                    {
-                        break r
-                    }
-                    Ok(_) => RecurseError::NoReachableNs,
-                    Err(e) => e,
-                };
-                // No server of this zone answered; ask again with the addresses of the name servers
-                // left unresolved. Without a free socket those would go unasked too.
-                if error != RecurseError::Busy
-                    && budget.queries > 0
-                    && self.resolve_more_ns_addrs(&mut state, budget)?
-                {
-                    budget.queries -= 1;
-                    continue;
-                }
-                rtrace!(
-                    "Recursive query failed: name={}, type={:?}, final_step={}, error={:?}, nameservers={}, zone={}",
-                    plan.mname.to_ascii_lower(),
-                    plan.mtype,
-                    plan.is_final,
-                    error,
-                    state.servers.len(),
-                    state.zone.to_ascii_lower()
-                );
-                return Err(error);
-            };
-
-            let mut outcome = self.advance(&mut state, resp, &plan, &ctx);
-
-            if let StepOutcome::NeedDs { missing, pending } = outcome {
-                let mut pending = *pending;
-                pending.ds_evidence = Some(self.fetch_ds_evidence(
-                    &pending.zone,
-                    &state.zone,
-                    &state.servers,
-                    budget,
-                )?);
-                outcome = self.descend(&mut state, &ctx, pending, missing);
-            }
-            if let StepOutcome::NeedNsAddrs { missing, pending } = outcome {
-                let mut pending = *pending;
-                match self.resolve_ns_addrs(&missing, budget) {
-                    Ok((extra, side_ttl, rest)) => {
-                        pending.addrs.extend(extra);
-                        pending.address_ttl = min_optional_ttl(pending.address_ttl, side_ttl);
-                        pending.unresolved = rest;
-                        outcome = self.finish_referral(&mut state, &ctx, pending);
-                    }
-                    Err(e) => {
-                        rtrace!(
-                            "  nameserver address lookup failed for zone {}: {:?}",
-                            pending.zone.to_ascii_lower(),
-                            e
-                        );
-                        return Err(e);
-                    }
-                }
-            }
-            match outcome {
-                StepOutcome::Done(resp) => return Ok((resp, state.chain)),
-                StepOutcome::Failed(e) => return Err(e),
-                StepOutcome::Continue => {}
-                StepOutcome::NeedNsAddrs { .. } | StepOutcome::NeedDs { .. } => unreachable!(),
-            }
-        }
-        rtrace!("Delegation limit exceeded: name={}", qname.to_ascii_lower());
-        Err(RecurseError::TooManyReferrals)
-    }
-
     /// The order makes this safe. At the final step the answer must be for the question sent, and
     /// an NXDOMAIN must come from a server authoritative for the name. A referral is followed only
     /// when it is closer than the current zone and contains the query name: the bailiwick check,
@@ -398,10 +259,9 @@ impl Recursor {
     #[expect(clippy::too_many_lines)]
     pub(crate) fn advance(
         &self,
-        state: &mut IterationState,
+        walk: &mut Walk,
         mut resp: Message,
         plan: &NextQuery,
-        ctx: &IterationContext<'_>,
     ) -> StepOutcome {
         rtrace!(
             "Got recursive response: name={}, type={:?}, final_step={}, rcode={}, answers={}, authority={}, additional={}, nameservers={}, zone={}",
@@ -412,17 +272,17 @@ impl Recursor {
             resp.answers.len(),
             resp.authorities.len(),
             resp.additionals.len(),
-            state.servers.len(),
-            state.zone.to_ascii_lower()
+            walk.servers().len(),
+            walk.zone().to_ascii_lower()
         );
 
         if plan.is_final {
-            strip_out_of_bailiwick_dnames(&mut resp, &state.zone);
-            let positive = is_relevant_positive(&resp, ctx.qname, ctx.qtype);
+            strip_out_of_bailiwick_dnames(&mut resp, walk.zone());
+            let positive = is_relevant_positive(&resp, &walk.qname, walk.qtype);
             // An unvalidated positive answer is complete as it is; anything else needs the zone it
             // came from as the chain's last step.
-            if ctx.collect_ds || !positive {
-                if let Some(apex) = hidden_zone_cut(&resp, ctx.qname, &state.zone) {
+            if walk.collect_ds || !positive {
+                if let Some(apex) = hidden_zone_cut(&resp, &walk.qname, walk.zone()) {
                     rtrace!(
                         "Found a zone cut in a final answer: zone={}",
                         apex.to_ascii_lower()
@@ -430,40 +290,30 @@ impl Recursor {
                     let pending = PendingReferral {
                         zone: apex,
                         resp,
-                        ns_names: state
-                            .chain
-                            .last()
-                            .map(|step| step.ns_names.clone())
-                            .unwrap_or_default(),
-                        addrs: state.servers.clone(),
+                        ns_names: walk.step().ns_names.clone(),
+                        addrs: walk.servers().to_vec(),
                         address_ttl: None,
                         ds_evidence: None,
-                        unresolved: state.unresolved_ns.clone(),
+                        lookups: walk.lookups.clone(),
                     };
-                    if ctx.collect_ds {
-                        return StepOutcome::NeedDs {
-                            missing: Vec::new(),
-                            pending: Box::new(pending),
-                        };
-                    }
-                    return self.descend(state, ctx, pending, Vec::new());
+                    return self.follow_cut(walk, pending);
                 }
             }
             if positive {
-                rtrace!("Got final response: name={}", ctx.qname.to_ascii_lower());
+                rtrace!("Got final response: name={}", walk.qname.to_ascii_lower());
                 return StepOutcome::Done(resp);
             }
         }
 
-        if is_dname_yxdomain(&resp, ctx.qname) {
+        if is_dname_yxdomain(&resp, &walk.qname) {
             return StepOutcome::Done(resp);
         }
 
         if resp.header.rcode == ResponseCode::NXDomain.0 {
-            if !is_authoritative_negative(&resp, &plan.mname, &state.zone) {
+            if !is_authoritative_negative(&resp, &plan.mname, walk.zone()) {
                 rtrace!(
                     "Rejected an NXDOMAIN that is unrelated to the current zone or not authoritative: zone={}",
-                    state.zone.to_ascii_lower()
+                    walk.zone().to_ascii_lower()
                 );
                 return StepOutcome::Failed(RecurseError::NoReachableNs);
             }
@@ -478,16 +328,16 @@ impl Recursor {
                 "Got NXDOMAIN during QNAME minimization; querying the full name: name={}",
                 plan.mname.to_ascii_lower()
             );
-            state.minimize = false;
+            walk.minimize = false;
             return StepOutcome::Continue;
         }
 
-        if let Some(ns_names) = answer_zone_cut(&resp, plan, &state.zone) {
+        if let Some(ns_names) = answer_zone_cut(&resp, plan, walk.zone()) {
             rtrace!(
                 "Found a zone cut in an authoritative NS answer: zone={}",
                 plan.mname.to_ascii_lower()
             );
-            let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, &state.zone);
+            let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
             let pending = PendingReferral {
                 zone: plan.mname.clone(),
                 resp,
@@ -495,35 +345,28 @@ impl Recursor {
                 addrs,
                 address_ttl,
                 ds_evidence: None,
-                unresolved: Vec::new(),
+                lookups: NsLookups::of(missing),
             };
-            if ctx.collect_ds {
-                return StepOutcome::NeedDs {
-                    missing,
-                    pending: Box::new(pending),
-                };
-            }
-            return self.descend(state, ctx, pending, missing);
+            return self.follow_cut(walk, pending);
         }
 
-        let (referral_zone, ns_names) = extract_referral(&resp, ctx.qname);
+        let (referral_zone, ns_names) = extract_referral(&resp, &walk.qname);
         rtrace!(
             "Checked delegation: zone={:?}, ns_names={}, closer_than_current={}, contains_qname={}",
             referral_zone.as_ref().map(|z| z.to_ascii_lower()),
             ns_names.len(),
             referral_zone
                 .as_ref()
-                .map(|nz| is_closer(nz, &state.zone))
+                .map(|nz| is_closer(nz, walk.zone()))
                 .unwrap_or(false),
             referral_zone
                 .as_ref()
-                .map(|nz| is_within(ctx.qname, nz))
+                .map(|nz| is_within(&walk.qname, nz))
                 .unwrap_or(false)
         );
         match referral_zone {
-            Some(nz) if is_closer(&nz, &state.zone) && is_within(ctx.qname, &nz) => {
-                let (addrs, missing_ns, address_ttl) =
-                    self.glue_addrs(&resp, &ns_names, &state.zone);
+            Some(nz) if is_closer(&nz, walk.zone()) && is_within(&walk.qname, &nz) => {
+                let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
                 let pending = PendingReferral {
                     zone: nz,
                     resp,
@@ -531,23 +374,23 @@ impl Recursor {
                     addrs,
                     address_ttl,
                     ds_evidence: None,
-                    unresolved: Vec::new(),
+                    lookups: NsLookups::of(missing),
                 };
-                self.descend(state, ctx, pending, missing_ns)
+                self.descend(walk, pending)
             }
             rejected_referral => {
                 if plan.is_final {
-                    if is_terminal_response(&resp, ctx.qname, &state.zone) {
+                    if is_terminal_response(&resp, &walk.qname, walk.zone()) {
                         rtrace!(
                             "Got a final response with no answers: name={}",
-                            ctx.qname.to_ascii_lower()
+                            walk.qname.to_ascii_lower()
                         );
                         return StepOutcome::Done(resp);
                     }
 
                     rtrace!(
                         "Final response is unusable; treating as unreachable nameservers: name={}",
-                        ctx.qname.to_ascii_lower()
+                        walk.qname.to_ascii_lower()
                     );
                     return StepOutcome::Failed(RecurseError::NoReachableNs);
                 }
@@ -561,60 +404,44 @@ impl Recursor {
                     "No usable delegation; reducing QNAME minimization depth: depth={}",
                     plan.target
                 );
-                state.depth = plan.target;
+                walk.depth = plan.target;
                 StepOutcome::Continue
             }
         }
     }
 
-    /// Resolves addresses first when every name server lacks one; `missing` are the names without
-    /// glue.
-    fn descend(
-        &self,
-        state: &mut IterationState,
-        ctx: &IterationContext<'_>,
-        mut pending: PendingReferral,
-        missing: Vec<Name>,
-    ) -> StepOutcome {
-        // Descend as soon as the parent gave one address. Resolving the remaining names first would
-        // turn each into a resolution from the root and exhaust the budget.
-        if !missing.is_empty() && pending.addrs.is_empty() {
-            rtrace!(
-                "Looking up addresses of nameservers without glue: need_address={}, have_address={}",
-                missing.len(),
-                pending.addrs.len()
-            );
+    /// Follows a cut revealed in an answer section, which carries no DS.
+    fn follow_cut(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
+        if walk.collect_ds {
+            StepOutcome::NeedDs(Box::new(pending))
+        } else {
+            self.descend(walk, pending)
+        }
+    }
 
-            return StepOutcome::NeedNsAddrs {
-                missing,
-                pending: Box::new(pending),
-            };
+    /// Descends as soon as the parent gave one address. Resolving the names without glue first
+    /// would turn each into a resolution from the root and exhaust the budget.
+    pub(crate) fn descend(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
+        rtrace!(
+            "Following a delegation: have_address={}, need_address={}",
+            pending.addrs.len(),
+            pending.lookups.left(self)
+        );
+        if pending.addrs.is_empty() && pending.lookups.left(self) > 0 {
+            return StepOutcome::NeedAddress(Box::new(pending));
         }
-        if !missing.is_empty() {
-            rtrace!(
-                "Leaving {} glueless nameservers and descending with the {} addresses already known",
-                missing.len(),
-                pending.addrs.len()
-            );
-            pending.unresolved = missing;
-        }
-        self.finish_referral(state, ctx, pending)
+        self.finish_referral(walk, pending)
     }
 
     /// Sorts, deduplicates and caps the addresses; otherwise one delegation packed with addresses
     /// inflates both the cache and the attempts. Fails when no address is usable, or when the walk
     /// has followed as many delegations as it may.
-    pub(crate) fn finish_referral(
-        &self,
-        state: &mut IterationState,
-        ctx: &IterationContext<'_>,
-        pending: PendingReferral,
-    ) -> StepOutcome {
+    pub(crate) fn finish_referral(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
         // The chain holds the start and one step for each delegation followed.
-        if state.chain.len() > self.max_referrals {
+        if walk.chain.len() > self.max_referrals {
             rtrace!(
                 "Delegation limit exceeded: name={}",
-                ctx.qname.to_ascii_lower()
+                walk.qname.to_ascii_lower()
             );
             return StepOutcome::Failed(RecurseError::TooManyReferrals);
         }
@@ -625,7 +452,7 @@ impl Recursor {
             mut addrs,
             address_ttl,
             ds_evidence,
-            unresolved,
+            lookups,
         } = pending;
         addrs.sort_unstable();
         addrs.dedup();
@@ -639,21 +466,19 @@ impl Recursor {
             nz.to_ascii_lower(),
             addrs.len()
         );
-        state.servers = addrs;
-
         if let Some(ttl) = min_ns_ttl(&resp, &nz) {
-            self.deleg_store(&nz, &state.servers, address_ttl.map_or(ttl, |a| a.min(ttl)));
+            self.deleg_store(&nz, &addrs, address_ttl.map_or(ttl, |a| a.min(ttl)));
         }
 
         let (ds_records, ds_rrsigs, ds_nsec_records, ds_nsec3_records, ds_denial_rrsigs, ds) =
-            if ctx.collect_ds {
+            if walk.collect_ds {
                 extract_ds(ds_evidence.as_deref().unwrap_or(&resp.authorities), &nz)
             } else {
                 (vec![], vec![], vec![], vec![], vec![], vec![])
             };
-        state.chain.push(ZoneStep {
-            zone: nz.clone(),
-            servers: state.servers.clone(),
+        let step = ZoneStep {
+            zone: nz,
+            servers: addrs,
             ns_names,
             ds_records,
             ds_rrsigs,
@@ -662,10 +487,12 @@ impl Recursor {
             ds_denial_rrsigs,
             ds,
             start_trust: None,
-        });
-        state.depth = nz.num_labels();
-        state.zone = nz;
-        state.unresolved_ns = unresolved;
+        };
+        walk.collect_ds &= step.has_supported_ds();
+        walk.depth = step.zone.num_labels();
+        walk.chain.push(step);
+        walk.failed = 0;
+        walk.lookups = lookups;
         StepOutcome::Continue
     }
 }

@@ -829,7 +829,7 @@ impl HotApplyDeps {
                     event = "chain.rebuilt",
                     "Rebuilt and swapped the resolver chain; DNS kept answering"
                 );
-                Some((installed.cache, installed.recursor))
+                Some((installed.cache, installed.recursion))
             }
             _ => None,
         };
@@ -960,7 +960,7 @@ impl HotApplyDeps {
         changed: &[String],
         state: Option<NativeHotState>,
         native: PreparedNative,
-        chain_generation: Option<(cache::CacheHandle, Option<Arc<onetdns_recurse::Recursor>>)>,
+        chain_generation: Option<(cache::CacheHandle, Option<Arc<native::Recursion>>)>,
     ) {
         let Some(state) = state.or_else(|| self.native_hot_state.lock_recover().clone()) else {
             return;
@@ -998,15 +998,17 @@ impl HotApplyDeps {
         // The forward slot was swapped above, so the lane takes the forwarder the chain now asks.
         let forwarder = self.forward_slot.forwarder();
         match chain_generation {
-            Some((cache, recursor)) => features.adopt_chain(
+            Some((cache, recursion)) => features.adopt_chain(
                 cache::wire::WireEntryFactory::new(next.min_ttl, next.max_ttl),
                 cache,
-                native::LaneResolver::of(next.backend, recursor, forwarder),
+                native::NativeBackend::for_lane(next.backend, recursion, forwarder),
             ),
             None => {
                 features.lane_runtime = current.lane_runtime.as_ref().map(|runtime| {
-                    let recursor = runtime.recursor().cloned();
-                    runtime.resolved_by(native::LaneResolver::of(next.backend, recursor, forwarder))
+                    let recursion = runtime.recursion().cloned();
+                    let backend =
+                        native::NativeBackend::for_lane(next.backend, recursion, forwarder);
+                    runtime.resolved_by(backend)
                 })
             }
         }

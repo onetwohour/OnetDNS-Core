@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 
 use onetdns_proto::{Name, RData, Record, ResponseCode};
 
-use crate::authority::query_server;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream, wait_until};
 
@@ -26,7 +25,7 @@ fn malformed_in_memory_query_is_never_sent_as_servfail_wire() {
         Err(ForwardError::BadResponse)
     ));
     assert!(matches!(
-        query_server(server, &request, Duration::from_millis(50)),
+        crate::AuthorityExchange::tcp(server, &request, Instant::now()),
         Err(ForwardError::BadResponse)
     ));
 }

@@ -1,27 +1,34 @@
 //! Which upstream answered the query this thread is handling, for the query log.
 
+use std::fmt::Write;
 use std::net::SocketAddr;
 
 /// Where the last response came from, for the query log.
 pub enum ResponseSource {
     Cache,
     Label(SourceLabel),
-    /// Defers building the string.
+    /// Made a label only for a query that is logged.
     Addr(SocketAddr),
 }
 
-impl std::fmt::Display for ResponseSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ResponseSource::Cache => f.write_str("cache"),
-            ResponseSource::Label(label) => f.write_str(label),
-            ResponseSource::Addr(addr) => addr.fmt(f),
-        }
+/// Dropping it gives the buffer back to the thread, so making the next label does not allocate.
+pub struct SourceLabel(String);
+
+impl SourceLabel {
+    fn empty() -> Self {
+        let mut buffer = SPARE_LABEL.take();
+        buffer.clear();
+        Self(buffer)
     }
 }
 
-/// Dropping it gives the buffer back to the thread, so noting the next label does not allocate.
-pub struct SourceLabel(String);
+impl From<SocketAddr> for SourceLabel {
+    fn from(server: SocketAddr) -> Self {
+        let mut label = Self::empty();
+        let _ = write!(label.0, "{server}");
+        label
+    }
+}
 
 impl std::ops::Deref for SourceLabel {
     type Target = str;
@@ -47,17 +54,16 @@ thread_local! {
 
 /// The query log takes it after handling.
 pub fn note_response_source(label: &str) {
-    let mut buffer = SPARE_LABEL.take();
-    buffer.clear();
-    buffer.push_str(label);
-    LAST_SOURCE.set(Some(ResponseSource::Label(SourceLabel(buffer))));
+    let mut noted = SourceLabel::empty();
+    noted.0.push_str(label);
+    LAST_SOURCE.set(Some(ResponseSource::Label(noted)));
 }
 
 pub fn note_cache_hit() {
     LAST_SOURCE.set(Some(ResponseSource::Cache));
 }
 
-pub(crate) fn note_response_addr(addr: SocketAddr) {
+pub fn note_response_addr(addr: SocketAddr) {
     LAST_SOURCE.set(Some(ResponseSource::Addr(addr)));
 }
 

@@ -141,40 +141,16 @@ fn harden_referral_path_allows_empty_non_terminals() {
 /// separately a limit of 1 would still resolve a name delegated twice.
 fn recursion_limit_bounds_followed_delegations() {
     const PORT: u16 = 5407;
-
-    fn referral(req: &Message, zone: &str, ns: &str, ip: Ipv4Addr) -> Message {
-        let mut m = base(req);
-        m.authorities.push(Record::new(
-            Name::from_str(zone).unwrap(),
-            3600,
-            RData::Ns(Name::from_str(ns).unwrap()),
-        ));
-        m.additionals
-            .push(Record::new(Name::from_str(ns).unwrap(), 3600, RData::A(ip)));
-        m
-    }
-
-    spawn_server("127.0.0.80", PORT, |req| {
+    let root_server = spawn_server("127.0.0.80", PORT, |req| {
         referral(req, "test", "ns.test", Ipv4Addr::new(127, 0, 0, 81))
     });
     spawn_server("127.0.0.81", PORT, |req| {
         referral(req, "a.test", "ns.a.test", Ipv4Addr::new(127, 0, 0, 82))
     });
     spawn_server("127.0.0.82", PORT, |req| {
-        let q = req.questions.first().unwrap().clone();
-        let mut m = base(req);
-        m.header.authoritative = true;
-        if q.name.to_ascii_lower() == "host.a.test" && q.qtype == RecordType::A {
-            m.answers.push(Record::new(
-                q.name.clone(),
-                3600,
-                RData::A(Ipv4Addr::new(10, 0, 0, 80)),
-            ));
-        }
-        m
+        a_answer(req, Ipv4Addr::new(10, 0, 0, 80))
     });
 
-    let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 80)), PORT);
     let recursor = |limit| {
         Recursor::new(vec![root_server], Duration::from_secs(2))
             .with_port(PORT)
@@ -186,8 +162,9 @@ fn recursion_limit_bounds_followed_delegations() {
         recursor(2).resolve(&name, RecordType::A).is_ok(),
         "위임 두 번은 상한 2 안에 든다"
     );
-    assert!(
-        recursor(1).resolve(&name, RecordType::A).is_err(),
+    assert_eq!(
+        recursor(1).resolve(&name, RecordType::A).err(),
+        Some(RecurseError::TooManyReferrals),
         "상한 1로는 두 번째 위임을 따라가지 않는다"
     );
 }
@@ -305,6 +282,56 @@ fn qname_minimization_hides_full_name() {
     assert!(!seen.is_empty(), "루트가 적어도 한 번 질의받아야");
     for name in seen.iter() {
         assert_eq!(name, "com", "루트가 최소화된 이름만 봐야: {name}");
+    }
+}
+
+#[test]
+fn a_name_missing_above_the_one_asked_ends_only_a_strict_walk() {
+    const PORT: u16 = 5464;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let root = spawn_server("127.0.0.232", PORT, move |req| {
+        seen.lock()
+            .unwrap()
+            .push(req.questions[0].name.to_ascii_lower());
+        let mut m = base(req);
+        m.header.authoritative = true;
+        m.header.rcode = ResponseCode::NXDomain.0;
+        let soa = onetdns_proto::Soa {
+            mname: Name::root(),
+            rname: Name::root(),
+            serial: 1,
+            refresh: 3600,
+            retry: 600,
+            expire: 86_400,
+            minimum: 300,
+        };
+        m.authorities
+            .push(Record::new(Name::root(), 300, RData::soa(soa)));
+        m
+    });
+    let question = onetdns_proto::Question {
+        name: Name::from_str("www.gone.test").unwrap(),
+        qtype: RecordType::A,
+        qclass: DnsClass::IN,
+    };
+
+    for (strict, names) in [
+        (true, &["test"][..]),
+        (false, &["test", "www.gone.test"][..]),
+    ] {
+        let rec = Recursor::new(vec![root], Duration::from_secs(2))
+            .with_port(PORT)
+            .with_test_loopback()
+            .with_qname_min_strict(strict);
+        let resp = rec.resolve(&question.name, question.qtype).unwrap();
+        assert_eq!(resp.header.rcode, ResponseCode::NXDomain.0, "{strict}");
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), names);
+        assert_eq!(
+            resp.questions,
+            [question.clone()],
+            "{strict}: 답에 최소화한 질문이 남았습니다"
+        );
     }
 }
 

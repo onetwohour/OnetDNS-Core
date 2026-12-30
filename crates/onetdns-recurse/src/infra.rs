@@ -1,6 +1,6 @@
 //! Round-trip times and failures per server, which decide the order servers are asked in.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use onetdns_proto::Name;
@@ -126,39 +126,26 @@ const INFRA_FAIL_PENALTY_MS: u64 = 100_000;
 const INFRA_PROTOCOL_PENALTY_MS: u64 = 10_000;
 
 impl Recursor {
-    /// Sorts by preferred family and score. Recently failed servers get a penalty but stay listed,
-    /// since the query must still try them if the first ones do not answer. Only servers down after
-    /// repeated failures are dropped, so the list is empty when all are down. A server whose
-    /// back-off ended is listed for the one query that claims its probe.
-    pub(crate) fn order_by_infra(&self, servers: &[SocketAddr], zone: &Name) -> Vec<SocketAddr> {
-        let now = Instant::now();
+    /// Where a server of `zone` comes in the order they are asked in, the lowest first: by
+    /// preferred family, then by score. None for one not to ask: refused by policy, or down after
+    /// repeated failures. Once its back-off ends, the one query that claims its probe asks it.
+    pub(crate) fn rank(&self, ip: IpAddr, zone: &Name, now: Instant) -> Option<(u8, u64)> {
+        if !self.server_eligible(ip) {
+            return None;
+        }
+        let srtt = self.srtt(ip);
         let mut key = [0; INFRA_KEY_MAX];
-
-        let mut ranked: Vec<(u8, u64, SocketAddr)> = servers
-            .iter()
-            .copied()
-            .filter(|server| self.family_allowed(server.ip()))
-            .filter_map(|server| {
-                let srtt = self.srtt(server.ip());
-                let key = InfraKey::write(server.ip(), zone, &mut key);
-                let hash = self.infra.hash(key);
-                let mut infra = self.infra.lock_hashed(hash);
-                let mut state = infra.get_mut_hashed(hash, key);
-                if state
-                    .as_mut()
-                    .is_some_and(|state| !state.claim(now, self.timeout))
-                {
-                    return None;
-                }
-                Some((
-                    self.family_rank(server.ip()),
-                    infra_score(state.as_deref(), srtt, now),
-                    server,
-                ))
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        ranked.into_iter().map(|(_, _, server)| server).collect()
+        let key = InfraKey::write(ip, zone, &mut key);
+        let hash = self.infra.hash(key);
+        let mut infra = self.infra.lock_hashed(hash);
+        let mut state = infra.get_mut_hashed(hash, key);
+        if let Some(state) = &mut state {
+            if !state.claim(now, self.timeout) {
+                return None;
+            }
+        }
+        let score = infra_score(state.as_deref(), srtt, now);
+        Some((self.family_rank(ip), score))
     }
 
     /// `None` for an address not measured yet.
@@ -180,12 +167,10 @@ impl Recursor {
     }
 
     /// Its RTT is at least the time waited; without this the server stays unmeasured and is asked
-    /// first again next time.
+    /// first again next time. A wait shorter than its RTT is taken for says nothing.
     pub(crate) fn record_rtt_at_least(&self, ip: IpAddr, waited: Duration) {
-        if self
-            .srtt(ip)
-            .is_none_or(|known| u128::from(known) < waited.as_millis())
-        {
+        let taken_for = self.srtt(ip).unwrap_or(DEFAULT_RTT_MS);
+        if u128::from(taken_for) < waited.as_millis() {
             self.record_rtt(ip, waited);
         }
     }

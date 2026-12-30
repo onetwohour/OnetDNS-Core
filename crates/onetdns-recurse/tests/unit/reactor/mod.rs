@@ -1,14 +1,24 @@
 use super::*;
 
-use std::net::Ipv4Addr;
+use std::net::UdpSocket;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_proto::{DnsClass, Header, Question, RData, ResponseCode};
+use onetdns_dnssec::sign::SignAlgorithm;
+use onetdns_proto::{RData, ResponseCode};
+
+use crate::testing::{a_answer, base, referral, spawn_authority, spawn_server, SignedZones};
 
 mod failover;
-mod parity;
 
 const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+
+fn name(text: &str) -> Name {
+    Name::from_str(text).unwrap()
+}
 
 fn answers_target(msg: &Message) -> bool {
     msg.answers
@@ -16,745 +26,332 @@ fn answers_target(msg: &Message) -> bool {
         .any(|record| matches!(record.rdata, RData::A(ip) if ip == TARGET))
 }
 
-fn submit(reactor: &mut Reactor, recursor: &Recursor, name: &Name) {
-    assert!(matches!(
-        reactor.submit(
-            recursor,
-            name.clone(),
-            RecordType::A,
-            1,
-            Instant::now(),
-            false
-        ),
-        SubmitOutcome::Accepted
-    ));
+fn alias(owner: &str, target: &str) -> Record {
+    Record::new(name(owner), 300, RData::Cname(name(target)))
 }
 
-impl Reactor<'_> {
-    /// Runs until queries complete, and returns those; none once nothing is left to wait for.
-    pub(crate) fn run(&mut self, r: &Recursor) -> Vec<Completion> {
-        let give_up = Instant::now() + Duration::from_secs(10);
-        let (mut ready, mut out) = (Vec::new(), Vec::new());
-        loop {
-            let now = Instant::now();
-            self.advance(r, &ready, now, &mut out);
-            if !out.is_empty() || self.live() == 0 {
-                return out;
-            }
-            assert!(now < give_up, "해석이 10초 안에 끝나지 않았습니다");
-            let wake = self.next_wake().map_or(give_up, |at| at.min(give_up));
-            self.poller
-                .wait(&mut ready, Some(wake.saturating_duration_since(now)))
-                .unwrap();
-        }
-    }
+fn nodata(req: &Message) -> Message {
+    let mut m = base(req);
+    m.header.authoritative = true;
+    m
 }
 
-fn spawn_mock_authority() -> SocketAddr {
-    spawn_mock_authority_forging_ad(false)
+/// A referral to `zone` naming its servers without an address.
+fn glueless(req: &Message, zone: &str, servers: &[impl AsRef<str>]) -> Message {
+    let mut m = base(req);
+    m.authorities.extend(
+        servers
+            .iter()
+            .map(|server| Record::new(name(zone), 3600, RData::Ns(name(server.as_ref())))),
+    );
+    m
 }
 
-fn spawn_mock_authority_forging_ad(forge_ad: bool) -> SocketAddr {
-    spawn_mock_answering(
-        forge_ad,
-        std::net::Ipv4Addr::new(192, 0, 2, 7),
-        Duration::ZERO,
-    )
+fn asked(req: &Message) -> String {
+    req.questions[0].name.to_ascii_lower()
 }
 
-/// Answers every query authoritatively with `address`, after `delay`.
-fn spawn_mock_answering(
-    forge_ad: bool,
-    address: std::net::Ipv4Addr,
-    delay: Duration,
-) -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            std::thread::sleep(delay);
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    authoritative: true,
-                    authentic_data: forge_ad,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-            resp.answers
-                .push(Record::new(q.name.clone(), 60, RData::A(address)));
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
-    });
-    addr
+fn recursor(roots: Vec<SocketAddr>, timeout: Duration) -> Recursor {
+    let port = roots[0].port();
+    Recursor::new(roots, timeout)
+        .with_port(port)
+        .with_test_loopback()
 }
 
-#[test]
-fn reactor_completes_and_merges_via_public_api() {
-    let root = spawn_mock_authority();
-    let recursor = Recursor::new(vec![root], Duration::from_millis(800))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let qname = Name::from_str("example.").unwrap();
+fn submit(reactor: &mut Reactor, r: &Recursor, qname: &str, token: Token) -> SubmitOutcome {
+    let validate = r.validates(false);
     let now = Instant::now();
+    reactor.submit(r, name(qname), RecordType::A, validate, token, now)
+}
 
+fn start(reactor: &mut Reactor, r: &Recursor, qname: &str) {
     assert!(matches!(
-        reactor.submit(&recursor, qname.clone(), RecordType::A, 1, now, false),
+        submit(reactor, r, qname, 1),
         SubmitOutcome::Accepted
     ));
-    assert!(matches!(
-        reactor.submit(&recursor, qname.clone(), RecordType::A, 2, now, false),
-        SubmitOutcome::Merged
-    ));
-    assert!(matches!(
-        reactor.submit(&recursor, qname, RecordType::A, 3, now, false),
-        SubmitOutcome::Merged
-    ));
-    assert_eq!(reactor.live(), 1, "단일비행이면 세션은 하나");
+}
 
-    let mut tokens: Vec<Token> = Vec::new();
-    for done in reactor.run(&recursor) {
-        let Completion::Answer(token, msg) = done else {
-            panic!("합친 질의 가운데 답을 받지 못한 것이 있다");
-        };
-        assert_eq!(msg.answers.len(), 1);
-        assert!(matches!(msg.answers[0].rdata, RData::A(_)));
-        tokens.push(token);
+/// Runs `reactor` until `over` says so, and returns the queries that ended.
+fn drive_until(
+    reactor: &mut Reactor,
+    r: &Recursor,
+    over: impl Fn(&Reactor) -> bool,
+) -> Vec<Completion> {
+    let give_up = Instant::now() + Duration::from_secs(10);
+    let mut ready = Vec::new();
+    loop {
+        let now = Instant::now();
+        reactor.advance(r, &ready, now);
+        let slots = reactor.slots.iter().flatten();
+        let held: usize = slots.map(|slot| slot.session.sockets()).sum();
+        assert!(
+            held <= reactor.sockets.max(1),
+            "몫보다 많은 소켓 {held}개를 열었습니다"
+        );
+        if over(reactor) {
+            return std::mem::take(&mut reactor.done);
+        }
+        assert!(now < give_up, "해석이 10초 안에 끝나지 않았습니다");
+        let wake = reactor.next_wake().map_or(give_up, |at| at.min(give_up));
+        let left = wake.saturating_duration_since(now);
+        reactor.poller.wait(&mut ready, Some(left)).unwrap();
     }
-    tokens.sort_unstable();
-    assert_eq!(tokens, vec![1, 2, 3], "리더+팔로워 전원 완료 통지");
-    assert_eq!(reactor.live(), 0);
-    assert_eq!(reactor.merged, 2);
-    assert_eq!(reactor.completed, 3);
+}
+
+fn drive(reactor: &mut Reactor, r: &Recursor) -> Vec<Completion> {
+    drive_until(reactor, r, |reactor| !reactor.done.is_empty())
+}
+
+fn live(reactor: &Reactor) -> usize {
+    reactor.slots.len() - reactor.free.len()
+}
+
+fn assert_idle(reactor: &Reactor) {
+    assert_eq!(live(reactor), 0, "끝난 해석의 슬롯이 남았습니다");
+    assert!(reactor.inflight.is_empty() && reactor.key_fetches.is_empty());
+    assert_eq!(reactor.extra, 0, "닫은 소켓을 아직 셉니다");
 }
 
 #[test]
-fn reactor_refuses_checking_disabled_only_when_cd_is_honored() {
-    let root = spawn_mock_authority();
-    let qname = Name::from_str("example.").unwrap();
-
-    let ignoring = Recursor::new(vec![root], Duration::from_millis(200))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut lane = Reactor::new(&poller);
-    assert!(
-        matches!(
-            lane.submit(
-                &ignoring,
-                qname.clone(),
-                RecordType::A,
-                1,
-                Instant::now(),
-                false
-            ),
-            SubmitOutcome::Accepted
-        ),
-        "CD=0은 그대로 받는다"
-    );
-    assert!(
-        matches!(
-            lane.submit(
-                &ignoring,
-                qname.clone(),
-                RecordType::A,
-                2,
-                Instant::now(),
-                true
-            ),
-            SubmitOutcome::Merged
-        ),
-        "ignore_cd=true면 CD=1도 동기 경로와 의미가 같아 레인이 받는다"
-    );
-
-    let honoring = Recursor::new(vec![root], Duration::from_millis(200))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ignore_cd(false);
-    let mut guarded = Reactor::new(&poller);
-    assert!(
-        matches!(
-            guarded.submit(&honoring, qname, RecordType::A, 3, Instant::now(), true),
-            SubmitOutcome::Rejected
-        ),
-        "CD를 존중하는 구성에서 CD=1은 거절한다"
-    );
-    assert_eq!(guarded.live(), 0, "거절된 제출은 세션을 만들지 않는다");
-}
-
-#[test]
-fn new_resolutions_take_half_the_slots_their_sockets_allow() {
-    let root = spawn_mock_authority();
-    let recursor = Recursor::new(vec![root], Duration::from_millis(200))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+/// The name is an alias, so the resolution ends at another name than the one it was asked for.
+fn queries_for_one_question_share_a_resolution() {
+    let root = spawn_server("127.0.0.1", 0, |req| match asked(req).as_str() {
+        "alias" => {
+            let mut m = nodata(req);
+            m.answers.push(alias("alias", "target"));
+            m
+        }
+        _ => a_answer(req, TARGET),
+    });
+    let recursor = recursor(vec![root], Duration::from_secs(2));
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
-    reactor.set_sockets(4);
-    let submit = |reactor: &mut Reactor, token, name: &str| {
-        reactor.submit(
-            &recursor,
-            Name::from_str(name).unwrap(),
-            RecordType::A,
-            token,
-            Instant::now(),
-            false,
-        )
+    start(&mut reactor, &recursor, "alias");
+    for token in [2, 3] {
+        assert!(matches!(
+            submit(&mut reactor, &recursor, "ALIAS", token),
+            SubmitOutcome::Merged
+        ));
+    }
+    let done = drive(&mut reactor, &recursor);
+    let [Completion {
+        leader: 1,
+        merged,
+        result: Ok(found),
+    }] = done.as_slice()
+    else {
+        panic!("같은 질문 셋을 해석 하나로 끝내지 않았습니다");
     };
-
-    assert!(matches!(
-        submit(&mut reactor, 1, "a.example."),
-        SubmitOutcome::Accepted
-    ));
-    assert!(matches!(
-        submit(&mut reactor, 2, "b.example."),
-        SubmitOutcome::Accepted
-    ));
-    assert!(
-        matches!(submit(&mut reactor, 3, "c.example."), SubmitOutcome::Full),
-        "나머지 슬롯은 자식 몫이다"
-    );
-
-    reactor.set_sockets(6);
+    assert_eq!(merged, &[2, 3]);
+    assert!(answers_target(&found.message));
+    assert_idle(&reactor);
     assert!(
         matches!(
-            submit(&mut reactor, 4, "d.example."),
+            submit(&mut reactor, &recursor, "alias", 4),
             SubmitOutcome::Accepted
         ),
-        "몫이 늘면 바로 더 받는다"
+        "끝난 해석에 합쳤습니다"
     );
 }
 
 #[test]
-fn a_share_below_one_resolution_still_takes_one_at_a_time() {
-    let root = spawn_mock_authority();
-    let recursor = Recursor::new(vec![root], Duration::from_millis(200))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+fn a_query_to_validate_does_not_join_one_that_is_not() {
+    let root = spawn_server("127.0.0.1", 0, |req| a_answer(req, TARGET));
+    let zones = SignedZones::new("127.0.0.1", SignAlgorithm::default(), &[], &[]);
+    let recursor =
+        recursor(vec![root], Duration::from_secs(2)).with_trust_anchors(vec![zones.anchor]);
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    let mut submit = |validate| {
+        let now = Instant::now();
+        reactor.submit(&recursor, name("example"), RecordType::A, validate, 1, now)
+    };
+    assert!(matches!(submit(false), SubmitOutcome::Accepted));
+    assert!(matches!(submit(true), SubmitOutcome::Accepted));
+    assert!(matches!(submit(false), SubmitOutcome::Merged));
+    assert!(matches!(submit(true), SubmitOutcome::Merged));
+}
+
+#[test]
+fn as_many_resolutions_start_as_sockets_are_left_for_them() {
+    let silent = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let recursor = recursor(vec![silent.local_addr().unwrap()], Duration::from_secs(2));
+    let poller = Poller::new().unwrap();
+    // A share of none still resolves one query at a time.
+    for (sockets, taken) in [(0, 1), (1, 1), (3, 3)] {
+        let mut reactor = Reactor::new(&poller);
+        reactor.set_sockets(sockets);
+        let accepts = |reactor: &mut Reactor, token: Token| {
+            let outcome = submit(reactor, &recursor, &format!("n{token}"), token);
+            matches!(outcome, SubmitOutcome::Accepted)
+        };
+        let accepted = (0..).take_while(|&token| accepts(&mut reactor, token));
+        assert_eq!(accepted.count(), taken, "소켓 몫 {sockets}");
+        assert!(
+            matches!(
+                submit(&mut reactor, &recursor, "n0", 9),
+                SubmitOutcome::Merged
+            ),
+            "소켓이 들지 않는 합치기까지 거절했습니다"
+        );
+        reactor.set_sockets(taken + 1);
+        assert!(accepts(&mut reactor, 10), "늘어난 몫을 쓰지 않았습니다");
+    }
+}
+
+#[test]
+/// Over TCP each exchange takes a socket of its own; over UDP both leave from one. The first server
+/// says nothing.
+fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
+    const PORT: u16 = 5462;
+    let slow = SocketAddr::from(([127, 0, 0, 229], PORT));
+    let _silent = TcpListener::bind(slow).unwrap();
+    let _silent = onetdns_core::udp::bind(slow).unwrap();
+    let good = spawn_authority("127.0.0.230", PORT, |req| a_answer(req, TARGET));
+    let servers = vec![slow, good];
+    let timeout = Duration::from_secs(1);
+    let per_server = timeout / servers.len() as u32;
+    for (tcp, sockets, beside) in [(true, 1, false), (true, 2, true), (false, 1, true)] {
+        let recursor =
+            recursor(servers.clone(), timeout).with_authority_tcp(Arc::new(AtomicBool::new(tcp)));
+        // Asked first, and not waited for long.
+        recursor.record_rtt(slow.ip(), Duration::from_millis(1));
+        let poller = Poller::new().unwrap();
+        let mut reactor = Reactor::new(&poller);
+        reactor.set_sockets(sockets);
+        let started = Instant::now();
+        start(&mut reactor, &recursor, "example");
+        let done = drive(&mut reactor, &recursor);
+        let took = started.elapsed();
+        assert!(matches!(
+            done.as_slice(),
+            [Completion { result: Ok(found), .. }] if answers_target(&found.message)
+        ));
+        assert_eq!(
+            took < per_server,
+            beside,
+            "TCP {tcp}, 소켓 몫 {sockets}: {took:?}"
+        );
+    }
+}
+
+#[test]
+/// `drive_until` checks the sockets held after every step.
+fn a_validated_answer_is_found_within_any_share_of_sockets() {
+    const PORT: u16 = 5457;
+    let zones = SignedZones::new(
+        "127.0.0.221",
+        SignAlgorithm::default(),
+        &[
+            alias("alias.test", "host.test"),
+            Record::new(name("host.test"), 300, RData::A(TARGET)),
+        ],
+        &[],
+    );
+    let anchor = zones.anchor.clone();
+    let zones = Arc::new(zones);
+    let test = zones.clone();
+    spawn_authority("127.0.0.221", PORT, move |req| test.test_answer(req));
+    let root = spawn_authority("127.0.0.220", PORT, move |req| zones.root_answer(req));
+
+    for share in 1..=4 {
+        let recursor =
+            recursor(vec![root], Duration::from_secs(5)).with_trust_anchors(vec![anchor.clone()]);
+        let poller = Poller::new().unwrap();
+        let mut reactor = Reactor::new(&poller);
+        reactor.set_sockets(share);
+        let mut left = vec!["alias.test", "host.test", "missing.test", "other.test"];
+        let mut answered = 0;
+        while answered < 4 {
+            while reactor.has_capacity() {
+                let Some(qname) = left.pop() else { break };
+                start(&mut reactor, &recursor, qname);
+            }
+            for done in drive(&mut reactor, &recursor) {
+                let found = done.result.expect("해석 성공").message;
+                assert!(found.header.authentic_data, "소켓 몫 {share}: {found:?}");
+                answered += 1;
+            }
+        }
+        assert_idle(&reactor);
+    }
+}
+
+#[test]
+/// The name asked, the server its referral names, and the server of that one's zone.
+fn nested_name_server_lookups_need_one_socket() {
+    const PORT: u16 = 5450;
+    let root = spawn_server("127.0.0.201", PORT, |req| match asked(req).as_str() {
+        "ns.c.test" => a_answer(req, Ipv4Addr::new(127, 0, 0, 202)),
+        qname if qname.ends_with("a.test") => glueless(req, "a.test", &["ns.b.test"]),
+        qname if qname.ends_with("b.test") => glueless(req, "b.test", &["ns.c.test"]),
+        _ => nodata(req),
+    });
+    spawn_server("127.0.0.202", PORT, |req| match asked(req).as_str() {
+        "ns.b.test" => a_answer(req, Ipv4Addr::new(127, 0, 0, 202)),
+        _ => a_answer(req, TARGET),
+    });
+    let recursor = recursor(vec![root], Duration::from_secs(2));
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     reactor.set_sockets(1);
-    let mut submit = |token, name: &str| {
-        reactor.submit(
-            &recursor,
-            Name::from_str(name).unwrap(),
-            RecordType::A,
-            token,
-            Instant::now(),
-            false,
-        )
+    start(&mut reactor, &recursor, "www.a.test");
+    let done = drive(&mut reactor, &recursor);
+    let [Completion {
+        result: Ok(found), ..
+    }] = done.as_slice()
+    else {
+        panic!("소켓 하나로 답을 찾지 못했습니다");
     };
-
-    assert!(matches!(submit(1, "a.example."), SubmitOutcome::Accepted));
-    assert!(
-        matches!(submit(2, "b.example."), SubmitOutcome::Full),
-        "남은 슬롯은 그 해석의 자식 몫이다"
-    );
+    assert!(answers_target(&found.message));
+    assert_idle(&reactor);
 }
 
-fn spawn_mock_authority_injecting_extras() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    authoritative: true,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-            resp.answers.push(Record::new(
-                q.name.clone(),
-                60,
-                RData::A(std::net::Ipv4Addr::new(192, 0, 2, 7)),
-            ));
-
-            resp.answers.push(Record::new(
-                Name::from_str("bank.test.").unwrap(),
-                60,
-                RData::A(std::net::Ipv4Addr::new(198, 51, 100, 66)),
-            ));
-            resp.authorities.push(Record::new(
-                Name::from_str("unrelated.test.").unwrap(),
-                60,
-                RData::Ns(Name::from_str("ns.evil.test.").unwrap()),
-            ));
-            resp.additionals.push(Record::new(
-                Name::from_str("ns.evil.test.").unwrap(),
-                60,
-                RData::A(std::net::Ipv4Addr::new(198, 51, 100, 67)),
-            ));
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
+#[test]
+fn name_server_lookups_nest_no_deeper_than_the_limit() {
+    const DEPTH: usize = 5;
+    let serial = AtomicUsize::new(0);
+    let root = spawn_server("127.0.0.1", 0, move |req| {
+        let serial = serial.fetch_add(1, Ordering::SeqCst);
+        glueless(req, "chain", &[format!("ns{serial}.chain")])
     });
-    addr
-}
-
-#[test]
-fn reactor_strips_unrelated_records_like_sync_path() {
-    let root = spawn_mock_authority_injecting_extras();
-    let recursor = Recursor::new(vec![root], Duration::from_millis(800))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let qname = Name::from_str("example.").unwrap();
-
-    let sync = recursor
-        .resolve(&qname, RecordType::A)
-        .expect("동기 해석 성공");
-    assert_eq!(sync.answers.len(), 1, "동기: 질의한 RRset만 남는다");
-    assert!(sync.authorities.is_empty(), "동기: 권한 구획을 비운다");
-    assert!(sync.additionals.is_empty(), "동기: OPT 외 부가를 버린다");
-
+    let recursor = recursor(vec![root], Duration::from_secs(2))
+        .with_ns_lookup_depth(DEPTH)
+        .with_test_ipv6_route(false);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
+    start(&mut reactor, &recursor, "victim.chain");
+    let done = drive(&mut reactor, &recursor);
     assert!(matches!(
-        reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
+        done.as_slice(),
+        [Completion {
+            result: Err(RecurseError::NoReachableNs),
+            ..
+        }]
     ));
-    let msg = drive_one(&mut reactor, &recursor).expect("리액터 응답");
-
-    assert_eq!(
-        msg.answers.len(),
-        sync.answers.len(),
-        "리액터가 무관한 답변 레코드를 흘렸다: {:?}",
-        msg.answers
-            .iter()
-            .map(|r| r.name.to_ascii_lower())
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        msg.authorities.is_empty(),
-        "리액터가 권한 구획을 흘렸다: {:?}",
-        msg.authorities
-            .iter()
-            .map(|r| r.name.to_ascii_lower())
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        msg.additionals.is_empty(),
-        "리액터가 부가 구획을 흘렸다: {:?}",
-        msg.additionals
-            .iter()
-            .map(|r| r.name.to_ascii_lower())
-            .collect::<Vec<_>>()
-    );
-}
-
-fn authority_reply(req: &Message, truncated: bool, with_answer: bool) -> Vec<u8> {
-    let q = req.questions[0].clone();
-    let mut resp = Message {
-        header: Header {
-            id: req.header.id,
-            response: true,
-            authoritative: true,
-            truncated,
-            ..Default::default()
-        },
-        questions: vec![Question {
-            name: q.name.clone(),
-            qtype: q.qtype,
-            qclass: DnsClass::IN,
-        }],
-        ..Default::default()
-    };
-    resp.header.rcode = ResponseCode::NoError.0;
-    if with_answer {
-        resp.answers.push(Record::new(
-            q.name.clone(),
-            60,
-            RData::A(std::net::Ipv4Addr::new(192, 0, 2, 7)),
-        ));
-    }
-    resp.try_encode().unwrap()
-}
-
-fn spawn_mock_authority_replying(reply: fn(&Message) -> Vec<u8>) -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            if req.questions.is_empty() {
-                continue;
-            }
-            let _ = sock.send_to(&reply(&req), from);
-        }
-    });
-    addr
-}
-
-#[test]
-fn reactor_rejects_while_authority_tcp_switch_is_on() {
-    let root: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
-    let switch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let recursor = Recursor::new(vec![root], Duration::from_millis(200))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
-        .with_authority_tcp(switch.clone());
-    let qname = Name::from_str("example.").unwrap();
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            qname.clone(),
-            RecordType::A,
-            1,
-            Instant::now(),
-            false
-        ),
-        SubmitOutcome::Rejected
-    ));
-    switch.store(false, std::sync::atomic::Ordering::Relaxed);
-    assert!(matches!(
-        reactor.submit(&recursor, qname, RecordType::A, 2, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-}
-
-#[test]
-fn reactor_hands_truncated_response_to_sync_path() {
-    assert_handed_to_sync_path(spawn_mock_authority_replying(|req| {
-        authority_reply(req, true, true)
-    }));
-}
-
-#[test]
-/// This reply fails the usable-for-iteration check. Unless truncation is checked first, the
-/// exchange waits out its timeout and fails.
-fn reactor_hands_empty_truncated_response_to_sync_path() {
-    assert_handed_to_sync_path(spawn_mock_authority_replying(|req| {
-        authority_reply(req, true, false)
-    }));
-}
-
-#[test]
-fn reactor_hands_reply_cut_without_tc_to_sync_path() {
-    assert_handed_to_sync_path(spawn_mock_authority_replying(|req| {
-        let full = authority_reply(req, false, true);
-        full[..full.len() - 3].to_vec()
-    }));
-}
-
-fn assert_handed_to_sync_path(root: SocketAddr) {
-    let recursor = Recursor::new(vec![root], Duration::from_millis(500))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let qname = Name::from_str("example.").unwrap();
-
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    assert!(matches!(
-        reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-
-    match reactor.run(&recursor).pop() {
-        Some(Completion::Retry(token)) => assert_eq!(token, 1),
-        Some(Completion::Answer(_, m)) => panic!(
-            "절단된 응답을 최종 답으로 반환했다: truncated={}, answers={}",
-            m.header.truncated,
-            m.answers.len()
-        ),
-        Some(Completion::Fail(..)) => {
-            panic!("동기 경로가 TCP로 성공할 응답을 SERVFAIL로 종결했다")
-        }
-        None => panic!("완료 통지가 없다"),
-    }
-}
-
-#[test]
-/// A target in another family must reopen the socket.
-fn reactor_reaches_ipv6_authority_like_sync_path() {
-    let sock = onetdns_core::udp::bind((std::net::Ipv6Addr::LOCALHOST, 0)).expect("v6 mock bind");
-    let root = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    authoritative: true,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-            resp.answers.push(Record::new(
-                q.name.clone(),
-                60,
-                RData::A(std::net::Ipv4Addr::new(192, 0, 2, 7)),
-            ));
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
-    });
-
-    let recursor = Recursor::new(vec![root], Duration::from_millis(800))
-        .with_server_acl(vec![], vec!["::1/128".parse().unwrap()]);
-    let qname = Name::from_str("example.").unwrap();
-    assert!(
-        recursor.resolve(&qname, RecordType::A).is_ok(),
-        "동기 경로는 IPv6 권한 서버를 푼다"
-    );
-
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    assert!(matches!(
-        reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    let msg = drive_one(&mut reactor, &recursor).expect("리액터도 IPv6 서버를 풀어야 한다");
-    assert_eq!(msg.answers.len(), 1);
-}
-
-#[test]
-/// A child that took a fresh deadline would stretch the chain without bound.
-fn reactor_bounds_total_wall_time_of_a_glueless_chain() {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let root = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        let mut serial = 0u32;
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let lower = q.name.to_ascii_lower();
-
-            if lower.ends_with("deep") {
-                continue;
-            }
-            let next = if lower.ends_with("chain") {
-                "deep"
-            } else {
-                "chain"
-            };
-            serial += 1;
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-            for index in 0..8u32 {
-                let child = Name::from_str(&format!("ns{index}.z{serial}.{next}.")).unwrap();
-                resp.authorities
-                    .push(Record::new(q.name.clone(), 3600, RData::Ns(child)));
-            }
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
-    });
-
-    let budget = Duration::from_millis(900);
-    let recursor = Recursor::new(vec![root], budget)
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let started = Instant::now();
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            Name::from_str("victim.slow.").unwrap(),
-            RecordType::A,
-            1,
-            started,
-            false,
-        ),
-        SubmitOutcome::Accepted
-    ));
-
-    reactor.run(&recursor);
-    assert!(
-        started.elapsed() < budget * 4,
-        "글루 없는 연쇄가 예산 {budget:?}의 4배 안에 끝나지 않았다. 자식이 데드라인을 물려받지 않는다"
-    );
-}
-
-#[test]
-fn reactor_bounds_glueless_ns_chain_depth() {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let root = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        let mut serial = 0u32;
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            serial += 1;
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-
-            let child = Name::from_str(&format!("ns{serial}.chain.")).unwrap();
-            resp.authorities.push(Record::new(
-                Name::from_str("chain.").unwrap(),
-                3600,
-                RData::Ns(child),
-            ));
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
-    });
-
-    let recursor = Recursor::new(vec![root], Duration::from_millis(1500))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            Name::from_str("victim.chain.").unwrap(),
-            RecordType::A,
-            1,
-            Instant::now(),
-            false,
-        ),
-        SubmitOutcome::Accepted
-    ));
-
-    reactor.run(&recursor);
     // The table grows by a slot only when all are taken.
-    let peak = reactor.slots.len();
-    assert!(
-        peak <= 65,
-        "글루 없는 NS 연쇄에서 살아 있는 슬롯이 {peak}개까지 늘었다. 깊이 예산이 없다"
-    );
-    assert!(
-        peak <= reactor.slot_max(),
-        "슬롯 총합이 자식 몫까지 합한 상한을 넘었다: {peak}"
-    );
+    assert_eq!(reactor.slots.len(), 1 + DEPTH);
 }
 
 #[test]
 /// Every referral names eight servers in a new zone without glue, and finding any one's address
-/// meets another such referral, so the children multiply as in NXNSAttack.
-fn reactor_bounds_total_queries_like_sync_path() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let root = sock.local_addr().unwrap();
-    let asked = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&asked);
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let serial = counter.fetch_add(1, Ordering::Relaxed);
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    ..Default::default()
-                },
-                questions: vec![q.clone()],
-                ..Default::default()
-            };
-            for index in 0..8 {
-                let server = Name::from_str(&format!("ns{index}.tld{serial}.")).unwrap();
-                resp.authorities
-                    .push(Record::new(q.name.clone(), 3600, RData::Ns(server)));
-            }
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
+/// meets another such referral, so the lookups multiply as in NXNSAttack.
+fn lookups_that_multiply_share_the_queries_of_one_resolution() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let asks = count.clone();
+    let root = spawn_server("127.0.0.1", 0, move |req| {
+        let serial = asks.fetch_add(1, Ordering::SeqCst);
+        let servers: Vec<_> = (0..8).map(|at| format!("ns{at}.tld{serial}")).collect();
+        glueless(req, &asked(req), &servers)
     });
-
-    let recursor = Recursor::new(vec![root], Duration::from_secs(1))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let name = Name::from_str("victim.attack.").unwrap();
-    assert!(matches!(
-        reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    let completion = reactor.run(&recursor).pop();
-
-    // Children run one at a time, so the query that used the budget up was answered before the
-    // failure, and the mock has counted it.
-    let asked = asked.load(Ordering::Relaxed);
-    assert!(
-        matches!(
-            completion,
-            Some(Completion::Fail(1, crate::RecurseError::TooManyQueries))
-        ),
-        "질의 예산을 다 쓴 해석이 그 실패로 끝나지 않았다(질의 {asked}회)"
-    );
+    let recursor = recursor(vec![root], Duration::from_secs(5));
     assert_eq!(
-        asked,
-        crate::MAX_TOTAL_QUERIES,
-        "해석 트리 전체가 물은 수가 동기 경로의 질의 예산과 다르다"
+        recursor
+            .resolve(&name("victim.attack"), RecordType::A)
+            .err(),
+        Some(RecurseError::TooManyQueries)
     );
+    assert_eq!(count.load(Ordering::SeqCst), crate::MAX_TOTAL_QUERIES);
 }
 
 #[test]
@@ -778,594 +375,287 @@ fn a_query_budget_is_not_reused_while_a_session_holds_it() {
 }
 
 #[test]
-/// Names of a referral are resolved one at a time until one gives an address, however many come
-/// before it. Here only the last name has one.
-fn reactor_resolves_glueless_names_until_one_has_an_address() {
-    const NAMES: usize = 13;
-    let target = std::net::Ipv4Addr::new(192, 0, 2, 9);
-
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let root = sock.local_addr().unwrap();
-    let last = format!("ns{}.other", NAMES - 1);
+/// The servers found by nested lookups are silent, and each lookup would wait out a time of its
+/// own.
+fn nested_lookups_end_with_the_query() {
+    const TIMEOUT: Duration = Duration::from_millis(900);
+    let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let root = server.local_addr().unwrap();
     std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        // Once the last name has its address, this mock also serves `example.` from it.
-        let mut delegated = false;
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    authoritative: true,
-                    ..Default::default()
-                },
-                questions: vec![q.clone()],
-                ..Default::default()
-            };
-            let asked = q.name.to_ascii_lower();
-            let address = if asked.ends_with("other") {
-                delegated |= asked == last && q.qtype == RecordType::A;
-                (asked == last).then_some(std::net::Ipv4Addr::LOCALHOST)
-            } else if delegated {
-                Some(target)
-            } else {
-                resp.header.authoritative = false;
-                let zone = Name::from_str("example.").unwrap();
-                for index in 0..NAMES {
-                    let server = Name::from_str(&format!("ns{index}.other.")).unwrap();
-                    resp.authorities
-                        .push(Record::new(zone.clone(), 3600, RData::Ns(server)));
-                }
-                None
-            };
-            if let Some(ip) = address.filter(|_| q.qtype == RecordType::A) {
-                resp.answers.push(Record::new(q.name, 60, RData::A(ip)));
-            }
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
-    });
-
-    let recursor = Recursor::new(vec![root], Duration::from_secs(1))
-        .with_port(root.port())
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let name = Name::from_str("www.example.").unwrap();
-    assert!(matches!(
-        reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    match reactor.run(&recursor).pop() {
-        Some(Completion::Answer(_, msg)) => assert!(
-            msg.answers
-                .iter()
-                .any(|record| matches!(record.rdata, RData::A(ip) if ip == target)),
-            "마지막 네임서버 이름으로 받은 답이 아니다: {msg:?}"
-        ),
-        Some(Completion::Fail(_, error)) => {
-            panic!("주소가 있는 이름을 풀기 전에 해석을 실패로 끝냈다: {error:?}")
-        }
-        Some(Completion::Retry(_)) => panic!("남은 네임서버 이름을 동기 경로로 넘겼다"),
-        None => panic!("완료 통지가 없다"),
-    }
-}
-
-#[test]
-fn a_timeout_past_what_the_clock_holds_still_resolves() {
-    let root = spawn_mock_authority();
-    let recursor = Recursor::new(vec![root], Duration::MAX)
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let name = Name::from_str("example.").unwrap();
-    assert!(matches!(
-        reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    assert!(
-        matches!(reactor.run(&recursor).pop(), Some(Completion::Answer(..))),
-        "시계가 담지 못하는 시간 제한으로는 답을 받지 못했습니다"
-    );
-}
-
-#[test]
-fn reactor_shares_one_deadline_across_the_alias_chain() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    const HOP_DELAY: Duration = Duration::from_millis(100);
-
-    const SESSION_BUDGET: Duration = Duration::from_millis(300);
-
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let root = sock.local_addr().unwrap();
-    let served = Arc::new(AtomicUsize::new(0));
-    let counter = served.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        let mut serial = 0u32;
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
+        let mut buf = [0; 1500];
+        let mut serial = 0;
+        while let Ok((n, from)) = server.recv_from(&mut buf) {
+            let req = Message::parse(&buf[..n]).unwrap();
+            let next = match asked(&req) {
+                qname if qname.ends_with("deep") => continue,
+                qname if qname.ends_with("chain") => "deep",
+                _ => "chain",
             };
             serial += 1;
-            counter.fetch_add(1, Ordering::Relaxed);
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    authoritative: true,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-
-            let target = Name::from_str(&format!("hop{serial}.chain.")).unwrap();
-            resp.answers
-                .push(Record::new(q.name.clone(), 60, RData::Cname(target)));
-            std::thread::sleep(HOP_DELAY);
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+            let servers: Vec<_> = (0..8)
+                .map(|at| format!("ns{at}.z{serial}.{next}"))
+                .collect();
+            let reply = glueless(&req, &asked(&req), &servers);
+            server.send_to(&reply.try_encode().unwrap(), from).unwrap();
         }
     });
-
-    let recursor = Recursor::new(vec![root], SESSION_BUDGET)
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
-        .with_cname_limit(40);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
+    let recursor = recursor(vec![root], TIMEOUT);
     let started = Instant::now();
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            Name::from_str("victim.chain.").unwrap(),
-            RecordType::A,
-            1,
-            started,
-            false,
-        ),
-        SubmitOutcome::Accepted
-    ));
-
-    assert!(!reactor.run(&recursor).is_empty(), "완료 통지가 없다");
-    let elapsed = started.elapsed();
-    let hops = served.load(Ordering::Relaxed);
-
+    let result = recursor.resolve(&name("victim.slow"), RecordType::A);
+    assert!(result.is_err());
+    let took = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(1500),
-        "별칭 연쇄가 세션 데드라인을 넘겨 {elapsed:?} 동안 슬롯을 쥐었다"
-    );
-    assert!(
-        hops <= 8,
-        "별칭 홉마다 예산이 되살아나 업스트림으로 {hops}번 나갔다"
+        took < TIMEOUT * 2,
+        "주소 찾기에 질의의 시한을 넘겨 {took:?} 걸렸습니다"
     );
 }
 
 #[test]
-fn reactor_counts_dname_hops_against_the_dname_limit() {
-    const HOPS: usize = 3;
-
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let root = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        let mut given = 0usize;
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    authoritative: true,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-            let labels = q.name.num_labels();
-            if q.qtype == RecordType::NS {
-                let ns = Name::from_str("ns.chain.").unwrap();
-                resp.authorities
-                    .push(Record::new(q.name.clone(), 3600, RData::Ns(ns.clone())));
-                resp.additionals.push(Record::new(
-                    ns,
-                    3600,
-                    RData::A(std::net::Ipv4Addr::LOCALHOST),
-                ));
-                resp.header.authoritative = false;
-            } else if labels >= 3 && given < HOPS {
-                given += 1;
-                let owner = q.name.suffix(labels - 1);
-                let target = Name::from_str(&format!("d{given}.chain.")).unwrap();
-                resp.answers
-                    .push(Record::new(owner, 60, RData::Dname(target)));
-            } else {
-                resp.answers.push(Record::new(
-                    q.name.clone(),
-                    60,
-                    RData::A(std::net::Ipv4Addr::new(192, 0, 2, 9)),
-                ));
+/// Here only the last one has an address.
+fn name_servers_are_looked_up_until_one_has_an_address() {
+    let servers: Vec<_> = (0..13).map(|at| format!("ns{at}.other")).collect();
+    let root = spawn_server("127.0.0.1", 0, move |req| {
+        let qname = asked(req);
+        if qname.ends_with("example") {
+            return glueless(req, "example", &servers);
+        }
+        match req.questions[0].qtype {
+            RecordType::A if servers.last() == Some(&qname) => {
+                a_answer(req, Ipv4Addr::new(127, 0, 0, 2))
             }
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+            _ => nodata(req),
         }
     });
-
-    let recursor = Recursor::new(vec![root], Duration::from_millis(800))
-        .with_port(root.port())
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
-        .with_cname_limit(1)
-        .with_dname_limit(8);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            Name::from_str("x.a.chain.").unwrap(),
-            RecordType::A,
-            1,
-            Instant::now(),
-            false,
-        ),
-        SubmitOutcome::Accepted
-    ));
-
-    match reactor.run(&recursor).pop() {
-        Some(Completion::Answer(_, msg)) => {
-            assert!(
-                msg.answers.iter().any(|rec| rec.rtype == RecordType::DNAME),
-                "DNAME RRset이 답변에 누적돼야 한다"
-            );
-        }
-        Some(Completion::Fail(_, e)) => {
-            panic!("DNAME 홉 {HOPS}개는 DNAME 한도(8) 안인데 거절됐다: {e:?}")
-        }
-        Some(Completion::Retry(_)) => panic!("DNAME 연쇄가 동기 경로로 반송됐다"),
-        None => panic!("완료 통지가 없다"),
-    }
+    spawn_server("127.0.0.2", root.port(), |req| a_answer(req, TARGET));
+    let recursor = recursor(vec![root], Duration::from_secs(2));
+    let found = recursor.resolve(&name("www.example"), RecordType::A);
+    assert!(found.is_ok_and(|msg| answers_target(&msg)));
 }
 
 #[test]
-fn reactor_refuses_internal_delegation_like_sync_path() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let root = sock.local_addr().unwrap();
-    let seen = Arc::new(AtomicUsize::new(0));
-    let counter = seen.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((_, _from)) = sock.recv_from(&mut buf) {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
+/// A second link takes the query past its time, so a third is asked only if each got a time of
+/// its own.
+fn aliases_share_the_time_of_the_query() {
+    const TIMEOUT: Duration = Duration::from_millis(300);
+    let count = Arc::new(AtomicUsize::new(0));
+    let asks = count.clone();
+    let root = spawn_server("127.0.0.1", 0, move |req| {
+        let serial = asks.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(TIMEOUT * 3 / 4);
+        let mut m = nodata(req);
+        m.answers.push(alias(&asked(req), &format!("hop{serial}")));
+        m
     });
-
-    let recursor = Recursor::new(vec![root], Duration::from_millis(400));
-    let qname = Name::from_str("example.").unwrap();
-    assert!(
-        matches!(
-            recursor.resolve(&qname, RecordType::A),
-            Err(crate::RecurseError::NoReachableNs)
-        ),
-        "동기 경로는 내부 주소를 정책으로 거부한다(시간 초과가 아니라)"
-    );
-
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let outcome = reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false);
-    if matches!(outcome, SubmitOutcome::Accepted) {
-        assert!(
-            drive_one(&mut reactor, &recursor).is_none(),
-            "레인도 내부 주소로는 답을 만들 수 없다"
-        );
-    }
-
-    std::thread::sleep(Duration::from_millis(100));
+    let recursor = recursor(vec![root], TIMEOUT);
     assert_eq!(
-        seen.load(Ordering::Relaxed),
-        0,
-        "두 경로 어느 쪽도 내부 주소로 패킷을 보내면 안 된다"
+        recursor.resolve(&name("victim"), RecordType::A).err(),
+        Some(RecurseError::NoResponse)
     );
-}
-
-fn spawn_mock_authority_with_alias() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(q) = req.questions.first().cloned() else {
-                continue;
-            };
-            let mut resp = Message {
-                header: Header {
-                    id: req.header.id,
-                    response: true,
-                    authoritative: true,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name: q.name.clone(),
-                    qtype: q.qtype,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            resp.header.rcode = ResponseCode::NoError.0;
-            let rdata = match q.name.to_ascii_lower().as_str() {
-                "alias" => RData::Cname(Name::from_str("target.").unwrap()),
-                "other" => RData::A(std::net::Ipv4Addr::new(198, 51, 100, 9)),
-                _ => RData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
-            };
-            resp.answers.push(Record::new(q.name.clone(), 60, rdata));
-            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
-        }
-    });
-    addr
+    std::thread::sleep(TIMEOUT);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
 }
 
 #[test]
-/// A leftover entry would attach the next request to an orphan.
-fn reactor_clears_singleflight_index_after_cname_chase() {
-    let root = spawn_mock_authority_with_alias();
-    let recursor = Recursor::new(vec![root], Duration::from_millis(800))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let alias = Name::from_str("alias.").unwrap();
-
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            alias.clone(),
-            RecordType::A,
-            1,
-            Instant::now(),
-            false
-        ),
-        SubmitOutcome::Accepted
-    ));
-    let chased = drive_one(&mut reactor, &recursor).expect("별칭 추적 응답");
-    assert!(
-        chased
-            .answers
-            .iter()
-            .any(|rec| matches!(rec.rdata, RData::A(ip) if ip.octets() == [192, 0, 2, 1])),
-        "추적이 목표의 A까지 도달해야 한다: {:?}",
-        chased.answers
-    );
-    assert_eq!(reactor.live(), 0, "세션은 모두 끝났다");
-    assert!(
-        reactor.inflight.is_empty(),
-        "추적 후 원 이름의 단일비행 항목이 남았다: {:?}",
-        reactor
-            .inflight
-            .keys()
-            .map(|(name, qtype)| (String::from_utf8_lossy(name).into_owned(), *qtype))
-            .collect::<Vec<_>>()
-    );
-
-    let other = Name::from_str("other.").unwrap();
-    assert!(matches!(
-        reactor.submit(&recursor, other, RecordType::A, 2, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    assert!(
-        matches!(
-            reactor.submit(&recursor, alias, RecordType::A, 3, Instant::now(), false),
-            SubmitOutcome::Accepted
-        ),
-        "다른 이름의 진행 중 해석에 병합되면 안 된다"
-    );
-}
-
-fn drive_one(reactor: &mut Reactor, recursor: &Recursor) -> Option<Message> {
-    match reactor.run(recursor).pop() {
-        Some(Completion::Answer(_, msg)) => Some(msg),
-        _ => None,
+fn dname_links_count_against_a_limit_of_their_own() {
+    const LINKS: u8 = 3;
+    let root = spawn_server("127.0.0.1", 0, |req| {
+        let qname = asked(req);
+        let link = qname.strip_prefix("www.d").and_then(|at| at.parse().ok());
+        match link {
+            Some(link @ 0..LINKS) => {
+                let mut m = nodata(req);
+                let target = RData::Dname(name(&format!("d{}", link + 1)));
+                m.answers
+                    .push(Record::new(name(&format!("d{link}")), 60, target));
+                m
+            }
+            Some(LINKS) => a_answer(req, TARGET),
+            _ => nodata(req),
+        }
+    });
+    for (limit, expected) in [
+        (LINKS, None),
+        (LINKS - 1, Some(RecurseError::TooManyDnames)),
+    ] {
+        let recursor = recursor(vec![root], Duration::from_secs(2))
+            .with_cname_limit(1)
+            .with_dname_limit(limit);
+        let found = recursor.resolve(&name("www.d0"), RecordType::A);
+        assert_eq!(found.as_ref().err(), expected.as_ref(), "한도 {limit}");
+        if let Ok(msg) = found {
+            assert!(answers_target(&msg));
+            let dnames = msg.answers.iter();
+            let dnames = dnames.filter(|record| record.rtype == RecordType::DNAME);
+            assert_eq!(dnames.count(), usize::from(LINKS));
+        }
     }
 }
 
-#[test]
-fn reactor_never_relays_forged_authentic_data() {
-    let root = spawn_mock_authority_forging_ad(true);
-    let recursor = Recursor::new(vec![root], Duration::from_millis(800))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let qname = Name::from_str("example.").unwrap();
+fn waiting_for_keys(reactor: &Reactor) -> usize {
+    let slots = reactor.slots.iter().flatten();
+    slots
+        .filter(|slot| matches!(slot.wait, Some(Wait::Keys(_))))
+        .count()
+}
 
-    let sync = recursor
-        .resolve(&qname, RecordType::A)
-        .expect("동기 해석 성공");
-    assert!(!sync.header.authentic_data, "동기 경로: 미검증 AD는 0");
-
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    assert!(matches!(
-        reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
-        SubmitOutcome::Accepted
-    ));
-    let msg = drive_one(&mut reactor, &recursor).expect("리액터 응답");
-    assert!(!msg.header.authentic_data, "리액터: 미검증 AD는 0");
-    assert_eq!(
-        msg.header.authoritative, sync.header.authoritative,
-        "리액터 AA는 동기 경로와 같아야 한다"
-    );
-    assert!(
-        !sync.header.authoritative,
-        "재귀 답은 이 서버의 권한이 아니므로 AA=0"
-    );
+/// Serves `respond`, None being silence, but hands over the queries for keys, to be answered from
+/// the socket.
+fn serve_holding_keys(
+    server: SocketAddr,
+    respond: impl Fn(&Message) -> Option<Message> + Send + 'static,
+) -> (UdpSocket, Receiver<(Message, SocketAddr)>) {
+    let server = onetdns_core::udp::bind(server).unwrap();
+    let (held, keys_asked) = channel();
+    let socket = server.try_clone().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 1500];
+        while let Ok((n, from)) = socket.recv_from(&mut buf) {
+            let req = Message::parse(&buf[..n]).unwrap();
+            if req.questions[0].qtype == RecordType::DNSKEY {
+                let _ = held.send((req, from));
+            } else if let Some(reply) = respond(&req) {
+                let reply = reply.try_encode().unwrap();
+                socket.send_to(&reply, from).unwrap();
+            }
+        }
+    });
+    (server, keys_asked)
 }
 
 #[test]
-/// Same rule as the sync path's `a_slow_server_is_raced_by_the_next_one`; waiting out the first
-/// server would add its whole delay.
-fn reactor_races_a_slow_server_with_the_next_one() {
-    /// Must be shorter than the per-server timeout.
-    const SLOW_DELAY: Duration = Duration::from_millis(1500);
-    let slow_ip = std::net::Ipv4Addr::new(192, 0, 2, 8);
-    let fast_ip = std::net::Ipv4Addr::new(192, 0, 2, 9);
-    let slow = spawn_mock_answering(false, slow_ip, SLOW_DELAY);
-    let fast = spawn_mock_answering(false, fast_ip, Duration::ZERO);
-    let recursor = Recursor::new(vec![slow, fast], Duration::from_secs(4))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+/// The host's trouble, not the zone's.
+fn a_shortage_met_while_fetching_keys_is_what_the_query_ends_with() {
+    let anchor = SignedZones::new("127.0.0.1", SignAlgorithm::default(), &[], &[]).anchor;
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let (server, _keys_asked) = serve_holding_keys(any, |req| Some(a_answer(req, TARGET)));
+    let root = server.local_addr().unwrap();
+    let recursor = recursor(vec![root], Duration::from_secs(5)).with_trust_anchors(vec![anchor]);
     let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let started = Instant::now();
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            Name::from_str("example.").unwrap(),
-            RecordType::A,
-            1,
-            started,
-            false
-        ),
-        SubmitOutcome::Accepted
-    ));
-
-    let msg = drive_one(&mut reactor, &recursor).expect("리액터 응답");
-    let elapsed = started.elapsed();
-    assert!(
-        matches!(msg.answers.first().map(|r| &r.rdata), Some(RData::A(ip)) if *ip == fast_ip),
-        "{msg:?}"
-    );
-    assert!(
-        elapsed >= crate::exchange::UNKNOWN_SERVER_PATIENCE && elapsed < SLOW_DELAY,
-        "둘째 서버에 물은 시점이 기대와 다릅니다: {elapsed:?}"
-    );
-}
-
-#[test]
-/// Same rule as the sync path's `a_query_waits_on_at_most_two_exchanges_at_once`. The first two
-/// servers stay silent, so the third is asked only after one of them times out.
-fn reactor_waits_on_at_most_two_exchanges_at_once() {
-    let silent = || {
-        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-        let addr = sock.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 1500];
-            while sock.recv_from(&mut buf).is_ok() {}
+    for shortage in [RecurseError::Busy, RecurseError::TooManyQueries] {
+        let mut reactor = Reactor::new(&poller);
+        start(&mut reactor, &recursor, "www");
+        drive_until(&mut reactor, &recursor, |reactor| {
+            waiting_for_keys(reactor) == 1
         });
-        addr
-    };
-    let first = silent();
-    let second = silent();
-    let third_sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let third = third_sock.local_addr().unwrap();
-    let asked_third = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
-    let record = asked_third.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while third_sock.recv_from(&mut buf).is_ok() {
-            record.lock().unwrap().get_or_insert_with(Instant::now);
-        }
-    });
-
-    let timeout = Duration::from_secs(4);
-    let recursor = Recursor::new(vec![first, second, third], timeout)
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let poller = Poller::new().unwrap();
-    let mut reactor = Reactor::new(&poller);
-    let started = Instant::now();
-    assert!(matches!(
-        reactor.submit(
-            &recursor,
-            Name::from_str("example.").unwrap(),
-            RecordType::A,
-            1,
-            started,
-            false
-        ),
-        SubmitOutcome::Accepted
-    ));
-    assert!(drive_one(&mut reactor, &recursor).is_none());
-
-    let asked = asked_third
-        .lock()
-        .unwrap()
-        .map(|at| at.duration_since(started))
-        .expect("앞의 왕복이 끝나면 셋째 서버에도 물어야 합니다");
-    assert!(
-        asked >= timeout / 3,
-        "앞의 두 왕복이 답을 기다리는 동안 셋째 서버에도 물었습니다: {asked:?}"
-    );
+        let fetch = reactor.key_fetches[&Name::root().canonical_key()];
+        let now = Instant::now();
+        reactor.settle(&recursor, fetch, SessionEnd::Failed(shortage.clone()), now);
+        reactor.settle_all(&recursor, now);
+        let [ended] = reactor.done.as_slice() else {
+            panic!("{shortage:?}: 기다리던 질의가 끝나지 않았습니다");
+        };
+        assert_eq!(ended.result.as_ref().err(), Some(&shortage));
+        assert_idle(&reactor);
+    }
 }
 
 #[test]
-/// A server skipped because no socket was free for its address family says nothing about the
-/// server, and the step it was skipped in then fails as `Busy`.
-fn a_server_skipped_for_want_of_a_socket_is_not_held_against_it() {
-    let recursor = Recursor::new(vec![spawn_mock_authority()], Duration::from_millis(800))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let now = Instant::now();
+/// One server has the zones `a`, `b.a` and `c.b.a` under a root of its own, each with a DS.
+fn the_keys_of_the_zones_entered_are_fetched_one_zone_at_a_time() {
+    let server: SocketAddr = "127.0.0.231:5463".parse().unwrap();
+    let anchor = SignedZones::new("127.0.0.231", SignAlgorithm::default(), &[], &[]).anchor;
+    let ds = RData::Unknown(RecordType::DS.0, anchor.rdata_bytes());
+    let (socket, keys_asked) = serve_holding_keys(server, move |req| {
+        let zone = asked(req);
+        if zone.starts_with("www") {
+            return None;
+        }
+        let glue = Ipv4Addr::new(127, 0, 0, 231);
+        let mut reply = referral(req, &zone, &format!("ns.{zone}"), glue);
+        let ds = Record::new(name(&zone), 300, ds.clone());
+        reply.authorities.push(ds);
+        Some(reply)
+    });
+    let recursor = recursor(vec![server], Duration::from_secs(5)).with_trust_anchors(vec![anchor]);
     let poller = Poller::new().unwrap();
-    let place = Place {
-        poller: &poller,
-        slot: 0,
-    };
-    let mut session = Session::start(
-        &recursor,
-        Name::from_str("example.").unwrap(),
-        RecordType::A,
-        Start::Closest { validated: true },
-        QueryBudget::new(&Budgets::default(), now + Duration::from_secs(1)),
-        place,
-        now,
-    )
-    .expect("세션을 시작하지 못했습니다");
-    let skipped: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
-    let unreachable: SocketAddr = "[2001:db8::2]:53".parse().unwrap();
-
-    // Three failures in a row take a server out of rotation.
-    for _ in 0..3 {
-        session.not_sent(
-            &recursor,
-            skipped,
-            &std::io::ErrorKind::QuotaExceeded.into(),
-        );
-        session.not_sent(
-            &recursor,
-            unreachable,
-            &std::io::ErrorKind::NetworkUnreachable.into(),
-        );
+    let mut reactor = Reactor::new(&poller);
+    start(&mut reactor, &recursor, "www.c.b.a");
+    let zones = |reactor: &Reactor| reactor.slots[0].as_ref().unwrap().session.walk.chain.len();
+    drive_until(&mut reactor, &recursor, |reactor| zones(reactor) == 4);
+    for zone in ["", "a", "b.a", "c.b.a"] {
+        let (req, from) = keys_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(asked(&req), zone);
+        let fetched = reactor.key_fetches.keys().collect::<Vec<_>>();
+        assert_eq!(fetched, [&name(zone).canonical_key()]);
+        let mut refusal = base(&req);
+        refusal.header.rcode = ResponseCode::Refused.0;
+        let refusal = refusal.try_encode().unwrap();
+        socket.send_to(&refusal, from).unwrap();
+        let of_it = name(zone).canonical_key();
+        drive_until(&mut reactor, &recursor, |reactor| {
+            !reactor.key_fetches.contains_key(&of_it)
+        });
     }
-    assert_eq!(
-        recursor.order_by_infra(&[skipped, unreachable], &Name::root()),
-        vec![skipped],
-        "소켓이 없어 건너뛴 서버를 실패로 셌거나, 닿지 않는 서버를 세지 않았습니다"
-    );
+}
+
+#[test]
+/// The server of `test` holds its keys back until the time of the first query is over.
+fn a_key_fetch_serves_the_queries_that_still_have_time() {
+    const PORT: u16 = 5458;
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    let hosts = ["one.test", "two.test"];
+    let records = hosts.map(|host| Record::new(name(host), 300, RData::A(TARGET)));
+    let zones = SignedZones::new("127.0.0.223", SignAlgorithm::default(), &records, &[]);
+    let zones = Arc::new(zones);
+    let of_root = zones.clone();
+    let root = spawn_authority("127.0.0.222", PORT, move |req| of_root.root_answer(req));
+    let of_test = zones.clone();
+    let server = SocketAddr::from(([127, 0, 0, 223], PORT));
+    let (server, keys_asked) =
+        serve_holding_keys(server, move |req| Some(of_test.test_answer(req)));
+
+    let recursor = recursor(vec![root], TIMEOUT).with_trust_anchors(vec![zones.anchor.clone()]);
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    let started = Instant::now();
+    let submit = |reactor: &mut Reactor, token: Token, now| {
+        let qname = name(hosts[token as usize]);
+        reactor.submit(&recursor, qname, RecordType::A, true, token, now)
+    };
+    submit(&mut reactor, 0, started);
+    let later = started + TIMEOUT / 2;
+    submit(&mut reactor, 1, later);
+    let mut ready = Vec::new();
+    while waiting_for_keys(&reactor) < hosts.len() {
+        poller
+            .wait(&mut ready, Some(Duration::from_secs(10)))
+            .unwrap();
+        assert!(!ready.is_empty(), "서버의 답이 오지 않았습니다");
+        reactor.advance(&recursor, &ready, later);
+    }
+    assert!(reactor.done.is_empty());
+
+    reactor.advance(&recursor, &[], started + TIMEOUT);
+    let [Completion {
+        leader: 0,
+        result: Ok(found),
+        ..
+    }] = reactor.done.as_slice()
+    else {
+        panic!("시한이 다한 질의 하나만 끝나야 합니다");
+    };
+    assert_eq!(found.message.header.rcode, ResponseCode::ServFail.0);
+    reactor.done.clear();
+
+    let (req, from) = keys_asked.recv_timeout(Duration::from_secs(10)).unwrap();
+    let keys = zones.test_answer(&req).try_encode().unwrap();
+    server.send_to(&keys, from).unwrap();
+    poller
+        .wait(&mut ready, Some(Duration::from_secs(10)))
+        .unwrap();
+    reactor.advance(&recursor, &ready, started + TIMEOUT);
+    let [Completion {
+        leader: 1,
+        result: Ok(found),
+        ..
+    }] = reactor.done.as_slice()
+    else {
+        panic!("받은 키로 남은 질의에 답하지 않았습니다");
+    };
+    assert!(found.message.header.authentic_data);
     assert!(
-        matches!(
-            session.exhausted(crate::RecurseError::NoResponse, now),
-            SessionEnd::Failed(crate::RecurseError::Busy)
-        ),
-        "건너뛴 서버가 있는 단계를 다른 실패로 끝냈습니다"
+        keys_asked.try_recv().is_err(),
+        "영역의 키를 두 번 물었습니다"
     );
+    assert_idle(&reactor);
 }

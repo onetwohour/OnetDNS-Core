@@ -1,10 +1,9 @@
 //! The QUIC side of a link: a DoQ or DoH3 connection, driven by the datagrams its socket receives
 //! and by its timers.
 
-use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::Interest;
+use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_quic::{
     doq, Connection, DoqClient, DoqResponse, H3Client, H3Error, H3Response, QuicError,
     MAX_RECV_UDP_PAYLOAD,
@@ -17,7 +16,7 @@ use crate::quicdrive::{
     new_client_connection, QuicDriven, QuicSocket, READS_PER_PUMP,
 };
 use crate::trust::TlsCacheScope;
-use crate::{io_err, ForwardError};
+use crate::ForwardError;
 
 enum Client {
     Doq(Box<DoqClient>),
@@ -176,8 +175,8 @@ impl QuicConn {
         !self.client.going_away() && !self.client.conn().is_closed()
     }
 
-    pub(super) fn polled(&self) -> (RawFd, Interest) {
-        (self.sock.socket().as_raw_fd(), Interest::Read)
+    pub(super) fn polled(&self) -> (&dyn AsSocket, Interest) {
+        (self.sock.socket(), Interest::Read)
     }
 
     /// When the connection has something to do though no datagram arrives: its timers, which close
@@ -259,7 +258,7 @@ impl QuicConn {
         self.client.conn_mut().set_now(clock);
         let mut buf = [0u8; MAX_RECV_UDP_PAYLOAD as usize];
         for _ in 0..READS_PER_PUMP {
-            let Some(n) = self.sock.try_recv(&mut buf).map_err(io_err)? else {
+            let Some(n) = self.sock.try_recv(&mut buf)? else {
                 break;
             };
             feed(&mut self.client, &mut buf[..n])?;

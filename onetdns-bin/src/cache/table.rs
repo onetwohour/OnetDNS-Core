@@ -446,11 +446,6 @@ impl Writer<'_> {
         unsafe { self.cells().find(self.digest, self.key) }
     }
 
-    /// Counts no use.
-    pub(super) fn peek(&self) -> Option<&Entry> {
-        self.slot().map(|slot| &slot.entry)
-    }
-
     /// Counts a use, as a read does.
     pub(super) fn get(&self) -> Option<&Entry> {
         let slot = self.slot()?;

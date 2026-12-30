@@ -150,7 +150,7 @@ impl<'a, H: Handler> Driver<'a, H> {
         let now = Now::read();
         self.now = now.instant;
         let listener = sock.as_raw_fd();
-        let arrived = self.ready.iter().position(|event| event.fd == listener);
+        let arrived = self.ready.iter().position(|event| event.socket == listener);
 
         self.reader.handler.begin_round();
         if let Some(event) = arrived {
