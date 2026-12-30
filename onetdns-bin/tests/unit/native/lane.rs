@@ -2,6 +2,7 @@ use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_core::{BlockResponse, SnapshotCell};
 use onetdns_filter::SharedFilter;
 use onetdns_proto::{Name as ApName, RData as ApRData, Record as ApRecord, ResponseCode};
@@ -11,9 +12,9 @@ use onetdns_security::{CookieKeeper, IpAcl};
 
 use crate::cache::wire::WireEntryFactory;
 use crate::cache::CacheHandle;
-use crate::native::response::base_response;
 use crate::native::testing::*;
 use crate::native::{CookiePolicy, Resolver, OPT_COOKIE, OPT_NSID};
+use crate::testing::answer_for;
 
 /// Nothing answers there.
 const SILENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5399);
@@ -1018,30 +1019,17 @@ fn a_panic_in_the_engine_hands_its_clients_to_the_sync_path() {
 
 /// Every name but the tracker's is an alias of it.
 fn spawn_cloaking_authority() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let tracker = ApName::from_str("tracker.evil.example").unwrap();
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(request) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let name = &request.questions[0].name;
-            let mut response = base_response(&request);
-            response.header.authoritative = true;
-            let rdata = if name.eq_ignore_case(&tracker) {
-                ApRData::A(Ipv4Addr::new(203, 0, 113, 9))
-            } else {
-                ApRData::Cname(tracker.clone())
-            };
-            response
-                .answers
-                .push(ApRecord::new(name.clone(), 60, rdata));
-            let _ = sock.send_to(&response.try_encode().unwrap(), from);
-        }
-    });
-    addr
+    let tracker = ApName::from_str("tracker.evil.example").unwrap();
+    udp_server(([127, 0, 0, 1], 0), move |request| {
+        let rdata = if request.questions[0].name.eq_ignore_case(&tracker) {
+            ApRData::A(Ipv4Addr::new(203, 0, 113, 9))
+        } else {
+            ApRData::Cname(tracker.clone())
+        };
+        let mut response = answer_for(request, rdata);
+        response.header.authoritative = true;
+        response
+    })
 }
 
 #[test]

@@ -1,56 +1,30 @@
 //! Upstream answers: what passes through unchanged, DNS64, and EDE for failures.
 
 use super::*;
+use crate::native::response::error_resp;
+use crate::testing::answer_for;
+use onetdns_core::test_sockets::udp_server;
+
+const ADDRESS: ApRData = ApRData::A(Ipv4Addr::new(7, 7, 7, 7));
 
 fn mock_upstream_authoritative() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut response = base_response(&req);
-                response.header.authoritative = true;
-                response.header.authentic_data = true;
-                if let Some(q) = req.questions.first() {
-                    response.answers.push(ApRecord::new(
-                        q.name.clone(),
-                        60,
-                        ApRData::A(Ipv4Addr::new(7, 7, 7, 7)),
-                    ));
-                }
-                let _ = sock.send_to(&response.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        let mut response = answer_for(request, ADDRESS);
+        response.header.authoritative = true;
+        response.header.authentic_data = true;
+        response
+    })
 }
 
 fn mock_upstream_with_untrusted_ad() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        if let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let req = Message::parse(&buf[..n]).unwrap();
-            let q = req.questions.first().unwrap();
-            let mut response = base_response(&req);
-            response.header.authentic_data = true;
-            response.answers.push(ApRecord::new(
-                q.name.clone(),
-                60,
-                ApRData::A(Ipv4Addr::new(7, 7, 7, 7)),
-            ));
-            response.answers.push(ApRecord::new(
-                q.name.clone(),
-                60,
-                ApRData::Unknown(RecordType::RRSIG.0, vec![0; 32]),
-            ));
-            let _ = sock.send_to(&response.try_encode().unwrap(), from);
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        let mut response = answer_for(request, ADDRESS);
+        response.header.authentic_data = true;
+        let name = request.questions[0].name.clone();
+        let signature = ApRData::Unknown(RecordType::RRSIG.0, vec![0; 32]);
+        response.answers.push(ApRecord::new(name, 60, signature));
+        response
+    })
 }
 
 #[test]
@@ -94,70 +68,26 @@ fn the_forward_backend_does_not_echo_the_upstream_authoritative_bit() {
 }
 
 fn mock_empty_upstream() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut response = base_response(&req);
-                response.header.rcode = ResponseCode::NoError.0;
-                let _ = sock.send_to(&response.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), base_response)
 }
 
 /// What real upstreams send when a CNAME chain ends without the requested type, such as AAAA for a
 /// name with no IPv6 address; several public resolvers leave out the SOA.
 fn mock_alias_only_upstream() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut response = base_response(&req);
-                response.header.rcode = ResponseCode::NoError.0;
-                if let Some(question) = req.questions.first() {
-                    response.answers.push(ApRecord::new(
-                        question.name.clone(),
-                        60,
-                        ApRData::Cname(ApName::from_str("target.example.").unwrap()),
-                    ));
-                }
-                let _ = sock.send_to(&response.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        let target = ApName::from_str("target.example.").unwrap();
+        answer_for(request, ApRData::Cname(target))
+    })
 }
 
 fn mock_upstream_ede() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut m = base_response(&req);
-                m.header.rcode = ResponseCode::NoError.0;
-                if let Some(qq) = req.questions.first() {
-                    m.answers.push(ApRecord::new(
-                        qq.name.clone(),
-                        60,
-                        ApRData::A(Ipv4Addr::new(7, 7, 7, 7)),
-                    ));
-                }
-                let mut e = onetdns_proto::Edns::default();
-                e.push_ede(onetdns_proto::ede_code::STALE_ANSWER, "stale");
-                m.additionals.push(e.try_to_record().unwrap());
-                let _ = sock.send_to(&m.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        let mut response = answer_for(request, ADDRESS);
+        let mut edns = Edns::default();
+        edns.push_ede(onetdns_proto::ede_code::STALE_ANSWER, "stale");
+        response.additionals.push(edns.try_to_record().unwrap());
+        response
+    })
 }
 
 #[test]
@@ -576,42 +506,25 @@ fn allowed_forwards_to_upstream() {
 }
 
 fn dns64_upstream() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut m = base_response(&req);
-                m.header.rcode = ResponseCode::NoError.0;
-                if let Some(q) = req.questions.first() {
-                    if q.qtype == RecordType::A {
-                        m.answers.push(ApRecord::new(
-                            q.name.clone(),
-                            60,
-                            ApRData::A(Ipv4Addr::new(7, 7, 7, 7)),
-                        ));
-                    } else {
-                        m.authorities.push(ApRecord::new(
-                            q.name.clone(),
-                            60,
-                            ApRData::soa(onetdns_proto::Soa {
-                                mname: ApName::from_str("ns.v4only.test").unwrap(),
-                                rname: ApName::from_str("hostmaster.v4only.test").unwrap(),
-                                serial: 1,
-                                refresh: 3600,
-                                retry: 600,
-                                expire: 86400,
-                                minimum: 60,
-                            }),
-                        ));
-                    }
-                }
-                let _ = sock.send_to(&m.try_encode().unwrap(), from);
-            }
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        let question = &request.questions[0];
+        if question.qtype == RecordType::A {
+            return answer_for(request, ADDRESS);
         }
-    });
-    addr
+        let soa = ApRData::soa(onetdns_proto::Soa {
+            mname: ApName::from_str("ns.v4only.test").unwrap(),
+            rname: ApName::from_str("hostmaster.v4only.test").unwrap(),
+            serial: 1,
+            refresh: 3600,
+            retry: 600,
+            expire: 86400,
+            minimum: 60,
+        });
+        let mut response = base_response(request);
+        let soa = ApRecord::new(question.name.clone(), 60, soa);
+        response.authorities.push(soa);
+        response
+    })
 }
 
 #[test]
@@ -651,26 +564,14 @@ fn dns64_synthesizes_aaaa() {
 
 /// Answers A for 60 seconds and AAAA for 300.
 fn dual_stack_upstream() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut m = base_response(&req);
-                if let Some(q) = req.questions.first() {
-                    let (ttl, rdata) = if q.qtype == RecordType::A {
-                        (60, ApRData::A(Ipv4Addr::new(7, 7, 7, 7)))
-                    } else {
-                        (300, ApRData::Aaaa("2001:db8::7".parse().unwrap()))
-                    };
-                    m.answers.push(ApRecord::new(q.name.clone(), ttl, rdata));
-                }
-                let _ = sock.send_to(&m.try_encode().unwrap(), from);
-            }
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        if request.questions[0].qtype == RecordType::A {
+            return answer_for(request, ADDRESS);
         }
-    });
-    addr
+        let mut response = answer_for(request, ApRData::Aaaa("2001:db8::7".parse().unwrap()));
+        response.answers[0].ttl = 300;
+        response
+    })
 }
 
 #[test]
@@ -701,30 +602,12 @@ fn dns64_synthall_gives_the_aaaa_records_one_ttl() {
 }
 
 fn dns64_servfail_aaaa_upstream() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut m = base_response(&req);
-                if let Some(q) = req.questions.first() {
-                    if q.qtype == RecordType::A {
-                        m.header.rcode = ResponseCode::NoError.0;
-                        m.answers.push(ApRecord::new(
-                            q.name.clone(),
-                            60,
-                            ApRData::A(Ipv4Addr::new(7, 7, 7, 7)),
-                        ));
-                    } else {
-                        m.header.rcode = ResponseCode::ServFail.0;
-                    }
-                }
-                let _ = sock.send_to(&m.try_encode().unwrap(), from);
-            }
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        if request.questions[0].qtype == RecordType::A {
+            return answer_for(request, ADDRESS);
         }
-    });
-    addr
+        error_resp(request, ResponseCode::ServFail)
+    })
 }
 
 #[test]

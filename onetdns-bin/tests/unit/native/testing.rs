@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::native::response::base_response;
+use crate::testing::upstream_answering;
+use onetdns_core::test_sockets::udp_server;
 use onetdns_core::{BlockResponse, RateDecision};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::{Edns, RData as ApRData, RecordType, ResponseCode};
@@ -11,26 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 pub(super) fn mock_upstream() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut m = base_response(&req);
-                m.header.rcode = ResponseCode::NoError.0;
-                if let Some(q) = req.questions.first() {
-                    m.answers.push(ApRecord::new(
-                        q.name.clone(),
-                        60,
-                        ApRData::A(Ipv4Addr::new(7, 7, 7, 7)),
-                    ));
-                }
-                let _ = sock.send_to(&m.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    upstream_answering(Ipv4Addr::new(7, 7, 7, 7))
 }
 
 pub(super) fn server(block_list: &str) -> NativeServer {
@@ -288,18 +271,7 @@ pub(super) fn big_zone_store(n: usize) -> Arc<SnapshotCell<onetdns_authority::Zo
 /// Answers every name authoritatively. The few names it answers otherwise give the shapes of answer
 /// the reactor lane must give as the synchronous path does.
 pub(super) fn spawn_parity_authority() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let request = Message::parse(&buf[..n]).ok();
-            if let Some(answer) = request.as_ref().and_then(parity_answer) {
-                let _ = sock.send_to(&answer.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), parity_answer)
 }
 
 /// None for the name the authority is silent on, and for a query with options, which end at the

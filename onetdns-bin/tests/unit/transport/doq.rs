@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_core::udp::RecvWait;
 use onetdns_core::BlockResponse;
 use onetdns_filter::{build_from_str, SharedFilter};
@@ -13,47 +14,15 @@ use onetdns_security::IpAcl;
 use onetdns_tls::{ClientCert, ClientConfig};
 
 use crate::native::NativeBackend;
-use crate::testing::CertifiedClients;
+use crate::testing::{answer_for, upstream_answering, CertifiedClients};
 use crate::transport::quic_listener::random_cid;
-
-fn mock_upstream() -> SocketAddr {
-    mock_upstream_after(Duration::ZERO)
-}
-
-/// Answers each query `delay` after it arrives.
-fn mock_upstream_after(delay: Duration) -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    thread::spawn(move || {
-        let mut b = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut b) {
-            thread::sleep(delay);
-            if let Ok(req) = Message::parse(&b[..n]) {
-                let mut m = Message::default();
-                m.header.id = req.header.id;
-                m.header.response = true;
-                m.header.recursion_available = true;
-                m.questions = req.questions.clone();
-                if let Some(q) = req.questions.first() {
-                    m.answers.push(onetdns_proto::Record::new(
-                        q.name.clone(),
-                        60,
-                        ApRData::A(std::net::Ipv4Addr::new(9, 9, 9, 9)),
-                    ));
-                }
-                let _ = sock.send_to(&m.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
-}
 
 fn native_handler() -> Arc<NativeServer> {
     native_handler_with(IpAcl::allow_all())
 }
 
 fn native_handler_with(acl: IpAcl) -> Arc<NativeServer> {
-    native_server(acl, mock_upstream())
+    native_server(acl, upstream_answering([9, 9, 9, 9].into()))
 }
 
 fn native_server(acl: IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
@@ -358,7 +327,10 @@ fn stopping_the_listener_answers_queries_in_flight_then_closes() {
         Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
         native_server(
             IpAcl::allow_all(),
-            mock_upstream_after(Duration::from_millis(400)),
+            udp_server(([127, 0, 0, 1], 0), |request| {
+                thread::sleep(Duration::from_millis(400));
+                answer_for(request, ApRData::A([9, 9, 9, 9].into()))
+            }),
         ),
         Arc::new(AtomicBool::new(false)),
         common(),

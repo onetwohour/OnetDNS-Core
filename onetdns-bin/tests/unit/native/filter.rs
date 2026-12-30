@@ -59,26 +59,7 @@ impl Resolver for StaticFirst {
 }
 
 fn mock_private_upstream() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut response = base_response(&req);
-                response.header.rcode = ResponseCode::NoError.0;
-                if let Some(question) = req.questions.first() {
-                    response.answers.push(ApRecord::new(
-                        question.name.clone(),
-                        60,
-                        ApRData::A(Ipv4Addr::new(10, 0, 0, 7)),
-                    ));
-                }
-                let _ = sock.send_to(&response.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    crate::testing::upstream_answering(Ipv4Addr::new(10, 0, 0, 7))
 }
 
 #[test]

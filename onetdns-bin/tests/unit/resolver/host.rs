@@ -1,6 +1,9 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+use onetdns_core::test_sockets::udp_server;
+use onetdns_proto::{RData, RecordType};
+
 use crate::resolver::upstream::ensure_resolution_sources_not_self;
 
 #[test]
@@ -159,37 +162,17 @@ fn wildcard_listener_rejects_local_interface_resolution_sources() {
 #[test]
 /// `bootstrap` points nowhere, so a lookup sent there would fail.
 fn blocklist_hosts_resolve_through_the_upstreams_not_bootstrap() {
-    let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let port = upstream.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = upstream.recv_from(&mut buf) {
-            let Ok(request) = onetdns_proto::Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let mut response = onetdns_proto::Message::default();
-            response.header.id = request.header.id;
-            response.header.response = true;
-            response.header.recursion_desired = request.header.recursion_desired;
-            response.header.recursion_available = true;
-            response.questions = request.questions.clone();
-            if let Some(question) = request
-                .questions
-                .first()
-                .filter(|question| question.qtype == onetdns_proto::RecordType::A)
-            {
-                response.answers.push(onetdns_proto::Record::new(
-                    question.name.clone(),
-                    60,
-                    onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, 7)),
-                ));
-            }
-            let _ = upstream.send_to(&response.try_encode().unwrap(), from);
+    let upstream = udp_server(([127, 0, 0, 1], 0), |request| {
+        let address = RData::A(Ipv4Addr::new(192, 0, 2, 7));
+        let mut response = crate::testing::answer_for(request, address);
+        if request.questions[0].qtype != RecordType::A {
+            response.answers.clear();
         }
+        response
     });
 
     let mut config = Config::default();
-    config.upstream_urls = vec![format!("udp://127.0.0.1:{port}")];
+    config.upstream_urls = vec![format!("udp://{upstream}")];
     config.bootstrap = vec!["192.0.2.1".parse().unwrap()];
     let resolve = blocklist_host_resolver(&config);
     assert_eq!(

@@ -8,38 +8,31 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_core::MutexExt;
+use onetdns_proto::{Message, RData, Record};
 use onetdns_runtime::TcpDrop;
 
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
 
-/// Answers every A query with `answer`, so a reply shows which handler produced it.
+/// What a server says to `request` when the name it asks for has `rdata`.
+pub(crate) fn answer_for(request: &Message, rdata: RData) -> Message {
+    let mut reply = Message::default();
+    reply.header.id = request.header.id;
+    reply.header.response = true;
+    reply.header.recursion_available = true;
+    reply.questions = request.questions.clone();
+    let name = request.questions[0].name.clone();
+    reply.answers.push(Record::new(name, 60, rdata));
+    reply
+}
+
+/// Answers every query with `answer`, so a reply shows which handler produced it.
 pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = socket.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = socket.recv_from(&mut buf) {
-            let Ok(request) = onetdns_proto::Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let mut reply = onetdns_proto::Message::default();
-            reply.header.id = request.header.id;
-            reply.header.response = true;
-            reply.header.recursion_available = true;
-            reply.questions = request.questions.clone();
-            if let Some(question) = request.questions.first() {
-                reply.answers.push(onetdns_proto::Record::new(
-                    question.name.clone(),
-                    60,
-                    onetdns_proto::RData::A(answer),
-                ));
-            }
-            let _ = socket.send_to(&reply.try_encode().unwrap(), from);
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), move |request| {
+        answer_for(request, RData::A(answer))
+    })
 }
 
 /// Forwards every query to an upstream that answers with `answer`.

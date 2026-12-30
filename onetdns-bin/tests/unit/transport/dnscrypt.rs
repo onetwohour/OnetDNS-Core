@@ -1,6 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::test_sockets::tcp_udp_pair;
+use onetdns_core::test_sockets::{tcp_udp_pair, udp_server};
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 
@@ -209,28 +209,16 @@ fn tcp_listener_sends_nothing_to_dropped_clients() {
 
 /// A plain DNS server answering every query with `answers` A records.
 fn many_answers_upstream(answers: u8) -> SocketAddr {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = socket.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((len, from)) = socket.recv_from(&mut buf) {
-            let Ok(mut answer) = Message::parse(&buf[..len]) else {
-                continue;
-            };
-            answer.header.response = true;
-            answer.additionals.clear();
-            let name = answer.questions[0].name.clone();
-            for index in 0..answers {
-                answer.answers.push(onetdns_proto::Record::new(
-                    name.clone(),
-                    60,
-                    onetdns_proto::RData::A(std::net::Ipv4Addr::new(192, 0, 2, index)),
-                ));
-            }
-            let _ = socket.send_to(&answer.try_encode().unwrap(), from);
+    udp_server(([127, 0, 0, 1], 0), move |request| {
+        let address = |index| onetdns_proto::RData::A([192, 0, 2, index].into());
+        let mut response = crate::testing::answer_for(request, address(0));
+        for index in 1..answers {
+            let mut record = response.answers[0].clone();
+            record.rdata = address(index);
+            response.answers.push(record);
         }
-    });
-    addr
+        response
+    })
 }
 
 #[test]
