@@ -84,7 +84,7 @@ impl Session {
             },
             exchange: None,
             sock,
-            session_deadline: now + Duration::from_secs(5),
+            session_deadline: onetdns_core::instant_after(now, r.timeout),
             steps: 0,
             step_cap,
         };
@@ -126,7 +126,7 @@ impl Session {
         r.apply_outgoing_case(&mut q);
         let wire = q.try_encode().map_err(|_| ())?;
         self.sock.send_to(&wire, target).map_err(|_| ())?;
-        let deadline = (now + per_server).min(self.session_deadline);
+        let deadline = now + per_server.min(self.session_deadline.saturating_duration_since(now));
         self.exchange = Some(Exchange {
             sent: q,
             target,

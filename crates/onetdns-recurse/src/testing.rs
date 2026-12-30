@@ -28,6 +28,7 @@ pub(crate) fn spawn_server(
 ) -> SocketAddr {
     let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
     let sock = onetdns_core::udp::bind(addr).unwrap();
+    let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok((n, from)) = sock.recv_from(&mut buf) {

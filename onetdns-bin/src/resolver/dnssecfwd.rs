@@ -286,7 +286,7 @@ impl ForwardValidateLayer {
         Budget {
             verification: VerificationBudget::new(),
             queries: self.max_queries,
-            deadline: Instant::now() + self.policy.time_limit,
+            deadline: onetdns_core::instant_after(Instant::now(), self.policy.time_limit),
         }
     }
 

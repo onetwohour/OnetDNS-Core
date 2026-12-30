@@ -589,13 +589,10 @@ fn reactor_bounds_total_wall_time_of_a_glueless_chain() {
         }
     });
 
-    let recursor = Recursor::new(vec![root], Duration::from_millis(300))
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
     let budget = Duration::from_millis(900);
-    let mut reactor = Reactor::new(ReactorConfig {
-        session_budget: budget,
-        ..ReactorConfig::default()
-    });
+    let recursor = Recursor::new(vec![root], budget)
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let mut reactor = Reactor::new(ReactorConfig::default());
     let started = Instant::now();
     assert!(matches!(
         reactor.submit(
@@ -886,6 +883,26 @@ fn reactor_resolves_glueless_names_until_one_has_an_address() {
     }
 }
 
+#[test]
+fn a_timeout_past_what_the_clock_holds_still_resolves() {
+    let root = spawn_mock_authority();
+    let recursor = Recursor::new(vec![root], Duration::MAX)
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let mut reactor = Reactor::new(ReactorConfig::default());
+    let name = Name::from_str("example.").unwrap();
+    assert!(matches!(
+        reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
+        SubmitOutcome::Accepted
+    ));
+    assert!(
+        matches!(
+            first_completion(&mut reactor, &recursor, Duration::from_secs(3)),
+            Some(Completion::Answer(..))
+        ),
+        "시계가 담지 못하는 시간 제한으로는 답을 받지 못했습니다"
+    );
+}
+
 /// Drives the reactor until it completes a query, or for `within`.
 fn first_completion(
     reactor: &mut Reactor,
@@ -957,13 +974,10 @@ fn reactor_shares_one_deadline_across_the_alias_chain() {
         }
     });
 
-    let recursor = Recursor::new(vec![root], Duration::from_secs(2))
+    let recursor = Recursor::new(vec![root], SESSION_BUDGET)
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
         .with_cname_limit(40);
-    let mut reactor = Reactor::new(ReactorConfig {
-        session_budget: SESSION_BUDGET,
-        ..ReactorConfig::default()
-    });
+    let mut reactor = Reactor::new(ReactorConfig::default());
     let started = Instant::now();
     assert!(matches!(
         reactor.submit(

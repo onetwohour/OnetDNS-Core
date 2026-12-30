@@ -353,8 +353,7 @@ impl Recursor {
 
     /// Shared by nested resolutions.
     pub(crate) fn query_deadline(&self) -> Instant {
-        let now = Instant::now();
-        now.checked_add(self.timeout).unwrap_or(now)
+        onetdns_core::instant_after(Instant::now(), self.timeout)
     }
 
     pub fn with_ignore_cd(mut self, ignore: bool) -> Self {

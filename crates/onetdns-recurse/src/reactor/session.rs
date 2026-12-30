@@ -257,7 +257,10 @@ impl Session {
             self.attempts.push(Attempt {
                 sent: q,
                 target,
-                deadline: (now + self.per_server).min(self.budget.deadline),
+                deadline: now
+                    + self
+                        .per_server
+                        .min(self.budget.deadline.saturating_duration_since(now)),
                 sent_at: now,
             });
             self.ask_next_at = now + r.server_patience(target.ip()).min(self.per_server);

@@ -1021,6 +1021,7 @@ fn validating_one_response_stops_asking_once_its_time_is_spent() {
 
     let (outcome, all) = ask(strict_policy().time_limit);
     authenticated(outcome);
+    authenticated(ask(Duration::MAX).0);
     // At 40 ms a query, only the first few of the chain start within 100 ms.
     let (outcome, asked) = ask(Duration::from_millis(100));
     assert!(bogus(&outcome), "시간을 다 쓴 검증을 통과시켰습니다");

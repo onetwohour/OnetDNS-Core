@@ -126,6 +126,16 @@ fn forwards_udp() {
     }
 }
 
+#[test]
+fn a_timeout_past_what_the_clock_holds_still_waits_for_the_answer() {
+    let up = mock_udp(Ipv4Addr::new(5, 6, 7, 8));
+    let fwd = Forwarder::new(vec![up], Duration::MAX);
+    let resp = fwd
+        .resolve(&query("a.example.com"))
+        .expect("시계가 담지 못하는 시간 제한으로는 답을 받지 못했습니다");
+    assert!(matches!(resp.answers[0].rdata, RData::A(ip) if ip == Ipv4Addr::new(5, 6, 7, 8)));
+}
+
 /// Checks the full TCP answer comes back and returns the time taken.
 fn resolve_through_tcp_fallback(addr: SocketAddr) -> Duration {
     let fwd = Forwarder::new(vec![addr], Duration::from_secs(20));

@@ -53,9 +53,6 @@ pub struct ReactorConfig {
     /// waiting on at most `MAX_EXCHANGES_PER_QUERY` exchanges of a socket each.
     pub sockets: usize,
 
-    /// Total deadline of one resolution, shared with its children.
-    pub session_budget: Duration,
-
     /// Merge identical in-flight queries, so a burst for one name sends one upstream query.
     pub singleflight: bool,
 }
@@ -64,7 +61,6 @@ impl Default for ReactorConfig {
     fn default() -> Self {
         Self {
             sockets: onetdns_core::upstream::limit(),
-            session_budget: Duration::from_secs(5),
             singleflight: true,
         }
     }
@@ -274,7 +270,7 @@ impl Reactor {
         if !self.has_capacity() {
             return SubmitOutcome::Rejected;
         }
-        let budget = QueryBudget::new(&self.budgets, now + self.cfg.session_budget);
+        let budget = QueryBudget::new(&self.budgets, onetdns_core::instant_after(now, r.timeout));
         match Session::start(r, qname, qtype, budget, now) {
             Ok(session) => {
                 let qname = session.qname.clone();

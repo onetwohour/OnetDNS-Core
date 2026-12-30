@@ -276,6 +276,17 @@ fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
 }
 
 #[test]
+fn a_timeout_past_what_the_clock_holds_still_resolves() {
+    let address = Ipv4Addr::new(192, 0, 2, 7);
+    let root = spawn_server("127.0.0.1", 0, move |req| a_answer(req, address));
+    let rec = Recursor::new(vec![root], Duration::MAX).with_test_loopback();
+    let resp = rec
+        .resolve(&Name::from_str("example.").unwrap(), RecordType::A)
+        .expect("시계가 담지 못하는 시간 제한으로는 답을 받지 못했습니다");
+    assert!(matches!(resp.answers[0].rdata, RData::A(ip) if ip == address));
+}
+
+#[test]
 fn iterative_walk_root_tld_auth() {
     const PORT: u16 = 5388;
     let root_ip = Ipv4Addr::new(127, 0, 0, 1);

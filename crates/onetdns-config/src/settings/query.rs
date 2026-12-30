@@ -29,9 +29,9 @@ impl Config {
                 "When ecs_mode is send, set the subnet to send upstream in ecs_custom_ip".into(),
             );
         }
-        if !(1..=3_600).contains(&self.query_timeout_secs) {
+        if self.query_timeout_secs == 0 {
             return Err(ConfigError::Invalid(
-                "Set `query_timeout_secs` between 1 and 3,600 seconds".into(),
+                "Set `query_timeout_secs` to at least 1 second".into(),
             ));
         }
         if let Some(raw) = &self.dns64_prefix {
@@ -65,12 +65,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_zero_or_overflow_prone_query_timeout() {
+    fn accepts_any_query_timeout_but_zero() {
         let mut config = Config::default();
         config.query_timeout_secs = 0;
         assert!(config.validate().is_err());
 
         config.query_timeout_secs = u64::MAX;
-        assert!(config.validate().is_err());
+        assert!(
+            config.validate().is_ok(),
+            "시계가 담지 못하는 시간 제한도 받아야 합니다"
+        );
     }
 }

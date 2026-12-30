@@ -19,10 +19,6 @@ use super::ohttp::OhttpRelays;
 use crate::native::RelayAdmission;
 use crate::resolver::upstream::{parse_upstream_url, split_authority};
 
-/// How long a relay waits for a target. Fixed rather than `query_timeout_secs`, so changing that
-/// key does not reopen the DoH listener.
-const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// A target address is kept at least this long, whatever its TTL, and a failed lookup keeps the
 /// old address this long before trying again.
 const MIN_TARGET_ADDR_LIFETIME: Duration = Duration::from_secs(60);
@@ -124,8 +120,8 @@ impl Destination {
 /// empty, the way this server resolves names itself.
 #[derive(Clone)]
 pub(crate) struct TargetLookup {
-    /// The running config, read at each lookup, so a reload changing `bootstrap` alone needs no
-    /// new listener.
+    /// The running config, read at each relay, so a reload changing `bootstrap` or
+    /// `query_timeout_secs` alone needs no new listener.
     pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
     pub(crate) resolver: onetdns_http::HostResolver,
 }
@@ -147,20 +143,18 @@ impl Forwarder {
             ObliviousMedia::Odoh => "odoh",
             ObliviousMedia::Ohttp => "ohttp",
         };
-        let Some(addr) = self.address(to, protocol) else {
+        let cfg = self.lookup.runtime_cfg.load();
+        let timeout = Duration::from_secs(cfg.query_timeout_secs);
+        let Some(addr) = self.address(to, protocol, &cfg) else {
             return ObliviousReply::ProxyError {
                 status: "502",
                 error: "dns_error",
             };
         };
-        match self.relay.send(
-            addr,
-            &to.server_name,
-            &to.path,
-            message,
-            media,
-            RELAY_TIMEOUT,
-        ) {
+        match self
+            .relay
+            .send(addr, &to.server_name, &to.path, message, media, timeout)
+        {
             Ok(Relayed::Message(message)) => ObliviousReply::Message(message),
             Ok(Relayed::Status(status)) => ObliviousReply::TargetStatus(status),
             Err(error) => {
@@ -177,14 +171,18 @@ impl Forwarder {
         }
     }
 
-    fn address(&self, to: &Destination, protocol: &'static str) -> Option<SocketAddr> {
+    fn address(
+        &self,
+        to: &Destination,
+        protocol: &'static str,
+        cfg: &Config,
+    ) -> Option<SocketAddr> {
         let cached = *to.addr.lock_recover();
         if let Some((addr, expires)) = cached {
             if expires.is_none_or(|at| Uptime::now() < at) {
                 return Some(addr);
             }
         }
-        let cfg = self.lookup.runtime_cfg.load();
         let timeout = Duration::from_secs(cfg.query_timeout_secs);
         let resolved = if cfg.bootstrap.is_empty() {
             (self.lookup.resolver)(&to.host, timeout)
@@ -341,6 +339,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_relay_waits_for_its_target_as_long_as_a_query() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let cfg = Config {
+            query_timeout_secs: 1,
+            ..Config::default()
+        };
+        let forwarder = Forwarder {
+            lookup: TargetLookup::fixed(cfg),
+            relay: Relay::default(),
+        };
+        let target = Destination::new(&format!("https://127.0.0.1:{port}/dns-query")).unwrap();
+        let started = std::time::Instant::now();
+        let reply = forwarder.send(&target, b"sealed", ObliviousMedia::Odoh);
+        assert!(matches!(reply, ObliviousReply::ProxyError { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "릴레이가 query_timeout_secs 를 넘겨 대상을 기다렸습니다"
+        );
+    }
+
+    #[test]
     fn only_standard_queries_reach_the_resolver() {
         let name = onetdns_proto::Name::from_str("zone.test").unwrap();
         let query = onetdns_proto::Message::query(7, name.clone(), onetdns_proto::RecordType::SOA);
@@ -419,12 +439,13 @@ mod tests {
     fn proxy_target_addresses_come_from_the_url_or_a_lookup() {
         let proxy = proxy(&["https://192.0.2.1:8443/q", "https://odoh.example/q"]);
         let literal = proxy.find("192.0.2.1:8443", "/q").unwrap();
+        let cfg = Config::default();
         assert_eq!(
-            proxy.forwarder.address(literal, "odoh"),
+            proxy.forwarder.address(literal, "odoh", &cfg),
             Some("192.0.2.1:8443".parse().unwrap())
         );
         let named = proxy.find("odoh.example", "/q").unwrap();
-        assert_eq!(proxy.forwarder.address(named, "odoh"), None);
+        assert_eq!(proxy.forwarder.address(named, "odoh", &cfg), None);
         assert!(matches!(
             proxy.relay("odoh.example", "/q", b"sealed"),
             ObliviousReply::ProxyError {
@@ -444,7 +465,7 @@ mod tests {
         let resolved = proxy_looking_up(&["https://odoh.example/q"], lookup);
         let named = resolved.find("odoh.example", "/q").unwrap();
         assert_eq!(
-            resolved.forwarder.address(named, "odoh"),
+            resolved.forwarder.address(named, "odoh", &cfg),
             Some("192.0.2.9:443".parse().unwrap())
         );
     }

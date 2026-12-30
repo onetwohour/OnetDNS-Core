@@ -250,6 +250,17 @@ impl std::ops::Sub<std::time::Duration> for Uptime {
     }
 }
 
+/// `now` plus `wait`. A wait past the last instant `Instant` can hold is cut to at least half of
+/// the time left before it.
+pub fn instant_after(now: std::time::Instant, mut wait: std::time::Duration) -> std::time::Instant {
+    loop {
+        match now.checked_add(wait) {
+            Some(at) => return at,
+            None => wait /= 2,
+        }
+    }
+}
+
 /// Both clocks in one unit, read together to move deadlines between them: the wall clock outlives a
 /// restart, and uptime does not move when the wall clock is set. On both, `u64::MAX` means never.
 #[derive(Clone, Copy, Debug)]
@@ -332,6 +343,21 @@ mod tests {
         map.clear();
         shrink_if_sparse(&mut map);
         assert_eq!(map.capacity(), 0);
+    }
+
+    #[test]
+    fn a_wait_past_the_clock_ends_as_late_as_the_clock_allows() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        assert_eq!(instant_after(now, second), now + second);
+        let wait = instant_after(now, Duration::MAX).duration_since(now);
+        assert!(
+            wait.checked_mul(2)
+                .and_then(|twice| now.checked_add(twice))
+                .is_none(),
+            "시계가 담을 수 있는 시간의 절반도 기다리지 않습니다: {wait:?}"
+        );
     }
 
     #[test]

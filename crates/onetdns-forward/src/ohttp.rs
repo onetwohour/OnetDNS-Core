@@ -281,7 +281,8 @@ pub(crate) fn exchange(
     }
     let mut query = wire.to_vec();
     query[..2].fill(0);
-    let TargetKeys::Ohttp(config) = odoh::target_keys(KeySource::Ohttp, gateway, deadline, trust)?
+    let TargetKeys::Ohttp(config) =
+        odoh::target_keys(KeySource::Ohttp, gateway, (timeout, deadline), trust)?
     else {
         return Err(ForwardError::BadResponse);
     };

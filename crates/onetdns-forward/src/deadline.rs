@@ -14,10 +14,8 @@ pub(crate) fn attempt_timeout(deadline: Instant, attempts_left: usize) -> Option
     (!timeout.is_zero()).then_some(timeout)
 }
 
-/// A huge configured timeout that would overflow the clock becomes an immediate expiry.
 pub(crate) fn deadline_after(timeout: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(timeout).unwrap_or(now)
+    onetdns_core::instant_after(Instant::now(), timeout)
 }
 
 /// How long to wait on a path whose round trip is not measured yet, and the least a retransmission
@@ -42,14 +40,6 @@ pub(crate) fn kept_try_until(rtt: Duration, deadline: Instant) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn extreme_timeout_cannot_overflow_instant_deadline() {
-        let before = Instant::now();
-        let deadline = deadline_after(Duration::MAX);
-        assert!(deadline >= before);
-        assert!(deadline <= Instant::now());
-    }
 
     #[test]
     fn a_kept_connection_is_given_one_retransmission_and_a_round_trip() {
