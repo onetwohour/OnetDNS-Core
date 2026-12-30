@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use onetdns_core::poll::{Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
+use onetdns_core::upstream::UdpSockets;
 use onetdns_proto::{Message, Name, Record, RecordType};
 
 use crate::keys::FetchedKeys;
@@ -110,8 +111,8 @@ enum Call {
 
 pub struct Reactor<'a> {
     /// Upstream sockets it may hold at once.
-    sockets: usize,
-    poller: &'a Poller,
+    share: usize,
+    udp: UdpSockets<'a>,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     timers: Timers,
@@ -132,8 +133,8 @@ pub struct Reactor<'a> {
 impl<'a> Reactor<'a> {
     pub fn new(poller: &'a Poller) -> Self {
         Self {
-            sockets: onetdns_core::upstream::limit(),
-            poller,
+            share: onetdns_core::upstream::limit(),
+            udp: UdpSockets::new(poller),
             slots: Vec::new(),
             free: Vec::new(),
             timers: Timers::default(),
@@ -149,12 +150,16 @@ impl<'a> Reactor<'a> {
     /// Whether a socket is left once every resolution in flight has one, so none waits for another
     /// to end. Even a share of none resolves one query at a time.
     pub fn has_capacity(&self) -> bool {
-        self.inflight.len() + self.extra < self.sockets.max(1)
+        self.in_use() < self.share.max(1)
+    }
+
+    fn in_use(&self) -> usize {
+        self.inflight.len() + self.extra
     }
 
     /// For a caller whose share of sockets changes; resolutions already over it run to the end.
     pub fn set_sockets(&mut self, sockets: usize) {
-        self.sockets = sockets;
+        self.share = sockets;
     }
 
     /// `validate` is what `Recursor::validates` says of the query.
@@ -215,9 +220,12 @@ impl<'a> Reactor<'a> {
     pub fn advance(&mut self, r: &Recursor, ready: &[Ready], now: Instant) {
         for event in ready {
             let idx = event.tag as usize;
-            if let Some(Some(Slot { wait: None, .. })) = self.slots.get(idx) {
+            let slot = self.slots.get(idx).and_then(Option::as_ref);
+            if slot.is_some_and(|slot| slot.session.waits_on(event.socket)) {
                 self.run(r, idx, Call::Ready(event.socket), now);
                 self.settle_all(r, now);
+            } else {
+                self.udp.close_spare(event.socket);
             }
         }
         while let Some(idx) = self.timers.due(now) {
@@ -258,13 +266,15 @@ impl<'a> Reactor<'a> {
     }
 
     fn run(&mut self, r: &Recursor, idx: usize, call: Call, now: Instant) {
-        let place = Place {
-            poller: self.poller,
-            slot: idx,
-            crowded: !self.has_capacity(),
-        };
+        self.udp.fit(self.in_use());
+        let crowded = !self.has_capacity();
         let Some(Slot { session, .. }) = self.slots[idx].as_mut() else {
             return;
+        };
+        let place = &mut Place {
+            udp: &mut self.udp,
+            tag: idx as u32,
+            crowded,
         };
         let held = session.sockets().saturating_sub(1);
         let end = match call {
@@ -278,7 +288,7 @@ impl<'a> Reactor<'a> {
             end => end,
         };
         if end.is_some() {
-            session.close();
+            session.close(place.udp);
         }
         self.extra += session.sockets().saturating_sub(1);
         self.extra -= held;

@@ -30,7 +30,8 @@ fn run(reactor: &mut ForwardReactor, want: usize, limit: Duration) -> Vec<Comple
         }
         let wake = reactor.next_wake().map_or(until, |at| at.min(until));
         let left = wake.saturating_duration_since(Instant::now());
-        reactor.links.poller.wait(&mut ready, Some(left)).unwrap();
+        let poller = reactor.sockets.udp.poller;
+        poller.wait(&mut ready, Some(left)).unwrap();
     }
 }
 
@@ -278,6 +279,43 @@ fn an_answered_udp_try_lets_go_of_its_port() {
         [(1, Some(Ipv4Addr::new(10, 0, 0, 9)), 0)]
     );
     assert_port_free(asked.join().unwrap().port());
+}
+
+#[test]
+fn an_answer_sent_twice_ends_one_wait_after_its_query() {
+    let limit = Some(Duration::from_secs(10));
+    let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    upstream.set_read_timeout(limit).unwrap();
+    let address = upstream.local_addr().unwrap();
+    let forwarder = forwarder(vec![Upstream::udp(address)], Strategy::Sequential);
+    let poller = Poller::new().unwrap();
+    for slot_reused in [false, true] {
+        let mut reactor = ForwardReactor::new(&poller);
+        reactor.submit(&forwarder, &query("twice.test"), 1, Instant::now());
+        let udp = &mut reactor.sockets.udp;
+        let spare = udp.open(outgoing_bind(address), 0).unwrap();
+
+        let mut buffer = [0; 512];
+        let (n, from) = upstream.recv_from(&mut buffer).unwrap();
+        let request = Message::parse(&buffer[..n]).unwrap();
+        let reply = answer_for(&request, Ipv4Addr::new(10, 0, 0, 2));
+        for _ in 0..2 {
+            let wire = reply.try_encode().unwrap();
+            upstream.send_to(&wire, from).unwrap();
+        }
+        assert_eq!(run(&mut reactor, 1, Duration::from_secs(2)).len(), 1);
+        reactor.sockets.udp.close(spare);
+        if slot_reused {
+            reactor.submit(&forwarder, &query("another.test"), 2, Instant::now());
+            upstream.recv_from(&mut buffer).unwrap();
+        }
+
+        let mut ready = Vec::new();
+        poller.wait(&mut ready, Some(Duration::ZERO)).unwrap();
+        reactor.advance(&ready, Instant::now());
+        poller.wait(&mut ready, Some(Duration::ZERO)).unwrap();
+        assert_eq!(ready, [], "끝난 질의의 소켓이 대기를 거듭 깨웁니다");
+    }
 }
 
 #[test]

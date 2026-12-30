@@ -1,14 +1,13 @@
 //! One walk and its exchanges: the servers of each step asked in turn, and replies matched to what
 //! was sent.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{handle, Handle, Interest, Poller, Watch};
-use onetdns_core::upstream;
+use onetdns_core::poll::{handle, Handle};
+use onetdns_core::upstream::{Udp, UdpSockets};
 use onetdns_forward::{AuthorityExchange, EncryptedRoute, ForwardError};
 use onetdns_proto::{Message, Name, RecordType};
 
@@ -22,46 +21,13 @@ use crate::ttl::min_optional_ttl;
 use crate::walk::{NextQuery, PendingReferral, StepOutcome, Walk, WalkStart};
 use crate::{RecurseError, Recursor};
 
-/// Where a session's sockets are watched.
-#[derive(Clone, Copy)]
-pub(super) struct Place<'a> {
-    pub(super) poller: &'a Poller,
-    pub(super) slot: usize,
+/// What a session opens and watches its sockets with.
+pub(super) struct Place<'p, 'a> {
+    pub(super) udp: &'p mut UdpSockets<'a>,
+    /// The session's slot.
+    pub(super) tag: u32,
     /// No socket is left for a session that already has one.
     pub(super) crowded: bool,
-}
-
-/// A UDP socket of one walk alone, on a random port.
-struct Udp {
-    /// Before the socket, so the poller lets go of it first.
-    _watch: Watch,
-    socket: upstream::Socket<UdpSocket>,
-}
-
-thread_local! {
-    static RECV_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; 65_535]);
-}
-
-impl Udp {
-    fn open(server: SocketAddr, place: Place<'_>) -> std::io::Result<Self> {
-        let socket = upstream::udp(onetdns_forward::outgoing_bind(server))?;
-        socket.set_nonblocking(true)?;
-        let mut watch = Watch::default();
-        watch.follow(place.poller, &*socket, Interest::Read, place.slot as u32)?;
-        Ok(Self {
-            _watch: watch,
-            socket,
-        })
-    }
-
-    /// One datagram per call, so a flood of forged ones at this port cannot keep the thread from
-    /// the other sockets; the poller reports the socket again while more wait.
-    fn receive(&self) -> Option<(Message, SocketAddr)> {
-        RECV_BUFFER.with_borrow_mut(|buf| {
-            let (n, from) = self.socket.recv_from(buf).ok()?;
-            Some((Message::parse_udp_reply(&buf[..n])?, from))
-        })
-    }
 }
 
 struct Attempt {
@@ -79,6 +45,12 @@ struct Attempt {
 impl Attempt {
     fn is_over_udp(&self) -> bool {
         self.connection.is_none()
+    }
+
+    /// Whether `socket` is its connection's.
+    fn waits_on(&self, socket: Handle) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| connection.waits_on(socket))
     }
 }
 
@@ -153,7 +125,7 @@ pub(super) struct Session {
     unusable: Option<Message>,
     /// The server whose reply the walk went on from last.
     pub(super) answered_by: Option<SocketAddr>,
-    /// For IPv4 and IPv6, kept from step to step.
+    /// For IPv4 and IPv6, this walk's alone and kept from step to step.
     udp: [Option<Udp>; 2],
 }
 
@@ -200,7 +172,7 @@ impl Session {
     pub(super) fn ask(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         now: Instant,
     ) -> Option<SessionEnd> {
         if !self.budget.take_query() {
@@ -218,7 +190,12 @@ impl Session {
         self.go_on_asking(r, place, now)
     }
 
-    fn step(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Option<SessionEnd> {
+    fn step(
+        &mut self,
+        r: &Recursor,
+        place: &mut Place<'_, '_>,
+        now: Instant,
+    ) -> Option<SessionEnd> {
         self.steps += 1;
         if self.steps > self.step_cap {
             return Some(SessionEnd::Failed(RecurseError::TooManyReferrals));
@@ -232,7 +209,7 @@ impl Session {
     pub(super) fn start_over(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         error: RecurseError,
         now: Instant,
     ) -> Option<SessionEnd> {
@@ -241,7 +218,7 @@ impl Session {
         }
         r.deleg_evict_path(&self.walk.qname);
         // The servers that failed know its ports, and could forge what the root answers there.
-        self.close();
+        self.close(place.udp);
         self.walk = Walk::start(
             std::mem::take(&mut self.walk.qname),
             self.walk.qtype,
@@ -257,7 +234,12 @@ impl Session {
 
     /// Starts the exchanges that are due. The step is over once none is under way and none is left
     /// to start.
-    fn go_on_asking(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Option<SessionEnd> {
+    fn go_on_asking(
+        &mut self,
+        r: &Recursor,
+        place: &mut Place<'_, '_>,
+        now: Instant,
+    ) -> Option<SessionEnd> {
         if now >= self.budget.deadline {
             self.left.clear();
         }
@@ -292,12 +274,12 @@ impl Session {
         &mut self,
         r: &Recursor,
         rung: Rung,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         now: Instant,
     ) -> Result<(), ForwardError> {
         let server = rung.endpoint;
         let over_udp = matches!(rung.over, Over::Plain) && !r.authority_over_tcp();
-        self.close_idle(over_udp.then_some(server));
+        self.close_idle(over_udp.then_some(server), place.udp);
         let udp = &mut self.udp[family(server)];
         if place.crowded && !self.attempts.is_empty() && !(over_udp && udp.is_some()) {
             return Err(ForwardError::Busy);
@@ -312,9 +294,13 @@ impl Session {
             Over::Plain if over_udp => {
                 let udp = match udp {
                     Some(udp) => udp,
-                    closed => closed.insert(Udp::open(server, place).inspect_err(note_no_socket)?),
+                    closed => {
+                        let source = onetdns_forward::outgoing_bind(server);
+                        let opened = place.udp.open(source, place.tag);
+                        closed.insert(opened.inspect_err(note_no_socket)?)
+                    }
                 };
-                onetdns_forward::with_query_wire(&sent, |wire| udp.socket.send_to(wire, server))??;
+                onetdns_forward::with_query_wire(&sent, |wire| udp.send_to(wire, server))??;
                 None
             }
             Over::Plain | Over::Tcp => Some(AuthorityExchange::tcp(server, &sent, deadline)?),
@@ -338,12 +324,13 @@ impl Session {
     }
 
     /// Closes the UDP sockets no exchange is waited for on, except the one to ask `next` from.
-    fn close_idle(&mut self, next: Option<SocketAddr>) {
+    fn close_idle(&mut self, next: Option<SocketAddr>, sockets: &mut UdpSockets<'_>) {
         for (of, udp) in self.udp.iter_mut().enumerate() {
             let waiting = self.attempts.iter().filter(|attempt| attempt.is_over_udp());
             let mut servers = waiting.map(|attempt| attempt.rung.endpoint).chain(next);
-            if !servers.any(|server| family(server) == of) {
-                *udp = None;
+            let idle = !servers.any(|server| family(server) == of);
+            if let Some(udp) = udp.take_if(|_| idle) {
+                sockets.close(udp);
             }
         }
     }
@@ -381,7 +368,12 @@ impl Session {
     }
 
     /// No server is left to ask, or no time.
-    fn step_over(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Option<SessionEnd> {
+    fn step_over(
+        &mut self,
+        r: &Recursor,
+        place: &mut Place<'_, '_>,
+        now: Instant,
+    ) -> Option<SessionEnd> {
         match self.unusable.take() {
             None => Some(self.exhausted(r, RecurseError::NoResponse, now)),
             // Servers that cannot answer a minimized name may answer the whole one.
@@ -400,25 +392,34 @@ impl Session {
         }
     }
 
-    /// The poller found `socket` ready. It may have closed since.
+    pub(super) fn waits_on(&self, socket: Handle) -> bool {
+        let mut udp = self.udp.iter().flatten();
+        udp.any(|udp| handle(&**udp) == socket)
+            || self.attempts.iter().any(|attempt| attempt.waits_on(socket))
+    }
+
+    /// The poller found `socket` ready, which the session waits on.
     pub(super) fn on_ready(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         socket: Handle,
         now: Instant,
     ) -> Option<SessionEnd> {
-        let mut open = self.udp.iter().flatten();
-        if let Some(udp) = open.find(|udp| handle(&*udp.socket) == socket) {
-            let (reply, from) = udp.receive()?;
-            return self.on_datagram(r, place, reply, from, now);
+        let connection = self.attempts.iter_mut().find(|at| at.waits_on(socket));
+        if let Some(attempt) = connection {
+            attempt.due = now;
+            return self.on_timers(r, place, now);
         }
-        let waiting = self.attempts.iter_mut().find(|attempt| {
-            let connection = attempt.connection.as_ref();
-            connection.is_some_and(|connection| connection.waits_on(socket))
-        })?;
-        waiting.due = now;
-        self.on_timers(r, place, now)
+        let mut open = self.udp.iter().flatten();
+        let udp = open.find(|udp| handle(&***udp) == socket)?;
+        // One datagram per call, so a flood of forged ones at this port cannot keep the thread from
+        // the other sockets; the poller reports the socket again while more wait.
+        let received = onetdns_core::udp::receive(udp, |bytes, from| {
+            Message::parse_udp_reply(bytes).map(|reply| (reply, from))
+        });
+        let (reply, from) = received.ok().flatten()?;
+        self.on_datagram(r, place, reply, from, now)
     }
 
     /// The server's address, the ID and the question must match what was sent, or the reply may be
@@ -427,7 +428,7 @@ impl Session {
     fn on_datagram(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         reply: Message,
         from: SocketAddr,
         now: Instant,
@@ -458,7 +459,7 @@ impl Session {
     pub(super) fn on_timers(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         now: Instant,
     ) -> Option<SessionEnd> {
         let mut at = 0;
@@ -470,7 +471,7 @@ impl Session {
             let result = match &mut attempt.connection {
                 None => Err(ForwardError::Timeout),
                 Some(connection) => {
-                    match connection.advance(&attempt.sent, place.poller, place.slot as u32) {
+                    match connection.advance(&attempt.sent, place.udp.poller, place.tag) {
                         Some(result) => result,
                         None => {
                             attempt.due = connection.wake_by();
@@ -484,7 +485,7 @@ impl Session {
             let mut rtt = None;
             if let Some(connection) = ended.connection.take() {
                 rtt = connection.rtt();
-                connection.close(place.poller, &result);
+                connection.close(place.udp.poller, &result);
             }
             let end = match result {
                 Ok(reply) => return self.on_reply(r, place, ended, reply, rtt, now),
@@ -503,7 +504,7 @@ impl Session {
     fn on_reply(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         answered: Attempt,
         reply: Message,
         rtt: Option<Duration>,
@@ -575,7 +576,7 @@ impl Session {
     fn go_on_from(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         reply: Message,
         now: Instant,
     ) -> Option<SessionEnd> {
@@ -594,7 +595,7 @@ impl Session {
     fn follow(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         outcome: StepOutcome,
         now: Instant,
     ) -> Option<SessionEnd> {
@@ -620,7 +621,7 @@ impl Session {
     pub(super) fn resume(
         &mut self,
         r: &Recursor,
-        place: Place<'_>,
+        place: &mut Place<'_, '_>,
         wait: AddressWait,
         now: Instant,
     ) -> Option<SessionEnd> {
@@ -695,8 +696,10 @@ impl Session {
     }
 
     /// Gives up its UDP sockets, and with them their ports.
-    pub(super) fn close(&mut self) {
-        self.udp = [None, None];
+    pub(super) fn close(&mut self, sockets: &mut UdpSockets<'_>) {
+        for udp in self.udp.iter_mut().filter_map(Option::take) {
+            sockets.close(udp);
+        }
     }
 }
 

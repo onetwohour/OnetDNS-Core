@@ -194,6 +194,8 @@ fn a_watch_follows_its_socket_and_what_that_waits_for() {
     assert_eq!(tags(waited(&poller, Duration::ZERO)), []);
     peer.write_all(b"x").unwrap();
     assert_eq!(tags(waited(&poller, SOON)), [7]);
+    watch.follow(&poller, &stream, Interest::Read, 9).unwrap();
+    assert_eq!(tags(waited(&poller, SOON)), [9]);
 
     watch.end(&poller, &stream).unwrap();
     assert_eq!(tags(waited(&poller, Duration::ZERO)), []);

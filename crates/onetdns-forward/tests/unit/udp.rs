@@ -11,37 +11,6 @@ fn ask(server: SocketAddr, request: &Message, timeout: Duration) -> Result<Messa
 }
 
 #[test]
-fn a_query_socket_is_opened_in_the_mode_asked_for() {
-    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let dest = silent.local_addr().unwrap();
-    let mut buf = [0u8; 16];
-
-    let socket = query_socket(dest, true).unwrap();
-    socket.send_to(b"q", dest).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let started = Instant::now();
-    assert!(socket.recv_from(&mut buf).is_err());
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "논블로킹으로 달라고 했는데 기다렸습니다"
-    );
-
-    let socket = query_socket(dest, false).unwrap();
-    socket.send_to(b"q", dest).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    let started = Instant::now();
-    assert!(socket.recv_from(&mut buf).is_err());
-    assert!(
-        started.elapsed() >= Duration::from_millis(40),
-        "블로킹으로 달라고 했는데 기다리지 않았습니다"
-    );
-}
-
-#[test]
 fn an_answered_exchange_lets_go_of_its_port() {
     let (server, asked) = answer_once(Ipv4Addr::new(203, 0, 113, 9));
     ask(server, &query("port.example"), Duration::from_secs(1)).expect("답이 와야 합니다");

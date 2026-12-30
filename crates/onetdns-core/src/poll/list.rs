@@ -60,7 +60,7 @@ struct Watched {
 
 impl Watch {
     /// A socket that replaces another must open before that one closes, or it can get the same
-    /// number and pass for it. `tag` is the owner's and stays the same.
+    /// number and pass for it.
     pub fn follow(
         &mut self,
         poller: &Poller,
@@ -78,7 +78,10 @@ impl Watch {
         let mut list = poller.0.borrow_mut();
         let entry = entry(socket, interest);
         match list.find(socket) {
-            Some(at) => list.entries[at] = entry,
+            Some(at) => {
+                list.entries[at] = entry;
+                list.tags[at] = tag;
+            }
             None => {
                 list.entries.push(entry);
                 list.tags.push(tag);

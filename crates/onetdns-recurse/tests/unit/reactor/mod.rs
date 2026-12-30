@@ -85,7 +85,7 @@ fn drive_until(
         let slots = reactor.slots.iter().flatten();
         let held: usize = slots.map(|slot| slot.session.sockets()).sum();
         assert!(
-            held <= reactor.sockets.max(1),
+            held <= reactor.share.max(1),
             "몫보다 많은 소켓 {held}개를 열었습니다"
         );
         if over(reactor) {
@@ -94,7 +94,7 @@ fn drive_until(
         assert!(now < give_up, "해석이 10초 안에 끝나지 않았습니다");
         let wake = reactor.next_wake().map_or(give_up, |at| at.min(give_up));
         let left = wake.saturating_duration_since(now);
-        reactor.poller.wait(&mut ready, Some(left)).unwrap();
+        reactor.udp.poller.wait(&mut ready, Some(left)).unwrap();
     }
 }
 
@@ -152,6 +152,41 @@ fn queries_for_one_question_share_a_resolution() {
         ),
         "끝난 해석에 합쳤습니다"
     );
+}
+
+#[test]
+fn a_reply_sent_twice_ends_one_wait_after_its_query() {
+    let limit = Some(Duration::from_secs(10));
+    let root = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    root.set_read_timeout(limit).unwrap();
+    let server = root.local_addr().unwrap();
+    let recursor = recursor(vec![server], Duration::from_secs(2));
+    let poller = Poller::new().unwrap();
+    for slot_reused in [false, true] {
+        let mut reactor = Reactor::new(&poller);
+        start(&mut reactor, &recursor, "example");
+        let source = onetdns_forward::outgoing_bind(server);
+        let spare = reactor.udp.open(source, 0).unwrap();
+
+        let mut buf = [0; 1500];
+        let (n, from) = root.recv_from(&mut buf).unwrap();
+        let reply = a_answer(&Message::parse(&buf[..n]).unwrap(), TARGET);
+        for _ in 0..2 {
+            root.send_to(&reply.try_encode().unwrap(), from).unwrap();
+        }
+        assert_eq!(drive(&mut reactor, &recursor).len(), 1);
+        reactor.udp.close(spare);
+        if slot_reused {
+            start(&mut reactor, &recursor, "another");
+            root.recv_from(&mut buf).unwrap();
+        }
+
+        let mut ready = Vec::new();
+        poller.wait(&mut ready, Some(Duration::ZERO)).unwrap();
+        reactor.advance(&recursor, &ready, Instant::now());
+        poller.wait(&mut ready, Some(Duration::ZERO)).unwrap();
+        assert_eq!(ready, [], "끝난 해석의 소켓이 대기를 거듭 깨웁니다");
+    }
 }
 
 #[test]

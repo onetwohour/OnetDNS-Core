@@ -1,6 +1,7 @@
 //! UDP sockets that behave the same on Windows and Unix. Open every UDP socket with `bind`, and a
 //! listening one with `crate::listen::udp`.
 
+use std::cell::RefCell;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::OnceLock;
@@ -40,6 +41,31 @@ pub(crate) fn outgoing(source: SocketAddr) -> io::Result<UdpSocket> {
         return unix::unbound(source);
     }
     bind(source)
+}
+
+/// Whether `socket` gave up the port the system picked for it, so that its next datagram leaves
+/// from another. What came to the old one stays queued.
+pub(crate) fn leave_port(socket: &UdpSocket) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        linux::leave_port(socket)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = socket;
+        false
+    }
+}
+
+/// Hands `read` the next datagram, in a buffer the thread keeps.
+pub fn receive<T>(socket: &UdpSocket, read: impl FnOnce(&[u8], SocketAddr) -> T) -> io::Result<T> {
+    thread_local! {
+        static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; 65_535]);
+    }
+    BUFFER.with_borrow_mut(|buffer| {
+        let (len, from) = socket.recv_from(buffer)?;
+        Ok(read(&buffer[..len], from))
+    })
 }
 
 /// `dual_stack` is for the unspecified IPv6 address only; see `crate::listen`.
@@ -289,6 +315,7 @@ mod linux {
     use std::io;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
 
     /// RFC 8200.
     const IPV6_MIN_MTU: libc::c_int = 1280;
@@ -313,6 +340,33 @@ mod linux {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// To disconnect a socket, connected or not, also takes its port. A sandbox that stands in for
+    /// Linux may report success and leave the port, so the first socket that has one shows which.
+    pub(super) fn leave_port(socket: &UdpSocket) -> bool {
+        static LEAVES: OnceLock<bool> = OnceLock::new();
+        let has_port = || socket.local_addr().is_ok_and(|addr| addr.port() != 0);
+        match LEAVES.get() {
+            Some(leaves) => *leaves && disconnect(socket),
+            None => {
+                has_port() && {
+                    let leaves = disconnect(socket) && !has_port();
+                    let _ = LEAVES.set(leaves);
+                    leaves
+                }
+            }
+        }
+    }
+
+    fn disconnect(socket: &UdpSocket) -> bool {
+        let nowhere = libc::sockaddr {
+            sa_family: libc::AF_UNSPEC as libc::sa_family_t,
+            sa_data: [0; 14],
+        };
+        let len = std::mem::size_of_val(&nowhere) as libc::socklen_t;
+        // SAFETY: a live socket and an address that outlives the call.
+        unsafe { libc::connect(socket.as_raw_fd(), &nowhere, len) == 0 }
     }
 
     /// The IPv4 option also covers IPv4-mapped traffic on a dual-stack socket. OMIT, unlike DONT,

@@ -194,11 +194,11 @@ fn taken(count: libc::c_int) -> io::Result<usize> {
 
 /// What a poller watches one owner's socket for, kept so the OS is called only when that changes.
 #[derive(Debug, Default)]
-pub struct Watch(Option<(RawFd, Interest)>);
+pub struct Watch(Option<(RawFd, Interest, u32)>);
 
 impl Watch {
     /// A socket that replaces another must open before that one closes, or it can get the same
-    /// number and pass for it. `tag` is the owner's and stays the same.
+    /// number and pass for it.
     pub fn follow(
         &mut self,
         poller: &Poller,
@@ -208,18 +208,18 @@ impl Watch {
     ) -> io::Result<()> {
         let fd = handle(socket);
         match self.0 {
-            Some(watched) if watched == (fd, interest) => return Ok(()),
-            Some((watched, from)) if watched == fd => poller.change(fd, from, interest, tag)?,
+            Some(watched) if watched == (fd, interest, tag) => return Ok(()),
+            Some((watched, from, _)) if watched == fd => poller.change(fd, from, interest, tag)?,
             _ => poller.add(socket, interest, tag)?,
         }
-        self.0 = Some((fd, interest));
+        self.0 = Some((fd, interest, tag));
         Ok(())
     }
 
     /// Takes out a socket that stays open. The caller passes it to show that it still is.
     pub fn end(&mut self, poller: &Poller, socket: &(impl AsSocket + ?Sized)) -> io::Result<()> {
         match self.0.take() {
-            Some((_, interest)) => poller.remove(handle(socket), interest),
+            Some((_, interest, _)) => poller.remove(handle(socket), interest),
             None => Ok(()),
         }
     }

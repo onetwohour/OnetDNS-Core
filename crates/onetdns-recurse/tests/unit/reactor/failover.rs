@@ -43,10 +43,10 @@ fn session(recursor: &Recursor, deadline: Instant) -> Session {
     Session::new(recursor, qname, RecordType::A, false, None, budget)
 }
 
-fn place(poller: &Poller) -> Place<'_> {
+fn place<'p, 'a>(udp: &'p mut UdpSockets<'a>) -> Place<'p, 'a> {
     Place {
-        poller,
-        slot: 0,
+        udp,
+        tag: 0,
         crowded: false,
     }
 }
@@ -471,7 +471,8 @@ fn a_silent_server_is_blamed_only_past_its_patience() {
     let silent = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let server = silent.local_addr().unwrap();
     let poller = Poller::new().unwrap();
-    let place = place(&poller);
+    let mut udp = UdpSockets::new(&poller);
+    let place = &mut place(&mut udp);
     for (given, blamed) in [(Duration::from_millis(50), false), (TIMEOUT, true)] {
         let recursor = recursor(vec![server], TIMEOUT);
         for _ in 0..3 {
@@ -502,7 +503,8 @@ fn the_next_server_is_not_asked_past_the_deadline() {
     let roots = servers.iter().map(|server| server.local_addr().unwrap());
     let recursor = recursor(roots.collect(), TIMEOUT);
     let poller = Poller::new().unwrap();
-    let place = place(&poller);
+    let mut udp = UdpSockets::new(&poller);
+    let place = &mut place(&mut udp);
     let now = Instant::now();
     let end = now + TIMEOUT;
     let mut session = session(&recursor, end);
@@ -523,8 +525,10 @@ fn a_query_out_of_time_does_not_take_the_probe_of_a_server() {
     take_down(&recursor, root, &Name::root());
     let backed_off = Instant::now() + Duration::from_secs(600);
     let poller = Poller::new().unwrap();
+    let mut udp = UdpSockets::new(&poller);
+    let place = &mut place(&mut udp);
     assert!(matches!(
-        session(&recursor, backed_off).ask(&recursor, place(&poller), backed_off),
+        session(&recursor, backed_off).ask(&recursor, place, backed_off),
         Some(SessionEnd::Failed(RecurseError::NoResponse))
     ));
     let rank = recursor.rank(root.ip(), &Name::root(), backed_off);

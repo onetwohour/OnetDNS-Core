@@ -378,8 +378,8 @@ impl Link {
 }
 
 /// The links of one reactor.
-pub(super) struct Links<'a> {
-    pub(super) poller: &'a Poller,
+#[derive(Default)]
+pub(super) struct Links {
     links: Vec<Option<Link>>,
     /// Slots of the exchanges to drive because something happened on one of their links.
     woken: Vec<usize>,
@@ -394,15 +394,7 @@ struct Sent {
     check_by: Option<Instant>,
 }
 
-impl<'a> Links<'a> {
-    pub(super) fn new(poller: &'a Poller) -> Self {
-        Self {
-            poller,
-            links: Vec::new(),
-            woken: Vec::new(),
-        }
-    }
-
+impl Links {
     /// Queues `ask`'s query, due by `deadline`, on a link to `server` under `scope` other than
     /// `avoid`: one up or starting with room for it, else a new one.
     fn send(
@@ -570,11 +562,11 @@ impl<'a> Links<'a> {
     /// Drops the links no query uses that the next one could not use either: failed, closed, going
     /// away, idle too long, or never up and not connecting. Dropping one tells its server. The rest
     /// stay watched, idle ones too, so those hear their server close them.
-    pub(super) fn settle(&mut self) {
+    pub(super) fn settle(&mut self, poller: &Poller) {
         for (index, slot) in self.links.iter_mut().enumerate() {
             match slot {
                 Some(link) if link.streams.is_empty() && !link.worth_keeping() => *slot = None,
-                Some(link) => link.follow(self.poller, LINK | index as u32, &mut self.woken),
+                Some(link) => link.follow(poller, LINK | index as u32, &mut self.woken),
                 None => {}
             }
         }

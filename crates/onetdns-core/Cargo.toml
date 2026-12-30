@@ -18,7 +18,7 @@ rsa-test-sign = []
 fs-test-faults = []
 # 결정적 RNG 와 입력 변형기(fuzz)를 외부 크레이트 테스트에 노출한다.
 fuzz = []
-# 기한을 건 시험용 연결과 수락(test_sockets)을 외부 크레이트 테스트에 노출한다.
+# 시험용 소켓 도우미(test_sockets)를 외부 크레이트 테스트에 노출한다.
 test-sockets = []
 # 시험이 어떻게 끝나든 지워지는 임시 디렉터리(test_scratch)를 외부 크레이트 테스트에 노출한다.
 test-scratch = []
@@ -31,7 +31,7 @@ test-alloc = []
 libc = { workspace = true }
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["test-alloc"] }
+onetdns-core = { workspace = true, features = ["test-alloc", "test-sockets"] }
 
 [lints]
 workspace = true

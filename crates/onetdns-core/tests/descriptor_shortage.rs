@@ -4,20 +4,12 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
+use onetdns_core::test_sockets::lower_descriptor_limit;
 use onetdns_core::upstream;
 
 #[test]
 fn a_host_out_of_descriptors_fails_an_upstream_socket_as_quota_exceeded() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit and setrlimit only read and write the struct passed.
-    unsafe {
-        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
-        limit.rlim_cur = limit.rlim_cur.min(64);
-        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
-    }
+    lower_descriptor_limit();
     let mut held = Vec::new();
     loop {
         match std::fs::File::open("/dev/null") {

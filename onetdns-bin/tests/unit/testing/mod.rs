@@ -403,25 +403,14 @@ pub(crate) fn in_child() -> bool {
     std::env::var_os(CHILD).is_some()
 }
 
-/// Lowers the soft descriptor limit to 64 at most, so that a test can take every descriptor, or
-/// every upstream socket place (a quarter of the limit, which the process reads once), with a few
-/// dozen sockets or files. Only for a test `run_alone` started.
+/// Only for a test `run_alone` started, as the limit is the whole process's.
 #[cfg(unix)]
 pub(crate) fn lower_descriptor_limit() {
     assert!(
         in_child(),
         "자식 프로세스 밖에서 서술자 한도를 낮추려 했습니다"
     );
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit and setrlimit only read and write the struct passed.
-    unsafe {
-        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
-        limit.rlim_cur = limit.rlim_cur.min(64);
-        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
-    }
+    onetdns_core::test_sockets::lower_descriptor_limit();
 }
 
 /// Four clients asking a server over UDP and TCP in turn until finished, each asking again as soon

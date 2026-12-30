@@ -9,18 +9,18 @@ mod link;
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{handle, Handle, Interest, Poller, Ready, Watch};
+use onetdns_core::poll::{handle, Handle, Poller, Ready, Watch};
 use onetdns_core::timers::Timers;
-use onetdns_core::upstream;
+use onetdns_core::upstream::{self, Udp, UdpSockets};
 use onetdns_proto::Message;
 
+use crate::connect::outgoing_bind;
 use crate::forwarder::{Forwarder, UpstreamQuery, Walk};
 use crate::tcp_query::TcpExchange;
-use crate::udp::{query_socket, UDP_RECV_BUFFER};
 use crate::upstream::{Endpoint, Transport};
 use crate::{validate_response, ForwardError};
 use link::{LinkTry, Links, LINK};
@@ -53,7 +53,8 @@ pub enum Submit {
 
 /// One event-driven lane of forwarding, one per thread. It takes no lock per query.
 pub struct ForwardReactor<'a> {
-    sockets: usize,
+    /// Upstream sockets it may hold at once.
+    share: usize,
     exchanges: Vec<Option<Exchange>>,
     free: Vec<usize>,
     /// Identical queries in flight, to the exchange that asks for all of them.
@@ -61,8 +62,14 @@ pub struct ForwardReactor<'a> {
     timers: Timers,
     /// Queries that ended, for the caller to take.
     pub done: Vec<Completion>,
-    /// Connections to the DoT, DoQ and DoH3 upstreams, shared by every exchange.
-    links: Links<'a>,
+    sockets: Sockets<'a>,
+}
+
+/// What the exchanges ask through.
+struct Sockets<'a> {
+    udp: UdpSockets<'a>,
+    /// Connections to the DoT, DoH, DoQ and DoH3 upstreams, shared by every exchange.
+    links: Links,
 }
 
 /// What makes two queries the same to an upstream: the name in any case, the type and class, and
@@ -121,7 +128,7 @@ struct Attempt {
 }
 
 enum Io {
-    Udp(upstream::Socket<UdpSocket>),
+    Udp(Udp),
     /// Asked again after a truncated answer, or the upstream speaks only TCP.
     Tcp(TcpExchange, Watch),
     /// DoT, DoQ or DoH3, on a link other exchanges may share.
@@ -165,13 +172,16 @@ enum Ended {
 impl<'a> ForwardReactor<'a> {
     pub fn new(poller: &'a Poller) -> Self {
         Self {
-            sockets: upstream::limit(),
+            share: upstream::limit(),
             exchanges: Vec::new(),
             free: Vec::new(),
             asking: HashMap::new(),
             timers: Timers::default(),
             done: Vec::new(),
-            links: Links::new(poller),
+            sockets: Sockets {
+                udp: UdpSockets::new(poller),
+                links: Links::default(),
+            },
         }
     }
 
@@ -184,12 +194,18 @@ impl<'a> ForwardReactor<'a> {
     /// asks at once. One always fits, or a share below that would never resolve anything.
     pub fn has_capacity(&self, forwarder: &Forwarder) -> bool {
         let live = self.live();
-        live == 0 || (live + 1).saturating_mul(forwarder.batch()) <= self.sockets
+        live == 0 || (live + 1).saturating_mul(forwarder.batch()) <= self.share
     }
 
     /// For a caller whose share of sockets changes; queries already over it run to the end.
     pub fn set_sockets(&mut self, sockets: usize) {
-        self.sockets = sockets;
+        self.share = sockets;
+    }
+
+    /// To be called as each exchange starts or ends.
+    fn fit_spares(&mut self, forwarder: &Forwarder) {
+        let in_use = self.live().saturating_mul(forwarder.batch());
+        self.sockets.udp.fit(in_use);
     }
 
     /// Asks `forwarder`'s upstreams for `request`, unless an identical query to the same forwarder
@@ -226,6 +242,7 @@ impl<'a> ForwardReactor<'a> {
             self.exchanges.push(None);
             self.exchanges.len() - 1
         });
+        self.fit_spares(forwarder);
         let mut exchange = Exchange {
             ask: Ask {
                 forwarder: forwarder.clone(),
@@ -238,7 +255,7 @@ impl<'a> ForwardReactor<'a> {
             tokens: vec![token],
             attempts: Vec::new(),
         };
-        let submitted = match exchange.ask_next(&mut self.links, now) {
+        let submitted = match exchange.ask_next(&mut self.sockets, now) {
             Next::Asking => {
                 self.asking.insert(exchange.key.clone(), slot);
                 self.timers.arm(slot, exchange.wake_by());
@@ -253,12 +270,12 @@ impl<'a> ForwardReactor<'a> {
             Next::Elsewhere => {
                 self.free.push(slot);
                 for attempt in exchange.attempts {
-                    attempt.close(&Err(ForwardError::Timeout), &mut self.links, now);
+                    attempt.close(&Err(ForwardError::Timeout), &mut self.sockets, now);
                 }
                 Submit::Rejected
             }
         };
-        self.links.settle();
+        self.sockets.settle_links();
         submitted
     }
 
@@ -266,32 +283,44 @@ impl<'a> ForwardReactor<'a> {
     /// reused; every read is non-blocking and checked, so it costs one empty read.
     pub fn advance(&mut self, ready: &[Ready], now: Instant) {
         for event in ready {
-            if event.tag & LINK == 0 {
-                self.drive(event.tag as usize, Some(event.socket), now);
+            let slot = event.tag as usize;
+            if event.tag & LINK != 0 {
+                let link = (event.tag & !LINK) as usize;
+                self.sockets.links.drive(link, now);
+            } else if self.waits_on(slot, event.socket) {
+                self.drive(slot, Some(event.socket), now);
             } else {
-                self.links.drive((event.tag & !LINK) as usize, now);
+                self.sockets.udp.close_spare(event.socket);
             }
         }
-        self.links.on_tick(now);
+        self.sockets.links.on_tick(now);
         while let Some(slot) = self.timers.due(now) {
             self.drive(slot, None, now);
         }
         // Settling can fail a link, and that wakes the exchanges on it.
         loop {
-            while let Some(slot) = self.links.next_woken() {
+            while let Some(slot) = self.sockets.links.next_woken() {
                 self.drive(slot, None, now);
             }
-            self.links.settle();
-            if !self.links.has_woken() {
+            self.sockets.settle_links();
+            if !self.sockets.links.has_woken() {
                 return;
             }
         }
     }
 
+    fn waits_on(&self, slot: usize, socket: Handle) -> bool {
+        let exchange = self.exchanges.get(slot).and_then(Option::as_ref);
+        exchange.is_some_and(|exchange| {
+            let mut tries = exchange.attempts.iter();
+            tries.any(|attempt| attempt.waits_on(socket))
+        })
+    }
+
     /// When to call `advance` again though the poller finds nothing ready. What a submit left to do
     /// is not counted: the caller advances after its submits, before it waits.
     pub fn next_wake(&self) -> Option<Instant> {
-        let link = self.links.next_wake();
+        let link = self.sockets.links.next_wake();
         self.timers.next_due().into_iter().chain(link).min()
     }
 
@@ -306,7 +335,7 @@ impl<'a> ForwardReactor<'a> {
             let attempt = &mut exchange.attempts[position];
             let Some(result) = attempt
                 .is_due(socket, now)
-                .then(|| attempt.advance(&exchange.ask, &mut self.links, now))
+                .then(|| attempt.advance(&exchange.ask, &mut self.sockets, now))
                 .flatten()
             else {
                 position += 1;
@@ -315,7 +344,7 @@ impl<'a> ForwardReactor<'a> {
             let attempt = exchange.attempts.swap_remove(position);
             let upstream = attempt.upstream;
             let elapsed = now.saturating_duration_since(attempt.started);
-            attempt.close(&result, &mut self.links, now);
+            attempt.close(&result, &mut self.sockets, now);
             let ask = &exchange.ask;
             if let Some(answer) =
                 exchange
@@ -327,7 +356,7 @@ impl<'a> ForwardReactor<'a> {
             }
         }
         if exchange.attempts.is_empty() {
-            match exchange.ask_next(&mut self.links, now) {
+            match exchange.ask_next(&mut self.sockets, now) {
                 Next::Asking => {}
                 Next::Over => return self.finish(slot, Ended::Over, now),
                 Next::Elsewhere => return self.finish(slot, Ended::Elsewhere, now),
@@ -346,8 +375,9 @@ impl<'a> ForwardReactor<'a> {
             self.asking.remove(&exchange.key);
         }
         for attempt in exchange.attempts {
-            attempt.close(&Err(ForwardError::Timeout), &mut self.links, now);
+            attempt.close(&Err(ForwardError::Timeout), &mut self.sockets, now);
         }
+        self.fit_spares(&exchange.ask.forwarder);
         let outcome = match ended {
             Ended::Answer(answer, upstream) => Ok((answer, upstream)),
             Ended::Over => exchange.walk.finish(),
@@ -375,15 +405,21 @@ impl<'a> ForwardReactor<'a> {
     }
 }
 
+impl Sockets<'_> {
+    fn settle_links(&mut self) {
+        self.links.settle(self.udp.poller);
+    }
+}
+
 impl Exchange {
     /// Asks the walk's next batch, skipping upstreams that could not be asked.
-    fn ask_next(&mut self, links: &mut Links, now: Instant) -> Next {
+    fn ask_next(&mut self, sockets: &mut Sockets, now: Instant) -> Next {
         let batch = self.ask.forwarder.batch();
         while let Some((positions, timeout)) = self.walk.take(batch, batch) {
             let deadline = now.checked_add(timeout).unwrap_or(now);
             for position in positions {
                 let upstream = self.walk.upstream(&self.ask.forwarder, position);
-                match Attempt::start(&self.ask, upstream, deadline, links, now) {
+                match Attempt::start(&self.ask, upstream, deadline, sockets, now) {
                     Ok(attempt) => self.attempts.push(attempt),
                     // A failure is never final, so it only moves the walk on.
                     Err(NotAsked::Failed(error)) => {
@@ -412,11 +448,10 @@ impl Exchange {
 }
 
 impl Io {
-    fn udp(ask: &Ask, to: SocketAddr, poller: &Poller) -> Result<Self, ForwardError> {
-        let socket = query_socket(to, true)?;
-        poller.add(&*socket, Interest::Read, ask.tag())?;
-        socket.send_to(&ask.query.wire, to)?;
-        Ok(Io::Udp(socket))
+    fn udp(ask: &Ask, to: SocketAddr, sockets: &mut UdpSockets) -> Result<Self, ForwardError> {
+        let udp = sockets.open(outgoing_bind(to), ask.tag())?;
+        udp.send_to(&ask.query.wire, to)?;
+        Ok(Io::Udp(udp))
     }
 
     fn tcp(
@@ -443,7 +478,7 @@ impl Attempt {
         ask: &Ask,
         upstream: usize,
         deadline: Instant,
-        links: &mut Links,
+        sockets: &mut Sockets,
         now: Instant,
     ) -> Result<Self, NotAsked> {
         let server = &ask.forwarder.upstreams()[upstream];
@@ -451,9 +486,12 @@ impl Attempt {
             return Err(ForwardError::NoUpstream.into());
         };
         let io = match server.transport {
-            Transport::Udp => Io::udp(ask, to, links.poller)?,
-            Transport::Tcp => Io::tcp(ask, to, deadline, links.poller)?,
-            _ => Io::Link(LinkTry::start(server, ask, deadline, links, now)?),
+            Transport::Udp => Io::udp(ask, to, &mut sockets.udp)?,
+            Transport::Tcp => Io::tcp(ask, to, deadline, sockets.udp.poller)?,
+            _ => {
+                let links = &mut sockets.links;
+                Io::Link(LinkTry::start(server, ask, deadline, links, now)?)
+            }
         };
         Ok(Attempt {
             upstream,
@@ -466,11 +504,17 @@ impl Attempt {
 
     fn is_due(&self, ready: Option<Handle>, now: Instant) -> bool {
         match (ready, &self.io) {
-            (Some(ready), Io::Udp(socket)) => handle(&**socket) == ready,
-            (Some(ready), Io::Tcp(tcp, _)) => handle(tcp.stream()) == ready,
-            (Some(_), Io::Link(_)) => false,
+            (Some(ready), _) => self.waits_on(ready),
             (None, Io::Link(_)) => true,
             (None, _) => self.wake_by() <= now,
+        }
+    }
+
+    fn waits_on(&self, socket: Handle) -> bool {
+        match &self.io {
+            Io::Udp(udp) => handle(&**udp) == socket,
+            Io::Tcp(tcp, _) => handle(tcp.stream()) == socket,
+            Io::Link(_) => false,
         }
     }
 
@@ -487,22 +531,22 @@ impl Attempt {
     fn advance(
         &mut self,
         ask: &Ask,
-        links: &mut Links,
+        sockets: &mut Sockets,
         now: Instant,
     ) -> Option<Result<Message, ForwardError>> {
+        let poller = sockets.udp.poller;
         let answer = match &mut self.io {
             Io::Tcp(tcp, watch) => {
                 return tcp.advance(&ask.request).or_else(|| {
-                    let followed =
-                        watch.follow(links.poller, tcp.stream(), tcp.interest(), ask.tag());
+                    let followed = watch.follow(poller, tcp.stream(), tcp.interest(), ask.tag());
                     followed.err().map(|error| Err(ForwardError::from(error)))
                 });
             }
             Io::Link(link) => {
                 let upstream = &ask.forwarder.upstreams()[self.upstream];
-                return link.advance(upstream, ask, self.deadline, links, now);
+                return link.advance(upstream, ask, self.deadline, &mut sockets.links, now);
             }
-            Io::Udp(socket) => match read_answer(socket, self.to, &ask.request, ask.query.id) {
+            Io::Udp(udp) => match read_answer(udp, self.to, &ask.request, ask.query.id) {
                 Some(Ok(answer)) => answer,
                 Some(Err(error)) => return Some(Err(error)),
                 None if now < self.deadline => return None,
@@ -513,7 +557,7 @@ impl Attempt {
             return Some(Ok(answer));
         }
         // Asked again over TCP within this try's time.
-        match Io::tcp(ask, self.to, self.deadline, links.poller) {
+        match Io::tcp(ask, self.to, self.deadline, poller) {
             Ok(tcp) => self.io = tcp,
             Err(error) => return Some(Err(error)),
         }
@@ -522,16 +566,16 @@ impl Attempt {
 
     /// A TCP connection is kept only after an answer read in full. A query still waiting on a link
     /// stops waiting.
-    fn close(self, result: &Result<Message, ForwardError>, links: &mut Links, now: Instant) {
+    fn close(self, result: &Result<Message, ForwardError>, sockets: &mut Sockets, now: Instant) {
         match self.io {
-            Io::Udp(_) => {}
+            Io::Udp(udp) => sockets.udp.close(udp),
             Io::Tcp(tcp, mut watch) => {
                 // Another thread may take a kept connection, and its events must not come here.
-                if result.is_ok() && watch.end(links.poller, tcp.stream()).is_ok() {
+                if result.is_ok() && watch.end(sockets.udp.poller, tcp.stream()).is_ok() {
                     tcp.keep();
                 }
             }
-            Io::Link(mut link) => link.leave(links, now),
+            Io::Link(mut link) => link.leave(&mut sockets.links, now),
         }
     }
 }
@@ -540,29 +584,24 @@ impl Attempt {
 /// or it does not. One datagram per call, so a flood of forged ones at this port cannot keep the
 /// thread from the other sockets; the poller reports the socket again while more wait.
 fn read_answer(
-    socket: &UdpSocket,
+    udp: &Udp,
     to: SocketAddr,
     request: &Message,
     id: u16,
 ) -> Option<Result<Message, ForwardError>> {
-    UDP_RECV_BUFFER.with(|buffer| {
-        let mut buffer = buffer.borrow_mut();
-        match socket.recv_from(&mut buffer) {
-            Ok((n, from)) if from == to => {
-                let answer = Message::parse_udp_reply(&buffer[..n])?;
-                validate_response(request, &answer, Some(id))
-                    .is_ok()
-                    .then_some(Ok(answer))
-            }
-            Ok(_) => None,
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                None
-            }
-            Err(error) => Some(Err(ForwardError::from(error))),
+    let received = onetdns_core::udp::receive(udp, |bytes, from| {
+        let answer = (from == to).then(|| Message::parse_udp_reply(bytes));
+        answer
+            .flatten()
+            .filter(|answer| validate_response(request, answer, Some(id)).is_ok())
+    });
+    match received {
+        Ok(answer) => answer.map(Ok),
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+            None
         }
-    })
+        Err(error) => Some(Err(ForwardError::from(error))),
+    }
 }
 
 #[cfg(test)]

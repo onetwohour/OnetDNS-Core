@@ -37,8 +37,15 @@ fn each_answer_path_allocates_as_often_as_pinned() {
         !on_wire(structured.server(), "hit.test"),
         "min_ttl 이 wire 레인을 닫아야 구조화 적중을 잽니다"
     );
-    // The Windows poller keeps its own list of sockets.
-    let recursion = if cfg!(windows) { 38 } else { 35 };
+    // The Windows poller keeps its own list of sockets. On Linux the resolution keeps a socket for
+    // its next walk.
+    let recursion = if cfg!(windows) {
+        38
+    } else if cfg!(any(target_os = "linux", target_os = "android")) {
+        36
+    } else {
+        35
+    };
     assert_eq!(
         counts,
         [

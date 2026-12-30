@@ -3,12 +3,16 @@
 //! holds one of `limit` places, and together they cannot take the descriptors client connections,
 //! listeners and files need.
 
+mod sockets;
+
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
 use crate::places::{Place, Places};
+
+pub use sockets::{Udp, UdpSockets};
 
 static OPEN: Places = Places::new();
 

@@ -1,8 +1,7 @@
 //! UDP exchanges with an upstream, each from a socket of its own on a random port.
 
-use std::cell::RefCell;
-use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, UdpSocket};
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use onetdns_core::upstream;
@@ -12,24 +11,6 @@ use crate::connect::outgoing_bind;
 use crate::deadline::deadline_after;
 use crate::tcp_query::tcp_exchange;
 use crate::{validate_response, ForwardError};
-
-thread_local! {
-    /// Reused per thread instead of allocated per query.
-    pub(crate) static UDP_RECV_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; 65_535]);
-}
-
-/// A socket for one query to `dest`. It closes with the exchange, so a port an attacker saw never
-/// carries another query (RFC 5452).
-pub(crate) fn query_socket(
-    dest: SocketAddr,
-    nonblocking: bool,
-) -> io::Result<upstream::Socket<UdpSocket>> {
-    let socket = upstream::udp(outgoing_bind(dest))?;
-    if nonblocking {
-        socket.set_nonblocking(true)?;
-    }
-    Ok(socket)
-}
 
 /// The EDNS UDP size advertised to upstream and authoritative servers. OPT is hop by hop (RFC
 /// 6891), so a client's larger size is not passed on: answers that large would arrive fragmented,
@@ -72,7 +53,7 @@ pub(crate) fn udp_roundtrip<T>(
     deadline: Instant,
     mut accept: impl FnMut(&[u8]) -> Option<T>,
 ) -> Result<T, ForwardError> {
-    let socket = query_socket(dest, false)?;
+    let socket = upstream::udp(outgoing_bind(dest))?;
     socket.send_to(packet, dest)?;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -80,15 +61,9 @@ pub(crate) fn udp_roundtrip<T>(
             return Err(ForwardError::Timeout);
         }
         socket.set_read_timeout(Some(remaining))?;
-        let received = UDP_RECV_BUFFER.with(|slot| -> io::Result<Option<T>> {
-            let mut buf = slot.borrow_mut();
-            let (n, from) = socket.recv_from(&mut buf)?;
-            // Datagrams from elsewhere are dropped before paying for `accept`.
-            Ok(if from == dest {
-                accept(&buf[..n])
-            } else {
-                None
-            })
+        // Datagrams from elsewhere are dropped before paying for `accept`.
+        let received = onetdns_core::udp::receive(&socket, |bytes, from| {
+            (from == dest).then(|| accept(bytes)).flatten()
         });
         match received {
             Ok(Some(value)) => return Ok(value),

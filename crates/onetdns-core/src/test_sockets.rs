@@ -2,9 +2,11 @@
 //! and without a deadline a defect that leaves both ends waiting hangs the test until the CI time
 //! limit, with nothing to say which test or why.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
+
+use crate::upstream;
 
 /// Past it, a stalled peer fails the test instead of hanging it. It outlasts the slowest exchange
 /// the tests make: a password check in a debug build on a busy machine.
@@ -38,6 +40,35 @@ pub fn answer_once(response: &'static [u8]) -> SocketAddr {
         while stream.read(&mut request).is_ok_and(|read| read > 0) {}
     });
     addr
+}
+
+/// Lowers the soft descriptor limit to 128 at most, so that 32 sockets take every upstream place.
+/// The process reads the limit once, at its first upstream socket.
+#[cfg(unix)]
+pub fn lower_descriptor_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit only read and write the struct passed.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_cur.min(128);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
+}
+
+/// Takes every place left for an upstream socket.
+pub fn every_upstream_place() -> Vec<upstream::Socket<UdpSocket>> {
+    let source = (Ipv4Addr::UNSPECIFIED, 0).into();
+    let mut held = Vec::new();
+    loop {
+        match upstream::udp(source) {
+            Ok(socket) => held.push(socket),
+            Err(error) if error.kind() == ErrorKind::QuotaExceeded => return held,
+            Err(error) => panic!("opening an upstream socket: {error}"),
+        }
+    }
 }
 
 /// Interrupts whatever `waiter` waits for every 10 ms, until it ends or `limit` passes.
