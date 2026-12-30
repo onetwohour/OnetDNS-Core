@@ -663,7 +663,7 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
 
     assert!(layer.resolve(&request).is_none());
     assert!(
-        handle.lane_failure(&request).is_some(),
+        handle.remembers_failure(&request),
         "대조군이 무효입니다: 질의의 실패를 기억하지 않았습니다"
     );
     assert!(matches!(
@@ -671,7 +671,7 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
         ResolveOutcome::Response(_)
     ));
     assert!(
-        handle.lane_failure(&request).is_none(),
+        !handle.remembers_failure(&request),
         "새 답이 만료되면 복구 이전의 SERVFAIL 이 다시 나갑니다"
     );
 
@@ -688,7 +688,7 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
     );
     failing.refresh(&request);
     assert!(
-        failing.handle().lane_failure(&request).is_none(),
+        !failing.handle().remembers_failure(&request),
         "만료 전 갱신의 실패를 기억하면 만료 뒤의 질의가 다시 묻지 않습니다"
     );
 }

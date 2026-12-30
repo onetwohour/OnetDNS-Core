@@ -122,6 +122,7 @@ fn doh_reused_zombie_fails_fast_then_reconnects() {
         trust,
         accepts,
         signatures,
+        ..
     } = doh_server_ex(Ipv4Addr::new(8, 8, 8, 8), true);
     let fwd = Forwarder::with_upstreams(
         vec![Upstream::doh(addr, "dns.test", "/dns-query")],

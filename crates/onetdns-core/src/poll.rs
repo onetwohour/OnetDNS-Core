@@ -4,6 +4,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
+mod queue;
+#[cfg(unix)]
+pub use queue::{Poller, Ready, Watch};
+
+#[cfg(unix)]
 type Entry = libc::pollfd;
 
 #[cfg(windows)]

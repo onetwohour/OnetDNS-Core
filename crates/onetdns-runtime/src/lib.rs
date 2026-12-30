@@ -32,6 +32,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ConnectionLimiter;
+#[cfg(unix)]
+use onetdns_core::poll::{Poller, Ready};
 use onetdns_core::IpNet;
 
 pub use onetdns_proto::Message;
@@ -136,8 +138,9 @@ pub enum WireDisposition {
     Drop,
 }
 
-/// Both clocks, read once for the requests handled together: `instant` times the work, and
-/// `uptime` ages cached answers, since only it counts the time the system slept.
+/// Both clocks, read once for the requests handled together: `instant` times the work from when
+/// they were read, and `uptime` ages cached answers, since only it counts the time the system
+/// slept.
 #[derive(Debug, Clone, Copy)]
 pub struct Now {
     pub instant: Instant,
@@ -155,17 +158,71 @@ impl Now {
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReactorDisposition {
+pub enum LaneDisposition {
+    /// The output buffer holds a complete response.
     Respond,
 
-    Drop,
-
-    /// Handed upstream; the response comes from a later poll.
+    /// The response comes from a later `Lane::advance`.
     Submitted,
 
-    /// The reactor cannot handle it; take the synchronous path.
+    /// The query must go upstream, and the lane has no room for it.
+    Full,
+
+    /// Only the synchronous path can resolve it.
     Fallback,
 }
+
+/// The queries one UDP worker keeps in flight. Its sockets are in the poller `Handler::lane` got,
+/// under tags of its own choosing. The default methods make a lane that leaves every query to the
+/// synchronous path.
+///
+/// In each round the worker submits what it read, then calls `advance`, then waits.
+#[cfg(unix)]
+pub trait Lane {
+    /// Answers in `out` what waits on no upstream, and starts resolving the rest. The worker read
+    /// the query at `received`, before `now` if it waited for room.
+    fn submit(
+        &mut self,
+        _packet: &[u8],
+        _ctx: &RequestCtx<'_>,
+        _received: Instant,
+        _now: Now,
+        _out: &mut onetdns_proto::Writer,
+    ) -> LaneDisposition {
+        LaneDisposition::Fallback
+    }
+
+    /// Whether `submit` would find room for a query that must go upstream.
+    fn has_room(&mut self) -> bool {
+        true
+    }
+
+    /// Whether a client still waits for its answer here or a resolution runs. The drain at shutdown
+    /// lasts until neither does, whatever connections the lane keeps.
+    fn busy(&self) -> bool {
+        false
+    }
+
+    /// When the lane has something to do though its sockets stay quiet, such as a retry.
+    fn next_wake(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Moves on the exchanges whose sockets are `ready` and those whose time has come, and leaves
+    /// what ended with `sink`.
+    fn advance(&mut self, _ready: &[Ready], _now: Instant, _sink: &mut dyn LaneSink) {}
+}
+
+#[cfg(unix)]
+pub trait LaneSink {
+    fn answer(&mut self, client: SocketAddr, wire: &[u8]);
+
+    /// Hands a query the lane could not finish to the synchronous path. `received` is when it came.
+    fn hold(&mut self, client: SocketAddr, packet: Box<[u8]>, received: Instant);
+}
+
+#[cfg(unix)]
+impl Lane for () {}
 
 /// How a transport puts responses on the wire.
 pub trait Transmit {
@@ -175,14 +232,20 @@ pub trait Transmit {
 }
 
 /// Every default method means "this optimisation is not used", so an implementation only needs
-/// `handle`; the fast path and reactor methods are optional overrides.
+/// `handle`; the fast paths and the lane are optional overrides.
 pub trait Handler: Send + Sync + 'static {
     /// `None` sends no response.
     fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message>;
 
-    /// Sends the response through `out`, which tells the handler what went out. True when a
-    /// response went out.
-    fn respond(&self, request: &Message, ctx: &RequestCtx<'_>, out: &mut dyn Transmit) -> bool {
+    /// Sends the response through `out`, which tells the handler what went out. `received` is when
+    /// the request was read. True when a response went out.
+    fn respond(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx<'_>,
+        _received: Instant,
+        out: &mut dyn Transmit,
+    ) -> bool {
         self.handle(request, ctx)
             .is_some_and(|response| out.send(&response).is_some())
     }
@@ -242,85 +305,18 @@ pub trait Handler: Send + Sync + 'static {
 
     fn end_round(&self) {}
 
-    /// UDP workers of a reactor server ask this on every loop and switch between the reactor and
-    /// the synchronous loop when it changes. When it turns false the worker leaves the reactor loop
-    /// and stops advancing its exchanges, so it must stay true while this thread still owns
-    /// exchanges. The synchronous loop calls it on every receive, so keep it cheap.
+    /// Whether the UDP workers of a reactor server drive lanes now. They ask on every round and
+    /// change over when the answer does, so keep it cheap.
     #[cfg(unix)]
     fn reactor_active(&self) -> bool {
         false
     }
 
-    /// Unlike `handle_udp_wire`, a miss does not fall back to synchronous resolution: in the
-    /// reactor a miss is submitted instead.
+    /// The lane of the calling worker, which leaves it once `reactor_active` is false and the lane
+    /// is not busy. Until then the lane must take no more queries, or it would never finish.
     #[cfg(unix)]
-    fn handle_udp_wire_hit(
-        &self,
-        _packet: &[u8],
-        _ctx: &RequestCtx<'_>,
-        _out: &mut onetdns_proto::Writer,
-        _now: Now,
-    ) -> WireDisposition {
-        WireDisposition::Fallback
-    }
-
-    /// `Submitted` means the response comes from a later `reactor_pump`; `Fallback` when no slot is
-    /// free.
-    #[cfg(unix)]
-    fn reactor_submit(
-        &self,
-        _packet: &[u8],
-        _ctx: &RequestCtx<'_>,
-        _out: &mut onetdns_proto::Writer,
-        _now: std::time::Instant,
-    ) -> ReactorDisposition {
-        ReactorDisposition::Fallback
-    }
-
-    /// Adds the descriptors of exchanges in progress, and of connections kept between them, to the
-    /// poll set; `map` records which exchange or connection each descriptor belongs to.
-    #[cfg(unix)]
-    fn reactor_collect(&self, _fds: &mut Vec<libc::pollfd>, _map: &mut Vec<usize>) {}
-
-    /// Whether a client still waits for its answer here or a resolution runs. The drain at shutdown
-    /// lasts until neither does, whatever connections the reactor keeps.
-    #[cfg(unix)]
-    fn reactor_busy(&self) -> bool {
-        false
-    }
-
-    /// Completes the exchanges the poll results show ready, and hands each response to `send` as
-    /// it is done. `base` is where this handler's descriptors start in `fds`.
-    #[cfg(unix)]
-    fn reactor_pump(
-        &self,
-        _fds: &[libc::pollfd],
-        _base: usize,
-        _map: &[usize],
-        _now: std::time::Instant,
-        _send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
-    ) {
-    }
-
-    /// Retries and timeouts; called regardless of the poll results.
-    #[cfg(unix)]
-    fn reactor_tick(
-        &self,
-        _now: std::time::Instant,
-        _send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
-    ) {
-    }
-
-    /// Derived from the earliest retry or timeout: too long misses it, too short wakes up for
-    /// nothing.
-    #[cfg(unix)]
-    fn reactor_deadline_ms(&self, _now: std::time::Instant) -> i32 {
-        50
-    }
-
-    #[cfg(unix)]
-    fn reactor_has_capacity(&self) -> bool {
-        false
+    fn lane<'a>(&'a self, _poller: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(())
     }
 
     /// Streams responses one at a time through `out` for stream transports, stopping at the first
@@ -553,22 +549,23 @@ impl Server {
                 socks,
                 udp_sockets,
                 cfg.udp_reactor,
+                cfg.poll_interval,
                 handler,
                 &workers.udp_drain,
             )?;
             workers.queues = queues;
-            for (i, reactor) in roles.into_iter().enumerate() {
+            for (i, role) in roles.into_iter().enumerate() {
                 let h = handler.clone();
                 let sd = stop.shutdown.clone();
                 let queue = workers.queues[i % workers.queues.len()].clone();
                 let pin = cfg.pin_cores;
-                let spare = reactor.is_spare();
+                let spare = role.is_spare();
                 let builder = std::thread::Builder::new().name(format!("onetdns-udp-{i}"));
                 let thread = builder.spawn(move || {
                     if pin {
                         sys::pin_to_core(i);
                     }
-                    udp::worker(h, sd, batch_size, reactor, queue);
+                    udp::worker(h, sd, batch_size, role, queue);
                 })?;
                 if spare {
                     workers.spares.push(thread);
@@ -766,6 +763,10 @@ impl Drop for Server {
         self.stop();
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/testing.rs"]
+mod testing;
 
 #[cfg(test)]
 #[path = "../tests/unit/root.rs"]

@@ -1,9 +1,54 @@
 use super::*;
 
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
 use onetdns_proto::{DnsClass, Header, Question, RData, ResponseCode};
 
+mod failover;
 mod parity;
-mod probe;
+
+const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+
+fn answers_target(msg: &Message) -> bool {
+    msg.answers
+        .iter()
+        .any(|record| matches!(record.rdata, RData::A(ip) if ip == TARGET))
+}
+
+fn submit(reactor: &mut Reactor, recursor: &Recursor, name: &Name) {
+    assert!(matches!(
+        reactor.submit(
+            recursor,
+            name.clone(),
+            RecordType::A,
+            1,
+            Instant::now(),
+            false
+        ),
+        SubmitOutcome::Accepted
+    ));
+}
+
+impl Reactor<'_> {
+    /// Runs until queries complete, and returns those; none once nothing is left to wait for.
+    pub(crate) fn run(&mut self, r: &Recursor) -> Vec<Completion> {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let (mut ready, mut out) = (Vec::new(), Vec::new());
+        loop {
+            let now = Instant::now();
+            self.advance(r, &ready, now, &mut out);
+            if !out.is_empty() || self.live() == 0 {
+                return out;
+            }
+            assert!(now < give_up, "해석이 10초 안에 끝나지 않았습니다");
+            let wake = self.next_wake().map_or(give_up, |at| at.min(give_up));
+            self.poller
+                .wait(&mut ready, Some(wake.saturating_duration_since(now)))
+                .unwrap();
+        }
+    }
+}
 
 fn spawn_mock_authority() -> SocketAddr {
     spawn_mock_authority_forging_ad(false)
@@ -64,7 +109,8 @@ fn reactor_completes_and_merges_via_public_api() {
     let root = spawn_mock_authority();
     let recursor = Recursor::new(vec![root], Duration::from_millis(800))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let qname = Name::from_str("example.").unwrap();
     let now = Instant::now();
 
@@ -82,37 +128,17 @@ fn reactor_completes_and_merges_via_public_api() {
     ));
     assert_eq!(reactor.live(), 1, "단일비행이면 세션은 하나");
 
-    let mut done: Vec<(Token, bool)> = vec![];
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while done.len() < 3 && Instant::now() < deadline {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        if fds.is_empty() {
-            break;
-        }
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if rc > 0 {
-            reactor.pump(&recursor, &fds, 0, &map, now, &mut out);
-        }
-        reactor.on_tick(&recursor, now, &mut out);
-        for c in out {
-            match c {
-                Completion::Answer(t, m) => {
-                    assert_eq!(m.answers.len(), 1);
-                    assert!(matches!(m.answers[0].rdata, RData::A(_)));
-                    done.push((t, true));
-                }
-                Completion::Fail(t, _) | Completion::Retry(t) => done.push((t, false)),
-            }
-        }
+    let mut tokens: Vec<Token> = Vec::new();
+    for done in reactor.run(&recursor) {
+        let Completion::Answer(token, msg) = done else {
+            panic!("합친 질의 가운데 답을 받지 못한 것이 있다");
+        };
+        assert_eq!(msg.answers.len(), 1);
+        assert!(matches!(msg.answers[0].rdata, RData::A(_)));
+        tokens.push(token);
     }
-    let mut tokens: Vec<Token> = done.iter().map(|(t, _)| *t).collect();
     tokens.sort_unstable();
     assert_eq!(tokens, vec![1, 2, 3], "리더+팔로워 전원 완료 통지");
-    assert!(done.iter().all(|(_, ok)| *ok), "전원 Answer");
     assert_eq!(reactor.live(), 0);
     assert_eq!(reactor.merged, 2);
     assert_eq!(reactor.completed, 3);
@@ -125,7 +151,8 @@ fn reactor_refuses_checking_disabled_only_when_cd_is_honored() {
 
     let ignoring = Recursor::new(vec![root], Duration::from_millis(200))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut lane = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut lane = Reactor::new(&poller);
     assert!(
         matches!(
             lane.submit(
@@ -158,7 +185,7 @@ fn reactor_refuses_checking_disabled_only_when_cd_is_honored() {
     let honoring = Recursor::new(vec![root], Duration::from_millis(200))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
         .with_ignore_cd(false);
-    let mut guarded = Reactor::new(ReactorConfig::default());
+    let mut guarded = Reactor::new(&poller);
     assert!(
         matches!(
             guarded.submit(&honoring, qname, RecordType::A, 3, Instant::now(), true),
@@ -174,10 +201,9 @@ fn new_resolutions_take_half_the_slots_their_sockets_allow() {
     let root = spawn_mock_authority();
     let recursor = Recursor::new(vec![root], Duration::from_millis(200))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig {
-        sockets: 8,
-        ..ReactorConfig::default()
-    });
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    reactor.set_sockets(4);
     let submit = |reactor: &mut Reactor, token, name: &str| {
         reactor.submit(
             &recursor,
@@ -189,7 +215,6 @@ fn new_resolutions_take_half_the_slots_their_sockets_allow() {
         )
     };
 
-    assert_eq!(reactor.slot_max(), 4, "슬롯 하나가 교환을 둘까지 건다");
     assert!(matches!(
         submit(&mut reactor, 1, "a.example."),
         SubmitOutcome::Accepted
@@ -199,14 +224,11 @@ fn new_resolutions_take_half_the_slots_their_sockets_allow() {
         SubmitOutcome::Accepted
     ));
     assert!(
-        matches!(
-            submit(&mut reactor, 3, "c.example."),
-            SubmitOutcome::Rejected
-        ),
+        matches!(submit(&mut reactor, 3, "c.example."), SubmitOutcome::Full),
         "나머지 슬롯은 자식 몫이다"
     );
 
-    reactor.set_sockets(12);
+    reactor.set_sockets(6);
     assert!(
         matches!(
             submit(&mut reactor, 4, "d.example."),
@@ -221,10 +243,9 @@ fn a_share_below_one_resolution_still_takes_one_at_a_time() {
     let root = spawn_mock_authority();
     let recursor = Recursor::new(vec![root], Duration::from_millis(200))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig {
-        sockets: 1,
-        ..ReactorConfig::default()
-    });
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    reactor.set_sockets(1);
     let mut submit = |token, name: &str| {
         reactor.submit(
             &recursor,
@@ -238,7 +259,7 @@ fn a_share_below_one_resolution_still_takes_one_at_a_time() {
 
     assert!(matches!(submit(1, "a.example."), SubmitOutcome::Accepted));
     assert!(
-        matches!(submit(2, "b.example."), SubmitOutcome::Rejected),
+        matches!(submit(2, "b.example."), SubmitOutcome::Full),
         "남은 슬롯은 그 해석의 자식 몫이다"
     );
 }
@@ -311,7 +332,8 @@ fn reactor_strips_unrelated_records_like_sync_path() {
     assert!(sync.authorities.is_empty(), "동기: 권한 구획을 비운다");
     assert!(sync.additionals.is_empty(), "동기: OPT 외 부가를 버린다");
 
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     assert!(matches!(
         reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
@@ -399,7 +421,8 @@ fn reactor_rejects_while_authority_tcp_switch_is_on() {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
         .with_authority_tcp(switch.clone());
     let qname = Name::from_str("example.").unwrap();
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     assert!(matches!(
         reactor.submit(
             &recursor,
@@ -447,32 +470,14 @@ fn assert_handed_to_sync_path(root: SocketAddr) {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
     let qname = Name::from_str("example.").unwrap();
 
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     assert!(matches!(
         reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
 
-    let mut seen = None;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while seen.is_none() && Instant::now() < deadline {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        if fds.is_empty() {
-            break;
-        }
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if rc > 0 {
-            reactor.pump(&recursor, &fds, 0, &map, now, &mut out);
-        }
-        reactor.on_tick(&recursor, now, &mut out);
-        seen = out.into_iter().next();
-    }
-
-    match seen {
+    match reactor.run(&recursor).pop() {
         Some(Completion::Retry(token)) => assert_eq!(token, 1),
         Some(Completion::Answer(_, m)) => panic!(
             "절단된 응답을 최종 답으로 반환했다: truncated={}, answers={}",
@@ -532,7 +537,8 @@ fn reactor_reaches_ipv6_authority_like_sync_path() {
         "동기 경로는 IPv6 권한 서버를 푼다"
     );
 
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     assert!(matches!(
         reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
@@ -593,7 +599,8 @@ fn reactor_bounds_total_wall_time_of_a_glueless_chain() {
     let budget = Duration::from_millis(900);
     let recursor = Recursor::new(vec![root], budget)
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let started = Instant::now();
     assert!(matches!(
         reactor.submit(
@@ -607,28 +614,9 @@ fn reactor_bounds_total_wall_time_of_a_glueless_chain() {
         SubmitOutcome::Accepted
     ));
 
-    let hard_stop = started + budget * 4;
-    let mut done = false;
-    while Instant::now() < hard_stop {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if !fds.is_empty() {
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 20) };
-            if rc > 0 {
-                reactor.pump(&recursor, &fds, 0, &map, now, &mut out);
-            }
-        }
-        reactor.on_tick(&recursor, Instant::now(), &mut out);
-        if !out.is_empty() || reactor.live() == 0 {
-            done = true;
-            break;
-        }
-    }
+    reactor.run(&recursor);
     assert!(
-        done,
+        started.elapsed() < budget * 4,
         "글루 없는 연쇄가 예산 {budget:?}의 4배 안에 끝나지 않았다. 자식이 데드라인을 물려받지 않는다"
     );
 }
@@ -675,7 +663,8 @@ fn reactor_bounds_glueless_ns_chain_depth() {
 
     let recursor = Recursor::new(vec![root], Duration::from_millis(1500))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     assert!(matches!(
         reactor.submit(
             &recursor,
@@ -688,28 +677,9 @@ fn reactor_bounds_glueless_ns_chain_depth() {
         SubmitOutcome::Accepted
     ));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut peak = 0usize;
-    while Instant::now() < deadline {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        peak = peak.max(reactor.live());
-        if fds.is_empty() {
-            break;
-        }
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if rc > 0 {
-            reactor.pump(&recursor, &fds, 0, &map, now, &mut out);
-        }
-        reactor.on_tick(&recursor, now, &mut out);
-        if !out.is_empty() {
-            break;
-        }
-    }
-
+    reactor.run(&recursor);
+    // The table grows by a slot only when all are taken.
+    let peak = reactor.slots.len();
     assert!(
         peak <= 65,
         "글루 없는 NS 연쇄에서 살아 있는 슬롯이 {peak}개까지 늘었다. 깊이 예산이 없다"
@@ -761,13 +731,14 @@ fn reactor_bounds_total_queries_like_sync_path() {
 
     let recursor = Recursor::new(vec![root], Duration::from_secs(1))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let name = Name::from_str("victim.attack.").unwrap();
     assert!(matches!(
         reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    let completion = first_completion(&mut reactor, &recursor, Duration::from_secs(10));
+    let completion = reactor.run(&recursor).pop();
 
     // Children run one at a time, so the query that used the budget up was answered before the
     // failure, and the mock has counted it.
@@ -863,13 +834,14 @@ fn reactor_resolves_glueless_names_until_one_has_an_address() {
     let recursor = Recursor::new(vec![root], Duration::from_secs(1))
         .with_port(root.port())
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let name = Name::from_str("www.example.").unwrap();
     assert!(matches!(
         reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    match first_completion(&mut reactor, &recursor, Duration::from_secs(10)) {
+    match reactor.run(&recursor).pop() {
         Some(Completion::Answer(_, msg)) => assert!(
             msg.answers
                 .iter()
@@ -880,7 +852,7 @@ fn reactor_resolves_glueless_names_until_one_has_an_address() {
             panic!("주소가 있는 이름을 풀기 전에 해석을 실패로 끝냈다: {error:?}")
         }
         Some(Completion::Retry(_)) => panic!("남은 네임서버 이름을 동기 경로로 넘겼다"),
-        None => panic!("10초 안에 끝나지 않았다"),
+        None => panic!("완료 통지가 없다"),
     }
 }
 
@@ -889,41 +861,17 @@ fn a_timeout_past_what_the_clock_holds_still_resolves() {
     let root = spawn_mock_authority();
     let recursor = Recursor::new(vec![root], Duration::MAX)
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let name = Name::from_str("example.").unwrap();
     assert!(matches!(
         reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
     assert!(
-        matches!(
-            first_completion(&mut reactor, &recursor, Duration::from_secs(3)),
-            Some(Completion::Answer(..))
-        ),
+        matches!(reactor.run(&recursor).pop(), Some(Completion::Answer(..))),
         "시계가 담지 못하는 시간 제한으로는 답을 받지 못했습니다"
     );
-}
-
-/// Drives the reactor until it completes a query, or for `within`.
-fn first_completion(
-    reactor: &mut Reactor,
-    recursor: &Recursor,
-    within: Duration,
-) -> Option<Completion> {
-    let deadline = Instant::now() + within;
-    let mut out = Vec::new();
-    while out.is_empty() && Instant::now() < deadline {
-        let (mut fds, mut map) = (Vec::new(), Vec::new());
-        reactor.collect_pollfds(&mut fds, &mut map);
-        // SAFETY: `fds` holds `fds.len()` initialized entries for the whole call.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
-        let now = Instant::now();
-        if rc > 0 {
-            reactor.pump(recursor, &fds, 0, &map, now, &mut out);
-        }
-        reactor.on_tick(recursor, now, &mut out);
-    }
-    out.into_iter().next()
 }
 
 #[test]
@@ -978,7 +926,8 @@ fn reactor_shares_one_deadline_across_the_alias_chain() {
     let recursor = Recursor::new(vec![root], SESSION_BUDGET)
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
         .with_cname_limit(40);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let started = Instant::now();
     assert!(matches!(
         reactor.submit(
@@ -992,26 +941,9 @@ fn reactor_shares_one_deadline_across_the_alias_chain() {
         SubmitOutcome::Accepted
     ));
 
-    let hard_stop = started + Duration::from_secs(8);
-    let mut done = false;
-    while !done && Instant::now() < hard_stop {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if !fds.is_empty() {
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 20) };
-            if rc > 0 {
-                reactor.pump(&recursor, &fds, 0, &map, now, &mut out);
-            }
-        }
-        reactor.on_tick(&recursor, Instant::now(), &mut out);
-        done = !out.is_empty();
-    }
+    assert!(!reactor.run(&recursor).is_empty(), "완료 통지가 없다");
     let elapsed = started.elapsed();
     let hops = served.load(Ordering::Relaxed);
-    assert!(done, "질의가 8초 안에 끝나지 않았다");
 
     assert!(
         elapsed < Duration::from_millis(1500),
@@ -1024,7 +956,6 @@ fn reactor_shares_one_deadline_across_the_alias_chain() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn reactor_counts_dname_hops_against_the_dname_limit() {
     const HOPS: usize = 3;
 
@@ -1088,7 +1019,8 @@ fn reactor_counts_dname_hops_against_the_dname_limit() {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
         .with_cname_limit(1)
         .with_dname_limit(8);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     assert!(matches!(
         reactor.submit(
             &recursor,
@@ -1101,23 +1033,7 @@ fn reactor_counts_dname_hops_against_the_dname_limit() {
         SubmitOutcome::Accepted
     ));
 
-    let hard_stop = Instant::now() + Duration::from_secs(5);
-    let mut result = None;
-    while result.is_none() && Instant::now() < hard_stop {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        let mut out = Vec::new();
-        if !fds.is_empty() {
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 20) };
-            if rc > 0 {
-                reactor.pump(&recursor, &fds, 0, &map, Instant::now(), &mut out);
-            }
-        }
-        reactor.on_tick(&recursor, Instant::now(), &mut out);
-        result = out.into_iter().next();
-    }
-    match result {
+    match reactor.run(&recursor).pop() {
         Some(Completion::Answer(_, msg)) => {
             assert!(
                 msg.answers.iter().any(|rec| rec.rtype == RecordType::DNAME),
@@ -1128,7 +1044,7 @@ fn reactor_counts_dname_hops_against_the_dname_limit() {
             panic!("DNAME 홉 {HOPS}개는 DNAME 한도(8) 안인데 거절됐다: {e:?}")
         }
         Some(Completion::Retry(_)) => panic!("DNAME 연쇄가 동기 경로로 반송됐다"),
-        None => panic!("5초 안에 끝나지 않았다"),
+        None => panic!("완료 통지가 없다"),
     }
 }
 
@@ -1158,7 +1074,8 @@ fn reactor_refuses_internal_delegation_like_sync_path() {
         "동기 경로는 내부 주소를 정책으로 거부한다(시간 초과가 아니라)"
     );
 
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let outcome = reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false);
     if matches!(outcome, SubmitOutcome::Accepted) {
         assert!(
@@ -1220,7 +1137,8 @@ fn reactor_clears_singleflight_index_after_cname_chase() {
     let root = spawn_mock_authority_with_alias();
     let recursor = Recursor::new(vec![root], Duration::from_millis(800))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let alias = Name::from_str("alias.").unwrap();
 
     assert!(matches!(
@@ -1269,28 +1187,10 @@ fn reactor_clears_singleflight_index_after_cname_chase() {
 }
 
 fn drive_one(reactor: &mut Reactor, recursor: &Recursor) -> Option<Message> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        if fds.is_empty() {
-            return None;
-        }
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if rc > 0 {
-            reactor.pump(recursor, &fds, 0, &map, now, &mut out);
-        }
-        reactor.on_tick(recursor, now, &mut out);
-        for c in out {
-            if let Completion::Answer(_, m) = c {
-                return Some(m);
-            }
-        }
+    match reactor.run(recursor).pop() {
+        Some(Completion::Answer(_, msg)) => Some(msg),
+        _ => None,
     }
-    None
 }
 
 #[test]
@@ -1305,7 +1205,8 @@ fn reactor_never_relays_forged_authentic_data() {
         .expect("동기 해석 성공");
     assert!(!sync.header.authentic_data, "동기 경로: 미검증 AD는 0");
 
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     assert!(matches!(
         reactor.submit(&recursor, qname, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
@@ -1334,7 +1235,8 @@ fn reactor_races_a_slow_server_with_the_next_one() {
     let fast = spawn_mock_answering(false, fast_ip, Duration::ZERO);
     let recursor = Recursor::new(vec![slow, fast], Duration::from_secs(4))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let started = Instant::now();
     assert!(matches!(
         reactor.submit(
@@ -1389,7 +1291,8 @@ fn reactor_waits_on_at_most_two_exchanges_at_once() {
     let timeout = Duration::from_secs(4);
     let recursor = Recursor::new(vec![first, second, third], timeout)
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let started = Instant::now();
     assert!(matches!(
         reactor.submit(
@@ -1422,11 +1325,18 @@ fn a_server_skipped_for_want_of_a_socket_is_not_held_against_it() {
     let recursor = Recursor::new(vec![spawn_mock_authority()], Duration::from_millis(800))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
     let now = Instant::now();
+    let poller = Poller::new().unwrap();
+    let place = Place {
+        poller: &poller,
+        slot: 0,
+    };
     let mut session = Session::start(
         &recursor,
         Name::from_str("example.").unwrap(),
         RecordType::A,
+        Start::Closest { validated: true },
         QueryBudget::new(&Budgets::default(), now + Duration::from_secs(1)),
+        place,
         now,
     )
     .expect("세션을 시작하지 못했습니다");
@@ -1451,9 +1361,11 @@ fn a_server_skipped_for_want_of_a_socket_is_not_held_against_it() {
         vec![skipped],
         "소켓이 없어 건너뛴 서버를 실패로 셌거나, 닿지 않는 서버를 세지 않았습니다"
     );
-    assert_eq!(
-        session.failure(crate::RecurseError::NoResponse),
-        crate::RecurseError::Busy,
+    assert!(
+        matches!(
+            session.exhausted(crate::RecurseError::NoResponse, now),
+            SessionEnd::Failed(crate::RecurseError::Busy)
+        ),
         "건너뛴 서버가 있는 단계를 다른 실패로 끝냈습니다"
     );
 }

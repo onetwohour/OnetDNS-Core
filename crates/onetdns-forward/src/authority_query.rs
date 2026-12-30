@@ -17,8 +17,7 @@ use onetdns_core::workers::{self, Extra};
 use onetdns_proto::Message;
 
 use crate::authority::{
-    conform_authority_answer, query_server_over, questions_case_exact, AuthorityTransport,
-    CasePolicy,
+    conform_authority_answer, query_server_over, AuthorityTransport, CasePolicy,
 };
 use crate::deadline::deadline_after;
 use crate::flight::{authority_flights, AuthorityQueryKey};
@@ -353,7 +352,7 @@ impl UdpLeg {
                 if validate_response(request, &answer, Some(self.wire_id)).is_err() {
                     continue;
                 }
-                if self.exact_case && !questions_case_exact(&request.questions, &answer.questions) {
+                if self.exact_case && answer.questions != request.questions {
                     self.saw_case_mismatch = true;
                     continue;
                 }
@@ -451,7 +450,8 @@ impl ConnExchange {
 
     fn close(self, result: &Result<Message, ForwardError>) {
         match self {
-            ConnExchange::Tcp(exchange) => exchange.close(result),
+            ConnExchange::Tcp(exchange) if result.is_ok() => exchange.keep(),
+            ConnExchange::Tcp(_) => {}
             ConnExchange::Doq(exchange) => exchange.close(result),
         }
     }

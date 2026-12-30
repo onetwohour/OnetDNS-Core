@@ -94,7 +94,8 @@ impl Recursor {
     /// take the remaining time. The side resolution shares the budget and deadline, or one
     /// delegation chain would multiply queries. It is not validated: the address only picks a
     /// destination, and a forged one leads to a server whose answers validation rejects. Returns
-    /// the addresses, their minimum TTL, and the names left.
+    /// the addresses, their minimum TTL, and the names left; a shortage that kept an address from
+    /// being looked up fails, unless another was found.
     pub(crate) fn resolve_ns_addrs(
         &self,
         ns_names: &[Name],
@@ -102,6 +103,7 @@ impl Recursor {
     ) -> Result<(Vec<SocketAddr>, Option<u32>, Vec<Name>), RecurseError> {
         let mut all: Vec<SocketAddr> = Vec::new();
         let mut all_ttl = None;
+        let mut shortage = None;
         let mut rest = ns_names.iter();
         for ns in rest.by_ref() {
             let key = ns.canonical_key();
@@ -117,8 +119,12 @@ impl Recursor {
                 let mut resolved: Vec<IpAddr> = Vec::new();
                 let mut min_ttl = u32::MAX;
                 for rtype in self.ns_address_types() {
-                    let Ok((m, ..)) = self.resolve_inner(ns, rtype, budget, false) else {
-                        continue;
+                    let m = match self.resolve_inner(ns, rtype, budget, false) {
+                        Ok((m, ..)) => m,
+                        Err(error) => {
+                            shortage = shortage.or(Some(error).filter(RecurseError::is_shortage));
+                            continue;
+                        }
                     };
                     for r in m.answers.iter().filter(|r| r.class == DnsClass::IN) {
                         let ip = match &r.rdata {
@@ -144,14 +150,17 @@ impl Recursor {
                         .map(|ip| SocketAddr::new(ip, self.port)),
                 );
             }
-            if all.iter().any(|s| self.usable_server(s.ip())) {
+            if shortage.is_some() || all.iter().any(|s| self.usable_server(s.ip())) {
                 break;
             }
         }
         all.retain(|s| self.server_eligible(s.ip()));
         all.sort_unstable();
         all.dedup();
-        Ok((all, all_ttl, rest.cloned().collect()))
+        match shortage {
+            Some(error) if all.is_empty() => Err(error),
+            _ => Ok((all, all_ttl, rest.cloned().collect())),
+        }
     }
 
     /// The address types asked for a name server without glue, in the order asked.
@@ -176,17 +185,16 @@ impl Recursor {
         ipv6_route_available()
     }
 
-    /// True when a new address changed the server list.
+    /// True when a new address changed the server list. The cached delegation gets it too, or each
+    /// later query would start with the servers that failed and then walk from the root.
     pub(crate) fn resolve_more_ns_addrs(
         &self,
         state: &mut IterationState,
         budget: &mut Budget,
-    ) -> bool {
+    ) -> Result<bool, RecurseError> {
         while !state.unresolved_ns.is_empty() {
             let names = std::mem::take(&mut state.unresolved_ns);
-            let Ok((addrs, _, rest)) = self.resolve_ns_addrs(&names, budget) else {
-                return false;
-            };
+            let (addrs, ttl, rest) = self.resolve_ns_addrs(&names, budget)?;
             state.unresolved_ns = rest;
             let fresh: Vec<SocketAddr> = addrs
                 .into_iter()
@@ -204,10 +212,11 @@ impl Recursor {
             if let Some(step) = state.chain.last_mut() {
                 step.servers.extend(fresh.iter().copied());
             }
+            self.deleg_extend(&state.zone, &fresh, ttl.unwrap_or(0));
             state.servers = fresh;
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Drops an expired entry on the way out.
@@ -301,6 +310,20 @@ impl Recursor {
         };
         let bytes = key.len() + entry.footprint();
         self.deleg_cache.lock(&key).put_weighted(key, entry, bytes);
+    }
+
+    fn deleg_extend(&self, zone: &Name, servers: &[SocketAddr], ttl_secs: u32) {
+        let key = zone.canonical_key();
+        let cached = self.deleg_cache.lock(&key).peek(&key).and_then(|entry| {
+            let remaining = entry.lifetime.remaining_secs(cache_now_millis())?;
+            Some((entry.servers.to_vec(), remaining))
+        });
+        if let Some((known, remaining)) = cached {
+            let mut servers = servers.to_vec();
+            servers.extend(known);
+            servers.truncate(MAX_CACHED_NS_ADDRS);
+            self.deleg_store(zone, &servers, remaining.min(ttl_secs));
+        }
     }
 
     /// Called when an attempt from a cached delegation fails. Which step is stale is unknown, so

@@ -389,11 +389,9 @@ impl Handler for Pipeline {
         }
         let mut out = Writer::with_limit(budget);
         let ctx = self.ctx(src, Some(query));
+        let now = Now::read();
         if self.transport == RtTransport::DnsCryptUdp {
-            match self
-                .server
-                .handle_udp_wire(query, &ctx, &mut out, Now::read())
-            {
+            match self.server.handle_udp_wire(query, &ctx, &mut out, now) {
                 WireDisposition::Respond => return (!out.buf.is_empty()).then_some(out.buf),
                 WireDisposition::Drop => return None,
                 WireDisposition::Fallback => out.clear(),
@@ -403,6 +401,7 @@ impl Handler for Pipeline {
         let sent = self.server.respond(
             &request,
             &ctx,
+            now.instant,
             &mut Datagram::within(&request, &mut out, budget),
         );
         sent.then(|| out.finish().ok()).flatten()

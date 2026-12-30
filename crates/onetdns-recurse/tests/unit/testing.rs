@@ -208,34 +208,6 @@ pub(crate) fn rrsig_rec(
     Record::new(owner, 3600, RData::Unknown(46, sig.rdata_bytes()))
 }
 
-#[cfg(unix)]
-pub(crate) fn drive_lane(
-    reactor: &mut crate::reactor::Reactor,
-    rec: &crate::Recursor,
-) -> Option<crate::reactor::Completion> {
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let mut fds = Vec::new();
-        let mut map = Vec::new();
-        reactor.collect_pollfds(&mut fds, &mut map);
-        if fds.is_empty() {
-            return None;
-        }
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if rc > 0 {
-            reactor.pump(rec, &fds, 0, &map, now, &mut out);
-        }
-        reactor.on_tick(rec, now, &mut out);
-        if let Some(first) = out.into_iter().next() {
-            return Some(first);
-        }
-    }
-    None
-}
-
 pub(crate) const COHOSTED_TARGET: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 50);
 
 /// The root delegates to parent.test. The zone server answers the child's NS authoritatively,

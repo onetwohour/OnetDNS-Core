@@ -1,0 +1,134 @@
+use std::time::Instant;
+
+use super::*;
+use crate::testing::{loopback_client, query_wire, LOOPBACK};
+
+fn listener() -> (UdpSocket, SocketAddr) {
+    let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let addr = sock.local_addr().unwrap();
+    (sock, addr)
+}
+
+fn answered(client: &UdpSocket) -> Option<Vec<u8>> {
+    let mut wire = [0u8; 512];
+    let (len, _) = client.recv_from(&mut wire).ok()?;
+    Some(wire[..len].to_vec())
+}
+
+#[test]
+fn each_answer_goes_to_the_source_that_asked() {
+    let (sock, addr) = listener();
+    let clients: Vec<_> = (0..4u16)
+        .map(|id| {
+            let client = loopback_client();
+            client.send_to(&query_wire(id, "a.example"), addr).unwrap();
+            client
+        })
+        .collect();
+    let mut batch = Batch::new(clients.len() + 1);
+    let mut seen = 0;
+    let started = Instant::now();
+    while seen < clients.len() {
+        seen += batch.wait(&sock);
+        batch.answer(&sock, |packet, _, out| {
+            out.clear();
+            out.push_bytes(packet);
+            packet[1] != 1
+        });
+    }
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(4),
+        "배치가 찰 때까지 {took:?} 동안 기다렸습니다"
+    );
+    for (id, client) in (0u16..).zip(&clients) {
+        if id == 1 {
+            client
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+        }
+        let expected = (id != 1).then(|| query_wire(id, "a.example"));
+        assert_eq!(answered(client), expected, "클라이언트 {id}");
+    }
+}
+
+#[test]
+fn a_datagram_longer_than_a_query_shows_and_costs_no_pause() {
+    let (sock, addr) = listener();
+    let client = loopback_client();
+    let mut batch = Batch::new(1);
+    let long = vec![0u8; MAX_UDP_REQUEST + 100];
+    let mut lengths = Vec::new();
+    let mut fastest = Duration::MAX;
+    for _ in 0..20 {
+        client.send_to(&long, addr).unwrap();
+        let started = Instant::now();
+        batch.wait(&sock);
+        fastest = fastest.min(started.elapsed());
+        batch.answer(&sock, |packet, _, _| {
+            lengths.push(packet.len());
+            false
+        });
+    }
+    assert!(
+        fastest < RECV_ERROR_PAUSE,
+        "너무 긴 데이터그램마다 수신을 쉬었습니다: {fastest:?}"
+    );
+    assert!(
+        lengths.iter().all(|&len| len > MAX_UDP_REQUEST),
+        "잘린 데이터그램이 질의로 보입니다: {lengths:?}"
+    );
+    client.send_to(&query_wire(5, "a.example"), addr).unwrap();
+    assert_eq!(batch.wait(&sock), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn taking_from_a_quiet_socket_returns_at_once_and_leaves_it_blocking() {
+    let (sock, addr) = listener();
+    let mut batch = Batch::new(2);
+    assert_eq!(batch.take(&sock), 0);
+
+    let client = loopback_client();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        client.send_to(&query_wire(1, "a.example"), addr).unwrap();
+    });
+    assert_eq!(batch.wait(&sock), 1, "수신 소켓이 논블로킹으로 남았습니다");
+    late.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_that_cannot_go_out_does_not_hold_up_the_rest() {
+    let (sock, addr) = listener();
+    let clients = [loopback_client(), loopback_client()];
+    for (id, client) in (0u16..).zip(&clients) {
+        client.send_to(&query_wire(id, "a.example"), addr).unwrap();
+    }
+    let mut batch = Batch::new(2);
+    while batch.wait(&sock) < 2 {
+        for (id, client) in (0u16..).zip(&clients) {
+            client.send_to(&query_wire(id, "a.example"), addr).unwrap();
+        }
+    }
+    let last = decode_sockaddr(&batch.sources[1]).unwrap();
+    // SAFETY: a zeroed port is still a sockaddr_in.
+    let first =
+        unsafe { &mut *std::ptr::from_mut(&mut batch.sources[0]).cast::<libc::sockaddr_in>() };
+    first.sin_port = 0;
+    batch.answer(&sock, |packet, _, out| {
+        out.clear();
+        out.push_bytes(packet);
+        true
+    });
+    let client = clients
+        .iter()
+        .find(|client| client.local_addr().unwrap() == last)
+        .unwrap();
+    assert!(
+        answered(client).is_some(),
+        "보내지 못한 답 하나가 나머지를 막았습니다"
+    );
+}

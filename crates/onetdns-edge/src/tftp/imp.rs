@@ -516,7 +516,10 @@ impl Server {
             Ok(received) => received,
             Err(error) => {
                 if error.kind() != std::io::ErrorKind::WouldBlock {
-                    onetdns_core::warn!(event = "tftp.recv_failed", %error, "Failed to receive a TFTP request");
+                    static RECV_FAILED: AtomicU64 = AtomicU64::new(0);
+                    if let Some(count) = sampled(&RECV_FAILED) {
+                        onetdns_core::warn!(event = "tftp.recv_failed", count = count, %error, "Failed to receive a TFTP request");
+                    }
                 }
                 return;
             }

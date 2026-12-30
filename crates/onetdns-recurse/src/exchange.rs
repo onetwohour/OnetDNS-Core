@@ -3,6 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use onetdns_forward::ForwardError;
 use onetdns_proto::{DnsClass, Edns, Header, Message, Name, Question, RecordType};
 
 use crate::response::response_usable_for_iteration;
@@ -151,12 +152,10 @@ impl Recursor {
             let rung = rungs[idx];
             let s = rung.server;
             let target = rung.encrypted.map_or(s, |route| route.endpoint);
-            let elapsed = started[idx]
-                .take()
-                .map_or(Duration::ZERO, |at| at.elapsed());
+            let asked_at = started[idx].take().unwrap_or(now);
             match result {
                 Ok(r) => {
-                    if self.caps_for_id && !questions_case_exact(&r.questions, &request.questions) {
+                    if self.caps_for_id && r.questions != request.questions {
                         rtrace!(
                             "{} did not echo the query name case; dropping: sent={}, got={}",
                             target,
@@ -190,7 +189,7 @@ impl Recursor {
                             // The time may include a handshake, so it is no RTT sample.
                             Some(_) => self.infra_answered(s.ip(), zone),
                             None => {
-                                self.infra_success(s.ip(), zone, elapsed);
+                                self.infra_success(s.ip(), zone, asked_at.elapsed());
                                 // Probing the zone's other servers too finds the ones the next
                                 // query can ask over encryption.
                                 if let Some(encryption) = self.opportunistic {
@@ -222,23 +221,26 @@ impl Recursor {
                         request.questions.first().map(|q| q.qtype),
                         error
                     );
-                    if error == onetdns_forward::ForwardError::Busy {
-                        unasked = true;
-                    } else if rung.encrypted.is_none() {
-                        // A failed encryption says nothing about the server in plaintext, which is
-                        // asked next.
-                        self.infra_fail(s.ip(), zone);
+                    // A failed encryption says nothing about the server in plaintext, which is
+                    // asked next.
+                    match error {
+                        ForwardError::Busy => unasked = true,
+                        _ if rung.encrypted.is_some() => {}
+                        ForwardError::Timeout => {
+                            let given = deadline.saturating_duration_since(asked_at);
+                            self.infra_timeout(s.ip(), zone, given.min(per_server), per_server);
+                        }
+                        _ => self.infra_fail(s.ip(), zone),
                     }
                     ask_next_at = Instant::now();
                 }
             }
         }
         self.record_unanswered(&rungs, &started);
-        fallback.ok_or(if unasked {
-            RecurseError::Busy
-        } else {
-            RecurseError::NoResponse
-        })
+        if unasked {
+            return Err(RecurseError::Busy);
+        }
+        fallback.ok_or(RecurseError::NoResponse)
     }
 
     /// The servers known to answer over encryption, asked that way, then every server in
@@ -421,23 +423,6 @@ pub(crate) fn lowercase_name(name: &Name) -> Name {
             .collect(),
     )
     .unwrap_or_else(|_| name.clone())
-}
-
-/// The 0x20 check; ignoring case would remove the defense entirely.
-pub(crate) fn questions_case_exact(resp: &[Question], sent: &[Question]) -> bool {
-    if resp.len() != sent.len() {
-        return false;
-    }
-    resp.iter().zip(sent).all(|(a, b)| {
-        a.qtype == b.qtype
-            && a.qclass == b.qclass
-            && a.name.labels().len() == b.name.labels().len()
-            && a.name
-                .labels()
-                .iter()
-                .zip(b.name.labels())
-                .all(|(x, y)| x == y)
-    })
 }
 
 #[cfg(test)]

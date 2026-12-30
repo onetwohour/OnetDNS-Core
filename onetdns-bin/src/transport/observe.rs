@@ -4,42 +4,12 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use onetdns_core::Counter;
 
 /// Transport and stage.
 type Key = (&'static str, &'static str);
-
-/// One count split into stripes, so threads recording the same error write different cache lines.
-/// Malformed datagrams are recorded one by one, and a shared count would make a flood of them
-/// serialize every core.
-struct Counter(Box<[Stripe]>);
-
-#[repr(align(128))]
-struct Stripe(AtomicU64);
-
-impl Counter {
-    fn new() -> Self {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        Counter(
-            (0..threads.next_power_of_two().min(64))
-                .map(|_| Stripe(AtomicU64::new(0)))
-                .collect(),
-        )
-    }
-
-    /// This thread's stripe after adding one.
-    fn add(&self) -> u64 {
-        let stripe = &self.0[onetdns_core::thread_slot(self.0.len())].0;
-        stripe.fetch_add(1, Ordering::Relaxed).saturating_add(1)
-    }
-
-    fn total(&self) -> u64 {
-        self.0.iter().fold(0, |total: u64, stripe| {
-            total.saturating_add(stripe.0.load(Ordering::Relaxed))
-        })
-    }
-}
 
 /// Locked only when a thread meets a key for the first time and when the counts are read.
 static COUNTERS: Mutex<Vec<(Key, Arc<Counter>)>> = Mutex::new(Vec::new());
@@ -55,7 +25,7 @@ fn registered(key: Key) -> Arc<Counter> {
     if let Some((_, counter)) = counters.iter().find(|(seen, _)| *seen == key) {
         return Arc::clone(counter);
     }
-    let counter = Arc::new(Counter::new());
+    let counter = Arc::new(Counter::default());
     counters.push((key, Arc::clone(&counter)));
     counter
 }
@@ -77,9 +47,7 @@ pub fn record_error(
                 known.len() - 1
             }
         };
-        let counter = &known[index].1;
-        let local = counter.add();
-        local.is_power_of_two().then(|| counter.total())
+        known[index].1.sampled()
     });
     if let Some(count) = logged {
         let peer = peer

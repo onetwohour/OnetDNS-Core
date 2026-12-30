@@ -152,7 +152,7 @@ pub(super) fn metrics_extra() -> String {
     let dropped = onetdns_runtime::fallbacks_dropped();
     if dropped > 0 {
         s.push_str(
-            "# TYPE onetdns_udp_fallbacks_dropped_total counter\n# HELP onetdns_udp_fallbacks_dropped_total UDP queries dropped because the queue to the synchronous path was full, or still waited once the drain budget at shutdown ran out\n",
+            "# TYPE onetdns_udp_fallbacks_dropped_total counter\n# HELP onetdns_udp_fallbacks_dropped_total UDP queries dropped because the queue they waited in, for a free worker or for room in a lane, was full, or because they still waited when the drain budget at shutdown ran out\n",
         );
         s.push_str(&format!("onetdns_udp_fallbacks_dropped_total {dropped}\n"));
     }

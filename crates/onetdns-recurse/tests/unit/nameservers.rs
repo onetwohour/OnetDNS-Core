@@ -510,8 +510,9 @@ fn glueless_nameserver_lookup_resolves_the_next_name_when_the_first_is_dead() {
     let rec = Recursor::new(vec![root], Duration::from_secs(3))
         .with_port(PORT)
         .with_test_loopback();
+    let host = Name::from_str("host.target.test").unwrap();
     let resp = rec
-        .resolve(&Name::from_str("host.target.test").unwrap(), RecordType::A)
+        .resolve(&host, RecordType::A)
         .expect("둘째 네임서버로 넘어가 답을 받아야 합니다");
     assert!(has_glueless_target(&resp), "{resp:?}");
     assert_eq!(
@@ -521,6 +522,15 @@ fn glueless_nameserver_lookup_resolves_the_next_name_when_the_first_is_dead() {
             .filter(|(name, qtype)| name == "ns2.b.test" && *qtype == RecordType::A)
             .count(),
         1
+    );
+
+    let asked = seen.lock().unwrap().len();
+    let again = rec.resolve(&host, RecordType::A).unwrap();
+    assert!(has_glueless_target(&again), "{again:?}");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        asked,
+        "답한 서버를 캐시한 위임에 더하지 않아 루트부터 다시 걸었습니다"
     );
 }
 
@@ -628,6 +638,23 @@ fn glueless_nameserver_lookup_does_not_validate() {
         "네임서버 주소를 푸는 해석이 검증하려고 키를 물었습니다: {:?}",
         seen.lock().unwrap()
     );
+}
+
+#[test]
+/// The query may ask no more, which says nothing about the name server or the delegation.
+fn a_lookup_out_of_queries_fails_as_such_and_keeps_the_cached_path() {
+    let server: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let rec = Recursor::new(vec![server], Duration::from_secs(1)).with_test_loopback();
+    let zone = Name::from_str("zone.test").unwrap();
+    rec.deleg_store(&zone, &[server], 3600);
+    let name = Name::from_str("ns.zone.test").unwrap();
+    let mut budget = rec.budget();
+    budget.queries = 0;
+    assert_eq!(
+        rec.resolve_ns_addrs(&[name], &mut budget).err(),
+        Some(RecurseError::TooManyQueries)
+    );
+    assert!(rec.deleg_cached(&zone).is_some());
 }
 
 #[test]

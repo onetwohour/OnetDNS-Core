@@ -4,6 +4,7 @@
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::Interest;
 use onetdns_quic::{
     doq, Connection, DoqClient, DoqResponse, H3Client, H3Error, H3Response, QuicError,
     MAX_RECV_UDP_PAYLOAD,
@@ -175,8 +176,8 @@ impl QuicConn {
         !self.client.going_away() && !self.client.conn().is_closed()
     }
 
-    pub(super) fn polled(&self) -> (RawFd, i16) {
-        (self.sock.socket().as_raw_fd(), libc::POLLIN)
+    pub(super) fn polled(&self) -> (RawFd, Interest) {
+        (self.sock.socket().as_raw_fd(), Interest::Read)
     }
 
     /// When the connection has something to do though no datagram arrives: its timers, which close

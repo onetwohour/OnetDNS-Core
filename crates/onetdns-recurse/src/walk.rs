@@ -11,7 +11,7 @@ use crate::resolve::Budget;
 use crate::response::{
     answer_zone_cut, extract_referral, hidden_zone_cut, is_authoritative_negative, is_closer,
     is_dname_yxdomain, is_relevant_positive, is_terminal_response, is_within,
-    strip_out_of_bailiwick_dnames,
+    response_usable_for_iteration, strip_out_of_bailiwick_dnames,
 };
 use crate::trace::rtrace;
 use crate::ttl::min_optional_ttl;
@@ -228,6 +228,7 @@ impl Recursor {
             );
             match self.iterate_from(qname, qtype, budget, start, validate) {
                 Ok(v) => return Ok(v),
+                Err(e) if e.is_shortage() => return Err(e),
                 Err(e) => {
                     rtrace!(
                         "Query from cached delegation {} failed ({:?}); dropping that path and retrying from the root",
@@ -305,22 +306,30 @@ impl Recursor {
             }
             budget.queries -= 1;
 
+            let query = make_query(&plan.mname, plan.mtype, ctx.do_bit);
             let resp = loop {
                 let error = match self.query_any_reserving(
                     &state.servers,
-                    &make_query(&plan.mname, plan.mtype, ctx.do_bit),
+                    &query,
                     &state.zone,
                     budget.deadline,
                     state.unresolved_ns.len(),
                 ) {
-                    Ok(r) => break r,
+                    // Servers that cannot answer a minimized name may answer the whole one.
+                    Ok(r)
+                        if !plan.is_final
+                            || response_usable_for_iteration(&r, &query, &state.zone) =>
+                    {
+                        break r
+                    }
+                    Ok(_) => RecurseError::NoReachableNs,
                     Err(e) => e,
                 };
                 // No server of this zone answered; ask again with the addresses of the name servers
                 // left unresolved. Without a free socket those would go unasked too.
                 if error != RecurseError::Busy
                     && budget.queries > 0
-                    && self.resolve_more_ns_addrs(&mut state, budget)
+                    && self.resolve_more_ns_addrs(&mut state, budget)?
                 {
                     budget.queries -= 1;
                     continue;
@@ -361,8 +370,8 @@ impl Recursor {
                     Err(e) => {
                         rtrace!(
                             "  nameserver address lookup failed for zone {}: {:?}",
-                            e,
-                            pending.zone.to_ascii_lower()
+                            pending.zone.to_ascii_lower(),
+                            e
                         );
                         return Err(e);
                     }

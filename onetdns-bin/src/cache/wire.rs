@@ -520,10 +520,7 @@ impl WireEntryFactory {
             return None;
         }
 
-        if response_wire.len() < 12 || response_wire[2] & 0x02 != 0 {
-            return None;
-        }
-        if response_wire[3] & 0x0F != 0 {
+        if !keepable(response_wire) {
             return None;
         }
         let (mut ttl_offsets, min_ttl) = walk_response(response_wire)?;
@@ -576,10 +573,7 @@ impl WireEntryFactory {
         log_answers: &[u8],
         now: Uptime,
     ) -> Option<WireEntry> {
-        if response_wire.len() < 12
-            || response_wire[2] & 0x02 != 0
-            || response_wire[3] & 0x0f != 0
-            || u16::from_be_bytes([response_wire[4], response_wire[5]]) != 1
+        if !keepable(response_wire) || u16::from_be_bytes([response_wire[4], response_wire[5]]) != 1
         {
             return None;
         }
@@ -602,6 +596,12 @@ impl WireEntryFactory {
             },
         )
     }
+}
+
+/// Whole and NOERROR.
+pub(crate) fn keepable(response_wire: &[u8]) -> bool {
+    matches!(response_wire, [_, _, high, low, _, _, _, _, _, _, _, _, ..]
+        if high & 0x02 == 0 && low & 0x0f == 0)
 }
 
 /// The entry lives only as long as its shortest TTL, since no expired record may go out. Returns

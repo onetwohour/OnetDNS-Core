@@ -71,13 +71,19 @@ impl TcpExchange {
         framed.extend_from_slice(wire);
         let bind = outgoing_bind(upstream);
         let conn = match tcp_idle_pool().take(&(bind, upstream)) {
-            Some(Kept { stream, rtt }) => Conn {
-                stream,
-                kept: true,
-                until: kept_try_until(rtt, deadline),
-                step: Step::Writing(0),
-                rtt,
-            },
+            Some(Kept { stream, rtt }) => {
+                let mut conn = Conn {
+                    stream,
+                    kept: true,
+                    until: kept_try_until(rtt, deadline),
+                    step: Step::Writing(0),
+                    rtt,
+                };
+                // Most have room for the query, so the first wait is for the answer. `advance`
+                // meets a failure again and replaces the connection.
+                let _ = conn.write(&framed);
+                conn
+            }
             None => Conn::open(bind, upstream, deadline)?,
         };
         Ok(TcpExchange {
@@ -106,7 +112,7 @@ impl TcpExchange {
         self.conn.until
     }
 
-    /// Does what the socket allows without waiting. Some once the exchange is over; `close` it then.
+    /// Does what the socket allows without waiting. Some once the exchange is over.
     pub(crate) fn advance(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
         loop {
             let error = match self.conn.advance(&self.framed, self.wire_id, request) {
@@ -133,31 +139,27 @@ impl TcpExchange {
         }
     }
 
-    /// Keeps the connection only when its answer was read in full.
-    pub(crate) fn close(self, result: &Result<Message, ForwardError>) {
-        if result.is_ok() {
-            let kept = Kept {
-                stream: self.conn.stream,
-                rtt: self.conn.rtt,
-            };
-            tcp_idle_pool().put((self.bind, self.upstream), kept);
-        }
+    /// Only for a connection whose answer was read in full.
+    pub(crate) fn keep(self) {
+        let kept = Kept {
+            stream: self.conn.stream,
+            rtt: self.conn.rtt,
+        };
+        tcp_idle_pool().put((self.bind, self.upstream), kept);
     }
 
     /// Waits out the exchange on this thread.
     pub(crate) fn run(mut self, request: &Message) -> Result<Message, ForwardError> {
-        let result = loop {
+        loop {
             if let Some(result) = self.advance(request) {
-                break result;
+                let answer = result?;
+                self.keep();
+                return Ok(answer);
             }
             let left = self.wake_by().saturating_duration_since(Instant::now());
             let watched = [(self.stream() as &dyn AsSocket, self.interest())];
-            if let Err(error) = onetdns_core::poll::any_ready(watched, left) {
-                break Err(io_err(error));
-            }
-        };
-        self.close(&result);
-        result
+            onetdns_core::poll::any_ready(watched, left).map_err(io_err)?;
+        }
     }
 }
 
@@ -197,6 +199,25 @@ impl Conn {
         Ok(())
     }
 
+    /// True once all of the query went out.
+    fn write(&mut self, framed: &[u8]) -> Result<bool, ForwardError> {
+        while let Step::Writing(written) = &mut self.step {
+            let Some(n) = attempt(|| (&*self.stream).write(&framed[*written..]))? else {
+                return Ok(false);
+            };
+            if n == 0 {
+                return Err(ForwardError::Io(
+                    "Could not write to the TCP connection (wrote 0 bytes)".into(),
+                ));
+            }
+            *written += n;
+            if *written == framed.len() {
+                self.step = Step::Length([0; 2], 0);
+            }
+        }
+        Ok(true)
+    }
+
     /// Ok(None) once the socket has nothing more to give for now. The deadline is checked between
     /// calls, so a peer sending one byte at a time cannot stretch it.
     fn advance(
@@ -214,18 +235,9 @@ impl Conn {
                     self.rtt = started.elapsed();
                     self.step = Step::Writing(0);
                 }
-                Step::Writing(written) => {
-                    let Some(n) = attempt(|| (&*self.stream).write(&framed[*written..]))? else {
+                Step::Writing(_) => {
+                    if !self.write(framed)? {
                         return Ok(None);
-                    };
-                    if n == 0 {
-                        return Err(ForwardError::Io(
-                            "Could not write to the TCP connection (wrote 0 bytes)".into(),
-                        ));
-                    }
-                    *written += n;
-                    if *written == framed.len() {
-                        self.step = Step::Length([0; 2], 0);
                     }
                 }
                 Step::Length(len, have) => {

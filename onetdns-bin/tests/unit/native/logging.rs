@@ -184,7 +184,7 @@ fn structured_responses_log_the_size_that_went_out() {
     let mut sizes = Vec::new();
     for name in ["blocked.test", "other.test"] {
         let mut out = Stream::open();
-        assert!(s.respond(&q(name), &ctx(), &mut out));
+        assert!(s.respond(&q(name), &ctx(), Instant::now(), &mut out));
         sizes.push((name, out.wire.len()));
     }
     let mut out = Stream::open();
@@ -209,7 +209,7 @@ fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
     let mut wire = onetdns_proto::Writer::new();
     // Fits the question but not the answer.
     let mut out = onetdns_runtime::Datagram::within(&request, &mut wire, 40);
-    assert!(s.respond(&request, &ctx(), &mut out));
+    assert!(s.respond(&request, &ctx(), Instant::now(), &mut out));
     let sent = Message::parse(&wire.buf).unwrap();
     assert!(
         sent.header.truncated && sent.answers.is_empty(),
@@ -244,7 +244,7 @@ fn dnstap_logs_the_response_as_it_went_out() {
     let whole = s.handle(&request, &ctx()).unwrap().try_encode().unwrap();
     let mut wire = onetdns_proto::Writer::new();
     let mut out = onetdns_runtime::Datagram::within(&request, &mut wire, 40);
-    assert!(s.respond(&request, &ctx(), &mut out));
+    assert!(s.respond(&request, &ctx(), Instant::now(), &mut out));
     assert_ne!(
         wire.buf, whole,
         "대조군이 무효입니다: 응답이 잘리지 않았습니다"

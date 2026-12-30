@@ -2,9 +2,11 @@
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::time::Duration;
 
 use onetdns_http2::frame::{error_code, flags, frame_type, write_frame, FrameHeader};
 use onetdns_http2::{serve_doh, DohAnswer};
@@ -24,6 +26,9 @@ pub(crate) struct TlsUpstream {
     pub(crate) accepts: Arc<AtomicUsize>,
     /// Handshakes the upstream signed; a resumed one is not signed.
     pub(crate) signatures: Arc<AtomicUsize>,
+    /// A message for each connection the upstream is done with.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) over: Receiver<()>,
 }
 
 /// A TLS server for dns.test that offers `alpn`, and a store that trusts only its certificate.
@@ -65,6 +70,7 @@ fn tls_upstream(
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
     let accepted = accepts.clone();
+    let (done, over) = channel();
     let serve = Arc::new(serve);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -72,10 +78,11 @@ fn tls_upstream(
                 continue;
             };
             accepted.fetch_add(1, Ordering::Relaxed);
-            let (config, serve) = (config.clone(), serve.clone());
+            let (config, serve, done) = (config.clone(), serve.clone(), done.clone());
             std::thread::spawn(move || {
                 if let Ok(conn) = server_handshake(&mut stream, &config) {
                     serve(conn, stream);
+                    let _ = done.send(());
                 }
             });
         }
@@ -85,6 +92,17 @@ fn tls_upstream(
         trust,
         accepts,
         signatures,
+        over,
+    }
+}
+
+/// Ends a connection as a server ends one left idle: after the answer has arrived, and closing its
+/// own side only, until the client closes too.
+fn end_idle(mut stream: &TcpStream) {
+    std::thread::sleep(Duration::from_millis(50));
+    if stream.shutdown(Shutdown::Write).is_ok() {
+        let mut buf = [0; 512];
+        while matches!(stream.read(&mut buf), Ok(read) if read > 0) {}
     }
 }
 
@@ -100,7 +118,7 @@ pub(crate) enum Script {
     FirstOnly,
     /// Closes the connection at the first query, without answering it.
     Drops,
-    /// Answers the first query, then ends the connection, as a server ends one left idle.
+    /// Answers the first query, then ends the connection.
     Ends,
 }
 
@@ -119,7 +137,7 @@ pub(crate) enum DohReply {
     Status(&'static str),
     /// Answers, then reads nothing more on the connection, as a server that hung would.
     LastAnswer(Message),
-    /// Answers, then ends the connection, as a server ends one left idle.
+    /// Answers, then ends the connection.
     Ends(Message),
     /// Ends the connection with a GOAWAY that leaves every request on it unprocessed.
     Refuse,
@@ -163,6 +181,8 @@ pub(crate) fn doh_upstream(
         });
         if refused.get() {
             refuse_all(&mut stream);
+        } else if ended.get() {
+            end_idle(stream.stream.inner_mut());
         }
     })
 }
@@ -303,7 +323,7 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
             Script::Drops => return,
             Script::Ends => {
                 let _ = write_message(conn, stream, &answer);
-                return;
+                return end_idle(stream);
             }
         }
         for answer in held.drain(..) {

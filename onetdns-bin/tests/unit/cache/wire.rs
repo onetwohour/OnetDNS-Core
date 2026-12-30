@@ -510,7 +510,7 @@ fn bench_hits_on_one_name_from_many_threads() {
         black_box(&out.buf);
     });
     run("structured hit", &|_| {
-        black_box(structured.lane_response(black_box(&request)).unwrap());
+        black_box(structured.lane_answer(black_box(&request)).unwrap());
     });
 }
 

@@ -278,7 +278,7 @@ fn serve_conn(
             auth_identity,
         };
         let mut body = Body(None);
-        handler.respond(&request, &ctx, &mut body);
+        handler.respond(&request, &ctx, Instant::now(), &mut body);
         body.0.transpose()
     };
     let resolve = |q: &[u8]| answer(q, tls_auth_identity.as_deref());

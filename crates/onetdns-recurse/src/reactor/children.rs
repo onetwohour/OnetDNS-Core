@@ -1,55 +1,73 @@
 //! Side resolutions in child slots, for nameserver addresses and DNSKEY sets, each bounded by its
 //! parent's deadline and budget.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-use onetdns_proto::{Name, RecordType};
+use onetdns_proto::{DnsClass, Message, Name, RData, RecordType};
 
-use super::session::Session;
+use super::session::Start;
 use super::settle::Settled;
-use super::{AwaitingKeys, Completion, Parked, Reactor, Slot, SlotKind};
+use super::{AwaitingKeys, Completion, Parked, QueryBudget, Reactor, Slot, SlotKind};
+use crate::ttl::min_optional_ttl;
+use crate::walk::WalkStart;
 use crate::Recursor;
 
-impl Reactor {
-    /// Starts a side resolution of `qname`'s `rtype` addresses in a child slot, with budget and
-    /// deadline inherited from the parent.
-    pub(super) fn spawn_child(
+impl Reactor<'_> {
+    /// Looks up in a child slot the next address the referral parked in slot `parent` lacks. Once
+    /// one is usable or none is left to look up, the resolution goes on; if every server found
+    /// fails, the sync path resolves the names left.
+    pub(super) fn find_addresses(
         &mut self,
         r: &Recursor,
         parent: usize,
-        qname: Name,
-        rtype: RecordType,
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
-        let depth_left = self.slots[parent]
-            .as_ref()
-            .map(|slot| slot.ns_budget)
-            .unwrap_or(0)
-            .checked_sub(1)
-            .filter(|_| self.has_child_capacity());
-        let started = match depth_left.zip(self.child_budget(parent, now)) {
-            Some((_, budget)) => Session::start(r, qname, rtype, budget, now),
-            None => Err(crate::RecurseError::NoReachableNs),
-        };
-        match started {
-            Ok(mut session) => {
-                session.collect_ds = false;
-                self.insert(Slot {
-                    session,
-                    kind: SlotKind::NsAddr { parent },
-                    parked: None,
-                    awaiting: None,
-                    ns_budget: depth_left.unwrap_or(0),
-                });
+        while let Some((name, rtype, budget, ns_budget)) = self.next_lookup(r, parent, now) {
+            if !self.has_child_capacity() {
+                return self.finish(r, parent, Settled::NeedsSync, now, out);
             }
-            Err(error) => {
-                if let Some(pslot) = self.slots[parent].take() {
-                    self.finish(r, parent, pslot, Settled::Failed(error), now, out);
+            let start = Start::Closest { validated: false };
+            match self.start_session(r, name, rtype, start, budget, now) {
+                Ok((idx, session)) => {
+                    let slot = Slot {
+                        session,
+                        kind: SlotKind::NsAddr { parent },
+                        parked: None,
+                        awaiting: None,
+                        ns_budget,
+                    };
+                    return self.fill(idx, slot);
                 }
+                Err(error) if error.is_shortage() => {
+                    return self.finish(r, parent, Settled::Failed(error), now, out);
+                }
+                Err(_) => {}
             }
         }
+        let place = self.place(parent);
+        let Some(slot) = self.slots[parent].as_mut() else {
+            return;
+        };
+        if let Some(parked) = slot.parked.take() {
+            let end = slot.session.resume(r, place, parked, now);
+            self.go_on(r, parent, end, now, out);
+        }
+    }
+
+    /// None also once no time or nesting depth is left.
+    fn next_lookup(
+        &mut self,
+        r: &Recursor,
+        parent: usize,
+        now: Instant,
+    ) -> Option<(Name, RecordType, QueryBudget, usize)> {
+        let slot = self.slots[parent].as_mut()?;
+        let ns_budget = slot.ns_budget.checked_sub(1)?;
+        let budget = slot.session.budget_left(now)?;
+        let (name, rtype) = slot.parked.as_mut()?.next_lookup(r)?;
+        Some((name, rtype, budget, ns_budget))
     }
 
     /// Fetches `zone`'s DNSKEY in a child slot with the budget and name server lookup depth of slot
@@ -63,22 +81,20 @@ impl Reactor {
         waiters: Vec<usize>,
         now: Instant,
     ) -> bool {
-        let session = self.child_budget(from, now).and_then(|budget| {
-            Session::start_at(
-                r,
-                zone.clone(),
-                RecordType::DNSKEY,
-                crate::walk::WalkStart {
-                    zone: zone.clone(),
-                    servers,
-                    trust: None,
-                },
-                budget,
-                now,
-            )
-            .ok()
+        let budget = self.slots[from]
+            .as_ref()
+            .and_then(|slot| slot.session.budget_left(now));
+        let started = budget.and_then(|budget| {
+            let start = Start::At(WalkStart {
+                zone: zone.clone(),
+                servers,
+                trust: None,
+            });
+            let qtype = RecordType::DNSKEY;
+            self.start_session(r, zone.clone(), qtype, start, budget, now)
+                .ok()
         });
-        let Some(session) = session else {
+        let Some((idx, session)) = started else {
             return false;
         };
         let ns_budget = self.slots[from]
@@ -87,17 +103,20 @@ impl Reactor {
             .unwrap_or(0);
         let key = zone.canonical_key();
         let ahead_of = waiters.is_empty().then_some(from);
-        let idx = self.insert(Slot {
-            session,
-            kind: SlotKind::Dnskey {
-                zone,
-                waiters,
-                ahead_of,
+        self.fill(
+            idx,
+            Slot {
+                session,
+                kind: SlotKind::Dnskey {
+                    zone,
+                    waiters,
+                    ahead_of,
+                },
+                parked: None,
+                awaiting: None,
+                ns_budget,
             },
-            parked: None,
-            awaiting: None,
-            ns_budget,
-        });
+        );
         self.key_fetches.insert(key, idx);
         true
     }
@@ -149,112 +168,67 @@ impl Reactor {
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
-        let Some(mut pslot) = self.slots[parent].take() else {
-            return;
-        };
-
-        let Some(awaiting) = pslot.awaiting.take() else {
-            self.finish(
-                r,
-                parent,
-                pslot,
-                Settled::Failed(crate::RecurseError::NoReachableNs),
-                now,
-                out,
-            );
-            return;
-        };
-        let SlotKind::Root(root) = pslot.kind else {
-            self.free.push(parent);
+        let Some(slot) = self.slots[parent].take() else {
             return;
         };
         self.free.push(parent);
+        let (Some(awaiting), SlotKind::Root(root)) = (slot.awaiting, slot.kind) else {
+            return;
+        };
         self.forget_inflight(&root.sf_key, parent);
         let AwaitingKeys {
             msg,
             terminal,
             tried,
         } = *awaiting;
-        let ns_budget = pslot.ns_budget;
         self.complete_terminal(
             r,
-            pslot.session,
+            slot.session,
             root,
             msg,
             terminal,
             tried,
-            ns_budget,
+            slot.ns_budget,
             now,
             out,
         );
-    }
-
-    pub(super) fn resume_parent(
-        &mut self,
-        r: &Recursor,
-        parent: usize,
-        addrs: Vec<SocketAddr>,
-        addr_ttl: Option<u32>,
-        now: Instant,
-        out: &mut Vec<Completion>,
-    ) {
-        let Some(mut pslot) = self.slots[parent].take() else {
-            return;
-        };
-        let Some(mut parked) = pslot.parked.take() else {
-            self.finish(
-                r,
-                parent,
-                pslot,
-                Settled::Failed(crate::RecurseError::NoReachableNs),
-                now,
-                out,
-            );
-            return;
-        };
-        parked.addrs.extend(addrs);
-        parked.addr_ttl = crate::ttl::min_optional_ttl(parked.addr_ttl, addr_ttl);
-
-        // Once a usable address exists, descend without resolving the remaining names. If those
-        // addresses all fail, the sync path resolves the rest.
-        let have_usable = parked.addrs.iter().any(|addr| r.usable_server(addr.ip()));
-        if let Some((name, rtype)) = (!have_usable).then(|| parked.next_lookup(r)).flatten() {
-            pslot.parked = Some(parked);
-            self.slots[parent] = Some(pslot);
-            self.spawn_child(r, parent, name, rtype, now, out);
-            return;
-        }
-        let mut pending = *parked.pending;
-        pending.unresolved = parked
-            .missing
-            .split_off(parked.next_missing.min(parked.missing.len()));
-        match pslot
-            .session
-            .resume_with_addrs(r, pending, parked.addrs, parked.addr_ttl, now)
-        {
-            None => {
-                self.slots[parent] = Some(pslot);
-                self.fetch_keys_ahead(r, parent, now);
-            }
-            Some(e) => {
-                self.slots[parent] = Some(pslot);
-                self.settle(r, parent, e, now, out);
-            }
-        }
     }
 }
 
 impl Parked {
     /// The same name's next address type, else the next name's first, as the sync path asks them.
+    /// None once an address found is usable.
     fn next_lookup(&mut self, r: &Recursor) -> Option<(Name, RecordType)> {
-        let asking = self.asking;
-        if let Some(rtype) = r.ns_address_types().skip_while(|t| *t != asking).nth(1) {
-            self.asking = rtype;
-            return Some((self.missing[self.next_missing - 1].clone(), rtype));
+        if self.addrs.iter().any(|addr| r.usable_server(addr.ip())) {
+            return None;
         }
-        let name = self.missing.get(self.next_missing)?.clone();
-        self.asking = r.ns_address_types().next()?;
-        self.next_missing += 1;
-        Some((name, self.asking))
+        self.asking = self
+            .asking
+            .take()
+            .and_then(|(name, asked)| {
+                let next = r.ns_address_types().skip_while(|t| *t != asked).nth(1)?;
+                Some((name, next))
+            })
+            .or_else(|| Some((self.missing.next()?, r.ns_address_types().next()?)));
+        self.asking.clone()
+    }
+
+    /// Adds the addresses `answer` gives for the name server `name`, but not those of other names.
+    pub(super) fn add_addresses(&mut self, r: &Recursor, name: &Name, answer: &Message) {
+        let own = answer
+            .answers
+            .iter()
+            .filter(|record| record.class == DnsClass::IN && record.name.eq_ignore_case(name));
+        for record in own {
+            let ip = match &record.rdata {
+                RData::A(ip) => IpAddr::V4(*ip),
+                RData::Aaaa(ip) => IpAddr::V6(*ip),
+                _ => continue,
+            };
+            if r.server_eligible(ip) {
+                self.addrs.push(SocketAddr::new(ip, r.port));
+                self.addr_ttl = min_optional_ttl(self.addr_ttl, Some(record.ttl));
+            }
+        }
     }
 }

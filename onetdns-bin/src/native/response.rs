@@ -67,21 +67,13 @@ impl NativeServer {
     /// Checks the CNAME chain for blocked names; checking only the end lets a name slip through
     /// behind an alias. A block on a hidden name applies to the original query as is. A drop rule
     /// drops the original query too, or one alias would get an answer for a name meant to get none.
-    ///
-    /// `count` is false for a check after which the query may still go to a path that counts.
     pub(crate) fn cname_uncloak(
         client: &FilterClient,
         answers: &[ApRecord],
-        count: bool,
     ) -> Option<CloakedBlock> {
         for rec in answers {
             if let ApRData::Cname(cn) = &rec.rdata {
-                let verdict = if count {
-                    client.verdict(cn, ApRt::CNAME)
-                } else {
-                    client.verdict_uncounted(cn, ApRt::CNAME)
-                };
-                match verdict {
+                match client.verdict(cn, ApRt::CNAME) {
                     FilterVerdict::Block(br) => return Some(CloakedBlock::Respond(br)),
                     FilterVerdict::Drop => return Some(CloakedBlock::Drop),
                     FilterVerdict::Allow | FilterVerdict::Rewrite(_) => {}
@@ -92,18 +84,15 @@ impl NativeServer {
     }
 
     /// A fast path checks without counting, since it may still hand the query on; when it answers
-    /// by itself, it counts here the rules it applied.
+    /// by itself, it counts here the rule it applied.
     pub(crate) fn count_fast_answer<'n>(
         client: &FilterClient,
         qname: impl Into<Labels<'n>>,
         qtype: ApRt,
-        answers: &[ApRecord],
     ) {
-        if !client.engine().hits_enabled() {
-            return;
+        if client.engine().hits_enabled() {
+            client.verdict(qname, qtype);
         }
-        client.verdict(qname, qtype);
-        Self::cname_uncloak(client, answers, true);
     }
 
     pub(crate) fn rpz_ip_check(
@@ -252,9 +241,23 @@ fn is_denial_proof(record: &ApRecord) -> bool {
                 if raw.len() >= 2 && proves(ApRt(u16::from_be_bytes([raw[0], raw[1]]))))
 }
 
-/// Sets RA and what the server adds to every response. A signed response is left as it is: the MAC
-/// covers the whole message and the TSIG must stay last, so whoever signs one sets RA first.
+/// Sets RA and what the server adds to every response, or puts SERVFAIL in its place when EDNS
+/// cannot hold that. A signed response is left as it is: the MAC covers the whole message and the
+/// TSIG must stay last, so whoever signs one sets RA first.
 pub(crate) fn postprocess(
+    f: &NativeFeatures,
+    msg: &mut Message,
+    request: &Message,
+    ctx: &RequestCtx,
+) {
+    if let Err(error) = extend(f, msg, request, ctx) {
+        onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
+            "EDNS post-processing of the response failed; replacing it with SERVFAIL");
+        *msg = error_resp(request, ResponseCode::ServFail);
+    }
+}
+
+fn extend(
     f: &NativeFeatures,
     msg: &mut Message,
     request: &Message,
@@ -322,6 +325,23 @@ pub(crate) fn finalize(mut msg: Message, edns: Option<Edns>) -> Message {
         );
     }
     msg
+}
+
+/// `finalize` for an answer from upstream, whose own OPT may carry reason codes. They go on to the
+/// client, unless one is so long that the options would pass what an OPT record holds.
+pub(crate) fn finalize_answer(answer: Message, mut edns: Option<Edns>) -> Message {
+    if let (Some(edns), Some(opt)) = (&mut edns, answer.opt()) {
+        let size = |data: &[u8]| 4 + data.len();
+        let used: usize = edns.options.iter().map(|(_, data)| size(data)).sum();
+        let mut room = usize::from(u16::MAX).saturating_sub(used);
+        for (code, reason) in Edns::options_in(opt) {
+            if code == onetdns_proto::EDE_OPTION && size(reason) <= room {
+                room -= size(reason);
+                edns.options.push((code, reason.to_vec()));
+            }
+        }
+    }
+    finalize(answer, edns)
 }
 
 pub(crate) fn ede_text(code: u16) -> &'static str {

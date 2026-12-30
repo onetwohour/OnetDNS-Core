@@ -16,17 +16,20 @@ use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::time::Instant;
 
+use onetdns_core::poll::{Interest, Poller, Watch};
 use onetdns_proto::Message;
 
 use super::{Ask, NotAsked};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
-use crate::{age_answer, note_upstream_connect_failure, validate_response, ForwardError, Lost};
+use crate::{
+    age_answer, io_err, note_upstream_connect_failure, validate_response, ForwardError, Lost,
+};
 use quic::QuicConn;
 use tls::TlsConn;
 
-/// Marks a poll entry as a link's rather than an exchange's.
-pub(super) const LINK: usize = 1 << (usize::BITS - 1);
+/// Marks the tag of a link's socket. The rest of the tag is its index; an exchange's is its slot.
+pub(super) const LINK: u32 = 1 << (u32::BITS - 1);
 
 /// A DoT, DoH, DoQ or DoH3 upstream asked straight at its address.
 #[derive(Clone, Copy)]
@@ -144,15 +147,38 @@ enum Conn {
     Tls(TlsConn),
 }
 
+impl Conn {
+    fn is_up(&self) -> bool {
+        match self {
+            Conn::Quic(quic) => quic.is_up(),
+            Conn::Tls(tls) => tls.is_up(),
+        }
+    }
+
+    fn takes_queries(&self) -> bool {
+        match self {
+            Conn::Quic(quic) => quic.takes_queries(),
+            Conn::Tls(tls) => tls.takes_queries(),
+        }
+    }
+
+    fn polled(&self) -> (RawFd, Interest) {
+        match self {
+            Conn::Quic(quic) => quic.polled(),
+            Conn::Tls(tls) => tls.polled(),
+        }
+    }
+}
+
 /// One connection to an upstream, shared by the queries the reactor asks it.
 struct Link {
     peer: Peer,
-    conn: Conn,
+    /// Once it failed, why; every exchange on it was woken then to learn so.
+    conn: Result<Conn, ForwardError>,
+    watch: Watch,
     /// The queries in flight, and the replies not yet taken, by stream: the QUIC stream, or over
     /// TLS the DNS ID the query went out with.
     streams: HashMap<u64, Stream>,
-    /// Why the link takes no more queries. Every exchange on it was woken to learn so.
-    failure: Option<ForwardError>,
     /// A failure to connect was logged; a link counts once however many queries waited on it.
     noted_connect_failure: bool,
 }
@@ -186,9 +212,9 @@ impl Link {
                 protocol: server.protocol,
                 scope,
             },
-            conn,
+            conn: Ok(conn),
+            watch: Watch::default(),
             streams: HashMap::new(),
-            failure: None,
             noted_connect_failure: false,
         })
     }
@@ -199,26 +225,16 @@ impl Link {
     }
 
     fn is_up(&self) -> bool {
-        match &self.conn {
-            Conn::Quic(quic) => quic.is_up(),
-            Conn::Tls(tls) => tls.is_up(),
-        }
-    }
-
-    fn takes_queries(&self) -> bool {
-        self.failure.is_none()
-            && match &self.conn {
-                Conn::Quic(quic) => quic.takes_queries(),
-                Conn::Tls(tls) => tls.takes_queries(),
-            }
+        self.conn.as_ref().is_ok_and(Conn::is_up)
     }
 
     /// Whether a query of `len` bytes fits on the link now. Only HTTP/2 limits what a connection
     /// carries at once.
-    fn has_room(&self, len: usize) -> bool {
+    fn takes(&self, len: usize) -> bool {
         match &self.conn {
-            Conn::Quic(_) => true,
-            Conn::Tls(tls) => tls.has_room(len),
+            Ok(Conn::Tls(tls)) => tls.takes_queries() && tls.has_room(len),
+            Ok(Conn::Quic(quic)) => quic.takes_queries(),
+            Err(_) => false,
         }
     }
 
@@ -226,31 +242,36 @@ impl Link {
     /// the link heard from its server. QUIC checks on its server itself.
     fn probe(&mut self, deadline: Instant) -> Option<Instant> {
         match &mut self.conn {
-            Conn::Quic(_) => None,
-            Conn::Tls(tls) => Some(tls.probe(deadline)),
+            Ok(Conn::Tls(tls)) => Some(tls.probe(deadline)),
+            _ => None,
         }
     }
 
     /// Whether the next query could use the link: it takes queries and is up, or is a TLS link
     /// still connecting, whose thread connects whether or not a query waits.
     fn worth_keeping(&self) -> bool {
-        self.takes_queries()
-            && (self.is_up() || matches!(&self.conn, Conn::Tls(tls) if tls.connecting()))
-    }
-
-    fn polled(&self) -> (RawFd, i16) {
-        match &self.conn {
-            Conn::Quic(quic) => quic.polled(),
-            Conn::Tls(tls) => tls.polled(),
-        }
+        self.conn.as_ref().is_ok_and(|conn| {
+            conn.takes_queries()
+                && (conn.is_up() || matches!(conn, Conn::Tls(tls) if tls.connecting()))
+        })
     }
 
     /// When the link has something to do though nothing arrives.
     fn wake_by(&self) -> Option<Instant> {
         match &self.conn {
-            Conn::Quic(quic) if self.failure.is_none() => quic.wake_by(!self.streams.is_empty()),
+            Ok(Conn::Quic(quic)) => quic.wake_by(!self.streams.is_empty()),
             // Its thread hanging up, or its socket, wakes a TLS link.
             _ => None,
+        }
+    }
+
+    fn follow(&mut self, poller: &Poller, tag: u32, woken: &mut Vec<usize>) {
+        let Ok(conn) = &self.conn else {
+            return;
+        };
+        let (socket, interest) = conn.polled();
+        if let Err(error) = self.watch.follow(poller, &socket, interest, tag) {
+            self.fail(io_err(error), woken);
         }
     }
 
@@ -262,7 +283,7 @@ impl Link {
         now: Instant,
         woken: &mut Vec<usize>,
     ) -> Result<u64, ForwardError> {
-        let sent = match &mut self.conn {
+        let sent = match self.conn.as_mut().map_err(|error| error.clone())? {
             Conn::Quic(quic) => quic.send(&ask.query.wire, server, now),
             Conn::Tls(tls) => {
                 let streams = &self.streams;
@@ -293,8 +314,9 @@ impl Link {
     /// Sends what the connection has queued. A socket that cannot send fails the link.
     fn flush(&mut self, woken: &mut Vec<usize>) {
         let flushed = match &mut self.conn {
-            Conn::Quic(quic) => quic.flush(),
-            Conn::Tls(tls) => tls.flush(),
+            Ok(Conn::Quic(quic)) => quic.flush(),
+            Ok(Conn::Tls(tls)) => tls.flush(),
+            Err(_) => return,
         };
         if let Err(error) = flushed {
             self.fail(error, woken);
@@ -304,7 +326,7 @@ impl Link {
     /// Tells a QUIC server why this side closes the connection. A TLS link tells its server with
     /// close_notify once it is dropped.
     fn close(&mut self, why: Close, now: Instant, woken: &mut Vec<usize>) {
-        if let Conn::Quic(quic) = &mut self.conn {
+        if let Ok(Conn::Quic(quic)) = &mut self.conn {
             quic.close(why, now);
             self.flush(woken);
         }
@@ -313,9 +335,9 @@ impl Link {
     /// Reads what arrived, runs what is due, and sends what is queued. Wakes the exchanges a reply
     /// came for, or every exchange on the link once it fails.
     fn drive(&mut self, now: Instant, woken: &mut Vec<usize>) {
-        if self.failure.is_some() {
+        let Ok(conn) = &mut self.conn else {
             return;
-        }
+        };
         let has_streams = !self.streams.is_empty();
         let streams = &mut self.streams;
         let arrived = |stream: u64, reply: Reply| {
@@ -324,7 +346,7 @@ impl Link {
                 woken.push(entry.exchange);
             }
         };
-        let driven = match &mut self.conn {
+        let driven = match conn {
             Conn::Quic(quic) => quic.drive(now, &self.peer, has_streams, arrived),
             Conn::Tls(tls) => tls.drive(now, arrived),
         };
@@ -333,20 +355,20 @@ impl Link {
         }
     }
 
-    /// Takes no more queries, and wakes every exchange on the link to learn why.
+    /// Closes the connection, and wakes every exchange on the link to learn why.
     fn fail(&mut self, error: ForwardError, woken: &mut Vec<usize>) {
-        if self.failure.is_some() {
+        if self.conn.is_err() {
             return;
         }
         self.note_connect_failure(&error);
         woken.extend(self.streams.values().map(|stream| stream.exchange));
-        self.failure = Some(error);
+        self.conn = Err(error);
     }
 
     /// Logs `error` as a failure to connect, if the QUIC handshake has not completed. A TLS link's
     /// thread logs its own, as the blocking path does.
     fn note_connect_failure(&mut self, error: &ForwardError) {
-        let Conn::Quic(quic) = &self.conn else {
+        let Ok(Conn::Quic(quic)) = &self.conn else {
             return;
         };
         if self.noted_connect_failure || quic.handshake_complete() {
@@ -359,8 +381,8 @@ impl Link {
 }
 
 /// The links of one reactor.
-#[derive(Default)]
-pub(super) struct Links {
+pub(super) struct Links<'a> {
+    pub(super) poller: &'a Poller,
     links: Vec<Option<Link>>,
     /// Slots of the exchanges to drive because something happened on one of their links.
     woken: Vec<usize>,
@@ -375,7 +397,15 @@ struct Sent {
     check_by: Option<Instant>,
 }
 
-impl Links {
+impl<'a> Links<'a> {
+    pub(super) fn new(poller: &'a Poller) -> Self {
+        Self {
+            poller,
+            links: Vec::new(),
+            woken: Vec::new(),
+        }
+    }
+
     /// Queues `ask`'s query, due by `deadline`, on a link to `server` under `scope` other than
     /// `avoid`: one up or starting with room for it, else a new one.
     fn send(
@@ -396,11 +426,11 @@ impl Links {
             };
             let idle = link.streams.is_empty();
             if idle {
-                // Catches up on what the server sent since the last poll, a close perhaps, before a
+                // Catches up on what the server sent since the last wait, a close perhaps, before a
                 // query rides an idle link.
                 link.drive(now, &mut self.woken);
             }
-            if link.takes_queries() && link.has_room(ask.query.wire.len()) {
+            if link.takes(ask.query.wire.len()) {
                 let reused = link.is_up();
                 // A link that sat idle may have died unnoticed. One carrying queries is not
                 // checked: a server that works on one request at a time says nothing until it
@@ -455,7 +485,7 @@ impl Links {
         let entry = link.streams.get_mut(&stream)?;
         let taken = match entry.reply.take() {
             Some(reply) => Ok(reply),
-            None => Err(link.failure.clone()?),
+            None => Err(link.conn.as_ref().err()?.clone()),
         };
         link.streams.remove(&stream);
         Some(taken)
@@ -478,7 +508,7 @@ impl Links {
         let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
             return;
         };
-        if matches!(&link.conn, Conn::Tls(tls) if !tls.heard_since(since)) {
+        if matches!(&link.conn, Ok(Conn::Tls(tls)) if !tls.heard_since(since)) {
             let name = link.peer.protocol.name();
             let error = ForwardError::Io(format!("No response on the {name} connection"));
             link.fail(error, &mut self.woken);
@@ -491,12 +521,13 @@ impl Links {
         let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
             return;
         };
-        if link.streams.remove(&stream).is_none() || link.failure.is_some() {
+        if link.streams.remove(&stream).is_none() {
             return;
         }
         match &mut link.conn {
-            Conn::Quic(quic) => quic.cancel(stream, now),
-            Conn::Tls(tls) => tls.cancel(stream),
+            Ok(Conn::Quic(quic)) => quic.cancel(stream, now),
+            Ok(Conn::Tls(tls)) => tls.cancel(stream),
+            Err(_) => return,
         }
         link.flush(&mut self.woken);
     }
@@ -506,32 +537,12 @@ impl Links {
         let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
             return;
         };
-        if link.failure.is_some() {
-            return;
-        }
         link.close(Close::Protocol, now, &mut self.woken);
         let name = link.peer.protocol.name();
         let error = ForwardError::Io(format!("{name} server sent an invalid response"));
         link.fail(error, &mut self.woken);
     }
 
-    /// The descriptors of the links that have not failed, each `map` value the link's index tagged
-    /// with LINK. An idle link is polled too, so it hears its server close it.
-    pub(super) fn collect_pollfds(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
-        for (index, link) in self.links.iter().enumerate() {
-            if let Some(link) = link.as_ref().filter(|link| link.failure.is_none()) {
-                let (fd, events) = link.polled();
-                fds.push(libc::pollfd {
-                    fd,
-                    events,
-                    revents: 0,
-                });
-                map.push(LINK | index);
-            }
-        }
-    }
-
-    /// Moves link `link` on after the poll found its descriptor ready.
     pub(super) fn drive(&mut self, link: usize, now: Instant) {
         if let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) {
             link.drive(now, &mut self.woken);
@@ -560,14 +571,14 @@ impl Links {
     }
 
     /// Drops the links no query uses that the next one could not use either: failed, closed, going
-    /// away, idle too long, or never up and not connecting. Dropping one tells its server.
-    pub(super) fn sweep(&mut self) {
-        for slot in &mut self.links {
-            if slot
-                .as_ref()
-                .is_some_and(|link| link.streams.is_empty() && !link.worth_keeping())
-            {
-                *slot = None;
+    /// away, idle too long, or never up and not connecting. Dropping one tells its server. The rest
+    /// stay watched, idle ones too, so those hear their server close them.
+    pub(super) fn settle(&mut self) {
+        for (index, slot) in self.links.iter_mut().enumerate() {
+            match slot {
+                Some(link) if link.streams.is_empty() && !link.worth_keeping() => *slot = None,
+                Some(link) => link.follow(self.poller, LINK | index as u32, &mut self.woken),
+                None => {}
             }
         }
     }

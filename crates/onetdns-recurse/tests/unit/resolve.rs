@@ -412,13 +412,15 @@ fn lane_completion(
     qname: &Name,
     qtype: RecordType,
 ) -> Option<crate::reactor::Completion> {
-    use crate::reactor::{Reactor, ReactorConfig, SubmitOutcome};
-    let mut lane = Reactor::new(ReactorConfig::default());
+    use crate::reactor::{Reactor, SubmitOutcome};
+    use onetdns_core::poll::Poller;
+    let poller = Poller::new().unwrap();
+    let mut lane = Reactor::new(&poller);
     assert!(matches!(
         lane.submit(rec, qname.clone(), qtype, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    crate::testing::drive_lane(&mut lane, rec)
+    lane.run(rec).pop()
 }
 
 /// What the event-driven lane answers; it must agree with the sync path.

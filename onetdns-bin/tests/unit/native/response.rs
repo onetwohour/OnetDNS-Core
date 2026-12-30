@@ -14,6 +14,59 @@ use onetdns_security::IpAcl;
 use crate::native::{NativeFeatures, NativeServer, Resolver};
 
 #[test]
+/// An OPT speaks for the server that sent it, except for the reason it gives for the answer.
+fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
+    use onetdns_proto::EDE_OPTION;
+
+    let upstream = |options: Vec<(u16, Vec<u8>)>| {
+        let mut answer = Message::default();
+        let edns = Edns {
+            udp_payload: 4096,
+            dnssec_ok: true,
+            options,
+            ..Edns::default()
+        };
+        answer.additionals.push(edns.try_to_record().unwrap());
+        answer
+    };
+    let reason = (EDE_OPTION, vec![0, 22, b'r']);
+    let cookie = (crate::native::OPT_COOKIE, vec![7; 24]);
+    let answer = finalize_answer(upstream(vec![reason.clone()]), None);
+    assert!(
+        answer.opt().is_none(),
+        "OPT 없는 질의에 업스트림 OPT를 담아 보냈습니다"
+    );
+
+    let ours = Edns {
+        udp_payload: 1232,
+        options: vec![(crate::native::OPT_NSID, vec![1])],
+        ..Edns::default()
+    };
+    let sent = |options| {
+        let answer = finalize_answer(upstream(options), Some(ours.clone()));
+        let edns = answer.opt().and_then(Edns::from_record).unwrap();
+        assert_eq!((edns.udp_payload, edns.dnssec_ok), (1232, false));
+        edns.options
+    };
+    assert_eq!(
+        sent(vec![cookie, reason.clone()]),
+        [ours.options[0].clone(), reason.clone()]
+    );
+    // The most an OPT holds next to this server's own option.
+    let long = |spare: usize| (EDE_OPTION, vec![0; usize::from(u16::MAX) - 5 - 4 - spare]);
+    assert_eq!(sent(vec![long(0)]).len(), 2);
+    assert_eq!(
+        sent(vec![long(7), reason.clone()]),
+        [ours.options[0].clone(), long(7), reason.clone()]
+    );
+    assert_eq!(
+        sent(vec![long(6), reason]),
+        [ours.options[0].clone(), long(6)],
+        "OPT 에 들어가지 않는 사유가 답을 SERVFAIL 로 만듭니다"
+    );
+}
+
+#[test]
 fn block_rcode_reflects_actual_response() {
     assert_eq!(
         block_rcode(&BlockResponse::Refused, ApRt::A),
@@ -441,7 +494,7 @@ fn postprocess_minimal_responses_and_padding() {
     e.options.push((onetdns_proto::EDNS_PADDING, vec![]));
     req.additionals.push(e.try_to_record().unwrap());
 
-    postprocess(&f, &mut msg, &req, &ctx()).unwrap();
+    postprocess(&f, &mut msg, &req, &ctx());
     assert!(
         msg.authorities.is_empty(),
         "minimal-responses가 권한 섹션 제거"
@@ -459,7 +512,7 @@ fn postprocess_minimal_responses_and_padding() {
     let plain = Message::query(9, ApName::from_str("x.test").unwrap(), RecordType::A);
     f.minimal_responses = false;
     let before = msg2.try_encode().unwrap().len();
-    postprocess(&f, &mut msg2, &plain, &ctx()).unwrap();
+    postprocess(&f, &mut msg2, &plain, &ctx());
     assert_eq!(
         msg2.try_encode().unwrap().len(),
         before,
@@ -500,7 +553,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
         (ApRData::Ns(name("ns.y.test")), "위임의 NS"),
     ] {
         let mut alias = response(ApRData::Cname(name("y.test")), vec![authority]);
-        postprocess(&f, &mut alias, &request, &ctx()).unwrap();
+        postprocess(&f, &mut alias, &request, &ctx());
         assert_eq!(
             alias.authorities.len(),
             1,
@@ -519,7 +572,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
             covering(ApRt::NS),
         ],
     );
-    postprocess(&f, &mut wildcard, &request, &ctx()).unwrap();
+    postprocess(&f, &mut wildcard, &request, &ctx());
     let kept: Vec<_> = wildcard.authorities.iter().map(is_denial_proof).collect();
     assert_eq!(kept, [true, true], "와일드카드 답의 증명만 남겨야 합니다");
 }

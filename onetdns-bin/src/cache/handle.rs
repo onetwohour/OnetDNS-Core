@@ -190,20 +190,14 @@ impl CacheHandle {
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    /// For other lanes, which look up only the cache and skip the response policy.
-    pub(crate) fn lane_response(&self, request: &Message) -> Option<Message> {
+    /// The stored answer, or SERVFAIL while the last resolution failed recently. An answer with a
+    /// name server rule is left out: only the response policy may hand it out.
+    pub(crate) fn lane_answer(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;
-        match self.cache.answer(key.as_slice(), request)? {
-            ResolveOutcome::Response(response) => Some(response),
-            ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_) => None,
+        match self.cache.answer(key.as_slice(), request) {
+            Some(ResolveOutcome::Response(response)) => Some(response),
+            _ => self.cache.failure(key.as_slice(), request),
         }
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    /// For other lanes, which look up only remembered failures.
-    pub(crate) fn lane_failure(&self, request: &Message) -> Option<Message> {
-        let key = NormalizedRequestKey::from_request(request)?;
-        self.cache.failure(key.as_slice(), request)
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]

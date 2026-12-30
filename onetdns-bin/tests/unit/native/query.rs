@@ -64,6 +64,12 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
         .all(|record| record.rtype != ApRt(250)));
 }
 
+fn read_cookie(response: &Message) -> Option<Vec<u8>> {
+    Edns::options_in(response.opt()?)
+        .find(|(code, _)| *code == OPT_COOKIE)
+        .map(|(_, cookie)| cookie.to_vec())
+}
+
 #[test]
 fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
     use onetdns_runtime::WireDisposition;

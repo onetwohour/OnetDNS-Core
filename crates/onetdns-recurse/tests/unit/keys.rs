@@ -851,20 +851,22 @@ fn a_validated_cached_start_still_rejects_a_mismatched_child_ds() {
 #[cfg(unix)]
 #[test]
 fn reactor_lane_validates_the_child_of_a_validated_cached_start() {
-    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+    use crate::reactor::{Completion, Reactor, SubmitOutcome};
+    use onetdns_core::poll::Poller;
     use std::sync::atomic::Ordering;
     let ips = ["127.0.0.116", "127.0.0.117", "127.0.0.118"];
     let (root, anchor, root_queries, _) = spawn_three_level_signed_hierarchy(5432, ips, false);
     let rec = warmed_recursor(root, 5432, anchor);
     let root_before = root_queries.load(Ordering::SeqCst);
 
-    let mut lane = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut lane = Reactor::new(&poller);
     let qname = Name::from_str("host.sub.test").unwrap();
     assert!(matches!(
         lane.submit(&rec, qname, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    match crate::testing::drive_lane(&mut lane, &rec) {
+    match lane.run(&rec).pop() {
         Some(Completion::Answer(_, msg)) => {
             assert_eq!(msg.header.rcode, ResponseCode::NoError.0);
             assert!(msg.header.authentic_data, "레인이 검증한 답은 AD=1");
@@ -1024,19 +1026,21 @@ fn a_signed_zone_is_asked_for_its_keys_alongside_the_query() {
 #[cfg(unix)]
 #[test]
 fn reactor_lane_asks_a_signed_zone_for_its_keys_alongside_the_query() {
-    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+    use crate::reactor::{Completion, Reactor, SubmitOutcome};
+    use onetdns_core::poll::Poller;
     use std::sync::atomic::Ordering;
     let (root, anchor, keys_first) =
         spawn_signed_zone_holding_its_answer(5434, ["127.0.0.121", "127.0.0.122"]);
     let rec = validating_recursor(root, 5434, anchor);
 
-    let mut lane = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut lane = Reactor::new(&poller);
     let qname = Name::from_str("host.test").unwrap();
     assert!(matches!(
         lane.submit(&rec, qname, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    match crate::testing::drive_lane(&mut lane, &rec) {
+    match lane.run(&rec).pop() {
         Some(Completion::Answer(_, msg)) => {
             assert_eq!(msg.header.rcode, ResponseCode::NoError.0);
             assert!(msg.header.authentic_data, "레인이 검증한 답은 AD=1");

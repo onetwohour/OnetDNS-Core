@@ -9,6 +9,7 @@ mod base32hex;
 /// Bounded caches.
 pub mod bounded_map;
 pub mod client;
+mod counter;
 pub mod flight;
 pub mod fs;
 #[cfg(feature = "fuzz")]
@@ -58,6 +59,7 @@ pub mod test_alloc;
 pub mod test_scratch;
 #[cfg(any(test, feature = "test-sockets"))]
 pub mod test_sockets;
+pub mod timers;
 pub mod token;
 /// UDP sockets that ICMP errors cannot break.
 pub mod udp;
@@ -71,6 +73,7 @@ pub use bounded_map::BoundedMap;
 pub use client::{
     canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, ClientSource, Transport,
 };
+pub use counter::Counter;
 pub use hex::{from_hex, from_hex_array, from_lower_hex_array, push_hex, to_hex};
 pub use ipnet::{is_globally_routable, IpNet, NetIndex};
 pub use key_counts::KeyCounts;

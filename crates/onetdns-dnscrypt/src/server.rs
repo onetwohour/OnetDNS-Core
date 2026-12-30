@@ -1,12 +1,13 @@
 use std::convert::Infallible;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use onetdns_core::udp::{shared_read_timeout, wake_readers, DRAIN_LIMIT};
 use onetdns_core::workers::{Pool, Refused, Work};
+use onetdns_core::Counter;
 use zeroize::Zeroizing;
 
 use crate::relay::{self, Relay};
@@ -166,13 +167,10 @@ pub fn respond<H: Handler>(
     }
 }
 
-/// Logs only every power-of-two failure: an unreachable client sending many queries would otherwise
-/// turn logging into load.
+/// An unreachable client sending many queries repeats this, so only some are logged.
 fn record_send_error(src: SocketAddr, error: &std::io::Error) {
-    use std::sync::atomic::AtomicU64;
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
+    static FAILURES: LazyLock<Counter> = LazyLock::new(Counter::default);
+    if let Some(count) = FAILURES.sampled() {
         onetdns_core::warn!(event = "dnscrypt.send_failed", client = %src, count = count, %error, "Could not send DNSCrypt response");
     }
 }
@@ -190,12 +188,12 @@ fn reply(socket: &UdpSocket, query: &Query, answer: &[u8]) {
     }
 }
 
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: LazyLock<Counter> = LazyLock::new(Counter::default);
 
 /// UDP queries dropped because every spare of their reader was busy and its queue was full, or
 /// because they still waited once `DRAIN_LIMIT` had passed after the readers stopped.
 pub fn dropped() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    DROPPED.total()
 }
 
 /// What the spares of one reader do: resolve what waits on upstreams, so the reader goes on
@@ -230,7 +228,7 @@ impl<H: Handler + Send + Sync + 'static> Work for Spares<H> {
             .get()
             .is_some_and(|until| Instant::now() >= *until)
         {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             return;
         }
         self.resolve(&query);
@@ -406,7 +404,7 @@ fn answer_or_hand_off<H: Handler + Send + Sync + 'static>(
         Local::Resolve => match spares.submit_with(query.bytes(), || query) {
             Ok(()) => {}
             Err(Refused::Full(_)) => {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
+                DROPPED.add(1);
             }
             // With no spare at all the socket waits here, as it does behind a busy Do53 reader.
             Err(Refused::Unserved(query)) => work.resolve(&query()),

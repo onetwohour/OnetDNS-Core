@@ -4,8 +4,7 @@
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
-#[cfg(unix)]
-use std::sync::Arc;
+use std::time::Instant;
 
 use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
@@ -14,17 +13,11 @@ use crate::cache::WireHit;
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
 use onetdns_core::{AclDecision, FilterVerdict, RateDecision, RateLimiter, Snapshot};
 use onetdns_filter::{BlockEngine, NameKey};
-#[cfg(unix)]
-use onetdns_proto::Edns;
 use onetdns_proto::{DnsClass, Labels, Message, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::{
     Handler, RequestCtx, Transmit, Transport as RtTransport, WireDisposition as Wire,
 };
 
-#[cfg(unix)]
-use crate::native::ddr_owner;
-#[cfg(unix)]
-use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, Taken, LANE};
 use crate::native::observe::note_dropped;
 use crate::native::observe::Tap;
 use crate::native::query::{negotiate_edns, RuleMatch};
@@ -47,15 +40,21 @@ impl Handler for NativeServer {
     }
 
     fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        self.answer(&self.features.load(), request, ctx)
+        self.answer(&self.features.load(), request, ctx, Instant::now())
             .map(|(response, _)| response)
     }
 
-    fn respond(&self, request: &Message, ctx: &RequestCtx, out: &mut dyn Transmit) -> bool {
+    fn respond(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        received: Instant,
+        out: &mut dyn Transmit,
+    ) -> bool {
         let mut pending = PendingResponse::open(self.events());
         let features = self.features.load();
         let tap = Tap::open(&features, ctx);
-        let Some((response, _)) = self.answer(&features, request, ctx) else {
+        let Some((response, _)) = self.answer(&features, request, ctx, received) else {
             return false;
         };
         let Some(sent) = out.send(&response) else {
@@ -82,7 +81,11 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
-        self.udp_wire(packet, ctx, out, now, Reach::Resolve)
+        let packet = WirePacket::new(packet, &self.features);
+        match self.wire_local(&packet, ctx, out, now) {
+            Wire::Fallback => self.wire_resolve(&packet, ctx, out, now),
+            answered => answered,
+        }
     }
 
     fn handle_udp_wire_local(
@@ -92,7 +95,7 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
-        self.udp_wire(packet, ctx, out, now, Reach::Local)
+        self.wire_local(&WirePacket::new(packet, &self.features), ctx, out, now)
     }
 
     /// Tries the authority fast path before parsing.
@@ -127,293 +130,16 @@ impl Handler for NativeServer {
     }
 
     #[cfg(unix)]
-    fn handle_udp_wire_hit(
-        &self,
-        packet: &[u8],
-        ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
-        now: onetdns_runtime::Now,
-    ) -> Wire {
-        let packet = WirePacket::new(packet, &self.features);
-        self.wire_dispatch(&packet, ctx, out, now, Reach::Hit)
-    }
-    #[cfg(unix)]
-    /// True while exchanges handed to this thread remain, even after the lane conditions close; if
-    /// the worker left the loop, those exchanges would stall and their clients get no answer.
     fn reactor_active(&self) -> bool {
-        self.reactor_lane.is_some()
-            && (self.features.load().reactor_resolves()
-                || LANE.with(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .is_some_and(|state| !state.clients.is_empty())
-                }))
+        self.features.lanes_hint().reactor && self.features.load().reactor_resolves()
     }
 
     #[cfg(unix)]
-    fn reactor_has_capacity(&self) -> bool {
-        self.reactor_lane.is_some()
-            && LANE.with(|slot| {
-                slot.borrow_mut()
-                    .as_mut()
-                    .is_none_or(LaneState::has_capacity)
-            })
-    }
-
-    #[cfg(unix)]
-    fn reactor_deadline_ms(&self, now: std::time::Instant) -> i32 {
-        LANE.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .and_then(|st| st.next_deadline_in(now))
-                .map_or(i32::MAX, onetdns_core::poll::poll_millis)
-        })
-    }
-
-    #[cfg(unix)]
-    fn reactor_collect(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
-        LANE.with(|slot| {
-            if let Some(st) = slot.borrow().as_ref() {
-                st.collect_pollfds(fds, map);
-            }
-        })
-    }
-
-    #[cfg(unix)]
-    fn reactor_busy(&self) -> bool {
-        LANE.with(|slot| slot.borrow().as_ref().is_some_and(LaneState::busy))
-    }
-
-    #[cfg(unix)]
-    /// Not submitted while the lane conditions are closed: the lane skips response-changing
-    /// features, so its answers would go out as if they were off.
-    #[expect(clippy::too_many_lines)]
-    fn reactor_submit(
-        &self,
-        packet: &[u8],
-        ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
-        now: std::time::Instant,
-    ) -> onetdns_runtime::ReactorDisposition {
-        use onetdns_runtime::ReactorDisposition as R;
-        let Some(lane) = &self.reactor_lane else {
-            return R::Fallback;
-        };
-        let f = self.features.load();
-        if !f.reactor_resolves() {
-            return R::Fallback;
-        }
-        let Some(runtime) = f.lane_runtime.clone() else {
-            return R::Fallback;
-        };
-        let epoch = runtime.cache.epoch();
-        // Lane answers are stored under this cache generation without rechecking conditions. If the
-        // feature set changed before the generation was taken, an answer chosen under the old
-        // conditions would carry the post-flush generation.
-        if !Arc::ptr_eq(f.as_arc(), self.features.load().as_arc()) {
-            return R::Fallback;
-        }
-        if self.safe_search.load(Ordering::Relaxed) {
-            return R::Fallback;
-        }
-        if f.harden_large_queries && packet.len() > MAX_LARGE_QUERY_BYTES {
-            return R::Fallback;
-        }
-        let Ok(request) = Message::parse(packet) else {
-            return R::Fallback;
-        };
-        if request.header.opcode != 0 || request.questions.len() != 1 {
-            return R::Fallback;
-        }
-        // RA and RCODE mean nothing in a query. The structured path clears them so such queries
-        // share the normal cache entry; this lane skips handle_inner and that normalization, and
-        // would cache their answers under a different key.
-        if request.header.recursion_available || request.header.rcode != 0 {
-            return R::Fallback;
-        }
-        // Like the wire scanner, this lane takes no option but padding. The normal path reads the
-        // others or strips them before keying the cache: a COOKIE to issue and verify, NSID to
-        // answer, the MAC address a trusted relay names its device by. Answered here, they would go
-        // unread and split the cache key.
-        if request.opt().is_some_and(|opt| {
-            Edns::options_in(opt).any(|(code, _)| code != onetdns_proto::EDNS_PADDING)
-        }) {
-            return R::Fallback;
-        }
-        // This lane skips handle_inner's EDNS version negotiation. RFC 6891 requires BADVERS for an
-        // unknown version; answering here would claim support for it.
-        if request
-            .opt()
-            .and_then(Edns::from_record)
-            .is_some_and(|edns| edns.version != 0)
-        {
-            return R::Fallback;
-        }
-        if onetdns_dnssec::tsig::peek_key_name(&request).is_some() {
-            return R::Fallback;
-        }
-        if f.ddr_enabled && ddr_owner(&request.questions[0].name) {
-            return R::Fallback;
-        }
-        if f.chain_only(
-            request.questions[0].name.as_uncompressed_wire(),
-            request.questions[0].qtype.0,
-        ) {
-            return R::Fallback;
-        }
-        let qtype = request.questions[0].qtype;
-        if qtype == ApRt(251) || qtype == ApRt(252) {
-            return R::Fallback;
-        }
-        // The lane keeps the client until the answer arrives.
-        let Some(client) = self.identify(ctx, Some(&request)).detached() else {
-            return R::Fallback;
-        };
-        if self.acl.check(&client) != AclDecision::Allow {
-            return R::Fallback;
-        }
-        let filter = self.filter.load();
-
-        if filter.has_rpz_ns() || filter.has_rpz_ip() {
-            return R::Fallback;
-        }
-        let client = filter.client(client);
-        if !filter.is_trivially_allow() {
-            if client.safe_search().unwrap_or(false) {
-                return R::Fallback;
-            }
-            if !matches!(
-                client.verdict_uncounted(&request.questions[0].name, qtype),
-                FilterVerdict::Allow
-            ) {
-                return R::Fallback;
-            }
-        }
-
-        if let Some(mut resp) = runtime
-            .cache
-            .lane_response(&request)
-            .or_else(|| runtime.cache.lane_failure(&request))
-        {
-            if !filter.is_trivially_allow()
-                && Self::cname_uncloak(&client, &resp.answers, false).is_some()
-            {
-                return R::Fallback;
-            }
-            reactor_response_edns(&f, &mut resp, &request);
-            if postprocess(&f, &mut resp, &request, ctx).is_err() {
-                return R::Fallback;
-            }
-            onetdns_runtime::encode_limited(&request, &resp, out);
-            if out.buf.is_empty() {
-                return R::Fallback;
-            }
-
-            if self.rate_limiters.check(&client) == RateDecision::Throttle {
-                out.clear();
-                return R::Fallback;
-            }
-
-            if let Some(recorder) = self.events() {
-                let _timer = onetdns_control::RequestTimer::start_at(now);
-                recorder.record_cache(true);
-                onetdns_forward::note_cache_hit();
-                let qname = &request.questions[0].name;
-                let mut pending = PendingResponse::open(Some(recorder));
-                self.rec_final_answer(&client, &request, qname, qtype, &resp);
-                pending.sent(&out.buf);
-            }
-            let qname = &request.questions[0].name;
-            Self::count_fast_answer(&client, qname, qtype, &resp.answers);
-            return R::Respond;
-        }
-
-        LANE.with(|slot| {
-            let mut st = slot.borrow_mut();
-            if st.as_ref().is_some_and(|state| {
-                !Arc::ptr_eq(&state.runtime, &runtime) && !state.clients.is_empty()
-            }) {
-                return R::Fallback;
-            }
-            if st
-                .as_ref()
-                .is_some_and(|state| !Arc::ptr_eq(&state.runtime, &runtime))
-            {
-                *st = None;
-            }
-            // Last before the lane takes the query: every path above hands it to the synchronous
-            // path, which checks the limits itself. Before the lane is built, so a throttled
-            // query starts no lane thread.
-            if self.rate_limiters.check(&client) == RateDecision::Throttle {
-                return R::Fallback;
-            }
-            if st.is_none() {
-                *st = LaneState::new(lane.chain.clone(), runtime.clone());
-            }
-            let Some(st) = st.as_mut() else {
-                self.rate_limiters.refund(&client);
-                return R::Fallback;
-            };
-            let token = st.next;
-            let Some(taken) = st.submit(&request, token, now) else {
-                self.rate_limiters.refund(&client);
-                return R::Fallback;
-            };
-            // The completion counts the CNAME chain.
-            Self::count_fast_answer(&client, &request.questions[0].name, qtype, &[]);
-            st.next = st.next.wrapping_add(1);
-            st.clients.insert(
-                token,
-                LaneClient {
-                    src: ctx.src,
-                    raw: packet.to_vec(),
-                    request,
-                    client: *client,
-                    submitted: now,
-                    epoch: (taken == Taken::Started).then_some(epoch),
-                    features: f.as_arc().clone(),
-                    filter: filter.as_arc().clone(),
-                },
-            );
-            R::Submitted
-        })
-    }
-
-    #[cfg(unix)]
-    fn reactor_pump(
-        &self,
-        fds: &[libc::pollfd],
-        base: usize,
-        map: &[usize],
-        now: std::time::Instant,
-        send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
-    ) {
-        let Some(_lane) = &self.reactor_lane else {
-            return;
-        };
-        LANE.with(|slot| {
-            let mut st = slot.borrow_mut();
-            let Some(st) = st.as_mut() else { return };
-            st.pump(fds, base, map, now);
-            self.lane_finish(st, send);
-        })
-    }
-
-    #[cfg(unix)]
-    fn reactor_tick(
-        &self,
-        now: std::time::Instant,
-        send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
-    ) {
-        let Some(_lane) = &self.reactor_lane else {
-            return;
-        };
-        LANE.with(|slot| {
-            let mut st = slot.borrow_mut();
-            let Some(st) = st.as_mut() else { return };
-            st.on_tick(now);
-            self.lane_finish(st, send);
-        })
+    fn lane<'a>(
+        &'a self,
+        poller: &'a onetdns_core::poll::Poller,
+    ) -> Box<dyn onetdns_runtime::Lane + 'a> {
+        Box::new(crate::native::lane::ServerLane::new(self, poller))
     }
 
     fn handle_multi(&self, request: &Message, ctx: &RequestCtx) -> Option<Vec<Message>> {
@@ -472,22 +198,25 @@ impl Handler for NativeServer {
     }
 }
 
-/// A datagram on its way through the fast paths, which share its scan and one feature set. Each is
-/// made by the first path that needs it.
+/// A datagram on its way through the fast paths, which share its scan, one feature set and what the
+/// filter said. Each is made by the first path that needs it.
 pub(crate) struct WirePacket<'a> {
     pub(crate) bytes: &'a [u8],
     swap: &'a NativeFeatureSwap,
     scanned: OnceCell<Option<ScannedQuery<'a>>>,
     features: OnceCell<Snapshot<NativeFeatures>>,
+    /// The filter that allows the query whoever asks it.
+    allowed: OnceCell<Snapshot<BlockEngine>>,
 }
 
 impl<'a> WirePacket<'a> {
-    fn new(bytes: &'a [u8], swap: &'a NativeFeatureSwap) -> Self {
+    pub(crate) fn new(bytes: &'a [u8], swap: &'a NativeFeatureSwap) -> Self {
         Self {
             bytes,
             swap,
             scanned: OnceCell::new(),
             features: OnceCell::new(),
+            allowed: OnceCell::new(),
         }
     }
 
@@ -496,20 +225,16 @@ impl<'a> WirePacket<'a> {
         self.scanned.get_or_init(|| scan_query(self.bytes)).as_ref()
     }
 
-    pub(crate) fn features(&self) -> &NativeFeatures {
+    pub(crate) fn features(&self) -> &Snapshot<NativeFeatures> {
         self.features.get_or_init(|| self.swap.load())
     }
-}
 
-/// How far the UDP wire path goes before it leaves a query to the caller.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    /// Cache hits only; the reactor submits the rest.
-    #[cfg(unix)]
-    Hit,
-    /// Everything that waits on no upstream.
-    Local,
-    Resolve,
+    /// The scan of a query `NativeServer::wire_local` left whose answer suits every client, so the
+    /// wire path may keep it, with the filter that allows it.
+    pub(crate) fn shared(&self) -> Option<(&ScannedQuery<'a>, &Snapshot<BlockEngine>)> {
+        let filter = self.allowed.get()?;
+        Some((self.scanned()?, filter))
+    }
 }
 
 impl NativeServer {
@@ -520,6 +245,7 @@ impl NativeServer {
         features: &NativeFeatures,
         request: &Message,
         ctx: &RequestCtx,
+        received: Instant,
     ) -> Option<(Message, bool)> {
         // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
         // at all. With client-ID rules the ID decides whether a client is listed, not just the
@@ -527,7 +253,7 @@ impl NativeServer {
         let (client, acl) = self.access(ctx, request)?;
         let filter = self.filter.load();
         let client = filter.client(client);
-        let _timer = onetdns_control::RequestTimer::start();
+        let _timer = onetdns_control::RequestTimer::start_at(received);
         let ordinary_query = request.header.opcode == 0
             && request
                 .questions
@@ -541,17 +267,11 @@ impl NativeServer {
         } else {
             None
         };
-        let (mut resp, mut completed) =
-            match self.handle_inner(request, ctx, features, (client, acl)) {
-                std::ops::ControlFlow::Continue(reply) => (reply?, true),
-                std::ops::ControlFlow::Break(reply) => (reply?, false),
-            };
-        if let Err(error) = postprocess(features, &mut resp, request, ctx) {
-            onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
-                "EDNS post-processing of the response failed; replacing it with SERVFAIL");
-            resp = error_resp(request, ResponseCode::ServFail);
-            completed = false;
-        }
+        let (mut resp, completed) = match self.handle_inner(request, ctx, features, (client, acl)) {
+            std::ops::ControlFlow::Continue(reply) => (reply?, true),
+            std::ops::ControlFlow::Break(reply) => (reply?, false),
+        };
+        postprocess(features, &mut resp, request, ctx);
         if let Some((key, request_tsig)) = query_tsig {
             resp.additionals.retain(|record| record.rtype != ApRt(250));
             if onetdns_dnssec::tsig::sign_response_message(
@@ -590,33 +310,21 @@ impl NativeServer {
         self.rate_limiters.check(&client) == RateDecision::Permit
     }
 
-    fn udp_wire(
-        &self,
-        packet: &[u8],
-        ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
-        now: onetdns_runtime::Now,
-        reach: Reach,
-    ) -> Wire {
-        let packet = WirePacket::new(packet, &self.features);
-        let authority = self.authority_wire_dispatch(&packet, ctx, out, now.instant);
-        if authority != Wire::Fallback {
-            return authority;
-        }
-        self.wire_dispatch(&packet, ctx, out, now, reach)
-    }
-
-    /// Sends a cached UDP answer without parsing. Access control, rate limits, and blocking are
-    /// still checked against the current generation even on a hit; failing that, the query takes
-    /// the normal path.
-    fn wire_dispatch(
+    /// Answers without parsing what waits on no upstream: a query for this server's zones, a cached
+    /// one, or one the filter blocks on the name alone. Access control, rate limits, and blocking
+    /// are still checked against the current generation even on a hit; failing that, the query
+    /// takes the normal path.
+    pub(crate) fn wire_local(
         &self,
         packet: &WirePacket,
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
-        reach: Reach,
     ) -> Wire {
+        let authority = self.authority_wire_dispatch(packet, ctx, out, now.instant);
+        if authority != Wire::Fallback {
+            return authority;
+        }
         if !self.features.lanes_hint().wire {
             return Wire::Fallback;
         }
@@ -653,10 +361,6 @@ impl NativeServer {
         {
             return self.answer_wire_hit(&filter, scanned, hit, ctx, out, now.instant);
         }
-        #[cfg(unix)]
-        if reach == Reach::Hit {
-            return Wire::Fallback;
-        }
         if !filter.is_trivially_allow() {
             if let ControlFlow::Break(sent) =
                 self.answer_wire_block(f, &filter, scanned, ctx, out, now.instant)
@@ -664,16 +368,31 @@ impl NativeServer {
                 return sent;
             }
         }
-        if reach == Reach::Local {
-            return Wire::Fallback;
-        }
+        let _ = packet.allowed.set(filter);
+        Wire::Fallback
+    }
 
+    /// Resolves a query `wire_local` left whose answer suits every client, and keeps the answer.
+    fn wire_resolve(
+        &self,
+        packet: &WirePacket,
+        ctx: &RequestCtx,
+        out: &mut onetdns_proto::Writer,
+        now: onetdns_runtime::Now,
+    ) -> Wire {
+        let Some((scanned, filter)) = packet.shared() else {
+            return Wire::Fallback;
+        };
+        let f = packet.features();
+        let Some(runtime) = &f.lane_runtime else {
+            return Wire::Fallback;
+        };
         let Ok(request) = Message::parse(packet.bytes) else {
             return Wire::Fallback;
         };
         let epoch = runtime.cache.epoch();
         let mut pending = PendingResponse::open(self.events());
-        let Some((response, completed)) = self.answer(f, &request, ctx) else {
+        let Some((response, completed)) = self.answer(f, &request, ctx, now.instant) else {
             return Wire::Drop;
         };
         let negotiated = onetdns_runtime::max_udp(&request);
@@ -693,16 +412,12 @@ impl NativeServer {
             return Wire::Respond;
         }
 
-        let mut log_answers = Vec::new();
-        if self.events().is_some() {
-            onetdns_control::querylog::encode_answers(&mut log_answers, &response.answers);
-        }
         runtime.store_wire_response(
             epoch,
             scanned.key(),
             &out.buf,
-            filter_tag,
-            &log_answers,
+            f.wire_tag(filter),
+            self.events().map(|_| response.answers.as_slice()),
             now.uptime,
         );
         Wire::Respond
@@ -746,9 +461,8 @@ impl NativeServer {
             return Wire::Fallback;
         }
         hit.entry().emit_at_age(scanned, hit.elapsed_secs(), out);
-        // Stored answers passed the CNAME check when they were stored.
         if let Some(name) = qname {
-            Self::count_fast_answer(&client, name, qtype, &[]);
+            Self::count_fast_answer(&client, name, qtype);
         }
         if let Some(recorder) = self.events() {
             let _timer = onetdns_control::RequestTimer::start_at(now);
@@ -827,7 +541,7 @@ impl NativeServer {
             out.clear();
             return ControlFlow::Break(Wire::Fallback);
         }
-        Self::count_fast_answer(&client, qname, qtype, &[]);
+        Self::count_fast_answer(&client, qname, qtype);
         if let Some(recorder) = self.events() {
             let _timer = onetdns_control::RequestTimer::start_at(now);
             let mut pending = PendingResponse::open(Some(recorder));
@@ -859,7 +573,8 @@ impl NativeServer {
                 .first()
                 .is_some_and(|q| q.qtype == ApRt(252) || q.qtype == ApRt(251));
         if !is_xfr {
-            return emit(self.answer(features, request, ctx)?.0).then_some(());
+            let (response, _) = self.answer(features, request, ctx, Instant::now())?;
+            return emit(response).then_some(());
         }
         let client = self.identify(ctx, Some(request));
         let acl = self.acl.check(&client);

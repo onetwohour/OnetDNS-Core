@@ -50,8 +50,8 @@ pub use onetdns_tls::TrustStore;
 pub use opportunistic::{encrypted_servers, EncryptedRoute, Encryption, OpportunisticEncryption};
 pub use socks5::Socks5Proxy;
 pub use source::{
-    clear_response_source, note_cache_hit, note_response_source, restore_response_source,
-    take_response_source, ResponseSource, SourceLabel,
+    clear_response_source, note_cache_hit, note_response_source, take_response_source,
+    ResponseSource, SourceLabel,
 };
 pub use stats::{ForwardStats, UpstreamStatReport};
 pub use trust::{clear_revocation_hook, set_key_exchange_policy, set_revocation_hook};
@@ -152,7 +152,7 @@ pub(crate) fn question_matches(req: &Message, resp: &Message) -> bool {
 }
 
 /// Both ID and question must match; otherwise anyone's response would enter this server's cache.
-pub(crate) fn validate_response(
+pub fn validate_response(
     request: &Message,
     response: &Message,
     expected_id: Option<u16>,

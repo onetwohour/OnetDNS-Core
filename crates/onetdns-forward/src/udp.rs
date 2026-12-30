@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use onetdns_core::upstream;
 use onetdns_proto::Message;
 
-use crate::authority::questions_case_exact;
 use crate::connect::outgoing_bind;
 use crate::deadline::deadline_after;
 use crate::tcp_query::tcp_exchange;
@@ -54,8 +53,7 @@ pub(crate) fn udp_exchange(
     let answer = udp_roundtrip(upstream, wire, deadline, |bytes| {
         let resp = Message::parse_udp_reply(bytes)?;
         validate_response(request, &resp, Some(wire_id)).ok()?;
-        if require_exact_question_case && !questions_case_exact(&request.questions, &resp.questions)
-        {
+        if require_exact_question_case && resp.questions != request.questions {
             saw_case_mismatch = true;
             return None;
         }

@@ -94,26 +94,6 @@ fn lowercase_outgoing_normalizes_name() {
 }
 
 #[test]
-fn caps_for_id_exact_match_rejects_case_mismatch() {
-    let q = |s: &str| {
-        vec![Question {
-            name: Name::from_str(s).unwrap(),
-            qtype: RecordType::A,
-            qclass: DnsClass::IN,
-        }]
-    };
-    assert!(questions_case_exact(
-        &q("WwW.eXample.com"),
-        &q("WwW.eXample.com")
-    ));
-
-    assert!(!questions_case_exact(
-        &q("www.example.com"),
-        &q("WWW.example.com")
-    ));
-}
-
-#[test]
 fn caps_for_id_rejects_wire_question_case_mismatch_end_to_end() {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();

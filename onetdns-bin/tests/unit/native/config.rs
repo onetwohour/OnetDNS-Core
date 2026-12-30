@@ -7,6 +7,7 @@ use onetdns_config::{BackendKind, Config, CookieMode, EcsMode};
 use onetdns_core::RateLimiter;
 use onetdns_security::IpAcl;
 
+use crate::native::testing::AlwaysThrottle;
 use crate::{config::keys, native};
 
 #[test]
@@ -222,16 +223,6 @@ fn invalid_view_record_name_cannot_disappear_silently() {
         local_aaaa: vec![],
     });
     assert!(build_views(&cfg).is_err());
-}
-
-struct AlwaysThrottle;
-
-impl RateLimiter for AlwaysThrottle {
-    fn check(&self, _client: &onetdns_core::ClientInfo) -> onetdns_core::RateDecision {
-        onetdns_core::RateDecision::Throttle
-    }
-
-    fn refund(&self, _client: &onetdns_core::ClientInfo) {}
 }
 
 #[test]

@@ -62,7 +62,7 @@ fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 35), ("forwarding", 21)],
+        [("recursion", 33), ("forwarding", 19)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }
@@ -108,52 +108,58 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
         .unwrap()
 }
 
-/// Answers each packet as the reactor worker answers a miss: the lane takes the query in one round
-/// and sends its answer in a later one.
+/// Answers each packet as the worker that drives a lane answers a miss: the lane takes the query in
+/// one round and sends its answer in a later one.
 #[cfg(unix)]
 fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
-    use onetdns_runtime::ReactorDisposition;
+    use onetdns_core::poll::Poller;
+    use onetdns_runtime::{LaneDisposition, LaneSink};
+
+    struct Sent(usize);
+
+    impl LaneSink for Sent {
+        fn answer(&mut self, _client: SocketAddr, _wire: &[u8]) {
+            self.0 += 1;
+        }
+
+        fn hold(&mut self, _client: SocketAddr, _packet: Box<[u8]>, _received: Instant) {
+            panic!("레인이 답 대신 질의를 넘겼습니다");
+        }
+    }
+
+    let poller = Poller::new().unwrap();
+    let mut lane = server.lane(&poller);
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let (mut fds, mut map, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ready = Vec::new();
     packets
         .iter()
         .map(|packet| {
             let ctx = udp_ctx(packet);
+            let mut sent = Sent(0);
             // The resolver gives up after its timeout and the lane then answers SERVFAIL.
             let deadline = Instant::now() + Duration::from_secs(5);
             let before = on_this_thread();
             server.begin_round();
             let now = Now::read();
             writer.clear();
-            let hit = server.handle_udp_wire_hit(packet, &ctx, &mut writer, now);
-            writer.clear();
-            let submitted = server.reactor_submit(packet, &ctx, &mut writer, now.instant);
+            let submitted = lane.submit(packet, &ctx, now.instant, now, &mut writer);
+            lane.advance(&[], now.instant, &mut sent);
             server.end_round();
-            while out.is_empty() && Instant::now() < deadline {
-                fds.clear();
-                map.clear();
-                server.reactor_collect(&mut fds, &mut map);
-                // SAFETY: `fds` holds `fds.len()` initialized entries for the call.
-                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            while sent.0 == 0 && Instant::now() < deadline {
+                let wake = lane.next_wake().unwrap_or(deadline).min(deadline);
+                let timeout = wake.saturating_duration_since(Instant::now());
+                poller.wait(&mut ready, Some(timeout)).unwrap();
                 server.begin_round();
-                let now = Instant::now();
-                server.reactor_pump(&fds, 0, &map, now, &mut collect(&mut out));
-                server.reactor_tick(now, &mut collect(&mut out));
+                lane.advance(&ready, Instant::now(), &mut sent);
                 server.end_round();
             }
             let allocations = on_this_thread() - before;
             assert_eq!(
-                hit,
-                WireDisposition::Fallback,
-                "miss 는 wire 적중이 아닙니다"
-            );
-            assert_eq!(
                 submitted,
-                ReactorDisposition::Submitted,
+                LaneDisposition::Submitted,
                 "레인이 받아야 합니다"
             );
-            assert_eq!(out.len(), 1, "레인이 답 하나를 내야 합니다");
-            out.clear();
+            assert_eq!(sent.0, 1, "레인이 답 하나를 내야 합니다");
             allocations
         })
         .min()

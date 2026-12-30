@@ -62,6 +62,13 @@ pub enum RecurseError {
     Busy,
 }
 
+impl RecurseError {
+    /// Out of sockets or queries, which says nothing about the name or its servers.
+    pub(crate) fn is_shortage(&self) -> bool {
+        matches!(self, Self::Busy | Self::TooManyQueries)
+    }
+}
+
 impl std::fmt::Display for RecurseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {

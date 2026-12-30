@@ -5,14 +5,39 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::{Interest, Poller};
 use onetdns_core::upstream;
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::budget::QueryBudget;
-use crate::exchange::{make_query, questions_case_exact, MAX_EXCHANGES_PER_QUERY};
+use super::Parked;
+use crate::exchange::{make_query, MAX_EXCHANGES_PER_QUERY};
 use crate::response::response_usable_for_iteration;
-use crate::walk::{IterationContext, IterationState, NextQuery, PendingReferral, StepOutcome};
-use crate::Recursor;
+use crate::ttl::min_optional_ttl;
+use crate::walk::{
+    IterationContext, IterationState, NextQuery, PendingReferral, StepOutcome, WalkStart,
+};
+use crate::{RecurseError, Recursor};
+
+pub(super) enum Start {
+    /// At the closest cached delegation, else the root. When the answer is `validated`, only a
+    /// delegation whose keys are known will do.
+    Closest {
+        validated: bool,
+    },
+    At(WalkStart),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Place<'a> {
+    pub(super) poller: &'a Poller,
+    pub(super) slot: usize,
+}
+
+struct Socket {
+    socket: upstream::Socket<UdpSocket>,
+    v6: bool,
+}
 
 /// An outstanding query to one server.
 pub(super) struct Attempt {
@@ -28,6 +53,7 @@ pub(super) struct Session {
     pub(super) qname: Name,
     pub(super) qtype: RecordType,
     pub(super) state: IterationState,
+    from_cache: bool,
     plan: NextQuery,
     /// Servers to ask at this step, in order.
     ladder: Vec<SocketAddr>,
@@ -43,11 +69,11 @@ pub(super) struct Session {
     /// A server of this step was skipped because no socket was free for its address family, so
     /// failing the step proves nothing about the name.
     unasked: bool,
-    /// Socket for this resolution alone, which randomizes the source port.
-    pub(super) sock: upstream::Socket<UdpSocket>,
-
-    /// Family of `sock`; a target in the other family needs a new socket.
-    sock_v6: bool,
+    /// The last reply to this step that could not be used. A minimized name still leads on from it.
+    unusable: Option<Message>,
+    /// Socket for this resolution alone, which randomizes the source port. Open from the first
+    /// query until the session ends or waits on another slot.
+    sock: Option<Socket>,
     pub(super) budget: QueryBudget,
     steps: usize,
     /// Stops the walk even when referrals loop.
@@ -69,11 +95,18 @@ thread_local! {
     static RECV_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65_535]);
 }
 
-/// Non-blocking socket for the target's address family. `QuotaExceeded` means no socket was to be
-/// had, so the server goes unasked.
-fn open_outgoing(target: SocketAddr) -> std::io::Result<upstream::Socket<UdpSocket>> {
-    let opened = upstream::udp(onetdns_forward::outgoing_bind(target))
-        .and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
+/// `QuotaExceeded` means no socket was to be had, so the server goes unasked.
+fn open_outgoing(
+    target: SocketAddr,
+    place: Place<'_>,
+) -> std::io::Result<upstream::Socket<UdpSocket>> {
+    let opened = upstream::udp(onetdns_forward::outgoing_bind(target)).and_then(|sock| {
+        sock.set_nonblocking(true)?;
+        place
+            .poller
+            .add(&*sock, Interest::Read, place.slot as u32)?;
+        Ok(sock)
+    });
     if let Err(error) = &opened {
         record_open_failure(error);
     }
@@ -92,7 +125,7 @@ fn record_open_failure(error: &std::io::Error) {
 
 pub(super) enum SessionEnd {
     Done(Message),
-    Failed(crate::RecurseError),
+    Failed(RecurseError),
 
     NeedsSync,
     NeedAddrs {
@@ -112,45 +145,30 @@ fn make_ctx(qname: &Name, qtype: RecordType, collect_ds: bool) -> IterationConte
 }
 
 impl Session {
-    /// Starts from the cached delegation, else from the root.
     pub(super) fn start(
         r: &Recursor,
         qname: Name,
         qtype: RecordType,
+        start: Start,
         budget: QueryBudget,
+        place: Place<'_>,
         now: Instant,
-    ) -> Result<Self, crate::RecurseError> {
-        let start = r
-            .cached_walk_start(&qname, qtype, true)
-            .unwrap_or_else(|| crate::walk::WalkStart::root(r.roots.clone()));
-        Self::start_at(r, qname, qtype, start, budget, now)
-    }
-
-    /// Fails with `Busy` when no socket was free to ask with, with `TooManyQueries` when the
-    /// client query has asked as many as it may, else with `NoReachableNs`: no server could be
-    /// asked.
-    pub(super) fn start_at(
-        r: &Recursor,
-        qname: Name,
-        qtype: RecordType,
-        start: crate::walk::WalkStart,
-        budget: QueryBudget,
-        now: Instant,
-    ) -> Result<Self, crate::RecurseError> {
+    ) -> Result<Self, RecurseError> {
+        let collect_ds = r.is_validating() && !matches!(start, Start::Closest { validated: false });
+        let (start, from_cache) = match start {
+            Start::At(start) => (start, false),
+            Start::Closest { validated } => match r.cached_walk_start(&qname, qtype, validated) {
+                Some(start) => (start, true),
+                None => (WalkStart::root(r.roots.clone()), false),
+            },
+        };
         let state = IterationState::start(start);
         let step_cap = r.max_referrals + qname.num_labels() + 2;
-
-        let sock = match open_outgoing((std::net::Ipv4Addr::UNSPECIFIED, 0).into()) {
-            Ok(sock) => sock,
-            Err(error) if error.kind() == ErrorKind::QuotaExceeded => {
-                return Err(crate::RecurseError::Busy)
-            }
-            Err(_) => return Err(crate::RecurseError::NoReachableNs),
-        };
         let mut s = Self {
             qname,
             qtype,
             state,
+            from_cache,
             plan: NextQuery {
                 target: 0,
                 is_final: false,
@@ -163,61 +181,98 @@ impl Session {
             attempts: Vec::new(),
             ask_next_at: now,
             unasked: false,
-            sock,
-            sock_v6: false,
+            unusable: None,
+            sock: None,
             budget,
             steps: 0,
             step_cap,
-            collect_ds: r.is_validating(),
+            collect_ds,
             keys_seen: 0,
             keys_ahead: None,
         };
-        match s.send_next(r, now) {
-            Ok(()) => Ok(s),
-            Err(SessionEnd::Failed(
-                error @ (crate::RecurseError::Busy | crate::RecurseError::TooManyQueries),
-            )) => Err(error),
-            Err(_) => Err(crate::RecurseError::NoReachableNs),
+        let end = match s.send_next(r, place, now) {
+            Err(SessionEnd::Failed(error)) => s.start_over(r, place, error, now),
+            sent => sent.err(),
+        };
+        match end {
+            None => Ok(s),
+            Some(SessionEnd::Failed(error)) => Err(error),
+            // A walk's first step has no name servers left to resolve and no reply to go on from.
+            Some(_) => Err(RecurseError::NoReachableNs),
         }
     }
 
+    /// What `error` leads to: a walk that began at a cached delegation begins again at the root,
+    /// as the servers cached may be gone.
+    pub(super) fn start_over(
+        &mut self,
+        r: &Recursor,
+        place: Place<'_>,
+        error: RecurseError,
+        now: Instant,
+    ) -> Option<SessionEnd> {
+        if !self.from_cache || error.is_shortage() {
+            return Some(SessionEnd::Failed(error));
+        }
+        r.deleg_evict_path(&self.qname);
+        self.from_cache = false;
+        self.state = IterationState::start(WalkStart::root(r.roots.clone()));
+        self.steps = 0;
+        self.keys_seen = 0;
+        // The servers that failed know its port, and could forge what the root answers there.
+        self.close();
+        self.send_next(r, place, now).err()
+    }
+
     /// Sends the next query, or says how the session ends when it cannot.
-    fn send_next(&mut self, r: &Recursor, now: Instant) -> Result<(), SessionEnd> {
+    fn send_next(
+        &mut self,
+        r: &Recursor,
+        place: Place<'_>,
+        now: Instant,
+    ) -> Result<(), SessionEnd> {
         self.steps += 1;
         if self.steps > self.step_cap {
-            return Err(SessionEnd::Failed(crate::RecurseError::NoReachableNs));
+            return Err(SessionEnd::Failed(RecurseError::TooManyReferrals));
         }
         if !self.budget.take_query() {
-            return Err(SessionEnd::Failed(crate::RecurseError::TooManyQueries));
+            return Err(SessionEnd::Failed(RecurseError::TooManyQueries));
         }
+        if now >= self.budget.deadline {
+            return Err(SessionEnd::Failed(RecurseError::NoResponse));
+        }
+        self.attempts.clear();
+        self.unasked = false;
+        self.unusable = None;
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
         self.plan = self.state.next_query(&ctx);
         let ladder = r
             .ask_order(&self.state.servers, &self.state.zone)
-            .map_err(SessionEnd::Failed)?;
+            .map_err(|error| self.exhausted(error, now))?;
         // Names whose addresses are not resolved yet get a share too, as in `query_any_reserving`.
         self.per_server = r.per_server_timeout(ladder.len() + self.state.unresolved_ns.len());
         self.ladder = ladder;
         self.next_idx = 0;
-        self.attempts.clear();
-        self.unasked = false;
-        self.fire_next(r, now)
-            .map_err(|()| self.exhausted(crate::RecurseError::NoReachableNs))
+        self.fire_next(r, place, now)
+            .map_err(|()| self.exhausted(RecurseError::NoResponse, now))
     }
 
-    /// `otherwise`, or `Busy` when a server of this step was skipped for want of a socket.
-    pub(super) fn failure(&self, otherwise: crate::RecurseError) -> crate::RecurseError {
+    pub(super) fn budget_left(&self, now: Instant) -> Option<QueryBudget> {
+        (now < self.budget.deadline).then(|| self.budget.clone())
+    }
+
+    /// Gives up the socket, and with it its port and its place among the upstream sockets.
+    pub(super) fn close(&mut self) {
+        self.sock = None;
+    }
+
+    /// How the session ends once no server of this step is left to ask, or no time: `otherwise`
+    /// says why, unless one was skipped for want of a socket.
+    pub(super) fn exhausted(&self, otherwise: RecurseError, now: Instant) -> SessionEnd {
         if self.unasked {
-            crate::RecurseError::Busy
-        } else {
-            otherwise
-        }
-    }
-
-    /// How the session ends once no server of this step is left to ask: `otherwise` says why.
-    pub(super) fn exhausted(&self, otherwise: crate::RecurseError) -> SessionEnd {
-        if self.unasked || self.state.unresolved_ns.is_empty() {
-            SessionEnd::Failed(self.failure(otherwise))
+            SessionEnd::Failed(RecurseError::Busy)
+        } else if self.state.unresolved_ns.is_empty() || now >= self.budget.deadline {
+            SessionEnd::Failed(otherwise)
         } else {
             // Some names still lack addresses. The lane cannot go back and resolve them, so the
             // sync path takes over.
@@ -227,9 +282,13 @@ impl Session {
 
     /// Sends to the next server in `ladder`, moving on past one that cannot be sent to. Running out
     /// of servers is not an error while exchanges are pending. 0x20 case mixing happens here.
-    fn fire_next(&mut self, r: &Recursor, now: Instant) -> Result<(), ()> {
+    fn fire_next(&mut self, r: &Recursor, place: Place<'_>, now: Instant) -> Result<(), ()> {
         while let Some(&target) = self.ladder.get(self.next_idx) {
-            if !self.attempts.is_empty() && self.sock_v6 != target.is_ipv6() {
+            let other_family = self
+                .sock
+                .as_ref()
+                .is_some_and(|sock| sock.v6 != target.is_ipv6());
+            if other_family && !self.attempts.is_empty() {
                 // A new socket cannot receive replies to pending exchanges, so wait for them to
                 // finish.
                 self.ask_next_at = self
@@ -246,8 +305,8 @@ impl Session {
             q.header.id = u16::from_le_bytes(onetdns_core::rng::ephemeral_random_array::<2>());
             r.apply_outgoing_case(&mut q);
             let sent = onetdns_forward::with_query_wire(&q, |wire| {
-                self.use_socket_for(target)
-                    .and_then(|()| self.sock.send_to(wire, target))
+                self.socket_for(target, place)
+                    .and_then(|sock| sock.send_to(wire, target))
             })
             .map_err(|_| ())?;
             if let Err(error) = sent {
@@ -283,37 +342,49 @@ impl Session {
         }
     }
 
-    /// Reopens `sock` when the target's family differs.
-    fn use_socket_for(&mut self, target: SocketAddr) -> std::io::Result<()> {
-        if self.sock_v6 != target.is_ipv6() {
-            self.sock = open_outgoing(target)?;
-            self.sock_v6 = target.is_ipv6();
-        }
-        Ok(())
+    fn socket_for(&mut self, target: SocketAddr, place: Place<'_>) -> std::io::Result<&UdpSocket> {
+        let v6 = target.is_ipv6();
+        // One of the other family closes first, so the new one can take its place.
+        let sock = match self.sock.take().filter(|sock| sock.v6 == v6) {
+            Some(sock) => sock,
+            None => Socket {
+                socket: open_outgoing(target, place)?,
+                v6,
+            },
+        };
+        Ok(&self.sock.insert(sock).socket)
     }
 
-    /// Drops timed-out exchanges as failures, then asks the next server when nothing is pending or
-    /// `ask_next_at` has passed. Errors when no server is left and nothing is pending.
-    pub(super) fn on_timers(&mut self, r: &Recursor, now: Instant) -> Result<(), ()> {
-        let zone = &self.state.zone;
+    /// The step is over once no server is left and nothing is pending, or the query's time is up.
+    pub(super) fn on_timers(
+        &mut self,
+        r: &Recursor,
+        place: Place<'_>,
+        now: Instant,
+    ) -> Option<SessionEnd> {
+        let (zone, per_server) = (&self.state.zone, self.per_server);
         self.attempts.retain(|attempt| {
             let live = now < attempt.deadline;
             if !live {
-                r.infra_fail(attempt.target.ip(), zone);
+                let given = attempt.deadline - attempt.sent_at;
+                r.infra_timeout(attempt.target.ip(), zone, given, per_server);
             }
             live
         });
-        if self.attempts.is_empty()
-            || (now >= self.ask_next_at && self.attempts.len() < MAX_EXCHANGES_PER_QUERY)
-        {
-            if self.next_idx >= self.ladder.len() && self.attempts.is_empty() {
-                return Err(());
-            }
-            if self.next_idx < self.ladder.len() {
-                return self.fire_next(r, now);
-            }
+        let ask_next = self.attempts.is_empty()
+            || (now >= self.ask_next_at && self.attempts.len() < MAX_EXCHANGES_PER_QUERY);
+        if now < self.budget.deadline && (!ask_next || self.fire_next(r, place, now).is_ok()) {
+            return None;
         }
-        Ok(())
+        let error = match self.unusable.take() {
+            None => RecurseError::NoResponse,
+            // Servers that cannot answer a minimized name may answer the whole one.
+            Some(resp) if !self.plan.is_final && !self.unasked => {
+                return self.go_on_from(r, place, resp, now);
+            }
+            Some(_) => RecurseError::NoReachableNs,
+        };
+        Some(self.exhausted(error, now))
     }
 
     /// Earliest exchange deadline or `ask_next_at`.
@@ -325,74 +396,80 @@ impl Session {
         deadline.into_iter().chain(ask_next).min()
     }
 
-    /// Reads a reply and returns it with the exchange it answers.
+    /// The next datagram, with the exchange it answers; None when none has arrived or it answers
+    /// none. One datagram per call, so a flood of forged ones at this port cannot keep the thread
+    /// from the other sockets; the poller reports the socket again while more wait.
     ///
     /// Transaction ID, question, and 0x20 case must all match; this is the check that stops forged
     /// replies.
     pub(super) fn try_recv(&mut self, r: &Recursor) -> Option<(Message, Attempt)> {
-        if self.attempts.is_empty() {
-            return None;
-        }
-        let matched = RECV_BUFFER.with(|slot| {
-            let mut buf = slot.borrow_mut();
-            loop {
-                match self.sock.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        let Some(resp) = Message::parse_udp_reply(&buf[..n]) else {
-                            continue;
-                        };
-                        let Some(idx) = self.attempts.iter().position(|attempt| {
-                            attempt.target == from && attempt.sent.header.id == resp.header.id
-                        }) else {
-                            continue;
-                        };
-                        let sent = &self.attempts[idx].sent;
-                        if r.caps_for_id && !questions_case_exact(&resp.questions, &sent.questions)
-                        {
-                            continue;
-                        }
-                        // A truncated reply has empty sections and fails the checks below. Dropping
-                        // it there skips the TCP fallback and waits out the exchange timeout.
-                        if resp.header.truncated {
-                            return Some((resp, idx));
-                        }
-                        if !response_usable_for_iteration(&resp, sent, &self.state.zone) {
-                            continue;
-                        }
-                        return Some((resp, idx));
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
-                    Err(_) => return None,
-                }
-            }
-        });
-        matched.map(|(resp, idx)| (resp, self.attempts.swap_remove(idx)))
+        let sock = &self.sock.as_ref()?.socket;
+        let (resp, from) = RECV_BUFFER.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            let (n, from) = sock.recv_from(&mut buf).ok()?;
+            Some((Message::parse_udp_reply(&buf[..n])?, from))
+        })?;
+        let idx = self
+            .attempts
+            .iter()
+            .position(|Attempt { target, sent, .. }| {
+                *target == from
+                    && onetdns_forward::validate_response(sent, &resp, Some(sent.header.id)).is_ok()
+                    && (!r.caps_for_id || resp.questions == sent.questions)
+            })?;
+        Some((resp, self.attempts.swap_remove(idx)))
     }
 
-    /// Advances one step; decisions come from the sync path's `advance`.
+    /// Asks the next server at once when the reply to `answered` is of no use.
     pub(super) fn on_response(
         &mut self,
         r: &Recursor,
+        place: Place<'_>,
         resp: Message,
         answered: Attempt,
         now: Instant,
     ) -> Option<SessionEnd> {
-        r.infra_success(
-            answered.target.ip(),
-            &self.state.zone,
-            answered.sent_at.elapsed(),
-        );
+        let (ip, zone) = (answered.target.ip(), &self.state.zone);
+        // A truncated reply has empty sections, which look of no use.
+        if !resp.header.truncated && !response_usable_for_iteration(&resp, &answered.sent, zone) {
+            r.infra_protocol_error(ip, zone);
+            self.unusable = Some(resp);
+            self.ask_next_at = now;
+            return self.on_timers(r, place, now);
+        }
+        r.infra_success(ip, zone, answered.sent_at.elapsed());
         for attempt in self.attempts.drain(..) {
             r.record_rtt_at_least(attempt.target.ip(), attempt.sent_at.elapsed());
         }
-
         if resp.header.truncated {
             return Some(SessionEnd::NeedsSync);
         }
+        self.go_on_from(r, place, resp, now)
+    }
+
+    /// Advances one step; decisions come from the sync path's `advance`.
+    fn go_on_from(
+        &mut self,
+        r: &Recursor,
+        place: Place<'_>,
+        resp: Message,
+        now: Instant,
+    ) -> Option<SessionEnd> {
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
-        match r.advance(&mut self.state, resp, &self.plan, &ctx) {
-            StepOutcome::Done(final_msg) => Some(SessionEnd::Done(final_msg)),
-            StepOutcome::Continue => self.send_next(r, now).err(),
+        let outcome = r.advance(&mut self.state, resp, &self.plan, &ctx);
+        self.follow(r, place, outcome, now)
+    }
+
+    fn follow(
+        &mut self,
+        r: &Recursor,
+        place: Place<'_>,
+        outcome: StepOutcome,
+        now: Instant,
+    ) -> Option<SessionEnd> {
+        match outcome {
+            StepOutcome::Done(answer) => Some(SessionEnd::Done(answer)),
+            StepOutcome::Continue => self.send_next(r, place, now).err(),
             StepOutcome::NeedNsAddrs { missing, pending } => {
                 Some(SessionEnd::NeedAddrs { missing, pending })
             }
@@ -402,25 +479,19 @@ impl Session {
         }
     }
 
-    pub(super) fn resume_with_addrs(
+    pub(super) fn resume(
         &mut self,
         r: &Recursor,
-        mut pending: PendingReferral,
-        addrs: Vec<SocketAddr>,
-        addr_ttl: Option<u32>,
+        place: Place<'_>,
+        parked: Parked,
         now: Instant,
     ) -> Option<SessionEnd> {
-        pending.addrs.extend(addrs);
-
-        pending.address_ttl = crate::ttl::min_optional_ttl(pending.address_ttl, addr_ttl);
+        let mut pending = *parked.pending;
+        pending.addrs.extend(parked.addrs);
+        pending.address_ttl = min_optional_ttl(pending.address_ttl, parked.addr_ttl);
+        pending.unresolved = parked.missing.collect();
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
-        match r.finish_referral(&mut self.state, &ctx, pending) {
-            StepOutcome::Done(final_msg) => Some(SessionEnd::Done(final_msg)),
-            StepOutcome::Continue => self.send_next(r, now).err(),
-            StepOutcome::NeedNsAddrs { .. } | StepOutcome::NeedDs { .. } => {
-                Some(SessionEnd::Failed(crate::RecurseError::NoReachableNs))
-            }
-            StepOutcome::Failed(error) => Some(SessionEnd::Failed(error)),
-        }
+        let outcome = r.finish_referral(&mut self.state, &ctx, pending);
+        self.follow(r, place, outcome, now)
     }
 }

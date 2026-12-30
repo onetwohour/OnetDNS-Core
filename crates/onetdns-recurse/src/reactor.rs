@@ -12,15 +12,16 @@ mod settle;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use onetdns_core::poll::{Poller, Ready};
+use onetdns_core::timers::Timers;
 use onetdns_proto::{Message, Name, Record, RecordType};
 
 use crate::walk::PendingReferral;
 use crate::Recursor;
 use budget::{Budgets, QueryBudget};
-use session::{Session, SessionEnd};
+use session::{Place, Session, SessionEnd, Start};
 
 /// Identifies a submitted resolution. The caller picks it and gets it back in the completion.
 pub type Token = u64;
@@ -35,35 +36,16 @@ pub enum Completion {
 }
 
 pub enum SubmitOutcome {
-    /// Taken. One that found no socket to start with fails as `Busy` at the next tick.
+    /// Taken. One that could ask no server fails at the next `advance`.
     Accepted,
 
     /// Joined an identical resolution already in flight.
     Merged,
 
-    /// No free slot.
+    Full,
+
+    /// Only the sync path can resolve it.
     Rejected,
-
-    /// The resolution could not start.
-    Failed,
-}
-
-pub struct ReactorConfig {
-    /// Upstream sockets the reactor may hold at once. Its slots are as many as fit, each slot
-    /// waiting on at most `MAX_EXCHANGES_PER_QUERY` exchanges of a socket each.
-    pub sockets: usize,
-
-    /// Merge identical in-flight queries, so a burst for one name sends one upstream query.
-    pub singleflight: bool,
-}
-
-impl Default for ReactorConfig {
-    fn default() -> Self {
-        Self {
-            sockets: onetdns_core::upstream::limit(),
-            singleflight: true,
-        }
-    }
 }
 
 /// Context of one client resolution: merged requests and alias-chase progress.
@@ -122,11 +104,9 @@ struct AwaitingKeys {
 /// A referral parked until its nameserver addresses arrive.
 struct Parked {
     pending: Box<PendingReferral>,
-    missing: Vec<Name>,
-    /// Next name to resolve; children start one at a time.
-    next_missing: usize,
-    /// The address type the running child asks for the name before `next_missing`.
-    asking: RecordType,
+    /// Names not asked for yet; children start one at a time.
+    missing: std::vec::IntoIter<Name>,
+    asking: Option<(Name, RecordType)>,
     addrs: Vec<SocketAddr>,
 
     addr_ttl: Option<u32>,
@@ -145,10 +125,13 @@ struct Slot {
 
 /// One event-driven lane running many resolutions at once, one per worker thread. It takes no
 /// locks, so it is never shared between threads.
-pub struct Reactor {
-    cfg: ReactorConfig,
+pub struct Reactor<'a> {
+    /// Upstream sockets it may hold at once. It has as many slots, each holding at most one.
+    sockets: usize,
+    poller: &'a Poller,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
+    timers: Timers,
 
     /// Singleflight index: query key to slot.
     inflight: HashMap<(Vec<u8>, RecordType), usize>,
@@ -158,7 +141,7 @@ pub struct Reactor {
 
     budgets: Budgets,
 
-    /// Resolutions that failed as they were submitted, handed out at the next tick.
+    /// Resolutions that failed as they were submitted, handed out with the next `advance`.
     done: Vec<Completion>,
 
     pub merged: u64,
@@ -169,12 +152,14 @@ pub struct Reactor {
     pub retried: u64,
 }
 
-impl Reactor {
-    pub fn new(cfg: ReactorConfig) -> Self {
+impl<'a> Reactor<'a> {
+    pub fn new(poller: &'a Poller) -> Self {
         Self {
-            cfg,
+            sockets: onetdns_core::upstream::limit(),
+            poller,
             slots: Vec::new(),
             free: Vec::new(),
+            timers: Timers::default(),
             inflight: HashMap::new(),
             key_fetches: HashMap::new(),
             budgets: Budgets::default(),
@@ -200,13 +185,13 @@ impl Reactor {
 
     /// For a caller whose share of sockets changes; resolutions already over it run to the end.
     pub fn set_sockets(&mut self, sockets: usize) {
-        self.cfg.sockets = sockets;
+        self.sockets = sockets;
     }
 
     /// Slots for resolutions and their children together. Never fewer than a resolution and one
     /// child, so a share too small for that still resolves one query at a time.
     fn slot_max(&self) -> usize {
-        (self.cfg.sockets / crate::exchange::MAX_EXCHANGES_PER_QUERY).max(2)
+        self.sockets.max(2)
     }
 
     /// Checked against `slot_max`, not the client limit. With one shared limit, parents fill every
@@ -215,23 +200,42 @@ impl Reactor {
         self.live() < self.slot_max()
     }
 
-    /// The parent's budget, for a child, unless its time is up.
-    fn child_budget(&self, parent: usize, now: Instant) -> Option<QueryBudget> {
-        let budget = &self.slots[parent].as_ref()?.session.budget;
-        (now < budget.deadline).then(|| budget.clone())
+    fn claim(&mut self) -> usize {
+        self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        })
     }
 
-    fn insert(&mut self, slot: Slot) -> usize {
-        match self.free.pop() {
-            Some(i) => {
-                self.slots[i] = Some(slot);
-                i
-            }
-            None => {
-                self.slots.push(Some(slot));
-                self.slots.len() - 1
-            }
+    fn place(&self, idx: usize) -> Place<'a> {
+        Place {
+            poller: self.poller,
+            slot: idx,
         }
+    }
+
+    fn start_session(
+        &mut self,
+        r: &Recursor,
+        qname: Name,
+        qtype: RecordType,
+        start: Start,
+        budget: QueryBudget,
+        now: Instant,
+    ) -> Result<(usize, Session), crate::RecurseError> {
+        let idx = self.claim();
+        let started = Session::start(r, qname, qtype, start, budget, self.place(idx), now);
+        if started.is_err() {
+            self.free.push(idx);
+        }
+        started.map(|session| (idx, session))
+    }
+
+    fn fill(&mut self, idx: usize, slot: Slot) {
+        if let Some(at) = slot.session.next_wake() {
+            self.timers.arm(idx, at);
+        }
+        self.slots[idx] = Some(slot);
     }
 
     /// Submits a resolution, joining an identical query already in flight instead of sending it
@@ -254,57 +258,55 @@ impl Reactor {
             return SubmitOutcome::Rejected;
         }
         let key = (qname.canonical_key(), qtype);
-        if self.cfg.singleflight {
-            if let Some(&leader) = self.inflight.get(&key) {
-                if let Some(slot) = self.slots[leader].as_mut() {
-                    if let SlotKind::Root(root) = &mut slot.kind {
-                        if root.sf_key == key {
-                            root.followers.push(token);
-                            self.merged += 1;
-                            return SubmitOutcome::Merged;
-                        }
+        if let Some(&leader) = self.inflight.get(&key) {
+            if let Some(slot) = self.slots[leader].as_mut() {
+                if let SlotKind::Root(root) = &mut slot.kind {
+                    if root.sf_key == key {
+                        root.followers.push(token);
+                        self.merged += 1;
+                        return SubmitOutcome::Merged;
                     }
                 }
             }
         }
         if !self.has_capacity() {
-            return SubmitOutcome::Rejected;
+            return SubmitOutcome::Full;
         }
         let budget = QueryBudget::new(&self.budgets, onetdns_core::instant_after(now, r.timeout));
-        match Session::start(r, qname, qtype, budget, now) {
-            Ok(session) => {
-                let qname = session.qname.clone();
-                let idx = self.insert(Slot {
-                    session,
-                    kind: SlotKind::Root(RootCtx {
-                        leader: token,
-                        followers: vec![],
-                        sf_key: key.clone(),
-                        qname,
-                        acc_answers: vec![],
-                        acc_proofs: vec![],
-                        cname_hops: 0,
-                        dname_hops: 0,
-                        acc_status: crate::validate::SecurityStatus::Secure,
-                    }),
-                    parked: None,
-                    awaiting: None,
-                    ns_budget: r.max_ns_depth,
-                });
-                if self.cfg.singleflight {
-                    self.inflight.insert(key, idx);
-                }
+        let start = Start::Closest { validated: true };
+        match self.start_session(r, qname, qtype, start, budget, now) {
+            Ok((idx, session)) => {
+                let root = RootCtx {
+                    leader: token,
+                    followers: vec![],
+                    sf_key: key.clone(),
+                    qname: session.qname.clone(),
+                    acc_answers: vec![],
+                    acc_proofs: vec![],
+                    cname_hops: 0,
+                    dname_hops: 0,
+                    acc_status: crate::validate::SecurityStatus::Secure,
+                };
+                self.fill(
+                    idx,
+                    Slot {
+                        session,
+                        kind: SlotKind::Root(root),
+                        parked: None,
+                        awaiting: None,
+                        ns_budget: r.max_ns_depth,
+                    },
+                );
+                self.inflight.insert(key, idx);
                 self.fetch_keys_ahead(r, idx, now);
                 SubmitOutcome::Accepted
             }
             // The sync path would fail the same way, after taking a blocking worker.
-            Err(crate::RecurseError::Busy) => {
+            Err(error) => {
                 self.failed += 1;
-                self.done
-                    .push(Completion::Fail(token, crate::RecurseError::Busy));
+                self.done.push(Completion::Fail(token, error));
                 SubmitOutcome::Accepted
             }
-            Err(_) => SubmitOutcome::Failed,
         }
     }
 
@@ -316,89 +318,69 @@ impl Reactor {
         }
     }
 
-    /// Collects the sockets of slots waiting on the network, for the caller to poll in one call;
-    /// `map[i]` is the slot of `fds[i]`.
-    pub fn collect_pollfds(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
-        for (i, s) in self.slots.iter().enumerate() {
-            if let Some(slot) = s {
-                if slot.parked.is_none() && slot.awaiting.is_none() {
-                    fds.push(libc::pollfd {
-                        fd: slot.session.sock.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    });
-                    map.push(i);
-                }
-            }
-        }
-    }
-
-    /// Reads replies from ready sockets and advances their resolutions.
-    pub fn pump(
+    /// `ready` is what the poller found. An event may be stale, its slot in other hands; every read
+    /// is non-blocking and checked, so it costs one empty read.
+    pub fn advance(
         &mut self,
         r: &Recursor,
-        fds: &[libc::pollfd],
-        base: usize,
-        map: &[usize],
+        ready: &[Ready],
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
-        for (k, &slot_idx) in map.iter().enumerate() {
-            if fds[base + k].revents & libc::POLLIN == 0 {
-                continue;
-            }
-            let mut end: Option<SessionEnd> = None;
-            if let Some(slot) = self.slots[slot_idx].as_mut() {
-                while let Some((resp, answered)) = slot.session.try_recv(r) {
-                    end = slot.session.on_response(r, resp, answered, now);
-                    if end.is_some() {
-                        break;
-                    }
-                }
-            }
-            match end {
-                Some(e) => self.settle(r, slot_idx, e, now, out),
-                None => self.fetch_keys_ahead(r, slot_idx, now),
-            }
-        }
-    }
-
-    /// Hands out resolutions that failed as they were submitted, then expires timed-out exchanges
-    /// and resolutions past their deadline.
-    pub fn on_tick(&mut self, r: &Recursor, now: Instant, out: &mut Vec<Completion>) {
         out.append(&mut self.done);
-        for i in 0..self.slots.len() {
-            let mut end: Option<SessionEnd> = None;
-            if let Some(slot) = self.slots[i].as_mut() {
-                if slot.parked.is_some() || slot.awaiting.is_some() {
-                    continue;
-                }
-                if now >= slot.session.budget.deadline {
-                    end = Some(SessionEnd::Failed(
-                        slot.session.failure(crate::RecurseError::NoResponse),
-                    ));
-                } else if slot.session.on_timers(r, now).is_err() {
-                    end = Some(slot.session.exhausted(crate::RecurseError::NoResponse));
-                }
+        for event in ready {
+            let idx = event.tag as usize;
+            let place = self.place(idx);
+            let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
+                continue;
+            };
+            if let Some((resp, answered)) = slot.session.try_recv(r) {
+                let end = slot.session.on_response(r, place, resp, answered, now);
+                self.go_on(r, idx, end, now, out);
             }
-            if let Some(e) = end {
-                self.settle(r, i, e, now, out);
+        }
+        while let Some(idx) = self.timers.due(now) {
+            let place = self.place(idx);
+            // While a slot waits on another, the other's timers run.
+            if let Some(slot) = self.slots[idx]
+                .as_mut()
+                .filter(|slot| slot.parked.is_none() && slot.awaiting.is_none())
+            {
+                let end = slot.session.on_timers(r, place, now);
+                self.go_on(r, idx, end, now, out);
             }
         }
     }
 
-    /// Time until the nearest deadline; sets the caller's poll timeout.
-    pub fn next_deadline_in(&self, now: Instant) -> Option<Duration> {
-        if !self.done.is_empty() {
-            return Some(Duration::ZERO);
+    fn go_on(
+        &mut self,
+        r: &Recursor,
+        idx: usize,
+        end: Option<SessionEnd>,
+        now: Instant,
+        out: &mut Vec<Completion>,
+    ) {
+        let place = self.place(idx);
+        let Some(slot) = self.slots[idx].as_mut() else {
+            return;
+        };
+        let end = match end {
+            Some(SessionEnd::Failed(error)) => slot.session.start_over(r, place, error, now),
+            end => end,
+        };
+        if let Some(end) = end {
+            return self.settle(r, idx, end, now, out);
         }
-        self.slots
-            .iter()
-            .flatten()
-            .filter(|s| s.parked.is_none())
-            .filter_map(|s| s.session.next_wake())
-            .min()
-            .map(|d| d.saturating_duration_since(now))
+        if let Some(at) = slot.session.next_wake() {
+            self.timers.arm(idx, at);
+        }
+        self.fetch_keys_ahead(r, idx, now);
+    }
+
+    /// When to call `advance` again though the poller finds nothing ready. What a submit left to do
+    /// is not counted: the caller advances after its submits, before it waits.
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.timers.next_due()
     }
 }
 

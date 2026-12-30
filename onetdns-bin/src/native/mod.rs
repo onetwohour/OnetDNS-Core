@@ -260,6 +260,14 @@ impl NativeFeatures {
                 .is_some_and(|names| names.covers(qname))
     }
 
+    /// RFC 8482 lists only three ways to avoid answering ANY in full, and refusal is not one of
+    /// them; otherwise the standard algorithm applies. A querier with DO gets the conventional
+    /// answer instead: a signed zone needs RRSIGs, and a synthesized record has none to attach. The
+    /// conventional answer is the standard algorithm.
+    pub(crate) fn minimal_any(&self, request: &Message) -> bool {
+        !self.allow_any && request.questions[0].qtype == ApRt::ANY && !request.dnssec_ok()
+    }
+
     /// The reactor lane is open and this generation has a resolver it can drive.
     #[cfg(unix)]
     pub(crate) fn reactor_resolves(&self) -> bool {
@@ -328,11 +336,25 @@ impl NativeFeatureSwap {
     }
 }
 
-/// Counts a query in flight until dropped.
-struct InflightGuard<'a>(&'a AtomicUsize);
+/// Counts a query against `max_inflight` until dropped; without that limit it counts nothing.
+struct InflightGuard<'a>(Option<&'a AtomicUsize>);
+
+impl<'a> InflightGuard<'a> {
+    /// None when `max` queries are in flight already.
+    fn take(count: &'a AtomicUsize, max: usize) -> Option<Self> {
+        if max == 0 {
+            return Some(Self(None));
+        }
+        let guard = Self(Some(count));
+        (count.fetch_add(1, Ordering::Relaxed) < max).then_some(guard)
+    }
+}
+
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(count) = self.0 {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -953,13 +975,6 @@ impl<T: GatePresence> GatedSwap<T> {
     }
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
-/// For the lane that does not hold a thread while recursion waits.
-struct ReactorLaneShared {
-    /// Finishes what the lane could not.
-    chain: Arc<dyn Resolver>,
-}
-
 /// Fast-path resources that must belong to the same chain generation.
 pub(crate) struct LaneRuntime {
     /// Lifetime policy; None when wire entries cannot be made.
@@ -1028,7 +1043,8 @@ impl LaneRuntime {
         }
     }
 
-    /// Stores a sent response for the fast path to reuse, when it can be stored.
+    /// Stores a sent response for the fast path to reuse, when it can be stored. `logged` is its
+    /// answer section when the query log is to show it for later hits.
     ///
     /// `epoch` is the cache generation taken before the resolution that built this response
     /// started.
@@ -1038,22 +1054,29 @@ impl LaneRuntime {
         key: &[u8],
         response_wire: &[u8],
         filter_tag: u64,
-        log_answers: &[u8],
+        logged: Option<&[ApRecord]>,
         now: onetdns_core::Uptime,
     ) {
+        if !crate::cache::wire::keepable(response_wire) {
+            return;
+        }
         let Some(factory) = self.factory.as_ref() else {
             return;
         };
         let Some(candidate) = self.cache.wire_candidate(key, now) else {
             return;
         };
+        let mut log_answers = Vec::new();
+        if let Some(answers) = logged {
+            onetdns_control::querylog::encode_answers(&mut log_answers, answers);
+        }
         let entry = if candidate.has_fixed_local_ttl() {
-            factory.prepare_fixed(response_wire, filter_tag, log_answers, now)
+            factory.prepare_fixed(response_wire, filter_tag, &log_answers, now)
         } else {
             factory.prepare(
                 response_wire,
                 filter_tag,
-                log_answers,
+                &log_answers,
                 now,
                 candidate.lifetime_secs(),
             )
@@ -1075,8 +1098,6 @@ pub struct NativeServer {
 
     pub client_upstreams: ClientRoutes,
 
-    /// None disables it.
-    reactor_lane: Option<ReactorLaneShared>,
     pub block_ttl: Arc<AtomicU32>,
     pub local_ttl: Arc<AtomicU32>,
     pub features: Arc<NativeFeatureSwap>,
@@ -1142,7 +1163,6 @@ impl NativeServer {
             rate_limiters,
             backend,
             client_upstreams: ClientRoutes::default(),
-            reactor_lane: None,
             block_ttl: Arc::new(AtomicU32::new(block_ttl)),
             local_ttl: Arc::new(AtomicU32::new(300)),
             features: Arc::new(NativeFeatureSwap::from_pointee(NativeFeatures::default())),
@@ -1168,7 +1188,7 @@ impl NativeServer {
     /// Attaches the slot even to a generation the lane cannot resolve for, so the lane can be
     /// enabled later.
     pub(crate) fn with_reactor_lane_runtime(
-        mut self,
+        self,
         resolver: Option<LaneResolver>,
         cache: crate::cache::CacheHandle,
     ) -> Self {
@@ -1183,9 +1203,6 @@ impl NativeServer {
             resolver,
         }));
         self.features.store(Arc::new(features));
-        self.reactor_lane = Some(ReactorLaneShared {
-            chain: self.backend.clone(),
-        });
         self
     }
 

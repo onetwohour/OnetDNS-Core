@@ -1,33 +1,10 @@
 //! Limits and hand-offs the reactor shares with the sync path.
 
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::*;
 use crate::testing::{a_answer, base, referral, spawn_server};
-
-const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
-
-fn answers_target(msg: &Message) -> bool {
-    msg.answers
-        .iter()
-        .any(|record| matches!(record.rdata, RData::A(ip) if ip == TARGET))
-}
-
-fn submit(reactor: &mut Reactor, recursor: &Recursor, name: &Name) {
-    assert!(matches!(
-        reactor.submit(
-            recursor,
-            name.clone(),
-            RecordType::A,
-            1,
-            Instant::now(),
-            false
-        ),
-        SubmitOutcome::Accepted
-    ));
-}
 
 #[test]
 /// A name server with only an IPv6 address is found by asking AAAA, as the sync path asks it.
@@ -62,9 +39,10 @@ fn the_reactor_asks_every_address_type_of_a_glueless_name_server() {
     let name = Name::from_str("www.v6zone.test").unwrap();
 
     let lane = recursor();
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     submit(&mut reactor, &lane, &name);
-    let ended = first_completion(&mut reactor, &lane, Duration::from_secs(5));
+    let ended = reactor.run(&lane).pop();
     assert!(
         matches!(&ended, Some(Completion::Answer(_, msg)) if answers_target(msg)),
         "IPv6 주소만 있는 네임서버를 찾지 못했습니다"
@@ -97,9 +75,10 @@ fn the_reactor_follows_no_more_delegations_than_the_limit() {
             .with_recursion_limit(limit)
         };
         let lane = recursor();
-        let mut reactor = Reactor::new(ReactorConfig::default());
+        let poller = Poller::new().unwrap();
+        let mut reactor = Reactor::new(&poller);
         submit(&mut reactor, &lane, &name);
-        let ended = first_completion(&mut reactor, &lane, Duration::from_secs(5));
+        let ended = reactor.run(&lane).pop();
         let expected = if follows {
             matches!(&ended, Some(Completion::Answer(_, msg)) if answers_target(msg))
         } else {
@@ -159,13 +138,11 @@ fn a_step_whose_sends_all_fail_goes_to_the_sync_path_while_names_remain() {
             ],
         );
     let name = Name::from_str("www.bcast.test").unwrap();
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     submit(&mut reactor, &recursor, &name);
     assert!(
-        matches!(
-            first_completion(&mut reactor, &recursor, Duration::from_secs(5)),
-            Some(Completion::Retry(_))
-        ),
+        matches!(reactor.run(&recursor).pop(), Some(Completion::Retry(_))),
         "보낼 수 없는 서버만 남은 단계를 실패로 끝냈습니다"
     );
     assert!(!resolved.load(Ordering::SeqCst));

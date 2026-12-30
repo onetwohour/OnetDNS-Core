@@ -23,13 +23,15 @@ use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 use crate::native::observe::{note_dropped, note_rejection};
 use crate::native::response::{
     base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
-    error_resp, finalize, has_alias_answer, has_negative_soa, is_delegation_referral,
-    normalize_recursive_response, policy_negative_resp, rdata_in_nets, rdata_ip, records_resp,
-    share_aaaa_ttl, strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
+    error_resp, finalize, finalize_answer, has_alias_answer, has_negative_soa,
+    is_delegation_referral, normalize_recursive_response, policy_negative_resp, rdata_in_nets,
+    rdata_ip, records_resp, share_aaaa_ttl, strip_private_records, synthesize_dns64, with_ede,
+    CloakedBlock,
 };
 use crate::native::{
     failure_diagnosis, normalized_text_name, policy_transport, EdnsBuffer, InflightGuard,
-    NativeFeatures, NativeServer, ResolveOutcome, MAX_LARGE_QUERY_BYTES, OPT_COOKIE, OPT_NSID,
+    NativeFeatures, NativeServer, ResolveFailure, ResolveOutcome, MAX_LARGE_QUERY_BYTES,
+    OPT_COOKIE, OPT_NSID,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,12 +194,51 @@ impl NativeServer {
         self.apply_request_policy(&mut scope, ctx, f, policy)?;
         let _permit = self.acquire_inflight(&mut scope, f)?;
         let resolved = self.resolve_query(&mut scope, f)?;
-        let resolved = self.complete_answer(&mut scope, f, resolved)?;
-        let mut response = self.apply_response_policy(&mut scope, f, policy, resolved)?;
+        self.finish(&mut scope, f, policy, resolved)
+    }
 
-        self.rec_final_answer(&scope.client, request, &scope.qname, scope.qtype, &response);
-        normalize_recursive_response(&mut response, request);
-        ControlFlow::Continue(Some(finalize(response, scope.resp_edns.take())))
+    /// The stages after resolution, which a lane runs too.
+    pub(super) fn finish<'r>(
+        &self,
+        scope: &mut QueryScope<'r>,
+        f: &NativeFeatures,
+        policy: Option<&onetdns_policy::PolicyEngine>,
+        resolved: Resolved<'r>,
+    ) -> Stage<Option<Message>> {
+        let resolved = self.complete_answer(scope, f, resolved)?;
+        let response = self.apply_response_policy(scope, f, policy, resolved)?;
+        self.rec_final_answer(
+            &scope.client,
+            scope.request,
+            scope.qname,
+            scope.qtype,
+            &response,
+        );
+        ControlFlow::Continue(Some(finalize_answer(response, scope.resp_edns.take())))
+    }
+
+    pub(super) fn fail(
+        &self,
+        scope: &mut QueryScope<'_>,
+        failure: &ResolveFailure,
+    ) -> Option<Message> {
+        let (reason, class, ede) = failure_diagnosis(failure);
+        let detail = format!(
+            "The DNS query was handled but no response was produced. backend={}, query class={class}",
+            self.resolver_mode(&scope.client)
+        );
+        self.rec_failure(
+            &scope.client,
+            Some(scope.qname),
+            Some(scope.qtype),
+            reason,
+            "resolver",
+            &detail,
+        );
+        scope.reply(
+            error_resp(scope.request, ResponseCode::ServFail),
+            ede.map(|code| (code, ede_text(code))),
+        )
     }
 
     /// Message format, opcode, access control, EDNS, cookies, and rate limits. UPDATE and NOTIFY
@@ -283,29 +324,20 @@ impl NativeServer {
                 f.edns_buffer,
             )));
         }
-        let [question] = request.questions.as_slice() else {
+        if request.questions.len() != 1 {
             // RFC 9619 forbids QDCOUNT above 1 in opcode 0 messages. The response is opcode 0 too,
             // so echoing the questions would break the same rule; the question section is cleared.
             let mut response = edns_error_resp(request, ResponseCode::FormErr, f.edns_buffer);
             response.questions.clear();
             return ControlFlow::Break(Some(response));
-        };
+        }
 
-        let mut scope = QueryScope {
-            request,
-            edns_buffer: f.edns_buffer,
-            block_ttl,
-            client,
-            resp_edns: None,
-            qname: question.name.clone(),
-            qtype: question.qtype,
-        };
-
+        let mut scope = QueryScope::new(request, f, block_ttl, client, None);
         if acl == AclDecision::Deny {
             self.rec(
                 &scope.client,
                 Action::Denied,
-                Some(&scope.qname),
+                Some(scope.qname),
                 Some(scope.qtype),
             );
             return ControlFlow::Break(scope.reply(
@@ -314,69 +346,16 @@ impl NativeServer {
             ));
         }
 
-        match negotiate_edns(request, f.edns_buffer) {
+        match answer_edns(f, request, &scope.client) {
             Ok(edns) => scope.resp_edns = edns,
-            Err(badvers) => return ControlFlow::Break(Some(badvers)),
-        }
-        if let Some(keeper) = &f.cookies.keeper {
-            match read_cookie(request) {
-                Some(bytes) => match keeper.parse_and_validate(&bytes, scope.client.source_ip) {
-                    Some(check) => {
-                        scope.resp_edns = Some(cookie_edns(
-                            request,
-                            keeper.response_cookie(&check.client, scope.client.source_ip),
-                            f.edns_buffer,
-                        ));
-                        if f.cookies.strict
-                            && scope.client.transport == Transport::Do53Udp
-                            && !check.valid
-                        {
-                            return ControlFlow::Break(
-                                scope.reply(error_resp(request, ResponseCode::BadCookie), None),
-                            );
-                        }
-                    }
-                    // COOKIE lives only in OPT, so this request had one, and the response must
-                    // carry the OPT built above to keep RFC 6891. Without it, the peer falls back
-                    // to 512 bytes.
-                    None => {
-                        return ControlFlow::Break(
-                            scope.reply(error_resp(request, ResponseCode::FormErr), None),
-                        )
-                    }
-                },
-                None if f.cookies.strict && scope.client.transport == Transport::Do53Udp => {
-                    // BADCOOKIE would hand a client that sent no cookie nothing to send back. TC
-                    // sends it to TCP, where its address is not forged.
-                    let mut truncated = error_resp(request, ResponseCode::NoError);
-                    truncated.header.truncated = true;
-                    let edns = request.opt().map(|_| base_edns(request, f.edns_buffer));
-                    return ControlFlow::Break(Some(finalize(truncated, edns)));
-                }
-                None => {}
-            }
-        }
-
-        let nsid_requested = request
-            .opt()
-            .and_then(Edns::from_record)
-            .is_some_and(|edns| edns.options.iter().any(|(code, _)| *code == OPT_NSID));
-        if nsid_requested {
-            if let Some(nsid) = &f.nsid {
-                let buf = f.edns_buffer;
-                scope
-                    .resp_edns
-                    .get_or_insert_with(|| base_edns(request, buf))
-                    .options
-                    .push((OPT_NSID, nsid.clone()));
-            }
+            Err(refusal) => return ControlFlow::Break(Some(refusal)),
         }
 
         if self.rate_limiters.check(&scope.client) == RateDecision::Throttle {
             self.rec_rc(
                 &scope.client,
                 Action::Throttled,
-                Some(&scope.qname),
+                Some(scope.qname),
                 Some(scope.qtype),
                 ResponseCode::ServFail,
             );
@@ -403,7 +382,7 @@ impl NativeServer {
         policy: Option<&onetdns_policy::PolicyEngine>,
     ) -> Stage<()> {
         let request = scope.request;
-        let qname = &scope.qname;
+        let qname = scope.qname;
         let qtype = scope.qtype;
 
         if f.harden_large_queries && ctx.raw.is_some_and(|raw| raw.len() > MAX_LARGE_QUERY_BYTES) {
@@ -446,7 +425,7 @@ impl NativeServer {
         // is synthesized right away. Inside them, the zone answers once the request rules have run
         // (`resolve_query`): NOERROR for a nonexistent name would claim it exists, and no negative
         // cache entry would form.
-        if scope.minimal_any(f) && !self.serves_zone_for(qname) {
+        if f.minimal_any(request) && !self.serves_zone_for(qname) {
             self.rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
             return ControlFlow::Break(scope.reply(
                 records_resp(request, vec![ApRecord::rfc8482_hinfo(qname.clone())]),
@@ -576,24 +555,17 @@ impl NativeServer {
         ControlFlow::Continue(())
     }
 
-    /// Returns the slot to hold until resolution ends; None without a limit.
+    /// Returns the guard to hold until resolution ends.
     fn acquire_inflight(
         &self,
         scope: &mut QueryScope<'_>,
         f: &NativeFeatures,
-    ) -> Stage<Option<InflightGuard<'_>>> {
-        if f.inflight_max == 0 {
-            return ControlFlow::Continue(None);
+    ) -> Stage<InflightGuard<'_>> {
+        if let Some(guard) = InflightGuard::take(&self.inflight, f.inflight_max) {
+            return ControlFlow::Continue(guard);
         }
-        let n = self.inflight.fetch_add(1, Ordering::Relaxed);
-        if n >= f.inflight_max {
-            self.inflight.fetch_sub(1, Ordering::Relaxed);
-            self.rec_overloaded(&scope.client, &scope.qname, scope.qtype);
-            return ControlFlow::Break(
-                scope.reply(error_resp(scope.request, ResponseCode::ServFail), None),
-            );
-        }
-        ControlFlow::Continue(Some(InflightGuard(&self.inflight)))
+        self.rec_overloaded(&scope.client, scope.qname, scope.qtype);
+        ControlFlow::Break(scope.reply(error_resp(scope.request, ResponseCode::ServFail), None))
     }
 
     /// When safe search rewrites the name, the chain is asked for the rewritten one. A minimal ANY
@@ -604,7 +576,7 @@ impl NativeServer {
         f: &NativeFeatures,
     ) -> Stage<Resolved<'r>> {
         let request = scope.request;
-        let qname = &scope.qname;
+        let qname = scope.qname;
         let qtype = scope.qtype;
 
         let ss = scope
@@ -650,7 +622,7 @@ impl NativeServer {
             };
 
         onetdns_forward::clear_response_source();
-        let outcome = if scope.minimal_any(f) {
+        let outcome = if f.minimal_any(request) {
             ResolveOutcome::Response(self.minimal_any_answer(&resolve_req))
         } else {
             self.resolve_for(&resolve_req, &scope.client)
@@ -659,23 +631,7 @@ impl NativeServer {
             ResolveOutcome::Response(response) => (response, None),
             ResolveOutcome::NsRule(response, rule) => (response, Some(rule)),
             ResolveOutcome::Failure(failure) => {
-                let (reason, class, ede) = failure_diagnosis(&failure);
-                let detail = format!(
-                    "The DNS query was handled but no response was produced. backend={}, query class={class}",
-                    self.resolver_mode(&scope.client)
-                );
-                self.rec_failure(
-                    &scope.client,
-                    Some(qname),
-                    Some(qtype),
-                    reason,
-                    "resolver",
-                    &detail,
-                );
-                return ControlFlow::Break(scope.reply(
-                    error_resp(request, ResponseCode::ServFail),
-                    ede.map(|code| (code, ede_text(code))),
-                ));
+                return ControlFlow::Break(self.fail(scope, &failure));
             }
         };
 
@@ -695,7 +651,7 @@ impl NativeServer {
         mut resolved: Resolved<'r>,
     ) -> Stage<Resolved<'r>> {
         let request = scope.request;
-        let qname = &scope.qname;
+        let qname = scope.qname;
         let qtype = scope.qtype;
         let resp = &mut resolved.response;
 
@@ -797,11 +753,13 @@ impl NativeServer {
                 "upstream",
                 &detail,
             );
-            return ControlFlow::Break(scope.reply(resolved.response, None));
+            let edns = scope.resp_edns.take();
+            return ControlFlow::Break(Some(finalize_answer(resolved.response, edns)));
         }
         if resp.header.rcode == ResponseCode::Refused.0 {
             self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
-            return ControlFlow::Break(scope.reply(resolved.response, None));
+            let edns = scope.resp_edns.take();
+            return ControlFlow::Break(Some(finalize_answer(resolved.response, edns)));
         }
 
         ControlFlow::Continue(resolved)
@@ -819,7 +777,7 @@ impl NativeServer {
         resolved: Resolved<'_>,
     ) -> Stage<Message> {
         let request = scope.request;
-        let qname = &scope.qname;
+        let qname = scope.qname;
         let qtype = scope.qtype;
         let Resolved {
             response: mut resp,
@@ -896,7 +854,7 @@ impl NativeServer {
             clear_dnssec_assertion(&mut resp);
         }
 
-        match Self::cname_uncloak(&scope.client, &resp.answers, true) {
+        match Self::cname_uncloak(&scope.client, &resp.answers) {
             Some(CloakedBlock::Respond(br)) => {
                 self.rec_rc(
                     &scope.client,
@@ -951,18 +909,6 @@ impl NativeServer {
                     return ControlFlow::Break(scope.reply(response, None));
                 }
             }
-        }
-
-        if let Some((code, text)) = resp.opt().and_then(Edns::from_record).and_then(|e| e.ede()) {
-            resp.additionals
-                .retain(|r| r.rtype != onetdns_proto::RecordType::OPT);
-            scope.resp_edns = with_ede(
-                scope.resp_edns.take(),
-                request,
-                scope.edns_buffer,
-                code,
-                &text,
-            );
         }
 
         // The same check after post-processing. When this server's filter strips an answer to
@@ -1037,21 +983,41 @@ impl NativeServer {
 
 /// Ends processing because a stage settled the response or chose to drop. The Break value becomes
 /// handle_inner's return; None sends no response.
-type Stage<T> = ControlFlow<Option<Message>, T>;
+pub(super) type Stage<T> = ControlFlow<Option<Message>, T>;
 
 /// Values a query carries through the stages after admission.
-struct QueryScope<'r> {
+pub(super) struct QueryScope<'r> {
     request: &'r Message,
     edns_buffer: EdnsBuffer,
     block_ttl: u32,
     client: FilterClient<'r, 'r>,
-    /// None when the request had no OPT and no NSID is attached.
+    /// None when the request had no OPT.
     resp_edns: Option<Edns>,
-    qname: ApName,
+    qname: &'r ApName,
     qtype: ApRt,
 }
 
-impl QueryScope<'_> {
+impl<'r> QueryScope<'r> {
+    /// `request` has one question.
+    pub(super) fn new(
+        request: &'r Message,
+        f: &NativeFeatures,
+        block_ttl: u32,
+        client: FilterClient<'r, 'r>,
+        resp_edns: Option<Edns>,
+    ) -> Self {
+        let question = &request.questions[0];
+        QueryScope {
+            request,
+            edns_buffer: f.edns_buffer,
+            block_ttl,
+            client,
+            resp_edns,
+            qname: &question.name,
+            qtype: question.qtype,
+        }
+    }
+
     /// `ede` adds the reason. Takes the response OPT, so call it once per query.
     fn reply(&mut self, message: Message, ede: Option<(u16, &str)>) -> Option<Message> {
         let edns = self.resp_edns.take();
@@ -1061,17 +1027,9 @@ impl QueryScope<'_> {
         };
         Some(finalize(message, edns))
     }
-
-    /// RFC 8482 lists only three ways to avoid answering ANY in full, and refusal is not one of
-    /// them; otherwise the standard algorithm applies. A querier with DO gets the conventional
-    /// answer instead: a signed zone needs RRSIGs, and a synthesized record has none to attach. The
-    /// conventional answer is the standard algorithm.
-    fn minimal_any(&self, f: &NativeFeatures) -> bool {
-        self.qtype == ApRt::ANY && !f.allow_any && !self.request.dnssec_ok()
-    }
 }
 
-struct Resolved<'r> {
+pub(super) struct Resolved<'r> {
     response: Message,
     /// A copy when the name was rewritten or client-hop EDNS was stripped.
     request: Cow<'r, Message>,
@@ -1079,6 +1037,18 @@ struct Resolved<'r> {
     safe_cname: Option<ApRecord>,
     /// The rule of a name server the resolution met, for the clients it applies to.
     nameserver: Option<FilterVerdict>,
+}
+
+#[cfg(unix)]
+impl<'r> Resolved<'r> {
+    pub(super) fn new(response: Message, request: &'r Message) -> Self {
+        Resolved {
+            response,
+            request: Cow::Borrowed(request),
+            safe_cname: None,
+            nameserver: None,
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -1136,38 +1106,33 @@ fn relayed_mac(query: &Message) -> Option<MacText> {
     Some(MacText::new(mac.try_into().ok()?))
 }
 
-fn read_cookie(request: &Message) -> Option<Vec<u8>> {
-    let opt = request.opt()?;
-    let edns = Edns::from_record(opt)?;
-    edns.options
-        .iter()
-        .find(|(c, _)| *c == OPT_COOKIE)
-        .map(|(_, b)| b.clone())
+/// Whether an option means something only between the client and this server.
+pub(crate) fn is_client_hop_option(code: u16) -> bool {
+    matches!(
+        code,
+        OPT_COOKIE
+            | OPT_NSID
+            | onetdns_proto::EDNS_TCP_KEEPALIVE
+            | onetdns_proto::EDNS_PADDING
+            | onetdns_proto::EDNS_CLIENT_MAC
+    )
 }
 
-/// Strips options that only mean something between the client and this server. Passed upstream,
-/// they would leak client information or split the response cache key for nothing.
-fn strip_client_hop_edns(request: &mut Message) {
+/// Strips the options `is_client_hop_option` names. Passed upstream, they would leak client
+/// information or split the response cache key for nothing.
+pub(crate) fn strip_client_hop_edns(request: &mut Message) {
     request
         .additionals
         .retain(|record| record.rtype != ApRt(250));
     for record in &mut request.additionals {
-        if record.rtype != ApRt::OPT {
+        if !Edns::options_in(record).any(|(code, _)| is_client_hop_option(code)) {
             continue;
         }
         let Some(mut edns) = Edns::from_record(record) else {
             continue;
         };
-        edns.options.retain(|(code, _)| {
-            !matches!(
-                *code,
-                OPT_COOKIE
-                    | OPT_NSID
-                    | onetdns_proto::EDNS_TCP_KEEPALIVE
-                    | onetdns_proto::EDNS_PADDING
-                    | onetdns_proto::EDNS_CLIENT_MAC
-            )
-        });
+        edns.options
+            .retain(|(code, _)| !is_client_hop_option(*code));
         *record = edns
             .try_to_record()
             .expect("A record with EDNS options removed cannot be larger than the original");
@@ -1210,10 +1175,50 @@ pub(crate) fn base_edns(request: &Message, buffer: EdnsBuffer) -> Edns {
     edns
 }
 
-fn cookie_edns(request: &Message, cookie: Vec<u8>, buffer: EdnsBuffer) -> Edns {
-    let mut edns = base_edns(request, buffer);
-    edns.options.push((OPT_COOKIE, cookie));
-    edns
+/// The OPT of the answer to `request`: what `negotiate_edns` settles, with the server cookie and
+/// name server ID it asks for. `Err` is the response to a request that gets no other.
+pub(crate) fn answer_edns(
+    f: &NativeFeatures,
+    request: &Message,
+    client: &ClientInfo,
+) -> Result<Option<Edns>, Message> {
+    let mut edns = negotiate_edns(request, f.edns_buffer)?;
+    let sent = |code| {
+        Edns::options_in(request.opt()?)
+            .find(|&(sent, _)| sent == code)
+            .map(|(_, data)| data)
+    };
+    if let Some(keeper) = &f.cookies.keeper {
+        let strict = f.cookies.strict && client.transport == Transport::Do53Udp;
+        match sent(OPT_COOKIE) {
+            Some(cookie) => {
+                let Some(check) = keeper.parse_and_validate(cookie, client.source_ip) else {
+                    return Err(finalize(error_resp(request, ResponseCode::FormErr), edns));
+                };
+                let cookie = keeper.response_cookie(&check.client, client.source_ip);
+                if let Some(edns) = &mut edns {
+                    edns.options.push((OPT_COOKIE, cookie));
+                }
+                if strict && !check.valid {
+                    return Err(finalize(error_resp(request, ResponseCode::BadCookie), edns));
+                }
+            }
+            None if strict => {
+                // BADCOOKIE would hand a client that sent no cookie nothing to send back. TC sends
+                // it to TCP, where its address is not forged.
+                let mut truncated = error_resp(request, ResponseCode::NoError);
+                truncated.header.truncated = true;
+                return Err(finalize(truncated, edns));
+            }
+            None => {}
+        }
+    }
+    if let (Some(edns), Some(nsid)) = (&mut edns, &f.nsid) {
+        if sent(OPT_NSID).is_some() {
+            edns.options.push((OPT_NSID, nsid.clone()));
+        }
+    }
+    Ok(edns)
 }
 
 /// This server must not claim validation it did not do.

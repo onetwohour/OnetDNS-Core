@@ -8,10 +8,11 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::Poller;
 use onetdns_core::upstream;
 use onetdns_core::workers::{self, Extra};
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType};
-use onetdns_recurse::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+use onetdns_recurse::reactor::{Completion, Reactor, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Recursor};
 
 /// Lowers the soft descriptor limit first, since the process reads it once: upstream sockets, and
@@ -57,6 +58,11 @@ fn every_place() -> Vec<upstream::Socket<UdpSocket>> {
 fn spawn_root() -> SocketAddr {
     let sock = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = sock.local_addr().unwrap();
+    serve_root(sock);
+    addr
+}
+
+fn serve_root(sock: UdpSocket) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
         while let Ok((n, from)) = sock.recv_from(&mut buf) {
@@ -65,7 +71,6 @@ fn spawn_root() -> SocketAddr {
             }
         }
     });
-    addr
 }
 
 /// A root that holds every query until an empty datagram reaches it, then answers the held ones and
@@ -100,7 +105,8 @@ fn spawn_holding_root() -> (SocketAddr, Arc<Mutex<HashSet<String>>>) {
 }
 
 /// The root's answer to `query`. It delegates `deleg.` to `ns.other.` without glue and `v6.` to
-/// `ns.v6.` at `::1` alone, points `alias.` at `target.`, and answers any other name itself.
+/// `ns.v6.` at `::1` alone, points `alias.` at `target.`, and answers any other name itself, with
+/// its own address for `ns.other.`.
 fn answer(query: &[u8]) -> Option<Vec<u8>> {
     let request = Message::parse(query).ok()?;
     let question = request.questions.first().cloned()?;
@@ -113,14 +119,13 @@ fn answer(query: &[u8]) -> Option<Vec<u8>> {
         ..Default::default()
     };
     let asked = question.name.to_ascii_lower();
-    let under = |zone: &str| asked == zone || asked.ends_with(&format!(".{zone}"));
-    if under("deleg") {
+    if asked == "deleg" {
         response.authorities.push(Record::new(
             Name::from_str("deleg.").unwrap(),
             3600,
             RData::Ns(Name::from_str("ns.other.").unwrap()),
         ));
-    } else if under("v6") {
+    } else if asked == "v6" {
         response.authorities.push(Record::new(
             Name::from_str("v6.").unwrap(),
             3600,
@@ -141,11 +146,13 @@ fn answer(query: &[u8]) -> Option<Vec<u8>> {
     } else {
         response.header.authoritative = true;
         if question.qtype == RecordType::A {
-            response.answers.push(Record::new(
-                question.name.clone(),
-                60,
-                RData::A(Ipv4Addr::new(192, 0, 2, 7)),
-            ));
+            let address = match asked.as_str() {
+                "ns.other" => Ipv4Addr::LOCALHOST,
+                _ => Ipv4Addr::new(192, 0, 2, 7),
+            };
+            response
+                .answers
+                .push(Record::new(question.name.clone(), 60, RData::A(address)));
         }
     }
     response.questions.push(question);
@@ -153,10 +160,12 @@ fn answer(query: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn recursor(root: SocketAddr) -> Recursor {
-    Recursor::new(vec![root], Duration::from_secs(2)).with_server_acl(
-        vec![],
-        vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
-    )
+    Recursor::new(vec![root], Duration::from_secs(2))
+        .with_port(root.port())
+        .with_server_acl(
+            vec![],
+            vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
+        )
 }
 
 #[test]
@@ -188,10 +197,11 @@ fn without_a_free_socket_a_resolution_fails_at_once_and_blames_no_server() {
 }
 
 #[test]
-fn a_lane_without_a_socket_to_start_with_fails_as_busy_at_the_next_tick() {
+fn a_lane_without_a_socket_to_start_with_fails_as_busy() {
     let _alone = alone();
     let recursor = recursor(spawn_root());
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let _held = every_place();
     let now = Instant::now();
     assert!(
@@ -208,58 +218,54 @@ fn a_lane_without_a_socket_to_start_with_fails_as_busy_at_the_next_tick() {
         ),
         "소켓이 없어 시작하지 못한 해석을 동기 경로로 넘겼습니다"
     );
-    assert_eq!(reactor.next_deadline_in(now), Some(Duration::ZERO));
     let mut out = Vec::new();
-    reactor.on_tick(&recursor, now, &mut out);
+    reactor.advance(&recursor, &[], now, &mut out);
     assert!(
         matches!(out.as_slice(), [Completion::Fail(1, RecurseError::Busy)]),
-        "소켓이 없어 시작하지 못한 해석을 다음 틱에 Busy 로 끝내지 않았습니다"
+        "소켓이 없어 시작하지 못한 해석을 Busy 로 끝내지 않았습니다"
     );
 }
 
 #[test]
-fn a_lane_without_a_socket_for_a_name_server_address_fails_as_busy() {
+fn a_lane_finds_a_name_server_address_without_a_second_socket() {
     let _alone = alone();
     let recursor = recursor(spawn_root());
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let name = Name::from_str("www.deleg.").unwrap();
     assert!(matches!(
         reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    // The resolution holds its socket; finding the address of `ns.other.` needs another.
+    // The resolution holds the last socket; `ns.other.` is asked for with it.
     let _held = every_place();
-    assert_eq!(
-        failure(&mut reactor, &recursor),
-        RecurseError::Busy,
-        "이름 서버 주소를 찾을 소켓이 없는 것을 다른 실패로 알렸습니다"
-    );
+    assert_eq!(answers(&poller, &mut reactor, &recursor), 1);
 }
 
 #[test]
-fn a_lane_without_a_socket_for_the_other_address_family_fails_as_busy() {
+fn a_lane_asks_the_other_address_family_without_a_second_socket() {
     let _alone = alone();
-    let recursor = recursor(spawn_root());
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let root = spawn_root();
+    serve_root(onetdns_core::udp::bind((Ipv6Addr::LOCALHOST, root.port())).unwrap());
+    let recursor = recursor(root);
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let name = Name::from_str("www.v6.").unwrap();
     assert!(matches!(
         reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    // The resolution holds an IPv4 socket; the only server of `v6.` needs an IPv6 one.
+    // The resolution holds the last socket, an IPv4 one; the only server of `v6.` needs IPv6.
     let _held = every_place();
-    assert_eq!(
-        failure(&mut reactor, &recursor),
-        RecurseError::Busy,
-        "다른 주소 계열의 소켓을 열지 못한 것을 다른 실패로 알렸습니다"
-    );
+    assert_eq!(answers(&poller, &mut reactor, &recursor), 1);
 }
 
 #[test]
 fn a_lane_follows_an_alias_without_a_second_socket() {
     let _alone = alone();
     let recursor = recursor(spawn_root());
-    let mut reactor = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
     let name = Name::from_str("alias.").unwrap();
     assert!(matches!(
         reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
@@ -267,11 +273,7 @@ fn a_lane_follows_an_alias_without_a_second_socket() {
     ));
     // The resolution holds the last socket; `target.` is asked with it.
     let _held = every_place();
-    match complete(&mut reactor, &recursor) {
-        Completion::Answer(_, message) => assert_eq!(message.answers.len(), 2),
-        Completion::Fail(_, error) => panic!("별칭을 따라가다 실패했습니다: {error}"),
-        Completion::Retry(_) => panic!("별칭을 따라가지 않고 동기 경로로 넘겼습니다"),
-    }
+    assert_eq!(answers(&poller, &mut reactor, &recursor), 2);
 }
 
 #[test]
@@ -326,33 +328,24 @@ fn wait_until(failure: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Runs the reactor until its first completion.
-fn complete(reactor: &mut Reactor, recursor: &Recursor) -> Completion {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let (mut fds, mut map) = (Vec::new(), Vec::new());
-        reactor.collect_pollfds(&mut fds, &mut map);
-        assert!(!fds.is_empty(), "해석이 끝나지 않은 채 멈췄습니다");
-        // SAFETY: `fds` holds `fds.len()` initialized entries for the whole call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+/// Runs the reactor until its query is answered, and counts the answer's records.
+fn answers(poller: &Poller, reactor: &mut Reactor, recursor: &Recursor) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut ready, mut out) = (Vec::new(), Vec::new());
+    loop {
         let now = Instant::now();
-        let mut out = Vec::new();
-        if ready > 0 {
-            reactor.pump(recursor, &fds, 0, &map, now, &mut out);
+        reactor.advance(recursor, &ready, now, &mut out);
+        match out.pop() {
+            Some(Completion::Answer(_, message)) => return message.answers.len(),
+            Some(Completion::Fail(_, error)) => panic!("해석이 실패했습니다: {error}"),
+            Some(Completion::Retry(_)) => panic!("해석을 동기 경로로 넘겼습니다"),
+            None => assert!(now < deadline, "해석이 시간 안에 끝나지 않았습니다"),
         }
-        reactor.on_tick(recursor, now, &mut out);
-        if let Some(completion) = out.into_iter().next() {
-            return completion;
-        }
-    }
-    panic!("해석이 시간 안에 끝나지 않았습니다");
-}
-
-/// The failure the reactor's first completion reports.
-fn failure(reactor: &mut Reactor, recursor: &Recursor) -> RecurseError {
-    match complete(reactor, recursor) {
-        Completion::Fail(_, error) => error,
-        Completion::Answer(..) => panic!("소켓이 없는데 답했습니다"),
-        Completion::Retry(_) => panic!("소켓이 없는데 동기 경로로 넘겼습니다"),
+        let wake = reactor
+            .next_wake()
+            .expect("해석이 끝나지 않은 채 멈췄습니다");
+        poller
+            .wait(&mut ready, Some(wake.saturating_duration_since(now)))
+            .unwrap();
     }
 }

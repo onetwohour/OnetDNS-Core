@@ -171,7 +171,7 @@ pub(crate) fn conform_authority_answer(
     if policy == CasePolicy::Exact
         && result
             .as_ref()
-            .is_ok_and(|response| !questions_case_exact(&request.questions, &response.questions))
+            .is_ok_and(|response| response.questions != request.questions)
     {
         result = Err(ForwardError::BadResponse);
     }
@@ -183,25 +183,6 @@ pub(crate) fn conform_authority_answer(
         }
     }
     result
-}
-
-/// Octet-for-octet comparison of question sections, the core of the 0x20 check.
-pub(crate) fn questions_case_exact(
-    sent: &[onetdns_proto::Question],
-    received: &[onetdns_proto::Question],
-) -> bool {
-    sent.len() == received.len()
-        && sent.iter().zip(received).all(|(left, right)| {
-            left.qtype == right.qtype
-                && left.qclass == right.qclass
-                && left.name.labels().len() == right.name.labels().len()
-                && left
-                    .name
-                    .labels()
-                    .iter()
-                    .zip(right.name.labels())
-                    .all(|(left, right)| left == right)
-        })
 }
 
 /// Exchanges directly, outside single-flight.

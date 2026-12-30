@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(unix)]
+use crate::testing::echo;
+use crate::testing::{query_wire, LOOPBACK};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode, Writer};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -79,16 +82,6 @@ fn test_cfg() -> ServerConfig {
     }
 }
 
-fn local(port: u16) -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], port))
-}
-
-fn query_bytes(id: u16, name: &str) -> Vec<u8> {
-    Message::query(id, Name::from_str(name).unwrap(), RecordType::A)
-        .try_encode()
-        .unwrap()
-}
-
 struct WaitsForTheClientInEndRound {
     client_got_response: Mutex<mpsc::Receiver<()>>,
     first_round: Mutex<Option<bool>>,
@@ -119,14 +112,14 @@ fn udp_worker_sends_the_responses_before_ending_the_round() {
         client_got_response: Mutex::new(client_got_response),
         first_round: Mutex::new(None),
     });
-    let server = Server::bind(local(0), handler.clone(), test_cfg()).unwrap();
-    let client = onetdns_core::udp::bind(local(0)).unwrap();
+    let server = Server::bind(LOOPBACK, handler.clone(), test_cfg()).unwrap();
+    let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     client
         .send_to(
-            &query_bytes(0x5151, "a.example.com"),
+            &query_wire(0x5151, "a.example.com"),
             server.udp_addr().unwrap(),
         )
         .unwrap();
@@ -146,15 +139,15 @@ fn udp_worker_sends_the_responses_before_ending_the_round() {
 
 #[test]
 fn udp_roundtrip() {
-    let server = Server::bind(local(0), EchoA::new(), test_cfg()).unwrap();
+    let server = Server::bind(LOOPBACK, EchoA::new(), test_cfg()).unwrap();
     let addr = server.udp_addr().unwrap();
 
-    let client = onetdns_core::udp::bind(local(0)).unwrap();
+    let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     client
-        .send_to(&query_bytes(0x4242, "a.example.com"), addr)
+        .send_to(&query_wire(0x4242, "a.example.com"), addr)
         .unwrap();
 
     let mut buf = [0u8; 4096];
@@ -178,10 +171,10 @@ fn udp_silently_drops_unsolicited_dns_responses() {
     let mut cfg = test_cfg();
     cfg.tcp = false;
     let handler = EchoA::new();
-    let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
+    let server = Server::bind(LOOPBACK, handler.clone(), cfg).unwrap();
     let addr = server.udp_addr().unwrap();
 
-    let client = onetdns_core::udp::bind(local(0)).unwrap();
+    let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     client
         .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
@@ -225,19 +218,19 @@ fn udp_worker_survives_panicking_request_and_serves_next_client() {
     let handler = Arc::new(PanicOnFirstRequest {
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
+    let server = Server::bind(LOOPBACK, handler.clone(), cfg).unwrap();
     let address = server.udp_addr().unwrap();
-    let faulting_client = onetdns_core::udp::bind(local(0)).unwrap();
+    let faulting_client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     faulting_client
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
-    let healthy_client = onetdns_core::udp::bind(local(0)).unwrap();
+    let healthy_client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     healthy_client
         .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
 
     faulting_client
-        .send_to(&query_bytes(1, "panic.example"), address)
+        .send_to(&query_wire(1, "panic.example"), address)
         .unwrap();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -251,7 +244,7 @@ fn udp_worker_survives_panicking_request_and_serves_next_client() {
     assert_eq!(handler.calls.load(Ordering::Acquire), 1);
     let started = std::time::Instant::now();
     healthy_client
-        .send_to(&query_bytes(2, "healthy.example"), address)
+        .send_to(&query_wire(2, "healthy.example"), address)
         .unwrap();
     let mut wire = [0u8; 512];
     let (length, _) = healthy_client.recv_from(&mut wire).unwrap();
@@ -292,30 +285,31 @@ impl Handler for SwitchingReactor {
         self.active.load(Ordering::SeqCst)
     }
 
-    fn reactor_has_capacity(&self) -> bool {
-        true
+    fn lane<'a>(&'a self, _poller: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(self)
     }
+}
 
-    fn reactor_submit(
-        &self,
+#[cfg(unix)]
+impl Lane for &SwitchingReactor {
+    fn submit(
+        &mut self,
         packet: &[u8],
         _ctx: &RequestCtx<'_>,
+        _received: Instant,
+        _now: Now,
         out: &mut Writer,
-        _now: Instant,
-    ) -> ReactorDisposition {
+    ) -> LaneDisposition {
         self.submitted.fetch_add(1, Ordering::SeqCst);
-        out.clear();
-        out.push_bytes(packet);
-        out.buf[2] |= 0x80;
-        ReactorDisposition::Respond
+        echo(packet, out)
     }
 }
 
 #[cfg(unix)]
 #[test]
 /// Reactor use changes when the config is replaced: reading it once at thread start would keep
-/// queries away from a reactor turned on later. A reactor loop that left the socket
-/// non-blocking would make the synchronous loop's receives spin.
+/// queries away from a reactor turned on later. A lane that left the socket non-blocking would make
+/// the synchronous loop's receives spin.
 fn udp_worker_follows_the_reactor_switch_at_runtime() {
     let handler = Arc::new(SwitchingReactor {
         active: std::sync::atomic::AtomicBool::new(false),
@@ -326,9 +320,9 @@ fn udp_worker_follows_the_reactor_switch_at_runtime() {
     let mut cfg = test_cfg();
     cfg.tcp = false;
     cfg.udp_reactor = true;
-    let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
+    let server = Server::bind(LOOPBACK, handler.clone(), cfg).unwrap();
     let addr = server.udp_addr().unwrap();
-    let client = onetdns_core::udp::bind(local(0)).unwrap();
+    let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
@@ -341,7 +335,7 @@ fn udp_worker_follows_the_reactor_switch_at_runtime() {
             assert!(Instant::now() < deadline, "{failure}");
             id = id.wrapping_add(1);
             client
-                .send_to(&query_bytes(id, "switch.example"), addr)
+                .send_to(&query_wire(id, "switch.example"), addr)
                 .unwrap();
             let _ = client.recv_from(&mut [0u8; 512]);
         }
@@ -384,14 +378,14 @@ fn udp_worker_follows_the_reactor_switch_at_runtime() {
 
 #[test]
 fn tcp_roundtrip() {
-    let server = Server::bind(local(0), EchoA::new(), test_cfg()).unwrap();
+    let server = Server::bind(LOOPBACK, EchoA::new(), test_cfg()).unwrap();
     let addr = server.tcp_addr().unwrap();
 
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let q = query_bytes(0x0007, "b.example.com");
+    let q = query_wire(0x0007, "b.example.com");
     stream.write_all(&(q.len() as u16).to_be_bytes()).unwrap();
     stream.write_all(&q).unwrap();
 
@@ -405,7 +399,7 @@ fn tcp_roundtrip() {
     assert_eq!(resp.header.id, 0x0007);
     assert_eq!(resp.answers.len(), 1);
 
-    let q2 = query_bytes(0x0008, "c.example.com");
+    let q2 = query_wire(0x0008, "c.example.com");
     stream.write_all(&(q2.len() as u16).to_be_bytes()).unwrap();
     stream.write_all(&q2).unwrap();
     stream.read_exact(&mut lenb).unwrap();
@@ -425,12 +419,12 @@ fn tcp_wire_response_bypasses_message_parser_and_handler() {
     let handler = Arc::new(TcpWireOnly {
         slow_calls: AtomicUsize::new(0),
     });
-    let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
+    let server = Server::bind(LOOPBACK, handler.clone(), cfg).unwrap();
     let mut stream = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let query = query_bytes(0x2929, "wire.example");
+    let query = query_wire(0x2929, "wire.example");
     stream
         .write_all(&(query.len() as u16).to_be_bytes())
         .unwrap();
@@ -452,7 +446,7 @@ fn tcp_closes_on_unsolicited_dns_response_without_calling_handler() {
     let mut cfg = test_cfg();
     cfg.udp = false;
     let handler = EchoA::new();
-    let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
+    let server = Server::bind(LOOPBACK, handler.clone(), cfg).unwrap();
 
     let mut stream = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
     stream
@@ -480,7 +474,7 @@ fn every_open_connection_is_answered_while_the_others_stay_open() {
     let mut cfg = test_cfg();
     cfg.udp = false;
     cfg.tcp_acceptors = 1;
-    let server = Server::bind(local(0), EchoA::new(), cfg).unwrap();
+    let server = Server::bind(LOOPBACK, EchoA::new(), cfg).unwrap();
     let address = server.tcp_addr().unwrap();
 
     let mut clients: Vec<_> = (0..64u16)
@@ -489,7 +483,7 @@ fn every_open_connection_is_answered_while_the_others_stay_open() {
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let query = query_bytes(id, "open.example");
+            let query = query_wire(id, "open.example");
             client
                 .write_all(&(query.len() as u16).to_be_bytes())
                 .unwrap();
@@ -530,10 +524,10 @@ impl Handler for LargeResponder {
 
 #[test]
 fn udp_truncation_retries_over_tcp_with_complete_answer() {
-    let server = Server::bind(local(0), Arc::new(LargeResponder), test_cfg()).unwrap();
-    let query = query_bytes(0x5151, "large.example.com");
+    let server = Server::bind(LOOPBACK, Arc::new(LargeResponder), test_cfg()).unwrap();
+    let query = query_wire(0x5151, "large.example.com");
 
-    let udp = onetdns_core::udp::bind(local(0)).unwrap();
+    let udp = onetdns_core::udp::bind(LOOPBACK).unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     udp.send_to(&query, server.udp_addr().unwrap()).unwrap();
     let mut udp_buf = [0u8; 512];
@@ -585,14 +579,14 @@ impl Handler for TripleResponder {
 
 #[test]
 fn tcp_multi_message_response() {
-    let server = Server::bind(local(0), Arc::new(TripleResponder), test_cfg()).unwrap();
+    let server = Server::bind(LOOPBACK, Arc::new(TripleResponder), test_cfg()).unwrap();
     let addr = server.tcp_addr().unwrap();
 
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let q = query_bytes(0x00AA, "xfer.example.com");
+    let q = query_wire(0x00AA, "xfer.example.com");
     stream.write_all(&(q.len() as u16).to_be_bytes()).unwrap();
     stream.write_all(&q).unwrap();
 
@@ -613,13 +607,13 @@ fn tcp_multi_message_response() {
 #[test]
 fn concurrent_load() {
     let handler = EchoA::new();
-    let server = Server::bind(local(0), handler.clone(), test_cfg()).unwrap();
+    let server = Server::bind(LOOPBACK, handler.clone(), test_cfg()).unwrap();
     let addr = server.udp_addr().unwrap();
 
     let mut joins = vec![];
     for t in 0..8u16 {
         joins.push(std::thread::spawn(move || {
-            let client = onetdns_core::udp::bind(local(0)).unwrap();
+            let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -627,7 +621,7 @@ fn concurrent_load() {
             for i in 0..8u16 {
                 let id = t * 100 + i;
                 client
-                    .send_to(&query_bytes(id, "load.example.com"), addr)
+                    .send_to(&query_wire(id, "load.example.com"), addr)
                     .unwrap();
                 let mut buf = [0u8; 4096];
                 if let Ok((n, _)) = client.recv_from(&mut buf) {
@@ -654,7 +648,7 @@ fn concurrent_load() {
 fn drop_stops_workers_and_releases_listener_ports() {
     let mut udp_cfg = test_cfg();
     udp_cfg.tcp = false;
-    let udp_server = Server::bind(local(0), EchoA::new(), udp_cfg).unwrap();
+    let udp_server = Server::bind(LOOPBACK, EchoA::new(), udp_cfg).unwrap();
     let udp_addr = udp_server.udp_addr().unwrap();
     drop(udp_server);
     let rebound_udp = onetdns_core::udp::bind(udp_addr).expect("UDP port released on drop");
@@ -662,7 +656,7 @@ fn drop_stops_workers_and_releases_listener_ports() {
 
     let mut tcp_cfg = test_cfg();
     tcp_cfg.udp = false;
-    let tcp_server = Server::bind(local(0), EchoA::new(), tcp_cfg).unwrap();
+    let tcp_server = Server::bind(LOOPBACK, EchoA::new(), tcp_cfg).unwrap();
     let tcp_addr = tcp_server.tcp_addr().unwrap();
     drop(tcp_server);
     let rebound_tcp = std::net::TcpListener::bind(tcp_addr).expect("TCP port released on drop");
@@ -670,7 +664,7 @@ fn drop_stops_workers_and_releases_listener_ports() {
 }
 
 fn ask(stream: &mut TcpStream, id: u16) -> Option<u16> {
-    let q = query_bytes(id, "drain.example.com");
+    let q = query_wire(id, "drain.example.com");
     stream.write_all(&(q.len() as u16).to_be_bytes()).ok()?;
     stream.write_all(&q).ok()?;
     let mut lenb = [0u8; 2];
@@ -687,7 +681,7 @@ fn stopping_wakes_an_idle_acceptor_at_once() {
     let mut cfg = test_cfg();
     cfg.udp = false;
     cfg.poll_interval = poll;
-    let mut server = Server::bind(local(0), EchoA::new(), cfg).unwrap();
+    let mut server = Server::bind(LOOPBACK, EchoA::new(), cfg).unwrap();
     let mut stream = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -709,7 +703,7 @@ fn stopping_wakes_an_idle_acceptor_at_once() {
 fn stopping_answers_open_connections_then_closes_them_when_idle() {
     let mut cfg = test_cfg();
     cfg.udp = false;
-    let server = Server::bind(local(0), EchoA::new(), cfg).unwrap();
+    let server = Server::bind(LOOPBACK, EchoA::new(), cfg).unwrap();
     let mut stream = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -764,7 +758,7 @@ fn a_signal_alone_ends_the_udp_workers() {
     let mut cfg = test_cfg();
     cfg.tcp = false;
     cfg.udp_workers = 4;
-    let mut server = Server::bind(local(0), EchoA::new(), cfg).unwrap();
+    let mut server = Server::bind(LOOPBACK, EchoA::new(), cfg).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let wait = |done: &dyn Fn() -> bool, failure: &str| {
         while !done() {
@@ -776,13 +770,13 @@ fn a_signal_alone_ends_the_udp_workers() {
         &|| udp_readers(&server.workers.queues) == 4,
         "UDP 워커가 모두 읽기 시작하지 않았습니다",
     );
-    let client = onetdns_core::udp::bind(local(0)).unwrap();
+    let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     client
         .send_to(
-            &query_bytes(1, "wake.example.com"),
+            &query_wire(1, "wake.example.com"),
             server.udp_addr().unwrap(),
         )
         .unwrap();

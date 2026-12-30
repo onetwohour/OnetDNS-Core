@@ -1,13 +1,13 @@
 //! What a slot's ended session leads to: a root answers, follows an alias, fails, or goes to the
 //! sync path, and a child hands its result to its parent.
 
-use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-use onetdns_proto::{Message, Name, RData, RecordType, ResponseCode};
+use onetdns_proto::{Message, Name, RecordType, ResponseCode};
 
-use super::session::{Session, SessionEnd};
+use super::session::{Session, SessionEnd, Start};
 use super::{AwaitingKeys, Completion, Parked, QueryBudget, Reactor, RootCtx, Slot, SlotKind};
+use crate::alias::alias_hop;
 use crate::response::{sanitize_terminal_response, Terminal};
 use crate::validate::{bogus_servfail, SecurityStatus};
 use crate::Recursor;
@@ -20,7 +20,7 @@ pub(super) enum Settled {
     NeedsSync,
 }
 
-impl Reactor {
+impl Reactor<'_> {
     pub(super) fn settle(
         &mut self,
         r: &Recursor,
@@ -29,42 +29,26 @@ impl Reactor {
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
-        let Some(mut slot) = self.slots[idx].take() else {
+        let Some(slot) = self.slots[idx].as_mut() else {
             return;
         };
-        match end {
+        slot.session.close();
+        let outcome = match end {
             SessionEnd::NeedAddrs { missing, pending } => {
-                let first = missing.first().cloned().zip(r.ns_address_types().next());
-                let Some((name, rtype)) = first.filter(|_| slot.parked.is_none()) else {
-                    self.finish(
-                        r,
-                        idx,
-                        slot,
-                        Settled::Failed(crate::RecurseError::NoReachableNs),
-                        now,
-                        out,
-                    );
-                    return;
-                };
                 slot.parked = Some(Parked {
                     pending,
-                    missing,
-                    next_missing: 1,
-                    asking: rtype,
+                    missing: missing.into_iter(),
+                    asking: None,
                     addrs: vec![],
                     addr_ttl: None,
                 });
-                self.slots[idx] = Some(slot);
-                self.spawn_child(r, idx, name, rtype, now, out);
+                return self.find_addresses(r, idx, now, out);
             }
-            SessionEnd::Done(final_msg) => {
-                self.finish(r, idx, slot, Settled::Answer(final_msg), now, out)
-            }
-            SessionEnd::Failed(error) => {
-                self.finish(r, idx, slot, Settled::Failed(error), now, out)
-            }
-            SessionEnd::NeedsSync => self.finish(r, idx, slot, Settled::NeedsSync, now, out),
-        }
+            SessionEnd::Done(answer) => Settled::Answer(answer),
+            SessionEnd::Failed(error) => Settled::Failed(error),
+            SessionEnd::NeedsSync => Settled::NeedsSync,
+        };
+        self.finish(r, idx, outcome, now, out);
     }
 
     /// A root may chase an alias; a child wakes its parent. Either way the singleflight entry and
@@ -73,11 +57,13 @@ impl Reactor {
         &mut self,
         r: &Recursor,
         idx: usize,
-        slot: Slot,
         outcome: Settled,
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
+        let Some(slot) = self.slots[idx].take() else {
+            return;
+        };
         self.free.push(idx);
         match slot.kind {
             SlotKind::Root(root) => {
@@ -110,37 +96,25 @@ impl Reactor {
                 }
             }
             SlotKind::NsAddr { parent } => {
-                if matches!(outcome, Settled::NeedsSync) {
-                    if let Some(pslot) = self.slots[parent].take() {
-                        self.finish(r, parent, pslot, Settled::NeedsSync, now, out);
+                let Session { qname, qtype, .. } = &slot.session;
+                let parked = self.slots[parent]
+                    .as_mut()
+                    .and_then(|slot| slot.parked.as_mut());
+                match outcome {
+                    // The sync path follows an alias.
+                    Settled::Answer(answer) if alias_hop(&answer, qname, *qtype).is_some() => {
+                        return self.finish(r, parent, Settled::NeedsSync, now, out);
                     }
-                    return;
+                    Settled::Answer(answer) => {
+                        if let Some(parked) = parked {
+                            parked.add_addresses(r, qname, &answer);
+                        }
+                    }
+                    // The name has no address to give; the next one may.
+                    Settled::Failed(error) if !error.is_shortage() => {}
+                    outcome => return self.finish(r, parent, outcome, now, out),
                 }
-                let (addrs, addr_ttl) = match outcome {
-                    Settled::Answer(m) => {
-                        let mut ttl = None;
-                        let addrs = m
-                            .answers
-                            .iter()
-                            .filter_map(|rec| {
-                                let ip = match &rec.rdata {
-                                    RData::A(ip) => IpAddr::V4(*ip),
-                                    RData::Aaaa(ip) => IpAddr::V6(*ip),
-                                    _ => return None,
-                                };
-
-                                if !r.server_eligible(ip) {
-                                    return None;
-                                }
-                                ttl = crate::ttl::min_optional_ttl(ttl, Some(rec.ttl));
-                                Some(SocketAddr::new(ip, r.port))
-                            })
-                            .collect::<Vec<_>>();
-                        (addrs, ttl)
-                    }
-                    _ => (vec![], None),
-                };
-                self.resume_parent(r, parent, addrs, addr_ttl, now, out);
+                self.find_addresses(r, parent, now, out);
             }
         }
     }
@@ -158,7 +132,7 @@ impl Reactor {
         out: &mut Vec<Completion>,
     ) {
         let qtype = session.qtype;
-        let Some(mut hop) = crate::alias::alias_hop(&msg, &session.qname, qtype) else {
+        let Some(mut hop) = alias_hop(&msg, &session.qname, qtype) else {
             let terminal = Terminal::of(&msg, &session.qname, qtype);
             self.complete_terminal(
                 r,
@@ -223,10 +197,7 @@ impl Reactor {
             self.deliver(r, root, msg, status, qtype, out);
             return;
         }
-        let budget = session.budget.clone();
-        // Closing this socket first lets the alias's target take its place.
-        drop(session);
-        self.restart_root(r, root, hop.target, budget, ns_budget, now, out);
+        self.restart_root(r, root, hop.target, session.budget, ns_budget, now, out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -256,20 +227,20 @@ impl Reactor {
                     let mut tried = tried;
                     tried.push(key);
                     let sf_key = root.sf_key.clone();
-                    let idx = self.insert(Slot {
+                    let awaiting = AwaitingKeys {
+                        msg,
+                        terminal,
+                        tried,
+                    };
+                    let idx = self.claim();
+                    self.slots[idx] = Some(Slot {
                         session,
                         kind: SlotKind::Root(root),
                         parked: None,
-                        awaiting: Some(Box::new(AwaitingKeys {
-                            msg,
-                            terminal,
-                            tried,
-                        })),
+                        awaiting: Some(Box::new(awaiting)),
                         ns_budget,
                     });
-                    if self.cfg.singleflight {
-                        self.inflight.insert(sf_key, idx);
-                    }
+                    self.inflight.insert(sf_key, idx);
                     match in_flight.and_then(|fetch| self.slots[fetch].as_mut()) {
                         Some(Slot {
                             kind: SlotKind::Dnskey { waiters, .. },
@@ -385,19 +356,21 @@ impl Reactor {
             self.fail_root(&root, &crate::RecurseError::NoResponse, out);
             return;
         }
-        match Session::start(r, qname, root.sf_key.1, budget, now) {
-            Ok(session) => {
+        let start = Start::Closest { validated: true };
+        match self.start_session(r, qname, root.sf_key.1, start, budget, now) {
+            Ok((idx, session)) => {
                 let sf_key = root.sf_key.clone();
-                let idx = self.insert(Slot {
-                    session,
-                    kind: SlotKind::Root(root),
-                    parked: None,
-                    awaiting: None,
-                    ns_budget,
-                });
-                if self.cfg.singleflight {
-                    self.inflight.insert(sf_key, idx);
-                }
+                self.fill(
+                    idx,
+                    Slot {
+                        session,
+                        kind: SlotKind::Root(root),
+                        parked: None,
+                        awaiting: None,
+                        ns_budget,
+                    },
+                );
+                self.inflight.insert(sf_key, idx);
                 self.fetch_keys_ahead(r, idx, now);
             }
             Err(error) => self.fail_root(&root, &error, out),

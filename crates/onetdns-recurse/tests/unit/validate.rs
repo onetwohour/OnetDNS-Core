@@ -724,7 +724,8 @@ fn spawn_signed_hierarchy(
 #[cfg(unix)]
 #[test]
 fn any_keeps_its_first_rrset_on_both_paths() {
-    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+    use crate::reactor::{Completion, Reactor, SubmitOutcome};
+    use onetdns_core::poll::Poller;
 
     let (root_server, anchor) = spawn_signed_hierarchy(5435, "127.0.0.46", "127.0.0.47", false);
     let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
@@ -755,7 +756,8 @@ fn any_keeps_its_first_rrset_on_both_paths() {
         );
     };
 
-    let mut lane = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut lane = Reactor::new(&poller);
     assert!(matches!(
         lane.submit(
             &rec,
@@ -767,7 +769,7 @@ fn any_keeps_its_first_rrset_on_both_paths() {
         ),
         SubmitOutcome::Accepted
     ));
-    let Some(Completion::Answer(_, msg)) = crate::testing::drive_lane(&mut lane, &rec) else {
+    let Some(Completion::Answer(_, msg)) = lane.run(&rec).pop() else {
         panic!("레인이 ANY 답을 완결하지 못했습니다");
     };
     check("레인", &msg);
@@ -779,7 +781,8 @@ fn any_keeps_its_first_rrset_on_both_paths() {
 #[cfg(unix)]
 #[test]
 fn reactor_lane_validates_dnssec_without_blocking_fetch() {
-    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+    use crate::reactor::{Completion, Reactor, SubmitOutcome};
+    use onetdns_core::poll::Poller;
 
     let (root_server, anchor) = spawn_signed_hierarchy(5410, "127.0.0.40", "127.0.0.41", false);
     let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
@@ -788,12 +791,13 @@ fn reactor_lane_validates_dnssec_without_blocking_fetch() {
         .with_trust_anchors(vec![anchor]);
     let qname = Name::from_str("host.test").unwrap();
 
-    let mut cold = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut cold = Reactor::new(&poller);
     assert!(matches!(
         cold.submit(&rec, qname.clone(), RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    let Some(Completion::Answer(token, msg)) = crate::testing::drive_lane(&mut cold, &rec) else {
+    let Some(Completion::Answer(token, msg)) = cold.run(&rec).pop() else {
         panic!("레인이 DNSKEY를 스스로 모아 완결해야 한다");
     };
     assert_eq!(token, 1);
@@ -815,7 +819,8 @@ fn reactor_lane_validates_dnssec_without_blocking_fetch() {
 #[cfg(unix)]
 #[test]
 fn reactor_lane_servfails_forged_signature() {
-    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+    use crate::reactor::{Completion, Reactor, SubmitOutcome};
+    use onetdns_core::poll::Poller;
 
     let (root_server, anchor) = spawn_signed_hierarchy(5411, "127.0.0.42", "127.0.0.43", true);
     let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
@@ -831,13 +836,14 @@ fn reactor_lane_servfails_forged_signature() {
         "동기 경로: 위조 서명은 SERVFAIL"
     );
 
-    let mut warm = Reactor::new(ReactorConfig::default());
+    let poller = Poller::new().unwrap();
+    let mut warm = Reactor::new(&poller);
     assert!(matches!(
         warm.submit(&rec, qname, RecordType::A, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
 
-    match crate::testing::drive_lane(&mut warm, &rec) {
+    match warm.run(&rec).pop() {
         Some(Completion::Answer(_, msg)) => {
             assert_eq!(
                 msg.header.rcode,

@@ -796,7 +796,7 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
     );
 
     let parsed = response_cache
-        .lane_response(&request)
+        .lane_answer(&request)
         .expect("UDP 이외 경로는 공유 wire를 필요할 때 파싱합니다");
     assert_eq!(parsed.answers.len(), 1);
     assert_eq!(

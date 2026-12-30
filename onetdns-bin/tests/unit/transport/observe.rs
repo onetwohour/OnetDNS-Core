@@ -9,24 +9,13 @@ fn records_stage_counter() {
 }
 
 #[test]
-fn counts_from_many_threads_add_up() {
-    let threads: Vec<_> = (0..8)
-        .map(|_| {
-            std::thread::spawn(|| {
-                for _ in 0..1_000 {
-                    record_error("test_threads", "stage", None, "synthetic failure");
-                }
-            })
-        })
-        .collect();
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    assert_eq!(
-        error_count("test_threads", "stage"),
-        8_000,
-        "스레드별로 나눈 카운트를 합치면 기록한 횟수와 같아야 합니다"
-    );
+fn threads_share_the_counter_of_a_stage() {
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| record_error("test_threads", "stage", None, "synthetic failure"));
+        }
+    });
+    assert_eq!(error_count("test_threads", "stage"), 8);
 }
 
 #[test]

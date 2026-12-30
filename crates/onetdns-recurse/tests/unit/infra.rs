@@ -335,6 +335,31 @@ fn round_trip_time_is_shared_across_zones() {
 }
 
 #[test]
+/// A client could spend the query's time on a slow server of its own, then lead the query to any
+/// other server.
+fn a_server_asked_too_late_to_answer_is_not_at_fault() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let server = silent.local_addr().unwrap();
+    let zone = Name::root();
+    let query = make_query(&Name::from_str("example").unwrap(), RecordType::A, false);
+    for (given, blamed) in [(50, false), (500, true)] {
+        let recursor = Recursor::new(vec![], Duration::from_millis(500)).with_test_loopback();
+        for _ in 0..3 {
+            let deadline = Instant::now() + Duration::from_millis(given);
+            assert_eq!(
+                recursor.query_any(&[server], &query, &zone, deadline).err(),
+                Some(RecurseError::NoResponse)
+            );
+        }
+        assert_eq!(
+            recursor.order_by_infra(&[server], &zone).is_empty(),
+            blamed,
+            "서버에 준 시간 {given} ms"
+        );
+    }
+}
+
+#[test]
 fn infra_failure_is_scoped_to_zone() {
     let recursor = Recursor::new(vec![], Duration::from_millis(100));
     let server: SocketAddr = "8.8.8.8:53".parse().unwrap();

@@ -223,6 +223,23 @@ impl Recursor {
         });
     }
 
+    /// No answer came in `waited`. A server given less than its patience, since the query ran out
+    /// of time, is not held at fault: whoever spent that time on slow servers first could take any
+    /// server down.
+    pub(crate) fn infra_timeout(
+        &self,
+        ip: IpAddr,
+        zone: &Name,
+        waited: Duration,
+        per_server: Duration,
+    ) {
+        if waited < self.server_patience(ip).min(per_server) {
+            self.record_rtt_at_least(ip, waited);
+        } else {
+            self.infra_fail(ip, zone);
+        }
+    }
+
     /// Creates the record first when there is none.
     fn edit_infra(&self, ip: IpAddr, zone: &Name, edit: impl FnOnce(&mut InfraStat)) {
         let mut key = [0; INFRA_KEY_MAX];

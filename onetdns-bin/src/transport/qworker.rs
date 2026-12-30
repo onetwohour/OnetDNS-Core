@@ -359,7 +359,7 @@ impl Resolve for NativeServer {
             ),
         };
         let mut reply = Reply { out, max_age: None };
-        self.respond(request, &ctx, &mut reply);
+        self.respond(request, &ctx, Instant::now(), &mut reply);
         reply.max_age
     }
 

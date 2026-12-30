@@ -22,6 +22,11 @@ impl CacheHandle {
         }
     }
 
+    pub(crate) fn remembers_failure(&self, request: &Message) -> bool {
+        let key = NormalizedRequestKey::from_request(request).unwrap();
+        self.cache.failure(key.as_slice(), request).is_some()
+    }
+
     pub(crate) fn install_local_wire_for_test(&self, request: &Message, wire: WireEntry) -> bool {
         let Some(key) = FlightKey::from_request(request) else {
             return false;
@@ -193,7 +198,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     );
     handle.lane_remember_failure(Some(before), &request);
     assert!(
-        handle.lane_failure(&request).is_none(),
+        !handle.remembers_failure(&request),
         "비우기 전에 시작한 실패가 기억됐습니다"
     );
 
@@ -234,7 +239,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
 
     handle.lane_remember_failure(Some(handle.epoch()), &request);
     assert!(
-        handle.lane_failure(&request).is_some(),
+        handle.remembers_failure(&request),
         "지금 세대로 시작한 실패는 기억돼야 합니다"
     );
 }
@@ -331,7 +336,7 @@ fn a_stored_answer_ends_the_run_of_failures() {
         handle.lane_remember_failure(Some(handle.epoch()), &request);
         handle.store(Some(handle.epoch()), &request, &mut answered(&request));
         assert!(
-            handle.lane_failure(&request).is_none(),
+            !handle.remembers_failure(&request),
             "답을 받고도 실패 기록을 남겼습니다 (positive={positive})"
         );
     }
@@ -392,7 +397,7 @@ fn an_answer_with_a_nameserver_rule_stays_off_the_paths_that_skip_the_response_p
         "규칙이 붙은 답은 wire 항목으로 승격되면 안 됩니다"
     );
     assert!(
-        handle.lane_response(&request).is_none(),
+        handle.lane_answer(&request).is_none(),
         "규칙이 붙은 답은 응답 정책을 거치지 않는 레인에 나가면 안 됩니다"
     );
     assert!(

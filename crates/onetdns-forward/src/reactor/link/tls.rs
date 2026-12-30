@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::Interest;
 use onetdns_http2::{H2Connection, H2Error, H2Response};
 use onetdns_tls::{RecordReader, TlsConnection, TlsSession, TrustStore, MAX_FRAGMENT};
 
@@ -173,13 +174,13 @@ impl TlsConn {
         kept_try_until(up.rtt, deadline)
     }
 
-    /// The thread's end of the line while it connects, then the socket: polled for room to write
+    /// The thread's end of the line while it connects, then the socket: watched for room to write
     /// while sealed records wait, and only then for what arrives.
-    pub(super) fn polled(&self) -> (RawFd, i16) {
+    pub(super) fn polled(&self) -> (RawFd, Interest) {
         match &self.state {
-            State::Connecting { hangup, .. } => (hangup.as_raw_fd(), libc::POLLIN),
-            State::Up(up) if up.out.is_empty() => (up.stream.as_raw_fd(), libc::POLLIN),
-            State::Up(up) => (up.stream.as_raw_fd(), libc::POLLOUT),
+            State::Connecting { hangup, .. } => (hangup.as_raw_fd(), Interest::Read),
+            State::Up(up) if up.out.is_empty() => (up.stream.as_raw_fd(), Interest::Read),
+            State::Up(up) => (up.stream.as_raw_fd(), Interest::Write),
         }
     }
 
@@ -399,7 +400,7 @@ impl Up {
         Ok(())
     }
 
-    /// Writes what the socket takes now; the rest waits for the poll to find room.
+    /// Writes what the socket takes now; the rest waits until the poller finds room.
     fn flush(&mut self) -> Result<(), ForwardError> {
         let mut written = 0;
         let flushed = loop {
@@ -419,7 +420,7 @@ impl Up {
     }
 
     /// Reads what arrived and opens its records. Reads at most `READS_PER_PUMP` times, so a server
-    /// that floods the connection cannot keep the thread from the other sockets; the poll reports
+    /// that floods the connection cannot keep the thread from the other sockets; the poller reports
     /// the socket again while more waits.
     fn read(
         &mut self,
