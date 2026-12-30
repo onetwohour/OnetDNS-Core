@@ -1,24 +1,19 @@
 use super::*;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::BuildHasher;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use onetdns_proto::{Name, RData, Record, RecordType};
-use onetdns_quic::params::TransportParams;
-use onetdns_quic::Connection;
-use onetdns_tls::ServerResumption;
-use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig};
+use onetdns_core::test_sockets::free_addr;
+use onetdns_proto::RData;
 
-use crate::quicdrive::random_cid;
+use crate::testing::quic::{quic_upstream, Act, Arrival, QuicUpstream};
+use crate::testing::tls::{dot_upstream, Script};
+use crate::testing::{answer_for, query};
 
 const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
-
-fn query(name: &str) -> Message {
-    Message::query(0x4242, Name::from_str(name).unwrap(), RecordType::A)
-}
 
 fn status(key: Key) -> Option<Status> {
     memory_of(key.0.ip()).status.peek(&ByServer(key)).copied()
@@ -76,146 +71,14 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// Named for no address the client knows, so a handshake that completes proves nothing was
-/// checked.
-fn server_config(alpn: &[u8], resumption: Option<ServerResumption>) -> Arc<ServerConfig> {
-    let ck = rcgen::generate_simple_self_signed(vec!["unrelated.test".to_string()]).unwrap();
-    let (sign_scheme, sign) = signer_from_pkcs8_der(&ck.key_pair.serialize_der()).unwrap();
-    Arc::new(ServerConfig {
-        cert_chain: vec![ck.cert.der().to_vec()],
-        sign_scheme,
-        sign,
-        alpn: vec![alpn.to_vec()],
-        client_ca: None,
-        resumption,
-        key_exchange: Default::default(),
-    })
+/// Its certificate names no address the client knows, so a handshake that completes proves
+/// nothing was checked.
+fn doq_server(act: impl FnMut(&Message, &Arrival) -> Act + Send + 'static) -> QuicUpstream {
+    quic_upstream(b"doq", "unrelated.test", act)
 }
 
-fn answer(query: &[u8]) -> Vec<u8> {
-    let request = Message::parse(query).unwrap();
-    let mut response = Message::default();
-    response.header.id = request.header.id;
-    response.header.response = true;
-    response.questions = request.questions.clone();
-    if let Some(question) = request.questions.first() {
-        response
-            .answers
-            .push(Record::new(question.name.clone(), 60, RData::A(ANSWER)));
-    }
-    response.try_encode().unwrap()
-}
-
-/// Counts connections.
-fn dot_server() -> (SocketAddr, Arc<AtomicUsize>) {
-    let cfg = server_config(b"dot", None);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let counted = accepts.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            counted.fetch_add(1, Ordering::SeqCst);
-            let cfg = cfg.clone();
-            thread::spawn(move || {
-                let Ok(mut tls) = server_handshake(&mut stream, cfg) else {
-                    return;
-                };
-                let mut buf = Vec::new();
-                loop {
-                    let framed_len = |buf: &[u8]| {
-                        (buf.len() >= 2)
-                            .then(|| 2 + usize::from(u16::from_be_bytes([buf[0], buf[1]])))
-                    };
-                    while framed_len(&buf).is_none_or(|len| buf.len() < len) {
-                        match tls.read_app(&mut stream) {
-                            Ok(chunk) if !chunk.is_empty() => buf.extend_from_slice(&chunk),
-                            _ => return,
-                        }
-                    }
-                    let len = framed_len(&buf).unwrap();
-                    let out = answer(&buf[2..len]);
-                    buf.drain(..len);
-                    let mut framed = (out.len() as u16).to_be_bytes().to_vec();
-                    framed.extend_from_slice(&out);
-                    if tls.write_app(&mut stream, &framed).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    (addr, accepts)
-}
-
-fn doq_server() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    doq_server_answering(usize::MAX)
-}
-
-/// Issues tickets and accepts early data, and answers `per_connection` queries on each
-/// connection. Counts peers, and the queries that came in accepted early data.
-fn doq_server_answering(per_connection: usize) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let mut resumption = ServerResumption::secure_default();
-    resumption.max_early_data = 0xffff_ffff;
-    let cfg = server_config(b"doq", Some(resumption));
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    let peers = Arc::new(AtomicUsize::new(0));
-    let early = Arc::new(AtomicUsize::new(0));
-    let (counted, counted_early) = (peers.clone(), early.clone());
-    thread::spawn(move || {
-        let mut conns: HashMap<SocketAddr, (Connection, usize)> = HashMap::new();
-        let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
-        loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf) else {
-                continue;
-            };
-            let (conn, answered) = conns.entry(peer).or_insert_with(|| {
-                counted.fetch_add(1, Ordering::SeqCst);
-                let conn = Connection::new_server(
-                    cfg.clone(),
-                    random_cid(),
-                    TransportParams::server_defaults(),
-                );
-                (conn, 0)
-            });
-            if conn.recv_datagram(&mut buf[..n]).is_err() {
-                conns.remove(&peer);
-                continue;
-            }
-            while let Some((stream, query)) = conn.next_stream_request() {
-                if conn.early_data_accepted() {
-                    counted_early.fetch_add(1, Ordering::SeqCst);
-                }
-                if *answered < per_connection {
-                    *answered += 1;
-                    let _ = conn.send_dns_message(stream, &answer(&query));
-                }
-            }
-            let mut datagram = Vec::new();
-            while conn.next_datagram(&mut datagram) {
-                let _ = sock.send_to(&datagram, peer);
-            }
-        }
-    });
-    (addr, peers, early)
-}
-
-fn closed_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn closed_udp_port() -> u16 {
-    onetdns_core::udp::bind(([127, 0, 0, 1], 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+fn answer(query: &Message, _: &Arrival) -> Act {
+    Act::Answer(answer_for(query, ANSWER))
 }
 
 #[test]
@@ -312,8 +175,9 @@ fn a_short_timeout_drops_a_success_but_not_a_failure_or_a_probe() {
 
 #[test]
 fn a_server_offering_only_dot_is_asked_over_it_after_one_probe() {
-    let (endpoint, accepts) = dot_server();
-    let doq_port = closed_udp_port();
+    let upstream = dot_upstream(ANSWER, Script::Each);
+    let endpoint = upstream.addr;
+    let doq_port = free_addr().port();
     let encryption = OpportunisticEncryption::with_ports(endpoint.port(), doq_port);
     let server = endpoint.ip();
     assert_eq!(encryption.route(server), None);
@@ -341,7 +205,7 @@ fn a_server_offering_only_dot_is_asked_over_it_after_one_probe() {
         "DoT로 온 답이 기다리던 스레드를 깨우지 않았습니다"
     );
     assert_eq!(
-        accepts.load(Ordering::SeqCst),
+        upstream.accepts.load(Ordering::Relaxed),
         1,
         "the query reuses the probe's connection"
     );
@@ -349,8 +213,9 @@ fn a_server_offering_only_dot_is_asked_over_it_after_one_probe() {
 
 #[test]
 fn a_server_offering_doq_is_asked_over_it_before_dot_is_tried() {
-    let (endpoint, peers, _) = doq_server();
-    let dot_port = closed_tcp_port();
+    let upstream = doq_server(answer);
+    let endpoint = upstream.addr;
+    let dot_port = free_addr().port();
     let encryption = OpportunisticEncryption::with_ports(dot_port, endpoint.port());
     let server = endpoint.ip();
 
@@ -367,15 +232,21 @@ fn a_server_offering_doq_is_asked_over_it_before_dot_is_tried() {
 
     let response = ask(route, "next.test").unwrap();
     assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
-    assert_eq!(peers.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.connections.load(Ordering::Relaxed), 1);
 }
 
 #[test]
 /// The probe's handshake leaves a ticket; once its connection is gone, the next query resumes
 /// and goes out as early data the server accepts.
 fn a_new_doq_connection_resumes_with_the_query_in_early_data() {
-    let (endpoint, peers, early) = doq_server();
-    let encryption = OpportunisticEncryption::with_ports(closed_tcp_port(), endpoint.port());
+    let early = Arc::new(AtomicUsize::new(0));
+    let counted = early.clone();
+    let upstream = doq_server(move |query, arrival| {
+        counted.fetch_add(usize::from(arrival.early), Ordering::Relaxed);
+        answer(query, arrival)
+    });
+    let endpoint = upstream.addr;
+    let encryption = OpportunisticEncryption::with_ports(free_addr().port(), endpoint.port());
     let server = endpoint.ip();
     encryption.probe(server, &query("probe.test"));
     assert!(wait_until(Duration::from_secs(5), || encryption
@@ -391,8 +262,27 @@ fn a_new_doq_connection_resumes_with_the_query_in_early_data() {
 
     let response = ask(route, "resumed.test").unwrap();
     assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
-    assert_eq!(peers.load(Ordering::SeqCst), 2);
-    assert_eq!(early.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.connections.load(Ordering::Relaxed), 2);
+    assert_eq!(early.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_doq_connection_is_kept_before_its_answer_is_recorded() {
+    let upstream = doq_server(answer);
+    let endpoint = upstream.addr;
+    let kept = (
+        crate::connect::outgoing_bind(endpoint),
+        endpoint,
+        Encryption::Doq,
+    );
+    let unrecorded = memory_of(endpoint.ip());
+    let asking = thread::spawn(move || ask_doq(endpoint, "kept.test"));
+    assert!(
+        wait_until(Duration::from_secs(5), || pool().take(&kept).is_some()),
+        "답했다는 기록을 보고 온 질의가 연결을 새로 엽니다"
+    );
+    drop(unrecorded);
+    asking.join().unwrap().unwrap();
 }
 
 #[test]
@@ -453,13 +343,14 @@ fn statuses_and_tickets_take_their_parts() {
 
 #[test]
 fn an_answered_doq_exchange_keeps_its_connection_for_the_next() {
-    let (endpoint, peers, _) = doq_server();
+    let upstream = doq_server(answer);
+    let endpoint = upstream.addr;
     for name in ["doq-here.test", "doq-kept.test"] {
         let response = ask_doq(endpoint, name).expect("DoQ로 답을 받아야 합니다");
         assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
     }
     assert_eq!(
-        peers.load(Ordering::SeqCst),
+        upstream.connections.load(Ordering::Relaxed),
         1,
         "답을 받은 연결을 다음 질의에 쓰지 않았습니다"
     );
@@ -471,7 +362,15 @@ fn an_answered_doq_exchange_keeps_its_connection_for_the_next() {
 
 #[test]
 fn a_doq_exchange_leaves_a_silent_kept_connection_before_its_deadline() {
-    let (endpoint, peers, _) = doq_server_answering(1);
+    let mut answered = HashSet::new();
+    let upstream = doq_server(move |query, arrival| {
+        if answered.insert(arrival.connection) {
+            answer(query, arrival)
+        } else {
+            Act::Hold
+        }
+    });
+    let endpoint = upstream.addr;
     ask_doq(endpoint, "first.test").expect("첫 질의");
     let started = Instant::now();
     ask_doq(endpoint, "second.test").expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
@@ -479,7 +378,7 @@ fn a_doq_exchange_leaves_a_silent_kept_connection_before_its_deadline() {
         started.elapsed() < Duration::from_secs(2),
         "이어 둔 연결의 침묵 한도에 깨어나지 않고 질의 기한까지 기다렸습니다"
     );
-    assert_eq!(peers.load(Ordering::SeqCst), 2);
+    assert_eq!(upstream.connections.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -506,7 +405,7 @@ fn a_dropped_doq_query_records_nothing_and_an_outlasted_one_drops_the_route() {
         "버린 질의가 결과를 남겼습니다"
     );
 
-    OpportunisticEncryption::with_ports(closed_tcp_port(), endpoint.port()).outlasted(route);
+    OpportunisticEncryption::with_ports(free_addr().port(), endpoint.port()).outlasted(route);
     assert_eq!(status(key), None, "인내 시간을 넘긴 경로가 남았습니다");
 }
 
@@ -533,7 +432,7 @@ fn a_server_that_resets_is_not_probed_again_within_damping() {
             drop(stream);
         }
     });
-    let doq_port = closed_udp_port();
+    let doq_port = free_addr().port();
     let encryption = OpportunisticEncryption::with_ports(endpoint.port(), doq_port);
     let server = endpoint.ip();
     let dot = (endpoint, Encryption::Dot);

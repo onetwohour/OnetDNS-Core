@@ -1,6 +1,7 @@
 //! Forwarding to upstreams over plain and encrypted transports. Each transport has its own module
-//! (doh, dot, doq, doh3); forwarder picks upstreams and fails over, reactor does the same for many
-//! queries on one thread, and authority asks authoritative servers for the recursive resolver.
+//! (doh, dot, quic for DoQ and DoH3); forwarder picks upstreams and fails over, reactor does the
+//! same for many queries on one thread, and authority asks authoritative servers for the recursive
+//! resolver.
 //!
 //! Never pass an upstream's AD bit through: that would vouch to clients for DNSSEC authenticity
 //! this server did not check.
@@ -12,17 +13,16 @@ mod connect;
 mod deadline;
 mod dnscrypt;
 mod doh;
-mod doh3;
-mod doq;
 mod dot;
 mod forwarder;
 mod idle;
 pub mod odoh;
 pub mod ohttp;
 mod opportunistic;
-mod quicdrive;
+mod quic;
 #[cfg(unix)]
 pub mod reactor;
+mod reply;
 mod socks5;
 mod source;
 mod stats;

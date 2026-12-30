@@ -63,10 +63,6 @@ impl H3Client {
         self.control.send_setup(&mut self.conn)
     }
 
-    pub fn can_send_early(&self) -> bool {
-        self.conn.can_send_early()
-    }
-
     /// Sends the DNS message `query` as a POST to `path` on a new stream, with transaction ID 0 as
     /// RFC 8484 recommends: the stream pairs query and answer. GoingAway after the server's GOAWAY;
     /// RFC 9114 forbids new requests then. Returns the stream.
@@ -239,21 +235,9 @@ impl H3Client {
         }
     }
 
-    /// See [`Connection::next_datagram`].
-    pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
-        self.conn.next_datagram(out)
-    }
-
-    pub fn is_handshake_complete(&self) -> bool {
-        self.conn.is_handshake_complete()
-    }
-
-    pub fn can_send_app(&self) -> bool {
-        self.conn.can_send_app()
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.conn.is_closed()
+    /// Whether a request still waits for its response.
+    pub fn awaits_answer(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     /// An already closed connection keeps its first reason.
@@ -267,14 +251,6 @@ impl H3Client {
 
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
-    }
-
-    pub fn set_now(&mut self, now_ms: u64) {
-        self.conn.set_now(now_ms);
-    }
-
-    pub fn on_timeout(&mut self, now_ms: u64) {
-        self.conn.on_timeout(now_ms);
     }
 }
 

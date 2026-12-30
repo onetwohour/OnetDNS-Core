@@ -115,9 +115,6 @@ impl AuthorityExchange {
     /// Keeps the connection for the next query when `result` is an answer. An exchange dropped
     /// instead says nothing about the server, which may still have answered.
     pub fn close(mut self, poller: &Poller, result: &Result<Message, ForwardError>) {
-        if let Connection::Doq(exchange) = &self.connection {
-            exchange.settle(result);
-        }
         // A connection the poller would not let go of would wake it for whoever uses it next.
         let kept = result.is_ok() && {
             let (socket, _) = self.connection.watched();
@@ -125,7 +122,7 @@ impl AuthorityExchange {
         };
         match self.connection {
             Connection::Tcp(exchange) if kept => exchange.keep(),
-            Connection::Doq(exchange) if kept => exchange.keep(),
+            Connection::Doq(exchange) => exchange.close(result, kept),
             _ => {}
         }
     }

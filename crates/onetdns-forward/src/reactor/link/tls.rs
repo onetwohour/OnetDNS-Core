@@ -15,12 +15,13 @@ use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_http2::{H2Connection, H2Error, H2Response};
 use onetdns_tls::{RecordReader, TlsConnection, TlsSession, TrustStore, MAX_FRAGMENT};
 
-use super::{LinkServer, Protocol, Reply};
+use super::{LinkServer, Protocol};
 use crate::connect::{Connected, TlsKey};
 use crate::deadline::{deadline_after, kept_try_until};
 use crate::dot::{self, tls_io};
 use crate::forwarder::Forwarder;
-use crate::quicdrive::READS_PER_PUMP;
+use crate::quic::READS_PER_PUMP;
+use crate::reply::Reply;
 use crate::trust::{RevocationCheck, TlsCacheScope};
 use crate::upstream::Endpoint;
 use crate::{doh, ForwardError};

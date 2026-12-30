@@ -8,7 +8,6 @@
 //! policy that does is left to the blocking path. A TLS link is made on a thread of its own, which
 //! runs the check as the blocking path does.
 
-mod quic;
 mod tls;
 
 use std::collections::HashMap;
@@ -19,10 +18,11 @@ use onetdns_core::poll::{AsSocket, Interest, Poller, Watch};
 use onetdns_proto::Message;
 
 use super::{Ask, NotAsked};
+use crate::quic::{self, QuicConn};
+use crate::reply::Reply;
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
-use crate::{age_answer, note_upstream_connect_failure, validate_response, ForwardError, Lost};
-use quic::QuicConn;
+use crate::{note_upstream_connect_failure, ForwardError, Lost};
 use tls::TlsConn;
 
 /// Marks the tag of a link's socket. The rest of the tag is its index; an exchange's is its slot.
@@ -47,8 +47,13 @@ impl<'a> LinkServer<'a> {
         let (name, path, protocol) = match &upstream.transport {
             Transport::Dot { server_name } => (server_name, "", Protocol::Dot),
             Transport::Doh { server_name, path } => (server_name, path.as_str(), Protocol::Doh),
-            Transport::Doq { server_name } => (server_name, "", Protocol::Doq),
-            Transport::Doh3 { server_name, path } => (server_name, path.as_str(), Protocol::Doh3),
+            Transport::Doq { server_name } => {
+                (server_name, "", Protocol::Quic(quic::Protocol::Doq))
+            }
+            Transport::Doh3 { server_name, path } => {
+                let protocol = Protocol::Quic(quic::Protocol::Doh3);
+                (server_name, path.as_str(), protocol)
+            }
             _ => return None,
         };
         Some(LinkServer {
@@ -64,27 +69,16 @@ impl<'a> LinkServer<'a> {
 enum Protocol {
     Dot,
     Doh,
-    Doq,
-    Doh3,
+    Quic(quic::Protocol),
 }
 
 impl Protocol {
-    fn alpn(self) -> &'static [u8] {
-        match self {
-            Protocol::Dot => b"dot",
-            Protocol::Doh => b"h2",
-            Protocol::Doq => b"doq",
-            Protocol::Doh3 => b"h3",
-        }
-    }
-
     /// The transport as logs name it.
     fn label(self) -> &'static str {
         match self {
             Protocol::Dot => "dot",
             Protocol::Doh => "doh",
-            Protocol::Doq => "doq",
-            Protocol::Doh3 => "doh3",
+            Protocol::Quic(quic) => quic.label(),
         }
     }
 
@@ -92,8 +86,7 @@ impl Protocol {
         match self {
             Protocol::Dot => "DoT",
             Protocol::Doh => "DoH",
-            Protocol::Doq => "DoQ",
-            Protocol::Doh3 => "DoH3",
+            Protocol::Quic(quic) => quic.name(),
         }
     }
 
@@ -102,33 +95,6 @@ impl Protocol {
     fn answer_id(self) -> Option<u16> {
         (self != Protocol::Dot).then_some(0)
     }
-}
-
-/// What a server sent back for one query.
-enum Reply {
-    /// A DNS message, not yet checked against the query, and the seconds an HTTP cache held it;
-    /// 0 off HTTP.
-    Dns { message: Vec<u8>, age: u32 },
-    /// An HTTP status and no DNS message.
-    Status(u16),
-    /// The server reset the stream.
-    Reset,
-    /// This side had no room for the answer.
-    NoRoom,
-    /// The server left the query unprocessed, for another connection to take: it refused the
-    /// stream, or is going away.
-    Refused,
-}
-
-/// Why this side closes a link.
-#[derive(Clone, Copy)]
-enum Close {
-    /// No query needs it any more.
-    NoError,
-    /// The server broke the protocol.
-    Protocol,
-    /// A query could not be queued on it.
-    Internal,
 }
 
 /// Who a link talks to, and the policy its connection was made under.
@@ -161,7 +127,7 @@ impl Conn {
 
     fn polled(&self) -> (&dyn AsSocket, Interest) {
         match self {
-            Conn::Quic(quic) => quic.polled(),
+            Conn::Quic(quic) => (quic.socket(), Interest::Read),
             Conn::Tls(tls) => tls.polled(),
         }
     }
@@ -197,9 +163,14 @@ impl Link {
             Protocol::Dot | Protocol::Doh => {
                 Conn::Tls(TlsConn::open(&ask.forwarder, server, scope)?)
             }
-            Protocol::Doq | Protocol::Doh3 => {
-                let trust = ask.forwarder.trust_store();
-                Conn::Quic(QuicConn::open(server, scope, trust, now)?)
+            Protocol::Quic(protocol) => {
+                let key = quic::Key {
+                    addr: server.addr,
+                    name: server.name.to_string(),
+                    protocol,
+                    scope,
+                };
+                Conn::Quic(QuicConn::open(key, ask.forwarder.trust_store(), now)?)
             }
         };
         Ok(Link {
@@ -256,7 +227,7 @@ impl Link {
     /// When the link has something to do though nothing arrives.
     fn wake_by(&self) -> Option<Instant> {
         match &self.conn {
-            Ok(Conn::Quic(quic)) => quic.wake_by(!self.streams.is_empty()),
+            Ok(Conn::Quic(quic)) => quic.wake_by(),
             // Its thread hanging up, or its socket, wakes a TLS link.
             _ => None,
         }
@@ -281,7 +252,7 @@ impl Link {
         woken: &mut Vec<usize>,
     ) -> Result<u64, ForwardError> {
         let sent = match self.conn.as_mut().map_err(|error| error.clone())? {
-            Conn::Quic(quic) => quic.send(&ask.query.wire, server, now),
+            Conn::Quic(quic) => quic.send(&ask.query.wire, server.name, server.path),
             Conn::Tls(tls) => {
                 let streams = &self.streams;
                 tls.send(&ask.query.wire, server, |id| {
@@ -289,14 +260,7 @@ impl Link {
                 })
             }
         };
-        let stream = match sent {
-            Ok(stream) => stream,
-            Err(error) => {
-                self.close(Close::Internal, now, woken);
-                self.fail(error.clone(), woken);
-                return Err(error);
-            }
-        };
+        let stream = sent.inspect_err(|error| self.fail(error.clone(), woken))?;
         self.streams.insert(
             stream,
             Stream {
@@ -304,28 +268,19 @@ impl Link {
                 reply: None,
             },
         );
-        self.flush(woken);
+        self.flush(now, woken);
         Ok(stream)
     }
 
     /// Sends what the connection has queued. A socket that cannot send fails the link.
-    fn flush(&mut self, woken: &mut Vec<usize>) {
+    fn flush(&mut self, now: Instant, woken: &mut Vec<usize>) {
         let flushed = match &mut self.conn {
-            Ok(Conn::Quic(quic)) => quic.flush(),
+            Ok(Conn::Quic(quic)) => quic.flush(now),
             Ok(Conn::Tls(tls)) => tls.flush(),
             Err(_) => return,
         };
         if let Err(error) = flushed {
             self.fail(error, woken);
-        }
-    }
-
-    /// Tells a QUIC server why this side closes the connection. A TLS link tells its server with
-    /// close_notify once it is dropped.
-    fn close(&mut self, why: Close, now: Instant, woken: &mut Vec<usize>) {
-        if let Ok(Conn::Quic(quic)) = &mut self.conn {
-            quic.close(why, now);
-            self.flush(woken);
         }
     }
 
@@ -335,7 +290,6 @@ impl Link {
         let Ok(conn) = &mut self.conn else {
             return;
         };
-        let has_streams = !self.streams.is_empty();
         let streams = &mut self.streams;
         let arrived = |stream: u64, reply: Reply| {
             if let Some(entry) = streams.get_mut(&stream) {
@@ -344,7 +298,7 @@ impl Link {
             }
         };
         let driven = match conn {
-            Conn::Quic(quic) => quic.drive(now, &self.peer, has_streams, arrived),
+            Conn::Quic(quic) => quic.drive(now, arrived),
             Conn::Tls(tls) => tls.drive(now, arrived),
         };
         if let Err(error) = driven {
@@ -368,7 +322,7 @@ impl Link {
         let Ok(Conn::Quic(quic)) = &self.conn else {
             return;
         };
-        if self.noted_connect_failure || quic.handshake_complete() {
+        if self.noted_connect_failure || quic.is_up() {
             return;
         }
         self.noted_connect_failure = true;
@@ -407,36 +361,26 @@ impl Links {
         avoid: Option<usize>,
     ) -> Result<Sent, ForwardError> {
         for index in (0..self.links.len()).filter(|&index| avoid != Some(index)) {
-            let Some(link) = self.links[index]
-                .as_mut()
-                .filter(|link| link.peer.scope == scope && link.reaches(server))
-            else {
+            let Some(link) = self.links[index].as_mut().filter(|link| {
+                link.peer.scope == scope && link.reaches(server) && link.takes(ask.query.wire.len())
+            }) else {
                 continue;
             };
-            let idle = link.streams.is_empty();
-            if idle {
-                // Catches up on what the server sent since the last wait, a close perhaps, before a
-                // query rides an idle link.
-                link.drive(now, &mut self.woken);
-            }
-            if link.takes(ask.query.wire.len()) {
-                let reused = link.is_up();
-                // A link that sat idle may have died unnoticed. One carrying queries is not
-                // checked: a server that works on one request at a time says nothing until it
-                // answers them.
-                let check_by = if reused && idle {
-                    link.probe(deadline)
-                } else {
-                    None
-                };
-                let stream = link.send(ask, server, now, &mut self.woken)?;
-                return Ok(Sent {
-                    link: index,
-                    stream,
-                    reused,
-                    check_by,
-                });
-            }
+            let reused = link.is_up();
+            // A link that sat idle may have died unnoticed. One carrying queries is not checked: a
+            // server that works on one request at a time says nothing until it answers them.
+            let check_by = if reused && link.streams.is_empty() {
+                link.probe(deadline)
+            } else {
+                None
+            };
+            let stream = link.send(ask, server, now, &mut self.woken)?;
+            return Ok(Sent {
+                link: index,
+                stream,
+                reused,
+                check_by,
+            });
         }
         // An idle link to this server that did not take the query will not take the next one
         // either: it was made under another policy, or takes no more queries. The one avoided
@@ -514,19 +458,22 @@ impl Links {
             return;
         }
         match &mut link.conn {
-            Ok(Conn::Quic(quic)) => quic.cancel(stream, now),
+            Ok(Conn::Quic(quic)) => quic.cancel(stream),
             Ok(Conn::Tls(tls)) => tls.cancel(stream),
             Err(_) => return,
         }
-        link.flush(&mut self.woken);
+        link.flush(now, &mut self.woken);
     }
 
-    /// Closes `link` after its server broke the protocol. Its other queries learn of it.
-    fn reject(&mut self, link: usize, now: Instant) {
+    /// Closes `link` after its server broke the protocol, which a QUIC server is told. Its other
+    /// queries learn of it.
+    fn reject(&mut self, link: usize) {
         let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
             return;
         };
-        link.close(Close::Protocol, now, &mut self.woken);
+        if let Ok(Conn::Quic(quic)) = &mut link.conn {
+            quic.reject();
+        }
         let name = link.peer.protocol.name();
         let error = ForwardError::Io(format!("{name} server sent an invalid response"));
         link.fail(error, &mut self.woken);
@@ -606,7 +553,7 @@ impl LinkTry {
     ) -> Result<Self, NotAsked> {
         let server = LinkServer::of(upstream).ok_or(ForwardError::NoUpstream)?;
         let scope = tls_cache_scope(ask.forwarder.trust_store());
-        if matches!(server.protocol, Protocol::Doq | Protocol::Doh3) && scope.checks_revocation() {
+        if matches!(server.protocol, Protocol::Quic(_)) && scope.checks_revocation() {
             return Err(NotAsked::Elsewhere);
         }
         let sent = links.send(server, scope, ask, now, deadline, None)?;
@@ -649,37 +596,18 @@ impl LinkTry {
             return Some(Err(ForwardError::Timeout));
         };
         self.stream = None;
-        let lost = match taken {
-            Ok(Reply::Dns { message, age }) => {
-                let answer = read_answer(&message, &ask.request, self.protocol, age);
-                if answer.is_err() {
-                    links.reject(self.link, now);
+        let answer = taken.map_err(Lost::from).and_then(|reply| {
+            let protocol = self.protocol;
+            reply.read(&ask.request, protocol.answer_id(), protocol.name())
+        });
+        let lost = match answer {
+            Ok(answer) => {
+                if matches!(answer, Err(ForwardError::BadResponse)) {
+                    links.reject(self.link);
                 }
                 return Some(answer);
             }
-            // RFC 8484 has a 200 response carry a DNS message.
-            Ok(Reply::Status(200)) => {
-                links.reject(self.link, now);
-                return Some(Err(ForwardError::BadResponse));
-            }
-            // The server's answer to this query alone, which a new connection would not change.
-            Ok(Reply::Status(status)) => {
-                let error = format!("{} non-200 status: {status}", self.protocol.name());
-                return Some(Err(ForwardError::Io(error)));
-            }
-            Ok(Reply::Reset) => {
-                let error = format!("{} server reset the request stream", self.protocol.name());
-                return Some(Err(ForwardError::Io(error)));
-            }
-            Ok(Reply::NoRoom) => return Some(Err(ForwardError::Busy)),
-            Ok(Reply::Refused) => {
-                let error = format!(
-                    "{} server left the request unprocessed",
-                    self.protocol.name()
-                );
-                Lost::unprocessed(ForwardError::Io(error))
-            }
-            Err(error) => error.into(),
+            Err(lost) => lost,
         };
         let retry = lost.asks_again(self.reused)
             && !self.retried
@@ -714,18 +642,4 @@ impl LinkTry {
             links.leave(self.link, stream, now);
         }
     }
-}
-
-/// The answer in `body`: a DNS message that answers `request`, with the ID `protocol` sends, and
-/// TTLs short of the `age` an HTTP cache gave it.
-fn read_answer(
-    body: &[u8],
-    request: &Message,
-    protocol: Protocol,
-    age: u32,
-) -> Result<Message, ForwardError> {
-    let mut answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
-    validate_response(request, &answer, protocol.answer_id())?;
-    age_answer(&mut answer, age);
-    Ok(answer)
 }

@@ -347,7 +347,7 @@ fn go_away_names_the_first_request_not_seen() {
         client.take_responses(),
         vec![(kept, fresh(b"\x00\x00 kept"))]
     );
-    assert!(!client.is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.is_closed());
 }
 
 #[test]

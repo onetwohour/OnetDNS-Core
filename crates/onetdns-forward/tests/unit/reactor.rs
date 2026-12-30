@@ -711,11 +711,10 @@ fn a_query_refused_by_goaway_is_asked_again_at_once() {
 }
 
 #[test]
-/// The query is cancelled on its own stream; the connection stays up for the next one.
-fn a_query_that_times_out_leaves_the_link_up() {
+fn a_query_that_times_out_is_called_back_and_leaves_the_link_up() {
     let address = Ipv4Addr::new(10, 0, 1, 5);
-    let upstream = quic_upstream(b"doq", "dns.test", move |query, _| {
-        if asks_for(query, "held") {
+    let upstream = quic_upstream(b"doq", "dns.test", move |query, arrival| {
+        if asks_for(query, "held") && arrival.queries < 3 {
             Act::Hold
         } else {
             Act::Answer(answer_for(query, address))
@@ -750,6 +749,11 @@ fn a_query_that_times_out_leaves_the_link_up() {
         upstream.connections.load(Ordering::Relaxed),
         1,
         "시간이 다 된 질의 하나 때문에 연결을 버렸습니다"
+    );
+    assert_eq!(
+        upstream.unwanted.load(Ordering::Relaxed),
+        1,
+        "시간이 다 된 질의를 서버에 취소하지 않았습니다"
     );
 }
 
@@ -805,12 +809,14 @@ fn a_server_gone_after_acknowledging_fails_its_query_early() {
 }
 
 #[test]
-/// A status is the server's answer to that request alone.
-fn a_doh3_error_status_fails_only_that_query() {
+/// A status is the server's answer to that request alone, and so is a reset of its stream.
+fn a_request_a_doh3_server_fails_leaves_the_link_up() {
     let address = Ipv4Addr::new(10, 0, 1, 9);
     let upstream = quic_upstream(b"h3", "dns.test", move |query, _| {
         if asks_for(query, "busy") {
-            Act::Status(b"503")
+            Act::Page(b"503", Vec::new())
+        } else if asks_for(query, "reset") {
+            Act::Reset
         } else {
             Act::Answer(answer_for(query, address))
         }
@@ -822,9 +828,11 @@ fn a_doh3_error_status_fails_only_that_query() {
     );
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
-    reactor.submit(&forwarder, &query("busy.test"), 1, Instant::now());
-    let done = run(&mut reactor, 1, Duration::from_secs(2));
-    assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+    for name in ["busy.test", "reset.test"] {
+        reactor.submit(&forwarder, &query(name), 1, Instant::now());
+        let done = run(&mut reactor, 1, Duration::from_secs(2));
+        assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+    }
 
     reactor.submit(&forwarder, &query("after.test"), 2, Instant::now());
     let done = run(&mut reactor, 1, Duration::from_secs(2));
@@ -835,7 +843,7 @@ fn a_doh3_error_status_fails_only_that_query() {
     assert_eq!(
         upstream.connections.load(Ordering::Relaxed),
         1,
-        "오류 상태 하나 때문에 연결을 버렸습니다"
+        "질의 하나 때문에 연결을 버렸습니다"
     );
 }
 

@@ -11,7 +11,7 @@ use crate::dnscrypt::DnscryptState;
 use crate::socks5::Socks5Proxy;
 use crate::tcp_query::tcp_exchange;
 use crate::udp::udp_exchange;
-use crate::{dnscrypt, doh, doh3, doq, dot, odoh, ohttp, socks5, ForwardError};
+use crate::{dnscrypt, doh, dot, odoh, ohttp, quic, socks5, ForwardError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport {
@@ -321,10 +321,12 @@ pub(crate) fn exchange_one(
             tcp_exchange(*addr, wire, wire_id, request, timeout)
         }
         (Transport::Doq { server_name }, Endpoint::Direct(addr)) => {
-            doq::exchange(*addr, server_name, wire, request, timeout, trust)
+            let server = quic::Server::doq(*addr, server_name);
+            quic::exchange(server, wire, request, timeout, trust)
         }
         (Transport::Doh3 { server_name, path }, Endpoint::Direct(addr)) => {
-            doh3::exchange(*addr, server_name, path, wire, request, timeout, trust)
+            let server = quic::Server::doh3(*addr, server_name, path);
+            quic::exchange(server, wire, request, timeout, trust)
         }
         (
             Transport::Dnscrypt {

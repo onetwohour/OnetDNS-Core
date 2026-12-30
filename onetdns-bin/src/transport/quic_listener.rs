@@ -490,7 +490,8 @@ impl<S: QuicService> Listener<S> {
                 Ok(received) => received,
                 Err(ref e)
                     if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || onetdns_core::udp::dropped_whole(e) =>
                 {
                     continue;
                 }

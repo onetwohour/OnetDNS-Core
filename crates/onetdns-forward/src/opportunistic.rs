@@ -17,9 +17,9 @@ use onetdns_tls::{
 };
 
 use crate::authority::server_table_bytes;
-use crate::doq::{self, DoqConn};
 use crate::dot::{self, DotConn};
 use crate::idle::SharedIdle;
+use crate::quic::QuicConn;
 use crate::{with_query_wire, ForwardError};
 
 /// How long an answer over encryption keeps a server on the encrypted path (RFC 9539 default).
@@ -368,9 +368,7 @@ impl Drop for ProbeSlot {
 
 enum EncryptedConn {
     Dot(Box<DotConn>),
-
-    /// Non-blocking; only `DoqExchange` drives it.
-    Doq(Box<DoqConn>),
+    Doq(Box<QuicConn>),
 }
 
 /// Keyed by bind address, endpoint, and protocol.
@@ -464,11 +462,12 @@ impl Tickets {
 }
 
 impl EncryptedConn {
-    /// A DoQ connection the server closed is found by its first exchange.
+    /// What the server did to an idle DoQ connection waits in its socket until the next query on
+    /// it.
     fn open(&self) -> bool {
         match self {
             EncryptedConn::Dot(conn) => conn.open(),
-            EncryptedConn::Doq(_) => true,
+            EncryptedConn::Doq(conn) => conn.takes_queries(),
         }
     }
 }
@@ -486,35 +485,6 @@ fn connect_dot(endpoint: SocketAddr, deadline: Instant) -> Result<Box<DotConn>, 
         }
     })?;
     Ok(Box::new(DotConn::new(tcp, tls, rtt)))
-}
-
-/// Starts the handshake without waiting for it.
-fn connect_doq(
-    bind: SocketAddr,
-    endpoint: SocketAddr,
-    deadline: Instant,
-) -> Result<Box<DoqConn>, ForwardError> {
-    if Instant::now() >= deadline {
-        return Err(ForwardError::Timeout);
-    }
-    let cfg = unauthenticated_config(endpoint, Encryption::Doq);
-    let created = Instant::now();
-    let server_name = cfg.server_name.clone();
-    let (sock, conn) = crate::quicdrive::open_client_connection(
-        endpoint,
-        bind,
-        cfg,
-        onetdns_quic::doq::PEER_UNI_STREAMS,
-        None,
-    )?;
-    // No certificate is verified, so there is none to check for revocation.
-    Ok(Box::new(DoqConn::new(
-        sock,
-        conn,
-        created,
-        &server_name,
-        false,
-    )))
 }
 
 /// Waits out a query over `route` on this thread, and records the outcome for `route` and the next
@@ -606,7 +576,7 @@ fn ask_dot(
 /// Tickets arrive after the handshake, so any answered exchange may bring one.
 fn put_idle(key: PoolKey, mut conn: EncryptedConn) {
     if let EncryptedConn::Doq(doq) = &mut conn {
-        if let Some(ticket) = doq.take_new_session() {
+        if let Some(ticket) = doq.take_session() {
             tickets().keep(key.1, ticket);
         }
     }
@@ -623,15 +593,56 @@ fn put_idle(key: PoolKey, mut conn: EncryptedConn) {
 /// before it ends records nothing: whether the server would have answered is unknown.
 pub(crate) struct DoqExchange {
     key: PoolKey,
-    wire: Vec<u8>,
     deadline: Instant,
     /// The exchange's whole time, which decides what a timeout says about the server.
     timeout: Duration,
-    conn: Box<DoqConn>,
-    kept: bool,
-    /// When this connection's try ends.
+    asked: Asked,
+    /// While a kept connection is asked, the query, to ask again on a new one.
+    again: Option<Vec<u8>>,
+}
+
+/// A query sent over DoQ.
+struct Asked {
+    conn: Box<QuicConn>,
+    stream: u64,
+    /// When the try ends.
     until: Instant,
-    asked: Option<doq::Asked>,
+}
+
+impl Asked {
+    /// On a connection kept from before that is still open.
+    fn over_kept(key: &PoolKey, wire: &[u8], deadline: Instant) -> Option<Self> {
+        while let Some(EncryptedConn::Doq(mut conn)) = take_idle(key) {
+            if !conn.still_open(Instant::now()) {
+                continue;
+            }
+            let until = crate::deadline::kept_try_until(conn.rtt(), deadline);
+            if let Ok(asked) = Self::on(conn, wire, until) {
+                return Some(asked);
+            }
+        }
+        None
+    }
+
+    fn over_new(key: &PoolKey, wire: &[u8], deadline: Instant) -> Result<Self, ForwardError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ForwardError::Timeout);
+        }
+        let cfg = unauthenticated_config(key.1, Encryption::Doq);
+        let conn = QuicConn::open_unauthenticated(key.0, key.1, cfg, now)?;
+        Self::on(Box::new(conn), wire, deadline)
+    }
+
+    fn on(mut conn: Box<QuicConn>, wire: &[u8], until: Instant) -> Result<Self, ForwardError> {
+        let stream = conn.send(wire, "", "")?;
+        conn.flush(Instant::now())?;
+        Ok(Asked {
+            conn,
+            stream,
+            until,
+        })
+    }
 }
 
 impl DoqExchange {
@@ -646,111 +657,88 @@ impl DoqExchange {
             endpoint,
             Encryption::Doq,
         );
-        let (conn, kept, until) = match take_idle(&key) {
-            Some(EncryptedConn::Doq(conn)) => {
-                let until = crate::deadline::kept_try_until(conn.rtt(), deadline);
-                (conn, true, until)
-            }
-            _ => {
-                let conn = connect_doq(key.0, endpoint, deadline).inspect_err(|error| {
+        let (asked, again) = match Asked::over_kept(&key, wire, deadline) {
+            Some(asked) => (asked, Some(wire.to_vec())),
+            None => {
+                let asked = Asked::over_new(&key, wire, deadline).inspect_err(|error| {
                     settle((endpoint, Encryption::Doq), timeout, Some(error));
                 })?;
-                (conn, false, deadline)
+                (asked, None)
             }
         };
         Ok(DoqExchange {
             key,
-            wire: wire.to_vec(),
             deadline,
             timeout,
-            conn,
-            kept,
-            until,
-            asked: None,
+            asked,
+            again,
         })
     }
 
     pub(crate) fn socket(&self) -> &std::net::UdpSocket {
-        self.conn.socket()
+        self.asked.conn.socket()
     }
 
     /// When `advance` next has something to do even if the socket stays quiet.
     pub(crate) fn wake_by(&self) -> Instant {
-        let mut at = self.until;
-        if let Some(timer) = self.conn.next_timer() {
-            at = at.min(timer);
-        }
-        if let Some(due) = self.asked.as_ref().and(self.conn.liveness_due()) {
-            at = at.min(due);
-        }
-        at
+        let until = self.asked.until;
+        self.asked.conn.wake_by().map_or(until, |at| at.min(until))
     }
 
-    /// Does what the socket allows without waiting. Some once the exchange is over.
+    /// Does what the socket allows without waiting. Some once the exchange is over. The socket may
+    /// be another one after.
     pub(crate) fn advance(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
-        loop {
-            let error = match self.step(request) {
-                Some(Ok(answer)) => return Some(Ok(answer)),
-                Some(Err(error)) => error,
-                None if Instant::now() < self.until => return None,
-                None => ForwardError::Timeout,
-            };
-            if !self.kept {
-                return Some(Err(error));
+        let Asked {
+            conn,
+            stream,
+            until,
+        } = &mut self.asked;
+        let now = Instant::now();
+        let error = match conn.poll_answer(*stream, request, now) {
+            Some(Ok(Ok(answer))) => return Some(Ok(answer)),
+            Some(Ok(Err(error))) => error,
+            Some(Err(lost)) => lost.error,
+            None if now < *until => return None,
+            None => ForwardError::Timeout,
+        };
+        let Some(wire) = self.again.take() else {
+            return Some(Err(error));
+        };
+        retrying(&self.key, &error);
+        match Asked::over_new(&self.key, &wire, self.deadline) {
+            Ok(asked) => {
+                self.asked = asked;
+                None
             }
-            retrying(&self.key, &error);
-            match connect_doq(self.key.0, self.key.1, self.deadline) {
-                Ok(conn) => {
-                    self.conn = conn;
-                    self.kept = false;
-                    self.until = self.deadline;
-                    self.asked = None;
-                }
-                Err(error) => return Some(Err(error)),
-            }
+            Err(error) => Some(Err(error)),
         }
     }
 
-    fn step(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
-        if self.asked.is_none() {
-            match self.conn.try_ask(&self.wire) {
-                Ok(Some(asked)) => self.asked = Some(asked),
-                Ok(None) => return None,
-                Err(error) => return Some(Err(error)),
-            }
+    /// Keeps the connection, only once its answer was read in full, before recording the outcome:
+    /// a query the record sends this way then finds it.
+    pub(crate) fn close(self, result: &Result<Message, ForwardError>, keep: bool) {
+        if keep {
+            put_idle(self.key, EncryptedConn::Doq(self.asked.conn));
         }
-        let asked = self.asked.as_ref()?;
-        self.conn.poll_answer(asked, request)
-    }
-
-    pub(crate) fn settle(&self, result: &Result<Message, ForwardError>) {
         let server = (self.key.1, Encryption::Doq);
         settle(server, self.timeout, result.as_ref().err());
-    }
-
-    /// Only for a connection whose answer was read in full.
-    pub(crate) fn keep(self) {
-        put_idle(self.key, EncryptedConn::Doq(self.conn));
     }
 
     /// Waits out the exchange on this thread.
     pub(crate) fn run(mut self, request: &Message) -> Result<Message, ForwardError> {
         let result = loop {
+            if let Err(error) = self.asked.conn.wait(self.asked.until) {
+                break Err(error);
+            }
             if let Some(result) = self.advance(request) {
                 break result;
             }
-            let left = self.wake_by().saturating_duration_since(Instant::now());
-            if let Err(error) = onetdns_core::poll::readable(self.socket(), left) {
-                break Err(ForwardError::from(error));
-            }
         };
-        self.settle(&result);
-        if result.is_ok() {
-            self.keep();
-        }
+        self.close(&result, result.is_ok());
         result
     }
 }
+
 #[cfg(test)]
 #[path = "../tests/unit/opportunistic.rs"]
 mod tests;

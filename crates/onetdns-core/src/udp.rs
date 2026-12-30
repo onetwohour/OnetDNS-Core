@@ -68,6 +68,12 @@ pub fn receive<T>(socket: &UdpSocket, read: impl FnOnce(&[u8], SocketAddr) -> T)
     })
 }
 
+/// Whether a receive failed for a datagram longer than the buffer, which Windows drops whole with
+/// WSAEMSGSIZE where others cut it short. The socket goes on working.
+pub fn dropped_whole(error: &io::Error) -> bool {
+    cfg!(windows) && error.raw_os_error() == Some(10_040)
+}
+
 /// `dual_stack` is for the unspecified IPv6 address only; see `crate::listen`.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn open(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> {

@@ -110,6 +110,11 @@ impl DoqClient {
         }
     }
 
+    /// Whether a query still waits for its answer.
+    pub fn awaits_answer(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     pub fn conn(&self) -> &Connection {
         &self.conn
     }

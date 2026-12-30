@@ -306,7 +306,7 @@ pub(super) fn recv_failed(error: &io::Error) {
     if matches!(
         error.kind(),
         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-    ) || dropped_whole(error)
+    ) || onetdns_core::udp::dropped_whole(error)
     {
         return;
     }
@@ -320,12 +320,6 @@ pub(super) fn recv_failed(error: &io::Error) {
     ) {
         std::thread::sleep(RECV_ERROR_PAUSE);
     }
-}
-
-/// Windows fails the receive of a datagram longer than the buffer, where others cut it, with
-/// WSAEMSGSIZE.
-fn dropped_whole(error: &io::Error) -> bool {
-    cfg!(windows) && error.raw_os_error() == Some(10_040)
 }
 
 /// Waits for room in a full send buffer: an answer dropped there costs the client a timeout.

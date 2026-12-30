@@ -123,13 +123,6 @@ pub(crate) fn key_exchange_policy() -> KeyExchangePolicy {
     read_policy(|policy| policy.key_exchange)
 }
 
-pub(crate) fn check_revocation(
-    verified_chain: &[onetdns_tls::X509],
-    host: &str,
-) -> Result<(), ForwardError> {
-    RevocationCheck::current().run(verified_chain, host)
-}
-
 /// The revocation hook in force where a connection is decided on, so a thread that makes the
 /// connection for it runs that hook rather than whatever its own read of the policy finds.
 pub(crate) struct RevocationCheck(Option<RevocationHook>);

@@ -107,7 +107,7 @@ fn answer_without_a_dns_message_keeps_the_connection() {
         vec![(refused, H3Response::NotDns(404))]
     );
     assert!(
-        !client.is_closed() && !server.is_closed(),
+        !client.conn().is_closed() && !server.is_closed(),
         "DNS 가 아닌 답 하나에 연결이 닫혔습니다"
     );
 
@@ -178,7 +178,7 @@ fn a_response_without_room_fails_only_that_request() {
     assert_eq!(client.take_responses(), vec![(ended, H3Response::NoRoom)]);
 
     assert!(
-        !client.is_closed() && !server.is_closed(),
+        !client.conn().is_closed() && !server.is_closed(),
         "예산을 넘은 응답에 연결이 닫혔습니다"
     );
     assert!(
@@ -246,7 +246,10 @@ fn many_answers_arriving_at_once_keep_the_connection() {
         server.send_response(stream, b"\x00\x00 answer", 0).unwrap();
     }
     pump_h3(&mut client, &mut server);
-    assert!(!client.is_closed(), "쌓인 답의 수 때문에 연결이 닫혔습니다");
+    assert!(
+        !client.conn().is_closed(),
+        "쌓인 답의 수 때문에 연결이 닫혔습니다"
+    );
     assert_eq!(client.take_responses().len() as u64, requests);
 }
 
@@ -280,7 +283,7 @@ fn a_reset_request_says_whether_the_server_processed_it() {
             (rejected, H3Response::Unprocessed)
         ]
     );
-    assert!(!client.is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.is_closed());
 }
 
 #[test]
@@ -311,7 +314,7 @@ fn a_cancelled_request_asks_the_server_to_stop_and_gives_no_result() {
     );
     pump_h3(&mut client, &mut server);
     assert_eq!(client.take_responses(), []);
-    assert!(!client.is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.is_closed());
 }
 
 #[test]
@@ -325,7 +328,7 @@ fn a_request_cancelled_before_it_is_sent_never_reaches_the_server() {
     client.cancel(cancelled);
     pump_h3(&mut client, &mut server);
     assert_eq!(server.take_requests(), []);
-    assert!(!client.is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.is_closed());
 }
 
 /// Announces any ID; `go_away` always names the first request stream not seen.
@@ -378,7 +381,7 @@ fn goaway_refuses_new_and_unprocessed_requests() {
         vec![(kept, fresh(b"\x00\x00 kept"))],
         "처리하지 않는다고 알린 요청의 결과가 두 번 나왔습니다"
     );
-    assert!(!client.is_closed());
+    assert!(!client.conn().is_closed());
 }
 
 #[test]
@@ -463,7 +466,7 @@ fn http3_client_connection_error_reaches_the_server() {
         Some(H3Error::StreamCreation.into()),
         "두 번째 제어 스트림을 받아들였습니다"
     );
-    assert!(client.is_closed());
+    assert!(client.conn().is_closed());
 
     while let Some(dg) = client.take_datagram() {
         server.conn_mut().recv_copy(&dg).unwrap();
@@ -537,7 +540,7 @@ fn stream_limit_queues_settings_behind_requests() {
     let (mut client, mut server) = h3_pair_with_server_tp(None, None, server_tp);
     pump_h3(&mut client, &mut server);
 
-    assert!(client.is_handshake_complete());
+    assert!(client.conn().is_handshake_complete());
     for expected in [0, 4] {
         assert_eq!(
             client.send_request("dns.example", "/dns-query", b"\x00\x00 query"),
@@ -548,7 +551,7 @@ fn stream_limit_queues_settings_behind_requests() {
     assert_eq!(server.take_requests().len(), 2);
     assert_eq!(client.control.stream(), Some(2));
     assert_eq!(client.conn_mut().open_uni_stream(), Ok(6));
-    assert!(!client.is_closed());
+    assert!(!client.conn().is_closed());
 }
 
 #[test]
@@ -566,7 +569,7 @@ fn one_byte_initial_stream_window_progresses_large_h3_request() {
     pump_h3(&mut client, &mut server);
 
     assert_eq!(server.take_requests(), vec![(stream_id, dns)]);
-    assert!(!client.is_closed());
+    assert!(!client.conn().is_closed());
     assert!(!server.is_closed());
 }
 
@@ -602,7 +605,7 @@ fn h3_first_request_rides_zero_rtt() {
     assert_eq!(session.alpn.as_deref(), Some(b"h3".as_slice()));
 
     let (mut c2, mut s2) = h3_pair_with(Some(res), Some(session));
-    assert!(c2.can_send_early(), "재개 세션이면 0-RTT 가능");
+    assert!(c2.conn().can_send_early(), "재개 세션이면 0-RTT 가능");
     let dns = b"\x00\x00 zero-rtt h3 query";
     let sid2 = c2.send_request("dns.example", "/dns-query", dns).unwrap();
 
@@ -615,7 +618,7 @@ fn h3_first_request_rides_zero_rtt() {
     assert_eq!(reqs[0].1, dns);
 
     pump_h3(&mut c2, &mut s2);
-    assert!(c2.is_handshake_complete() && s2.is_handshake_complete());
+    assert!(c2.conn().is_handshake_complete() && s2.is_handshake_complete());
     assert!(c2.conn_mut().early_data_accepted());
     s2.send_response(reqs[0].0, b"\x00\x00 zr-resp", 0).unwrap();
     pump_h3(&mut c2, &mut s2);
@@ -644,11 +647,11 @@ fn h3_zero_rtt_rejected_still_succeeds() {
 
     let res_b = onetdns_tls::ServerResumption::secure_default();
     let (mut c2, mut s2) = h3_pair_with(Some(res_b), Some(session));
-    assert!(c2.can_send_early());
+    assert!(c2.conn().can_send_early());
     let dns = b"\x00\x00 rejected early h3";
     let sid2 = c2.send_request("dns.example", "/dns-query", dns).unwrap();
     pump_h3(&mut c2, &mut s2);
-    assert!(c2.is_handshake_complete() && s2.is_handshake_complete());
+    assert!(c2.conn().is_handshake_complete() && s2.is_handshake_complete());
     assert!(!c2.conn_mut().early_data_accepted(), "0-RTT 거부");
     let reqs = s2.take_requests();
     assert_eq!(reqs.len(), 1, "1-RTT 재전송으로 요청 도착");
