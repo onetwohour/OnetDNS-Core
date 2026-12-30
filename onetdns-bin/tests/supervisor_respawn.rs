@@ -12,9 +12,12 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::free_addr;
+#[cfg(target_os = "linux")]
+use onetdns_core::test_sockets::tcp_udp_pair;
 use onetdns_forward::{Forwarder, Message, TrustStore, Upstream};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -293,44 +296,10 @@ fn argv0(pid: i32) -> Option<Vec<u8>> {
     cmdline.split(|byte| *byte == 0).next().map(<[u8]>::to_vec)
 }
 
-/// Holds UDP and TCP on a free loopback port, so the server cannot bind it until they are dropped.
-/// Returns the sockets it found with: releasing and rebinding would let another socket take the
-/// port.
-fn hold_free_port() -> (u16, (UdpSocket, TcpListener)) {
-    // Enough attempts to walk past a contiguous reserved range. Ports UDP cannot take stay held, so
-    // the next TCP port is a new one.
-    const ATTEMPTS: usize = 512;
-
-    let mut taken = Vec::new();
-    for _ in 0..ATTEMPTS {
-        let tcp = TcpListener::bind("127.0.0.1:0").expect("TCP 포트를 잡지 못했습니다");
-        let port = tcp.local_addr().expect("TCP 주소").port();
-        match onetdns_core::udp::bind(([127, 0, 0, 1], port)) {
-            Ok(udp) => return (port, (udp, tcp)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                taken.push(tcp)
-            }
-            Err(error) => panic!("TCP 와 함께 쓸 UDP 소켓을 열지 못했습니다: {error}"),
-        }
-    }
-    panic!("UDP 와 TCP 가 함께 비어 있는 포트를 찾지 못했습니다");
-}
-
-/// Released at once for the server to bind.
-fn free_port() -> u16 {
-    hold_free_port().0
-}
-
 #[cfg(target_os = "linux")]
-fn write_config(dir: &Path, port: u16) -> PathBuf {
+fn write_config(dir: &Path, listen: SocketAddr) -> PathBuf {
     let config = dir.join("onetdns.toml");
-    std::fs::write(&config, format!("listen = [\"127.0.0.1:{port}\"]\n"))
-        .expect("설정을 쓰지 못했습니다");
+    std::fs::write(&config, format!("listen = [\"{listen}\"]\n")).expect("설정을 쓰지 못했습니다");
     config
 }
 
@@ -488,7 +457,7 @@ impl Swapped {
 fn child_restarts_from_the_running_image_after_the_binary_is_replaced() {
     let dir = &ScratchDir::new();
     let program = install_copy(dir);
-    let config = write_config(dir, free_port());
+    let config = write_config(dir, free_addr());
 
     let mut server = Server::supervised(dir, program.clone(), &config);
     let first = server.wait_for("server.ready", None);
@@ -521,7 +490,7 @@ fn child_restarts_from_the_running_image_after_the_binary_is_replaced() {
 fn the_worker_ends_when_its_supervisor_is_killed() {
     let dir = &ScratchDir::new();
     let program = install_copy(dir);
-    let config = write_config(dir, free_port());
+    let config = write_config(dir, free_addr());
 
     let mut server = Server::supervised(dir, program, &config);
     let worker = server.wait_for("server.ready", None);
@@ -545,7 +514,7 @@ fn the_worker_ends_when_its_supervisor_is_killed() {
 fn supervised_trial_that_becomes_ready_is_committed() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
-    let config = write_config(dir, free_port());
+    let config = write_config(dir, free_addr());
 
     let mut server = Server::supervised(dir, swapped.program.clone(), &config);
     server.wait_for_own("update.trial_started");
@@ -565,14 +534,14 @@ fn supervised_trial_that_becomes_ready_is_committed() {
 fn supervised_trial_that_fails_before_ready_starts_the_previous_executable() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
-    let (port, held) = hold_free_port();
-    let config = write_config(dir, port);
+    let (tcp, udp, listen) = tcp_udp_pair();
+    let config = write_config(dir, listen);
 
     let mut server = Server::supervised(dir, swapped.program.clone(), &config);
     server.wait_for_own("update.trial_started");
     server.wait_for_own("update.reverted");
     server.wait_for_own("update.reverted_earlier");
-    drop(held);
+    drop((tcp, udp));
     let child = server.wait_for("server.ready", None);
     server.children.push(child);
 
@@ -584,7 +553,7 @@ fn supervised_trial_that_fails_before_ready_starts_the_previous_executable() {
 fn single_process_trial_that_becomes_ready_is_committed() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
-    let config = write_config(dir, free_port());
+    let config = write_config(dir, free_addr());
 
     let server = Server::single_process(dir, swapped.program.clone(), &config);
     server.wait_for_own("update.trial_started");
@@ -602,8 +571,8 @@ fn single_process_trial_that_becomes_ready_is_committed() {
 fn single_process_trial_that_fails_before_ready_execs_the_previous_executable() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
-    let (port, _held) = hold_free_port();
-    let config = write_config(dir, port);
+    let (_tcp, _udp, listen) = tcp_udp_pair();
+    let config = write_config(dir, listen);
 
     let server = Server::single_process(dir, swapped.program.clone(), &config);
     server.wait_for_own("update.trial_started");
@@ -622,7 +591,7 @@ fn cli_rollback_installs_the_previous_executable_for_a_trial() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
     swapped.commit();
-    let config = write_config(dir, free_port());
+    let config = write_config(dir, free_addr());
     let config_arg = config.to_str().expect("설정 경로가 UTF-8 이 아닙니다");
 
     let output = run_cli(
@@ -669,7 +638,7 @@ fn cli_rollback_installs_the_previous_executable_for_a_trial() {
 fn cli_rollback_without_an_update_leaves_the_directory_alone() {
     let dir = &ScratchDir::new();
     let program = install_copy(dir);
-    let config = write_config(dir, free_port());
+    let config = write_config(dir, free_addr());
     let config_arg = config.to_str().expect("설정 경로가 UTF-8 이 아닙니다");
     let before = listing(dir);
 
@@ -764,13 +733,13 @@ impl Handoff {
         );
         let pem = std::fs::read(&cert).expect("인증서를 읽지 못했습니다");
         let ports = Ports {
-            dns: free_port(),
-            dot: free_port(),
-            doh: free_port(),
-            doq: free_port(),
-            doh3: free_port(),
-            dnscrypt: free_port(),
-            control: free_port(),
+            dns: free_addr().port(),
+            dot: free_addr().port(),
+            doh: free_addr().port(),
+            doq: free_addr().port(),
+            doh3: free_addr().port(),
+            dnscrypt: free_addr().port(),
+            control: free_addr().port(),
         };
         let config = dir.join("onetdns.toml");
         std::fs::write(
@@ -1417,7 +1386,7 @@ fn a_successor_that_dies_during_the_handoff_fails_no_query() {
     let record = handoff.swapped.record_text();
     assert!(record.contains("state=reverted\n"), "{record}");
     assert!(
-        record.contains("reason=The new version exited before it became ready"),
+        record.contains("reason=The new version exited before it took over"),
         "{record}"
     );
     assert_eq!(

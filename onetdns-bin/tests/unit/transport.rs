@@ -1,6 +1,7 @@
 use super::*;
 use onetdns_config::Config;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
 use std::net::{Ipv4Addr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -106,7 +107,7 @@ fn stopping_many_listeners_waits_about_as_long_as_one() {
     let mut pool = SocketPool::default();
     let mut listen = Vec::new();
     for _ in 0..16 {
-        let (tcp, udp, addr) = crate::testing::tcp_udp_test_listeners();
+        let (tcp, udp, addr) = tcp_udp_pair();
         pool.put(SocketRole::Do53, addr, ListeningSocket::Udp(udp));
         pool.put(SocketRole::Do53, addr, ListeningSocket::Tcp(tcp));
         listen.push(addr);
@@ -320,7 +321,7 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
 fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
     let dir = ScratchDir::new();
     let config_path = Some(dir.join(CONFIG_FILE_NAME));
-    let addr = crate::testing::tcp_udp_test_listeners().2;
+    let addr = free_addr();
     let cfg = Config {
         listen_dnscrypt: vec![addr],
         ..Config::default()
@@ -358,9 +359,8 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
 /// A listener opened before one that fails closes with it, so the status list must not keep it.
 fn listeners_that_fail_together_leave_no_entry() {
     let dir = ScratchDir::new();
-    let (tcp, udp, free) = crate::testing::tcp_udp_test_listeners();
-    drop((tcp, udp));
-    let (held_tcp, held_udp, held) = crate::testing::tcp_udp_test_listeners();
+    let free = free_addr();
+    let (held_tcp, held_udp, held) = tcp_udp_pair();
     for cfg in [
         Config {
             listen: vec![free, held],
@@ -401,7 +401,7 @@ fn listeners_that_fail_together_leave_no_entry() {
 fn a_port_moves_between_protocols_in_one_change() {
     let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
-    let addr = crate::testing::tcp_udp_test_listeners().2;
+    let addr = free_addr();
     let on = |https: bool| {
         let (wanted, unwanted) = if https {
             (vec![addr], vec![])
@@ -450,12 +450,7 @@ fn a_port_moves_between_protocols_in_one_change() {
 /// Moving DNSCrypt to another address in one change must not leave the old one listed.
 fn a_dnscrypt_address_given_up_leaves_the_status_list() {
     let dir = ScratchDir::new();
-    let free = || {
-        let (tcp, udp, addr) = crate::testing::tcp_udp_test_listeners();
-        drop((tcp, udp));
-        addr
-    };
-    let (first, second) = (free(), free());
+    let (first, second) = (free_addr(), free_addr());
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 4));
     let tracker = Arc::new(Mutex::new(Vec::new()));
     let registry = Arc::new(Mutex::new(Vec::new()));
@@ -491,7 +486,7 @@ fn a_dnscrypt_address_given_up_leaves_the_status_list() {
 /// The generation's end waits on every thread it tracks, and only a listener stops its renewal.
 fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
     let dir = ScratchDir::new();
-    let (tcp, udp, addr) = crate::testing::tcp_udp_test_listeners();
+    let (tcp, udp, addr) = tcp_udp_pair();
     drop(udp);
     let cfg = Config {
         listen_dnscrypt: vec![addr],
@@ -620,7 +615,7 @@ fn a_bad_ohttp_key_on_reload_keeps_the_doh_listener() {
 fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -> Config) {
     let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
-    let addr = crate::testing::tcp_udp_test_listeners().2;
+    let addr = free_addr();
     let plain = Config {
         listen: vec![],
         listen_doh: vec![addr],

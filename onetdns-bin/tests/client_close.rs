@@ -4,8 +4,9 @@
 #![cfg(unix)]
 
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::free_addr;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,17 +22,6 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
-    }
-}
-
-/// Free for both TCP and UDP when this returns.
-fn free_port() -> u16 {
-    loop {
-        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if onetdns_core::udp::bind(([127, 0, 0, 1], port)).is_ok() {
-            return port;
-        }
     }
 }
 
@@ -62,7 +52,7 @@ fn answers(addr: SocketAddr) -> bool {
 #[test]
 fn a_client_that_closes_before_reading_does_not_end_the_server() {
     let dir = ScratchDir::new();
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let addr = free_addr();
     let config = dir.join("OnetDNS.toml");
     std::fs::write(
         &config,

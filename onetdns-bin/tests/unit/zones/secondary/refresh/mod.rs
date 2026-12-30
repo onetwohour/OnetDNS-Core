@@ -6,9 +6,8 @@ mod wake;
 
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect, tcp_udp_pair};
 
-use crate::testing::tcp_udp_test_listeners;
 use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OVERHEAD_BYTES};
 use crate::zones::secondary::axfr::build_axfr_query;
 use crate::zones::secondary::ixfr::build_ixfr_query;
@@ -351,7 +350,7 @@ fn ixfr_notimp_primary(
     use onetdns_proto::{Message, RecordType};
     use std::io::{Read, Write};
 
-    let (listener, udp, address) = tcp_udp_test_listeners();
+    let (listener, udp, address) = tcp_udp_pair();
     let zone = onetdns_authority::parse_zone(
         &format!(
             "$ORIGIN {origin}.\n@ IN SOA ns admin 2 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.2\n"
@@ -412,7 +411,7 @@ fn stalls_after_first_frame_primary(
     use onetdns_proto::Message;
     use std::io::{Read, Write};
 
-    let (listener, udp, address) = tcp_udp_test_listeners();
+    let (listener, udp, address) = tcp_udp_pair();
     let zone = onetdns_authority::parse_zone(
         &format!(
             "$ORIGIN {origin}.\n@ IN SOA ns admin 2 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.2\n"
@@ -471,7 +470,7 @@ fn signed_secondary_xfr_primary(
     use onetdns_proto::Message;
     use std::io::{Read, Write};
 
-    let (listener, udp, address) = tcp_udp_test_listeners();
+    let (listener, udp, address) = tcp_udp_pair();
     let zone = onetdns_authority::parse_zone(
         &format!(
             "$ORIGIN {origin}.\n@ 120 IN SOA ns admin 2 300 60 86400 60\n@ 120 IN NS ns\nns 120 IN A 192.0.2.2\n"
@@ -860,7 +859,7 @@ fn secondary_xfr_admission_test_server(
     use onetdns_proto::Message;
     use std::io::{Read, Write};
 
-    let (listener, udp, address) = tcp_udp_test_listeners();
+    let (listener, udp, address) = tcp_udp_pair();
     let zone = onetdns_authority::parse_zone(
         &format!(
             "$ORIGIN {origin}.\n@ IN SOA ns admin 2 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.2\n"
@@ -1077,7 +1076,7 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
 
 #[test]
 fn a_zone_not_held_yet_is_asked_first() {
-    let (_listener, _udp, primary) = tcp_udp_test_listeners();
+    let (_listener, _udp, primary) = tcp_udp_pair();
     let held = transferred(soa_zone("held.test", 7, [900, 120, 604_800]));
     let zones = onetdns_authority::ZoneStore::from_iter([held]);
     let mut refresh = refresh_for(
@@ -1125,7 +1124,7 @@ fn a_zone_not_held_yet_is_asked_first() {
 
 #[test]
 fn background_transfers_leave_the_last_connection_to_the_priority_lane() {
-    let (_listener, _udp, primary) = tcp_udp_test_listeners();
+    let (_listener, _udp, primary) = tcp_udp_pair();
     let mut refresh = refresh_for(
         vec![catalog_entry("catalog.test", primary)],
         onetdns_authority::ZoneStore::new(),

@@ -15,7 +15,7 @@ fn tracked(refresh: &Refresh, origin: &str) -> (Option<u64>, Option<i64>) {
 
 #[test]
 fn a_name_another_source_serves_is_not_asked_or_held() {
-    let (_listener, _udp, primary) = tcp_udp_test_listeners();
+    let (_listener, _udp, primary) = tcp_udp_pair();
     let mut refresh = refresh_for(
         vec![zone_entry("taken.test", primary)],
         ZoneStore::from_iter([elsewhere("taken.test")]),

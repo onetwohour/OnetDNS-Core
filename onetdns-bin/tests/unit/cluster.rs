@@ -1041,8 +1041,7 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
 /// dashboard can open there; one that leaves the port keeps the node.
 fn a_generation_taking_the_raft_port_stops_the_node_first() {
     let dir = ScratchDir::new();
-    let (listener, _, port) = crate::testing::tcp_udp_test_listeners();
-    drop(listener);
+    let port = onetdns_core::test_sockets::free_addr();
     let cfg = Config::from_toml_str(&format!(
         "cluster_raft = true\ncluster_node_id = 1\ncluster_raft_listen = \"{port}\"\n\
          cluster_raft_secret = \"{}\"\ncluster_raft_node_key = \"{}\"\n",
@@ -1069,7 +1068,7 @@ fn a_generation_taking_the_raft_port_stops_the_node_first() {
         ..cfg.clone()
     };
 
-    let elsewhere = crate::testing::tcp_udp_test_listeners().2;
+    let elsewhere = onetdns_core::test_sockets::free_addr();
     release_port_in(&slot, &dashboard(elsewhere));
     assert!(
         slot.lock().unwrap().is_some(),

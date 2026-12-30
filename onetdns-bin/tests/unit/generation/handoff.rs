@@ -1,6 +1,7 @@
 use super::*;
 use crate::generation::testing::Running;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::free_addr;
 use testing::link;
 
 #[test]
@@ -103,24 +104,11 @@ fn start_successor(
 /// The pause between the questions of an `AskingConnection`.
 const PACE: Duration = Duration::from_millis(10);
 
-/// The tests that put a generation under load run one at a time, so they do not pick the same
-/// port.
+/// The tests that put a generation under load run one at a time, so the load of one does not slow
+/// another past its deadlines.
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     SERIAL.lock_recover()
-}
-
-/// Free for both UDP and TCP, and released at once for the server to bind.
-fn dns_addr() -> SocketAddr {
-    crate::testing::tcp_udp_test_listeners().2
-}
-
-/// Each address is chosen while the ones before it are still held, so no two are the same.
-fn distinct_addrs<const N: usize>() -> [SocketAddr; N] {
-    let held: Vec<_> = (0..N)
-        .map(|_| crate::testing::tcp_udp_test_listeners())
-        .collect();
-    std::array::from_fn(|i| held[i].2)
 }
 
 #[test]
@@ -129,7 +117,7 @@ fn distinct_addrs<const N: usize>() -> [SocketAddr; N] {
 /// running generation returns once the successor is ready.
 fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
     let _serial = one_at_a_time();
-    let dns = dns_addr();
+    let dns = free_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
@@ -167,7 +155,7 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
 fn a_failed_successor_hands_the_service_back() {
     let _serial = one_at_a_time();
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dns = dns_addr();
+    let dns = free_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
@@ -256,7 +244,7 @@ impl AskingConnection {
 /// for the rest of the drain.
 fn a_failed_handoff_serves_again_before_its_connections_drain() {
     let _serial = one_at_a_time();
-    let dns = dns_addr();
+    let dns = free_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
@@ -307,7 +295,7 @@ fn the_successor_counts_what_the_draining_connections_answer() {
             .to_string()
             .replace('\\', "/")
     );
-    let dns = dns_addr();
+    let dns = free_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = Running::serving(config(dns, OLD_ANSWER, &counting), None, None, old_shared);
@@ -360,7 +348,7 @@ fn the_statistics_carry_over_to_the_successor() {
         path(&dir.join("querylog"))
     );
     let _serial = one_at_a_time();
-    let dns = dns_addr();
+    let dns = free_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = Running::serving(config(dns, OLD_ANSWER, &files), None, None, old_shared);
@@ -435,7 +423,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
     let dir = ScratchDir::new();
     let upstream = crate::testing::upstream_answering(OLD_ANSWER);
     let _serial = one_at_a_time();
-    let dns = dns_addr();
+    let dns = free_addr();
     let text = format!(
         "listen = [\"{dns}\"]\nworkers = 2\nbackend = \"forward\"\n\
          upstream_urls = [\"udp://{upstream}\"]\npersist_flush_secs = 1\n"
@@ -535,7 +523,7 @@ fn a_signed_in_session_carries_over_to_the_successor() {
     const PASSWORD_HASH: &str = "pbkdf2-sha256$100000$000102030405060708090a0b0c0d0e0f$\
         d342ca8060f543f59165684524a66a4a1db7b862b3661a9cb84632fa87479273";
     let _serial = one_at_a_time();
-    let [dns, control] = distinct_addrs();
+    let (dns, control) = (free_addr(), free_addr());
     let account = format!(
         "control_listen = \"{control}\"\n[[users]]\nname = \"alice\"\n\
          password_hash = \"{PASSWORD_HASH}\"\nrole = \"admin\"\n"
@@ -587,7 +575,7 @@ fn a_signed_in_session_carries_over_to_the_successor() {
 /// stopped with the running generation and shows as failed.
 fn the_job_list_carries_over_to_the_successor() {
     let _serial = one_at_a_time();
-    let dns = dns_addr();
+    let dns = free_addr();
     let old_shared = crate::generation::ServeShared::default();
     let (old_links, old_jobs) = (old_shared.links.clone(), old_shared.jobs.clone());
     let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
@@ -648,7 +636,7 @@ fn ask_dot(
 fn the_keys_clients_hold_carry_over_to_the_successor() {
     let dir = ScratchDir::new();
     let _serial = one_at_a_time();
-    let [dns, dnscrypt, dot] = distinct_addrs();
+    let (dns, dnscrypt, dot) = (free_addr(), free_addr(), free_addr());
     let text = format!(
         "listen = [\"{dns}\"]\nworkers = 2\nbackend = \"forward\"\n\
          upstream_urls = [\"udp://192.0.2.1:53\"]\nblock_rules = [\"||handover.test^\"]\n\

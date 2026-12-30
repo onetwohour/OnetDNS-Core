@@ -1,12 +1,11 @@
 use super::testing::{QueryHandler, Running};
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::free_addr;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
-
-use crate::testing::tcp_udp_test_listeners;
 
 /// Runs the generation loop over a file holding `asked`, with `last` as the last text that started.
 /// `serve` sees each generation's listen port and file; the file must never change.
@@ -167,7 +166,7 @@ fn the_loop_stops_the_dashboard_when_no_generation_follows_a_reload() {
 /// one; recording the file would make the next failure fall back to the text that just failed. The
 /// start failure goes once the file runs.
 fn a_generation_records_only_the_text_it_runs() {
-    let dns = tcp_udp_test_listeners().2;
+    let dns = free_addr();
     let last = format!(
         "listen = [\"{dns}\"]\ndo_tcp = false\nworkers = 1\nbackend = \"forward\"\n\
          upstream_urls = [\"udp://192.0.2.1:53\"]\n"
@@ -222,10 +221,10 @@ fn partial_listener_failure_releases_previously_bound_port() {
 /// A handoff retires the control group before the successor serves the management socket; by
 /// then this process must no longer accept on it.
 fn the_management_api_stops_accepting_before_its_group_retires() {
-    let control = tcp_udp_test_listeners().2;
+    let control = free_addr();
     let mut cfg = Config::default();
     cfg.control_listen = Some(control);
-    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.listen = vec![free_addr()];
     cfg.workers = 1;
     let shared = ServeShared::default();
     let generation = Running::serving(cfg, None, None, shared.clone());
@@ -247,14 +246,14 @@ fn the_management_api_stops_accepting_before_its_group_retires() {
 fn the_management_api_answers_over_http_and_https_together() {
     use std::io::{Read as _, Write as _};
 
-    let (control, https) = (tcp_udp_test_listeners().2, tcp_udp_test_listeners().2);
+    let (control, https) = (free_addr(), free_addr());
     let mut cfg = Config::default();
     cfg.control_listen = Some(control);
     cfg.control_listen_https = Some(https);
     cfg.control_public_origins =
         vec![onetdns_core::HttpsOrigin::parse("https://admin.example.com").unwrap()];
     cfg.tls_self_signed_host = Some("admin.example.com".to_string());
-    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.listen = vec![free_addr()];
     cfg.workers = 1;
     let generation = Running::serving(cfg, None, None, ServeShared::default());
 
@@ -308,10 +307,10 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
     )
     .unwrap();
 
-    let dot = tcp_udp_test_listeners().2;
-    let doq = tcp_udp_test_listeners().2;
+    let dot = free_addr();
+    let doq = free_addr();
     let mut cfg = Config::default();
-    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.listen = vec![free_addr()];
     cfg.listen_dot = vec![dot];
     cfg.listen_doq = vec![doq];
     cfg.tls_self_signed_host = Some("localhost".to_string());
@@ -413,7 +412,7 @@ fn occupied_enabled_tftp_listener_fails_before_readiness() {
 fn every_generation_fails_when_privileges_cannot_be_dropped() {
     for generation in 1..=2 {
         let mut cfg = Config::default();
-        cfg.listen = vec![tcp_udp_test_listeners().2];
+        cfg.listen = vec![free_addr()];
         cfg.do_tcp = false;
         cfg.workers = 1;
         cfg.run_as_user = Some("onetdns-missing-test-user".into());
@@ -483,8 +482,8 @@ fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> St
 /// file and silently vanish at the next restart. Preflight does not read zone file contents, so
 /// this config is refused only on the swap path.
 fn failed_hot_apply_leaves_the_running_configuration_alone() {
-    let dns = tcp_udp_test_listeners().2;
-    let control = tcp_udp_test_listeners().2;
+    let dns = free_addr();
+    let control = free_addr();
     let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
@@ -546,11 +545,7 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
 fn a_port_moves_between_the_dashboard_and_dns_in_one_hot_apply() {
     let answer = std::net::Ipv4Addr::new(192, 0, 2, 9);
     let upstream = crate::testing::upstream_answering(answer);
-    let (dns, first, second) = (
-        tcp_udp_test_listeners().2,
-        tcp_udp_test_listeners().2,
-        tcp_udp_test_listeners().2,
-    );
+    let (dns, first, second) = (free_addr(), free_addr(), free_addr());
     let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
@@ -601,7 +596,7 @@ fn a_port_moves_between_the_dashboard_and_dns_in_one_hot_apply() {
 fn a_flush_clears_the_caches_of_client_routes() {
     let answer = std::net::Ipv4Addr::new(192, 0, 2, 10);
     let upstream = crate::testing::upstream_answering(answer);
-    let (dns, control) = (tcp_udp_test_listeners().2, tcp_udp_test_listeners().2);
+    let (dns, control) = (free_addr(), free_addr());
     let text = format!(
         "listen = [\"{dns}\"]\n\
              workers = 1\n\
@@ -635,8 +630,8 @@ fn a_flush_clears_the_caches_of_client_routes() {
 /// keep the last generation's filters and zones, and its query log stayed open.
 fn a_generation_that_ends_frees_what_it_built() {
     let mut cfg = Config::default();
-    cfg.control_listen = Some(tcp_udp_test_listeners().2);
-    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.control_listen = Some(free_addr());
+    cfg.listen = vec![free_addr()];
     cfg.workers = 1;
     let shared = ServeShared::default();
     let server = Running::serving(cfg, None, None, shared.clone());
@@ -658,11 +653,11 @@ fn a_generation_that_ends_frees_what_it_built() {
 fn the_audit_log_survives_a_restart() {
     let dir = ScratchDir::new();
     let path = dir.join("OnetDNS.toml");
-    let control = tcp_udp_test_listeners().2;
+    let control = free_addr();
     let text = format!(
         "listen = [\"{}\"]\nworkers = 1\ncontrol_listen = \"{control}\"\n\
          control_token = \"hot-apply-test-token-0123456789\"\n",
-        tcp_udp_test_listeners().2
+        free_addr()
     );
     std::fs::write(&path, &text).unwrap();
     let start = || {
@@ -688,8 +683,8 @@ fn the_audit_log_survives_a_restart() {
 /// The new generation would end on the zone file it cannot load. Only the files are at fault, so
 /// nothing that reads the settings alone finds it.
 fn a_change_that_restarts_into_a_broken_zone_file_is_refused() {
-    let dns = tcp_udp_test_listeners().2;
-    let control = tcp_udp_test_listeners().2;
+    let dns = free_addr();
+    let control = free_addr();
     let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
@@ -737,9 +732,9 @@ fn a_change_that_restarts_into_a_broken_zone_file_is_refused() {
 /// fails. A leftover new address would answer for a config not in the file; the original
 /// address must keep answering with the old blocking rules.
 fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
-    let dns = tcp_udp_test_listeners().2;
-    let added = tcp_udp_test_listeners().2;
-    let control = tcp_udp_test_listeners().2;
+    let dns = free_addr();
+    let added = free_addr();
+    let control = free_addr();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let occupied_addr = occupied.local_addr().unwrap();
     let root = ScratchDir::new();
@@ -830,7 +825,7 @@ fn rebinding_config(zones: &str) -> Config {
     let text = format!(
         "control_listen = \"{}\"\n\
          control_token = \"hot-apply-test-token-0123456789\"\n{zones}",
-        tcp_udp_test_listeners().2
+        free_addr()
     );
     Config::from_toml_str(&text).unwrap()
 }
@@ -999,8 +994,8 @@ fn a_dynamic_update_while_a_change_applies_is_kept() {
 /// Secondaries hear of a zone a hot apply added only through NOTIFY: they have no refresh timer for
 /// a zone they have never transferred.
 fn hot_applied_zones_are_notified() {
-    let dns = tcp_udp_test_listeners().2;
-    let control = tcp_udp_test_listeners().2;
+    let dns = free_addr();
+    let control = free_addr();
     let secondary = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     secondary
         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -1069,8 +1064,8 @@ fn hot_applied_zones_are_notified() {
 /// option is echoed; a feature set left on the old config would skip the echo RFC 7871 requires
 /// after ECS is turned on.
 fn hot_applied_chain_keys_reach_the_response_features() {
-    let dns = tcp_udp_test_listeners().2;
-    let control = tcp_udp_test_listeners().2;
+    let dns = free_addr();
+    let control = free_addr();
     let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
@@ -1150,8 +1145,8 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 /// status classification. Any of them answering hot applies without asking, so all must match
 /// what applying does.
 fn client_routes_make_chain_changes_announce_a_restart() {
-    let dns = tcp_udp_test_listeners().2;
-    let control = tcp_udp_test_listeners().2;
+    let dns = free_addr();
+    let control = free_addr();
     let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
@@ -1263,8 +1258,8 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
     use crate::testing::{ask_udp_from, upstream_answering};
     use std::net::Ipv4Addr;
 
-    let dns = tcp_udp_test_listeners().2;
-    let control = tcp_udp_test_listeners().2;
+    let dns = free_addr();
+    let control = free_addr();
     let upstream = upstream_answering(Ipv4Addr::new(7, 7, 7, 7));
     let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
@@ -1333,8 +1328,8 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
     let view = "views = [{ name = \"lab\", clients = [\"AA-BB-CC-DD-EE-0F\"], \
                 local_a = [[\"printer.test\", \"192.168.1.5\"]] }]\n";
     for (stage, at_start) in [("시작", true), ("핫 적용", false)] {
-        let dns = tcp_udp_test_listeners().2;
-        let control = tcp_udp_test_listeners().2;
+        let dns = free_addr();
+        let control = free_addr();
         let root = ScratchDir::new();
         let path = root.join("OnetDNS.toml");
         let text = format!(

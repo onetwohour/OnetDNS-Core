@@ -7,7 +7,7 @@ use super::*;
 /// Parsers start before connections, so the places parsers free by taking received transfers go
 /// to waiting transfers in the same round, not after the next wake.
 fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
-    let (_listener, _udp, primary) = tcp_udp_test_listeners();
+    let (_listener, _udp, primary) = tcp_udp_pair();
     let mut refresh = refresh_for(
         vec![catalog_entry("catalog.test", primary)],
         onetdns_authority::ZoneStore::new(),

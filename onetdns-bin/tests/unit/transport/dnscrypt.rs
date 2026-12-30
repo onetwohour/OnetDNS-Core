@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::tcp_udp_pair;
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 
@@ -266,16 +267,7 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
         server_addr.port()
     ))
     .unwrap();
-    // TCP first, as Windows reserves TCP port ranges that UDP may still be given.
-    let mut taken = Vec::new();
-    let (relay_tcp, relay_udp) = loop {
-        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-        match onetdns_core::udp::bind(tcp.local_addr().unwrap()) {
-            Ok(udp) => break (tcp, udp),
-            Err(_) => taken.push(tcp),
-        }
-    };
-    let relay_addr = relay_udp.local_addr().unwrap();
+    let (relay_tcp, relay_udp, relay_addr) = tcp_udp_pair();
     let relay_provider = Provider::generate("2.dnscrypt-cert.relay", 86_400);
     let _relay_tcp = serve_tcp(
         relay_tcp,
@@ -336,16 +328,7 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
     ));
     handler.features.store(Arc::new(features));
 
-    // TCP first, as Windows reserves TCP port ranges that UDP may still be given.
-    let mut taken = Vec::new();
-    let (tcp, udp) = loop {
-        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-        match onetdns_core::udp::bind(tcp.local_addr().unwrap()) {
-            Ok(udp) => break (tcp, udp),
-            Err(_) => taken.push(tcp),
-        }
-    };
-    let addr = udp.local_addr().unwrap();
+    let (tcp, udp, addr) = tcp_udp_pair();
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
     let _tcp = serve_tcp(
         tcp,

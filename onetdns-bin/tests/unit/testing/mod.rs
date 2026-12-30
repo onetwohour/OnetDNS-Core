@@ -14,46 +14,6 @@ use onetdns_runtime::TcpDrop;
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
 
-/// Below every default ephemeral range (32768 on Linux, 49152 on Windows and macOS): a caller that
-/// keeps only the address leaves the port free until its server binds it, and in that gap a socket
-/// bound to port 0 or a connection another test opens may take any ephemeral port. Above the ports
-/// development machines commonly serve on, such as this server's own 53 and 8553.
-const TEST_PORTS: std::ops::Range<u16> = 16384..32768;
-
-/// A TCP/UDP socket pair on one port. A port may be taken for either protocol, or on Windows
-/// fall in a Hyper-V reserved range that spans hundreds of ports. Ports are drawn at random,
-/// so such a range costs one attempt rather than its length.
-pub(crate) fn tcp_udp_test_listeners() -> (
-    std::net::TcpListener,
-    std::net::UdpSocket,
-    std::net::SocketAddr,
-) {
-    use std::io::ErrorKind;
-
-    let taken = |error: &std::io::Error| {
-        matches!(
-            error.kind(),
-            ErrorKind::AddrInUse | ErrorKind::PermissionDenied
-        )
-    };
-    for _ in 0..64 {
-        let port = TEST_PORTS.start
-            + u16::from_ne_bytes(onetdns_core::random_array()) % TEST_PORTS.len() as u16;
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let listener = match std::net::TcpListener::bind(address) {
-            Ok(listener) => listener,
-            Err(error) if taken(&error) => continue,
-            Err(error) => panic!("테스트용 TCP 소켓을 열지 못했습니다: {error}"),
-        };
-        match onetdns_core::udp::bind(address) {
-            Ok(udp) => return (listener, udp, address),
-            Err(error) if taken(&error) => continue,
-            Err(error) => panic!("TCP와 함께 쓸 UDP 소켓을 열지 못했습니다: {error}"),
-        }
-    }
-    panic!("TCP와 UDP가 함께 빈 테스트용 포트를 찾지 못했습니다");
-}
-
 /// Answers every A query with `answer`, so a reply shows which handler produced it.
 pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();

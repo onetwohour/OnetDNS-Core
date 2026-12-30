@@ -334,6 +334,7 @@ mod opportunistic_encryption {
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use onetdns_core::test_sockets::free_addr;
     use onetdns_forward::OpportunisticEncryption;
     use onetdns_proto::ResponseCode;
     use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig};
@@ -461,14 +462,6 @@ mod opportunistic_encryption {
         }
     }
 
-    fn closed_udp_port(ip: Ipv4Addr) -> u16 {
-        onetdns_core::udp::bind((ip, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     /// A closed UDP port reports nothing on Windows, so a probe reaches DoT only once DoQ has
     /// timed out.
     const PROBED: Duration = Duration::from_secs(10);
@@ -504,7 +497,7 @@ mod opportunistic_encryption {
         let ip = Ipv4Addr::new(127, 0, 0, 150);
         let (server, plain_asked) = plain_server(ip);
         let dot = DotServer::start(ip);
-        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let encryption = OpportunisticEncryption::with_ports(dot.port, free_addr().port());
         let rec = recursor(vec![server], encryption);
 
         learn_route(&rec, encryption, server);
@@ -530,7 +523,7 @@ mod opportunistic_encryption {
         let ip = Ipv4Addr::new(127, 0, 0, 240);
         let (server, plain_asked) = plain_server(ip);
         let dot = DotServer::start(ip);
-        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let encryption = OpportunisticEncryption::with_ports(dot.port, free_addr().port());
         let rec = recursor(vec![server], encryption);
         learn_route(&rec, encryption, server);
         dot.switch_to(Reply::Refuse);
@@ -545,7 +538,7 @@ mod opportunistic_encryption {
         let (server, _) = plain_server(ip);
         let (other, _) = plain_server(Ipv4Addr::new(127, 0, 0, 242));
         let dot = DotServer::start(ip);
-        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let encryption = OpportunisticEncryption::with_ports(dot.port, free_addr().port());
         let rec = recursor(vec![server, other], encryption);
         learn_route(&rec, encryption, server);
         rec.record_rtt(ip.into(), Duration::from_secs(1));
@@ -573,7 +566,7 @@ mod opportunistic_encryption {
                 drop(stream);
             }
         });
-        let encryption = OpportunisticEncryption::with_ports(dot_port, closed_udp_port(ip));
+        let encryption = OpportunisticEncryption::with_ports(dot_port, free_addr().port());
         let rec = recursor(vec![server], encryption);
 
         for _ in 0..5 {
@@ -599,7 +592,7 @@ mod opportunistic_encryption {
         let ip = Ipv4Addr::new(127, 0, 0, 152);
         let (server, plain_asked) = plain_server(ip);
         let dot = DotServer::start(ip);
-        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(ip));
+        let encryption = OpportunisticEncryption::with_ports(dot.port, free_addr().port());
         let rec = recursor(vec![server], encryption);
 
         learn_route(&rec, encryption, server);
@@ -634,7 +627,7 @@ mod opportunistic_encryption {
         let (plain_only, plain_only_asked) = plain_server(plain_ip);
         let (encrypting, encrypting_plain_asked) = plain_server(dot_ip);
         let dot = DotServer::start(dot_ip);
-        let encryption = OpportunisticEncryption::with_ports(dot.port, closed_udp_port(dot_ip));
+        let encryption = OpportunisticEncryption::with_ports(dot.port, free_addr().port());
         let rec = recursor(vec![plain_only, encrypting], encryption);
         let plain_asked = || {
             plain_only_asked.load(Ordering::SeqCst) + encrypting_plain_asked.load(Ordering::SeqCst)

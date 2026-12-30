@@ -1,30 +1,14 @@
 //! Addresses on this host: loopback ports free for a server to bind, where probes send from, and
 //! the address this host routes toward public resolvers.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// Released at once for the server to bind. Taken in turn from below the ephemeral ranges, so
-/// neither an outgoing socket nor a later call gets the port before the server binds it.
 pub fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    const FIRST: u32 = 20000;
-    const COUNT: u32 = 12000;
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let start = std::process::id();
-    for _ in 0..COUNT {
-        let offset = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
-        let port = u16::try_from(FIRST + offset).unwrap();
-        if TcpListener::bind(("127.0.0.1", port)).is_ok()
-            && onetdns_core::udp::bind(([127, 0, 0, 1], port)).is_ok()
-        {
-            return port;
-        }
-    }
-    panic!("빈 포트를 찾지 못했습니다");
+    onetdns_core::test_sockets::free_addr().port()
 }
 
 /// Loopback in the listener's family, where the probes come from.

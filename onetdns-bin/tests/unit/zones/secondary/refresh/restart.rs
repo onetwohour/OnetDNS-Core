@@ -319,7 +319,7 @@ fn zones_adopted_under_another_zonemd_policy_are_checked_again() {
 
 #[test]
 fn a_task_that_stops_leaves_its_schedule_for_the_next() {
-    let (_listener, _udp, silent) = tcp_udp_test_listeners();
+    let (_listener, _udp, silent) = tcp_udp_pair();
     let mut config = Config::default();
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: "kept.test".to_string(),

@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn members_that_leave_take_their_queries_and_transfers_with_them() {
-    let (_listener, _udp, silent) = tcp_udp_test_listeners();
+    let (_listener, _udp, silent) = tcp_udp_pair();
     let (serving, server) = axfr_test_server(true, false);
     let mut refresh = refresh_for(
         vec![

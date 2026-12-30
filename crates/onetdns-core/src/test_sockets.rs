@@ -4,6 +4,8 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::upstream;
@@ -40,6 +42,35 @@ pub fn answer_once(response: &'static [u8]) -> SocketAddr {
         while stream.read(&mut request).is_ok_and(|read| read > 0) {}
     });
     addr
+}
+
+/// A TCP listener and a UDP socket on one loopback port, below the ranges systems assign ports
+/// from, so a server can bind it once they are dropped.
+pub fn tcp_udp_pair() -> (TcpListener, UdpSocket, SocketAddr) {
+    // Odd, to try each of the 16,384 ports before one again; large, to step over reserved blocks.
+    const STRIDE: u16 = 10_125;
+    static NEXT: LazyLock<AtomicU16> =
+        LazyLock::new(|| AtomicU16::new(u16::from_ne_bytes(crate::random_array())));
+
+    for _ in 0..0x4000 {
+        let port = 0x4000 | (NEXT.fetch_add(STRIDE, Ordering::Relaxed) & 0x3FFF);
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        match TcpListener::bind(addr).and_then(|tcp| Ok((tcp, crate::udp::bind(addr)?))) {
+            Ok((tcp, udp)) => return (tcp, udp, addr),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+                ) => {}
+            Err(error) => panic!("binding {addr}: {error}"),
+        }
+    }
+    panic!("no loopback port is free for both TCP and UDP");
+}
+
+/// The address of a `tcp_udp_pair`, released for a server to bind.
+pub fn free_addr() -> SocketAddr {
+    tcp_udp_pair().2
 }
 
 /// Lowers the soft descriptor limit to 128 at most, so that 32 sockets take every upstream place.
