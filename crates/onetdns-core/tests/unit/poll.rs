@@ -275,6 +275,36 @@ fn a_watch_that_outlives_its_socket_lets_go_of_no_other() {
 }
 
 #[test]
+fn watches_dropped_in_any_order_leave_the_others_as_they_are() {
+    let poller = Poller::new().unwrap();
+    let mut kept: Vec<(u32, UdpSocket, Watch)> = Vec::new();
+    for tag in 0..100 {
+        let socket = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let mut watch = Watch::default();
+        watch.follow(&poller, &socket, Interest::Read, tag).unwrap();
+        socket.send_to(b"x", socket.local_addr().unwrap()).unwrap();
+        assert!(readable(&socket, SOON).unwrap());
+        kept.push((tag, socket, watch));
+        let at = tag as usize * 7 % kept.len();
+        if tag % 2 == 1 {
+            kept.swap_remove(at);
+        } else {
+            let (tag, socket, watch) = &mut kept[at];
+            *tag += 1000;
+            watch.follow(&poller, socket, Interest::Read, *tag).unwrap();
+        }
+        let mut ready: Vec<u32> = waited(&poller, SOON)
+            .iter()
+            .map(|ready| ready.tag)
+            .collect();
+        let mut expected: Vec<u32> = kept.iter().map(|(tag, ..)| *tag).collect();
+        ready.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(ready, expected);
+    }
+}
+
+#[test]
 fn a_connection_the_peer_ended_ends_a_wait() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

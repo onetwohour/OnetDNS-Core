@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,18 +10,50 @@ use super::{poll, watch, AsSocket, Entry, Handle, Interest, Ready, FAILED};
 #[derive(Default)]
 pub struct Poller(Rc<RefCell<List>>);
 
+/// WSAPoll looks at every entry, so one that goes leaves no hole: the last takes its place.
 #[derive(Default)]
 struct List {
     entries: Vec<Entry>,
-    /// Of the entry at the same place.
-    owners: Vec<Rc<Owner>>,
+    slots: Vec<Slot>,
 }
 
-/// Knows its entry by place: the OS may give the number of a closed socket to another before the
-/// entry goes.
+struct Slot {
+    /// Of the entry at the slot's index. Those past the entries wait to be used again.
+    owner: Owner,
+    /// Where the owner numbered by the slot's index is.
+    place: usize,
+}
+
+#[derive(Clone, Copy)]
 struct Owner {
-    place: Cell<usize>,
-    tag: Cell<u32>,
+    number: usize,
+    tag: u32,
+}
+
+impl List {
+    /// Returns the number of the entry's owner.
+    fn enter(&mut self, entry: Entry, tag: u32) -> usize {
+        let place = self.entries.len();
+        self.entries.push(entry);
+        if place == self.slots.len() {
+            let owner = Owner { number: place, tag };
+            self.slots.push(Slot { owner, place });
+        }
+        let owner = &mut self.slots[place].owner;
+        owner.tag = tag;
+        owner.number
+    }
+
+    fn leave(&mut self, number: usize) {
+        let place = self.slots[number].place;
+        self.entries.swap_remove(place);
+        let last = self.entries.len();
+        let moved = self.slots[last].owner;
+        self.slots[place].owner = moved;
+        self.slots[moved.number].place = place;
+        self.slots[last].owner.number = number;
+        self.slots[number].place = last;
+    }
 }
 
 impl Poller {
@@ -32,15 +64,15 @@ impl Poller {
     /// Replaces `ready` with the sockets that are ready.
     pub fn wait(&self, ready: &mut Vec<Ready>, timeout: Option<Duration>) -> io::Result<()> {
         ready.clear();
-        let List { entries, owners } = &mut *self.0.borrow_mut();
+        let List { entries, slots } = &mut *self.0.borrow_mut();
         poll(entries, timeout.unwrap_or(Duration::MAX))?;
-        let watched = entries.iter().zip(owners.iter());
+        let watched = entries.iter().zip(slots.iter());
         ready.extend(
             watched
                 .filter(|(entry, _)| entry.revents & (entry.events | FAILED) != 0)
-                .map(|(entry, owner)| Ready {
+                .map(|(entry, slot)| Ready {
                     socket: entry.fd as Handle,
-                    tag: owner.tag.get(),
+                    tag: slot.owner.tag,
                 }),
         );
         Ok(())
@@ -51,9 +83,10 @@ impl Poller {
 #[derive(Default)]
 pub struct Watch(Option<Watched>);
 
+/// Not known by its socket's number, which the OS may give to another before the entry goes.
 struct Watched {
     list: Rc<RefCell<List>>,
-    owner: Rc<Owner>,
+    owner: usize,
 }
 
 impl Watch {
@@ -66,21 +99,15 @@ impl Watch {
     ) -> io::Result<()> {
         let entry = watch(socket, interest);
         if let Some(Watched { list, owner }) = &self.0 {
-            owner.tag.set(tag);
-            list.borrow_mut().entries[owner.place.get()] = entry;
-            return Ok(());
+            let list = &mut *list.borrow_mut();
+            let place = list.slots[*owner].place;
+            list.entries[place] = entry;
+            list.slots[place].owner.tag = tag;
+        } else {
+            let owner = poller.0.borrow_mut().enter(entry, tag);
+            let list = poller.0.clone();
+            self.0 = Some(Watched { list, owner });
         }
-        let List { entries, owners } = &mut *poller.0.borrow_mut();
-        let owner = Rc::new(Owner {
-            place: Cell::new(entries.len()),
-            tag: Cell::new(tag),
-        });
-        entries.push(entry);
-        owners.push(owner.clone());
-        self.0 = Some(Watched {
-            list: poller.0.clone(),
-            owner,
-        });
         Ok(())
     }
 
@@ -93,12 +120,6 @@ impl Watch {
 
 impl Drop for Watched {
     fn drop(&mut self) {
-        let List { entries, owners } = &mut *self.list.borrow_mut();
-        let place = self.owner.place.get();
-        entries.swap_remove(place);
-        owners.swap_remove(place);
-        if let Some(moved) = owners.get(place) {
-            moved.place.set(place);
-        }
+        self.list.borrow_mut().leave(self.owner);
     }
 }
