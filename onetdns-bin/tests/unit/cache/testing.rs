@@ -26,7 +26,7 @@ pub(super) fn rec(name: &str, ttl: u32) -> Record {
     )
 }
 
-pub(super) fn rrsig(name: &str, covered: RecordType, ttl: u32, lifetime: u32) -> Record {
+pub(crate) fn rrsig(name: &str, covered: RecordType, ttl: u32, lifetime: u32) -> Record {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use onetdns_control::{Action, Rcode};
+use onetdns_control::Action;
 use onetdns_core::log::{enabled, Level};
 use onetdns_core::mac::MacText;
 use onetdns_core::{
@@ -23,11 +23,12 @@ use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 use crate::cache::{CacheHandle, Ticket};
 use crate::native::observe::{note_dropped, QueryLog};
 use crate::native::response::{
-    answer_ips, base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text,
-    edns_error_resp, error_resp, finalize, finalize_answer, is_unproven_nodata, rdata_in_nets,
-    rdata_ip, records_resp, retarget, share_aaaa_ttl, strip_private_records, synthesize_dns64,
-    with_ede,
+    answer_ips, base_response, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
+    error_resp, finalize, finalize_answer, has_private_records, is_unproven_nodata, records_resp,
+    retarget, share_aaaa_ttl, strip_private_records, synthesize_dns64, with_ede, BLOCKED,
+    NOT_ALLOWED, OVER_RATE,
 };
+use crate::native::wire::Checked;
 use crate::native::{
     aside, failure_diagnosis, policy_transport, Cx, EdnsBuffer, InflightGuard, NativeFeatures,
     NativeServer, ResolveFailure, ResolveOutcome, MAX_LARGE_QUERY_BYTES, OPT_COOKIE, OPT_NSID,
@@ -155,11 +156,11 @@ impl NativeServer {
         scope: &mut QueryScope<'r, '_>,
         ctx: &RequestCtx<'_>,
         f: &NativeFeatures,
-        passed: bool,
+        checked: Checked,
     ) -> Stage<(Message, Option<Kept<'r>>)> {
         let policy = self.policy.load_present();
         let policy = policy.as_deref();
-        if !passed {
+        if checked < Checked::Filter {
             if let Some(rewrite) = self.apply_request_policy(cx, scope, ctx, f, policy)? {
                 return aside(|| self.rewrite(cx, scope, rewrite)).await;
             }
@@ -237,6 +238,7 @@ impl NativeServer {
         f: &'r NativeFeatures,
         client: FilterClient<'c, 'c>,
         acl: AclDecision,
+        checked: Checked,
     ) -> Stage<QueryScope<'r, 'c>> {
         if request.questions.len() != 1 {
             // RFC 9619 forbids QDCOUNT above 1, in this response too.
@@ -268,7 +270,7 @@ impl NativeServer {
             );
             return ControlFlow::Break(scope.reply(
                 error_resp(request, ResponseCode::Refused),
-                Some((ede_code::PROHIBITED, "access denied by ACL")),
+                Some(NOT_ALLOWED),
             ));
         }
 
@@ -277,18 +279,12 @@ impl NativeServer {
             Err(refusal) => return ControlFlow::Break(Some(refusal)),
         }
 
-        if scope.limiters.check(&scope.client) == RateDecision::Throttle {
-            cx.log.rec_rc(
-                &scope.client,
-                Action::Throttled,
-                Some(scope.qname),
-                Some(scope.qtype),
-                ResponseCode::ServFail,
-            );
-            return ControlFlow::Break(scope.reply(
-                error_resp(request, ResponseCode::ServFail),
-                Some((ede_code::PROHIBITED, "query rate limit exceeded")),
-            ));
+        let due = checked < Checked::Rate;
+        if due && scope.limiters.check(&scope.client) == RateDecision::Throttle {
+            let (name, qtype) = (Some(scope.qname), Some(scope.qtype));
+            cx.log.rec(&scope.client, Action::Throttled, name, qtype);
+            let response = error_resp(request, ResponseCode::ServFail);
+            return ControlFlow::Break(scope.reply(response, Some(OVER_RATE)));
         }
 
         ControlFlow::Continue(scope)
@@ -312,7 +308,6 @@ impl NativeServer {
                 Action::Denied,
                 qname,
                 Some(qtype),
-                Rcode::Dropped,
                 "harden_large_queries",
             );
             return ControlFlow::Break(None);
@@ -559,148 +554,148 @@ impl NativeServer {
         ControlFlow::Continue(resolved)
     }
 
-    #[expect(clippy::too_many_lines)]
     fn apply_response_policy(
         &self,
         cx: &Cx<'_, '_>,
         scope: &mut QueryScope<'_, '_>,
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
-        resolved: Resolved<'_>,
+        mut resolved: Resolved<'_>,
     ) -> Stage<Result<(Message, Option<Ticket>), Rewrite>> {
-        let request = scope.request;
-        let qname = scope.qname;
-        let qtype = scope.qtype;
-        let Resolved {
-            response: mut resp,
-            request: resolve_req,
-            nameserver,
-            mut ticket,
-        } = resolved;
+        Self::screen_addresses(cx, scope, f, &mut resolved)?;
+        self.arrange(scope, f, &mut resolved);
+        if let Some(rewrite) = Self::filter_answer(cx, scope, &resolved)? {
+            return ControlFlow::Continue(Err(rewrite));
+        }
+        let response = resolved.response;
+        if enabled(Level::Debug) && is_unproven_nodata(scope.request, &response) {
+            onetdns_core::debug!(
+                event = "dns.unproven_nodata_after_postprocess",
+                qname = %scope.qname.to_ascii_lower(),
+                qtype = scope.qtype.0,
+                "Answer is still empty without proof after post-processing; passing it through"
+            );
+        }
+        if let Some(policy) = policy.filter(|policy| policy.has_response_hook()) {
+            Self::ask_response_hook(cx, scope, policy, &response)?;
+        }
+        ControlFlow::Continue(Ok((response, resolved.ticket)))
+    }
 
-        if f.rebind_protection {
-            let exempt = f
-                .rebind_allow
-                .iter()
-                .any(|suffix| qname.ends_with_ignore_case(suffix));
-            if !exempt {
-                let before = resp.answers.len();
-                let removed = strip_private_records(&mut resp);
-                if removed {
-                    clear_dnssec_assertion(&mut resp);
-                    ticket = None;
-                }
-                if resp.answers.len() != before
-                    && !onetdns_proto::alias::answers_question(&resolve_req, &resp.answers)
-                {
-                    let why = (
-                        ede_code::FILTERED,
-                        "private answer blocked by rebind protection",
-                    );
-                    let nothing = BlockResponse::NxDomain;
-                    return scope.block(cx.log, nothing, "rebind_protection".into(), Some(why));
-                }
+    fn screen_addresses(
+        cx: &Cx<'_, '_>,
+        scope: &mut QueryScope<'_, '_>,
+        f: &NativeFeatures,
+        resolved: &mut Resolved<'_>,
+    ) -> Stage<()> {
+        let nothing = BlockResponse::NxDomain;
+        let response = &mut resolved.response;
+        if f.rebind_protection
+            && has_private_records(response)
+            && !f.rebind_allow.covers(scope.qname.as_uncompressed_wire())
+        {
+            let before = response.answers.len();
+            strip_private_records(response);
+            clear_dnssec_assertion(response);
+            resolved.ticket = None;
+            if response.answers.len() != before
+                && !onetdns_proto::alias::answers_question(&resolved.request, &response.answers)
+            {
+                let why = "private answer blocked by rebind protection";
+                let why = Some((ede_code::FILTERED, why));
+                return scope.block(cx.log, nothing, "rebind_protection".into(), why);
             }
         }
 
-        if !f.bogus_nxdomain.is_empty()
-            && resp
-                .answers
-                .iter()
-                .any(|r| rdata_in_nets(&r.rdata, &f.bogus_nxdomain))
-        {
-            return scope.block(
-                cx.log,
-                BlockResponse::NxDomain,
-                "bogus_nxdomain".into(),
-                None,
-            );
+        let bogus = |ip| f.bogus_nxdomain.contains(&ip);
+        if answer_ips(&response.answers).any(bogus) {
+            return scope.block(cx.log, nothing, "bogus_nxdomain".into(), None);
+        }
+        let denied =
+            |ip| f.recurse_deny_answers.contains(&ip) && !f.recurse_allow_answers.contains(&ip);
+        if answer_ips(&response.answers).any(denied) {
+            let why = Some((ede_code::FILTERED, "answer address denied"));
+            return scope.block(cx.log, nothing, "recurse_deny_answers".into(), why);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn arrange(&self, scope: &QueryScope<'_, '_>, f: &NativeFeatures, resolved: &mut Resolved) {
+        let response = &mut resolved.response;
+        if f.rrset_roundrobin && response.answers.len() > 1 {
+            let n = self.rotor.fetch_add(1, Ordering::Relaxed) % response.answers.len();
+            response.answers.rotate_left(n);
+            resolved.ticket = None;
         }
 
-        let denied_answer = resp.answers.iter().any(|record| {
-            rdata_ip(&record.rdata).is_some_and(|ip| {
-                f.recurse_deny_answers.iter().any(|net| net.contains(&ip))
-                    && !f.recurse_allow_answers.iter().any(|net| net.contains(&ip))
-            })
-        });
-        if denied_answer {
-            let why = (ede_code::FILTERED, "answer address denied");
-            let nothing = BlockResponse::NxDomain;
-            return scope.block(cx.log, nothing, "recurse_deny_answers".into(), Some(why));
-        }
-
-        if f.rrset_roundrobin && resp.answers.len() > 1 {
-            let n = self.rotor.fetch_add(1, Ordering::Relaxed) % resp.answers.len();
-            resp.answers.rotate_left(n);
-            ticket = None;
-        }
-
-        let asked = &resolve_req.questions[0].name;
-        if !asked.eq_ignore_case(qname) {
+        let asked = &resolved.request.questions[0].name;
+        if !asked.eq_ignore_case(scope.qname) {
             let ttl = self.local_ttl.load(Ordering::Acquire);
-            let alias = ApRecord::new(qname.clone(), ttl, ApRData::Cname(asked.clone()));
-            resp.answers.insert(0, alias);
-            clear_dnssec_assertion(&mut resp);
-            ticket = None;
+            let target = ApRData::Cname(asked.clone());
+            let alias = ApRecord::new(scope.qname.clone(), ttl, target);
+            response.answers.insert(0, alias);
+            clear_dnssec_assertion(response);
+            resolved.ticket = None;
         }
+    }
 
-        if let Some(cloaked) = Self::cname_uncloak(&scope.client, &resp.answers) {
+    fn filter_answer(
+        cx: &Cx<'_, '_>,
+        scope: &mut QueryScope<'_, '_>,
+        resolved: &Resolved<'_>,
+    ) -> Stage<Option<Rewrite>> {
+        let answers = &resolved.response.answers;
+        if let Some(cloaked) = Self::cname_uncloak(&scope.client, answers) {
             scope.enforce(cx.log, cloaked)?;
         }
 
         // RPZ ranks rules on the answer's addresses above those on its name servers.
-        let answer_rule = Self::rpz_ip_check(&scope.client, qname, &resp.answers)
+        let answer_rule = Self::rpz_ip_check(&scope.client, scope.qname, answers)
             .map(|verdict| (verdict, MatchStage::RpzIp))
             .or_else(|| {
+                let nameserver = resolved.nameserver.as_ref()?;
                 let verdict = scope
                     .client
-                    .rpz_nameserver_verdict(qname, nameserver.as_ref()?)?;
+                    .rpz_nameserver_verdict(scope.qname, nameserver)?;
                 Some((verdict.clone(), MatchStage::RpzNameserver))
             });
-        if let Some((verdict, stage)) = answer_rule {
-            let explained = FilterExplanation {
-                verdict,
-                stage,
-                matched: None,
-                source: None,
-                hits: None,
-            };
-            if let Some(rewrite) = scope.enforce(cx.log, explained)? {
-                return ControlFlow::Continue(Err(rewrite));
+        let Some((verdict, stage)) = answer_rule else {
+            return ControlFlow::Continue(None);
+        };
+        let explained = FilterExplanation {
+            verdict,
+            stage,
+            matched: None,
+            source: None,
+            hits: None,
+        };
+        scope.enforce(cx.log, explained)
+    }
+
+    fn ask_response_hook(
+        cx: &Cx<'_, '_>,
+        scope: &mut QueryScope<'_, '_>,
+        policy: &onetdns_policy::PolicyEngine,
+        response: &Message,
+    ) -> Stage<()> {
+        let rin = onetdns_policy::ResponseInput {
+            qname: scope.qname,
+            qtype: scope.qtype.0,
+            rcode: response.header.rcode,
+            addrs: answer_ips(&response.answers),
+        };
+        match policy.evaluate_response(&rin) {
+            onetdns_policy::ResponseVerdict::Pass => ControlFlow::Continue(()),
+            onetdns_policy::ResponseVerdict::Block => {
+                let br = scope.client.engine().default_block();
+                let why = (ede_code::FILTERED, "blocked by response policy");
+                scope.block(cx.log, br, "response-policy".into(), Some(why))
+            }
+            onetdns_policy::ResponseVerdict::Refuse => {
+                let why = "refused by response policy";
+                scope.refuse(cx.log, "response-policy", why)
             }
         }
-
-        if enabled(Level::Debug) && is_unproven_nodata(request, &resp) {
-            onetdns_core::debug!(
-                event = "dns.unproven_nodata_after_postprocess",
-                qname = %qname.to_ascii_lower(),
-                qtype = qtype.0,
-                "Answer is still empty without proof after post-processing; passing it through"
-            );
-        }
-
-        if let Some(policy) = policy.filter(|policy| policy.has_response_hook()) {
-            let rin = onetdns_policy::ResponseInput {
-                qname,
-                qtype: qtype.0,
-                rcode: resp.header.rcode,
-                addrs: answer_ips(&resp.answers),
-            };
-            match policy.evaluate_response(&rin) {
-                onetdns_policy::ResponseVerdict::Pass => {}
-                onetdns_policy::ResponseVerdict::Block => {
-                    let br = scope.client.engine().default_block();
-                    let why = (ede_code::FILTERED, "blocked by response policy");
-                    return scope.block(cx.log, br, "response-policy".into(), Some(why));
-                }
-                onetdns_policy::ResponseVerdict::Refuse => {
-                    let why = "refused by response policy";
-                    return scope.refuse(cx.log, "response-policy", why);
-                }
-            }
-        }
-
-        ControlFlow::Continue(Ok((resp, ticket)))
     }
 }
 
@@ -759,31 +754,16 @@ impl QueryScope<'_, '_> {
         rule: RuleMatch<'_>,
         ede: Option<(u16, &str)>,
     ) -> Stage<T> {
-        let rcode = Rcode::Code(block_rcode(&with, self.qtype).0);
         let (name, qtype) = (self.qname, self.qtype);
-        log.rec_rule(
-            &self.client,
-            Action::Blocked,
-            name,
-            Some(qtype),
-            rcode,
-            rule,
-        );
+        log.rec_rule(&self.client, Action::Blocked, name, Some(qtype), rule);
         let response = block_resp(self.request, name, qtype, with, self.block_ttl);
         ControlFlow::Break(self.reply(response, ede))
     }
 
     fn refuse<T>(&mut self, log: &QueryLog, rule: &str, why: &str) -> Stage<T> {
-        let rcode = ResponseCode::Refused;
-        log.rec_rule(
-            &self.client,
-            Action::Refused,
-            self.qname,
-            Some(self.qtype),
-            Rcode::Code(rcode.0),
-            rule,
-        );
-        let response = error_resp(self.request, rcode);
+        let (name, qtype) = (self.qname, Some(self.qtype));
+        log.rec_rule(&self.client, Action::Refused, name, qtype, rule);
+        let response = error_resp(self.request, ResponseCode::Refused);
         ControlFlow::Break(self.reply(response, Some((ede_code::PROHIBITED, why))))
     }
 
@@ -796,12 +776,10 @@ impl QueryScope<'_, '_> {
         let rule = RuleMatch::filter(explained.stage, matched, explained.source);
         match explained.verdict {
             FilterVerdict::Allow => ControlFlow::Continue(None),
-            FilterVerdict::Block(with) => {
-                let why = (ede_code::BLOCKED, "blocked by filter");
-                self.block(log, with, rule, Some(why))
-            }
+            FilterVerdict::Block(with) => self.block(log, with, rule, Some(BLOCKED)),
             FilterVerdict::Drop => {
-                log.dropped(&self.client, self.qname, self.qtype, rule);
+                let (name, qtype) = (self.qname, Some(self.qtype));
+                log.rec_rule(&self.client, Action::Blocked, name, qtype, rule);
                 ControlFlow::Break(None)
             }
             FilterVerdict::Rewrite(target) => {

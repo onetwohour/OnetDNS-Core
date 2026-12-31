@@ -10,10 +10,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_config::{BackendKind, Config, EcsMode, SplitTarget, UpstreamStrategy};
+use onetdns_config::{
+    configured_name_key, BackendKind, Config, EcsMode, SplitTarget, UpstreamStrategy,
+};
 use onetdns_core::signal::{self, Signal};
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_filter::BlockEngine;
+use onetdns_proto::suffix_map::SuffixSet;
 
 use crate::error::{BoxResult, Context};
 use crate::native::config::ipset_layer_active;
@@ -1240,11 +1243,13 @@ fn forward_validation(
         .domain_insecure
         .iter()
         .map(|name| {
-            onetdns_proto::Name::from_str(name).map_err(|_| {
+            configured_name_key(name).ok_or_else(|| {
                 format!("Invalid DNS name in the DNSSEC validation exceptions: {name}")
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let insecure_domains = SuffixSet::new(insecure_domains)
+        .map_err(|_| "Too many DNS names in domain_insecure".to_string())?;
     let anchors = match kind.recursor_anchors() {
         Some(recursor) => recursor.clone(),
         None => Arc::new(SnapshotCell::new(Arc::new(

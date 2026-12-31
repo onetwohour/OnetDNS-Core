@@ -585,7 +585,7 @@ impl<'p> LaneNet<'p> {
         self.land_by(follower, Some(until)).await
     }
 
-    async fn land_by<K, V: Clone>(
+    pub(crate) async fn land_by<K, V: Clone>(
         &self,
         follower: &Follower<K, V>,
         until: Option<Instant>,

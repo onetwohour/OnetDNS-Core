@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_config::{BackendKind, Config};
+use onetdns_core::flight::{FlightTable, Joined};
 use onetdns_core::poll::Poller;
 use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::MutexExt;
@@ -183,42 +184,88 @@ impl HostLookup {
     }
 }
 
-type HostEntry = (onetdns_core::Uptime, Duration, Result<Vec<IpAddr>, String>);
+type HostAnswer = Result<Vec<IpAddr>, String>;
+type HostEntry = (onetdns_core::Uptime, Duration, HostAnswer);
 
 fn remember(cache: &mut HashMap<String, HostEntry>, host: String, entry: HostEntry) {
     cache.retain(|_, (stored_at, ttl, _)| stored_at.elapsed() < *ttl);
     cache.insert(host, entry);
 }
 
+struct HostCache {
+    known: Mutex<HashMap<String, HostEntry>>,
+    asked: FlightTable<String, HostAnswer>,
+    max_ttl: u32,
+    waiting: Arc<Pool<Closures>>,
+}
+
+impl HostCache {
+    fn new(max_ttl: u32) -> Self {
+        Self {
+            known: Mutex::default(),
+            asked: FlightTable::new(|| Err("The host lookup ended without an answer".into())),
+            max_ttl,
+            waiting: Pool::new("host-lookup", Closures, usize::MAX),
+        }
+    }
+
+    fn addresses(
+        &self,
+        host: &str,
+        timeout: Duration,
+        lookup: impl FnOnce(&str, Duration) -> Result<(Vec<IpAddr>, u32), String>,
+    ) -> HostAnswer {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        let now = Instant::now();
+        let asked = match self.asked.join(self.asked.hashed(key.clone()), now) {
+            Joined::Leader(asked) => asked,
+            Joined::Follower(asked) => {
+                let until = now.checked_add(timeout);
+                let landed =
+                    native::alone(&self.waiting, async |net| net.land_by(&asked, until).await);
+                let late = || Err(format!("The host lookup did not end in time: {host}"));
+                return landed.ok().flatten().unwrap_or_else(late);
+            }
+        };
+        let answer = self.answer(key, host, timeout, lookup);
+        asked.finish(&answer);
+        answer
+    }
+
+    fn answer(
+        &self,
+        key: String,
+        host: &str,
+        timeout: Duration,
+        lookup: impl FnOnce(&str, Duration) -> Result<(Vec<IpAddr>, u32), String>,
+    ) -> HostAnswer {
+        let known = self.known.lock_recover().get(&key).cloned();
+        let failed_for = match known {
+            Some((stored_at, ttl, answer)) if stored_at.elapsed() < ttl => return answer,
+            Some((_, ttl, Err(_))) => Some(ttl),
+            _ => None,
+        };
+        let (ttl, answer) = match lookup(host, timeout) {
+            Ok((addresses, ttl)) => {
+                let ttl = Duration::from_secs(ttl.min(self.max_ttl).into());
+                (ttl, Ok(addresses))
+            }
+            Err(error) => (crate::cache::failure_ttl(failed_for), Err(error)),
+        };
+        if !ttl.is_zero() {
+            let entry = (onetdns_core::Uptime::now(), ttl, answer.clone());
+            remember(&mut self.known.lock_recover(), key, entry);
+        }
+        answer
+    }
+}
+
 fn cached_host_resolver(
     max_ttl: u32,
     lookup: impl Fn(&str, Duration) -> Result<(Vec<IpAddr>, u32), String> + Send + Sync + 'static,
 ) -> onetdns_http::HostResolver {
-    let cache = Mutex::new(HashMap::<String, HostEntry>::new());
-    Arc::new(move |host: &str, timeout: Duration| {
-        let cache_key = host.trim_end_matches('.').to_ascii_lowercase();
-        let cached = cache.lock_recover().get(&cache_key).cloned();
-        let failed_for = match cached {
-            Some((stored_at, ttl, result)) if stored_at.elapsed() < ttl => return result,
-            Some((_, ttl, Err(_))) => Some(ttl),
-            _ => None,
-        };
-        let (ttl, result) = match lookup(host, timeout) {
-            Ok((addresses, authoritative_ttl)) => (
-                Duration::from_secs(u64::from(authoritative_ttl.min(max_ttl))),
-                Ok(addresses),
-            ),
-            Err(error) => (crate::cache::failure_ttl(failed_for), Err(error)),
-        };
-        if !ttl.is_zero() {
-            remember(
-                &mut cache.lock_recover(),
-                cache_key,
-                (onetdns_core::Uptime::now(), ttl, result.clone()),
-            );
-        }
-        result
-    })
+    let cache = HostCache::new(max_ttl);
+    Arc::new(move |host: &str, timeout: Duration| cache.addresses(host, timeout, &lookup))
 }
 
 #[cfg(test)]

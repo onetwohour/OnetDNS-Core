@@ -303,19 +303,20 @@ impl RateLimiter for Always {
 }
 
 #[test]
-fn a_client_over_its_rate_takes_nothing_from_the_lane() {
+fn a_client_over_its_rate_is_refused_on_the_lane() {
     let request = asking("mail.plain.test", RecordType::A, None);
-    for (decision, answered) in [
-        (RateDecision::Permit, true),
-        (RateDecision::Throttle, false),
+    for (decision, refused) in [
+        (RateDecision::Permit, false),
+        (RateDecision::Throttle, true),
     ] {
         let limiter = Arc::new(Always(decision));
         let server = serving(&[zone("plain.test", None)], vec![limiter], false);
         for list in ["", "||mail.plain.test^"] {
             let engine = onetdns_filter::build_from_str(list, "", BlockResponse::NxDomain);
             server.filter.store(Arc::new(engine));
-            let answer = on_lane(&server, &request, &ctx());
-            assert_eq!(answer.is_some(), answered, "{list}");
+            let answer = on_lane(&server, &request, &ctx()).expect("레인의 답");
+            let rcode = Message::parse(&answer).unwrap().header.rcode;
+            assert_eq!(rcode == ResponseCode::ServFail.0, refused, "{list}");
         }
     }
 }

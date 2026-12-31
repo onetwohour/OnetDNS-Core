@@ -1,10 +1,12 @@
 use super::*;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{RData, RecordType};
 
 use crate::resolver::upstream::ensure_resolution_sources_not_self;
+use crate::testing::{wait_until, WAIT};
 
 #[test]
 fn the_host_cache_drops_what_expired_when_it_stores() {
@@ -46,6 +48,72 @@ fn a_host_that_keeps_failing_is_asked_less_often() {
         2,
         "되풀이되는 실패를 처음과 같은 시간만 기억했습니다"
     );
+}
+
+#[test]
+fn lookups_of_one_host_that_come_together_ask_once() {
+    let (cache, asked) = (HostCache::new(86_400), AtomicUsize::new(0));
+    let (cache, asked) = (&cache, &asked);
+    let (asks, asking) = std::sync::mpsc::channel();
+    let (answer, answers) = std::sync::mpsc::channel::<()>();
+    let address = IpAddr::from([192, 0, 2, 7]);
+    let is_followed = || cache.asked.is_followed(|host| host == "one.example");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            cache.addresses("one.example", WAIT, |_, _| {
+                asks.send(()).unwrap();
+                answers.recv_timeout(WAIT).unwrap();
+                Ok((vec![address], 0))
+            })
+        });
+        asking.recv_timeout(WAIT).unwrap();
+        let again = |host: &str, timeout| {
+            cache.addresses(host, timeout, |_, _| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Err("asked again".into())
+            })
+        };
+        let late = again("one.example", Duration::from_millis(1)).unwrap_err();
+        assert!(late.contains("did not end in time"), "{late}");
+        let elsewhere = again("other.example", WAIT).unwrap_err();
+        assert_eq!(
+            (&*elsewhere, asked.load(Ordering::SeqCst)),
+            ("asked again", 1)
+        );
+
+        let second = scope.spawn(move || again("ONE.example.", WAIT));
+        wait_until(
+            "같은 이름의 조회가 앞 조회를 기다리지 않습니다",
+            is_followed,
+        );
+        answer.send(()).unwrap();
+        for lookup in [first, second] {
+            assert_eq!(lookup.join().unwrap().unwrap(), [address]);
+        }
+    });
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_host_lookup_that_panics_fails_those_who_wait_for_it() {
+    let cache = HostCache::new(86_400);
+    let is_followed = || cache.asked.is_followed(|host| host == "lost.example");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            cache.addresses("lost.example", WAIT, |_, _| {
+                wait_until("뒤따른 조회가 기다리지 않습니다", is_followed);
+                panic!("lost")
+            })
+        });
+        wait_until("조회를 시작하지 않습니다", || {
+            cache.asked.in_flight() == 1
+        });
+        let answer = |_: &str, _: Duration| Ok((vec![IpAddr::from([192, 0, 2, 8])], 60));
+        let second = cache.addresses("lost.example", WAIT, answer).unwrap_err();
+        assert!(second.contains("without an answer"), "{second}");
+        assert!(first.join().is_err());
+        assert!(cache.addresses("lost.example", WAIT, answer).is_ok());
+    });
 }
 
 fn over(resolver: impl crate::resolver::testing::Resolver) -> HostLookup {

@@ -6,8 +6,9 @@ use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::{ClientIndex, ClientInfo, IpNet, SnapshotCell};
+use onetdns_core::{ClientIndex, ClientInfo, IpNet, NetIndex, SnapshotCell};
 use onetdns_filter::BlockEngine;
+use onetdns_proto::suffix_map::SuffixSet;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt};
 use onetdns_security::CookieKeeper;
 
@@ -129,10 +130,10 @@ pub struct NativeFeatures {
     pub dns64_prefix: Option<[u8; 16]>,
     pub dns64_synthall: bool,
     pub rebind_protection: bool,
-    pub rebind_allow: Vec<ApName>,
-    pub bogus_nxdomain: Vec<IpNet>,
-    pub recurse_deny_answers: Vec<IpNet>,
-    pub recurse_allow_answers: Vec<IpNet>,
+    pub rebind_allow: SuffixSet,
+    pub bogus_nxdomain: NetIndex,
+    pub recurse_deny_answers: NetIndex,
+    pub recurse_allow_answers: NetIndex,
     pub rrset_roundrobin: bool,
     pub nsid: Option<Vec<u8>>,
     pub cookies: CookiePolicy,

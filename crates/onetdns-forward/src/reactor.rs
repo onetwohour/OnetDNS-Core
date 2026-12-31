@@ -23,7 +23,7 @@ use crate::sealed::{KeyWait, Sealed};
 use crate::stats::{Late, Waited};
 use crate::{answers, ForwardError, Lost};
 use keys::{Keys, KEYS};
-pub(crate) use link::close_shared;
+pub(crate) use link::{close_shared, link_key};
 use link::{Destination, LinkServer, LinkTry, Links, LINK};
 use relay::Relay;
 pub use relay::{RelayError, RelayRequest, RelayServer, Relayed};
@@ -556,6 +556,7 @@ impl Ask {
         let forwarder = &self.forwarder;
         Destination {
             server: LinkServer::from(&forwarder.upstreams()[upstream]),
+            key: forwarder.link_key(upstream),
             stat: forwarder.stat(upstream),
             trust: forwarder.trust_store(),
             timeout: forwarder.timeout(),

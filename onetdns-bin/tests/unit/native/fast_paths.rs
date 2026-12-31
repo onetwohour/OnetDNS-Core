@@ -636,18 +636,17 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
         src: "10.0.0.1:5555".parse().unwrap(),
         ..ctx()
     };
-    let charged = |limit| {
-        limiter.0.store(0, Ordering::Relaxed);
+    for (limit, path) in [
+        (1232, WireDisposition::Respond),
+        (miss.len(), WireDisposition::Fallback),
+    ] {
         let mut out = onetdns_proto::Writer::with_limit(limit);
-        let disposition = server.handle_wire(&miss, &safe, &mut out, onetdns_runtime::Now::read());
-        (disposition, limiter.0.load(Ordering::Relaxed))
-    };
-    assert_eq!(charged(1232), (WireDisposition::Respond, 1));
-    assert_eq!(
-        charged(miss.len()),
-        (WireDisposition::Fallback, 0),
-        "폴백하는 히트는 wire 경로에서 rate limit 토큰을 소비하지 않아야 한다"
-    );
+        let now = onetdns_runtime::Now::read();
+        assert_eq!(server.handle_wire(&miss, &safe, &mut out, now), path);
+        limiter.0.store(0, Ordering::Relaxed);
+        server.answer_packet(&miss, &safe, &mut out, now);
+        assert_eq!(limiter.0.load(Ordering::Relaxed), 1, "{path:?}");
+    }
 }
 
 fn udp_answer(server: &NativeServer, name: &str, ctx: &RequestCtx) -> Message {
@@ -881,7 +880,6 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn wire_lane_block_answers_match_the_normal_path() {
     let blocks = [
         BlockResponse::NxDomain,
@@ -898,18 +896,7 @@ fn wire_lane_block_answers_match_the_normal_path() {
         },
     ];
     for block in blocks {
-        let (recorder, stats) = onetdns_control::channel(
-            64,
-            64,
-            3600,
-            onetdns_control::RecorderOpts {
-                querylog: true,
-                anonymize: None,
-                ignored: vec![],
-                stats_retention_secs: 3600,
-            },
-            onetdns_control::PersistOpts::default(),
-        );
+        let (recorder, stats) = logging();
         let backend = fixed_answer_cache();
         let engine = onetdns_filter::build_from_str("||blocked.example^", "", block);
         let server = NativeServer::over(
@@ -918,73 +905,110 @@ fn wire_lane_block_answers_match_the_normal_path() {
             60,
         )
         .with_recorder(Some(recorder));
-        let mut logged = 0;
-        for qtype in [ApRt::A, ApRt::AAAA, ApRt::TXT] {
-            for (edns, rd, name) in [
-                (None, true, "blocked.example"),
-                (Some(false), true, "Ads.Blocked.EXAMPLE"),
-                (Some(true), false, "blocked.example"),
-            ] {
-                let mut query = Message::query(0x4242, ApName::from_str(name).unwrap(), qtype);
-                query.header.recursion_desired = rd;
-                query.header.checking_disabled = !rd;
-                if let Some(dnssec_ok) = edns {
-                    let opt = Edns {
-                        dnssec_ok,
-                        ..Edns::default()
-                    };
-                    query.additionals.push(opt.try_to_record().unwrap());
-                }
-                let wire = query.try_encode().unwrap();
-                let case = format!(
-                    "{block:?} {qtype:?} {name} edns={edns:?} rd={rd} cd={}",
-                    !rd
-                );
+        refuses_alike_on_both_paths(&server, &stats, &format!("{block:?}"));
+    }
+}
 
-                let mut fast = onetdns_proto::Writer::with_limit(1232);
-                assert_eq!(
-                    server.handle_wire(&wire, &ctx(), &mut fast, onetdns_runtime::Now::read()),
-                    WireDisposition::Respond,
-                    "{case}"
-                );
-                let request = Message::parse(&wire).unwrap();
-                let response = server.handle(&request, &ctx()).unwrap();
-                let mut normal = onetdns_proto::Writer::with_limit(1232);
-                onetdns_runtime::encode_for(
-                    onetdns_runtime::Transport::Do53Udp,
-                    &request,
-                    &response,
-                    &mut normal,
-                );
-                assert_eq!(
-                    format!("{:?}", Message::parse(&fast.buf).unwrap()),
-                    format!("{:?}", Message::parse(&normal.buf).unwrap()),
-                    "{case}"
-                );
+#[test]
+fn wire_lane_throttled_answers_match_the_normal_path() {
+    for list in ["", "||blocked.example^"] {
+        let (recorder, stats) = logging();
+        let engine = onetdns_filter::build_from_str(list, "", BlockResponse::NxDomain);
+        let server = NativeServer::over(
+            shared_filter(SnapshotCell::from_pointee(engine)),
+            fixed_answer_cache(),
+            60,
+        )
+        .limited_by(vec![Arc::new(AlwaysThrottle)])
+        .with_recorder(Some(recorder));
+        refuses_alike_on_both_paths(&server, &stats, list);
+        let refused = |event: &onetdns_control::QueryEvent| {
+            (event.action, &*event.rcode) == ("throttled", "SERVFAIL")
+        };
+        assert!(stats.recent(64).iter().all(refused), "{list}");
+    }
+}
 
-                logged += 2;
-                let deadline = Instant::now() + Duration::from_secs(3);
-                let recent = loop {
-                    if stats.recent(64).len() >= logged || Instant::now() >= deadline {
-                        break stats.recent(2);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
+fn logging() -> (onetdns_control::Recorder, onetdns_control::Stats) {
+    onetdns_control::channel(
+        64,
+        64,
+        3600,
+        onetdns_control::RecorderOpts {
+            querylog: true,
+            anonymize: None,
+            ignored: vec![],
+            stats_retention_secs: 3600,
+        },
+        onetdns_control::PersistOpts::default(),
+    )
+}
+
+fn refuses_alike_on_both_paths(server: &NativeServer, stats: &onetdns_control::Stats, by: &str) {
+    update_features(server, |features| features.recursion_offered = true);
+    let mut logged = 0;
+    for qtype in [ApRt::A, ApRt::AAAA, ApRt::TXT] {
+        for (edns, rd, name) in [
+            (None, true, "blocked.example"),
+            (Some(false), true, "Ads.Blocked.EXAMPLE"),
+            (Some(true), false, "blocked.example"),
+        ] {
+            let mut query = Message::query(0x4242, ApName::from_str(name).unwrap(), qtype);
+            query.header.recursion_desired = rd;
+            query.header.checking_disabled = !rd;
+            if let Some(dnssec_ok) = edns {
+                let opt = Edns {
+                    dnssec_ok,
+                    ..Edns::default()
                 };
-                let entry = |event: &onetdns_control::QueryEvent| {
-                    (
-                        event.name.clone(),
-                        event.qtype.clone(),
-                        event.action,
-                        event.rcode.clone(),
-                        event.reason.clone(),
-                        event.stage.clone(),
-                        event.rule.clone(),
-                        event.list.clone(),
-                    )
-                };
-                assert_eq!(recent.len(), 2, "{case}");
-                assert_eq!(entry(&recent[1]), entry(&recent[0]), "{case}");
+                query.additionals.push(opt.try_to_record().unwrap());
             }
+            let wire = query.try_encode().unwrap();
+            let case = format!("{by} {qtype:?} {name} edns={edns:?} rd={rd} cd={}", !rd);
+
+            let mut fast = onetdns_proto::Writer::with_limit(1232);
+            assert_eq!(
+                server.handle_wire(&wire, &ctx(), &mut fast, onetdns_runtime::Now::read()),
+                WireDisposition::Respond,
+                "{case}"
+            );
+            let request = Message::parse(&wire).unwrap();
+            let response = server.handle(&request, &ctx()).unwrap();
+            let mut normal = onetdns_proto::Writer::with_limit(1232);
+            onetdns_runtime::encode_for(
+                onetdns_runtime::Transport::Do53Udp,
+                &request,
+                &response,
+                &mut normal,
+            );
+            assert_eq!(
+                format!("{:?}", Message::parse(&fast.buf).unwrap()),
+                format!("{:?}", Message::parse(&normal.buf).unwrap()),
+                "{case}"
+            );
+
+            logged += 2;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let recent = loop {
+                if stats.recent(64).len() >= logged || Instant::now() >= deadline {
+                    break stats.recent(2);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let entry = |event: &onetdns_control::QueryEvent| {
+                (
+                    event.name.clone(),
+                    event.qtype.clone(),
+                    event.action,
+                    event.rcode.clone(),
+                    event.reason.clone(),
+                    event.stage.clone(),
+                    event.rule.clone(),
+                    event.list.clone(),
+                )
+            };
+            assert_eq!(recent.len(), 2, "{case}");
+            assert_eq!(entry(&recent[1]), entry(&recent[0]), "{case}");
         }
     }
 }

@@ -61,13 +61,16 @@ impl RelayRequest {
         now: Instant,
     ) -> Result<LinkTry, RelayError> {
         let server = &self.to;
+        let endpoint = Endpoint::Direct(self.addr);
+        let asked = LinkServer {
+            endpoint: &endpoint,
+            name: &server.name,
+            path: &server.path,
+            protocol: Protocol::Http2(Some(server.media)),
+        };
         let to = Destination {
-            server: LinkServer {
-                endpoint: &Endpoint::Direct(self.addr),
-                name: &server.name,
-                path: &server.path,
-                protocol: Protocol::Http2(Some(server.media)),
-            },
+            server: asked,
+            key: asked.key(),
             stat: &server.stat,
             trust: &server.trust,
             timeout: self.timeout,

@@ -20,6 +20,7 @@ pub enum SuffixMapError {
     TooLarge,
 }
 
+#[derive(Clone)]
 pub struct SuffixMap<V> {
     /// Open addressing; a power of two long and at most half full. No two slots share a hash.
     slots: Box<[Slot]>,
@@ -173,6 +174,28 @@ impl<V> SuffixMap<V> {
             }
             at = (at + 1) & (self.slots.len() - 1);
         }
+    }
+}
+
+/// Each key covers its name and every name under it.
+#[derive(Clone, Default)]
+pub struct SuffixSet(Option<SuffixMap<()>>);
+
+impl SuffixSet {
+    pub fn new(keys: impl IntoIterator<Item = Vec<u8>>) -> Result<Self, SuffixMapError> {
+        let mut keys: Vec<_> = keys.into_iter().map(|key| (key, ())).collect();
+        if keys.is_empty() {
+            return Ok(Self(None));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        SuffixMap::new(keys).map(|names| Self(Some(names)))
+    }
+
+    /// `qname` is an uncompressed name on the wire, in any case.
+    #[inline]
+    pub fn covers(&self, qname: &[u8]) -> bool {
+        self.0.as_ref().is_some_and(|names| names.any(qname))
     }
 }
 

@@ -4,6 +4,7 @@ use crate::cache::BoundedReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome};
 use onetdns_dnssec::{Denial, Dnskey, VerificationBudget, ZoneKeys};
 use onetdns_proto::alias::{next_alias, Alias, MAX_ALIASES};
+use onetdns_proto::suffix_map::SuffixSet;
 use onetdns_proto::{ede_code, DnsClass, Edns, Message, Name, Record, RecordType, ResponseCode};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
@@ -54,7 +55,7 @@ pub struct ForwardValidationPolicy {
     pub strict: bool,
     pub permissive: bool,
     pub ignore_cd: bool,
-    pub insecure_domains: Vec<Name>,
+    pub insecure_domains: SuffixSet,
     pub root_key_sentinel: bool,
     pub nsec3_max_iterations: u16,
     pub time_limit: Duration,
@@ -407,10 +408,8 @@ impl ForwardValidateLayer {
     }
 
     fn not_validated(&self, name: &Name) -> bool {
-        self.policy
-            .insecure_domains
-            .iter()
-            .any(|domain| name.ends_with_ignore_case(domain))
+        let insecure = &self.policy.insecure_domains;
+        insecure.covers(name.as_uncompressed_wire())
     }
 }
 

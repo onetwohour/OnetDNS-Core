@@ -1,14 +1,16 @@
 mod stream;
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use onetdns_core::instant_after;
 use onetdns_core::poll::{AsSocket, Interest, Pipe, Poller, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, left};
+use onetdns_core::{Hashed, HashedMap};
 use onetdns_http2::ObliviousMedia;
 use onetdns_tls::{TlsSession, TrustStore};
 
@@ -36,10 +38,19 @@ pub(super) struct LinkServer<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Destination<'a> {
     pub server: LinkServer<'a>,
+    pub key: Hashed<()>,
     pub stat: &'a Arc<UpstreamStat>,
     pub trust: &'a Arc<TrustStore>,
     pub timeout: Duration,
     pub shared: bool,
+}
+
+impl LinkServer<'_> {
+    pub(super) fn key(&self) -> Hashed<()> {
+        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        let server = (self.endpoint, self.protocol, self.name);
+        Hashed::by(&HASHER, server).map(|_| ())
+    }
 }
 
 impl<'a> From<&'a Upstream> for LinkServer<'a> {
@@ -232,6 +243,8 @@ struct Link {
     noted_connect_failure: bool,
     touched: bool,
     shared: bool,
+    key: Hashed<()>,
+    listed: bool,
 }
 
 #[derive(Default)]
@@ -311,6 +324,8 @@ impl Link {
             noted_connect_failure: false,
             touched: false,
             shared: to.shared,
+            key: to.key,
+            listed: false,
         })
     }
 
@@ -529,6 +544,10 @@ fn pool() -> &'static SharedIdle<Peer, Link> {
     })
 }
 
+pub(crate) fn link_key(upstream: &Upstream) -> Hashed<()> {
+    LinkServer::from(upstream).key()
+}
+
 pub(crate) fn close_shared() -> bool {
     pool().close_one()
 }
@@ -537,7 +556,7 @@ pub(super) struct Links<'a> {
     poller: &'a Poller,
     links: Vec<Option<Link>>,
     free: Vec<usize>,
-    taking: Vec<usize>,
+    taking: HashedMap<(), Vec<usize>>,
     timers: Timers,
     touched: Vec<usize>,
     woken: Vec<usize>,
@@ -549,11 +568,15 @@ impl<'a> Links<'a> {
             poller,
             links: Vec::new(),
             free: Vec::new(),
-            taking: Vec::new(),
+            taking: HashedMap::default(),
             timers: Timers::default(),
             touched: Vec::new(),
             woken: Vec::new(),
         }
+    }
+
+    fn taking(&self, key: &Hashed<()>) -> &[usize] {
+        self.taking.get(key).map_or(&[], Vec::as_slice)
     }
 
     fn link_for(
@@ -567,8 +590,9 @@ impl<'a> Links<'a> {
         let scope = tls_cache_scope(to.trust);
         let source = outgoing_bind(server.endpoint.addr());
         let patience = stat.patience();
-        let taking = self.taking.iter().filter(|&&index| avoid != Some(index));
-        let found = taking.filter_map(|&index| {
+        let taking = self.taking(&to.key).iter().copied();
+        let others = taking.filter(|&index| avoid != Some(index));
+        let found = others.filter_map(|index| {
             let link = self.links[index].as_ref()?;
             let waiting = link.streams.len();
             let fits = link.peer.scope == scope
@@ -613,7 +637,7 @@ impl<'a> Links<'a> {
             self.links.len() - 1
         });
         self.links[index] = Some(link);
-        self.taking.push(index);
+        self.list(index, true);
         Ok(index)
     }
 
@@ -740,13 +764,17 @@ impl<'a> Links<'a> {
     }
 
     fn list(&mut self, index: usize, takes: bool) {
-        let at = self.taking.iter().position(|&taking| taking == index);
-        match at {
-            None if takes => self.taking.push(index),
-            Some(at) if !takes => {
-                self.taking.swap_remove(at);
-            }
-            _ => {}
+        let Some(link) = self.links[index].as_mut() else {
+            return;
+        };
+        if std::mem::replace(&mut link.listed, takes) == takes {
+            return;
+        }
+        let taking = self.taking.entry(link.key).or_default();
+        if takes {
+            taking.push(index);
+        } else {
+            taking.retain(|&listed| listed != index);
         }
     }
 
@@ -761,7 +789,11 @@ impl<'a> Links<'a> {
     fn close(&mut self, index: usize) -> Option<Link> {
         self.list(index, false);
         self.free.push(index);
-        self.links[index].take()
+        let link = self.links[index].take()?;
+        if self.taking(&link.key).is_empty() {
+            self.taking.remove(&link.key);
+        }
+        Some(link)
     }
 
     pub(super) fn close_idle(&mut self) -> bool {
@@ -773,10 +805,13 @@ impl<'a> Links<'a> {
 
     fn close_other_idle(&mut self, index: usize) {
         let link = |index: usize| self.links[index].as_ref();
-        let Some(kept) = link(index).map(|link| &link.peer) else {
+        let Some(Link {
+            peer: kept, key, ..
+        }) = link(index)
+        else {
             return;
         };
-        let other = self.taking.iter().copied().find(|&other| {
+        let other = self.taking(key).iter().copied().find(|&other| {
             other != index
                 && link(other).is_some_and(|link| {
                     link.streams.is_empty()

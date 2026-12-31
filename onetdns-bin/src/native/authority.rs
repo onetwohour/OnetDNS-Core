@@ -17,7 +17,7 @@ use onetdns_filter::FilterClient;
 use onetdns_proto::{DnsClass, Message, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::RequestCtx;
 
-use crate::native::response::{edns_error_resp, error_resp, finalize, with_ede};
+use crate::native::response::{edns_error_resp, edns_refusal, NOT_ALLOWED, OVER_RATE};
 use crate::native::{Cx, NativeFeatures, NativeServer};
 
 const NOTIFY: u8 = 4;
@@ -46,20 +46,14 @@ impl NativeServer {
         }
         let zone = request.questions.first();
         let (name, rtype) = (zone.map(|zone| &zone.name), zone.map(|zone| zone.qtype));
-        let prohibited = |rcode, why| {
-            let code = onetdns_proto::ede_code::PROHIBITED;
-            let edns = with_ede(None, request, f.edns_buffer, code, why);
-            Some(finalize(error_resp(request, rcode), edns))
-        };
+        let refuse = |rcode, why| Some(edns_refusal(request, rcode, f.edns_buffer, why));
         if acl == AclDecision::Deny {
             cx.log.rec(&client, Action::Denied, name, rtype);
-            return prohibited(ResponseCode::Refused, "access denied by ACL");
+            return refuse(ResponseCode::Refused, NOT_ALLOWED);
         }
         if f.admission.limiters.check(&client) == RateDecision::Throttle {
-            let rcode = ResponseCode::ServFail;
-            cx.log
-                .rec_rc(&client, Action::Throttled, name, rtype, rcode);
-            return prohibited(rcode, "query rate limit exceeded");
+            cx.log.rec(&client, Action::Throttled, name, rtype);
+            return refuse(ResponseCode::ServFail, OVER_RATE);
         }
         match opcode {
             UPDATE => self.handle_update(cx, request, ctx, f, &client).await,

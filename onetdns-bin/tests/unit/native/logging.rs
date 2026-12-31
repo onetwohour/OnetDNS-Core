@@ -308,6 +308,10 @@ fn decide_on_answer(server: &NativeServer, code: u32) {
     server.policy.store(Arc::new(engine));
 }
 
+fn answered_net() -> onetdns_core::NetIndex {
+    onetdns_core::NetIndex::new(&["7.7.7.0/24".parse().unwrap()])
+}
+
 #[test]
 fn every_answer_kept_from_a_client_is_logged_with_what_kept_it() {
     type Setup = fn(&NativeServer);
@@ -352,11 +356,7 @@ fn every_answer_kept_from_a_client_is_logged_with_what_kept_it() {
         (
             "bogus.test.",
             RecordType::A,
-            |server| {
-                update_features(server, |features| {
-                    features.bogus_nxdomain = vec!["7.7.7.0/24".parse().unwrap()];
-                });
-            },
+            |server| update_features(server, |features| features.bogus_nxdomain = answered_net()),
             ["blocked", "NXDOMAIN", "bogus_nxdomain"],
         ),
         (
@@ -364,7 +364,7 @@ fn every_answer_kept_from_a_client_is_logged_with_what_kept_it() {
             RecordType::A,
             |server| {
                 update_features(server, |features| {
-                    features.recurse_deny_answers = vec!["7.7.7.0/24".parse().unwrap()];
+                    features.recurse_deny_answers = answered_net();
                 });
             },
             ["blocked", "NXDOMAIN", "recurse_deny_answers"],

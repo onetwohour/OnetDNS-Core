@@ -4,12 +4,12 @@ use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
 use onetdns_core::{
-    BlockResponse, CnameTarget, FilterExplanation, FilterVerdict, IpNet, MatchStage, RewriteTarget,
+    BlockResponse, CnameTarget, FilterExplanation, FilterVerdict, MatchStage, RewriteTarget,
 };
 use onetdns_dnssec::tsig::TSIG_TYPE;
 use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
-    Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
+    ede_code, Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
 
@@ -241,12 +241,11 @@ pub(crate) fn finalize_answer(answer: Message, mut edns: Option<Edns>) -> Messag
 }
 
 pub(crate) fn ede_text(code: u16) -> &'static str {
-    use onetdns_proto::ede_code as ec;
     match code {
-        ec::OTHER => "recursion limit exceeded",
-        ec::DNSSEC_BOGUS => "DNSSEC validation failed",
-        ec::NO_REACHABLE_AUTHORITY => "no reachable authority",
-        ec::NETWORK_ERROR => "network error",
+        ede_code::OTHER => "recursion limit exceeded",
+        ede_code::DNSSEC_BOGUS => "DNSSEC validation failed",
+        ede_code::NO_REACHABLE_AUTHORITY => "no reachable authority",
+        ede_code::NETWORK_ERROR => "network error",
         _ => "",
     }
 }
@@ -277,10 +276,6 @@ pub(crate) fn rdata_ip(rd: &ApRData) -> Option<IpAddr> {
 
 pub(crate) fn answer_ips(answers: &[ApRecord]) -> impl Iterator<Item = IpAddr> + Clone + '_ {
     answers.iter().filter_map(|record| rdata_ip(&record.rdata))
-}
-
-pub(crate) fn rdata_in_nets(rd: &ApRData, nets: &[IpNet]) -> bool {
-    rdata_ip(rd).is_some_and(|ip| nets.iter().any(|n| n.contains(&ip)))
 }
 
 pub(crate) fn dns64_negative_ttl(response: &Message) -> Option<u32> {
@@ -355,18 +350,21 @@ fn is_private_rdata(rd: &ApRData) -> bool {
 }
 
 /// An internal address would let a browser reach the network behind it.
-pub(crate) fn strip_private_records(message: &mut Message) -> bool {
-    let before = message.answers.len() + message.authorities.len() + message.additionals.len();
-    message
-        .answers
-        .retain(|record| !is_private_rdata(&record.rdata));
-    message
-        .authorities
-        .retain(|record| !is_private_rdata(&record.rdata));
-    message
-        .additionals
-        .retain(|record| !is_private_rdata(&record.rdata));
-    before != message.answers.len() + message.authorities.len() + message.additionals.len()
+pub(crate) fn has_private_records(message: &Message) -> bool {
+    [&message.answers, &message.authorities, &message.additionals]
+        .into_iter()
+        .flatten()
+        .any(|record| is_private_rdata(&record.rdata))
+}
+
+pub(crate) fn strip_private_records(message: &mut Message) {
+    for section in [
+        &mut message.answers,
+        &mut message.authorities,
+        &mut message.additionals,
+    ] {
+        section.retain(|record| !is_private_rdata(&record.rdata));
+    }
 }
 
 fn is_private_v4(ip: Ipv4Addr) -> bool {
@@ -492,6 +490,22 @@ pub(crate) fn error_resp(request: &Message, code: ResponseCode) -> Message {
     let mut m = base_response(request);
     m.header.rcode = code.0;
     m
+}
+
+pub(crate) type Reason = (u16, &'static str);
+
+pub(crate) const BLOCKED: Reason = (ede_code::BLOCKED, "blocked by filter");
+pub(crate) const NOT_ALLOWED: Reason = (ede_code::PROHIBITED, "access denied by ACL");
+pub(crate) const OVER_RATE: Reason = (ede_code::PROHIBITED, "query rate limit exceeded");
+
+pub(crate) fn edns_refusal(
+    request: &Message,
+    code: ResponseCode,
+    buffer: EdnsBuffer,
+    (reason, text): Reason,
+) -> Message {
+    let edns = with_ede(None, request, buffer, reason, text);
+    finalize(error_resp(request, code), edns)
 }
 
 /// RFC 6891. Without it the peer drops to 512 bytes for every later query.

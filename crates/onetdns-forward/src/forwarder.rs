@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::poll::Poller;
+use onetdns_core::Hashed;
 use onetdns_proto::Message;
 use onetdns_tls::TrustStore;
 
-use crate::reactor::ForwardReactor;
+use crate::reactor::{self, ForwardReactor};
 use crate::sealed::Sealer;
 use crate::stats::{UpstreamStat, UpstreamStatReport};
 use crate::upstream::{Transport, Upstream};
@@ -38,6 +39,7 @@ pub struct Forwarder {
     trust: Option<Arc<TrustStore>>,
     stats: Box<[Arc<UpstreamStat>]>,
     sealers: Box<[Option<Arc<dyn Sealer>>]>,
+    link_keys: Box<[Hashed<()>]>,
     over_udp: usize,
     over_tcp: Box<[usize]>,
 }
@@ -53,6 +55,7 @@ impl Forwarder {
             labels: upstreams.iter().map(|up| up.label().into()).collect(),
             stats: upstreams.iter().map(|_| Arc::default()).collect(),
             sealers: upstreams.iter().map(Upstream::sealer).collect(),
+            link_keys: upstreams.iter().map(reactor::link_key).collect(),
             over_udp: upstreams.iter().filter_map(Upstream::udp_addr).count(),
             over_tcp: (0..upstreams.len()).filter(plain_tcp).collect(),
             upstreams,
@@ -112,6 +115,10 @@ impl Forwarder {
 
     pub(crate) fn sealer(&self, upstream: usize) -> Option<&Arc<dyn Sealer>> {
         self.sealers[upstream].as_ref()
+    }
+
+    pub(crate) fn link_key(&self, upstream: usize) -> Hashed<()> {
+        self.link_keys[upstream]
     }
 
     pub(crate) fn sockets(&self) -> usize {

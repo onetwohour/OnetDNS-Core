@@ -11,9 +11,10 @@ use onetdns_core::{
 };
 use onetdns_filter::safesearch::safe_target;
 use onetdns_filter::{BlockEngine, FilterClient, NameKey};
+use onetdns_proto::suffix_map::SuffixSet;
 use onetdns_proto::walk::record_at;
 use onetdns_proto::wire::HEADER_LEN;
-use onetdns_proto::{DnsClass, Labels, RecordType as ApRt, Writer};
+use onetdns_proto::{DnsClass, Labels, RecordType as ApRt, ResponseCode, Writer, EDE_OPTION};
 use onetdns_runtime::{answer_limit, Now, RequestCtx, Transport};
 
 use crate::cache::wire::{opt_head, scan_query, ScannedQuery};
@@ -21,10 +22,18 @@ use crate::native::observe::{
     resolved_action, scanned_query_flags, tap, wire_rcode, wire_response_flags, wire_size, QueryLog,
 };
 use crate::native::query::RuleMatch;
-use crate::native::response::block_rcode;
-use crate::native::{EdnsBuffer, NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
+use crate::native::response::{block_rcode, Reason, BLOCKED, OVER_RATE};
+use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 use crate::resolver::chain::Chain;
-use crate::resolver::layers::{LeaseNameScope, TrackedDomains};
+use crate::resolver::layers::LeaseNameScope;
+
+/// How far the wire path took a query it leaves to the pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Checked {
+    Nothing,
+    Rate,
+    Filter,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LaneGates {
@@ -47,7 +56,7 @@ impl Default for LaneGates {
 pub(crate) struct Gates {
     pub(crate) lanes: LaneGates,
     pub(crate) lease_names: Option<LeaseNameScope>,
-    pub(crate) ipset_names: Option<Arc<TrackedDomains>>,
+    pub(crate) ipset_names: Option<Arc<SuffixSet>>,
     /// Bumped by every setting that changes responses, so older entries do not go out.
     pub(crate) epoch: u32,
 }
@@ -95,7 +104,6 @@ impl NativeServer {
         }
     }
 
-    /// A query left to the pipeline comes with whether the filter has passed it.
     pub(super) fn answer_wire(
         &self,
         under: &Conditions,
@@ -103,7 +111,7 @@ impl NativeServer {
         ctx: &RequestCtx<'_>,
         now: Now,
         out: &mut Writer,
-    ) -> Result<(), bool> {
+    ) -> Result<(), Checked> {
         let features = &*under.features;
         let whole = features.harden_large_queries && packet.len() > MAX_LARGE_QUERY_BYTES;
         let open = features.wire.lanes.wire && !whole;
@@ -111,10 +119,13 @@ impl NativeServer {
         let asking = scanned.as_ref();
         let asking = asking.and_then(|scanned| self.asking(under, scanned, ctx, out));
         let Some(asking) = asking else {
-            return Err(false);
+            return Err(Checked::Nothing);
         };
 
         let client = &asking.client;
+        if features.admission.limiters.check(client) == RateDecision::Throttle {
+            return self.throttle_on_wire(&asking, now.instant, out);
+        }
         let mut text = NameKey::default();
         let explained = client.verdict_with_rule(asking.name, asking.qtype, &mut text);
         match &explained.verdict {
@@ -122,18 +133,21 @@ impl NativeServer {
             FilterVerdict::Block(with) => {
                 return self.block_on_wire(&asking, &explained, with, now.instant, out)
             }
-            FilterVerdict::Rewrite(_) | FilterVerdict::Drop => return Err(false),
+            FilterVerdict::Rewrite(_) | FilterVerdict::Drop => return Err(Checked::Rate),
         }
-        let passed = explained.hits.is_none();
+        let checked = match explained.hits {
+            None => Checked::Filter,
+            Some(_) => Checked::Rate,
+        };
         if self.safe_search_for(client) && safe_target(asking.name).is_some() {
-            return Err(passed);
+            return Err(checked);
         }
 
         let key = asking.scanned.canonical_qname();
         let route = self.client_upstreams.find(client);
         let chain = route.unwrap_or(&features.chain);
         if chain.precedes_zones(key, asking.qtype) {
-            return Err(passed);
+            return Err(checked);
         }
         let zones = chain.zones();
         let zone = zones.as_deref();
@@ -141,11 +155,7 @@ impl NativeServer {
         match zone {
             Some(zone) if asking.zone_answers(zone, chain, out) => {}
             None if asking.cache_answers(chain, now, out) => {}
-            _ => return Err(passed),
-        }
-        if features.admission.limiters.check(client) == RateDecision::Throttle {
-            out.clear();
-            return Err(passed);
+            _ => return Err(checked),
         }
         explained.count_hit();
         self.record_answer(&asking, zone.is_none(), now.instant, &out.buf);
@@ -189,6 +199,20 @@ impl NativeServer {
             .unwrap_or_else(|| self.safe_search.load(Ordering::Relaxed))
     }
 
+    fn throttle_on_wire(
+        &self,
+        asking: &Asking<'_, '_>,
+        received: Instant,
+        out: &mut Writer,
+    ) -> Result<(), Checked> {
+        asking.write_head(ResponseCode::ServFail, false, false, out);
+        if !asking.write_reason(OVER_RATE, out) {
+            return Err(Checked::Nothing);
+        }
+        self.record_refusal(asking, Action::Throttled, "", received, &out.buf);
+        Ok(())
+    }
+
     fn block_on_wire(
         &self,
         asking: &Asking<'_, '_>,
@@ -196,42 +220,31 @@ impl NativeServer {
         with: &BlockResponse,
         received: Instant,
         out: &mut Writer,
-    ) -> Result<(), bool> {
-        let (scanned, client) = (asking.scanned, &asking.client);
-        let features = &asking.under.features;
-        write_block_wire(
-            scanned,
-            features.recursion_available(0),
-            with,
-            self.block_ttl.load(Ordering::Acquire),
-            features.edns_buffer,
-            out,
-        );
-        if out.buf.len() > asking.room
-            || features.admission.limiters.check(client) == RateDecision::Throttle
-        {
-            out.clear();
-            return Err(false);
+    ) -> Result<(), Checked> {
+        asking.write_block(with, self.block_ttl.load(Ordering::Acquire), out);
+        if !asking.write_reason(BLOCKED, out) {
+            return Err(Checked::Rate);
         }
         explained.count_hit();
-        let log = QueryLog::until_sent(self.events(), received);
-        if log.is_on() {
-            log.rec_rule(
-                client,
-                Action::Blocked,
-                QueryName::Wire(scanned.qname()),
-                Some(asking.qtype),
-                Rcode::Code(block_rcode(with, asking.qtype).0),
-                RuleMatch::filter(
-                    explained.stage,
-                    explained.matched.as_deref(),
-                    explained.source,
-                ),
-            );
-            log.sent(&out.buf);
-        }
-        tap(features, asking.ctx, received, &out.buf);
+        let matched = explained.matched.as_deref();
+        let rule = RuleMatch::filter(explained.stage, matched, explained.source);
+        self.record_refusal(asking, Action::Blocked, rule, received, &out.buf);
         Ok(())
+    }
+
+    fn record_refusal<'r>(
+        &self,
+        asking: &Asking<'_, '_>,
+        action: Action,
+        rule: impl Into<RuleMatch<'r>>,
+        received: Instant,
+        wire: &[u8],
+    ) {
+        let log = QueryLog::until_sent(self.events(), received);
+        let name = QueryName::Wire(asking.scanned.qname());
+        log.rec_rule(&asking.client, action, name, Some(asking.qtype), rule);
+        log.sent(wire);
+        tap(&asking.under.features, asking.ctx, received, wire);
     }
 
     fn record_answer(&self, asking: &Asking<'_, '_>, cached: bool, received: Instant, wire: &[u8]) {
@@ -318,6 +331,96 @@ impl Asking<'_, '_> {
         hit.write(scanned, recursion, features.edns_buffer.0, out);
         true
     }
+
+    fn write_head(&self, rcode: ResponseCode, answer: bool, negative: bool, out: &mut Writer) {
+        let scanned = self.scanned;
+        let recursion_available = self.under.features.recursion_available(0);
+        let flags = [
+            0x80 | u8::from(scanned.rd),
+            u8::from(recursion_available) << 7 | rcode.0 as u8,
+        ];
+        let count = |present| [0, u8::from(present)];
+        let header = [
+            scanned.id,
+            flags,
+            count(true),
+            count(answer),
+            count(negative),
+            count(scanned.edns.is_some()),
+        ];
+        out.clear();
+        out.buf.extend_from_slice(header.as_flattened());
+        out.buf.extend_from_slice(scanned.question);
+    }
+
+    fn write_reason(&self, (code, text): Reason, out: &mut Writer) -> bool {
+        if let Some(edns) = &self.scanned.edns {
+            let option = [EDE_OPTION, 2 + text.len() as u16, code].map(u16::to_be_bytes);
+            let option = option.as_flattened();
+            let payload = self.under.features.edns_buffer.0;
+            let head = opt_head(payload, edns.dnssec_ok, option.len() + text.len());
+            out.buf.extend_from_slice(&head);
+            out.buf.extend_from_slice(option);
+            out.buf.extend_from_slice(text.as_bytes());
+        }
+        let fits = out.buf.len() <= self.room;
+        if !fits {
+            out.clear();
+        }
+        fits
+    }
+
+    fn write_block(&self, with: &BlockResponse, block_ttl: u32, out: &mut Writer) {
+        let address: Option<IpAddr> = match (with, self.qtype) {
+            (BlockResponse::ZeroIp, ApRt::A) => Some(Ipv4Addr::UNSPECIFIED.into()),
+            (BlockResponse::ZeroIp, ApRt::AAAA) => Some(Ipv6Addr::UNSPECIFIED.into()),
+            (BlockResponse::Custom { v4: Some(v4), .. }, ApRt::A) => Some((*v4).into()),
+            (BlockResponse::Custom { v6: Some(v6), .. }, ApRt::AAAA) => Some((*v6).into()),
+            _ => None,
+        };
+        let negative = match with {
+            BlockResponse::NxDomain | BlockResponse::NoData => true,
+            BlockResponse::Custom { .. } => address.is_none(),
+            BlockResponse::Refused | BlockResponse::ZeroIp => false,
+        };
+        let rcode = block_rcode(with, self.qtype);
+        self.write_head(rcode, address.is_some(), negative, out);
+        let buf = &mut out.buf;
+
+        let ttl = block_ttl.to_be_bytes();
+        let record_head = |rtype: ApRt, rdlen: usize| {
+            [
+                [0xc0, HEADER_LEN as u8],
+                rtype.0.to_be_bytes(),
+                DnsClass::IN.0.to_be_bytes(),
+                [ttl[0], ttl[1]],
+                [ttl[2], ttl[3]],
+                (rdlen as u16).to_be_bytes(),
+            ]
+        };
+        match address {
+            Some(IpAddr::V4(v4)) => {
+                buf.extend_from_slice(record_head(ApRt::A, 4).as_flattened());
+                buf.extend_from_slice(&v4.octets());
+            }
+            Some(IpAddr::V6(v6)) => {
+                buf.extend_from_slice(record_head(ApRt::AAAA, 16).as_flattened());
+                buf.extend_from_slice(&v6.octets());
+            }
+            None => {}
+        }
+        if negative {
+            const NAMES: &[u8; 28] = b"\x07blocked\x07invalid\x00\x0ahostmaster";
+            let numbers = [1u32.to_be_bytes(), ttl, ttl, ttl, ttl];
+            let numbers = numbers.as_flattened();
+            let head = record_head(ApRt::SOA, NAMES.len() + 2 + numbers.len());
+            buf.extend_from_slice(head.as_flattened());
+            let mname = 0xc000 | buf.len() as u16;
+            buf.extend_from_slice(NAMES);
+            buf.extend_from_slice(&mname.to_be_bytes());
+            buf.extend_from_slice(numbers);
+        }
+    }
 }
 
 impl NativeFeatures {
@@ -326,88 +429,6 @@ impl NativeFeatures {
         let without_cookie = self.cookies.strict && ctx.transport == Transport::Do53Udp;
         let ipv6 = self.block_aaaa || self.dns64_prefix.is_some();
         padded || without_cookie || ipv6 && scanned.qtype == ApRt::AAAA.0
-    }
-}
-
-/// `wire_lane_block_answers_match_the_normal_path` holds the two to the same message.
-fn write_block_wire(
-    query: &ScannedQuery<'_>,
-    recursion_available: bool,
-    br: &BlockResponse,
-    block_ttl: u32,
-    edns_buffer: EdnsBuffer,
-    out: &mut Writer,
-) {
-    let qtype = ApRt(query.qtype);
-    let address: Option<IpAddr> = match (br, qtype) {
-        (BlockResponse::ZeroIp, ApRt::A) => Some(Ipv4Addr::UNSPECIFIED.into()),
-        (BlockResponse::ZeroIp, ApRt::AAAA) => Some(Ipv6Addr::UNSPECIFIED.into()),
-        (BlockResponse::Custom { v4: Some(v4), .. }, ApRt::A) => Some((*v4).into()),
-        (BlockResponse::Custom { v6: Some(v6), .. }, ApRt::AAAA) => Some((*v6).into()),
-        _ => None,
-    };
-    let negative = match br {
-        BlockResponse::NxDomain | BlockResponse::NoData => true,
-        BlockResponse::Custom { .. } => address.is_none(),
-        BlockResponse::Refused | BlockResponse::ZeroIp => false,
-    };
-
-    let flags = [
-        0x80 | u8::from(query.rd),
-        u8::from(recursion_available) << 7 | block_rcode(br, qtype).0 as u8,
-    ];
-    let count = |present| [0, u8::from(present)];
-    let header = [
-        query.id,
-        flags,
-        count(true),
-        count(address.is_some()),
-        count(negative),
-        count(query.edns.is_some()),
-    ];
-    out.clear();
-    let buf = &mut out.buf;
-    buf.extend_from_slice(header.as_flattened());
-    buf.extend_from_slice(query.question);
-
-    let ttl = block_ttl.to_be_bytes();
-    let record_head = |rtype: ApRt, rdlen: usize| {
-        [
-            [0xc0, HEADER_LEN as u8],
-            rtype.0.to_be_bytes(),
-            DnsClass::IN.0.to_be_bytes(),
-            [ttl[0], ttl[1]],
-            [ttl[2], ttl[3]],
-            (rdlen as u16).to_be_bytes(),
-        ]
-    };
-    match address {
-        Some(IpAddr::V4(v4)) => {
-            buf.extend_from_slice(record_head(ApRt::A, 4).as_flattened());
-            buf.extend_from_slice(&v4.octets());
-        }
-        Some(IpAddr::V6(v6)) => {
-            buf.extend_from_slice(record_head(ApRt::AAAA, 16).as_flattened());
-            buf.extend_from_slice(&v6.octets());
-        }
-        None => {}
-    }
-    if negative {
-        const NAMES: &[u8; 28] = b"\x07blocked\x07invalid\x00\x0ahostmaster";
-        let numbers = [1u32.to_be_bytes(), ttl, ttl, ttl, ttl];
-        let numbers = numbers.as_flattened();
-        let head = record_head(ApRt::SOA, NAMES.len() + 2 + numbers.len());
-        buf.extend_from_slice(head.as_flattened());
-        let mname = 0xc000 | buf.len() as u16;
-        buf.extend_from_slice(NAMES);
-        buf.extend_from_slice(&mname.to_be_bytes());
-        buf.extend_from_slice(numbers);
-    }
-    if let Some(edns) = &query.edns {
-        const BLOCKED: &[u8; 23] = b"\x00\x0f\x00\x13\x00\x0fblocked by filter";
-        let opt = opt_head(edns_buffer.0, edns.dnssec_ok, BLOCKED.len());
-        buf.extend_from_slice(&opt);
-        buf.extend_from_slice(BLOCKED);
     }
 }
 

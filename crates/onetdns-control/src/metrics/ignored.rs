@@ -1,11 +1,10 @@
-use onetdns_proto::suffix_map::SuffixMap;
+use onetdns_proto::suffix_map::SuffixSet;
 use onetdns_proto::Name;
 
 /// An empty entry matches only the root; any other matches the name and all under it.
 pub(super) struct IgnoredNames {
     root: bool,
-    /// None when the list was too large to index; nothing is ignored then.
-    names: Option<SuffixMap<()>>,
+    names: SuffixSet,
 }
 
 impl IgnoredNames {
@@ -16,7 +15,7 @@ impl IgnoredNames {
             let entry = entry.trim();
             match Name::from_str(entry) {
                 Ok(name) if name.is_root() => root = true,
-                Ok(name) => keys.push((name.canonical_key(), ())),
+                Ok(name) => keys.push(name.canonical_key()),
                 Err(_) => onetdns_core::warn!(
                     event = "querylog.ignore_invalid",
                     entry = %entry,
@@ -24,15 +23,13 @@ impl IgnoredNames {
                 ),
             }
         }
-        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        keys.dedup_by(|a, b| a.0 == b.0);
-        let names = SuffixMap::new(keys).ok();
-        if names.is_none() {
+        let names = SuffixSet::new(keys).unwrap_or_else(|_| {
             onetdns_core::warn!(
                 event = "querylog.ignore_too_large",
                 "Query log ignore list is too large; no names are ignored"
             );
-        }
+            SuffixSet::default()
+        });
         Self { root, names }
     }
 
@@ -40,7 +37,7 @@ impl IgnoredNames {
         if wire == [0] {
             return self.root;
         }
-        self.names.as_ref().is_some_and(|names| names.any(wire))
+        self.names.covers(wire)
     }
 }
 

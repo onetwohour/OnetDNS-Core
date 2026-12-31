@@ -1,9 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use onetdns_config::{BackendKind, BlockResponseKind, Config, EcsMode, PolicyRule};
+use onetdns_config::{
+    configured_name_key, BackendKind, BlockResponseKind, Config, EcsMode, PolicyRule,
+};
 use onetdns_core::fs::read_regular;
-use onetdns_core::{to_hex, BlockResponse};
+use onetdns_core::{to_hex, BlockResponse, NetIndex};
+use onetdns_proto::suffix_map::SuffixSet;
 use onetdns_security::CookieKeeper;
 use onetdns_tls::TrustStore;
 use sha2::{Digest, Sha256};
@@ -14,6 +17,12 @@ use crate::error::BoxResult;
 use crate::resolver::chain::Chain;
 use crate::zones::signing::ZoneSigners;
 use crate::{config::keys, native, resolver::layers, zones::tsig, PRODUCT_NAME};
+
+fn rebind_allow(cfg: &Config) -> Result<SuffixSet, String> {
+    let names = cfg.rebind_allow.iter().map(|name| name.trim());
+    let keys = names.filter_map(|name| configured_name_key(name.trim_start_matches("*.")));
+    SuffixSet::new(keys).map_err(|_| "Too many DNS names in rebind_allow".to_string())
+}
 
 pub(crate) fn build_views(cfg: &Config) -> Result<native::Views, String> {
     let views = cfg
@@ -440,19 +449,10 @@ pub(crate) fn build_native_features(
         dns64_prefix: dns64_prefix(cfg),
         dns64_synthall: cfg.dns64_synthall,
         rebind_protection: cfg.rebind_protection,
-        rebind_allow: cfg
-            .rebind_allow
-            .iter()
-            .filter_map(|s| {
-                onetdns_proto::Name::from_str(
-                    s.trim().trim_start_matches("*.").trim_end_matches('.'),
-                )
-                .ok()
-            })
-            .collect(),
-        bogus_nxdomain: cfg.bogus_nxdomain.clone(),
-        recurse_deny_answers: cfg.recurse_deny_answers.clone(),
-        recurse_allow_answers: cfg.recurse_allow_answers.clone(),
+        rebind_allow: rebind_allow(cfg)?,
+        bogus_nxdomain: NetIndex::new(&cfg.bogus_nxdomain),
+        recurse_deny_answers: NetIndex::new(&cfg.recurse_deny_answers),
+        recurse_allow_answers: NetIndex::new(&cfg.recurse_allow_answers),
         rrset_roundrobin: cfg.rrset_roundrobin,
         nsid: cfg.nsid.as_ref().map(|s| s.clone().into_bytes()),
         cookies: build_cookie_policy(
@@ -485,7 +485,7 @@ pub(crate) fn build_native_features(
         wire: native::wire::Gates {
             lease_names: lease_name_scope(cfg),
             ipset_names: ipset_layer_active(cfg)
-                .then(|| layers::TrackedDomains::new(&cfg.ipset_domains).ok())
+                .then(|| layers::tracked_domains(&cfg.ipset_domains).ok())
                 .flatten()
                 .map(Arc::new),
             ..Default::default()

@@ -157,7 +157,7 @@ fn a_query_kept_whole_is_counted_whole() {
             raw: keep_what_answers(&mut request, &wire, &under.features),
             request,
             under,
-            passed: false,
+            checked: Checked::Nothing,
         };
         let bytes = query.request.footprint() + if whole { wire.len() } else { 0 };
         assert_eq!(query.bytes(), bytes);
@@ -429,7 +429,8 @@ fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
         let log = QueryLog::off();
         let reply = wait(async |net| {
             let cx = Cx { net, log: &log };
-            server.answer(&cx, &under, false, &request, &ctx()).await
+            let checked = Checked::Nothing;
+            server.answer(&cx, &under, checked, &request, &ctx()).await
         });
         if renewed {
             let new = new_address(&request).unwrap();
@@ -745,10 +746,12 @@ fn a_lane_filters_an_answer_by_its_addresses_and_name_servers() {
         ("32.1.0.0.127.rpz-nsip CNAME .", |_| {}),
         ("", |features| features.rebind_protection = true),
         ("", |features| {
-            features.bogus_nxdomain = vec!["192.0.2.0/24".parse().unwrap()];
+            features.bogus_nxdomain =
+                onetdns_core::NetIndex::new(&["192.0.2.0/24".parse().unwrap()]);
         }),
         ("", |features| {
-            features.recurse_deny_answers = vec!["192.0.2.0/24".parse().unwrap()];
+            features.recurse_deny_answers =
+                onetdns_core::NetIndex::new(&["192.0.2.0/24".parse().unwrap()]);
         }),
     ];
     let poller = Poller::new().unwrap();
@@ -1041,10 +1044,15 @@ fn a_panic_ends_its_query_alone() {
     update_features(&server, |features| features.inflight_max = 8);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
-    assert_eq!(lane.submit(&q("okfirst.")), LaneDisposition::Submitted);
-    assert_eq!(lane.submit(&q("okpanics.")), LaneDisposition::Respond);
+    let off_wire = |name| with_options(q(name), &[(OPT_NSID, &[])]);
+    let submitted = LaneDisposition::Submitted;
+    assert_eq!(lane.submit(&off_wire("okfirst.")), submitted);
+    assert_eq!(
+        lane.submit(&off_wire("okpanics.")),
+        LaneDisposition::Respond
+    );
     assert!(lane.out.sent.is_empty());
-    assert_eq!(lane.submit(&q("okthird.")), LaneDisposition::Submitted);
+    assert_eq!(lane.submit(&off_wire("okthird.")), submitted);
     lane.finish();
     let mut answered: Vec<String> = lane
         .out

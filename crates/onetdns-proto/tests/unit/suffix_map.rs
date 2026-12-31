@@ -78,6 +78,26 @@ fn a_name_given_twice_is_reported() {
 }
 
 #[test]
+fn a_set_covers_its_names_and_what_is_under_them() {
+    let set = SuffixSet::new([key("a.example"), key("b.test"), key("A.example.")]).unwrap();
+    for (name, covered) in [
+        ("a.example", true),
+        ("x.y.A.Example", true),
+        ("ba.example", false),
+        ("example", false),
+        (".", false),
+    ] {
+        assert_eq!(set.covers(&wire(name)), covered, "{name}");
+    }
+    let everything = SuffixSet::new([key(".")]).unwrap();
+    let nothing = SuffixSet::new([]).unwrap();
+    for name in [".", "a.example"] {
+        assert!(everything.covers(&wire(name)), "{name}");
+        assert!(!nothing.covers(&wire(name)), "{name}");
+    }
+}
+
+#[test]
 fn raw_octets_and_their_replacement_stay_apart() {
     let map = map(&["\u{fffd}"]);
     assert!(map.any(&wire("\u{fffd}")));

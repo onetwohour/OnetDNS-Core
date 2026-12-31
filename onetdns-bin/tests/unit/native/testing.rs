@@ -585,6 +585,7 @@ pub(super) fn parity_server_recording(
     (server.with_recorder(Some(recorder)), stats)
 }
 
+#[derive(Default)]
 pub(super) struct CountingLimiter(pub(super) AtomicUsize);
 
 impl RateLimiter for CountingLimiter {
@@ -661,8 +662,8 @@ pub(super) fn wait_for_event(
     }
 }
 
-pub(super) fn video_names() -> Arc<crate::resolver::layers::TrackedDomains> {
-    Arc::new(crate::resolver::layers::TrackedDomains::new(&["video.example".to_string()]).unwrap())
+pub(super) fn video_names() -> Arc<onetdns_proto::suffix_map::SuffixSet> {
+    Arc::new(crate::resolver::layers::tracked_domains(&["video.example".to_string()]).unwrap())
 }
 
 pub(super) fn lan_lease_scope() -> crate::resolver::layers::LeaseNameScope {

@@ -189,7 +189,6 @@ impl<'a> QueryLog<'a> {
                 question.map(|(_, qtype)| qtype),
                 "",
                 EventDiag {
-                    rcode: Rcode::Code(ResponseCode::ServFail.0),
                     reason,
                     stage,
                     detail: &detail(),
@@ -239,24 +238,7 @@ impl<'a> QueryLog<'a> {
         name: Option<&ApName>,
         qtype: Option<ApRt>,
     ) {
-        let rcode = match action {
-            Action::ServFail => Rcode::Code(ResponseCode::ServFail.0),
-            Action::Refused | Action::Denied => Rcode::Code(ResponseCode::Refused.0),
-            Action::Throttled => Rcode::Dropped,
-            _ => Rcode::Code(ResponseCode::NoError.0),
-        };
-        self.rec_rule(client, action, name, qtype, rcode, "");
-    }
-
-    pub(crate) fn rec_rc(
-        &self,
-        client: &FilterClient,
-        action: Action,
-        name: Option<&ApName>,
-        qtype: Option<ApRt>,
-        rcode: ResponseCode,
-    ) {
-        self.rec_rule(client, action, name, qtype, Rcode::Code(rcode.0), "");
+        self.rec_rule(client, action, name, qtype, "");
     }
 
     pub(crate) fn rec_rule<'r, 'n>(
@@ -265,15 +247,10 @@ impl<'a> QueryLog<'a> {
         action: Action,
         name: impl Into<QueryName<'n>>,
         qtype: Option<ApRt>,
-        rcode: Rcode,
         rule: impl Into<RuleMatch<'r>>,
     ) {
         note_rejection(action, client);
-        let diag = EventDiag {
-            rcode,
-            ..Default::default()
-        };
-        self.rec_diag(client, action, name, qtype, rule, diag);
+        self.rec_diag(client, action, name, qtype, rule, EventDiag::default());
     }
 
     /// The reason tells the operator to look at capacity, not at the client.
@@ -286,26 +263,10 @@ impl<'a> QueryLog<'a> {
             Some(qtype),
             "",
             EventDiag {
-                rcode: Rcode::Code(ResponseCode::ServFail.0),
                 reason: "MAX_INFLIGHT",
                 ..Default::default()
             },
         );
-    }
-
-    /// The rcode of a response that never went out would say the client got it.
-    pub(crate) fn dropped<'r>(
-        &self,
-        client: &FilterClient,
-        name: &ApName,
-        qtype: ApRt,
-        rule: impl Into<RuleMatch<'r>>,
-    ) {
-        let diag = EventDiag {
-            rcode: Rcode::Dropped,
-            ..Default::default()
-        };
-        self.rec_diag(client, Action::Blocked, name, Some(qtype), rule, diag);
     }
 
     /// The target is the detail: a query of another type gets no records to show it.
@@ -317,8 +278,7 @@ impl<'a> QueryLog<'a> {
         response: &Message,
         rule: impl Into<RuleMatch<'r>>,
     ) {
-        let rcode = ResponseCode(response.header.rcode);
-        if rcode == ResponseCode::ServFail {
+        if response.header.rcode == ResponseCode::ServFail.0 {
             self.failure(
                 client,
                 Some((name, qtype)),
@@ -335,7 +295,6 @@ impl<'a> QueryLog<'a> {
                 Some(qtype),
                 rule,
                 EventDiag {
-                    rcode: Rcode::Code(rcode.0),
                     detail: &detail,
                     answers: Answers::Records(&response.answers),
                     flags: response_flags(response),

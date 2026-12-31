@@ -17,6 +17,11 @@ fn visible(row: &str) -> String {
     out
 }
 
+fn written_in(style: &str, row: &str) -> String {
+    let runs = row.split(RESET).filter_map(|run| run.strip_prefix(style));
+    runs.map(visible).collect()
+}
+
 fn status() -> Status {
     Status {
         version: "1.2.3",
@@ -432,8 +437,13 @@ fn a_wrapped_entry_keeps_its_color_on_the_next_row() {
     let entry = log.get(0).unwrap();
     let rows = entry_rows(entry, 50);
     assert!(rows.len() > 1);
-    assert!(rows[1].contains(MUTED), "{:?}", rows[1]);
-    assert!(visible(&rows[1]).starts_with(&" ".repeat(15)));
+    for row in &rows[1..] {
+        let shown = visible(row);
+        let (indent, fields) = shown.split_at(15);
+        assert_eq!(indent, " ".repeat(15));
+        assert!(fields.starts_with("k=v"), "{row:?}");
+        assert_eq!(written_in(MUTED, row), fields, "{row:?}");
+    }
 }
 
 #[test]
@@ -637,9 +647,9 @@ fn upstreams_are_colored_by_how_often_they_fail() {
         ewma_ms: 1.0,
     };
     let dot = |ok, fail| upstream_rows(80, &[upstream(ok, fail)], MAX_UPSTREAM_ROWS)[0].clone();
-    assert!(dot(100, 0).contains(OK));
-    assert!(dot(90, 10).contains(WARN));
-    assert!(dot(50, 50).contains(BAD));
+    for (ok, fail, health) in [(100, 0, OK), (90, 10, WARN), (50, 50, BAD)] {
+        assert_eq!(written_in(health, &dot(ok, fail)), "● ", "{ok} {fail}");
+    }
     assert!(visible(&dot(0, 0)).contains("no answers yet"));
 }
 

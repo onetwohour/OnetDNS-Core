@@ -285,6 +285,30 @@ fn acl_unlisted_drop_answers_nothing_outside_the_allow_list() {
 }
 
 #[test]
+fn a_refusal_names_the_rule_whatever_the_opcode() {
+    let denied = server("");
+    denied.set_acl(IpAcl::new(vec![], vec![], false));
+    let throttled = server("");
+    throttled.set_limiters(vec![Arc::new(AlwaysThrottle)]);
+    for (server, expected) in [
+        (denied, "access denied by ACL"),
+        (throttled, "query rate limit exceeded"),
+    ] {
+        for opcode in [0, 4, 5] {
+            let mut request = q("example.com.");
+            request.header.opcode = opcode;
+            request.questions[0].qtype = RecordType::SOA;
+            let edns = onetdns_proto::Edns::default().try_to_record().unwrap();
+            request.additionals.push(edns);
+            let answer = server.handle(&request, &ctx()).unwrap();
+            let edns = answer.opt().and_then(onetdns_proto::Edns::from_record);
+            let (_, text) = edns.unwrap().ede().unwrap();
+            assert_eq!(text, expected, "{opcode}");
+        }
+    }
+}
+
+#[test]
 fn acl_unlisted_drop_with_client_ids_checks_the_id_before_any_answer() {
     use onetdns_dnssec::tsig;
 

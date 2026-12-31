@@ -67,7 +67,7 @@ fn strict_policy() -> ForwardValidationPolicy {
         strict: true,
         permissive: false,
         ignore_cd: false,
-        insecure_domains: Vec::new(),
+        insecure_domains: Default::default(),
         root_key_sentinel: false,
         nsec3_max_iterations: 0,
         time_limit: Duration::from_secs(onetdns_config::Config::default().query_timeout_secs),
@@ -436,6 +436,22 @@ fn a_resumed_walk_still_blocks_a_stripped_answer() {
         ]),
         "signed.com 아래에서 체인을 이어 가지 않았습니다"
     );
+}
+
+#[test]
+fn an_exempted_zone_is_not_validated() {
+    let tree = SignedTree::new();
+    let exempted = [name("Signed.com").canonical_key()];
+    let layer = tree.layer_with(ForwardValidationPolicy {
+        insecure_domains: onetdns_proto::suffix_map::SuffixSet::new(exempted).unwrap(),
+        ..strict_policy()
+    });
+    for exempt in ["signed.com", "www.signed.com"] {
+        assert!(passed_unsigned(&layer.resolve_outcome(&a_query(exempt))));
+        let only_the_answer = asked(&[(exempt, RecordType::A)]);
+        assert_eq!(tree.take_asked(), only_the_answer, "{exempt}");
+    }
+    assert!(bogus(&layer.resolve_outcome(&a_query("www.com"))));
 }
 
 #[test]

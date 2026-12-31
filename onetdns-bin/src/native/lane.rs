@@ -14,7 +14,7 @@ use crate::native::handler::{asks_transfer, is_signed};
 use crate::native::net::{aside, Cx, LaneNet};
 use crate::native::observe::{tap, QueryLog};
 use crate::native::relay::relay;
-use crate::native::wire::Conditions;
+use crate::native::wire::{Checked, Conditions};
 use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
 struct ServerLane<'a, S, F> {
@@ -47,7 +47,7 @@ struct LaneQuery {
     raw: Option<Box<[u8]>>,
     request: Message,
     under: Conditions,
-    passed: bool,
+    checked: Checked,
 }
 
 pub(super) fn open<'a>(server: &'a NativeServer, net: Rc<LaneNet<'a>>) -> impl Lane + 'a {
@@ -86,7 +86,9 @@ fn serve<'a>(
         let reply = if query.raw.is_some() && is_signed(request) {
             aside(|| server.answer_signed(&cx, under, request, &ctx)).await
         } else {
-            server.answer(&cx, under, query.passed, request, &ctx).await
+            server
+                .answer(&cx, under, query.checked, request, &ctx)
+                .await
         };
         let Some(reply) = reply else {
             return;
@@ -138,9 +140,9 @@ where
             ..now
         };
         let under = self.under.get_or_insert_with(|| self.server.conditions());
-        let passed = match self.server.answer_wire(under, packet, ctx, arrived, out) {
+        let checked = match self.server.answer_wire(under, packet, ctx, arrived, out) {
             Ok(()) => return LaneDisposition::Respond,
-            Err(passed) => passed,
+            Err(checked) => checked,
         };
         let mut request = match Message::parse(packet) {
             Ok(request) => request,
@@ -165,7 +167,7 @@ where
             raw: keep_what_answers(&mut request, packet, &under.features),
             request,
             under: under.clone(),
-            passed,
+            checked,
         };
         let slot = self.slot();
         self.net.start(slot, now, query.bytes());

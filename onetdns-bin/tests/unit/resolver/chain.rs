@@ -18,7 +18,7 @@ fn validation() -> ForwardValidateLayer {
         strict: false,
         permissive: true,
         ignore_cd: false,
-        insecure_domains: Vec::new(),
+        insecure_domains: Default::default(),
         root_key_sentinel: false,
         nsec3_max_iterations: 0,
         time_limit: Duration::from_secs(5),

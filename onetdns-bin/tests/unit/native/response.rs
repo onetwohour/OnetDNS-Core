@@ -853,7 +853,9 @@ fn rebind_filter_removes_private_data_from_every_dns_section() {
         .additionals
         .push(onetdns_proto::Edns::default().try_to_record().unwrap());
 
-    assert!(strip_private_records(&mut response));
+    assert!(has_private_records(&response));
+    strip_private_records(&mut response);
+    assert!(!has_private_records(&response));
     assert_eq!(response.answers.len(), 1, "공개 MX 의미는 유지");
     assert!(response.authorities.is_empty());
     assert_eq!(response.additionals.len(), 1, "OPT는 유지");

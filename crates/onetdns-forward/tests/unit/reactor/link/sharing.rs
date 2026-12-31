@@ -28,6 +28,10 @@ fn open_links(reactor: &ForwardReactor) -> usize {
     reactor.sockets.links.links.iter().flatten().count()
 }
 
+fn taking(reactor: &ForwardReactor) -> usize {
+    reactor.sockets.links.taking.values().flatten().count()
+}
+
 fn doh_upstream_answering_in_turn(slow: Duration) -> TlsUpstream {
     doh_upstream(move |query| {
         if asks_for(query, "slow") {
@@ -236,7 +240,7 @@ fn a_query_goes_around_a_connection_that_is_behind() {
     assert_eq!(order, [3, 2], "느린 답 뒤에 줄을 섰습니다");
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
     assert_eq!(open_links(&reactor), 1, "쉬는 연결을 둘 이상 남겼습니다");
-    assert_eq!(reactor.sockets.links.taking.len(), 1);
+    assert_eq!(taking(&reactor), 1);
 }
 
 #[test]
@@ -469,6 +473,35 @@ fn queries_share_a_link_only_to_one_server_under_one_trust() {
 }
 
 #[test]
+fn servers_whose_keys_collide_do_not_share_a_connection() {
+    let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let servers = listeners.map(|listener| Endpoint::Direct(listener.local_addr().unwrap()));
+    let poller = Poller::new().unwrap();
+    let mut links = Links::new(&poller);
+    let (stat, trust) = (Arc::default(), Arc::new(TrustStore::empty()));
+    let key = Hashed::by(&RandomState::new(), 0).map(|_| ());
+    let names = ["dns.test", "other.test"];
+    let asked = [0, 0, 1, 0, 1].map(|at| {
+        let server = LinkServer {
+            endpoint: &servers[at],
+            name: names[at],
+            path: "",
+            protocol: Protocol::Dot,
+        };
+        let to = Destination {
+            server,
+            key,
+            stat: &stat,
+            trust: &trust,
+            timeout: Duration::from_secs(5),
+            shared: false,
+        };
+        links.link_for(to, 64, None, Instant::now()).unwrap()
+    });
+    assert_eq!(asked, [0, 0, 1, 0, 1]);
+}
+
+#[test]
 fn a_connection_that_takes_no_more_queries_is_not_looked_at_for_one() {
     const QUERIES: Token = 3;
     let (addr, _) = spawn_tcp_answerer(AfterAnswer::Close);
@@ -478,7 +511,7 @@ fn a_connection_that_takes_no_more_queries_is_not_looked_at_for_one() {
     ask_together(&mut reactor, &forwarder, 0..QUERIES);
     reactor.advance(&[], Instant::now());
     assert_eq!(open_links(&reactor), QUERIES as usize);
-    assert!(reactor.sockets.links.taking.is_empty());
+    assert_eq!(taking(&reactor), 0);
     assert!(!reactor.sockets.links.close_idle());
     assert_eq!(open_links(&reactor), QUERIES as usize);
 }
@@ -496,6 +529,7 @@ fn a_closed_connection_gives_its_place_to_the_next() {
     }
     let links = &reactor.sockets.links;
     assert!(links.links.len() <= 2, "{}", links.links.len());
+    assert!(taking(&reactor) <= open_links(&reactor));
     assert!(links.taking.len() <= open_links(&reactor));
 }
 
@@ -511,6 +545,10 @@ fn a_connection_to_each_server_is_kept() {
         assert_eq!(tokens(&done), [token]);
     }
     assert_eq!(open_links(&reactor), 2);
+    let links = &mut reactor.sockets.links;
+    assert_eq!(links.taking.len(), 2);
+    while links.close_idle() {}
+    assert!(links.taking.is_empty());
 }
 
 #[test]

@@ -12,7 +12,7 @@ fn wire(name: &str) -> Vec<u8> {
 
 #[test]
 fn tracked_domains_cover_names_under_them_and_tolerate_repeats() {
-    let domains = TrackedDomains::new(&[
+    let domains = tracked_domains(&[
         "ads.example".to_string(),
         "Video.Test.".to_string(),
         "ADS.example".to_string(),
@@ -23,9 +23,9 @@ fn tracked_domains_cover_names_under_them_and_tolerate_repeats() {
     assert!(covers("cdn.video.test"));
     assert!(!covers("notads.example"));
     assert!(!covers("example"));
-    assert!(TrackedDomains::new(&["bad..name".to_string()]).is_err());
+    assert!(tracked_domains(&["bad..name".to_string()]).is_err());
     assert!(
-        TrackedDomains::new(&[".".to_string()])
+        tracked_domains(&[".".to_string()])
             .unwrap()
             .covers(&wire("any.example")),
         "루트를 추적하면 모든 이름이 대상입니다"

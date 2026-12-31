@@ -11,8 +11,8 @@ use crate::native::authority::{write_signed, Transfer, TsigContext};
 use crate::native::net::{aside, LaneNet};
 use crate::native::observe::{note_dropped, tap, QueryLog};
 use crate::native::query::{negotiate_edns, Kept};
-use crate::native::response::{edns_error_resp, error_resp, finalize, postprocess, with_ede};
-use crate::native::wire::Conditions;
+use crate::native::response::{edns_error_resp, edns_refusal, postprocess, NOT_ALLOWED, OVER_RATE};
+use crate::native::wire::{Checked, Conditions};
 use crate::native::{alone, Cx, NativeFeatures, NativeServer};
 
 impl Handler for NativeServer {
@@ -77,7 +77,7 @@ impl NativeServer {
         &'r self,
         cx: &Cx<'_, '_>,
         under: &'r Conditions,
-        passed: bool,
+        checked: Checked,
         request: &'r Message,
         ctx: &RequestCtx<'_>,
     ) -> Option<Reply<'r>> {
@@ -100,12 +100,12 @@ impl NativeServer {
             let reply = aside(|| self.answer_opcode(cx, request, ctx, features, client, acl));
             return finish(reply.await, None);
         }
-        let mut scope = match self.admit(cx, request, features, client, acl) {
+        let mut scope = match self.admit(cx, request, features, client, acl, checked) {
             ControlFlow::Continue(scope) => scope,
             ControlFlow::Break(reply) => return finish(reply, None),
         };
         match self
-            .handle_inner(cx, &mut scope, ctx, features, passed)
+            .handle_inner(cx, &mut scope, ctx, features, checked)
             .await
         {
             ControlFlow::Continue((reply, kept)) => finish(Some(reply), kept),
@@ -125,7 +125,8 @@ impl NativeServer {
             if is_signed(request) {
                 self.answer_signed(&cx, &under, request, ctx).await
             } else {
-                self.answer(&cx, &under, false, request, ctx).await
+                self.answer(&cx, &under, Checked::Nothing, request, ctx)
+                    .await
             }
         })?;
         Ok(reply.and_then(|reply| {
@@ -155,7 +156,9 @@ impl NativeServer {
                 })
             }
         };
-        let mut reply = self.answer(cx, under, false, request, ctx).await?;
+        let mut reply = self
+            .answer(cx, under, Checked::Nothing, request, ctx)
+            .await?;
         reply.signer = signer;
         Some(reply)
     }
@@ -263,31 +266,23 @@ impl NativeServer {
 
         if acl == AclDecision::Deny {
             log.rec(&client, Action::Denied, None, None);
-            let edns = with_ede(
-                None,
+            return refuse(edns_refusal(
                 request,
+                ResponseCode::Refused,
                 features.edns_buffer,
-                onetdns_proto::ede_code::PROHIBITED,
-                "access denied by ACL",
-            );
-            return refuse(finalize(error_resp(request, ResponseCode::Refused), edns));
+                NOT_ALLOWED,
+            ));
         }
         if features.admission.limiters.check(&client) == RateDecision::Throttle {
-            log.rec_rc(
-                &client,
-                Action::Throttled,
-                request.questions.first().map(|question| &question.name),
-                request.questions.first().map(|question| question.qtype),
-                ResponseCode::ServFail,
-            );
-            let edns = with_ede(
-                None,
+            let question = &request.questions[0];
+            let (name, qtype) = (Some(&question.name), Some(question.qtype));
+            log.rec(&client, Action::Throttled, name, qtype);
+            return refuse(edns_refusal(
                 request,
+                ResponseCode::ServFail,
                 features.edns_buffer,
-                onetdns_proto::ede_code::PROHIBITED,
-                "query rate limit exceeded",
-            );
-            return refuse(finalize(error_resp(request, ResponseCode::ServFail), edns));
+                OVER_RATE,
+            ));
         }
         Some(self.open_transfer(log, request, ctx, &client, edns))
     }

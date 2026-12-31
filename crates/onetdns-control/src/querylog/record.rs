@@ -309,8 +309,8 @@ impl Delivery {
 pub(crate) fn add_response(record: &mut Vec<u8>, sent: &Delivery) {
     let rcode = match Rcode::from_bits(u16::from_le_bytes([record[RCODE], record[RCODE + 1]])) {
         _ if sent.bytes == 0 => Rcode::Dropped,
-        Rcode::Code(code) if code & 0x0F != u16::from(sent.rcode) => Rcode::Code(sent.rcode.into()),
-        rcode => rcode,
+        Rcode::Code(code) if code & 0x0F == u16::from(sent.rcode) => Rcode::Code(code),
+        _ => Rcode::Code(sent.rcode.into()),
     };
     record[RCODE..RCODE + 2].copy_from_slice(&rcode.to_bits().to_le_bytes());
     if sent.truncated {

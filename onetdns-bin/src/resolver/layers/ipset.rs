@@ -7,29 +7,15 @@ use onetdns_proto::{Message, RData};
 
 use super::configured_name_key;
 use crate::native::ResolveOutcome;
-use onetdns_proto::suffix_map::{SuffixMap, SPREAD};
+use onetdns_proto::suffix_map::{SuffixSet, SPREAD};
 
-pub(crate) struct TrackedDomains(SuffixMap<()>);
-
-impl TrackedDomains {
-    pub(crate) fn new(domains: &[String]) -> Result<Self, String> {
-        let mut keys = domains
-            .iter()
-            .map(|domain| {
-                configured_name_key(domain)
-                    .ok_or_else(|| format!("Invalid DNS name to track in ipset: {domain}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        keys.sort_unstable();
-        keys.dedup();
-        SuffixMap::new(keys.into_iter().map(|key| (key, ())).collect())
-            .map(Self)
-            .map_err(|_| "Too many DNS names to track in ipset".to_string())
-    }
-
-    pub(crate) fn covers(&self, qname: &[u8]) -> bool {
-        self.0.any(qname)
-    }
+pub(crate) fn tracked_domains(domains: &[String]) -> Result<SuffixSet, String> {
+    let key = |domain: &String| {
+        configured_name_key(domain)
+            .ok_or_else(|| format!("Invalid DNS name to track in ipset: {domain}"))
+    };
+    let keys = domains.iter().map(key).collect::<Result<Vec<_>, _>>()?;
+    SuffixSet::new(keys).map_err(|_| "Too many DNS names to track in ipset".to_string())
 }
 
 const FRESH_SLOTS: usize = 1 << 13;
@@ -92,7 +78,7 @@ struct Due<'a> {
 }
 
 pub struct IpsetLayer {
-    domains: TrackedDomains,
+    domains: SuffixSet,
     v4: Option<Target>,
     v6: Option<Target>,
     add: fn(&[Due<'_>]) -> Vec<Result<(), AddError>>,
@@ -105,7 +91,7 @@ impl IpsetLayer {
         domains: &[String],
     ) -> Result<Self, String> {
         Ok(IpsetLayer {
-            domains: TrackedDomains::new(domains)?,
+            domains: tracked_domains(domains)?,
             v4: Target::new(set_v4),
             v6: Target::new(set_v6),
             add: add_to_sets,

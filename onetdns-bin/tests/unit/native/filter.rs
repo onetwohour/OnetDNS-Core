@@ -1,4 +1,5 @@
 use super::*;
+use crate::cache::testing::{address, addresses, keep, rrsig, OLD};
 use crate::resolver::testing::over;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::FilterVerdict;
@@ -602,6 +603,32 @@ fn safe_search_cname_uses_local_ttl() {
 }
 
 #[test]
+fn an_answer_for_another_name_is_not_passed_off_as_validated() {
+    let cache = fixed_answer_cache();
+    let asked = q("strict.bing.com");
+    let mut answer = address(&asked, 300, OLD);
+    answer.header.authentic_data = true;
+    let signature = rrsig("strict.bing.com", RecordType::A, 300, 3600);
+    answer.answers.push(signature);
+    keep(&cache, &asked, answer, Duration::ZERO);
+
+    let rules = "||aliased.example^$dnsrewrite=strict.bing.com";
+    let engine = onetdns_filter::build_from_str(rules, "", BlockResponse::NxDomain);
+    let filter = shared_filter(SnapshotCell::from_pointee(engine));
+    let server = NativeServer::over(filter, cache, 60);
+    server.safe_search.store(true, Ordering::Release);
+    for (name, validated) in [
+        ("strict.bing.com", true),
+        ("www.bing.com", false),
+        ("aliased.example", false),
+    ] {
+        let response = server.handle(&q(name), &ctx()).unwrap();
+        assert_eq!(addresses(&response), [OLD], "{name}");
+        assert_eq!(response.header.authentic_data, validated, "{name}");
+    }
+}
+
+#[test]
 fn query_policy_block_uses_blocked_response_ttl() {
     let rules = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
         suffixes: vec![ApName::from_str("policy-block.test").unwrap()],
@@ -903,6 +930,28 @@ fn response_hook_verdict_blocks_final_answer() {
 }
 
 #[test]
+fn an_answer_that_lost_a_private_address_is_not_passed_off_as_validated() {
+    let public = Ipv4Addr::new(9, 9, 9, 9);
+    let cache = fixed_answer_cache();
+    let mut answer = address(&q("mixed.example"), 300, public);
+    let private = address(&q("mixed.example"), 300, Ipv4Addr::new(10, 0, 0, 7));
+    answer.answers.extend(private.answers);
+    answer.header.authentic_data = true;
+    let signature = rrsig("mixed.example", RecordType::A, 300, 3600);
+    answer.answers.push(signature);
+    keep(&cache, &q("mixed.example"), answer, Duration::ZERO);
+
+    let server = server_over("", cache);
+    for (protected, validated) in [(false, true), (true, false)] {
+        update_features(&server, |features| features.rebind_protection = protected);
+        let response = server.handle(&q("mixed.example"), &ctx()).unwrap();
+        assert_eq!(addresses(&response)[0], public);
+        assert_eq!(addresses(&response).len(), 2 - usize::from(protected));
+        assert_eq!(response.header.authentic_data, validated);
+    }
+}
+
+#[test]
 fn rebind_protection_strips_private() {
     let s = server("");
     update_features(&s, |features| features.rebind_protection = true);
@@ -911,11 +960,34 @@ fn rebind_protection_strips_private() {
 }
 
 #[test]
+fn configured_exceptions_let_an_internal_answer_through() {
+    let answered = |config: &str, name: &str| {
+        let cfg = onetdns_config::Config::from_toml_str(config).unwrap();
+        let features = crate::native::config::build_native_features(&cfg, None).unwrap();
+        let server = server_with_upstream(mock_private_upstream()).with_features(features);
+        server.handle(&q(name), &ctx()).unwrap().answers.len() == 1
+    };
+    let rebind = "rebind_protection = true\nrebind_allow = ['*.Home.example']";
+    let denied = "recurse_deny_answers = ['10.0.0.0/8']";
+    let but_one = format!("{denied}\nrecurse_allow_answers = ['10.0.0.7/32']");
+    for (config, name, passes) in [
+        (rebind, "nas.home.example", true),
+        (rebind, "home.example", true),
+        (rebind, "nothome.example", false),
+        (denied, "nas.home.example", false),
+        (&but_one, "nas.home.example", true),
+        ("bogus_nxdomain = ['10.0.0.7']", "nas.home.example", false),
+    ] {
+        assert_eq!(answered(config, name), passes, "{config} {name}");
+    }
+}
+
+#[test]
 fn response_address_blocks_use_blocked_response_ttl() {
     let bogus = server("");
     bogus.block_ttl.store(73, Ordering::Release);
     update_features(&bogus, |features| {
-        features.bogus_nxdomain = vec!["7.7.7.7/32".parse().unwrap()]
+        features.bogus_nxdomain = onetdns_core::NetIndex::new(&["7.7.7.7/32".parse().unwrap()])
     });
     let response = bogus.handle(&q("bogus-address.test"), &ctx()).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NXDomain.0);
@@ -924,7 +996,8 @@ fn response_address_blocks_use_blocked_response_ttl() {
     let denied = server("");
     denied.block_ttl.store(79, Ordering::Release);
     update_features(&denied, |features| {
-        features.recurse_deny_answers = vec!["7.7.7.7/32".parse().unwrap()]
+        features.recurse_deny_answers =
+            onetdns_core::NetIndex::new(&["7.7.7.7/32".parse().unwrap()])
     });
     let response = denied.handle(&q("denied-address.test"), &ctx()).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NXDomain.0);
