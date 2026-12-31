@@ -12,7 +12,7 @@ pub use signer::{zsk_dnskey_from_pkcs8_pem, SignAlgorithm, ZoneSigner};
 
 use std::collections::{BTreeMap, HashSet};
 
-use onetdns_proto::{Name, RData, Record, RecordType};
+use onetdns_proto::{Name, Record, RecordType};
 
 use crate::zonemd;
 use denial_chain::{build_nsec3_chain, build_nsec_chain, nsec3param_record};
@@ -118,10 +118,7 @@ pub fn sign_zone_reusing(
 fn soa_ttls(records: &[Record]) -> (u32, u32) {
     records
         .iter()
-        .find_map(|r| match &r.rdata {
-            RData::Soa(s) => Some((r.ttl, r.ttl.min(s.minimum))),
-            _ => None,
-        })
+        .find_map(|record| Some((record.ttl, record.negative_ttl()?)))
         .unwrap_or_default()
 }
 

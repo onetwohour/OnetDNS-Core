@@ -6,7 +6,7 @@ use crate::keys::{DsEvidence, ValidatedKeyEntry};
 use crate::nameservers::NsLookups;
 use crate::response::{
     answer_zone_cut, hidden_zone_cut, is_authoritative_negative, is_closer, is_dname_yxdomain,
-    is_relevant_positive, is_terminal_response, referral_servers, referral_zone,
+    is_relevant_positive, is_terminal_response, is_within, referral_servers, referral_zone,
     strip_out_of_bailiwick_dnames,
 };
 use crate::trace::rtrace;
@@ -60,6 +60,7 @@ pub(crate) struct PendingReferral {
     pub(crate) address_ttl: Option<u32>,
     pub(crate) ds: DsEvidence,
     pub(crate) lookups: NsLookups,
+    answer: Option<Message>,
 }
 
 impl PendingReferral {
@@ -70,6 +71,7 @@ impl PendingReferral {
             + self.addrs.capacity() * std::mem::size_of::<SocketAddr>()
             + self.ds.footprint()
             + self.lookups.footprint()
+            + self.answer.as_ref().map_or(0, Message::footprint)
     }
 }
 
@@ -82,6 +84,8 @@ pub(crate) enum StepOutcome {
     Done(Message),
 
     Continue,
+
+    Answered(Message),
 
     NeedAddress(Box<PendingReferral>),
 
@@ -214,20 +218,22 @@ impl Recursor {
         qtype: RecordType,
         validate: bool,
     ) -> Option<WalkStart> {
-        let (zone, servers) = self.deepest_cached_delegation(qname, qtype)?;
-        let trust = if validate {
-            let mut key = [0u8; 255];
-            Some(self.validated_key_entry(
-                zone.canonical_key_into(&mut key)?,
-                self.trust_anchors.load().as_arc(),
-            )?)
-        } else {
-            None
-        };
-        Some(WalkStart {
-            zone,
-            servers,
-            trust,
+        let deepest = qname
+            .num_labels()
+            .saturating_sub(usize::from(qtype == RecordType::DS));
+        let anchors = validate.then(|| self.trust_anchors.load());
+        let mut key = [0; 255];
+        (1..=deepest).rev().find_map(|labels| {
+            let key = qname.canonical_suffix_key_into(labels, &mut key)?;
+            let trust = match &anchors {
+                Some(anchors) => Some(self.zone_trust(key, anchors.as_arc())?),
+                None => None,
+            };
+            Some(WalkStart {
+                servers: self.cached_delegation(key)?,
+                zone: qname.suffix(labels),
+                trust,
+            })
         })
     }
 
@@ -270,7 +276,9 @@ impl Recursor {
                         address_ttl: None,
                         ds: DsEvidence::default(),
                         lookups: walk.lookups.clone(),
+                        answer: Some(resp),
                     };
+                    walk.minimize = false;
                     return self.follow_cut(walk, pending);
                 }
             }
@@ -312,7 +320,10 @@ impl Recursor {
                 "Found a zone cut in an authoritative NS answer: zone={}",
                 plan.mname.to_ascii_lower()
             );
-            let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
+            let (mut addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
+            if addrs.is_empty() && missing.iter().all(|name| is_within(name, &plan.mname)) {
+                addrs = walk.servers().to_vec();
+            }
             let pending = PendingReferral {
                 ns_ttl: min_ns_ttl(&resp, &plan.mname),
                 zone: plan.mname.clone(),
@@ -321,6 +332,7 @@ impl Recursor {
                 address_ttl,
                 ds: DsEvidence::default(),
                 lookups: NsLookups::of(missing),
+                answer: None,
             };
             return self.follow_cut(walk, pending);
         }
@@ -346,6 +358,7 @@ impl Recursor {
                     address_ttl,
                     ds: ds.unwrap_or_default(),
                     lookups: NsLookups::of(missing),
+                    answer: None,
                 };
                 self.descend(walk, pending)
             }
@@ -412,6 +425,7 @@ impl Recursor {
             address_ttl,
             ds,
             lookups,
+            answer,
         } = pending;
         addrs.sort_unstable();
         addrs.dedup();
@@ -436,13 +450,13 @@ impl Recursor {
             ds,
             start_trust: None,
         };
-        walk.collect_ds &= step.ds.is_supported();
+        walk.collect_ds &= step.ds.is_supported;
         walk.depth = step.zone.num_labels();
         walk.kept += step.footprint();
         walk.chain.push(step);
         walk.failed = 0;
         walk.lookups = lookups;
-        StepOutcome::Continue
+        answer.map_or(StepOutcome::Continue, StepOutcome::Answered)
     }
 }
 

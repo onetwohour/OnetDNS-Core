@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use onetdns_core::FilterVerdict;
-use onetdns_proto::{DnsClass, Name};
+use onetdns_proto::{DnsClass, Name, RData};
 
 fn zone_key(zone: &str) -> Vec<u8> {
     let mut key = [0u8; 257];

@@ -6,30 +6,22 @@ use onetdns_proto::{Name, RecordType, ResponseCode};
 
 #[test]
 fn name_ratelimit_caps_cache_miss_per_name() {
-    let inner = Mock::new(7, 0);
-
-    let layer = over(inner.clone(), NameRateLimitLayer::new(3, 2));
-    let mut ok = 0;
-    let mut limited = 0;
-    for i in 0..10 {
-        let name = format!("r{i}.victim.com");
-        let r = layer.resolve(&query(&name, RecordType::A)).unwrap();
-        if r.header.rcode == ResponseCode::ServFail.0 {
-            limited += 1;
-        } else {
-            ok += 1;
-        }
-    }
-    assert_eq!(ok, 3, "한도 3개만 통과");
-    assert_eq!(limited, 7, "초과분은 SERVFAIL");
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        3,
-        "초과분은 업스트림 미호출"
-    );
-
-    let r = layer.resolve(&query("a.other.com", RecordType::A)).unwrap();
-    assert_ne!(r.header.rcode, ResponseCode::ServFail.0);
+    let within_a_second = || {
+        let second = this_second();
+        let inner = Mock::new(7, 0);
+        let layer = over(inner.clone(), NameRateLimitLayer::new(3, 2));
+        let is_answered = |name: &str| {
+            let answer = layer.resolve(&query(name, RecordType::A)).unwrap();
+            answer.header.rcode != ResponseCode::ServFail.0
+        };
+        let answered = (0..10).filter(|i| is_answered(&format!("r{i}.victim.com")));
+        let answered = answered.count();
+        let calls = inner.calls.load(Ordering::SeqCst);
+        let other = is_answered("a.other.com");
+        (this_second() == second).then_some((answered, calls, other))
+    };
+    let mut runs = std::iter::repeat_with(within_a_second).take(100).flatten();
+    assert_eq!(runs.next(), Some((3, 3, true)));
 }
 
 #[test]

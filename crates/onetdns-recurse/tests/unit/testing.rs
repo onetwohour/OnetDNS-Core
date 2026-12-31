@@ -6,7 +6,8 @@ use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
-use crate::keys::DsEvidence;
+use crate::keys::{DsEvidence, ValidatedKeyEntry, ZoneTrust};
+use crate::ttl::TtlLifetime;
 use crate::walk::ZoneStep;
 use crate::Recursor;
 
@@ -231,21 +232,6 @@ pub(crate) fn spawn_cohosted_zones(
     fn name(text: &str) -> Name {
         Name::from_str(text).unwrap()
     }
-    fn soa(apex: &str) -> Record {
-        Record::new(
-            name(apex),
-            300,
-            RData::soa(onetdns_proto::Soa {
-                mname: name("ns.parent.test"),
-                rname: name("hostmaster.parent.test"),
-                serial: 1,
-                refresh: 3600,
-                retry: 600,
-                expire: 86_400,
-                minimum: 300,
-            }),
-        )
-    }
 
     spawn_server(&root_ip.to_string(), port, move |req| {
         let mut m = base(req);
@@ -307,6 +293,32 @@ pub(crate) fn spawn_cohosted_zones(
     (SocketAddr::new(IpAddr::V4(root_ip), port), ds_queries)
 }
 
+pub(crate) fn soa(apex: &str) -> Record {
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let soa = onetdns_proto::Soa {
+        mname: name("ns.test"),
+        rname: name("admin.test"),
+        serial: 1,
+        refresh: 3600,
+        retry: 600,
+        expire: 86_400,
+        minimum: 300,
+    };
+    Record::new(name(apex), 300, RData::soa(soa))
+}
+
+pub(crate) fn trusted(
+    trust: ZoneTrust,
+    anchors: &std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
+    ttl: u32,
+) -> ValidatedKeyEntry {
+    ValidatedKeyEntry {
+        trust,
+        anchors: anchors.clone(),
+        lifetime: TtlLifetime::new(ttl),
+    }
+}
+
 pub(crate) struct SignedZones {
     root: Vec<Record>,
     test: Vec<Record>,
@@ -324,21 +336,6 @@ impl SignedZones {
     ) -> Self {
         use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
         let name = |text: &str| Name::from_str(text).unwrap();
-        let soa = |apex: &str| {
-            Record::new(
-                name(apex),
-                300,
-                RData::soa(onetdns_proto::Soa {
-                    mname: name("ns.test"),
-                    rname: name("admin.test"),
-                    serial: 1,
-                    refresh: 3600,
-                    retry: 600,
-                    expire: 86_400,
-                    minimum: 300,
-                }),
-            )
-        };
         let now = onetdns_core::unix_now();
         let root = ZoneSigner::generate(Name::root(), [91; 32]);
         let test = ZoneSigner::generate_with(name("test"), [92; 32], algorithm);

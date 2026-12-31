@@ -752,28 +752,20 @@ impl<B: AsyncFn(&Message) -> ResolveOutcome> Validation<'_, B> {
             reached.expires = reached.expires.min(self.layer.expiry(self.now, lifetime));
         }
         if !answer.ds.is_empty() {
-            if onetdns_dnssec::validate_rrset_in_zone(
+            let Ok(supported) = onetdns_dnssec::validate_ds_set(
                 &answer.ds,
                 &answer.ds_rrsigs,
                 &reached.keys,
                 &reached.apex,
                 self.now,
-            )
-            .is_err()
-            {
+            ) else {
                 onetdns_core::debug!(
                     event = "dnssec.forward_ds_bogus",
                     zone = %name.to_ascii_lower(),
                     "Delegation's DS signature does not verify with the parent key"
                 );
                 return None;
-            }
-            let supported: Vec<onetdns_dnssec::Ds> = answer
-                .ds
-                .iter()
-                .filter_map(onetdns_dnssec::Ds::from_record)
-                .filter(onetdns_dnssec::ds_is_supported)
-                .collect();
+            };
             if supported.is_empty() {
                 return Some(Placement::Insecure);
             }

@@ -174,6 +174,75 @@ fn a_walk_that_fails_from_a_cached_delegation_starts_over_at_the_root() {
     }
 }
 
+struct Above {
+    asks: [usize; 2],
+    found: bool,
+    recursor: Recursor,
+}
+
+fn ask_above(port: u16, known: &[(&str, u8)]) -> Above {
+    let asks = [195, 194].map(|last| {
+        let count = Arc::new(AtomicUsize::new(0));
+        let asks = count.clone();
+        serve(last, port, move |req| {
+            asks.fetch_add(1, Ordering::SeqCst);
+            referral(req, "moved.test", "ns.moved.test", loopback(197))
+        });
+        count
+    });
+    let at = |last| SocketAddr::new(loopback(last).into(), port);
+    let recursor = recursor(vec![at(195)], AMPLE);
+    recursor.deleg_store(&name("test"), &[at(194)], 3600);
+    for &(zone, last) in known {
+        recursor.deleg_store(&name(zone), &[at(last)], 3600);
+    }
+    Above {
+        found: finds_target(&recursor, "www.moved.test"),
+        asks: asks.map(|count| count.load(Ordering::SeqCst)),
+        recursor,
+    }
+}
+
+#[test]
+fn a_walk_that_fails_where_it_starts_goes_back_to_the_zone_known_above() {
+    const PORT: u16 = 5484;
+    serve(196, PORT, answering(ResponseCode::Refused));
+    serve(197, PORT, |req| a_answer(req, TARGET));
+    let above = ask_above(PORT, &[("moved.test", 196)]);
+    assert!(above.found);
+    assert_eq!(above.asks, [0, 1]);
+    assert!(above.recursor.deleg_cached(&name("test")).is_some());
+}
+
+#[test]
+fn a_walk_tries_every_zone_known_above_in_turn() {
+    const PORT: u16 = 5488;
+    let above = |last| {
+        let server = SocketAddr::new(loopback(last).into(), PORT);
+        serve(last, PORT, answering(ResponseCode::Refused));
+        [server]
+    };
+    let (test, moved) = (above(194), above(196));
+    serve(195, PORT, |req| {
+        referral(req, "moved.test", "ns.moved.test", loopback(197))
+    });
+    serve(197, PORT, |req| a_answer(req, TARGET));
+    let recursor = recursor(vec![SocketAddr::new(loopback(195).into(), PORT)], AMPLE);
+    recursor.deleg_store(&name("test"), &test, 3600);
+    recursor.deleg_store(&name("moved.test"), &moved, 3600);
+    assert!(finds_target(&recursor, "www.moved.test"));
+}
+
+#[test]
+fn a_zone_that_fails_leaves_the_delegation_that_led_to_it() {
+    const PORT: u16 = 5485;
+    serve(197, PORT, answering(ResponseCode::Refused));
+    let above = ask_above(PORT, &[]);
+    assert!(!above.found);
+    assert_eq!(above.asks, [0, 1], "멀쩡한 위임을 버리고 다시 물었습니다");
+    assert!(above.recursor.deleg_cached(&name("test")).is_some());
+}
+
 #[test]
 fn a_walk_that_starts_over_leaves_from_another_port() {
     let limit = Some(Duration::from_secs(10));

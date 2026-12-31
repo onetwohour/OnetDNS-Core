@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use onetdns_proto::{ede_code, Edns, Message, Name, Record, RecordType, ResponseCode};
 
-use crate::keys::{keyed_steps, FetchedKeys, NoTrust, ZoneTrust};
+use crate::keys::{FetchedKeys, NoTrust, ZoneTrust};
 use crate::response::Terminal;
 use crate::walk::ZoneStep;
 use crate::Recursor;
@@ -160,44 +160,6 @@ impl Recursor {
             now: now_secs(),
             nsec3_max_iterations: self.nsec3_max_iterations,
         }
-    }
-
-    /// The DS of a zone comes from the step below, where the parent's referral recorded it.
-    pub(crate) fn build_chain_links<'a>(
-        &self,
-        chain: &'a [ZoneStep],
-        fetched: &[Rc<FetchedKeys>],
-    ) -> Result<Vec<onetdns_dnssec::ChainLink>, NoTrust<'a>> {
-        let keyed = keyed_steps(chain).count();
-        let decided = &chain[..chain.len().min(keyed + 1)];
-        let mut links = Vec::with_capacity(decided.len());
-        for (i, step) in decided.iter().enumerate() {
-            let (dnskeys, dnskey_rrsigs) = if step.start_trust.is_some() || i >= keyed {
-                (Vec::new(), Vec::new())
-            } else {
-                self.step_keys(step, fetched)?
-            };
-            let below = decided.get(i + 1).map(|step| step.ds.clone());
-            let below = below.unwrap_or_default();
-            links.push(onetdns_dnssec::ChainLink {
-                zone: step.zone.clone(),
-                dnskeys,
-                dnskey_rrsigs,
-                ds_records: below.records,
-                ds_rrsigs: below.rrsigs,
-                ds_nsec_records: below.nsec,
-                ds_nsec3_records: below.nsec3,
-                ds_denial_rrsigs: below.denial_rrsigs,
-                ds: below.parsed,
-            });
-        }
-        Ok(links)
-    }
-
-    pub(crate) fn chain_has_excessive_nsec3(&self, links: &[onetdns_dnssec::ChainLink]) -> bool {
-        links.iter().any(|link| {
-            onetdns_dnssec::nsec3_max_iterations(&link.ds_nsec3_records) > self.nsec3_max_iterations
-        })
     }
 }
 

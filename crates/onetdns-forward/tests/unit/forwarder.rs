@@ -75,9 +75,9 @@ fn a_lost_query_goes_out_again_by_what_the_upstream_took_before() {
 
 #[test]
 fn a_failure_does_not_show_how_long_an_answer_takes() {
-    let refusing = onetdns_core::test_sockets::free_addr();
+    let refusing = onetdns_core::test_sockets::refusing_port();
     let forwarder =
-        Forwarder::with_upstreams(vec![Upstream::tcp(refusing)], Duration::from_secs(5))
+        Forwarder::with_upstreams(vec![Upstream::tcp(refusing.addr)], Duration::from_secs(5))
             .on_a_lane();
     assert!(forwarder.resolve(&query("refused.test")).is_err());
     assert_eq!(forwarder.stat(0).patience(), INITIAL_RTO);

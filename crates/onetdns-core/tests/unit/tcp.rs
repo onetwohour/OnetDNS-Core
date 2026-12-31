@@ -115,11 +115,11 @@ fn a_signal_does_not_fail_a_read() {
 
 #[test]
 fn connect_to_a_closed_port_fails_without_waiting_out_the_timeout() {
-    let closed = crate::test_sockets::free_addr();
+    let closed = crate::test_sockets::refusing_port();
     for source in [ANY, (Ipv4Addr::new(127, 0, 0, 2), 0).into()] {
         let started = Instant::now();
         // Windows retries a refused connect for about two seconds before giving up.
-        let connected = start_connect(closed, source)
+        let connected = start_connect(closed.addr, source)
             .and_then(|stream| DeadlineTcp::connecting(stream, started + Duration::from_secs(30)));
         assert!(connected.is_err());
         assert!(

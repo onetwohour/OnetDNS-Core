@@ -47,7 +47,9 @@ use onetdns_proto::Record;
 use crate::infra::InfraKey;
 use crate::keys::ZoneTrust;
 use crate::resolve::MAX_NS_DEPTH;
-use crate::testing::{a_answer, base, name_key, ns_addr_key, referral, spawn_server, AMPLE};
+use crate::testing::{
+    a_answer, base, name_key, ns_addr_key, referral, soa, spawn_server, trusted, AMPLE,
+};
 
 fn addrs_cached(rec: &Recursor, name: &Name) -> Option<Vec<IpAddr>> {
     let kept = rec.ns_addr_cached(name, RecordType::A);
@@ -56,19 +58,7 @@ fn addrs_cached(rec: &Recursor, name: &Name) -> Option<Vec<IpAddr>> {
 
 impl Recursor {
     pub(crate) fn deleg_cached(&self, zone: &Name) -> Option<Vec<SocketAddr>> {
-        let mut key = [0u8; 255];
-        let key = zone.canonical_key_into(&mut key)?;
-        let hash = self.deleg_cache.hash(key);
-        let mut cache = self.deleg_cache.lock_hashed(hash);
-        let now = cache_now_millis();
-        match cache.get_hashed(hash, key) {
-            Some(entry) if entry.lifetime.is_live(now) => Some(entry.servers.to_vec()),
-            Some(_) => {
-                cache.pop(key);
-                None
-            }
-            None => None,
-        }
+        self.cached_delegation(&zone.canonical_key())
     }
 }
 
@@ -175,6 +165,34 @@ fn only_addresses_of_the_type_asked_for_are_taken() {
 }
 
 #[test]
+fn a_name_server_without_an_address_is_known_for_as_long_as_its_zone_says() {
+    let rec = Recursor::new(vec![], Duration::from_secs(1));
+    let ns = Name::from_str("ns.example").unwrap();
+    let address = |ip: [u8; 4], ttl| Record::new(ns.clone(), ttl, RData::A(ip.into()));
+    let (public, private) = ([9, 9, 9, 9], [10, 0, 0, 1]);
+    let mut brief = soa("example");
+    brief.ttl = 40;
+    for (answers, authorities, expected) in [
+        (
+            vec![address(public, 60), address(private, 5)],
+            vec![],
+            Some(60),
+        ),
+        (vec![address(private, 50)], vec![soa("example")], Some(50)),
+        (vec![], vec![soa("example")], Some(300)),
+        (vec![], vec![brief], Some(40)),
+        (vec![], vec![soa("elsewhere")], None),
+        (vec![], vec![], None),
+    ] {
+        let mut reply = Message::default();
+        (reply.answers, reply.authorities) = (answers, authorities);
+        let (addrs, ttl) = rec.own_addrs(&reply, &ns, RecordType::A);
+        assert_eq!(ttl, expected, "{reply:?}");
+        assert_eq!(addrs.is_empty(), expected != Some(60));
+    }
+}
+
+#[test]
 fn recursive_ns_state_never_outlives_authoritative_ttl() {
     assert_eq!(std::mem::size_of::<TtlLifetime>(), 8);
     let rec = Recursor::new(vec![], Duration::from_secs(1));
@@ -269,20 +287,20 @@ fn delegation_cache_deepest_evict_and_expiry() {
     rec.deleg_store(&ms, &ms_srv, 3600);
 
     let q = Name::from_str("eu-mobile.events.data.microsoft.com").unwrap();
-    let (zone, servers) = rec
-        .deepest_cached_delegation(&q, RecordType::A)
-        .expect("cached delegation");
-    assert_eq!(zone.to_ascii_lower(), "microsoft.com");
-    assert_eq!(servers, ms_srv);
+    let start = |name: &Name, qtype| {
+        let start = rec.cached_walk_start(name, qtype, false)?;
+        Some((start.zone.to_ascii_lower(), start.servers))
+    };
+    let at_com = Some(("com".into(), com_srv.clone()));
+    let at_microsoft = Some(("microsoft.com".into(), ms_srv));
+    assert_eq!(start(&q, RecordType::A), at_microsoft);
+    assert_eq!(start(&q, RecordType::DS), at_microsoft);
+    assert_eq!(start(&ms, RecordType::DS), at_com);
 
-    let (zone, servers) = rec
-        .deepest_cached_delegation(&ms, RecordType::DS)
-        .expect("cached parent delegation");
-    assert_eq!(zone.to_ascii_lower(), "com");
-    assert_eq!(servers, com_srv);
-
-    rec.deleg_evict_path(&q);
-    assert!(rec.deepest_cached_delegation(&q, RecordType::A).is_none());
+    rec.deleg_evict(&ms);
+    assert_eq!(start(&q, RecordType::A), at_com, "그 위의 위임은 남습니다");
+    rec.deleg_evict(&com);
+    assert_eq!(start(&q, RecordType::A), None);
 
     let key = com.canonical_key();
     rec.deleg_cache.lock(&key).put(
@@ -416,28 +434,16 @@ fn recursive_state_caches_enforce_exact_lru_capacity() {
     );
 
     let anchors = rec.trust_anchors.load_full();
-    let validated1 = name_key("validated1.test");
-    let validated2 = name_key("validated2.test");
-    rec.validated_keys_store(
-        validated1.clone(),
-        ZoneTrust::Secure(Vec::new().into()),
-        anchors.clone(),
-        300,
-    );
-    rec.validated_keys_store(
-        validated2.clone(),
-        ZoneTrust::Secure(Vec::new().into()),
-        anchors.clone(),
-        300,
-    );
-    assert!(rec.validated_keys_cached(&validated1, &anchors).is_some());
-    rec.validated_keys_store(
-        name_key("validated3.test"),
-        ZoneTrust::Secure(Vec::new().into()),
-        anchors.clone(),
-        300,
-    );
-    assert!(rec.validated_keys_cached(&validated2, &anchors).is_none());
+    let learn = |zone: &str| {
+        let zone = Name::from_str(zone).unwrap();
+        rec.learn(&zone, trusted(ZoneTrust::Insecure, &anchors, 300));
+    };
+    let is_known = |zone: &str| rec.zone_trust(&name_key(zone), &anchors).is_some();
+    learn("validated1.test");
+    learn("validated2.test");
+    assert!(is_known("validated1.test"));
+    learn("validated3.test");
+    assert!(!is_known("validated2.test"));
     assert_eq!(
         rec.validated_keys
             .each()

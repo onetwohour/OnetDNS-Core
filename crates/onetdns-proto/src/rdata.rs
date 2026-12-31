@@ -736,6 +736,14 @@ impl Record {
         }
     }
 
+    /// RFC 2308: a denial lasts as long as the SOA that came with it, or its MINIMUM if lower.
+    pub fn negative_ttl(&self) -> Option<u32> {
+        match &self.rdata {
+            RData::Soa(soa) => Some(self.ttl.min(soa.minimum)),
+            _ => None,
+        }
+    }
+
     pub fn rfc8482_hinfo(name: Name) -> Self {
         const TTL: u32 = 3600;
         const CPU: &[u8] = b"RFC8482";

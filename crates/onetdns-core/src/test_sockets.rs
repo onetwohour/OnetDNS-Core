@@ -101,6 +101,21 @@ pub fn free_addr() -> SocketAddr {
     tcp_udp_pair().2
 }
 
+/// One end of a connection, so nothing else can listen on its port.
+pub struct RefusingPort {
+    pub addr: SocketAddr,
+    _connection: [TcpStream; 2],
+}
+
+pub fn refusing_port() -> RefusingPort {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let end = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    RefusingPort {
+        addr: end.local_addr().unwrap(),
+        _connection: [end, listener.accept().unwrap().0],
+    }
+}
+
 /// The process reads the limit once, at its first upstream socket.
 #[cfg(unix)]
 pub fn lower_descriptor_limit() {

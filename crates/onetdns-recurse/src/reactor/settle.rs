@@ -41,28 +41,16 @@ impl Reactor<'_> {
         match (&slot.kind, result) {
             (SlotKind::Root(_), Ok(reply)) => self.answer_root(r, idx, reply, Vec::new(), now),
             (SlotKind::Root(_), Err(error)) => self.deliver(r, idx, Err(error)),
-            (SlotKind::NsAddr { .. }, Ok(reply)) => self.take_address(r, idx, &reply, now),
-            (&SlotKind::NsAddr { parent, .. }, Err(error)) => {
-                self.release(idx);
-                if error.is_shortage() {
-                    self.ended.push((parent, SessionEnd::Failed(error)));
-                } else {
-                    self.find_address(r, parent, now);
-                }
-            }
+            (SlotKind::NsAddr(_), Ok(reply)) => self.take_address(r, idx, &reply, now),
+            (SlotKind::NsAddr(_), Err(error)) => self.fail_lookup(r, idx, &error, now),
             (SlotKind::Dnskey { .. }, result) => self.end_key_fetch(r, idx, result, now),
         }
     }
 
     pub(super) fn release(&mut self, idx: usize) -> Option<Slot> {
-        let slot = self.empty(idx)?;
-        self.free.push(idx);
-        Some(slot)
-    }
-
-    pub(super) fn empty(&mut self, idx: usize) -> Option<Slot> {
         let mut slot = *self.slots[idx].take()?;
         self.memory.recount(&mut slot.counted, 0);
+        self.free.push(idx);
         Some(slot)
     }
 

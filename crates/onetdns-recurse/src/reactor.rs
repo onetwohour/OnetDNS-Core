@@ -61,17 +61,24 @@ struct Root {
 
 enum SlotKind {
     Root(Root),
-    NsAddr {
-        parent: usize,
-        name: Name,
-        aliases: usize,
-        ttl: u32,
-    },
-    Dnskey {
-        root: usize,
-        waiters: Vec<usize>,
-        waiting: usize,
-    },
+    NsAddr(Lookup),
+    Dnskey { root: usize },
+}
+
+struct Lookup {
+    name: Name,
+    aliases: usize,
+    ttl: u32,
+}
+
+impl Lookup {
+    fn new(name: Name) -> Self {
+        Self {
+            name,
+            aliases: 0,
+            ttl: u32::MAX,
+        }
+    }
 }
 
 enum Wait {
@@ -82,23 +89,42 @@ enum Wait {
 struct KeyWait {
     reply: Message,
     fetched: Vec<Rc<FetchedKeys>>,
-    fetch: usize,
     kept: usize,
+}
+
+struct Line {
+    waits_for: usize,
+    ahead: Option<usize>,
+    behind: Option<usize>,
 }
 
 struct Slot {
     session: Session,
     kind: SlotKind,
     wait: Option<Wait>,
+    line: Option<Line>,
+    last_waiter: Option<usize>,
     depth: usize,
     counted: usize,
 }
 
 impl Slot {
+    fn new(session: Session, kind: SlotKind, depth: usize) -> Self {
+        Self {
+            session,
+            kind,
+            wait: None,
+            line: None,
+            last_waiter: None,
+            depth,
+            counted: 0,
+        }
+    }
+
     fn footprint(&self) -> usize {
         let kind = match &self.kind {
             SlotKind::Root(root) => root.kept,
-            SlotKind::NsAddr { .. } | SlotKind::Dnskey { .. } => 0,
+            SlotKind::NsAddr(_) | SlotKind::Dnskey { .. } => 0,
         };
         let wait = match &self.wait {
             Some(Wait::Address(wait)) => wait.kept,
@@ -124,6 +150,7 @@ pub struct Reactor<'a> {
     timers: Timers,
     inflight: HashedMap<Key, usize>,
     hasher: RandomState,
+    lookups: HashedMap<(Caseless, RecordType), usize>,
     key_fetches: HashMap<Vec<u8>, usize>,
     /// Those past the one each root counts for, whoever holds it.
     extra: usize,
@@ -143,6 +170,7 @@ impl<'a> Reactor<'a> {
             timers: Timers::default(),
             inflight: HashedMap::default(),
             hasher: RandomState::new(),
+            lookups: HashedMap::default(),
             key_fetches: HashMap::new(),
             extra: 0,
             memory: Memory::default(),
@@ -201,13 +229,8 @@ impl<'a> Reactor<'a> {
             ahead: None,
             kept: 0,
         };
-        let idx = self.fill(Slot {
-            session: Session::new(r, qname, qtype, validate, None, budget),
-            kind: SlotKind::Root(root),
-            wait: None,
-            depth: 0,
-            counted: 0,
-        });
+        let session = Session::new(r, qname, qtype, validate, None, budget);
+        let idx = self.fill(Slot::new(session, SlotKind::Root(root), 0));
         self.inflight.insert(key, idx);
         self.run(r, idx, Call::Ask, now);
         self.settle_all(r, now);
@@ -233,12 +256,14 @@ impl<'a> Reactor<'a> {
     }
 
     fn on_timer(&mut self, r: &Recursor, idx: usize, now: Instant) {
-        let Some(slot) = self.slots[idx].as_deref_mut() else {
+        let Some(slot) = self.slots[idx].as_deref() else {
             return;
         };
+        let deadline = slot.session.budget.deadline;
         match &slot.wait {
             None => self.run(r, idx, Call::Timer, now),
-            Some(Wait::Address(_)) => {}
+            Some(_) if now < deadline => self.timers.arm(idx, deadline),
+            Some(Wait::Address(_)) => self.end_address_wait(r, idx, now),
             Some(Wait::Keys(_)) => self.end_key_wait(r, idx, now),
         }
     }
@@ -311,6 +336,7 @@ impl<'a> Reactor<'a> {
     fn begin_wait(&mut self, idx: usize, wait: Wait) -> bool {
         if let Some(slot) = self.slots[idx].as_deref_mut() {
             slot.wait = Some(wait);
+            self.timers.arm(idx, slot.session.budget.deadline);
             let held = slot.footprint();
             self.memory.recount(&mut slot.counted, held);
         }

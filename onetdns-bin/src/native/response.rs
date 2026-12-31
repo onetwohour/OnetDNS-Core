@@ -290,13 +290,7 @@ pub(crate) fn rdata_in_nets(rd: &ApRData, nets: &[IpNet]) -> bool {
 }
 
 pub(crate) fn dns64_negative_ttl(response: &Message) -> Option<u32> {
-    response.authorities.iter().find_map(|record| {
-        if let ApRData::Soa(soa) = &record.rdata {
-            Some(record.ttl.min(soa.minimum))
-        } else {
-            None
-        }
-    })
+    response.authorities.iter().find_map(ApRecord::negative_ttl)
 }
 
 /// RFC 2181: an RRset has one TTL.

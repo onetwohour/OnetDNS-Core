@@ -446,331 +446,124 @@ fn ds_for(child_zone: &str, child_key: &Dnskey) -> (Record, Ds) {
 }
 
 #[test]
-fn chain_validates_root_to_leaf_and_tamper_is_bogus() {
+fn trust_passes_from_the_anchor_to_an_answer_and_tampering_breaks_it() {
     let (sk_root, k_root) = p256_key(1);
     let (sk_test, k_test) = p256_key(2);
+    let (root, test) = (Name::root(), Name::from_str("test").unwrap());
 
-    let (_, ds_root) = ds_for(".", &k_root);
-
-    let root_dnskey = dnskey_rec(".", &k_root);
-    let root_dnskey_rrsig = sign(&sk_root, &k_root, ".", 48, &[root_dnskey.clone()]);
-    let (test_ds_rec, test_ds) = ds_for("test", &k_test);
-    let test_ds_rrsig = sign(&sk_root, &k_root, ".", 43, &[test_ds_rec.clone()]);
-    let root_link = ChainLink {
-        zone: Name::from_str(".").unwrap(),
-        dnskeys: vec![root_dnskey],
-        dnskey_rrsigs: vec![root_dnskey_rrsig],
-        ds_records: vec![test_ds_rec],
-        ds_rrsigs: vec![test_ds_rrsig],
-        ds_nsec_records: vec![],
-        ds_denial_rrsigs: vec![],
-        ds_nsec3_records: vec![],
-        ds: vec![test_ds],
+    let root_keys = [dnskey_rec(".", &k_root)];
+    let root_keys_sig = [sign(&sk_root, &k_root, ".", 48, &root_keys)];
+    let test_ds = [ds_for("test", &k_test).0];
+    let test_ds_sig = [sign(&sk_root, &k_root, ".", 43, &test_ds)];
+    let test_keys = [dnskey_rec("test", &k_test)];
+    let test_keys_sig = [sign(&sk_test, &k_test, "test", 48, &test_keys)];
+    let validate = |anchor: Ds, answer: &[Record], signature: &Rrsig, now: u32| {
+        let keys = validate_dnskey_set(&root_keys, &root_keys_sig, &[anchor], &root, now)?;
+        let ds = validate_ds_set(&test_ds, &test_ds_sig, &keys, &root, now)?;
+        let keys = validate_dnskey_set(&test_keys, &test_keys_sig, &ds, &test, now)?;
+        validate_rrset_in_zone(answer, std::slice::from_ref(signature), &keys, &test, now)
     };
 
-    let test_dnskey = dnskey_rec("test", &k_test);
-    let test_dnskey_rrsig = sign(&sk_test, &k_test, "test", 48, &[test_dnskey.clone()]);
-    let test_link = ChainLink {
-        zone: Name::from_str("test").unwrap(),
-        dnskeys: vec![test_dnskey],
-        dnskey_rrsigs: vec![test_dnskey_rrsig],
-        ds_records: vec![],
-        ds_rrsigs: vec![],
-        ds_nsec_records: vec![],
-        ds_denial_rrsigs: vec![],
-        ds_nsec3_records: vec![],
-        ds: vec![],
-    };
+    let anchor = || ds_for(".", &k_root).1;
+    let answer = [a_record("host.test", 3600, [10, 0, 0, 5])];
+    let signature = sign(&sk_test, &k_test, "test", 1, &answer);
+    let now = 1000;
+    assert_eq!(validate(anchor(), &answer, &signature, now), Ok(()));
 
-    let answer = vec![a_record("host.test", 3600, [10, 0, 0, 5])];
-    let answer_rrsig = sign(&sk_test, &k_test, "test", 1, &answer);
-
-    let links = [root_link, test_link];
-
-    let now = 1000u32;
-
-    assert_eq!(
-        validate_chain(
-            &[ds_root.clone()],
-            &links,
-            &answer,
-            &[answer_rrsig.clone()],
-            now
-        ),
-        Ok(())
-    );
-
-    let wrong_signer_answer_rrsig = sign(&sk_test, &k_test, ".", 1, &answer);
+    let other_signer = sign(&sk_test, &k_test, ".", 1, &answer);
     assert!(
-        validate_chain(
-            &[ds_root.clone()],
-            &links,
-            &answer,
-            &[wrong_signer_answer_rrsig],
-            now
-        )
-        .is_err(),
-        "암호학적으로 유효해도 signer가 leaf apex와 다르면 bogus여야"
+        validate(anchor(), &answer, &other_signer, now).is_err(),
+        "암호학적으로 유효해도 signer가 영역의 apex와 다르면 bogus여야"
     );
-
-    let tampered = vec![a_record("host.test", 3600, [10, 0, 0, 6])];
+    let tampered = [a_record("host.test", 3600, [10, 0, 0, 6])];
     assert!(
-        validate_chain(
-            &[ds_root.clone()],
-            &links,
-            &tampered,
-            &[answer_rrsig.clone()],
-            now
-        )
-        .is_err(),
+        validate(anchor(), &tampered, &signature, now).is_err(),
         "변조된 답은 bogus여야"
     );
-
     assert!(
-        validate_chain(
-            &[ds_root.clone()],
-            &links,
-            &answer,
-            &[answer_rrsig.clone()],
-            0xFFFF_FFF0
-        )
-        .is_err(),
+        validate(anchor(), &answer, &signature, 0xFFFF_FFF0).is_err(),
         "만료 서명은 bogus여야"
     );
-
-    let (_, ds_wrong) = ds_for(".", &k_test);
+    let wrong = ds_for(".", &k_test).1;
     assert!(
-        validate_chain(&[ds_wrong], &links, &answer, &[answer_rrsig], now).is_err(),
+        validate(wrong, &answer, &signature, now).is_err(),
         "틀린 앵커는 bogus여야"
     );
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
-fn chain_status_secure_insecure_bogus() {
+fn a_ds_this_server_cannot_use_leaves_none_but_must_still_be_signed() {
     let (sk_root, k_root) = p256_key(21);
-    let (sk_test, k_test) = p256_key(22);
-    let (_, ds_root) = ds_for(".", &k_root);
-    let now = 1000u32;
-
-    let root_dnskey = dnskey_rec(".", &k_root);
-    let root_dnskey_rrsig = sign(&sk_root, &k_root, ".", 48, &[root_dnskey.clone()]);
-    let test_dnskey = dnskey_rec("test", &k_test);
-    let test_dnskey_rrsig = sign(&sk_test, &k_test, "test", 48, &[test_dnskey.clone()]);
-    let (test_ds_rec, test_ds) = ds_for("test", &k_test);
-    let test_ds_rrsig = sign(&sk_root, &k_root, ".", 43, &[test_ds_rec.clone()]);
-
-    let mk_test_link = || ChainLink {
-        zone: Name::from_str("test").unwrap(),
-        dnskeys: vec![test_dnskey.clone()],
-        dnskey_rrsigs: vec![test_dnskey_rrsig.clone()],
-        ds_records: vec![],
-        ds_rrsigs: vec![],
-        ds_nsec_records: vec![],
-        ds_denial_rrsigs: vec![],
-        ds_nsec3_records: vec![],
-        ds: vec![],
-    };
-
-    let mk_root_link = |with_ds: bool| ChainLink {
-        zone: Name::from_str(".").unwrap(),
-        dnskeys: vec![root_dnskey.clone()],
-        dnskey_rrsigs: vec![root_dnskey_rrsig.clone()],
-        ds_records: if with_ds {
-            vec![test_ds_rec.clone()]
-        } else {
-            vec![]
-        },
-        ds_rrsigs: if with_ds {
-            vec![test_ds_rrsig.clone()]
-        } else {
-            vec![]
-        },
-        ds_nsec_records: vec![],
-        ds_denial_rrsigs: vec![],
-        ds_nsec3_records: vec![],
-        ds: if with_ds {
-            vec![test_ds.clone()]
-        } else {
-            vec![]
-        },
-    };
-
-    let secure = validate_chain_status(
-        &[ds_root.clone()],
-        &[mk_root_link(true), mk_test_link()],
-        now,
-    );
-    assert!(
-        matches!(secure, ChainStatus::Secure(_)),
-        "정상 체인 → Secure"
-    );
-
-    let insec = validate_chain_status(
-        &[ds_root.clone()],
-        &[mk_root_link(false), mk_test_link()],
-        now,
-    );
-    assert!(
-        matches!(insec, ChainStatus::Insecure),
-        "DS 없는 위임 → Insecure"
-    );
-
-    let parent_nsec = nsec_record("test", "zzz", &[2, 46, 47]);
-    let parent_nsec_sig = sign(
-        &sk_root,
-        &k_root,
-        ".",
-        RecordType::NSEC.0,
-        std::slice::from_ref(&parent_nsec),
-    );
-    let mut proven_insecure_root = mk_root_link(false);
-    proven_insecure_root.ds_nsec_records = vec![parent_nsec.clone()];
-    proven_insecure_root.ds_denial_rrsigs = vec![rrsig_rec("test", &parent_nsec_sig)];
-    assert!(matches!(
-        validate_chain_status_with_options(
-            &[ds_root.clone()],
-            &[proven_insecure_root, mk_test_link()],
-            now,
-            true,
-        ),
-        ChainStatus::Insecure
-    ));
-
-    let leaf_nsec = nsec_record("test", "zzz", &[1, 46, 47]);
-    let leaf_nsec_sig = sign(
-        &sk_root,
-        &k_root,
-        ".",
-        RecordType::NSEC.0,
-        std::slice::from_ref(&leaf_nsec),
-    );
-    let mut leaf_root = mk_root_link(false);
-    leaf_root.ds_nsec_records = vec![leaf_nsec.clone()];
-    leaf_root.ds_denial_rrsigs = vec![rrsig_rec("test", &leaf_nsec_sig)];
-    assert!(
-        matches!(
-            validate_chain_status_with_options(
-                &[ds_root.clone()],
-                &[leaf_root, mk_test_link()],
-                now,
-                true,
-            ),
-            ChainStatus::Bogus
-        ),
-        "NS 없는 이름의 DS 부재는 서명되지 않은 위임의 증명이 아니다"
-    );
-    let root = Name::from_str(".").unwrap();
-    let child = Name::from_str("test").unwrap();
-    let classify = |records: &[Record], rrsigs: &[Record], name: &Name| {
-        classify_ds_absence(
-            &root,
-            std::slice::from_ref(&k_root),
-            &DenialEvidence {
-                nsec: records,
-                nsec3: &[],
-                rrsigs,
-            },
-            name,
-            now,
-        )
-    };
-    assert_eq!(
-        classify(
-            std::slice::from_ref(&leaf_nsec),
-            &[rrsig_rec("test", &leaf_nsec_sig)],
-            &child
-        ),
-        DsAbsence::NotACut
-    );
-    assert_eq!(
-        classify(
-            std::slice::from_ref(&leaf_nsec),
-            &[rrsig_rec("test", &leaf_nsec_sig)],
-            &Name::from_str("tp").unwrap()
-        ),
-        DsAbsence::Nonexistent,
-        "구간에 덮인 이름은 RRset이 없으므로 위임일 수 없다"
-    );
-    let apex_nsec = nsec_record("test", "zzz", &[2, 6, 46, 47]);
-    let apex_nsec_sig = sign(
-        &sk_root,
-        &k_root,
-        ".",
-        RecordType::NSEC.0,
-        std::slice::from_ref(&apex_nsec),
-    );
-    assert_eq!(
-        classify(
-            std::slice::from_ref(&apex_nsec),
-            &[rrsig_rec("test", &apex_nsec_sig)],
-            &child
-        ),
-        DsAbsence::Unproven,
-        "SOA가 있는 NSEC은 자식 쪽 apex의 것이라 위임 증명이 아니다"
-    );
-    assert_eq!(
-        classify(std::slice::from_ref(&leaf_nsec), &[], &child),
-        DsAbsence::Unproven
-    );
-
-    let wrong_parent_signer = sign(
-        &sk_root,
-        &k_root,
-        "test",
-        RecordType::NSEC.0,
-        std::slice::from_ref(&parent_nsec),
-    );
-    let mut forged_insecure_root = mk_root_link(false);
-    forged_insecure_root.ds_nsec_records = vec![parent_nsec];
-    forged_insecure_root.ds_denial_rrsigs = vec![rrsig_rec("test", &wrong_parent_signer)];
-    assert!(matches!(
-        validate_chain_status_with_options(
-            &[ds_root.clone()],
-            &[forged_insecure_root, mk_test_link()],
-            now,
-            true,
-        ),
-        ChainStatus::Bogus
-    ));
-
-    let unsupported_ds = Ds {
-        key_tag: k_test.key_tag(),
+    let root = Name::root();
+    let ds = Ds {
+        key_tag: 1,
         algorithm: 253,
         digest_type: 253,
         digest: vec![1, 2, 3],
     };
-    let unsupported_rec = Record::new(
+    let ds = [Record::new(
         Name::from_str("test").unwrap(),
         3600,
-        RData::Unknown(43, unsupported_ds.rdata_bytes()),
+        RData::Unknown(43, ds.rdata_bytes()),
+    )];
+    let signature = [sign(&sk_root, &k_root, ".", RecordType::DS.0, &ds)];
+    let keys = std::slice::from_ref(&k_root);
+    assert_eq!(
+        validate_ds_set(&ds, &signature, keys, &root, 1000),
+        Ok(vec![])
     );
-    let unsupported_sig = sign(
-        &sk_root,
-        &k_root,
-        ".",
-        RecordType::DS.0,
-        &[unsupported_rec.clone()],
-    );
-    let unsupported_root = ChainLink {
-        zone: Name::from_str(".").unwrap(),
-        dnskeys: vec![root_dnskey.clone()],
-        dnskey_rrsigs: vec![root_dnskey_rrsig.clone()],
-        ds_records: vec![unsupported_rec],
-        ds_rrsigs: vec![unsupported_sig],
-        ds_nsec_records: vec![],
-        ds_denial_rrsigs: vec![],
-        ds_nsec3_records: vec![],
-        ds: vec![unsupported_ds],
-    };
-    assert!(matches!(
-        validate_chain_status(&[ds_root.clone()], &[unsupported_root, mk_test_link()], now),
-        ChainStatus::Insecure
-    ));
+    assert!(validate_ds_set(&ds, &[], keys, &root, 1000).is_err());
+}
 
-    let (_, ds_wrong) = ds_for(".", &k_test);
-    let bogus = validate_chain_status(&[ds_wrong], &[mk_root_link(true), mk_test_link()], now);
-    assert!(matches!(bogus, ChainStatus::Bogus), "틀린 앵커 → Bogus");
+#[test]
+fn a_missing_ds_is_judged_by_what_the_parent_signed() {
+    let (sk_root, k_root) = p256_key(21);
+    let (root, child) = (Name::root(), Name::from_str("test").unwrap());
+    let classify = |records: &[Record], rrsigs: &[Record], name: &Name| {
+        let denial = DenialEvidence {
+            nsec: records,
+            nsec3: &[],
+            rrsigs,
+        };
+        classify_ds_absence(&root, std::slice::from_ref(&k_root), &denial, name, 1000)
+    };
+    let signed_by = |signer: &str, nsec: &[Record]| {
+        let signature = sign(&sk_root, &k_root, signer, RecordType::NSEC.0, nsec);
+        [rrsig_rec("test", &signature)]
+    };
+
+    let delegation = [nsec_record("test", "zzz", &[2, 46, 47])];
+    let signature = signed_by(".", &delegation);
+    assert_eq!(
+        classify(&delegation, &signature, &child),
+        DsAbsence::InsecureDelegation
+    );
+    assert_eq!(
+        classify(&delegation, &signed_by("test", &delegation), &child),
+        DsAbsence::Unproven,
+        "부모 영역이 아닌 서명자의 증명은 받지 않는다"
+    );
+
+    let leaf = [nsec_record("test", "zzz", &[1, 46, 47])];
+    let signature = signed_by(".", &leaf);
+    assert_eq!(
+        classify(&leaf, &signature, &child),
+        DsAbsence::NotACut,
+        "NS 없는 이름의 DS 부재는 서명되지 않은 위임의 증명이 아니다"
+    );
+    assert_eq!(
+        classify(&leaf, &signature, &Name::from_str("tp").unwrap()),
+        DsAbsence::Nonexistent,
+        "구간에 덮인 이름은 RRset이 없으므로 위임일 수 없다"
+    );
+    assert_eq!(classify(&leaf, &[], &child), DsAbsence::Unproven);
+
+    let apex = [nsec_record("test", "zzz", &[2, 6, 46, 47])];
+    assert_eq!(
+        classify(&apex, &signed_by(".", &apex), &child),
+        DsAbsence::Unproven,
+        "SOA가 있는 NSEC은 자식 쪽 apex의 것이라 위임 증명이 아니다"
+    );
 }
 
 #[test]

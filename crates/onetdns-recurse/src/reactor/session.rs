@@ -12,7 +12,7 @@ use super::budget::QueryBudget;
 use crate::exchange::{answers_within, Asked, Over, Rung, MAX_EXCHANGES_PER_QUERY};
 use crate::keys::{keyed_steps, DsEvidence};
 use crate::nameservers::NsLookups;
-use crate::response::response_usable_for_iteration;
+use crate::response::{is_within, response_usable_for_iteration};
 use crate::trace::rtrace;
 use crate::ttl::min_optional_ttl;
 use crate::walk::{NextQuery, PendingReferral, StepOutcome, Walk, WalkStart};
@@ -140,6 +140,18 @@ impl AddressWait {
         }
     }
 
+    pub(super) fn is_for_a_new_zone(&self) -> bool {
+        matches!(self.after, After::Descend(_))
+    }
+
+    pub(super) fn blocks(&self, walk: &Walk, name: &Name, start: &Name) -> bool {
+        let (zone, reached) = match &self.after {
+            After::Descend(pending) => (&pending.zone, start.num_labels()),
+            After::AskAgain(_) => (walk.zone(), start.num_labels().saturating_sub(1)),
+        };
+        is_within(name, zone) && reached < zone.num_labels()
+    }
+
     pub(super) fn add(&mut self, r: &Recursor, walk: &Walk, addrs: &[IpAddr], ttl: u32) {
         let failed: &[SocketAddr] = match &self.after {
             After::AskAgain(_) => &walk.step().servers,
@@ -253,19 +265,17 @@ impl Session {
         error: RecurseError,
         now: Instant,
     ) -> Option<SessionEnd> {
-        if !self.from_cache || error.is_shortage() {
+        if !self.from_cache || self.walk.chain.len() > 1 || error.is_shortage() {
             return Some(SessionEnd::Failed(error));
         }
-        r.deleg_evict_path(&self.walk.qname);
-        // The servers that failed know its ports, and could forge what the root answers there.
+        r.deleg_evict(self.walk.zone());
+        // The servers that failed know its ports, and could forge what those above answer there.
         self.close(place.udp);
-        self.walk = Walk::start(
-            std::mem::take(&mut self.walk.qname),
-            self.walk.qtype,
-            WalkStart::root(r.roots.clone()),
-            self.validate,
-        );
-        self.from_cache = false;
+        let qname = std::mem::take(&mut self.walk.qname);
+        let cached = r.cached_walk_start(&qname, self.walk.qtype, self.validate);
+        self.from_cache = cached.is_some();
+        let start = cached.unwrap_or_else(|| WalkStart::root(r.roots.clone()));
+        self.walk = Walk::start(qname, self.walk.qtype, start, self.validate);
         self.ds_of = None;
         self.plan = self.walk.next_query();
         self.ask(r, place, now)
@@ -552,7 +562,9 @@ impl Session {
             self.probe_encryption(r, ip, &answered.asked);
         }
         self.give_up_the_rest(r, now);
-        self.answered_by = Some(answered.rung.endpoint);
+        if self.ds_of.is_none() {
+            self.answered_by = Some(answered.rung.endpoint);
+        }
         self.go_on_from(r, place, reply, now)
     }
 
@@ -620,25 +632,30 @@ impl Session {
         &mut self,
         r: &Recursor,
         place: &mut Place<'_, '_>,
-        outcome: StepOutcome,
+        mut outcome: StepOutcome,
         now: Instant,
     ) -> Option<SessionEnd> {
-        match outcome {
-            StepOutcome::Done(answer) => Some(SessionEnd::Done(answer)),
-            StepOutcome::Continue => self.step(r, place, now),
-            StepOutcome::NeedAddress(mut pending) => {
-                let lookups = std::mem::take(&mut pending.lookups);
-                Some(SessionEnd::NeedAddress(AddressWait::new(
-                    lookups,
-                    After::Descend(pending),
-                )))
-            }
-            StepOutcome::NeedDs(cut) => {
-                self.plan = NextQuery::ds(&cut.zone);
-                self.ds_of = Some(cut);
-                self.ask(r, place, now)
-            }
-            StepOutcome::Failed(error) => Some(SessionEnd::Failed(error)),
+        loop {
+            let end = match outcome {
+                StepOutcome::Continue => return self.step(r, place, now),
+                StepOutcome::Answered(answer) => {
+                    let plan = self.walk.next_query();
+                    outcome = r.advance(&mut self.walk, answer, &plan);
+                    continue;
+                }
+                StepOutcome::NeedDs(cut) => {
+                    self.plan = NextQuery::ds(&cut.zone);
+                    self.ds_of = Some(cut);
+                    return self.ask(r, place, now);
+                }
+                StepOutcome::NeedAddress(mut pending) => {
+                    let lookups = std::mem::take(&mut pending.lookups);
+                    SessionEnd::NeedAddress(AddressWait::new(lookups, After::Descend(pending)))
+                }
+                StepOutcome::Done(answer) => SessionEnd::Done(answer),
+                StepOutcome::Failed(error) => SessionEnd::Failed(error),
+            };
+            return Some(end);
         }
     }
 

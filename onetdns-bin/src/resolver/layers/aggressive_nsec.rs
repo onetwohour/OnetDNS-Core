@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::{BoundedMap, MutexExt, Uptime};
-use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
 use super::{
     answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
@@ -89,12 +89,8 @@ impl AggressiveNsecLayer {
         if soa_records.next().is_some() {
             return None;
         }
-        let RData::Soa(soa) = &soa_record.rdata else {
-            return None;
-        };
         let negative_ttl = soa_record
-            .ttl
-            .min(soa.minimum)
+            .negative_ttl()?
             .clamp(self.neg_min_ttl, self.neg_max_ttl)
             .min(signature_ttl);
         (negative_ttl != 0).then_some((soa_record, negative_ttl))

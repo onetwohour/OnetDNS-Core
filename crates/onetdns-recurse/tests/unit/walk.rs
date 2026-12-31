@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use onetdns_proto::{RData, Record};
 
 use crate::testing::{
-    a_answer, base, referral, spawn_cohosted_zones, spawn_server, AMPLE, COHOSTED_TARGET,
+    a_answer, base, referral, soa, spawn_cohosted_zones, spawn_server, AMPLE, COHOSTED_TARGET,
 };
 
 #[test]
@@ -216,6 +216,29 @@ fn nodata_at_a_hidden_child_apex_is_accepted_with_its_soa() {
                     .eq_ignore_case(&Name::from_str("l.parent.test").unwrap())),
         "부정 TTL을 줄 자식의 SOA가 남아야 합니다: {resp:?}"
     );
+}
+
+#[test]
+fn an_answer_that_shows_its_zone_is_not_asked_for_again() {
+    const PORT: u16 = 5493;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let root = spawn_server("127.0.0.247", PORT, move |req| {
+        let question = &req.questions[0];
+        let is_final = question.qtype == RecordType::A;
+        seen.lock().unwrap().push(question.name.num_labels());
+        let mut m = base(req);
+        m.header.authoritative = true;
+        m.authorities = vec![soa(if is_final { "hidden.test" } else { "." })];
+        m
+    });
+    let rec = Recursor::new(vec![root], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
+    let resp = rec.resolve(&Name::from_str("a.b.hidden.test").unwrap(), RecordType::A);
+    let shown = &resp.unwrap().authorities[0].name;
+    assert!(shown.eq_ignore_case(&Name::from_str("hidden.test").unwrap()));
+    assert_eq!(*asked.lock().unwrap(), [1, 2, 3, 4]);
 }
 
 #[test]

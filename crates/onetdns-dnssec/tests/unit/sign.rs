@@ -3,7 +3,7 @@ use super::signer::{INCEPTION_SKEW, VALIDITY};
 use super::*;
 use std::net::Ipv4Addr;
 
-use onetdns_proto::{DnsClass, Soa};
+use onetdns_proto::{DnsClass, RData, Soa};
 
 use crate::Rrsig;
 

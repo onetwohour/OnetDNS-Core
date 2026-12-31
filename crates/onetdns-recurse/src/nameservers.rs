@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use onetdns_proto::{DnsClass, Message, Name, RData, RecordType};
+use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType};
 
 use crate::response::is_within;
 use crate::ttl::{cache_now_millis, min_optional_ttl, TtlLifetime};
@@ -156,24 +156,28 @@ impl Recursor {
         reply: &Message,
         owner: &Name,
         rtype: RecordType,
-    ) -> (Vec<IpAddr>, u32) {
-        let mut ttl = u32::MAX;
+    ) -> (Vec<IpAddr>, Option<u32>) {
         let mut addrs = Vec::new();
+        let (mut usable, mut own) = (None, None);
         for record in &reply.answers {
             let ip = match (rtype, &record.rdata) {
                 (RecordType::A, RData::A(ip)) => IpAddr::V4(*ip),
                 (RecordType::AAAA, RData::Aaaa(ip)) => IpAddr::V6(*ip),
                 _ => continue,
             };
-            let own = record.class == DnsClass::IN && record.name.eq_ignore_case(owner);
-            if own && self.server_eligible(ip) {
+            if record.class != DnsClass::IN || !record.name.eq_ignore_case(owner) {
+                continue;
+            }
+            own = min_optional_ttl(own, Some(record.ttl));
+            if self.server_eligible(ip) {
                 addrs.push(ip);
-                ttl = ttl.min(record.ttl);
+                usable = min_optional_ttl(usable, Some(record.ttl));
             }
         }
         addrs.sort_unstable();
         addrs.dedup();
         addrs.truncate(MAX_TOTAL_QUERIES);
+        let ttl = usable.or(own).or_else(|| denial_ttl(reply, owner));
         (addrs, ttl)
     }
 
@@ -200,34 +204,14 @@ impl Recursor {
             .put_weighted(key, entry, bytes);
     }
 
-    /// The DS at a cut is the parent's, so for DS a cut at `qname` itself is skipped.
-    pub(crate) fn deepest_cached_delegation(
-        &self,
-        qname: &Name,
-        qtype: RecordType,
-    ) -> Option<(Name, Vec<SocketAddr>)> {
-        let total = qname.num_labels();
-        let deepest = if qtype == RecordType::DS {
-            total.saturating_sub(1)
-        } else {
-            total
-        };
-        let now = cache_now_millis();
-        let mut key = [0u8; 255];
-        for k in (1..=deepest).rev() {
-            let key = qname.canonical_suffix_key_into(k, &mut key)?;
-            let hash = self.deleg_cache.hash(key);
-            let mut cache = self.deleg_cache.lock_hashed(hash);
-            match cache.get_hashed(hash, key) {
-                Some(entry) if entry.lifetime.is_live(now) => {
-                    return Some((qname.suffix(k), entry.servers.to_vec()));
-                }
-                Some(_) => {
-                    cache.pop(key);
-                }
-                None => {}
-            }
+    pub(crate) fn cached_delegation(&self, zone_key: &[u8]) -> Option<Vec<SocketAddr>> {
+        let hash = self.deleg_cache.hash(zone_key);
+        let mut cache = self.deleg_cache.lock_hashed(hash);
+        let entry = cache.get_hashed(hash, zone_key)?;
+        if entry.lifetime.is_live(cache_now_millis()) {
+            return Some(entry.servers.to_vec());
         }
+        cache.pop(zone_key);
         None
     }
 
@@ -265,16 +249,18 @@ impl Recursor {
         }
     }
 
-    /// Which step is stale is unknown.
-    pub(crate) fn deleg_evict_path(&self, qname: &Name) {
-        let total = qname.num_labels();
-        let mut key = [0u8; 255];
-        for k in 1..=total {
-            if let Some(key) = qname.canonical_suffix_key_into(k, &mut key) {
-                self.deleg_cache.lock(key).pop(key);
-            }
+    pub(crate) fn deleg_evict(&self, zone: &Name) {
+        let mut key = [0; 255];
+        if let Some(key) = zone.canonical_key_into(&mut key) {
+            self.deleg_cache.lock(key).pop(key);
         }
     }
+}
+
+fn denial_ttl(reply: &Message, owner: &Name) -> Option<u32> {
+    let own = |record: &&Record| record.class == DnsClass::IN && is_within(owner, &record.name);
+    let mut records = reply.authorities.iter().filter(own);
+    records.find_map(Record::negative_ttl)
 }
 
 /// Connecting a UDP socket picks a route and sends nothing. This is a.root-servers.net.

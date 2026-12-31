@@ -14,11 +14,10 @@ mod verify;
 mod zonemd;
 
 pub use chain::{
-    classify_ds_absence, validate_chain, validate_chain_keys, validate_chain_status,
-    validate_chain_status_from_keys, validate_chain_status_with_options, validate_dnskey_set,
-    validate_rrset, validate_rrset_in_zone, validate_rrset_in_zone_with,
-    validate_rrset_in_zone_with_budget, validate_rrset_in_zone_with_budget_and, ChainLink,
-    ChainStatus, DenialEvidence, DsAbsence, RootKeySentinel, VerificationBudget,
+    classify_ds_absence, validate_dnskey_set, validate_ds_set, validate_rrset,
+    validate_rrset_in_zone, validate_rrset_in_zone_with, validate_rrset_in_zone_with_budget,
+    validate_rrset_in_zone_with_budget_and, DenialEvidence, DsAbsence, RootKeySentinel,
+    VerificationBudget,
 };
 pub use nsec::{
     nsec_covers, nsec_name_nonexistent_proof, nsec_nodata_proof, nsec_wildcard_expansion_proof,

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use onetdns_proto::{ede_code, DnsClass, Message, Name, Record, RecordType};
 
@@ -9,10 +10,11 @@ use crate::walk::ZoneStep;
 use crate::Recursor;
 
 pub(crate) type KeySet = (Vec<Record>, Vec<onetdns_dnssec::Rrsig>);
+pub(crate) type KeysWithTtl = (Arc<KeySet>, u32);
 
 pub(crate) struct FetchedKeys {
     pub(crate) zone: Name,
-    pub(crate) keys: Option<KeySet>,
+    pub(crate) keys: Option<KeysWithTtl>,
 }
 
 #[derive(Clone, Default)]
@@ -22,7 +24,7 @@ pub(crate) struct DsEvidence {
     pub(crate) nsec: Vec<Record>,
     pub(crate) nsec3: Vec<Record>,
     pub(crate) denial_rrsigs: Vec<Record>,
-    pub(crate) parsed: Vec<onetdns_dnssec::Ds>,
+    pub(crate) is_supported: bool,
 }
 
 impl DsEvidence {
@@ -36,7 +38,8 @@ impl DsEvidence {
             }
             if r.rtype == RecordType::DS && r.name.eq_ignore_case(child_zone) {
                 found.records.push(r.clone());
-                found.parsed.extend(onetdns_dnssec::Ds::from_record(r));
+                found.is_supported |= onetdns_dnssec::Ds::from_record(r)
+                    .is_some_and(|ds| onetdns_dnssec::ds_is_supported(&ds));
             } else if r.rtype == RecordType::NSEC {
                 nsec_owners.insert(r.name.canonical_key());
                 found.nsec.push(r.clone());
@@ -75,25 +78,29 @@ impl DsEvidence {
         found
     }
 
-    pub(crate) fn is_supported(&self) -> bool {
-        self.parsed.iter().any(onetdns_dnssec::ds_is_supported)
+    fn lasts(&self, now: u32) -> u32 {
+        let records = [&self.records, &self.nsec, &self.nsec3];
+        let records = records.into_iter().flatten().map(|record| record.ttl);
+        let signatures = self.rrsigs.iter().map(|signature| signature.lifetime(now));
+        let denial = onetdns_dnssec::cache_lifetime(&self.denial_rrsigs, now, |_, _| true);
+        let all = records.chain(signatures).chain(denial);
+        all.min().unwrap_or(u32::MAX)
     }
 
     pub(crate) fn footprint(&self) -> usize {
         let signatures = self.rrsigs.iter().map(onetdns_dnssec::Rrsig::footprint);
-        let parsed = self.parsed.iter().map(onetdns_dnssec::Ds::footprint);
         let records = [&self.records, &self.nsec, &self.nsec3, &self.denial_rrsigs];
         let records = records
             .into_iter()
             .map(|list| Record::footprint_with_spare(list, None));
-        records.chain(signatures).chain(parsed).sum()
+        records.chain(signatures).sum()
     }
 }
 
 impl FetchedKeys {
     pub(crate) fn footprint(&self) -> usize {
         let keys = self.keys.iter();
-        std::mem::size_of::<Self>() + keys.map(key_set_bytes).sum::<usize>()
+        std::mem::size_of::<Self>() + keys.map(|(keys, _)| key_set_bytes(keys)).sum::<usize>()
     }
 }
 
@@ -103,7 +110,7 @@ fn key_set_bytes((records, signatures): &KeySet) -> usize {
 }
 
 pub(crate) struct DnskeyEntry {
-    keys: KeySet,
+    keys: Arc<KeySet>,
     pub(crate) lifetime: TtlLifetime,
 }
 
@@ -115,9 +122,9 @@ impl DnskeyEntry {
 
 #[derive(Clone)]
 pub(crate) struct ValidatedKeyEntry {
-    trust: ZoneTrust,
-    anchors: std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
-    lifetime: TtlLifetime,
+    pub(crate) trust: ZoneTrust,
+    pub(crate) anchors: Arc<Vec<onetdns_dnssec::Ds>>,
+    pub(crate) lifetime: TtlLifetime,
 }
 
 impl ValidatedKeyEntry {
@@ -142,98 +149,48 @@ pub(crate) enum NoTrust<'a> {
 #[derive(Clone)]
 /// Unsigned is recorded too, or every query for such a zone would walk from the root.
 pub(crate) enum ZoneTrust {
-    Secure(std::sync::Arc<[onetdns_dnssec::Dnskey]>),
+    Secure(Arc<[onetdns_dnssec::Dnskey]>),
     Insecure,
-}
-
-/// Past a signature's expiry a revoked key would still be trusted.
-fn chain_validity_ttl(links: &[onetdns_dnssec::ChainLink], now: u32) -> u32 {
-    let mut ttl = u32::MAX;
-    for link in links {
-        for record in link
-            .dnskeys
-            .iter()
-            .chain(&link.ds_records)
-            .chain(&link.ds_nsec_records)
-            .chain(&link.ds_nsec3_records)
-        {
-            ttl = ttl.min(record.ttl);
-        }
-        let denial = onetdns_dnssec::cache_lifetime(&link.ds_denial_rrsigs, now, |_, _| true);
-        for lifetime in link
-            .dnskey_rrsigs
-            .iter()
-            .chain(&link.ds_rrsigs)
-            .map(|signature| signature.lifetime(now))
-            .chain(denial)
-        {
-            ttl = ttl.min(lifetime);
-        }
-    }
-    if ttl == u32::MAX {
-        0
-    } else {
-        ttl
-    }
 }
 
 pub(crate) fn keyed_steps(chain: &[ZoneStep]) -> impl Iterator<Item = &ZoneStep> {
     chain
         .iter()
         .enumerate()
-        .take_while(|(i, step)| *i == 0 || step.ds.is_supported())
+        .take_while(|(i, step)| *i == 0 || step.ds.is_supported)
         .map(|(_, step)| step)
 }
 
 impl Recursor {
-    pub(crate) fn absorb_dnskey_response(&self, zone: &Name, resp: &Message) -> KeySet {
-        let key = zone.canonical_key();
-        let keys: Vec<Record> = resp
-            .answers
-            .iter()
-            .filter(|r| {
-                r.class == DnsClass::IN
-                    && r.rtype == RecordType::DNSKEY
-                    && r.name.eq_ignore_case(zone)
-            })
-            .cloned()
-            .collect();
+    pub(crate) fn absorb_dnskey_response(&self, zone: &Name, resp: &Message) -> KeysWithTtl {
+        let keys = resp.answers.iter().filter(|r| {
+            r.class == DnsClass::IN && r.rtype == RecordType::DNSKEY && r.name.eq_ignore_case(zone)
+        });
+        let keys: Vec<Record> = keys.cloned().collect();
         let sigs = onetdns_dnssec::rrsigs_over(&resp.answers, zone, RecordType::DNSKEY);
-        if !keys.is_empty() && !sigs.is_empty() {
-            let ttl = onetdns_dnssec::cache_lifetime(&resp.answers, now_secs(), |owner, rtype| {
-                rtype == RecordType::DNSKEY && owner.eq_ignore_case(zone)
-            });
-            self.dnskey_store(key, (keys.clone(), sigs.clone()), ttl.unwrap_or(0));
-        }
-        (keys, sigs)
+        let signed = !keys.is_empty() && !sigs.is_empty();
+        let keys = Arc::new((keys, sigs));
+        let ttl = onetdns_dnssec::cache_lifetime(&resp.answers, now_secs(), |owner, rtype| {
+            rtype == RecordType::DNSKEY && owner.eq_ignore_case(zone)
+        });
+        let ttl = ttl.filter(|_| signed).unwrap_or(0);
+        self.dnskey_store(zone.canonical_key(), keys.clone(), ttl);
+        (keys, ttl)
     }
 
-    /// Lowered to what is left, or clients would cache longer than they may.
-    pub(crate) fn dnskey_cached(&self, key: &[u8]) -> Option<KeySet> {
+    pub(crate) fn dnskey_cached(&self, key: &[u8]) -> Option<KeysWithTtl> {
         let hash = self.dnskey_cache.hash(key);
         let mut cache = self.dnskey_cache.lock_hashed(hash);
-        let now = cache_now_millis();
-        match cache.get_hashed(hash, key) {
-            Some(entry) if entry.lifetime.is_live(now) => {
-                let remaining = entry
-                    .lifetime
-                    .remaining_secs(now)
-                    .expect("A live TTL must have time remaining");
-                let mut keys = entry.keys.clone();
-                for record in &mut keys.0 {
-                    record.ttl = record.ttl.min(remaining);
-                }
-                Some(keys)
-            }
-            Some(_) => {
-                cache.pop(key);
-                None
-            }
-            None => None,
+        let entry = cache.get_hashed(hash, key)?;
+        let left = entry.lifetime.remaining_secs(cache_now_millis());
+        if let Some(left) = left {
+            return Some((entry.keys.clone(), left));
         }
+        cache.pop(key);
+        None
     }
 
-    pub(crate) fn dnskey_store(&self, key: Vec<u8>, keys: KeySet, ttl_secs: u32) {
+    pub(crate) fn dnskey_store(&self, key: Vec<u8>, keys: Arc<KeySet>, ttl_secs: u32) {
         let ttl = ttl_secs.min(self.recursive_cache_ttl_max);
         if ttl == 0 {
             return;
@@ -246,83 +203,51 @@ impl Recursor {
         self.dnskey_cache.lock(&key).put_weighted(key, entry, bytes);
     }
 
-    pub(crate) fn validated_keys_cached(
-        &self,
-        zone_key: &[u8],
-        anchors: &std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
-    ) -> Option<ZoneTrust> {
-        self.validated_key_entry(zone_key, anchors)
-            .map(|entry| entry.trust)
-    }
-
     /// Only for the anchors now in use.
-    pub(crate) fn validated_key_entry(
+    pub(crate) fn zone_trust(
         &self,
         zone_key: &[u8],
-        anchors: &std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
+        anchors: &Arc<Vec<onetdns_dnssec::Ds>>,
     ) -> Option<ValidatedKeyEntry> {
         let hash = self.validated_keys.hash(zone_key);
         let mut cache = self.validated_keys.lock_hashed(hash);
-        let now = cache_now_millis();
-        match cache.get_hashed(hash, zone_key) {
-            Some(entry)
-                if entry.lifetime.is_live(now)
-                    && std::sync::Arc::ptr_eq(&entry.anchors, anchors) =>
-            {
-                Some(entry.clone())
-            }
-            Some(_) => {
-                cache.pop(zone_key);
-                None
-            }
-            None => None,
+        let entry = cache.get_hashed(hash, zone_key)?;
+        if entry.lifetime.is_live(cache_now_millis()) && Arc::ptr_eq(&entry.anchors, anchors) {
+            return Some(entry.clone());
         }
+        cache.pop(zone_key);
+        None
     }
 
-    pub(crate) fn validated_keys_store(
-        &self,
-        zone_key: Vec<u8>,
-        trust: ZoneTrust,
-        anchors: std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
-        ttl_secs: u32,
-    ) {
-        let ttl = ttl_secs.min(self.recursive_cache_ttl_max);
-        if ttl == 0 {
-            return;
+    pub(crate) fn learn(&self, zone: &Name, entry: ValidatedKeyEntry) -> ValidatedKeyEntry {
+        if entry.lifetime.is_live(cache_now_millis()) {
+            let key = zone.canonical_key();
+            let bytes = key.len() + entry.footprint();
+            let mut cache = self.validated_keys.lock(&key);
+            cache.put_weighted(key, entry.clone(), bytes);
         }
-        let entry = ValidatedKeyEntry {
-            trust,
-            anchors,
-            lifetime: TtlLifetime::new(ttl),
-        };
-        let bytes = zone_key.len() + entry.footprint();
-        self.validated_keys
-            .lock(&zone_key)
-            .put_weighted(zone_key, entry, bytes);
-    }
-
-    pub(crate) fn cached_chain_trust(&self, chain: &[ZoneStep]) -> Option<ZoneTrust> {
-        let leaf = chain.last()?;
-        let anchors = self.trust_anchors.load();
-        let mut key = [0u8; 255];
-        self.validated_keys_cached(leaf.zone.canonical_key_into(&mut key)?, anchors.as_arc())
+        entry
     }
 
     pub(crate) fn lacks_keys(&self, step: &ZoneStep) -> bool {
-        let known = |key: &[u8]| {
+        let mut key = [0u8; 255];
+        let Some(key) = step.zone.canonical_key_into(&mut key) else {
+            return true;
+        };
+        let fetched = || {
             let cache = self.dnskey_cache.lock(key);
             let entry = cache.peek(key);
             entry.is_some_and(|entry| entry.lifetime.is_live(cache_now_millis()))
         };
-        let mut key = [0u8; 255];
-        step.start_trust.is_none() && !step.zone.canonical_key_into(&mut key).is_some_and(known)
+        let trusted = || self.zone_trust(key, self.trust_anchors.load().as_arc());
+        step.start_trust.is_none() && !fetched() && trusted().is_none()
     }
 
-    pub(crate) fn step_keys<'a>(
+    fn step_keys<'a>(
         &self,
         step: &'a ZoneStep,
         fetched: &[Rc<FetchedKeys>],
-    ) -> Result<KeySet, NoTrust<'a>> {
+    ) -> Result<KeysWithTtl, NoTrust<'a>> {
         let mut fetched = fetched.iter();
         if let Some(fetched) = fetched.find(|keys| keys.zone.eq_ignore_case(&step.zone)) {
             return fetched.keys.clone().ok_or_else(|| {
@@ -342,60 +267,133 @@ impl Recursor {
         chain: &'a [ZoneStep],
         fetched: &[Rc<FetchedKeys>],
     ) -> Result<ZoneTrust, NoTrust<'a>> {
-        if let Some(trust) = self.cached_chain_trust(chain) {
-            return Ok(trust);
-        }
-        let (start, leaf) = match chain {
-            [first, ..] if first.zone.is_root() || first.start_trust.is_some() => {
-                (first.start_trust.as_ref(), &chain[chain.len() - 1])
-            }
-            _ => return Err(NoTrust::Bogus(ede_code::DNSSEC_BOGUS)),
-        };
-        let anchors = start.map_or_else(
-            || self.trust_anchors.load_full(),
-            |start| start.anchors.clone(),
-        );
-        // What the leaf learns cannot outlive the start it was validated from.
-        let start_ttl = start.map_or(u32::MAX, |start| {
-            let left = start.lifetime.remaining_secs(cache_now_millis());
-            left.unwrap_or(0)
+        let anchors = self.trust_anchors.load();
+        let signed = keyed_steps(chain).count();
+        let mut key = [0u8; 255];
+        let known = chain.iter().enumerate().rev().find_map(|(at, step)| {
+            let key = step.zone.canonical_key_into(&mut key)?;
+            let known = self.zone_trust(key, anchors.as_arc())?;
+            let goes_on = at < signed || at + 1 == chain.len() || known.is_insecure();
+            goes_on.then_some((at, known))
         });
-        let established = |trust: ZoneTrust, ttl: u32| {
-            let zone = leaf.zone.canonical_key();
-            self.validated_keys_store(zone, trust.clone(), anchors.clone(), ttl.min(start_ttl));
-            Ok(trust)
+        let start = || Some((0, chain.first()?.start_trust.clone()?));
+        let mut known = known.or_else(start);
+        let below = known.as_ref().map_or(0, |(at, _)| at + 1);
+        let keys = keyed_steps(chain).skip(below);
+        let keys = keys.map(|step| self.step_keys(step, fetched));
+        let mut keys = keys.collect::<Result<Vec<_>, _>>()?.into_iter();
+        for (at, step) in chain.iter().enumerate().skip(below) {
+            let trust = match &known {
+                Some((_, above)) => self.child_trust(above, &chain[at - 1].zone, step, &mut keys),
+                None => self.root_trust(step, anchors.as_arc(), &mut keys),
+            };
+            known = Some((at, trust?));
+        }
+        let known = known.ok_or(NoTrust::Bogus(ede_code::DNSSEC_BOGUS))?;
+        Ok(known.1.trust)
+    }
+
+    fn root_trust(
+        &self,
+        root: &ZoneStep,
+        anchors: &Arc<Vec<onetdns_dnssec::Ds>>,
+        keys: &mut impl Iterator<Item = KeysWithTtl>,
+    ) -> Result<ValidatedKeyEntry, NoTrust<'static>> {
+        let (trust, ttl) = self.signed_trust(&root.zone, anchors, keys)?;
+        let entry = ValidatedKeyEntry {
+            trust,
+            anchors: anchors.clone(),
+            lifetime: TtlLifetime::new(ttl.min(self.recursive_cache_ttl_max)),
         };
-        let start_keys = match start.map(|start| &start.trust) {
-            Some(ZoneTrust::Insecure) => return established(ZoneTrust::Insecure, u32::MAX),
-            Some(ZoneTrust::Secure(keys)) => Some(keys),
-            None => None,
+        Ok(self.learn(&root.zone, entry))
+    }
+
+    fn child_trust(
+        &self,
+        above: &ValidatedKeyEntry,
+        parent: &Name,
+        child: &ZoneStep,
+        keys: &mut impl Iterator<Item = KeysWithTtl>,
+    ) -> Result<ValidatedKeyEntry, NoTrust<'static>> {
+        let (trust, ttl) = match &above.trust {
+            ZoneTrust::Insecure => (ZoneTrust::Insecure, u32::MAX),
+            ZoneTrust::Secure(parent_keys) => {
+                self.delegated_trust(parent_keys, parent, child, keys)?
+            }
         };
-        let links = self.build_chain_links(chain, fetched)?;
-        if self.chain_has_excessive_nsec3(&links) {
-            onetdns_core::debug!(event = "dnssec.chain_nsec3_excessive", zone = %leaf.zone.to_ascii_lower(), "NSEC3 iterations exceed the budget; treating as bogus");
+        let lifetime = TtlLifetime::new(ttl.min(self.recursive_cache_ttl_max));
+        let entry = ValidatedKeyEntry {
+            trust,
+            anchors: above.anchors.clone(),
+            lifetime: lifetime.min(above.lifetime),
+        };
+        Ok(self.learn(&child.zone, entry))
+    }
+
+    fn delegated_trust(
+        &self,
+        parent_keys: &[onetdns_dnssec::Dnskey],
+        parent: &Name,
+        child: &ZoneStep,
+        keys: &mut impl Iterator<Item = KeysWithTtl>,
+    ) -> Result<(ZoneTrust, u32), NoTrust<'static>> {
+        const BOGUS: NoTrust<'_> = NoTrust::Bogus(ede_code::DNSSEC_BOGUS);
+        let DsEvidence {
+            records,
+            rrsigs,
+            nsec,
+            nsec3,
+            denial_rrsigs,
+            ..
+        } = &child.ds;
+        let now = now_secs();
+        if onetdns_dnssec::nsec3_max_iterations(nsec3) > self.nsec3_max_iterations {
+            onetdns_core::debug!(event = "dnssec.chain_nsec3_excessive", zone = %child.zone.to_ascii_lower(), "NSEC3 iterations exceed the budget; treating as bogus");
             // RFC 9276: the computation was refused; the signature is not broken.
             return Err(NoTrust::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS));
         }
-        let now = now_secs();
-        let status = match start_keys {
-            None => onetdns_dnssec::validate_chain_status_with_options(
-                &anchors,
-                &links,
-                now,
-                self.strict,
-            ),
-            Some(keys) => {
-                onetdns_dnssec::validate_chain_status_from_keys(keys, &links, now, self.strict)
+        let lasts = child.ds.lasts(now);
+        if records.is_empty() {
+            let denial = onetdns_dnssec::DenialEvidence {
+                nsec,
+                nsec3,
+                rrsigs: denial_rrsigs,
+            };
+            let proven = || {
+                onetdns_dnssec::classify_ds_absence(parent, parent_keys, &denial, &child.zone, now)
+                    == onetdns_dnssec::DsAbsence::InsecureDelegation
+            };
+            if self.strict && !proven() {
+                return Err(BOGUS);
             }
-        };
-        let ttl = chain_validity_ttl(&links, now);
-        match status {
-            onetdns_dnssec::ChainStatus::Secure(keys) => {
-                established(ZoneTrust::Secure(keys.into()), ttl)
-            }
-            onetdns_dnssec::ChainStatus::Insecure => established(ZoneTrust::Insecure, ttl),
-            onetdns_dnssec::ChainStatus::Bogus => Err(NoTrust::Bogus(ede_code::DNSSEC_BOGUS)),
+            return Ok((ZoneTrust::Insecure, lasts));
         }
+        let ds = onetdns_dnssec::validate_ds_set(records, rrsigs, parent_keys, parent, now)
+            .map_err(|_| BOGUS)?;
+        if ds.is_empty() {
+            return Ok((ZoneTrust::Insecure, lasts));
+        }
+        let (trust, ttl) = self.signed_trust(&child.zone, &ds, keys)?;
+        Ok((trust, ttl.min(lasts)))
+    }
+
+    fn signed_trust(
+        &self,
+        zone: &Name,
+        ds: &[onetdns_dnssec::Ds],
+        keys: &mut impl Iterator<Item = KeysWithTtl>,
+    ) -> Result<(ZoneTrust, u32), NoTrust<'static>> {
+        const BOGUS: NoTrust<'_> = NoTrust::Bogus(ede_code::DNSSEC_BOGUS);
+        let (keys, lasts) = keys.next().ok_or(BOGUS)?;
+        let now = now_secs();
+        let (records, signatures) = &*keys;
+        let valid = onetdns_dnssec::validate_dnskey_set(records, signatures, ds, zone, now);
+        let valid = valid.map_err(|_| {
+            let key = zone.canonical_key();
+            self.dnskey_cache.lock(&key).pop(&key);
+            BOGUS
+        })?;
+        Ok((ZoneTrust::Secure(valid.into()), lasts))
     }
 }
 

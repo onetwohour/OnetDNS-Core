@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::Uptime;
-use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, Record, RecordType, ResponseCode};
 
 use super::{
     answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
@@ -171,16 +171,10 @@ impl BelowNxdomainLayer {
                 let Some(mut proof) = Self::authenticated_proof(resp, &denied_name, qclass) else {
                     return;
                 };
-                let Some((soa_ttl, soa_minimum)) = proof.iter().find_map(|record| {
-                    let RData::Soa(soa) = &record.rdata else {
-                        return None;
-                    };
-                    Some((record.ttl, soa.minimum))
-                }) else {
+                let Some(negative_ttl) = proof.iter().find_map(Record::negative_ttl) else {
                     return;
                 };
-                let ttl = soa_ttl
-                    .min(soa_minimum)
+                let ttl = negative_ttl
                     .clamp(self.neg_min_ttl, self.neg_max_ttl)
                     .min(signature_ttl);
                 if ttl == 0 {

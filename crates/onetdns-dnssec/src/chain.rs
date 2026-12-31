@@ -13,23 +13,6 @@ use crate::verify::{
 };
 use crate::DnssecError;
 
-pub struct ChainLink {
-    pub zone: Name,
-
-    pub dnskeys: Vec<Record>,
-
-    pub dnskey_rrsigs: Vec<Rrsig>,
-
-    pub ds_records: Vec<Record>,
-    pub ds_rrsigs: Vec<Rrsig>,
-
-    pub ds_nsec_records: Vec<Record>,
-    pub ds_nsec3_records: Vec<Record>,
-    pub ds_denial_rrsigs: Vec<Record>,
-
-    pub ds: Vec<Ds>,
-}
-
 /// RFC 4034: a tag can name two keys, so a verified signature may follow one wrong key.
 #[derive(Debug, Default)]
 pub struct VerificationBudget {
@@ -258,46 +241,17 @@ fn trusted_ds_matches_key(
     })
 }
 
-pub fn validate_chain(
-    root_anchors: &[Ds],
-    links: &[ChainLink],
-    answer: &[Record],
-    answer_rrsigs: &[Rrsig],
+/// RFC 4035: those that can be used; with none of them the child counts as unsigned.
+pub fn validate_ds_set(
+    records: &[Record],
+    rrsigs: &[Rrsig],
+    parent_keys: &[Dnskey],
+    parent: &Name,
     now: u32,
-) -> Result<(), DnssecError> {
-    let keys = validate_chain_keys(root_anchors, links, now)?;
-    let zone = &links.last().ok_or(DnssecError::Invalid)?.zone;
-    validate_rrset_in_zone(answer, answer_rrsigs, &keys, zone, now)
-}
-
-pub fn validate_chain_keys(
-    root_anchors: &[Ds],
-    links: &[ChainLink],
-    now: u32,
-) -> Result<Vec<Dnskey>, DnssecError> {
-    let mut trusted_ds = root_anchors.to_vec();
-    let mut trusted_keys: Vec<Dnskey> = Vec::new();
-    for link in links {
-        trusted_keys = validate_dnskey_set(
-            &link.dnskeys,
-            &link.dnskey_rrsigs,
-            &trusted_ds,
-            &link.zone,
-            now,
-        )?;
-
-        if !link.ds_records.is_empty() {
-            validate_rrset_in_zone(
-                &link.ds_records,
-                &link.ds_rrsigs,
-                &trusted_keys,
-                &link.zone,
-                now,
-            )?;
-            trusted_ds = link.ds.clone();
-        }
-    }
-    Ok(trusted_keys)
+) -> Result<Vec<Ds>, DnssecError> {
+    validate_rrset_in_zone(records, rrsigs, parent_keys, parent, now)?;
+    let set = records.iter().filter_map(Ds::from_record);
+    Ok(set.filter(ds_is_supported).collect())
 }
 
 fn denial_proof_valid(
@@ -322,25 +276,6 @@ fn denial_proof_valid(
                 )
                 .is_ok()
         })
-}
-
-fn ds_absence_proven(
-    link: &ChainLink,
-    child_zone: &Name,
-    parent_keys: &[Dnskey],
-    now: u32,
-) -> bool {
-    classify_ds_absence(
-        &link.zone,
-        parent_keys,
-        &DenialEvidence {
-            nsec: &link.ds_nsec_records,
-            nsec3: &link.ds_nsec3_records,
-            rrsigs: &link.ds_denial_rrsigs,
-        },
-        child_zone,
-        now,
-    ) == DsAbsence::InsecureDelegation
 }
 
 pub struct DenialEvidence<'a> {
@@ -472,106 +407,6 @@ pub fn classify_ds_absence(
     } else {
         DsAbsence::Nonexistent
     }
-}
-
-pub enum ChainStatus {
-    Secure(Vec<Dnskey>),
-    Insecure,
-    Bogus,
-}
-
-pub fn validate_chain_status(root_anchors: &[Ds], links: &[ChainLink], now: u32) -> ChainStatus {
-    validate_chain_status_with_options(root_anchors, links, now, false)
-}
-
-pub fn validate_chain_status_with_options(
-    root_anchors: &[Ds],
-    links: &[ChainLink],
-    now: u32,
-    require_ds_absence_proof: bool,
-) -> ChainStatus {
-    chain_status_from(
-        ChainStart::Anchors(root_anchors),
-        links,
-        now,
-        require_ds_absence_proof,
-    )
-}
-
-pub fn validate_chain_status_from_keys(
-    start_keys: &[Dnskey],
-    links: &[ChainLink],
-    now: u32,
-    require_ds_absence_proof: bool,
-) -> ChainStatus {
-    chain_status_from(
-        ChainStart::Keys(start_keys),
-        links,
-        now,
-        require_ds_absence_proof,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum ChainStart<'a> {
-    Anchors(&'a [Ds]),
-    Keys(&'a [Dnskey]),
-}
-
-fn chain_status_from(
-    start: ChainStart<'_>,
-    links: &[ChainLink],
-    now: u32,
-    require_ds_absence_proof: bool,
-) -> ChainStatus {
-    let mut trusted_ds = match start {
-        ChainStart::Anchors(anchors) => anchors.to_vec(),
-        ChainStart::Keys(_) => Vec::new(),
-    };
-    let mut keys: Vec<Dnskey> = Vec::new();
-    for (i, link) in links.iter().enumerate() {
-        keys = match start {
-            ChainStart::Keys(start_keys) if i == 0 => start_keys.to_vec(),
-            _ => match validate_dnskey_set(
-                &link.dnskeys,
-                &link.dnskey_rrsigs,
-                &trusted_ds,
-                &link.zone,
-                now,
-            ) {
-                Ok(k) => k,
-                Err(_) => return ChainStatus::Bogus,
-            },
-        };
-        if link.ds_records.is_empty() {
-            if i + 1 < links.len() {
-                if require_ds_absence_proof {
-                    let child_zone = &links[i + 1].zone;
-                    if !ds_absence_proven(link, child_zone, &keys, now) {
-                        return ChainStatus::Bogus;
-                    }
-                }
-                return ChainStatus::Insecure;
-            }
-        } else {
-            if validate_rrset_in_zone(&link.ds_records, &link.ds_rrsigs, &keys, &link.zone, now)
-                .is_err()
-            {
-                return ChainStatus::Bogus;
-            }
-            let supported_ds: Vec<Ds> = link
-                .ds
-                .iter()
-                .filter(|ds| ds_is_supported(ds))
-                .cloned()
-                .collect();
-            if supported_ds.is_empty() && i + 1 < links.len() {
-                return ChainStatus::Insecure;
-            }
-            trusted_ds = supported_ds;
-        }
-    }
-    ChainStatus::Secure(keys)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

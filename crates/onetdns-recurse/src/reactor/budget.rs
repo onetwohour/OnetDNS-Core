@@ -48,6 +48,10 @@ impl QueryBudget {
         }
     }
 
+    pub(super) fn can_ask(&self, now: Instant) -> bool {
+        now < self.deadline && self.budgets.0.borrow().entries[self.index].queries > 0
+    }
+
     /// A step counts once however many servers it asks.
     pub(super) fn take_query(&self) -> bool {
         let mut shared = self.budgets.0.borrow_mut();

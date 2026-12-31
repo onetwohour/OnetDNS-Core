@@ -11,7 +11,7 @@ use crate::keys::ZoneTrust;
 use crate::response::{is_authoritative_negative, sanitize_terminal_response, Terminal};
 use crate::testing::{
     bare_step, base, dnskey_rec, ecdsa_key, nsec_rec, rrsig_rec, spawn_server,
-    spawn_signed_test_zone, AMPLE, BOGUS_ANSWERS,
+    spawn_signed_test_zone, trusted, AMPLE, BOGUS_ANSWERS,
 };
 
 #[test]
@@ -100,12 +100,8 @@ fn terminal_denial_requires_leaf_apex_signatures() {
     let anchor = onetdns_dnssec::Ds::from_dnskey(&key, &apex, 2).unwrap();
     let rec = Recursor::new(vec![], Duration::from_secs(1)).with_trust_anchors(vec![anchor]);
     let anchors = rec.trust_anchors.load_full();
-    rec.validated_keys_store(
-        apex.canonical_key(),
-        ZoneTrust::Secure(Arc::from(vec![key.clone()])),
-        anchors,
-        300,
-    );
+    let secure = ZoneTrust::Secure(Arc::from(vec![key.clone()]));
+    rec.learn(&apex, trusted(secure, &anchors, 300));
     let chain = [bare_step(&apex)];
     let soa = Record::new(
         apex,
@@ -989,11 +985,11 @@ fn unsigned_delegation_is_insecure_not_servfail() {
     let insecure_zone = Name::from_str("insecure.test").unwrap();
     assert!(
         matches!(
-            rec.validated_keys_cached(
+            rec.zone_trust(
                 &insecure_zone.canonical_key(),
                 rec.trust_anchors.load().as_arc()
             ),
-            Some(ZoneTrust::Insecure)
+            Some(known) if known.is_insecure()
         ),
         "서명 없는 영역이라는 판정이 캐시에 남아야 함"
     );

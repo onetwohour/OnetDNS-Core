@@ -18,6 +18,7 @@ use crate::testing::{a_answer, base, referral, spawn_authority, spawn_server, Si
 
 mod failover;
 mod kept;
+mod lookups;
 
 const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
 
@@ -123,6 +124,7 @@ fn live(reactor: &Reactor) -> usize {
 fn assert_idle(reactor: &Reactor) {
     assert_eq!(live(reactor), 0, "끝난 해석의 슬롯이 남았습니다");
     assert!(reactor.inflight.is_empty() && reactor.key_fetches.is_empty());
+    assert!(reactor.lookups.is_empty(), "끝난 주소 조회가 남았습니다");
     assert_eq!(reactor.extra, 0, "닫은 소켓을 아직 셉니다");
     assert_eq!(reactor.memory.bytes, 0, "놓은 메모리를 아직 셉니다");
 }
@@ -368,15 +370,15 @@ fn nested_name_server_lookups_need_one_socket() {
 
 #[test]
 fn name_server_lookups_nest_no_deeper_than_the_limit() {
-    let serial = AtomicUsize::new(0);
-    let root = spawn_server("127.0.0.1", 0, move |req| {
-        let serial = serial.fetch_add(1, Ordering::SeqCst);
-        glueless(req, "chain", &[format!("ns{serial}.chain")])
+    let root = spawn_server("127.0.0.1", 0, |req| {
+        let zone = asked(req);
+        let at: usize = zone.strip_prefix("zone").unwrap().parse().unwrap();
+        glueless(req, &zone, &[format!("ns.zone{}", at + 1)])
     });
     let recursor = recursor(vec![root], AMPLE).with_test_ipv6_route(false);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
-    start(&mut reactor, &recursor, "victim.chain");
+    start(&mut reactor, &recursor, "victim.zone0");
     let done = drive(&mut reactor, &recursor);
     assert!(matches!(
         done.as_slice(),
@@ -589,6 +591,8 @@ fn a_shortage_met_while_fetching_keys_is_what_the_query_ends_with() {
             waiting_for_keys(reactor) == 1
         });
         let fetch = reactor.key_fetches[&Name::root().canonical_key()];
+        let budget = &reactor.slots[0].as_ref().unwrap().session.budget;
+        while shortage == RecurseError::TooManyQueries && budget.take_query() {}
         let now = Instant::now();
         reactor.settle(&recursor, fetch, SessionEnd::Failed(shortage.clone()), now);
         reactor.settle_all(&recursor, now);
@@ -707,4 +711,85 @@ fn a_key_fetch_serves_the_queries_that_still_have_time() {
         "영역의 키를 두 번 물었습니다"
     );
     assert_idle(&reactor);
+}
+
+#[test]
+fn a_query_that_spends_all_it_may_does_not_fail_those_that_need_the_same_keys() {
+    const PORT: u16 = 5486;
+    let hosts = ["one.test", "two.test"];
+    let records = hosts.map(|host| Record::new(name(host), 300, RData::A(TARGET)));
+    let zones = SignedZones::new("127.0.0.241", SignAlgorithm::default(), &records, &[]);
+    let zones = Arc::new(zones);
+    let of_test = zones.clone();
+    spawn_authority("127.0.0.241", PORT, move |req| of_test.test_answer(req));
+    let of_root = zones.clone();
+    let root = SocketAddr::from(([127, 0, 0, 240], PORT));
+    let (server, keys_asked) = serve_holding_keys(root, move |req| Some(of_root.root_answer(req)));
+
+    let recursor = recursor(vec![root], AMPLE).with_trust_anchors(vec![zones.anchor.clone()]);
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    for (token, host) in (0..).zip(hosts) {
+        let now = Instant::now();
+        reactor.submit(&recursor, name(host), RecordType::A, true, token, now);
+    }
+    drive_until(&mut reactor, &recursor, |reactor| {
+        waiting_for_keys(reactor) == 2
+    });
+    let fetch = reactor.key_fetches[&Name::root().canonical_key()];
+    let budget = &reactor.slots[fetch].as_ref().unwrap().session.budget;
+    while budget.take_query() {}
+    let now = Instant::now();
+    let spent = RecurseError::TooManyQueries;
+    reactor.settle(&recursor, fetch, SessionEnd::Failed(spent.clone()), now);
+    reactor.settle_all(&recursor, now);
+    let done = std::mem::take(&mut reactor.done);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].result.as_ref().err(), Some(&spent));
+
+    for _ in 0..2 {
+        let (req, from) = keys_asked.recv_timeout(AMPLE).unwrap();
+        let keys = zones.root_answer(&req).try_encode().unwrap();
+        server.send_to(&keys, from).unwrap();
+    }
+    let done = drive(&mut reactor, &recursor);
+    let found = done[0].result.as_ref();
+    assert!(found.is_ok_and(|found| found.message.header.authentic_data));
+    assert_idle(&reactor);
+}
+
+#[test]
+fn a_server_asked_only_for_the_ds_is_not_the_one_that_answered() {
+    const PORT: u16 = 5489;
+    let records = [Record::new(name("test"), 300, RData::A(TARGET))];
+    let zones = SignedZones::new("127.0.0.242", SignAlgorithm::default(), &records, &[]);
+    let zones = Arc::new(zones);
+    let servers = [("127.0.0.242", false), ("127.0.0.243", true)].map(|(ip, for_ds)| {
+        let zones = zones.clone();
+        spawn_authority(ip, PORT, move |req| match req.questions[0].qtype {
+            RecordType::DNSKEY if req.questions[0].name.is_root() => zones.root_answer(req),
+            qtype if for_ds != (qtype == RecordType::DS) => {
+                let mut m = base(req);
+                m.header.rcode = ResponseCode::Refused.0;
+                m
+            }
+            RecordType::DS => zones.root_answer(req),
+            _ => zones.test_answer(req),
+        })
+    });
+    let recursor = recursor(servers.to_vec(), AMPLE).with_trust_anchors(vec![zones.anchor.clone()]);
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    reactor.submit(
+        &recursor,
+        name("test"),
+        RecordType::A,
+        true,
+        0,
+        Instant::now(),
+    );
+    let done = drive(&mut reactor, &recursor);
+    let found = done[0].result.as_ref().unwrap();
+    assert!(found.message.header.authentic_data, "{:?}", found.message);
+    assert_eq!(found.answered_by, Some(servers[0]));
 }

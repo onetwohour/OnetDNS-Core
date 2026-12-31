@@ -1,4 +1,4 @@
-use onetdns_proto::{Header, Message, RData, Record, ResponseCode};
+use onetdns_proto::{Header, Message, Record, ResponseCode};
 
 pub(super) fn age_records(records: &mut Vec<Record>, elapsed_secs: u64) {
     records.retain_mut(|record| {
@@ -22,18 +22,8 @@ pub(super) fn negative_soa_minimum(
     let terminal = onetdns_proto::alias::chain_end(request, answers)?;
     authorities
         .iter()
-        .filter_map(|record| match &record.rdata {
-            RData::Soa(soa)
-                if record.class == qclass
-                    && record.name.num_labels() <= terminal.num_labels()
-                    && terminal
-                        .suffix(record.name.num_labels())
-                        .eq_ignore_case(&record.name) =>
-            {
-                Some(soa.minimum.min(record.ttl))
-            }
-            _ => None,
-        })
+        .filter(|record| record.class == qclass && terminal.ends_with_ignore_case(&record.name))
+        .filter_map(Record::negative_ttl)
         .min()
 }
 

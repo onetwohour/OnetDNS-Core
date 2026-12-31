@@ -148,10 +148,7 @@ fn a_query_does_not_wait_for_its_probes() {
 fn a_probe_finds_a_listening_port_up_and_the_rest_down() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let open = listener.local_addr().unwrap();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = onetdns_core::test_sockets::refusing_port();
     let multicast = SocketAddr::from((Ipv4Addr::new(224, 0, 0, 1), open.port()));
     assert_ne!(
         first_result(&probing(open)) & UP,
@@ -159,7 +156,7 @@ fn a_probe_finds_a_listening_port_up_and_the_rest_down() {
         "듣고 있는 포트를 죽었다고 봤다"
     );
     assert_eq!(
-        first_result(&probing(closed)) & UP,
+        first_result(&probing(closed.addr)) & UP,
         0,
         "닫힌 포트를 살았다고 봤다"
     );

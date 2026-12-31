@@ -479,8 +479,8 @@ mod opportunistic_encryption {
         let (other, _) = plain_server(Ipv4Addr::new(127, 0, 0, 242));
         let dot = DotServer::start(ip);
         let encryption = OpportunisticEncryption::with_ports(dot.port, free_addr().port());
+        learn_route(&recursor(vec![server], encryption), encryption, server);
         let rec = recursor(vec![server, other], encryption);
-        learn_route(&rec, encryption, server);
         rec.record_rtt(ip.into(), Duration::from_secs(1));
         dot.switch_to(Reply::HangUp);
         let rank = || {
