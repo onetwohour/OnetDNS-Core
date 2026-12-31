@@ -209,8 +209,6 @@ fn ede_passthrough_from_upstream() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(
             vec![mock_upstream_ede()],
             Duration::from_secs(2),
@@ -298,8 +296,6 @@ fn per_client_upstream_match_prefers_specific_resolver() {
             "",
             BlockResponse::NxDomain,
         ))),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(vec![default], Duration::from_secs(2))),
         60,
     )
@@ -473,8 +469,6 @@ fn dns64_synthesizes_aaaa() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(
             vec![dns64_upstream()],
             Duration::from_secs(2),
@@ -519,8 +513,6 @@ fn dns64_adds_to_a_real_address_only_when_told_and_with_one_ttl() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(
             vec![dual_stack_upstream()],
             Duration::from_secs(2),
@@ -556,8 +548,6 @@ fn dns64_does_not_mask_servfail() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(
             vec![dns64_servfail_aaaa_upstream()],
             Duration::from_secs(2),

@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, Transport};
+use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
 use onetdns_filter::{
     build_from_str, parse_rpz_text, BlockEngine, ClientPolicy, EngineParts, RpzNameRule,
 };

@@ -99,6 +99,11 @@ impl<'a> Labels<'a> {
         Ok(())
     }
 
+    /// Each label behind its length, without the root.
+    pub fn as_wire(&self) -> &'a [u8] {
+        self.wire.get(self.front..self.back).unwrap_or_default()
+    }
+
     pub fn iter(&self) -> Self {
         *self
     }

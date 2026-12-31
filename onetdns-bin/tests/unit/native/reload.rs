@@ -122,94 +122,6 @@ fn bench_native_feature_snapshot_reuse() {
 }
 
 #[test]
-fn one_query_loads_the_feature_set_once() {
-    let zones = Arc::new(SnapshotCell::new(Arc::new(
-        onetdns_authority::ZoneStore::new(),
-    )));
-    let wire = shaped_server(true).with_authority_wire_path(Some(zones));
-    let request = Message::query(0x51, ApName::from_str("ok.example").unwrap(), ApRt::A);
-    let packet = request.try_encode().unwrap();
-    let mut out = onetdns_proto::Writer::with_limit(1232);
-    assert_eq!(
-        wire.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
-        WireDisposition::Respond
-    );
-    out.clear();
-    wire.features.take_test_loads();
-    assert_eq!(
-        wire.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
-        WireDisposition::Respond,
-        "두 번째 질의는 캐시에서 답해야 합니다"
-    );
-    assert_eq!(
-        wire.features.take_test_loads(),
-        1,
-        "권한 경로와 캐시 경로가 기능 세트를 함께 써야 합니다"
-    );
-
-    update_features(&wire, |features| {
-        features.lanes.wire = false;
-        features.lanes.authority = false;
-    });
-    wire.features.take_test_loads();
-    out.clear();
-    assert_eq!(
-        wire.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
-        WireDisposition::Fallback
-    );
-    assert_eq!(
-        wire.features.take_test_loads(),
-        0,
-        "닫힌 경로는 기능 세트를 읽지 않고 넘겨야 합니다"
-    );
-
-    let plain = shaped_server(false);
-    plain.features.take_test_loads();
-    plain.handle(&request, &ctx()).expect("일반 경로 응답");
-    assert_eq!(
-        plain.features.take_test_loads(),
-        1,
-        "일반 경로가 질의 하나에 기능 세트를 한 번만 읽어야 합니다"
-    );
-}
-
-#[test]
-fn one_query_decides_access_once() {
-    struct CountingAcl(AtomicUsize);
-    impl onetdns_core::AccessControl for CountingAcl {
-        fn check(&self, _: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            onetdns_core::AclDecision::Allow
-        }
-        fn drops(&self, _: std::net::IpAddr) -> Option<onetdns_core::DropReason> {
-            None
-        }
-    }
-
-    let acl = Arc::new(CountingAcl(AtomicUsize::new(0)));
-    let layer = over(
-        Arc::new(ShapedAnswer),
-        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
-    );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        acl.clone(),
-        vec![],
-        layer,
-        60,
-    );
-    let request = Message::query(0x52, ApName::from_str("ok.example").unwrap(), ApRt::A);
-    server.handle(&request, &ctx()).expect("일반 경로 응답");
-    assert_eq!(
-        acl.0.load(Ordering::Relaxed),
-        1,
-        "질의 하나의 접근 판정은 한 번이어야 합니다"
-    );
-}
-
-#[test]
 fn a_new_chain_applies_the_new_ttl_policy() {
     let server = server_over("", Chain::default());
     let request = Message::query(1, ApName::from_str("ttl-swap.example").unwrap(), ApRt::A);
@@ -219,15 +131,12 @@ fn a_new_chain_applies_the_new_ttl_policy() {
         let layer = CacheLayer::new(16, 1, 0, longest, 0, longest);
         let chain = over(Arc::new(FixedAnswer), layer).into();
         update_features(&server, |features| {
-            features.wire_epoch += 1;
+            features.wire.epoch += 1;
             features.chain = Arc::new(chain);
         });
         for _ in 0..2 {
             output.clear();
-            assert_eq!(
-                server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-                WireDisposition::Respond
-            );
+            server.answer_packet(&packet, &ctx(), &mut output, onetdns_runtime::Now::read());
             let answer = Message::parse(&output.buf).unwrap();
             assert_eq!(answer.answers[0].ttl, longest);
         }

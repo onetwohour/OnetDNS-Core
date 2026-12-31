@@ -1,5 +1,4 @@
 use super::*;
-use crate::generation::testing::QueryHandler;
 use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_forward::{ForwardError, Upstream};
@@ -23,8 +22,11 @@ impl LaneSink for Sent {
 
 #[test]
 fn each_answer_path_allocates_as_often_as_pinned() {
-    let open = handler("");
-    let structured = handler("block_aaaa = true\n");
+    let open = configured("");
+    let structured = configured("");
+    update_features(structured.server(), |features| {
+        features.wire.lanes.wire = false
+    });
     let counts = [
         ("wire hit", fewest(open.server(), &same("hit.test"))),
         ("wire block", fewest(open.server(), &same("blocked.test"))),
@@ -40,7 +42,7 @@ fn each_answer_path_allocates_as_often_as_pinned() {
     );
     assert!(
         !on_wire(structured.server(), "hit.test"),
-        "block_aaaa 가 wire 레인을 닫아야 구조화 적중을 잽니다"
+        "wire 레인을 닫아야 구조화 적중을 잽니다"
     );
     assert_eq!(
         counts,
@@ -192,19 +194,6 @@ fn a_query_that_waits_takes_no_more_than_its_room() {
     }
 }
 
-fn handler(extra: &str) -> QueryHandler {
-    let upstream = crate::testing::upstream_answering(Ipv4Addr::new(192, 0, 2, 1));
-    let text = format!(
-        "listen = [\"127.0.0.1:1\"]\n\
-         upstream_urls = [\"udp://{upstream}\"]\n\
-         release_check = false\n\
-         control_listen = \"127.0.0.1:2\"\n\
-         block_rules = [\"||blocked.test^\"]\n\
-         {extra}"
-    );
-    QueryHandler::build(onetdns_config::Config::from_toml_str(&text).unwrap())
-}
-
 fn same(name: &str) -> Vec<Vec<u8>> {
     (0..RUN).map(|_| crate::testing::query(7, name)).collect()
 }
@@ -227,7 +216,7 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
             let mut sent = Sent(0);
             let deadline = Instant::now() + Duration::from_secs(5);
             let before = test_alloc::allocations();
-            server.begin_round();
+            lane.begin_round();
             let now = Now::read();
             writer.clear();
             let submitted =
@@ -237,14 +226,14 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
             } else {
                 sent.0 += usize::from(!writer.buf.is_empty());
             }
-            server.end_round();
+            lane.end_round();
             while sent.0 == 0 && Instant::now() < deadline {
                 let wake = lane.next_wake().unwrap_or(deadline).min(deadline);
                 let timeout = wake.saturating_duration_since(Instant::now());
                 poller.wait(&mut ready, Some(timeout)).unwrap();
-                server.begin_round();
+                lane.begin_round();
                 lane.advance(&ready, Instant::now(), &mut writer, &mut sent);
-                server.end_round();
+                lane.end_round();
             }
             let allocations = test_alloc::allocations() - before;
             assert_eq!(sent.0, 1, "레인이 답 하나를 내야 합니다");

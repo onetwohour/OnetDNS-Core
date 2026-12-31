@@ -1,14 +1,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use onetdns_config::{AclUnlisted, BackendKind, BlockResponseKind, Config, EcsMode, PolicyRule};
+use onetdns_config::{BackendKind, BlockResponseKind, Config, EcsMode, PolicyRule};
 use onetdns_core::fs::read_regular;
-use onetdns_core::{to_hex, AccessControl, BlockResponse, RateLimiter};
-use onetdns_security::{CookieKeeper, IpAcl, KeyedRateLimiter, SubnetRateLimiter};
+use onetdns_core::{to_hex, BlockResponse};
+use onetdns_security::CookieKeeper;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::config::keys::ApplyGroup;
 use crate::error::BoxResult;
+use crate::resolver::chain::Chain;
 use crate::zones::signing::ZoneSigners;
 use crate::{config::keys, native, resolver::layers, zones::tsig, PRODUCT_NAME};
 
@@ -96,68 +98,6 @@ fn build_update_policy(cfg: &Config) -> Result<Vec<native::UpdateRule>, String> 
         .collect()
 }
 
-pub(crate) struct DynamicAccessControl {
-    inner: onetdns_core::SnapshotCell<dyn AccessControl>,
-    /// Kept apart so answering needs no lock.
-    trivially_allow: std::sync::atomic::AtomicBool,
-}
-
-impl DynamicAccessControl {
-    pub(crate) fn new(inner: Arc<dyn AccessControl>) -> Self {
-        let trivially_allow = inner.is_trivially_allow();
-        Self {
-            inner: onetdns_core::SnapshotCell::new(inner),
-            trivially_allow: std::sync::atomic::AtomicBool::new(trivially_allow),
-        }
-    }
-
-    pub(crate) fn replace(&self, next: Arc<dyn AccessControl>) {
-        let trivially_allow = next.is_trivially_allow();
-        if !trivially_allow {
-            self.trivially_allow
-                .store(false, std::sync::atomic::Ordering::Release);
-        }
-        self.inner.store(next);
-        if trivially_allow {
-            self.trivially_allow
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-}
-
-impl AccessControl for DynamicAccessControl {
-    fn check(&self, client: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
-        if self.is_trivially_allow() {
-            return onetdns_core::AclDecision::Allow;
-        }
-        self.inner.load().check(client)
-    }
-
-    /// Transports call this per packet and per connection.
-    fn drops(&self, ip: std::net::IpAddr) -> Option<onetdns_core::DropReason> {
-        if self.is_trivially_allow() {
-            return None;
-        }
-        self.inner.load().drops(ip)
-    }
-
-    fn is_trivially_allow(&self) -> bool {
-        self.trivially_allow
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-pub(crate) struct DynamicRateLimiter {
-    inner: onetdns_core::SnapshotCell<Vec<Arc<dyn RateLimiter>>>,
-    /// Kept apart so answering needs no lock.
-    active: std::sync::atomic::AtomicUsize,
-}
-
-pub(crate) struct LaneFacts {
-    pub(crate) views_present: bool,
-    pub(crate) policy_present: bool,
-}
-
 /// Kernel sets exist only on Linux.
 pub(crate) fn ipset_layer_active(cfg: &Config) -> bool {
     cfg!(target_os = "linux")
@@ -166,80 +106,52 @@ pub(crate) fn ipset_layer_active(cfg: &Config) -> bool {
 }
 
 /// Startup and config swaps must both call this one, or a lane keeps old conditions.
-pub(crate) fn evaluate_lane_gates(cfg: &Config, facts: &LaneFacts) -> native::LaneGates {
-    use keys::{lane_unblocked, Lane};
-    let wire = lane_unblocked(Lane::Wire, cfg, facts);
-    let authority = cfg.has_zone_sources() && lane_unblocked(Lane::Authority, cfg, facts);
-    native::LaneGates { wire, authority }
+pub(crate) fn evaluate_lane_gates(cfg: &Config) -> native::LaneGates {
+    use keys::{lane_open, Lane};
+    native::LaneGates {
+        wire: lane_open(Lane::Wire, cfg),
+        cache: lane_open(Lane::Cache, cfg),
+        authority: lane_open(Lane::Authority, cfg),
+    }
+}
+
+impl native::NativeFeatures {
+    pub(crate) fn reconfigured(
+        &self,
+        next: &Config,
+        groups: &[ApplyGroup],
+        rebuilt: Option<Self>,
+        chain: Option<Chain>,
+    ) -> Self {
+        let answers_change = groups.iter().any(|group| {
+            matches!(
+                group,
+                ApplyGroup::Chain
+                    | ApplyGroup::Forward
+                    | ApplyGroup::Native
+                    | ApplyGroup::Policy
+                    | ApplyGroup::Views
+                    | ApplyGroup::LocalTtl
+            )
+        });
+        let mut features = rebuilt.unwrap_or_else(|| self.clone());
+        features.chain = chain.map_or_else(|| self.chain.clone(), Arc::new);
+        features.admission = self.admission.changed(next, groups);
+        features.wire.lanes = evaluate_lane_gates(next);
+        features.wire.epoch = self.wire.epoch.wrapping_add(answers_change.into());
+        features
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct NativeHotState {
-    pub(crate) features: Arc<native::NativeFeatureSwap>,
+    pub(crate) features: Arc<onetdns_core::SnapshotCell<native::NativeFeatures>>,
     pub(crate) policy: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     pub(crate) views: Arc<native::GatedSwap<native::Views>>,
     pub(crate) block_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,
     pub(crate) authority: Arc<onetdns_core::SnapshotCell<native::AuthoritySettings>>,
-}
-
-impl DynamicRateLimiter {
-    pub(crate) fn new(inner: Vec<Arc<dyn RateLimiter>>) -> Self {
-        let active = inner.len();
-        Self {
-            inner: onetdns_core::SnapshotCell::from_pointee(inner),
-            active: std::sync::atomic::AtomicUsize::new(active),
-        }
-    }
-
-    pub(crate) fn replace(&self, next: Vec<Arc<dyn RateLimiter>>) {
-        let active = next.len();
-        if active != 0 {
-            self.active
-                .store(active, std::sync::atomic::Ordering::Release);
-        }
-        self.inner.store(Arc::new(next));
-        if active == 0 {
-            self.active.store(0, std::sync::atomic::Ordering::Release);
-        }
-    }
-
-    pub(crate) fn layer_count(&self) -> usize {
-        self.active.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-impl RateLimiter for DynamicRateLimiter {
-    fn check(&self, client: &onetdns_core::ClientInfo) -> onetdns_core::RateDecision {
-        if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return onetdns_core::RateDecision::Permit;
-        }
-        self.inner.load().check(client)
-    }
-
-    fn refund(&self, client: &onetdns_core::ClientInfo) {
-        if self.active.load(std::sync::atomic::Ordering::Acquire) != 0 {
-            self.inner.load().refund(client);
-        }
-    }
-
-    fn is_active(&self) -> bool {
-        self.layer_count() != 0
-    }
-}
-
-pub(crate) fn runtime_access_control(cfg: &Config) -> Arc<dyn AccessControl> {
-    Arc::new(
-        IpAcl::new(
-            cfg.acl_allow.clone(),
-            cfg.acl_deny.clone(),
-            cfg.acl_default_allow(),
-        )
-        .with_ids(cfg.acl_allow_ids.clone(), cfg.acl_deny_ids.clone())
-        .with_drop(cfg.acl_drop.clone())
-        .with_unlisted_drop(cfg.acl_unlisted == AclUnlisted::Drop),
-    )
 }
 
 /// One zone list yields both the storage paths and the editable zones.
@@ -278,21 +190,6 @@ fn recursion_offered_by(cfg: &Config) -> bool {
     cfg.backend != BackendKind::Forward
         || !cfg.upstreams.is_empty()
         || !cfg.upstream_urls.is_empty()
-}
-
-pub(crate) fn runtime_rate_limiters(cfg: &Config) -> Vec<Arc<dyn RateLimiter>> {
-    let mut rate_limiters: Vec<Arc<dyn RateLimiter>> = Vec::new();
-    if let Some(srl) = SubnetRateLimiter::new(cfg.subnet_rrl_per_sec, cfg.subnet_rrl_burst, 24, 56)
-        .map(|r| r.with_allow(cfg.rate_limit_allow.clone()))
-    {
-        rate_limiters.push(Arc::new(srl));
-    }
-    if let Some(rl) = KeyedRateLimiter::new(cfg.rate_limit_per_sec, cfg.rate_limit_burst)
-        .map(|r| r.with_allow(cfg.rate_limit_allow.clone()))
-    {
-        rate_limiters.push(Arc::new(rl));
-    }
-    rate_limiters
 }
 
 pub(crate) fn build_policy_engine(cfg: &Config) -> Result<onetdns_policy::PolicyEngine, String> {
@@ -584,14 +481,16 @@ pub(crate) fn build_native_features(
         ecs_in_use: cfg.ecs_mode == EcsMode::Send && cfg.ecs_custom_ip.is_some(),
         harden_large_queries: cfg.harden_large_queries,
         recursion_offered: recursion_offered_by(cfg),
-        lease_names: lease_name_scope(cfg),
-        ipset_names: ipset_layer_active(cfg)
-            .then(|| crate::resolver::layers::TrackedDomains::new(&cfg.ipset_domains).ok())
-            .flatten()
-            .map(Arc::new),
+        wire: native::wire::Gates {
+            lease_names: lease_name_scope(cfg),
+            ipset_names: ipset_layer_active(cfg)
+                .then(|| layers::TrackedDomains::new(&cfg.ipset_domains).ok())
+                .flatten()
+                .map(Arc::new),
+            ..Default::default()
+        },
+        admission: native::Admission::default(),
         chain: Arc::default(),
-        lanes: native::LaneGates::default(),
-        wire_epoch: 0,
     })
 }
 

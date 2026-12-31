@@ -1,20 +1,23 @@
 use super::*;
 
 impl DomainSet {
+    pub(crate) fn matches(&self, key: &str) -> bool {
+        self.find(key).is_some()
+    }
+
+    pub(crate) fn source_of(&self, key: &str) -> Option<u32> {
+        self.find(key).map(|found| found.source)
+    }
+
     pub(crate) fn entries(&self) -> Vec<(bool, String, u32)> {
         let mut entries = Vec::new();
-        for (exact, table, compact) in [
-            (true, &self.exact, &self.exact_compact),
-            (false, &self.suffixes, &self.suffix_compact),
-        ] {
-            entries.extend(
-                table
-                    .iter()
-                    .map(|(key, source)| (exact, key.to_string(), source)),
-            );
-            compact
-                .for_each_entry(|_, key, source| entries.push((exact, key.to_string(), source)))
-                .expect("a built set lists its entries");
+        for (exact, names) in [(true, &self.exact), (false, &self.suffixes)] {
+            if let Some(names) = names {
+                entries.extend(names.sources().map(|(index, source)| {
+                    let name = names.name(index).expect("a set names its entries");
+                    (exact, name.into_owned(), source)
+                }));
+            }
         }
         entries.sort();
         entries
@@ -37,8 +40,8 @@ fn compact_finalize_preserves_all_matches_and_releases_hashmaps() {
         }
         set.finalize();
 
-        assert!(set.suffixes.is_empty());
-        assert_eq!(set.suffix_compact.len(), count);
+        assert_eq!((set.len(), set.suffixes.is_some()), (count, count != 0));
+        assert!(!set.halves().any(Names::is_open));
 
         for d in &domains {
             assert!(set.matches(d), "정확 매칭 실패 count={count} d={d}");
@@ -96,6 +99,25 @@ fn mutation_after_finalize_thaws_without_losing_rules() {
     set.remove_suffix("blocked.example");
     assert!(!set.matches("x.blocked.example"));
     assert!(set.matches("x.new.example"));
+
+    set.remove_suffix("new.example");
+    set.remove_exact("only.example");
+    set.finalize();
+    assert_eq!((set.len(), set.storage_bytes()), (0, 0));
+}
+
+#[test]
+fn an_exact_name_answers_before_the_domain_it_is_in() {
+    let mut set = DomainSet::default();
+    set.add_exact_src("www.example", 7);
+    set.add_suffix_src("www.example", 8);
+    set.add_suffix_src("example", 9);
+    for _ in 0..2 {
+        for (name, source) in [("www.example", 7), ("a.www.example", 8), ("b.example", 9)] {
+            assert_eq!(set.source_of(name), Some(source), "{name}");
+        }
+        set.finalize();
+    }
 }
 
 #[test]
@@ -103,8 +125,11 @@ fn hit_tracking_off_stores_no_counter_maps() {
     let mut set = DomainSet::default();
     set.add_suffix("blocked.example");
     set.finalize();
-    assert!(set.exact_hits.is_none());
-    assert!(set.suffix_hits.is_none());
+    assert!(set.halves().all(|names| names.hits.is_empty()));
 
-    assert_eq!(set.hit("x.blocked.example"), Some("blocked.example"));
+    let found = set.find("x.blocked.example").unwrap();
+    assert_eq!(
+        (found.rule, found.hits.is_some()),
+        ("blocked.example", false)
+    );
 }

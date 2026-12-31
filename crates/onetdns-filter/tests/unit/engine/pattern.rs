@@ -1,8 +1,8 @@
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict};
+use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict};
 use onetdns_proto::RecordType;
 
 use super::*;
-use crate::engine::testing::{client, name, rule_hits};
+use crate::engine::testing::{client, count, name, rule_hits};
 use crate::engine::BlockEngine;
 
 fn engine(list: &str) -> BlockEngine {
@@ -10,8 +10,7 @@ fn engine(list: &str) -> BlockEngine {
 }
 
 fn blocked(engine: &BlockEngine, asked: &str) -> bool {
-    let verdict = engine.verdict(&name(asked), RecordType::A, &client());
-    matches!(verdict, FilterVerdict::Block(_))
+    matches!(count(engine, asked, client()), FilterVerdict::Block(_))
 }
 
 #[test]

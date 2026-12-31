@@ -7,14 +7,12 @@ use super::key::{key_flags, INLINE_REQUEST_KEY_CAPACITY};
 
 pub struct ScannedQuery<'a> {
     pub id: [u8; 2],
-
-    pub qname: &'a [u8],
+    pub question: &'a [u8],
     pub qtype: u16,
     pub rd: bool,
     pub cd: bool,
     pub edns: Option<ScannedEdns>,
     key: [u8; INLINE_REQUEST_KEY_CAPACITY],
-    key_len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -25,13 +23,17 @@ pub struct ScannedEdns {
     pub has_options: bool,
 }
 
-impl ScannedQuery<'_> {
+impl<'a> ScannedQuery<'a> {
     pub fn key(&self) -> &[u8] {
-        &self.key[..self.key_len]
+        &self.key[..=self.question.len()]
+    }
+
+    pub fn qname(&self) -> &'a [u8] {
+        &self.question[..self.question.len() - TYPE_AND_CLASS_LEN]
     }
 
     pub fn canonical_qname(&self) -> &[u8] {
-        &self.key[1..=self.qname.len()]
+        &self.key[1..=self.question.len() - TYPE_AND_CLASS_LEN]
     }
 }
 
@@ -59,9 +61,8 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
             _ => return None,
         }
     }
-    let (qname, rest) = rest.split_at_checked(name_len + 1)?;
-    let (question, rest) = rest.split_first_chunk::<TYPE_AND_CLASS_LEN>()?;
-    let [t0, t1, c0, c1] = *question;
+    let (question, rest) = rest.split_at_checked(name_len + 1 + TYPE_AND_CLASS_LEN)?;
+    let &[t0, t1, c0, c1] = question.last_chunk::<TYPE_AND_CLASS_LEN>()?;
     let qtype = u16::from_be_bytes([t0, t1]);
     if u16::from_be_bytes([c0, c1]) != DnsClass::IN.0
         || matches!(qtype, 0 | 41 | 250 | 251 | 252 | 253 | 254 | 255)
@@ -78,23 +79,20 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
 
     let (rd, ad, cd) = (flags2 & 0x01 != 0, flags3 & 0x20 != 0, flags3 & 0x10 != 0);
     let mut key = [0; INLINE_REQUEST_KEY_CAPACITY];
-    let key_len = 1 + qname.len() + question.len();
-    let (name, tail) = key.get_mut(1..key_len)?.split_at_mut(qname.len());
-    name.copy_from_slice(qname);
-    tail.copy_from_slice(question);
+    let copy = key.get_mut(1..=question.len())?;
+    copy.copy_from_slice(question);
     // A label's length is below every letter.
-    name.make_ascii_lowercase();
+    copy[..=name_len].make_ascii_lowercase();
     key[0] = key_flags(rd, ad, cd, edns.is_some_and(|edns| edns.dnssec_ok));
 
     Some(ScannedQuery {
         id: [id0, id1],
-        qname,
+        question,
         qtype,
         rd,
         cd,
         edns,
         key,
-        key_len,
     })
 }
 

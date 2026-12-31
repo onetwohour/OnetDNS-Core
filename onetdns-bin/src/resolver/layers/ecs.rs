@@ -2,7 +2,6 @@ use std::net::IpAddr;
 
 use onetdns_proto::{Edns, Message, RecordType};
 
-/// Answers then depend on the subnet, so this closes the UDP fast path.
 pub struct EcsLayer {
     option: Option<(u16, Vec<u8>)>,
 }

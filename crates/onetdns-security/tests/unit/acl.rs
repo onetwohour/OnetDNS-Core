@@ -26,6 +26,17 @@ fn deny_takes_precedence() {
     );
     assert_eq!(acl.check(&client("10.1.2.3")), AclDecision::Allow);
     assert_eq!(acl.check(&client("10.6.6.9")), AclDecision::Deny);
+
+    let allowed = ["10.6.6.0/24", "10.0.0.0/8", "10.7.0.0/16"].map(|net| net.parse().unwrap());
+    let denied = ["10.6.0.0/16", "10.7.0.0/16"].map(|net| net.parse().unwrap());
+    let acl = IpAcl::new(allowed.into(), denied.into(), true);
+    for (source, decision) in [
+        ("10.6.6.9", AclDecision::Deny),
+        ("10.7.0.1", AclDecision::Deny),
+        ("10.8.0.1", AclDecision::Allow),
+    ] {
+        assert_eq!(acl.check(&client(source)), decision, "{source}");
+    }
 }
 
 #[test]
@@ -125,7 +136,6 @@ fn unlisted_drop_spares_listed_addresses() {
         acl.drops("203.0.113.1".parse().unwrap()),
         Some(DropReason::Unlisted)
     );
-    assert!(!acl.is_trivially_allow());
 
     let refusing = IpAcl::new(vec!["192.168.0.0/16".parse().unwrap()], vec![], false);
     assert_eq!(
@@ -159,27 +169,12 @@ fn unlisted_drop_is_inert_when_open() {
     let acl = IpAcl::allow_all().with_unlisted_drop(true);
     assert_eq!(acl.check(&client("203.0.113.1")), AclDecision::Allow);
     assert_eq!(acl.drops("203.0.113.1".parse().unwrap()), None);
-    assert!(
-        acl.is_trivially_allow(),
-        "아무것도 막지 않는데 빠른 경로를 닫았습니다"
-    );
 }
 
 #[test]
 fn default_allow_when_open() {
     let acl = IpAcl::allow_all();
-    assert!(acl.is_trivially_allow());
     assert_eq!(acl.check(&client("203.0.113.1")), AclDecision::Allow);
-}
-
-#[test]
-fn only_unconditional_acl_reports_trivial_allow() {
-    assert!(!IpAcl::new(vec![], vec![], false).is_trivially_allow());
-    assert!(IpAcl::new(vec!["192.0.2.0/24".parse().unwrap()], vec![], true,).is_trivially_allow());
-    assert!(!IpAcl::new(vec![], vec!["192.0.2.0/24".parse().unwrap()], true,).is_trivially_allow());
-    assert!(!IpAcl::allow_all()
-        .with_drop(vec!["192.0.2.0/24".parse().unwrap()])
-        .is_trivially_allow());
 }
 
 fn client_id<'a>(ip: &str, id: &'a str) -> ClientInfo<'a> {

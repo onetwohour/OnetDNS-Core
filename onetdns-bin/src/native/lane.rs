@@ -2,22 +2,23 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetdns_core::isolation::catch_request;
 use onetdns_core::memory::{queue_room, shrink, shrink_after};
 use onetdns_core::poll::Ready;
-use onetdns_core::Snapshot;
 use onetdns_proto::{Message, RecordType, Writer};
 use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag};
 
-use crate::native::handler::{asks_transfer, is_signed, WirePacket};
+use crate::native::handler::{asks_transfer, is_signed};
 use crate::native::net::{aside, Cx, LaneNet};
 use crate::native::observe::{tap, QueryLog};
+use crate::native::wire::Conditions;
 use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
 struct ServerLane<'a, S, F> {
     server: &'a NativeServer,
+    under: Option<Conditions>,
     net: Rc<LaneNet<'a>>,
     start: S,
     tasks: Vec<Option<Task<'a, F>>>,
@@ -41,14 +42,15 @@ struct LaneQuery {
     /// Kept for what looks at more than the message says: its length, or a signature over it.
     raw: Option<Box<[u8]>>,
     request: Message,
-    features: Snapshot<NativeFeatures>,
-    missed: Option<u64>,
+    under: Conditions,
+    passed: bool,
 }
 
 pub(super) fn open<'a>(server: &'a NativeServer, net: Rc<LaneNet<'a>>) -> impl Lane + 'a {
     let shared = net.clone();
     ServerLane {
         server,
+        under: None,
         net,
         start: move |query| serve(server, &shared, query),
         tasks: Vec::new(),
@@ -71,25 +73,25 @@ fn serve<'a>(
             raw: query.raw.as_deref(),
             auth_identity: query.identity.as_deref(),
         };
-        let (features, request) = (&*query.features, &query.request);
+        let (under, request) = (&query.under, &query.request);
         let log = QueryLog::until_sent(server.events(), query.received);
         let cx = Cx {
             net: &net,
             log: &log,
         };
         let reply = if query.raw.is_some() && is_signed(request) {
-            aside(|| server.answer_signed(&cx, features, request, &ctx)).await
+            aside(|| server.answer_signed(&cx, under, request, &ctx)).await
         } else {
-            server.answer(&cx, features, request, &ctx).await
+            server.answer(&cx, under, query.passed, request, &ctx).await
         };
         let Some(reply) = reply else {
             return;
         };
         let mut out = net.out.borrow_mut();
         let transport = ctx.transport;
-        let wire = server.write_reply(request, transport, &reply, query.missed, &mut out);
+        let wire = server.write_reply(request, transport, &reply, under.tag(), &mut out);
         log.sent(wire);
-        tap(features, &ctx, query.received, wire);
+        tap(&under.features, &ctx, query.received, wire);
     }
 }
 
@@ -98,6 +100,25 @@ where
     S: Fn(LaneQuery) -> F,
     F: Future<Output = ()>,
 {
+    fn begin_round(&mut self) {
+        if let Some(recorder) = &self.server.recorder {
+            recorder.hold_log();
+        }
+    }
+
+    fn end_round(&mut self) {
+        self.under = None;
+        if let Some(recorder) = &self.server.recorder {
+            recorder.release_log();
+        }
+    }
+
+    fn stream_idle_timeout(&mut self) -> Option<Duration> {
+        let under = self.under.get_or_insert_with(|| self.server.conditions());
+        let tenths = under.features.tcp_keepalive_100ms?;
+        Some(Duration::from_millis(u64::from(tenths) * 100))
+    }
+
     fn submit(
         &mut self,
         packet: &[u8],
@@ -107,19 +128,19 @@ where
         now: Now,
         out: &mut Writer,
     ) -> LaneDisposition {
-        let packet = WirePacket::new(packet, &self.server.features);
         let arrived = Now {
             instant: received,
             ..now
         };
-        if self.server.wire_local(&packet, ctx, out, arrived) {
-            return LaneDisposition::Respond;
-        }
-        let request = match Message::parse(packet.bytes) {
+        let under = self.under.get_or_insert_with(|| self.server.conditions());
+        let passed = match self.server.answer_wire(under, packet, ctx, arrived, out) {
+            Ok(()) => return LaneDisposition::Respond,
+            Err(passed) => passed,
+        };
+        let mut request = match Message::parse(packet) {
             Ok(request) => request,
             Err(error) => {
-                self.server
-                    .refuse_unreadable(packet.bytes, ctx, &error, out);
+                self.server.refuse_unreadable(packet, ctx, &error, out);
                 return LaneDisposition::Respond;
             }
         };
@@ -132,7 +153,15 @@ where
             limit: out.limit() as u16,
             tag,
         };
-        let query = LaneQuery::new(&packet, request, ctx, asker, received);
+        let query = LaneQuery {
+            asker,
+            identity: ctx.auth_identity.map(Box::from),
+            received,
+            raw: keep_what_answers(&mut request, packet, &under.features),
+            request,
+            under: under.clone(),
+            passed,
+        };
         let slot = self.slot();
         self.net.start(slot, now.instant, query.bytes());
         let mut work = self.spare.pop().unwrap_or_else(|| Box::pin(None));
@@ -278,39 +307,23 @@ fn run<F: Future<Output = ()> + ?Sized>(net: &LaneNet<'_>, work: Pin<&mut F>) ->
 }
 
 impl LaneQuery {
-    fn new(
-        packet: &WirePacket,
-        mut request: Message,
-        ctx: &RequestCtx<'_>,
-        asker: Asker,
-        received: Instant,
-    ) -> Self {
-        let features = packet.features();
-        let bytes = packet.bytes;
-        let whole = features.harden_large_queries && bytes.len() > MAX_LARGE_QUERY_BYTES
-            || request.header.opcode != 0
-            || onetdns_dnssec::tsig::contains_tsig(&request);
-        if !whole {
-            keep_what_answers(&mut request);
-        }
-        LaneQuery {
-            asker,
-            identity: ctx.auth_identity.map(Box::from),
-            received,
-            raw: whole.then(|| bytes.into()),
-            request,
-            features: features.clone(),
-            missed: packet.missed(),
-        }
-    }
-
     fn bytes(&self) -> usize {
         self.request.footprint() + self.raw.as_ref().map_or(0, |raw| raw.len())
     }
 }
 
 /// A query may bring other records, whose names and data would wait with it.
-fn keep_what_answers(request: &mut Message) {
+fn keep_what_answers(
+    request: &mut Message,
+    packet: &[u8],
+    features: &NativeFeatures,
+) -> Option<Box<[u8]>> {
+    if features.harden_large_queries && packet.len() > MAX_LARGE_QUERY_BYTES
+        || request.header.opcode != 0
+        || onetdns_dnssec::tsig::contains_tsig(request)
+    {
+        return Some(packet.into());
+    }
     let transfer = asks_transfer(request);
     request.answers = Vec::new();
     if !transfer {
@@ -320,6 +333,7 @@ fn keep_what_answers(request: &mut Message) {
         .additionals
         .retain(|record| record.rtype == RecordType::OPT);
     shrink(&mut request.additionals);
+    None
 }
 
 #[cfg(test)]

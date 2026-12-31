@@ -72,9 +72,10 @@ fn suffix_match_requires_a_dns_label_boundary() {
 
 #[test]
 fn output_rank_indexes_every_sorted_entry() {
-    let entries: Vec<(String, u32)> = (0..10_000)
-        .map(|index| (format!("ad{index}.tenant{}.example", index % 97), index))
-        .collect();
+    let parents = (0..97).map(|index| (format!("tenant{index}.example"), index));
+    let children =
+        (0..10_000).map(|index| (format!("ad{index}.tenant{}.example", index % 97), index));
+    let entries: Vec<(String, u32)> = parents.chain(children).collect();
     let map = compact(
         &entries
             .iter()
@@ -85,7 +86,9 @@ fn output_rank_indexes_every_sorted_entry() {
         let found = map.lookup_exact(domain).expect("모든 key 검색");
         assert_eq!(map.source(found.index), Some(*source));
         assert_eq!(found.key, domain);
+        assert_eq!(map.name(found.index).as_ref(), Some(domain));
     }
+    assert_eq!(map.name(entries.len()), None);
 }
 
 #[test]
@@ -211,7 +214,7 @@ fn randomized_suffix_queries_match_naive_longest_suffix() {
 #[test]
 fn empty_map_is_queryable_without_special_allocation() {
     let map = CompactDomainMap::try_from_table(DomainTable::default()).expect("empty");
-    assert!(map.is_empty());
+    assert_eq!((map.len(), map.name(0)), (0, None));
     assert_eq!(map.storage_bytes(), 0);
     assert!(map.lookup_exact("example.com").is_none());
     assert!(map.lookup_suffix("example.com").is_none());
@@ -227,5 +230,5 @@ fn pathological_key_length_does_not_use_the_call_stack() {
         Some(7)
     );
     let rebuilt = rebuild_table(&map).expect("긴 키도 힙 순회로 복원");
-    assert_eq!(rebuilt.get_key_value(&key), Some((key.as_str(), 7)));
+    assert_eq!(rebuilt.find(&key).map(|found| found.source), Some(7));
 }

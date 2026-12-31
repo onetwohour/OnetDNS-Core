@@ -13,7 +13,7 @@ use std::time::Duration;
 use onetdns_config::{BackendKind, Config, EcsMode, SplitTarget, UpstreamStrategy};
 use onetdns_core::signal::{self, Signal};
 use onetdns_core::{MutexExt, SnapshotCell};
-use onetdns_filter::SharedFilter;
+use onetdns_filter::BlockEngine;
 
 use crate::error::{BoxResult, Context};
 use crate::native::config::ipset_layer_active;
@@ -788,7 +788,7 @@ struct PreparedBase<B> {
 
 pub(crate) struct RecursiveBase {
     pub(crate) block_ttl: Arc<std::sync::atomic::AtomicU32>,
-    pub(crate) filter: Arc<SharedFilter>,
+    pub(crate) filter: Arc<SnapshotCell<BlockEngine>>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     /// Not a clone of `ServiceCleanup`, whose drop stops every thread.
     pub(crate) thread_tracker: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,

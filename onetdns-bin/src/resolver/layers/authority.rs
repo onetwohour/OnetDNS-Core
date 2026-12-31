@@ -1,19 +1,25 @@
 use std::sync::Arc;
 
+use onetdns_authority::ZoneStore;
+use onetdns_core::{Snapshot, SnapshotCell};
 use onetdns_proto::Message;
 
 pub struct AuthorityLayer {
-    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
+    store: Arc<SnapshotCell<ZoneStore>>,
 }
 
 impl AuthorityLayer {
-    pub fn new(store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>) -> Self {
+    pub fn new(store: Arc<SnapshotCell<ZoneStore>>) -> Self {
         AuthorityLayer { store }
+    }
+
+    pub(crate) fn zones(&self) -> Snapshot<ZoneStore> {
+        self.store.load()
     }
 
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
         let q = req.questions.first()?;
-        let store = self.store.load();
+        let store = self.zones();
         let response = if req.dnssec_ok() {
             store.query_signed(&q.name, q.qtype)
         } else {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::{FilterVerdict, Snapshot, SnapshotCell};
-use onetdns_filter::SharedFilter;
+use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, Record as ApRecord, RecordType as ApRt, ResponseCode};
 use onetdns_recurse::{Recursor, Resolved};
@@ -250,7 +250,7 @@ pub(crate) fn failure_diagnosis(
 
 pub struct Recursion {
     pub(crate) recursor: Recursor,
-    pub(crate) ns_rpz: Option<Arc<SharedFilter>>,
+    pub(crate) ns_rpz: Option<Arc<SnapshotCell<BlockEngine>>>,
     pub(crate) block_ttl: Arc<AtomicU32>,
     pub(crate) local_ttl: Arc<AtomicU32>,
 }

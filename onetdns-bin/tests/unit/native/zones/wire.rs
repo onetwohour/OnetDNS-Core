@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_authority::{parse_zone, Zone, ZoneStore};
+use onetdns_core::RateLimiter;
 use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
 use onetdns_proto::Writer;
 
@@ -94,12 +95,10 @@ pub(in crate::native::tests) fn serving(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        limiters,
         chain,
         60,
     )
-    .with_authority_wire_path(Some(store))
+    .limited_by(limiters)
 }
 
 pub(in crate::native::tests) fn asking(
@@ -199,15 +198,27 @@ fn answers_alike(server: &NativeServer, request: &Message) -> Message {
 fn a_zones_answer_passes_the_filter_and_safe_search() {
     let mut parts = onetdns_filter::EngineParts::default();
     parts.block.add_suffix("mail.plain.test");
+    parts.block.add_suffix("sub.plain.test");
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let server = serving(&[zone("plain.test", None)], vec![], false);
     server.filter.store(Arc::new(engine));
     for (name, blocked) in [
         ("mail", true),
         ("alias", true),
+        ("host.moved", true),
         ("ns", false),
         ("lost", false),
     ] {
+        let request = asking(&format!("{name}.plain.test"), RecordType::A, None);
+        let answer = answers_alike(&server, &request);
+        assert_eq!(answer.answers.is_empty(), blocked, "{name}");
+    }
+
+    let mut parts = onetdns_filter::EngineParts::default();
+    onetdns_filter::parse_rpz_text("32.2.2.0.192.rpz-ip CNAME .\n", &mut parts);
+    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+    server.filter.store(Arc::new(engine));
+    for (name, blocked) in [("mail", true), ("ns", false)] {
         let request = asking(&format!("{name}.plain.test"), RecordType::A, None);
         let answer = answers_alike(&server, &request);
         assert_eq!(answer.answers.is_empty(), blocked, "{name}");
@@ -235,6 +246,52 @@ fn the_lane_leaves_acme_challenges_and_options_to_the_structured_path() {
     assert!(!takes(&asks_nsid));
 }
 
+#[test]
+fn a_dynamic_record_answers_only_its_type_ahead_of_a_zone() {
+    let record = onetdns_config::DynamicRecord {
+        name: "mail.plain.test".into(),
+        qtype: "A".into(),
+        mode: "random".into(),
+        values: vec!["192.0.2.80".into()],
+        ttl: 30,
+        ..Default::default()
+    };
+    let dynamic = crate::resolver::layers::DynamicRecordLayer::new(&[record], &Default::default());
+    let zones = Arc::new(ZoneStore::from_iter([zone("plain.test", None)]));
+    let zones = crate::resolver::layers::AuthorityLayer::new(Arc::new(SnapshotCell::new(zones)));
+    let zones = over(Arc::new(FixedAnswer), zones);
+    let server = server_over("", over(zones, dynamic.unwrap()));
+    let address = asking("mail.plain.test", RecordType::A, None);
+    let answer = answers_alike(&server, &address);
+    assert_eq!(answer.answers[0].ttl, 30);
+    assert!(on_lane(&server, &address, &ctx()).is_none());
+    for other in [
+        asking("mail.plain.test", RecordType::AAAA, None),
+        asking("ns.plain.test", RecordType::A, None),
+    ] {
+        assert!(on_lane(&server, &other, &ctx()).is_some());
+    }
+}
+
+#[test]
+fn a_new_zone_hides_what_the_cache_kept_for_its_names() {
+    let store = Arc::new(SnapshotCell::from_pointee(ZoneStore::default()));
+    let layer = crate::resolver::layers::AuthorityLayer::new(store.clone());
+    let server = server_over("||blocked.test^", over(fixed_answer_cache(), layer));
+    let request = asking("alias.plain.test", RecordType::A, None);
+    let packet = request.try_encode().unwrap();
+    let now = onetdns_runtime::Now::read();
+    server.answer_packet(&packet, &ctx(), &mut Writer::new(), now);
+    let kept = on_lane(&server, &request, &ctx()).expect("캐시한 답");
+    assert_eq!(Message::parse(&kept).unwrap().answers.len(), 1);
+
+    store.store(Arc::new(ZoneStore::from_iter([zone("plain.test", None)])));
+    assert!(on_lane(&server, &request, &ctx()).is_none());
+    let mut out = Writer::new();
+    server.answer_packet(&packet, &ctx(), &mut out, now);
+    assert_eq!(Message::parse(&out.buf).unwrap().answers.len(), 3);
+}
+
 struct Always(RateDecision);
 
 impl RateLimiter for Always {
@@ -254,6 +311,11 @@ fn a_client_over_its_rate_takes_nothing_from_the_lane() {
     ] {
         let limiter = Arc::new(Always(decision));
         let server = serving(&[zone("plain.test", None)], vec![limiter], false);
-        assert_eq!(on_lane(&server, &request, &ctx()).is_some(), answered);
+        for list in ["", "||mail.plain.test^"] {
+            let engine = onetdns_filter::build_from_str(list, "", BlockResponse::NxDomain);
+            server.filter.store(Arc::new(engine));
+            let answer = on_lane(&server, &request, &ctx());
+            assert_eq!(answer.is_some(), answered, "{list}");
+        }
     }
 }

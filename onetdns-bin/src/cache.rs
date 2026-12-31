@@ -18,7 +18,6 @@ pub(crate) mod wire;
 
 pub use handle::CacheHandle;
 pub(crate) use handle::CacheSlot;
-pub(crate) use handle::WireHit;
 pub(crate) use key::NormalizedRequestKey;
 pub use layer::CacheLayer;
 pub(crate) use layer::{Lead, Turn};

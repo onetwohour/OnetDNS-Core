@@ -16,7 +16,7 @@ pub use cache::{
 pub use engine::{
     normalize_str, BlockEngine, ClientPolicy, DomainSet, EngineParts, FilterClient,
     FilterLoadReport, LocalZoneAction, LocalZoneSet, NameKey, RewriteSet, RpzIpRule, RpzNameRule,
-    RuleHits, RuleKind, SharedFilter, SourceStat, StaticAnswer, StaticZone,
+    RuleHits, RuleKind, SourceStat, StaticAnswer, StaticZone,
 };
 pub use loader::{
     build_from_named, build_from_str, load_lists, load_lists_with, load_parts,

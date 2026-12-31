@@ -7,7 +7,7 @@ fn explain_matches_block_response_and_local_zone() {
     let scratch = ScratchDir::new();
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let filter = |response| {
-        onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+        onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "||ads.example^",
             "",
             response,
@@ -25,7 +25,9 @@ fn explain_matches_block_response_and_local_zone() {
         "d.test",
     )
     .unwrap()]);
-    let ask = |flt: &onetdns_filter::SharedFilter, cfg: &Config, qname: &str| {
+    let ask = |flt: &onetdns_core::SnapshotCell<onetdns_filter::BlockEngine>,
+               cfg: &Config,
+               qname: &str| {
         let out = explain_query(
             &policy,
             flt,
@@ -57,7 +59,7 @@ fn explain_matches_block_response_and_local_zone() {
 #[test]
 fn explain_names_the_upstreams_of_the_clients_profile() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
         "",
         "",
         onetdns_core::BlockResponse::NxDomain,
@@ -99,7 +101,7 @@ fn explain_names_the_upstreams_of_the_clients_profile() {
 #[test]
 fn explain_shows_aaaa_answered_before_the_policy() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
         "",
         "",
         onetdns_core::BlockResponse::NxDomain,
@@ -125,7 +127,7 @@ fn explain_shows_aaaa_answered_before_the_policy() {
 #[test]
 fn explain_sends_names_under_a_stub_zone_to_its_servers() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
         "",
         "",
         onetdns_core::BlockResponse::NxDomain,
@@ -178,7 +180,7 @@ fn explain_sends_names_under_a_stub_zone_to_its_servers() {
 
 #[test]
 fn explain_reports_noresponse_as_dropped() {
-    let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
         "||quiet.example^$dnsrewrite=NORESPONSE",
         "",
         onetdns_core::BlockResponse::NxDomain,
@@ -243,7 +245,7 @@ fn simulate_policy_normalizes_qname_like_live_path() {
         .unwrap(),
         vec![],
     );
-    let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::BlockEngine::empty(
+    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(
         onetdns_core::BlockResponse::NxDomain,
     ));
     let out = simulate_policy(&policy, &filter, "{\"qname\":\"Sub.Blocked.EXAMPLE\"}");
@@ -276,9 +278,8 @@ fn a_policy_block_is_explained_with_the_configured_block_response() {
         (onetdns_core::BlockResponse::Refused, "REFUSED"),
         (onetdns_core::BlockResponse::NxDomain, "NXDOMAIN"),
     ] {
-        let filter = onetdns_filter::SharedFilter::from_pointee(
-            onetdns_filter::BlockEngine::empty(response),
-        );
+        let filter =
+            onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(response));
         let out = explain_query(
             &policy,
             &filter,
@@ -298,7 +299,7 @@ fn a_policy_block_is_explained_with_the_configured_block_response() {
 #[test]
 fn policy_previews_find_a_client_however_its_id_is_typed() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_filter::SharedFilter::from_pointee(
+    let filter = onetdns_core::SnapshotCell::from_pointee(
         onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain).with_clients(
             vec![onetdns_filter::ClientPolicy::with_options(
                 vec![],
@@ -343,7 +344,7 @@ fn policy_previews_find_a_client_however_its_id_is_typed() {
 #[test]
 fn policy_previews_answer_only_for_the_address_asked_about() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::BlockEngine::empty(
+    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(
         onetdns_core::BlockResponse::NxDomain,
     ));
     let cfg =
@@ -384,7 +385,7 @@ fn policy_previews_give_the_client_id_to_policy_plugins() {
         onetdns_policy::WasmPolicy::from_wasm(&wat::parse_str(BLOCK_WITH_ID).unwrap()).unwrap();
     let policy =
         onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![plugin]);
-    let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::BlockEngine::empty(
+    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(
         onetdns_core::BlockResponse::NxDomain,
     ));
     let cfg =

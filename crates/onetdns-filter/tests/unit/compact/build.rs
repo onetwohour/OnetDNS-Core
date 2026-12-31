@@ -17,7 +17,7 @@ fn abandoning_compaction_restores_every_entry_with_its_source() {
     assert_eq!(restored.len(), entries.len(), "항목 수가 보존돼야 한다");
     for (domain, source) in entries {
         assert_eq!(
-            restored.get_key_value(domain),
+            restored.find(domain).map(|found| (found.key, found.source)),
             Some((domain, source)),
             "{domain}이(가) source와 함께 복원돼야 한다"
         );

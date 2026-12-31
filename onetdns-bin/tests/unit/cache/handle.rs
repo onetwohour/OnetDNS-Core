@@ -95,7 +95,7 @@ fn a_reply_is_copied_with_its_own_header_and_opt() {
         let expected = reply.try_encode().unwrap();
 
         let mut out = Writer::new();
-        let mut write = |room| handle.write_kept(ticket, &reply, room, None, &mut out);
+        let mut write = |room| handle.write_kept(ticket, &reply, room, 7, &mut out);
         assert!(!write(expected.len() - 1), "자리를 넘는 답을 썼습니다");
         assert!(write(expected.len()));
         assert_eq!(out.buf, expected);
@@ -113,7 +113,7 @@ fn an_answer_replaced_meanwhile_is_neither_copied_nor_vouched_for() {
     let write = |kept: &ResolveOutcome, answer: Ipv4Addr| {
         let reply = address(&request, 300, answer);
         let ticket = kept.ticket().unwrap();
-        handle.write_kept(ticket, &reply, usize::MAX, Some(7), &mut Writer::new())
+        handle.write_kept(ticket, &reply, usize::MAX, 7, &mut Writer::new())
     };
     assert!(!write(&old, OLD));
     assert!(handle.sent(&request, 7, Duration::ZERO).is_none());
@@ -129,7 +129,7 @@ fn an_answer_too_long_for_one_client_is_vouched_for_to_the_rest() {
     let kept = handle.keep(handle.epoch(), &request, answered(&request, 300));
     let ticket = kept.ticket().unwrap();
     let reply = kept.into_response().unwrap();
-    assert!(!handle.write_kept(ticket, &reply, 20, Some(7), &mut Writer::new()));
+    assert!(!handle.write_kept(ticket, &reply, 20, 7, &mut Writer::new()));
     assert!(handle.sent(&request, 7, Duration::ZERO).is_some());
 }
 
@@ -199,7 +199,7 @@ fn every_path_counts_the_ttl_down() {
     let ticket = stored.ticket().unwrap();
     let stored = stored.into_response().unwrap();
     let mut copied = Writer::new();
-    assert!(handle.write_kept(ticket, &stored, usize::MAX, None, &mut copied));
+    assert!(handle.write_kept(ticket, &stored, usize::MAX, 7, &mut copied));
     let copied = Message::parse(&copied.buf).unwrap();
     let sent = handle.sent(&request, 7, Duration::ZERO).unwrap();
     for answer in [stored, copied, sent] {

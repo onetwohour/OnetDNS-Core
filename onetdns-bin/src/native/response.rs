@@ -9,11 +9,10 @@ use onetdns_core::{
 use onetdns_dnssec::tsig::TSIG_TYPE;
 use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
-    Edns, Labels, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
+    Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
 
-use crate::cache::wire::{opt_head, ScannedQuery};
 use crate::native::query::{base_edns, for_resolver, QueryScope, Stage};
 use crate::native::{Cx, EdnsBuffer, NativeFeatures, NativeServer};
 
@@ -27,25 +26,17 @@ impl NativeServer {
             let ApRData::Cname(name) = &record.rdata else {
                 continue;
             };
-            match client.verdict(name, ApRt::CNAME) {
-                FilterVerdict::Block(_) | FilterVerdict::Drop => {
-                    return Some(client.explain(name, ApRt::CNAME));
-                }
-                FilterVerdict::Allow | FilterVerdict::Rewrite(_) => {}
+            let mut key = NameKey::default();
+            let explained = client.verdict_with_rule(name, ApRt::CNAME, &mut key);
+            explained.count_hit();
+            if matches!(
+                explained.verdict,
+                FilterVerdict::Block(_) | FilterVerdict::Drop
+            ) {
+                return Some(client.explain(name, ApRt::CNAME));
             }
         }
         None
-    }
-
-    /// A fast path counts the rule only once it answers by itself.
-    pub(crate) fn count_fast_answer<'n>(
-        client: &FilterClient,
-        qname: impl Into<Labels<'n>>,
-        qtype: ApRt,
-    ) {
-        if client.engine().hits_enabled() {
-            client.verdict(qname, qtype);
-        }
     }
 
     pub(crate) fn rpz_ip_check(
@@ -92,9 +83,7 @@ impl NativeServer {
                     name = next;
                 }
             }
-            let local = scope
-                .client
-                .verdict_with_rule_uncounted(&name, qtype, &mut key);
+            let local = scope.client.verdict_with_rule(&name, qtype, &mut key);
             let denial = match (local.stage, local.verdict) {
                 (MatchStage::Rewrite, FilterVerdict::Rewrite(next)) => {
                     target = Cow::Owned(next);
@@ -127,7 +116,7 @@ impl NativeServer {
         let failed = || ControlFlow::Continue(error_resp(request, ResponseCode::ServFail));
         let sub = for_resolver(request, &end);
         let resolved = scope.chain.resolve(cx, &sub).await;
-        let resolved = self.unless_full(scope, resolved)?;
+        let resolved = scope.unless_full(resolved)?;
         let Some(ans) = resolved.into_response() else {
             return failed();
         };
@@ -622,90 +611,6 @@ pub(crate) fn block_resp(
                 records_resp(request, recs)
             }
         }
-    }
-}
-
-/// `wire_lane_block_answers_match_the_normal_path` holds the two to the same message.
-pub(crate) fn write_block_wire(
-    query: &ScannedQuery<'_>,
-    recursion_desired: bool,
-    recursion_available: bool,
-    br: &BlockResponse,
-    block_ttl: u32,
-    edns_buffer: EdnsBuffer,
-    out: &mut onetdns_proto::Writer,
-) {
-    const IN: [u8; 2] = 1u16.to_be_bytes();
-    const QNAME_POINTER: [u8; 2] = 0xc00cu16.to_be_bytes();
-    const EDE_TEXT: &[u8] = b"blocked by filter";
-    let qtype = ApRt(query.qtype);
-    let address: Option<IpAddr> = match (br, qtype) {
-        (BlockResponse::ZeroIp, ApRt::A) => Some(Ipv4Addr::UNSPECIFIED.into()),
-        (BlockResponse::ZeroIp, ApRt::AAAA) => Some(Ipv6Addr::UNSPECIFIED.into()),
-        (BlockResponse::Custom { v4: Some(v4), .. }, ApRt::A) => Some((*v4).into()),
-        (BlockResponse::Custom { v6: Some(v6), .. }, ApRt::AAAA) => Some((*v6).into()),
-        _ => None,
-    };
-    let negative = match br {
-        BlockResponse::NxDomain | BlockResponse::NoData => true,
-        BlockResponse::Custom { .. } => address.is_none(),
-        BlockResponse::Refused | BlockResponse::ZeroIp => false,
-    };
-
-    out.clear();
-    let buf = &mut out.buf;
-    buf.extend_from_slice(&query.id);
-    buf.push(0x80 | u8::from(recursion_desired));
-    buf.push(u8::from(recursion_available) << 7 | block_rcode(br, qtype).0 as u8);
-    for count in [
-        1,
-        u16::from(address.is_some()),
-        u16::from(negative),
-        u16::from(query.edns.is_some()),
-    ] {
-        buf.extend_from_slice(&count.to_be_bytes());
-    }
-    buf.extend_from_slice(query.qname);
-    buf.extend_from_slice(&query.qtype.to_be_bytes());
-    buf.extend_from_slice(&IN);
-
-    let record_head = |buf: &mut Vec<u8>, rtype: ApRt, rdlen: usize| {
-        buf.extend_from_slice(&QNAME_POINTER);
-        buf.extend_from_slice(&rtype.0.to_be_bytes());
-        buf.extend_from_slice(&IN);
-        buf.extend_from_slice(&block_ttl.to_be_bytes());
-        buf.extend_from_slice(&(rdlen as u16).to_be_bytes());
-    };
-    match address {
-        Some(IpAddr::V4(v4)) => {
-            record_head(buf, ApRt::A, 4);
-            buf.extend_from_slice(&v4.octets());
-        }
-        Some(IpAddr::V6(v6)) => {
-            record_head(buf, ApRt::AAAA, 16);
-            buf.extend_from_slice(&v6.octets());
-        }
-        None => {}
-    }
-    if negative {
-        const MNAME: &[u8] = b"\x07blocked\x07invalid\x00";
-        const RNAME_LABEL: &[u8] = b"\x0ahostmaster";
-        record_head(buf, ApRt::SOA, MNAME.len() + RNAME_LABEL.len() + 2 + 20);
-        let mname_at = buf.len() as u16;
-        buf.extend_from_slice(MNAME);
-        buf.extend_from_slice(RNAME_LABEL);
-        buf.extend_from_slice(&(0xc000 | mname_at).to_be_bytes());
-        for field in [1, block_ttl, block_ttl, block_ttl, block_ttl] {
-            buf.extend_from_slice(&field.to_be_bytes());
-        }
-    }
-    if let Some(edns) = &query.edns {
-        let options_len = 4 + 2 + EDE_TEXT.len();
-        buf.extend_from_slice(&opt_head(edns_buffer.0, edns.dnssec_ok, options_len));
-        buf.extend_from_slice(&onetdns_proto::EDE_OPTION.to_be_bytes());
-        buf.extend_from_slice(&(2 + EDE_TEXT.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&onetdns_proto::ede_code::BLOCKED.to_be_bytes());
-        buf.extend_from_slice(EDE_TEXT);
     }
 }
 

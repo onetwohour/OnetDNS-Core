@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onetdns_core::{BlockResponse, FilterVerdict, MatchStage, RewriteTarget};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
-use crate::engine::domain_set::DomainSet;
+use crate::engine::domain_set::{DomainSet, Matched};
 use crate::engine::name::{normalize_str, suffixes};
 
 /// What one message carries: 16 bytes an A record with a compressed owner, and the header.
@@ -33,7 +34,7 @@ pub(crate) struct RpzTrigger<'a> {
     pub(crate) owner: &'a str,
     pub(crate) verdict: &'a FilterVerdict,
     pub(crate) stage: MatchStage,
-    set: Option<&'a DomainSet>,
+    pub(crate) hits: Option<&'a AtomicU64>,
 }
 
 fn stage_of(verdict: &FilterVerdict) -> MatchStage {
@@ -240,34 +241,24 @@ impl RpzQnames {
     }
 
     fn pick<'a>(&'a self, normalized: &'a str) -> Option<RpzTrigger<'a>> {
-        let in_set = |set: &'a DomainSet, name: &'a str| {
-            let (owner, at) = set.find(name, false)?;
-            Some((owner, at, Some(set)))
-        };
-        let (owner, at, set) = in_set(&self.exact, normalized)
-            .or_else(|| in_set(&self.wildcard, normalized.split_once('.')?.1))
+        let found = self
+            .exact
+            .find(normalized)
+            .or_else(|| self.wildcard.find(suffixes(normalized).nth(1)?))
             .or_else(|| {
-                let at = self.root_wildcard.filter(|_| !normalized.is_empty())?;
-                Some((ROOT_WILDCARD, at, None))
+                Some(Matched {
+                    rule: ROOT_WILDCARD,
+                    source: self.root_wildcard.filter(|_| !normalized.is_empty())?,
+                    hits: Some(&self.root_wildcard_hits),
+                })
             })?;
-        let verdict = self.actions.get(at as usize)?;
+        let verdict = self.actions.get(found.source as usize)?;
         Some(RpzTrigger {
-            owner,
+            owner: found.rule,
             verdict,
             stage: stage_of(verdict),
-            set,
+            hits: found.hits,
         })
-    }
-
-    pub(crate) fn record_hit(&self, trigger: &RpzTrigger<'_>) {
-        match trigger.set {
-            Some(set) => {
-                set.hit(trigger.owner);
-            }
-            None => {
-                self.root_wildcard_hits.fetch_add(1, Ordering::Relaxed);
-            }
-        }
     }
 
     pub(crate) fn enable_hits(&mut self) {
@@ -279,11 +270,14 @@ impl RpzQnames {
         [&self.exact, &self.wildcard]
     }
 
-    pub(crate) fn hit_entries(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
+    pub(crate) fn hit_entries(&self) -> impl Iterator<Item = (Cow<'_, str>, u64)> {
         self.sets()
             .into_iter()
             .flat_map(DomainSet::hit_entries)
-            .chain(self.root_wildcard_hit().map(|hits| (ROOT_WILDCARD, hits)))
+            .chain(
+                self.root_wildcard_hit()
+                    .map(|hits| (ROOT_WILDCARD.into(), hits)),
+            )
     }
 
     pub(crate) fn rule_hits(&self) -> impl Iterator<Item = u64> + '_ {

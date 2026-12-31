@@ -1,5 +1,5 @@
 use super::*;
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, Transport};
+use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
 
 use crate::engine::BlockEngine;
 use crate::loader::build_from_str;

@@ -19,7 +19,7 @@ use crate::stream::spare::Spare;
 use crate::stream::{EachQuery, Listener, PlainUdp, StreamListener, MAX_UDP_REQUEST};
 use crate::testing::{
     datagram_loops, datagrams, echo, error_count, id, loopback_client, query_wire, seen,
-    unparsable, wait_until, EchoA, Finish, Script, Spot, LOOPBACK,
+    unparsable, wait_until, EchoA, Finish, Rounds, Script, Spot, LOOPBACK,
 };
 use crate::{Handler, Lane, LaneSink, Now, SERVER_UDP_MAX};
 
@@ -124,15 +124,16 @@ mod query {
 
     impl Handler for WaitsForTheClient {
         fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
-            Spot::ECHO.lane(poller)
-        }
-
-        fn end_round(&self) {
-            let mut first = self.first.lock().unwrap();
-            if RECV_DATAGRAMS.total() > 0 && first.is_none() {
-                let heard = self.heard.lock().unwrap();
-                *first = Some(heard.recv_timeout(Duration::from_secs(2)).is_ok());
-            }
+            Box::new(Rounds {
+                ended: Box::new(|| {
+                    let mut first = self.first.lock().unwrap();
+                    if RECV_DATAGRAMS.total() > 0 && first.is_none() {
+                        let heard = self.heard.lock().unwrap();
+                        *first = Some(heard.recv_timeout(Duration::from_secs(2)).is_ok());
+                    }
+                }),
+                ..Rounds::of(Spot::ECHO.lane(poller))
+            })
         }
     }
 
@@ -491,19 +492,17 @@ mod sockets {
 
     impl Handler for RoundsByLoop {
         fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
-            Box::new(EachQuery(
-                move |packet: &[u8], _: &RequestCtx<'_>, out: &mut Writer| {
-                    note(&self.read);
-                    let held = self.held.lock().unwrap();
-                    let wait = Duration::from_secs(5);
-                    drop(self.let_go.wait_timeout_while(held, wait, |held| *held));
-                    echo(packet, out)
-                },
-            ))
-        }
-
-        fn begin_round(&self) {
-            note(&self.woken);
+            let lane = EachQuery(move |packet: &[u8], _: &RequestCtx<'_>, out: &mut Writer| {
+                note(&self.read);
+                let held = self.held.lock().unwrap();
+                let wait = Duration::from_secs(5);
+                drop(self.let_go.wait_timeout_while(held, wait, |held| *held));
+                echo(packet, out)
+            });
+            Box::new(Rounds {
+                began: Box::new(|| note(&self.woken)),
+                ..Rounds::of(Box::new(lane))
+            })
         }
     }
 

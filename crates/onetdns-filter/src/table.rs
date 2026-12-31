@@ -18,6 +18,13 @@ struct Entry {
     next: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Found<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) index: usize,
+    pub(crate) source: u32,
+}
+
 #[derive(Debug)]
 pub(crate) struct DomainTable {
     text: String,
@@ -134,7 +141,7 @@ impl DomainTable {
         false
     }
 
-    pub(crate) fn get_key_value(&self, key: &str) -> Option<(&str, u32)> {
+    pub(crate) fn find<'a>(&self, key: &'a str) -> Option<Found<'a>> {
         if self.buckets.is_empty() {
             return None;
         }
@@ -142,7 +149,11 @@ impl DomainTable {
         while cursor != NONE {
             let entry = &self.entries[cursor as usize];
             if entry.len != DEAD && self.key_of(entry) == key {
-                return Some((self.key_of(entry), entry.source));
+                return Some(Found {
+                    key,
+                    index: cursor as usize,
+                    source: entry.source,
+                });
             }
             cursor = entry.next;
         }
@@ -156,8 +167,14 @@ impl DomainTable {
             .map(|entry| (self.key_of(entry), entry.source))
     }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> + '_ {
-        self.iter().map(|(key, _)| key)
+    pub(crate) fn indexed_sources(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let live = self.entries.iter().enumerate();
+        let live = live.filter(|(_, entry)| entry.len != DEAD);
+        live.map(|(index, entry)| (index, entry.source))
+    }
+
+    pub(crate) fn name(&self, index: usize) -> &str {
+        self.key_of(&self.entries[index])
     }
 
     pub(crate) fn into_sorted(

@@ -12,7 +12,7 @@ fn default_chain() -> DefaultChain {
             forward_slot: native::ForwardSlot::default(),
             recurse: RecursiveBase {
                 block_ttl: block_ttl.clone(),
-                filter: Arc::new(SharedFilter::from_pointee(
+                filter: Arc::new(SnapshotCell::from_pointee(
                     onetdns_filter::BlockEngine::empty(onetdns_core::BlockResponse::NxDomain),
                 )),
                 local_ttl: local_ttl.clone(),

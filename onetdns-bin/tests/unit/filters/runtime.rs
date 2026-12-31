@@ -1,6 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::{ClientInfo, FilterEngine, FilterVerdict, Transport};
+use onetdns_core::{ClientInfo, FilterVerdict, Transport};
 
 use crate::filters::sources::Source;
 

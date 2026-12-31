@@ -1,3 +1,7 @@
+use onetdns_proto::Labels;
+
+use crate::NameKey;
+
 pub const SAFE_SEARCH: &[(&str, &str)] = &[
     ("google.com", "forcesafesearch.google.com"),
     ("www.google.com", "forcesafesearch.google.com"),
@@ -12,9 +16,15 @@ pub const SAFE_SEARCH: &[(&str, &str)] = &[
     ("m.youtube.com", "restrict.youtube.com"),
 ];
 
-pub fn safe_target(normalized_qname: &str) -> Option<&'static str> {
+pub fn safe_target<'n>(name: impl Into<Labels<'n>>) -> Option<&'static str> {
+    let mut key = NameKey::default();
+    let name = key.normalize(name.into())?;
     SAFE_SEARCH
         .iter()
-        .find(|(host, _)| *host == normalized_qname)
+        .find(|(host, _)| *host == name)
         .map(|(_, target)| *target)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/safesearch.rs"]
+mod tests;

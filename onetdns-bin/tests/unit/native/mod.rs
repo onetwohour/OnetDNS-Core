@@ -25,12 +25,6 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use testing::*;
 
-impl NativeFeatureSwap {
-    fn take_test_loads(&self) -> usize {
-        self.test_loads.swap(0, Ordering::Relaxed)
-    }
-}
-
 impl NativeServer {
     fn with_ddns(self, allow: Vec<IpNet>, tsig_required: bool) -> Self {
         self.edit_authority(|a| {
@@ -64,8 +58,6 @@ fn server_with_upstream(upstream: SocketAddr) -> NativeServer {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(vec![upstream], Duration::from_secs(2))),
         60,
     )

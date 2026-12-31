@@ -42,9 +42,8 @@ fn binary_roundtrip_preserves_rank_sources_and_suffixes() {
     CompactDomainMap::default()
         .encode_into(&mut empty)
         .expect("empty encode");
-    assert!(CompactDomainMap::decode_from(&mut empty.as_slice())
-        .expect("empty decode")
-        .is_empty());
+    let decoded = CompactDomainMap::decode_from(&mut empty.as_slice()).expect("empty decode");
+    assert_eq!(decoded.len(), 0);
 }
 
 #[test]

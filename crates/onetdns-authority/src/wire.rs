@@ -4,7 +4,6 @@ use onetdns_proto::{DnsClass, RecordType, Writer};
 
 use super::layout::{StoredRecord, STORED_TAG_A, STORED_TAG_AAAA};
 use super::query::{Extras, Owner, Section, Sink};
-use super::store::ZoneStore;
 use super::Zone;
 
 pub struct WireRequest<'a> {
@@ -23,7 +22,8 @@ pub struct WireEdns {
     pub dnssec_ok: bool,
 }
 
-impl ZoneStore {
+impl Zone {
+    /// False, with nothing written, when the answer does not fit.
     pub fn write_answer(&self, request: &WireRequest<'_>, out: &mut Writer) -> bool {
         const RESPONSE: u16 = 1 << 15;
         const AUTHORITATIVE: u16 = 1 << 10;
@@ -31,21 +31,18 @@ impl ZoneStore {
         if !request.qtype.is_data() {
             return false;
         }
-        let Some(zone) = self.zone_answering_key(request.key, request.qtype) else {
-            return false;
-        };
         out.begin_reply(request.id, request.name, request.qtype.0, DnsClass::IN.0);
         let extras = Extras {
             signed: request.edns.is_some_and(|edns| edns.dnssec_ok),
             minimal: request.minimal,
         };
         let mut wire = Wire {
-            zone,
+            zone: self,
             question_end: HEADER_LEN + request.name.len(),
             counts: [0; 3],
             out,
         };
-        let verdict = zone.answer(request.name, request.key, request.qtype, extras, &mut wire);
+        let verdict = self.answer(request.name, request.key, request.qtype, extras, &mut wire);
         let mut counts = wire.counts;
         if let Some(edns) = request.edns {
             out.push_u8(0);

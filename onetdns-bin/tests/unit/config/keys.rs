@@ -11,65 +11,30 @@ fn table_covers_every_known_key_once() {
     assert_eq!(table, keys, "표와 설정 키 목록이 다릅니다");
 }
 
-fn blockers(lane: Lane) -> Vec<&'static str> {
-    KEYS.iter()
-        .filter(|spec| spec.lanes.get(lane).is_some())
-        .map(|spec| spec.key)
-        .collect()
-}
-
 #[test]
-fn lane_blockers_are_pinned() {
+fn the_keys_that_close_a_lane_are_pinned() {
+    let closing = |lane| {
+        let closing = KEYS.iter().filter(move |spec| {
+            let closes = spec.lanes.0;
+            closes.is_some_and(|(closed, _)| closed == lane)
+        });
+        closing.map(|spec| spec.key).collect::<Vec<_>>()
+    };
     assert_eq!(
-        blockers(Lane::Wire),
-        [
-            "cache_size",
-            "cache_enabled",
-            "rrset_roundrobin",
-            "edns_padding_block",
-            "ecs_mode",
-            "dns64_prefix",
-            "views",
-            "block_aaaa",
-            "domain_needed",
-            "bogus_priv",
-            "empty_zones",
-            "dynamic_records",
-            "name_ratelimit_per_sec",
-            "cookies",
-            "acme_directory_url",
-            "zones",
-            "zones_dir",
-            "zones_db",
-            "zones_postgres",
-            "zones_mysql",
-            "zones_lmdb",
-            "zones_etcd",
-            "secondary",
-            "catalog",
-            "policy",
-            "wasm_policy",
-            "wasm_plugins",
-            "clients",
-            "dnstap_file",
-        ]
+        closing(Lane::Wire),
+        ["policy", "wasm_policy", "wasm_plugins"]
     );
     assert_eq!(
-        blockers(Lane::Authority),
+        closing(Lane::Cache),
+        ["cache_size", "cache_enabled", "name_ratelimit_per_sec"]
+    );
+    assert_eq!(
+        closing(Lane::Authority),
         [
             "rrset_roundrobin",
-            "dns64_prefix",
             "recurse_deny_answers",
-            "views",
-            "block_aaaa",
             "bogus_nxdomain",
-            "dynamic_records",
-            "cookies",
             "rebind_protection",
-            "policy",
-            "wasm_policy",
-            "wasm_plugins",
-            "dnstap_file",
         ]
     );
 }

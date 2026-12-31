@@ -13,6 +13,8 @@ pub(crate) use source::{SourceTable, SourceTableBuilder};
 
 use std::cmp::Ordering;
 
+use crate::table::Found;
+use layout::Block;
 use prefilter::Prefilter;
 
 const NONE: u32 = u32::MAX;
@@ -21,24 +23,20 @@ const NONE: u32 = u32::MAX;
 pub(crate) struct CompactDomainMap {
     /// A state is one block, so a step waits on one load instead of one per array.
     states: Box<[u8]>,
-    /// A tail is a length byte and the bytes the edge takes after its label; 0 means none.
+    /// A tail is a length byte and the bytes before the edge's label; 0 means none.
     tail_bytes: Box<[u8]>,
     prefilter: Prefilter,
     sources: SourceTable,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CompactMatch<'a> {
-    pub(crate) key: &'a str,
-    pub(crate) index: usize,
-    pub(crate) source: u32,
+struct Walk<'a> {
+    map: &'a CompactDomainMap,
+    state: Block<'a>,
+    rank: u32,
+    rest: &'a [u8],
 }
 
 impl CompactDomainMap {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sources.is_empty()
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.sources.len()
     }
@@ -95,7 +93,7 @@ impl CompactDomainMap {
                 continue;
             }
 
-            if next_edge < block.labels.len() {
+            if next_edge < block.labels().len() {
                 stack[frame_index].1 += 1;
                 let (target, output, tail) = block
                     .edge(next_edge)
@@ -103,11 +101,11 @@ impl CompactDomainMap {
                 let child_rank = rank
                     .checked_add(output)
                     .ok_or("Automaton traversal rank overflowed")?;
-                reversed.push(block.labels[next_edge]);
+                reversed.push(block.labels()[next_edge]);
                 let tail = self
                     .edge_tail(tail)
                     .ok_or("Could not read automaton edge tail bytes")?;
-                reversed.extend_from_slice(tail);
+                reversed.extend(tail.iter().rev());
                 stack.push((target as usize, 0, child_rank, false, 1 + tail.len()));
                 continue;
             }
@@ -120,85 +118,78 @@ impl CompactDomainMap {
         Ok(())
     }
 
-    pub(crate) fn lookup_exact<'a>(&self, domain: &'a str) -> Option<CompactMatch<'a>> {
-        if self.states.is_empty() || !self.prefilter.may_contain(domain.as_bytes()) {
+    pub(crate) fn name(&self, index: usize) -> Option<String> {
+        let mut left = u32::try_from(index).ok()?;
+        let mut state = self.block(0)?;
+        let mut reversed = Vec::new();
+        while !(state.terminal && left == 0) {
+            let edges = (0..state.labels().len()).rev();
+            let mut edges = edges.filter_map(|at| Some((state.labels()[at], state.edge(at)?)));
+            let (label, (target, output, tail)) = edges.find(|(_, edge)| edge.1 <= left)?;
+            reversed.push(label);
+            reversed.extend(self.edge_tail(tail)?.iter().rev());
+            left -= output;
+            state = self.block(target as usize)?;
+        }
+        reversed.reverse();
+        String::from_utf8(reversed).ok()
+    }
+
+    pub(crate) fn lookup_exact<'a>(&self, domain: &'a str) -> Option<Found<'a>> {
+        if !self.prefilter.may_contain(domain.as_bytes()) {
             return None;
         }
-        let bytes = domain.as_bytes();
-        let mut state = 0usize;
-        let mut rank = 0u32;
-        let mut eaten = 0usize;
-        while eaten < bytes.len() {
-            (state, rank, eaten) = self.step(state, rank, bytes, eaten)?;
+        let mut walk = self.walk(domain)?;
+        while !walk.rest.is_empty() {
+            walk.step()?;
         }
-        if !self.terminal(state) {
-            return None;
-        }
-        self.matched_entry(rank, domain)
+        walk.state.terminal.then(|| self.found(walk.rank, domain))?
     }
 
     /// At label boundaries, or evil-example.com would match a rule for example.com.
-    pub(crate) fn lookup_suffix<'a>(&self, domain: &'a str) -> Option<CompactMatch<'a>> {
-        if self.states.is_empty() || !self.prefilter.may_contain_suffix(domain.as_bytes()) {
+    pub(crate) fn lookup_suffix<'a>(&self, domain: &'a str) -> Option<Found<'a>> {
+        let bytes = domain.as_bytes();
+        if !self.prefilter.may_contain_suffix(bytes) {
             return None;
         }
-        let bytes = domain.as_bytes();
-        let mut state = 0usize;
-        let mut rank = 0u32;
-        let mut matched = None;
-
-        let mut consumed = 0usize;
-        while consumed < bytes.len() {
-            let Some(next) = self.step(state, rank, bytes, consumed) else {
-                break;
-            };
-            (state, rank, consumed) = next;
-
-            let remaining = bytes.len() - consumed;
-            let label_boundary = remaining == 0 || crate::engine::separates(bytes, remaining - 1);
-            if label_boundary && self.terminal(state) {
-                matched = Some((rank, remaining));
+        let mut walk = self.walk(domain)?;
+        let mut found = None;
+        while walk.step().is_some() {
+            let start = walk.rest.len();
+            let whole = |start| start == 0 || crate::engine::separates(bytes, start - 1);
+            if walk.state.terminal && whole(start) {
+                found = Some((walk.rank, start));
             }
         }
-
-        let (rank, start) = matched?;
-        self.matched_entry(rank, domain.get(start..)?)
+        let (rank, start) = found?;
+        self.found(rank, domain.get(start..)?)
     }
 
-    fn matched_entry<'a>(&self, rank: u32, key: &'a str) -> Option<CompactMatch<'a>> {
+    fn walk<'a>(&'a self, domain: &'a str) -> Option<Walk<'a>> {
+        Some(Walk {
+            map: self,
+            state: self.block(0)?,
+            rank: 0,
+            rest: domain.as_bytes(),
+        })
+    }
+
+    fn found<'a>(&self, rank: u32, key: &'a str) -> Option<Found<'a>> {
         let index = rank as usize;
         let source = self.sources.get(index)?;
-        Some(CompactMatch { key, index, source })
+        Some(Found { key, index, source })
     }
+}
 
+impl Walk<'_> {
     #[inline]
-    fn step(
-        &self,
-        at: usize,
-        rank: u32,
-        bytes: &[u8],
-        eaten: usize,
-    ) -> Option<(usize, u32, usize)> {
-        let block = self.block(at)?;
-        let labels = block.labels;
-        let label = *bytes.get(bytes.len().checked_sub(eaten + 1)?)?;
-        let position = match labels.len() {
-            0 => return None,
-            1 if labels[0] == label => 0,
-            1 => return None,
-            2..=8 => labels.iter().position(|candidate| *candidate == label)?,
-            _ => labels.binary_search(&label).ok()?,
-        };
-
-        let (target, output, tail) = block.edge(position)?;
-        let mut eaten = eaten + 1;
-        for expected in self.edge_tail(tail)? {
-            if *bytes.get(bytes.len().checked_sub(eaten + 1)?)? != *expected {
-                return None;
-            }
-            eaten += 1;
-        }
-        Some((target as usize, rank + output, eaten))
+    fn step(&mut self) -> Option<()> {
+        let (&label, rest) = self.rest.split_last()?;
+        let (target, output, tail) = self.state.follow(label)?;
+        self.rest = rest.strip_suffix(self.map.edge_tail(tail)?)?;
+        self.state = self.map.block(target as usize)?;
+        self.rank += output;
+        Some(())
     }
 }
 

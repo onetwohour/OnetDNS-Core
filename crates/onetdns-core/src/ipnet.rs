@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -53,122 +54,139 @@ impl IpNet {
     }
 }
 
-/// Among equal networks `longest` picks the later one.
 #[derive(Clone, Debug, Default)]
 pub struct NetIndex {
-    v4: Vec<Bucket<u32>>,
-    v6: Vec<Bucket<u128>>,
+    v4: Spans<u32>,
+    v6: Spans<u128>,
 }
 
 #[derive(Clone, Debug)]
-struct Bucket<T> {
-    prefix: u8,
-    mask: T,
-    nets: Vec<(T, u32)>,
+struct Spans<T> {
+    starts: Box<[T]>,
+    answers: Box<[u32]>,
 }
+
+const NO_NET: u32 = u32::MAX;
 
 impl NetIndex {
     pub fn new<'a>(nets: impl IntoIterator<Item = &'a IpNet>) -> Self {
-        Self::with_positions(
-            nets.into_iter()
-                .enumerate()
-                .map(|(position, net)| (net, position)),
-        )
+        Self::ranked(nets.into_iter().zip(0..), |_, _| true)
     }
 
-    pub fn with_positions<'a>(nets: impl IntoIterator<Item = (&'a IpNet, usize)>) -> Self {
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
+    /// `takes_over(wider, narrower)` judges two that overlap; of equal ones the later is narrower.
+    pub fn ranked<'a>(
+        nets: impl IntoIterator<Item = (&'a IpNet, usize)>,
+        takes_over: impl Fn(usize, usize) -> bool,
+    ) -> Self {
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
         for (net, position) in nets {
-            let position = u32::try_from(position).expect("network lists stay under 2^32 entries");
             match net.network {
                 IpAddr::V4(address) => {
-                    let mask = v4_mask(net.prefix);
-                    add(&mut v4, net.prefix, mask, u32::from(address), position);
+                    let first = u32::from(address);
+                    v4.push((first, Reverse(first | !v4_mask(net.prefix)), position));
                 }
                 IpAddr::V6(address) => {
-                    let mask = v6_mask(net.prefix);
-                    add(&mut v6, net.prefix, mask, u128::from(address), position);
+                    let first = u128::from(address);
+                    v6.push((first, Reverse(first | !v6_mask(net.prefix)), position));
                 }
             }
         }
         Self {
-            v4: sorted(v4),
-            v6: sorted(v6),
+            v4: Spans::new(v4, &takes_over),
+            v6: Spans::new(v6, &takes_over),
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
     }
 
     #[inline]
     pub fn contains(&self, addr: &IpAddr) -> bool {
-        !self.is_empty() && self.longest(addr).is_some()
+        self.find(addr).is_some()
     }
 
-    pub fn longest(&self, addr: &IpAddr) -> Option<(u8, usize)> {
+    #[inline]
+    pub fn find(&self, addr: &IpAddr) -> Option<usize> {
         match addr {
-            IpAddr::V4(address) => longest_in(&self.v4, u32::from(*address)),
-            IpAddr::V6(address) => longest_in(&self.v6, u128::from(*address)),
-        }
-    }
-
-    pub fn first(&self, addr: &IpAddr) -> Option<usize> {
-        match addr {
-            IpAddr::V4(address) => first_in(&self.v4, u32::from(*address)),
-            IpAddr::V6(address) => first_in(&self.v6, u128::from(*address)),
+            IpAddr::V4(address) => self.v4.find(u32::from(*address)),
+            IpAddr::V6(address) => self.v6.find(u128::from(*address)),
         }
     }
 }
 
-trait Bits: Copy + Ord + std::ops::BitAnd<Output = Self> {}
+trait Address: Copy + Ord {
+    fn next(self) -> Option<Self>;
+}
 
-impl Bits for u32 {}
-impl Bits for u128 {}
-
-fn add<T: Bits>(buckets: &mut Vec<Bucket<T>>, prefix: u8, mask: T, address: T, position: u32) {
-    let net = (address, position);
-    match buckets.iter_mut().find(|bucket| bucket.prefix == prefix) {
-        Some(bucket) => bucket.nets.push(net),
-        None => buckets.push(Bucket {
-            prefix,
-            mask,
-            nets: vec![net],
-        }),
+impl Address for u32 {
+    fn next(self) -> Option<Self> {
+        self.checked_add(1)
     }
 }
 
-fn sorted<T: Bits>(mut buckets: Vec<Bucket<T>>) -> Vec<Bucket<T>> {
-    buckets.sort_unstable_by_key(|bucket| std::cmp::Reverse(bucket.prefix));
-    for bucket in &mut buckets {
-        bucket.nets.sort_unstable();
-        bucket.nets.shrink_to_fit();
+impl Address for u128 {
+    fn next(self) -> Option<Self> {
+        self.checked_add(1)
     }
-    buckets
 }
 
-/// Equal networks sit together in position order, so the latest one ends the run.
-fn longest_in<T: Bits>(buckets: &[Bucket<T>], address: T) -> Option<(u8, usize)> {
-    buckets.iter().find_map(|Bucket { prefix, mask, nets }| {
-        let network = address & *mask;
-        let end = nets.partition_point(|&(candidate, _)| candidate <= network);
-        let &(candidate, position) = nets.get(end.checked_sub(1)?)?;
-        (candidate == network).then_some((*prefix, position as usize))
-    })
+impl<T> Default for Spans<T> {
+    fn default() -> Self {
+        Self {
+            starts: Box::default(),
+            answers: Box::default(),
+        }
+    }
 }
 
-/// Equal networks sit together in position order, so the earliest one starts the run.
-fn first_in<T: Bits>(buckets: &[Bucket<T>], address: T) -> Option<usize> {
-    buckets
-        .iter()
-        .filter_map(|Bucket { mask, nets, .. }| {
-            let network = address & *mask;
-            let start = nets.partition_point(|&(candidate, _)| candidate < network);
-            let &(candidate, position) = nets.get(start)?;
-            (candidate == network).then_some(position as usize)
-        })
-        .min()
+impl<T: Address> Spans<T> {
+    fn new(
+        mut nets: Vec<(T, Reverse<T>, usize)>,
+        takes_over: &impl Fn(usize, usize) -> bool,
+    ) -> Self {
+        nets.sort_unstable();
+        let (mut starts, mut answers) = (Vec::new(), Vec::new());
+        let mut answers_from = |start: T, answer: Option<usize>| {
+            let answer = answer.map_or(NO_NET, |position| {
+                u32::try_from(position).expect("network lists stay under 2^32 entries")
+            });
+            if starts.last() == Some(&start) {
+                starts.pop();
+                answers.pop();
+            }
+            if answers.last().copied().unwrap_or(NO_NET) != answer {
+                starts.push(start);
+                answers.push(answer);
+            }
+        };
+        let mut around: Vec<(T, usize)> = Vec::new();
+        for (first, Reverse(last), position) in nets {
+            while let Some((ended, _)) = around.pop_if(|(last, _)| *last < first) {
+                if let Some(next) = ended.next() {
+                    answers_from(next, around.last().map(|&(_, answer)| answer));
+                }
+            }
+            let answer = match around.last() {
+                Some(&(_, wider)) if !takes_over(wider, position) => wider,
+                _ => position,
+            };
+            answers_from(first, Some(answer));
+            around.push((last, answer));
+        }
+        while let Some((ended, _)) = around.pop() {
+            if let Some(next) = ended.next() {
+                answers_from(next, around.last().map(|&(_, answer)| answer));
+            }
+        }
+        Self {
+            starts: starts.into_boxed_slice(),
+            answers: answers.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn find(&self, address: T) -> Option<usize> {
+        let after = self.starts.partition_point(|&start| start <= address);
+        let answer = *self.answers.get(after.checked_sub(1)?)?;
+        (answer != NO_NET).then_some(answer as usize)
+    }
 }
 
 /// Shifting a u32 by 32 overflows.

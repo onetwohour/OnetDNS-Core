@@ -1,8 +1,32 @@
 use super::*;
+use crate::fuzz::Rng;
+
+fn nets(texts: &[&str]) -> Vec<IpNet> {
+    texts.iter().map(|net| net.parse().unwrap()).collect()
+}
+
+fn agrees_with_a_scan(nets: &[IpNet], address: IpAddr) {
+    let holding = || {
+        nets.iter()
+            .zip(0..)
+            .filter(|(net, _)| net.contains(&address))
+    };
+    let narrowest = holding().max_by_key(|(net, at)| (net.prefix_len(), *at));
+    let index = NetIndex::new(nets);
+    assert_eq!(
+        index.find(&address),
+        narrowest.map(|(_, at)| at),
+        "{address} {nets:?}"
+    );
+    assert_eq!(index.contains(&address), narrowest.is_some());
+    let index = NetIndex::ranked(nets.iter().zip(0..), |wider, narrower| narrower < wider);
+    let earliest = holding().next().map(|(_, at)| at);
+    assert_eq!(index.find(&address), earliest, "{address} {nets:?}");
+}
 
 #[test]
-fn net_index_picks_what_a_scan_for_the_longest_network_picks() {
-    let nets: Vec<IpNet> = [
+fn a_net_index_finds_what_a_scan_finds() {
+    let mixed = nets(&[
         "10.0.0.0/8",
         "10.1.0.0/16",
         "0.0.0.0/0",
@@ -11,81 +35,83 @@ fn net_index_picks_what_a_scan_for_the_longest_network_picks() {
         "2001:db8::/32",
         "::/0",
         "2001:db8:1::/48",
-    ]
-    .iter()
-    .map(|net| net.parse().unwrap())
-    .collect();
-    let agrees = |nets: &[IpNet], address: &str| {
-        let index = NetIndex::new(nets);
-        let address: IpAddr = address.parse().unwrap();
-        let scanned = nets
-            .iter()
-            .enumerate()
-            .filter(|(_, net)| net.contains(&address))
-            .max_by_key(|(_, net)| net.prefix_len())
-            .map(|(position, net)| (net.prefix_len(), position));
-        assert_eq!(index.longest(&address), scanned, "{address}");
-        assert_eq!(index.contains(&address), scanned.is_some(), "{address}");
-    };
-    let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = nets.iter().partition(|net| net.network.is_ipv4());
-    let narrow: Vec<IpNet> = nets.iter().filter(|net| net.prefix > 0).copied().collect();
-    let sixteens: Vec<IpNet> = (0..=255)
-        .rev()
-        .map(|low| IpNet::new([10, low, 0, 0].into(), 16).unwrap())
-        .collect();
+    ]);
+    assert_eq!(NetIndex::new(&mixed).find(&ip("10.1.7.7")), Some(4));
+    assert_eq!(NetIndex::new(&[]).find(&ip("10.1.7.7")), None);
     for address in [
         "10.1.2.3",
         "10.1.2.4",
         "10.2.0.1",
         "192.0.2.1",
+        "255.255.255.255",
         "2001:db8:1::5",
         "2001:db8:2::5",
         "2001:db9::1",
         "::ffff:10.1.2.3",
     ] {
-        for nets in [&nets, &v4, &v6, &narrow, &sixteens, &Vec::new()] {
-            agrees(nets, address);
+        agrees_with_a_scan(&mixed, ip(address));
+        agrees_with_a_scan(&mixed[..2], ip(address));
+    }
+
+    let mut rng = Rng::new(0x4e45_5449_4e44_4558);
+    for _ in 0..400 {
+        let v6 = rng.below(2) == 0;
+        let mut address = || {
+            let (high, low) = (rng.below(8) as u128, rng.below(8) as u128);
+            let ends = [u32::MAX, 0][rng.below(2)];
+            if v6 {
+                let middle = u128::from(ends) << 48;
+                IpAddr::from(Ipv6Addr::from(high << 125 | middle | low))
+            } else {
+                let middle = ends & 0x1fff_fff8;
+                IpAddr::from(Ipv4Addr::from((high as u32) << 29 | middle | low as u32))
+            }
+        };
+        let addresses: Vec<IpAddr> = (0..24).map(|_| address()).collect();
+        let nets: Vec<IpNet> = addresses[..rng.below(12)]
+            .iter()
+            .map(|&address| {
+                let from_end = if v6 { 96 } else { 0 };
+                let prefix =
+                    [0, 1, 2, 3, 29 + from_end, 30 + from_end, 32 + from_end][rng.below(7)];
+                IpNet::new(address, prefix).unwrap()
+            })
+            .collect();
+        for &address in &addresses {
+            agrees_with_a_scan(&nets, address);
         }
     }
-    let later = NetIndex::new(&nets).longest(&"10.1.7.7".parse().unwrap());
-    assert_eq!(later, Some((16, 4)));
 }
 
 #[test]
-fn net_index_first_picks_what_a_scan_for_the_earliest_network_picks() {
-    let nets: Vec<IpNet> = [
-        "10.1.2.0/24",
-        "10.0.0.0/8",
-        "10.1.0.0/16",
-        "10.9.9.9/8",
-        "2001:db8:1::/48",
-        "::/0",
-    ]
-    .iter()
-    .map(|net| net.parse().unwrap())
-    .collect();
-    let index = NetIndex::new(&nets);
-    for address in [
-        "10.1.2.3",
-        "10.1.3.3",
-        "10.2.0.1",
-        "11.0.0.1",
-        "2001:db8:1::5",
-        "2001:db9::1",
-    ] {
-        let address: IpAddr = address.parse().unwrap();
-        let scanned = nets.iter().position(|net| net.contains(&address));
-        assert_eq!(index.first(&address), scanned, "{address}");
-    }
+fn networks_that_meet_under_one_answer_take_one_span() {
+    let meeting = nets(&[
+        "10.1.0.0/17",
+        "10.1.128.0/17",
+        "2001:db8::/33",
+        "2001:db8:8000::/33",
+    ]);
+    let index = NetIndex::ranked(meeting.iter().map(|net| (net, 5)), |_, _| true);
+    let spans = (index.v4.answers, index.v6.answers);
+    assert_eq!((&*spans.0, &*spans.1), (&[5, NO_NET][..], &[5, NO_NET][..]));
+    let index = NetIndex::new(&meeting);
+    assert_eq!(*index.v4.answers, [0, 1, NO_NET]);
+}
 
-    let shared = NetIndex::with_positions([(&nets[2], 7), (&nets[1], 7), (&nets[0], 3)]);
-    assert_eq!(
-        shared.first(&"10.1.2.3".parse().unwrap()),
-        Some(3),
-        "여러 네트워크가 같은 위치를 가질 수 있어야 합니다"
-    );
-    assert_eq!(shared.first(&"10.1.9.9".parse().unwrap()), Some(7));
-    assert_eq!(shared.first(&"11.0.0.1".parse().unwrap()), None);
+#[test]
+fn positions_may_repeat_and_rank_the_networks() {
+    let nets = nets(&["10.1.2.0/24", "10.0.0.0/8", "10.1.0.0/16"]);
+    let shared = [(&nets[2], 7), (&nets[1], 7), (&nets[0], 3)];
+    let index = NetIndex::ranked(shared, |wider, narrower| narrower < wider);
+    for (address, found) in [
+        ("10.1.2.3", Some(3)),
+        ("10.1.9.9", Some(7)),
+        ("11.0.0.1", None),
+    ] {
+        assert_eq!(index.find(&ip(address)), found, "{address}");
+    }
+    let index = NetIndex::ranked(shared, |wider, narrower| wider < narrower);
+    assert_eq!(index.find(&ip("10.1.2.3")), Some(7));
 }
 
 #[test]

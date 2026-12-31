@@ -194,11 +194,9 @@ fn caching(upstream: SocketAddr) -> Arc<NativeServer> {
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
     Arc::new(NativeServer::over(
-        Arc::new(onetdns_filter::SharedFilter::from_pointee(
+        Arc::new(onetdns_core::SnapshotCell::from_pointee(
             onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         layer,
         60,
     ))
@@ -248,7 +246,7 @@ fn an_answer_too_long_for_do53_is_sent_whole_over_dnscrypt() {
     let ctx = RequestCtx::new(CLIENT, Transport::Do53Udp);
     let mut out = Writer::with_limit(1_232);
     assert_eq!(
-        handler.handle_wire_local(&query, &ctx, &mut out, Now::read()),
+        handler.handle_wire(&query, &ctx, &mut out, Now::read()),
         WireDisposition::Fallback,
         "Do53 클라이언트가 받을 수 없는 답을 wire 경로로 내보냈습니다"
     );

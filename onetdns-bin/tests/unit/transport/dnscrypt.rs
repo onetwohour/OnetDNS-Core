@@ -98,18 +98,19 @@ fn the_relay_reaches_only_public_servers_on_allowed_ports() {
 }
 
 fn native_handler(acl: onetdns_security::IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
-    Arc::new(NativeServer::over(
-        Arc::new(onetdns_filter::SharedFilter::from_pointee(
-            onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
-        )),
-        Arc::new(acl),
-        vec![],
-        crate::native::Base::from(onetdns_forward::Forwarder::new(
-            vec![upstream],
-            Duration::from_secs(1),
-        )),
-        60,
-    ))
+    Arc::new(
+        NativeServer::over(
+            Arc::new(onetdns_core::SnapshotCell::from_pointee(
+                onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
+            )),
+            crate::native::Base::from(onetdns_forward::Forwarder::new(
+                vec![upstream],
+                Duration::from_secs(1),
+            )),
+            60,
+        )
+        .behind(acl),
+    )
 }
 
 fn many_answers_upstream(answers: u8) -> SocketAddr {

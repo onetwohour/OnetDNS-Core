@@ -1,16 +1,16 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 
 use onetdns_core::RewriteTarget;
 
 use super::domain_set::NO_SOURCE;
-use super::hits::HitCount;
 use super::name::{normalize_str, suffixes};
 
 #[derive(Debug)]
 pub(crate) struct Rewrite {
     pub(crate) target: RewriteTarget,
     pub(crate) source: u32,
-    pub(super) hits: HitCount,
+    pub(super) hits: AtomicU64,
 }
 
 impl Rewrite {
@@ -18,7 +18,7 @@ impl Rewrite {
         Self {
             target,
             source,
-            hits: HitCount::default(),
+            hits: AtomicU64::new(0),
         }
     }
 }

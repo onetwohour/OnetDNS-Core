@@ -7,7 +7,7 @@ use onetdns_core::poll::Poller;
 use onetdns_proto::{Message, Name, RData, Record, RecordType, Writer};
 
 use crate::stream::{answer_with, EachQuery, PlainUdp, StreamConfig, StreamListener, Streams};
-use crate::{Handler, Lane, LaneDisposition, RequestCtx};
+use crate::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag};
 
 mod commands;
 mod letters;
@@ -28,6 +28,50 @@ pub(crate) fn datagrams(
     let listener = streams.listen_queries(vec![socket], PlainUdp).unwrap();
     let addr = listener.addr();
     (listener, loopback_client(), addr)
+}
+
+pub(crate) struct Rounds<'a> {
+    pub lane: Box<dyn Lane + 'a>,
+    pub began: Box<dyn Fn() + 'a>,
+    pub ended: Box<dyn Fn() + 'a>,
+    pub idle: Option<Duration>,
+}
+
+impl<'a> Rounds<'a> {
+    pub(crate) fn of(lane: Box<dyn Lane + 'a>) -> Self {
+        Self {
+            lane,
+            began: Box::new(|| ()),
+            ended: Box::new(|| ()),
+            idle: None,
+        }
+    }
+}
+
+impl Lane for Rounds<'_> {
+    fn stream_idle_timeout(&mut self) -> Option<Duration> {
+        self.idle
+    }
+
+    fn begin_round(&mut self) {
+        (self.began)();
+    }
+
+    fn end_round(&mut self) {
+        (self.ended)();
+    }
+
+    fn submit(
+        &mut self,
+        packet: &[u8],
+        ctx: &RequestCtx<'_>,
+        tag: Tag,
+        received: Instant,
+        now: Now,
+        out: &mut Writer,
+    ) -> LaneDisposition {
+        self.lane.submit(packet, ctx, tag, received, now, out)
+    }
 }
 
 pub(crate) fn datagram_loops(handler: Arc<dyn Handler>, loops: usize) -> Streams {

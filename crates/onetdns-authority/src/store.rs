@@ -325,7 +325,7 @@ impl ZoneStore {
     }
 
     /// RFC 4035: the DS at an apex belongs to the parent zone.
-    pub(super) fn zone_answering_key(&self, key: &[u8], qtype: RecordType) -> Option<&Zone> {
+    pub fn zone_answering_key(&self, key: &[u8], qtype: RecordType) -> Option<&Zone> {
         let zone = self.zone_for_key(key)?;
         if qtype != RecordType::DS || zone.names.apex() != key {
             return Some(zone);

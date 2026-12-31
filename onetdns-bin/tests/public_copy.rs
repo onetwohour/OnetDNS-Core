@@ -101,6 +101,7 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
                             value.push('\\');
                             value.push(bytes[index + 1] as char);
                         }
+                        line += usize::from(bytes[index + 1] == b'\n');
                         index += 2;
                         continue;
                     }
@@ -247,7 +248,10 @@ fn the_dashboard_toml_example_is_a_valid_config() {
 
 #[test]
 fn the_parsing_helpers_behave() {
-    let literals = string_literals("let x = \"첫\";\nlet y = \"둘\\n셋\";\n");
+    let source = "let x = \"첫\";\nlet y = \"둘\\n셋\";\nlet z = \"넷\\\n다섯\"; \"여섯\"";
+    let literals = string_literals(source);
     assert_eq!(literals[0], (1, "첫".to_string()));
     assert_eq!(literals[1], (2, "둘 셋".to_string()));
+    assert_eq!(literals[2].0, 3);
+    assert_eq!(literals[3], (4, "여섯".to_string()));
 }

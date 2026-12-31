@@ -8,7 +8,7 @@ use onetdns_config::Config;
 use onetdns_core::signal::Signal;
 use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::{MutexExt, SnapshotCell, Uptime};
-use onetdns_filter::{BlockEngine, SharedFilter};
+use onetdns_filter::BlockEngine;
 
 use super::build::{build_filter, service_blocking_paused, BuiltFilter};
 use super::builds::FilterBuilds;
@@ -45,7 +45,7 @@ fn refresh_period(cfg: &Config) -> Option<Duration> {
 
 #[derive(Clone)]
 pub(crate) struct FilterState {
-    pub(crate) filter: Arc<SharedFilter>,
+    pub(crate) filter: Arc<SnapshotCell<BlockEngine>>,
     pub(crate) safe_search: Arc<AtomicBool>,
     pub(crate) sources: Arc<SourceStore>,
     pub(crate) builds: Arc<FilterBuilds>,
@@ -68,7 +68,7 @@ impl FilterState {
         service_catalog::load_cache(dir.as_deref());
         let cfg = runtime_cfg.load();
         let state = Self {
-            filter: Arc::new(SharedFilter::from_pointee(BlockEngine::empty(map_block(
+            filter: Arc::new(SnapshotCell::from_pointee(BlockEngine::empty(map_block(
                 &cfg,
             )))),
             safe_search: Arc::new(AtomicBool::new(cfg.safe_search)),

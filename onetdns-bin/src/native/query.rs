@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use onetdns_control::{Action, Rcode};
@@ -11,6 +12,7 @@ use onetdns_core::{
     AclDecision, BlockResponse, ClientId, ClientInfo, FilterExplanation, FilterVerdict, MatchStage,
     RateDecision, RateLimiter, RewriteTarget, Transport,
 };
+use onetdns_filter::safesearch::safe_target;
 use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
     ede_code, DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord,
@@ -27,11 +29,11 @@ use crate::native::response::{
     with_ede,
 };
 use crate::native::{
-    aside, failure_diagnosis, normalized_text_name, policy_transport, Cx, EdnsBuffer,
-    InflightGuard, NativeFeatures, NativeServer, ResolveFailure, ResolveOutcome,
-    MAX_LARGE_QUERY_BYTES, OPT_COOKIE, OPT_NSID,
+    aside, failure_diagnosis, policy_transport, Cx, EdnsBuffer, InflightGuard, NativeFeatures,
+    NativeServer, ResolveFailure, ResolveOutcome, MAX_LARGE_QUERY_BYTES, OPT_COOKIE, OPT_NSID,
 };
 use crate::resolver::chain::Chain;
+use crate::resolver::layers::authority_message;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayAdmission {
@@ -48,19 +50,36 @@ impl NativeServer {
         qname: &ApName,
         qtype: ApRt,
     ) -> Option<Vec<ApRecord>> {
+        let mut key = [0u8; 255];
+        let rdata = self.view_address(client, qname.canonical_key_into(&mut key)?, qtype)?;
+        let ttl = self.local_ttl.load(Ordering::Acquire);
+        Some(vec![ApRecord::new(qname.clone(), ttl, rdata)])
+    }
+
+    pub(super) fn view_address(
+        &self,
+        client: &ClientInfo,
+        key: &[u8],
+        qtype: ApRt,
+    ) -> Option<ApRData> {
         if !matches!(qtype, ApRt::A | ApRt::AAAA) {
             return None;
         }
         let views = self.views.load_present()?;
-        let mut key = [0u8; 255];
-        let key = qname.canonical_key_into(&mut key)?;
-        let rdata = if qtype == ApRt::A {
-            ApRData::A(views.a(key, client)?)
+        if qtype == ApRt::A {
+            views.a(key, client).map(ApRData::A)
         } else {
-            ApRData::Aaaa(views.aaaa(key, client)?)
-        };
-        let ttl = self.local_ttl.load(Ordering::Acquire);
-        Some(vec![ApRecord::new(qname.clone(), ttl, rdata)])
+            views.aaaa(key, client).map(ApRData::Aaaa)
+        }
+    }
+
+    fn minimal_any_answer(chain: &Chain, request: &Message) -> Message {
+        let qname = &request.questions[0].name;
+        chain
+            .zones()
+            .and_then(|zones| zones.query_minimal_any(qname))
+            .map(|response| authority_message(request, response))
+            .unwrap_or_else(|| records_resp(request, vec![ApRecord::rfc8482_hinfo(qname.clone())]))
     }
 
     fn handle_chaos(
@@ -111,7 +130,7 @@ impl NativeServer {
     /// Before reading anything: one FORMERR or TLS alert would reveal a server.
     pub fn drops_source(&self, source: IpAddr) -> bool {
         let source = source.to_canonical();
-        match self.acl.drops(source) {
+        match self.features.load().admission.acl.drops(source) {
             Some(reason) => {
                 note_dropped(source, reason);
                 true
@@ -123,11 +142,12 @@ impl NativeServer {
     /// With ID rules the ID decides, which the address check could not know.
     pub(crate) fn access<'a>(
         &self,
+        features: &NativeFeatures,
         ctx: &RequestCtx<'a>,
         request: &Message,
     ) -> Option<(ClientInfo<'a>, AclDecision)> {
         let client = self.identify(ctx, Some(request));
-        match self.acl.check(&client) {
+        match features.admission.acl.check(&client) {
             AclDecision::Drop(reason) => {
                 note_dropped(client.source_ip, reason);
                 None
@@ -138,8 +158,9 @@ impl NativeServer {
 
     /// The query inside is sealed, so nothing else applies.
     pub(crate) fn admit_relay(&self, ctx: &RequestCtx) -> RelayAdmission {
+        let admission = &self.features.load().admission;
         let client = self.identify(ctx, None);
-        match self.acl.check(&client) {
+        match admission.acl.check(&client) {
             AclDecision::Drop(reason) => {
                 note_dropped(client.source_ip, reason);
                 return RelayAdmission::Drop;
@@ -150,7 +171,7 @@ impl NativeServer {
             }
             AclDecision::Allow => {}
         }
-        if self.rate_limiters.check(&client) == RateDecision::Throttle {
+        if admission.limiters.check(&client) == RateDecision::Throttle {
             note_rejection(Action::Throttled, &client);
             return RelayAdmission::Throttle;
         }
@@ -164,18 +185,21 @@ impl NativeServer {
         scope: &mut QueryScope<'r, '_>,
         ctx: &RequestCtx<'_>,
         f: &NativeFeatures,
+        passed: bool,
     ) -> Stage<(Message, Option<Kept<'r>>)> {
         let policy = self.policy.load_present();
         let policy = policy.as_deref();
-        if let Some(rewrite) = self.apply_request_policy(cx, scope, ctx, f, policy)? {
-            return aside(|| self.rewrite(cx, scope, rewrite)).await;
+        if !passed {
+            if let Some(rewrite) = self.apply_request_policy(cx, scope, ctx, f, policy)? {
+                return aside(|| self.rewrite(cx, scope, rewrite)).await;
+            }
         }
         let _permit = self.acquire_inflight(cx, scope, f)?;
         let asked = self.request_to_resolve(scope);
         let outcome = if f.minimal_any(scope.request) {
-            ResolveOutcome::Response(self.minimal_any_answer(&asked))
+            ResolveOutcome::Response(Self::minimal_any_answer(scope.chain, &asked))
         } else {
-            self.unless_full(scope, scope.chain.resolve(cx, &asked).await)?
+            scope.unless_full(scope.chain.resolve(cx, &asked).await)?
         };
         let resolved = self.take_answer(cx, scope, asked, outcome)?;
         let resolved = match &f.dns64_prefix {
@@ -217,19 +241,6 @@ impl NativeServer {
         ControlFlow::Break(scope.reply(response, None))
     }
 
-    /// Breaks without a response when the lane is full: the query then comes again.
-    pub(super) fn unless_full(
-        &self,
-        scope: &QueryScope<'_, '_>,
-        outcome: ResolveOutcome,
-    ) -> Stage<ResolveOutcome> {
-        if let ResolveOutcome::Failure(ResolveFailure::Full) = outcome {
-            self.rate_limiters.refund(&scope.client);
-            return ControlFlow::Break(None);
-        }
-        ControlFlow::Continue(outcome)
-    }
-
     fn fail(
         &self,
         cx: &Cx<'_, '_>,
@@ -268,6 +279,7 @@ impl NativeServer {
         let route = self.client_upstreams.find(&client);
         let mut scope = QueryScope {
             request,
+            limiters: &f.admission.limiters,
             edns_buffer: f.edns_buffer,
             block_ttl: self.block_ttl.load(Ordering::Acquire),
             client,
@@ -295,7 +307,7 @@ impl NativeServer {
             Err(refusal) => return ControlFlow::Break(Some(refusal)),
         }
 
-        if self.rate_limiters.check(&scope.client) == RateDecision::Throttle {
+        if scope.limiters.check(&scope.client) == RateDecision::Throttle {
             cx.log.rec_rc(
                 &scope.client,
                 Action::Throttled,
@@ -359,7 +371,9 @@ impl NativeServer {
         }
 
         // Inside the zones, NOERROR would claim that a nonexistent name exists.
-        if f.minimal_any(request) && !self.serves_zone_for(qname) {
+        let zones = || scope.chain.zones();
+        let in_a_zone = || zones().is_some_and(|zones| zones.zone_for(qname).is_some());
+        if f.minimal_any(request) && !in_a_zone() {
             cx.log
                 .rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
             return ControlFlow::Break(scope.reply(
@@ -415,14 +429,12 @@ impl NativeServer {
         }
 
         let mut key = NameKey::default();
-        let explained = scope
-            .client
-            .verdict_with_rule_uncounted(qname, qtype, &mut key);
+        let explained = scope.client.verdict_with_rule(qname, qtype, &mut key);
         match explained.verdict {
-            FilterVerdict::Allow | FilterVerdict::Rewrite(_) => scope.uncounted = true,
-            FilterVerdict::Block(_) | FilterVerdict::Drop => {
-                Self::count_fast_answer(&scope.client, qname, qtype);
+            FilterVerdict::Allow | FilterVerdict::Rewrite(_) => {
+                scope.uncounted = explained.hits.is_some();
             }
+            FilterVerdict::Block(_) | FilterVerdict::Drop => explained.count_hit(),
         }
         scope.enforce(cx.log, explained)
     }
@@ -441,11 +453,9 @@ impl NativeServer {
     }
 
     fn request_to_resolve<'r>(&self, scope: &QueryScope<'r, '_>) -> Cow<'r, Message> {
-        let ss = scope
-            .client
-            .safe_search()
-            .unwrap_or_else(|| self.safe_search.load(Ordering::Relaxed));
-        match ss.then(|| safe_name(scope.qname)).flatten() {
+        let safe = self.safe_search_for(&scope.client);
+        let safe = safe.then(|| safe_target(scope.qname)).flatten();
+        match safe.and_then(|safe| ApName::from_str(safe).ok()) {
             Some(safe) => for_resolver(scope.request, &safe),
             None => for_resolver(scope.request, scope.qname),
         }
@@ -541,7 +551,7 @@ impl NativeServer {
             question.qtype = ApRt::A;
         }
         let outcome = scope.chain.resolve(cx, &a_request).await;
-        let outcome = self.unless_full(scope, outcome)?;
+        let outcome = scope.unless_full(outcome)?;
         let Ok((mut a_response, rule)) = outcome.into_answer() else {
             return ControlFlow::Continue(resolved);
         };
@@ -683,6 +693,7 @@ impl NativeServer {
                 stage,
                 matched: None,
                 source: None,
+                hits: None,
             };
             if let Some(rewrite) = scope.enforce(cx.log, explained)? {
                 return ControlFlow::Continue(Err(rewrite));
@@ -729,6 +740,7 @@ pub(super) type Kept<'r> = (&'r CacheHandle, Ticket);
 
 pub(super) struct QueryScope<'r, 'c> {
     pub(super) request: &'r Message,
+    limiters: &'r [Arc<dyn RateLimiter>],
     edns_buffer: EdnsBuffer,
     block_ttl: u32,
     pub(super) client: FilterClient<'c, 'c>,
@@ -743,8 +755,21 @@ pub(super) struct QueryScope<'r, 'c> {
 impl QueryScope<'_, '_> {
     fn count(&mut self) {
         if std::mem::take(&mut self.uncounted) {
-            NativeServer::count_fast_answer(&self.client, self.qname, self.qtype);
+            let mut key = NameKey::default();
+            let explained = self
+                .client
+                .verdict_with_rule(self.qname, self.qtype, &mut key);
+            explained.count_hit();
         }
+    }
+
+    /// Breaks without a response when the lane is full: the query then comes again.
+    pub(super) fn unless_full(&self, outcome: ResolveOutcome) -> Stage<ResolveOutcome> {
+        if let ResolveOutcome::Failure(ResolveFailure::Full) = outcome {
+            self.limiters.refund(&self.client);
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(outcome)
     }
 
     /// Takes the response OPT, so call it once per query.
@@ -890,13 +915,6 @@ pub(crate) fn is_client_hop_option(code: u16) -> bool {
             | onetdns_proto::EDNS_PADDING
             | onetdns_proto::EDNS_CLIENT_MAC
     )
-}
-
-/// Upstream they would leak client information and split the cache key.
-fn safe_name(qname: &ApName) -> Option<ApName> {
-    let name = normalized_text_name(qname)?;
-    let safe = onetdns_filter::safesearch::safe_target(&name)?;
-    ApName::from_str(safe).ok()
 }
 
 /// The same question about `name`, without what only this server should read.

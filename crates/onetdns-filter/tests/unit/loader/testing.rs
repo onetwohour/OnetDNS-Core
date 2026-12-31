@@ -1,7 +1,7 @@
 use std::alloc::System;
 
 use onetdns_core::test_alloc::Counting;
-use onetdns_core::{ClientInfo, FilterEngine, FilterVerdict, Transport};
+use onetdns_core::{ClientInfo, FilterVerdict, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::engine::BlockEngine;

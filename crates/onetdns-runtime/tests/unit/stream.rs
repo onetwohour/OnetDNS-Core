@@ -16,7 +16,7 @@ use super::inbox::Accepted;
 use super::*;
 use crate::testing::{
     echo, error_count, framed, id, loopback_client, query_wire, response_to, seen, unparsable,
-    v2_ipv4, wait_until, Commands, EchoA, Finish, Script, Slow, Spot, LOOPBACK,
+    v2_ipv4, wait_until, Commands, EchoA, Finish, Rounds, Script, Slow, Spot, LOOPBACK,
 };
 use crate::{Lane, LaneDisposition, RequestCtx, Transport, SERVER_UDP_MAX};
 
@@ -816,11 +816,10 @@ mod limit {
 
     impl Handler for Idle {
         fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
-            Spot::ECHO.lane(poller)
-        }
-
-        fn stream_idle_timeout(&self) -> Option<Duration> {
-            Some(self.0)
+            Box::new(Rounds {
+                idle: Some(self.0),
+                ..Rounds::of(Spot::ECHO.lane(poller))
+            })
         }
     }
 
@@ -1034,8 +1033,13 @@ mod stop {
     struct Dying(AtomicBool);
 
     impl Handler for Dying {
-        fn end_round(&self) {
-            assert!(!self.0.load(Ordering::SeqCst), "crafted round");
+        fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
+            Box::new(Rounds {
+                ended: Box::new(|| {
+                    assert!(!self.0.load(Ordering::SeqCst), "crafted round");
+                }),
+                ..Rounds::of(Box::new(()))
+            })
         }
     }
 

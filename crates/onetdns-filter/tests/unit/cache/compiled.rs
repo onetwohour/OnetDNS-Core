@@ -1,6 +1,6 @@
 use super::*;
 use onetdns_core::{
-    BlockResponse, ClientInfo, CnameTarget, FilterEngine, FilterVerdict, RewriteTarget, Transport,
+    BlockResponse, ClientInfo, CnameTarget, FilterVerdict, RewriteTarget, Transport,
 };
 use onetdns_proto::{Name, RData};
 use sha2::Digest;

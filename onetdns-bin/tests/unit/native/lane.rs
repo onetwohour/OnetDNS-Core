@@ -9,7 +9,7 @@ use onetdns_core::test_sockets::udp_server;
 use onetdns_core::upstream::Pool;
 use onetdns_core::workers::{Closures, Pool as WorkerPool};
 use onetdns_core::{BlockResponse, RateDecision, RateLimiter, SnapshotCell};
-use onetdns_filter::{BlockEngine, SharedFilter};
+use onetdns_filter::BlockEngine;
 use onetdns_proto::{
     DnsClass, Edns, Name as ApName, RData as ApRData, Record as ApRecord, RecordType, ResponseCode,
 };
@@ -30,11 +30,14 @@ const SILENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5399
 fn lane_server(authority: SocketAddr, filter: BlockEngine) -> (NativeServer, CacheHandle) {
     let filter = shared_filter(SnapshotCell::from_pointee(filter));
     let (chain, cache) = recursing_from(authority, filter.clone());
-    let server = NativeServer::over(filter, Arc::new(IpAcl::allow_all()), vec![], chain, 60);
+    let server = NativeServer::over(filter, chain, 60);
     (server, cache)
 }
 
-fn recursing_from(authority: SocketAddr, filter: Arc<SharedFilter>) -> (Chain, CacheHandle) {
+fn recursing_from(
+    authority: SocketAddr,
+    filter: Arc<SnapshotCell<BlockEngine>>,
+) -> (Chain, CacheHandle) {
     let recursor = Recursor::new(vec![authority], Duration::from_millis(500))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
     let base = Base::Recurse(recursion(recursor, Some(filter)));
@@ -77,14 +80,14 @@ fn addresses(answer: &Message) -> Vec<IpAddr> {
 fn on_wire(server: &NativeServer, request: &Message) -> bool {
     let packet = request.try_encode().unwrap();
     let mut out = Writer::with_limit(SERVER_UDP_MAX);
-    server.handle_wire_local(&packet, &ctx(), &mut out, Now::read()) == WireDisposition::Respond
+    server.handle_wire(&packet, &ctx(), &mut out, Now::read()) == WireDisposition::Respond
 }
 
 #[test]
 fn a_dropped_client_gets_no_answer_and_starts_no_resolution() {
-    let (mut server, _) = lane_server(SILENT, no_rules());
+    let (server, _) = lane_server(SILENT, no_rules());
     let dropped = vec!["127.0.0.1/32".parse().unwrap()];
-    server.acl = Arc::new(IpAcl::allow_all().with_drop(dropped));
+    server.set_acl(IpAcl::allow_all().with_drop(dropped));
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     assert_eq!(lane.submit(&q("ok.example")), LaneDisposition::Respond);
@@ -94,9 +97,9 @@ fn a_dropped_client_gets_no_answer_and_starts_no_resolution() {
 
 #[test]
 fn a_dropped_query_is_not_taken_for_one_there_is_no_room_for() {
-    let (mut server, _) = lane_server(SILENT, no_rules());
+    let (server, _) = lane_server(SILENT, no_rules());
     let dropped = vec!["192.0.2.9/32".parse().unwrap()];
-    server.acl = Arc::new(IpAcl::allow_all().with_drop(dropped));
+    server.set_acl(IpAcl::allow_all().with_drop(dropped));
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     static NONE_LEFT: Pool = Pool::new(|| 0);
@@ -123,13 +126,14 @@ fn a_query_waits_with_no_more_than_answers_it() {
     request.answers.push(record());
     request.authorities.push(record());
     request.additionals.insert(0, record());
-    keep_what_answers(&mut request);
+    let features = NativeFeatures::default();
+    assert!(keep_what_answers(&mut request, &[], &features).is_none());
     assert_eq!(request.try_encode(), asked.try_encode());
 
     let mut transfer = ask("zone.", RecordType(251));
     transfer.answers.push(record());
     transfer.authorities.push(record());
-    keep_what_answers(&mut transfer);
+    assert!(keep_what_answers(&mut transfer, &[], &features).is_none());
     assert_eq!((transfer.answers.len(), transfer.authorities.len()), (0, 1));
 }
 
@@ -137,18 +141,25 @@ fn a_query_waits_with_no_more_than_answers_it() {
 fn a_query_kept_whole_is_counted_whole() {
     let (server, _) = lane_server(SILENT, no_rules());
     let notify = edited(|request| request.header.opcode = 4);
-    for (request, raw) in [(q("ok."), false), (notify, true)] {
+    for (mut request, whole) in [(q("ok."), false), (notify, true)] {
         let wire = request.try_encode().unwrap();
-        let packet = WirePacket::new(&wire, &server.features);
-        let (ctx, received) = (ctx(), Instant::now());
-        let asker = Asker {
-            src: ctx.src,
-            transport: ctx.transport,
-            limit: 0,
-            tag: Tag::default(),
+        let under = server.conditions();
+        let ctx = ctx();
+        let query = LaneQuery {
+            asker: Asker {
+                src: ctx.src,
+                transport: ctx.transport,
+                limit: 0,
+                tag: Tag::default(),
+            },
+            identity: None,
+            received: Instant::now(),
+            raw: keep_what_answers(&mut request, &wire, &under.features),
+            request,
+            under,
+            passed: false,
         };
-        let bytes = request.footprint() + if raw { wire.len() } else { 0 };
-        let query = LaneQuery::new(&packet, request, &ctx, asker, received);
+        let bytes = query.request.footprint() + if whole { wire.len() } else { 0 };
         assert_eq!(query.bytes(), bytes);
     }
 }
@@ -157,8 +168,8 @@ fn server_with_local_names() -> NativeServer {
     let (server, _) = lane_server(SILENT, no_rules());
     update_features(&server, |features| {
         features.harden_large_queries = true;
-        features.lease_names = Some(lan_lease_scope());
-        features.ipset_names = Some(video_names());
+        features.wire.lease_names = Some(lan_lease_scope());
+        features.wire.ipset_names = Some(video_names());
     });
     server
 }
@@ -368,8 +379,8 @@ fn a_query_with_ra_or_an_rcode_shares_the_answer_of_a_plain_one() {
 #[test]
 fn a_query_costs_one_token_whichever_path_answers_it() {
     let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
-    let (mut server, _) = lane_server(SILENT, no_rules());
-    server.rate_limiters = vec![limiter.clone()];
+    let (server, _) = lane_server(SILENT, no_rules());
+    server.set_limiters(vec![limiter.clone()]);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     let spent = || limiter.0.load(Ordering::Relaxed);
@@ -414,12 +425,11 @@ fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
         keep(&layer, &request, address(&request, 10, OLD), age);
         let server = server_over("", layer);
 
-        let features = server.features.load();
-        let tag = features.wire_tag(&server.filter.load());
+        let under = server.conditions();
         let log = QueryLog::off();
         let reply = wait(async |net| {
             let cx = Cx { net, log: &log };
-            server.answer(&cx, &features, &request, &ctx()).await
+            server.answer(&cx, &under, false, &request, &ctx()).await
         });
         if renewed {
             let new = new_address(&request).unwrap();
@@ -428,7 +438,7 @@ fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
         }
         let mut out = Writer::new();
         let (transport, reply) = (Transport::Do53Udp, reply.unwrap());
-        server.write_reply(&request, transport, &reply, Some(tag), &mut out);
+        server.write_reply(&request, transport, &reply, under.tag(), &mut out);
         assert_eq!(
             addresses(&Message::parse(&out.buf).unwrap()),
             [IpAddr::V4(OLD)]
@@ -443,8 +453,8 @@ fn a_full_lane_keeps_nothing_of_the_query_and_has_room_once_one_ends() {
     let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
     let (recorder, stats) = querylog_recorder();
     let (server, _) = lane_server(spawn_parity_authority(), no_rules());
-    let mut server = server.with_recorder(Some(recorder));
-    server.rate_limiters = vec![limiter.clone()];
+    let server = server.with_recorder(Some(recorder));
+    server.set_limiters(vec![limiter.clone()]);
     update_features(&server, |features| features.inflight_max = 8);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
@@ -768,8 +778,8 @@ fn a_rule_that_gives_another_name_is_followed_on_the_lane() {
         let (recorder, stats) = querylog_recorder();
         let filter = policy_zone(&format!("{trigger} CNAME walled.example.\n{garden}"));
         let (server, _) = lane_server(spawn_parity_authority(), filter);
-        let mut server = server.with_recorder(Some(recorder));
-        server.rate_limiters = vec![limiter.clone()];
+        let server = server.with_recorder(Some(recorder));
+        server.set_limiters(vec![limiter.clone()]);
         update_features(&server, |features| features.inflight_max = 1);
         let request = with_options(q("ok."), &[(OPT_NSID, &[])]);
         let poller = Poller::new().unwrap();
@@ -846,7 +856,7 @@ fn a_lane_answer_carries_the_conditions_it_was_submitted_under() {
     );
     assert!(
         !resolve("okstale.", |server| update_features(server, |features| {
-            features.wire_epoch += 1
+            features.wire.epoch += 1
         })),
         "맡긴 뒤 세대가 바뀌었는데 레인의 답이 새 세대의 wire 항목으로 나갔습니다"
     );
@@ -881,9 +891,9 @@ fn a_lane_blocks_a_name_the_wire_path_did_not_check() {
 
 #[test]
 fn a_client_over_its_rate_limit_is_refused_what_is_stored_too() {
-    let (mut server, _) = lane_server(spawn_parity_authority(), no_rules());
+    let (server, _) = lane_server(spawn_parity_authority(), no_rules());
     lane_answer(&server, &q("ok."));
-    server.rate_limiters = vec![Arc::new(AlwaysThrottle)];
+    server.set_limiters(vec![Arc::new(AlwaysThrottle)]);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     assert_eq!(lane.submit(&q("ok.")), LaneDisposition::Respond);
@@ -1026,8 +1036,8 @@ impl RateLimiter for PanickingLimiter {
 
 #[test]
 fn a_panic_ends_its_query_alone() {
-    let (mut server, _) = lane_server(spawn_parity_authority(), no_rules());
-    server.rate_limiters = vec![Arc::new(PanickingLimiter(AtomicUsize::new(0)))];
+    let (server, _) = lane_server(spawn_parity_authority(), no_rules());
+    server.set_limiters(vec![Arc::new(PanickingLimiter(AtomicUsize::new(0)))]);
     update_features(&server, |features| features.inflight_max = 8);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
@@ -1254,6 +1264,7 @@ fn what_held_a_burst_of_queries_is_given_back_after_it() {
     let poller = Poller::new().unwrap();
     let mut lane = ServerLane {
         server: &server,
+        under: None,
         net: Rc::new(LaneNet::new(&poller, &server.blocking)),
         start: |_: LaneQuery| std::future::ready(()),
         tasks: Vec::with_capacity(BURST),

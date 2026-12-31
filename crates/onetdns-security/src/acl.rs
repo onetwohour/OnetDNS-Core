@@ -1,12 +1,11 @@
 use std::net::IpAddr;
 
-use onetdns_core::{
-    AccessControl, AclDecision, ClientIds, ClientInfo, DropReason, IpNet, NetIndex,
-};
+use onetdns_core::{AclDecision, ClientIds, ClientInfo, DropReason, IpNet, NetIndex};
 
+#[derive(Default)]
 pub struct IpAcl {
-    allow: NetIndex,
-    deny: NetIndex,
+    listed: NetIndex,
+    first_denied: usize,
     drop: NetIndex,
 
     allow_ids: ClientIds,
@@ -17,9 +16,11 @@ pub struct IpAcl {
 
 impl IpAcl {
     pub fn new(allow: Vec<IpNet>, deny: Vec<IpNet>, default_allow: bool) -> Self {
+        let first_denied = allow.len();
+        let denied_stays = |wider, narrower| wider < first_denied || narrower >= first_denied;
         Self {
-            allow: NetIndex::new(&allow),
-            deny: NetIndex::new(&deny),
+            listed: NetIndex::ranked(allow.iter().chain(&deny).zip(0..), denied_stays),
+            first_denied,
             drop: NetIndex::default(),
             allow_ids: ClientIds::default(),
             deny_ids: ClientIds::default(),
@@ -48,37 +49,26 @@ impl IpAcl {
         Self::new(vec![], vec![], true)
     }
 
-    fn contained(nets: &NetIndex, ip: IpAddr) -> bool {
-        nets.contains(&ip)
+    fn listed(&self, ip: IpAddr) -> Option<AclDecision> {
+        let denied = self.listed.find(&ip)? >= self.first_denied;
+        Some(if denied {
+            AclDecision::Deny
+        } else {
+            AclDecision::Allow
+        })
     }
 
-    /// A client ID is known only after the handshake, so its rules rule out dropping before.
-    fn drops_unlisted(&self, ip: IpAddr) -> bool {
-        self.drop_unlisted
-            && !self.default_allow
-            && self.allow_ids.is_empty()
-            && self.deny_ids.is_empty()
-            && !Self::contained(&self.deny, ip)
-            && !Self::contained(&self.allow, ip)
-    }
-}
-
-impl AccessControl for IpAcl {
-    fn check(&self, client: &ClientInfo) -> AclDecision {
-        let ip = client.source_ip;
-
-        if let Some(reason) = self.drops(ip) {
-            return AclDecision::Drop(reason);
+    pub fn check(&self, client: &ClientInfo) -> AclDecision {
+        if self.drop.contains(&client.source_ip) {
+            return AclDecision::Drop(DropReason::DropList);
         }
-        if Self::contained(&self.deny, ip) || self.deny_ids.matches(client) {
+        let listed = self.listed(client.source_ip);
+        if listed == Some(AclDecision::Deny) || self.deny_ids.matches(client) {
             return AclDecision::Deny;
         }
         // Anyone on the network can forge a MAC address.
         let verified = client.client_id.is_some_and(|id| id.is_verified());
-        if Self::contained(&self.allow, ip) || (verified && self.allow_ids.matches(client)) {
-            return AclDecision::Allow;
-        }
-        if self.default_allow {
+        if listed.is_some() || self.default_allow || verified && self.allow_ids.matches(client) {
             AclDecision::Allow
         } else if self.drop_unlisted {
             AclDecision::Drop(DropReason::Unlisted)
@@ -87,21 +77,15 @@ impl AccessControl for IpAcl {
         }
     }
 
-    fn drops(&self, ip: IpAddr) -> Option<DropReason> {
-        if Self::contained(&self.drop, ip) {
-            Some(DropReason::DropList)
-        } else if self.drops_unlisted(ip) {
-            Some(DropReason::Unlisted)
-        } else {
-            None
+    /// Transports ask before reading a query; `check` must then agree.
+    pub fn drops(&self, ip: IpAddr) -> Option<DropReason> {
+        if self.drop.contains(&ip) {
+            return Some(DropReason::DropList);
         }
-    }
-
-    fn is_trivially_allow(&self) -> bool {
-        self.default_allow
-            && self.deny.is_empty()
-            && self.deny_ids.is_empty()
-            && self.drop.is_empty()
+        // A client ID is known only after the handshake.
+        let by_address = self.allow_ids.is_empty() && self.deny_ids.is_empty();
+        let unlisted = self.drop_unlisted && !self.default_allow && by_address;
+        (unlisted && self.listed(ip).is_none()).then_some(DropReason::Unlisted)
     }
 }
 

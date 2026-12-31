@@ -1,19 +1,20 @@
 //! Blocking happens above the caches, so none can skip a per-client policy.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::{AccessControl, ClientIndex, ClientInfo, IpNet, RateLimiter, SnapshotCell};
-use onetdns_filter::SharedFilter;
+use onetdns_core::{ClientIndex, ClientInfo, IpNet, SnapshotCell};
+use onetdns_filter::BlockEngine;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt};
 use onetdns_security::CookieKeeper;
 
 use crate::cache::wire::EMPTY_OPT_LEN;
 use crate::resolver::chain::Chain;
 
+mod admission;
 mod alone;
 mod authority;
 pub(crate) mod backend;
@@ -25,7 +26,9 @@ mod observe;
 mod query;
 mod response;
 mod views;
+mod wire;
 
+pub use admission::Admission;
 pub(crate) use alone::{alone, Alone};
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use backend::{
@@ -35,12 +38,12 @@ pub use backend::{Base, ForwardSlot, Recursion, ResolveFailure, ResolveOutcome};
 pub(crate) use net::{aside, Cx, LaneNet};
 pub(crate) use observe::{AnsweredBy, QueryLog};
 pub(crate) use query::RelayAdmission;
-use response::records_resp;
 pub(crate) use response::{
     block_rcode, error_resp, local_only_negative_response, minimize, negative_soa, rcode_str,
     retarget,
 };
 pub use views::{NativeView, Views};
+pub(crate) use wire::LaneGates;
 
 const OPT_COOKIE: u16 = 10;
 
@@ -118,34 +121,6 @@ impl Schedule {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LaneGates {
-    pub(crate) wire: bool,
-    pub(crate) authority: bool,
-}
-
-impl LaneGates {
-    fn bits(self) -> u8 {
-        u8::from(self.wire) | u8::from(self.authority) << 1
-    }
-
-    fn from_bits(bits: u8) -> Self {
-        LaneGates {
-            wire: bits & 1 != 0,
-            authority: bits & 2 != 0,
-        }
-    }
-}
-
-impl Default for LaneGates {
-    fn default() -> Self {
-        LaneGates {
-            wire: true,
-            authority: true,
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 /// One value: a new cache seen with old gates would keep answers of old conditions.
 pub struct NativeFeatures {
@@ -182,13 +157,9 @@ pub struct NativeFeatures {
     pub harden_large_queries: bool,
     pub(crate) recursion_offered: bool,
 
-    pub(crate) lease_names: Option<crate::resolver::layers::LeaseNameScope>,
-    pub(crate) ipset_names: Option<Arc<crate::resolver::layers::TrackedDomains>>,
-
+    pub(crate) admission: Admission,
     pub(crate) chain: Arc<Chain>,
-    pub(crate) lanes: LaneGates,
-    /// Bumped by every setting that changes responses, so older entries do not go out.
-    pub(crate) wire_epoch: u32,
+    pub(crate) wire: wire::Gates,
 }
 
 impl NativeFeatures {
@@ -197,60 +168,9 @@ impl NativeFeatures {
         self.recursion_offered && opcode == 0
     }
 
-    /// A stored answer would hide a later lease, or skip filling an ipset.
-    pub(crate) fn chain_only(&self, qname: &[u8], qtype: u16) -> bool {
-        self.lease_names
-            .as_ref()
-            .is_some_and(|scope| scope.takes(qname, qtype))
-            || self
-                .ipset_names
-                .as_ref()
-                .is_some_and(|names| names.covers(qname))
-    }
-
     /// Refusal is not among the ways of RFC 8482. DO needs signatures, which HINFO lacks.
     pub(crate) fn minimal_any(&self, request: &Message) -> bool {
         !self.allow_any && request.questions[0].qtype == ApRt::ANY && !request.dnssec_ok()
-    }
-
-    pub(crate) fn wire_tag(&self, filter: &onetdns_filter::BlockEngine) -> u64 {
-        (filter.id() << 32) | u64::from(self.wire_epoch)
-    }
-}
-
-pub struct NativeFeatureSwap {
-    swap: SnapshotCell<NativeFeatures>,
-    /// `lanes` of the stored set, so a closed fast path costs no load.
-    lanes: AtomicU8,
-    #[cfg(test)]
-    test_loads: AtomicUsize,
-}
-
-impl NativeFeatureSwap {
-    fn from_pointee(value: NativeFeatures) -> Self {
-        Self {
-            lanes: AtomicU8::new(value.lanes.bits()),
-            swap: SnapshotCell::from_pointee(value),
-            #[cfg(test)]
-            test_loads: AtomicUsize::new(0),
-        }
-    }
-
-    pub fn load(&self) -> onetdns_core::Snapshot<NativeFeatures> {
-        #[cfg(test)]
-        self.test_loads.fetch_add(1, Ordering::Relaxed);
-        self.swap.load()
-    }
-
-    pub fn store(&self, value: Arc<NativeFeatures>) {
-        let lanes = value.lanes.bits();
-        self.swap.store(value);
-        self.lanes.store(lanes, Ordering::Relaxed);
-    }
-
-    /// A hint: it may disagree with the set while a store is in flight.
-    pub(crate) fn lanes_hint(&self) -> LaneGates {
-        LaneGates::from_bits(self.lanes.load(Ordering::Relaxed))
     }
 }
 
@@ -290,19 +210,6 @@ pub(crate) fn policy_transport(t: onetdns_core::Transport) -> onetdns_policy::Qu
         T::DoQ => Q::Doq,
         T::DnsCrypt => Q::DnsCrypt,
     }
-}
-
-/// None for invalid characters, which are not repaired.
-pub(crate) fn normalized_text_name(name: &ApName) -> Option<String> {
-    let mut out = String::new();
-    for (index, label) in name.labels().iter().enumerate() {
-        let label = std::str::from_utf8(label).ok()?;
-        if index > 0 {
-            out.push('.');
-        }
-        out.extend(label.chars().map(|c| c.to_ascii_lowercase()));
-    }
-    Some(out)
 }
 
 fn reverse_v4_octets(name: &ApName) -> Option<(Vec<u8>, bool)> {
@@ -478,15 +385,12 @@ impl<T: GatePresence> GatedSwap<T> {
 }
 
 pub struct NativeServer {
-    pub filter: Arc<SharedFilter>,
-    pub acl: Arc<dyn AccessControl>,
-    pub rate_limiters: Vec<Arc<dyn RateLimiter>>,
-
+    pub filter: Arc<SnapshotCell<BlockEngine>>,
     pub client_upstreams: ClientRoutes,
 
     pub block_ttl: Arc<AtomicU32>,
     pub local_ttl: Arc<AtomicU32>,
-    pub features: Arc<NativeFeatureSwap>,
+    pub features: Arc<SnapshotCell<NativeFeatures>>,
     recorder: Option<Recorder>,
     mac_cache: Arc<crate::os::mac::MacCache>,
     safe_search: Arc<AtomicBool>,
@@ -509,8 +413,6 @@ pub struct NativeServer {
 
     pub views: Arc<GatedSwap<Views>>,
 
-    authority_wire_path: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
-
     blocking: Arc<Pool<Closures>>,
 }
 
@@ -530,20 +432,16 @@ pub struct AuthoritySettings {
 
 impl NativeServer {
     pub fn new(
-        filter: Arc<SharedFilter>,
-        acl: Arc<dyn AccessControl>,
-        rate_limiters: Vec<Arc<dyn RateLimiter>>,
+        filter: Arc<SnapshotCell<BlockEngine>>,
         features: NativeFeatures,
         block_ttl: u32,
     ) -> Self {
         NativeServer {
             filter,
-            acl,
-            rate_limiters,
             client_upstreams: ClientRoutes::default(),
             block_ttl: Arc::new(AtomicU32::new(block_ttl)),
             local_ttl: Arc::new(AtomicU32::new(300)),
-            features: Arc::new(NativeFeatureSwap::from_pointee(features)),
+            features: Arc::new(SnapshotCell::from_pointee(features)),
             recorder: None,
             mac_cache: Arc::default(),
             safe_search: Arc::new(AtomicBool::new(false)),
@@ -559,7 +457,6 @@ impl NativeServer {
             notify_kick: Arc::new(NotifyKick::default()),
             ledger: Arc::default(),
             views: Arc::new(GatedSwap::from_pointee(Views::default())),
-            authority_wire_path: None,
             blocking: Pool::new("dns-blocking", Closures, usize::MAX),
         }
     }
@@ -571,14 +468,6 @@ impl NativeServer {
     ) -> Self {
         self.block_ttl = block_ttl;
         self.local_ttl = local_ttl;
-        self
-    }
-
-    pub fn with_authority_wire_path(
-        mut self,
-        store: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
-    ) -> Self {
-        self.authority_wire_path = store;
         self
     }
 

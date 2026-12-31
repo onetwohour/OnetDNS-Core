@@ -3,14 +3,13 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::signal::Signal;
-use onetdns_core::{AccessControl, MutexExt, RateLimiter};
+use onetdns_core::MutexExt;
 
 use crate::error::BoxResult;
 use crate::native::config::{
-    build_authority_settings, build_native_features, build_views, evaluate_lane_gates, LaneFacts,
+    build_authority_settings, build_native_features, build_views, evaluate_lane_gates,
     NativeHotState,
 };
-use crate::native::GatePresence;
 use crate::resolver::upstream::build_client_upstream_routes;
 use crate::threads::JobGroup;
 use crate::zones::ZoneState;
@@ -27,8 +26,7 @@ pub(super) struct NativeDeps<'a> {
     pub(super) cache_slot: Arc<cache::CacheSlot>,
     pub(super) recursor_jobs: Arc<JobGroup>,
     pub(super) recorder: Option<onetdns_control::Recorder>,
-    pub(super) acl: Arc<dyn AccessControl>,
-    pub(super) rate_limiters: Vec<Arc<dyn RateLimiter>>,
+    pub(super) admission: native::Admission,
     pub(super) mac_cache: Arc<mac::MacCache>,
     pub(super) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     pub(super) notify_kick: Arc<native::NotifyKick>,
@@ -50,8 +48,7 @@ pub(super) fn build_native_server(
         cache_slot,
         recursor_jobs,
         recorder,
-        acl,
-        rate_limiters,
+        admission,
         mac_cache,
         policy_engine,
         notify_kick,
@@ -117,44 +114,32 @@ pub(super) fn build_native_server(
 
     let views = build_views(cfg).map_err(|error| crate::anyhow!(error))?;
 
-    // Built whatever the config says, so a change swaps only the feature set.
-    let authority_wire_path = Some(zones.store.clone());
-
-    let lane_facts = LaneFacts {
-        views_present: views.gate_present(),
-        policy_present: policy_engine.present(),
-    };
-    let lane_gates = evaluate_lane_gates(cfg, &lane_facts);
+    let lane_gates = evaluate_lane_gates(cfg);
     onetdns_core::debug!(
         event = "do53.lane_switch",
         wire = lane_gates.wire,
+        cache = lane_gates.cache,
         authority = lane_gates.authority,
         "Decided fast-path eligibility"
     );
     let mut features = build_native_features(cfg, None)?;
-    features.lanes = lane_gates;
-
+    features.wire.lanes = lane_gates;
+    features.admission = admission;
     features.chain = Arc::new(chain);
     *chain_restart.lock_recover() = Some(default_chain);
 
-    let mut native_server = native::NativeServer::new(
-        filters.filter.clone(),
-        acl,
-        rate_limiters,
-        features,
-        cfg.blocked_response_ttl,
-    )
-    .with_ttl_sources(block_ttl, local_ttl)
-    .with_client_upstreams(client_upstreams)
-    .with_recorder(recorder)
-    .with_mac_cache(mac_cache)
-    .with_safe_search(filters.safe_search.clone())
-    .with_policy(policy_engine)
-    .with_xfr(zones.store.clone(), Vec::new())
-    .with_notify_kick(notify_kick)
-    .with_ledger(zones.ledger.clone())
-    .with_views(views)
-    .with_authority_wire_path(authority_wire_path);
+    let mut native_server =
+        native::NativeServer::new(filters.filter.clone(), features, cfg.blocked_response_ttl)
+            .with_ttl_sources(block_ttl, local_ttl)
+            .with_client_upstreams(client_upstreams)
+            .with_recorder(recorder)
+            .with_mac_cache(mac_cache)
+            .with_safe_search(filters.safe_search.clone())
+            .with_policy(policy_engine)
+            .with_xfr(zones.store.clone(), Vec::new())
+            .with_notify_kick(notify_kick)
+            .with_ledger(zones.ledger.clone())
+            .with_views(views);
     let authority = build_authority_settings(cfg, zones.signers.load_full());
     native_server.replace_authority(authority.map_err(|error| crate::anyhow!(error))?);
     {

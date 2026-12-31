@@ -13,7 +13,7 @@ use onetdns_core::poll::{Interest, Mailbox, Poller, Ready, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{Room, EXCHANGE_BYTES};
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::MutexExt;
+use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_forward::reactor::{Completion, ForwardReactor, Submit};
 use onetdns_forward::{ForwardError, Forwarder};
 use onetdns_proto::{Message, Writer};
@@ -22,7 +22,7 @@ use onetdns_recurse::{RecurseError, Resolved};
 
 use crate::native::backend::{Base, Recursion};
 use crate::native::observe::QueryLog;
-use crate::native::NativeFeatureSwap;
+use crate::native::NativeFeatures;
 use crate::resolver::chain::Renewal;
 
 /// No reactor counts this high, so none takes the event for its own.
@@ -429,7 +429,7 @@ impl<'p> LaneNet<'p> {
         submitted
     }
 
-    pub(super) fn keep_recursion(&self, features: &NativeFeatureSwap) {
+    pub(super) fn keep_recursion(&self, features: &SnapshotCell<NativeFeatures>) {
         let recursing = &mut self.state.borrow_mut().recursing;
         if recursing.iter().any(|running| running.asked == 0) {
             let features = features.load();

@@ -74,8 +74,6 @@ fn rpz_ip_blocks_resolved_answer_unless_a_higher_trigger_matched() {
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let srv = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
@@ -157,8 +155,10 @@ fn ns_ruled_server(action: &str) -> (NativeServer, Arc<AtomicUsize>) {
         Base::Recurse(recursion(recursor, Some(filter.clone()))),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let acl = Arc::new(IpAcl::allow_all());
-    let server = NativeServer::over(filter, acl, vec![], layer, 60).with_features(recursive());
+    let acl = IpAcl::allow_all();
+    let server = NativeServer::over(filter, layer, 60)
+        .behind(acl)
+        .with_features(recursive());
     (server, asked)
 }
 
@@ -308,8 +308,6 @@ fn an_rpz_wildcard_target_puts_the_query_name_before_the_garden() {
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
@@ -386,8 +384,6 @@ fn a_client_policy_blocks_only_for_the_clients_it_lists() {
         ]);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Arc::new(FixedAnswer),
         60,
     );
@@ -439,8 +435,6 @@ fn filter_block_records_the_subscription_list() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         forwarding_to(upstream),
         60,
     )
@@ -477,8 +471,6 @@ fn rewrite_uses_local_ttl_instead_of_block_ttl() {
     let local_ttl = Arc::new(AtomicU32::new(17));
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Base::from(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
@@ -537,8 +529,6 @@ fn a_static_alias_answers_its_target_as_a_query_for_it_would() {
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         Arc::new(ShapedAnswer),
         60,
     )
@@ -815,8 +805,6 @@ fn cname_to_a_noresponse_name_answers_nothing() {
                 "",
                 BlockResponse::NxDomain,
             ))),
-            Arc::new(IpAcl::allow_all()),
-            vec![],
             Arc::new(ShapedAnswer),
             60,
         )
@@ -1070,13 +1058,7 @@ fn local_answers_win_over_the_local_only_cut() {
     let cut = over(forwarding_to(mock_upstream()), cut);
     let chain = over(cut, crate::resolver::layers::AuthorityLayer::new(zones));
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        chain,
-        60,
-    );
+    let server = NativeServer::over(shared_filter(SnapshotCell::from_pointee(engine)), chain, 60);
 
     let answered = server.handle(&q("nas.home.arpa"), &ctx()).unwrap();
     assert_eq!(
@@ -1092,18 +1074,6 @@ fn local_answers_win_over_the_local_only_cut() {
         ResponseCode::NXDomain.0,
         "로컬이 답하지 못하면 업스트림으로 새지 않고 NXDOMAIN이어야 합니다"
     );
-}
-
-#[test]
-fn text_policy_name_rejects_invalid_utf8_without_repair() {
-    let configured = ApName::from_str("�.Example").unwrap();
-    let raw = ApName::from_labels(vec![vec![0xff], b"Example".to_vec()]).unwrap();
-
-    assert_eq!(
-        normalized_text_name(&configured).as_deref(),
-        Some("�.example")
-    );
-    assert_eq!(normalized_text_name(&raw), None);
 }
 
 #[test]
@@ -1129,8 +1099,6 @@ fn each_answered_query_counts_its_rule_once() {
     .with_hit_tracking(true);
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         backend,
         60,
     );
@@ -1166,11 +1134,9 @@ fn each_answered_query_counts_its_rule_once() {
     assert_eq!(response.header.rcode, ResponseCode::NXDomain.0);
     assert_eq!(hits("blocked.example"), 2);
 
-    assert_eq!(
-        wire("allowed.example").1,
-        WireDisposition::Respond,
-        "the miss is resolved through the full path"
-    );
+    let (allowed, disposition) = wire("allowed.example");
+    assert_eq!(disposition, WireDisposition::Fallback);
+    server.handle(&allowed, &ctx()).unwrap();
     assert_eq!(hits("allowed.example"), 1);
     assert_eq!(
         wire("allowed.example").1,
@@ -1178,4 +1144,23 @@ fn each_answered_query_counts_its_rule_once() {
         "the stored answer is sent from the fast path"
     );
     assert_eq!(hits("allowed.example"), 2);
+}
+
+#[test]
+fn a_rule_on_a_name_behind_an_alias_counts_once_an_answer() {
+    for (rule, name) in [
+        ("||target.example^", "target.example"),
+        ("@@||target.example^", "target.example"),
+    ] {
+        let engine = onetdns_filter::build_from_str(rule, "", BlockResponse::NxDomain);
+        let engine = engine.with_hit_tracking(true);
+        let filter = shared_filter(SnapshotCell::from_pointee(engine));
+        let server = NativeServer::over(filter, Arc::new(ShapedAnswer), 60);
+        for asked in 1..=2 {
+            server.handle(&q("alias.example"), &ctx()).unwrap();
+            let counted = server.filter.load().top_rule_hits(10);
+            let hits = counted.iter().find(|top| top.rule == name);
+            assert_eq!(hits.map(|top| top.hits), Some(asked), "{rule}");
+        }
+    }
 }

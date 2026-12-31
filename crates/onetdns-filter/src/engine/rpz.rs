@@ -151,7 +151,7 @@ impl<'e> FilterClient<'e, '_> {
     fn answer_rules_outranked(&self, name: &Name) -> bool {
         let engine = self.engine;
         self.policy().is_some_and(|policy| policy.disable_filtering)
-            || engine.rpz_client_ip_nets.longest(&self.source_ip).is_some()
+            || engine.rpz_client_ip_nets.contains(&self.source_ip)
             || engine.has_qname_trigger(name)
     }
 }
@@ -170,7 +170,7 @@ impl BlockEngine {
         ips: impl IntoIterator<Item = IpAddr>,
     ) -> impl Iterator<Item = &FilterVerdict> {
         ips.into_iter()
-            .filter_map(|ip| Some(&self.parts.rpz_ip[self.rpz_ip_nets.longest(&ip)?.1].verdict))
+            .filter_map(|ip| Some(&self.parts.rpz_ip[self.rpz_ip_nets.find(&ip)?].verdict))
     }
 
     pub fn rpz_ns_verdict<'n>(
@@ -224,34 +224,12 @@ impl BlockEngine {
     }
 }
 
-/// RPZ takes the first zone's rule, so one inside an earlier zone's network is left out.
+/// RPZ takes the first zone's rule, however narrow a later zone's network is.
 pub(super) fn net_index(rules: &[RpzIpRule]) -> NetIndex {
-    let first_zone = rules.first().map(|rule| rule.zone);
-    if rules.iter().all(|rule| Some(rule.zone) == first_zone) {
-        return NetIndex::new(rules.iter().map(|rule| &rule.net));
-    }
-    let mut first: HashMap<IpNet, u32> = HashMap::new();
-    for rule in rules {
-        let zone = first.entry(rule.net).or_insert(rule.zone);
-        *zone = (*zone).min(rule.zone);
-    }
-    let mut prefixes: Vec<u8> = rules.iter().map(|rule| rule.net.prefix_len()).collect();
-    prefixes.sort_unstable();
-    prefixes.dedup();
-    let covered = |rule: &RpzIpRule| {
-        prefixes
-            .iter()
-            .take_while(|&&prefix| prefix <= rule.net.prefix_len())
-            .filter_map(|&prefix| IpNet::new(rule.net.network(), prefix))
-            .any(|net| first.get(&net).is_some_and(|&zone| zone < rule.zone))
-    };
-    NetIndex::with_positions(
-        rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| !covered(rule))
-            .map(|(at, rule)| (&rule.net, at)),
-    )
+    let nets = rules.iter().map(|rule| &rule.net).zip(0..);
+    NetIndex::ranked(nets, |wider, narrower| {
+        rules[narrower].zone <= rules[wider].zone
+    })
 }
 
 /// First zone, then longest prefix, then smallest address.
@@ -262,8 +240,8 @@ fn address_trigger<'r>(
 ) -> Option<&'r RpzIpRule> {
     ips.into_iter()
         .filter_map(|ip| {
-            let (prefix, at) = nets.longest(&ip)?;
-            let rule = &rules[at];
+            let rule = &rules[nets.find(&ip)?];
+            let prefix = rule.net.prefix_len();
             let (prefix, address) = match ip {
                 IpAddr::V4(v4) => (prefix + 96, v4.to_ipv6_mapped()),
                 IpAddr::V6(v6) => (prefix, v6),

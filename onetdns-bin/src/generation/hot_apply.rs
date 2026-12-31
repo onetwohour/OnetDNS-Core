@@ -19,8 +19,7 @@ use crate::filters::runtime::FilterState;
 use crate::filters::{build_filter, validate_filter_config, BuiltFilter};
 use crate::native::config::{
     build_authority_settings, build_native_features, build_policy_engine, build_views,
-    evaluate_lane_gates, runtime_access_control, runtime_rate_limiters, telemetry_consumed,
-    DynamicAccessControl, DynamicRateLimiter, LaneFacts, NativeHotState,
+    telemetry_consumed, NativeHotState,
 };
 use crate::resolver::chain::Chain;
 use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
@@ -110,8 +109,6 @@ pub(crate) struct HotApplyDeps {
     pub(crate) console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
     pub(crate) control_proxy: Arc<SnapshotCell<onetdns_control::ProxyPolicy>>,
     pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
-    pub(crate) acl_state: Arc<DynamicAccessControl>,
-    pub(crate) rate_state: Arc<DynamicRateLimiter>,
     pub(crate) recorder: onetdns_control::Recorder,
     pub(crate) forward_slot: native::ForwardSlot,
     pub(crate) native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
@@ -736,12 +733,6 @@ impl HotApplyDeps {
         }
         self.swap_upstreams(next, groups, forward);
         let filter_deferred = self.swap_filter(next, groups, filter);
-        if groups.contains(&ApplyGroup::Acl) {
-            self.acl_state.replace(runtime_access_control(next));
-        }
-        if groups.contains(&ApplyGroup::RateLimit) {
-            self.rate_state.replace(runtime_rate_limiters(next));
-        }
         if let Some(targets) = notify_targets {
             self.zones.notify.replace_targets(targets);
             onetdns_core::info!(
@@ -906,33 +897,9 @@ impl HotApplyDeps {
             state.views.store(Arc::new(views));
         }
         let current = state.features.load();
-        let mut features = rebuilt.unwrap_or_else(|| (*current).clone());
         let rechained = chain.is_some();
-        features.chain = chain.map_or_else(|| current.chain.clone(), Arc::new);
-        features.lanes = evaluate_lane_gates(
-            next,
-            &LaneFacts {
-                views_present: state.views.present(),
-                policy_present: state.policy.present(),
-            },
-        );
-        let responses_changed = groups.iter().any(|group| {
-            matches!(
-                *group,
-                ApplyGroup::Chain
-                    | ApplyGroup::Forward
-                    | ApplyGroup::Native
-                    | ApplyGroup::Policy
-                    | ApplyGroup::Views
-                    | ApplyGroup::LocalTtl
-            )
-        });
-        features.wire_epoch = if responses_changed {
-            current.wire_epoch.wrapping_add(1)
-        } else {
-            current.wire_epoch
-        };
-        let lanes = features.lanes;
+        let features = current.reconfigured(next, groups, rebuilt, chain);
+        let lanes = features.wire.lanes;
         state.features.store(Arc::new(features));
         if let Some(listeners) = self.listeners.get().and_then(Weak::upgrade) {
             listeners.wake();
@@ -943,10 +910,11 @@ impl HotApplyDeps {
                 "Rebuilt and swapped the resolver chain; DNS kept answering"
             );
         }
-        if lanes != current.lanes {
+        if lanes != current.wire.lanes {
             onetdns_core::debug!(
                 event = "do53.lane_switch",
                 wire = lanes.wire,
+                cache = lanes.cache,
                 authority = lanes.authority,
                 "Reopened and closed fast paths for the changed configuration"
             );

@@ -1,9 +1,9 @@
-use onetdns_core::{BlockResponse, FilterEngine, FilterVerdict, MatchStage, RewriteTarget};
+use onetdns_core::{BlockResponse, FilterVerdict, MatchStage, RewriteTarget};
 use onetdns_proto::{RData, RecordType};
 
 use super::RpzQnames;
 use crate::engine::domain_set::DomainSet;
-use crate::engine::testing::{client, engine_with, name, rule_hits};
+use crate::engine::testing::{client, count, engine_with, name, rule_hits};
 use crate::engine::{BlockEngine, EngineParts, LocalZoneAction};
 use crate::parse_rpz_text;
 
@@ -68,7 +68,7 @@ exact.test CNAME *.
         assert_eq!(judged(&engine, asked), expected, "{asked}");
     }
     for asked in ["com.", "a.b.test.", "x.near.test."] {
-        engine.verdict(&name(asked), RecordType::A, &client());
+        count(&engine, asked, client());
     }
     assert_eq!(
         rule_hits(&engine),
@@ -286,11 +286,9 @@ kept.test CNAME .
         "rw.test.",
         "kept.test.",
     ] {
-        engine.verdict(&name(asked), RecordType::A, &client());
+        count(&engine, asked, client());
     }
-    engine
-        .client(client())
-        .verdict_uncounted(&name("a.test."), RecordType::A);
+    engine.explain(&name("a.test."), RecordType::A, &client());
     assert_eq!(
         rule_hits(&engine),
         vec![

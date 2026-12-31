@@ -28,7 +28,7 @@ impl onetdns_core::RateLimiter for Tokens {
 fn limited(srv: &mut NativeServer, left: u32) -> Arc<Tokens> {
     let left = AtomicU32::new(left);
     let tokens = Arc::new(Tokens { left });
-    srv.rate_limiters = vec![tokens.clone()];
+    srv.set_limiters(vec![tokens.clone()]);
     tokens
 }
 

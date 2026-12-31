@@ -1,5 +1,11 @@
 use super::*;
 
+fn source_of(table: &DomainTable, key: &str) -> Option<u32> {
+    let found = table.find(key)?;
+    assert_eq!((found.key, table.name(found.index)), (key, key));
+    Some(found.source)
+}
+
 #[test]
 fn arena_limit_refuses_instead_of_truncating_the_offset() {
     assert!(arena_fits(0, 10, 0));
@@ -16,8 +22,8 @@ fn insert_is_first_wins_and_lookup_returns_the_stored_key() {
     let mut table = DomainTable::default();
     assert!(table.insert_if_absent("ads.example", 1));
     assert!(!table.insert_if_absent("ads.example", 2));
-    assert_eq!(table.get_key_value("ads.example"), Some(("ads.example", 1)));
-    assert_eq!(table.get_key_value("other.example"), None);
+    assert_eq!(source_of(&table, "ads.example"), Some(1));
+    assert_eq!(source_of(&table, "other.example"), None);
     assert_eq!(table.len(), 1);
 }
 
@@ -37,11 +43,11 @@ fn remove_unlinks_without_disturbing_bucket_mates() {
     assert_eq!(table.iter().count(), expected);
     for index in 0..2000u32 {
         let key = format!("n{index}.example");
-        let found = table.get_key_value(&key);
+        let found = source_of(&table, &key);
         if index % 3 == 0 {
             assert_eq!(found, None, "{key}");
         } else {
-            assert_eq!(found, Some((key.as_str(), index)), "{key}");
+            assert_eq!(found, Some(index), "{key}");
         }
     }
 }
@@ -52,7 +58,7 @@ fn reinsert_after_remove_takes_a_fresh_slot() {
     table.insert_if_absent("a.example", 1);
     table.remove("a.example");
     assert!(table.insert_if_absent("a.example", 7));
-    assert_eq!(table.get_key_value("a.example"), Some(("a.example", 7)));
+    assert_eq!(source_of(&table, "a.example"), Some(7));
     assert_eq!(table.len(), 1);
 }
 
@@ -65,7 +71,7 @@ fn growth_preserves_every_entry() {
     assert_eq!(table.len(), 5000);
     for index in 0..5000u32 {
         let key = format!("x{index}.test");
-        assert_eq!(table.get_key_value(&key), Some((key.as_str(), index)));
+        assert_eq!(source_of(&table, &key), Some(index));
     }
 }
 

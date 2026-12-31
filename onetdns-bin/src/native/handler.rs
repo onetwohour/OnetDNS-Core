@@ -1,50 +1,21 @@
-use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use onetdns_control::{Action, Answers, EventDiag, QueryName, Rcode};
-use onetdns_core::{AclDecision, FilterVerdict, RateDecision, RateLimiter, Snapshot};
-use onetdns_filter::{BlockEngine, NameKey};
-use onetdns_proto::{
-    DnsClass, Labels, Message, ProtoError, RecordType as ApRt, ResponseCode, Writer,
-};
-use onetdns_runtime::{answer_limit, encode_for, observe, Handler, Now, RequestCtx, Transport};
+use onetdns_control::Action;
+use onetdns_core::{AclDecision, RateDecision, RateLimiter};
+use onetdns_proto::{DnsClass, Message, ProtoError, RecordType as ApRt, ResponseCode, Writer};
+use onetdns_runtime::{answer_limit, encode_for, observe, Handler, RequestCtx, Transport};
 
-use crate::cache::wire::{scan_query, ScannedQuery};
-use crate::cache::WireHit;
 use crate::native::authority::{write_signed, Transfer, TsigContext};
 use crate::native::net::{aside, LaneNet};
-use crate::native::observe::{
-    note_dropped, scanned_query_flags, tap, wire_rcode, wire_response_flags, wire_size, QueryLog,
-};
-use crate::native::query::{negotiate_edns, Kept, RuleMatch};
-use crate::native::response::{
-    block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
-};
-use crate::native::{
-    alone, Cx, NativeFeatureSwap, NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES,
-};
+use crate::native::observe::{note_dropped, tap, QueryLog};
+use crate::native::query::{negotiate_edns, Kept};
+use crate::native::response::{edns_error_resp, error_resp, finalize, postprocess, with_ede};
+use crate::native::wire::Conditions;
+use crate::native::{alone, Cx, NativeFeatures, NativeServer};
 
 impl Handler for NativeServer {
-    fn begin_round(&self) {
-        if let Some(recorder) = &self.recorder {
-            recorder.hold_log();
-        }
-    }
-
-    fn end_round(&self) {
-        if let Some(recorder) = &self.recorder {
-            recorder.release_log();
-        }
-    }
-
-    fn stream_idle_timeout(&self) -> Option<std::time::Duration> {
-        let timeout = self.features.load().tcp_keepalive_100ms?;
-        Some(std::time::Duration::from_millis(u64::from(timeout) * 100))
-    }
-
     fn transfer(
         &self,
         packet: &[u8],
@@ -57,18 +28,18 @@ impl Handler for NativeServer {
             return false;
         };
         let log = QueryLog::until_sent(self.events(), received);
-        let features = self.features.load();
+        let under = self.conditions();
         let mut send = |wire: &[u8]| {
             let sent = emit(wire);
             if sent {
                 log.sent(wire);
-                tap(&features, ctx, received, wire);
+                tap(&under.features, ctx, received, wire);
             } else {
                 log.cut();
             }
             sent
         };
-        match self.admit_transfer(&log, &features, &request, ctx) {
+        match self.admit_transfer(&log, &under, &request, ctx) {
             Some(Ok(transfer)) => transfer.send(&request, out, &mut send),
             Some(Err(reply)) => send(encode_for(ctx.transport, &request, &reply, out)),
             None => false,
@@ -95,38 +66,6 @@ pub(super) fn is_signed(request: &Message) -> bool {
         && onetdns_dnssec::tsig::contains_tsig(request)
 }
 
-pub(crate) struct WirePacket<'a> {
-    pub(crate) bytes: &'a [u8],
-    swap: &'a NativeFeatureSwap,
-    scanned: OnceCell<Option<ScannedQuery<'a>>>,
-    features: OnceCell<Snapshot<NativeFeatures>>,
-    missed: OnceCell<u64>,
-}
-
-impl<'a> WirePacket<'a> {
-    pub(crate) fn new(bytes: &'a [u8], swap: &'a NativeFeatureSwap) -> Self {
-        Self {
-            bytes,
-            swap,
-            scanned: OnceCell::new(),
-            features: OnceCell::new(),
-            missed: OnceCell::new(),
-        }
-    }
-
-    pub(crate) fn scanned(&self) -> Option<&ScannedQuery<'a>> {
-        self.scanned.get_or_init(|| scan_query(self.bytes)).as_ref()
-    }
-
-    pub(crate) fn features(&self) -> &Snapshot<NativeFeatures> {
-        self.features.get_or_init(|| self.swap.load())
-    }
-
-    pub(super) fn missed(&self) -> Option<u64> {
-        self.missed.get().copied()
-    }
-}
-
 pub(super) struct Reply<'r> {
     message: Message,
     kept: Option<Kept<'r>>,
@@ -137,16 +76,17 @@ impl NativeServer {
     pub(super) async fn answer<'r>(
         &'r self,
         cx: &Cx<'_, '_>,
-        features: &'r NativeFeatures,
+        under: &'r Conditions,
+        passed: bool,
         request: &'r Message,
         ctx: &RequestCtx<'_>,
     ) -> Option<Reply<'r>> {
         if request.header.response {
             return None;
         }
-        let (client, acl) = self.access(ctx, request)?;
-        let filter = self.filter.load();
-        let client = filter.client(client);
+        let features = &*under.features;
+        let (client, acl) = self.access(features, ctx, request)?;
+        let client = under.filter.client(client);
         let finish = |reply: Option<Message>, kept: Option<Kept<'r>>| {
             let mut message = reply?;
             let whole = postprocess(features, &mut message, request);
@@ -164,7 +104,10 @@ impl NativeServer {
             ControlFlow::Continue(scope) => scope,
             ControlFlow::Break(reply) => return finish(reply, None),
         };
-        match self.handle_inner(cx, &mut scope, ctx, features).await {
+        match self
+            .handle_inner(cx, &mut scope, ctx, features, passed)
+            .await
+        {
             ControlFlow::Continue((reply, kept)) => finish(Some(reply), kept),
             ControlFlow::Break(reply) => finish(reply, None),
         }
@@ -176,18 +119,18 @@ impl NativeServer {
         ctx: &RequestCtx,
     ) -> std::io::Result<Option<Message>> {
         let log = QueryLog::until_sent(self.events(), Instant::now());
-        let features = self.features.load();
+        let under = self.conditions();
         let reply = alone(&self.blocking, async |net| {
             let cx = Cx { net, log: &log };
             if is_signed(request) {
-                self.answer_signed(&cx, &features, request, ctx).await
+                self.answer_signed(&cx, &under, request, ctx).await
             } else {
-                self.answer(&cx, &features, request, ctx).await
+                self.answer(&cx, &under, false, request, ctx).await
             }
         })?;
         Ok(reply.and_then(|reply| {
             let mut out = Writer::new();
-            self.write_reply(request, ctx.transport, &reply, None, &mut out);
+            self.write_reply(request, ctx.transport, &reply, under.tag(), &mut out);
             log.sent(&out.buf);
             Message::parse(&out.buf).ok()
         }))
@@ -196,12 +139,12 @@ impl NativeServer {
     pub(super) async fn answer_signed<'r>(
         &'r self,
         cx: &Cx<'_, '_>,
-        features: &'r NativeFeatures,
+        under: &'r Conditions,
         request: &'r Message,
         ctx: &RequestCtx<'_>,
     ) -> Option<Reply<'r>> {
         // Ahead of TSIG errors, so a dropped client gets no response at all.
-        self.access(ctx, request)?;
+        self.access(&under.features, ctx, request)?;
         let signer = match self.check_tsig(request, ctx.raw, false) {
             Ok(tsig) => tsig.map(Box::new),
             Err(message) => {
@@ -212,7 +155,7 @@ impl NativeServer {
                 })
             }
         };
-        let mut reply = self.answer(cx, features, request, ctx).await?;
+        let mut reply = self.answer(cx, under, false, request, ctx).await?;
         reply.signer = signer;
         Some(reply)
     }
@@ -229,12 +172,13 @@ impl NativeServer {
         if !matches!(ctx.transport, Transport::Do53Udp | Transport::DnsCryptUdp) {
             observe::record_error(ctx.transport.name(), "dns_parse", Some(ctx.src), error);
         }
-        if packet.len() < 12 || !self.client_allowed(ctx) {
+        let features = self.features.load();
+        if packet.len() < 12 || !self.allowed(&features, ctx) {
             return;
         }
         let flags = u16::from_be_bytes([packet[2], packet[3]]);
         let opcode = (flags >> 11) & 0xF;
-        let recursion = self.features.load().recursion_available(opcode as u8);
+        let recursion = features.recursion_available(opcode as u8);
         out.push_bytes(&packet[..2]);
         // QR, with the query's opcode and RD.
         out.push_u16(0x8000 | flags & 0x7900 | u16::from(recursion) << 7 | ResponseCode::FormErr.0);
@@ -252,7 +196,7 @@ impl NativeServer {
         request: &Message,
         transport: onetdns_runtime::Transport,
         reply: &Reply<'_>,
-        missed: Option<u64>,
+        tag: u64,
         out: &'o mut Writer,
     ) -> &'o [u8] {
         if let Some(signer) = &reply.signer {
@@ -260,7 +204,7 @@ impl NativeServer {
         }
         if let Some((cache, ticket)) = reply.kept {
             let room = answer_limit(transport, request.udp_size(), out);
-            if cache.write_kept(ticket, &reply.message, room, missed, out) {
+            if cache.write_kept(ticket, &reply.message, room, tag, out) {
                 return &out.buf;
             }
         }
@@ -269,8 +213,12 @@ impl NativeServer {
 
     /// Whatever answers outside the pipeline must ask this, or it is an open amplifier.
     pub fn client_allowed(&self, ctx: &RequestCtx) -> bool {
+        self.allowed(&self.features.load(), ctx)
+    }
+
+    fn allowed(&self, features: &NativeFeatures, ctx: &RequestCtx) -> bool {
         let client = self.identify(ctx, None);
-        match self.acl.check(&client) {
+        match features.admission.acl.check(&client) {
             AclDecision::Allow => {}
             AclDecision::Deny => return false,
             AclDecision::Drop(reason) => {
@@ -278,202 +226,24 @@ impl NativeServer {
                 return false;
             }
         }
-        self.rate_limiters.check(&client) == RateDecision::Permit
-    }
-
-    pub(crate) fn wire_local(
-        &self,
-        packet: &WirePacket,
-        ctx: &RequestCtx,
-        out: &mut Writer,
-        now: Now,
-    ) -> bool {
-        if self.authority_wire_dispatch(packet, ctx, out, now.instant) {
-            return true;
-        }
-        if !self.features.lanes_hint().wire {
-            return false;
-        }
-        let f = packet.features();
-        if !f.lanes.wire {
-            return false;
-        }
-        let Some(cache) = f.chain.cache() else {
-            return false;
-        };
-
-        if self.safe_search.load(Ordering::Relaxed) {
-            return false;
-        }
-        if f.harden_large_queries && packet.bytes.len() > MAX_LARGE_QUERY_BYTES {
-            return false;
-        }
-        let Some(scanned) = packet.scanned() else {
-            return false;
-        };
-        if f.chain_only(scanned.qname, scanned.qtype) {
-            return false;
-        }
-
-        let filter = self.filter.load();
-        let filter_tag = f.wire_tag(filter.as_arc());
-        let key = cache.hashed(scanned.key());
-        if let Some(hit) = cache.wire_get(key, filter_tag, now.uptime) {
-            return self.answer_wire_hit(f, &filter, (scanned, hit), ctx, out, now.instant);
-        }
-        if !filter.is_trivially_allow() {
-            if let ControlFlow::Break(sent) =
-                self.answer_wire_block(f, &filter, scanned, ctx, out, now.instant)
-            {
-                return sent;
-            }
-        }
-        let _ = packet.missed.set(filter_tag);
-        false
-    }
-
-    fn answer_wire_hit(
-        &self,
-        f: &NativeFeatures,
-        filter: &BlockEngine,
-        (scanned, hit): (&ScannedQuery, WireHit<'_>),
-        ctx: &RequestCtx,
-        out: &mut Writer,
-        now: Instant,
-    ) -> bool {
-        // The structured path truncates; decided first, no limiter is charged.
-        let udp_size = scanned.edns.map(|edns| edns.udp_payload);
-        if hit.wire_len(scanned.edns.as_ref()) > answer_limit(ctx.transport, udp_size, out) {
-            return false;
-        }
-        let client = self.identify(ctx, None);
-        if self.acl.check(&client) != AclDecision::Allow {
-            return false;
-        }
-        let client = filter.client(client);
-        let qtype = ApRt(scanned.qtype);
-        let qname = if filter.is_trivially_allow() {
-            None
-        } else {
-            let Some(name) = Labels::from_uncompressed_wire(scanned.qname) else {
-                return false;
-            };
-            if client.safe_search().unwrap_or(false)
-                || !matches!(client.verdict_uncounted(name, qtype), FilterVerdict::Allow)
-            {
-                return false;
-            }
-            Some(name)
-        };
-        if self.rate_limiters.check(&client) == RateDecision::Throttle {
-            return false;
-        }
-        hit.write(scanned, f.recursion_available(0), f.edns_buffer.0, out);
-        if let Some(name) = qname {
-            Self::count_fast_answer(&client, name, qtype);
-        }
-        let log = QueryLog::new(self.events(), now);
-        if log.is_on() {
-            log.cache_lookup(true);
-            log.rec_diag(
-                &client,
-                Action::Resolved,
-                QueryName::Wire(scanned.qname),
-                Some(qtype),
-                "",
-                EventDiag {
-                    rcode: wire_rcode(&out.buf),
-                    answers: Answers::Wire(&out.buf),
-                    flags: scanned_query_flags(scanned)
-                        | wire_response_flags(&out.buf)
-                        | onetdns_control::flag::CACHE_HIT,
-                    response_size: wire_size(&out.buf),
-                    ..Default::default()
-                },
-            );
-        }
-        true
-    }
-
-    fn answer_wire_block(
-        &self,
-        f: &NativeFeatures,
-        filter: &BlockEngine,
-        scanned: &ScannedQuery,
-        ctx: &RequestCtx,
-        out: &mut Writer,
-        now: Instant,
-    ) -> ControlFlow<bool> {
-        // Every client gets a wire hit, so no answer that differs by client may be stored.
-        if filter.has_client_specific_rules() {
-            return ControlFlow::Break(false);
-        }
-        let client = filter.client(self.identify(ctx, None));
-        if client.safe_search().unwrap_or(false) {
-            return ControlFlow::Break(false);
-        }
-        let Some(qname) = Labels::from_uncompressed_wire(scanned.qname) else {
-            return ControlFlow::Break(false);
-        };
-        let qtype = ApRt(scanned.qtype);
-        let mut key = NameKey::default();
-        let explained = client.verdict_with_rule_uncounted(qname, qtype, &mut key);
-        let block = match explained.verdict {
-            FilterVerdict::Allow => return ControlFlow::Continue(()),
-            FilterVerdict::Block(block) => block,
-            _ => return ControlFlow::Break(false),
-        };
-        if self.acl.check(&client) != AclDecision::Allow {
-            return ControlFlow::Break(false);
-        }
-        write_block_wire(
-            scanned,
-            scanned.rd,
-            f.recursion_available(0),
-            &block,
-            self.block_ttl.load(Ordering::Acquire),
-            f.edns_buffer,
-            out,
-        );
-        // As for a hit: the structured path truncates it, and no limiter is charged yet.
-        if out.buf.len() > out.limit()
-            || self.rate_limiters.check(&client) == RateDecision::Throttle
-        {
-            out.clear();
-            return ControlFlow::Break(false);
-        }
-        Self::count_fast_answer(&client, qname, qtype);
-        let log = QueryLog::until_sent(self.events(), now);
-        if log.is_on() {
-            let rule = explained.matched.as_deref();
-            log.rec_rule(
-                &client,
-                Action::Blocked,
-                QueryName::Wire(scanned.qname),
-                Some(qtype),
-                Rcode::Code(block_rcode(&block, qtype).0),
-                RuleMatch::filter(explained.stage, rule, explained.source),
-            );
-            log.sent(&out.buf);
-        }
-        ControlFlow::Break(true)
+        features.admission.limiters.check(&client) == RateDecision::Permit
     }
 
     fn admit_transfer(
         &self,
         log: &QueryLog,
-        features: &NativeFeatures,
+        under: &Conditions,
         request: &Message,
         ctx: &RequestCtx,
     ) -> Option<Result<Transfer, Message>> {
+        let features = &under.features;
         let client = self.identify(ctx, Some(request));
-        let acl = self.acl.check(&client);
+        let acl = features.admission.acl.check(&client);
         if let AclDecision::Drop(reason) = acl {
             note_dropped(client.source_ip, reason);
             return None;
         }
-        let filter = self.filter.load();
-        let client = filter.client(client);
+        let client = under.filter.client(client);
         let refuse = |mut response: Message| {
             response.header.recursion_available =
                 features.recursion_available(request.header.opcode);
@@ -502,7 +272,7 @@ impl NativeServer {
             );
             return refuse(finalize(error_resp(request, ResponseCode::Refused), edns));
         }
-        if self.rate_limiters.check(&client) == RateDecision::Throttle {
+        if features.admission.limiters.check(&client) == RateDecision::Throttle {
             log.rec_rc(
                 &client,
                 Action::Throttled,

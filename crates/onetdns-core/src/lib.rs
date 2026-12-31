@@ -71,8 +71,8 @@ pub use ipnet::{is_globally_routable, IpNet, NetIndex};
 pub use key_counts::KeyCounts;
 pub use origin::{dashboard_path_overlap, HttpsOrigin, DASHBOARD_PATHS};
 pub use policy::{
-    AccessControl, AclDecision, BlockResponse, CnameTarget, DropReason, FilterEngine,
-    FilterExplanation, FilterVerdict, MatchStage, RateDecision, RateLimiter, RewriteTarget,
+    AclDecision, BlockResponse, CnameTarget, DropReason, FilterExplanation, FilterVerdict,
+    MatchStage, RateDecision, RateLimiter, RewriteTarget,
 };
 pub use readers::{Readers, Reading};
 pub use rng::{

@@ -59,15 +59,12 @@ impl Work for Spare {
             close: true,
         };
         let (handler, received) = (&self.handler, transfer.received);
-        handler.begin_round();
         let sent = catch_request(|| {
             writer.clear();
             let emit = &mut |wire: &[u8]| reply.send(wire);
             handler.transfer(&transfer.packet, &ctx, received, writer, emit)
         });
         reply.close = sent != Ok(true) || reply.last.is_empty();
-        drop(reply);
-        handler.end_round();
     }
 }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::poll::{readable, Poller};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{test_alloc, udp, upstream, BlockResponse, MutexExt, SnapshotCell};
-use onetdns_filter::{build_from_str, SharedFilter};
+use onetdns_filter::build_from_str;
 use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, Name, RecordType, Writer};
 use onetdns_quic::params::TransportParams;
@@ -38,13 +38,14 @@ pub(super) fn counting() -> MutexGuard<'static, ()> {
 
 pub(super) fn handler_with(acl: IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
     let engine = build_from_str("||blocked.test^\n", "", BlockResponse::NxDomain);
-    Arc::new(NativeServer::over(
-        Arc::new(SharedFilter::from_pointee(engine)),
-        Arc::new(acl),
-        vec![],
-        Base::from(Forwarder::new(vec![upstream], Duration::from_secs(2))),
-        60,
-    ))
+    Arc::new(
+        NativeServer::over(
+            Arc::new(SnapshotCell::from_pointee(engine)),
+            Base::from(Forwarder::new(vec![upstream], Duration::from_secs(2))),
+            60,
+        )
+        .behind(acl),
+    )
 }
 
 pub(super) fn handler() -> Arc<NativeServer> {
@@ -124,12 +125,28 @@ struct Weighed {
 }
 
 impl Handler for Weighed {
-    fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
-        self.lane.lane(poller)
+    fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(WeighedLane(TakingLane(&self.lane), &self.held))
+    }
+}
+
+struct WeighedLane<'a>(TakingLane<'a>, &'a AtomicIsize);
+
+impl Lane for WeighedLane<'_> {
+    fn end_round(&mut self) {
+        self.1.store(test_alloc::held(), Ordering::Relaxed);
     }
 
-    fn end_round(&self) {
-        self.held.store(test_alloc::held(), Ordering::Relaxed);
+    fn submit(
+        &mut self,
+        packet: &[u8],
+        ctx: &RequestCtx<'_>,
+        tag: Tag,
+        received: Instant,
+        now: Now,
+        out: &mut Writer,
+    ) -> LaneDisposition {
+        self.0.submit(packet, ctx, tag, received, now, out)
     }
 }
 

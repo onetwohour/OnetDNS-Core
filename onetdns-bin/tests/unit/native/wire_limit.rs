@@ -6,11 +6,10 @@ fn counted_server(block_list: &str, limiter: &Arc<CountingLimiter>) -> NativeSer
     let backend = fixed_answer_cache();
     NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![limiter.clone()],
         backend,
         60,
     )
+    .limited_by(vec![limiter.clone()])
 }
 
 fn local_within(
@@ -21,7 +20,7 @@ fn local_within(
 ) -> (WireDisposition, onetdns_proto::Writer, usize) {
     limiter.0.store(0, Ordering::Relaxed);
     let mut out = onetdns_proto::Writer::with_limit(limit);
-    let disposition = server.handle_wire_local(query, &ctx(), &mut out, Now::read());
+    let disposition = server.handle_wire(query, &ctx(), &mut out, Now::read());
     (disposition, out, limiter.0.load(Ordering::Relaxed))
 }
 
@@ -33,10 +32,7 @@ fn a_wire_hit_over_the_writer_limit_goes_the_structured_way() {
         .try_encode()
         .unwrap();
     let mut stored = onetdns_proto::Writer::with_limit(1232);
-    assert_eq!(
-        server.handle_wire(&query, &ctx(), &mut stored, Now::read()),
-        WireDisposition::Respond
-    );
+    server.answer_packet(&query, &ctx(), &mut stored, Now::read());
     let full = stored.buf.len();
 
     let (disposition, _, charged) = local_within(&server, &limiter, &query, full - 1);

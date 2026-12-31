@@ -6,6 +6,13 @@ use onetdns_filter::BlockEngine;
 use crate::filters::build_filter;
 use crate::filters::sources::SourceStore;
 
+const CLIENT: onetdns_core::ClientInfo<'static> = onetdns_core::ClientInfo {
+    source_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    client_id: None,
+    transport: onetdns_core::Transport::Do53Udp,
+    authenticated: false,
+};
+
 #[test]
 fn compiled_filter_cache_streams_atomically_and_loads() {
     let scratch = ScratchDir::new();
@@ -17,8 +24,14 @@ fn compiled_filter_cache_streams_atomically_and_loads() {
 
     save_compiled_filter_cache(&path, &mut parts, fingerprint);
     let restored = load_compiled_filter_cache(&path, fingerprint).unwrap();
-    assert!(restored.block.matches("child.blocked.example"));
-    assert!(!restored.block.matches("allowed.example"));
+    let restored = BlockEngine::new(restored, onetdns_core::BlockResponse::NxDomain);
+    let blocked = |name| {
+        let name = onetdns_proto::Name::from_str(name).unwrap();
+        let verdict = restored.verdict(&name, onetdns_proto::RecordType::A, &CLIENT);
+        matches!(verdict, onetdns_core::FilterVerdict::Block(_))
+    };
+    assert!(blocked("child.blocked.example"));
+    assert!(!blocked("allowed.example"));
     assert!(load_compiled_filter_cache(&path, [0xa5; 32]).is_none());
 }
 
@@ -46,18 +59,12 @@ fn parsed_lists_are_repaired_and_pruned() {
         entries.sort();
         entries
     };
-    let client = onetdns_core::ClientInfo {
-        source_ip: "127.0.0.1".parse().unwrap(),
-        client_id: None,
-        transport: onetdns_core::Transport::Do53Udp,
-        authenticated: false,
-    };
     let source_of = |engine: &BlockEngine, name: &str| {
-        onetdns_core::FilterEngine::explain(
+        onetdns_filter::BlockEngine::explain(
             engine,
             &onetdns_proto::Name::from_str(name).unwrap(),
             onetdns_proto::RecordType::A,
-            &client,
+            &CLIENT,
         )
         .source
         .map(str::to_string)

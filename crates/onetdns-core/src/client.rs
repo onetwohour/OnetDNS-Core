@@ -243,7 +243,7 @@ impl ClientIndex {
         ids.sort_unstable();
         ids.dedup_by(|later, kept| later.0 == kept.0);
         Self {
-            nets: NetIndex::with_positions(nets),
+            nets: NetIndex::ranked(nets, |wider, narrower| narrower < wider),
             ids: ids.into_boxed_slice(),
         }
     }
@@ -261,7 +261,7 @@ impl ClientIndex {
                 .ok()?;
             Some((self.ids[at].1, id.source()))
         });
-        let by_address = self.nets.first(&client.source_ip);
+        let by_address = self.nets.find(&client.source_ip);
         let by_address = by_address.map(|at| (at, ClientSource::Address));
         by_id
             .into_iter()

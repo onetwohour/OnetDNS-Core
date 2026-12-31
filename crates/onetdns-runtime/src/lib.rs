@@ -137,6 +137,16 @@ pub enum LaneDisposition {
 
 /// Its sockets' tags leave `onetdns_core::poll::WAITER` clear.
 pub trait Lane {
+    /// Work the responses do not need waits until `end_round`.
+    fn begin_round(&mut self) {}
+
+    fn end_round(&mut self) {}
+
+    /// RFC 7828: the timeout advertised is the one the connection keeps.
+    fn stream_idle_timeout(&mut self) -> Option<Duration> {
+        None
+    }
+
     fn submit(
         &mut self,
         _packet: &[u8],
@@ -189,16 +199,6 @@ pub trait Handler: Send + Sync + 'static {
         _emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> bool {
         false
-    }
-
-    /// Work the responses do not need waits until `end_round`.
-    fn begin_round(&self) {}
-
-    fn end_round(&self) {}
-
-    /// RFC 7828: the timeout advertised is the one the connection keeps.
-    fn stream_idle_timeout(&self) -> Option<Duration> {
-        None
     }
 }
 

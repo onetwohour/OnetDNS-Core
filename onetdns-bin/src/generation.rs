@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use onetdns_config::{AclUnlisted, Config};
 use onetdns_core::signal::{self, Signal};
-use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
+use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_edge::{dhcp, dhcp6};
 
 use crate::cluster::{raft_restart, RaftProcessCleanup};
@@ -25,10 +25,7 @@ use crate::config::{
 use crate::control_api::{issue_setup_code, JobRegistry};
 use crate::edge::{lease_sync_restart, start_edge_services};
 use crate::error::{BoxResult, Context};
-use crate::native::config::{
-    build_policy_engine, runtime_access_control, runtime_rate_limiters, telemetry_consumed,
-    DynamicAccessControl, DynamicRateLimiter, NativeHotState,
-};
+use crate::native::config::{build_policy_engine, telemetry_consumed, NativeHotState};
 use crate::os::shutdown::install_shutdown_handler;
 use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
 use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path};
@@ -409,8 +406,7 @@ struct Parts {
     filters: filters::runtime::FilterState,
     vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     mac_cache: Arc<mac::MacCache>,
-    acl_state: Arc<DynamicAccessControl>,
-    rate_state: Arc<DynamicRateLimiter>,
+    admission: native::Admission,
     zones: ZoneState,
     notify_kick: Arc<native::NotifyKick>,
     policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
@@ -473,9 +469,8 @@ impl Generation {
         )?;
         let vendor_db = self.start_edge(shared, &blocklist_resolver)?;
         install_upstream_tls_policy(&self.cfg, slot_host_resolver(&revocation_resolver_slot));
-        let acl_state = Arc::new(DynamicAccessControl::new(runtime_access_control(&self.cfg)));
-        let rate_state = Arc::new(DynamicRateLimiter::new(runtime_rate_limiters(&self.cfg)));
-        log_generation_settings(&self.cfg, &rate_state);
+        let admission = native::Admission::new(&self.cfg);
+        log_generation_settings(&self.cfg, admission.limiters.len());
         let (zones, notify_kick) = self.start_zones(&filters, &blocklist_resolver)?;
         let policy_engine = Arc::new(native::GatedSwap::new(Arc::new(
             build_policy_engine(&self.cfg).map_err(std::io::Error::other)?,
@@ -499,8 +494,7 @@ impl Generation {
             filters,
             vendor_db,
             mac_cache: shared.mac_cache.clone(),
-            acl_state,
-            rate_state,
+            admission,
             zones,
             notify_kick,
             policy_engine,
@@ -692,8 +686,6 @@ impl Generation {
             console_auth: self.slots.console_auth.clone(),
             control_proxy,
             runtime_cfg: self.runtime_cfg.clone(),
-            acl_state: parts.acl_state.clone(),
-            rate_state: parts.rate_state.clone(),
             recorder: parts.recorder.clone(),
             forward_slot: self.slots.forward.clone(),
             native_hot_state: self.slots.native_hot_state.clone(),
@@ -773,8 +765,6 @@ impl Generation {
     }
 
     fn start_native(&self, parts: &Parts) -> BoxResult<Arc<native::NativeServer>> {
-        let acl: Arc<dyn AccessControl> = parts.acl_state.clone();
-        let rate_limiters: Vec<Arc<dyn RateLimiter>> = vec![parts.rate_state.clone()];
         let (native_handler, native_state) = build_native_server(NativeDeps {
             cfg: &self.cfg,
             chain_restart: &self.restarts.chain,
@@ -785,8 +775,7 @@ impl Generation {
             cache_slot: self.slots.cache.clone(),
             recursor_jobs: self.jobs.recursor.clone(),
             recorder: Some(parts.recorder.clone()),
-            acl,
-            rate_limiters,
+            admission: parts.admission.clone(),
             mac_cache: parts.mac_cache.clone(),
             policy_engine: parts.policy_engine.clone(),
             notify_kick: parts.notify_kick.clone(),
@@ -1070,7 +1059,7 @@ pub(crate) fn unlisted_client_policy(cfg: &Config) -> &'static str {
     }
 }
 
-fn log_generation_settings(cfg: &Config, rate_state: &DynamicRateLimiter) {
+fn log_generation_settings(cfg: &Config, rate_layers: usize) {
     if cfg.dns64_prefix.is_some() {
         onetdns_core::info!(event = "dns64.enabled", prefix = ?cfg.dns64_prefix, "Synthesizing AAAA from A for IPv6-only networks");
     }
@@ -1091,7 +1080,7 @@ fn log_generation_settings(cfg: &Config, rate_state: &DynamicRateLimiter) {
         acl_deny = cfg.acl_deny.len(),
         acl_drop = cfg.acl_drop.len(),
         acl_unlisted = unlisted_client_policy(cfg),
-        rate_layers = rate_state.layer_count(),
+        rate_layers,
         cookies = ?cfg.cookies,
         mtls = cfg.tls_authenticated(),
         "Applied access control and rate limits"

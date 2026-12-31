@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 
 use super::domain_set::{DomainSet, NO_SOURCE};
 use super::pattern::RegexRule;
@@ -107,7 +108,7 @@ impl BlockEngine {
         ];
         for (kind, sets) in lists {
             for (rule, count) in sets.into_iter().flat_map(DomainSet::hit_entries) {
-                add(None, kind, Cow::Borrowed(rule), count);
+                add(None, kind, rule, count);
             }
         }
         for (name, rewrite) in p.rewrites.entries() {
@@ -115,7 +116,7 @@ impl BlockEngine {
                 None,
                 RuleKind::Rewrite,
                 Cow::Borrowed(name),
-                rewrite.hits.get(),
+                rewrite.hits.load(Ordering::Relaxed),
             );
         }
         for (kind, rule, count) in self.regex_rules() {
@@ -124,14 +125,14 @@ impl BlockEngine {
             }
         }
         for (rule, count) in p.rpz_qnames.hit_entries() {
-            add(None, RuleKind::Rpz, Cow::Borrowed(rule), count);
+            add(None, RuleKind::Rpz, rule, count);
         }
         for (rule, count) in p.local_zones.hit_entries() {
             add(None, RuleKind::LocalZone, Cow::Borrowed(rule), count);
         }
         for (client, kind, set) in self.clients.rule_sets() {
             for (rule, count) in set.hit_entries() {
-                add(Some(client), kind, Cow::Borrowed(rule), count);
+                add(Some(client), kind, rule, count);
             }
         }
 
@@ -173,7 +174,7 @@ impl BlockEngine {
             count(NO_SOURCE, hits);
         }
         for (_, rewrite) in p.rewrites.entries() {
-            count(rewrite.source, rewrite.hits.get());
+            count(rewrite.source, rewrite.hits.load(Ordering::Relaxed));
         }
         for (_, rule, hits) in self.regex_rules() {
             count(rule.source, hits);

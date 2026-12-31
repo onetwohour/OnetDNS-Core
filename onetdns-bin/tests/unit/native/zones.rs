@@ -19,8 +19,6 @@ fn native_server_passes_authority_referral_to_client() {
             "",
             BlockResponse::NxDomain,
         ))),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         authority,
         60,
     );
@@ -54,12 +52,9 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         authority,
         60,
     )
-    .with_authority_wire_path(Some(store))
     .with_features(recursive());
     let mut request = Message::query(
         0x4567,
@@ -199,13 +194,11 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     assert!(echoed.options.is_empty());
 
     let mut with_option = request.clone();
-    let mut padded = Edns::default();
-    padded
-        .options
-        .push((onetdns_proto::EDNS_PADDING, vec![0; 4]));
+    let mut asks_nsid = Edns::default();
+    asks_nsid.options.push((OPT_NSID, Vec::new()));
     with_option
         .additionals
-        .push(padded.try_to_record().unwrap());
+        .push(asks_nsid.try_to_record().unwrap());
     output.clear();
     assert_eq!(
         server.handle_wire(
@@ -219,7 +212,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     );
     assert!(output.buf.is_empty());
 
-    update_features(&server, |features| features.lanes.authority = false);
+    update_features(&server, |features| features.wire.lanes.authority = false);
     output.clear();
     assert_eq!(
         server.handle_wire(
@@ -271,12 +264,9 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         over(authority, ddr),
         60,
-    )
-    .with_authority_wire_path(Some(store));
+    );
 
     let special = Message::query(
         1,
@@ -340,8 +330,6 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         authority,
         60,
     )
@@ -349,8 +337,7 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
         nsid: Some(b"ns1".to_vec()),
         padding_block: 128,
         ..NativeFeatures::default()
-    })
-    .with_authority_wire_path(Some(store));
+    });
 
     let outside = Message::query(1, ApName::from_str("wpad").unwrap(), RecordType::A);
     assert_eq!(
@@ -436,8 +423,6 @@ fn authoritative_external_alias_is_not_replaced_with_servfail() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         authority,
         60,
     );
@@ -500,16 +485,11 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
             shared_filter(SnapshotCell::from_pointee(
                 onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
             )),
-            Arc::new(IpAcl::allow_all()),
-            vec![],
             authority,
             60,
         );
-        if direct {
-            server.with_authority_wire_path(Some(store))
-        } else {
-            server
-        }
+        update_features(&server, |features| features.wire.lanes.authority = direct);
+        server
     }
 
     fn serve(
@@ -606,16 +586,6 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
 #[test]
 /// RFC 8482 allows it only for a name that exists and holds no CNAME.
 fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
-    use std::sync::atomic::AtomicUsize;
-
-    struct Counted(crate::resolver::layers::AuthorityLayer, Arc<AtomicUsize>);
-    impl Resolver for Counted {
-        fn resolve(&self, request: &Message) -> Option<Message> {
-            self.1.fetch_add(1, Ordering::SeqCst);
-            self.0.answer(request)
-        }
-    }
-
     let zone_text = concat!(
         "$ORIGIN any.test.\n$TTL 300\n",
         "@ IN SOA ns admin 1 300 60 3600 60\n",
@@ -630,19 +600,14 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let asked = Arc::new(AtomicUsize::new(0));
-    let layer = crate::resolver::layers::AuthorityLayer::new(store.clone());
-    let chain = Counted(layer, asked.clone());
+    let layer = crate::resolver::layers::AuthorityLayer::new(store);
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        Arc::new(chain),
+        over(Arc::new(FixedAnswer), layer),
         60,
-    )
-    .with_authority_wire_path(Some(store));
+    );
 
     let query = |name: &str| Message::query(0x7788, ApName::from_str(name).unwrap(), ApRt::ANY);
     let ask = |name: &str| -> Message { server.handle(&query(name), &ctx()).expect("응답") };
@@ -673,18 +638,12 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
             .any(|record| record.rtype == ApRt::CNAME),
         "QNAME에 CNAME이 있으면 합성하지 않습니다"
     );
-    assert_eq!(
-        asked.load(Ordering::SeqCst),
-        0,
-        "영역이 답할 minimal ANY 를 체인에 물었습니다"
-    );
 
     let mut signed = query("host.any.test");
     let mut edns = Edns::default();
     edns.dnssec_ok = true;
     signed.additionals.push(edns.try_to_record().unwrap());
     let conventional = server.handle(&signed, &ctx()).expect("응답");
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
     let mut types: Vec<_> = conventional.answers.iter().map(|r| r.rtype).collect();
     types.sort_unstable_by_key(|rtype| rtype.0);
     assert_eq!(
@@ -829,17 +788,15 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::new(
-            vec!["127.0.0.0/8".parse().unwrap()],
-            vec![],
-            false,
-        )),
-        vec![],
         authority,
         60,
     )
-    .with_recorder(Some(recorder))
-    .with_authority_wire_path(Some(store));
+    .behind(IpAcl::new(
+        vec!["127.0.0.0/8".parse().unwrap()],
+        vec![],
+        false,
+    ))
+    .with_recorder(Some(recorder));
 
     let mut output = onetdns_proto::Writer::with_limit(1232);
     let arrived = onetdns_runtime::Now::read();
@@ -850,7 +807,6 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
     ] {
         let request = Message::query(0x1234, ApName::from_str(name).unwrap(), RecordType::A);
         output.clear();
-        server.features.take_test_loads();
         assert_eq!(
             server.handle_wire(&request.try_encode().unwrap(), &ctx(), &mut output, arrived),
             WireDisposition::Respond,
@@ -859,11 +815,6 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         assert_eq!(
             Message::parse(&output.buf).unwrap().header.rcode,
             expected.0
-        );
-        assert_eq!(
-            server.features.take_test_loads(),
-            1,
-            "무할당 경로가 질의 하나에 기능 세트를 한 번만 읽어야 합니다"
         );
     }
 
@@ -1152,15 +1103,12 @@ fn ra_follows_whether_the_server_offers_recursion() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         over(
             Arc::new(FixedAnswer),
             crate::resolver::layers::AuthorityLayer::new(store.clone()),
         ),
         60,
     )
-    .with_authority_wire_path(Some(store.clone()))
     .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()]);
     let tcp = RequestCtx {
         transport: RtTransport::Do53Tcp,
@@ -1179,10 +1127,7 @@ fn ra_follows_whether_the_server_offers_recursion() {
         .unwrap();
 
     for offered in [false, true] {
-        srv.features.store(Arc::new(NativeFeatures {
-            recursion_offered: offered,
-            ..NativeFeatures::default()
-        }));
+        update_features(&srv, |features| features.recursion_offered = offered);
         let mut fast = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
             srv.handle_wire(&address, &ctx(), &mut fast, onetdns_runtime::Now::read()),

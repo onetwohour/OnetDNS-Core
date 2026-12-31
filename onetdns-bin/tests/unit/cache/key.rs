@@ -239,10 +239,10 @@ fn the_wire_scanner_accepts_the_plain_queries_and_reads_them_as_the_parser_does(
         let question = &request.questions[0];
         assert_eq!(scanned.key(), key.as_slice(), "{packet:02x?}");
         assert_eq!(scanned.id, request.header.id.to_be_bytes());
-        assert_eq!(scanned.qname, question.name.as_uncompressed_wire());
+        assert_eq!(scanned.qname(), question.name.as_uncompressed_wire());
         assert_eq!(
             scanned.canonical_qname(),
-            scanned.qname.to_ascii_lowercase()
+            scanned.qname().to_ascii_lowercase()
         );
         assert_eq!(scanned.qtype, question.qtype.0);
         assert_eq!(scanned.rd, request.header.recursion_desired);

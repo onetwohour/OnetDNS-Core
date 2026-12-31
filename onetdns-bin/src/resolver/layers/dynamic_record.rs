@@ -456,11 +456,19 @@ fn dyn_value(
 }
 
 impl DynamicRecordLayer {
+    fn record(&self, key: &[u8], qtype: RecordType) -> Option<&DynRec> {
+        let records = self.records.get(key)?;
+        records.iter().find(|record| record.qtype == qtype)
+    }
+
+    pub(crate) fn takes(&self, key: &[u8], qtype: RecordType) -> bool {
+        self.record(key, qtype).is_some()
+    }
+
     pub(crate) fn answer(&self, req: &Message) -> Option<ResolveOutcome> {
         let q = req.questions.first()?;
         let mut key = [0u8; 255];
-        let records = self.records.get(q.name.canonical_key_into(&mut key)?)?;
-        let rec = records.iter().find(|record| record.qtype == q.qtype)?;
+        let rec = self.record(q.name.canonical_key_into(&mut key)?, q.qtype)?;
         Some(match rec.answer(&q.name) {
             Some(records) => ResolveOutcome::Response(answer_message(
                 req.header.id,

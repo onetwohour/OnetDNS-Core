@@ -162,10 +162,9 @@ impl<'a> Loop<'a> {
             observe::record_error("stream", "wait", None, &error);
             std::thread::sleep(ACCEPT_RETRY);
         }
-        let handler = &self.setup.handler;
-        handler.begin_round();
+        engine.lane.begin_round();
         self.cx.now = Now::read();
-        self.cx.idle = handler.stream_idle_timeout();
+        self.cx.idle = engine.lane.stream_idle_timeout();
 
         let mut woken = false;
         ready.retain(|event| {
@@ -201,7 +200,7 @@ impl<'a> Loop<'a> {
         if self.stopping {
             self.end_sources();
         }
-        handler.end_round();
+        engine.lane.end_round();
         self.open || self.stopping || self.free.len() < self.slots.len()
     }
 

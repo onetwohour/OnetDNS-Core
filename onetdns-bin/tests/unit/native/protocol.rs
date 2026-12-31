@@ -28,21 +28,20 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
             "",
             BlockResponse::NxDomain,
         ))),
-        Arc::new(IpAcl::new(vec![], vec![], false)),
-        vec![],
         Base::from(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
         )),
         60,
-    );
+    )
+    .behind(IpAcl::new(vec![], vec![], false));
     assert!(
         denied.handle_unparsable(&packet, &ctx()).is_none(),
         "거부한 클라이언트에게 서버가 있다고 알렸습니다"
     );
 
-    let mut dropped = server("");
-    dropped.acl = Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()]));
+    let dropped = server("");
+    dropped.set_acl(IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()]));
     assert!(
         dropped.handle_unparsable(&packet, &ctx()).is_none(),
         "버린 클라이언트에게 서버가 있다고 알렸습니다"

@@ -1,8 +1,9 @@
 use std::borrow::Cow;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use onetdns_proto::{Name, RData, RecordType};
+use onetdns_proto::{Name, RData};
 
 use crate::client::ClientInfo;
 
@@ -20,19 +21,6 @@ pub enum DropReason {
     Unlisted,
 }
 
-pub trait AccessControl: Send + Sync {
-    /// Called per query, so it must not block.
-    fn check(&self, client: &ClientInfo) -> AclDecision;
-
-    /// Transports ask before reading a query; `check` must then agree.
-    fn drops(&self, ip: IpAddr) -> Option<DropReason>;
-
-    /// The wire fast path then skips the check, so true with any rule bypasses the ACL.
-    fn is_trivially_allow(&self) -> bool {
-        false
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateDecision {
     Permit,
@@ -45,11 +33,6 @@ pub trait RateLimiter: Send + Sync {
 
     /// For a query that goes on to a path that checks it again.
     fn refund(&self, client: &ClientInfo);
-
-    /// Public mode requires an active one, or the server is an amplifier.
-    fn is_active(&self) -> bool {
-        true
-    }
 }
 
 /// A throttle spends from none of them.
@@ -66,10 +49,6 @@ impl RateLimiter for [Arc<dyn RateLimiter>] {
 
     fn refund(&self, client: &ClientInfo) {
         self.iter().for_each(|limiter| limiter.refund(client));
-    }
-
-    fn is_active(&self) -> bool {
-        self.iter().any(|limiter| limiter.is_active())
     }
 }
 
@@ -229,31 +208,13 @@ pub struct FilterExplanation<'a> {
     pub matched: Option<Cow<'a, str>>,
     /// A path for file lists, a URL for subscriptions, None for rules entered directly.
     pub source: Option<&'a str>,
+    pub hits: Option<&'a AtomicU64>,
 }
 
-pub trait FilterEngine: Send + Sync {
-    /// Called per query; implementations must not allocate.
-    fn verdict(&self, name: &Name, qtype: RecordType, client: &ClientInfo) -> FilterVerdict;
-
-    /// The default cannot know the exact stage.
-    fn explain(
-        &self,
-        name: &Name,
-        qtype: RecordType,
-        client: &ClientInfo,
-    ) -> FilterExplanation<'_> {
-        let verdict = self.verdict(name, qtype, client);
-        let stage = match &verdict {
-            FilterVerdict::Allow => MatchStage::DefaultAllow,
-            FilterVerdict::Block(_) => MatchStage::Block,
-            FilterVerdict::Rewrite(_) => MatchStage::Rewrite,
-            FilterVerdict::Drop => MatchStage::NoResponse,
-        };
-        FilterExplanation {
-            verdict,
-            stage,
-            matched: None,
-            source: None,
+impl FilterExplanation<'_> {
+    pub fn count_hit(&self) {
+        if let Some(hits) = self.hits {
+            hits.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

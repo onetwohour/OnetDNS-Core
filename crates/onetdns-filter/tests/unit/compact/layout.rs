@@ -12,7 +12,7 @@ fn equivalent_suffix_languages_share_states() {
     let map = compact(&[("ab", 1), ("ac", 2)]);
     assert_eq!(map.state_count(), 2);
     let root = map.block(0).expect("root");
-    assert_eq!(root.labels.len(), 2);
+    assert_eq!(root.labels().len(), 2);
     let (first_target, _, first_tail) = root.edge(0).expect("first edge");
     let (second_target, _, second_tail) = root.edge(1).expect("second edge");
     assert_eq!(first_target, second_target);

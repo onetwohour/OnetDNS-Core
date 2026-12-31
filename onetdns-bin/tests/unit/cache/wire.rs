@@ -73,7 +73,13 @@ fn scan_normalizes_case_but_preserves_original_span() {
     let a = scan_query(&lower).unwrap();
     let b = scan_query(&upper).unwrap();
     assert_eq!(a.key(), b.key(), "케이스는 키에서 정규화");
-    assert_ne!(a.qname, b.qname, "원본 케이스는 패치용으로 유지");
+    assert_ne!(a.qname(), b.qname(), "원본 케이스는 패치용으로 유지");
+
+    // The type is `A` in ASCII.
+    let https = query_wire("host.example", RecordType::HTTPS, false);
+    let request = Message::parse(&https).unwrap();
+    let key = crate::cache::NormalizedRequestKey::from_request(&request).unwrap();
+    assert_eq!(scan_query(&https).unwrap().key(), key.as_slice());
 }
 
 #[test]

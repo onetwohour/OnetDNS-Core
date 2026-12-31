@@ -162,13 +162,8 @@ impl RuleEngine {
         let qname = input.qname.as_uncompressed_wire();
         let name = self.names.as_ref().and_then(|names| names.longest(qname));
         self.climb(&self.by_name, name.copied(), input, &mut first);
-        let net = self.nets.longest(&input.client);
-        self.climb(
-            &self.by_net,
-            net.map(|(_, at)| at as u32),
-            input,
-            &mut first,
-        );
+        let net = self.nets.find(&input.client).map(|at| at as u32);
+        self.climb(&self.by_net, net, input, &mut first);
         self.rules
             .get(first)
             .map_or(Action::Continue, |rule| rule.action)

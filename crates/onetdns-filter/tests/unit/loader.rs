@@ -1,6 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::{ClientInfo, FilterEngine, Transport};
+use onetdns_core::{ClientInfo, Transport};
 use onetdns_proto::{Name, RecordType};
 
 #[test]
@@ -19,16 +19,16 @@ fn per_list_source_tracking() {
     .with_hit_tracking(true);
 
     for _ in 0..2 {
-        eng.verdict(
-            &Name::from_str("x.ads.example.com.").unwrap(),
-            RecordType::A,
-            &ClientInfo {
-                source_ip: "127.0.0.1".parse().unwrap(),
-                client_id: None,
-                transport: Transport::Do53Udp,
-                authenticated: false,
-            },
-        );
+        let client = eng.client(ClientInfo {
+            source_ip: "127.0.0.1".parse().unwrap(),
+            client_id: None,
+            transport: Transport::Do53Udp,
+            authenticated: false,
+        });
+        let asked = Name::from_str("x.ads.example.com.").unwrap();
+        client
+            .verdict_with_rule(&asked, RecordType::A, &mut crate::NameKey::default())
+            .count_hit();
     }
 
     let stats = eng.source_stats();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::native::handler::{asks_transfer, WirePacket};
+use crate::native::handler::asks_transfer;
 use crate::native::net::LaneNet;
 use crate::native::observe::QueryLog;
 use crate::native::response::base_response;
@@ -7,7 +7,7 @@ use crate::resolver::testing::Resolver;
 use crate::resolver::testing::{over, Over};
 use crate::testing::upstream_answering;
 use onetdns_core::test_sockets::udp_server;
-use onetdns_core::{BlockResponse, RateDecision};
+use onetdns_core::{BlockResponse, RateDecision, RateLimiter};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;
 use onetdns_proto::Record as ApRecord;
@@ -31,14 +31,8 @@ pub(super) fn server(block_list: &str) -> NativeServer {
 
 pub(crate) fn server_over(block_list: &str, chain: impl Into<Chain>) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);
-    NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        chain,
-        60,
-    )
-    .with_features(recursive())
+    NativeServer::over(shared_filter(SnapshotCell::from_pointee(engine)), chain, 60)
+        .with_features(recursive())
 }
 
 pub(crate) fn forwarding_to(upstream: SocketAddr) -> Base {
@@ -73,23 +67,46 @@ pub(super) fn recursive() -> NativeFeatures {
 
 impl NativeServer {
     pub(crate) fn over(
-        filter: Arc<SharedFilter>,
-        acl: Arc<dyn AccessControl>,
-        rate_limiters: Vec<Arc<dyn RateLimiter>>,
+        filter: Arc<SnapshotCell<BlockEngine>>,
         chain: impl Into<Chain>,
         block_ttl: u32,
     ) -> Self {
         let features = NativeFeatures {
+            admission: Admission {
+                acl: Arc::new(IpAcl::allow_all()),
+                limiters: vec![],
+            },
             chain: Arc::new(chain.into()),
             ..NativeFeatures::default()
         };
-        Self::new(filter, acl, rate_limiters, features, block_ttl)
+        Self::new(filter, features, block_ttl)
+    }
+
+    pub(crate) fn set_acl(&self, acl: IpAcl) {
+        update_features(self, |features| features.admission.acl = Arc::new(acl));
+    }
+
+    pub(crate) fn set_limiters(&self, limiters: Vec<Arc<dyn RateLimiter>>) {
+        update_features(self, |features| features.admission.limiters = limiters);
+    }
+
+    pub(crate) fn behind(self, acl: IpAcl) -> Self {
+        self.set_acl(acl);
+        self
+    }
+
+    pub(crate) fn limited_by(self, limiters: Vec<Arc<dyn RateLimiter>>) -> Self {
+        self.set_limiters(limiters);
+        self
     }
 
     pub(crate) fn with_features(self, features: NativeFeatures) -> Self {
         update_features(&self, |now| {
-            let chain = now.chain.clone();
-            *now = NativeFeatures { chain, ..features };
+            *now = NativeFeatures {
+                admission: now.admission.clone(),
+                chain: now.chain.clone(),
+                ..features
+            };
         });
         self
     }
@@ -136,21 +153,6 @@ impl NativeServer {
         first
     }
 
-    pub(crate) fn handle_wire_local(
-        &self,
-        packet: &[u8],
-        ctx: &RequestCtx,
-        out: &mut Writer,
-        now: Now,
-    ) -> WireDisposition {
-        let packet = WirePacket::new(packet, &self.features);
-        if self.wire_local(&packet, ctx, out, now) {
-            WireDisposition::Respond
-        } else {
-            WireDisposition::Fallback
-        }
-    }
-
     pub(crate) fn handle_wire(
         &self,
         packet: &[u8],
@@ -158,24 +160,31 @@ impl NativeServer {
         out: &mut Writer,
         now: Now,
     ) -> WireDisposition {
-        let packet = WirePacket::new(packet, &self.features);
-        if self.wire_local(&packet, ctx, out, now) {
-            return WireDisposition::Respond;
+        match self.answer_wire(&self.conditions(), packet, ctx, now, out) {
+            Ok(()) => WireDisposition::Respond,
+            Err(_) => WireDisposition::Fallback,
         }
-        let Some(missed) = packet.missed() else {
-            return WireDisposition::Fallback;
+    }
+
+    pub(super) fn answer_packet(
+        &self,
+        packet: &[u8],
+        ctx: &RequestCtx,
+        out: &mut Writer,
+        now: Now,
+    ) {
+        let under = self.conditions();
+        let Err(passed) = self.answer_wire(&under, packet, ctx, now, out) else {
+            return;
         };
-        let request = Message::parse(packet.bytes).unwrap();
-        let features = packet.features();
+        let request = Message::parse(packet).unwrap();
         let log = QueryLog::until_sent(self.events(), now.instant);
         let reply = alone(&self.blocking, async |net| {
             let cx = Cx { net, log: &log };
-            self.answer(&cx, features, &request, ctx).await
+            self.answer(&cx, &under, passed, &request, ctx).await
         });
         let reply = reply.unwrap().expect("답을 받을 클라이언트의 질의");
-        let transport = ctx.transport;
-        log.sent(self.write_reply(&request, transport, &reply, Some(missed), out));
-        WireDisposition::Respond
+        log.sent(self.write_reply(&request, ctx.transport, &reply, under.tag(), out));
     }
 
     pub(super) fn send_transfer(
@@ -216,8 +225,8 @@ pub(super) fn update_features(server: &NativeServer, update: impl FnOnce(&mut Na
     server.features.store(Arc::new(features));
 }
 
-pub(super) fn shared_filter(filter: SnapshotCell<BlockEngine>) -> Arc<SharedFilter> {
-    Arc::new(SharedFilter::new(filter.load_full()))
+pub(super) fn shared_filter(filter: SnapshotCell<BlockEngine>) -> Arc<SnapshotCell<BlockEngine>> {
+    Arc::new(filter)
 }
 
 pub(super) fn ctx<'a>() -> RequestCtx<'a> {
@@ -285,9 +294,11 @@ impl<'a> TestLane<'a> {
     pub(super) fn submit_packet(&mut self, packet: &[u8], ctx: &RequestCtx) -> LaneDisposition {
         let (now, tag) = (Now::read(), Tag::default());
         self.writer.clear();
+        self.lane.begin_round();
         let disposition = self
             .lane
             .submit(packet, ctx, tag, now.instant, now, &mut self.writer);
+        self.lane.end_round();
         match disposition {
             LaneDisposition::Respond => self.out.keep(&self.writer.buf),
             LaneDisposition::Submitted => self.out.waiting += 1,
@@ -392,12 +403,10 @@ pub(super) fn shaped_server(with_wire: bool) -> NativeServer {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         layer,
         60,
     );
-    update_features(&server, |features| features.lanes.wire = with_wire);
+    update_features(&server, |features| features.wire.lanes.wire = with_wire);
     server
 }
 
@@ -497,7 +506,10 @@ pub(super) enum Parity {
     Forward,
 }
 
-pub(crate) fn recursion(recursor: Recursor, ns_rpz: Option<Arc<SharedFilter>>) -> Arc<Recursion> {
+pub(crate) fn recursion(
+    recursor: Recursor,
+    ns_rpz: Option<Arc<SnapshotCell<BlockEngine>>>,
+) -> Arc<Recursion> {
     Arc::new(Recursion {
         recursor,
         ns_rpz,
@@ -535,8 +547,6 @@ pub(super) fn parity_server_with(authority: SocketAddr, parity: Parity) -> Nativ
         shared_filter(SnapshotCell::from_pointee(BlockEngine::empty(
             BlockResponse::NxDomain,
         ))),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         over(
             base,
             crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
@@ -567,7 +577,7 @@ impl RateLimiter for CountingLimiter {
     }
 }
 
-pub(super) struct AlwaysThrottle;
+pub(crate) struct AlwaysThrottle;
 
 impl RateLimiter for AlwaysThrottle {
     fn check(&self, _client: &ClientInfo) -> RateDecision {
@@ -641,4 +651,26 @@ pub(super) fn lan_lease_scope() -> crate::resolver::layers::LeaseNameScope {
         Ipv4Addr::new(255, 255, 255, 0),
     )
     .unwrap()
+}
+
+pub(super) fn configured(extra: &str) -> crate::generation::testing::QueryHandler {
+    let upstream = udp_server(([127, 0, 0, 1], 0), |request| {
+        let address = Ipv4Addr::new(192, 0, 2, 1);
+        let answer = match request.questions[0].qtype {
+            ApRt::AAAA => ApRData::Aaaa(address.to_ipv6_mapped()),
+            _ => ApRData::A(address),
+        };
+        crate::testing::answer_for(request, answer)
+    });
+    let text = format!(
+        "listen = [\"127.0.0.1:1\"]\n\
+         upstream_urls = [\"udp://{upstream}\"]\n\
+         release_check = false\n\
+         control_listen = \"127.0.0.1:2\"\n\
+         block_rules = [\"||blocked.test^\"]\n\
+         {extra}"
+    );
+    crate::generation::testing::QueryHandler::build(
+        onetdns_config::Config::from_toml_str(&text).unwrap(),
+    )
 }

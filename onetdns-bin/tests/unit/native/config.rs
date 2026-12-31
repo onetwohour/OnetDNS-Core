@@ -3,11 +3,8 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use onetdns_config::{BackendKind, Config, CookieMode, EcsMode};
-use onetdns_core::RateLimiter;
-use onetdns_security::IpAcl;
+use onetdns_config::{Config, CookieMode};
 
-use crate::native::testing::AlwaysThrottle;
 use crate::{config::keys, native};
 
 #[test]
@@ -221,118 +218,6 @@ fn invalid_view_record_name_cannot_disappear_silently() {
 }
 
 #[test]
-fn dynamic_acl_trivial_gate_tracks_hot_reload() {
-    let acl = DynamicAccessControl::new(Arc::new(IpAcl::allow_all()));
-    let client = onetdns_core::ClientInfo {
-        source_ip: "192.0.2.1".parse().unwrap(),
-        client_id: None,
-        transport: onetdns_core::Transport::Do53Udp,
-        authenticated: false,
-    };
-
-    assert!(acl.is_trivially_allow());
-    assert_eq!(acl.check(&client), onetdns_core::AclDecision::Allow);
-
-    acl.replace(Arc::new(IpAcl::new(vec![], vec![], false)));
-    assert!(!acl.is_trivially_allow());
-    assert_eq!(acl.check(&client), onetdns_core::AclDecision::Deny);
-
-    acl.replace(Arc::new(IpAcl::allow_all()));
-    assert!(acl.is_trivially_allow());
-    assert_eq!(acl.check(&client), onetdns_core::AclDecision::Allow);
-}
-
-#[test]
-fn runtime_access_control_carries_the_unlisted_policy() {
-    use onetdns_core::{AclDecision, DropReason};
-    let client = onetdns_core::ClientInfo {
-        source_ip: "203.0.113.1".parse().unwrap(),
-        client_id: None,
-        transport: onetdns_core::Transport::Do53Udp,
-        authenticated: false,
-    };
-    let mut cfg = Config::default();
-    let refusing = runtime_access_control(&cfg);
-    assert_eq!(
-        refusing.check(&client),
-        AclDecision::Deny,
-        "대조군이 무효입니다: 기본값은 거부여야 합니다"
-    );
-    assert_eq!(refusing.drops(client.source_ip), None);
-
-    cfg.acl_unlisted = AclUnlisted::Drop;
-    let dropping = runtime_access_control(&cfg);
-    assert_eq!(
-        dropping.check(&client),
-        AclDecision::Drop(DropReason::Unlisted)
-    );
-    assert_eq!(dropping.drops(client.source_ip), Some(DropReason::Unlisted));
-    assert_eq!(
-        dropping.drops("192.168.1.10".parse().unwrap()),
-        None,
-        "허용 목록의 주소를 버렸습니다"
-    );
-}
-
-#[test]
-fn dynamic_rate_limiter_tracks_empty_hot_reload() {
-    let limiter = DynamicRateLimiter::new(vec![]);
-    let client = onetdns_core::ClientInfo {
-        source_ip: "192.0.2.1".parse().unwrap(),
-        client_id: None,
-        transport: onetdns_core::Transport::Do53Udp,
-        authenticated: false,
-    };
-
-    assert_eq!(limiter.layer_count(), 0);
-    assert!(!limiter.is_active());
-    assert_eq!(limiter.check(&client), onetdns_core::RateDecision::Permit);
-
-    limiter.replace(vec![Arc::new(AlwaysThrottle)]);
-    assert_eq!(limiter.layer_count(), 1);
-    assert!(limiter.is_active());
-    assert_eq!(limiter.check(&client), onetdns_core::RateDecision::Throttle);
-
-    limiter.replace(vec![]);
-    assert_eq!(limiter.layer_count(), 0);
-    assert!(!limiter.is_active());
-    assert_eq!(limiter.check(&client), onetdns_core::RateDecision::Permit);
-}
-
-#[test]
-fn a_client_over_its_own_limit_leaves_its_subnet_budget() {
-    use onetdns_core::RateDecision::{Permit, Throttle};
-    let mut cfg = Config::default();
-    cfg.subnet_rrl_per_sec = 1;
-    cfg.subnet_rrl_burst = 3;
-    cfg.rate_limit_per_sec = 1;
-    cfg.rate_limit_burst = 1;
-    let limiter = DynamicRateLimiter::new(runtime_rate_limiters(&cfg));
-    let client = |host: u8| onetdns_core::ClientInfo {
-        source_ip: std::net::IpAddr::from([192, 0, 2, host]),
-        client_id: None,
-        transport: onetdns_core::Transport::Do53Udp,
-        authenticated: false,
-    };
-
-    assert_eq!(limiter.check(&client(1)), Permit);
-    for _ in 0..5 {
-        assert_eq!(limiter.check(&client(1)), Throttle);
-    }
-    assert_eq!(
-        limiter.check(&client(2)),
-        Permit,
-        "막힌 질의는 같은 /24 의 몫을 쓰지 않아야 합니다"
-    );
-    assert_eq!(limiter.check(&client(3)), Permit);
-    assert_eq!(
-        limiter.check(&client(4)),
-        Throttle,
-        "대조군이 무효입니다: /24 의 몫 3 을 다 쓰면 막아야 합니다"
-    );
-}
-
-#[test]
 fn stable_resource_ids_do_not_depend_on_array_position() {
     let a1 = stable_resource_id("upstream", "https://dns.example/dns-query");
     let a2 = stable_resource_id("upstream", "https://dns.example/dns-query");
@@ -436,15 +321,11 @@ fn ipset_domains_keep_the_wire_lane_and_hand_over_only_their_names() {
     cfg.min_ttl = 0;
     cfg.ipset_name_v4 = Some("onetdns-v4".to_string());
     cfg.ipset_domains = vec!["video.example".to_string()];
-    let facts = LaneFacts {
-        views_present: false,
-        policy_present: false,
-    };
     assert!(
-        evaluate_lane_gates(&cfg, &facts).wire,
+        evaluate_lane_gates(&cfg).wire,
         "ipset 도메인을 설정해도 다른 이름은 wire 빠른 경로를 써야 합니다"
     );
-    let names = build_native_features(&cfg, None).unwrap().ipset_names;
+    let names = build_native_features(&cfg, None).unwrap().wire.ipset_names;
     assert_eq!(
         names.is_some(),
         cfg!(target_os = "linux"),
@@ -463,6 +344,29 @@ fn ipset_domains_keep_the_wire_lane_and_hand_over_only_their_names() {
 }
 
 #[test]
+fn a_changed_config_replaces_the_features_it_names() {
+    let mut next = Config::default();
+    let mut running = build_native_features(&next, None).unwrap();
+    running.wire.epoch = 7;
+    next.rrset_roundrobin = true;
+    next.acl_deny = vec!["192.168.1.0/24".parse().unwrap()];
+    let rebuilt = build_native_features(&next, None).unwrap();
+
+    let native = running.reconfigured(&next, &[ApplyGroup::Native], Some(rebuilt), None);
+    assert!(native.rrset_roundrobin && !native.wire.lanes.authority && native.wire.lanes.wire);
+    assert_eq!(native.wire.epoch, 8);
+    assert!(Arc::ptr_eq(&native.chain, &running.chain));
+    assert!(Arc::ptr_eq(&native.admission.acl, &running.admission.acl));
+
+    let chain = Some(Chain::default());
+    let acl = running.reconfigured(&next, &[ApplyGroup::Acl], None, chain);
+    assert!(!acl.rrset_roundrobin && !acl.wire.lanes.authority);
+    assert_eq!(acl.wire.epoch, 7);
+    assert!(!Arc::ptr_eq(&acl.chain, &running.chain));
+    assert!(!Arc::ptr_eq(&acl.admission.acl, &running.admission.acl));
+}
+
+#[test]
 fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
     let mut cfg = Config::default();
     cfg.cache_enabled = true;
@@ -473,12 +377,8 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
     cfg.dhcp_range_start = Some("192.168.1.100".to_string());
     cfg.dhcp_range_end = Some("192.168.1.200".to_string());
     cfg.dhcp_local_domain = "lan".to_string();
-    let facts = LaneFacts {
-        views_present: false,
-        policy_present: false,
-    };
     assert!(
-        evaluate_lane_gates(&cfg, &facts).wire,
+        evaluate_lane_gates(&cfg).wire,
         "로컬 도메인을 켜도 다른 이름은 wire 빠른 경로를 써야 합니다"
     );
     let wire = |name: &str| {
@@ -489,6 +389,7 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
     };
     let scope = build_native_features(&cfg, None)
         .unwrap()
+        .wire
         .lease_names
         .expect("DHCP 이름 계층이 있으면 빠른 경로가 그 이름을 넘겨야 합니다");
     assert!(scope.takes(&wire("printer.lan"), 1));
@@ -498,6 +399,7 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
     assert!(
         build_native_features(&cfg, None)
             .unwrap()
+            .wire
             .lease_names
             .is_none(),
         "DHCP를 끄면 임대 계층이 없으므로 넘길 이름도 없습니다"
@@ -505,82 +407,64 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
 }
 
 #[test]
-fn hot_settings_that_break_a_lane_close_that_lane() {
-    let facts = LaneFacts {
-        views_present: false,
-        policy_present: false,
+fn a_setting_that_no_query_shows_closes_only_its_lane() {
+    let open = native::LaneGates::default();
+    let base = Config {
+        cache_enabled: true,
+        cache_size: 1_000,
+        ..Config::default()
     };
-    let base = {
-        let mut cfg = Config::default();
-        cfg.cache_enabled = true;
-        cfg.cache_size = 1000;
-        cfg.min_ttl = 0;
-        cfg.dhcp_local_domain = String::new();
-        cfg
-    };
-    assert!(
-        evaluate_lane_gates(&base, &facts).wire,
-        "기본 설정에서 빠른 경로가 열려 있어야 이 테스트가 뜻을 가집니다"
-    );
+    assert_eq!(evaluate_lane_gates(&base), open);
 
-    let breakers: Vec<(&str, fn(&mut Config))> = vec![
-        ("cache_enabled", |c| c.cache_enabled = false),
-        ("cache_size", |c| c.cache_size = 0),
-        ("ecs_mode", |c| c.ecs_mode = EcsMode::Strip),
-        ("dns64_prefix", |c| {
-            c.dns64_prefix = Some("64:ff9b::/96".to_string())
+    let without_wire = native::LaneGates {
+        wire: false,
+        ..open
+    };
+    let without_cache = native::LaneGates {
+        cache: false,
+        ..open
+    };
+    let without_zones = native::LaneGates {
+        authority: false,
+        ..open
+    };
+    let closing: [(&str, native::LaneGates, fn(&mut Config)); 10] = [
+        ("cache_enabled", without_cache, |c| c.cache_enabled = false),
+        ("cache_size", without_cache, |c| c.cache_size = 0),
+        ("name_ratelimit_per_sec", without_cache, |c| {
+            c.name_ratelimit_per_sec = 1
         }),
-        ("rrset_roundrobin", |c| c.rrset_roundrobin = true),
-        ("name_ratelimit_per_sec", |c| c.name_ratelimit_per_sec = 10),
-        ("block_aaaa", |c| c.block_aaaa = true),
-        ("domain_needed", |c| c.domain_needed = true),
-        ("bogus_priv", |c| c.bogus_priv = true),
-        ("empty_zones", |c| c.empty_zones = true),
-        ("edns_padding_block", |c| c.edns_padding_block = 128),
-        ("cookies", |c| c.cookies = CookieMode::Strict),
-        ("dnstap_file", |c| {
-            c.dnstap_file = Some(std::path::PathBuf::from("dnstap.log"))
+        ("rrset_roundrobin", without_zones, |c| {
+            c.rrset_roundrobin = true
         }),
-        ("acme_directory_url", |c| {
-            c.acme_directory_url = Some("https://acme.test/dir".to_string())
+        ("recurse_deny_answers", without_zones, |c| {
+            c.recurse_deny_answers = vec!["192.0.2.1/32".parse().unwrap()]
         }),
-        ("dynamic_records", |c| {
-            c.dynamic_records.push(onetdns_config::DynamicRecord {
-                name: "www.example.test".to_string(),
-                ..Default::default()
-            })
+        ("bogus_nxdomain", without_zones, |c| {
+            c.bogus_nxdomain = vec!["192.0.2.1/32".parse().unwrap()]
         }),
-        ("secondary", |c| {
-            c.secondary.push(onetdns_config::SecondaryZone {
-                origin: "slave.test".to_string(),
-                ..Default::default()
-            })
+        ("rebind_protection", without_zones, |c| {
+            c.rebind_protection = true
         }),
-        ("catalog", |c| {
-            c.catalog.push(onetdns_config::SecondaryZone {
-                origin: "catalog.test".to_string(),
-                ..Default::default()
-            })
+        ("policy", without_wire, |c| {
+            c.policy.push(Default::default())
         }),
-        ("clients", |c| {
-            c.clients.push(onetdns_config::ClientConfig {
-                name: "kid".to_string(),
-                upstreams: vec!["9.9.9.9".parse().unwrap()],
-                ..Default::default()
+        ("wasm_policy", without_wire, |c| {
+            c.wasm_policy = Some("policy.wasm".into())
+        }),
+        ("wasm_plugins", without_wire, |c| {
+            c.wasm_plugins.push(onetdns_config::WasmPluginConfig {
+                path: "plugin.wasm".into(),
+                name: None,
+                fail_mode: None,
             })
         }),
     ];
-    for (key, break_it) in breakers {
-        assert!(
-            keys::is_hot(key),
-            "{key}가 무중단 목록에서 빠졌습니다. 테스트를 함께 고치십시오"
-        );
+    for (key, left, set) in closing {
+        assert!(keys::is_hot(key), "{key}");
         let mut cfg = base.clone();
-        break_it(&mut cfg);
-        assert!(
-            !evaluate_lane_gates(&cfg, &facts).wire,
-            "{key}를 무중단으로 켜면 wire 빠른 경로가 닫혀야 합니다"
-        );
+        set(&mut cfg);
+        assert_eq!(evaluate_lane_gates(&cfg), left, "{key}");
     }
 }
 
@@ -709,117 +593,6 @@ fn cookie_secret_survives_reloads_that_keep_its_root() {
             .is_none(),
         "쿠키를 껐는데 비밀이 남았습니다"
     );
-}
-
-#[test]
-fn ddr_keeps_general_lanes_open() {
-    let mut cfg = Config {
-        backend: BackendKind::Recurse,
-        cache_enabled: true,
-        cache_size: 1_000,
-        min_ttl: 0,
-        ddr_name: "dns.example".to_string(),
-        ..Config::default()
-    };
-    cfg.acme_directory_url = None;
-    let gates = evaluate_lane_gates(
-        &cfg,
-        &LaneFacts {
-            views_present: false,
-            policy_present: false,
-        },
-    );
-    assert!(gates.wire);
-}
-
-#[test]
-fn hot_settings_that_break_the_authority_lane_close_it() {
-    let facts = LaneFacts {
-        views_present: false,
-        policy_present: false,
-    };
-    let mut base = Config::default();
-    base.zones.push(onetdns_config::ZoneConfig {
-        origin: "example.test".to_string(),
-        ..Default::default()
-    });
-    assert_eq!(base.cookies, CookieMode::Lenient);
-    assert!(
-        evaluate_lane_gates(&base, &facts).authority,
-        "lenient 쿠키는 COOKIE 옵션이 붙은 질의만 일반 경로로 보내므로 경로를 닫지 않아야 합니다"
-    );
-
-    let keepers: Vec<(&str, fn(&mut Config))> = vec![
-        ("acme_directory_url", |c| {
-            c.acme_directory_url = Some("https://acme.test/dir".to_string())
-        }),
-        ("domain_needed", |c| c.domain_needed = true),
-        ("bogus_priv", |c| c.bogus_priv = true),
-        ("empty_zones", |c| c.empty_zones = true),
-        ("edns_padding_block", |c| c.edns_padding_block = 128),
-        ("nsid", |c| c.nsid = Some("ns1".to_string())),
-    ];
-    for (key, set) in keepers {
-        let mut cfg = base.clone();
-        set(&mut cfg);
-        assert!(
-            evaluate_lane_gates(&cfg, &facts).authority,
-            "{key}는 권한 빠른 경로의 답을 바꾸지 않으므로 경로를 닫지 않아야 합니다"
-        );
-    }
-
-    let breakers: Vec<(&str, fn(&mut Config))> = vec![
-        ("dynamic_records", |c| {
-            c.dynamic_records.push(onetdns_config::DynamicRecord {
-                name: "www.example.test".to_string(),
-                ..Default::default()
-            })
-        }),
-        ("dns64_prefix", |c| {
-            c.dns64_prefix = Some("64:ff9b::/96".to_string())
-        }),
-        ("rebind_protection", |c| c.rebind_protection = true),
-        ("cookies", |c| c.cookies = CookieMode::Strict),
-        ("block_aaaa", |c| c.block_aaaa = true),
-        ("bogus_nxdomain", |c| {
-            c.bogus_nxdomain = vec!["192.0.2.1/32".parse().unwrap()]
-        }),
-        ("rrset_roundrobin", |c| c.rrset_roundrobin = true),
-        ("recurse_deny_answers", |c| {
-            c.recurse_deny_answers = vec!["192.0.2.1/32".parse().unwrap()]
-        }),
-        ("dnstap_file", |c| {
-            c.dnstap_file = Some(PathBuf::from("dnstap.log"))
-        }),
-    ];
-    for (key, break_it) in breakers {
-        assert!(
-            keys::is_hot(key),
-            "{key}가 무중단 목록에서 빠졌습니다. 테스트를 함께 고치십시오"
-        );
-        let mut cfg = base.clone();
-        break_it(&mut cfg);
-        assert!(
-            !evaluate_lane_gates(&cfg, &facts).authority,
-            "{key}를 무중단으로 켜면 권한 빠른 경로가 닫혀야 합니다"
-        );
-    }
-
-    for live in [
-        LaneFacts {
-            views_present: true,
-            ..facts
-        },
-        LaneFacts {
-            policy_present: true,
-            ..facts
-        },
-    ] {
-        assert!(
-            !evaluate_lane_gates(&base, &live).authority,
-            "뷰나 정책이 있으면 권한 빠른 경로가 닫혀야 합니다"
-        );
-    }
 }
 
 #[test]

@@ -90,8 +90,15 @@ pub(crate) fn wire_response_flags(wire: &[u8]) -> u16 {
 }
 
 /// Extended rcodes live in OPT and are not read.
-pub(crate) fn wire_rcode(wire: &[u8]) -> Rcode {
-    Rcode::Code(wire.get(3).map_or(0, |low| u16::from(low & 0x0f)))
+pub(crate) fn wire_rcode(wire: &[u8]) -> ResponseCode {
+    ResponseCode(wire.get(3).map_or(0, |low| u16::from(low & 0x0f)))
+}
+
+pub(crate) fn resolved_action(rcode: ResponseCode) -> Action {
+    match rcode {
+        ResponseCode::NoError | ResponseCode::NXDomain => Action::Resolved,
+        _ => Action::ServFail,
+    }
 }
 
 pub(crate) fn wire_size(wire: &[u8]) -> u16 {
@@ -197,10 +204,7 @@ impl<'a> QueryLog<'a> {
             return;
         }
         let question = &request.questions[0];
-        let action = match ResponseCode(resp.header.rcode) {
-            ResponseCode::NoError | ResponseCode::NXDomain => Action::Resolved,
-            _ => Action::ServFail,
-        };
+        let action = resolved_action(ResponseCode(resp.header.rcode));
         let (log, _) = client.log_stat();
         let mut flags = query_flags(request) | response_flags(resp);
         let upstream = match self.answered_by.take() {

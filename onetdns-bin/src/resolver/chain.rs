@@ -2,6 +2,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
+use onetdns_authority::ZoneStore;
 use onetdns_core::Snapshot;
 use onetdns_proto::{Message, RecordType};
 
@@ -226,8 +227,15 @@ impl Recursive {
 
 impl Chain {
     pub(crate) fn precedes_zones(&self, key: &[u8], qtype: RecordType) -> bool {
-        self.ddr.as_ref().is_some_and(|ddr| ddr.takes(key))
+        self.dynamic
+            .as_ref()
+            .is_some_and(|dynamic| dynamic.takes(key, qtype))
+            || self.ddr.as_ref().is_some_and(|ddr| ddr.takes(key))
             || self.acme.is_some() && AcmeChallengeLayer::takes(key, qtype)
+    }
+
+    pub(crate) fn zones(&self) -> Option<Snapshot<ZoneStore>> {
+        self.authority.as_ref().map(AuthorityLayer::zones)
     }
 }
 

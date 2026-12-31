@@ -1,5 +1,5 @@
 use super::*;
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine};
+use onetdns_core::{BlockResponse, ClientInfo};
 use onetdns_proto::RecordType;
 
 use crate::engine::testing::{client, engine_with, name};

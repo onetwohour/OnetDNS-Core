@@ -2,7 +2,7 @@ use super::*;
 use onetdns_config::Rewrite;
 use onetdns_core::mac::MacText;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
+use onetdns_core::{ClientId, ClientInfo, FilterVerdict, Transport};
 
 fn engine_for(config: &Config) -> Result<BlockEngine, String> {
     let dir = ScratchDir::new();

@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 use onetdns_core::test_alloc::{kept, peak};
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, Transport};
+use onetdns_core::{BlockResponse, ClientInfo, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::engine::BlockEngine;

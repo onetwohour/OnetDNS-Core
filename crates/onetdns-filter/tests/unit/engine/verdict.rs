@@ -1,7 +1,7 @@
 use super::*;
 use onetdns_core::Transport;
 
-use crate::engine::testing::{client, engine_with, name, rule_hits};
+use crate::engine::testing::{client, count, engine_with, name, rule_hits};
 use crate::engine::{ClientCond, EngineParts, RpzIpRule, RuleHits, RuleKind, StaticZone};
 
 #[test]
@@ -30,7 +30,7 @@ fn most_specific_local_zone_wins_and_transparent_only_lifts_local_zones() {
         .insert("CORP.example.", LocalZoneAction::Refuse)
         .is_err());
     let engine = BlockEngine::new(parts, BlockResponse::NxDomain).with_hit_tracking(true);
-    let verdict = |q: &str| engine.verdict(&name(q), RecordType::A, &client());
+    let verdict = |q: &str| count(&engine, q, client());
 
     assert!(matches!(
         verdict("www.corp.example"),
@@ -456,7 +456,7 @@ fn a_dnsrewrite_rule_counts_only_the_queries_it_answers() {
     );
     let engine = engine_with(parts).with_hit_tracking(true);
     for asked in ["gone.example.", "a.gone.example.", "lifted.example."] {
-        engine.verdict(&name(asked), RecordType::A, &client());
+        count(&engine, asked, client());
     }
     assert_eq!(
         rule_hits(&engine),

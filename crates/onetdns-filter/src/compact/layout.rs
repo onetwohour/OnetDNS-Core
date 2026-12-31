@@ -13,20 +13,37 @@ const MAX_EDGE_TAIL: usize = 255;
 
 #[derive(Clone, Copy)]
 pub(super) struct Block<'a> {
-    pub(super) labels: &'a [u8],
-    edges: &'a [u8],
+    /// The labels, then the edge of each.
+    bytes: &'a [u8],
+    count: usize,
     pub(super) terminal: bool,
 }
 
-impl Block<'_> {
+const LOW_BITS: u64 = u64::from_ne_bytes([0x01; 8]);
+const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+
+impl<'a> Block<'a> {
+    pub(super) fn labels(self) -> &'a [u8] {
+        &self.bytes[..self.count]
+    }
+
+    #[inline]
+    pub(super) fn follow(self, label: u8) -> Option<(u32, u32, u32)> {
+        if self.count > size_of::<u64>() {
+            return self.edge(self.labels().binary_search(&label).ok()?);
+        }
+        const { assert!(1 + EDGE_RECORD_BYTES >= size_of::<u64>()) };
+        let labels = u64::from_le_bytes(*self.bytes.first_chunk()?);
+        let differs = labels ^ (LOW_BITS * u64::from(label));
+        let same = differs.wrapping_sub(LOW_BITS) & !differs & HIGH_BITS;
+        // Past the labels there is no edge.
+        self.edge(same.trailing_zeros() as usize / 8)
+    }
+
     #[inline]
     pub(super) fn edge(self, position: usize) -> Option<(u32, u32, u32)> {
-        let at = position * EDGE_RECORD_BYTES;
-        let record: &[u8; EDGE_RECORD_BYTES] = self
-            .edges
-            .get(at..at + EDGE_RECORD_BYTES)?
-            .try_into()
-            .ok()?;
+        let at = self.count + position * EDGE_RECORD_BYTES;
+        let record: &[u8; EDGE_RECORD_BYTES] = self.bytes.get(at..)?.first_chunk()?;
         let word = |offset: usize| {
             u32::from_le_bytes([
                 record[offset],
@@ -39,7 +56,7 @@ impl Block<'_> {
     }
 
     pub(super) fn len(self) -> usize {
-        STATE_HEADER_BYTES + self.labels.len() + self.edges.len()
+        STATE_HEADER_BYTES + self.bytes.len()
     }
 }
 
@@ -53,14 +70,11 @@ impl CompactDomainMap {
     #[inline]
     pub(super) fn block(&self, at: usize) -> Option<Block<'_>> {
         let header = self.header(at)?;
-        let labels_at = at + STATE_HEADER_BYTES;
         let count = usize::from(header & HEADER_COUNT_MASK);
-        let edges_at = labels_at + count;
+        let rest = self.states.get(at + STATE_HEADER_BYTES..)?;
         Some(Block {
-            labels: self.states.get(labels_at..edges_at)?,
-            edges: self
-                .states
-                .get(edges_at..edges_at + count * EDGE_RECORD_BYTES)?,
+            bytes: rest.get(..count * (1 + EDGE_RECORD_BYTES))?,
+            count,
             terminal: header & HEADER_TERMINAL != 0,
         })
     }
@@ -83,12 +97,6 @@ impl CompactDomainMap {
         }
         let length = *self.tail_bytes.get(at)? as usize;
         self.tail_bytes.get(at + 1..at + 1 + length)
-    }
-
-    #[inline]
-    pub(super) fn terminal(&self, at: usize) -> bool {
-        self.header(at)
-            .is_some_and(|header| header & HEADER_TERMINAL != 0)
     }
 
     /// A state with one edge only passes on; a run of them becomes the tail of one edge.
@@ -174,6 +182,7 @@ impl CompactDomainMap {
                         tail_bytes.push(labels[only]);
                         cursor = targets[only] as usize;
                     }
+                    tail_bytes[at as usize + 1..].reverse();
                     at
                 };
                 blocks.extend_from_slice(&slot[walk].to_le_bytes());

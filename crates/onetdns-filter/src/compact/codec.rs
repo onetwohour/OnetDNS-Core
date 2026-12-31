@@ -83,7 +83,7 @@ impl CompactDomainMap {
             if header & !(HEADER_COUNT_MASK | HEADER_TERMINAL) != 0 {
                 return Err("Compact filter state header has unused bits set");
             }
-            if block.labels.windows(2).any(|pair| pair[0] >= pair[1]) {
+            if block.labels().windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err("Compact filter edge labels are not sorted");
             }
             starts[at / 64] |= 1 << (at % 64);
@@ -111,7 +111,7 @@ impl CompactDomainMap {
         };
 
         for (_, block) in self.blocks() {
-            for position in 0..block.labels.len() {
+            for position in 0..block.labels().len() {
                 let (target, _, tail) = block
                     .edge(position)
                     .ok_or("Compact filter edge record is missing")?;
@@ -155,7 +155,7 @@ impl CompactDomainMap {
             let block = self
                 .block(at)
                 .ok_or("Compact filter state is out of range")?;
-            if *next_edge < block.labels.len() {
+            if *next_edge < block.labels().len() {
                 let (target_at, _, _) = block
                     .edge(*next_edge)
                     .ok_or("Compact filter edge record is missing")?;
@@ -177,7 +177,7 @@ impl CompactDomainMap {
                 continue;
             }
             let mut terms = u64::from(block.terminal);
-            for position in 0..block.labels.len() {
+            for position in 0..block.labels().len() {
                 terms = terms
                     .checked_add(u64::from(calculated[target_index(block, position)?]))
                     .ok_or("Compact subtree term count overflowed")?;
@@ -196,7 +196,7 @@ impl CompactDomainMap {
 
         for (_, block) in self.blocks() {
             let mut expected = u32::from(block.terminal);
-            for position in 0..block.labels.len() {
+            for position in 0..block.labels().len() {
                 let (_, output, _) = block
                     .edge(position)
                     .ok_or("Compact filter edge record is missing")?;

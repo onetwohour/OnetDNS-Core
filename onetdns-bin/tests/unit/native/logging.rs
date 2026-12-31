@@ -52,7 +52,7 @@ fn a_failure_on_a_client_route_is_logged_as_that_route() {
 }
 
 struct ReloadWhileResolving {
-    filter: Arc<SharedFilter>,
+    filter: Arc<SnapshotCell<BlockEngine>>,
     next: Arc<BlockEngine>,
 }
 
@@ -81,9 +81,7 @@ fn a_query_is_logged_with_the_client_entry_it_matched() {
     ]);
     let (recorder, stats) = querylog_recorder();
     let s = NativeServer::over(
-        Arc::new(SharedFilter::new(Arc::new(engine))),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
+        Arc::new(SnapshotCell::new(Arc::new(engine))),
         Arc::new(FixedAnswer),
         60,
     )
@@ -112,20 +110,13 @@ fn a_query_is_logged_as_the_engine_that_judged_it_says() {
         )
     };
     let quiet = engine(true);
-    let filter = Arc::new(SharedFilter::new(quiet.clone()));
+    let filter = Arc::new(SnapshotCell::new(quiet.clone()));
     let reload = ReloadWhileResolving {
         filter: filter.clone(),
         next: engine(false),
     };
     let (recorder, stats) = querylog_recorder();
-    let s = NativeServer::over(
-        filter.clone(),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        Arc::new(reload),
-        60,
-    )
-    .with_recorder(Some(recorder));
+    let s = NativeServer::over(filter.clone(), Arc::new(reload), 60).with_recorder(Some(recorder));
     for name in ["answered.test", "failed.test"] {
         filter.store(quiet.clone());
         s.handle(&q(name), &ctx()).unwrap();
@@ -220,8 +211,9 @@ fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
 fn dnstap_logs_the_response_as_it_went_out() {
     let dir = ScratchDir::new();
     let path = dir.join("tap.fstrm");
-    let s = server("||cut.test^$dnsrewrite=192.0.2.7\n");
+    let s = server("||cut.test^$dnsrewrite=192.0.2.7\n||blocked.test^\n");
     update_features(&s, |features| {
+        features.chain = Arc::new(fixed_answer_cache().into());
         features.dnstap = Some(Arc::new(
             onetdns_control::DnstapWriter::create(&path, "test").unwrap(),
         ));
@@ -239,21 +231,30 @@ fn dnstap_logs_the_response_as_it_went_out() {
     lane.submit(&q("lane.test"));
     lane.finish();
     let answered = lane.out.sent[1].try_encode().unwrap();
+    let mut again = q("lane.test");
+    again.header.id ^= 1;
+    lane.submit(&again);
+    let hit = lane.writer.buf.clone();
+    lane.submit(&q("blocked.test"));
+    let blocked = lane.writer.buf.clone();
     drop(lane);
 
     let holds = |file: &[u8], wire: &[u8]| file.windows(wire.len()).any(|bytes| bytes == wire);
-    let holds_both = |file: &[u8]| holds(file, &cut) && holds(file, &answered);
+    let holds_all = |file: &[u8]| {
+        let mut sent = [&cut, &answered, &hit, &blocked].into_iter();
+        sent.all(|wire| holds(file, wire))
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     let logged = loop {
         let file = std::fs::read(&path).unwrap_or_default();
-        if holds_both(&file) || Instant::now() > deadline {
+        if holds_all(&file) || Instant::now() > deadline {
             break file;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
     drop(s);
     assert!(
-        holds_both(&logged),
+        holds_all(&logged),
         "dnstap 에 클라이언트가 받은 응답이 없습니다"
     );
     assert!(
@@ -270,8 +271,16 @@ fn a_cache_lookup_is_counted_once_whether_it_hits_or_not() {
     for name in ["looked.example", "LOOKED.example"] {
         server.handle(&q(name), &ctx()).unwrap();
     }
+    for name in ["lane.example", "LANE.example"] {
+        let packet = q(name).try_encode().unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.answer_packet(&packet, &ctx(), &mut out, onetdns_runtime::Now::read());
+    }
     let counted = stats.metrics.snapshot();
-    assert_eq!((counted.cache_lookups, counted.cache_hits), (2, 1));
+    assert_eq!((counted.cache_lookups, counted.cache_hits), (4, 2));
+    let flags = |name| wait_for_event(&stats, name).flags;
+    assert_eq!(flags("LANE.example."), flags("LOOKED.example."));
+    assert_ne!(flags("LANE.example."), flags("lane.example."));
 }
 
 fn withholding_upstream() -> SocketAddr {

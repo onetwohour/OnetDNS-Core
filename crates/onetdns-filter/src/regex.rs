@@ -172,6 +172,10 @@ impl RegexSet {
         found
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.always.is_empty()
+    }
+
     pub fn matches(&self, text: &str) -> Vec<u32> {
         let mut found = Vec::new();
         let mut due = 0u128;

@@ -65,7 +65,7 @@ impl WireHit<'_> {
         udp_payload: u16,
         out: &mut Writer,
     ) {
-        self.entry.copy_to(query.id, query.qname, self.age, out);
+        self.entry.copy_to(query.id, query.qname(), self.age, out);
         out.buf[3] |= u8::from(recursion_available) << 7;
         if let Some(edns) = &query.edns {
             push_opt(&mut out.buf, udp_payload, edns.dnssec_ok, self.entry.ede());
@@ -108,7 +108,7 @@ impl CacheHandle {
         ticket: Ticket,
         reply: &Message,
         room: usize,
-        filter_tag: Option<u64>,
+        filter_tag: u64,
         out: &mut Writer,
     ) -> bool {
         let Some(entry) = self.cache.find_again(ticket) else {
@@ -122,9 +122,7 @@ impl CacheHandle {
             opt.encode(out);
             count_additional(&mut out.buf);
         }
-        if let Some(tag) = filter_tag {
-            entry.vouch(tag);
-        }
+        entry.vouch(filter_tag);
         !out.is_failed() && out.buf.len() <= room
     }
 

@@ -1,8 +1,8 @@
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine};
+use onetdns_core::{BlockResponse, ClientInfo};
 use onetdns_proto::RecordType;
 
 use super::{RuleHits, RuleKind};
-use crate::engine::testing::{client, engine_with, name, rule_hits};
+use crate::engine::testing::{client, count, engine_with, name, rule_hits};
 use crate::engine::{ClientPolicy, EngineParts};
 
 #[test]
@@ -24,11 +24,11 @@ fn per_rule_hit_counting() {
     assert!(eng.hits_enabled());
 
     for _ in 0..3 {
-        eng.verdict(&name("x.ads.example.com."), RecordType::A, &client());
+        count(&eng, "x.ads.example.com.", client());
     }
-    eng.verdict(&name("tracker.net."), RecordType::A, &client());
+    count(&eng, "tracker.net.", client());
 
-    eng.verdict(&name("clean.test."), RecordType::A, &client());
+    count(&eng, "clean.test.", client());
     assert_eq!(
         rule_hits(&eng),
         vec![
@@ -38,14 +38,7 @@ fn per_rule_hit_counting() {
     );
 
     eng.explain(&name("x.ads.example.com."), RecordType::A, &client());
-    eng.client(client())
-        .verdict_uncounted(&name("x.ads.example.com."), RecordType::A);
     assert_eq!(rule_hits(&eng)[0], ("ads.example.com".to_string(), 3));
-
-    let mut key = crate::NameKey::default();
-    eng.client(client())
-        .verdict_with_rule(&name("x.ads.example.com."), RecordType::A, &mut key);
-    assert_eq!(rule_hits(&eng)[0], ("ads.example.com".to_string(), 4));
 }
 
 #[test]
@@ -68,9 +61,9 @@ fn client_policy_rules_count_their_hits() {
         ..client()
     };
     for asked in ["x.ads.test.", "ads.test.", "ok.ads.test."] {
-        eng.verdict(&name(asked), RecordType::A, &member);
+        count(&eng, asked, member);
     }
-    eng.verdict(&name("x.ads.test."), RecordType::A, &client());
+    count(&eng, "x.ads.test.", client());
     assert_eq!(
         rule_hits(&eng),
         vec![("ads.test".to_string(), 2), ("ok.ads.test".to_string(), 1)],
@@ -97,7 +90,7 @@ fn rules_with_the_same_text_are_told_apart() {
             ..client()
         };
         for _ in 0..asked {
-            eng.verdict(&name("a.test."), RecordType::A, &client);
+            count(&eng, "a.test.", client);
         }
     }
     let hits = |kind, client: Option<&str>, hits| RuleHits {
@@ -124,8 +117,8 @@ fn a_lifted_dnsrewrite_rule_is_not_counted() {
         BlockResponse::NxDomain,
     )
     .with_hit_tracking(true);
-    eng.verdict(&name("a.code.example."), RecordType::A, &client());
-    eng.verdict(&name("kept.code.example."), RecordType::A, &client());
+    count(&eng, "a.code.example.", client());
+    count(&eng, "kept.code.example.", client());
     assert_eq!(
         rule_hits(&eng),
         vec![("code.example".to_string(), 1)],
@@ -146,7 +139,7 @@ fn regex_and_rewrite_rules_count_for_themselves_and_their_list() {
     .with_hit_tracking(true);
     let asked = ["ads1.x.", "ads2.x.", "ads0.x.", "router.lan.", "alias.x."];
     for asked in asked {
-        eng.verdict(&name(asked), RecordType::A, &client());
+        count(&eng, asked, client());
     }
     let hits = |rule: &str, kind, hits| RuleHits {
         rule: rule.to_string(),
@@ -182,10 +175,11 @@ fn regex_and_rewrite_rules_count_for_themselves_and_their_list() {
 
 #[test]
 fn hit_tracking_off_by_default() {
-    let mut parts = EngineParts::default();
-    parts.block.add_suffix("ads.example.com");
-    let eng = engine_with(parts);
+    let list = "||ads.example.com^\n/^ads[0-9]+\\./\n||router.lan^$dnsrewrite=192.0.2.1\n";
+    let eng = crate::build_from_str(list, "", BlockResponse::NxDomain);
     assert!(!eng.hits_enabled());
-    eng.verdict(&name("ads.example.com."), RecordType::A, &client());
+    for asked in ["ads.example.com.", "ads1.x.", "router.lan."] {
+        count(&eng, asked, client());
+    }
     assert!(eng.top_rule_hits(10).is_empty(), "추적 꺼지면 카운트 0");
 }

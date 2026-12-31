@@ -86,13 +86,10 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
 
     let plain = q("cookie-wire.example");
     let mut output = onetdns_proto::Writer::with_limit(1232);
+    let packet = plain.try_encode().unwrap();
+    server.answer_packet(&packet, &ctx(), &mut output, onetdns_runtime::Now::read());
     assert_eq!(
-        server.handle_wire(
-            &plain.try_encode().unwrap(),
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         WireDisposition::Respond,
         "쿠키를 보내지 않은 질의는 기존 wire 레인을 유지합니다"
     );

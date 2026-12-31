@@ -105,7 +105,8 @@ fn http_freshness_never_outlives_the_dns_answer() {
 use std::io::{Read, Write};
 
 use onetdns_core::BlockResponse;
-use onetdns_filter::{build_from_str, SharedFilter};
+use onetdns_core::SnapshotCell;
+use onetdns_filter::build_from_str;
 use onetdns_forward::odoh::{PublicConfig, Relay, TargetKey};
 use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
 use onetdns_forward::Forwarder;
@@ -117,25 +118,27 @@ use onetdns_tls::hpke::PrivateKey;
 use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustStore};
 
 use crate::generation::testing::QueryHandler;
+use crate::native::testing::AlwaysThrottle;
 use crate::native::Base;
 use crate::testing::{upstream_answering, CertifiedClient, CertifiedClients, PathTokens};
 
 fn native_handler() -> Arc<NativeServer> {
-    native_handler_with(Arc::new(IpAcl::allow_all()))
+    native_handler_with(IpAcl::allow_all())
 }
 
-fn native_handler_with(acl: Arc<dyn onetdns_core::AccessControl>) -> Arc<NativeServer> {
+fn native_handler_with(acl: IpAcl) -> Arc<NativeServer> {
     let engine = build_from_str("||blocked.test^\n", "", BlockResponse::NxDomain);
-    Arc::new(NativeServer::over(
-        Arc::new(SharedFilter::from_pointee(engine)),
-        acl,
-        vec![],
-        Base::from(Forwarder::new(
-            vec![upstream_answering([9, 9, 9, 9].into())],
-            Duration::from_secs(2),
-        )),
-        60,
-    ))
+    Arc::new(
+        NativeServer::over(
+            Arc::new(SnapshotCell::from_pointee(engine)),
+            Base::from(Forwarder::new(
+                vec![upstream_answering([9, 9, 9, 9].into())],
+                Duration::from_secs(2),
+            )),
+            60,
+        )
+        .behind(acl),
+    )
 }
 
 fn self_signed() -> (ServerConfig, Arc<TrustStore>) {
@@ -600,7 +603,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let target = serve(tls.clone(), native_handler(), Some(odoh_target()));
     let listed = format!("https://{}/dns-query#dns.test", target.addr());
-    let serve_proxy = |acl: Arc<dyn onetdns_core::AccessControl>| {
+    let serve_proxy = |acl: IpAcl| {
         serve(
             tls.clone(),
             native_handler_with(acl),
@@ -610,7 +613,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
             ))),
         )
     };
-    let proxy = serve_proxy(Arc::new(IpAcl::allow_all()));
+    let proxy = serve_proxy(IpAcl::allow_all());
 
     let get =
         b"GET /.well-known/odohconfigs HTTP/1.1\r\nHost: dns.test\r\nConnection: close\r\n\r\n";
@@ -696,11 +699,11 @@ fn odoh_proxy_relays_only_to_listed_targets() {
         ApRData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
     ));
 
-    let denying = serve_proxy(Arc::new(IpAcl::new(
+    let denying = serve_proxy(IpAcl::new(
         vec![],
         vec!["127.0.0.0/8".parse().unwrap()],
         true,
-    )));
+    ));
     let (head, _, _) = send(denying.addr(), &relayed_path, &config);
     assert!(
         head.starts_with("HTTP/1.1 403"),
@@ -723,7 +726,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         gateway.addr(),
         onetdns_http2::OHTTP_GATEWAY_PATH
     );
-    let serve_relay = |acl: Arc<dyn onetdns_core::AccessControl>| {
+    let serve_relay = |acl: IpAcl| {
         serve(
             tls.clone(),
             native_handler_with(acl),
@@ -733,7 +736,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
             })),
         )
     };
-    let relay = serve_relay(Arc::new(IpAcl::allow_all()));
+    let relay = serve_relay(IpAcl::allow_all());
 
     let query = Message::query(
         0x7171,
@@ -818,11 +821,11 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         "{head}"
     );
 
-    let denying = serve_relay(Arc::new(IpAcl::new(
+    let denying = serve_relay(IpAcl::new(
         vec![],
         vec!["127.0.0.0/8".parse().unwrap()],
         true,
-    )));
+    ));
     let (head, _, _) = send(denying.addr(), "/relay", &keys);
     assert!(
         head.starts_with("HTTP/1.1 403"),
@@ -849,12 +852,10 @@ fn doh_h1_over_self_tls_resolves() {
 
 #[test]
 fn doh_drops_listed_clients_without_an_http_status() {
-    let dropping = || -> Arc<dyn onetdns_core::AccessControl> {
-        Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]))
-    };
-    let acl = Arc::new(crate::native::config::DynamicAccessControl::new(dropping()));
+    let dropping = || IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]);
+    let handler = native_handler_with(dropping());
     let (tls, trust) = self_signed();
-    let l = serve(tls, native_handler_with(acl.clone()), None);
+    let l = serve(tls, handler.clone(), None);
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
@@ -874,7 +875,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
         "버리는 주소와 TLS 핸드셰이크를 마쳤습니다"
     );
 
-    acl.replace(Arc::new(IpAcl::allow_all()));
+    handler.set_acl(IpAcl::allow_all());
     let mut tcp = connect();
     let conn = client_handshake(&mut tcp, cfg).expect("허용한 주소와 핸드셰이크하지 못했습니다");
     let mut s = TlsStream::new(conn, tcp);
@@ -883,7 +884,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
     frame::write_frame(&mut f, frame_type::SETTINGS, 0, 0, &[]);
     s.write_all(&f).unwrap();
 
-    acl.replace(dropping());
+    handler.set_acl(dropping());
     let query = Message::query(
         0x5151,
         ApName::from_str("allowed.test").unwrap(),
@@ -1126,7 +1127,7 @@ fn sealed_requests(messages: &[(u32, Vec<u8>)]) -> Vec<u8> {
 #[test]
 fn a_sealed_query_without_an_answer_ends_only_its_stream() {
     let listed = vec!["127.0.0.0/8".parse().unwrap()];
-    let dropping = native_handler_with(Arc::new(IpAcl::allow_all().with_drop(listed)));
+    let dropping = native_handler_with(IpAcl::allow_all().with_drop(listed));
     let later = Taking {
         room: 1.into(),
         later: true,
@@ -1187,45 +1188,26 @@ fn a_transfer_behind_a_proxy_is_refused() {
 
 #[test]
 fn relays_pass_admission_before_anything_is_sent() {
-    struct Throttled;
-    impl onetdns_core::RateLimiter for Throttled {
-        fn check(&self, _: &onetdns_core::ClientInfo) -> onetdns_core::RateDecision {
-            onetdns_core::RateDecision::Throttle
-        }
-
-        fn refund(&self, _: &onetdns_core::ClientInfo) {}
-    }
-
-    #[derive(Default)]
-    struct BlockedSince(std::sync::atomic::AtomicBool);
-    impl onetdns_core::AccessControl for BlockedSince {
-        fn check(&self, _: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
-            onetdns_core::AclDecision::Drop(onetdns_core::DropReason::DropList)
-        }
-
-        fn drops(&self, _: std::net::IpAddr) -> Option<onetdns_core::DropReason> {
-            let blocked = self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
-            blocked.then_some(onetdns_core::DropReason::DropList)
-        }
-    }
-
-    let here = vec!["127.0.0.0/8".parse().unwrap()];
-    let mut throttled = Arc::into_inner(native_handler()).unwrap();
-    throttled.rate_limiters = vec![Arc::new(Throttled)];
-    let denying = Arc::new(IpAcl::new(vec![], here, true));
-    for (handler, told) in [
-        (native_handler_with(Arc::new(BlockedSince::default())), None),
-        (native_handler_with(denying), Some("403")),
-        (Arc::new(throttled), Some("429")),
-    ] {
+    let here = || vec!["127.0.0.0/8".parse().unwrap()];
+    let dropping = |on: &NativeServer| on.set_acl(IpAcl::allow_all().with_drop(here()));
+    let denying = |on: &NativeServer| on.set_acl(IpAcl::new(vec![], here(), true));
+    let throttling = |on: &NativeServer| on.set_limiters(vec![Arc::new(AlwaysThrottle)]);
+    let changes: [(&dyn Fn(&NativeServer), _); 3] = [
+        (&dropping, None),
+        (&denying, Some("403")),
+        (&throttling, Some("429")),
+    ];
+    for (change, told) in changes {
+        let handler = native_handler();
         let proxy = ObliviousDoh::proxy(Relay::default(), &["https://odoh.example/q"]);
         let protocol = |_| Doh {
             oblivious: Some(Arc::new(proxy)),
-            ..doh(handler)
+            ..doh(handler.clone())
         };
         let (tls, agreed) = agreed(b"http/1.1");
         let mut session = session_with(tls, protocol, Arc::new(Taking::default()));
         let mut client = client_handshake(&mut session, agreed).unwrap();
+        change(&handler);
         session.out.clear();
         let request = b"POST /dns-query?targethost=odoh.example&targetpath=/q HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/oblivious-dns-message\r\nContent-Length: 6\r\n\r\nsealed";
         client.write_app(&mut session, request).unwrap();

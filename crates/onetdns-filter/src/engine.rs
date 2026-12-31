@@ -1,6 +1,5 @@
 mod client;
 mod domain_set;
-mod hits;
 mod local_zone;
 mod name;
 mod parts;
@@ -8,7 +7,6 @@ mod pattern;
 mod report;
 mod rewrite;
 mod rpz;
-mod shared;
 #[cfg(test)]
 #[path = "../tests/unit/engine/testing.rs"]
 mod testing;
@@ -25,7 +23,6 @@ pub use report::{FilterLoadReport, RuleHits, RuleKind, SourceStat};
 pub(crate) use rewrite::Rewrite;
 pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
 pub use rpz::{RpzIpRule, RpzNameRule, RpzQnames};
-pub use shared::SharedFilter;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -1,7 +1,6 @@
 //! `key!` takes all of it, so a new key without a row does not compile.
 
-use crate::native::config::LaneFacts;
-use onetdns_config::{Config, EcsMode};
+use onetdns_config::Config;
 use onetdns_core::IpNet;
 
 /// Sorted by name; changed groups are handled in this order.
@@ -109,42 +108,22 @@ pub(crate) enum Scope {
     Node,
 }
 
-pub(crate) type Blocks = fn(&Config, &LaneFacts) -> bool;
-
-/// The wire path rechecks ACL, limits and filters on a hit, so those keep it open.
-#[derive(Clone, Copy)]
-pub(crate) struct Lanes {
-    pub(crate) wire: Option<Blocks>,
-    pub(crate) authority: Option<Blocks>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Wire,
+    Cache,
+    Authority,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Lanes(Option<(Lane, fn(&Config) -> bool)>);
 
 impl Lanes {
-    const OPEN: Self = Self {
-        wire: None,
-        authority: None,
-    };
+    const OPEN: Self = Self(None);
 }
 
-const fn wire(blocks: Blocks) -> Lanes {
-    Lanes {
-        wire: Some(blocks),
-        ..Lanes::OPEN
-    }
-}
-
-const fn wire_and_authority(blocks: Blocks) -> Lanes {
-    Lanes {
-        wire: Some(blocks),
-        authority: Some(blocks),
-    }
-}
-
-/// The wire path holds only answers already filtered, so it stays open.
-const fn authority(blocks: Blocks) -> Lanes {
-    Lanes {
-        authority: Some(blocks),
-        ..Lanes::OPEN
-    }
+const fn closes(lane: Lane, when: fn(&Config) -> bool) -> Lanes {
+    Lanes(Some((lane, when)))
 }
 
 pub(crate) struct KeySpec {
@@ -242,25 +221,11 @@ pub(crate) const SHARED: KeyTotals = {
     totals
 };
 
-#[derive(Clone, Copy)]
-pub(crate) enum Lane {
-    Wire,
-    Authority,
-}
-
-impl Lanes {
-    fn get(&self, lane: Lane) -> Option<Blocks> {
-        match lane {
-            Lane::Wire => self.wire,
-            Lane::Authority => self.authority,
-        }
-    }
-}
-
-pub(crate) fn lane_unblocked(lane: Lane, cfg: &Config, facts: &LaneFacts) -> bool {
-    KEYS.iter()
-        .filter_map(|spec| spec.lanes.get(lane))
-        .all(|blocks| !blocks(cfg, facts))
+pub(crate) fn lane_open(lane: Lane, cfg: &Config) -> bool {
+    let closing = KEYS.iter().filter_map(|spec| spec.lanes.0);
+    !closing
+        .filter(|(closed, _)| *closed == lane)
+        .any(|(_, when)| when(cfg))
 }
 
 use ApplyGroup::*;
@@ -343,7 +308,7 @@ static KEYS: &[KeySpec] = &[
         cache_size,
         Hot(Chain),
         Shared,
-        wire(|c, _| c.cache_size == 0),
+        closes(Lane::Cache, |c| c.cache_size == 0)
     ),
     key!(min_ttl, Hot(Chain), Shared, Lanes::OPEN),
     key!(max_ttl, Hot(Chain), Shared, Lanes::OPEN),
@@ -353,7 +318,7 @@ static KEYS: &[KeySpec] = &[
         cache_enabled,
         Hot(Chain),
         Shared,
-        wire(|c, _| !c.cache_enabled),
+        closes(Lane::Cache, |c| !c.cache_enabled)
     ),
     key!(sharded_cache, Hot(Chain), Shared, Lanes::OPEN),
     key!(cache_shards, Hot(Chain), Shared, Lanes::OPEN),
@@ -373,7 +338,7 @@ static KEYS: &[KeySpec] = &[
         rrset_roundrobin,
         Hot(Native),
         Shared,
-        wire_and_authority(|c, _| c.rrset_roundrobin),
+        closes(Lane::Authority, |c| c.rrset_roundrobin)
     ),
     key!(
         query_timeout_secs,
@@ -383,28 +348,13 @@ static KEYS: &[KeySpec] = &[
     ),
     key!(max_inflight, Hot(Native), Shared, Lanes::OPEN),
     key!(edns_buffer_size, Hot(Native), Shared, Lanes::OPEN),
-    key!(
-        edns_padding_block,
-        Hot(Native),
-        Shared,
-        wire(|c, _| c.edns_padding_block != 0),
-    ),
+    key!(edns_padding_block, Hot(Native), Shared, Lanes::OPEN),
     key!(edns_tcp_keepalive_secs, Hot(Native), Shared, Lanes::OPEN),
     key!(deny_any, Hot(Native), Shared, Lanes::OPEN),
     key!(minimal_responses, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        ecs_mode,
-        Hot(Chain),
-        Shared,
-        wire(|c, _| !matches!(c.ecs_mode, EcsMode::Off)),
-    ),
+    key!(ecs_mode, Hot(Chain), Shared, Lanes::OPEN),
     key!(ecs_custom_ip, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        dns64_prefix,
-        Hot(Native),
-        Shared,
-        wire_and_authority(|c, _| c.dns64_prefix.is_some()),
-    ),
+    key!(dns64_prefix, Hot(Native), Shared, Lanes::OPEN),
     key!(dns64_synthall, Hot(Native), Shared, Lanes::OPEN),
     key!(do_ip4, Hot(Chain), Shared, Lanes::OPEN),
     key!(do_ip6, Hot(Chain), Shared, Lanes::OPEN),
@@ -428,7 +378,7 @@ static KEYS: &[KeySpec] = &[
         recurse_deny_answers,
         Hot(Native),
         Shared,
-        authority(|c, _| !c.recurse_deny_answers.is_empty()),
+        closes(Lane::Authority, |c| !c.recurse_deny_answers.is_empty())
     ),
     key!(recurse_allow_answers, Hot(Native), Shared, Lanes::OPEN),
     key!(ns_cache_size, Hot(Chain), Shared, Lanes::OPEN),
@@ -438,12 +388,7 @@ static KEYS: &[KeySpec] = &[
     key!(local_a, Hot(Chain), Shared, Lanes::OPEN),
     key!(local_aaaa, Hot(Chain), Shared, Lanes::OPEN),
     key!(stub_zones, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        views,
-        Hot(Views),
-        Shared,
-        wire_and_authority(|_, f| f.views_present),
-    ),
+    key!(views, Hot(Views), Shared, Lanes::OPEN),
     key!(blocklists, Hot(Filter), Node, Lanes::OPEN),
     key!(allowlists, Hot(Filter), Node, Lanes::OPEN),
     key!(blocklist_urls, Hot(Filter), Shared, Lanes::OPEN),
@@ -463,35 +408,20 @@ static KEYS: &[KeySpec] = &[
     key!(block_ipv4, Hot(Filter), Shared, Lanes::OPEN),
     key!(block_ipv6, Hot(Filter), Shared, Lanes::OPEN),
     key!(blocked_response_ttl, Hot(BlockTtl), Shared, Lanes::OPEN),
-    key!(
-        block_aaaa,
-        Hot(Native),
-        Shared,
-        wire_and_authority(|c, _| c.block_aaaa),
-    ),
+    key!(block_aaaa, Hot(Native), Shared, Lanes::OPEN),
     key!(
         bogus_nxdomain,
         Hot(Native),
         Shared,
-        authority(|c, _| !c.bogus_nxdomain.is_empty()),
+        closes(Lane::Authority, |c| !c.bogus_nxdomain.is_empty())
     ),
-    key!(
-        domain_needed,
-        Hot(Native),
-        Shared,
-        wire(|c, _| c.domain_needed),
-    ),
-    key!(bogus_priv, Hot(Native), Shared, wire(|c, _| c.bogus_priv)),
-    key!(empty_zones, Hot(Native), Shared, wire(|c, _| c.empty_zones)),
+    key!(domain_needed, Hot(Native), Shared, Lanes::OPEN),
+    key!(bogus_priv, Hot(Native), Shared, Lanes::OPEN),
+    key!(empty_zones, Hot(Native), Shared, Lanes::OPEN),
     key!(local_ttl, Hot(LocalTtl), Shared, Lanes::OPEN),
     key!(track_rule_hits, Hot(Filter), Shared, Lanes::OPEN),
     key!(rewrites, Hot(Filter), Shared, Lanes::OPEN),
-    key!(
-        dynamic_records,
-        Hot(Chain),
-        Shared,
-        wire_and_authority(|c, _| !c.dynamic_records.is_empty()),
-    ),
+    key!(dynamic_records, Hot(Chain), Shared, Lanes::OPEN),
     key!(local_zones, Hot(Filter), Shared, Lanes::OPEN),
     key!(service_schedule, Hot(Filter), Shared, Lanes::OPEN),
     key!(acl_allow, Hot(Acl), Shared, Lanes::OPEN),
@@ -512,20 +442,15 @@ static KEYS: &[KeySpec] = &[
         name_ratelimit_per_sec,
         Hot(Chain),
         Shared,
-        wire(|c, _| c.name_ratelimit_per_sec != 0),
+        closes(Lane::Cache, |c| c.name_ratelimit_per_sec != 0)
     ),
     key!(name_ratelimit_labels, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        cookies,
-        Hot(Native),
-        Shared,
-        wire_and_authority(|c, _| c.cookies.is_strict()),
-    ),
+    key!(cookies, Hot(Native), Shared, Lanes::OPEN),
     key!(
         rebind_protection,
         Hot(Native),
         Shared,
-        authority(|c, _| c.rebind_protection),
+        closes(Lane::Authority, |c| c.rebind_protection)
     ),
     key!(rebind_allow, Hot(Native), Shared, Lanes::OPEN),
     key!(hide_identity, Hot(Native), Shared, Lanes::OPEN),
@@ -559,78 +484,28 @@ static KEYS: &[KeySpec] = &[
     key!(tls_revocation, Hot(UpstreamTls), Node, Lanes::OPEN),
     key!(tls_revocation_softfail, Hot(UpstreamTls), Node, Lanes::OPEN,),
     key!(ddr_name, Hot(Chain), Node, Lanes::OPEN),
-    key!(
-        acme_directory_url,
-        Hot(Chain),
-        Node,
-        wire(|c, _| c.acme_directory_url.is_some()),
-    ),
+    key!(acme_directory_url, Hot(Chain), Node, Lanes::OPEN),
     key!(acme_contact_email, Hot(Acme), Node, Lanes::OPEN),
     key!(acme_domains, Hot(Acme), Node, Lanes::OPEN),
     key!(acme_challenge, Hot(Acme), Node, Lanes::OPEN),
     key!(acme_account_key_file, Hot(Acme), Node, Lanes::OPEN),
     key!(acme_cert_file, Hot(Acme), Node, Lanes::OPEN),
     key!(acme_key_file, Hot(Acme), Node, Lanes::OPEN),
-    key!(
-        zones,
-        Hot(Authority),
-        Node,
-        wire(|c, _| !c.zones.is_empty()),
-    ),
-    key!(
-        zones_dir,
-        Hot(Authority),
-        Node,
-        wire(|c, _| c.zones_dir.is_some()),
-    ),
-    key!(
-        zones_db,
-        Hot(Authority),
-        Node,
-        wire(|c, _| c.zones_db.is_some()),
-    ),
+    key!(zones, Hot(Authority), Node, Lanes::OPEN),
+    key!(zones_dir, Hot(Authority), Node, Lanes::OPEN),
+    key!(zones_db, Hot(Authority), Node, Lanes::OPEN),
     key!(zones_db_table, Hot(Authority), Node, Lanes::OPEN),
-    key!(
-        zones_postgres,
-        Hot(Authority),
-        Node,
-        wire(|c, _| c.zones_postgres.is_some()),
-    ),
-    key!(
-        zones_mysql,
-        Hot(Authority),
-        Node,
-        wire(|c, _| c.zones_mysql.is_some()),
-    ),
-    key!(
-        zones_lmdb,
-        Hot(Authority),
-        Node,
-        wire(|c, _| c.zones_lmdb.is_some()),
-    ),
+    key!(zones_postgres, Hot(Authority), Node, Lanes::OPEN),
+    key!(zones_mysql, Hot(Authority), Node, Lanes::OPEN),
+    key!(zones_lmdb, Hot(Authority), Node, Lanes::OPEN),
     key!(zones_sql_table, Hot(Authority), Node, Lanes::OPEN),
-    key!(
-        zones_etcd,
-        Hot(Authority),
-        Node,
-        wire(|c, _| c.zones_etcd.is_some()),
-    ),
+    key!(zones_etcd, Hot(Authority), Node, Lanes::OPEN),
     key!(zones_etcd_prefix, Hot(Authority), Node, Lanes::OPEN),
     key!(zones_etcd_ca, Hot(Authority), Node, Lanes::OPEN),
     key!(zones_etcd_user, Hot(Authority), Node, Lanes::OPEN),
     key!(zones_etcd_password, Hot(Authority), Node, Lanes::OPEN),
-    key!(
-        secondary,
-        Hot(Authority),
-        Node,
-        wire(|c, _| !c.secondary.is_empty()),
-    ),
-    key!(
-        catalog,
-        Hot(Authority),
-        Node,
-        wire(|c, _| !c.catalog.is_empty()),
-    ),
+    key!(secondary, Hot(Authority), Node, Lanes::OPEN),
+    key!(catalog, Hot(Authority), Node, Lanes::OPEN),
     key!(catalog_serve, Hot(Authority), Node, Lanes::OPEN),
     key!(xfr_allow, Hot(Authority), Node, Lanes::OPEN),
     key!(xfr_tsig_required, Hot(Authority), Node, Lanes::OPEN),
@@ -700,19 +575,19 @@ static KEYS: &[KeySpec] = &[
         policy,
         Hot(Policy),
         Shared,
-        wire_and_authority(|_, f| f.policy_present),
+        closes(Lane::Wire, |c| !c.policy.is_empty())
     ),
     key!(
         wasm_policy,
         Hot(Policy),
         Node,
-        wire_and_authority(|_, f| f.policy_present),
+        closes(Lane::Wire, |c| c.wasm_policy.is_some())
     ),
     key!(
         wasm_plugins,
         Hot(Policy),
         Node,
-        wire_and_authority(|_, f| f.policy_present),
+        closes(Lane::Wire, |c| !c.wasm_plugins.is_empty())
     ),
     key!(wasm_fail_mode, Hot(Policy), Shared, Lanes::OPEN),
     key!(control_listen, Hot(ControlTokens), Node, Lanes::OPEN),
@@ -744,7 +619,7 @@ static KEYS: &[KeySpec] = &[
         clients,
         HotIf(Filter, clients_swappable),
         Shared,
-        wire(|c, _| has_client_routes(c)),
+        Lanes::OPEN
     ),
     key!(log_level, Hot(Log), Node, Lanes::OPEN),
     key!(querylog, Hot(QueryLog), Shared, Lanes::OPEN),
@@ -769,12 +644,7 @@ static KEYS: &[KeySpec] = &[
     key!(stats_retention_secs, Hot(QueryLog), Shared, Lanes::OPEN),
     key!(stats_file, Hot(Persistence), Node, Lanes::OPEN),
     key!(persist_flush_secs, Hot(Persistence), Shared, Lanes::OPEN),
-    key!(
-        dnstap_file,
-        Hot(Native),
-        Node,
-        wire_and_authority(|c, _| c.dnstap_file.is_some()),
-    ),
+    key!(dnstap_file, Hot(Native), Node, Lanes::OPEN),
     key!(dnstap_identity, Hot(Native), Node, Lanes::OPEN),
     key!(release_check, Hot(Polled), Node, Lanes::OPEN),
     key!(update_channel, Hot(Polled), Node, Lanes::OPEN),

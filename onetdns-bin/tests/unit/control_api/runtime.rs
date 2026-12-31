@@ -1,6 +1,6 @@
 use super::*;
 
-use onetdns_filter::SharedFilter;
+use onetdns_core::SnapshotCell;
 
 fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
     let engine = onetdns_filter::build_from_str(
@@ -9,15 +9,14 @@ fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
         onetdns_core::BlockResponse::NxDomain,
     );
     native::NativeServer::over(
-        Arc::new(SharedFilter::from_pointee(engine)),
-        Arc::new(acl),
-        vec![],
+        Arc::new(SnapshotCell::from_pointee(engine)),
         native::Base::from(onetdns_forward::Forwarder::new(
             vec![],
             Duration::from_secs(1),
         )),
         60,
     )
+    .behind(acl)
 }
 
 fn probe_field(body: &str, key: &str) -> Option<String> {

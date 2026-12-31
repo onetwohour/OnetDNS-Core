@@ -5,12 +5,10 @@ use crate::{native, os::localtime};
 
 pub(crate) fn simulate_policy(
     policy: &onetdns_policy::PolicyEngine,
-    filter: &onetdns_filter::SharedFilter,
+    filter: &onetdns_core::SnapshotCell<onetdns_filter::BlockEngine>,
     body: &str,
 ) -> String {
-    use onetdns_core::{
-        canonical_client_id, ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport,
-    };
+    use onetdns_core::{canonical_client_id, ClientId, ClientInfo, FilterVerdict, Transport};
     let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
     let gets = |k: &str, d: &str| -> String {
         j.get(k)
@@ -105,7 +103,7 @@ pub(crate) fn backend_label(kind: BackendKind) -> &'static str {
 #[expect(clippy::too_many_lines)]
 pub(crate) fn explain_query(
     policy: &onetdns_policy::PolicyEngine,
-    filter: &onetdns_filter::SharedFilter,
+    filter: &onetdns_core::SnapshotCell<onetdns_filter::BlockEngine>,
     cfg: &Config,
     zones: &onetdns_authority::ZoneStore,
     body: &str,

@@ -16,7 +16,7 @@ use onetdns_runtime::RequestCtx;
 
 use super::tsig::{self, SeenSignatures, TsigContext};
 use crate::native::response::base_response;
-use crate::native::{AuthoritySettings, Cx, NativeFeatureSwap, NativeServer};
+use crate::native::{AuthoritySettings, Cx, NativeFeatures, NativeServer};
 use crate::zones::signing::ZoneSigningCtx;
 use crate::zones::{
     change_zone, has_apex_dnskey, Keeper, SharedLedger, ZoneJournalMap, ZoneLedger,
@@ -142,6 +142,7 @@ impl NativeServer {
         cx: &Cx<'_, '_>,
         request: &Message,
         ctx: &RequestCtx<'_>,
+        f: &NativeFeatures,
         client: &FilterClient<'_, '_>,
     ) -> Option<Message> {
         // Before a worker thread takes it, so refused senders cannot hold one.
@@ -150,7 +151,7 @@ impl NativeServer {
             return Some(update_response(request, ResponseCode::Refused.0, None));
         }
         if !cx.net.admit(None) {
-            self.rate_limiters.refund(client);
+            f.admission.limiters.refund(client);
             return None;
         }
         let updater = Updater {
@@ -185,7 +186,7 @@ type Logged = Option<(Action, Option<(ApName, ApRt)>)>;
 
 struct Updater {
     authority: Arc<SnapshotCell<AuthoritySettings>>,
-    features: Arc<NativeFeatureSwap>,
+    features: Arc<SnapshotCell<NativeFeatures>>,
     store: Option<Arc<SnapshotCell<ZoneStore>>>,
     ledger: SharedLedger,
     seen: Arc<Mutex<SeenSignatures>>,

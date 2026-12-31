@@ -70,9 +70,9 @@ impl StaticZone {
 }
 
 #[derive(Debug)]
-struct LocalZoneEntry {
-    action: LocalZoneAction,
-    hits: AtomicU64,
+pub(super) struct LocalZoneEntry {
+    pub(super) action: LocalZoneAction,
+    pub(super) hits: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -112,17 +112,11 @@ impl LocalZoneSet {
     }
 
     /// The root zone has the empty key and comes last.
-    pub(super) fn lookup(&self, normalized: &str) -> Option<(&str, &LocalZoneAction)> {
+    pub(super) fn lookup(&self, normalized: &str) -> Option<(&str, &LocalZoneEntry)> {
         suffixes(normalized)
             .chain((!normalized.is_empty()).then_some(""))
             .find_map(|rest| self.zones.get_key_value(rest))
-            .map(|(zone, entry)| (zone.as_ref(), &entry.action))
-    }
-
-    pub(super) fn record_hit(&self, zone: &str) {
-        if let Some(entry) = self.zones.get(zone) {
-            entry.hits.fetch_add(1, Ordering::Relaxed);
-        }
+            .map(|(zone, entry)| (&**zone, entry))
     }
 
     pub(super) fn hit_entries(&self) -> impl Iterator<Item = (&str, u64)> {

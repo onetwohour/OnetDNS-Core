@@ -1,8 +1,9 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use onetdns_proto::RecordType;
 
 use super::client::ClientRule;
 use super::domain_set::NO_SOURCE;
-use super::hits::HitCount;
 use super::report::RuleKind;
 use super::rewrite::RewriteValue;
 use crate::regex::RegexSet;
@@ -67,7 +68,7 @@ impl TypeSet {
 pub(super) struct Regexes {
     set: RegexSet,
     refused: Vec<u32>,
-    hits: Box<[HitCount]>,
+    hits: Box<[AtomicU64]>,
 }
 
 impl Regexes {
@@ -93,7 +94,7 @@ impl Regexes {
         Self {
             set,
             refused,
-            hits: rules.iter().map(|_| HitCount::default()).collect(),
+            hits: rules.iter().map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -101,12 +102,16 @@ impl Regexes {
         self.refused.len() as u64
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
     pub(super) fn matches(&self, key: &str) -> Vec<u32> {
         self.set.matches(key)
     }
 
-    pub(super) fn record_hit(&self, number: usize) {
-        self.hits[number].record();
+    pub(super) fn hits(&self, number: usize) -> &AtomicU64 {
+        &self.hits[number]
     }
 
     pub(super) fn in_use<'a>(
@@ -118,7 +123,9 @@ impl Regexes {
             .zip(&self.hits)
             .zip(0..)
             .filter(|(_, number)| self.refused.binary_search(number).is_err())
-            .filter_map(|((rule, hits), _)| Some((rule.action.kind()?, rule, hits.get())))
+            .filter_map(|((rule, hits), _)| {
+                Some((rule.action.kind()?, rule, hits.load(Ordering::Relaxed)))
+            })
     }
 }
 

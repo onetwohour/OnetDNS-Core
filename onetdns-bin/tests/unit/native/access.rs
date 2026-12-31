@@ -7,11 +7,10 @@ fn acl_denied_query_carries_prohibited_ede() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::new(vec![], vec![], false)),
-        vec![],
         Arc::new(FixedRcode(ResponseCode::NoError.0)),
         60,
-    );
+    )
+    .behind(IpAcl::new(vec![], vec![], false));
     let ede_of = |resp: &Message| -> Option<u16> {
         resp.opt()
             .and_then(onetdns_proto::Edns::from_record)
@@ -33,8 +32,8 @@ fn acl_denied_query_carries_prohibited_ede() {
 
 #[test]
 fn acl_deny_refuses() {
-    let mut s = server("");
-    s.acl = Arc::new(IpAcl::new(
+    let s = server("");
+    s.set_acl(IpAcl::new(
         vec![],
         vec!["127.0.0.1/32".parse().unwrap()],
         true,
@@ -57,8 +56,8 @@ fn a_refused_query_is_recorded_by_its_name() {
         },
         onetdns_control::PersistOpts::default(),
     );
-    let mut s = server("").with_recorder(Some(recorder.clone()));
-    s.acl = Arc::new(IpAcl::new(
+    let s = server("").with_recorder(Some(recorder.clone()));
+    s.set_acl(IpAcl::new(
         vec![],
         vec!["127.0.0.1/32".parse().unwrap()],
         true,
@@ -80,14 +79,14 @@ fn a_refused_query_is_recorded_by_its_name() {
     );
 }
 
-fn dropping_loopback() -> Arc<IpAcl> {
-    Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()]))
+fn dropping_loopback() -> IpAcl {
+    IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()])
 }
 
 #[test]
 fn acl_drop_answers_nothing_even_to_allowed_clients() {
-    let mut s = server("");
-    s.acl = Arc::new(
+    let s = server("");
+    s.set_acl(
         IpAcl::new(vec!["127.0.0.0/8".parse().unwrap()], vec![], false)
             .with_drop(vec!["127.0.0.1/32".parse().unwrap()]),
     );
@@ -125,27 +124,26 @@ fn acl_drop_answers_nothing_even_to_allowed_clients() {
 #[test]
 fn acl_drop_withholds_cached_wire_answers() {
     let backend = fixed_answer_cache();
-    let mut server = NativeServer::over(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
             BlockResponse::NxDomain,
         ))),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         backend,
         60,
     );
     let request = Message::query(0x0101, ApName::from_str("ok.example").unwrap(), ApRt::A);
     let packet = request.try_encode().unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&packet, &ctx(), &mut out, onetdns_runtime::Now::read());
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond,
         "대조군이 무효입니다. 허용된 클라이언트의 답이 담기지 않았습니다"
     );
 
-    server.acl = dropping_loopback();
+    server.set_acl(dropping_loopback());
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_ne!(
         server.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
@@ -171,16 +169,13 @@ fn acl_drop_withholds_authoritative_wire_answers() {
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
     );
-    let mut server = NativeServer::over(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         authority,
         60,
-    )
-    .with_authority_wire_path(Some(store));
+    );
     let request = Message::query(
         0x4567,
         ApName::from_str("www.fast.test").unwrap(),
@@ -194,7 +189,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
         "대조군이 무효입니다. 허용된 클라이언트에게 권한 영역의 답이 나가지 않았습니다"
     );
 
-    server.acl = dropping_loopback();
+    server.set_acl(dropping_loopback());
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_ne!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
@@ -209,8 +204,8 @@ fn acl_drop_withholds_authoritative_wire_answers() {
 
 #[test]
 fn acl_drop_withholds_zone_transfers() {
-    let mut srv = server("").with_xfr(big_zone_store(10), vec!["127.0.0.0/8".parse().unwrap()]);
-    srv.acl = dropping_loopback();
+    let srv = server("").with_xfr(big_zone_store(10), vec!["127.0.0.0/8".parse().unwrap()]);
+    srv.set_acl(dropping_loopback());
     let tcp = RequestCtx {
         transport: RtTransport::Do53Tcp,
         ..ctx()
@@ -235,23 +230,21 @@ fn acl_drop_withholds_zone_transfers() {
 #[test]
 fn acl_unlisted_drop_answers_nothing_outside_the_allow_list() {
     let acl = |allow: &str, deny: &str, drop_unlisted: bool| {
-        Arc::new(
-            IpAcl::new(
-                vec![allow.parse().unwrap()],
-                vec![deny.parse().unwrap()],
-                false,
-            )
-            .with_unlisted_drop(drop_unlisted),
+        IpAcl::new(
+            vec![allow.parse().unwrap()],
+            vec![deny.parse().unwrap()],
+            false,
         )
+        .with_unlisted_drop(drop_unlisted)
     };
-    let mut s = server("");
-    s.acl = acl("10.0.0.0/8", "192.0.2.0/24", false);
+    let s = server("");
+    s.set_acl(acl("10.0.0.0/8", "192.0.2.0/24", false));
     let refused = s
         .handle(&q("x.test"), &ctx())
         .expect("대조군이 무효입니다: 끄면 거부 응답이 나가야 합니다");
     assert_eq!(refused.header.rcode, ResponseCode::Refused.0);
 
-    s.acl = acl("10.0.0.0/8", "192.0.2.0/24", true);
+    s.set_acl(acl("10.0.0.0/8", "192.0.2.0/24", true));
     assert!(
         s.handle(&q("x.test"), &ctx()).is_none(),
         "규칙에 없는 클라이언트에게 답했습니다"
@@ -278,13 +271,13 @@ fn acl_unlisted_drop_answers_nothing_outside_the_allow_list() {
         "규칙에 없는 클라이언트에게 FORMERR 를 보냈습니다"
     );
 
-    s.acl = acl("127.0.0.0/8", "192.0.2.0/24", true);
+    s.set_acl(acl("127.0.0.0/8", "192.0.2.0/24", true));
     let answered = s
         .handle(&q("x.test"), &ctx())
         .expect("허용 목록의 클라이언트를 버렸습니다");
     assert_eq!(answered.header.rcode, ResponseCode::NoError.0);
 
-    s.acl = acl("10.0.0.0/8", "127.0.0.0/8", true);
+    s.set_acl(acl("10.0.0.0/8", "127.0.0.0/8", true));
     let denied = s
         .handle(&q("x.test"), &ctx())
         .expect("거부 목록의 클라이언트를 버렸습니다");
@@ -306,21 +299,19 @@ fn acl_unlisted_drop_with_client_ids_checks_the_id_before_any_answer() {
         ..ctx()
     };
     let acl = |drop_unlisted: bool| {
-        Arc::new(
-            IpAcl::new(vec![], vec![], false)
-                .with_ids(vec!["vip".into()], vec![])
-                .with_unlisted_drop(drop_unlisted),
-        )
+        IpAcl::new(vec![], vec![], false)
+            .with_ids(vec!["vip".into()], vec![])
+            .with_unlisted_drop(drop_unlisted)
     };
 
-    let mut s = server("").with_tsig(vec![known], false);
-    s.acl = acl(false);
+    let s = server("").with_tsig(vec![known], false);
+    s.set_acl(acl(false));
     let error = s
         .handle(&signed, &anonymous)
         .expect("대조군이 무효입니다: TSIG 오류가 입장 단계보다 먼저 나가야 합니다");
     assert_eq!(error.header.rcode, 9);
 
-    s.acl = acl(true);
+    s.set_acl(acl(true));
     assert!(
         !s.drops_source("127.0.0.1".parse().unwrap()),
         "ID 를 보기 전에 주소만 보고 버렸습니다"
@@ -412,8 +403,8 @@ fn a_trusted_relay_names_the_device_it_forwards_for() {
         ("127.0.0.2".parse().unwrap(), relay_mac),
     ]));
     neighbors.follow(&cfg).unwrap();
-    let mut s = server("").with_mac_cache(neighbors);
-    s.acl = Arc::new(IpAcl::allow_all().with_ids(vec![], cfg.acl_deny_ids.clone()));
+    let s = server("").with_mac_cache(neighbors);
+    s.set_acl(IpAcl::allow_all().with_ids(vec![], cfg.acl_deny_ids.clone()));
     let naming = |mac: &[u8]| {
         let mut query = q("x.test");
         let mut edns = Edns::default();

@@ -41,7 +41,7 @@ fn static_local_zone_from_config_answers_listed_names_only() {
         authenticated: false,
     };
     let verdict = |q: &str| {
-        onetdns_core::FilterEngine::verdict(
+        onetdns_filter::BlockEngine::verdict(
             &engine,
             &onetdns_proto::Name::from_str(q).unwrap(),
             onetdns_proto::RecordType::A,
@@ -96,7 +96,7 @@ fn transparent_local_zone_lifts_enclosing_local_zone_only() {
         authenticated: false,
     };
     let verdict = |q: &str| {
-        onetdns_core::FilterEngine::verdict(
+        onetdns_filter::BlockEngine::verdict(
             &engine,
             &onetdns_proto::Name::from_str(q).unwrap(),
             onetdns_proto::RecordType::A,

@@ -16,7 +16,6 @@ use onetdns_proto::{
     RecordType as ApRt, ResponseCode,
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
-use onetdns_security::IpAcl;
 
 use crate::native::{NativeFeatures, NativeServer};
 use crate::resolver::testing::Resolver;
@@ -70,7 +69,7 @@ fn an_answer_the_server_changed_goes_out_as_changed() {
         let cache = crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400);
         let server = server_over("", over(Arc::new(TwoAddresses), cache));
         update_features(&server, |features| {
-            features.lanes.wire = true;
+            features.wire.lanes.wire = true;
             change(features);
         });
         let poller = Poller::new().unwrap();
@@ -700,7 +699,6 @@ fn dns64_synthesis_caps_ttl_with_negative_soa() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn wire_store_does_not_leak_client_specific_cname_block() {
     struct CloakedAnswer;
     impl Resolver for CloakedAnswer {
@@ -735,13 +733,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         Arc::new(CloakedAnswer),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        layer,
-        60,
-    );
+    let server = NativeServer::over(shared_filter(SnapshotCell::from_pointee(engine)), layer, 60);
 
     let packet = Message::query(
         0x21,
@@ -756,24 +748,6 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         raw: None,
         auth_identity: None,
     };
-
-    let mut out = onetdns_proto::Writer::with_limit(1232);
-    assert_eq!(
-        server.handle_wire(
-            &packet,
-            &blocked_ctx,
-            &mut out,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "클라이언트별 규칙이 있으면 공유 wire 표현을 만들지 않는다"
-    );
-
-    let mut out2 = onetdns_proto::Writer::with_limit(1232);
-    assert_eq!(
-        server.handle_wire(&packet, &ctx(), &mut out2, onetdns_runtime::Now::read()),
-        WireDisposition::Fallback
-    );
 
     let request = Message::parse(&packet).unwrap();
     let blocked = server
@@ -795,6 +769,14 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
             .any(|r| matches!(&r.rdata, ApRData::A(ip) if *ip == Ipv4Addr::new(203, 0, 113, 9))),
         "차단 대상이 아닌 클라이언트는 참 응답을 받는다"
     );
+    for client in [&blocked_ctx, &ctx()] {
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        assert_eq!(
+            server.handle_wire(&packet, client, &mut out, onetdns_runtime::Now::read()),
+            WireDisposition::Fallback,
+            "클라이언트별 규칙이 있으면 한 클라이언트의 답을 다른 클라이언트에게 주지 않는다"
+        );
+    }
 
     let plain_layer = over(
         Arc::new(CloakedAnswer),
@@ -806,12 +788,11 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
             "",
             BlockResponse::ZeroIp,
         ))),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
         plain_layer,
         60,
     );
     let mut out3 = onetdns_proto::Writer::with_limit(1232);
+    plain.answer_packet(&packet, &ctx(), &mut out3, onetdns_runtime::Now::read());
     assert_eq!(
         plain.handle_wire(&packet, &ctx(), &mut out3, onetdns_runtime::Now::read()),
         WireDisposition::Respond,

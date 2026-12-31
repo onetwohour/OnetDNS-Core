@@ -5,7 +5,7 @@ use std::io::{Seek, SeekFrom, Write as IoWrite};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, Transport};
+use onetdns_core::{BlockResponse, ClientInfo, Transport};
 use onetdns_filter::{
     build_from_str, decode_engine_cache, encode_engine_cache, write_engine_cache, BlockEngine,
     EngineParts,
