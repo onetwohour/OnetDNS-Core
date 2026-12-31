@@ -9,7 +9,6 @@ use onetdns_proto::ResponseCode;
 
 use crate::deadline::INITIAL_RTO;
 use crate::forwarder::Strategy;
-use crate::source::{clear_response_source, take_response_source, ResponseSource};
 use crate::testing::reactor::{answer, forwarder, run};
 use crate::testing::{
     answer_for, answer_once, assert_port_free, mock_udp, query, spawn_tcp_answerer,
@@ -206,6 +205,66 @@ fn identical_queries_ask_upstream_once() {
             "{name}: 끝난 교환의 자리를 이어받은 다른 질의에 합쳤습니다"
         );
     }
+}
+
+#[test]
+fn only_the_same_question_is_asked_once() {
+    use onetdns_proto::{DnsClass, Edns};
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let upstream = Upstream::udp(silent.local_addr().unwrap());
+    let forwarder = forwarder(vec![upstream], Strategy::Sequential);
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let mut submit = |request: &Message| reactor.submit(&forwarder, request, 1, Instant::now());
+    let another: [(&str, fn(&mut Message)); 6] = [
+        ("같은 질문", |_| {}),
+        ("형", |request| {
+            request.questions[0].qtype = RecordType::AAAA
+        }),
+        ("클래스", |request| {
+            request.questions[0].qclass = DnsClass(3)
+        }),
+        ("RD", |request| request.header.recursion_desired = false),
+        ("CD", |request| request.header.checking_disabled = true),
+        ("DO", |request| {
+            let edns = Edns {
+                dnssec_ok: true,
+                ..Edns::default()
+            };
+            request.additionals.push(edns.try_to_record().unwrap());
+        }),
+    ];
+    for (what, change) in another {
+        let mut request = query("merge.test");
+        change(&mut request);
+        assert!(matches!(submit(&request), Submit::Accepted), "{what}");
+        assert!(matches!(submit(&request), Submit::Merged), "{what}");
+    }
+    let mut twice = query("merge.test");
+    twice.questions.push(twice.questions[0].clone());
+    assert!(matches!(submit(&twice), Submit::Rejected));
+}
+
+#[test]
+fn an_exchange_that_ends_leaves_the_newer_one_to_be_joined() {
+    let (answering, _) = scripted_upstream(Duration::ZERO, |request| {
+        answer_for(request, Ipv4Addr::new(10, 0, 0, 5))
+    });
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let [older, newer] = [answering, silent.local_addr().unwrap()]
+        .map(|addr| forwarder(vec![Upstream::udp(addr)], Strategy::Sequential));
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    for (token, forwarder) in [(1, &older), (2, &newer)] {
+        let submitted = reactor.submit(forwarder, &query("same.test"), token, Instant::now());
+        assert!(matches!(submitted, Submit::Accepted));
+    }
+    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+    assert_eq!(answer(&done[0]).0, 1);
+    assert!(matches!(
+        reactor.submit(&newer, &query("same.test"), 3, Instant::now()),
+        Submit::Merged
+    ));
 }
 
 #[test]
@@ -448,13 +507,9 @@ fn every_upstream_failing_gives_the_best_answer_like_the_blocking_path() {
         panic!("가장 나은 답과 그 답을 준 업스트림을 함께 돌려줘야 합니다");
     };
     assert_eq!(message.header.rcode, ResponseCode::ServFail.0);
-    clear_response_source();
-    let blocking = forwarder.resolve(&query("servfail.test")).unwrap();
+    let (blocking, upstream) = forwarder.resolve_from(&query("servfail.test")).unwrap();
     assert_eq!(blocking.header.rcode, message.header.rcode);
-    let Some(ResponseSource::Label(label)) = take_response_source() else {
-        panic!("blocking 경로가 가장 나은 답의 업스트림을 적지 않았습니다");
-    };
-    assert_eq!(&*label, forwarder.label(1));
+    assert_eq!(upstream, 1);
 }
 
 #[test]

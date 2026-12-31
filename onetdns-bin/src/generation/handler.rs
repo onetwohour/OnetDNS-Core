@@ -5,7 +5,6 @@ use onetdns_config::Config;
 use onetdns_core::signal::Signal;
 use onetdns_core::{AccessControl, MutexExt, RateLimiter};
 
-use crate::config::ChainRebuild;
 use crate::error::BoxResult;
 use crate::native::config::{
     build_authority_settings, build_native_features, build_views, evaluate_lane_gates, LaneFacts,
@@ -20,7 +19,7 @@ use onetdns_edge::dhcp;
 
 pub(super) struct NativeDeps<'a> {
     pub(super) cfg: &'a Config,
-    pub(super) chain_restart: &'a Mutex<Option<ChainRebuild>>,
+    pub(super) chain_restart: &'a Mutex<Option<Arc<resolver::DefaultChain>>>,
     pub(super) forward_slot: native::ForwardSlot,
     pub(super) filters: &'a filters::runtime::FilterState,
     pub(super) zones: &'a ZoneState,
@@ -87,7 +86,6 @@ pub(super) fn build_native_server(
             health_checks: Arc::default(),
             local_ttl: local_ttl.clone(),
             local_only_names: local_only_names.clone(),
-            recorder: recorder.clone(),
             shutdown,
             zone_store: zones.store.clone(),
         },
@@ -95,8 +93,7 @@ pub(super) fn build_native_server(
         recursor_jobs,
     });
     let resolver::InstalledChain {
-        resolver: chain,
-        recursion,
+        chain,
         anchors: recursor_anchors,
         shared_cache,
         ..
@@ -106,44 +103,23 @@ pub(super) fn build_native_server(
             .map_err(|error| crate::anyhow!(error))?,
     );
 
-    let mut route_caches = Vec::new();
-    let client_upstreams: Vec<native::ClientUpstream> = build_client_upstream_routes(cfg, timeout)
-        .map_err(|e| crate::anyhow!(e))?
-        .into_iter()
-        .map(|mut route| {
-            let Some(own) = route.resolver.take() else {
-                return Ok(route);
-            };
-            let kind = resolver::ChainBase::Route {
-                upstreams: route.namespace_key(),
-                anchors: recursor_anchors.clone(),
-            };
-            let (wrapped, cache) = default_chain.layers.wrap_common_layers(
-                &plan,
-                own,
-                false,
-                false,
-                kind,
-                shared_cache.as_ref(),
-            )?;
-            route_caches.push(cache);
-            route.resolver = Some(wrapped);
-            Ok(route)
-        })
-        .collect::<Result<_, String>>()
-        .map_err(|e| crate::anyhow!(e))?;
+    let client_upstreams = build_client_upstream_routes(cfg, timeout, |backend, upstreams| {
+        let kind = resolver::ChainBase::Route {
+            upstreams,
+            anchors: recursor_anchors.clone(),
+        };
+        let layers = &default_chain.layers;
+        layers.assemble(&plan, backend, &kind, shared_cache.as_ref())
+    })
+    .map_err(|e| crate::anyhow!(e))?;
+    let routes = client_upstreams.iter();
+    let route_caches = routes.filter_map(|route| route.chain.as_ref()?.cache().cloned());
+    cache_slot.set_routes(route_caches.collect());
 
     let views = build_views(cfg).map_err(|error| crate::anyhow!(error))?;
 
     // Built whatever the config says, so a change swaps only the feature set.
     let authority_wire_path = Some(zones.store.clone());
-
-    let wire_fast_path = cache_slot.get().map(|response_cache| {
-        (
-            cache::wire::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
-            response_cache,
-        )
-    });
 
     let lane_facts = LaneFacts {
         views_present: views.gate_present(),
@@ -154,28 +130,26 @@ pub(super) fn build_native_server(
         event = "do53.lane_switch",
         wire = lane_gates.wire,
         authority = lane_gates.authority,
-        reactor = lane_gates.reactor,
         "Decided fast-path eligibility"
     );
     let mut features = build_native_features(cfg, None)?;
     features.lanes = lane_gates;
 
-    let chain_slot = Arc::new(native::ResolverSlot::new(chain));
-    *chain_restart.lock_recover() = Some(ChainRebuild {
-        chain: default_chain,
-        slot: (*chain_slot).clone(),
-    });
+    features.adopt_chain(
+        chain,
+        cache::wire::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
+    );
+    *chain_restart.lock_recover() = Some(default_chain);
 
     let mut native_server = native::NativeServer::new(
         filters.filter.clone(),
         acl,
         rate_limiters,
-        chain_slot.clone(),
+        features,
         cfg.blocked_response_ttl,
     )
     .with_ttl_sources(block_ttl, local_ttl)
     .with_client_upstreams(client_upstreams)
-    .with_features(features)
     .with_recorder(recorder)
     .with_mac_cache(mac_cache)
     .with_safe_search(filters.safe_search.clone())
@@ -184,8 +158,7 @@ pub(super) fn build_native_server(
     .with_notify_kick(notify_kick)
     .with_ledger(zones.ledger.clone())
     .with_views(views)
-    .with_authority_wire_path(authority_wire_path)
-    .with_wire_fast_path(wire_fast_path);
+    .with_authority_wire_path(authority_wire_path);
     native_server
         .replace_authority(build_authority_settings(cfg).map_err(|error| crate::anyhow!(error))?);
     {
@@ -194,13 +167,7 @@ pub(super) fn build_native_server(
             notify.enqueue(origin, serial)
         }));
     }
-    if let Some(ch) = cache_slot.get() {
-        let backend =
-            native::NativeBackend::for_lane(cfg.backend, recursion, forward_slot.forwarder());
-        native_server = native_server.with_reactor_lane_runtime(backend, ch);
-    }
     let native_server = Arc::new(native_server);
-    cache_slot.set_routes(route_caches);
     let hot_state = NativeHotState {
         features: native_server.features.clone(),
         policy: native_server.policy.clone(),

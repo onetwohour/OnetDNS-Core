@@ -25,7 +25,7 @@ use onetdns_tls::{
 
 use super::quic::{self, QuicService};
 use super::tls::{Protocol, TlsService};
-use crate::native::{NativeBackend, NativeServer};
+use crate::native::{Base, NativeServer};
 use crate::testing::{upstream_answering, WAIT};
 
 pub(super) const ANSWER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(9, 9, 9, 9);
@@ -38,14 +38,11 @@ pub(super) fn counting() -> MutexGuard<'static, ()> {
 
 pub(super) fn handler_with(acl: IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
     let engine = build_from_str("||blocked.test^\n", "", BlockResponse::NxDomain);
-    Arc::new(NativeServer::new(
+    Arc::new(NativeServer::over(
         Arc::new(SharedFilter::from_pointee(engine)),
         Arc::new(acl),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
-            vec![upstream],
-            Duration::from_secs(2),
-        ))),
+        Base::from(Forwarder::new(vec![upstream], Duration::from_secs(2))),
         60,
     ))
 }

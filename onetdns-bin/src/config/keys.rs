@@ -1,7 +1,7 @@
 //! `key!` takes all of it, so a new key without a row does not compile.
 
 use crate::native::config::LaneFacts;
-use onetdns_config::{BackendKind, Config, EcsMode};
+use onetdns_config::{Config, EcsMode};
 use onetdns_core::IpNet;
 
 /// Sorted by name; changed groups are handled in this order.
@@ -115,23 +115,16 @@ pub(crate) type Blocks = fn(&Config, &LaneFacts) -> bool;
 #[derive(Clone, Copy)]
 pub(crate) struct Lanes {
     pub(crate) wire: Option<Blocks>,
-    pub(crate) reactor: Option<Blocks>,
     pub(crate) authority: Option<Blocks>,
 }
 
 impl Lanes {
     const OPEN: Self = Self {
         wire: None,
-        reactor: None,
         authority: None,
     };
 }
 
-fn recurses(cfg: &Config) -> bool {
-    !matches!(cfg.backend, BackendKind::Forward)
-}
-
-/// The reactor lane needs the wire path open.
 const fn wire(blocks: Blocks) -> Lanes {
     Lanes {
         wire: Some(blocks),
@@ -139,17 +132,9 @@ const fn wire(blocks: Blocks) -> Lanes {
     }
 }
 
-const fn reactor(blocks: Blocks) -> Lanes {
-    Lanes {
-        reactor: Some(blocks),
-        ..Lanes::OPEN
-    }
-}
-
 const fn wire_and_authority(blocks: Blocks) -> Lanes {
     Lanes {
         wire: Some(blocks),
-        reactor: None,
         authority: Some(blocks),
     }
 }
@@ -260,7 +245,6 @@ pub(crate) const SHARED: KeyTotals = {
 #[derive(Clone, Copy)]
 pub(crate) enum Lane {
     Wire,
-    Reactor,
     Authority,
 }
 
@@ -268,7 +252,6 @@ impl Lanes {
     fn get(&self, lane: Lane) -> Option<Blocks> {
         match lane {
             Lane::Wire => self.wire,
-            Lane::Reactor => self.reactor,
             Lane::Authority => self.authority,
         }
     }
@@ -287,12 +270,7 @@ use Scope::{Node, Shared};
 /// In `onetdns_config::KEYS` order.
 static KEYS: &[KeySpec] = &[
     key!(mode, Hot(Metadata), Shared, Lanes::OPEN),
-    key!(
-        backend,
-        Hot(Chain),
-        Shared,
-        reactor(|c, _| matches!(c.backend, BackendKind::Split)),
-    ),
+    key!(backend, Hot(Chain), Shared, Lanes::OPEN),
     key!(workers, Hot(Listeners), Node, Lanes::OPEN),
     key!(do_udp, Hot(Listeners), Shared, Lanes::OPEN),
     key!(do_tcp, Hot(Listeners), Shared, Lanes::OPEN),
@@ -322,12 +300,7 @@ static KEYS: &[KeySpec] = &[
     key!(upstream_urls, Hot(Forward), Shared, Lanes::OPEN),
     key!(bootstrap, Hot(Chain), Shared, Lanes::OPEN),
     key!(root_hints, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        fallback_upstreams,
-        Hot(Chain),
-        Shared,
-        reactor(|c, _| !c.fallback_upstreams.is_empty()),
-    ),
+    key!(fallback_upstreams, Hot(Chain), Shared, Lanes::OPEN),
     key!(
         upstream_strategy,
         HotWhile(Forward, without_client_routes),
@@ -384,12 +357,7 @@ static KEYS: &[KeySpec] = &[
     ),
     key!(sharded_cache, Hot(Chain), Shared, Lanes::OPEN),
     key!(cache_shards, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        serve_stale_secs,
-        Hot(Chain),
-        Shared,
-        reactor(|c, _| c.serve_stale_secs != 0),
-    ),
+    key!(serve_stale_secs, Hot(Chain), Shared, Lanes::OPEN),
     key!(serve_expired_reply_ttl, Hot(Chain), Shared, Lanes::OPEN),
     key!(serve_expired_ttl_reset, Hot(Chain), Shared, Lanes::OPEN),
     key!(
@@ -449,12 +417,7 @@ static KEYS: &[KeySpec] = &[
     key!(use_caps_for_id, Hot(Chain), Shared, Lanes::OPEN),
     key!(lowercase_outgoing, Hot(Chain), Shared, Lanes::OPEN),
     key!(harden_large_queries, Hot(Native), Shared, Lanes::OPEN),
-    key!(
-        harden_below_nxdomain,
-        Hot(Chain),
-        Shared,
-        reactor(|c, _| c.harden_below_nxdomain && recurses(c)),
-    ),
+    key!(harden_below_nxdomain, Hot(Chain), Shared, Lanes::OPEN),
     key!(recurse_deny_server, Hot(Chain), Shared, Lanes::OPEN),
     key!(recurse_allow_server, Hot(Chain), Shared, Lanes::OPEN),
     key!(
@@ -476,12 +439,7 @@ static KEYS: &[KeySpec] = &[
     key!(split_forward, Hot(Chain), Shared, Lanes::OPEN),
     key!(local_a, Hot(Chain), Shared, Lanes::OPEN),
     key!(local_aaaa, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        stub_zones,
-        Hot(Chain),
-        Shared,
-        reactor(|c, _| !c.stub_zones.is_empty()),
-    ),
+    key!(stub_zones, Hot(Chain), Shared, Lanes::OPEN),
     key!(
         views,
         Hot(Views),
@@ -556,11 +514,7 @@ static KEYS: &[KeySpec] = &[
         name_ratelimit_per_sec,
         Hot(Chain),
         Shared,
-        Lanes {
-            wire: Some(|c, _| c.name_ratelimit_per_sec != 0),
-            reactor: Some(|c, _| c.name_ratelimit_per_sec != 0),
-            authority: None,
-        },
+        wire(|c, _| c.name_ratelimit_per_sec != 0),
     ),
     key!(name_ratelimit_labels, Hot(Chain), Shared, Lanes::OPEN),
     key!(
@@ -581,12 +535,7 @@ static KEYS: &[KeySpec] = &[
     key!(nsid, Hot(Native), Node, Lanes::OPEN),
     key!(identity, Hot(Native), Node, Lanes::OPEN),
     key!(version, Hot(Native), Shared, Lanes::OPEN),
-    key!(
-        dnssec,
-        Hot(Chain),
-        Shared,
-        reactor(|c, _| c.dnssec && super::backend_uses_forward(c.backend)),
-    ),
+    key!(dnssec, Hot(Chain), Shared, Lanes::OPEN),
     key!(dnssec_strict, Hot(Chain), Shared, Lanes::OPEN),
     key!(val_permissive_mode, Hot(Chain), Shared, Lanes::OPEN),
     key!(dnssec_accept_expired, Hot(DnssecClock), Shared, Lanes::OPEN,),
@@ -601,12 +550,7 @@ static KEYS: &[KeySpec] = &[
     ),
     key!(root_key_sentinel, Hot(Chain), Shared, Lanes::OPEN),
     key!(trust_anchor_signaling, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        aggressive_nsec,
-        Hot(Chain),
-        Shared,
-        reactor(|c, _| c.aggressive_nsec && recurses(c)),
-    ),
+    key!(aggressive_nsec, Hot(Chain), Shared, Lanes::OPEN),
     key!(val_nsec3_max_iterations, Hot(Chain), Shared, Lanes::OPEN),
     key!(domain_insecure, Hot(Chain), Shared, Lanes::OPEN),
     key!(tls_cert, Hot(Tls), Node, Lanes::OPEN),
@@ -738,12 +682,7 @@ static KEYS: &[KeySpec] = &[
     key!(ipset_name_v4, Hot(Chain), Node, Lanes::OPEN),
     key!(ipset_name_v6, Hot(Chain), Node, Lanes::OPEN),
     key!(ipset_domains, Hot(Chain), Node, Lanes::OPEN),
-    key!(
-        cachedb_redis_host,
-        Hot(Chain),
-        Node,
-        reactor(|c, _| c.cachedb_redis_host.is_some()),
-    ),
+    key!(cachedb_redis_host, Hot(Chain), Node, Lanes::OPEN),
     key!(cachedb_redis_port, Hot(Chain), Node, Lanes::OPEN),
     key!(cachedb_redis_expire_secs, Hot(Chain), Node, Lanes::OPEN),
     key!(cachedb_redis_secret, Hot(Chain), Node, Lanes::OPEN),

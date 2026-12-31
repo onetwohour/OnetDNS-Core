@@ -24,7 +24,7 @@ pub use event::QueryEvent;
 pub(crate) use event_count::EventCount;
 pub use history::{GraphRange, MetricPoint};
 pub(crate) use history::{MetricBucket, MAX_MINUTES, MAX_SECONDS};
-pub use recorder::{PendingResponse, QueryName, Recorder, RecorderOpts, RequestTimer};
+pub use recorder::{QueryName, QueryRecord, Recorder, RecorderOpts};
 pub use save::PersistOpts;
 pub use stats::{PersistChange, Stats};
 pub use store::StoreOpts;

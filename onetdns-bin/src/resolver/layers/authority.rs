@@ -1,52 +1,26 @@
 use std::sync::Arc;
 
-use onetdns_proto::{Edns, Message, Name, Record, RecordType, ResponseCode};
-
-use super::outcome_to_option;
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use onetdns_proto::{Message, Name, Record, RecordType, ResponseCode};
 
 pub struct AuthorityLayer {
-    inner: Arc<dyn Resolver>,
     store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 
 impl AuthorityLayer {
-    pub fn new(
-        inner: Arc<dyn Resolver>,
-        store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
-    ) -> Self {
-        AuthorityLayer { inner, store }
-    }
-}
-
-impl Resolver for AuthorityLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
+    pub fn new(store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>) -> Self {
+        AuthorityLayer { store }
     }
 
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let Some(q) = req.questions.first() else {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        };
+    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+        let q = req.questions.first()?;
         let store = self.store.load();
-        match store.query(&q.name, q.qtype) {
-            Some(resp) => {
-                let mut m = authority_message(req, resp);
-
-                let dnssec_ok = req
-                    .opt()
-                    .and_then(Edns::from_record)
-                    .map(|e| e.dnssec_ok)
-                    .unwrap_or(false);
-                if dnssec_ok {
-                    if let Some(zone) = store.zone_answering(&q.name, q.qtype) {
-                        attach_dnssec(&mut m, zone);
-                    }
-                }
-                ResolveOutcome::Response(m)
+        let mut m = authority_message(req, store.query(&q.name, q.qtype)?);
+        if req.dnssec_ok() {
+            if let Some(zone) = store.zone_answering(&q.name, q.qtype) {
+                attach_dnssec(&mut m, zone);
             }
-            None => self.inner.resolve_outcome(req),
         }
+        Some(m)
     }
 }
 

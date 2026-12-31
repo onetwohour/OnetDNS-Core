@@ -14,12 +14,14 @@ pub const MAX_TOTAL_QUERIES: usize = 256;
 /// Each keeps the ones above it waiting. PowerDNS looks this deep and BIND less.
 pub(crate) const MAX_NS_DEPTH: usize = 16;
 
+#[derive(Clone)]
 pub struct Resolved {
     pub message: Message,
     pub servers: NameServers,
     pub answered_by: Option<SocketAddr>,
 }
 
+#[derive(Clone)]
 pub struct NameServers(pub(crate) Vec<ZoneStep>);
 
 impl NameServers {
@@ -63,6 +65,10 @@ impl Recursor {
     pub fn resolve(&self, qname: &Name, qtype: RecordType) -> Result<Message, RecurseError> {
         let resolved = self.run(qname, qtype, self.validates(false))?;
         Ok(resolved.message)
+    }
+
+    pub fn timeout(&self) -> std::time::Duration {
+        self.timeout
     }
 
     pub fn resolve_query(

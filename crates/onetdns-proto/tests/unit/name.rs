@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 #[test]
@@ -138,6 +140,36 @@ fn suffix_matching_compares_raw_label_octets() {
 
     assert!(child.ends_with_ignore_case(&configured));
     assert!(!raw.ends_with_ignore_case(&configured));
+
+    let com = Name::from_str("com").unwrap();
+    let inside_a_label = Name::from_labels(vec![b"x\x03com".to_vec()]).unwrap();
+    assert!(!inside_a_label.ends_with_ignore_case(&com));
+}
+
+#[test]
+fn a_caseless_key_finds_the_name_in_any_case() {
+    let key = |name| Caseless(Name::from_str(name).unwrap());
+    let held = HashMap::from([(key("WWW.Example.com"), 1)]);
+    assert_eq!(held.get(&key("www.eXample.COM")), Some(&1));
+    assert_ne!(key("www.example.com"), key("www.example.org"));
+}
+
+#[test]
+fn a_name_stays_within_the_record_it_is_read_from() {
+    let mut wire = b"\x03com\x00\x03www\x03net\x00".to_vec();
+    for limit in 6..=14 {
+        let mut reader = Reader::new(&wire);
+        (reader.pos, reader.limit) = (5, limit);
+        assert_eq!(Name::parse(&mut reader).is_ok(), limit == 14, "{limit}");
+    }
+    wire.splice(9.., [0xC0, 0]);
+    let mut reader = Reader::new(&wire);
+    (reader.pos, reader.limit) = (5, 11);
+    let name = Name::parse(&mut reader).unwrap();
+    assert_eq!(
+        (name.to_ascii_lower().as_str(), reader.pos),
+        ("www.com", 11)
+    );
 }
 
 #[test]
@@ -158,10 +190,10 @@ fn compression_pointer() {
 }
 
 #[test]
-fn rejects_forward_pointer_loop() {
-    let buf = [0xC0u8, 0x00];
-    let mut r = Reader::new(&buf);
-    assert!(Name::parse(&mut r).is_err());
+fn a_pointer_that_does_not_lead_back_is_refused() {
+    for buf in [&[0xC0, 0][..], &[0xC0, 2, 0]] {
+        assert!(Name::parse(&mut Reader::new(buf)).is_err(), "{buf:?}");
+    }
 }
 
 #[test]
@@ -173,18 +205,22 @@ fn root_name() {
 }
 
 #[test]
-fn root_names_from_different_messages_share_no_storage() {
-    let mut compressed_reader = Reader::new(&[0]);
-    let compressed = Name::parse(&mut compressed_reader).unwrap();
-    let mut uncompressed_reader = Reader::new(&[0]);
-    let uncompressed = Name::parse_uncompressed(&mut uncompressed_reader).unwrap();
+fn a_thread_shares_one_root_name_and_no_other_thread_does() {
+    let compressed = Name::parse(&mut Reader::new(&[0])).unwrap();
+    let uncompressed = Name::parse_uncompressed(&mut Reader::new(&[0])).unwrap();
     let borrowed = Name::from_uncompressed_wire(&[0]).unwrap();
-    assert!(compressed.is_root() && uncompressed.is_root() && borrowed.is_root());
+    let root = Name::root();
+    for name in [&compressed, &uncompressed, &borrowed] {
+        assert!(name.is_root());
+        assert!(
+            Arc::ptr_eq(&name.wire, &root.wire),
+            "루트 이름마다 메모리를 할당합니다"
+        );
+    }
+    let elsewhere = std::thread::spawn(Name::root).join().unwrap();
     assert!(
-        !Arc::ptr_eq(&compressed.wire, &uncompressed.wire)
-            && !Arc::ptr_eq(&uncompressed.wire, &borrowed.wire)
-            && !Arc::ptr_eq(&borrowed.wire, &Name::root().wire),
-        "루트 이름이 저장 공간을 공유하면 모든 코어가 참조 카운트 하나에 씁니다"
+        elsewhere.is_root() && !Arc::ptr_eq(&elsewhere.wire, &root.wire),
+        "여러 스레드가 루트 이름의 참조 카운트 하나에 함께 씁니다"
     );
 }
 
@@ -506,19 +542,33 @@ fn parent_canonical_keys_reach_lowercase_names_up_to_the_root() {
 }
 
 #[test]
-fn name_map_clear_discards_pathological_retained_state() {
-    let mut names = NameMap::default();
-    for index in 0..1024u16 {
-        let mut key = vec![63];
-        key.extend(std::iter::repeat_n((index & 0xff) as u8, 63));
-        key.extend_from_slice(&index.to_be_bytes());
-        names.insert(&key, index);
+fn names_compare_like_the_standard_library_does() {
+    for (a, b) in (0..=u8::MAX).flat_map(|a| (0..=u8::MAX).map(move |b| (a, b))) {
+        let (mut left, mut right) = ([b'a', 0xE1, 0, b'Z', b'@', b'[', a, 0x7F], [0; 8]);
+        right.copy_from_slice(&left.to_ascii_uppercase());
+        right[6] = b;
+        assert_eq!(
+            eq_ignore_case(&left, &right),
+            a.eq_ignore_ascii_case(&b),
+            "{a:#x} {b:#x}"
+        );
+        left.rotate_left(3);
+        right.rotate_left(3);
+        assert_eq!(eq_ignore_case(&left, &right), a.eq_ignore_ascii_case(&b));
     }
-    assert_eq!(names.entries.len(), 1024);
-
-    names.clear();
-
-    assert!(names.entries.is_empty());
-    assert!(names.entries.capacity() <= 64);
-    assert!(names.heads.capacity() < 1024);
+    for (a, b) in (0..40).flat_map(|a| (0..40).map(move |b| (a, b))) {
+        assert_eq!(eq_ignore_case(&vec![b'a'; a], &vec![b'A'; b]), a == b);
+    }
+    let bytes: Vec<u8> = (0..40).map(|i| b'a' + i % 26).collect();
+    for len in 0..bytes.len() {
+        let name = &bytes[..len];
+        assert!(eq_ignore_case(name, &name.to_ascii_uppercase()), "{len}");
+        assert!(!eq_ignore_case(name, &bytes[..len + 1]), "{len}");
+        assert!(!eq_ignore_case(&bytes[..len + 1], name), "{len}");
+        for at in 0..len {
+            let mut other = name.to_vec();
+            other[at] = b'-';
+            assert!(!eq_ignore_case(name, &other), "{len} {at}");
+        }
+    }
 }

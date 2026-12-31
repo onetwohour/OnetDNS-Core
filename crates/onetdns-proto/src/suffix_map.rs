@@ -3,6 +3,8 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
+use crate::name::eq_ignore_case;
+
 /// Odd, and spreads the low bits of a product into its high bits, where slot indexes come from.
 pub const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -163,9 +165,7 @@ impl<V> SuffixMap<V> {
                 return if slot.value == PATH {
                     Some(PATH)
                 } else {
-                    key_of(&self.keys, slot)
-                        .eq_ignore_ascii_case(suffix)
-                        .then_some(slot.value)
+                    eq_ignore_case(key_of(&self.keys, slot), suffix).then_some(slot.value)
                 };
             }
             if slot.hash == 0 {

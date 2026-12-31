@@ -7,6 +7,7 @@ use std::time::Duration;
 use onetdns_config::{Config, UpstreamStrategy};
 use onetdns_forward::{Endpoint, Socks5Proxy, Transport, Upstream};
 
+use super::chain::{Backend, Chain};
 use crate::native;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,13 +371,19 @@ pub(crate) fn ensure_resolution_sources_not_self(cfg: &Config) -> Result<(), Str
 pub(crate) fn build_client_upstream_routes(
     cfg: &Config,
     timeout: Duration,
+    chain: impl Fn(Backend, String) -> Result<Chain, String>,
 ) -> Result<Vec<native::ClientUpstream>, String> {
     let mut routes = Vec::new();
     let route = UpstreamRoute::forwarding(cfg);
     for c in cfg.routing_clients() {
         let ids = c.matched_ids().map(String::from).collect();
+        let nets = c.ids.clone();
         if c.upstreams.is_empty() {
-            routes.push(native::ClientUpstream::server_upstreams(c.ids.clone(), ids));
+            routes.push(native::ClientUpstream {
+                nets,
+                ids,
+                chain: None,
+            });
             continue;
         }
         let ups = servers_to_upstreams(&c.upstreams, &route);
@@ -394,13 +401,14 @@ pub(crate) fn build_client_upstream_routes(
         let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
             .with_strategy(forward_strategy(cfg.upstream_strategy))
             .with_parallel_limit(cfg.upstream_concurrency);
-        let backend: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::forward(fwd));
-        routes.push(native::ClientUpstream::new(
-            c.ids.clone(),
+        let mut upstreams = c.upstreams.clone();
+        upstreams.sort_unstable();
+        upstreams.dedup();
+        routes.push(native::ClientUpstream {
+            nets,
             ids,
-            c.upstreams.clone(),
-            backend,
-        ));
+            chain: Some(chain(Backend::One(fwd.into()), upstreams.join(","))?),
+        });
     }
     Ok(routes)
 }

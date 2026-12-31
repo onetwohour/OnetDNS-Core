@@ -20,11 +20,11 @@ fn final_response_requires_relevant_class_and_negative_soa() {
     );
     wrong_class.class = onetdns_proto::DnsClass(3);
     response.answers.push(wrong_class);
-    assert_eq!(response_class(&request, &response), RespClass::Incomplete);
+    assert_eq!(response_class(&response), RespClass::Incomplete);
 
     response.answers.clear();
     response.header.rcode = ResponseCode::NXDomain.0;
-    assert_eq!(response_class(&request, &response), RespClass::Incomplete);
+    assert_eq!(response_class(&response), RespClass::Incomplete);
 
     response.authorities.push(Record::new(
         Name::from_str("attacker.invalid").unwrap(),
@@ -39,7 +39,7 @@ fn final_response_requires_relevant_class_and_negative_soa() {
             minimum: 60,
         }),
     ));
-    assert_eq!(response_class(&request, &response), RespClass::Incomplete);
+    assert_eq!(response_class(&response), RespClass::Incomplete);
 
     response.authorities.clear();
     response.authorities.push(Record::new(
@@ -55,14 +55,14 @@ fn final_response_requires_relevant_class_and_negative_soa() {
             minimum: 60,
         }),
     ));
-    assert_eq!(response_class(&request, &response), RespClass::Final);
+    assert_eq!(response_class(&response), RespClass::Final);
 
     response.answers.push(Record::new(
         question.name,
         60,
         RData::A(Ipv4Addr::new(192, 0, 2, 2)),
     ));
-    assert_eq!(response_class(&request, &response), RespClass::Incomplete);
+    assert_eq!(response_class(&response), RespClass::Incomplete);
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn yxdomain_is_final_not_retryable() {
     let mut response = request.clone();
     response.header.response = true;
     response.header.rcode = ResponseCode::YXDomain.0;
-    assert_eq!(response_class(&request, &response), RespClass::Final);
+    assert_eq!(response_class(&response), RespClass::Final);
 }
 
 #[test]
@@ -85,10 +85,7 @@ fn final_response_rejects_unrelated_any_and_conflicting_cname_data() {
         300,
         RData::A(Ipv4Addr::new(192, 0, 2, 1)),
     ));
-    assert_eq!(
-        response_class(&any_request, &response),
-        RespClass::Incomplete
-    );
+    assert_eq!(response_class(&response), RespClass::Incomplete);
 
     response.answers.clear();
     response.answers.push(Record::new(
@@ -96,7 +93,7 @@ fn final_response_rejects_unrelated_any_and_conflicting_cname_data() {
         300,
         RData::A(Ipv4Addr::new(192, 0, 2, 2)),
     ));
-    assert_eq!(response_class(&any_request, &response), RespClass::Final);
+    assert_eq!(response_class(&response), RespClass::Final);
 
     any_request.questions[0].qtype = RecordType::A;
     response.questions = any_request.questions.clone();
@@ -105,8 +102,5 @@ fn final_response_rejects_unrelated_any_and_conflicting_cname_data() {
         300,
         RData::Cname(Name::from_str("target.example").unwrap()),
     ));
-    assert_eq!(
-        response_class(&any_request, &response),
-        RespClass::Incomplete
-    );
+    assert_eq!(response_class(&response), RespClass::Incomplete);
 }

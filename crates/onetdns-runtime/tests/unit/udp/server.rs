@@ -41,7 +41,7 @@ fn udp_worker_sends_the_responses_before_ending_the_round() {
         client_got_response: Mutex::new(client_got_response),
         first_round: Mutex::new(None),
     });
-    let (_server, client, addr) = server(handler.clone(), 1, false);
+    let (_server, client, addr) = server(handler.clone(), 1);
     client
         .send_to(&query_wire(0x5151, "a.example.com"), addr)
         .unwrap();
@@ -60,7 +60,7 @@ fn udp_worker_sends_the_responses_before_ending_the_round() {
 
 #[test]
 fn udp_roundtrip() {
-    let (_server, client, addr) = server(Arc::new(EchoA::default()), 1, false);
+    let (_server, client, addr) = server(Arc::new(EchoA::default()), 1);
     client
         .send_to(&query_wire(0x4242, "a.example.com"), addr)
         .unwrap();
@@ -76,7 +76,7 @@ fn udp_roundtrip() {
 #[test]
 fn udp_silently_drops_unsolicited_dns_responses() {
     let handler = Arc::new(EchoA::default());
-    let (_server, client, addr) = server(handler.clone(), 1, false);
+    let (_server, client, addr) = server(handler.clone(), 1);
     client
         .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
@@ -113,7 +113,7 @@ impl Handler for PanicsOnce {
 #[test]
 fn udp_worker_survives_panicking_request_and_serves_next_client() {
     let handler = Arc::new(PanicsOnce::default());
-    let (_server, faulting, addr) = server(handler.clone(), 1, false);
+    let (_server, faulting, addr) = server(handler.clone(), 1);
     let healthy = loopback_client();
     faulting
         .send_to(&query_wire(1, "panic.example"), addr)
@@ -135,7 +135,7 @@ fn udp_worker_survives_panicking_request_and_serves_next_client() {
 
 #[test]
 fn concurrent_load() {
-    let (_server, _, addr) = server(Arc::new(EchoA::default()), 1, false);
+    let (_server, _, addr) = server(Arc::new(EchoA::default()), 1);
     std::thread::scope(|scope| {
         for client in 0..8u16 {
             scope.spawn(move || {
@@ -156,7 +156,7 @@ fn concurrent_load() {
 
 #[test]
 fn a_dropped_server_frees_its_port() {
-    let (server, _, addr) = server(Arc::new(EchoA::default()), 1, false);
+    let (server, _, addr) = server(Arc::new(EchoA::default()), 1);
     drop(server);
     onetdns_core::udp::bind(addr).expect("UDP port released on drop");
 }
@@ -166,7 +166,7 @@ fn a_dropped_server_frees_its_port() {
 fn unspecified_udp_listener_with_many_workers_stops() {
     let any = onetdns_core::udp::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let handler = Arc::new(EchoA::default());
-    let server = UdpServer::serve(vec![any], &handler, &config(32, false)).unwrap();
+    let server = UdpServer::serve(vec![any], &handler, &config(32)).unwrap();
     let addr = server.addr();
     let started = Instant::now();
     drop(server);
@@ -180,10 +180,10 @@ fn unspecified_udp_listener_with_many_workers_stops() {
 
 #[test]
 fn a_signal_alone_ends_the_udp_workers() {
-    let (mut server, client, addr) = server(Arc::new(EchoA::default()), 4, false);
+    let (mut server, client, addr) = server(Arc::new(EchoA::default()), 4);
     wait_until(
         "UDP 워커가 모두 읽기 시작하지 않았습니다",
-        || server.readers() == 4,
+        || server.readers() == server.threads.len(),
     );
     client
         .send_to(&query_wire(1, "wake.example.com"), addr)

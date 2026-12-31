@@ -9,7 +9,7 @@ use onetdns_forward::{ConnectionExchange, EncryptedRoute, ForwardError, Resend};
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::budget::QueryBudget;
-use crate::exchange::{make_query, Over, Rung, MAX_EXCHANGES_PER_QUERY};
+use crate::exchange::{answers_within, Asked, Over, Rung, MAX_EXCHANGES_PER_QUERY};
 use crate::keys::{keyed_steps, DsEvidence};
 use crate::nameservers::NsLookups;
 use crate::response::response_usable_for_iteration;
@@ -26,7 +26,7 @@ pub(super) struct Place<'p, 'a> {
 
 struct Attempt {
     rung: Rung,
-    sent: Message,
+    asked: Asked,
     sent_at: Instant,
     deadline: Instant,
     due: Instant,
@@ -35,12 +35,42 @@ struct Attempt {
 
 enum Via {
     Udp(Resend),
-    Connection(Box<ConnectionExchange>),
+    Connection(Box<Connected>),
+}
+
+struct Connected {
+    request: Message,
+    exchange: ConnectionExchange,
+}
+
+impl Connected {
+    fn open(
+        asked: &Asked,
+        over: Over,
+        server: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Self, ForwardError> {
+        let request = asked.message();
+        let exchange = match over {
+            Over::Plain | Over::Tcp => ConnectionExchange::tcp(server, &request, timeout),
+            Over::Encrypted(encryption) => {
+                let route = EncryptedRoute {
+                    endpoint: server,
+                    encryption,
+                };
+                ConnectionExchange::encrypted(route, &request, timeout)
+            }
+        };
+        Ok(Self {
+            exchange: exchange?,
+            request,
+        })
+    }
 }
 
 struct Answered {
     rung: Rung,
-    sent: Message,
+    asked: Asked,
     rtt: Option<Duration>,
 }
 
@@ -50,7 +80,7 @@ impl Attempt {
     }
 
     fn waits_on(&self, socket: Handle) -> bool {
-        matches!(&self.via, Via::Connection(connection) if connection.waits_on(socket))
+        matches!(&self.via, Via::Connection(connected) if connected.exchange.waits_on(socket))
     }
 
     fn go_on(
@@ -63,18 +93,19 @@ impl Attempt {
             Via::Udp(_) if self.deadline <= now => return Some(Err(ForwardError::Timeout)),
             Via::Udp(resend) => {
                 if resend.due(now) {
-                    if let Err(error) = send(udp, &self.sent, self.rung.endpoint) {
+                    if let Err(error) = send(udp, &self.asked, self.rung.endpoint) {
                         return Some(Err(error));
                     }
                 }
                 resend.at().min(self.deadline)
             }
-            Via::Connection(connection) => {
-                let result = connection.advance(&self.sent, place.udp.poller, place.tag);
+            Via::Connection(connected) => {
+                let Connected { request, exchange } = &mut **connected;
+                let result = exchange.advance(request, place.udp.poller, place.tag);
                 if result.is_some() {
                     return result;
                 }
-                connection.wake_by()
+                exchange.wake_by()
             }
         };
         None
@@ -286,43 +317,29 @@ impl Session {
             return Err(ForwardError::Busy);
         }
 
-        let mut sent = make_query(&self.plan.mname, self.plan.mtype);
-        sent.header.id = u16::from_le_bytes(onetdns_core::rng::ephemeral_random_array::<2>());
-        r.apply_outgoing_case(&mut sent);
+        let asked = Asked::new(r.outgoing_case(&self.plan.mname), self.plan.mtype);
         let time_left = self.budget.deadline.saturating_duration_since(now);
         let timeout = self.per_server.min(time_left);
         let deadline = now + timeout;
-        let usual = r.answers_within(server.ip());
-        let (via, due) = match rung.over {
-            Over::Plain if over_udp => {
-                if udp.is_none() {
-                    let source = onetdns_forward::outgoing_bind(server);
-                    let opened = place.udp.open(source, place.tag);
-                    *udp = Some(opened.inspect_err(note_no_socket)?);
-                }
-                send(&self.udp, &sent, server)?;
-                let resend = Resend::new(usual, now);
-                (Via::Udp(resend), resend.at().min(deadline))
+        let (via, due) = if over_udp {
+            if udp.is_none() {
+                let source = onetdns_forward::outgoing_bind(server);
+                let opened = place.udp.open(source, place.tag);
+                *udp = Some(opened.inspect_err(note_no_socket)?);
             }
-            Over::Plain | Over::Tcp => {
-                let connection = ConnectionExchange::tcp(server, &sent, timeout)?;
-                (Via::Connection(Box::new(connection)), now)
-            }
-            Over::Encrypted(encryption) => {
-                let route = EncryptedRoute {
-                    endpoint: server,
-                    encryption,
-                };
-                let connection = ConnectionExchange::encrypted(route, &sent, timeout)?;
-                (Via::Connection(Box::new(connection)), now)
-            }
+            send(&self.udp, &asked, server)?;
+            let resend = Resend::new(answers_within(rung.srtt), now);
+            (Via::Udp(resend), resend.at().min(deadline))
+        } else {
+            let connected = Connected::open(&asked, rung.over, server, timeout)?;
+            (Via::Connection(Box::new(connected)), now)
         };
-        self.ask_next_at = Some(now + rung.patience(usual));
+        self.ask_next_at = Some(now + rung.patience());
         // `push` alone would make room for four, and most steps have one.
         self.attempts.reserve_exact(1);
         self.attempts.push(Attempt {
             rung,
-            sent,
+            asked,
             sent_at: now,
             deadline,
             due,
@@ -434,28 +451,28 @@ impl Session {
         now: Instant,
     ) -> Option<SessionEnd> {
         let at = self.attempts.iter().position(|attempt| {
-            let sent = &attempt.sent;
             attempt.is_over_udp()
                 && attempt.rung.endpoint == from
-                && onetdns_forward::validate_response(sent, &reply, Some(sent.header.id)).is_ok()
+                && attempt.asked.is_answered_by(&reply)
         })?;
         let Attempt {
             rung,
-            sent,
+            asked,
             sent_at,
             ..
         } = self.attempts.swap_remove(at);
         let rtt = now.saturating_duration_since(sent_at);
-        let echoed = !r.caps_for_id || reply.questions == sent.questions;
+        let echoed = !r.caps_for_id || asked.is_echoed_by(&reply);
         if echoed && !reply.header.truncated {
             let rtt = Some(rtt);
-            return self.on_reply(r, place, Answered { rung, sent, rtt }, reply, now);
+            return self.on_reply(r, place, Answered { rung, asked, rtt }, reply, now);
         }
         if echoed {
             r.record_rtt(from.ip(), rtt);
         }
         self.left.push(Rung {
             over: Over::Tcp,
+            srtt: r.srtt(from.ip()),
             ..rung
         });
         self.ask_next_at = Some(now);
@@ -477,20 +494,20 @@ impl Session {
             };
             let Attempt {
                 rung,
-                sent,
+                asked,
                 sent_at,
                 deadline,
                 via,
                 ..
             } = self.attempts.swap_remove(at);
             let mut rtt = None;
-            if let Via::Connection(connection) = via {
-                rtt = connection.rtt();
-                connection.close(place.udp.poller, &result);
+            if let Via::Connection(connected) = via {
+                rtt = connected.exchange.rtt();
+                connected.exchange.close(place.udp.poller, &result);
             }
             let end = match result {
                 Ok(reply) => {
-                    return self.on_reply(r, place, Answered { rung, sent, rtt }, reply, now)
+                    return self.on_reply(r, place, Answered { rung, asked, rtt }, reply, now)
                 }
                 Err(error) => {
                     let given = deadline.saturating_duration_since(sent_at);
@@ -518,7 +535,7 @@ impl Session {
             // It would answer the same in plaintext.
             self.left.retain(|rung| rung.endpoint.ip() != ip);
         }
-        if !response_usable_for_iteration(&reply, &answered.sent, zone) {
+        if !response_usable_for_iteration(&reply, &answered.asked.question, zone) {
             r.infra_protocol_error(ip, zone);
             if self.unusable.is_none() {
                 self.kept += reply.footprint();
@@ -532,22 +549,22 @@ impl Session {
             None => r.infra_answered(ip, zone),
         }
         if !encrypted {
-            self.probe_encryption(r, ip, &answered.sent);
+            self.probe_encryption(r, ip, &answered.asked);
         }
         self.give_up_the_rest(r, now);
         self.answered_by = Some(answered.rung.endpoint);
         self.go_on_from(r, place, reply, now)
     }
 
-    fn probe_encryption(&self, r: &Recursor, answered: IpAddr, request: &Message) {
+    fn probe_encryption(&self, r: &Recursor, answered: IpAddr, asked: &Asked) {
         let Some(encryption) = r.opportunistic else {
             return;
         };
-        encryption.probe(answered, request);
+        encryption.probe(answered, || asked.message());
         let under_way = self.attempts.iter().map(|attempt| &attempt.rung);
         for rung in self.left.iter().rev().chain(under_way) {
             if !rung.is_encrypted() {
-                encryption.probe_unanswered(rung.endpoint.ip(), request);
+                encryption.probe_unanswered(rung.endpoint.ip(), || asked.message());
             }
         }
     }
@@ -559,8 +576,7 @@ impl Session {
             let waited = now.saturating_duration_since(attempt.sent_at);
             match (over, r.opportunistic) {
                 (Over::Encrypted(encryption), Some(routes)) => {
-                    let usual = r.answers_within(endpoint.ip());
-                    if waited >= attempt.rung.patience(usual) {
+                    if waited >= attempt.rung.patience() {
                         routes.outlasted(EncryptedRoute {
                             endpoint,
                             encryption,
@@ -570,7 +586,7 @@ impl Session {
                 _ => {
                     let connecting = match attempt.via {
                         Via::Udp(_) => None,
-                        Via::Connection(connection) => connection.rtt(),
+                        Via::Connection(connected) => connected.exchange.rtt(),
                     };
                     let asked = waited.saturating_sub(connecting.unwrap_or_default());
                     r.record_rtt_at_least(endpoint.ip(), asked);
@@ -713,9 +729,9 @@ impl Session {
     }
 }
 
-fn send(udp: &[Option<Udp>; 2], query: &Message, server: SocketAddr) -> Result<(), ForwardError> {
+fn send(udp: &[Option<Udp>; 2], asked: &Asked, server: SocketAddr) -> Result<(), ForwardError> {
     let udp = udp[family(server)].as_ref().ok_or(ForwardError::Busy)?;
-    onetdns_forward::with_query_wire(query, |wire| udp.send_to(wire, server))??;
+    udp.send_to(asked.wire(&mut [0; Asked::MAX_BYTES]), server)?;
     Ok(())
 }
 

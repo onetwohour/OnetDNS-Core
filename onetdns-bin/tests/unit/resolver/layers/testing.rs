@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-use crate::native::Resolver;
+use crate::native::backend::Resolver;
 use crate::resolver::layers::answer_message;
+pub(super) use crate::resolver::testing::*;
 
 pub(super) struct Mock {
     tag: u8,

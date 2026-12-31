@@ -80,7 +80,7 @@ pub fn bind_tcp(addr: SocketAddr, n: usize) -> io::Result<Vec<TcpListener>> {
     Ok(vec![listen::tcp(addr)?])
 }
 
-/// Fills `headers` from the first on. Returns how many datagrams came.
+/// The socket stays blocking: its mode is shared by every handle to it.
 ///
 /// # Safety
 ///
@@ -89,7 +89,6 @@ pub fn bind_tcp(addr: SocketAddr, n: usize) -> io::Result<Vec<TcpListener>> {
 pub(crate) unsafe fn recv_many(
     socket: &UdpSocket,
     headers: &mut [libc::mmsghdr],
-    flags: libc::c_int,
 ) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
     // SAFETY: the count is that of `headers`, and the caller answers for what they point to.
@@ -98,7 +97,7 @@ pub(crate) unsafe fn recv_many(
             socket.as_raw_fd(),
             headers.as_mut_ptr(),
             headers.len() as libc::c_uint,
-            flags as _,
+            libc::MSG_DONTWAIT as _,
             std::ptr::null_mut(),
         )
     };

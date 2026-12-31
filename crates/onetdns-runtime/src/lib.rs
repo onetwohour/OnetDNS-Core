@@ -181,8 +181,6 @@ pub trait Lane {
 /// Every query a lane took comes back once, even after a panic: its connection waits.
 pub trait LaneSink {
     fn answer(&mut self, asker: &Asker, wire: &[u8]);
-
-    fn hold(&mut self, asker: Asker, packet: Box<[u8]>, received: Instant);
 }
 
 impl Lane for () {}
@@ -239,12 +237,6 @@ pub trait Handler: Send + Sync + 'static {
 
     fn end_round(&self) {}
 
-    /// Asked on every round, so it must be cheap.
-    fn reactor_active(&self) -> bool {
-        false
-    }
-
-    /// While `reactor_active` is false it must take no more queries.
     fn lane<'a>(&'a self, _poller: &'a Poller) -> Box<dyn Lane + 'a> {
         Box::new(())
     }

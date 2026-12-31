@@ -231,7 +231,7 @@ fn bench_record_path() {
         ..Default::default()
     };
     let call = |recorder: &Recorder, i: usize| {
-        recorder.record_detailed(
+        recorder.query(Instant::now()).record(
             Transport::Do53Udp,
             Action::Resolved,
             IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),

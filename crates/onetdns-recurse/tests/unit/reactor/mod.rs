@@ -204,20 +204,27 @@ fn a_reply_sent_twice_ends_one_wait_after_its_query() {
 }
 
 #[test]
-fn a_query_to_validate_does_not_join_one_that_is_not() {
+fn a_query_joins_only_one_of_its_type_and_validation() {
     let root = spawn_server("127.0.0.1", 0, |req| a_answer(req, TARGET));
     let zones = SignedZones::new("127.0.0.1", SignAlgorithm::default(), &[], &[]);
     let recursor = recursor(vec![root], AMPLE).with_trust_anchors(vec![zones.anchor]);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
-    let mut submit = |validate| {
+    let mut submit = |qtype, validate| {
         let now = Instant::now();
-        reactor.submit(&recursor, name("example"), RecordType::A, validate, 1, now)
+        reactor.submit(&recursor, name("example"), qtype, validate, 1, now)
     };
-    assert!(matches!(submit(false), SubmitOutcome::Accepted));
-    assert!(matches!(submit(true), SubmitOutcome::Accepted));
-    assert!(matches!(submit(false), SubmitOutcome::Merged));
-    assert!(matches!(submit(true), SubmitOutcome::Merged));
+    let questions = [
+        (RecordType::A, false),
+        (RecordType::A, true),
+        (RecordType::AAAA, false),
+    ];
+    for (qtype, validate) in questions {
+        assert!(matches!(submit(qtype, validate), SubmitOutcome::Accepted));
+    }
+    for (qtype, validate) in questions {
+        assert!(matches!(submit(qtype, validate), SubmitOutcome::Merged));
+    }
 }
 
 #[test]
@@ -280,15 +287,15 @@ fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
 }
 
 fn spawn_signed(root: &str, test: &str, port: u16) -> (SocketAddr, onetdns_dnssec::Ds) {
-    let zones = SignedZones::new(
-        test,
-        SignAlgorithm::default(),
-        &[
-            alias("alias.test", "host.test"),
-            Record::new(name("host.test"), 300, RData::A(TARGET)),
-        ],
-        &[],
-    );
+    let mut records = vec![
+        alias("alias.test", "host.test"),
+        Record::new(name("host.test"), 300, RData::A(TARGET)),
+    ];
+    records.extend((0..32).map(|host| {
+        let address = RData::A(Ipv4Addr::new(192, 0, 2, host));
+        Record::new(name("wide.test"), 300, address)
+    }));
+    let zones = SignedZones::new(test, SignAlgorithm::default(), &records, &[]);
     let anchor = zones.anchor.clone();
     let zones = Arc::new(zones);
     let answers = zones.clone();

@@ -52,7 +52,7 @@ mod winsock;
 pub mod workers;
 
 pub use base32hex::{from_base32hex, from_base32hex_array, to_base32hex};
-pub use bounded_map::BoundedMap;
+pub use bounded_map::{BoundedMap, Prehashed};
 pub use client::{
     canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, ClientSource, Transport,
 };

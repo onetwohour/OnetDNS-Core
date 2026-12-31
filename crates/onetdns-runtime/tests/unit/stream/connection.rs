@@ -350,7 +350,7 @@ fn a_connection_closes_when_there_is_no_memory_for_what_it_holds() {
     ];
     for (held, input, stays) in inputs {
         driven(None, |mut driven| {
-            driven.script.active.store(false, Ordering::SeqCst);
+            driven.script.declines.store(true, Ordering::SeqCst);
             let shares = [(); 2].map(|()| driven.cx.connections.share());
             assert!(shares[0].resize(0, shares[0].room()));
             assert!(shares[1].resize(0, 1));
@@ -478,7 +478,7 @@ fn the_last_word_does_not_go_into_an_unfinished_answer() {
 #[test]
 fn a_query_in_the_pool_takes_memory_until_it_is_answered() {
     driven(None, |mut driven| {
-        driven.script.active.store(false, Ordering::SeqCst);
+        driven.script.declines.store(true, Ordering::SeqCst);
         let other = driven.cx.connections.share();
         let room = other.room();
         assert!(driven.read(&framed(&query_wire(1, "miss.example")), 1));

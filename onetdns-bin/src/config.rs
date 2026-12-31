@@ -117,12 +117,6 @@ pub(crate) fn conditional_hot_reload_keys(now: &Config) -> Vec<&'static str> {
         .collect()
 }
 
-#[derive(Clone)]
-pub(crate) struct ChainRebuild {
-    pub(crate) chain: Arc<resolver::DefaultChain>,
-    pub(crate) slot: crate::native::ResolverSlot,
-}
-
 pub(crate) type RestartHook = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
 
 /// Cannot fail.
@@ -134,7 +128,7 @@ pub(crate) type StagedRestart = Arc<dyn Fn(&Config) -> Result<Start, String> + S
 /// Hot apply is built before the tasks, so the slots start empty.
 #[derive(Clone, Default)]
 pub(crate) struct RestartHooks {
-    pub(crate) chain: Arc<Mutex<Option<ChainRebuild>>>,
+    pub(crate) chain: Arc<Mutex<Option<Arc<resolver::DefaultChain>>>>,
     pub(crate) control: Arc<Mutex<Option<RestartHook>>>,
     pub(crate) zone_transfer: Arc<Mutex<Option<StagedRestart>>>,
     pub(crate) lease_sync: Arc<Mutex<Option<RestartHook>>>,

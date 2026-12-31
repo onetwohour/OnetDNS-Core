@@ -1,33 +1,23 @@
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use onetdns_core::flight::{FlightTable, Joined};
+use onetdns_core::flight::{FlightLeader, FlightTable, Follower, Joined};
 use onetdns_proto::Message;
 
 use super::answer::retarget;
 use super::handle::CacheHandle;
-use super::key::{FlightKey, NormalizedRequestKey};
+use super::key::{FlightKey, KeyRef, NormalizedRequestKey};
 use super::store::{CacheEpoch, NativeCache};
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
-
-thread_local! {
-    static SHARED_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(crate) fn note_shared_hit() {
-    SHARED_HIT.set(true);
-}
+use crate::native::{Cx, ResolveFailure, ResolveOutcome};
+use crate::resolver::layers::Found;
 
 pub struct CacheLayer {
-    inner: Arc<dyn Resolver>,
     cache: CacheHandle,
-    recorder: Option<onetdns_control::Recorder>,
     flights: FlightTable<FlightKey, ResolveOutcome>,
 }
 
 impl CacheLayer {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        inner: Arc<dyn Resolver>,
         capacity: usize,
         shards: usize,
         min_ttl: u32,
@@ -36,21 +26,14 @@ impl CacheLayer {
         neg_max: u32,
     ) -> Self {
         CacheLayer {
-            inner,
             cache: CacheHandle {
                 cache: Arc::new(NativeCache::new(
                     capacity, shards, min_ttl, max_ttl, neg_min, neg_max,
                 )),
                 positive: true,
             },
-            recorder: None,
             flights: FlightTable::new(|| ResolveOutcome::Failure(ResolveFailure::Permanent(None))),
         }
-    }
-
-    pub fn with_recorder(mut self, recorder: Option<onetdns_control::Recorder>) -> Self {
-        self.recorder = recorder;
-        self
     }
 
     pub fn with_positive_cache(mut self, enabled: bool) -> Self {
@@ -59,107 +42,90 @@ impl CacheLayer {
     }
 
     /// Stores no answers: this layer's short cap would lower their TTLs.
-    pub fn failure_guard(inner: Arc<dyn Resolver>, capacity: usize) -> Self {
-        Self::new(inner, capacity.max(1), 1, 0, 1, 0, 1).with_positive_cache(false)
+    pub fn failure_guard(capacity: usize) -> Self {
+        Self::new(capacity.max(1), 1, 0, 1, 0, 1).with_positive_cache(false)
     }
 
-    pub fn handle(&self) -> CacheHandle {
-        self.cache.clone()
+    pub fn handle(&self) -> &CacheHandle {
+        &self.cache
+    }
+
+    pub(crate) fn turn(
+        &self,
+        cx: &Cx<'_, '_>,
+        req: &Message,
+        admit: impl FnOnce() -> bool,
+    ) -> ControlFlow<ResolveOutcome, Turn<'_>> {
+        let failed = |failure| ControlFlow::Break(ResolveOutcome::Failure(failure));
+        if req.questions.is_empty() {
+            return failed(ResolveFailure::Permanent(None));
+        }
+        let key = NormalizedRequestKey::from_request(req).map(|key| self.cache.hashed(key));
+        if let Some(hit) = key
+            .as_ref()
+            .and_then(|key| self.stored(cx, key.borrowed(), req))
+        {
+            return ControlFlow::Break(hit);
+        }
+        // Before the flight, or its other waiters would be refused too.
+        if !admit() {
+            return failed(ResolveFailure::Full);
+        }
+        let Some(key) = key else {
+            return ControlFlow::Continue(Turn::Alone);
+        };
+        let key = key.map(NormalizedRequestKey::into_owned);
+        let leader = match self.flights.join_hashed(key) {
+            Joined::Leader(leader) => leader,
+            Joined::Follower(follower) => return ControlFlow::Continue(Turn::Follow(follower)),
+        };
+        // A flight that ended meanwhile may have stored the answer.
+        if let Some(hit) = self.stored(cx, leader.key().borrowed(), req) {
+            leader.finish(&hit);
+            return ControlFlow::Break(hit);
+        }
+        cx.log.cache_lookup(false);
+        ControlFlow::Continue(Turn::Lead(Lead {
+            cache: &self.cache,
+            epoch: self.cache.epoch(),
+            leader,
+        }))
     }
 
     #[inline]
-    fn stored(&self, key: &[u8], req: &Message) -> Option<ResolveOutcome> {
-        let hit = self.cache.answer(key, req);
-        if hit.is_some() {
-            self.count(true);
+    fn stored(&self, cx: &Cx<'_, '_>, key: KeyRef<'_>, req: &Message) -> Option<ResolveOutcome> {
+        if cx.refresh {
+            return None;
         }
-        hit
-    }
-
-    /// A flight that ended meanwhile may have stored the answer.
-    fn lead(&self, key: &FlightKey, req: &Message) -> ResolveOutcome {
-        if let Some(hit) = self.stored(key.as_slice(), req) {
-            return hit;
-        }
-        self.count(false);
-        let epoch = self.cache.epoch();
-        let outcome = self.fetch(epoch, key, req, |req| self.inner.resolve_outcome(req));
-        self.cache.remember(epoch, key, &outcome);
-        outcome
-    }
-
-    fn fetch(
-        &self,
-        epoch: CacheEpoch,
-        key: &FlightKey,
-        req: &Message,
-        resolve: impl FnOnce(&Message) -> ResolveOutcome,
-    ) -> ResolveOutcome {
-        SHARED_HIT.set(false);
-        let mut outcome = resolve(req);
-        let kept = SHARED_HIT.take();
-        self.cache.store(epoch, key, req, &mut outcome, kept);
-        outcome
-    }
-
-    /// A thread already leading the request asks itself, as waiting would deadlock.
-    fn coalesce(
-        &self,
-        key: FlightKey,
-        req: &Message,
-        lead: impl FnOnce(&FlightKey) -> ResolveOutcome,
-    ) -> ResolveOutcome {
-        let result = match self.flights.join(key) {
-            Joined::Leader(leader) => {
-                let result = lead(leader.key());
-                leader.finish(&result);
-                result
-            }
-            Joined::Follower(follower) => follower.land(),
-            Joined::Alone => {
-                self.count(false);
-                return self.inner.resolve_outcome(req);
-            }
-        };
-        result.map_answer(|response| retarget(response, req))
-    }
-
-    fn count(&self, hit: bool) {
-        if let Some(recorder) = &self.recorder {
-            recorder.record_cache(hit);
-            if hit {
-                onetdns_forward::note_cache_hit();
-            }
-        }
+        let hit = self.cache.answer(key, req)?;
+        cx.log.cache_lookup(true);
+        Some(hit)
     }
 }
 
-impl Resolver for CacheLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        crate::resolver::layers::outcome_to_option(self.resolve_outcome(req))
-    }
+pub(crate) enum Turn<'a> {
+    Alone,
+    Lead(Lead<'a>),
+    Follow(Follower<FlightKey, ResolveOutcome>),
+}
 
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if req.questions.is_empty() {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        }
-        let Some(key) = NormalizedRequestKey::from_request(req) else {
-            return self.inner.resolve_outcome(req);
-        };
-        if let Some(hit) = self.stored(key.as_slice(), req) {
-            return hit;
-        }
-        self.coalesce(key.into_owned(), req, |key| self.lead(key, req))
-    }
+pub(crate) struct Lead<'a> {
+    cache: &'a CacheHandle,
+    epoch: CacheEpoch,
+    leader: FlightLeader<'a, FlightKey, ResolveOutcome>,
+}
 
-    /// A failure is not remembered: the stored answer still stands.
-    fn refresh(&self, req: &Message) -> ResolveOutcome {
-        let Some(key) = FlightKey::from_request(req) else {
-            return self.inner.refresh(req);
-        };
-        self.coalesce(key, req, |key| {
-            self.fetch(self.cache.epoch(), key, req, |req| self.inner.refresh(req))
-        })
+impl Lead<'_> {
+    pub(crate) fn finish(self, cx: &Cx<'_, '_>, req: &Message, mut found: Found) -> ResolveOutcome {
+        let (key, outcome) = (self.leader.key().borrowed(), &mut found.outcome);
+        self.cache
+            .store(self.epoch, key, req, outcome, found.shared);
+        // The failure of a refresh is not remembered: the stored answer still stands.
+        if !cx.refresh {
+            self.cache.remember(self.epoch, key, outcome);
+        }
+        self.leader.finish(outcome);
+        found.outcome.map_answer(|response| retarget(response, req))
     }
 }
 

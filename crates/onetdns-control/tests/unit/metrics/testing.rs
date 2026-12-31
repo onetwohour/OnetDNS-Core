@@ -1,15 +1,59 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::{MutexExt, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::{
-    Action, CopiedRecords, PersistOpts, QueryEvent, QuerySubscription, Recorder, Stats, StoreOpts,
+    Action, CopiedRecords, PersistOpts, QueryEvent, QueryName, QueryRecord, QuerySubscription,
+    Recorder, Stats, StoreOpts,
 };
 use crate::querylog::recent::RecentLog;
-use crate::querylog::record::{self, Entry, EventDiag};
+use crate::querylog::record::{self, Entry, EventDiag, Rcode};
+
+fn outcome(action: Action) -> EventDiag<'static> {
+    let (rcode, reason) = match action {
+        Action::ServFail => (Rcode::Code(2), "UNSPECIFIED_SERVFAIL"),
+        Action::Refused | Action::Denied => (Rcode::Code(5), "POLICY_REFUSED"),
+        Action::Blocked => (Rcode::Code(3), "FILTER_BLOCKED"),
+        Action::Throttled => (Rcode::Dropped, "RATE_LIMITED"),
+        _ => (Rcode::Code(0), ""),
+    };
+    EventDiag {
+        rcode,
+        reason,
+        ..EventDiag::default()
+    }
+}
+
+impl Recorder {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record<'n>(
+        &self,
+        transport: Transport,
+        action: Action,
+        client: IpAddr,
+        name: impl Into<QueryName<'n>>,
+        qtype: Option<RecordType>,
+        log: bool,
+        stat: bool,
+    ) {
+        let query = self.query(Instant::now());
+        let diag = outcome(action);
+        query.record(transport, action, client, name, qtype, log, stat, diag);
+    }
+}
+
+impl QueryRecord<'_> {
+    pub(super) fn outline(&self, name: &Name, log: bool, stat: bool) {
+        let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (transport, action) = (Transport::Do53Udp, Action::Resolved);
+        let qtype = Some(RecordType::A);
+        let diag = outcome(action);
+        self.record(transport, action, client, name, qtype, log, stat, diag);
+    }
+}
 
 pub(super) fn ask(recorder: &Recorder, name: &str, action: Action, log: bool) {
     recorder.record(

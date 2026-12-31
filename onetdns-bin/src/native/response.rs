@@ -1,10 +1,9 @@
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
-use onetdns_control::{Action, Answers, EventDiag, Rcode};
-use onetdns_core::{
-    BlockResponse, ClientInfo, CnameTarget, FilterVerdict, IpNet, MatchStage, RewriteTarget,
-};
+use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, MatchStage, RewriteTarget};
 use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
     Edns, Labels, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
@@ -12,53 +11,10 @@ use onetdns_proto::{
 };
 
 use crate::cache::wire::ScannedQuery;
-use crate::native::query::{base_edns, RuleMatch};
-use crate::native::{EdnsBuffer, NativeFeatures, NativeServer};
+use crate::native::query::{base_edns, for_resolver, QueryScope, Stage};
+use crate::native::{Cx, EdnsBuffer, NativeFeatures, NativeServer};
 
 impl NativeServer {
-    /// The target is the detail: a query of another type gets no records to show it.
-    pub(crate) fn rec_rewrite_response<'r>(
-        &self,
-        client: &FilterClient,
-        name: &ApName,
-        qtype: ApRt,
-        target: &RewriteTarget,
-        response: &Message,
-        rule: impl Into<RuleMatch<'r>>,
-    ) {
-        let rcode = ResponseCode(response.header.rcode);
-        if rcode == ResponseCode::ServFail {
-            self.rec_failure(
-                client,
-                Some(name),
-                Some(qtype),
-                "REWRITE_TARGET_RESOLUTION_FAILED",
-                "rewrite",
-                "Resolving the rewrite target did not produce a valid response",
-            );
-        } else if rcode == ResponseCode::Refused {
-            self.rec_rc(client, Action::Refused, Some(name), Some(qtype), rcode);
-        } else if let Some(recorder) = self.events() {
-            let detail = rewrite_target_summary(target);
-            self.rec_rc_diag_with(
-                recorder,
-                client,
-                Action::Rewritten,
-                name,
-                Some(qtype),
-                Rcode::Code(rcode.0),
-                rule,
-                Some(""),
-                EventDiag {
-                    detail: &detail,
-                    answers: Answers::Records(&response.answers),
-                    flags: crate::native::observe::response_flags(response),
-                    ..Default::default()
-                },
-            );
-        }
-    }
-
     /// Checking only the end would let a name slip through behind an alias.
     pub(crate) fn cname_uncloak(
         client: &FilterClient,
@@ -96,18 +52,17 @@ impl NativeServer {
     }
 
     /// A loop ends in SERVFAIL once the chain is longer than any answer may hold.
-    pub(crate) fn rewrite_resp(
+    pub(super) async fn rewrite_resp(
         &self,
-        request: &Message,
-        qname: &ApName,
-        qtype: ApRt,
+        cx: &Cx<'_, '_>,
+        scope: &QueryScope<'_>,
         target: &RewriteTarget,
-        client: &FilterClient,
-    ) -> Message {
+    ) -> Stage<Message> {
+        let (request, qtype) = (scope.request, scope.qtype);
         let ttl = self.local_ttl.load(Ordering::Acquire);
         let mut answers = Vec::new();
-        let mut name = qname.clone();
-        let mut target = std::borrow::Cow::Borrowed(target);
+        let mut name = scope.qname.clone();
+        let mut target = Cow::Borrowed(target);
         let mut key = NameKey::default();
         for _ in 0..=onetdns_proto::alias::MAX_ALIASES {
             match &*target {
@@ -118,58 +73,64 @@ impl NativeServer {
                             .filter(|rd| qtype == ApRt::ANY || rd.record_type() == qtype)
                             .map(|rd| ApRecord::new(name.clone(), ttl, rd.clone())),
                     );
-                    return records_resp(request, answers);
+                    return ControlFlow::Continue(records_resp(request, answers));
                 }
                 RewriteTarget::Cname(alias) => {
                     let Some(next) = alias.for_query(&name) else {
-                        return error_resp(request, ResponseCode::YXDomain);
+                        let refused = error_resp(request, ResponseCode::YXDomain);
+                        return ControlFlow::Continue(refused);
                     };
                     answers.push(ApRecord::new(name, ttl, ApRData::Cname(next.clone())));
                     if qtype == ApRt::CNAME {
-                        return records_resp(request, answers);
+                        return ControlFlow::Continue(records_resp(request, answers));
                     }
                     name = next;
                 }
             }
-            let local = client.verdict_with_rule_uncounted(&name, qtype, &mut key);
-            target = match (local.stage, local.verdict) {
+            let local = scope
+                .client
+                .verdict_with_rule_uncounted(&name, qtype, &mut key);
+            let denial = match (local.stage, local.verdict) {
                 (MatchStage::Rewrite, FilterVerdict::Rewrite(next)) => {
-                    std::borrow::Cow::Owned(next)
+                    target = Cow::Owned(next);
+                    continue;
                 }
                 (MatchStage::Rewrite, FilterVerdict::Block(BlockResponse::NoData)) => {
-                    return alias_denied(request, &name, answers, ResponseCode::NoError, ttl);
+                    ResponseCode::NoError
                 }
                 (MatchStage::Rewrite, FilterVerdict::Block(BlockResponse::NxDomain)) => {
-                    return alias_denied(request, &name, answers, ResponseCode::NXDomain, ttl);
+                    ResponseCode::NXDomain
                 }
-                _ => return self.resolve_alias(request, name, qtype, client, answers),
+                _ => return self.resolve_alias(cx, scope, name, answers).await,
             };
+            let mut response = policy_negative_resp(request, &name, denial, ttl);
+            response.answers = answers;
+            return ControlFlow::Continue(response);
         }
-        error_resp(request, ResponseCode::ServFail)
+        ControlFlow::Continue(error_resp(request, ResponseCode::ServFail))
     }
 
     /// RFC 6604: a denial of the last name stands.
-    fn resolve_alias(
+    async fn resolve_alias(
         &self,
-        request: &Message,
+        cx: &Cx<'_, '_>,
+        scope: &QueryScope<'_>,
         end: ApName,
-        qtype: ApRt,
-        client: &ClientInfo,
         mut answers: Vec<ApRecord>,
-    ) -> Message {
-        let mut sub = request.clone();
-        if let Some(question) = sub.questions.first_mut() {
-            question.name = end;
-            question.qtype = qtype;
-        }
-        let Some(ans) = self.resolve_message_for(&sub, client) else {
-            return error_resp(request, ResponseCode::ServFail);
+    ) -> Stage<Message> {
+        let request = scope.request;
+        let failed = || ControlFlow::Continue(error_resp(request, ResponseCode::ServFail));
+        let sub = for_resolver(request, &end);
+        let resolved = scope.chain.resolve(cx, &sub).await;
+        let resolved = self.unless_full(scope, resolved)?;
+        let Some(ans) = resolved.into_response() else {
+            return failed();
         };
         let rcode = ans.header.rcode;
         if rcode != ResponseCode::NoError.0 && rcode != ResponseCode::NXDomain.0
             || onetdns_proto::alias::chain_end(&sub, &ans.answers).is_none()
         {
-            return error_resp(request, ResponseCode::ServFail);
+            return failed();
         }
         let answered = onetdns_proto::alias::answers_question(&sub, &ans.answers);
         answers.extend(ans.answers);
@@ -178,20 +139,8 @@ impl NativeServer {
         if !answered {
             response.authorities = ans.authorities;
         }
-        response
+        ControlFlow::Continue(response)
     }
-}
-
-fn alias_denied(
-    request: &Message,
-    end: &ApName,
-    answers: Vec<ApRecord>,
-    code: ResponseCode,
-    ttl: u32,
-) -> Message {
-    let mut response = policy_negative_resp(request, end, code, ttl);
-    response.answers = answers;
-    response
 }
 
 pub(crate) enum CloakedBlock {
@@ -515,7 +464,7 @@ pub(crate) fn is_delegation_referral(response: &Message) -> bool {
             .any(|record| record.rtype == ApRt::NS)
 }
 
-fn rewrite_target_summary(target: &RewriteTarget) -> String {
+pub(super) fn rewrite_target_summary(target: &RewriteTarget) -> String {
     match target {
         RewriteTarget::Records(rdatas) => {
             rdata_summary(rdatas.iter().map(|rdata| (rdata.record_type(), rdata)))

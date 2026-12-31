@@ -700,8 +700,10 @@ mod lane {
     }
 
     #[test]
-    fn what_the_lane_gives_back_is_resolved_by_the_pool() {
-        let listener = serve(Arc::new(Script::new(Finish::GiveBack)));
+    fn what_the_lane_declines_is_resolved_by_the_pool() {
+        let script = Arc::new(Script::new(Finish::Never));
+        script.declines.store(true, Ordering::SeqCst);
+        let listener = serve(script);
         let mut client = Client::of(&listener);
         client.ask([1], "miss.example");
         assert_eq!(client.answered(), Some(1));
@@ -837,15 +839,14 @@ mod limit {
         let streams = Streams::start(script.clone(), &config).unwrap();
         let listener = listen(&streams, PlainDns::new(None));
         let mut client = Client::of(&listener);
-        client.ask([1], "miss.example");
-        wait_until("레인이 질의를 받지 않았습니다", || {
-            !seen(&script.taken).is_empty()
-        });
+        assert!(client.asked(1));
+        script.declines.store(true, Ordering::SeqCst);
         let shares = [(); 2].map(|()| connections.share());
         assert!(shares[0].resize(0, shares[0].room()));
         assert!(shares[1].resize(0, 1));
-        script.finish(Finish::GiveBack);
+        client.ask([2], "miss.example");
         assert!(client.closed());
+        assert_eq!(seen(&script.declined).len(), 1);
     }
 
     #[test]

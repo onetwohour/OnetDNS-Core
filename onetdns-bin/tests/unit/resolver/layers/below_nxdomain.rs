@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::ResolveOutcome;
 use crate::resolver::layers::testing::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -7,12 +8,15 @@ use std::time::Duration;
 use onetdns_core::FilterVerdict;
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
-use crate::native::Resolver;
+use crate::native::backend::Resolver;
 use crate::resolver::layers::answer_message;
 
 #[test]
 fn below_nxdomain_cache_preserves_raw_name_octets() {
-    let layer = BelowNxdomainLayer::new(Mock::new(1, ResponseCode::NoError.0), 16, 0, 86_400);
+    let layer = over(
+        Mock::new(1, ResponseCode::NoError.0),
+        BelowNxdomainLayer::new(16, 0, 86_400),
+    );
     let first = Name::from_labels(vec![vec![0xff]]).unwrap();
     let second = Name::from_labels(vec![vec![0xfe]]).unwrap();
     let mut key = [0u8; 257];
@@ -62,7 +66,10 @@ fn below_nxdomain_synthesizes_descendants() {
     let inner = Arc::new(NxThenCount {
         calls: AtomicU32::new(0),
     });
-    let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+    let layer = over(
+        inner.clone() as Arc<dyn Resolver>,
+        BelowNxdomainLayer::new(1024, 0, 86_400),
+    );
 
     let r = layer
         .resolve(&query("gone.example", RecordType::A))
@@ -145,7 +152,10 @@ fn below_nxdomain_keeps_only_the_records_its_proof_uses() {
     let inner = Arc::new(NxWithNoise {
         calls: AtomicU32::new(0),
     });
-    let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+    let layer = over(
+        inner.clone() as Arc<dyn Resolver>,
+        BelowNxdomainLayer::new(1024, 0, 86_400),
+    );
     layer.resolve(&query("gone.example", RecordType::A));
 
     let mut descendant = query("deep.gone.example", RecordType::A);
@@ -202,7 +212,10 @@ fn an_nxdomain_with_a_nameserver_rule_is_passed_up_stripped_and_not_remembered()
     let inner = Arc::new(RuledNx {
         calls: AtomicU32::new(0),
     });
-    let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+    let layer = over(
+        inner.clone() as Arc<dyn Resolver>,
+        BelowNxdomainLayer::new(1024, 0, 86_400),
+    );
 
     let outcome = layer.resolve_outcome(&query("gone.example", RecordType::A));
     assert!(
@@ -220,10 +233,10 @@ fn an_nxdomain_with_a_nameserver_rule_is_passed_up_stripped_and_not_remembered()
 
 #[test]
 fn below_nxdomain_learns_from_clients_without_do() {
-    struct StrippingBackend {
+    struct SignedNx {
         calls: AtomicU32,
     }
-    impl Resolver for StrippingBackend {
+    impl Resolver for SignedNx {
         fn resolve(&self, req: &Message) -> Option<Message> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let q = req.questions.first().unwrap();
@@ -235,14 +248,16 @@ fn below_nxdomain_learns_from_clients_without_do() {
                 nsec_record("example", "a.example", &[6, 46, 47]),
                 nsec_record("a.example", "z.example", &[6, 46, 47]),
             ]);
-            crate::native::strip_dnssec_unless_requested(req, &mut m);
             Some(m)
         }
     }
-    let inner = Arc::new(StrippingBackend {
+    let inner = Arc::new(SignedNx {
         calls: AtomicU32::new(0),
     });
-    let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+    let layer = over(
+        inner.clone() as Arc<dyn Resolver>,
+        BelowNxdomainLayer::new(1024, 0, 86_400),
+    );
 
     let r = layer
         .resolve(&query("gone.example", RecordType::A))
@@ -296,7 +311,7 @@ fn below_nxdomain_caches_the_terminal_alias_target() {
     let inner = Arc::new(AliasNx {
         calls: AtomicU32::new(0),
     });
-    let layer = BelowNxdomainLayer::new(inner.clone(), 16, 0, 86_400);
+    let layer = over(inner.clone(), BelowNxdomainLayer::new(16, 0, 86_400));
     assert_eq!(
         layer
             .resolve(&query("alias.example", RecordType::A))
@@ -355,7 +370,7 @@ fn below_nxdomain_honors_configured_negative_ttl_bounds() {
         }
     }
 
-    let layer = BelowNxdomainLayer::new(Arc::new(ShortNx), 16, 5, 5);
+    let layer = over(Arc::new(ShortNx), BelowNxdomainLayer::new(16, 5, 5));
     layer.resolve(&query("gone.example", RecordType::A));
 
     let gone = Name::from_str("gone.example").unwrap();
@@ -409,7 +424,7 @@ fn below_nxdomain_charges_what_a_proof_holds() {
     }
 
     let cap = 64;
-    let layer = BelowNxdomainLayer::new(Arc::new(HeavyNx), cap, 0, 86_400);
+    let layer = over(Arc::new(HeavyNx), BelowNxdomainLayer::new(cap, 0, 86_400));
     for index in 0..1_024 {
         layer.resolve(&query(&format!("n{index}.example"), RecordType::A));
     }
@@ -447,7 +462,10 @@ fn below_nxdomain_never_caches_zero_ttl_soa() {
     let inner = Arc::new(ZeroTtlNx {
         calls: AtomicU32::new(0),
     });
-    let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 16, 0, 86_400);
+    let layer = over(
+        inner.clone() as Arc<dyn Resolver>,
+        BelowNxdomainLayer::new(16, 0, 86_400),
+    );
     layer.resolve(&query("gone.example", RecordType::A));
     layer.resolve(&query("child.gone.example", RecordType::AAAA));
 

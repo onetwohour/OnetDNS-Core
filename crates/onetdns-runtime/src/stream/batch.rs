@@ -32,7 +32,7 @@ impl Incoming {
             .headers
             .describe(places.map(|place| (place.as_mut_ptr(), longest, name)));
         // SAFETY: each header has a name of its own and `longest` bytes of `buffer`.
-        let received = unsafe { crate::sys::recv_many(socket, headers, libc::MSG_DONTWAIT) };
+        let received = unsafe { crate::sys::recv_many(socket, headers) };
         let count = match received {
             Ok(count) => count,
             Err(error) if error.kind() == ErrorKind::WouldBlock => 0,

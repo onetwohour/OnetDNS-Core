@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 mod event;
 #[cfg(windows)]
 mod list;
+mod mailbox;
 #[cfg(unix)]
 mod queue;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -13,6 +14,7 @@ mod stream;
 pub use event::Waker;
 #[cfg(windows)]
 pub use list::{Poller, Watch};
+pub use mailbox::Mailbox;
 #[cfg(unix)]
 pub use queue::{Poller, Watch};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

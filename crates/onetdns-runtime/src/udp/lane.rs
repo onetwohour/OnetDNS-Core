@@ -38,12 +38,8 @@ impl Post {
     }
 }
 
-pub(super) fn worker<H: Handler>(reader: &Reader<'_, H>, mut post: Post) {
-    while reader.read(|| reader.handler.reactor_active()) {
-        Driver::new(reader, &mut post).run();
-        // The spares read again from here on.
-        reader.fallbacks.wake();
-    }
+pub(super) fn serve<H: Handler>(reader: &Reader<'_, H>, mut post: Post) {
+    Driver::new(reader, &mut post).run();
 }
 
 struct Driver<'a, H> {
@@ -82,9 +78,6 @@ impl<'a, H: Handler> Driver<'a, H> {
         let spares = self.reader.fallbacks.work();
         while spares.read_with(self.reader.shutdown, |sock| self.drive(sock)) {
             serve_owed(self.reader.fallbacks);
-            if self.finished() {
-                return;
-            }
         }
         if let Some(sock) = spares.socket().as_ref() {
             self.drain(sock);
@@ -94,7 +87,7 @@ impl<'a, H: Handler> Driver<'a, H> {
     fn drive(&mut self, sock: &UdpSocket) {
         let spares = self.reader.fallbacks.work();
         self.now = Instant::now();
-        while !self.reader.shutdown.load(Ordering::Relaxed) && !spares.owes() && !self.finished() {
+        while !self.reader.shutdown.load(Ordering::Relaxed) && !spares.owes() {
             self.turn(sock, None);
         }
     }
@@ -109,10 +102,6 @@ impl<'a, H: Handler> Driver<'a, H> {
             self.turn(sock, Some(until));
         }
         FALLBACKS_DROPPED.add(self.intake.waiting.len() as u64);
-    }
-
-    fn finished(&self) -> bool {
-        !self.intake.busy() && !self.reader.handler.reactor_active()
     }
 
     /// One batch of each kind, or the exchanges in flight would wait behind a backlog.
@@ -155,8 +144,7 @@ impl<'a, H: Handler> Driver<'a, H> {
                 send_or_record(sock, &writer.buf, src);
             }
         }
-        let fallbacks = self.intake.fallbacks;
-        let mut sink = Sink { sock, fallbacks };
+        let mut sink = Sink(sock);
         // Upstream replies are outside input, so a panic one raises ends only this pass.
         let _ = onetdns_core::isolation::catch_request(|| {
             let (ready, writer) = (&self.ready, &mut self.writer);
@@ -189,18 +177,15 @@ impl Intake<'_> {
         writer: &mut Writer,
     ) -> bool {
         on_query(packet, src, writer, |ctx, writer| {
-            let query = || Held {
-                packet: packet.into(),
-                src,
-                received,
-            };
             match self.take(packet, ctx, received, now, writer) {
                 LaneDisposition::Respond => return !writer.buf.is_empty(),
                 LaneDisposition::Submitted => {}
-                LaneDisposition::Full => self.keep(query()),
-                LaneDisposition::Fallback => {
-                    hold(self.fallbacks, Held::bytes(packet.len()), query);
-                }
+                LaneDisposition::Full => self.keep(Held {
+                    packet: packet.into(),
+                    src,
+                    received,
+                }),
+                LaneDisposition::Fallback => hold(self.fallbacks, packet, src, received),
             }
             false
         })
@@ -251,24 +236,13 @@ impl Intake<'_> {
     }
 }
 
-struct Sink<'a> {
-    sock: &'a UdpSocket,
-    fallbacks: &'a Arc<Fallbacks>,
-}
+struct Sink<'a>(&'a UdpSocket);
 
 impl LaneSink for Sink<'_> {
     fn answer(&mut self, asker: &Asker, wire: &[u8]) {
         if !wire.is_empty() {
-            send_or_record(self.sock, wire, asker.src);
+            send_or_record(self.0, wire, asker.src);
         }
-    }
-
-    fn hold(&mut self, asker: Asker, packet: Box<[u8]>, received: Instant) {
-        hold(self.fallbacks, Held::bytes(packet.len()), || Held {
-            packet,
-            src: asker.src,
-            received,
-        });
     }
 }
 

@@ -1,14 +1,15 @@
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_core::{BoundedMap, FilterVerdict, Sharded, Uptime};
+use onetdns_core::{FilterVerdict, Hashed, Uptime};
 use onetdns_proto::alias::answers_question;
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
 use super::answer::{age_records, negative_soa_minimum, reply, servfail};
 use super::entry::{Entry, NsRuleEntry, StructuredEntry};
-use super::key::{CacheKey, FailureKey};
+use super::key::KeyRef;
 use super::table::{Found, Table, Writer};
 use super::ttl::cache_dnssec_ttl_cap;
 use crate::native::ResolveOutcome;
@@ -28,24 +29,13 @@ pub(crate) fn failure_ttl(previous: Option<Duration>) -> Duration {
 /// The largest answer one datagram brings, so most caches still count answers.
 pub(crate) const ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
 
-pub(super) fn slot_bytes(key: &[u8], entry: &Entry) -> usize {
-    key.len() + entry.footprint()
-}
-
-#[derive(Clone, Copy)]
-struct FailureEntry {
-    expiry: Uptime,
-    ttl: Duration,
-}
-
 /// Taken before resolving, so an answer that returns after a clear is not stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CacheEpoch(u64);
 
 pub(super) struct NativeCache {
     table: Table,
-    failures: Sharded<BoundedMap<FailureKey, FailureEntry>>,
-    /// Bumped before anything is emptied; stores recheck it under the target's lock.
+    /// Bumped before the table is emptied; stores recheck it under the target's lock.
     epoch: AtomicU64,
     min_ttl: u32,
     max_ttl: u32,
@@ -64,7 +54,6 @@ impl NativeCache {
     ) -> Self {
         Self {
             table: Table::new(capacity, shards, ENTRY_ALLOWANCE),
-            failures: Sharded::weighted_maps(capacity, ENTRY_ALLOWANCE),
             epoch: AtomicU64::new(0),
             min_ttl,
             max_ttl,
@@ -97,21 +86,25 @@ impl NativeCache {
         }
     }
 
-    pub(super) fn find(&self, key: &[u8]) -> Option<Found<'_, Entry>> {
+    pub(super) fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
+        self.table.hashed(key)
+    }
+
+    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Entry>> {
         self.table.find(key)
     }
 
-    pub(super) fn write<R>(&self, key: &[u8], write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
+    pub(super) fn write<R>(&self, key: KeyRef<'_>, write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
         self.table.write(key, write)
     }
 
-    pub(super) fn remove_expired(&self, key: &[u8], now: Uptime) {
+    pub(super) fn remove_expired(&self, key: KeyRef<'_>, now: Uptime) {
         self.table.write(key, |shard| {
             shard.remove_if(|entry| entry.remaining_lifetime(now).is_none());
         });
     }
 
-    pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<ResolveOutcome> {
+    pub(super) fn answer(&self, key: KeyRef<'_>, request: &Message) -> Option<ResolveOutcome> {
         let now = Uptime::now();
         let entry = self.table.find(key)?;
         let elapsed_secs = entry.elapsed_secs(now);
@@ -153,6 +146,9 @@ impl NativeCache {
                 ))
             }
             Entry::LocalWireMarker(_) => return None,
+            Entry::Failure { until, .. } => {
+                return (now < *until).then(|| ResolveOutcome::Response(servfail(request)));
+            }
         })
     }
 
@@ -170,12 +166,12 @@ impl NativeCache {
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
-        key: &CacheKey,
+        key: KeyRef<'_>,
         request: &Message,
         response: &Message,
         rule: Option<&FilterVerdict>,
         kept: bool,
-    ) {
+    ) -> bool {
         let (min_ttl, neg_min) = if kept {
             (0, 0)
         } else {
@@ -184,10 +180,10 @@ impl NativeCache {
         let rcode = response.header.rcode;
         let nxdomain = rcode == ResponseCode::NXDomain.0;
         if rcode != ResponseCode::NoError.0 && !nxdomain {
-            return;
+            return false;
         }
         let Some(question) = request.questions.first() else {
-            return;
+            return false;
         };
         let in_class = |records: &[Record]| -> Vec<Record> {
             records
@@ -203,16 +199,16 @@ impl NativeCache {
         let Some(dnssec_cap) =
             cache_dnssec_ttl_cap(authentic, &answers, &authorities, &additionals)
         else {
-            return;
+            return false;
         };
         let answered = answers_question(request, &answers);
         if nxdomain && answered {
-            return;
+            return false;
         }
         let negative = nxdomain || !answered;
         let negative_ttl = if negative {
             let Some(minimum) = negative_soa_minimum(request, &answers, &authorities) else {
-                return;
+                return false;
             };
             Some(minimum.clamp(neg_min, self.neg_max))
         } else {
@@ -230,7 +226,7 @@ impl NativeCache {
             .unwrap_or(0)
             .min(dnssec_cap);
         if ttl == 0 {
-            return;
+            return false;
         }
         for record in &mut answers {
             record.ttl = record.ttl.clamp(min_ttl, self.max_ttl).min(dnssec_cap);
@@ -266,63 +262,50 @@ impl NativeCache {
                 None => Entry::Structured(Arc::new(answer)),
             },
         );
+        true
     }
 
-    fn insert(&self, epoch: CacheEpoch, key: &CacheKey, entry: Entry) {
-        let bytes = slot_bytes(key.as_slice(), &entry);
-        self.table.write(key.as_slice(), |shard| {
+    fn insert(&self, epoch: CacheEpoch, key: KeyRef<'_>, entry: Entry) {
+        self.table.write(key, |slot| {
             if self.is_current(epoch) {
-                shard.put(key.clone(), entry, bytes);
+                slot.put(entry);
             }
         });
     }
 
-    pub(super) fn failure(&self, key: &[u8], request: &Message) -> Option<Message> {
-        let hash = self.failures.hash(key);
-        let expiry = self
-            .failures
-            .lock_hashed(hash)
-            .get_hashed(hash, key)?
-            .expiry;
-        (Uptime::now() < expiry).then(|| servfail(request))
-    }
-
     /// One still remembered came from the same try, so it is not a repeat.
-    pub(super) fn remember_failure(&self, epoch: CacheEpoch, key: FailureKey) {
+    pub(super) fn remember_failure(&self, epoch: CacheEpoch, key: KeyRef<'_>) {
         let now = Uptime::now();
-        let mut failures = self.failures.lock(key.as_slice());
-        if !self.is_current(epoch) {
-            return;
-        }
-        let previous = match failures.get(&key) {
-            Some(entry) if now < entry.expiry => return,
-            entry => entry.map(|entry| entry.ttl),
-        };
-        let ttl = failure_ttl(previous);
-        let bytes = key.as_slice().len() + std::mem::size_of::<FailureEntry>();
-        failures.put_weighted(
-            key,
-            FailureEntry {
-                expiry: now + ttl,
-                ttl,
-            },
-            bytes,
-        );
+        self.table.write(key, |slot| {
+            let previous = match slot.get() {
+                Some(Entry::Failure { until, .. }) if now < *until => return,
+                Some(Entry::Failure { secs, .. }) => Some(Duration::from_secs(u64::from(*secs))),
+                Some(entry) if entry.remaining_lifetime(now).is_some() => return,
+                _ => None,
+            };
+            if self.is_current(epoch) {
+                let ttl = failure_ttl(previous);
+                slot.put(Entry::Failure {
+                    until: now + ttl,
+                    secs: ttl.as_secs() as u16,
+                });
+            }
+        });
     }
 
-    pub(super) fn forget_failure(&self, key: &[u8]) {
-        self.failures.lock(key).pop(key);
+    pub(super) fn forget_failure(&self, key: KeyRef<'_>) {
+        let failed = |entry: &Entry| matches!(entry, Entry::Failure { .. });
+        // The read ends here: a write that frees waits for it.
+        let known = self.find(key).is_some_and(|entry| failed(&entry));
+        if known {
+            self.table.write(key, |slot| slot.remove_if(failed));
+        }
     }
 
     /// Change what affects answers first, or old ones land in the emptied cache.
     pub(super) fn clear(&self) -> usize {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        let mut n = self.table.clear();
-        for mut failures in self.failures.each() {
-            n += failures.len();
-            failures.clear();
-        }
-        n
+        self.table.clear()
     }
 }
 

@@ -9,11 +9,11 @@ use onetdns_proto::Writer;
 
 use super::batch::Outgoing;
 use super::datagram::Route;
-use super::fallback::{Fallbacks, Query, Task};
+use super::fallback::Fallbacks;
 use super::inbox::{Accepted, Then};
 use super::networks::Network;
 use super::{Listener, Next, Session};
-use crate::{Asker, Lane, Now, Tag};
+use crate::{Lane, Now, Tag};
 
 mod queries;
 mod tcp;
@@ -296,39 +296,6 @@ impl Connection {
             Link::Udp(mut udp) => udp.close(&common, cx),
         }
         common.place
-    }
-
-    pub(super) fn hold(
-        &mut self,
-        asker: Asker,
-        packet: Box<[u8]>,
-        received: Instant,
-        cx: &Context<'_>,
-    ) -> bool {
-        let common = &mut self.common;
-        let len = packet.len();
-        let make = |paid| {
-            Task::Query(Query {
-                packet,
-                asker,
-                identity: None,
-                received,
-                paid,
-            })
-        };
-        let in_flight = &mut common.in_flight;
-        if in_flight.leave(cx.connections, cx.fallbacks, len, make) {
-            return true;
-        }
-        let Link::Udp(udp) = &mut self.link else {
-            return false;
-        };
-        let then = Then::Done {
-            paid: 0,
-            close: true,
-        };
-        udp.answer(common, asker.tag.stream, &[], then);
-        true
     }
 
     pub(super) fn settle(&mut self, cx: &mut Context<'_>) -> bool {

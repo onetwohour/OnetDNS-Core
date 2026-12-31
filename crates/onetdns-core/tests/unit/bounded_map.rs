@@ -24,9 +24,7 @@ impl Hash for CollidingKey {
 fn index_hasher_spreads_into_the_control_byte() {
     let mut seen = std::collections::HashSet::new();
     for value in 0..256u32 {
-        let mut hasher = IdentityHasher::default();
-        value.hash(&mut hasher);
-        seen.insert((hasher.finish() >> 57) as u8);
+        seen.insert((Prehashed::default().hash_one(value) >> 57) as u8);
     }
     assert!(
         seen.len() >= 64,

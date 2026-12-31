@@ -1,61 +1,41 @@
-use std::sync::Arc;
-
 use onetdns_proto::{Message, RecordType, ResponseCode};
 
-use super::outcome_to_option;
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use crate::native::{Base, Cx, ResolveOutcome};
 
 /// Falling back on a validation failure would bypass validation.
 pub struct FallbackLayer {
-    primary: Arc<dyn Resolver>,
-    fallback: Arc<dyn Resolver>,
+    fallback: Base,
 }
 
 impl FallbackLayer {
-    pub fn new(primary: Arc<dyn Resolver>, fallback: Arc<dyn Resolver>) -> Self {
-        FallbackLayer { primary, fallback }
-    }
-}
-
-impl Resolver for FallbackLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
+    pub fn new(fallback: impl Into<Base>) -> Self {
+        FallbackLayer {
+            fallback: fallback.into(),
+        }
     }
 
     /// Response-only flags of the client's request must not reach the fallback.
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        match self.primary.resolve_outcome(req) {
-            outcome @ (ResolveOutcome::Response(_)
-            | ResolveOutcome::NsRule(..)
-            | ResolveOutcome::Failure(
-                ResolveFailure::Permanent(_) | ResolveFailure::Busy,
-            )) => outcome,
-            ResolveOutcome::Failure(ResolveFailure::TransportExhausted) => {
-                let mut fallback_req = req.clone();
-                fallback_req.header.response = false;
-                fallback_req.header.authoritative = false;
-                fallback_req.header.truncated = false;
-                fallback_req.header.recursion_desired = true;
-                fallback_req.header.recursion_available = false;
-                fallback_req.header.authentic_data = false;
-                fallback_req.header.rcode = ResponseCode::NoError.0;
-                fallback_req.answers.clear();
-                fallback_req.authorities.clear();
-
-                fallback_req
-                    .additionals
-                    .retain(|record| record.rtype == RecordType::OPT);
-
-                self.fallback
-                    .resolve_outcome(&fallback_req)
-                    .map_answer(|response| {
-                        response.header.id = req.header.id;
-                        response.header.opcode = req.header.opcode;
-                        response.header.recursion_desired = req.header.recursion_desired;
-                        response.questions = req.questions.clone();
-                    })
-            }
-        }
+    pub(crate) async fn resolve(&self, cx: &Cx<'_, '_>, req: &Message) -> ResolveOutcome {
+        let mut asked = req.clone();
+        asked.header.response = false;
+        asked.header.authoritative = false;
+        asked.header.truncated = false;
+        asked.header.recursion_desired = true;
+        asked.header.recursion_available = false;
+        asked.header.authentic_data = false;
+        asked.header.rcode = ResponseCode::NoError.0;
+        asked.answers.clear();
+        asked.authorities.clear();
+        asked
+            .additionals
+            .retain(|record| record.rtype == RecordType::OPT);
+        let outcome = self.fallback.resolve(cx, &asked).await;
+        outcome.map_answer(|response| {
+            response.header.id = req.header.id;
+            response.header.opcode = req.header.opcode;
+            response.header.recursion_desired = req.header.recursion_desired;
+            response.questions.clone_from(&req.questions);
+        })
     }
 }
 

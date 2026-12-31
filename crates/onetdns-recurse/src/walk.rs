@@ -5,8 +5,8 @@ use onetdns_proto::{DnsClass, Message, Name, RecordType, ResponseCode};
 use crate::keys::{DsEvidence, ValidatedKeyEntry};
 use crate::nameservers::NsLookups;
 use crate::response::{
-    answer_zone_cut, extract_referral, hidden_zone_cut, is_authoritative_negative, is_closer,
-    is_dname_yxdomain, is_relevant_positive, is_terminal_response, is_within,
+    answer_zone_cut, hidden_zone_cut, is_authoritative_negative, is_closer, is_dname_yxdomain,
+    is_relevant_positive, is_terminal_response, referral_servers, referral_zone,
     strip_out_of_bailiwick_dnames,
 };
 use crate::trace::rtrace;
@@ -186,6 +186,7 @@ impl Walk {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ZoneStep {
     pub(crate) zone: Name,
     pub(crate) servers: Vec<SocketAddr>,
@@ -324,29 +325,22 @@ impl Recursor {
             return self.follow_cut(walk, pending);
         }
 
-        let (referral_zone, ns_names) = extract_referral(&resp, &walk.qname);
+        let referred = referral_zone(&resp, &walk.qname);
         rtrace!(
-            "Checked delegation: zone={:?}, ns_names={}, closer_than_current={}, contains_qname={}",
-            referral_zone.as_ref().map(|z| z.to_ascii_lower()),
-            ns_names.len(),
-            referral_zone
-                .as_ref()
-                .map(|nz| is_closer(nz, walk.zone()))
-                .unwrap_or(false),
-            referral_zone
-                .as_ref()
-                .map(|nz| is_within(&walk.qname, nz))
-                .unwrap_or(false)
+            "Checked delegation: zone={:?}, closer_than_current={}",
+            referred.map(Name::to_ascii_lower),
+            referred.is_some_and(|zone| is_closer(zone, walk.zone()))
         );
-        match referral_zone {
-            Some(nz) if is_closer(&nz, walk.zone()) && is_within(&walk.qname, &nz) => {
+        match referred {
+            Some(nz) if is_closer(nz, walk.zone()) => {
+                let ns_names = referral_servers(&resp, nz);
                 let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
                 let ds = walk
                     .collect_ds
-                    .then(|| DsEvidence::of(&resp.authorities, &nz));
+                    .then(|| DsEvidence::of(&resp.authorities, nz));
                 let pending = PendingReferral {
-                    ns_ttl: min_ns_ttl(&resp, &nz),
-                    zone: nz,
+                    ns_ttl: min_ns_ttl(&resp, nz),
+                    zone: nz.clone(),
                     ns_names,
                     addrs,
                     address_ttl,

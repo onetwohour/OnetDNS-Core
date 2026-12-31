@@ -221,6 +221,12 @@ pub fn queue_room(len: usize, capacity: usize) -> Option<usize> {
     (capacity > room.saturating_mul(2)).then_some(room)
 }
 
+pub fn shrink<T>(list: &mut Vec<T>) {
+    if let Some(room) = queue_room(list.len(), list.capacity()) {
+        list.shrink_to(room);
+    }
+}
+
 /// Doubles as `Vec` does, but not past `end`, the most it is meant to hold.
 pub fn extend_within(buf: &mut Vec<u8>, data: &[u8], end: usize) {
     let needed = buf.len() + data.len();

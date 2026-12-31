@@ -81,22 +81,13 @@ impl Batch {
         batch
     }
 
-    pub(super) fn wait(&mut self, sock: &UdpSocket) -> usize {
-        self.receive(sock, libc::MSG_WAITFORONE)
-    }
-
-    /// The socket stays blocking: its mode is shared by every handle to it.
-    pub(super) fn take(&mut self, sock: &UdpSocket) -> usize {
-        self.receive(sock, libc::MSG_DONTWAIT)
-    }
-
-    fn receive(&mut self, sock: &UdpSocket, flags: libc::c_int) -> usize {
+    pub(super) fn take(&mut self, sock: &UdpSocket) {
         for header in &mut self.incoming[..self.received] {
             header.msg_hdr.msg_namelen = Self::SOCKADDR_BYTES;
         }
         self.received = 0;
         // SAFETY: the headers point into vectors of `self`, which never grow.
-        match unsafe { recv_many(sock, &mut self.incoming, flags) } {
+        match unsafe { recv_many(sock, &mut self.incoming) } {
             Ok(received) => {
                 RECV_BATCHES.add(1);
                 RECV_DATAGRAMS.add(received as u64);
@@ -104,7 +95,6 @@ impl Batch {
             }
             Err(error) => recv_failed(&error),
         }
-        self.received
     }
 
     pub(super) fn answer(
@@ -153,7 +143,8 @@ impl Batch {
         }
     }
 
-    /// A Windows socket has no timeout; a stopping server sends it a datagram.
+    /// The socket has no timeout; a stopping server sends it a datagram.
+    #[cfg(windows)]
     pub(super) fn wait(&mut self, sock: &UdpSocket) -> usize {
         self.received.clear();
         match sock.recv_from(&mut self.packets[..SLOT]) {
@@ -165,7 +156,7 @@ impl Batch {
 
     /// The socket stays blocking: its mode is shared by every handle to it.
     #[cfg(unix)]
-    pub(super) fn take(&mut self, sock: &UdpSocket) -> usize {
+    pub(super) fn take(&mut self, sock: &UdpSocket) {
         self.received.clear();
         for slot in self.packets.chunks_exact_mut(SLOT) {
             match recv_from_now(sock, slot) {
@@ -176,7 +167,6 @@ impl Batch {
                 }
             }
         }
-        self.received.len()
     }
 
     pub(super) fn answer(

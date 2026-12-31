@@ -27,6 +27,7 @@ pub use aggressive_nsec::AggressiveNsecLayer;
 pub(crate) use authority::authority_message;
 pub use authority::AuthorityLayer;
 pub use below_nxdomain::BelowNxdomainLayer;
+pub(crate) use cache_db::Found;
 pub use cache_db::{CacheDbLayer, CacheDbScope, LONGEST_SHARED_VALUE, SHARED_KEY_PREFIX};
 pub use ddr::{DdrEndpoint, DdrLayer};
 pub use dhcp_dns::DhcpDnsLayer;
@@ -41,13 +42,11 @@ pub use local_only::{LocalOnlyLayer, LocalOnlyNames};
 pub use name_rate_limit::NameRateLimitLayer;
 pub use prefetch::PrefetchLayer;
 pub use serve_stale::ServeStaleLayer;
-pub use split::{Route, SplitResolver};
+pub use split::{Route, SplitRoutes};
 pub use stub::StubLayer;
 
 use onetdns_config::configured_name_key;
 use onetdns_proto::{DnsClass, Message, Name, Question, Record, RecordType};
-
-use crate::native::ResolveOutcome;
 
 /// The tail from any label start is the key of that ancestor.
 fn name_class_key<'a>(name: &Name, class: DnsClass, buf: &'a mut [u8; 257]) -> Option<&'a [u8]> {
@@ -107,24 +106,6 @@ fn nsec3_has_optout(records: &[Record]) -> bool {
         .iter()
         .filter_map(onetdns_dnssec::Nsec3::from_record)
         .any(|n| n.flags & 1 != 0)
-}
-
-/// Backends strip proofs from answers to requests without DO.
-fn with_dnssec_records(req: &Message) -> std::borrow::Cow<'_, Message> {
-    if req.dnssec_ok() {
-        return std::borrow::Cow::Borrowed(req);
-    }
-    let mut asked = req.clone();
-    super::dnssecfwd::set_dnssec_ok(&mut asked);
-    std::borrow::Cow::Owned(asked)
-}
-
-/// A caller that wants a bare message cannot apply a name server rule.
-pub(crate) fn outcome_to_option(outcome: ResolveOutcome) -> Option<Message> {
-    match outcome {
-        ResolveOutcome::Response(response) => Some(response),
-        ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_) => None,
-    }
 }
 
 #[cfg(test)]

@@ -1,21 +1,15 @@
-use std::sync::Arc;
+use onetdns_proto::Message;
 
-use onetdns_proto::{Message, Name};
-
-use super::{configured_name_key, outcome_to_option};
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use super::configured_name_key;
+use crate::resolver::chain::Cached;
 use onetdns_proto::suffix_map::{SuffixMap, SuffixMapError};
 
 pub struct StubLayer {
-    inner: Arc<dyn Resolver>,
-    stubs: SuffixMap<Arc<dyn Resolver>>,
+    stubs: SuffixMap<Cached>,
 }
 
 impl StubLayer {
-    pub fn new(
-        inner: Arc<dyn Resolver>,
-        stubs: Vec<(String, Arc<dyn Resolver>)>,
-    ) -> Result<Self, String> {
+    pub(crate) fn new(stubs: Vec<(String, Cached)>) -> Result<Self, String> {
         let mut names = Vec::with_capacity(stubs.len());
         let mut entries = Vec::with_capacity(stubs.len());
         for (suffix, backend) in stubs {
@@ -30,28 +24,13 @@ impl StubLayer {
             }
             SuffixMapError::TooLarge => "Too many stub zone names".to_string(),
         })?;
-        Ok(StubLayer { inner, stubs })
+        Ok(StubLayer { stubs })
     }
 
     /// The longest suffix wins.
-    fn match_stub(&self, name: &Name) -> Option<&Arc<dyn Resolver>> {
+    pub(crate) fn zone_of(&self, req: &Message) -> Option<&Cached> {
+        let name = &req.questions.first()?.name;
         self.stubs.longest(name.as_uncompressed_wire())
-    }
-}
-
-impl Resolver for StubLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let Some(q) = req.questions.first() else {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        };
-        match self.match_stub(&q.name) {
-            Some(b) => b.resolve_outcome(req),
-            None => self.inner.resolve_outcome(req),
-        }
     }
 }
 

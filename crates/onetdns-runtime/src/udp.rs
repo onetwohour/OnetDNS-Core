@@ -17,7 +17,9 @@ mod lane;
 mod server;
 
 pub use batch::recv_batch_counters;
-use batch::{send_or_record, Batch};
+use batch::send_or_record;
+#[cfg(not(unix))]
+use batch::Batch;
 pub use server::{UdpConfig, UdpServer};
 
 /// RFC 6891's suggested EDNS size.
@@ -27,29 +29,20 @@ const FULL_UDP_BATCH: usize = 32;
 
 const SHARED_UDP_BATCH: usize = 16;
 
-/// One worker that grabs a big batch starves the others on its socket.
-fn batch_size_for(workers: usize, cpus: usize) -> usize {
-    if workers > cpus.max(1) {
+/// One reader that grabs a big batch starves the others on its socket.
+fn batch_size_for(readers: usize, cpus: usize) -> usize {
+    if readers > cpus.max(1) {
         SHARED_UDP_BATCH
     } else {
         FULL_UDP_BATCH
     }
 }
 
-fn worker_batch_size(workers: usize) -> usize {
+fn batch_size(readers: usize) -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
-    batch_size_for(workers, cpus)
-}
-
-enum Role {
-    Read,
-    #[cfg(unix)]
-    Drive(lane::Post),
-    /// A second lane on the socket would only wake for every datagram.
-    #[cfg(unix)]
-    Spare,
+    batch_size_for(readers, cpus)
 }
 
 #[derive(Default)]
@@ -58,62 +51,16 @@ struct Shared {
     drain_until: OnceLock<Instant>,
 }
 
-/// Each reader has a queue of its own, so readers share no lock.
-fn roles<H: Handler>(
-    socks: Vec<UdpSocket>,
-    sockets: usize,
-    reactor: bool,
-    handler: &Arc<H>,
-    shared: &Arc<Shared>,
-) -> io::Result<(Vec<Role>, Vec<Arc<Fallbacks>>)> {
-    let reactor = cfg!(unix) && reactor;
-    let readers = if reactor { sockets } else { socks.len() };
-    let share = readers.div_ceil(sockets);
-    #[cfg(unix)]
-    let role = |(i, sock)| match (reactor, i < sockets) {
-        (false, _) => Ok(Role::Read),
-        (true, true) => lane::Post::new(sock).map(Role::Drive),
-        (true, false) => Ok(Role::Spare),
-    };
-    #[cfg(not(unix))]
-    let role = |(_, _): (usize, &UdpSocket)| io::Result::Ok(Role::Read);
-    let roles = socks.iter().enumerate().map(role);
-    let roles = roles.collect::<io::Result<_>>()?;
-    let queues = socks
-        .into_iter()
-        .take(readers)
-        .map(|sock| fallbacks(sock, share, handler.clone(), shared.clone()))
-        .collect::<io::Result<_>>()?;
-    Ok((roles, queues))
+/// A lane drives its socket alone: a second would only wake for every datagram.
+#[cfg(unix)]
+fn readers(sockets: usize, _workers: usize) -> usize {
+    sockets
 }
 
-fn worker<H: Handler>(
-    handler: Arc<H>,
-    shutdown: Arc<AtomicBool>,
-    batch_size: usize,
-    role: Role,
-    fallbacks: Arc<Fallbacks>,
-) {
-    let reader = Reader {
-        handler: handler.as_ref(),
-        shutdown: &shutdown,
-        fallbacks: &fallbacks,
-        batch_size,
-    };
-    match role {
-        Role::Read => while reader.read(|| false) {},
-        #[cfg(unix)]
-        Role::Drive(post) => lane::worker(&reader, post),
-        #[cfg(unix)]
-        Role::Spare => {
-            while reader.read(|| handler.reactor_active()) {
-                let mut writer = fallbacks.work().local();
-                fallbacks.serve(&mut writer, || {
-                    !shutdown.load(Ordering::Relaxed) && handler.reactor_active()
-                });
-            }
-        }
-    }
+/// Every socket gets a reader, or its datagrams would wait forever.
+#[cfg(not(unix))]
+fn readers(sockets: usize, workers: usize) -> usize {
+    crate::sys::worker_count(workers).max(sockets)
 }
 
 struct Reader<'a, H> {
@@ -123,12 +70,13 @@ struct Reader<'a, H> {
     batch_size: usize,
 }
 
+#[cfg(not(unix))]
 impl<H: Handler> Reader<'_, H> {
-    fn read(&self, leave: impl Fn() -> bool) -> bool {
+    fn read(&self) -> bool {
         let spares = self.fallbacks.work();
         let open = spares.read_with(self.shutdown, |sock| {
             let mut batch = Batch::new(self.batch_size);
-            while !self.shutdown.load(Ordering::Relaxed) && !leave() && !spares.owes() {
+            while !self.shutdown.load(Ordering::Relaxed) && !spares.owes() {
                 if batch.wait(sock) == 0 {
                     continue;
                 }
@@ -149,7 +97,7 @@ impl<H: Handler> Reader<'_, H> {
 fn serve_owed(fallbacks: &Fallbacks) {
     if fallbacks.work().owed.swap(false, Ordering::Relaxed) {
         let mut writer = fallbacks.work().local();
-        fallbacks.serve(&mut writer, || false);
+        fallbacks.serve(&mut writer);
     }
 }
 
@@ -258,7 +206,7 @@ impl Work for Spares {
     }
 }
 
-/// What the kernel would have spent had they stayed unread.
+/// One for each reader, or all of them would share its lock.
 fn fallbacks(
     sock: UdpSocket,
     share: usize,
@@ -274,7 +222,13 @@ fn fallbacks(
     Ok(Pool::new("onetdns-udp-spare", spares, capacity))
 }
 
-fn hold(fallbacks: &Arc<Fallbacks>, bytes: usize, make: impl FnOnce() -> Held) {
+fn hold(fallbacks: &Arc<Fallbacks>, packet: &[u8], src: SocketAddr, received: Instant) {
+    let bytes = Held::bytes(packet.len());
+    let make = || Held {
+        packet: packet.into(),
+        src,
+        received,
+    };
     let held = match fallbacks.submit_with(bytes, make) {
         Err(Refused::Unserved(make)) => fallbacks
             .hold_with(bytes, make)
@@ -286,6 +240,7 @@ fn hold(fallbacks: &Arc<Fallbacks>, bytes: usize, make: impl FnOnce() -> Held) {
     }
 }
 
+#[cfg(not(unix))]
 fn answer_or_hold<H: Handler>(
     handler: &H,
     packet: &[u8],
@@ -300,11 +255,7 @@ fn answer_or_hold<H: Handler>(
             crate::WireDisposition::Drop => return false,
             crate::WireDisposition::Fallback => {}
         }
-        hold(fallbacks, Held::bytes(packet.len()), || Held {
-            packet: packet.into(),
-            src,
-            received: now.instant,
-        });
+        hold(fallbacks, packet, src, now.instant);
         false
     })
 }

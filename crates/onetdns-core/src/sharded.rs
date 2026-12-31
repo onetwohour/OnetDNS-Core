@@ -1,11 +1,12 @@
 //! SipHash: a multiply-xor mix has collisions that hold under every key.
 
+use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::bounded_map::IdentityHasher;
+use crate::bounded_map::Prehashed;
 use crate::{BoundedMap, MutexExt};
 
 /// Past this, more shards only spread the same work over more cache lines.
@@ -14,13 +15,41 @@ const MAX_SHARDS: usize = 256;
 /// Fewer would make a shard evict by accident of placement rather than by use.
 const MIN_PER_SHARD: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Hashed<K> {
     hash: u64,
     key: K,
 }
 
 impl<K> Hashed<K> {
+    pub fn by(hasher: &RandomState, key: K) -> Self
+    where
+        K: Hash,
+    {
+        Self {
+            hash: hasher.hash_one(&key),
+            key,
+        }
+    }
+
+    /// `to` keeps what the key hashes to.
+    pub fn map<T>(self, to: impl FnOnce(K) -> T) -> Hashed<T> {
+        Hashed {
+            hash: self.hash,
+            key: to(self.key),
+        }
+    }
+
+    pub fn borrowed<Q: ?Sized>(&self) -> Hashed<&Q>
+    where
+        K: Borrow<Q>,
+    {
+        Hashed {
+            hash: self.hash,
+            key: self.key.borrow(),
+        }
+    }
+
     pub fn key(&self) -> &K {
         &self.key
     }
@@ -45,7 +74,7 @@ impl<K> Hash for Hashed<K> {
 }
 
 /// The shard index takes bits the map's slot and control byte do not.
-pub type HashedMap<K, V> = HashMap<Hashed<K>, V, BuildHasherDefault<IdentityHasher>>;
+pub type HashedMap<K, V> = HashMap<Hashed<K>, V, Prehashed>;
 
 pub struct Sharded<T> {
     shards: Box<[Mutex<T>]>,
@@ -104,10 +133,7 @@ impl<T> Sharded<T> {
     }
 
     pub fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
-        Hashed {
-            hash: self.hash(&key),
-            key,
-        }
+        Hashed::by(&self.hasher, key)
     }
 
     pub fn lock_for<K>(&self, key: &Hashed<K>) -> MutexGuard<'_, T> {

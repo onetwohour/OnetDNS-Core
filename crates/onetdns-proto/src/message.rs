@@ -312,7 +312,7 @@ impl Message {
             if !opt.name.is_root() {
                 return Err(ProtoError::Message("OPT owner must be root".into()));
             }
-            Edns::try_from_record(opt)?;
+            Edns::validate_record(opt)?;
         }
         let needs_synthetic_opt = self.header.rcode > 0x0f && opt_count == 0;
         let ar_len = self

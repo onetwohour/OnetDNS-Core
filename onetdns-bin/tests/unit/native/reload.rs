@@ -1,4 +1,9 @@
 use super::*;
+use crate::cache::wire::WireEntryFactory;
+use crate::cache::CacheLayer;
+use crate::resolver::chain::Backend;
+use crate::resolver::testing::over;
+use crate::testing::upstream_answering;
 
 #[test]
 fn gated_swap_tracks_emptiness() {
@@ -185,8 +190,11 @@ fn one_query_decides_access_once() {
     }
 
     let acl = Arc::new(CountingAcl(AtomicUsize::new(0)));
-    let layer = crate::cache::CacheLayer::new(Arc::new(ShapedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let server = NativeServer::new(
+    let layer = over(
+        Arc::new(ShapedAnswer),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
@@ -205,157 +213,82 @@ fn one_query_decides_access_once() {
 }
 
 #[test]
-fn lane_runtime_replacement_is_generation_atomic() {
-    let old_layer =
-        crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 16, 1, 0, 86_400, 0, 86_400);
-    let old_cache = old_layer.handle();
-    let new_layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 32, 1, 0, 300, 0, 300);
-    let new_cache = new_layer.handle();
-    let server = NativeServer::new(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        Arc::new(old_layer),
-        60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        old_cache.clone(),
-    )));
-
-    let old_snapshot = server
-        .features
-        .load()
-        .lane_runtime
-        .clone()
-        .expect("시작 세대");
-    assert!(old_snapshot.cache.ptr_eq(&old_cache));
-
+fn a_new_chain_comes_with_its_own_cache() {
+    let chain = || {
+        over(
+            Arc::new(FixedAnswer),
+            CacheLayer::new(16, 1, 0, 300, 0, 300),
+        )
+    };
+    let server = server_over("", chain());
+    let started = server.features.load();
     update_features(&server, |features| {
-        features.adopt_chain(
-            crate::cache::wire::WireEntryFactory::new(0, 300),
-            new_cache.clone(),
-            None,
-        );
-        features.ddr_enabled = true;
+        features.adopt_chain(chain().into(), WireEntryFactory::new(0, 300));
     });
-    let new_snapshot = server
-        .features
-        .load()
-        .lane_runtime
-        .clone()
-        .expect("교체 세대");
-    assert!(!Arc::ptr_eq(&old_snapshot, &new_snapshot));
-    assert!(old_snapshot.cache.ptr_eq(&old_cache));
-    assert!(new_snapshot.cache.ptr_eq(&new_cache));
-    assert!(!new_snapshot.cache.ptr_eq(&old_cache));
-    assert!(server.features.load().ddr_enabled);
+    let adopted = server.features.load();
+    assert!(!Arc::ptr_eq(&started.chain, &adopted.chain));
+    let (_, wire) = adopted.wire.as_ref().unwrap();
+    assert!(wire.ptr_eq(adopted.chain.cache().unwrap()));
+    assert!(!wire.ptr_eq(started.chain.cache().unwrap()));
 }
 
 #[test]
-fn lane_runtime_replacement_applies_the_new_ttl_policy() {
+fn a_new_chain_applies_the_new_ttl_policy() {
     use onetdns_runtime::WireDisposition;
 
-    let old_layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 16, 1, 0, 7, 0, 7);
-    let old_cache = old_layer.handle();
-    let slot = Arc::new(ResolverSlot::new(Arc::new(old_layer)));
-    let server = NativeServer::new(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        slot.clone(),
-        60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 7),
-        old_cache,
-    )));
-    let packet = Message::query(1, ApName::from_str("ttl-swap.example").unwrap(), ApRt::A)
-        .try_encode()
-        .unwrap();
+    let server = server_over("", Chain::default());
+    let request = Message::query(1, ApName::from_str("ttl-swap.example").unwrap(), ApRt::A);
+    let packet = request.try_encode().unwrap();
     let mut output = onetdns_proto::Writer::with_limit(1232);
-    assert_eq!(
-        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        WireDisposition::Respond
-    );
-    assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 7);
-
-    let new_layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 16, 1, 0, 31, 0, 31);
-    let new_cache = new_layer.handle();
-    slot.replace(Arc::new(new_layer));
-    update_features(&server, |features| {
-        features.wire_epoch += 1;
-        features.adopt_chain(
-            crate::cache::wire::WireEntryFactory::new(0, 31),
-            new_cache,
-            None,
-        );
-    });
-
-    output.clear();
-    assert_eq!(
-        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        WireDisposition::Respond
-    );
-    assert_eq!(
-        Message::parse(&output.buf).unwrap().answers[0].ttl,
-        31,
-        "이전 wire factory나 이전 응답 캐시가 남으면 7이 나옵니다"
-    );
+    for longest in [7, 31] {
+        let layer = CacheLayer::new(16, 1, 0, longest, 0, longest);
+        let chain = over(Arc::new(FixedAnswer), layer).into();
+        update_features(&server, |features| {
+            features.wire_epoch += 1;
+            features.adopt_chain(chain, WireEntryFactory::new(0, longest));
+        });
+        for _ in 0..2 {
+            output.clear();
+            assert_eq!(
+                server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+                WireDisposition::Respond
+            );
+            let answer = Message::parse(&output.buf).unwrap();
+            assert_eq!(answer.answers[0].ttl, longest);
+        }
+    }
 }
 
 #[test]
-fn resolver_slot_replaces_new_requests_without_invalidating_old_handles() {
-    let slot = ResolverSlot::new(Arc::new(FixedRcode(ResponseCode::ServFail.0)));
-    let previous = slot.load();
-    slot.replace(Arc::new(FixedRcode(ResponseCode::NoError.0)));
-
+fn a_replaced_forwarder_answers_what_it_was_asked() {
+    let answering = |last| upstream_answering(Ipv4Addr::new(192, 0, 2, last));
+    let slot = ForwardSlot::new(forwarding_to(answering(1)));
+    let server = server_over("", Backend::Forward(slot.clone()));
+    let poller = onetdns_core::poll::Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    lane.submit(&q("old.example"));
+    let next = Forwarder::new(vec![answering(2)], Duration::from_secs(2));
+    slot.replace(Arc::new(next));
+    lane.submit(&q("new.example"));
+    lane.finish();
+    let mut answered: Vec<_> = lane
+        .out
+        .sent
+        .iter()
+        .map(|answer| {
+            (
+                answer.questions[0].name.to_ascii_lower(),
+                &answer.answers[0].rdata,
+            )
+        })
+        .collect();
+    answered.sort_by(|a, b| a.0.cmp(&b.0));
+    let address = |last| onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, last));
     assert_eq!(
-        previous.resolve(&q("old.example")).unwrap().header.rcode,
-        ResponseCode::ServFail.0
+        answered,
+        [
+            ("new.example".to_string(), &address(2)),
+            ("old.example".to_string(), &address(1))
+        ]
     );
-    assert_eq!(
-        slot.resolve(&q("new.example")).unwrap().header.rcode,
-        ResponseCode::NoError.0
-    );
-}
-
-#[test]
-fn lane_runtime_stays_while_its_resolver_stays() {
-    let forwarder = || {
-        Arc::new(Forwarder::new(
-            vec![SocketAddr::from(([127, 0, 0, 1], 5399))],
-            Duration::from_secs(1),
-        ))
-    };
-    let first = forwarder();
-    let layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 16, 1, 0, 300, 0, 300);
-    let runtime = Arc::new(LaneRuntime {
-        factory: None,
-        cache: layer.handle(),
-        resolver: Some(NativeBackend::Forward(first.clone())),
-    });
-
-    let kept = runtime.resolved_by(Some(NativeBackend::Forward(first)));
-    assert!(
-        Arc::ptr_eq(&kept, &runtime),
-        "같은 포워더인데 런타임을 바꿨다"
-    );
-
-    let second = forwarder();
-    let swapped = runtime.resolved_by(Some(NativeBackend::Forward(second.clone())));
-    assert!(!Arc::ptr_eq(&swapped, &runtime));
-    assert!(
-        swapped.cache.ptr_eq(&runtime.cache),
-        "캐시 세대는 그대로여야 한다"
-    );
-    assert!(matches!(
-        &swapped.resolver,
-        Some(NativeBackend::Forward(now)) if Arc::ptr_eq(now, &second)
-    ));
-    assert!(runtime.resolved_by(None).resolver.is_none());
 }

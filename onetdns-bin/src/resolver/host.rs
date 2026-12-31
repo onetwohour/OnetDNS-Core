@@ -3,9 +3,10 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_config::{BackendKind, Config, SplitTarget};
+use onetdns_config::{BackendKind, Config};
 use onetdns_core::MutexExt;
 
+use super::chain::{Backend, Cached, Recursive};
 use super::recursion::{new_recursor, recursor_roots};
 use super::upstream;
 use crate::native;
@@ -16,7 +17,7 @@ pub(crate) fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolve
         BackendKind::Recurse => "The built-in recursive resolver",
         BackendKind::Split => "Split resolution",
     };
-    let backend = configured_backend(cfg);
+    let backend = configured_backend(cfg).map(|backend| Arc::new(backend.into()));
     cached_host_resolver(cfg.max_ttl, move |host, timeout| {
         let backend = backend
             .as_ref()
@@ -28,7 +29,7 @@ pub(crate) fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolve
 /// Asking the upstream under check would connect to it again.
 pub(crate) fn revocation_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let servers = revocation_dns_servers(cfg);
-    let recursion = recursive_backend(cfg);
+    let recursion = Arc::new(Backend::Recurse(recursive_backend(cfg)).into());
     cached_host_resolver(cfg.max_ttl, move |host, timeout| {
         if servers.is_empty() {
             return resolve_host_addresses(
@@ -74,33 +75,27 @@ fn revocation_dns_servers(cfg: &Config) -> Vec<IpAddr> {
     addresses
 }
 
-fn configured_backend(cfg: &Config) -> Result<Arc<dyn native::Resolver>, String> {
+fn configured_backend(cfg: &Config) -> Result<Backend, String> {
     let forward = || {
-        super::upstream::build_forward_backend(cfg, None).map(|(forwarder, _stats)| {
-            Arc::new(native::NativeBackend::Forward(forwarder)) as Arc<dyn native::Resolver>
-        })
+        let (forwarder, _stats) = super::upstream::build_forward_backend(cfg, None)?;
+        Ok::<_, String>(native::ForwardSlot::new(forwarder))
     };
-    let backend: Arc<dyn native::Resolver> = match cfg.backend {
-        BackendKind::Forward => forward()?,
-        BackendKind::Recurse => recursive_backend(cfg),
-        BackendKind::Split => {
-            let default = match cfg.split_default {
-                SplitTarget::Forward => super::layers::Route::Forward,
-                SplitTarget::Recurse => super::layers::Route::Recurse,
-            };
-            Arc::new(super::layers::SplitResolver::new(
-                forward()?,
-                recursive_backend(cfg),
-                default,
+    Ok(match cfg.backend {
+        BackendKind::Forward => Backend::Forward(forward()?),
+        BackendKind::Recurse => Backend::Recurse(recursive_backend(cfg)),
+        BackendKind::Split => Backend::Split {
+            routes: super::layers::SplitRoutes::new(
+                cfg.split_default.into(),
                 &cfg.split_recurse,
                 &cfg.split_forward,
-            )?)
-        }
-    };
-    Ok(backend)
+            )?,
+            forward: forward()?,
+            recurse: recursive_backend(cfg),
+        },
+    })
 }
 
-fn recursive_backend(cfg: &Config) -> Arc<dyn native::Resolver> {
+fn recursive_backend(cfg: &Config) -> Recursive {
     let timeout = Duration::from_secs(cfg.query_timeout_secs);
     let recursion = native::Recursion {
         recursor: new_recursor(recursor_roots(cfg), timeout)
@@ -109,14 +104,14 @@ fn recursive_backend(cfg: &Config) -> Arc<dyn native::Resolver> {
         block_ttl: Arc::default(),
         local_ttl: Arc::default(),
     };
-    Arc::new(native::NativeBackend::Recurse(Arc::new(recursion)))
+    Arc::new(recursion).into()
 }
 
 /// RFC 8305's Resolution Delay.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
 fn resolve_host_addresses(
-    resolver: &Arc<dyn native::Resolver>,
+    resolver: &Arc<Cached>,
     host: &str,
     source: &str,
     timeout: Duration,
@@ -137,7 +132,7 @@ fn resolve_host_addresses(
         std::thread::Builder::new()
             .name("host-lookup".into())
             .spawn(move || {
-                let _ = sender.send(resolver.resolve(&query));
+                let _ = sender.send(resolver.resolve_here(&query).into_response());
             })
             .map_err(|error| format!("Cannot look up {host}: {error}"))?;
     }

@@ -107,11 +107,16 @@ const INFRA_FAIL_PENALTY_MS: u64 = 100_000;
 const INFRA_PROTOCOL_PENALTY_MS: u64 = 10_000;
 
 impl Recursor {
-    pub(crate) fn rank(&self, ip: IpAddr, zone: &Name, now: Instant) -> Option<(u8, u64)> {
+    pub(crate) fn rank(
+        &self,
+        ip: IpAddr,
+        zone: &Name,
+        srtt: Option<u32>,
+        now: Instant,
+    ) -> Option<(u8, u64)> {
         if !self.server_eligible(ip) {
             return None;
         }
-        let srtt = self.srtt(ip);
         let mut key = [0; INFRA_KEY_MAX];
         let key = InfraKey::write(ip, zone, &mut key);
         let hash = self.infra.hash(key);
@@ -158,7 +163,8 @@ impl Recursor {
     pub(crate) fn infra_answered(&self, ip: IpAddr, zone: &Name) {
         let mut key = [0; INFRA_KEY_MAX];
         let key = InfraKey::write(ip, zone, &mut key);
-        self.infra.lock(key).pop(key);
+        let hash = self.infra.hash(key);
+        self.infra.lock_hashed(hash).pop_hashed(hash, key);
     }
 
     pub(crate) fn infra_protocol_error(&self, ip: IpAddr, zone: &Name) {

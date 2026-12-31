@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{DnsClass, Message, Name, RData, Record, RecordType};
 
 /// PowerDNS and systemd-resolved follow this many and others fewer, so no name in use needs more.
@@ -27,6 +29,10 @@ pub fn next_alias<'a>(
     class: DnsClass,
     answers: &'a [Record],
 ) -> Result<Option<Alias<'a>>, AliasConflict> {
+    let is_alias = |record: &Record| matches!(record.rdata, RData::Cname(_) | RData::Dname(_));
+    if !answers.iter().any(is_alias) {
+        return Ok(None);
+    }
     let cname = cname_at(name, class, answers)?;
     let Some((record, suffix)) = dname_above(name, class, answers)? else {
         return Ok(cname.map(Alias::Cname));
@@ -45,12 +51,12 @@ pub fn answers_question(request: &Message, answers: &[Record]) -> bool {
 }
 
 pub fn chain_end(request: &Message, answers: &[Record]) -> Option<Name> {
-    walk(request, answers).map(|(end, _)| end)
+    walk(request, answers).map(|(end, _)| end.into_owned())
 }
 
-fn walk(request: &Message, answers: &[Record]) -> Option<(Name, bool)> {
+fn walk<'a>(request: &'a Message, answers: &'a [Record]) -> Option<(Cow<'a, Name>, bool)> {
     let question = request.questions.first()?;
-    let mut current = question.name.clone();
+    let mut current = Cow::Borrowed(&question.name);
     for _ in 0..=MAX_ALIASES {
         let alias = next_alias(&current, question.qclass, answers).ok()?;
         let answered = answers.iter().any(|record| {
@@ -59,7 +65,8 @@ fn walk(request: &Message, answers: &[Record]) -> Option<(Name, bool)> {
                 && (question.qtype == RecordType::ANY || record.rtype == question.qtype)
         });
         match alias {
-            Some(alias) if !answered => current = alias.target().clone(),
+            Some(Alias::Cname(target)) if !answered => current = Cow::Borrowed(target),
+            Some(Alias::Dname { target, .. }) if !answered => current = Cow::Owned(target),
             _ => return Some((current, answered)),
         }
     }

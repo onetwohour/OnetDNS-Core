@@ -360,19 +360,12 @@ impl<W: Work> Pool<W> {
             .map_err(|refused| refused.map(|job| job()))
     }
 
-    /// Asks `stay` only when it wakes without a job, so whoever changes it calls `wake`.
-    pub fn serve(&self, local: &mut W::Local, stay: impl Fn() -> bool) {
+    pub fn serve(&self, local: &mut W::Local) {
         let mut state = self.lock();
         state.threads += 1;
         state.idle += 1;
         drop(state);
-        self.serve_jobs(local, None, stay);
-    }
-
-    pub fn wake(&self) {
-        // Under the lock, so a lent thread between asking and waiting does not miss it.
-        drop(self.lock());
-        self.ready.notify_all();
+        self.serve_jobs(local, Some(Duration::ZERO));
     }
 
     /// Returns how many ended outside a request boundary.
@@ -428,7 +421,7 @@ impl<W: Work> Pool<W> {
             .stack_size(STACK_BYTES)
             .spawn(move || {
                 let mut local = pool.work.local();
-                pool.serve_jobs(&mut local, rest, || true);
+                pool.serve_jobs(&mut local, rest);
                 drop(extra);
             });
         match spawned {
@@ -457,7 +450,7 @@ impl<W: Work> Pool<W> {
         }
     }
 
-    fn serve_jobs(&self, local: &mut W::Local, rest: Option<Duration>, stay: impl Fn() -> bool) {
+    fn serve_jobs(&self, local: &mut W::Local, rest: Option<Duration>) {
         let mut state = self.lock();
         loop {
             let leave_at = rest.map(|rest| Instant::now() + rest);
@@ -465,7 +458,7 @@ impl<W: Work> Pool<W> {
                 if let Some(job) = state.jobs.pop() {
                     break Some(job);
                 }
-                if state.closed || !stay() {
+                if state.closed {
                     break None;
                 }
                 state = match leave_at {

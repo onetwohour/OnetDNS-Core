@@ -2,6 +2,10 @@ use super::*;
 use onetdns_proto::{Name, Record};
 
 impl FlightKey {
+    pub(crate) fn from_request(request: &Message) -> Option<Self> {
+        NormalizedRequestKey::from_request(request).map(NormalizedRequestKey::into_owned)
+    }
+
     pub(crate) fn from_normalized_bytes(normalized_wire: Box<[u8]>) -> Self {
         Self { normalized_wire }
     }

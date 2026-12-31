@@ -24,7 +24,7 @@ fn endpoints(last: u8) -> Endpoints {
 fn a_probe_without_a_place_leaves_the_server_free_to_probe() {
     static PLACES: Places = Places::new();
     let request = query("probe.test");
-    let claim = |limit| Probe::claim_in(&PLACES, limit, endpoints(9), &request);
+    let claim = |limit| Probe::claim_in(&PLACES, limit, endpoints(9), || request.clone());
     let server = endpoints(9);
     let doq = server.keys[0];
 
@@ -49,7 +49,7 @@ fn a_silent_server_holds_up_no_other_probe() {
     let answering = dot_upstream(ANSWER, Script::Each);
     let probed = |dot: SocketAddr| {
         let encryption = OpportunisticEncryption::with_ports(dot.port(), free_addr().port());
-        encryption.probe_unanswered(dot.ip(), &query("probe.test"));
+        encryption.probe_unanswered(dot.ip(), || query("probe.test"));
         let server = encryption.endpoints(dot.ip(), false);
         move || state(&server, server.keys[1])
     };
@@ -76,11 +76,11 @@ fn a_probe_that_panics_is_dropped_alone() {
     let dot = silent.local_addr().unwrap();
     let encryption = OpportunisticEncryption::with_ports(dot.port(), free_addr().port());
     let server = encryption.endpoints(dot.ip(), false);
-    let probe = Probe::claim_in(&PLACES, 2, server, &request).unwrap();
+    let probe = Probe::claim_in(&PLACES, 2, server, || request.clone()).unwrap();
     let first = prober.slot();
     prober.go_on(first, || probe.ask());
 
-    let probe = Probe::claim_in(&PLACES, 2, endpoints(10), &request).unwrap();
+    let probe = Probe::claim_in(&PLACES, 2, endpoints(10), || request.clone()).unwrap();
     let second = prober.slot();
     prober.go_on(second, move || {
         let _probe = probe;
@@ -99,7 +99,7 @@ fn the_thread_ends_with_its_last_probe_and_starts_again_for_the_next() {
         let answering = dot_upstream(ANSWER, Script::Each);
         let dot = answering.addr;
         let encryption = OpportunisticEncryption::with_ports(dot.port(), free_addr().port());
-        encryption.probe_unanswered(dot.ip(), &query("probe.test"));
+        encryption.probe_unanswered(dot.ip(), || query("probe.test"));
         assert!(wait_until(PROBE_TIMEOUT, || encryption
             .route(dot.ip())
             .is_some()));

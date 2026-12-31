@@ -37,7 +37,7 @@ pub struct Totals {
 pub(super) struct Tally {
     pub(super) transport: Transport,
     pub(super) action: Action,
-    pub(super) latency_us: Option<u64>,
+    pub(super) latency_us: u64,
     pub(super) cache: (u64, u64),
 }
 
@@ -114,10 +114,8 @@ impl Totals {
         for counter in [&mut self.total, by_action, by_transport] {
             *counter = counter.saturating_add(1);
         }
-        if let Some(micros) = tally.latency_us {
-            self.latency_sum_us = self.latency_sum_us.saturating_add(micros);
-            self.latency_count = self.latency_count.saturating_add(1);
-        }
+        self.latency_sum_us = self.latency_sum_us.saturating_add(tally.latency_us);
+        self.latency_count = self.latency_count.saturating_add(1);
         let (lookups, hits) = tally.cache;
         self.cache_lookups = self.cache_lookups.saturating_add(lookups);
         self.cache_hits = self.cache_hits.saturating_add(hits);

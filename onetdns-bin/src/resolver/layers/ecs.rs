@@ -1,19 +1,14 @@
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use onetdns_proto::{Edns, Message, RecordType};
 
-use super::outcome_to_option;
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
-
 /// Answers then depend on the subnet, so this closes the UDP fast path.
 pub struct EcsLayer {
-    inner: Arc<dyn Resolver>,
     option: Option<(u16, Vec<u8>)>,
 }
 
 impl EcsLayer {
-    pub fn new(inner: Arc<dyn Resolver>, custom_ip: IpAddr) -> Self {
+    pub fn new(custom_ip: IpAddr) -> Self {
         let (family, addr, prefix): (u16, Vec<u8>, u8) = match custom_ip {
             IpAddr::V4(v4) => (1, v4.octets().to_vec(), 24),
             IpAddr::V6(v6) => (2, v6.octets().to_vec(), 56),
@@ -25,16 +20,12 @@ impl EcsLayer {
         data.push(0);
         data.extend_from_slice(&addr[..nbytes.min(addr.len())]);
         EcsLayer {
-            inner,
             option: Some((8, data)),
         }
     }
 
-    pub fn strip(inner: Arc<dyn Resolver>) -> Self {
-        EcsLayer {
-            inner,
-            option: None,
-        }
+    pub fn strip() -> Self {
+        EcsLayer { option: None }
     }
 }
 
@@ -48,7 +39,7 @@ fn ecs_encode_failed(error: &impl std::fmt::Display) {
 }
 
 impl EcsLayer {
-    fn with_subnet(&self, req: &Message) -> Option<Message> {
+    pub(crate) fn with_subnet(&self, req: &Message) -> Option<Message> {
         let mut r = req.clone();
         let opt_index = r
             .additionals
@@ -73,26 +64,6 @@ impl EcsLayer {
             None => r.additionals.push(record),
         }
         Some(r)
-    }
-}
-
-impl Resolver for EcsLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        match self.with_subnet(req) {
-            Some(r) => self.inner.resolve_outcome(&r),
-            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
-        }
-    }
-
-    fn refresh(&self, req: &Message) -> ResolveOutcome {
-        match self.with_subnet(req) {
-            Some(r) => self.inner.refresh(&r),
-            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
-        }
     }
 }
 

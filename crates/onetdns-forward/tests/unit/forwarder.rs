@@ -6,7 +6,6 @@ use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Name, RData, Record, ResponseCode};
 
 use crate::deadline::INITIAL_RTO;
-use crate::source::{clear_response_source, take_response_source, ResponseSource};
 use crate::stats::Waited;
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream, wait_until};
 
@@ -327,7 +326,6 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
         vec!["192.0.2.1:53".parse().unwrap()],
         Duration::from_secs(2),
     );
-    let request = query("busy.example.com");
     let mut walk = Walk::start(&forwarder);
     let settled = walk.settle(
         &forwarder,
@@ -335,7 +333,6 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
         Duration::ZERO,
         Waited::Alone,
         Err(ForwardError::Busy),
-        &request,
     );
     assert!(settled.is_none());
     let stat = &forwarder.stats[0];
@@ -356,7 +353,6 @@ fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
         ],
         Duration::from_secs(2),
     );
-    let request = query("busy.example.com");
     for (first, second) in [
         (ForwardError::Busy, ForwardError::Timeout),
         (ForwardError::Timeout, ForwardError::Busy),
@@ -364,14 +360,7 @@ fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
         let mut walk = Walk::start(&forwarder);
         for (upstream, error) in [first, second].into_iter().enumerate() {
             let result = Err(error);
-            walk.settle(
-                &forwarder,
-                upstream,
-                Duration::ZERO,
-                Waited::Alone,
-                result,
-                &request,
-            );
+            walk.settle(&forwarder, upstream, Duration::ZERO, Waited::Alone, result);
         }
         assert!(
             matches!(walk.finish(), Err(ForwardError::Busy)),
@@ -465,7 +454,7 @@ fn mock_udp_slow(ip: Ipv4Addr, delay: Duration) -> SocketAddr {
 }
 
 #[test]
-fn every_strategy_notes_the_upstream_that_answered() {
+fn every_strategy_names_the_upstream_that_answered() {
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(4, 4, 4, 4));
     for strategy in [
@@ -476,19 +465,13 @@ fn every_strategy_notes_the_upstream_that_answered() {
     ] {
         let fwd =
             Forwarder::new(vec![failing, healthy], Duration::from_secs(2)).with_strategy(strategy);
-        clear_response_source();
-        fwd.resolve(&query("source.example.com")).unwrap();
-        match take_response_source() {
-            Some(ResponseSource::Label(label)) => {
-                assert_eq!(&*label, healthy.to_string(), "{strategy:?}")
-            }
-            _ => panic!("{strategy:?}: 응답한 업스트림이 기록되지 않았다"),
-        }
+        let (_, upstream) = fwd.resolve_from(&query("source.example.com")).unwrap();
+        assert_eq!(fwd.label(upstream), healthy.to_string(), "{strategy:?}");
     }
 }
 
 #[test]
-fn every_strategy_notes_the_upstream_of_the_best_answer() {
+fn every_strategy_names_the_upstream_of_the_best_answer() {
     let empty = || mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let upstreams = vec![empty(), failing, empty()];
@@ -499,19 +482,13 @@ fn every_strategy_notes_the_upstream_of_the_best_answer() {
         Strategy::Parallel,
     ] {
         let fwd = Forwarder::new(upstreams.clone(), Duration::from_secs(2)).with_strategy(strategy);
-        clear_response_source();
-        let answer = fwd.resolve(&query("best.example.com")).unwrap();
+        let (answer, upstream) = fwd.resolve_from(&query("best.example.com")).unwrap();
         assert_eq!(
             answer.header.rcode,
             ResponseCode::ServFail.0,
             "{strategy:?}"
         );
-        match take_response_source() {
-            Some(ResponseSource::Label(label)) => {
-                assert_eq!(&*label, failing.to_string(), "{strategy:?}")
-            }
-            _ => panic!("{strategy:?}: 가장 나은 답을 준 업스트림이 기록되지 않았다"),
-        }
+        assert_eq!(fwd.label(upstream), failing.to_string(), "{strategy:?}");
     }
 }
 

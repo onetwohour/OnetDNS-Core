@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use onetdns_core::{SecretString, Snapshot, SnapshotCell};
@@ -11,9 +11,9 @@ use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{Message, RecordType, ResponseCode};
 use sha2::Sha256;
 
-use super::{cap_message_ttls, outcome_to_option};
+use super::cap_message_ttls;
 use crate::cache::redis::RedisClient;
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use crate::native::{AnsweredBy, Cx, ResolveOutcome};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -52,7 +52,7 @@ pub struct CacheDbScope {
     pub anchors: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
 }
 
-struct Namespace {
+pub(crate) struct Namespace {
     anchors: Vec<Arc<Vec<Ds>>>,
     prefix: Vec<u8>,
 }
@@ -118,7 +118,6 @@ fn derive_namespace(
 }
 
 pub struct CacheDbLayer {
-    inner: Arc<dyn Resolver>,
     redis: Arc<RedisClient>,
     /// 0 leaves it to the records' TTL.
     expire_secs: u64,
@@ -133,7 +132,6 @@ pub struct CacheDbLayer {
 
 impl CacheDbLayer {
     pub fn new(
-        inner: Arc<dyn Resolver>,
         redis: Arc<RedisClient>,
         scope: CacheDbScope,
         expire_secs: u64,
@@ -149,7 +147,6 @@ impl CacheDbLayer {
             HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
         let namespace = SnapshotCell::new(Arc::new(derive_namespace(&keyed, &context, &anchors)));
         CacheDbLayer {
-            inner,
             redis,
             expire_secs,
             min_ttl,
@@ -162,7 +159,7 @@ impl CacheDbLayer {
         }
     }
 
-    fn namespace(&self) -> Snapshot<Namespace> {
+    pub(crate) fn namespace(&self) -> Snapshot<Namespace> {
         let memo = self.namespace.load();
         if memo.is_current(&self.anchors) {
             return memo;
@@ -273,23 +270,12 @@ impl CacheDbLayer {
         Some(m)
     }
 
-    /// Whoever reads an answer with a name server rule would not apply the rule.
-    /// Not stored when the anchors change meanwhile: which ones validated it is unknown.
-    fn resolve_and_store(
-        &self,
-        req: &Message,
-        namespace: &Namespace,
-        key: &[u8],
-        resolve: impl FnOnce() -> ResolveOutcome,
-    ) -> ResolveOutcome {
-        let started = Instant::now();
-        let outcome = resolve();
-        if let ResolveOutcome::Response(resp) = &outcome {
-            if namespace.is_current(&self.anchors) {
-                self.store(req, key, resp, started.elapsed());
-            }
-        }
-        outcome
+    fn stored(&self, req: &Message, key: &[u8], value: &[u8]) -> Option<Message> {
+        let Some((stored_at, wire)) = self.open(key, value) else {
+            self.note_rejected();
+            return None;
+        };
+        self.cached_response(req, stored_at, wire)
     }
 
     fn store(&self, req: &Message, key: &[u8], resp: &Message, took: Duration) {
@@ -347,42 +333,65 @@ impl CacheDbLayer {
         self.redis
             .setex(key.to_vec(), ttl, self.seal(key, stored_at, &wire));
     }
+
+    pub(crate) async fn find(
+        &self,
+        cx: &Cx<'_, '_>,
+        namespace: &Namespace,
+        req: &Message,
+    ) -> Option<Message> {
+        if cx.refresh {
+            return None;
+        }
+        let key = namespace.key(req)?;
+        let redis = self.redis.clone();
+        let asked = cx.net.offload(move || (redis.get(&key), key));
+        let (value, key) = asked.await?;
+        let answer = self.stored(req, &key, &value?)?;
+        cx.log
+            .answered_by(|| AnsweredBy::upstream("external cache"));
+        Some(answer)
+    }
+
+    /// Not stored when the anchors change meanwhile: which ones validated it is unknown.
+    pub(crate) fn keep(
+        &self,
+        namespace: &Namespace,
+        req: &Message,
+        outcome: &ResolveOutcome,
+        took: Duration,
+    ) {
+        let ResolveOutcome::Response(resp) = outcome else {
+            return;
+        };
+        if !namespace.is_current(&self.anchors) {
+            return;
+        }
+        if let Some(key) = namespace.key(req) {
+            self.store(req, &key, resp, took);
+        }
+    }
 }
 
-impl Resolver for CacheDbLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
+pub(crate) struct Found {
+    pub(crate) outcome: ResolveOutcome,
+    /// Another server stored it, so its TTLs are already within the limits.
+    pub(crate) shared: bool,
+}
+
+impl Found {
+    pub(crate) fn here(outcome: ResolveOutcome) -> Self {
+        Found {
+            outcome,
+            shared: false,
+        }
     }
 
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if req.questions.is_empty() {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
+    pub(crate) fn shared(answer: Message) -> Self {
+        Found {
+            outcome: ResolveOutcome::Response(answer),
+            shared: true,
         }
-        let namespace = self.namespace();
-        let Some(key) = namespace.key(req) else {
-            return self.inner.resolve_outcome(req);
-        };
-        if let Some(value) = self.redis.get(&key) {
-            match self.open(&key, &value) {
-                Some((stored_at, wire)) => {
-                    if let Some(response) = self.cached_response(req, stored_at, wire) {
-                        onetdns_forward::note_response_source("external cache");
-                        crate::cache::note_shared_hit();
-                        return ResolveOutcome::Response(response);
-                    }
-                }
-                None => self.note_rejected(),
-            }
-        }
-        self.resolve_and_store(req, &namespace, &key, || self.inner.resolve_outcome(req))
-    }
-
-    fn refresh(&self, req: &Message) -> ResolveOutcome {
-        let namespace = self.namespace();
-        let Some(key) = namespace.key(req) else {
-            return self.inner.refresh(req);
-        };
-        self.resolve_and_store(req, &namespace, &key, || self.inner.refresh(req))
     }
 }
 

@@ -3,7 +3,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use onetdns_proto::{RData, Record};
+use onetdns_proto::{Edns, RData, Record};
 
 use crate::testing::{
     a_answer, asking_order, base, referral, spawn_server, spawn_tcp_server, AMPLE,
@@ -69,17 +69,13 @@ fn caps_for_id_randomizes_but_preserves_name() {
 
 #[test]
 fn lowercase_outgoing_normalizes_name() {
-    let mut query = make_query(&Name::from_str("WwW.Example.COM").unwrap(), RecordType::A);
-    Recursor::with_default_roots(Duration::from_secs(1))
+    let name = Recursor::with_default_roots(Duration::from_secs(1))
         .with_caps_for_id(false)
         .with_lowercase_outgoing(true)
-        .apply_outgoing_case(&mut query);
+        .outgoing_case(&Name::from_str("WwW.Example.COM").unwrap());
     assert!(
-        query.questions[0].name.labels().eq([
-            b"www".as_slice(),
-            b"example".as_slice(),
-            b"com".as_slice()
-        ]),
+        name.labels()
+            .eq([b"www".as_slice(), b"example".as_slice(), b"com".as_slice()]),
         "소문자로 묻는 설정을 따르지 않았습니다"
     );
 }
@@ -487,7 +483,14 @@ mod opportunistic_encryption {
         learn_route(&rec, encryption, server);
         rec.record_rtt(ip.into(), Duration::from_secs(1));
         dot.switch_to(Reply::HangUp);
-        let rank = || rec.rank(ip.into(), &Name::root(), Instant::now());
+        let rank = || {
+            rec.rank(
+                ip.into(),
+                &Name::root(),
+                rec.srtt(ip.into()),
+                Instant::now(),
+            )
+        };
         let (before, dot_before) = (rank(), dot.asked());
         ask(&rec, "host").unwrap();
         assert!(dot.asked() > dot_before);
@@ -524,6 +527,27 @@ mod opportunistic_encryption {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(accepts.load(Ordering::SeqCst), 1, "DoT is probed once");
         assert_eq!(encryption.route(server.ip()), None);
+    }
+
+    #[test]
+    fn a_server_is_waited_for_as_measured_however_it_is_asked() {
+        let ip = Ipv4Addr::new(127, 0, 0, 157);
+        let (server, _) = plain_server(ip);
+        let dot = DotServer::start(ip);
+        let encryption = OpportunisticEncryption::with_ports(dot.port, free_addr().port());
+        let rec = recursor(vec![server], encryption);
+        learn_route(&rec, encryption, server);
+        for _ in 0..40 {
+            rec.record_rtt(server.ip(), Duration::from_millis(500));
+        }
+        let mut rungs = Vec::new();
+        rec.rungs(&[server], &Name::root(), Instant::now(), &mut rungs)
+            .unwrap();
+        let patience = answers_within(rec.srtt(server.ip())).unwrap();
+        assert!(patience > UNKNOWN_SERVER_PATIENCE);
+        let over_dot = patience * Encryption::Dot.round_trips_on_new_connection();
+        let given = rungs.iter().map(Rung::patience);
+        assert_eq!(given.collect::<Vec<_>>(), [patience, over_dot]);
     }
 
     #[test]
@@ -595,4 +619,56 @@ mod opportunistic_encryption {
         assert_eq!(plain_asked(), plain_before, "nothing in plaintext");
         assert_eq!(dot.asked(), 2, "the probe, then the query");
     }
+}
+
+#[test]
+fn a_query_is_what_the_message_encoder_writes() {
+    for name in [
+        ".",
+        "com",
+        "WwW.Example.COM",
+        &format!("{0}.{0}.{0}.{1}", "a".repeat(63), "b".repeat(61)),
+    ] {
+        let asked = Asked::new(Name::from_str(name).unwrap(), RecordType::AAAA);
+        let edns = Edns {
+            udp_payload: onetdns_forward::UPSTREAM_UDP_PAYLOAD,
+            dnssec_ok: true,
+            ..Edns::default()
+        };
+        let mut query = Message::query(asked.id, asked.question.name.clone(), RecordType::AAAA);
+        query.header.recursion_desired = false;
+        query.additionals.push(edns.try_to_record().unwrap());
+
+        let mut wire = [0; Asked::MAX_BYTES];
+        assert_eq!(asked.wire(&mut wire), query.try_encode().unwrap(), "{name}");
+        assert!(asked.message().dnssec_ok());
+    }
+}
+
+#[test]
+fn a_reply_to_another_query_is_not_taken() {
+    let asked = Asked::new(Name::from_str("wWw.example").unwrap(), RecordType::A);
+    let mut reply = asked.message();
+    reply.header.response = true;
+    assert!(asked.is_answered_by(&reply));
+    assert!(asked.is_echoed_by(&reply));
+
+    let name = |name: &str| Name::from_str(name).unwrap();
+    let changed = |change: &dyn Fn(&mut Message)| {
+        let mut reply = reply.clone();
+        change(&mut reply);
+        (asked.is_answered_by(&reply), asked.is_echoed_by(&reply))
+    };
+    assert_eq!(
+        changed(&|r| r.questions[0].name = name("www.example")),
+        (true, false)
+    );
+    assert!(!changed(&|r| r.questions[0].name = name("www.example.net")).0);
+    assert!(!changed(&|r| r.questions[0].qtype = RecordType::AAAA).0);
+    assert!(!changed(&|r| r.questions[0].qclass = DnsClass(3)).0);
+    assert!(!changed(&|r| r.header.id ^= 1).0);
+    assert!(!changed(&|r| r.header.opcode = 4).0);
+    assert!(!changed(&|r| r.header.response = false).0);
+    assert!(!changed(&|r| r.questions.push(r.questions[0].clone())).0);
+    assert_eq!(changed(&|r| r.questions.clear()), (false, false));
 }

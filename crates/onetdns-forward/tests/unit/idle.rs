@@ -175,7 +175,7 @@ fn a_connection_its_server_closed_is_passed_over() {
     let shared: SharedIdle<usize, Conn> = SharedIdle::holding(256, 256);
     let key = shared.shards.hashed(1);
     for conn in [open(1), closed(2)] {
-        shared.shards.lock_for(&key).put(key.clone(), conn, false);
+        shared.shards.lock_for(&key).put(key, conn, false);
         shared.kept.fetch_add(1, Ordering::Relaxed);
     }
     assert_eq!(ids(shared.take(&1)), [1]);

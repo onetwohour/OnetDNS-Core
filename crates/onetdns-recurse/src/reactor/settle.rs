@@ -2,12 +2,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use onetdns_proto::alias::MAX_ALIASES;
+use onetdns_proto::name::Caseless;
 use onetdns_proto::{ede_code, Message, Record, RecordType, ResponseCode};
 
-use super::{
-    query_key, Call, Completion, Reactor, Root, Session, SessionEnd, Slot, SlotKind, Wait,
-    QUERY_KEY_MAX,
-};
+use super::{Call, Completion, Key, Reactor, Root, Session, SessionEnd, Slot, SlotKind, Wait};
 use crate::alias::{alias_hop, AliasHop};
 use crate::keys::{records_bytes, FetchedKeys};
 use crate::resolve::{NameServers, Resolved};
@@ -192,10 +190,12 @@ impl Reactor<'_> {
         else {
             return;
         };
-        let qtype = session.walk.qtype;
-        let mut key = [0; QUERY_KEY_MAX];
-        let key = query_key(&root.qname, qtype, session.validate, &mut key);
-        self.inflight.remove(key);
+        self.inflight.remove(&root.key);
+        let Key {
+            name: Caseless(qname),
+            qtype,
+            ..
+        } = root.key.key();
         let result = result.map(|mut message| {
             let header = &mut message.header;
             header.response = true;
@@ -203,10 +203,10 @@ impl Reactor<'_> {
             header.recursion_available = true;
             header.authentic_data = root.status == SecurityStatus::Secure;
             if let Some(question) = message.questions.first_mut() {
-                question.name = root.qname.clone();
-                question.qtype = qtype;
+                question.name = qname.clone();
+                question.qtype = *qtype;
             }
-            r.apply_sentinel(&root.qname, qtype, &mut message);
+            r.apply_sentinel(qname, *qtype, &mut message);
             Resolved {
                 message,
                 servers: NameServers(root.chain.unwrap_or(session.walk.chain)),

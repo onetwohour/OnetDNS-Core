@@ -99,16 +99,16 @@ impl OpportunisticEncryption {
             })
     }
 
-    pub fn probe(self, server: IpAddr, request: &Message) {
+    pub fn probe(self, server: IpAddr, request: impl FnOnce() -> Message) {
         self.probe_endpoints(server, true, request);
     }
 
     /// Anyone's address may be named, and DoQ's first packet is many times a query.
-    pub fn probe_unanswered(self, server: IpAddr, request: &Message) {
+    pub fn probe_unanswered(self, server: IpAddr, request: impl FnOnce() -> Message) {
         self.probe_endpoints(server, false, request);
     }
 
-    fn probe_endpoints(self, server: IpAddr, answered: bool, request: &Message) {
+    fn probe_endpoints(self, server: IpAddr, answered: bool, request: impl FnOnce() -> Message) {
         if let Some(probe) = Probe::claim(self.endpoints(server, answered), request) {
             probe.run();
         }

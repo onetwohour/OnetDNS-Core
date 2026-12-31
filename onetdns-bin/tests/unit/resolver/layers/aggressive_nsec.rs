@@ -1,6 +1,9 @@
 use super::proof::Proof;
 use super::*;
+use crate::native::backend::Resolver;
+use crate::native::ResolveOutcome;
 use crate::resolver::layers::testing::*;
+use onetdns_proto::Edns;
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
@@ -52,7 +55,7 @@ fn aggressive_nsec_synthesizes_nxdomain() {
         ad: true,
         calls: AtomicU32::new(0),
     });
-    let layer = AggressiveNsecLayer::new(inner.clone(), 16, 0, 86_400);
+    let layer = over(inner.clone(), AggressiveNsecLayer::new(16, 0, 86_400));
 
     let r1 = layer
         .resolve(&query("b.example.com", RecordType::A))
@@ -115,7 +118,7 @@ fn aggressive_nsec_skips_unvalidated() {
         ad: false,
         calls: AtomicU32::new(0),
     });
-    let layer = AggressiveNsecLayer::new(inner.clone(), 16, 0, 86_400);
+    let layer = over(inner.clone(), AggressiveNsecLayer::new(16, 0, 86_400));
     layer.resolve(&query("b.example.com", RecordType::A));
     layer.resolve(&query("b2.example.com", RecordType::A));
     assert_eq!(
@@ -127,7 +130,7 @@ fn aggressive_nsec_skips_unvalidated() {
 
 #[test]
 fn aggressive_nsec_respects_soa_negative_ttl() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(16, 0, 86_400));
     let mut soa = soa_record("example.com");
     let RData::Soa(soa_data) = &mut soa.rdata else {
         panic!("SOA fixture");
@@ -146,10 +149,10 @@ fn aggressive_nsec_respects_soa_negative_ttl() {
         nsec_record("example.com", "a.example.com", &[6, 47]),
         nsec_record("a.example.com", "c.example.com", &[1, 47]),
     ]);
-    layer.maybe_cache(&response);
+    layer.learn(&response);
 
     let synthesized = layer
-        .try_synthesize(&query("b2.example.com", RecordType::A))
+        .answer(&query("b2.example.com", RecordType::A))
         .expect("검증된 NSEC 합성");
     assert!(
         synthesized.authorities.iter().all(|record| record.ttl <= 2),
@@ -160,7 +163,7 @@ fn aggressive_nsec_respects_soa_negative_ttl() {
 
 #[test]
 fn aggressive_nsec_honors_configured_negative_ttl_bounds() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 5, 5);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(16, 5, 5));
     let mut soa = soa_record("example.com");
     let RData::Soa(soa_data) = &mut soa.rdata else {
         panic!("SOA fixture");
@@ -179,10 +182,10 @@ fn aggressive_nsec_honors_configured_negative_ttl_bounds() {
         nsec_record("example.com", "a.example.com", &[6, 47]),
         nsec_record("a.example.com", "c.example.com", &[1, 47]),
     ]);
-    layer.maybe_cache(&response);
+    layer.learn(&response);
 
     let synthesized = layer
-        .try_synthesize(&query("b2.example.com", RecordType::A))
+        .answer(&query("b2.example.com", RecordType::A))
         .expect("설정 범위로 저장한 NSEC 합성");
     assert!(
         synthesized
@@ -196,7 +199,7 @@ fn aggressive_nsec_honors_configured_negative_ttl_bounds() {
 
 #[test]
 fn aggressive_nsec_learns_proof_from_cname_to_nodata() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 7);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(16, 0, 7));
     let alias = Name::from_str("alias.example.com").unwrap();
     let target = Name::from_str("target.example.com").unwrap();
     let mut response = answer_message(
@@ -211,10 +214,10 @@ fn aggressive_nsec_learns_proof_from_cname_to_nodata() {
         nsec_record("target.example.com", "z.example.com", &[28, 47]),
     ]);
 
-    layer.maybe_cache(&response);
+    layer.learn(&response);
 
     let synthesized = layer
-        .try_synthesize(&query("target.example.com", RecordType::A))
+        .answer(&query("target.example.com", RecordType::A))
         .expect("CNAME terminal의 검증된 NODATA proof 재사용");
     assert_eq!(synthesized.header.rcode, ResponseCode::NoError.0);
     assert!(synthesized.answers.is_empty());
@@ -223,7 +226,7 @@ fn aggressive_nsec_learns_proof_from_cname_to_nodata() {
 
 #[test]
 fn aggressive_nsec_dnssec_cap_overrides_configured_minimum() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 120, 120);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(16, 120, 120));
     let mut response = answer_message(
         1,
         Name::from_str("b.example.com").unwrap(),
@@ -243,10 +246,10 @@ fn aggressive_nsec_dnssec_cap_overrides_configured_minimum() {
             .iter()
             .map(|record| rrsig_record_with_lifetime(record, 60)),
     );
-    layer.maybe_cache(&response);
+    layer.learn(&response);
 
     let synthesized = layer
-        .try_synthesize(&query("b2.example.com", RecordType::A))
+        .answer(&query("b2.example.com", RecordType::A))
         .expect("configured minimum must not suppress a valid DNSSEC proof");
     assert!(
         synthesized
@@ -285,7 +288,7 @@ fn a_denial_is_stored_only_when_every_rrset_has_a_current_signature() {
         ("유효 기간이 시작되지 않은 서명", Some(not_yet_valid(&apex))),
     ];
     for (case, apex_signature) in cases {
-        let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
+        let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(16, 0, 86_400));
         let mut response = answer_message(
             1,
             Name::from_str("b.example.com").unwrap(),
@@ -304,7 +307,7 @@ fn a_denial_is_stored_only_when_every_rrset_has_a_current_signature() {
             covering,
         ];
         response.authorities.extend(apex_signature);
-        layer.maybe_cache(&response);
+        layer.learn(&response);
         assert_eq!(
             layer.zones.len(),
             0,
@@ -315,7 +318,7 @@ fn a_denial_is_stored_only_when_every_rrset_has_a_current_signature() {
 
 #[test]
 fn aggressive_nsec_never_caches_zero_ttl_proof_records() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(16, 0, 86_400));
     let mut nsec = nsec_record("example.com", "a.example.com", &[6, 47]);
     nsec.ttl = 0;
     let mut response = answer_message(
@@ -328,7 +331,7 @@ fn aggressive_nsec_never_caches_zero_ttl_proof_records() {
     response.header.authentic_data = true;
     response.authorities = with_rrsigs(vec![soa_record("example.com"), nsec]);
 
-    layer.maybe_cache(&response);
+    layer.learn(&response);
 
     let store = layer.store.lock_recover();
     assert_eq!(store.records, 0);
@@ -337,7 +340,7 @@ fn aggressive_nsec_never_caches_zero_ttl_proof_records() {
 
 #[test]
 fn aggressive_nsec_store_keeps_exact_record_cap_and_evicts_whole_lru_zone() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 6, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(6, 0, 86_400));
     let response = |zone: &str| {
         let mut message = answer_message(
             1,
@@ -355,8 +358,8 @@ fn aggressive_nsec_store_keeps_exact_record_cap_and_evicts_whole_lru_zone() {
         message
     };
 
-    layer.maybe_cache(&response("first.test"));
-    layer.maybe_cache(&response("second.test"));
+    layer.learn(&response("first.test"));
+    layer.learn(&response("second.test"));
 
     let store = layer.store.lock_recover();
     assert_eq!(store.records, 6);
@@ -370,7 +373,7 @@ fn aggressive_nsec_store_keeps_exact_record_cap_and_evicts_whole_lru_zone() {
 
 #[test]
 fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 15, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(15, 0, 86_400));
     let response = |qname: &str, zone: &str, owner: &str, next: &str| {
         let mut message = answer_message(1, Name::from_str(qname).unwrap(), RecordType::A, vec![]);
         message.header.rcode = ResponseCode::NXDomain.0;
@@ -382,8 +385,8 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
         ]);
         message
     };
-    layer.maybe_cache(&response("m.a.test", "a.test", "a.a.test", "z.a.test"));
-    layer.maybe_cache(&response("m.b.test", "b.test", "a.b.test", "z.b.test"));
+    layer.learn(&response("m.a.test", "a.test", "a.a.test", "z.a.test"));
+    layer.learn(&response("m.b.test", "b.test", "a.b.test", "z.b.test"));
 
     let key = zone_key("b.test");
     let mut entry = layer.zones.get(key.as_slice()).unwrap().entry.clone();
@@ -407,7 +410,7 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
         }),
     );
 
-    layer.maybe_cache(&response("zz.b.test", "b.test", "z.b.test", "b.test"));
+    layer.learn(&response("zz.b.test", "b.test", "z.b.test", "b.test"));
     assert!(
         layer.zones.get(zone_key("a.test").as_slice()).is_some(),
         "만료된 증명이 상한을 차지해서 살아 있는 다른 영역을 밀어내면 안 됩니다"
@@ -417,7 +420,7 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
 
 #[test]
 fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 8, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(8, 0, 86_400));
     let response = |span: u32| {
         let mut message = answer_message(
             1,
@@ -443,12 +446,12 @@ fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
         message
     };
     for span in 0..10 {
-        layer.maybe_cache(&response(span));
+        layer.learn(&response(span));
     }
 
     let synthesized = |span: u32| {
         layer
-            .try_synthesize(&query(&format!("x{span}a.example"), RecordType::A))
+            .answer(&query(&format!("x{span}a.example"), RecordType::A))
             .is_some()
     };
     assert!(
@@ -510,7 +513,7 @@ fn a_trimmed_zone_gives_up_the_next_expiring_proof_of_either_kind_and_keeps_its_
 
 #[test]
 fn a_response_with_more_proof_records_than_the_store_holds_is_not_stored() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 7, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(7, 0, 86_400));
     let mut response = answer_message(
         1,
         Name::from_str("b.example.com").unwrap(),
@@ -525,7 +528,7 @@ fn a_response_with_more_proof_records_than_the_store_holds_is_not_stored() {
         nsec_record("a.example.com", "c.example.com", &[1, 47]),
         nsec_record("x.example.com", "y.example.com", &[1, 47]),
     ]);
-    layer.maybe_cache(&response);
+    layer.learn(&response);
     assert!(
         layer
             .zones
@@ -538,7 +541,10 @@ fn a_response_with_more_proof_records_than_the_store_holds_is_not_stored() {
 
 #[test]
 fn concurrent_writes_to_one_zone_lose_no_proof() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 1 << 16, 0, 86_400);
+    let layer = over(
+        Mock::new(1, 0),
+        AggressiveNsecLayer::new(1 << 16, 0, 86_400),
+    );
     let response = |span: usize| {
         let mut message = answer_message(
             1,
@@ -570,7 +576,7 @@ fn concurrent_writes_to_one_zone_lose_no_proof() {
     std::thread::scope(|scope| {
         for writes in &writes {
             let layer = &layer;
-            scope.spawn(move || writes.iter().for_each(|write| layer.maybe_cache(write)));
+            scope.spawn(move || writes.iter().for_each(|write| layer.learn(write)));
         }
     });
 
@@ -586,7 +592,7 @@ fn concurrent_writes_to_one_zone_lose_no_proof() {
 
 #[test]
 fn a_used_zone_keeps_its_place_when_it_is_updated() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 18, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(18, 0, 86_400));
     let response = |zone: &str| {
         let mut message = answer_message(
             1,
@@ -613,15 +619,15 @@ fn a_used_zone_keeps_its_place_when_it_is_updated() {
     };
 
     for zone in ["a.test", "b.test", "c.test"] {
-        layer.maybe_cache(&response(zone));
+        layer.learn(&response(zone));
     }
     mark_used("a.test");
-    layer.maybe_cache(&response("d.test"));
+    layer.learn(&response("d.test"));
     assert!(layer.zones.get(zone_key("b.test").as_slice()).is_none());
 
-    layer.maybe_cache(&response("a.test"));
+    layer.learn(&response("a.test"));
     for zone in ["e.test", "f.test", "g.test"] {
-        layer.maybe_cache(&response(zone));
+        layer.learn(&response(zone));
     }
     assert!(
         layer.zones.get(zone_key("a.test").as_slice()).is_some(),
@@ -632,7 +638,7 @@ fn a_used_zone_keeps_its_place_when_it_is_updated() {
 
 #[test]
 fn aggressive_nsec_selects_proof_from_large_zone_cache() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 64, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(64, 0, 86_400));
     let mut response = answer_message(
         1,
         Name::from_str("b.example.com").unwrap(),
@@ -654,7 +660,7 @@ fn aggressive_nsec_selects_proof_from_large_zone_cache() {
         ));
     }
     response.authorities = with_rrsigs(denial);
-    layer.maybe_cache(&response);
+    layer.learn(&response);
 
     {
         let store = layer.store.lock_recover();
@@ -674,7 +680,7 @@ fn aggressive_nsec_selects_proof_from_large_zone_cache() {
         .unwrap(),
     );
     let synthesized = layer
-        .try_synthesize(&request)
+        .answer(&request)
         .expect("large zone cache must still synthesize from a minimal proof");
     assert_eq!(synthesized.header.rcode, ResponseCode::NXDomain.0);
     assert!(synthesized.authorities.len() <= 6);
@@ -695,7 +701,7 @@ fn aggressive_nsec_selects_proof_from_large_zone_cache() {
 #[test]
 #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
 fn bench_aggressive_nsec_large_zone_synthesis() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 4096, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(4096, 0, 86_400));
     let mut response = answer_message(
         1,
         Name::from_str("b.example.com").unwrap(),
@@ -717,14 +723,14 @@ fn bench_aggressive_nsec_large_zone_synthesis() {
         ));
     }
     response.authorities = with_rrsigs(denial);
-    layer.maybe_cache(&response);
+    layer.learn(&response);
     let request = query("b2.example.com", RecordType::A);
-    assert!(layer.try_synthesize(&request).is_some());
+    assert!(layer.answer(&request).is_some());
 
     const CALLS: u32 = 1000;
     let started = Instant::now();
     for _ in 0..CALLS {
-        std::hint::black_box(layer.try_synthesize(std::hint::black_box(&request)));
+        std::hint::black_box(layer.answer(std::hint::black_box(&request)));
     }
     let elapsed = started.elapsed();
     println!(
@@ -735,7 +741,7 @@ fn bench_aggressive_nsec_large_zone_synthesis() {
 
 #[test]
 fn aggressive_nsec_replaces_changed_rrset_atomically() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
+    let layer = over(Mock::new(1, 0), AggressiveNsecLayer::new(16, 0, 86_400));
     let response = |next: &str| {
         let mut message = answer_message(
             1,
@@ -753,8 +759,8 @@ fn aggressive_nsec_replaces_changed_rrset_atomically() {
         message
     };
 
-    layer.maybe_cache(&response("c.example.com"));
-    layer.maybe_cache(&response("d.example.com"));
+    layer.learn(&response("c.example.com"));
+    layer.learn(&response("d.example.com"));
 
     let store = layer.store.lock_recover();
     let zone = layer.zones.get(zone_key("example.com").as_slice()).unwrap();
@@ -772,114 +778,94 @@ fn aggressive_nsec_replaces_changed_rrset_atomically() {
     assert_eq!(store.records, 6);
 }
 
-#[test]
-fn aggressive_nsec3_synthesizes_nodata_from_cache() {
-    fn b32hex(data: &[u8]) -> String {
-        const A: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
-        let (mut acc, mut bits, mut out) = (0u64, 0u32, String::new());
-        for &b in data {
-            acc = (acc << 8) | b as u64;
-            bits += 8;
-            while bits >= 5 {
-                bits -= 5;
-                out.push(A[((acc >> bits) & 0x1f) as usize] as char);
-            }
-        }
-        if bits > 0 {
-            out.push(A[((acc << (5 - bits)) & 0x1f) as usize] as char);
-        }
-        out
-    }
+struct Fixed {
+    resp: Message,
+    calls: AtomicU32,
+}
 
-    struct Fixed {
-        resp: Message,
-        calls: AtomicU32,
+impl Resolver for Fixed {
+    fn resolve(&self, req: &Message) -> Option<Message> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut m = self.resp.clone();
+        m.header.id = req.header.id;
+        Some(m)
     }
-    impl Resolver for Fixed {
-        fn resolve(&self, req: &Message) -> Option<Message> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut m = self.resp.clone();
-            m.header.id = req.header.id;
-            Some(m)
-        }
-    }
+}
 
-    let qname = Name::from_str("x.example").unwrap();
-    let h = onetdns_dnssec::nsec3_hash(&qname, b"", 0);
-    let owner = Name::from_str(&format!("{}.example", b32hex(&h))).unwrap();
-    let mut rd = vec![1u8, 0u8];
-    rd.extend_from_slice(&0u16.to_be_bytes());
-    rd.push(0);
-    rd.push(20);
-    rd.extend_from_slice(&[0u8; 20]);
-    rd.extend_from_slice(&[0u8, 6, 0x40, 0, 0, 0, 0, 0x02]);
-    let nsec3 = Record::new(owner, 3600, RData::Unknown(50, rd));
-    assert_eq!(nsec3.rtype, RecordType::NSEC3);
-
-    let mut resp = answer_message(1, qname.clone(), RecordType::AAAA, vec![]);
-    resp.header.rcode = ResponseCode::NoError.0;
+fn denied_by_nsec3(
+    qname: &str,
+    qtype: RecordType,
+    rcode: ResponseCode,
+    denial: Vec<Record>,
+) -> Message {
+    let mut resp = answer_message(1, Name::from_str(qname).unwrap(), qtype, vec![]);
+    resp.header.rcode = rcode.0;
     resp.header.authentic_data = true;
-    resp.authorities = with_rrsigs(vec![soa_record("example"), nsec3]);
+    resp.authorities = with_rrsigs(denial);
+    resp
+}
 
+fn synthesized_from(resp: Message, stored: usize) -> Message {
+    let (question, rcode) = (resp.questions[0].clone(), resp.header.rcode);
     let inner = Arc::new(Fixed {
         resp,
         calls: AtomicU32::new(0),
     });
-    let layer = AggressiveNsecLayer::new(inner.clone() as Arc<dyn Resolver>, 16, 0, 86_400);
+    let layer = over(
+        inner.clone() as Arc<dyn Resolver>,
+        AggressiveNsecLayer::new(64, 0, 86_400),
+    );
+    let mut asked = query(&question.name.to_ascii_lower(), question.qtype);
+    let first = layer.resolve(&asked).unwrap();
+    assert_eq!(first.header.rcode, rcode);
+    let calls = || inner.calls.load(Ordering::SeqCst);
+    assert_eq!(calls(), 1, "첫 질의는 업스트림에 물어야 합니다");
+    assert_eq!(layer.store.lock_recover().records, stored);
 
-    let q = query("x.example", RecordType::AAAA);
-    let r1 = layer.resolve(&q).unwrap();
-    assert_eq!(r1.header.rcode, ResponseCode::NoError.0);
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        1,
-        "첫 질의는 업스트림 해석"
-    );
+    let edns = Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    };
+    asked.additionals.push(edns.try_to_record().unwrap());
+    let synthesized = layer.resolve(&asked).unwrap();
+    assert_eq!(calls(), 1, "캐시한 NSEC3 로 답하지 않았습니다");
+    assert_eq!(synthesized.header.rcode, rcode);
+    assert!(synthesized.header.authentic_data);
+    for proof in [RecordType::NSEC3, RecordType::RRSIG] {
+        let mut authorities = synthesized.authorities.iter();
+        assert!(
+            authorities.any(|record| record.rtype == proof),
+            "합성한 응답에 {proof:?} 이 없습니다"
+        );
+    }
+    synthesized
+}
 
-    let mut dnssec_query = q.clone();
-    dnssec_query.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
-    let r2 = layer.resolve(&dnssec_query).unwrap();
-    assert_eq!(r2.header.rcode, ResponseCode::NoError.0);
-    assert!(r2.header.authentic_data, "합성 응답 AD=1");
-    assert!(
-        r2.authorities.iter().any(|r| r.rtype == RecordType::NSEC3),
-        "합성 응답에 NSEC3 부재증명"
-    );
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        1,
-        "NSEC3 aggressive 합성 → 업스트림 미호출"
-    );
+#[test]
+fn aggressive_nsec3_synthesizes_nodata_from_cache() {
+    let denial = vec![
+        soa_record("example"),
+        nsec3_nodata_record("x.example", "example", &[]),
+    ];
+    let resp = denied_by_nsec3("x.example", RecordType::AAAA, ResponseCode::NoError, denial);
+    synthesized_from(resp, 4);
 }
 
 #[test]
 fn aggressive_nsec3_rollover_discards_previous_parameters() {
-    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
-    let response = |salt: &[u8]| {
-        let mut message = answer_message(
-            1,
-            Name::from_str("x.example").unwrap(),
-            RecordType::AAAA,
-            vec![],
-        );
-        message.header.rcode = ResponseCode::NoError.0;
-        message.header.authentic_data = true;
-        message.authorities = with_rrsigs(vec![
+    let layer = AggressiveNsecLayer::new(16, 0, 86_400);
+    for salt in [&[][..], &[1]] {
+        let denial = vec![
             soa_record("example"),
             nsec3_nodata_record("x.example", "example", salt),
-        ]);
-        message
-    };
-
-    layer.maybe_cache(&response(&[]));
-    layer.maybe_cache(&response(&[1]));
+        ];
+        layer.learn(&denied_by_nsec3(
+            "x.example",
+            RecordType::AAAA,
+            ResponseCode::NoError,
+            denial,
+        ));
+    }
 
     {
         let store = layer.store.lock_recover();
@@ -895,52 +881,19 @@ fn aggressive_nsec3_rollover_discards_previous_parameters() {
     }
 
     let synthesized = layer
-        .try_synthesize(&query("x.example", RecordType::AAAA))
-        .expect("current NSEC3 generation remains synthesizable");
+        .answer(&query("x.example", RecordType::AAAA))
+        .expect("새 매개변수의 NSEC3 로 답하지 못했습니다");
     assert_eq!(synthesized.header.rcode, ResponseCode::NoError.0);
 }
 
 #[test]
 fn aggressive_nsec3_synthesizes_nxdomain_from_cache() {
-    fn b32hex(data: &[u8]) -> String {
-        const A: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
-        let (mut acc, mut bits, mut out) = (0u64, 0u32, String::new());
-        for &b in data {
-            acc = (acc << 8) | b as u64;
-            bits += 8;
-            while bits >= 5 {
-                bits -= 5;
-                out.push(A[((acc >> bits) & 0x1f) as usize] as char);
-            }
-        }
-        if bits > 0 {
-            out.push(A[((acc << (5 - bits)) & 0x1f) as usize] as char);
-        }
-        out
-    }
-
     fn nsec3(owner_hash: &[u8], next: [u8; 20]) -> Record {
-        let owner = Name::from_str(&format!("{}.example", b32hex(owner_hash))).unwrap();
-        let mut rd = vec![1u8, 0u8];
-        rd.extend_from_slice(&0u16.to_be_bytes());
-        rd.push(0);
-        rd.push(20);
+        let hash = onetdns_core::to_base32hex(owner_hash);
+        let owner = Name::from_str(&format!("{hash}.example")).unwrap();
+        let mut rd = vec![1, 0, 0, 0, 0, 20];
         rd.extend_from_slice(&next);
-
-        Record::new(owner, 3600, RData::Unknown(50, rd))
-    }
-
-    struct Fixed {
-        resp: Message,
-        calls: AtomicU32,
-    }
-    impl Resolver for Fixed {
-        fn resolve(&self, req: &Message) -> Option<Message> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut m = self.resp.clone();
-            m.header.id = req.header.id;
-            Some(m)
-        }
+        Record::new(owner, 3600, RData::Unknown(RecordType::NSEC3.0, rd))
     }
 
     let h_ce = onetdns_dnssec::nsec3_hash(&Name::from_str("example").unwrap(), b"", 0);
@@ -951,64 +904,12 @@ fn aggressive_nsec3_synthesizes_nxdomain_from_cache() {
         denial.push(nsec3(&[index; 20], [index + 1; 20]));
     }
 
-    let qname = Name::from_str("nx.example").unwrap();
-    let mut resp = answer_message(1, qname.clone(), RecordType::A, vec![]);
-    resp.header.rcode = ResponseCode::NXDomain.0;
-    resp.header.authentic_data = true;
-    resp.authorities = with_rrsigs(denial);
-
-    let inner = Arc::new(Fixed {
-        resp,
-        calls: AtomicU32::new(0),
-    });
-    let layer = AggressiveNsecLayer::new(inner.clone() as Arc<dyn Resolver>, 64, 0, 86_400);
-
-    let q = query("nx.example", RecordType::A);
-    let r1 = layer.resolve(&q).unwrap();
-    assert_eq!(r1.header.rcode, ResponseCode::NXDomain.0);
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        1,
-        "첫 질의는 업스트림 해석"
-    );
+    let resp = denied_by_nsec3("nx.example", RecordType::A, ResponseCode::NXDomain, denial);
+    let synthesized = synthesized_from(resp, 18);
     assert!(
-        layer.store.lock_recover().records > 16,
-        "fixture must cross the former synthesis cliff"
-    );
-
-    let mut dnssec_query = q.clone();
-    dnssec_query.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
-    let r2 = layer.resolve(&dnssec_query).unwrap();
-    assert_eq!(
-        r2.header.rcode,
-        ResponseCode::NXDomain.0,
-        "캐시 NSEC3로 NXDOMAIN 합성"
-    );
-    assert!(r2.header.authentic_data, "합성 응답 AD=1");
-    assert!(r2
-        .authorities
-        .iter()
-        .any(|record| record.rtype == RecordType::NSEC3));
-    assert!(r2
-        .authorities
-        .iter()
-        .any(|record| record.rtype == RecordType::RRSIG));
-    assert!(
-        r2.authorities.len() <= 6,
-        "관련 없는 NSEC3를 합성 응답에 복사하면 안 됨: {}",
-        r2.authorities.len()
-    );
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        1,
-        "NSEC3 NXDOMAIN 합성 → 업스트림 미호출"
+        synthesized.authorities.len() <= 6,
+        "관련 없는 NSEC3 까지 합성한 응답에 담았습니다: {}",
+        synthesized.authorities.len()
     );
 }
 
@@ -1030,7 +931,7 @@ fn a_denial_with_a_nameserver_rule_is_passed_up_stripped_and_not_stored() {
         ad: true,
         calls: AtomicU32::new(0),
     }));
-    let layer = AggressiveNsecLayer::new(inner.clone(), 16, 0, 86_400);
+    let layer = over(inner.clone(), AggressiveNsecLayer::new(16, 0, 86_400));
 
     let first = layer.resolve_outcome(&query("b.example.com", RecordType::A));
     assert!(

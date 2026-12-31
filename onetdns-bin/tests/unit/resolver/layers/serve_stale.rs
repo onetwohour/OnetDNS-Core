@@ -1,13 +1,17 @@
 use super::*;
 use crate::resolver::layers::testing::*;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::Poller;
 use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_proto::{ede_code, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
+use onetdns_runtime::LaneDisposition;
+
+use crate::native::testing::{server_over, TestLane};
 use crate::native::MAX_LARGE_QUERY_BYTES;
 use crate::resolver::layers::answer_message;
 
@@ -27,35 +31,37 @@ fn stored(layer: &ServeStaleLayer) -> usize {
 }
 
 fn cache() -> CacheHandle {
-    crate::cache::CacheLayer::new(Mock::new(0, ResponseCode::ServFail.0), 1, 1, 0, 1, 0, 1).handle()
+    over(
+        Mock::new(0, ResponseCode::ServFail.0),
+        crate::cache::CacheLayer::new(1, 1, 0, 1, 0, 1),
+    )
+    .handle()
+    .clone()
 }
 
 #[test]
 fn a_cleared_cache_takes_the_stale_copies_with_it() {
-    let below = crate::cache::CacheLayer::new(
+    let below = over(
         Arc::new(FailAfterFirst {
             n: AtomicU32::new(0),
         }),
-        1024,
-        1,
-        0,
-        86_400,
-        0,
-        86_400,
+        crate::cache::CacheLayer::new(1024, 1, 0, 86_400, 0, 86_400),
     );
-    let cache = below.handle();
-    let layer = ServeStaleLayer::new(
-        Arc::new(below),
-        cache.clone(),
-        Duration::from_secs(3600),
-        1024,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let cache = below.handle().clone();
+    let layer = stale_over(below, |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache.clone(),
+            Duration::from_secs(3600),
+            1024,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("cleared.test", RecordType::A);
     assert!(layer
         .resolve(&request)
@@ -69,7 +75,7 @@ fn a_cleared_cache_takes_the_stale_copies_with_it() {
         "비운 캐시의 답을 serve-stale 이 냈습니다: {after:?}"
     );
 }
-use crate::native::Resolver;
+use crate::native::backend::Resolver;
 
 struct FailAfterFirst {
     n: AtomicU32,
@@ -97,18 +103,20 @@ fn serve_stale_on_failure() {
     let inner = Arc::new(FailAfterFirst {
         n: AtomicU32::new(0),
     });
-    let layer = ServeStaleLayer::new(
-        inner,
-        cache(),
-        Duration::from_secs(3600),
-        1024,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(inner, |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            1024,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
 
     let r1 = layer.resolve(&query("x.test", RecordType::A)).unwrap();
     assert_eq!(r1.answers.len(), 1);
@@ -130,18 +138,20 @@ fn serve_stale_on_failure() {
 
 #[test]
 fn a_stale_window_too_long_to_count_keeps_every_record() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(0, ResponseCode::ServFail.0),
-        cache(),
-        Duration::from_secs(u64::MAX),
-        1,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(0, ResponseCode::ServFail.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(u64::MAX),
+            1,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("x.test", RecordType::A);
     let name = request.questions[0].name.clone();
     let records = [(1, 1), (5, 2)].map(|(ttl, last)| {
@@ -160,18 +170,20 @@ fn a_stale_window_too_long_to_count_keeps_every_record() {
 
 #[test]
 fn serve_stale_reply_ttl_is_never_zero() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::ServFail.0),
-        cache(),
-        Duration::from_secs(60),
-        16,
-        0,
-        86_400,
-        0,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::ServFail.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(60),
+            16,
+            0,
+            86_400,
+            0,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("stale.example", RecordType::A);
     let entry = StaleEntry {
         response: Arc::new(answer_message(
@@ -222,18 +234,20 @@ fn serve_stale_refresh_serves_stale_then_refreshes() {
     let inner = Arc::new(SlowAfterFirst {
         calls: AtomicU32::new(0),
     });
-    let layer = ServeStaleLayer::new(
-        inner.clone(),
-        cache(),
-        Duration::from_secs(3600),
-        1024,
-        0,
-        86_400,
-        11,
-        false,
-        Some(Duration::from_millis(5)),
-        false,
-    );
+    let layer = stale_over(inner.clone(), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            1024,
+            0,
+            86_400,
+            11,
+            false,
+            Some(Duration::from_millis(5)),
+            false,
+        )
+    });
 
     let r1 = layer.resolve(&query("x.test", RecordType::A)).unwrap();
     assert!(r1.opt().is_none(), "첫 응답은 stale 아님");
@@ -280,18 +294,20 @@ fn stale_first_answers_without_waiting_for_upstream() {
     let inner = Arc::new(SlowAfterFirst {
         calls: AtomicU32::new(0),
     });
-    let layer = ServeStaleLayer::new(
-        inner.clone(),
-        cache(),
-        Duration::from_secs(3600),
-        1024,
-        0,
-        86_400,
-        5,
-        false,
-        None,
-        true,
-    );
+    let layer = stale_over(inner.clone(), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            1024,
+            0,
+            86_400,
+            5,
+            false,
+            None,
+            true,
+        )
+    });
     layer.resolve(&query("y.test", RecordType::A)).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
 
@@ -327,20 +343,25 @@ fn dropping_serve_stale_waits_for_active_refresh() {
 
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let release = Arc::new((Mutex::new(false), Condvar::new()));
-    let layer = ServeStaleLayer::new(
+    let layer = stale_over(
         Arc::new(BlockingRefresh {
             entered: Mutex::new(Some(entered_tx)),
             release: release.clone(),
         }),
-        cache(),
-        Duration::from_secs(60),
-        8,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
+        |ask| {
+            ServeStaleLayer::new(
+                ask,
+                cache(),
+                Duration::from_secs(60),
+                8,
+                0,
+                86_400,
+                30,
+                false,
+                None,
+                false,
+            )
+        },
     );
     let request = query("drop-stale.test", RecordType::A);
     let key = key(&request);
@@ -407,18 +428,20 @@ fn refreshes_fill_the_thread_budget() {
         entered: AtomicU32::new(0),
         release: release.clone(),
     });
-    let layer = ServeStaleLayer::new(
-        inner.clone(),
-        cache(),
-        Duration::from_secs(60),
-        8,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(inner.clone(), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(60),
+            8,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let _release = Release(release);
     for index in 0..=budget {
         let request = query(&format!("held-{index}.test"), RecordType::A);
@@ -437,18 +460,20 @@ fn refreshes_fill_the_thread_budget() {
 
 #[test]
 fn serve_stale_store_honors_capacity_and_keeps_used_entries() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::NoError.0),
-        cache(),
-        Duration::from_secs(3600),
-        2,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::NoError.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            2,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let a = query("a.test", RecordType::A);
     let b = query("b.test", RecordType::A);
     let c = query("c.test", RecordType::A);
@@ -474,18 +499,20 @@ fn serve_stale_store_honors_capacity_and_keeps_used_entries() {
 fn serve_stale_store_charges_what_answers_hold() {
     const RECORDS: u32 = 40;
     let cap = 64;
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::NoError.0),
-        cache(),
-        Duration::from_secs(3600),
-        cap,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::NoError.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            cap,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     for index in 0..1_024u32 {
         let request = query(&format!("n{index}.test"), RecordType::A);
         let name = request.questions[0].name.clone();
@@ -506,18 +533,20 @@ fn serve_stale_store_charges_what_answers_hold() {
 
 #[test]
 fn serve_stale_fresh_cache_honors_configured_ttl_bounds() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::NoError.0),
-        cache(),
-        Duration::from_secs(3600),
-        2,
-        5,
-        5,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::NoError.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            2,
+            5,
+            5,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("bounded.example", RecordType::A);
     let key = key(&request);
     let answer = answer_message(
@@ -542,18 +571,20 @@ fn serve_stale_fresh_cache_honors_configured_ttl_bounds() {
 
 #[test]
 fn serve_stale_fresh_window_is_capped_by_rrsig_expiration() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::NoError.0),
-        cache(),
-        Duration::from_secs(3600),
-        2,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::NoError.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            2,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("signed.example", RecordType::A);
     let key = key(&request);
     let answer = Record::new(
@@ -613,18 +644,20 @@ fn serve_stale_rejects_unrelated_lame_answer() {
     let inner = Arc::new(UnrelatedAnswer {
         calls: AtomicU32::new(0),
     });
-    let layer = ServeStaleLayer::new(
-        inner.clone(),
-        cache(),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(inner.clone(), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("victim.example", RecordType::A);
 
     layer.resolve(&request).unwrap();
@@ -654,18 +687,20 @@ fn serve_stale_fresh_hit_ages_and_expires_each_additional_rr() {
         }
     }
 
-    let layer = ServeStaleLayer::new(
-        Arc::new(ShortAdditional),
-        cache(),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Arc::new(ShortAdditional), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("victim.example", RecordType::A);
     let key = key(&request);
     layer.resolve(&request).unwrap();
@@ -693,18 +728,20 @@ fn serve_stale_fresh_hit_ages_and_expires_each_additional_rr() {
 
 #[test]
 fn a_fresh_hit_at_the_end_of_its_ttl_keeps_its_answer() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::NoError.0),
-        cache(),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::NoError.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("ending.example", RecordType::A);
     layer.resolve(&request).unwrap();
     let mut entry = layer.cached(key(&request).as_slice()).unwrap();
@@ -721,18 +758,20 @@ fn a_fresh_hit_at_the_end_of_its_ttl_keeps_its_answer() {
 
 #[test]
 fn serve_stale_does_not_resurrect_expired_additional_records() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::ServFail.0),
-        cache(),
-        Duration::from_secs(60),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::ServFail.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(60),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("victim.example", RecordType::A);
     let mut response = answer_message(
         request.header.id,
@@ -773,18 +812,20 @@ fn serve_stale_does_not_resurrect_expired_additional_records() {
 
 #[test]
 fn serve_stale_ttl_reset_preserves_per_record_ttl_offsets() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(1, ResponseCode::ServFail.0),
-        cache(),
-        Duration::from_secs(60),
-        16,
-        0,
-        86_400,
-        30,
-        true,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(1, ResponseCode::ServFail.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(60),
+            16,
+            0,
+            86_400,
+            30,
+            true,
+            None,
+            false,
+        )
+    });
     let request = query("reset.example", RecordType::A);
     let mut response = answer_message(
         request.header.id,
@@ -849,18 +890,20 @@ fn serve_stale_accepts_cname_chain_with_terminal_rrset() {
     let inner = Arc::new(AliasAnswer {
         calls: AtomicU32::new(0),
     });
-    let layer = ServeStaleLayer::new(
-        inner.clone(),
-        cache(),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(inner.clone(), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let request = query("alias.example", RecordType::A);
 
     assert_eq!(layer.resolve(&request).unwrap().answers.len(), 2);
@@ -871,18 +914,20 @@ fn serve_stale_accepts_cname_chain_with_terminal_rrset() {
 #[test]
 fn oversized_semantic_key_bypasses_stale_state_without_dropping_query() {
     let inner = Mock::new(60, ResponseCode::NoError.0);
-    let layer = ServeStaleLayer::new(
-        inner.clone(),
-        cache(),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(inner.clone(), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let mut request = query("large.example", RecordType::A);
     let mut option = 65_001u16.to_be_bytes().to_vec();
     option.extend_from_slice(&(MAX_LARGE_QUERY_BYTES as u16).to_be_bytes());
@@ -903,18 +948,20 @@ fn oversized_semantic_key_bypasses_stale_state_without_dropping_query() {
 #[test]
 fn non_query_envelope_bypasses_semantic_state() {
     let inner = Mock::new(60, ResponseCode::NoError.0);
-    let layer = ServeStaleLayer::new(
-        inner.clone(),
-        cache(),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        None,
-        false,
-    );
+    let layer = stale_over(inner.clone(), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        )
+    });
     let mut request = query("envelope.example", RecordType::A);
     request.authorities.push(soa_record("example"));
 
@@ -970,18 +1017,20 @@ impl Resolver for RemembersFailure {
 #[test]
 fn a_remembered_failure_gets_the_stale_answer_with_or_without_a_deadline() {
     for client_timeout in [None, Some(Duration::from_secs(5))] {
-        let layer = ServeStaleLayer::new(
-            Arc::new(RemembersFailure),
-            cache(),
-            Duration::from_secs(3600),
-            16,
-            0,
-            86_400,
-            30,
-            false,
-            client_timeout,
-            false,
-        );
+        let layer = stale_over(Arc::new(RemembersFailure), |ask| {
+            ServeStaleLayer::new(
+                ask,
+                cache(),
+                Duration::from_secs(3600),
+                16,
+                0,
+                86_400,
+                30,
+                false,
+                client_timeout,
+                false,
+            )
+        });
         let request = query("failed.example", RecordType::A);
         put_stale(&layer, &request);
 
@@ -1017,18 +1066,20 @@ fn an_answer_with_a_nameserver_rule_removes_the_stale_answer_and_is_not_kept() {
         (Some(Duration::from_secs(5)), false),
         (None, true),
     ] {
-        let layer = ServeStaleLayer::new(
-            Arc::new(Ruled),
-            cache(),
-            Duration::from_secs(3600),
-            16,
-            0,
-            86_400,
-            30,
-            false,
-            client_timeout,
-            stale_first,
-        );
+        let layer = stale_over(Arc::new(Ruled), |ask| {
+            ServeStaleLayer::new(
+                ask,
+                cache(),
+                Duration::from_secs(3600),
+                16,
+                0,
+                86_400,
+                30,
+                false,
+                client_timeout,
+                stale_first,
+            )
+        });
         let request = query("ruled.example", RecordType::A);
         put_stale(&layer, &request);
 
@@ -1074,18 +1125,20 @@ fn a_denial_removes_the_stale_answer_on_every_path() {
             (Some(Duration::from_secs(5)), false),
             (None, true),
         ] {
-            let layer = ServeStaleLayer::new(
-                Arc::new(Denies(rcode)),
-                cache(),
-                Duration::from_secs(3600),
-                16,
-                0,
-                86_400,
-                30,
-                false,
-                client_timeout,
-                stale_first,
-            );
+            let layer = stale_over(Arc::new(Denies(rcode)), |ask| {
+                ServeStaleLayer::new(
+                    ask,
+                    cache(),
+                    Duration::from_secs(3600),
+                    16,
+                    0,
+                    86_400,
+                    30,
+                    false,
+                    client_timeout,
+                    stale_first,
+                )
+            });
             let request = query("gone.example", RecordType::A);
             put_stale(&layer, &request);
 
@@ -1131,20 +1184,25 @@ fn each_stale_answer_served_restarts_its_window() {
         (Some(Duration::from_secs(5)), false),
         (None, true),
     ] {
-        let layer = ServeStaleLayer::new(
+        let layer = stale_over(
             Arc::new(AnswersAfter {
                 delay: Duration::ZERO,
                 address: None,
             }),
-            cache(),
-            Duration::from_secs(3600),
-            16,
-            0,
-            86_400,
-            30,
-            true,
-            client_timeout,
-            stale_first,
+            |ask| {
+                ServeStaleLayer::new(
+                    ask,
+                    cache(),
+                    Duration::from_secs(3600),
+                    16,
+                    0,
+                    86_400,
+                    30,
+                    true,
+                    client_timeout,
+                    stale_first,
+                )
+            },
         );
         let request = query("asked.example", RecordType::A);
         put_stale_for(&layer, &request, Duration::from_millis(300));
@@ -1161,18 +1219,20 @@ fn each_stale_answer_served_restarts_its_window() {
 
 #[test]
 fn a_restarted_window_does_not_cut_a_newer_answer_short() {
-    let layer = ServeStaleLayer::new(
-        Mock::new(200, ResponseCode::NoError.0),
-        cache(),
-        Duration::from_secs(60),
-        16,
-        0,
-        86_400,
-        30,
-        true,
-        None,
-        false,
-    );
+    let layer = stale_over(Mock::new(200, ResponseCode::NoError.0), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(60),
+            16,
+            0,
+            86_400,
+            30,
+            true,
+            None,
+            false,
+        )
+    });
     let request = query("renewed.example", RecordType::A);
     let key = key(&request);
     layer.resolve(&request).unwrap();
@@ -1194,18 +1254,20 @@ fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
         (Duration::from_millis(900), Some(fresh)),
         (Duration::from_millis(400), None),
     ] {
-        let layer = ServeStaleLayer::new(
-            Arc::new(AnswersAfter { delay, address }),
-            cache(),
-            Duration::from_secs(3600),
-            16,
-            0,
-            86_400,
-            30,
-            false,
-            Some(Duration::from_millis(600)),
-            false,
-        );
+        let layer = stale_over(Arc::new(AnswersAfter { delay, address }), |ask| {
+            ServeStaleLayer::new(
+                ask,
+                cache(),
+                Duration::from_secs(3600),
+                16,
+                0,
+                86_400,
+                30,
+                false,
+                Some(Duration::from_millis(600)),
+                false,
+            )
+        });
         let request = query("closing.example", RecordType::A);
         put_stale_for(&layer, &request, Duration::from_millis(300));
 
@@ -1222,35 +1284,69 @@ fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
     }
 }
 
-fn waiting(inner: AnswersAfter, timeout: Duration, request: &Message) -> ServeStaleLayer {
-    let layer = ServeStaleLayer::new(
-        Arc::new(inner),
-        cache(),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        Some(timeout),
-        false,
-    );
+struct Counted<R>(R, Arc<AtomicUsize>);
+
+impl<R: Resolver> Resolver for Counted<R> {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.resolve(request)
+    }
+}
+
+fn waiting(
+    inner: impl Resolver + 'static,
+    timeout: Duration,
+    request: &Message,
+) -> Over<ServeStaleLayer> {
+    let layer = stale_over(Arc::new(inner), |ask| {
+        ServeStaleLayer::new(
+            ask,
+            cache(),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            Some(timeout),
+            false,
+        )
+    });
     put_stale(&layer, request);
     layer
+}
+
+#[test]
+fn a_lane_gives_the_stale_answer_once_the_client_has_waited_long_enough() {
+    let request = query("slow.example", RecordType::A);
+    let patience = Duration::from_millis(200);
+    let delay = Duration::from_millis(1500);
+    let address = None;
+    let server = server_over(
+        "",
+        waiting(AnswersAfter { delay, address }, patience, &request),
+    );
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let asked = Instant::now();
+    assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
+    lane.finish();
+    let took = asked.elapsed();
+    assert_eq!(first_a(&lane.out.sent[0]), Ipv4Addr::new(192, 0, 2, 1));
+    assert!((patience..delay).contains(&took), "{took:?}");
 }
 
 #[test]
 fn queries_during_a_refresh_wait_for_its_answer() {
     let fresh = Ipv4Addr::new(198, 51, 100, 7);
     let mut request = query("popular.example", RecordType::A);
-    let layer = waiting(
-        AnswersAfter {
-            delay: Duration::from_millis(300),
-            address: Some(fresh),
-        },
-        Duration::from_secs(5),
-        &request,
-    );
+    let answers = AnswersAfter {
+        delay: Duration::from_millis(300),
+        address: Some(fresh),
+    };
+    let asks = Arc::default();
+    let counted = Counted(answers, Arc::clone(&asks));
+    let layer = waiting(counted, Duration::from_secs(5), &request);
 
     let answers: Vec<Message> = std::thread::scope(|scope| {
         let asked: Vec<_> = (1..=3)
@@ -1281,6 +1377,11 @@ fn queries_during_a_refresh_wait_for_its_answer() {
             "{id}번째 질의가 진행 중인 갱신을 기다리지 않고 만료된 답을 받았습니다"
         );
     }
+    assert_eq!(
+        asks.load(Ordering::Relaxed),
+        1,
+        "갱신한 답을 다시 물었습니다"
+    );
 }
 
 #[test]
@@ -1322,18 +1423,20 @@ fn an_answer_refreshed_ahead_replaces_the_stored_one() {
     });
     let gone: Arc<dyn Resolver> = Arc::new(Denies(ResponseCode::NXDomain.0));
     for (inner, kept) in [(renewed, Some(fresh)), (gone, None)] {
-        let layer = ServeStaleLayer::new(
-            inner,
-            cache(),
-            Duration::from_secs(3600),
-            16,
-            0,
-            86_400,
-            30,
-            false,
-            None,
-            true,
-        );
+        let layer = stale_over(inner, |ask| {
+            ServeStaleLayer::new(
+                ask,
+                cache(),
+                Duration::from_secs(3600),
+                16,
+                0,
+                86_400,
+                30,
+                false,
+                None,
+                true,
+            )
+        });
         let request = query("refreshed.example", RecordType::A);
         put_stale(&layer, &request);
         layer.refresh(&request);

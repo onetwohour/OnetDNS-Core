@@ -296,6 +296,16 @@ fn delegation_cache_deepest_evict_and_expiry() {
 }
 
 #[test]
+fn a_server_found_again_is_kept_once() {
+    let rec = Recursor::new(vec![], Duration::from_secs(1));
+    let zone = Name::from_str("example").unwrap();
+    let [a, b, c] = [1, 2, 3].map(|last| SocketAddr::from(([192, 0, 2, last], 53)));
+    rec.deleg_store(&zone, &[b, a], 3600);
+    rec.deleg_extend(&zone, &[c, b], 3600);
+    assert_eq!(rec.deleg_cached(&zone), Some(vec![a, b, c]));
+}
+
+#[test]
 fn server_caches_charge_what_they_keep() {
     let cap = 127;
     let budget = cap * usize::from(onetdns_forward::UPSTREAM_UDP_PAYLOAD);

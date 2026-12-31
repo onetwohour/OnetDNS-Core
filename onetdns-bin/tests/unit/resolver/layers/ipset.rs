@@ -1,9 +1,10 @@
 use super::*;
 use crate::resolver::layers::testing::*;
+use std::sync::Arc;
 
 use onetdns_proto::{Name, Record, RecordType};
 
-use crate::native::Resolver;
+use crate::native::backend::Resolver;
 
 fn wire(name: &str) -> Vec<u8> {
     Name::from_str(name)
@@ -36,7 +37,6 @@ fn tracked_domains_cover_names_under_them_and_tolerate_repeats() {
 
 fn v4_layer() -> IpsetLayer {
     IpsetLayer::new(
-        Mock::new(1, 0),
         Some("onetdns-test-absent".into()),
         None,
         &["ads.example".to_string()],
@@ -122,7 +122,7 @@ fn added(layer: &IpsetLayer) -> usize {
 
 #[test]
 fn untracked_answers_pass_through_untouched() {
-    let layer = watched(v4_layer());
+    let layer = over(Mock::new(1, 0), watched(v4_layer()));
     let r = layer
         .resolve(&query("other.example", RecordType::A))
         .unwrap();
@@ -149,10 +149,7 @@ fn addresses_that_came_with_a_nameserver_rule_are_not_added() {
             ResolveOutcome::NsRule(answer, onetdns_core::FilterVerdict::Drop)
         }
     }
-    let layer = IpsetLayer {
-        inner: Arc::new(Ruled),
-        ..watched(v4_layer())
-    };
+    let layer = over(Arc::new(Ruled), watched(v4_layer()));
     assert!(matches!(
         layer.resolve_outcome(&query("ads.example", RecordType::A)),
         ResolveOutcome::NsRule(..)

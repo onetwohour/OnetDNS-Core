@@ -1,4 +1,4 @@
-use crate::name::NameMap;
+use crate::compression::Compression;
 use crate::ProtoError;
 
 pub const MAX_DNS_WIRE_LEN: usize = u16::MAX as usize;
@@ -57,7 +57,7 @@ impl<'a> Reader<'a> {
 /// Stays failed after its first error; callers must check `error()` or `finish()`.
 pub struct Writer {
     pub buf: Vec<u8>,
-    pub(crate) names: NameMap,
+    pub(crate) names: Compression,
     error: Option<ProtoError>,
     limit: usize,
 }
@@ -66,7 +66,7 @@ impl Default for Writer {
     fn default() -> Self {
         Self {
             buf: Vec::new(),
-            names: NameMap::default(),
+            names: Compression::default(),
             error: None,
             limit: MAX_DNS_WIRE_LEN,
         }

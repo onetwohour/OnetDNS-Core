@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::testing::{
-    loopback_client, query_wire, server, unparsable, FormErr, SlowFallback, LOOPBACK,
+    loopback_client, query_wire, server, unparsable, wait_until, FormErr, SlowFallback, LOOPBACK,
 };
 use onetdns_core::udp::DRAIN_LIMIT;
 
@@ -81,95 +81,27 @@ thread_local! {
     pub(super) static WITHOUT_SPARES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(unix)]
-#[derive(Default)]
-struct ReaderAside {
-    reader_asked: AtomicBool,
-    spares_asked: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
-}
-
-#[cfg(unix)]
-impl Handler for ReaderAside {
-    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        None
-    }
-
-    fn reactor_active(&self) -> bool {
-        let thread = std::thread::current();
-        if thread.name() == Some("onetdns-udp-0") {
-            self.reader_asked.store(true, Ordering::SeqCst);
-            return false;
-        }
-        *self
-            .spares_asked
-            .lock()
-            .unwrap()
-            .entry(thread.id())
-            .or_default() += 1;
-        true
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn a_stop_wakes_the_spares_waiting_for_work() {
-    let handler = Arc::new(ReaderAside::default());
-    let (server, _, _) = server(handler.clone(), 3, true);
-    let lent = || {
-        let asked = handler.spares_asked.lock().unwrap();
-        let waiting = asked.values().filter(|&&times| times >= 2).count();
-        handler.reader_asked.load(Ordering::SeqCst) && waiting == 2
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !lent() {
-        assert!(
-            Instant::now() < deadline,
-            "예비 워커가 대기열에 스레드를 빌려주지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let stopping = std::thread::spawn(move || drop(server));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !stopping.is_finished() {
-        assert!(
-            Instant::now() < deadline,
-            "멈춤 신호가 일을 기다리는 예비 워커에 닿지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 #[test]
 fn a_slow_query_leaves_the_socket_answering() {
-    for reactor in [false, true] {
-        let handler = Arc::new(SlowFallback::default());
-        let (server, client, addr) = server(handler.clone(), 1, reactor);
-        client
-            .send_to(&query_wire(1, "slow.example"), addr)
-            .unwrap();
-        client
-            .send_to(&query_wire(2, "fast.example"), addr)
-            .unwrap();
-        let mut wire = [0u8; 512];
-        let mut answered = || {
-            let (n, _) = client.recv_from(&mut wire).ok()?;
-            Some(Message::parse(&wire[..n]).ok()?.header.id)
-        };
-        let first = answered();
-        handler.open();
-        let second = answered();
-        drop(server);
-        assert_eq!(
-            first,
-            Some(2),
-            "리액터 {reactor}: 느린 질의가 소켓을 막았습니다"
-        );
-        assert_eq!(
-            second,
-            Some(1),
-            "리액터 {reactor}: 느린 질의에 답하지 않았습니다"
-        );
-    }
+    let handler = Arc::new(SlowFallback::default());
+    let (server, client, addr) = server(handler.clone(), 1);
+    client
+        .send_to(&query_wire(1, "slow.example"), addr)
+        .unwrap();
+    client
+        .send_to(&query_wire(2, "fast.example"), addr)
+        .unwrap();
+    let mut wire = [0u8; 512];
+    let mut answered = || {
+        let (n, _) = client.recv_from(&mut wire).ok()?;
+        Some(Message::parse(&wire[..n]).ok()?.header.id)
+    };
+    let first = answered();
+    handler.open();
+    let second = answered();
+    drop(server);
+    assert_eq!(first, Some(2), "느린 질의가 소켓을 막았습니다");
+    assert_eq!(second, Some(1), "느린 질의에 답하지 않았습니다");
 }
 
 #[test]
@@ -179,10 +111,8 @@ fn a_held_query_is_answered_by_a_started_spare() {
     let fallbacks = fallbacks(sock, 1, handler.clone(), Arc::default()).unwrap();
     let client = loopback_client();
     let src = client.local_addr().unwrap();
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     let query = query_wire(1, "fast.example");
-    let held = !answer_or_hold(&*handler, &query, src, Now::read(), &mut writer, &fallbacks);
-    assert!(held);
+    hold(&fallbacks, &query, src, Instant::now());
     let mut wire = [0u8; 512];
     let (n, _) = client
         .recv_from(&mut wire)
@@ -200,59 +130,44 @@ fn fallbacks_beyond_the_receive_buffer_are_dropped() {
     let fallbacks = Pool::without_extras("test-fallbacks", spares, Held::bytes(slow.len()));
     let client = loopback_client();
     let src = client.local_addr().unwrap();
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let mut answered =
-        |query: &[u8]| answer_or_hold(&*handler, query, src, Now::read(), &mut writer, &fallbacks);
+    let mut wire = [0u8; 512];
+    hold(
+        &fallbacks,
+        &query_wire(2, "fast.example"),
+        src,
+        Instant::now(),
+    );
     assert!(
-        !answered(&query_wire(2, "fast.example")),
-        "받을 spare 가 없는데 리더가 소켓을 쥔 채 질의를 풀었습니다"
+        fallbacks.work().owes(),
+        "리더가 풀 질의를 남기지 않았습니다"
     );
     serve_owed(&fallbacks);
-    let mut wire = [0u8; 512];
     let (n, _) = client
         .recv_from(&mut wire)
         .expect("리더가 맡아 둔 질의에 답하지 않았습니다");
     assert_eq!(Message::parse(&wire[..n]).unwrap().header.id, 2);
 
-    let stay = Arc::new(AtomicBool::new(true));
-    let lent = std::thread::spawn({
-        let (fallbacks, stay) = (fallbacks.clone(), stay.clone());
-        move || {
-            let mut writer = fallbacks.work().local();
-            fallbacks.serve(&mut writer, || stay.load(Ordering::SeqCst));
-        }
+    fallbacks.start(1).unwrap();
+    hold(&fallbacks, &slow, src, Instant::now());
+    wait_until("spare 가 질의를 받지 않았습니다", || {
+        handler.entered.load(Ordering::SeqCst) == 1
     });
-    let held = || Held {
-        packet: slow.as_slice().into(),
-        src,
-        received: Instant::now(),
-    };
-    while let Err(Refused::Unserved(_)) = fallbacks.submit_with(Held::bytes(slow.len()), held) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while handler.entered.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < deadline, "spare 가 질의를 받지 않았습니다");
-        std::thread::sleep(Duration::from_millis(1));
-    }
     let dropped = fallbacks_dropped();
     for _ in 0..2 {
-        assert!(!answered(&slow));
+        hold(&fallbacks, &slow, src, Instant::now());
     }
     assert!(
         fallbacks_dropped() > dropped,
         "넘치는 질의를 세지 않았습니다"
     );
 
-    stay.store(false, Ordering::SeqCst);
     handler.open();
-    lent.join().unwrap();
+    assert_eq!(fallbacks.close(None), 0);
     assert_eq!(
         handler.entered.load(Ordering::SeqCst),
         2,
         "자리에 든 질의만 풀어야 합니다"
     );
-    assert_eq!(fallbacks.close(None), 0);
 }
 
 #[test]
@@ -326,110 +241,53 @@ fn a_held_query_is_dropped_once_the_drain_limit_passes() {
 
 #[test]
 fn a_reader_resolving_what_it_held_is_left_behind() {
-    let modes = if cfg!(unix) {
-        vec![false, true]
-    } else {
-        vec![false]
-    };
-    for reactor in modes {
-        let handler = Arc::new(SlowFallback::default());
-        WITHOUT_SPARES.set(true);
-        let (server, client, addr) = server(handler.clone(), 1, reactor);
-        WITHOUT_SPARES.set(false);
-        client
-            .send_to(&query_wire(1, "fast.example"), addr)
-            .unwrap();
-        let mut wire = [0u8; 512];
-        let answered = client.recv_from(&mut wire);
-        assert!(
-            answered.is_ok(),
-            "리액터 {reactor}: 리더가 맡아 둔 질의에 답하지 않았습니다"
-        );
-        client
-            .send_to(&query_wire(2, "slow.example"), addr)
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while handler.entered.load(Ordering::SeqCst) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "리액터 {reactor}: 리더가 질의를 풀지 않았습니다"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let dropped = fallbacks_dropped();
-        let stopped = Instant::now();
-        drop(server);
-        let took = stopped.elapsed();
-        let rebound = onetdns_core::udp::bind(addr);
-        handler.open();
-        client
-            .set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
-        let late = client.recv_from(&mut wire);
-        assert!(
-            took < DRAIN_LIMIT + Duration::from_millis(500),
-            "리액터 {reactor}: 멈춤이 {took:?} 걸렸습니다"
-        );
-        assert!(
-            rebound.is_ok(),
-            "리액터 {reactor}: 기한이 지나도 소켓을 놓지 않았습니다: {rebound:?}"
-        );
-        assert!(late.is_err(), "리액터 {reactor}: 기한 뒤에 답했습니다");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fallbacks_dropped() == dropped {
-            assert!(
-                Instant::now() < deadline,
-                "리액터 {reactor}: 기한 뒤에 버린 답을 세지 않았습니다"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
+    WITHOUT_SPARES.set(true);
+    let handler = Arc::new(SlowFallback::default());
+    let (server, client, addr) = server(handler.clone(), 1);
+    WITHOUT_SPARES.set(false);
+    client
+        .send_to(&query_wire(1, "fast.example"), addr)
+        .unwrap();
+    let answered = client.recv_from(&mut [0u8; 512]);
+    assert!(answered.is_ok(), "리더가 맡아 둔 질의에 답하지 않았습니다");
+    assert_left_behind(&handler, server, &client);
 }
 
 #[test]
 fn a_spare_resolving_past_the_drain_deadline_is_left_behind() {
-    let modes = if cfg!(unix) {
-        vec![(1, false), (2, true)]
-    } else {
-        vec![(1, false)]
-    };
-    for (workers, reactor) in modes {
-        let handler = Arc::new(SlowFallback::default());
-        let (server, client, addr) = server(handler.clone(), workers, reactor);
-        client
-            .send_to(&query_wire(1, "slow.example"), addr)
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while handler.entered.load(Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < deadline, "spare 가 질의를 받지 않았습니다");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let dropped = fallbacks_dropped();
-        let stopped = Instant::now();
-        drop(server);
-        let took = stopped.elapsed();
-        let rebound = onetdns_core::udp::bind(addr);
-        handler.open();
-        client
-            .set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
-        let late = client.recv_from(&mut [0u8; 512]);
-        assert!(
-            took < DRAIN_LIMIT + Duration::from_millis(500),
-            "리액터 {reactor}: 멈춤이 {took:?} 걸렸습니다"
-        );
-        assert!(
-            rebound.is_ok(),
-            "리액터 {reactor}: 기한이 지나도 소켓을 놓지 않았습니다: {rebound:?}"
-        );
-        assert!(late.is_err(), "리액터 {reactor}: 기한 뒤에 답했습니다");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fallbacks_dropped() == dropped {
-            assert!(
-                Instant::now() < deadline,
-                "리액터 {reactor}: 기한 뒤에 버린 답을 세지 않았습니다"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
+    let handler = Arc::new(SlowFallback::default());
+    let (server, client, _) = server(handler.clone(), 1);
+    assert_left_behind(&handler, server, &client);
+}
+
+fn assert_left_behind(handler: &SlowFallback, server: UdpServer, client: &UdpSocket) {
+    let addr = server.addr();
+    client
+        .send_to(&query_wire(2, "slow.example"), addr)
+        .unwrap();
+    wait_until("느린 질의를 풀지 않았습니다", || {
+        handler.entered.load(Ordering::SeqCst) > 0
+    });
+    let dropped = fallbacks_dropped();
+    let stopped = Instant::now();
+    drop(server);
+    let took = stopped.elapsed();
+    let rebound = onetdns_core::udp::bind(addr);
+    handler.open();
+    client
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let late = client.recv_from(&mut [0u8; 512]);
+    assert!(
+        took < DRAIN_LIMIT + Duration::from_millis(500),
+        "멈춤이 {took:?} 걸렸습니다"
+    );
+    assert!(
+        rebound.is_ok(),
+        "기한이 지나도 소켓을 놓지 않았습니다: {rebound:?}"
+    );
+    assert!(late.is_err(), "기한 뒤에 답했습니다");
+    wait_until("기한 뒤에 버린 답을 세지 않았습니다", || {
+        fallbacks_dropped() > dropped
+    });
 }

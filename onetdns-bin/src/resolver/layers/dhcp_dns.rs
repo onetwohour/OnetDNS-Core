@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-use super::{answer_message, outcome_to_option};
-use crate::native::{ResolveOutcome, Resolver};
+use super::answer_message;
 use onetdns_edge::dhcp::{hostname_key, valid_host_label, LeaseNameIndex, MAX_HOSTNAME};
 
 enum LeaseQuestion<'a> {
@@ -83,21 +82,14 @@ impl LeaseNameScope {
 }
 
 pub struct DhcpDnsLayer {
-    inner: Arc<dyn Resolver>,
     names: LeaseNameIndex,
     domain: Option<Name>,
     local_ttl: Arc<AtomicU32>,
 }
 
 impl DhcpDnsLayer {
-    pub fn new(
-        inner: Arc<dyn Resolver>,
-        names: LeaseNameIndex,
-        domain: &str,
-        local_ttl: Arc<AtomicU32>,
-    ) -> Self {
+    pub fn new(names: LeaseNameIndex, domain: &str, local_ttl: Arc<AtomicU32>) -> Self {
         DhcpDnsLayer {
-            inner,
             names,
             domain: local_domain(domain),
             local_ttl,
@@ -110,7 +102,8 @@ impl DhcpDnsLayer {
         (remaining > 0).then(|| self.local_ttl.load(Ordering::Acquire).min(remaining))
     }
 
-    fn answer(&self, req: &Message, domain: &Name) -> Option<Message> {
+    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+        let domain = self.domain.as_ref()?;
         let q = req.questions.first()?;
         let record = match lease_question(
             q.name.as_uncompressed_wire(),
@@ -155,23 +148,6 @@ impl DhcpDnsLayer {
             q.qtype,
             record.into_iter().collect(),
         ))
-    }
-}
-
-impl Resolver for DhcpDnsLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if let Some(answer) = self
-            .domain
-            .as_ref()
-            .and_then(|domain| self.answer(req, domain))
-        {
-            return ResolveOutcome::Response(answer);
-        }
-        self.inner.resolve_outcome(req)
     }
 }
 

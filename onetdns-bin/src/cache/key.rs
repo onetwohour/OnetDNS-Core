@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
+use onetdns_core::Hashed;
 use onetdns_proto::{Message, RData, RecordType};
 
 use crate::native::MAX_LARGE_QUERY_BYTES;
@@ -13,12 +14,16 @@ pub(crate) struct FlightKey {
 }
 
 impl FlightKey {
-    pub(crate) fn from_request(request: &Message) -> Option<Self> {
-        NormalizedRequestKey::from_request(request).map(NormalizedRequestKey::into_owned)
-    }
-
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.normalized_wire
+    }
+}
+
+impl From<&[u8]> for FlightKey {
+    fn from(normalized_wire: &[u8]) -> Self {
+        Self {
+            normalized_wire: normalized_wire.into(),
+        }
     }
 }
 
@@ -30,6 +35,19 @@ impl Borrow<[u8]> for FlightKey {
 
 impl Hash for FlightKey {
     /// Must hash like `[u8]` for the `Borrow` lookups to find it.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Borrow<[u8]> for NormalizedRequestKey {
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Hash for NormalizedRequestKey {
+    /// Must hash like `[u8]`, as its owned form does.
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
     }
@@ -207,7 +225,7 @@ impl NormalizedRequestKey {
 }
 
 pub(crate) type CacheKey = FlightKey;
-pub(crate) type FailureKey = FlightKey;
+pub(crate) type KeyRef<'a> = Hashed<&'a [u8]>;
 
 #[cfg(test)]
 #[path = "../../tests/unit/cache/key.rs"]

@@ -527,7 +527,7 @@ impl Generation {
             stats.seed(&upstream_seed);
         }
         *self.slots.forward_stats.lock_recover() = Some(stats);
-        Ok((native::ForwardSlot::new(Some(forwarder)), upstream_seed))
+        Ok((native::ForwardSlot::new(forwarder), upstream_seed))
     }
 
     fn start_edge(

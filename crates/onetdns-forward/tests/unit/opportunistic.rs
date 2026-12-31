@@ -153,7 +153,7 @@ fn a_server_offering_only_dot_is_asked_over_it_after_one_probe() {
     let server = endpoint.ip();
     assert_eq!(encryption.route(server), None);
 
-    encryption.probe(server, &query("probe.test"));
+    encryption.probe(server, || query("probe.test"));
     assert!(wait_until(SOON, || encryption.route(server).is_some()));
     let route = encryption.route(server).unwrap();
     assert_eq!(
@@ -185,7 +185,7 @@ fn a_server_offering_doq_is_asked_over_it_before_dot_is_tried() {
     let encryption = OpportunisticEncryption::with_ports(dot_port, endpoint.port());
     let server = endpoint.ip();
 
-    encryption.probe(server, &query("probe.test"));
+    encryption.probe(server, || query("probe.test"));
     assert!(wait_until(SOON, || encryption.route(server).is_some()));
     let route = encryption.route(server).unwrap();
     assert_eq!(route.encryption, Encryption::Doq);
@@ -205,7 +205,7 @@ fn a_server_that_answers_wrongly_over_doq_is_asked_over_dot_in_the_same_probe() 
     let dot = dot_upstream(ANSWER, Script::Each);
     let encryption = OpportunisticEncryption::with_ports(dot.addr.port(), doq.addr.port());
     let server = dot.addr.ip();
-    encryption.probe(server, &query("probe.test"));
+    encryption.probe(server, || query("probe.test"));
     assert!(wait_until(SOON, || encryption.route(server).is_some()));
     let route = encryption.route(server).unwrap();
     assert_eq!(route.encryption, Encryption::Dot);
@@ -393,11 +393,11 @@ fn a_server_that_resets_is_not_probed_again_within_damping() {
     let doq = (SocketAddr::new(server, doq_port), Encryption::Doq);
     let failed = |key| matches!(status(key), Some(Status::Failed(_)));
 
-    encryption.probe(server, &query("first.test"));
+    encryption.probe(server, || query("first.test"));
     assert!(wait_until(SOON, || failed(doq) && failed(dot)));
 
     for _ in 0..3 {
-        encryption.probe(server, &query("again.test"));
+        encryption.probe(server, || query("again.test"));
     }
     thread::sleep(Duration::from_millis(200));
     assert_eq!(accepts.load(Ordering::SeqCst), 1);

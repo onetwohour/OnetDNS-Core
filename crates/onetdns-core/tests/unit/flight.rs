@@ -12,20 +12,15 @@ fn table() -> Table {
 fn lead(table: &Table) -> FlightLeader<'_, u16, Answer> {
     match table.join(KEY) {
         Joined::Leader(leader) => leader,
-        _ => panic!("첫 요청은 리더여야 합니다"),
+        Joined::Follower(_) => panic!("첫 요청은 리더여야 합니다"),
     }
 }
 
-fn follower(table: &Table) -> Follower<Answer> {
+fn follow(table: &Table) -> Follower<u16, Answer> {
     match table.join(KEY) {
         Joined::Follower(follower) => follower,
-        _ => panic!("다른 스레드의 같은 요청은 팔로워여야 합니다"),
+        Joined::Leader(_) => panic!("진행 중인 같은 요청은 팔로워여야 합니다"),
     }
-}
-
-/// From another thread, since the leader's own thread goes alone.
-fn follow(table: &Table) -> Follower<Answer> {
-    std::thread::scope(|scope| scope.spawn(|| follower(table)).join().unwrap())
 }
 
 #[test]
@@ -35,7 +30,7 @@ fn a_waiting_follower_is_woken_with_the_leaders_result() {
     let (joined, on_join) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| {
-            let follower = follower(&table);
+            let follower = follow(&table);
             joined.send(()).unwrap();
             follower.wait(Duration::from_secs(5))
         });
@@ -48,13 +43,56 @@ fn a_waiting_follower_is_woken_with_the_leaders_result() {
 }
 
 #[test]
-fn the_leaders_own_thread_goes_alone() {
+fn a_flight_counts_as_followed_only_while_someone_follows_it() {
     let table = table();
     let _leader = lead(&table);
-    assert!(matches!(table.join(KEY), Joined::Alone));
     assert!(!table.is_followed(|key| *key == KEY));
-    let _follower = follow(&table);
+    let follower = follow(&table);
     assert!(table.is_followed(|key| *key == KEY));
+    drop(follower);
+    assert!(!table.is_followed(|key| *key == KEY));
+}
+
+#[test]
+fn a_result_nobody_waits_for_is_not_copied() {
+    struct Uncopied;
+    impl Clone for Uncopied {
+        fn clone(&self) -> Self {
+            panic!("기다리는 요청이 없는데 결과를 복사했습니다");
+        }
+    }
+    let table = FlightTable::new(|| Uncopied);
+    let Joined::Leader(leader) = table.join(KEY) else {
+        panic!("첫 요청은 리더여야 합니다");
+    };
+    leader.finish(&Uncopied);
+    assert_eq!(table.in_flight(), 0);
+}
+
+#[test]
+fn a_landing_leaves_a_ticket_for_each_follower_that_asked_for_one() {
+    let table = table();
+    let mailbox = Arc::new(Mailbox::new().unwrap());
+    let leader = lead(&table);
+    let (first, second, silent) = (follow(&table), follow(&table), follow(&table));
+    assert!(first.notify(&mailbox, 11));
+    assert!(second.notify(&mailbox, 12));
+    assert_eq!(first.landed(), None);
+
+    leader.finish(&Ok(4));
+    let mut tickets = Vec::new();
+    mailbox.collect(&mut tickets);
+    tickets.sort_unstable();
+    assert_eq!(tickets, [11, 12]);
+    assert!(
+        !silent.notify(&mailbox, 13),
+        "이미 끝난 요청에 알림을 걸었습니다"
+    );
+    for follower in [first, second, silent] {
+        assert_eq!(follower.landed(), Some(Ok(4)));
+    }
+    mailbox.collect(&mut tickets);
+    assert_eq!(tickets.len(), 2, "알림이 두 번 왔습니다");
 }
 
 #[test]
@@ -86,13 +124,9 @@ fn followers_waiting_for_one_age_give_up_together() {
     let table = table();
     let _leader = lead(&table);
     std::thread::sleep(Duration::from_millis(300));
-    let follower = follow(&table);
-    let asked = Instant::now();
-    assert_eq!(follower.wait_until_age(Duration::from_millis(300)), None);
-    assert!(
-        asked.elapsed() < Duration::from_millis(150),
-        "늦게 온 쪽이 자기 시간을 처음부터 다시 기다렸습니다"
-    );
+    let (early, late) = (follow(&table), follow(&table));
+    assert!(late.started().elapsed() >= Duration::from_millis(300));
+    assert_eq!(early.started(), late.started());
 }
 
 #[test]
@@ -101,16 +135,13 @@ fn a_new_key_leads_however_many_flights_are_in_the_air() {
     let leaders: Vec<_> = (0..=u16::MAX)
         .map(|key| match table.join(key) {
             Joined::Leader(leader) => leader,
-            _ => panic!("새 키의 요청은 리더여야 합니다"),
+            Joined::Follower(_) => panic!("새 키의 요청은 리더여야 합니다"),
         })
         .collect();
-    let shared = std::thread::scope(|scope| {
-        scope
-            .spawn(|| matches!(table.join(0), Joined::Follower(_)))
-            .join()
-            .unwrap()
-    });
-    assert!(shared, "진행 중인 요청에는 합류시켜야 합니다");
+    assert!(
+        matches!(table.join(0), Joined::Follower(_)),
+        "진행 중인 요청에는 합류시켜야 합니다"
+    );
     assert_eq!(table.in_flight(), leaders.len());
 }
 

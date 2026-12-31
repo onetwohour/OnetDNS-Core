@@ -12,7 +12,7 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
         "대조군이 무효입니다. 이 패킷은 파싱되면 안 됩니다"
     );
 
-    let allowed = server_with_chain("", |base| base);
+    let allowed = server("");
     let response = allowed
         .handle_unparsable(&packet, &ctx())
         .expect("읽지 못한 질의를 버렸습니다");
@@ -22,7 +22,7 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
     assert!(response.header.recursion_desired);
     assert!(response.questions.is_empty());
 
-    let denied = NativeServer::new(
+    let denied = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
@@ -30,10 +30,10 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
         ))),
         Arc::new(IpAcl::new(vec![], vec![], false)),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
+        Base::from(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
-        ))),
+        )),
         60,
     );
     assert!(
@@ -41,7 +41,7 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
         "거부한 클라이언트에게 서버가 있다고 알렸습니다"
     );
 
-    let mut dropped = server_with_chain("", |base| base);
+    let mut dropped = server("");
     dropped.acl = Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()]));
     assert!(
         dropped.handle_unparsable(&packet, &ctx()).is_none(),

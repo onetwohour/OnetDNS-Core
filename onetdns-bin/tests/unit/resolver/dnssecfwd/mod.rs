@@ -2,7 +2,9 @@ mod cache;
 mod envelope;
 
 use super::*;
+use crate::native::backend::Resolver;
 use crate::native::ResolveOutcome;
+use crate::resolver::testing::{over, Over};
 use onetdns_core::MutexExt;
 use onetdns_proto::{RData, Soa};
 use std::sync::Mutex;
@@ -72,11 +74,13 @@ fn strict_policy() -> ForwardValidationPolicy {
     }
 }
 
-fn layer_without_anchors(inner: Arc<dyn Resolver>) -> ForwardValidateLayer {
-    ForwardValidateLayer::new(
+fn layer_without_anchors(inner: Arc<dyn Resolver>) -> Over<ForwardValidateLayer> {
+    over(
         inner,
-        Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
-        strict_policy(),
+        ForwardValidateLayer::new(
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
+            strict_policy(),
+        ),
     )
 }
 
@@ -188,18 +192,17 @@ impl SignedTree {
         })
     }
 
-    fn layer(self: &Arc<Self>) -> ForwardValidateLayer {
+    fn layer(self: &Arc<Self>) -> Over<ForwardValidateLayer> {
         self.layer_with(strict_policy())
     }
 
-    fn layer_with(self: &Arc<Self>, policy: ForwardValidationPolicy) -> ForwardValidateLayer {
-        ForwardValidateLayer::new(
-            self.clone(),
-            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![self
-                .anchor
-                .clone()]))),
-            policy,
-        )
+    fn layer_with(self: &Arc<Self>, policy: ForwardValidationPolicy) -> Over<ForwardValidateLayer> {
+        over(self.clone(), self.validation(policy))
+    }
+
+    fn validation(&self, policy: ForwardValidationPolicy) -> ForwardValidateLayer {
+        let anchors = onetdns_core::SnapshotCell::from_pointee(vec![self.anchor.clone()]);
+        ForwardValidateLayer::new(Arc::new(anchors), policy)
     }
 
     fn zone(&self, apex: &str) -> &[Record] {
@@ -913,8 +916,11 @@ fn the_steps_of_an_alias_chain_share_one_query_budget() {
         asked(&[&[("far.signed.com", RecordType::A)][..], &chain[..queries]].concat())
     };
     let ask = |max_queries| {
-        let mut layer = tree.layer();
-        layer.max_queries = max_queries;
+        let layer = ForwardValidateLayer {
+            max_queries,
+            ..tree.validation(strict_policy())
+        };
+        let layer = over(tree.clone(), layer);
         let outcome = layer.resolve_outcome(&do_query("far.signed.com", RecordType::A));
         (outcome, tree.take_asked())
     };
@@ -957,15 +963,17 @@ fn validating_one_response_stops_asking_once_its_time_is_spent() {
         Vec::new(),
     );
     let ask = |time_limit| {
-        let layer = ForwardValidateLayer::new(
+        let layer = over(
             Arc::new(Slow(tree.clone())),
-            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![tree
-                .anchor
-                .clone()]))),
-            ForwardValidationPolicy {
-                time_limit,
-                ..strict_policy()
-            },
+            ForwardValidateLayer::new(
+                Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![tree
+                    .anchor
+                    .clone()]))),
+                ForwardValidationPolicy {
+                    time_limit,
+                    ..strict_policy()
+                },
+            ),
         );
         let outcome = layer.resolve_outcome(&do_query("www.signed.com", RecordType::A));
         (outcome, tree.take_asked())
@@ -1324,11 +1332,13 @@ fn a_forwarded_any_answer_keeps_its_first_rrset() {
 fn chain_cache_charges_the_key_set_each_name_holds() {
     const KEY: usize = 512;
     const CHAINS: usize = 4096;
-    let mut layer = layer_without_anchors(Arc::new(Canned {
-        answers: std::collections::HashMap::new(),
-        asked: std::sync::atomic::AtomicUsize::new(0),
-    }));
-    layer.chains = BoundedReadMostly::new(CHAINS);
+    let layer = ForwardValidateLayer {
+        chains: BoundedReadMostly::new(CHAINS),
+        ..ForwardValidateLayer::new(
+            Arc::new(onetdns_core::SnapshotCell::from_pointee(vec![])),
+            strict_policy(),
+        )
+    };
     let key = Dnskey {
         flags: 257,
         protocol: 3,

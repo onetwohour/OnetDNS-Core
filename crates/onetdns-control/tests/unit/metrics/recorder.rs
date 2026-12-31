@@ -5,6 +5,7 @@ use onetdns_core::{unix_now_ms, MutexExt};
 
 use crate::metrics::testing::{push_event, wait_collected};
 use crate::metrics::{channel, QueryEvent};
+use crate::querylog::record::{flag, Rcode};
 
 #[test]
 fn a_held_wakeup_is_sent_on_release() {
@@ -56,7 +57,7 @@ fn records_reach_the_log_with_their_fields() {
         PersistOpts::default(),
     );
     let name = Name::from_str("Fields.Example.").unwrap();
-    recorder.record_detailed(
+    recorder.query(Instant::now()).record(
         Transport::DoH,
         Action::Blocked,
         "192.0.2.77".parse().unwrap(),
@@ -95,17 +96,9 @@ fn nothing_is_collected_when_nobody_can_read_it() {
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("unread.example").unwrap();
     let hit = || {
-        let _timer = RequestTimer::start();
-        recorder.record_cache(true);
-        recorder.record(
-            Transport::Do53Udp,
-            Action::Resolved,
-            "127.0.0.1".parse().unwrap(),
-            Some(&name),
-            Some(RecordType::A),
-            true,
-            true,
-        );
+        let query = recorder.query(Instant::now());
+        query.cache_lookup(true);
+        query.outline(&name, true, true);
         let deadline = Instant::now() + Duration::from_millis(500);
         while stats.recent(8).is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -328,24 +321,10 @@ fn cache_lookups_count_with_their_request() {
     };
     let ignored = Name::from_str("ignored.test").unwrap();
     let other = Name::from_str("other.test").unwrap();
-    let ask = |stat: bool, name: &Name| {
-        rec.record(
-            Transport::Do53Udp,
-            Action::Resolved,
-            "127.0.0.1".parse().unwrap(),
-            name,
-            Some(RecordType::A),
-            false,
-            stat,
-        );
-    };
     let request = |hit: bool, stat: bool, name: &Name| {
-        let _timer = RequestTimer::start();
-        {
-            let _inner = RequestTimer::start();
-            rec.record_cache(hit);
-        }
-        ask(stat, name);
+        let query = rec.query(Instant::now());
+        query.cache_lookup(hit);
+        query.outline(name, false, stat);
     };
 
     request(true, false, &other);
@@ -355,43 +334,22 @@ fn cache_lookups_count_with_their_request() {
     request(false, true, &other);
     assert_eq!(counted(), (2, 1), "세는 질의의 캐시 조회를 빠뜨렸습니다");
 
-    rec.record_cache(true);
-    request(false, true, &other);
-    assert_eq!(counted(), (3, 1), "요청 밖의 캐시 조회를 셌습니다");
-    {
-        let _unrecorded = RequestTimer::start();
-        rec.record_cache(true);
-    }
+    rec.query(Instant::now()).cache_lookup(true);
     request(false, true, &other);
     assert_eq!(
         counted(),
-        (4, 1),
+        (3, 1),
         "기록하지 않은 요청의 캐시 조회를 셌습니다"
     );
-    {
-        let _outer = RequestTimer::start();
-        request(true, true, &ignored);
-        ask(true, &other);
-    }
-    assert_eq!(
-        counted(),
-        (4, 1),
-        "통계에서 뺀 안쪽 질의의 캐시 조회가 바깥 질의로 넘어갔습니다"
-    );
-}
 
-#[test]
-fn request_timer_measures_and_restores() {
-    assert_eq!(request_latency_us(), None, "타이머 없으면 재지 않음");
-    {
-        let _timer = RequestTimer::start();
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(
-            request_latency_us().is_some_and(|us| us >= 1_000),
-            "경과시간 측정"
-        );
-    }
-    assert_eq!(request_latency_us(), None, "드롭 후 이전 값으로 복원");
+    let (first, second) = (rec.query(Instant::now()), rec.query(Instant::now()));
+    first.cache_lookup(true);
+    second.cache_lookup(false);
+    first.outline(&ignored, false, true);
+    second.outline(&other, false, true);
+    assert_eq!(counted(), (4, 1), "다른 질의의 캐시 조회가 섞였습니다");
+    second.outline(&other, false, true);
+    assert_eq!(counted(), (4, 1), "캐시 조회 하나를 두 번 셌습니다");
 }
 
 #[test]
@@ -411,17 +369,9 @@ fn a_sample_never_splits_a_query_from_its_latency() {
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             for _ in 0..QUERIES {
-                let _timer = RequestTimer::start();
-                rec.record_cache(true);
-                rec.record(
-                    Transport::Do53Udp,
-                    Action::Resolved,
-                    "127.0.0.1".parse().unwrap(),
-                    Some(&name),
-                    Some(RecordType::A),
-                    false,
-                    true,
-                );
+                let query = rec.query(Instant::now());
+                query.cache_lookup(true);
+                query.outline(&name, false, true);
             }
         });
         while !writer.is_finished() {
@@ -441,17 +391,9 @@ fn the_totals_add_the_latency_the_log_shows() {
     let (rec, stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("timed.test").unwrap();
     {
-        let _timer = RequestTimer::start();
+        let query = rec.query(Instant::now());
         std::thread::sleep(Duration::from_millis(2));
-        rec.record(
-            Transport::Do53Udp,
-            Action::Resolved,
-            "127.0.0.1".parse().unwrap(),
-            Some(&name),
-            Some(RecordType::A),
-            true,
-            true,
-        );
+        query.outline(&name, true, true);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while stats.recent(1).is_empty() && Instant::now() < deadline {
@@ -468,14 +410,14 @@ fn the_totals_add_the_latency_the_log_shows() {
 }
 
 #[test]
-fn a_pending_response_gives_its_size_to_the_record_made_before_it() {
+fn a_response_gives_its_size_to_the_record_made_before_it() {
     let opts = RecorderOpts {
         querylog: true,
         ..RecorderOpts::default()
     };
     let (recorder, stats) = channel(8, 8, 0, opts, PersistOpts::default());
-    let record = |name: &str, response_size: u16| {
-        recorder.record_detailed(
+    let record = |query: &QueryRecord<'_>, name: &str, response_size: u16| {
+        query.record(
             Transport::Do53Udp,
             Action::Resolved,
             "198.51.100.4".parse().unwrap(),
@@ -489,42 +431,51 @@ fn a_pending_response_gives_its_size_to_the_record_made_before_it() {
             },
         );
     };
+    let ask = || recorder.query(Instant::now());
     {
-        let mut pending = PendingResponse::open(Some(&recorder));
-        record("kept.example", 0);
-        {
-            let mut inner = PendingResponse::open(Some(&recorder));
-            inner.sent(&[0]);
+        let waiting = ask().until_sent();
+        record(&waiting, "kept.example", 0);
+        ask().until_sent().sent(&[0]);
+        record(&waiting, "second.example", 0);
+        record(&waiting, "known.example", 77);
+        waiting.sent(&[0; 300]);
+    }
+    record(&ask().until_sent(), "unsent.example", 0);
+    record(&ask(), "outside.example", 0);
+    for (name, cut) in [("whole.example", false), ("cut.example", true)] {
+        let waiting = ask().until_sent();
+        record(&waiting, name, 0);
+        waiting.sent(&[0; 20]);
+        if cut {
+            waiting.cut();
         }
-        record("second.example", 0);
-        record("known.example", 77);
-        pending.sent(&[0; 300]);
     }
-    {
-        let _unsent = PendingResponse::open(Some(&recorder));
-        record("unsent.example", 0);
-    }
-    record("outside.example", 0);
 
-    wait_collected(&stats, 5);
+    wait_collected(&stats, 7);
     let mut events = stats.recent(8);
     events.sort_by_key(|event| event.id);
     let logged: Vec<_> = events
         .iter()
         .map(|event| {
             let name = event.name.as_ref().map(Name::to_string).unwrap_or_default();
-            (name, event.response_size)
+            let cut = event.flags & flag::TRUNCATED != 0;
+            (name, event.response_size, cut)
         })
         .collect();
     let expected = [
-        ("second.example.", 0),
-        ("known.example.", 77),
-        ("kept.example.", 300),
-        ("unsent.example.", 0),
-        ("outside.example.", 0),
+        ("second.example.", 0, false),
+        ("known.example.", 77, false),
+        ("kept.example.", 300, false),
+        ("unsent.example.", 0, false),
+        ("outside.example.", 0, false),
+        ("whole.example.", 20, false),
+        ("cut.example.", 20, true),
     ];
     assert!(
-        logged.iter().map(|(n, s)| (n.as_str(), *s)).eq(expected),
+        logged
+            .iter()
+            .map(|(name, size, cut)| (name.as_str(), *size, *cut))
+            .eq(expected),
         "응답 크기를 엉뚱한 레코드에 붙였다: {logged:?}"
     );
 }

@@ -1,27 +1,30 @@
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
-
-use crate::cache::wire::{scan_query, ScannedQuery};
-use crate::cache::WireHit;
-use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
+use onetdns_control::{Action, Answers, EventDiag, QueryName, Rcode};
 use onetdns_core::{AclDecision, FilterVerdict, RateDecision, RateLimiter, Snapshot};
 use onetdns_filter::{BlockEngine, NameKey};
-use onetdns_proto::{DnsClass, Labels, Message, RecordType as ApRt, ResponseCode};
+use onetdns_proto::{DnsClass, Labels, Message, RecordType as ApRt, ResponseCode, Writer};
 use onetdns_runtime::{
     encode_for, max_udp, Handler, RequestCtx, Transmit, WireDisposition as Wire,
 };
 
-use crate::native::observe::note_dropped;
-use crate::native::observe::Tap;
+use crate::cache::wire::{scan_query, ScannedQuery};
+use crate::cache::{NormalizedRequestKey, WireHit, WireStamp};
+use crate::native::net::LaneNet;
+use crate::native::observe::{
+    note_dropped, scanned_query_flags, tap, wire_rcode, wire_response_flags, wire_size, QueryLog,
+};
 use crate::native::query::{negotiate_edns, RuleMatch};
 use crate::native::response::{
     block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
 };
-use crate::native::{NativeFeatureSwap, NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
+use crate::native::{
+    finish_now, Cx, NativeFeatureSwap, NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES,
+};
 
 impl Handler for NativeServer {
     fn begin_round(&self) {
@@ -37,8 +40,8 @@ impl Handler for NativeServer {
     }
 
     fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        self.answer(&self.features.load(), request, ctx, Instant::now())
-            .map(|(response, _)| response)
+        let log = QueryLog::new(self.events(), Instant::now());
+        self.answer_here(&log, &self.features.load(), request, ctx)
     }
 
     fn respond(
@@ -48,19 +51,16 @@ impl Handler for NativeServer {
         received: Instant,
         out: &mut dyn Transmit,
     ) -> bool {
-        let mut pending = PendingResponse::open(self.events());
+        let log = QueryLog::until_sent(self.events(), received);
         let features = self.features.load();
-        let tap = Tap::open(&features, ctx);
-        let Some((response, _)) = self.answer(&features, request, ctx, received) else {
+        let Some(answer) = self.answer_here(&log, &features, request, ctx) else {
             return false;
         };
-        let Some(sent) = out.send(&response) else {
+        let Some(sent) = out.send(&answer) else {
             return false;
         };
-        pending.sent(sent);
-        if let Some(tap) = &tap {
-            tap.sent(sent);
-        }
+        log.sent(sent);
+        tap(&features, ctx, received, sent);
         true
     }
 
@@ -73,7 +73,7 @@ impl Handler for NativeServer {
         &self,
         packet: &[u8],
         ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
+        out: &mut Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
         let packet = WirePacket::new(packet, &self.features);
@@ -87,7 +87,7 @@ impl Handler for NativeServer {
         &self,
         packet: &[u8],
         ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
+        out: &mut Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
         self.wire_local(&WirePacket::new(packet, &self.features), ctx, out, now)
@@ -97,34 +97,32 @@ impl Handler for NativeServer {
         &self,
         request: &Message,
         ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
+        out: &mut Writer,
         emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<bool> {
-        let mut pending = PendingResponse::open(self.events());
-        self.handle_cached_axfr_wire(request, ctx, out, &mut |wire| {
+        let log = QueryLog::until_sent(self.events(), Instant::now());
+        self.handle_cached_axfr_wire(&log, request, ctx, out, &mut |wire| {
             if !emit(wire) {
-                pending.cut();
+                log.cut();
                 return false;
             }
-            pending.sent(wire);
+            log.sent(wire);
             true
         })
-    }
-
-    fn reactor_active(&self) -> bool {
-        self.features.lanes_hint().reactor && self.features.load().reactor_resolves()
     }
 
     fn lane<'a>(
         &'a self,
         poller: &'a onetdns_core::poll::Poller,
     ) -> Box<dyn onetdns_runtime::Lane + 'a> {
-        Box::new(crate::native::lane::ServerLane::new(self, poller))
+        let net = Rc::new(LaneNet::new(poller, &self.blocking));
+        Box::new(super::lane::open(self, net))
     }
 
     fn handle_multi(&self, request: &Message, ctx: &RequestCtx) -> Option<Vec<Message>> {
         let mut responses = Vec::new();
-        self.emit_responses(&self.features.load(), request, ctx, &mut |message| {
+        let log = QueryLog::new(self.events(), Instant::now());
+        self.emit_responses(&log, &self.features.load(), request, ctx, &mut |message| {
             responses.push(message);
             true
         })?;
@@ -157,18 +155,16 @@ impl Handler for NativeServer {
     }
 
     fn handle_stream(&self, request: &Message, ctx: &RequestCtx, out: &mut dyn Transmit) -> bool {
-        let mut pending = PendingResponse::open(self.events());
+        let received = Instant::now();
+        let log = QueryLog::until_sent(self.events(), received);
         let features = self.features.load();
-        let tap = Tap::open(&features, ctx);
-        self.emit_responses(&features, request, ctx, &mut |message| {
+        self.emit_responses(&log, &features, request, ctx, &mut |message| {
             let Some(sent) = out.send(&message) else {
-                pending.cut();
+                log.cut();
                 return false;
             };
-            pending.sent(sent);
-            if let Some(tap) = &tap {
-                tap.sent(sent);
-            }
+            log.sent(sent);
+            tap(&features, ctx, received, sent);
             true
         })
         .is_some()
@@ -202,65 +198,104 @@ impl<'a> WirePacket<'a> {
         self.features.get_or_init(|| self.swap.load())
     }
 
-    pub(crate) fn shared(&self) -> Option<(&ScannedQuery<'a>, &Snapshot<BlockEngine>)> {
+    pub(super) fn stamp(&self) -> Option<WireStamp> {
         let filter = self.allowed.get()?;
-        Some((self.scanned()?, filter))
+        let features = self.features();
+        let (_, cache) = features.wire.as_ref()?;
+        Some(cache.wire_stamp(features.wire_tag(filter)))
     }
 }
 
+pub(super) struct Reply {
+    message: Message,
+    /// Made by the whole pipeline; no other reply may be stored.
+    whole: bool,
+}
+
 impl NativeServer {
-    /// The flag tells whether the pipeline ran to its end; only then may it be cached.
-    fn answer(
+    pub(super) async fn answer(
         &self,
+        cx: &Cx<'_, '_>,
         features: &NativeFeatures,
         request: &Message,
-        ctx: &RequestCtx,
-        received: Instant,
-    ) -> Option<(Message, bool)> {
-        // Ahead of TSIG errors, so a dropped client gets no response at all.
+        ctx: &RequestCtx<'_>,
+    ) -> Option<Reply> {
         let (client, acl) = self.access(ctx, request)?;
         let filter = self.filter.load();
         let client = filter.client(client);
-        let _timer = onetdns_control::RequestTimer::start_at(received);
-        let ordinary_query = request.header.opcode == 0
-            && request
-                .questions
-                .first()
-                .is_none_or(|question| question.qtype != ApRt(251) && question.qtype != ApRt(252));
-        let query_tsig = if ordinary_query && onetdns_dnssec::tsig::contains_tsig(request) {
-            match self.check_tsig(request, ctx.raw, false, false) {
-                Ok(context) => context,
-                Err(response) => return Some((response, false)),
-            }
-        } else {
-            None
+        let finish = |reply: Option<Message>, whole| {
+            let mut message = reply?;
+            postprocess(features, &mut message, request);
+            Some(Reply { message, whole })
         };
-        let (mut resp, completed) = match self.handle_inner(request, ctx, features, (client, acl)) {
-            std::ops::ControlFlow::Continue(reply) => (reply?, true),
-            std::ops::ControlFlow::Break(reply) => (reply?, false),
+        let mut scope = match self.admit(cx, request, ctx, features, client, acl) {
+            ControlFlow::Continue(scope) => scope,
+            ControlFlow::Break(reply) => return finish(reply, false),
         };
-        postprocess(features, &mut resp, request);
-        if let Some((key, request_tsig)) = query_tsig {
-            resp.additionals.retain(|record| record.rtype != ApRt(250));
-            if onetdns_dnssec::tsig::sign_response_message(
-                &mut resp,
-                &key,
-                onetdns_core::unix_now(),
-                &request_tsig,
-            )
-            .is_err()
-            {
-                resp = error_resp(request, ResponseCode::ServFail);
-                onetdns_dnssec::tsig::sign_response_message(
-                    &mut resp,
-                    &key,
-                    onetdns_core::unix_now(),
-                    &request_tsig,
-                )
-                .expect("A minimal SERVFAIL can always be encoded before TSIG signing");
+        match self.handle_inner(cx, &mut scope, ctx, features).await {
+            ControlFlow::Continue(reply) => finish(reply, true),
+            ControlFlow::Break(reply) => finish(reply, false),
+        }
+    }
+
+    /// On the calling thread, the only place where a query may come with a TSIG.
+    fn answer_here(
+        &self,
+        log: &QueryLog,
+        features: &NativeFeatures,
+        request: &Message,
+        ctx: &RequestCtx,
+    ) -> Option<Message> {
+        let cx = Cx::caller(log);
+        let answer = || Some(finish_now(self.answer(&cx, features, request, ctx))?.message);
+        let mut questions = request.questions.iter();
+        if request.header.opcode != 0
+            || questions.any(|question| matches!(question.qtype, ApRt(251 | 252)))
+            || !onetdns_dnssec::tsig::contains_tsig(request)
+        {
+            return answer();
+        }
+        // Ahead of TSIG errors, so a dropped client gets no response at all.
+        self.access(ctx, request)?;
+        let tsig = match self.check_tsig(request, ctx.raw, false, false) {
+            Ok(tsig) => tsig,
+            Err(refusal) => return Some(refusal),
+        };
+        let mut message = answer()?;
+        if let Some((key, request_tsig)) = tsig {
+            message
+                .additionals
+                .retain(|record| record.rtype != ApRt(250));
+            let now = onetdns_core::unix_now();
+            let sign = onetdns_dnssec::tsig::sign_response_message;
+            if sign(&mut message, &key, now, &request_tsig).is_err() {
+                message = error_resp(request, ResponseCode::ServFail);
+                sign(&mut message, &key, now, &request_tsig)
+                    .expect("A minimal SERVFAIL can always be encoded before TSIG signing");
             }
         }
-        Some((resp, completed))
+        Some(message)
+    }
+
+    pub(super) fn write_reply<'o>(
+        &self,
+        features: &NativeFeatures,
+        request: &Message,
+        transport: onetdns_runtime::Transport,
+        reply: &Reply,
+        stamp: Option<WireStamp>,
+        out: &'o mut Writer,
+    ) -> &'o [u8] {
+        let wire = encode_for(transport, request, &reply.message, out);
+        // Datagrams hit what is stored, so it must fit the size they negotiate.
+        let kept = stamp.filter(|_| reply.whole && wire.len() <= max_udp(request));
+        if let (Some(stamp), Some((factory, cache))) = (kept, &features.wire) {
+            if let Some(key) = NormalizedRequestKey::from_request(request) {
+                let logged = self.events().map(|_| reply.message.answers.as_slice());
+                cache.store_wire(factory, stamp, key.as_slice(), wire, logged);
+            }
+        }
+        wire
     }
 
     /// Whatever answers outside the pipeline must ask this, or it is an open amplifier.
@@ -281,7 +316,7 @@ impl NativeServer {
         &self,
         packet: &WirePacket,
         ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
+        out: &mut Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
         let authority = self.authority_wire_dispatch(packet, ctx, out, now.instant);
@@ -295,11 +330,7 @@ impl NativeServer {
         if !f.lanes.wire {
             return Wire::Fallback;
         }
-        let Some(runtime) = f
-            .lane_runtime
-            .as_ref()
-            .filter(|runtime| runtime.factory.is_some())
-        else {
+        let Some((_, cache)) = &f.wire else {
             return Wire::Fallback;
         };
 
@@ -318,10 +349,7 @@ impl NativeServer {
 
         let filter = self.filter.load();
         let filter_tag = f.wire_tag(filter.as_arc());
-        if let Some(hit) = runtime
-            .cache
-            .wire_get(scanned.key(), filter_tag, now.uptime)
-        {
+        if let Some(hit) = cache.wire_get(scanned.key(), filter_tag, now.uptime) {
             return self.answer_wire_hit(&filter, scanned, hit, ctx, out, now.instant);
         }
         if !filter.is_trivially_allow() {
@@ -339,37 +367,23 @@ impl NativeServer {
         &self,
         packet: &WirePacket,
         ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
+        out: &mut Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
-        let Some((scanned, filter)) = packet.shared() else {
-            return Wire::Fallback;
-        };
-        let f = packet.features();
-        let Some(runtime) = &f.lane_runtime else {
+        let Some(stamp) = packet.stamp() else {
             return Wire::Fallback;
         };
         let Ok(request) = Message::parse(packet.bytes) else {
             return Wire::Fallback;
         };
-        let epoch = runtime.cache.epoch();
-        let mut pending = PendingResponse::open(self.events());
-        let Some((response, completed)) = self.answer(f, &request, ctx, now.instant) else {
+        let features = packet.features();
+        let log = QueryLog::until_sent(self.events(), now.instant);
+        let cx = Cx::caller(&log);
+        let Some(reply) = finish_now(self.answer(&cx, features, &request, ctx)) else {
             return Wire::Drop;
         };
-        let wire = encode_for(ctx.transport, &request, &response, out);
-        pending.sent(wire);
-        // Datagrams hit what is stored, so it must fit the size they negotiate.
-        if completed && wire.len() <= max_udp(&request) {
-            runtime.store_wire_response(
-                epoch,
-                scanned.key(),
-                wire,
-                f.wire_tag(filter),
-                self.events().map(|_| response.answers.as_slice()),
-                now.uptime,
-            );
-        }
+        let transport = ctx.transport;
+        log.sent(self.write_reply(features, &request, transport, &reply, Some(stamp), out));
         Wire::Respond
     }
 
@@ -379,7 +393,7 @@ impl NativeServer {
         scanned: &ScannedQuery,
         hit: WireHit<'_>,
         ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
+        out: &mut Writer,
         now: std::time::Instant,
     ) -> Wire {
         // The structured path truncates; decided first, no limiter is charged.
@@ -412,19 +426,17 @@ impl NativeServer {
         if let Some(name) = qname {
             Self::count_fast_answer(&client, name, qtype);
         }
-        if let Some(recorder) = self.events() {
-            let _timer = onetdns_control::RequestTimer::start_at(now);
-            recorder.record_cache(true);
-            self.rec_rc_diag_with(
-                recorder,
+        let log = QueryLog::new(self.events(), now);
+        if log.is_on() {
+            log.cache_lookup(true);
+            log.rec_diag(
                 &client,
                 Action::Resolved,
                 QueryName::Wire(scanned.qname),
                 Some(qtype),
-                wire_rcode(&out.buf),
                 "",
-                None,
                 EventDiag {
+                    rcode: wire_rcode(&out.buf),
                     answers: Answers::Encoded(hit.entry().log_answers()),
                     flags: scanned_query_flags(scanned)
                         | wire_response_flags(&out.buf)
@@ -443,7 +455,7 @@ impl NativeServer {
         filter: &BlockEngine,
         scanned: &ScannedQuery,
         ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
+        out: &mut Writer,
         now: std::time::Instant,
     ) -> ControlFlow<Wire> {
         // Every client gets a wire hit, so no answer that differs by client may be stored.
@@ -485,11 +497,10 @@ impl NativeServer {
             return ControlFlow::Break(Wire::Fallback);
         }
         Self::count_fast_answer(&client, qname, qtype);
-        if let Some(recorder) = self.events() {
-            let _timer = onetdns_control::RequestTimer::start_at(now);
-            let mut pending = PendingResponse::open(Some(recorder));
+        let log = QueryLog::until_sent(self.events(), now);
+        if log.is_on() {
             let rule = explained.matched.as_deref();
-            self.rec_rc_diag(
+            log.rec_rule(
                 &client,
                 Action::Blocked,
                 QueryName::Wire(scanned.qname),
@@ -497,13 +508,14 @@ impl NativeServer {
                 Rcode::Code(block_rcode(&block, qtype).0),
                 RuleMatch::filter(explained.stage, rule, explained.source),
             );
-            pending.sent(&out.buf);
+            log.sent(&out.buf);
         }
         ControlFlow::Break(Wire::Respond)
     }
 
     fn emit_responses(
         &self,
+        log: &QueryLog,
         features: &NativeFeatures,
         request: &Message,
         ctx: &RequestCtx,
@@ -516,8 +528,8 @@ impl NativeServer {
                 .first()
                 .is_some_and(|q| q.qtype == ApRt(252) || q.qtype == ApRt(251));
         if !is_xfr {
-            let (response, _) = self.answer(features, request, ctx, Instant::now())?;
-            return emit(response).then_some(());
+            let answer = self.answer_here(log, features, request, ctx)?;
+            return emit(answer).then_some(());
         }
         let client = self.identify(ctx, Some(request));
         let acl = self.acl.check(&client);
@@ -545,9 +557,8 @@ impl NativeServer {
             ));
         }
 
-        let _timer = onetdns_control::RequestTimer::start();
         if acl == AclDecision::Deny {
-            self.rec(&client, Action::Denied, None, None);
+            log.rec(&client, Action::Denied, None, None);
             let edns = with_ede(
                 None,
                 request,
@@ -558,7 +569,7 @@ impl NativeServer {
             return reply(finalize(error_resp(request, ResponseCode::Refused), edns));
         }
         if self.rate_limiters.check(&client) == RateDecision::Throttle {
-            self.rec_rc(
+            log.rec_rc(
                 &client,
                 Action::Throttled,
                 request.questions.first().map(|question| &question.name),
@@ -574,7 +585,6 @@ impl NativeServer {
             );
             return reply(finalize(error_resp(request, ResponseCode::ServFail), edns));
         }
-        let qname = request.questions.first()?.name.clone();
-        self.handle_axfr(request, ctx, &qname, &client, edns, emit)
+        self.handle_axfr(log, request, ctx, &client, edns, emit)
     }
 }

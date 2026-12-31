@@ -179,6 +179,8 @@ mod edns_option {
             Edns::from_record(&cut).is_none(),
             "copying the options refuses the same record"
         );
+        query.additionals = vec![cut];
+        assert!(query.try_encode().is_err(), "a cut option is not sent");
     }
 }
 

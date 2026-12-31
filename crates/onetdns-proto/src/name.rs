@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{hash_map::RandomState, HashMap};
 use std::fmt::Write as _;
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::wire::{Reader, Writer};
@@ -11,13 +10,51 @@ use crate::ProtoError;
 pub const MAX_NAME_LEN: usize = 255;
 
 /// Each label below the root takes at least two octets.
-const MAX_LABELS: usize = (MAX_NAME_LEN - 1) / 2;
+pub(crate) const MAX_LABELS: usize = (MAX_NAME_LEN - 1) / 2;
 
 /// A pointer leads to a label or the root: one per label a name holds, and one more.
 const MAX_JUMPS: usize = MAX_LABELS + 1;
 
-/// Past this one hostile message would hold its table for the worker's lifetime.
-const MAX_RETAINED_NAME_ENTRIES: usize = 64;
+/// Eight bytes at a time, where the standard library takes one.
+pub(crate) fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    let (Some(a_end), Some(b_end)) = (a.last_chunk(), b.last_chunk()) else {
+        return a.eq_ignore_ascii_case(b);
+    };
+    let same = |a: &[u8; 8], b: &[u8; 8]| a == b || folded(a) == folded(b);
+    a.len() == b.len()
+        && std::iter::zip(a.as_chunks().0, b.as_chunks().0).all(|(a, b)| same(a, b))
+        && same(a_end, b_end)
+}
+
+fn folded(bytes: &[u8; 8]) -> u64 {
+    const EACH: u64 = u64::MAX / 0xFF;
+    let word = u64::from_ne_bytes(*bytes);
+    let low = word & (0x7F * EACH);
+    let from_a = low + EACH * u64::from(0x80 - b'A');
+    let past_z = low + EACH * u64::from(0x7F - b'Z');
+    let upper = (from_a ^ past_z) & !word & (0x80 * EACH);
+    word | upper >> 2
+}
+
+/// A map key: names that differ only in case are one.
+#[derive(Debug, Clone)]
+pub struct Caseless(pub Name);
+
+impl PartialEq for Caseless {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_case(&other.0)
+    }
+}
+
+impl Eq for Caseless {}
+
+impl Hash for Caseless {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut folded = [0; MAX_NAME_LEN];
+        let folded = self.0.canonical_key_into(&mut folded);
+        state.write(folded.expect("no name is longer"));
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Labels<'a> {
@@ -156,10 +193,14 @@ pub fn parent_canonical_key(key: &[u8]) -> Option<&[u8]> {
 }
 
 impl Name {
-    /// Not one shared root: every core would write its reference count.
+    /// One for each thread, or every core would write the same reference count.
     pub fn root() -> Self {
+        thread_local! {
+            static ROOT: Arc<[u8]> = Arc::from([0u8]);
+        }
+        let shared = ROOT.try_with(Arc::clone);
         Self {
-            wire: Arc::from([0u8]),
+            wire: shared.unwrap_or_else(|_| Arc::from([0u8])),
         }
     }
 
@@ -267,11 +308,9 @@ impl Name {
     }
 
     pub fn push_canonical_key(&self, out: &mut Vec<u8>) {
-        for label in self.labels() {
-            out.push(label.len() as u8);
-            out.extend(label.iter().map(u8::to_ascii_lowercase));
-        }
-        out.push(0);
+        let start = out.len();
+        out.extend_from_slice(&self.wire);
+        out[start..].make_ascii_lowercase();
     }
 
     pub fn canonical_key_into<'a>(&self, out: &'a mut [u8]) -> Option<&'a [u8]> {
@@ -292,27 +331,13 @@ impl Name {
         self.write_canonical_from(start, out)
     }
 
+    /// A length octet is at most 63, below every letter.
     fn write_canonical_from<'a>(&self, start: usize, out: &'a mut [u8]) -> Option<&'a [u8]> {
-        let needed = self.wire.len().checked_sub(start)?;
-        if needed > out.len() {
-            return None;
-        }
-        let mut offset = 0;
-        let labels = Labels {
-            wire: &self.wire,
-            front: start,
-            back: self.wire.len().checked_sub(1)?,
-        };
-        for label in labels {
-            out[offset] = label.len() as u8;
-            offset += 1;
-            for &byte in label {
-                out[offset] = byte.to_ascii_lowercase();
-                offset += 1;
-            }
-        }
-        out[offset] = 0;
-        Some(&out[..needed])
+        let suffix = self.wire.get(start..)?;
+        let out = out.get_mut(..suffix.len())?;
+        out.copy_from_slice(suffix);
+        out.make_ascii_lowercase();
+        Some(out)
     }
 
     pub fn to_ascii_lower(&self) -> String {
@@ -330,7 +355,6 @@ impl Name {
 
     pub fn with_case(&self, upper: impl Fn(usize) -> bool) -> Self {
         let octets = self.wire.iter().enumerate();
-        // A length octet is at most 63, below every letter.
         let cased = octets.map(|(at, octet)| match upper(at) {
             true => octet.to_ascii_uppercase(),
             false => octet.to_ascii_lowercase(),
@@ -375,20 +399,18 @@ impl Name {
     }
 
     pub fn eq_ignore_case(&self, other: &Name) -> bool {
-        self.wire.eq_ignore_ascii_case(&other.wire)
+        eq_ignore_case(&self.wire, &other.wire)
     }
 
     pub fn ends_with_ignore_case(&self, suffix: &Name) -> bool {
-        let own_labels = self.num_labels();
-        let suffix_labels = suffix.num_labels();
-        if own_labels < suffix_labels {
+        let Some(cut) = self.wire.len().checked_sub(suffix.wire.len()) else {
             return false;
+        };
+        let mut label = 0;
+        while label < cut {
+            label += usize::from(self.wire[label]) + 1;
         }
-        let mut start = 0;
-        for _ in 0..own_labels - suffix_labels {
-            start += usize::from(self.wire[start]) + 1;
-        }
-        self.wire[start..].eq_ignore_ascii_case(&suffix.wire)
+        label == cut && eq_ignore_case(&self.wire[cut..], &suffix.wire)
     }
 
     /// RFC 4034 canonical order.
@@ -413,7 +435,7 @@ impl Name {
         let own = own[..own_count].iter().rev();
         own.zip(theirs[..their_count].iter().rev())
             .map(|(&a, &b)| (label(&self.wire, a), label(&other.wire, b)))
-            .find(|(a, b)| a != b && !a.eq_ignore_ascii_case(b))
+            .find(|(a, b)| !eq_ignore_case(a, b))
             .map_or(own_count.cmp(&their_count), |(a, b)| {
                 folded(a).cmp(folded(b))
             })
@@ -436,75 +458,66 @@ impl Name {
 
     pub fn parse(r: &mut Reader) -> Result<Self, ProtoError> {
         let buf = r.buf;
-        let mut wire = [0u8; MAX_NAME_LEN];
-        let mut wire_len = 0usize;
         let mut pos = r.pos;
-        let mut jumped = false;
+        let mut run = r.pos;
+        let mut before = [0u8; MAX_NAME_LEN];
+        let mut before_len = 0usize;
+        let mut end = None;
         let mut jumps = 0usize;
-        let mut end = r.pos;
         let mut total = 1usize;
 
         loop {
-            if !jumped && pos >= r.limit {
+            let limit = if end.is_none() { r.limit } else { buf.len() };
+            if pos >= limit {
                 return Err(ProtoError::Eof);
             }
             let len = *buf.get(pos).ok_or(ProtoError::Eof)? as usize;
             match len & 0xC0 {
+                0x00 if len == 0 => break,
                 0x00 => {
-                    if len == 0 {
-                        if !jumped {
-                            end = pos + 1;
-                        }
-                        break;
-                    }
-                    let start = pos.checked_add(1).ok_or(ProtoError::Eof)?;
-                    let label_end = start.checked_add(len).ok_or(ProtoError::Eof)?;
-                    if !jumped && label_end > r.limit {
+                    pos += len + 1;
+                    if pos > limit {
                         return Err(ProtoError::Eof);
                     }
-                    let lab = buf.get(start..label_end).ok_or(ProtoError::Eof)?;
-                    total = total
-                        .checked_add(len + 1)
-                        .ok_or_else(|| ProtoError::Name("Name too long".into()))?;
+                    total += len + 1;
                     if total > MAX_NAME_LEN {
                         return Err(ProtoError::Name("Name too long".into()));
                     }
-                    wire[wire_len] = len as u8;
-                    wire_len += 1;
-                    let wire_end = wire_len + len;
-                    wire[wire_len..wire_end].copy_from_slice(lab);
-                    wire_len = wire_end;
-                    pos = label_end;
                 }
                 0xC0 => {
-                    if !jumped && pos.checked_add(2).ok_or(ProtoError::Eof)? > r.limit {
+                    if pos + 2 > limit {
                         return Err(ProtoError::Eof);
                     }
-                    let b2 = *buf.get(pos + 1).ok_or(ProtoError::Eof)? as usize;
-                    if !jumped {
-                        end = pos + 2;
-                    }
-                    jumped = true;
+                    let low = *buf.get(pos + 1).ok_or(ProtoError::Eof)? as usize;
                     jumps += 1;
                     if jumps > MAX_JUMPS {
                         return Err(ProtoError::Name("Compression pointer loop".into()));
                     }
-                    let ptr = ((len & 0x3F) << 8) | b2;
-                    if ptr >= pos {
+                    let to = ((len & 0x3F) << 8) | low;
+                    if to >= pos {
                         return Err(ProtoError::Name("Invalid compression pointer".into()));
                     }
-                    pos = ptr;
+                    let labels = &buf[run..pos];
+                    before[before_len..before_len + labels.len()].copy_from_slice(labels);
+                    before_len += labels.len();
+                    end.get_or_insert(pos + 2);
+                    (pos, run) = (to, to);
                 }
                 _ => return Err(ProtoError::Name("Reserved label length bits".into())),
             }
         }
-        r.pos = end;
-        if wire_len == 0 {
+        r.pos = end.unwrap_or(pos + 1);
+        if total == 1 {
             return Ok(Self::root());
         }
-        wire[wire_len] = 0;
+        let last = &buf[run..=pos];
+        if before_len == 0 {
+            return Ok(Self { wire: last.into() });
+        }
+        let whole = before_len + last.len();
+        before[before_len..whole].copy_from_slice(last);
         Ok(Self {
-            wire: Arc::from(&wire[..=wire_len]),
+            wire: before[..whole].into(),
         })
     }
 
@@ -542,28 +555,27 @@ impl Name {
         }
     }
 
-    /// Pointers have 14 bits.
     pub fn encode(&self, w: &mut Writer) {
-        let mut key_buf = [0u8; MAX_NAME_LEN];
-        let Some(key) = self.canonical_key_into(&mut key_buf) else {
-            w.fail("Canonical DNS name key exceeds 255 bytes");
-            return;
+        let mut lower = [0u8; MAX_NAME_LEN];
+        let lower = &mut lower[..self.wire.len()];
+        lower.copy_from_slice(&self.wire);
+        lower.make_ascii_lowercase();
+        let suffixes = w.names.suffixes(lower);
+        let offset = w.buf.len();
+        let new = match w.names.find(&suffixes, lower, &w.buf) {
+            Some((held, pointer)) => {
+                w.push_bytes(&self.wire[..suffixes.start(held)]);
+                w.push_u16(pointer);
+                held
+            }
+            None => {
+                w.push_bytes(&self.wire);
+                MAX_LABELS
+            }
         };
-        let mut key_offset = 0;
-        for label in self.labels() {
-            let key = &key[key_offset..];
-            if let Some(off) = w.names.get(key) {
-                w.push_u16(0xC000 | off);
-                return;
-            }
-            if !w.is_failed() && w.buf.len() < 0x4000 {
-                w.names.insert(key, w.buf.len() as u16);
-            }
-            w.push_u8(label.len() as u8);
-            w.push_bytes(label);
-            key_offset += label.len() + 1;
+        if !w.is_failed() {
+            w.names.add(&suffixes, new, offset);
         }
-        w.push_u8(0);
     }
 
     pub(crate) fn encode_uncompressed(&self, w: &mut Writer) {
@@ -637,94 +649,6 @@ fn write_label(out: &mut impl std::fmt::Write, label: &[u8], lower: bool) -> std
         }
     }
     Ok(())
-}
-
-#[derive(Default)]
-pub(crate) struct NameMap {
-    heads: HashMap<u64, usize, BuildHasherDefault<IdentityHasher>>,
-    entries: Vec<NameMapEntry>,
-    active: usize,
-    hash_builder: RandomState,
-}
-
-struct NameMapEntry {
-    key: Vec<u8>,
-    offset: u16,
-    next: Option<usize>,
-}
-
-/// The keys are hashes already, with a random seed.
-#[derive(Default)]
-struct IdentityHasher(u64);
-
-impl Hasher for IdentityHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        let mut value = 0u64;
-        for (shift, byte) in bytes.iter().take(8).enumerate() {
-            value |= u64::from(*byte) << (shift * 8);
-        }
-        self.0 = value;
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
-    }
-}
-
-impl NameMap {
-    fn hash(&self, key: &[u8]) -> u64 {
-        let mut hasher = self.hash_builder.build_hasher();
-        hasher.write(key);
-        hasher.finish()
-    }
-
-    pub(crate) fn get(&self, key: &[u8]) -> Option<u16> {
-        let mut current = self.heads.get(&self.hash(key)).copied();
-        while let Some(index) = current {
-            let entry = self.entries.get(index)?;
-            if entry.key == key {
-                return Some(entry.offset);
-            }
-            current = entry.next;
-        }
-        None
-    }
-
-    pub(crate) fn insert(&mut self, key: &[u8], offset: u16) {
-        let hash = self.hash(key);
-        let next = self.heads.insert(hash, self.active);
-        if let Some(entry) = self.entries.get_mut(self.active) {
-            entry.key.clear();
-            entry.key.extend_from_slice(key);
-            entry.offset = offset;
-            entry.next = next;
-        } else {
-            self.entries.push(NameMapEntry {
-                key: key.to_vec(),
-                offset,
-                next,
-            });
-        }
-        self.active += 1;
-    }
-
-    pub(crate) fn clear(&mut self) {
-        if self.entries.len() > MAX_RETAINED_NAME_ENTRIES {
-            self.entries = Vec::new();
-            self.heads = HashMap::default();
-        } else {
-            self.heads.clear();
-        }
-        self.active = 0;
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.active == 0
-    }
 }
 
 #[cfg(test)]

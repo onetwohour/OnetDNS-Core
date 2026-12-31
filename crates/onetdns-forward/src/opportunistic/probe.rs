@@ -39,7 +39,7 @@ impl Drop for Probe {
 }
 
 impl Probe {
-    pub(super) fn claim(server: Endpoints, request: &Message) -> Option<Self> {
+    pub(super) fn claim(server: Endpoints, request: impl FnOnce() -> Message) -> Option<Self> {
         Self::claim_in(&PROBES, upstream::left(), server, request)
     }
 
@@ -48,7 +48,7 @@ impl Probe {
         places: &'static Places,
         limit: usize,
         server: Endpoints,
-        request: &Message,
+        request: impl FnOnce() -> Message,
     ) -> Option<Self> {
         let shard = || memory().lock_hashed(server.hash);
         let key = shard().claim_probe(&server, Instant::now())?;
@@ -59,7 +59,7 @@ impl Probe {
         Some(Self {
             server,
             key,
-            request: request.clone(),
+            request: request(),
             _place: place,
         })
     }

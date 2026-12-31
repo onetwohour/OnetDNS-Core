@@ -1,6 +1,6 @@
 use onetdns_proto::Message;
 
-use crate::{age_answer, validate_response, ForwardError, Lost};
+use crate::{age_answer, ForwardError, Lost};
 
 pub(crate) enum Reply {
     Dns { message: Vec<u8>, age: u32 },
@@ -14,12 +14,11 @@ impl Reply {
     /// An outer Err means that another connection may answer, an inner one that it failed.
     pub(crate) fn read(
         self,
-        request: &Message,
-        id: Option<u16>,
         protocol: &str,
+        own: impl FnOnce(&Message) -> bool,
     ) -> Result<Result<Message, ForwardError>, Lost> {
         let failure = match self {
-            Reply::Dns { message, age } => return Ok(read_answer(&message, request, id, age)),
+            Reply::Dns { message, age } => return Ok(read_answer(&message, age, own)),
             // RFC 8484 has a 200 response carry a DNS message.
             Reply::Status(200) => ForwardError::BadResponse,
             Reply::Status(status) => {
@@ -38,12 +37,11 @@ impl Reply {
 
 fn read_answer(
     body: &[u8],
-    request: &Message,
-    id: Option<u16>,
     age: u32,
+    own: impl FnOnce(&Message) -> bool,
 ) -> Result<Message, ForwardError> {
-    let mut answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
-    validate_response(request, &answer, id)?;
+    let answer = Message::parse(body).ok().filter(own);
+    let mut answer = answer.ok_or(ForwardError::BadResponse)?;
     age_answer(&mut answer, age);
     Ok(answer)
 }

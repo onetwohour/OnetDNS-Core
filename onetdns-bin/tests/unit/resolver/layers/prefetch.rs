@@ -1,5 +1,6 @@
 use super::*;
 use crate::cache::CacheLayer;
+use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::*;
 use crate::resolver::layers::{answer_message, ServeStaleLayer};
 
@@ -18,18 +19,12 @@ fn prefetching(
     cap: usize,
     min_hits: u32,
     ttl_pct: u32,
-) -> PrefetchLayer {
-    let cache = CacheLayer::new(backend, 1024, 1, 0, 3600, 0, 3600);
-    let handle = cache.handle();
-    PrefetchLayer::with_policy(
-        Arc::new(cache),
-        handle,
-        tick,
-        cap,
-        min_hits,
-        ttl_pct,
-        Arc::default(),
-    )
+) -> Over<PrefetchLayer> {
+    let cache = over(backend, CacheLayer::new(1024, 1, 0, 3600, 0, 3600));
+    let handle = cache.handle().clone();
+    prefetch_over(cache, |ask| {
+        PrefetchLayer::with_policy(ask, handle, tick, cap, min_hits, ttl_pct, Arc::default())
+    })
 }
 
 fn key(name: &str) -> FlightKey {
@@ -59,12 +54,11 @@ fn put(tracked: &Tracked, name: &str, refresh_at: Uptime, hits: u32) {
     );
 }
 
-fn pass(layer: &PrefetchLayer, min_hits: u32) {
-    let (inner, cache) = (&*layer.inner, &layer.cache);
+fn pass(layer: &Over<PrefetchLayer>, min_hits: u32) {
     refresh_due(
         &layer.tracked,
-        inner,
-        cache,
+        &|request| layer.refresh(request),
+        &layer.cache,
         layer.ttl_pct,
         min_hits,
         &layer.stop,
@@ -335,30 +329,20 @@ fn prefetch_refresh_does_not_keep_an_unasked_name() {
 
 #[test]
 fn a_refresh_leaves_a_schedule_set_meanwhile() {
-    struct Rescheduled<'a>(&'a Tracked);
-    impl Resolver for Rescheduled<'_> {
-        fn resolve(&self, req: &Message) -> Option<Message> {
-            let key = FlightKey::from_request(req)?;
-            let mut tracked = self.0.lock(key.as_slice());
-            tracked
-                .peek_mut(&key)
-                .unwrap()
-                .schedule(Uptime::now(), 100, 90);
-            None
-        }
-    }
-
     let tracked = Tracked::maps(16);
-    let cache = CacheLayer::new(Settable::new(0), 16, 1, 0, 3600, 0, 3600).handle();
+    let cache = over(Settable::new(0), CacheLayer::new(16, 1, 0, 3600, 0, 3600))
+        .handle()
+        .clone();
     put(&tracked, "asked-again.test", Uptime::now(), 1);
     let (due_at, key, request) = take_due(&tracked, 1).next().unwrap();
-    refresh(
-        &tracked,
-        &Rescheduled(&tracked),
-        &cache,
-        90,
-        (due_at, &key, &request),
-    );
+    let reschedule = |request: &Message| {
+        let key = FlightKey::from_request(request).unwrap();
+        let mut tracked = tracked.lock(key.as_slice());
+        let entry = tracked.peek_mut(&key).unwrap();
+        entry.schedule(Uptime::now(), 100, 90);
+        ResolveOutcome::Failure(crate::native::ResolveFailure::Permanent(None))
+    };
+    refresh(&tracked, &reschedule, &cache, 90, (due_at, &key, &request));
     assert!(
         tracked.lock(key.as_slice()).contains_key(&key),
         "갱신하는 동안 질의가 새로 잡은 일정을 지웠습니다"
@@ -368,29 +352,33 @@ fn a_refresh_leaves_a_schedule_set_meanwhile() {
 #[test]
 fn a_refresh_reaches_the_stale_answers_too() {
     let backend = Settable::new(2);
-    let cache = CacheLayer::new(backend.clone(), 1024, 1, 0, 3600, 0, 3600);
-    let handle = cache.handle();
-    let stale = ServeStaleLayer::new(
-        Arc::new(cache),
-        handle.clone(),
-        Duration::from_secs(60),
-        16,
-        0,
-        3600,
-        30,
-        false,
-        None,
-        true,
-    );
-    let layer = PrefetchLayer::with_policy(
-        Arc::new(stale),
-        handle,
-        Duration::from_millis(100),
-        16,
-        1,
-        50,
-        Arc::default(),
-    );
+    let cache = over(backend.clone(), CacheLayer::new(1024, 1, 0, 3600, 0, 3600));
+    let handle = cache.handle().clone();
+    let stale = stale_over(cache, |ask| {
+        ServeStaleLayer::new(
+            ask,
+            handle.clone(),
+            Duration::from_secs(60),
+            16,
+            0,
+            3600,
+            30,
+            false,
+            None,
+            true,
+        )
+    });
+    let layer = prefetch_over(stale, |ask| {
+        PrefetchLayer::with_policy(
+            ask,
+            handle,
+            Duration::from_millis(100),
+            16,
+            1,
+            50,
+            Arc::default(),
+        )
+    });
 
     let request = query("renumbered.test", RecordType::A);
     let start = Instant::now();

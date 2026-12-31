@@ -118,7 +118,7 @@ fn a_query_with_no_memory_to_wait_for_keys_in_leaves_no_wait_behind() {
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     reactor.memory.room = Room::of(&NOTHING);
-    start(&mut reactor, &recursor, "host.test");
+    start(&mut reactor, &recursor, "wide.test");
     let done = drive(&mut reactor, &recursor);
     assert_eq!(done[0].result.as_ref().err(), Some(&RecurseError::Busy));
     assert_eq!((live(&reactor), reactor.extra), (1, 1));

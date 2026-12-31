@@ -5,7 +5,7 @@ impl Tally {
         Self {
             transport,
             action,
-            latency_us: None,
+            latency_us: 0,
             cache: (0, 0),
         }
     }

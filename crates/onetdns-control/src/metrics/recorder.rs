@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -15,113 +16,135 @@ use super::store::saved_log;
 use super::totals::{Metrics, Tally};
 use super::{retention_cutoff_us, Action, RecorderRuntime};
 use crate::querylog::recent::RecentLog;
-use crate::querylog::record::{self, Entry, EventDiag, Rcode};
+use crate::querylog::record::{self, Entry, EventDiag};
 
 thread_local! {
-    static REQUEST_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    static CACHE_LOOKUPS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
-    static HOLDING_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static WAKE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ENCODED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    static PENDING: std::cell::RefCell<Pending> = const {
-        std::cell::RefCell::new(Pending {
-            open: false,
-            record: Vec::new(),
-            tally: Tally {
-                transport: Transport::Do53Udp,
-                action: Action::Resolved,
-                latency_us: None,
-                cache: (0, 0),
-            },
-            stat: false,
-        })
-    };
+    static HOLDING_LOG: Cell<bool> = const { Cell::new(false) };
+    static WAKE_HELD: Cell<bool> = const { Cell::new(false) };
+    static ENCODED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-struct Pending {
-    open: bool,
+pub struct QueryRecord<'a> {
+    recorder: &'a Recorder,
+    received: Instant,
+    lookups: Cell<(u64, u64)>,
+    response: RefCell<Response>,
+}
+
+#[derive(Default)]
+struct Response {
+    awaited: bool,
+    held: Option<Held>,
+    sent: record::Delivery,
+}
+
+struct Held {
     record: Vec<u8>,
     tally: Tally,
     stat: bool,
 }
 
-/// The structured path records a query before its response is encoded.
-pub struct PendingResponse<'a> {
-    recorder: Option<&'a Recorder>,
-    sent: record::Delivery,
-}
+impl QueryRecord<'_> {
+    pub fn until_sent(self) -> Self {
+        self.response.borrow_mut().awaited = true;
+        self
+    }
 
-impl<'a> PendingResponse<'a> {
-    pub fn open(recorder: Option<&'a Recorder>) -> Self {
-        let recorder = recorder.filter(|_| {
-            PENDING.with_borrow_mut(|pending| !std::mem::replace(&mut pending.open, true))
-        });
-        PendingResponse {
-            recorder,
-            sent: record::Delivery::default(),
+    pub fn sent(&self, wire: &[u8]) {
+        self.response.borrow_mut().sent.add(wire);
+    }
+
+    pub fn cut(&self) {
+        self.response.borrow_mut().sent.cut();
+    }
+
+    pub fn cache_lookup(&self, hit: bool) {
+        let (lookups, hits) = self.lookups.get();
+        self.lookups.set((lookups + 1, hits + u64::from(hit)));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record<'n>(
+        &self,
+        transport: Transport,
+        action: Action,
+        client: IpAddr,
+        name: impl Into<QueryName<'n>>,
+        qtype: Option<RecordType>,
+        log_client: bool,
+        stat_client: bool,
+        diag: EventDiag,
+    ) {
+        let recorder = self.recorder;
+        let cache = self.lookups.take();
+        if !recorder.collecting() {
+            return;
         }
-    }
-
-    pub fn sent(&mut self, wire: &[u8]) {
-        self.sent.add(wire);
-    }
-
-    pub fn cut(&mut self) {
-        self.sent.cut();
+        let name = name.into();
+        let ignored = recorder.is_ignored(name);
+        let log = recorder.querylog_enabled() && log_client && !ignored;
+        let stat = stat_client && !ignored;
+        if !log && !stat {
+            return;
+        }
+        let elapsed = self.received.elapsed().as_micros();
+        let latency_us = u64::try_from(elapsed).unwrap_or(u64::MAX);
+        let tally = Tally {
+            transport,
+            action,
+            latency_us,
+            cache,
+        };
+        ENCODED.with_borrow_mut(|encoded| {
+            encoded.clear();
+            let bare = EventDiag::default();
+            record::encode(
+                encoded,
+                &Entry {
+                    ts_us: if log { unix_now_us() } else { 0 },
+                    latency_us: if log { latency_us } else { 0 },
+                    transport,
+                    action,
+                    client,
+                    qname: name.wire(),
+                    qtype,
+                    stat,
+                    diag: if log { &diag } else { &bare },
+                },
+            );
+            let mut response = self.response.borrow_mut();
+            let holds = log && diag.response_size == 0 && response.awaited;
+            if holds && response.held.is_none() {
+                response.held = Some(Held {
+                    record: std::mem::take(encoded),
+                    tally,
+                    stat,
+                });
+            } else {
+                recorder.push(encoded, &tally, log, stat);
+            }
+        });
     }
 }
 
-impl Drop for PendingResponse<'_> {
+impl Drop for QueryRecord<'_> {
     fn drop(&mut self) {
-        let Some(recorder) = self.recorder else {
+        let Response { held, sent, .. } = self.response.get_mut();
+        let Some(Held {
+            mut record,
+            tally,
+            stat,
+        }) = held.take()
+        else {
             return;
         };
+        record::add_response(&mut record, sent);
+        self.recorder.push(&record, &tally, true, stat);
         // Drop must not panic, not even at thread exit.
-        let _ = PENDING.try_with(|pending| {
-            let Ok(mut pending) = pending.try_borrow_mut() else {
-                return;
-            };
-            pending.open = false;
-            if pending.record.is_empty() {
-                return;
+        let _ = ENCODED.try_with(|encoded| {
+            if let Ok(mut encoded) = encoded.try_borrow_mut() {
+                *encoded = record;
             }
-            record::add_response(&mut pending.record, &self.sent);
-            recorder.push(&pending.record, &pending.tally, true, pending.stat);
-            pending.record.clear();
-        });
-    }
-}
-
-fn request_latency_us() -> Option<u64> {
-    REQUEST_START
-        .with(|c| c.get())
-        .map(|start| start.elapsed().as_micros().min(u64::MAX as u128) as u64)
-}
-
-pub struct RequestTimer {
-    prev: Option<Instant>,
-    prev_lookups: (u64, u64),
-}
-
-impl RequestTimer {
-    pub fn start() -> Self {
-        Self::start_at(Instant::now())
-    }
-
-    pub fn start_at(start: Instant) -> Self {
-        let prev = REQUEST_START.with(|c| c.replace(Some(start)));
-        let prev_lookups = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
-        RequestTimer { prev, prev_lookups }
-    }
-}
-
-impl Drop for RequestTimer {
-    fn drop(&mut self) {
-        REQUEST_START.with(|c| c.set(self.prev));
-        CACHE_LOOKUPS.with(|c| {
-            let ((lookups, hits), (outer_lookups, outer_hits)) = (c.get(), self.prev_lookups);
-            let outer = (outer_lookups + lookups, outer_hits + hits);
-            c.set(if self.prev.is_some() { outer } else { (0, 0) });
         });
     }
 }
@@ -359,106 +382,13 @@ impl Recorder {
         done.recv().map_err(|_| COLLECTOR_GONE.to_string())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record<'n>(
-        &self,
-        transport: Transport,
-        action: Action,
-        client: IpAddr,
-        name: impl Into<QueryName<'n>>,
-        qtype: Option<RecordType>,
-        log_client: bool,
-        stat_client: bool,
-    ) {
-        let (rcode, reason) = match action {
-            Action::ServFail => (Rcode::Code(2), "UNSPECIFIED_SERVFAIL"),
-            Action::Refused | Action::Denied => (Rcode::Code(5), "POLICY_REFUSED"),
-            Action::Blocked => (Rcode::Code(3), "FILTER_BLOCKED"),
-            Action::Throttled => (Rcode::Dropped, "RATE_LIMITED"),
-            _ => (Rcode::Code(0), ""),
-        };
-        self.record_detailed(
-            transport,
-            action,
-            client,
-            name,
-            qtype,
-            log_client,
-            stat_client,
-            EventDiag {
-                rcode,
-                reason,
-                ..Default::default()
-            },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_detailed<'n>(
-        &self,
-        transport: Transport,
-        action: Action,
-        client: IpAddr,
-        name: impl Into<QueryName<'n>>,
-        qtype: Option<RecordType>,
-        log_client: bool,
-        stat_client: bool,
-        diag: EventDiag,
-    ) {
-        // Taken whether counted or not, so none pass to another request.
-        let cache = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
-        if !self.collecting.load(Ordering::Acquire) {
-            return;
+    pub fn query(&self, received: Instant) -> QueryRecord<'_> {
+        QueryRecord {
+            recorder: self,
+            received,
+            lookups: Cell::default(),
+            response: RefCell::default(),
         }
-        let name = name.into();
-        let ignored = self.is_ignored(name);
-        let log = self.querylog.load(Ordering::Acquire) && log_client && !ignored;
-        let stat = stat_client && !ignored;
-        if !log && !stat {
-            return;
-        }
-        let tally = Tally {
-            transport,
-            action,
-            latency_us: request_latency_us(),
-            cache,
-        };
-        ENCODED.with_borrow_mut(|encoded| {
-            encoded.clear();
-            let bare = EventDiag::default();
-            record::encode(
-                encoded,
-                &Entry {
-                    ts_us: if log { unix_now_us() } else { 0 },
-                    latency_us: if log {
-                        tally.latency_us.unwrap_or(0)
-                    } else {
-                        0
-                    },
-                    transport,
-                    action,
-                    client,
-                    qname: name.wire(),
-                    qtype,
-                    stat,
-                    diag: if log { &diag } else { &bare },
-                },
-            );
-            let kept = log
-                && diag.response_size == 0
-                && PENDING.with_borrow_mut(|pending| {
-                    if !pending.open || !pending.record.is_empty() {
-                        return false;
-                    }
-                    std::mem::swap(&mut pending.record, encoded);
-                    pending.tally = tally;
-                    pending.stat = stat;
-                    true
-                });
-            if !kept {
-                self.push(encoded, &tally, log, stat);
-            }
-        });
     }
 
     fn push(&self, record: &[u8], tally: &Tally, log: bool, stat: bool) {
@@ -516,16 +446,6 @@ impl Recorder {
             && name
                 .wire()
                 .is_some_and(|wire| self.ignored.load().matches(wire))
-    }
-
-    pub fn record_cache(&self, hit: bool) {
-        if REQUEST_START.with(std::cell::Cell::get).is_none() {
-            return;
-        }
-        CACHE_LOOKUPS.with(|c| {
-            let (lookups, hits) = c.get();
-            c.set((lookups + 1, hits + u64::from(hit)));
-        });
     }
 }
 

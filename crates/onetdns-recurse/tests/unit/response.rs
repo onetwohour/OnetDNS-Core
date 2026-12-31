@@ -29,10 +29,36 @@ fn non_in_records_cannot_drive_answers_referrals_or_glue() {
     let mut glue = Record::new(ns.clone(), 300, RData::A(Ipv4Addr::new(192, 0, 2, 53)));
     glue.class = DnsClass(3);
     response.additionals.push(glue);
-    assert!(extract_referral(&response, &qname).0.is_none());
+    assert!(referral_zone(&response, &qname).is_none());
 
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     assert!(rec.glue_addrs(&response, &[ns], &zone).0.is_empty());
+}
+
+#[test]
+fn a_referral_leads_to_the_deepest_cut_above_the_name() {
+    let name = |text| Name::from_str(text).unwrap();
+    let ns = |zone, server| Record::new(name(zone), 300, RData::Ns(name(server)));
+    let mut response = Message::query(1, name("www.deep.sub.test"), RecordType::A);
+    response.header.response = true;
+    let mut chaos = ns("deep.sub.test", "ns.chaos");
+    chaos.class = DnsClass(3);
+    let mut chaos_beside = ns("sub.test", "ns.chaos");
+    chaos_beside.class = DnsClass(3);
+    response.authorities = vec![
+        ns("test", "ns.test"),
+        ns("sub.test", "ns1.sub.test"),
+        ns("a.far.longer.name.elsewhere", "ns.elsewhere"),
+        chaos,
+        chaos_beside,
+        ns("SUB.test", "ns2.sub.test"),
+    ];
+    let zone = referral_zone(&response, &name("www.deep.sub.test")).unwrap();
+    assert_eq!(zone, &name("sub.test"));
+    assert_eq!(
+        referral_servers(&response, zone),
+        [name("ns1.sub.test"), name("ns2.sub.test")]
+    );
 }
 
 #[test]
@@ -59,7 +85,11 @@ fn any_query_accepts_normal_rrset_response() {
     );
     assert!(is_relevant_positive(&resp, &qname, RecordType::ANY));
     let req = Message::query(1, qname.clone(), RecordType::ANY);
-    assert!(response_usable_for_iteration(&resp, &req, &zone));
+    assert!(response_usable_for_iteration(
+        &resp,
+        &req.questions[0],
+        &zone
+    ));
 
     let mut out = resp.clone();
     sanitize_terminal_response(&mut out, &qname, RecordType::ANY, Terminal::Answer, None);
@@ -96,20 +126,28 @@ fn a_negative_answer_from_a_hidden_child_is_usable() {
         resp.header.authoritative = true;
         resp.header.rcode = rcode;
         resp.authorities.push(soa("l.parent.test"));
-        assert!(response_usable_for_iteration(&resp, &query, &zone));
+        assert!(response_usable_for_iteration(
+            &resp,
+            &query.questions[0],
+            &zone
+        ));
         assert_eq!(hidden_zone_cut(&resp, &qname, &zone), Some(qname.clone()));
 
         let mut not_authoritative = resp.clone();
         not_authoritative.header.authoritative = false;
         assert!(!response_usable_for_iteration(
             &not_authoritative,
-            &query,
+            &query.questions[0],
             &zone
         ));
 
         let mut elsewhere = resp.clone();
         elsewhere.authorities = vec![soa("other.parent.test")];
-        assert!(!response_usable_for_iteration(&elsewhere, &query, &zone));
+        assert!(!response_usable_for_iteration(
+            &elsewhere,
+            &query.questions[0],
+            &zone
+        ));
         assert_eq!(hidden_zone_cut(&elsewhere, &qname, &zone), None);
     }
 }
@@ -123,14 +161,18 @@ fn bare_authoritative_nodata_is_terminal_and_usable() {
     resp.header.response = true;
     resp.header.authoritative = true;
 
-    assert!(response_usable_for_iteration(&resp, &query, &zone));
+    assert!(response_usable_for_iteration(
+        &resp,
+        &query.questions[0],
+        &zone
+    ));
     assert!(is_terminal_response(&resp, &qname, &zone));
 
     let mut not_authoritative = resp.clone();
     not_authoritative.header.authoritative = false;
     assert!(!response_usable_for_iteration(
         &not_authoritative,
-        &query,
+        &query.questions[0],
         &zone
     ));
     assert!(!is_terminal_response(&not_authoritative, &qname, &zone));
@@ -175,7 +217,7 @@ fn dname_yxdomain_is_terminal_and_usable() {
     assert!(is_dname_yxdomain(&resp, &qname));
     let req = Message::query(1, qname.clone(), RecordType::A);
     assert!(
-        response_usable_for_iteration(&resp, &req, &zone),
+        response_usable_for_iteration(&resp, &req.questions[0], &zone),
         "권한적 YXDOMAIN은 재시도 대상이 아니라 usable해야 한다"
     );
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::resolver::testing::over;
 use crate::transport::testing::listen_on;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{tcp_udp_pair, udp_server};
@@ -79,14 +80,15 @@ fn the_relay_reaches_only_public_servers_on_allowed_ports() {
 }
 
 fn native_handler(acl: onetdns_security::IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
-    Arc::new(NativeServer::new(
+    Arc::new(NativeServer::over(
         Arc::new(onetdns_filter::SharedFilter::from_pointee(
             onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
         )),
         Arc::new(acl),
         vec![],
-        Arc::new(crate::native::NativeBackend::forward(
-            onetdns_forward::Forwarder::new(vec![upstream], Duration::from_secs(1)),
+        crate::native::Base::from(onetdns_forward::Forwarder::new(
+            vec![upstream],
+            Duration::from_secs(1),
         )),
         60,
     ))
@@ -323,7 +325,7 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
 
 struct Addresses(u8);
 
-impl crate::native::Resolver for Addresses {
+impl crate::native::backend::Resolver for Addresses {
     fn resolve(&self, request: &Message) -> Option<Message> {
         let mut response = request.clone();
         response.header.response = true;
@@ -341,10 +343,12 @@ impl crate::native::Resolver for Addresses {
 }
 
 fn cached_pipeline(addresses: u8) -> Pipeline {
-    let layer =
-        crate::cache::CacheLayer::new(Arc::new(Addresses(addresses)), 64, 1, 0, 86_400, 0, 86_400);
-    let cache = layer.handle();
-    let server = NativeServer::new(
+    let layer = over(
+        Arc::new(Addresses(addresses)),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let cache = layer.handle().clone();
+    let server = NativeServer::over(
         Arc::new(onetdns_filter::SharedFilter::from_pointee(
             onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
         )),

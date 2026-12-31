@@ -3,7 +3,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use onetdns_forward::{Encryption, MIN_PATIENCE};
-use onetdns_proto::{DnsClass, Edns, Header, Message, Name, Question, RecordType};
+use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::{DnsClass, Message, Name, Question, RecordType};
 
 use crate::trace::rtrace;
 use crate::{RecurseError, Recursor};
@@ -26,6 +27,7 @@ pub(crate) struct Rung {
     pub(crate) endpoint: SocketAddr,
     pub(crate) over: Over,
     pub(crate) rank: (u8, u64),
+    pub(crate) srtt: Option<u32>,
 }
 
 impl Rung {
@@ -33,13 +35,19 @@ impl Rung {
         matches!(self.over, Over::Encrypted(_))
     }
 
-    pub(crate) fn patience(&self, usual: Option<Duration>) -> Duration {
-        let patience = usual.unwrap_or(UNKNOWN_SERVER_PATIENCE);
+    pub(crate) fn patience(&self) -> Duration {
+        let patience = answers_within(self.srtt).unwrap_or(UNKNOWN_SERVER_PATIENCE);
         match self.over {
             Over::Encrypted(encryption) => patience * encryption.round_trips_on_new_connection(),
             Over::Plain | Over::Tcp => patience,
         }
     }
+}
+
+/// RFC 6298: three times the first measurement.
+pub(crate) fn answers_within(srtt: Option<u32>) -> Option<Duration> {
+    let rtt = Duration::from_millis(u64::from(srtt?));
+    Some((rtt * 3).max(MIN_PATIENCE))
 }
 
 const TIMEOUT_SHARES: usize = 4;
@@ -54,15 +62,18 @@ impl Recursor {
         rungs: &mut Vec<Rung>,
     ) -> Result<(), RecurseError> {
         rungs.clear();
+        rungs.reserve_exact(servers.len());
         // Backwards, as the sort leaves equals in place.
         for &endpoint in servers.iter().rev() {
-            let Some(rank) = self.rank(endpoint.ip(), zone, now) else {
+            let srtt = self.srtt(endpoint.ip());
+            let Some(rank) = self.rank(endpoint.ip(), zone, srtt, now) else {
                 continue;
             };
             rungs.push(Rung {
                 endpoint,
                 over: Over::Plain,
                 rank,
+                srtt,
             });
             let known = self.opportunistic;
             if let Some(route) = known.and_then(|routes| routes.route(endpoint.ip())) {
@@ -70,6 +81,7 @@ impl Recursor {
                     endpoint: route.endpoint,
                     over: Over::Encrypted(route.encryption),
                     rank,
+                    srtt,
                 });
             }
         }
@@ -90,14 +102,8 @@ impl Recursor {
         Err(RecurseError::NoResponse)
     }
 
-    /// RFC 6298: three times the first measurement.
-    pub(crate) fn answers_within(&self, ip: IpAddr) -> Option<Duration> {
-        let rtt = Duration::from_millis(u64::from(self.srtt(ip)?));
-        Some((rtt * 3).max(MIN_PATIENCE))
-    }
-
     pub(crate) fn server_patience(&self, ip: IpAddr) -> Duration {
-        self.answers_within(ip).unwrap_or(UNKNOWN_SERVER_PATIENCE)
+        answers_within(self.srtt(ip)).unwrap_or(UNKNOWN_SERVER_PATIENCE)
     }
 
     pub(crate) fn per_server_timeout(&self, rungs: &[Rung], lookups: usize) -> Duration {
@@ -107,33 +113,68 @@ impl Recursor {
     }
 }
 
+const HEADER: [u8; 12] = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1];
+
 /// A validating client behind this server needs the signatures, so DO is always set.
-pub(crate) fn make_query(qname: &Name, qtype: RecordType) -> Message {
-    let mut m = Message {
-        header: Header {
-            id: 0,
-            recursion_desired: false,
-            ..Default::default()
-        },
-        questions: vec![Question {
-            name: qname.clone(),
-            qtype,
-            qclass: DnsClass::IN,
-        }],
-        ..Default::default()
-    };
-    m.additionals.push(
-        Edns {
-            udp_payload: onetdns_forward::UPSTREAM_UDP_PAYLOAD,
-            extended_rcode: 0,
-            version: 0,
-            dnssec_ok: true,
-            options: vec![],
+const OPT: [u8; 11] = {
+    let [high, low] = onetdns_forward::UPSTREAM_UDP_PAYLOAD.to_be_bytes();
+    [0, 0, 41, high, low, 0, 0, 0x80, 0, 0, 0]
+};
+
+/// Each resend is the same.
+pub(crate) struct Asked {
+    pub(crate) id: u16,
+    pub(crate) question: Question,
+}
+
+impl Asked {
+    pub(crate) const MAX_BYTES: usize = HEADER.len() + MAX_NAME_LEN + 4 + OPT.len();
+
+    pub(crate) fn new(name: Name, qtype: RecordType) -> Self {
+        Self {
+            id: u16::from_le_bytes(onetdns_core::ephemeral_random_array()),
+            question: Question {
+                name,
+                qtype,
+                qclass: DnsClass::IN,
+            },
         }
-        .try_to_record()
-        .unwrap(),
-    );
-    m
+    }
+
+    pub(crate) fn wire<'a>(&self, out: &'a mut [u8; Self::MAX_BYTES]) -> &'a [u8] {
+        let Question {
+            name,
+            qtype,
+            qclass,
+        } = &self.question;
+        let mut header = HEADER;
+        header[..2].copy_from_slice(&self.id.to_be_bytes());
+        let mut len = 0;
+        for part in [
+            &header[..],
+            name.as_uncompressed_wire(),
+            &qtype.0.to_be_bytes(),
+            &qclass.0.to_be_bytes(),
+            &OPT,
+        ] {
+            out[len..len + part.len()].copy_from_slice(part);
+            len += part.len();
+        }
+        &out[..len]
+    }
+
+    pub(crate) fn message(&self) -> Message {
+        let mut wire = [0; Self::MAX_BYTES];
+        Message::parse(self.wire(&mut wire)).expect("A query written here parses")
+    }
+
+    pub(crate) fn is_answered_by(&self, reply: &Message) -> bool {
+        onetdns_forward::answers(&self.question, reply, Some(self.id))
+    }
+
+    pub(crate) fn is_echoed_by(&self, reply: &Message) -> bool {
+        reply.questions.first() == Some(&self.question)
+    }
 }
 
 /// A forger must guess the case too, besides the ID and the port.

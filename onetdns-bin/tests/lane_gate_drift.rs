@@ -1,82 +1,59 @@
 //! The layer list is pinned on purpose, not computed.
 
-const CHAIN_RS: &str = include_str!("../src/resolver.rs");
+const CHAIN_RS: &str = include_str!("../src/resolver/chain.rs");
 const HOT_APPLY_RS: &str = include_str!("../src/generation/hot_apply.rs");
-
-fn gate_body(begin: &str, end: &str) -> String {
-    let start = CHAIN_RS
-        .find(begin)
-        .unwrap_or_else(|| panic!("{begin} 표시를 찾지 못했습니다"));
-    let stop = CHAIN_RS
-        .find(end)
-        .unwrap_or_else(|| panic!("{end} 표시를 찾지 못했습니다"));
-    assert!(start < stop, "{begin}이 {end}보다 앞이어야 합니다");
-    CHAIN_RS[start..stop].to_string()
-}
-
-fn inline_calls(body: &str) -> String {
-    let mut inlined = String::new();
-    let mut rest = body;
-    while let Some(at) = rest.find("self.") {
-        inlined.push_str(&rest[..at]);
-        let call = &rest[at + "self.".len()..];
-        let len = call
-            .find(|c: char| !c.is_alphanumeric() && c != '_')
-            .unwrap_or(call.len());
-        if call[len..].starts_with('(') {
-            inlined.push_str(&inline_calls(method(CHAIN_RS, &call[..len])));
-        }
-        rest = &call[len..];
-    }
-    inlined.push_str(rest);
-    inlined
-}
 
 #[test]
 fn layer_stack_order_is_pinned() {
-    let body = inline_calls(&gate_body("// layer-order:begin", "// layer-order:end"));
+    let (_, chain) = CHAIN_RS
+        .split_once("// layer-order:begin")
+        .expect("계층 순서 구간의 시작 표시를 찾지 못했습니다");
+    let (chain, _) = chain
+        .split_once("// layer-order:end")
+        .expect("계층 순서 구간의 끝 표시를 찾지 못했습니다");
     let mut seen = Vec::new();
-    let mut rest = body.as_str();
-    while let Some(at) = rest.find("Layer::") {
-        let head = &rest[..at + "Layer".len()];
-        let start = head
-            .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        let name = &head[start..];
-        let tail = &rest[at + "Layer::".len()..];
-
-        if tail.starts_with("new(") || tail.starts_with("with_policy(") {
-            seen.push(name.to_string());
+    for part in chain.split("self").skip(1) {
+        let Some(part) = part.trim_start().strip_prefix('.') else {
+            continue;
+        };
+        let end = part.find(|c: char| !c.is_alphanumeric() && c != '_');
+        let (name, rest) = part.split_at(end.unwrap_or(part.len()));
+        if !rest.starts_with('(') && !seen.contains(&name) {
+            seen.push(name);
         }
-        rest = &rest[at + "Layer::".len()..];
     }
 
     let expected = [
-        "LocalOnlyLayer",
-        "FallbackLayer",
-        "ForwardValidateLayer",
-        "CacheDbLayer",
-        "EcsLayer",
-        "CacheLayer",
-        "ServeStaleLayer",
-        "PrefetchLayer",
-        "LocalAddressLayer",
-        "NameRateLimitLayer",
-        "StubLayer",
-        "DhcpDnsLayer",
-        "IpsetLayer",
-        "AuthorityLayer",
-        "AcmeChallengeLayer",
-        "DdrLayer",
-        "DynamicRecordLayer",
+        "dynamic",
+        "ddr",
+        "acme",
+        "authority",
+        "ipset",
+        "dhcp",
+        "stubs",
+        "name_rate",
+        "local_address",
+        "stored",
+        "prefetch",
+        "stale",
+        "cached",
+        "cache",
+        "source",
+        "ecs",
+        "shared",
+        "validation",
+        "local_only",
+        "backend",
+        "fallback",
+        "nsec",
+        "below_nx",
     ];
     assert_eq!(
         seen, expected,
-        "계층 조립 순서가 바뀌었습니다. 상대 순서가 동작을 결정합니다. 캐시가 ECS보다 \
-         안쪽으로 가면 클라이언트 서브넷이 키에서 빠지고, 권한 계층이 캐시 안쪽으로 가면 \
-         로컬 영역이 가려지며, LocalOnlyLayer가 권한·DHCP 계층 바깥으로 가면 이 서버의 \
-         home.arpa 영역을 NXDOMAIN으로 덮습니다. 의도한 변경이면 이 목록을 함께 갱신하십시오."
+        "질의가 계층을 만나는 순서가 바뀌었습니다. 이 순서가 동작을 결정합니다. 캐시가 ECS보다 \
+         뒤로 가면 클라이언트 서브넷이 키에서 빠지고, 권한 계층이 캐시 뒤로 가면 로컬 영역이 \
+         가려지며, local_only가 권한·DHCP 계층 앞으로 가면 이 서버의 home.arpa 영역을 \
+         NXDOMAIN으로 덮습니다. 의도한 변경이면 이 목록을 함께 갱신하십시오."
     );
 }
 
@@ -164,7 +141,7 @@ fn hot_apply_publishes_the_fast_path_snapshot_last() {
     let publish = method(HOT_APPLY_RS, "publish_native");
     let store = publish.find("features.store(").unwrap();
     for write in [
-        "chain.slot.replace(",
+        "features.adopt_chain(",
         "forward_slot.replace(",
         "state.local_ttl.store(",
         "state.policy.store(",

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::{extend_within, queue_room, Budget, Buffer, Share};
+use super::{extend_within, queue_room, shrink, Budget, Buffer, Share};
 
 #[test]
 fn appended_buffers_stop_at_their_end() {
@@ -59,6 +59,17 @@ fn drained_queues_keep_no_more_than_counted() {
             "일마다 비는 큐가 다시 할당했습니다"
         );
     }
+}
+
+#[test]
+fn a_list_gives_up_what_a_burst_took_once() {
+    let mut list: Vec<u32> = (0..1000).collect();
+    list.truncate(10);
+    shrink(&mut list);
+    assert!((10..100).contains(&list.capacity()));
+    let room = list.capacity();
+    shrink(&mut list);
+    assert_eq!((list.len(), list.capacity()), (10, room));
 }
 
 #[test]

@@ -34,10 +34,9 @@ fn filter_noresponse_answers_nothing_and_logs_the_drop() {
 fn a_failure_on_a_client_route_is_logged_as_that_route() {
     let (recorder, stats) = querylog_recorder();
     let s = server("")
-        .with_client_upstreams(vec![ClientUpstream::new(
+        .with_client_upstreams(vec![client_route(
             vec!["127.0.0.1/32".parse().unwrap()],
             vec![],
-            vec!["route".to_string()],
             Arc::new(FixedRcode(ResponseCode::ServFail.0)),
         )])
         .with_recorder(Some(recorder));
@@ -80,7 +79,7 @@ fn a_query_is_logged_with_the_client_entry_it_matched() {
             .named("Home"),
     ]);
     let (recorder, stats) = querylog_recorder();
-    let s = NativeServer::new(
+    let s = NativeServer::over(
         Arc::new(SharedFilter::new(Arc::new(engine))),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -118,7 +117,7 @@ fn a_query_is_logged_as_the_engine_that_judged_it_says() {
         next: engine(false),
     };
     let (recorder, stats) = querylog_recorder();
-    let s = NativeServer::new(
+    let s = NativeServer::over(
         filter.clone(),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -237,22 +236,42 @@ fn dnstap_logs_the_response_as_it_went_out() {
         "대조군이 무효입니다: 응답이 잘리지 않았습니다"
     );
 
+    let poller = onetdns_core::poll::Poller::new().unwrap();
+    let mut lane = TestLane::new(&s, &poller);
+    lane.submit(&q("lane.test"));
+    lane.finish();
+    let answered = lane.out.sent[0].try_encode().unwrap();
+    drop(lane);
+
     let holds = |file: &[u8], wire: &[u8]| file.windows(wire.len()).any(|bytes| bytes == wire);
+    let holds_both = |file: &[u8]| holds(file, &wire.buf) && holds(file, &answered);
     let deadline = Instant::now() + Duration::from_secs(10);
     let logged = loop {
         let file = std::fs::read(&path).unwrap_or_default();
-        if holds(&file, &wire.buf) || Instant::now() > deadline {
+        if holds_both(&file) || Instant::now() > deadline {
             break file;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
     drop(s);
     assert!(
-        holds(&logged, &wire.buf),
+        holds_both(&logged),
         "dnstap 에 클라이언트가 받은 응답이 없습니다"
     );
     assert!(
         !holds(&logged, &whole),
         "dnstap 에 클라이언트가 받지 못한 답이 남았습니다"
     );
+}
+
+#[test]
+fn a_cache_lookup_is_counted_once_whether_it_hits_or_not() {
+    let (recorder, stats) = querylog_recorder();
+    let (chain, _) = fixed_answer_cache();
+    let server = server_over("", chain).with_recorder(Some(recorder));
+    for name in ["looked.example", "LOOKED.example"] {
+        server.handle(&q(name), &ctx()).unwrap();
+    }
+    let counted = stats.metrics.snapshot();
+    assert_eq!((counted.cache_lookups, counted.cache_hits), (2, 1));
 }

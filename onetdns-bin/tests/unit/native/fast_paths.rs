@@ -1,4 +1,6 @@
 use super::*;
+use crate::resolver::testing::over;
+use onetdns_proto::Record as ApRecord;
 
 #[test]
 fn ra_and_rcode_query_bits_share_the_normal_cache() {
@@ -20,16 +22,11 @@ fn ra_and_rcode_query_bits_share_the_normal_cache() {
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let backend: Arc<dyn Resolver> = Arc::new(crate::cache::CacheLayer::new(
+    let backend: Arc<dyn Resolver> = Arc::new(over(
         Arc::new(Counting(calls.clone())),
-        64,
-        1,
-        0,
-        86_400,
-        0,
-        86_400,
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     ));
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
@@ -90,7 +87,7 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
 
     let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
     let (backend, cache) = fixed_answer_cache();
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -213,7 +210,7 @@ fn wire_answers_are_timed_from_the_datagram_arrival() {
             onetdns_control::PersistOpts::default(),
         );
         let (backend, cache) = fixed_answer_cache();
-        let server = NativeServer::new(
+        let server = NativeServer::over(
             shared_filter(SnapshotCell::from_pointee(engine)),
             Arc::new(IpAcl::allow_all()),
             vec![],
@@ -292,10 +289,12 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
         BlockResponse::Refused,
         BlockResponse::NoData,
     ] {
-        let layer =
-            crate::cache::CacheLayer::new(Arc::new(ShapedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-        let cache = layer.handle();
-        let server = NativeServer::new(
+        let layer = over(
+            Arc::new(ShapedAnswer),
+            crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+        );
+        let cache = layer.handle().clone();
+        let server = NativeServer::over(
             shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
                 "||target.example^",
                 "",
@@ -361,16 +360,17 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
         };
 
         if mode < 2 {
-            let cache =
-                crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-            let handle = cache.handle();
-            let wire_cache = (mode == 1).then(|| handle.clone());
-            let local = crate::resolver::layers::LocalAddressLayer::new(
-                Arc::new(cache),
-                addresses,
-                wire_cache,
+            let cache = over(
+                Arc::new(FixedAnswer),
+                crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
             );
-            NativeServer::new(
+            let handle = cache.handle().clone();
+            let wire_cache = (mode == 1).then(|| handle.clone());
+            let local = over(
+                Arc::new(cache),
+                crate::resolver::layers::LocalAddressLayer::new(addresses, wire_cache),
+            );
+            NativeServer::over(
                 empty_filter(),
                 Arc::new(IpAcl::allow_all()),
                 vec![],
@@ -382,14 +382,16 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
                 handle,
             )))
         } else {
-            let local = crate::resolver::layers::LocalAddressLayer::new(
+            let local = over(
                 Arc::new(FixedAnswer),
-                addresses,
-                None,
+                crate::resolver::layers::LocalAddressLayer::new(addresses, None),
             );
-            let cache = crate::cache::CacheLayer::new(Arc::new(local), 64, 1, 0, 86_400, 0, 86_400);
-            let handle = cache.handle();
-            NativeServer::new(
+            let cache = over(
+                Arc::new(local),
+                crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+            );
+            let handle = cache.handle().clone();
+            NativeServer::over(
                 empty_filter(),
                 Arc::new(IpAcl::allow_all()),
                 vec![],
@@ -453,14 +455,16 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
         )
         .unwrap(),
     );
-    let cache = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let handle = cache.handle();
-    let local = crate::resolver::layers::LocalAddressLayer::new(
-        Arc::new(cache),
-        addresses,
-        Some(handle.clone()),
+    let cache = over(
+        Arc::new(FixedAnswer),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let server = NativeServer::new(
+    let handle = cache.handle().clone();
+    let local = over(
+        Arc::new(cache),
+        crate::resolver::layers::LocalAddressLayer::new(addresses, Some(handle.clone())),
+    );
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
@@ -493,6 +497,11 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     );
     assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 17);
     let old_wire = handle.wire_entry_for(&request).expect("고정 로컬 wire");
+    handle.ensure_local_wire_candidate(&request);
+    assert!(
+        handle.wire_entry_for(&request).is_some(),
+        "만든 wire 를 지웠습니다"
+    );
 
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(3_600),),
@@ -568,28 +577,27 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
         )
         .unwrap(),
     );
-    let cache = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let handle = cache.handle();
-    let local = crate::resolver::layers::LocalAddressLayer::new(
-        Arc::new(cache),
-        addresses,
-        Some(handle.clone()),
+    let cache = over(
+        Arc::new(FixedAnswer),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let stub = crate::resolver::layers::StubLayer::new(
-        Arc::new(local),
-        vec![(
-            "router.lan".to_string(),
-            Arc::new(FixedAnswer) as Arc<dyn Resolver>,
-        )],
-    )
-    .unwrap();
-    let server = NativeServer::new(
+    let handle = cache.handle().clone();
+    let local = over(
+        Arc::new(cache),
+        crate::resolver::layers::LocalAddressLayer::new(addresses, Some(handle.clone())),
+    );
+    let zones = vec![(
+        "router.lan".to_string(),
+        crate::resolver::testing::zone_over(Arc::new(FixedAnswer)),
+    )];
+    let stubs = crate::resolver::layers::StubLayer::new(zones).unwrap();
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(stub),
+        over(local, stubs),
         60,
     )
     .with_wire_fast_path(Some((
@@ -701,7 +709,7 @@ fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     assert!(engine.is_trivially_allow(), "빈 필터는 자명-허용");
     let (backend, cache) = fixed_answer_cache();
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -743,10 +751,12 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
     use onetdns_runtime::WireDisposition;
 
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
-    let cache_layer =
-        crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let response_cache = cache_layer.handle();
-    let server = NativeServer::new(
+    let cache_layer = over(
+        Arc::new(FixedAnswer),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let response_cache = cache_layer.handle().clone();
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -787,7 +797,7 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
         "UDP fast path와 일반 응답 경로가 같은 단일 할당 payload를 사용해야 합니다"
     );
 
-    let Some(ResolveOutcome::Response(parsed)) = response_cache.lane_answer(&request) else {
+    let Some(ResolveOutcome::Response(parsed)) = response_cache.stored_outcome(&request) else {
         panic!("UDP 이외 경로는 공유 wire를 필요할 때 파싱합니다");
     };
     assert_eq!(parsed.answers.len(), 1);
@@ -816,7 +826,7 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
             ),
         ]);
     let (backend, cache) = fixed_answer_cache();
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![limiter.clone()],
@@ -881,7 +891,7 @@ fn a_wire_hit_applies_the_answer_address_rules_of_the_client_it_reaches() {
     );
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let (backend, cache) = fixed_answer_cache();
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -941,9 +951,12 @@ fn a_wire_hit_applies_the_alias_rules_of_the_client_it_reaches() {
             true,
             None,
         )]);
-    let layer = crate::cache::CacheLayer::new(Arc::new(Cloaked), 64, 1, 0, 86_400, 0, 86_400);
-    let cache = layer.handle();
-    let server = NativeServer::new(
+    let layer = over(
+        Arc::new(Cloaked),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let cache = layer.handle().clone();
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -989,11 +1002,11 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
+    let authority = Arc::new(over(
         Arc::new(FixedAnswer),
-        store.clone(),
+        crate::resolver::layers::AuthorityLayer::new(store.clone()),
     ));
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
@@ -1072,7 +1085,7 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
     use onetdns_runtime::WireDisposition;
 
     let (backend, cache) = fixed_answer_cache();
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
@@ -1157,7 +1170,7 @@ fn wire_lane_block_answers_match_the_normal_path() {
         );
         let (backend, cache) = fixed_answer_cache();
         let engine = onetdns_filter::build_from_str("||blocked.example^", "", block);
-        let server = NativeServer::new(
+        let server = NativeServer::over(
             shared_filter(SnapshotCell::from_pointee(engine)),
             Arc::new(IpAcl::allow_all()),
             vec![],
@@ -1241,7 +1254,7 @@ fn the_local_wire_path_answers_what_needs_no_upstream() {
 
     let (backend, cache) = fixed_answer_cache();
     let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -1306,7 +1319,7 @@ fn an_engine_built_in_freed_memory_gets_its_own_wire_tag() {
 
 fn cached_wire_server(beside_zone: bool) -> NativeServer {
     let (backend, cache) = fixed_answer_cache();
-    let server = NativeServer::new(
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),

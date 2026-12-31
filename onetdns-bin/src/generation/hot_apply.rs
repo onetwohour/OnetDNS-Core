@@ -13,7 +13,7 @@ use crate::config::{
     backend_uses_forward, config_changed_keys, hot_reload_groups, normalize_config_for_comparison,
     runtime_config_update_lock, service_restart_keys, HotConfigApply, LOCAL_ONLY_CONFIG_KEYS,
 };
-use crate::config::{ChainRebuild, RestartHook, RestartHooks, Start};
+use crate::config::{RestartHook, RestartHooks, Start};
 use crate::edge::{reconcile_edge_services, EdgeRollback};
 use crate::filters::runtime::FilterState;
 use crate::filters::{build_filter, validate_filter_config, BuiltFilter};
@@ -22,6 +22,7 @@ use crate::native::config::{
     evaluate_lane_gates, runtime_access_control, runtime_rate_limiters, telemetry_consumed,
     DynamicAccessControl, DynamicRateLimiter, LaneFacts, NativeHotState,
 };
+use crate::resolver::chain::Chain;
 use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
 use crate::resolver::upstream::build_forward_backend;
 use crate::resolver::PreparedChain;
@@ -133,7 +134,7 @@ pub(crate) struct HotApplyDeps {
 struct Prepared {
     native_state: Option<NativeHotState>,
     reopen: Reopen,
-    chain: Option<ChainRebuild>,
+    chain: Option<Arc<resolver::DefaultChain>>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<BuiltFilter>,
     forward: Option<(
@@ -662,7 +663,7 @@ impl HotApplyDeps {
         }
         // The chain reads the DHCP lease pool.
         let chain = match &prepared.chain {
-            Some(chain) => Some(undo.check(chain.chain.prepare(&resolver::ChainPlan::new(next)))?),
+            Some(chain) => Some(undo.check(chain.prepare(&resolver::ChainPlan::new(next)))?),
             None => None,
         };
         prepared.reopen.run(previous, next, &mut undo)?;
@@ -767,26 +768,11 @@ impl HotApplyDeps {
         if filter_deferred {
             self.filters.deferred_rebuild.request();
         }
-        let chain_generation = match (chain, effects.chain) {
-            (Some(chain), Some(prepared)) => {
-                let installed = chain.chain.install(prepared);
-                chain.slot.replace(installed.resolver);
-                onetdns_core::info!(
-                    event = "chain.rebuilt",
-                    "Rebuilt and swapped the resolver chain; DNS kept answering"
-                );
-                Some((installed.cache, installed.recursion))
-            }
+        let chain = match (chain, effects.chain) {
+            (Some(chain), Some(prepared)) => Some(chain.install(prepared).chain),
             _ => None,
         };
-        self.publish_native(
-            next,
-            groups,
-            changed,
-            native_state,
-            native,
-            chain_generation,
-        );
+        self.publish_native(next, groups, changed, native_state, native, chain);
     }
 
     /// None of this changes an answer, so its order against the publish does not matter.
@@ -901,7 +887,7 @@ impl HotApplyDeps {
         changed: &[String],
         state: Option<NativeHotState>,
         native: PreparedNative,
-        chain_generation: Option<(cache::CacheHandle, Option<Arc<native::Recursion>>)>,
+        chain: Option<Chain>,
     ) {
         let Some(state) = state.or_else(|| self.native_hot_state.lock_recover().clone()) else {
             return;
@@ -936,20 +922,15 @@ impl HotApplyDeps {
         }
         let current = state.features.load();
         let mut features = rebuilt.unwrap_or_else(|| (*current).clone());
-        let forwarder = self.forward_slot.forwarder();
-        match chain_generation {
-            Some((cache, recursion)) => features.adopt_chain(
-                cache::wire::WireEntryFactory::new(next.min_ttl, next.max_ttl),
-                cache,
-                native::NativeBackend::for_lane(next.backend, recursion, forwarder),
-            ),
+        let rechained = chain.is_some();
+        match chain {
+            Some(chain) => {
+                let factory = cache::wire::WireEntryFactory::new(next.min_ttl, next.max_ttl);
+                features.adopt_chain(chain, factory);
+            }
             None => {
-                features.lane_runtime = current.lane_runtime.as_ref().map(|runtime| {
-                    let recursion = runtime.recursion().cloned();
-                    let backend =
-                        native::NativeBackend::for_lane(next.backend, recursion, forwarder);
-                    runtime.resolved_by(backend)
-                })
+                features.chain = current.chain.clone();
+                features.wire = current.wire.clone();
             }
         }
         features.lanes = evaluate_lane_gates(
@@ -980,12 +961,17 @@ impl HotApplyDeps {
         if let Some(listeners) = self.listeners.get().and_then(Weak::upgrade) {
             listeners.wake();
         }
+        if rechained {
+            onetdns_core::info!(
+                event = "chain.rebuilt",
+                "Rebuilt and swapped the resolver chain; DNS kept answering"
+            );
+        }
         if lanes != current.lanes {
             onetdns_core::debug!(
                 event = "do53.lane_switch",
                 wire = lanes.wire,
                 authority = lanes.authority,
-                reactor = lanes.reactor,
                 "Reopened and closed fast paths for the changed configuration"
             );
         }

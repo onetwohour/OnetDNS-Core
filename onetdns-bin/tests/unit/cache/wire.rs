@@ -1,5 +1,6 @@
 use super::*;
 use crate::native::ResolveOutcome;
+use crate::resolver::testing::over;
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType};
 use std::sync::Arc;
 use std::time::Duration;
@@ -367,20 +368,30 @@ fn bench_wire_fast_path_hit() {
     let response = response_wire(&request, 300);
     let now = Uptime::now();
     struct Noop;
-    impl crate::native::Resolver for Noop {
+    impl crate::native::backend::Resolver for Noop {
         fn resolve(&self, _request: &Message) -> Option<Message> {
             None
         }
     }
-    let cache_layer = crate::cache::CacheLayer::new(Arc::new(Noop), 1024, 8, 0, 3600, 0, 3600);
-    let cache = cache_layer.handle();
+    let cache_layer = over(
+        Arc::new(Noop),
+        crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600),
+    );
+    let cache = cache_layer.handle().clone();
     let mut stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
-    cache.lane_store(Some(cache.epoch()), &request, &mut stored);
-    let candidate = cache.wire_candidate(scanned.key(), now).unwrap();
+    cache.keep(cache.epoch(), &request, &mut stored);
+    let candidate = cache
+        .wire_candidate(cache.hashed(scanned.key()), now)
+        .unwrap();
     let entry = WireEntryFactory::new(0, 3600)
         .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
         .unwrap();
-    assert!(cache.promote_wire(cache.epoch(), scanned.key(), &candidate, entry));
+    assert!(cache.promote_wire(
+        cache.epoch(),
+        cache.hashed(scanned.key()),
+        &candidate,
+        entry
+    ));
 
     use std::hint::black_box;
     let mut out = Writer::with_limit(1232);
@@ -454,22 +465,32 @@ fn bench_hits_on_one_name_from_many_threads() {
     let stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
     let now = Uptime::now();
     struct Noop;
-    impl crate::native::Resolver for Noop {
+    impl crate::native::backend::Resolver for Noop {
         fn resolve(&self, _request: &Message) -> Option<Message> {
             None
         }
     }
-    let layer = || crate::cache::CacheLayer::new(Arc::new(Noop), 1024, 8, 0, 3600, 0, 3600);
+    let layer = || {
+        over(
+            Arc::new(Noop),
+            crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600),
+        )
+    };
     let (wire_layer, structured_layer) = (layer(), layer());
-    let (wire, structured) = (wire_layer.handle(), structured_layer.handle());
+    let (wire, structured) = (
+        wire_layer.handle().clone(),
+        structured_layer.handle().clone(),
+    );
     for cache in [&wire, &structured] {
-        cache.lane_store(Some(cache.epoch()), &request, &mut stored.clone());
+        cache.keep(cache.epoch(), &request, &mut stored.clone());
     }
-    let candidate = wire.wire_candidate(scanned.key(), now).unwrap();
+    let candidate = wire
+        .wire_candidate(wire.hashed(scanned.key()), now)
+        .unwrap();
     let entry = WireEntryFactory::new(0, 3600)
         .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
         .unwrap();
-    assert!(wire.promote_wire(wire.epoch(), scanned.key(), &candidate, entry));
+    assert!(wire.promote_wire(wire.epoch(), wire.hashed(scanned.key()), &candidate, entry));
 
     let run = |label: &str, hit: &(dyn Fn(&mut Writer) + Sync)| {
         for threads in [1, 2, 4, 8, 16] {
@@ -502,7 +523,7 @@ fn bench_hits_on_one_name_from_many_threads() {
         black_box(&out.buf);
     });
     run("structured hit", &|_| {
-        black_box(structured.lane_answer(black_box(&request)).unwrap());
+        black_box(structured.stored_outcome(black_box(&request)).unwrap());
     });
 }
 

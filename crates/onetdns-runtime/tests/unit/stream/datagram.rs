@@ -138,7 +138,7 @@ fn every_way_to_an_answer_leads_back_to_the_stream() {
     };
     assert!(answered(1, "hit.example"), "바로 한 답");
     assert!(answered(2, "miss.example"), "레인의 답");
-    script.active.store(false, Ordering::SeqCst);
+    script.declines.store(true, Ordering::SeqCst);
     assert!(answered(3, "miss.example"), "풀의 답");
 }
 
@@ -160,15 +160,12 @@ fn a_query_the_pool_has_no_memory_for_ends_alone() {
     let listener = streams.listen_udp(sockets::<1>(), Letters::default());
     let listener = listener.unwrap();
     let client = Correspondent::opened(listener.addr(), 1);
-    client.asks(&query_wire(1, "miss.example"));
-    wait_until("레인이 질의를 받지 않았습니다", || {
-        !seen(&script.taken).is_empty()
-    });
+    script.declines.store(true, Ordering::SeqCst);
     let shares = [(); 2].map(|()| connections.share());
     assert!(shares[0].resize(0, shares[0].room()));
     assert!(shares[1].resize(0, 1));
-    script.finish(Finish::GiveBack);
-    assert_eq!(client.hears(), "none");
+    client.asks(&query_wire(1, "miss.example"));
+    assert_eq!(client.hears(), "silent");
     assert!(client.is_connected());
 }
 

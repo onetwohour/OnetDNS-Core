@@ -6,14 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::{BoundedMap, MutexExt, Uptime};
-use onetdns_proto::{Edns, Message, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
 
 use super::{
-    answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, outcome_to_option,
-    retarget_message, suffix_starts, with_dnssec_records,
+    answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
+    suffix_starts,
 };
 use crate::cache::ReadMostly;
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 use proof::{signed_proofs, Proof};
 use zone::{NsecZone, NsecZoneEntry};
 
@@ -25,7 +24,6 @@ struct NsecStore {
 
 /// RFC 8198. Validated proofs only, or a planted denial would spread.
 pub struct AggressiveNsecLayer {
-    inner: Arc<dyn Resolver>,
     zones: ReadMostly<NsecZone>,
     store: Mutex<NsecStore>,
 
@@ -35,10 +33,9 @@ pub struct AggressiveNsecLayer {
 }
 
 impl AggressiveNsecLayer {
-    pub fn new(inner: Arc<dyn Resolver>, cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
+    pub fn new(cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
         let cap = cap.max(1);
         Self {
-            inner,
             zones: ReadMostly::new(cap),
             store: Mutex::new(NsecStore {
                 order: BoundedMap::new(cap),
@@ -50,7 +47,7 @@ impl AggressiveNsecLayer {
         }
     }
 
-    fn maybe_cache(&self, response: &Message) {
+    pub(crate) fn learn(&self, response: &Message) {
         let Some((soa, negative_ttl)) = self.validated_denial(response) else {
             return;
         };
@@ -217,7 +214,7 @@ impl AggressiveNsecLayer {
         );
     }
 
-    fn try_synthesize(&self, request: &Message) -> Option<Message> {
+    pub(crate) fn answer(&self, request: &Message) -> Option<Message> {
         let question = request.questions.first()?;
         let qname = &question.name;
         let qtype = question.qtype;
@@ -229,11 +226,7 @@ impl AggressiveNsecLayer {
             self.zones
                 .with(&key[start..], |zone| zone.synthesize(qname, qtype, now))
         })??;
-        let dnssec_ok = request
-            .opt()
-            .and_then(Edns::from_record)
-            .is_some_and(|edns| edns.dnssec_ok);
-        if dnssec_ok {
+        if request.dnssec_ok() {
             proof.extend(signatures);
         } else {
             proof.truncate(1);
@@ -243,27 +236,6 @@ impl AggressiveNsecLayer {
         message.header.authentic_data = true;
         message.authorities = proof;
         Some(retarget_message(message, request))
-    }
-}
-
-impl Resolver for AggressiveNsecLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if req.questions.is_empty() {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        }
-        if let Some(synth) = self.try_synthesize(req) {
-            return ResolveOutcome::Response(synth);
-        }
-        let outcome = self.inner.resolve_outcome(&with_dnssec_records(req));
-        // These would answer other names without the rule.
-        if let ResolveOutcome::Response(resp) = &outcome {
-            self.maybe_cache(resp);
-        }
-        outcome.map_answer(|resp| crate::native::strip_dnssec_unless_requested(req, resp))
     }
 }
 

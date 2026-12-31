@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
@@ -9,8 +10,9 @@ use onetdns_proto::{Message, Name, RecordType};
 fn layer(
     inner: Arc<dyn Resolver>,
     records: &[onetdns_config::DynamicRecord],
-) -> Result<DynamicRecordLayer, String> {
-    DynamicRecordLayer::new(inner, records, &HealthChecks::default())
+) -> Result<Over<DynamicRecordLayer>, String> {
+    let layer = DynamicRecordLayer::new(records, &HealthChecks::default())?;
+    Ok(over(inner, layer))
 }
 
 fn dynrec(mode: &str, values: &[&str]) -> onetdns_config::DynamicRecord {
@@ -24,7 +26,7 @@ fn dynrec(mode: &str, values: &[&str]) -> onetdns_config::DynamicRecord {
     }
 }
 
-fn failover(count: u8, when_down: WhenDown) -> (DynamicRecordLayer, Arc<Mock>) {
+fn failover(count: u8, when_down: WhenDown) -> (Over<DynamicRecordLayer>, Arc<Mock>) {
     let values = (1..=count)
         .map(|last| format!("192.0.2.{last}"))
         .collect::<Vec<_>>();
@@ -54,7 +56,7 @@ fn probed(layer: &DynamicRecordLayer, round: u64, results: &[bool]) {
     }
 }
 
-fn answered(layer: &DynamicRecordLayer) -> Vec<u8> {
+fn answered(layer: &Over<DynamicRecordLayer>) -> Vec<u8> {
     layer
         .resolve(&query("dyn.test", RecordType::A))
         .expect("답이 없다")
@@ -117,7 +119,7 @@ fn failover_without_probing_answers_every_value() {
     assert_eq!(resp.answers.len(), 3, "탐침이 없으면 모든 값을 답해야 한다");
 }
 
-fn probing(target: SocketAddr) -> DynamicRecordLayer {
+fn probing(target: SocketAddr) -> Over<DynamicRecordLayer> {
     let record = onetdns_config::DynamicRecord {
         probe_port: target.port(),
         values: vec![target.ip().to_string()],
@@ -126,7 +128,7 @@ fn probing(target: SocketAddr) -> DynamicRecordLayer {
     layer(Mock::new(7, 0), &[record]).unwrap()
 }
 
-fn first_result(layer: &DynamicRecordLayer) -> u64 {
+fn first_result(layer: &Over<DynamicRecordLayer>) -> u64 {
     answered(layer);
     let last = || probes(layer).addresses[0].last.load(Ordering::Relaxed);
     crate::testing::wait_until("탐침 결과가 오지 않았다", || last() != 0);
@@ -240,7 +242,10 @@ fn a_chain_built_again_keeps_what_the_probes_found() {
         ..dynrec("failover", &[])
     };
     let health = HealthChecks::default();
-    let build = |port| DynamicRecordLayer::new(Mock::new(7, 0), &[record(port)], &health).unwrap();
+    let build = |port| {
+        let layer = DynamicRecordLayer::new(&[record(port)], &health).unwrap();
+        over(Mock::new(7, 0), layer)
+    };
     let running = build(9);
     probed(&running, uptime_ns(), &[true, false]);
 

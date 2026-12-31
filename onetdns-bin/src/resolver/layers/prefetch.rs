@@ -6,9 +6,8 @@ use onetdns_core::signal::{self, Signal};
 use onetdns_core::{BoundedMap, Sharded, Uptime};
 use onetdns_proto::{Message, ResponseCode};
 
-use super::outcome_to_option;
 use crate::cache::{CacheHandle, FlightKey, NormalizedRequestKey};
-use crate::native::{ResolveOutcome, Resolver};
+use crate::native::ResolveOutcome;
 
 fn refresh_at_pct(now: Uptime, ttl: u32, pct: u32) -> Uptime {
     now + Duration::from_secs((u64::from(ttl) * u64::from(pct) / 100).max(1))
@@ -55,7 +54,6 @@ type Tracked = Sharded<BoundedMap<FlightKey, PrefetchEntry>>;
 const MAX_PREFETCH_REFRESH_BATCH: usize = 64;
 
 pub struct PrefetchLayer {
-    inner: Arc<dyn Resolver>,
     cache: CacheHandle,
     /// Names asked once go first when full.
     tracked: Arc<Tracked>,
@@ -66,7 +64,7 @@ pub struct PrefetchLayer {
 
 impl PrefetchLayer {
     pub fn with_policy(
-        inner: Arc<dyn Resolver>,
+        ask: impl Fn(&Message) -> ResolveOutcome + Send + 'static,
         cache: CacheHandle,
         tick: Duration,
         cap: usize,
@@ -79,13 +77,12 @@ impl PrefetchLayer {
         let worker = std::thread::Builder::new()
             .name("onetdns-prefetch".into())
             .spawn({
-                let (inner, cache) = (inner.clone(), cache.clone());
-                let (tracked, stop) = (tracked.clone(), stop.clone());
+                let (tracked, cache, stop) = (tracked.clone(), cache.clone(), stop.clone());
                 move || loop {
                     if signal::sleep(tick, &[&shutdown, &stop]) {
                         break;
                     }
-                    refresh_due(&tracked, &*inner, &cache, ttl_pct, min_hits, &stop);
+                    refresh_due(&tracked, &ask, &cache, ttl_pct, min_hits, &stop);
                 }
             });
         let worker = worker
@@ -94,12 +91,18 @@ impl PrefetchLayer {
             })
             .ok();
         PrefetchLayer {
-            inner,
             cache,
             tracked,
             ttl_pct,
             stop,
             worker,
+        }
+    }
+
+    /// A name server rule may deny the answer to every client.
+    pub(crate) fn watch(&self, req: &Message, outcome: &ResolveOutcome) {
+        if matches!(outcome, ResolveOutcome::Response(answer) if is_tracked(answer)) {
+            self.track(req);
         }
     }
 
@@ -177,7 +180,7 @@ fn take_due(
 
 fn refresh_due(
     tracked: &Tracked,
-    inner: &dyn Resolver,
+    ask: &impl Fn(&Message) -> ResolveOutcome,
     cache: &CacheHandle,
     ttl_pct: u32,
     min_hits: u32,
@@ -187,18 +190,18 @@ fn refresh_due(
         if stop.is_raised() {
             break;
         }
-        refresh(tracked, inner, cache, ttl_pct, (due_at, &key, &request));
+        refresh(tracked, ask, cache, ttl_pct, (due_at, &key, &request));
     }
 }
 
 fn refresh(
     tracked: &Tracked,
-    inner: &dyn Resolver,
+    ask: &impl Fn(&Message) -> ResolveOutcome,
     cache: &CacheHandle,
     ttl_pct: u32,
     (due_at, key, request): (Uptime, &FlightKey, &Message),
 ) {
-    let ttl = match inner.refresh(request) {
+    let ttl = match ask(request) {
         ResolveOutcome::Response(answer) if is_tracked(&answer) => {
             cache.remaining_secs(key.as_slice())
         }
@@ -230,21 +233,6 @@ impl Drop for PrefetchLayer {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-    }
-}
-
-impl Resolver for PrefetchLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    /// A name server rule may deny the answer to every client.
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let outcome = self.inner.resolve_outcome(req);
-        if matches!(&outcome, ResolveOutcome::Response(answer) if is_tracked(answer)) {
-            self.track(req);
-        }
-        outcome
     }
 }
 

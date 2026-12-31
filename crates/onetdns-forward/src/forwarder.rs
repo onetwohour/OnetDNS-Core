@@ -11,7 +11,6 @@ use onetdns_tls::TrustStore;
 
 use crate::classify::RespClass;
 use crate::deadline::attempt_timeout;
-use crate::source::note_response_source;
 use crate::stats::{ForwardStats, UpstreamStat};
 use crate::udp::UPSTREAM_UDP_PAYLOAD;
 use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
@@ -136,7 +135,7 @@ impl Forwarder {
         self.reactor
     }
 
-    pub(crate) fn timeout(&self) -> Duration {
+    pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
@@ -170,20 +169,23 @@ impl Forwarder {
         self.trust.as_ref().unwrap_or_else(|| TrustStore::system())
     }
 
-    /// A fresh ID, and no AD: this server has not checked what the flag claims.
     pub fn resolve(&self, request: &Message) -> Result<Message, ForwardError> {
+        self.resolve_from(request).map(|(answer, _)| answer)
+    }
+
+    pub fn resolve_from(&self, request: &Message) -> Result<(Message, usize), ForwardError> {
         if self.upstreams.is_empty() {
             return Err(ForwardError::NoUpstream);
         }
         let query = UpstreamQuery::of(request)?;
         let walk = Walk::start(self);
-        let (answer, upstream) = if self.strategy == Strategy::Parallel {
+        let (mut answer, upstream) = if self.strategy == Strategy::Parallel {
             self.resolve_parallel(request, &query, walk)
         } else {
             self.resolve_in_turn(request, &query, walk)
         }?;
-        note_response_source(&self.labels[upstream]);
-        Ok(answer)
+        answer.header.id = request.header.id;
+        Ok((answer, upstream))
     }
 
     fn resolve_in_turn(
@@ -225,7 +227,7 @@ impl Forwarder {
         );
         let elapsed = started.elapsed();
         let waited = asked.transport.waited(elapsed, patience);
-        walk.settle(self, upstream, elapsed, waited, result, request)
+        walk.settle(self, upstream, elapsed, waited, result)
     }
 
     /// A fast "don't know" must not become the answer, so only a final one ends the walk.
@@ -277,7 +279,6 @@ impl Forwarder {
                         elapsed,
                         job_upstream.transport.waited(elapsed, patience),
                         result,
-                        &job_request,
                     );
                     let _ = tx.send((index, result));
                 }));

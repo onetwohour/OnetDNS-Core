@@ -1,16 +1,14 @@
-use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use onetdns_core::{BoundedMap, MutexExt, Readers, Reading};
+use onetdns_core::{BoundedMap, Hashed, MutexExt, Prehashed, Readers, Reading};
 
 use super::entry::Entry;
-use super::key::CacheKey;
-use super::store::slot_bytes;
+use super::key::{CacheKey, KeyRef};
 
 pub(super) struct Table {
     shards: Box<[Shard]>,
@@ -25,7 +23,7 @@ struct Shard {
 }
 
 struct State {
-    order: BoundedMap<SlotRef, ()>,
+    order: BoundedMap<SlotRef, (), Prehashed>,
     retired: Retired,
     /// A tenth of the budget, the most one entry may weigh.
     retired_cap: usize,
@@ -60,8 +58,7 @@ pub(super) struct Found<'r, T: ?Sized> {
 pub(super) struct Writer<'a> {
     cells: &'a AtomicPtr<Cells>,
     state: &'a mut State,
-    digest: u32,
-    key: &'a [u8],
+    key: KeyRef<'a>,
 }
 
 // SAFETY: only reads the slot, which other threads read and any may free, as the bound asks.
@@ -81,31 +78,34 @@ impl Table {
             .min(max_power);
         let base = capacity / count;
         let remainder = capacity % count;
-        let hasher = RandomState::new();
         let shards = (0..count)
             .map(|index| {
                 let cap = base + usize::from(index < remainder);
-                Shard::new(cap, cap.saturating_mul(allowance), hasher.clone())
+                Shard::new(cap, cap.saturating_mul(allowance))
             })
             .collect();
         Self {
             shards,
             readers: Readers::new(),
-            hasher,
+            hasher: RandomState::new(),
             mask: count - 1,
         }
     }
 
-    fn place(&self, key: &[u8]) -> (&Shard, u32) {
-        let hash = self.hasher.hash_one(key);
-        (&self.shards[(hash >> 32) as usize & self.mask], hash as u32)
+    /// Any other hash only makes the key miss.
+    pub(super) fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
+        Hashed::by(&self.hasher, key)
     }
 
-    pub(super) fn find(&self, key: &[u8]) -> Option<Found<'_, Entry>> {
-        let (shard, digest) = self.place(key);
+    fn shard(&self, key: KeyRef<'_>) -> &Shard {
+        &self.shards[(key.hash_value() >> 32) as usize & self.mask]
+    }
+
+    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Entry>> {
+        let shard = self.shard(key);
         let reading = self.readers.enter();
         // SAFETY: `reading` keeps this slot allocated until the `Found` drops.
-        let slot = unsafe { (*shard.cells.load(Ordering::Acquire)).find(digest, key) }?;
+        let slot = unsafe { (*shard.cells.load(Ordering::Acquire)).find(key) }?;
         slot.mark_used();
         Some(Found {
             value: &slot.entry,
@@ -114,14 +114,13 @@ impl Table {
     }
 
     /// Freeing waits for every read, so this thread must hold no `Found`.
-    pub(super) fn write<R>(&self, key: &[u8], write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
-        let (shard, digest) = self.place(key);
+    pub(super) fn write<R>(&self, key: KeyRef<'_>, write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
+        let shard = self.shard(key);
         let (result, retired) = {
             let mut state = shard.state.lock_recover();
             let result = write(&mut Writer {
                 cells: &shard.cells,
                 state: &mut state,
-                digest,
                 key,
             });
             // A wait locks every reader slot, so it frees at least as many retired slots.
@@ -162,11 +161,11 @@ impl Table {
 }
 
 impl Shard {
-    fn new(cap: usize, budget: usize, hasher: RandomState) -> Self {
+    fn new(cap: usize, budget: usize) -> Self {
         Self {
             cells: AtomicPtr::new(Box::into_raw(Cells::new(Cells::MIN))),
             state: Mutex::new(State {
-                order: BoundedMap::weighted(cap, budget, hasher),
+                order: BoundedMap::weighted(cap, budget, Prehashed::default()),
                 retired: Retired::default(),
                 retired_cap: budget / 10,
             }),
@@ -205,14 +204,15 @@ impl Cells {
     ///
     /// Every slot the table holds must stay allocated while the result is used: the caller holds a
     /// read of the readers this table's writers wait for, or the shard's lock.
-    unsafe fn find(&self, digest: u32, key: &[u8]) -> Option<&Slot> {
+    unsafe fn find(&self, key: KeyRef<'_>) -> Option<&Slot> {
         let mask = self.mask();
+        let digest = digest(key);
         let mut index = digest as usize & mask;
         // Bounds only a read that writers keep shifting ahead of.
         for _ in 0..self.0.len() {
             // SAFETY: as the caller promises.
             let slot = unsafe { self.0[index].load(Ordering::Acquire).as_ref() }?;
-            if slot.digest == digest && slot.key.as_slice() == key {
+            if slot.digest == digest && slot.key.as_slice() == *key.key() {
                 return Some(slot);
             }
             index = (index + 1) & mask;
@@ -297,7 +297,15 @@ impl Cells {
     }
 }
 
+fn digest(key: KeyRef<'_>) -> u32 {
+    key.hash_value() as u32
+}
+
 impl Slot {
+    fn bytes(&self) -> usize {
+        self.key.as_slice().len() + self.entry.footprint()
+    }
+
     fn mark_used(&self) {
         if !self.used.load(Ordering::Relaxed) {
             self.used.store(true, Ordering::Relaxed);
@@ -326,9 +334,8 @@ impl SlotRef {
 }
 
 impl Hash for SlotRef {
-    /// Must hash like `[u8]` for the `Borrow` lookups to find it.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.slot().key.as_slice().hash(state);
+        state.write_u64(u64::from(self.slot().digest));
     }
 }
 
@@ -340,16 +347,9 @@ impl PartialEq for SlotRef {
 
 impl Eq for SlotRef {}
 
-impl Borrow<[u8]> for SlotRef {
-    fn borrow(&self) -> &[u8] {
-        self.slot().key.as_slice()
-    }
-}
-
 impl Retired {
     fn push_slot(&mut self, slot: SlotRef) {
-        let held = slot.slot();
-        self.bytes += std::mem::size_of::<Slot>() + slot_bytes(held.key.as_slice(), &held.entry);
+        self.bytes += std::mem::size_of::<Slot>() + slot.slot().bytes();
         self.slots.push(slot.0);
     }
 
@@ -412,7 +412,7 @@ impl Writer<'_> {
 
     fn slot(&self) -> Option<&Slot> {
         // SAFETY: a slot the table holds is live, and the lock keeps it so.
-        unsafe { self.cells().find(self.digest, self.key) }
+        unsafe { self.cells().find(self.key) }
     }
 
     pub(super) fn get(&self) -> Option<&Entry> {
@@ -421,17 +421,16 @@ impl Writer<'_> {
         Some(&slot.entry)
     }
 
-    pub(super) fn put(&mut self, key: CacheKey, entry: Entry, bytes: usize) {
-        debug_assert_eq!(key.as_slice(), self.key, "A write stores only its own key");
-        let digest = self.digest;
+    pub(super) fn put(&mut self, entry: Entry) {
         let new = SlotRef::new(Slot {
-            key,
+            key: (*self.key.key()).into(),
             entry,
-            digest,
+            digest: digest(self.key),
             used: AtomicBool::new(false),
         });
+        let bytes = new.slot().bytes();
         let fresh = new.0;
-        let (cells, key) = (self.cells, self.key);
+        let (cells, key) = (self.cells, *self.key.key());
         let State { order, retired, .. } = &mut *self.state;
         // Once a cell holds the new slot, reads may use it, so it is retired, not freed.
         let mut published = false;
@@ -475,23 +474,9 @@ impl Writer<'_> {
         let slot = NonNull::from(slot);
         // SAFETY: the lock this writer holds.
         unsafe { self.cells().unlink(slot) };
-        self.state.order.pop(self.key);
-        self.state.retired.push_slot(SlotRef(slot));
-    }
-
-    pub(super) fn replace(
-        &mut self,
-        replace: impl FnOnce(&Entry) -> Option<(Entry, usize)>,
-    ) -> bool {
-        let Some(slot) = self.slot() else {
-            return false;
-        };
-        let Some((entry, bytes)) = replace(&slot.entry) else {
-            return false;
-        };
-        let key = slot.key.clone();
-        self.put(key, entry, bytes);
-        true
+        let slot = SlotRef(slot);
+        self.state.order.pop(&slot);
+        self.state.retired.push_slot(slot);
     }
 
     fn insert(&mut self, slot: NonNull<Slot>) {

@@ -138,7 +138,6 @@ impl State {
                 follower.wait(wait).unwrap_or(Err(ForwardError::Timeout))?;
                 return self.held(unix_now()).ok_or(ForwardError::Timeout);
             }
-            Joined::Alone => return self.fetch(server, deadline),
         };
         // A flight that landed after this query looked may have kept one.
         let fetched = match self.held(unix_now()) {

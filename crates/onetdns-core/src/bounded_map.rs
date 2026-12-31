@@ -21,7 +21,8 @@ const MAX_KEPT_PER_EVICTION: u32 = 16;
 /// In these units the largest answer's entry fits a node's sixteen bits.
 const UNIT: usize = 64;
 
-pub(crate) use identity::IdentityHasher;
+/// For keys that carry their hash.
+pub type Prehashed = BuildHasherDefault<identity::IdentityHasher>;
 
 mod identity {
     use std::hash::Hasher;
@@ -53,7 +54,7 @@ mod identity {
     }
 }
 
-type HashIndex = HashMap<Digest, NodeIndex, BuildHasherDefault<IdentityHasher>>;
+type HashIndex = HashMap<Digest, NodeIndex, Prehashed>;
 
 /// Both chains run through the node, so collisions need no storage of their own.
 struct Node<K, V> {
@@ -93,7 +94,7 @@ impl Queue {
 }
 
 /// Digests collide, so lookups compare whole keys.
-pub struct BoundedMap<K, V> {
+pub struct BoundedMap<K, V, S = RandomState> {
     cap: usize,
     budget: usize,
     /// A tenth, but at least one entry.
@@ -101,7 +102,7 @@ pub struct BoundedMap<K, V> {
     /// Also the most one entry may weigh, or a heavy one would push out entries in use.
     small_budget: usize,
     map: HashIndex,
-    hash_builder: RandomState,
+    hash_builder: S,
     nodes: Vec<Slot<K, V>>,
     free: NodeIndex,
     small: Queue,
@@ -121,13 +122,15 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     pub fn new(cap: usize) -> Self {
         Self::with_hasher(cap, RandomState::new())
     }
+}
 
+impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
     /// Maps from clones of one hasher hash a key alike, as the `_hashed` lookups need.
-    pub fn with_hasher(cap: usize, hasher: RandomState) -> Self {
+    pub fn with_hasher(cap: usize, hasher: S) -> Self {
         Self::weighted(cap, cap.saturating_mul(UNIT), hasher)
     }
 
-    pub fn weighted(cap: usize, budget: usize, hasher: RandomState) -> Self {
+    pub fn weighted(cap: usize, budget: usize, hasher: S) -> Self {
         let cap = cap.max(1);
         assert!(
             cap <= MAX_CAPACITY,
@@ -464,7 +467,15 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.key_hash(key);
+        self.pop_hashed(self.hash_builder.hash_one(key), key)
+    }
+
+    pub fn pop_hashed<Q>(&mut self, hash: u64, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let hash = hash as Digest;
         let idx = self.find_index_with_hash(hash, key)?;
         Some(self.remove_index(idx, hash).val)
     }

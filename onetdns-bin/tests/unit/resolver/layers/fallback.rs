@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::Base;
 use crate::resolver::layers::testing::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -7,7 +8,8 @@ use std::sync::Arc;
 use onetdns_core::FilterVerdict;
 use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
 
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use crate::native::backend::Resolver;
+use crate::native::{ResolveFailure, ResolveOutcome};
 use crate::resolver::layers::answer_message;
 
 struct RecursionDesiredMock {
@@ -92,7 +94,10 @@ impl Resolver for PermanentFailureMock {
 fn fallback_on_transport_exhaustion() {
     let primary = TransportFailureMock::new();
     let fallback = Mock::new(2, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(primary.clone(), fallback.clone());
+    let layer = over(
+        primary.clone(),
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
     let response = layer.resolve(&query("x.test", RecordType::A)).unwrap();
     assert_eq!(
         response.answers[0].ttl, 2,
@@ -106,7 +111,10 @@ fn fallback_on_transport_exhaustion() {
 fn fallback_forces_recursion_desired() {
     let primary = TransportFailureMock::new();
     let fallback = RecursionDesiredMock::new();
-    let layer = FallbackLayer::new(primary, fallback.clone());
+    let layer = over(
+        primary,
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
     let mut req = query("www.example.com", RecordType::A);
     req.header.recursion_desired = false;
 
@@ -127,7 +135,10 @@ fn fallback_forces_recursion_desired() {
 fn no_fallback_on_permanent_backend_failure() {
     let primary = PermanentFailureMock::new();
     let fallback = Mock::new(2, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(primary.clone(), fallback.clone());
+    let layer = over(
+        primary.clone(),
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
 
     assert!(
         matches!(
@@ -142,7 +153,10 @@ fn no_fallback_on_permanent_backend_failure() {
 
 #[test]
 fn fallback_failure_keeps_its_kind() {
-    let layer = FallbackLayer::new(TransportFailureMock::new(), PermanentFailureMock::new());
+    let layer = over(
+        TransportFailureMock::new(),
+        FallbackLayer::new(Base::Blocking(PermanentFailureMock::new())),
+    );
     assert!(
         matches!(
             layer.resolve_outcome(&query("x.test", RecordType::A)),
@@ -156,7 +170,10 @@ fn fallback_failure_keeps_its_kind() {
 fn no_fallback_on_servfail_response() {
     let primary = Mock::new(1, ResponseCode::ServFail.0);
     let fallback = Mock::new(2, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(primary.clone(), fallback.clone());
+    let layer = over(
+        primary.clone(),
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
     let response = layer.resolve(&query("x.test", RecordType::A)).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::ServFail.0);
     assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
@@ -167,7 +184,10 @@ fn no_fallback_on_servfail_response() {
 fn no_fallback_on_refused_response() {
     let primary = Mock::new(1, ResponseCode::Refused.0);
     let fallback = Mock::new(2, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(primary, fallback.clone());
+    let layer = over(
+        primary,
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
     let response = layer.resolve(&query("x.test", RecordType::A)).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::Refused.0);
     assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
@@ -177,7 +197,10 @@ fn no_fallback_on_refused_response() {
 fn no_fallback_on_noerror() {
     let primary = Mock::new(1, ResponseCode::NoError.0);
     let fallback = Mock::new(2, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(primary.clone(), fallback.clone());
+    let layer = over(
+        primary.clone(),
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
     let response = layer.resolve(&query("x.test", RecordType::A)).unwrap();
     assert_eq!(response.answers[0].ttl, 1, "primary response is final");
     assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
@@ -187,7 +210,10 @@ fn no_fallback_on_noerror() {
 fn no_fallback_on_unproven_empty_noerror_packet() {
     let primary = EmptyMock::new(false);
     let fallback = Mock::new(8, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(primary.clone(), fallback.clone());
+    let layer = over(
+        primary.clone(),
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
 
     let response = layer.resolve(&query("empty.test", RecordType::A)).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NoError.0);
@@ -200,7 +226,10 @@ fn no_fallback_on_unproven_empty_noerror_packet() {
 fn no_fallback_on_proven_nodata() {
     let primary = EmptyMock::new(true);
     let fallback = Mock::new(8, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(primary.clone(), fallback.clone());
+    let layer = over(
+        primary.clone(),
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
 
     let response = layer.resolve(&query("nodata.test", RecordType::A)).unwrap();
     assert!(response.answers.is_empty());
@@ -228,7 +257,10 @@ impl Resolver for RuledMock {
 #[test]
 fn an_answer_with_a_nameserver_rule_keeps_the_rule_on_either_path() {
     let fallback = Mock::new(2, ResponseCode::NoError.0);
-    let layer = FallbackLayer::new(Arc::new(RuledMock), fallback.clone());
+    let layer = over(
+        Arc::new(RuledMock),
+        FallbackLayer::new(Base::Blocking(fallback.clone())),
+    );
     assert!(matches!(
         layer.resolve_outcome(&query("x.test", RecordType::A)),
         ResolveOutcome::NsRule(..)
@@ -239,7 +271,10 @@ fn an_answer_with_a_nameserver_rule_keeps_the_rule_on_either_path() {
         "다른 경로에 다시 물으면 규칙 없는 답이 나갑니다"
     );
 
-    let layer = FallbackLayer::new(TransportFailureMock::new(), Arc::new(RuledMock));
+    let layer = over(
+        TransportFailureMock::new(),
+        FallbackLayer::new(Base::Blocking(Arc::new(RuledMock))),
+    );
     let mut request = query("x.test", RecordType::A);
     request.header.id = 0x4242;
     assert!(

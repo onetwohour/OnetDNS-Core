@@ -18,22 +18,21 @@ const SIDE: u32 = 7;
 pub(crate) enum Finish {
     Never,
     Answer,
-    GiveBack,
     Drop,
 }
 
 pub(crate) type Seen = Mutex<Vec<(u16, Instant)>>;
 
 pub(crate) struct Script {
-    pub(crate) active: AtomicBool,
+    pub(crate) declines: AtomicBool,
     pub(crate) room: AtomicUsize,
     pub(crate) crash: AtomicBool,
     pub(crate) finish: Mutex<Finish>,
     pub(crate) side: Option<UdpSocket>,
     pub(crate) opened: AtomicUsize,
-    pub(crate) closed: AtomicUsize,
     pub(crate) rounds: AtomicUsize,
     pub(crate) strays: AtomicUsize,
+    pub(crate) declined: Seen,
     pub(crate) full: Seen,
     pub(crate) taken: Seen,
     pub(crate) resolved: Seen,
@@ -42,15 +41,15 @@ pub(crate) struct Script {
 impl Script {
     pub(crate) fn new(finish: Finish) -> Self {
         Self {
-            active: AtomicBool::new(true),
+            declines: AtomicBool::new(false),
             room: AtomicUsize::new(usize::MAX),
             crash: AtomicBool::new(false),
             finish: Mutex::new(finish),
             side: None,
             opened: AtomicUsize::new(0),
-            closed: AtomicUsize::new(0),
             rounds: AtomicUsize::new(0),
             strays: AtomicUsize::new(0),
+            declined: Seen::default(),
             full: Seen::default(),
             taken: Seen::default(),
             resolved: Seen::default(),
@@ -99,10 +98,6 @@ impl Handler for Script {
             .is_some_and(|response| out.send(&response).is_some())
     }
 
-    fn reactor_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
-    }
-
     fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         let mut watch = Watch::default();
@@ -121,14 +116,8 @@ impl Handler for Script {
 struct Taken<'a> {
     script: &'a Script,
     _watch: Watch,
-    queries: Vec<(Asker, Box<[u8]>, Instant)>,
+    queries: Vec<(Asker, Box<[u8]>)>,
     driven: Instant,
-}
-
-impl Drop for Taken<'_> {
-    fn drop(&mut self) {
-        self.script.closed.fetch_add(1, Ordering::SeqCst);
-    }
 }
 
 impl Lane for Taken<'_> {
@@ -145,13 +134,17 @@ impl Lane for Taken<'_> {
         if asks(packet, b"\x03hit") {
             return echo(packet, out);
         }
-        if !self.script.reactor_active() {
+        let query = (id(packet), received);
+        if self.script.declines.load(Ordering::SeqCst) {
+            self.script.declined.lock().unwrap().push(query);
             return LaneDisposition::Fallback;
         }
-        let query = (id(packet), received);
         if !self.has_room() {
             self.script.full.lock().unwrap().push(query);
             return LaneDisposition::Full;
+        }
+        if asks(packet, b"\x04late") {
+            return echo(packet, out);
         }
         self.script.taken.lock().unwrap().push(query);
         let asker = Asker {
@@ -159,7 +152,7 @@ impl Lane for Taken<'_> {
             transport: ctx.transport,
             tag,
         };
-        self.queries.push((asker, packet.into(), received));
+        self.queries.push((asker, packet.into()));
         LaneDisposition::Submitted
     }
 
@@ -202,18 +195,13 @@ impl Lane for Taken<'_> {
         match *self.script.finish.lock().unwrap() {
             Finish::Never => {}
             Finish::Answer => {
-                for (asker, mut packet, _) in self.queries.drain(..) {
+                for (asker, mut packet) in self.queries.drain(..) {
                     packet[2] |= 0x80;
                     sink.answer(&asker, &packet);
                 }
             }
-            Finish::GiveBack => {
-                for (asker, packet, received) in self.queries.drain(..) {
-                    sink.hold(asker, packet, received);
-                }
-            }
             Finish::Drop => {
-                for (asker, ..) in self.queries.drain(..) {
+                for (asker, _) in self.queries.drain(..) {
                     sink.answer(&asker, &[]);
                 }
             }

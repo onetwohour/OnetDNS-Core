@@ -1,13 +1,11 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, ResponseCode};
 use onetdns_security::bucket::limiter_bytes;
 
-use super::{answer_message, outcome_to_option};
-use crate::native::{ResolveOutcome, Resolver};
+use super::answer_message;
 
 /// More than a core answers in a second with the fast paths closed, each counted twice.
 const COUNTS_PER_CORE: usize = 1 << 18;
@@ -21,7 +19,6 @@ fn new_counters(per_sec: u32, cores: usize, bytes: usize) -> Box<[AtomicU64]> {
 
 /// By the end of the name, which random-subdomain floods share.
 pub struct NameRateLimitLayer {
-    inner: Arc<dyn Resolver>,
     per_sec: u32,
     labels: usize,
     /// The second in the high half, the count in that second in the low half.
@@ -30,11 +27,10 @@ pub struct NameRateLimitLayer {
 }
 
 impl NameRateLimitLayer {
-    pub fn new(inner: Arc<dyn Resolver>, per_sec: u32, labels: usize) -> Self {
+    pub fn new(per_sec: u32, labels: usize) -> Self {
         // Room for racing adds, so a count never carries into the second.
         let per_sec = per_sec.clamp(1, u32::MAX >> 1);
         NameRateLimitLayer {
-            inner,
             per_sec,
             labels: labels.max(1),
             counters: new_counters(per_sec, onetdns_runtime::worker_count(0), limiter_bytes()),
@@ -42,11 +38,35 @@ impl NameRateLimitLayer {
         }
     }
 
-    fn allow(&self, name: &Name) -> bool {
-        self.allow_in(name, onetdns_core::unix_now() & u64::from(u32::MAX))
+    pub(crate) fn refusal(&self, req: &Message) -> Option<Message> {
+        let q = req.questions.first()?;
+        if self.allow_in(&q.name, this_second()) {
+            return None;
+        }
+        let mut refusal = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+        refusal.header.rcode = ResponseCode::ServFail.0;
+        Some(refusal)
+    }
+
+    pub(crate) fn refund(&self, req: &Message) {
+        if let Some(q) = req.questions.first() {
+            let second = this_second();
+            for counter in self.counters_of(&q.name) {
+                let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count >> 32 == second && count as u32 > 0).then(|| count - 1)
+                });
+            }
+        }
     }
 
     fn allow_in(&self, name: &Name, second: u64) -> bool {
+        let [first, other] = self.counters_of(name);
+        let first = self.count(first, second);
+        let other = self.count(other, second);
+        first || other
+    }
+
+    fn counters_of(&self, name: &Name) -> [&AtomicU64; 2] {
         let mut key = [0u8; 255];
         let key = name
             .canonical_suffix_key_into(self.labels, &mut key)
@@ -54,13 +74,11 @@ impl NameRateLimitLayer {
         let hash = self.hasher.hash_one(key);
         let mask = self.counters.len() - 1;
         let first = hash as usize & mask;
-        let mut second_counter = (hash >> 32) as usize & mask;
-        if second_counter == first {
-            second_counter ^= 1;
+        let mut other = (hash >> 32) as usize & mask;
+        if other == first {
+            other ^= 1;
         }
-        let first = self.count(&self.counters[first], second);
-        let second = self.count(&self.counters[second_counter], second);
-        first || second
+        [&self.counters[first], &self.counters[other]]
     }
 
     /// One over the limit is only read, so a flood does not write a shared line.
@@ -86,21 +104,8 @@ impl NameRateLimitLayer {
     }
 }
 
-impl Resolver for NameRateLimitLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if let Some(q) = req.questions.first() {
-            if !self.allow(&q.name) {
-                let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
-                m.header.rcode = ResponseCode::ServFail.0;
-                return ResolveOutcome::Response(m);
-            }
-        }
-        self.inner.resolve_outcome(req)
-    }
+fn this_second() -> u64 {
+    onetdns_core::unix_now() & u64::from(u32::MAX)
 }
 
 #[cfg(test)]

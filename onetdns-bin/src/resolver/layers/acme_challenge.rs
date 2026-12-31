@@ -1,41 +1,23 @@
-use std::sync::Arc;
-
 use onetdns_proto::{Message, RData, Record, RecordType};
 
-use super::{answer_message, outcome_to_option};
-use crate::native::{ResolveOutcome, Resolver};
+use super::answer_message;
 
-pub struct AcmeChallengeLayer {
-    inner: Arc<dyn Resolver>,
-}
+pub struct AcmeChallengeLayer;
 
 impl AcmeChallengeLayer {
-    pub fn new(inner: Arc<dyn Resolver>) -> Self {
-        AcmeChallengeLayer { inner }
-    }
-}
-
-impl Resolver for AcmeChallengeLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if let Some(q) = req.questions.first() {
-            let challenge = (q.name.labels().next())
-                .is_some_and(|label| label.eq_ignore_ascii_case(b"_acme-challenge"));
-            if q.qtype == RecordType::TXT && challenge {
-                if let Some(txt) = crate::tls_material::acme::dns01_txt(&q.name.to_string()) {
-                    let rec = Record::new(q.name.clone(), 0, RData::Txt(vec![txt.into_bytes()]));
-                    let mut response =
-                        answer_message(req.header.id, q.name.clone(), RecordType::TXT, vec![rec]);
-                    // A CA's resolver discards a non-authoritative answer from the delegate.
-                    response.header.authoritative = true;
-                    return ResolveOutcome::Response(response);
-                }
-            }
+    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+        let q = req.questions.first()?;
+        let label = q.name.labels().next()?;
+        if q.qtype != RecordType::TXT || !label.eq_ignore_ascii_case(b"_acme-challenge") {
+            return None;
         }
-        self.inner.resolve_outcome(req)
+        let txt = crate::tls_material::acme::dns01_txt(&q.name.to_string())?;
+        let rec = Record::new(q.name.clone(), 0, RData::Txt(vec![txt.into_bytes()]));
+        let mut response =
+            answer_message(req.header.id, q.name.clone(), RecordType::TXT, vec![rec]);
+        // A CA's resolver discards a non-authoritative answer from the delegate.
+        response.header.authoritative = true;
+        Some(response)
     }
 }
 

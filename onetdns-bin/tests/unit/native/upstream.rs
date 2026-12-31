@@ -27,13 +27,9 @@ fn mock_upstream_with_untrusted_ad() -> SocketAddr {
 
 #[test]
 fn forward_backend_never_reasserts_unvalidated_ad() {
-    let backend = NativeBackend::forward(Forwarder::new(
-        vec![mock_upstream_with_untrusted_ad()],
-        Duration::from_secs(2),
-    ));
-    let response = backend
-        .resolve(&q("signed.example"))
-        .expect("업스트림 응답");
+    let chain = Chain::from(forwarding_to(mock_upstream_with_untrusted_ad()));
+    let response = chain.resolve_outcome(&q("signed.example")).into_response();
+    let response = response.expect("업스트림 응답");
     assert!(!response.header.authentic_data, "로컬 검증 전에는 AD=0");
     assert!(
         response
@@ -46,12 +42,9 @@ fn forward_backend_never_reasserts_unvalidated_ad() {
 
 #[test]
 fn the_forward_backend_does_not_echo_the_upstream_authoritative_bit() {
-    let backend = NativeBackend::forward(Forwarder::new(
-        vec![mock_upstream_authoritative()],
-        Duration::from_secs(2),
-    ));
+    let chain = Chain::from(forwarding_to(mock_upstream_authoritative()));
     let request = Message::query(7, ApName::from_str("www.mock.test").unwrap(), ApRt::A);
-    let outcome = backend.resolve_outcome(&request);
+    let outcome = chain.resolve_outcome(&request);
     let ResolveOutcome::Response(response) = outcome else {
         panic!("업스트림이 답하지 않았습니다");
     };
@@ -211,16 +204,16 @@ fn client_subnet_is_echoed_only_when_the_query_carried_one() {
 
 #[test]
 fn ede_passthrough_from_upstream() {
-    let srv = NativeServer::new(
+    let srv = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
+        Base::from(Forwarder::new(
             vec![mock_upstream_ede()],
             Duration::from_secs(2),
-        ))),
+        )),
         60,
     );
 
@@ -247,16 +240,12 @@ fn resolver_failure_carries_diagnostic_ede() {
             None
         }
         fn resolve_outcome(&self, _req: &Message) -> ResolveOutcome {
-            ResolveOutcome::Failure(match self.0 {
-                ResolveFailure::TransportExhausted => ResolveFailure::TransportExhausted,
-                ResolveFailure::Permanent(code) => ResolveFailure::Permanent(code),
-                ResolveFailure::Busy => ResolveFailure::Busy,
-            })
+            ResolveOutcome::Failure(self.0)
         }
     }
 
     let srv = |failure: ResolveFailure| {
-        NativeServer::new(
+        NativeServer::over(
             shared_filter(SnapshotCell::from_pointee(
                 onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
             )),
@@ -329,7 +318,7 @@ fn resolver_failure_carries_diagnostic_ede() {
 fn per_client_upstream_match_prefers_specific_resolver() {
     let default = mock_upstream();
     let specific = mock_upstream();
-    let s = NativeServer::new(
+    let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
@@ -337,20 +326,13 @@ fn per_client_upstream_match_prefers_specific_resolver() {
         ))),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
-            vec![default],
-            Duration::from_secs(2),
-        ))),
+        Base::from(Forwarder::new(vec![default], Duration::from_secs(2))),
         60,
     )
-    .with_client_upstreams(vec![ClientUpstream::new(
+    .with_client_upstreams(vec![client_route(
         vec!["127.0.0.1/32".parse().unwrap()],
         vec![],
-        vec![specific.to_string()],
-        Arc::new(NativeBackend::forward(Forwarder::new(
-            vec![specific],
-            Duration::from_secs(2),
-        ))),
+        Base::from(Forwarder::new(vec![specific], Duration::from_secs(2))),
     )]);
     update_features(&s, |features| features.rrset_roundrobin = false);
     let resp = s.handle(&q("client-route.test"), &ctx()).unwrap();
@@ -360,19 +342,24 @@ fn per_client_upstream_match_prefers_specific_resolver() {
 
 #[test]
 fn a_client_upstream_route_matches_its_clients_by_id_however_the_ids_were_written() {
-    let s = server("").with_client_upstreams(vec![ClientUpstream::new(
+    let s = server("").with_client_upstreams(vec![client_route(
         vec![],
         vec!["MTLS:04AB".to_string()],
-        vec!["route".to_string()],
         Arc::new(FixedAnswer),
     )]);
+    let poller = onetdns_core::poll::Poller::new().unwrap();
     let answer = |name: &str, auth_identity: Option<&str>| {
         let ctx = RequestCtx {
             transport: RtTransport::DoT,
             auth_identity,
             ..ctx()
         };
-        match &s.handle(&q(name), &ctx).unwrap().answers[0].rdata {
+        let mut lane = TestLane::new(&s, &poller);
+        lane.submit_from(&q(name), &ctx);
+        lane.finish();
+        let blocking = s.handle(&q(name), &ctx).unwrap();
+        assert_eq!(lane.out.sent[0].answers[0].rdata, blocking.answers[0].rdata);
+        match &blocking.answers[0].rdata {
             ApRData::A(ip) => *ip,
             other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
         }
@@ -403,10 +390,9 @@ fn the_first_client_upstream_route_a_client_matches_takes_it() {
         }
     }
     let route = |nets: &[&str], ids: &[&str], last: u8| {
-        ClientUpstream::new(
+        client_route(
             nets.iter().map(|net| net.parse().unwrap()).collect(),
             ids.iter().map(|id| id.to_string()).collect(),
-            vec![format!("route-{last}")],
             Arc::new(Gives(Ipv4Addr::new(192, 0, 2, last))),
         )
     };
@@ -441,11 +427,14 @@ fn the_first_client_upstream_route_a_client_matches_takes_it() {
 #[test]
 fn a_profile_without_upstreams_keeps_its_clients_on_the_servers_upstreams() {
     let s = server("").with_client_upstreams(vec![
-        ClientUpstream::server_upstreams(vec!["127.0.0.1/32".parse().unwrap()], vec![]),
-        ClientUpstream::new(
+        ClientUpstream {
+            nets: vec!["127.0.0.1/32".parse().unwrap()],
+            ids: vec![],
+            chain: None,
+        },
+        client_route(
             vec!["127.0.0.0/8".parse().unwrap()],
             vec![],
-            vec!["route".to_string()],
             Arc::new(FixedAnswer),
         ),
     ]);
@@ -508,14 +497,14 @@ fn dns64_upstream() -> SocketAddr {
 #[test]
 fn dns64_synthesizes_aaaa() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
-    let s = NativeServer::new(
+    let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
+        Base::from(Forwarder::new(
             vec![dns64_upstream()],
             Duration::from_secs(2),
-        ))),
+        )),
         60,
     );
 
@@ -552,29 +541,31 @@ fn dual_stack_upstream() -> SocketAddr {
 }
 
 #[test]
-fn dns64_synthall_gives_the_aaaa_records_one_ttl() {
+fn dns64_adds_to_a_real_address_only_when_told_and_with_one_ttl() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
-    let s = NativeServer::new(
+    let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
+        Base::from(Forwarder::new(
             vec![dual_stack_upstream()],
             Duration::from_secs(2),
-        ))),
+        )),
         60,
     );
     let mut prefix = [0u8; 16];
     prefix[1..4].copy_from_slice(&[0x64, 0xff, 0x9b]);
-    update_features(&s, |features| {
-        features.dns64_prefix = Some(prefix);
-        features.dns64_synthall = true;
-    });
     let mut query = q("dual.test");
     query.questions[0].qtype = RecordType::AAAA;
-    let resp = s.handle(&query, &ctx()).unwrap();
-    let ttls: Vec<u32> = resp.answers.iter().map(|record| record.ttl).collect();
-    assert_eq!(ttls, [60, 60], "{:?}", resp.answers);
+    for (synthall, expected) in [(false, vec![300]), (true, vec![60, 60])] {
+        update_features(&s, |features| {
+            features.dns64_prefix = Some(prefix);
+            features.dns64_synthall = synthall;
+        });
+        let resp = s.handle(&query, &ctx()).unwrap();
+        let ttls: Vec<u32> = resp.answers.iter().map(|record| record.ttl).collect();
+        assert_eq!(ttls, expected, "{:?}", resp.answers);
+    }
 }
 
 fn dns64_servfail_aaaa_upstream() -> SocketAddr {
@@ -589,14 +580,14 @@ fn dns64_servfail_aaaa_upstream() -> SocketAddr {
 #[test]
 fn dns64_does_not_mask_servfail() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
-    let s = NativeServer::new(
+    let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
+        Base::from(Forwarder::new(
             vec![dns64_servfail_aaaa_upstream()],
             Duration::from_secs(2),
-        ))),
+        )),
         60,
     );
 

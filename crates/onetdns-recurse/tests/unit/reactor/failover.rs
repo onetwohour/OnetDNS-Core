@@ -590,6 +590,36 @@ fn the_next_server_is_asked_once_a_measured_one_is_late() {
 }
 
 #[test]
+fn the_next_server_is_asked_once_a_measured_one_is_late_over_tcp() {
+    let (_listener, first, addr) = onetdns_core::test_sockets::tcp_udp_pair();
+    first.set_read_timeout(Some(AMPLE)).unwrap();
+    let next = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    next.set_nonblocking(true).unwrap();
+    let recursor = recursor(vec![addr, next.local_addr().unwrap()], AMPLE);
+    recursor.record_rtt(addr.ip(), Duration::from_millis(40));
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    start(&mut reactor, &recursor, "example");
+
+    let mut buf = [0; 512];
+    let (n, from) = first.recv_from(&mut buf).unwrap();
+    let mut cut = base(&Message::parse(&buf[..n]).unwrap());
+    cut.header.truncated = true;
+    first.send_to(&cut.try_encode().unwrap(), from).unwrap();
+    let mut ready = Vec::new();
+    poller.wait(&mut ready, Some(AMPLE)).unwrap();
+    let now = Instant::now();
+    reactor.advance(&recursor, &ready, now);
+    let measured = Duration::from_millis(recursor.srtt(addr.ip()).unwrap().into());
+    assert!(next.recv_from(&mut buf).is_err());
+    reactor.advance(&recursor, &[], now + measured * 3);
+    next.set_nonblocking(false).unwrap();
+    next.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    next.recv_from(&mut buf)
+        .expect("첫 서버가 TCP 로 평소보다 늦은데도 다음 서버에 묻지 않았습니다");
+}
+
+#[test]
 fn the_next_server_is_not_asked_past_the_deadline() {
     let ([first, next], recursor) = silent_servers();
     let poller = Poller::new().unwrap();
@@ -621,7 +651,7 @@ fn a_query_out_of_time_does_not_take_the_probe_of_a_server() {
         session(&recursor, backed_off).ask(&recursor, place, backed_off),
         Some(SessionEnd::Failed(RecurseError::NoResponse))
     ));
-    let rank = recursor.rank(root.ip(), &Name::root(), backed_off);
+    let rank = recursor.rank(root.ip(), &Name::root(), None, backed_off);
     assert!(rank.is_some());
 }
 

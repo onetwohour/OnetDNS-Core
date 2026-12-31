@@ -18,7 +18,6 @@ mod quic;
 pub mod reactor;
 mod reply;
 mod socks5;
-mod source;
 mod stats;
 mod stream;
 #[cfg(test)]
@@ -37,10 +36,6 @@ pub use onetdns_proto::Message;
 pub use onetdns_tls::TrustStore;
 pub use opportunistic::{encrypted_servers, EncryptedRoute, Encryption, OpportunisticEncryption};
 pub use socks5::Socks5Proxy;
-pub use source::{
-    clear_response_source, note_cache_hit, note_response_addr, note_response_source,
-    take_response_source, ResponseSource, SourceLabel,
-};
 pub use stats::{ForwardStats, UpstreamStatReport};
 pub use trust::{clear_revocation_hook, set_key_exchange_policy, set_revocation_hook};
 pub use udp::UPSTREAM_UDP_PAYLOAD;
@@ -49,7 +44,7 @@ pub use upstream::{Endpoint, Transport, Upstream};
 use std::cell::RefCell;
 use std::io::ErrorKind;
 
-use onetdns_proto::{RecordType, Writer};
+use onetdns_proto::{Question, RecordType, Writer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardError {
@@ -126,26 +121,28 @@ impl From<ForwardError> for Lost {
     }
 }
 
-pub(crate) fn question_matches(req: &Message, resp: &Message) -> bool {
-    req.questions.len() == resp.questions.len()
-        && req.questions.iter().zip(&resp.questions).all(|(a, b)| {
-            a.qtype == b.qtype && a.qclass == b.qclass && a.name.eq_ignore_case(&b.name)
-        })
+/// Whatever case the names are in: a server may fold what it echoes.
+pub fn answers(question: &Question, response: &Message, id: Option<u16>) -> bool {
+    let own = |echoed: &Question| {
+        echoed.qtype == question.qtype
+            && echoed.qclass == question.qclass
+            && echoed.name.eq_ignore_case(&question.name)
+    };
+    response.header.response
+        && response.header.opcode == 0
+        && id.is_none_or(|id| response.header.id == id)
+        && matches!(&response.questions[..], [echoed] if own(echoed))
 }
 
-pub fn validate_response(
+pub(crate) fn validate_response(
     request: &Message,
     response: &Message,
     expected_id: Option<u16>,
 ) -> Result<(), ForwardError> {
-    if !response.header.response
-        || response.header.opcode != request.header.opcode
-        || expected_id.is_some_and(|id| response.header.id != id)
-        || !question_matches(request, response)
-    {
-        return Err(ForwardError::BadResponse);
+    match &request.questions[..] {
+        [question] if answers(question, response, expected_id) => Ok(()),
+        _ => Err(ForwardError::BadResponse),
     }
-    Ok(())
 }
 
 /// RFC 8484: the answer expires when it would have at the server.
@@ -201,7 +198,7 @@ thread_local! {
 }
 
 /// `use_wire` must not encode another query this way.
-pub fn with_query_wire<R>(
+pub(crate) fn with_query_wire<R>(
     query: &Message,
     use_wire: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, ForwardError> {

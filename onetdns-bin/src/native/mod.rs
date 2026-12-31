@@ -1,31 +1,40 @@
 //! Blocking happens above the caches, so none can skip a per-client policy.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use onetdns_control::Recorder;
-use onetdns_core::{
-    AccessControl, ClientIndex, ClientInfo, FilterVerdict, IpNet, RateLimiter, SnapshotCell,
-};
+use onetdns_core::workers::{Closures, Pool};
+use onetdns_core::{AccessControl, ClientIndex, ClientInfo, IpNet, RateLimiter, SnapshotCell};
 use onetdns_filter::SharedFilter;
-use onetdns_forward::Forwarder;
-use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
-use onetdns_recurse::{Recursor, Resolved};
+use onetdns_proto::{Message, Name as ApName, RecordType as ApRt};
 use onetdns_security::CookieKeeper;
 
+use crate::cache::wire::WireEntryFactory;
+use crate::cache::CacheHandle;
+use crate::resolver::chain::Chain;
+
 mod authority;
+pub(crate) mod backend;
 pub(crate) mod config;
 mod handler;
 mod lane;
+mod net;
 mod observe;
 mod query;
 mod response;
 mod views;
 
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
+pub(crate) use backend::{
+    failure_diagnosis, note_dnssec_bogus, strip_dnssec_unless_requested, DNSSEC_BOGUS_TOTAL,
+};
+pub use backend::{Base, ForwardSlot, Recursion, ResolveFailure, ResolveOutcome};
+pub(crate) use net::{aside, finish_now, Cx};
+pub(crate) use observe::{AnsweredBy, QueryLog};
 pub(crate) use query::RelayAdmission;
-use response::{answer_ips, records_resp};
+use response::records_resp;
 pub(crate) use response::{
     block_rcode, error_resp, local_only_negative_response, negative_soa, rcode_str,
 };
@@ -49,11 +58,6 @@ const OPT_NSID: u16 = 3;
 
 /// Lowercase.
 const DDR_OWNER_WIRE: &[u8] = b"\x04_dns\x08resolver\x04arpa\x00";
-
-fn ddr_owner(name: &ApName) -> bool {
-    name.as_uncompressed_wire()
-        .eq_ignore_ascii_case(DDR_OWNER_WIRE)
-}
 
 /// Anything longer carries bytes no answer depends on.
 pub(crate) const MAX_LARGE_QUERY_BYTES: usize = {
@@ -121,19 +125,17 @@ impl Schedule {
 pub(crate) struct LaneGates {
     pub(crate) wire: bool,
     pub(crate) authority: bool,
-    pub(crate) reactor: bool,
 }
 
 impl LaneGates {
     fn bits(self) -> u8 {
-        u8::from(self.wire) | u8::from(self.authority) << 1 | u8::from(self.reactor) << 2
+        u8::from(self.wire) | u8::from(self.authority) << 1
     }
 
     fn from_bits(bits: u8) -> Self {
         LaneGates {
             wire: bits & 1 != 0,
             authority: bits & 2 != 0,
-            reactor: bits & 4 != 0,
         }
     }
 }
@@ -143,7 +145,6 @@ impl Default for LaneGates {
         LaneGates {
             wire: true,
             authority: true,
-            reactor: true,
         }
     }
 }
@@ -189,7 +190,8 @@ pub struct NativeFeatures {
     pub(crate) lease_names: Option<crate::resolver::layers::LeaseNameScope>,
     pub(crate) ipset_names: Option<Arc<crate::resolver::layers::TrackedDomains>>,
 
-    pub(crate) lane_runtime: Option<Arc<LaneRuntime>>,
+    pub(crate) chain: Arc<Chain>,
+    pub(crate) wire: Option<(WireEntryFactory, CacheHandle)>,
     pub(crate) lanes: LaneGates,
     /// Bumped by every setting that changes responses, so older entries do not go out.
     pub(crate) wire_epoch: u32,
@@ -217,29 +219,13 @@ impl NativeFeatures {
         !self.allow_any && request.questions[0].qtype == ApRt::ANY && !request.dnssec_ok()
     }
 
-    pub(crate) fn reactor_resolves(&self) -> bool {
-        self.lanes.reactor
-            && self
-                .lane_runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.resolver.is_some())
-    }
-
     pub(crate) fn wire_tag(&self, filter: &onetdns_filter::BlockEngine) -> u64 {
         (filter.id() << 32) | u64::from(self.wire_epoch)
     }
 
-    pub(crate) fn adopt_chain(
-        &mut self,
-        factory: crate::cache::wire::WireEntryFactory,
-        cache: crate::cache::CacheHandle,
-        resolver: Option<NativeBackend>,
-    ) {
-        self.lane_runtime = Some(Arc::new(LaneRuntime {
-            factory: Some(factory),
-            cache,
-            resolver,
-        }));
+    pub(crate) fn adopt_chain(&mut self, chain: Chain, factory: WireEntryFactory) {
+        self.wire = chain.cache().map(|cache| (factory, cache.clone()));
+        self.chain = Arc::new(chain);
     }
 }
 
@@ -421,185 +407,11 @@ pub(crate) fn is_empty_zone(name: &ApName) -> bool {
         .any(|z| s == *z || s.ends_with(&format!(".{z}")))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Only a transport failure is worth asking a fallback.
-pub enum ResolveFailure {
-    TransportExhausted,
-
-    Permanent(Option<u16>),
-
-    /// Another way would need a socket or memory too.
-    Busy,
-}
-
-impl ResolveFailure {
-    pub(crate) fn is_remembered(self) -> bool {
-        self != Self::Busy
-    }
-}
-
-#[derive(Clone)]
-pub enum ResolveOutcome {
-    Response(Message),
-    /// Only the response policy, which knows the client, may hand it out.
-    NsRule(Message, FilterVerdict),
-    Failure(ResolveFailure),
-}
-
-impl ResolveOutcome {
-    pub(crate) fn into_answer(self) -> Result<(Message, Option<FilterVerdict>), ResolveFailure> {
-        match self {
-            Self::Response(answer) => Ok((answer, None)),
-            Self::NsRule(answer, rule) => Ok((answer, Some(rule))),
-            Self::Failure(failure) => Err(failure),
-        }
-    }
-
-    pub(crate) fn answer_mut(&mut self) -> Option<(&mut Message, Option<&FilterVerdict>)> {
-        match self {
-            Self::Response(answer) => Some((answer, None)),
-            Self::NsRule(answer, rule) => Some((answer, Some(rule))),
-            Self::Failure(_) => None,
-        }
-    }
-
-    pub fn map_answer(mut self, change: impl FnOnce(&mut Message)) -> Self {
-        if let Some((answer, _)) = self.answer_mut() {
-            change(answer);
-        }
-        self
-    }
-}
-
-pub trait Resolver: Send + Sync {
-    fn resolve(&self, request: &Message) -> Option<Message>;
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        match self.resolve(request) {
-            Some(response) => ResolveOutcome::Response(response),
-            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
-        }
-    }
-
-    /// A layer that stores answers passes this on and keeps what comes back.
-    fn refresh(&self, request: &Message) -> ResolveOutcome {
-        self.resolve_outcome(request)
-    }
-}
-
-#[derive(Clone)]
-/// Queries already holding a forwarder finish on it.
-pub struct ForwardSlot {
-    inner: Arc<SnapshotCell<Option<Arc<Forwarder>>>>,
-}
-
-impl Default for ForwardSlot {
-    fn default() -> Self {
-        Self::new(None)
-    }
-}
-
-impl ForwardSlot {
-    pub fn new(forwarder: Option<Arc<Forwarder>>) -> Self {
-        Self {
-            inner: Arc::new(SnapshotCell::from_pointee(forwarder)),
-        }
-    }
-
-    pub fn forwarder(&self) -> Option<Arc<Forwarder>> {
-        (*self.inner.load()).clone()
-    }
-
-    pub fn replace(&self, forwarder: Arc<Forwarder>) {
-        self.inner.store(Arc::new(Some(forwarder)));
-    }
-}
-
-impl Resolver for ForwardSlot {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        crate::resolver::layers::outcome_to_option(self.resolve_outcome(request))
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        match &*self.inner.load() {
-            Some(forwarder) => forward(forwarder, request),
-            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
-        }
-    }
-}
-
-#[derive(Clone)]
-/// Queries already holding the slot finish on the previous one.
-pub struct ResolverSlot {
-    inner: Arc<SnapshotCell<dyn Resolver>>,
-}
-
-impl ResolverSlot {
-    pub fn new(resolver: Arc<dyn Resolver>) -> Self {
-        Self {
-            inner: Arc::new(SnapshotCell::new(resolver)),
-        }
-    }
-
-    pub fn load(&self) -> onetdns_core::Snapshot<dyn Resolver> {
-        self.inner.load()
-    }
-
-    pub fn replace(&self, resolver: Arc<dyn Resolver>) {
-        self.inner.store(resolver);
-    }
-}
-
-impl Resolver for ResolverSlot {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        self.load().resolve(request)
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        self.load().resolve_outcome(request)
-    }
-}
-
-#[derive(Clone)]
 pub struct ClientUpstream {
     pub nets: Vec<IpNet>,
     pub ids: Vec<String>,
-    pub resolver: Option<Arc<dyn Resolver>>,
-    upstreams: Vec<String>,
-}
-
-impl ClientUpstream {
-    pub fn new(
-        nets: Vec<IpNet>,
-        ids: Vec<String>,
-        upstreams: Vec<String>,
-        resolver: Arc<dyn Resolver>,
-    ) -> Self {
-        ClientUpstream {
-            nets,
-            ids,
-            resolver: Some(resolver),
-            upstreams,
-        }
-    }
-
-    /// Still takes the clients it matches, or a later profile would.
-    pub fn server_upstreams(nets: Vec<IpNet>, ids: Vec<String>) -> Self {
-        ClientUpstream {
-            nets,
-            ids,
-            resolver: None,
-            upstreams: Vec::new(),
-        }
-    }
-
-    /// By upstreams, not clients: they decide the answers.
-    pub fn namespace_key(&self) -> String {
-        let mut upstreams = self.upstreams.clone();
-        upstreams.sort_unstable();
-        upstreams.dedup();
-        upstreams.join(",")
-    }
+    /// Without one the default chain answers, but no later profile takes the client.
+    pub chain: Option<Chain>,
 }
 
 #[derive(Default)]
@@ -614,229 +426,9 @@ impl ClientRoutes {
         Self { list, index }
     }
 
-    pub fn find(&self, client: &ClientInfo) -> Option<&Arc<dyn Resolver>> {
-        self.list.get(self.index.first(client)?)?.resolver.as_ref()
+    pub(crate) fn find(&self, client: &ClientInfo) -> Option<&Chain> {
+        self.list.get(self.index.first(client)?)?.chain.as_ref()
     }
-}
-
-pub static DNSSEC_BOGUS_TOTAL: AtomicU64 = AtomicU64::new(0);
-
-fn recurse_failure(error: &onetdns_recurse::RecurseError) -> ResolveFailure {
-    use onetdns_recurse::RecurseError as E;
-    match error {
-        E::NoResponse => ResolveFailure::TransportExhausted,
-        E::NoReachableNs => {
-            ResolveFailure::Permanent(Some(onetdns_proto::ede_code::NO_REACHABLE_AUTHORITY))
-        }
-        E::TooManyAliases | E::TooManyQueries => {
-            ResolveFailure::Permanent(Some(onetdns_proto::ede_code::OTHER))
-        }
-        E::Busy => ResolveFailure::Busy,
-    }
-}
-
-pub(crate) fn failure_diagnosis(
-    failure: &ResolveFailure,
-) -> (&'static str, &'static str, Option<u16>) {
-    match failure {
-        ResolveFailure::TransportExhausted => (
-            "RESOLVER_TRANSPORT_EXHAUSTED",
-            "transport_exhausted",
-            Some(onetdns_proto::ede_code::NETWORK_ERROR),
-        ),
-        ResolveFailure::Permanent(ede) => ("RESOLVER_PERMANENT_FAILURE", "permanent", *ede),
-        // No extended DNS error code fits.
-        ResolveFailure::Busy => ("UPSTREAM_SOCKET_LIMIT", "busy", None),
-    }
-}
-
-pub(crate) fn note_dnssec_bogus(qname: &onetdns_proto::Name) {
-    let count = DNSSEC_BOGUS_TOTAL
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
-    if count.is_power_of_two() {
-        onetdns_core::warn!(
-            event = "dnssec.validation_bogus",
-            qname = %qname,
-            count = count,
-            "Blocked a response that failed DNSSEC validation"
-        );
-    }
-}
-
-#[derive(Clone)]
-pub enum NativeBackend {
-    Forward(Arc<Forwarder>),
-    Recurse(Arc<Recursion>),
-}
-
-impl NativeBackend {
-    pub fn forward(forwarder: Forwarder) -> Self {
-        NativeBackend::Forward(Arc::new(forwarder))
-    }
-
-    pub(crate) fn for_lane(
-        backend: onetdns_config::BackendKind,
-        recursion: Option<Arc<Recursion>>,
-        forwarder: Option<Arc<Forwarder>>,
-    ) -> Option<Self> {
-        use onetdns_config::BackendKind;
-        match backend {
-            BackendKind::Recurse => recursion.map(NativeBackend::Recurse),
-            BackendKind::Forward => forwarder
-                .filter(|forwarder| forwarder.reactor_can_ask())
-                .map(NativeBackend::Forward),
-            BackendKind::Split => None,
-        }
-    }
-
-    fn is(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Forward(one), Self::Forward(other)) => Arc::ptr_eq(one, other),
-            (Self::Recurse(one), Self::Recurse(other)) => Arc::ptr_eq(one, other),
-            _ => false,
-        }
-    }
-}
-
-impl Resolver for NativeBackend {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        crate::resolver::layers::outcome_to_option(self.resolve_outcome(request))
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        match self {
-            NativeBackend::Forward(forwarder) => forward(forwarder, request),
-            NativeBackend::Recurse(recursion) => recursion.resolve(request),
-        }
-    }
-}
-
-pub struct Recursion {
-    pub(crate) recursor: Recursor,
-    pub(crate) ns_rpz: Option<Arc<SharedFilter>>,
-    pub(crate) block_ttl: Arc<AtomicU32>,
-    pub(crate) local_ttl: Arc<AtomicU32>,
-}
-
-impl Recursion {
-    fn resolve(&self, request: &Message) -> ResolveOutcome {
-        let Some(question) = request.questions.first() else {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        };
-        let cd = request.header.checking_disabled;
-        match self
-            .recursor
-            .resolve_query(&question.name, question.qtype, cd)
-        {
-            Ok(mut found) => {
-                let answer = std::mem::take(&mut found.message);
-                self.outcome(request, answer, &found)
-            }
-            Err(error) => ResolveOutcome::Failure(recurse_failure(&error)),
-        }
-    }
-
-    pub(crate) fn outcome(
-        &self,
-        request: &Message,
-        answer: Message,
-        found: &Resolved,
-    ) -> ResolveOutcome {
-        if let Some(server) = found.answered_by {
-            onetdns_forward::note_response_addr(server);
-        }
-        let mut answer = recursed_answer(request, answer);
-        let rule = self.ns_rpz.as_ref().and_then(|filter| {
-            filter.load().rpz_ns_verdict(
-                &request.questions[0].name,
-                found.servers.names(),
-                found.servers.addresses(),
-                answer_ips(&answer.answers),
-            )
-        });
-        let Some(rule) = rule.filter(|rule| !matches!(rule, FilterVerdict::Allow)) else {
-            return ResolveOutcome::Response(answer);
-        };
-        // The rule holds for the filter of this moment, so the answer lives no longer.
-        let ttl = match rule {
-            FilterVerdict::Rewrite(_) => &self.local_ttl,
-            _ => &self.block_ttl,
-        };
-        crate::resolver::layers::cap_message_ttls(&mut answer, ttl.load(Ordering::Acquire));
-        ResolveOutcome::NsRule(answer, rule)
-    }
-}
-
-fn forward(forwarder: &Forwarder, request: &Message) -> ResolveOutcome {
-    match forwarder.resolve(request) {
-        Ok(response) => ResolveOutcome::Response(forwarded_answer(response)),
-        Err(error) => ResolveOutcome::Failure(forward_failure(&error)),
-    }
-}
-
-/// This server validated nothing here and is no authority, so AD and AA go.
-pub(crate) fn forwarded_answer(mut response: Message) -> Message {
-    response.header.authentic_data = false;
-    response.header.authoritative = false;
-    normalize_response_ttls(&mut response);
-    response
-}
-
-pub(crate) fn recursed_answer(request: &Message, mut response: Message) -> Message {
-    response.header.id = request.header.id;
-    response.questions.clone_from(&request.questions);
-    strip_dnssec_unless_requested(request, &mut response);
-    normalize_response_ttls(&mut response);
-    response
-}
-
-pub(crate) fn forward_failure(error: &onetdns_forward::ForwardError) -> ResolveFailure {
-    use onetdns_forward::ForwardError as E;
-    match error {
-        E::Timeout | E::Io(_) | E::BadResponse => ResolveFailure::TransportExhausted,
-        E::NoUpstream => ResolveFailure::Permanent(None),
-        E::Busy => ResolveFailure::Busy,
-    }
-}
-
-/// RFC 2181. Before the response splits, as wire bytes skip the output path.
-fn normalize_response_ttls(response: &mut Message) {
-    onetdns_proto::normalize_ttls(&mut response.answers);
-    onetdns_proto::normalize_ttls(&mut response.authorities);
-    onetdns_proto::normalize_ttls(&mut response.additionals);
-}
-
-const NSEC3PARAM: ApRt = ApRt(51);
-
-/// Without DNSKEY and DS, which clients ask for directly.
-fn is_dnssec_only_type(rtype: ApRt) -> bool {
-    matches!(rtype, ApRt::RRSIG | ApRt::NSEC | ApRt::NSEC3 | NSEC3PARAM)
-}
-
-/// RFC 4035: only what the client did not ask for.
-pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Message) {
-    let carries_dnssec = |section: &[ApRecord]| {
-        section
-            .iter()
-            .any(|record| is_dnssec_only_type(record.rtype))
-    };
-    if !carries_dnssec(&response.answers)
-        && !carries_dnssec(&response.authorities)
-        && !carries_dnssec(&response.additionals)
-    {
-        return;
-    }
-    if request.dnssec_ok() {
-        return;
-    }
-    let keep = |record: &ApRecord| !is_dnssec_only_type(record.rtype);
-    let asked = request.questions.first().map(|question| question.qtype);
-    response
-        .answers
-        .retain(|record| keep(record) || Some(record.rtype) == asked);
-    response.authorities.retain(keep);
-    response.additionals.retain(keep);
 }
 
 pub trait GatePresence {
@@ -896,83 +488,10 @@ impl<T: GatePresence> GatedSwap<T> {
     }
 }
 
-pub(crate) struct LaneRuntime {
-    factory: Option<crate::cache::wire::WireEntryFactory>,
-    cache: crate::cache::CacheHandle,
-    resolver: Option<NativeBackend>,
-}
-
-impl LaneRuntime {
-    /// Kept as is while the resolver stays, so its lanes keep their exchanges.
-    pub(crate) fn resolved_by(self: &Arc<Self>, resolver: Option<NativeBackend>) -> Arc<Self> {
-        let unchanged = match (&self.resolver, &resolver) {
-            (Some(now), Some(next)) => now.is(next),
-            (None, None) => true,
-            _ => false,
-        };
-        if unchanged {
-            return self.clone();
-        }
-        Arc::new(LaneRuntime {
-            factory: self.factory,
-            cache: self.cache.clone(),
-            resolver,
-        })
-    }
-
-    pub(crate) fn recursion(&self) -> Option<&Arc<Recursion>> {
-        match &self.resolver {
-            Some(NativeBackend::Recurse(recursion)) => Some(recursion),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn store_wire_response(
-        &self,
-        epoch: crate::cache::CacheEpoch,
-        key: &[u8],
-        response_wire: &[u8],
-        filter_tag: u64,
-        logged: Option<&[ApRecord]>,
-        now: onetdns_core::Uptime,
-    ) {
-        if !crate::cache::wire::keepable(response_wire) {
-            return;
-        }
-        let Some(factory) = self.factory.as_ref() else {
-            return;
-        };
-        let Some(candidate) = self.cache.wire_candidate(key, now) else {
-            return;
-        };
-        let mut log_answers = Vec::new();
-        if let Some(answers) = logged {
-            onetdns_control::querylog::encode_answers(&mut log_answers, answers);
-        }
-        let entry = if candidate.has_fixed_local_ttl() {
-            factory.prepare_fixed(response_wire, filter_tag, &log_answers, now)
-        } else {
-            factory.prepare(
-                response_wire,
-                filter_tag,
-                &log_answers,
-                now,
-                candidate.lifetime_secs(),
-            )
-        };
-        let Some(entry) = entry else {
-            return;
-        };
-        self.cache.promote_wire(epoch, key, &candidate, entry);
-    }
-}
-
 pub struct NativeServer {
     pub filter: Arc<SharedFilter>,
     pub acl: Arc<dyn AccessControl>,
     pub rate_limiters: Vec<Arc<dyn RateLimiter>>,
-
-    pub backend: Arc<dyn Resolver>,
 
     pub client_upstreams: ClientRoutes,
 
@@ -1002,6 +521,8 @@ pub struct NativeServer {
     pub views: Arc<GatedSwap<Views>>,
 
     authority_wire_path: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
+
+    blocking: Arc<Pool<Closures>>,
 }
 
 #[derive(Clone, Default)]
@@ -1023,18 +544,17 @@ impl NativeServer {
         filter: Arc<SharedFilter>,
         acl: Arc<dyn AccessControl>,
         rate_limiters: Vec<Arc<dyn RateLimiter>>,
-        backend: Arc<dyn Resolver>,
+        features: NativeFeatures,
         block_ttl: u32,
     ) -> Self {
         NativeServer {
             filter,
             acl,
             rate_limiters,
-            backend,
             client_upstreams: ClientRoutes::default(),
             block_ttl: Arc::new(AtomicU32::new(block_ttl)),
             local_ttl: Arc::new(AtomicU32::new(300)),
-            features: Arc::new(NativeFeatureSwap::from_pointee(NativeFeatures::default())),
+            features: Arc::new(NativeFeatureSwap::from_pointee(features)),
             recorder: None,
             mac_cache: Arc::default(),
             safe_search: Arc::new(AtomicBool::new(false)),
@@ -1051,26 +571,8 @@ impl NativeServer {
             ledger: Arc::default(),
             views: Arc::new(GatedSwap::from_pointee(Views::default())),
             authority_wire_path: None,
+            blocking: Pool::new("dns-blocking", Closures, usize::MAX),
         }
-    }
-
-    pub(crate) fn with_reactor_lane_runtime(
-        self,
-        resolver: Option<NativeBackend>,
-        cache: crate::cache::CacheHandle,
-    ) -> Self {
-        let mut features = (*self.features.load()).clone();
-        let factory = features
-            .lane_runtime
-            .as_ref()
-            .and_then(|runtime| runtime.factory);
-        features.lane_runtime = Some(Arc::new(LaneRuntime {
-            factory,
-            cache,
-            resolver,
-        }));
-        self.features.store(Arc::new(features));
-        self
     }
 
     pub fn with_ttl_sources(
@@ -1080,33 +582,6 @@ impl NativeServer {
     ) -> Self {
         self.block_ttl = block_ttl;
         self.local_ttl = local_ttl;
-        self
-    }
-
-    pub fn with_wire_fast_path(
-        self,
-        fast_path: Option<(
-            crate::cache::wire::WireEntryFactory,
-            crate::cache::CacheHandle,
-        )>,
-    ) -> Self {
-        let mut features = (*self.features.load()).clone();
-        let previous = features.lane_runtime.clone();
-        features.lane_runtime = match fast_path {
-            Some((factory, cache)) => Some(Arc::new(LaneRuntime {
-                factory: Some(factory),
-                cache,
-                resolver: previous.and_then(|runtime| runtime.resolver.clone()),
-            })),
-            None => previous.map(|runtime| {
-                Arc::new(LaneRuntime {
-                    factory: None,
-                    cache: runtime.cache.clone(),
-                    resolver: runtime.resolver.clone(),
-                })
-            }),
-        };
-        self.features.store(Arc::new(features));
         self
     }
 
@@ -1130,11 +605,6 @@ impl NativeServer {
 
     pub fn with_notify_kick(mut self, kick: Arc<NotifyKick>) -> Self {
         self.notify_kick = kick;
-        self
-    }
-
-    pub fn with_features(mut self, features: NativeFeatures) -> Self {
-        self.features = Arc::new(NativeFeatureSwap::from_pointee(features));
         self
     }
 
@@ -1194,17 +664,6 @@ impl NativeServer {
         self
     }
 
-    fn resolve_for(&self, request: &Message, client: &ClientInfo) -> ResolveOutcome {
-        if let Some(resolver) = self.client_upstreams.find(client) {
-            return resolver.resolve_outcome(request);
-        }
-        self.backend.resolve_outcome(request)
-    }
-
-    fn resolve_message_for(&self, request: &Message, client: &ClientInfo) -> Option<Message> {
-        crate::resolver::layers::outcome_to_option(self.resolve_for(request, client))
-    }
-
     fn resolver_mode(&self, client: &ClientInfo) -> &'static str {
         if self.client_upstreams.find(client).is_some() {
             "client_route"
@@ -1216,7 +675,7 @@ impl NativeServer {
 
 #[cfg(test)]
 #[path = "../../tests/unit/native/testing.rs"]
-mod testing;
+pub(crate) mod testing;
 
 #[cfg(test)]
 #[path = "../../tests/unit/native/mod.rs"]

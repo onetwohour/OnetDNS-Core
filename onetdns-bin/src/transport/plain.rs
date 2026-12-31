@@ -34,7 +34,6 @@ impl PlainListener {
 
         let config = UdpConfig {
             workers,
-            reactor: true,
             ..Default::default()
         };
         let udp = udp.map(|sockets| UdpServer::serve(sockets, handler, &config));

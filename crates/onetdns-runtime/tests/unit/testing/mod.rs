@@ -21,19 +21,17 @@ pub(crate) const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Add
 pub(crate) fn server<H: Handler>(
     handler: Arc<H>,
     workers: usize,
-    reactor: bool,
 ) -> (UdpServer, UdpSocket, SocketAddr) {
     let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let server = UdpServer::serve(vec![socket], &handler, &config(workers, reactor)).unwrap();
+    let server = UdpServer::serve(vec![socket], &handler, &config(workers)).unwrap();
     let addr = server.addr();
     (server, loopback_client(), addr)
 }
 
-pub(crate) fn config(workers: usize, reactor: bool) -> UdpConfig {
+pub(crate) fn config(workers: usize) -> UdpConfig {
     UdpConfig {
         workers,
         pin_cores: false,
-        reactor,
     }
 }
 
@@ -170,10 +168,6 @@ impl Handler for SlowFallback {
             drop(self.opened.wait_timeout_while(open, wait, |open| !*open));
         }
         Some(response_to(request))
-    }
-
-    fn reactor_active(&self) -> bool {
-        true
     }
 
     fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {

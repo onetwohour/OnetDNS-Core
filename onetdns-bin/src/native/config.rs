@@ -170,12 +170,7 @@ pub(crate) fn evaluate_lane_gates(cfg: &Config, facts: &LaneFacts) -> native::La
     use keys::{lane_unblocked, Lane};
     let wire = lane_unblocked(Lane::Wire, cfg, facts);
     let authority = cfg.has_zone_sources() && lane_unblocked(Lane::Authority, cfg, facts);
-    let reactor = wire && lane_unblocked(Lane::Reactor, cfg, facts);
-    native::LaneGates {
-        wire,
-        authority,
-        reactor,
-    }
+    native::LaneGates { wire, authority }
 }
 
 #[derive(Clone)]
@@ -603,7 +598,8 @@ pub(crate) fn build_native_features(
             .then(|| crate::resolver::layers::TrackedDomains::new(&cfg.ipset_domains).ok())
             .flatten()
             .map(Arc::new),
-        lane_runtime: None,
+        chain: Arc::default(),
+        wire: None,
         lanes: native::LaneGates::default(),
         wire_epoch: 0,
     })

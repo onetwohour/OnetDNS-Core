@@ -2,19 +2,30 @@ use super::*;
 use crate::generation::testing::QueryHandler;
 use onetdns_core::test_alloc;
 use onetdns_proto::Writer;
-use onetdns_runtime::{process_datagram, Now, WireDisposition, SERVER_UDP_MAX};
+use onetdns_runtime::{
+    process_datagram, Asker, LaneDisposition, LaneSink, Now, Tag, WireDisposition, SERVER_UDP_MAX,
+};
 
 const CLIENT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9)), 5353);
 
 /// A doubling buffer grows on at most log2(RUN) + 1 queries, so the fewest is the cost.
 const RUN: usize = 64;
 
+const FORWARDED_MISS: usize = 16;
+
+struct Sent(usize);
+
+impl LaneSink for Sent {
+    fn answer(&mut self, _asker: &Asker, _wire: &[u8]) {
+        self.0 += 1;
+    }
+}
+
 #[test]
 fn each_answer_path_allocates_as_often_as_pinned() {
     let open = handler("");
     let structured = handler("min_ttl = 1\n");
-    let (recursing, _stats) =
-        parity_server_recording(spawn_parity_authority(), Parity::Recurse, true);
+    let (recursing, _stats) = parity_server_recording(spawn_parity_authority(), Parity::Recurse);
     let counts = [
         ("wire hit", fewest(open.server(), &same("hit.test"))),
         ("wire block", fewest(open.server(), &same("blocked.test"))),
@@ -35,18 +46,18 @@ fn each_answer_path_allocates_as_often_as_pinned() {
     );
     // The Windows poller keeps its own list of sockets.
     let recursion = if cfg!(windows) {
-        39
+        33
     } else if cfg!(any(target_os = "linux", target_os = "android")) {
-        37
+        31
     } else {
-        36
+        30
     };
     assert_eq!(
         counts,
         [
             ("wire hit", 0),
             ("wire block", 0),
-            ("forward miss", 21),
+            ("forward miss", 20),
             ("structured hit", 4),
             ("recursion miss", recursion),
         ],
@@ -57,7 +68,7 @@ fn each_answer_path_allocates_as_often_as_pinned() {
 #[test]
 fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
     let lane = |parity| {
-        let (server, _stats) = parity_server_recording(spawn_parity_authority(), parity, true);
+        let (server, _stats) = parity_server_recording(spawn_parity_authority(), parity);
         fewest_in_lane(&server, &fresh("l"))
     };
     assert_eq!(
@@ -65,15 +76,67 @@ fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 24), ("forwarding", 19)],
+        [("recursion", 19), ("forwarding", FORWARDED_MISS as u64)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
+    );
+}
+
+#[test]
+fn a_busy_lane_reuses_what_held_its_queries() {
+    const WAITING: usize = 64;
+    let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let address = upstream.local_addr().unwrap();
+    let (server, _stats) = parity_server_recording(address, Parity::Forward);
+    let poller = onetdns_core::poll::Poller::new().unwrap();
+    let mut lane = server.lane(&poller);
+    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
+    let mut ready = Vec::new();
+    let mut round = |round: usize| {
+        let mut sent = Sent(0);
+        let packets: Vec<_> = (0..WAITING)
+            .map(|i| crate::testing::query(7, &format!("r{round}n{i:02}")))
+            .collect();
+        let before = test_alloc::allocations();
+        for packet in &packets {
+            let (ctx, now) = (udp_ctx(packet), Now::read());
+            writer.clear();
+            lane.submit(packet, &ctx, Tag::default(), now.instant, now, &mut writer);
+        }
+        let mut allocations = test_alloc::allocations() - before;
+        for _ in 0..WAITING {
+            let mut packet = [0; 512];
+            let (len, from) = upstream.recv_from(&mut packet).expect("레인이 보낸 질의");
+            let request = Message::parse(&packet[..len]).unwrap();
+            let rdata = ApRData::A(Ipv4Addr::new(192, 0, 2, 1));
+            let answer = crate::testing::answer_for(&request, rdata);
+            let answer = answer.try_encode().unwrap();
+            upstream.send_to(&answer, from).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sent.0 < WAITING && Instant::now() < deadline {
+            poller
+                .wait(&mut ready, Some(Duration::from_secs(1)))
+                .unwrap();
+            let before = test_alloc::allocations();
+            lane.advance(&ready, Instant::now(), &mut writer, &mut sent);
+            allocations += test_alloc::allocations() - before;
+        }
+        assert_eq!(sent.0, WAITING);
+        allocations
+    };
+    let fewest = (0..8).map(&mut round).min().unwrap();
+    assert!(
+        fewest <= (WAITING * FORWARDED_MISS + WAITING / 2) as u64,
+        "질의 {WAITING}개를 함께 처리할 때 {fewest}번 할당합니다"
     );
 }
 
 #[test]
 fn a_query_that_waits_takes_no_more_than_its_room() {
     use onetdns_core::upstream::EXCHANGE_BYTES;
-    use onetdns_runtime::{LaneDisposition, Tag};
 
     // What Linux keeps for the socket.
     const KERNEL: usize = 3 << 10;
@@ -83,7 +146,7 @@ fn a_query_that_waits_takes_no_more_than_its_room() {
     let name = ["a".repeat(63), "b".repeat(63), "c".repeat(63)].join(".");
     for parity in [Parity::Recurse, Parity::Forward] {
         let upstream = silent.local_addr().unwrap();
-        let (server, _stats) = parity_server_recording(upstream, parity, true);
+        let (server, _stats) = parity_server_recording(upstream, parity);
         let poller = onetdns_core::poll::Poller::new().unwrap();
         let mut lane = server.lane(&poller);
         let mut writer = Writer::with_limit(SERVER_UDP_MAX);
@@ -145,22 +208,7 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
 }
 
 fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
-    use onetdns_core::poll::Poller;
-    use onetdns_runtime::{Asker, LaneDisposition, LaneSink, Tag};
-
-    struct Sent(usize);
-
-    impl LaneSink for Sent {
-        fn answer(&mut self, _asker: &Asker, _wire: &[u8]) {
-            self.0 += 1;
-        }
-
-        fn hold(&mut self, _asker: Asker, _packet: Box<[u8]>, _received: Instant) {
-            panic!("레인이 답 대신 질의를 넘겼습니다");
-        }
-    }
-
-    let poller = Poller::new().unwrap();
+    let poller = onetdns_core::poll::Poller::new().unwrap();
     let mut lane = server.lane(&poller);
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     let mut ready = Vec::new();

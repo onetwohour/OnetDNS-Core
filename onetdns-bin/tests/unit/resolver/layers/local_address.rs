@@ -1,5 +1,7 @@
 use super::*;
+use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::{query, Mock};
+use crate::resolver::testing::over;
 
 #[test]
 fn any_answers_every_fixed_address() {
@@ -9,7 +11,10 @@ fn any_answers_every_fixed_address() {
         Arc::new(std::sync::atomic::AtomicU32::new(60)),
     )
     .unwrap();
-    let layer = LocalAddressLayer::new(Mock::new(7, 0), Arc::new(table), None);
+    let layer = over(
+        Mock::new(7, 0),
+        LocalAddressLayer::new(Arc::new(table), None),
+    );
     let answer = |qtype| layer.resolve(&query("router.lan", qtype)).unwrap();
     let any = answer(RecordType::ANY);
     assert_eq!(

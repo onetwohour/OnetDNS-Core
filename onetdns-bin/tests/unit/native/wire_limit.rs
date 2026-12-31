@@ -4,7 +4,7 @@ use onetdns_runtime::{Now, WireDisposition};
 fn counted_server(block_list: &str, limiter: &Arc<CountingLimiter>) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);
     let (backend, cache) = fixed_answer_cache();
-    NativeServer::new(
+    NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![limiter.clone()],

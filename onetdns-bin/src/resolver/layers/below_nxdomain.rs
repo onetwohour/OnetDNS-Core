@@ -2,14 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::Uptime;
-use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
-    answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, outcome_to_option,
-    retarget_message, suffix_starts, with_dnssec_records,
+    answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
+    suffix_starts,
 };
 use crate::cache::BoundedReadMostly;
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 #[derive(Clone)]
 struct BelowNxEntry {
@@ -25,7 +24,6 @@ impl BelowNxEntry {
 
 /// RFC 8020.
 pub struct BelowNxdomainLayer {
-    inner: Arc<dyn Resolver>,
     /// Read for every ancestor of every query, so reads take no lock.
     nx: BoundedReadMostly<BelowNxEntry>,
     neg_min_ttl: u32,
@@ -33,9 +31,8 @@ pub struct BelowNxdomainLayer {
 }
 
 impl BelowNxdomainLayer {
-    pub fn new(inner: Arc<dyn Resolver>, cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
+    pub fn new(cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
         BelowNxdomainLayer {
-            inner,
             nx: BoundedReadMostly::new(cap),
             neg_min_ttl,
             neg_max_ttl,
@@ -137,50 +134,35 @@ impl BelowNxdomainLayer {
     }
 }
 
-impl Resolver for BelowNxdomainLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let Some(q) = req.questions.first() else {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        };
-        if let Some(entry) = self.ancestor_nx(&q.name, q.qclass) {
-            let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
-            m.header.rcode = ResponseCode::NXDomain.0;
-            m.header.authentic_data = true;
-            let ttl = entry
-                .expiry
-                .saturating_duration_since(Uptime::now())
-                .as_secs() as u32;
-            let dnssec_ok = req
-                .opt()
-                .and_then(Edns::from_record)
-                .is_some_and(|edns| edns.dnssec_ok);
-            m.authorities = entry
-                .proof
-                .iter()
-                .filter(|record| dnssec_ok || record.rtype == RecordType::SOA)
-                .cloned()
-                .map(|mut record| {
-                    record.ttl = record.ttl.min(ttl);
-                    record
-                })
-                .collect();
-            return ResolveOutcome::Response(retarget_message(m, req));
-        }
-        let outcome = self.inner.resolve_outcome(&with_dnssec_records(req));
-        // It would answer the names below without the rule.
-        if let ResolveOutcome::Response(resp) = &outcome {
-            self.remember(req, q.qclass, resp);
-        }
-        outcome.map_answer(|resp| crate::native::strip_dnssec_unless_requested(req, resp))
-    }
-}
-
 impl BelowNxdomainLayer {
-    fn remember(&self, req: &Message, qclass: DnsClass, resp: &Message) {
+    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+        let q = req.questions.first()?;
+        let entry = self.ancestor_nx(&q.name, q.qclass)?;
+        let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+        m.header.rcode = ResponseCode::NXDomain.0;
+        m.header.authentic_data = true;
+        let ttl = entry
+            .expiry
+            .saturating_duration_since(Uptime::now())
+            .as_secs() as u32;
+        let dnssec_ok = req.dnssec_ok();
+        m.authorities = entry
+            .proof
+            .iter()
+            .filter(|record| dnssec_ok || record.rtype == RecordType::SOA)
+            .cloned()
+            .map(|mut record| {
+                record.ttl = record.ttl.min(ttl);
+                record
+            })
+            .collect();
+        Some(retarget_message(m, req))
+    }
+
+    pub(crate) fn learn(&self, req: &Message, resp: &Message) {
+        let Some(qclass) = req.questions.first().map(|q| q.qclass) else {
+            return;
+        };
         if resp.header.rcode == ResponseCode::NXDomain.0 && resp.header.authentic_data {
             let signature_ttl =
                 crate::cache::dnssec_ttl_cap(&resp.answers, &resp.authorities, &resp.additionals);

@@ -2,9 +2,6 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RecordType};
 
-use super::outcome_to_option;
-use crate::native::{ResolveOutcome, Resolver};
-
 pub const LOCAL_ONLY_DOMAIN_NEEDED: u8 = 1;
 pub const LOCAL_ONLY_BOGUS_PRIV: u8 = 2;
 pub const LOCAL_ONLY_EMPTY_ZONES: u8 = 4;
@@ -43,22 +40,13 @@ impl LocalOnlyNames {
 
 /// Innermost, or it would hide a configured home.arpa or private reverse zone.
 pub struct LocalOnlyLayer {
-    inner: Arc<dyn Resolver>,
     names: Arc<LocalOnlyNames>,
     block_ttl: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl LocalOnlyLayer {
-    pub fn new(
-        inner: Arc<dyn Resolver>,
-        names: Arc<LocalOnlyNames>,
-        block_ttl: Arc<std::sync::atomic::AtomicU32>,
-    ) -> Self {
-        LocalOnlyLayer {
-            inner,
-            names,
-            block_ttl,
-        }
+    pub fn new(names: Arc<LocalOnlyNames>, block_ttl: Arc<std::sync::atomic::AtomicU32>) -> Self {
+        LocalOnlyLayer { names, block_ttl }
     }
 
     fn blocked(&self, name: &Name, qtype: RecordType) -> bool {
@@ -72,23 +60,15 @@ impl LocalOnlyLayer {
                 && crate::native::is_private_reverse(name))
             || (bits & LOCAL_ONLY_EMPTY_ZONES != 0 && crate::native::is_empty_zone(name))
     }
-}
 
-impl Resolver for LocalOnlyLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if let Some(q) = req.questions.first() {
-            if self.blocked(&q.name, q.qtype) {
-                let ttl = self.block_ttl.load(std::sync::atomic::Ordering::Acquire);
-                return ResolveOutcome::Response(crate::native::local_only_negative_response(
-                    req, &q.name, ttl,
-                ));
-            }
+    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+        let q = req.questions.first()?;
+        if !self.blocked(&q.name, q.qtype) {
+            return None;
         }
-        self.inner.resolve_outcome(req)
+        let ttl = self.block_ttl.load(std::sync::atomic::Ordering::Acquire);
+        let response = crate::native::local_only_negative_response(req, &q.name, ttl);
+        Some(response)
     }
 }
 

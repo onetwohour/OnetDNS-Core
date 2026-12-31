@@ -12,6 +12,7 @@ use onetdns_proto::{
 use onetdns_runtime::RequestCtx;
 
 use super::tsig::TsigContext;
+use crate::native::observe::QueryLog;
 use crate::native::response::base_response;
 use crate::native::NativeServer;
 use crate::zones::signing::ZoneSigningCtx;
@@ -137,13 +138,14 @@ fn soa_update_moves_forward(current: Option<u32>, incoming: &ApRecord) -> bool {
 impl NativeServer {
     pub(crate) fn handle_update(
         &self,
+        log: &QueryLog,
         request: &Message,
         ctx: &RequestCtx,
         client: &FilterClient,
     ) -> Option<Message> {
         let reply = |rcode: u16| Some(update_response(request, rcode, None));
         let refused = || {
-            self.rec(client, Action::Refused, None, None);
+            log.rec(client, Action::Refused, None, None);
             reply(ResponseCode::Refused.0)
         };
 
@@ -166,7 +168,7 @@ impl NativeServer {
         {
             Ok(t) => t,
             Err(response) => {
-                self.rec(client, Action::Refused, None, None);
+                log.rec(client, Action::Refused, None, None);
                 return Some(response);
             }
         };
@@ -210,7 +212,7 @@ impl NativeServer {
             refused_by_policy(&authority.update_policy, identity, &request.authorities)
                 .or_else(|| signer.and_then(|_| made_by_signing(&request.authorities)))
         {
-            self.rec(
+            log.rec(
                 client,
                 Action::Refused,
                 Some(&refused.name),
@@ -220,7 +222,7 @@ impl NativeServer {
         }
 
         if !apply_changes(&mut records, changes, &apex, signer.is_some()) {
-            self.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
+            log.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
             return reply(ResponseCode::NoError.0);
         }
         let old_recs = zone_records_without_closing_soa(zone);
@@ -228,12 +230,12 @@ impl NativeServer {
         // Only the zone's signer can make the signatures and proofs the change needs.
         if signer.is_none() && (has_apex_dnskey(&old_recs) || has_apex_dnskey(&recs)) {
             onetdns_core::warn!(event = "authority.ddns_signed_elsewhere", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update to a zone this server does not sign but which publishes, or would publish, DNSKEY at its apex");
-            self.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
+            log.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
             return reply(ResponseCode::Refused.0);
         }
         if authority.zonemd.misses_digest(&recs, &apex) {
             onetdns_core::warn!(event = "authority.ddns_zonemd_required", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update that would leave the zone without the ZONEMD record the configuration requires");
-            self.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
+            log.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
             return reply(ResponseCode::Refused.0);
         }
 
@@ -251,7 +253,7 @@ impl NativeServer {
         }
         onetdns_core::info!(event = "authority.ddns_applied", zone = %apex.to_ascii_lower(), src = %ctx.src, "Applied a dynamic DNS update and bumped the serial");
 
-        self.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
+        log.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
         reply(ResponseCode::NoError.0)
     }
 }

@@ -12,9 +12,12 @@ mod wire_limit;
 mod zones;
 
 use super::*;
+use crate::native::backend::Resolver;
 use crate::native::response::base_response;
 use onetdns_core::{BlockResponse, MutexExt, RateDecision, RewriteTarget};
 use onetdns_filter::BlockEngine;
+use onetdns_forward::Forwarder;
+use onetdns_proto::Record as ApRecord;
 use onetdns_proto::{DnsClass, Edns, RData as ApRData, RecordType, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
 use onetdns_security::IpAcl;
@@ -88,16 +91,13 @@ impl Resolver for FixedRcode {
 }
 
 fn server_with_upstream(upstream: SocketAddr) -> NativeServer {
-    NativeServer::new(
+    NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
-            vec![upstream],
-            Duration::from_secs(2),
-        ))),
+        Base::from(Forwarder::new(vec![upstream], Duration::from_secs(2))),
         60,
     )
 }

@@ -76,24 +76,6 @@ pub struct ClientInfo<'a> {
     pub authenticated: bool,
 }
 
-impl ClientInfo<'_> {
-    pub fn detached(&self) -> Option<ClientInfo<'static>> {
-        let client_id = match self.client_id {
-            None => None,
-            Some(ClientId::Neighbor(mac)) => Some(ClientId::Neighbor(mac)),
-            Some(ClientId::Lease(mac)) => Some(ClientId::Lease(mac)),
-            Some(ClientId::Relay(mac)) => Some(ClientId::Relay(mac)),
-            Some(ClientId::Certificate(_) | ClientId::Token(_)) => return None,
-        };
-        Some(ClientInfo {
-            source_ip: self.source_ip,
-            client_id,
-            transport: self.transport,
-            authenticated: self.authenticated,
-        })
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum ClientId<'a> {
     Certificate(&'a str),

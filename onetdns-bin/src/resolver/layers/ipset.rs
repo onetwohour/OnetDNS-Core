@@ -2,12 +2,11 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use onetdns_proto::{Message, RData};
 
-use super::{configured_name_key, outcome_to_option};
-use crate::native::{ResolveOutcome, Resolver};
+use super::configured_name_key;
+use crate::native::ResolveOutcome;
 use onetdns_proto::suffix_map::{SuffixMap, SPREAD};
 
 pub(crate) struct TrackedDomains(SuffixMap<()>);
@@ -93,7 +92,6 @@ struct Due<'a> {
 }
 
 pub struct IpsetLayer {
-    inner: Arc<dyn Resolver>,
     domains: TrackedDomains,
     v4: Option<Target>,
     v6: Option<Target>,
@@ -102,13 +100,11 @@ pub struct IpsetLayer {
 
 impl IpsetLayer {
     pub fn new(
-        inner: Arc<dyn Resolver>,
         set_v4: Option<String>,
         set_v6: Option<String>,
         domains: &[String],
     ) -> Result<Self, String> {
         Ok(IpsetLayer {
-            inner,
             domains: TrackedDomains::new(domains)?,
             v4: Target::new(set_v4),
             v6: Target::new(set_v6),
@@ -148,6 +144,20 @@ impl IpsetLayer {
             });
         }
         due
+    }
+
+    /// The sets serve every client, but a name server rule applies only to some.
+    pub(crate) fn watch(&self, req: &Message, outcome: &ResolveOutcome) {
+        let ResolveOutcome::Response(resp) = outcome else {
+            return;
+        };
+        if req
+            .questions
+            .first()
+            .is_some_and(|q| self.domains.covers(q.name.as_uncompressed_wire()))
+        {
+            self.add_answers(resp);
+        }
     }
 
     fn add_answers(&self, resp: &Message) {
@@ -406,28 +416,6 @@ mod netlink {
             }
         }
         results
-    }
-}
-
-impl Resolver for IpsetLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let resp = match self.inner.resolve_outcome(req) {
-            ResolveOutcome::Response(resp) => resp,
-            // The sets serve every client, but the rule applies only to some.
-            outcome @ (ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_)) => return outcome,
-        };
-        if req
-            .questions
-            .first()
-            .is_some_and(|q| self.domains.covers(q.name.as_uncompressed_wire()))
-        {
-            self.add_answers(&resp);
-        }
-        ResolveOutcome::Response(resp)
     }
 }
 

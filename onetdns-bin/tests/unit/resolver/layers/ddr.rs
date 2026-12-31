@@ -5,15 +5,14 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, RecordType, ResponseCode};
 
-use crate::native::Resolver;
+use crate::native::backend::Resolver;
 
-fn ddr_layer(backend: Arc<dyn Resolver>) -> DdrLayer {
+fn ddr_layer(backend: Arc<dyn Resolver>) -> Over<DdrLayer> {
     ddr_layer_with_ttl(backend, Arc::new(AtomicU32::new(300)))
 }
 
-fn ddr_layer_with_ttl(backend: Arc<dyn Resolver>, local_ttl: Arc<AtomicU32>) -> DdrLayer {
-    DdrLayer::new(
-        backend,
+fn ddr_layer_with_ttl(backend: Arc<dyn Resolver>, local_ttl: Arc<AtomicU32>) -> Over<DdrLayer> {
+    let layer = DdrLayer::new(
         "dns.example.net",
         &[
             DdrEndpoint {
@@ -34,7 +33,8 @@ fn ddr_layer_with_ttl(backend: Arc<dyn Resolver>, local_ttl: Arc<AtomicU32>) -> 
         local_ttl,
     )
     .expect("DDR 계층 생성")
-    .expect("알릴 전송이 있으면 계층이 생김")
+    .expect("알릴 전송이 있으면 계층이 생김");
+    over(backend, layer)
 }
 
 #[test]
@@ -145,10 +145,6 @@ fn ddr_layer_passes_other_names_through() {
 
 #[test]
 fn ddr_layer_is_absent_without_encrypted_listeners() {
-    let backend = Mock::new(9, 2) as Arc<dyn Resolver>;
-    assert!(
-        DdrLayer::new(backend, "dns.example.net", &[], Arc::default())
-            .expect("빈 목록은 오류가 아님")
-            .is_none()
-    );
+    let absent = DdrLayer::new("dns.example.net", &[], Arc::default());
+    assert!(absent.expect("빈 목록은 오류가 아님").is_none());
 }

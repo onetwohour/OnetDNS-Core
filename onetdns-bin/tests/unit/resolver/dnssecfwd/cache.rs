@@ -1,4 +1,30 @@
 use super::*;
+use crate::native::finish_now;
+use crate::resolver::testing::over;
+
+impl SignedTree {
+    fn verdict_at(&self, layer: &ForwardValidateLayer, response: &Message, now: u32) -> Verdict {
+        let below = async |request: &Message| self.resolve_outcome(request);
+        let mut validation = Validation {
+            layer,
+            below: &below,
+            now,
+            budget: layer.budget(),
+        };
+        finish_now(validation.verdict_for(response))
+    }
+
+    fn chain_at(&self, layer: &ForwardValidateLayer, to: &str, now: u32) -> Option<ChainVerdict> {
+        let below = async |request: &Message| self.resolve_outcome(request);
+        let mut validation = Validation {
+            layer,
+            below: &below,
+            now,
+            budget: layer.budget(),
+        };
+        finish_now(validation.chain_to(&name(to)))
+    }
+}
 
 #[test]
 fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
@@ -6,7 +32,10 @@ fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
     let anchors = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![tree
         .anchor
         .clone()])));
-    let layer = ForwardValidateLayer::new(tree.clone(), anchors.clone(), strict_policy());
+    let layer = over(
+        tree.clone(),
+        ForwardValidateLayer::new(anchors.clone(), strict_policy()),
+    );
     let host = "a.b.c.d.e.deep.signed.com";
     tree.answer(
         host,
@@ -29,7 +58,7 @@ fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
     let response = tree.resolve(&do_query(host, RecordType::A)).unwrap();
     tree.take_asked();
     assert!(matches!(
-        layer.verdict_for(&response, later),
+        tree.verdict_at(&layer, &response, later),
         Verdict::Secure { .. }
     ));
     assert_eq!(
@@ -44,7 +73,7 @@ fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
         "만료된 키를 캐시에서 빌려 썼습니다"
     );
     assert!(matches!(
-        layer.chain_to(&name("b.example.com"), later, &mut layer.budget()),
+        tree.chain_at(&layer, "b.example.com", later),
         Some(ChainVerdict::Insecure)
     ));
     assert_eq!(
@@ -100,13 +129,13 @@ fn a_zone_is_trusted_as_long_as_the_ds_that_leads_to_it() {
     let now = onetdns_core::unix_now() as u32;
     let response = tree.resolve(&do_query(host, RecordType::A)).unwrap();
     tree.take_asked();
-    layer.verdict_for(&response, now + 50);
+    tree.verdict_at(&layer, &response, now + 50);
     assert_eq!(
         tree.take_asked(),
         asked(&[]),
         "판정을 DS 보다 먼저 버렸습니다"
     );
-    layer.verdict_for(&response, now + 101);
+    tree.verdict_at(&layer, &response, now + 101);
     assert!(
         tree.take_asked()
             .contains(&("signed.com".to_string(), RecordType::DS)),
@@ -134,13 +163,13 @@ fn an_unsigned_delegation_is_trusted_as_long_as_its_denial_or_max_ttl() {
         ));
         let now = onetdns_core::unix_now() as u32;
         tree.take_asked();
-        layer.verdict_for(&response, now + ends / 2);
+        tree.verdict_at(&layer, &response, now + ends / 2);
         assert_eq!(
             tree.take_asked(),
             asked(&[]),
             "판정을 수명보다 먼저 버렸습니다"
         );
-        layer.verdict_for(&response, now + ends + 1);
+        tree.verdict_at(&layer, &response, now + ends + 1);
         assert!(
             tree.take_asked()
                 .contains(&("example.com".to_string(), RecordType::DS)),

@@ -144,7 +144,6 @@ impl Walk {
         elapsed: Duration,
         waited: Waited,
         result: Result<Message, ForwardError>,
-        request: &Message,
     ) -> Option<Message> {
         let result = account(
             &forwarder.upstreams[upstream],
@@ -152,7 +151,6 @@ impl Walk {
             elapsed,
             waited,
             result,
-            request,
         );
         self.choose(upstream, result)
     }
@@ -200,15 +198,13 @@ pub(crate) fn account(
     elapsed: Duration,
     waited: Waited,
     result: Result<Message, ForwardError>,
-    request: &Message,
 ) -> Result<(Message, RespClass), ForwardError> {
     match result {
-        Ok(mut response) => {
-            response.header.id = request.header.id;
-            let class = response_class(request, &response);
+        Ok(response) => {
+            let class = response_class(&response);
             stat.record(elapsed, waited, class == RespClass::Final);
             if class != RespClass::Final {
-                observe_non_final(upstream, stat, class, request, &response);
+                observe_non_final(upstream, stat, class, &response);
             }
             Ok((response, class))
         }

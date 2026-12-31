@@ -9,8 +9,8 @@ use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
 use onetdns_core::{upstream, MutexExt};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-use super::{answer_message, configured_name_key, outcome_to_option};
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use super::{answer_message, configured_name_key};
+use crate::native::{ResolveFailure, ResolveOutcome};
 
 const PROBE_AFTER: Duration = Duration::from_secs(5);
 /// RFC 6298 resends a lost SYN after 1 s, so this survives one loss.
@@ -343,13 +343,11 @@ fn uptime_ns() -> u64 {
 }
 
 pub struct DynamicRecordLayer {
-    inner: Arc<dyn Resolver>,
     records: HashMap<Vec<u8>, Vec<DynRec>>,
 }
 
 impl DynamicRecordLayer {
     pub fn new(
-        inner: Arc<dyn Resolver>,
         cfg: &[onetdns_config::DynamicRecord],
         health: &HealthChecks,
     ) -> Result<Self, String> {
@@ -369,7 +367,7 @@ impl DynamicRecordLayer {
             }
             records_for_name.push(record);
         }
-        Ok(DynamicRecordLayer { inner, records })
+        Ok(DynamicRecordLayer { records })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -457,25 +455,13 @@ fn dyn_value(
     Ok((ip, weight))
 }
 
-impl Resolver for DynamicRecordLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let Some(q) = req.questions.first() else {
-            return self.inner.resolve_outcome(req);
-        };
+impl DynamicRecordLayer {
+    pub(crate) fn answer(&self, req: &Message) -> Option<ResolveOutcome> {
+        let q = req.questions.first()?;
         let mut key = [0u8; 255];
-        let rec = q
-            .name
-            .canonical_key_into(&mut key)
-            .and_then(|key| self.records.get(key))
-            .and_then(|records| records.iter().find(|record| record.qtype == q.qtype));
-        let Some(rec) = rec else {
-            return self.inner.resolve_outcome(req);
-        };
-        match rec.answer(&q.name) {
+        let records = self.records.get(q.name.canonical_key_into(&mut key)?)?;
+        let rec = records.iter().find(|record| record.qtype == q.qtype)?;
+        Some(match rec.answer(&q.name) {
             Some(records) => ResolveOutcome::Response(answer_message(
                 req.header.id,
                 q.name.clone(),
@@ -483,7 +469,7 @@ impl Resolver for DynamicRecordLayer {
                 records,
             )),
             None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
-        }
+        })
     }
 }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::RData;
 
-use crate::exchange::make_query;
+use crate::exchange::Asked;
 use crate::keys::ZoneTrust;
 use crate::response::{is_authoritative_negative, sanitize_terminal_response, Terminal};
 use crate::testing::{
@@ -1037,11 +1037,11 @@ fn unsigned_delegation_is_insecure_not_servfail() {
 /// RFC 9276 asks for EDE 27, which tells high iterations apart from a broken signature.
 fn excessive_nsec3_iterations_report_their_own_ede() {
     let plain = bogus_servfail(
-        &make_query(&Name::from_str("bogus.example").unwrap(), RecordType::A),
+        &Asked::new(Name::from_str("bogus.example").unwrap(), RecordType::A).message(),
         ede_code::DNSSEC_BOGUS,
     );
     let excessive = bogus_servfail(
-        &make_query(&Name::from_str("bogus.example").unwrap(), RecordType::A),
+        &Asked::new(Name::from_str("bogus.example").unwrap(), RecordType::A).message(),
         ede_code::UNSUPPORTED_NSEC3_ITERATIONS,
     );
 
@@ -1069,7 +1069,7 @@ fn excessive_nsec3_iterations_report_their_own_ede() {
 fn bogus_servfail_increments_observability_counter() {
     let global_before = validation_bogus_total();
     let before = BOGUS_ANSWERS.get();
-    let template = make_query(&Name::from_str("bogus.example").unwrap(), RecordType::A);
+    let template = Asked::new(Name::from_str("bogus.example").unwrap(), RecordType::A).message();
     let concurrent = template.clone();
     let noise = std::thread::spawn(move || {
         for _ in 0..32 {

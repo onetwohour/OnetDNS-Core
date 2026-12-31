@@ -7,9 +7,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use onetdns_core::poll::Poller;
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
+use onetdns_runtime::LaneDisposition;
 
-use crate::native::Resolver;
+use crate::native::backend::Resolver;
+use crate::native::testing::{server_over, TestLane};
 use crate::resolver::layers::answer_message;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
@@ -34,6 +37,15 @@ fn cachedb_layer(
     secret: &str,
     context: &str,
     handles: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
+) -> Over<CacheDbLayer> {
+    over(inner, cachedb(redis, secret, context, handles))
+}
+
+fn cachedb(
+    redis: SocketAddr,
+    secret: &str,
+    context: &str,
+    handles: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
 ) -> CacheDbLayer {
     let client = RedisClient::start(RedisOptions {
         server: redis.into(),
@@ -45,7 +57,6 @@ fn cachedb_layer(
         client.wait_until_connected();
     }
     CacheDbLayer::new(
-        inner,
         Arc::new(client),
         CacheDbScope {
             secret: secret.into(),
@@ -58,7 +69,7 @@ fn cachedb_layer(
     )
 }
 
-fn offline(context: &str) -> CacheDbLayer {
+fn offline(context: &str) -> Over<CacheDbLayer> {
     cachedb_layer(EmptyMock::new(false), OFFLINE, SECRET, context, Vec::new())
 }
 
@@ -282,6 +293,25 @@ fn peer_with_the_same_scope_serves_the_shared_answer() {
 }
 
 #[test]
+fn a_lane_answers_from_the_shared_cache() {
+    let fake = FakeRedis::start(Behavior::default());
+    let shared = || cachedb(fake.addr, SECRET, "ctx", Vec::new());
+    let request = query("shared.example", RecordType::A);
+    let inner = Mock::new(60, 0);
+    let writer = over(inner.clone(), shared());
+    assert!(writer.resolve(&request).is_some());
+    writer.redis.wait_for_writes();
+
+    let server = server_over("", over(inner.clone(), shared()));
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
+    lane.finish();
+    assert_eq!(first_a(&lane.out.sent[0]), Ipv4Addr::new(60, 60, 60, 60));
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn forged_value_is_rejected_and_replaced() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("bank.example", RecordType::A);
@@ -328,7 +358,10 @@ fn the_local_cache_keeps_a_shared_answer_no_longer_than_it_has_left() {
     let key = key_of(&shared, &request);
     let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
     fake.insert(key.clone(), shared.seal(&key, now() - 55, &wire));
-    let local = crate::cache::CacheLayer::new(Arc::new(shared), 128, 1, 30, 3600, 0, 60);
+    let local = over(
+        shared,
+        crate::cache::CacheLayer::new(128, 1, 30, 3600, 0, 60),
+    );
 
     assert!(local.resolve(&request).is_some());
     assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
@@ -347,8 +380,8 @@ fn a_refresh_asks_past_the_shared_answer() {
     let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
     fake.insert(key.clone(), shared.seal(&key, now(), &wire));
     let redis = shared.redis.clone();
-    let ecs = crate::resolver::layers::EcsLayer::strip(Arc::new(shared));
-    let local = crate::cache::CacheLayer::new(Arc::new(ecs), 128, 1, 0, 3600, 0, 60);
+    let ecs = over(shared, crate::resolver::layers::EcsLayer::strip());
+    let local = over(ecs, crate::cache::CacheLayer::new(128, 1, 0, 3600, 0, 60));
 
     assert!(matches!(
         local.refresh(&request),
@@ -372,8 +405,11 @@ fn a_lowered_expiry_holds_for_values_stored_before() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("kept.example", RecordType::A);
     let inner = Mock::new(200, 0);
-    let mut layer = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", Vec::new());
-    layer.expire_secs = 30;
+    let lowered = CacheDbLayer {
+        expire_secs: 30,
+        ..cachedb(fake.addr, SECRET, "ctx", Vec::new())
+    };
+    let layer = over(inner.clone(), lowered);
     let key = key_of(&layer, &request);
     let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
     fake.insert(key.clone(), layer.seal(&key, now() - 40, &wire));

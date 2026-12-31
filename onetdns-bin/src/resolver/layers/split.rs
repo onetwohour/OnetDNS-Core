@@ -1,9 +1,7 @@
-use std::sync::Arc;
-
-use onetdns_proto::{Message, Name};
+use onetdns_config::SplitTarget;
+use onetdns_proto::Name;
 
 use super::configured_name_key;
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 use onetdns_proto::suffix_map::{SuffixMap, SuffixMapError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,17 +10,22 @@ pub enum Route {
     Recurse,
 }
 
-pub struct SplitResolver {
-    forward: Arc<dyn Resolver>,
-    recurse: Arc<dyn Resolver>,
+impl From<SplitTarget> for Route {
+    fn from(target: SplitTarget) -> Self {
+        match target {
+            SplitTarget::Forward => Route::Forward,
+            SplitTarget::Recurse => Route::Recurse,
+        }
+    }
+}
+
+pub struct SplitRoutes {
     default: Route,
     routes: SuffixMap<Route>,
 }
 
-impl SplitResolver {
+impl SplitRoutes {
     pub fn new(
-        forward: Arc<dyn Resolver>,
-        recurse: Arc<dyn Resolver>,
         default: Route,
         recurse_suffixes: &[String],
         forward_suffixes: &[String],
@@ -54,35 +57,14 @@ impl SplitResolver {
             }
             SuffixMapError::TooLarge => "Too many DNS names for split".to_string(),
         })?;
-        Ok(SplitResolver {
-            forward,
-            recurse,
-            default,
-            routes,
-        })
+        Ok(SplitRoutes { default, routes })
     }
 
-    fn route_for(&self, name: &Name) -> Route {
+    pub(crate) fn route_for(&self, name: &Name) -> Route {
         self.routes
             .longest(name.as_uncompressed_wire())
             .copied()
             .unwrap_or(self.default)
-    }
-}
-
-impl Resolver for SplitResolver {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        super::outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let Some(q) = req.questions.first() else {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        };
-        match self.route_for(&q.name) {
-            Route::Recurse => self.recurse.resolve_outcome(req),
-            Route::Forward => self.forward.resolve_outcome(req),
-        }
     }
 }
 

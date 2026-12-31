@@ -1,13 +1,22 @@
 use super::*;
+use crate::cache::wire::WireEntryFactory;
+use crate::cache::CacheHandle;
+use crate::native::backend::Resolver;
+use crate::native::net::LaneNet;
 use crate::native::response::base_response;
+use crate::resolver::testing::{over, Over};
 use crate::testing::upstream_answering;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::{BlockResponse, RateDecision};
 use onetdns_filter::BlockEngine;
+use onetdns_forward::Forwarder;
+use onetdns_proto::Record as ApRecord;
 use onetdns_proto::{Edns, RData as ApRData, RecordType, ResponseCode};
+use onetdns_recurse::Recursor;
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 use onetdns_security::IpAcl;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub(super) fn mock_upstream() -> SocketAddr {
@@ -15,26 +24,35 @@ pub(super) fn mock_upstream() -> SocketAddr {
 }
 
 pub(super) fn server(block_list: &str) -> NativeServer {
-    server_with_chain(block_list, |base| base)
+    server_over(block_list, forwarding_to(mock_upstream()))
 }
 
-pub(super) fn server_with_chain(
-    block_list: &str,
-    wrap: impl FnOnce(Arc<dyn Resolver>) -> Arc<dyn Resolver>,
-) -> NativeServer {
+pub(crate) fn server_over(block_list: &str, chain: impl Into<Chain>) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);
-    let base: Arc<dyn Resolver> = Arc::new(NativeBackend::forward(Forwarder::new(
-        vec![mock_upstream()],
-        Duration::from_secs(2),
-    )));
-    NativeServer::new(
+    NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        wrap(base),
+        chain,
         60,
     )
     .with_features(recursive())
+}
+
+pub(crate) fn forwarding_to(upstream: SocketAddr) -> Base {
+    Forwarder::new(vec![upstream], Duration::from_secs(2)).into()
+}
+
+pub(super) fn client_route(
+    nets: Vec<IpNet>,
+    ids: Vec<String>,
+    chain: impl Into<Chain>,
+) -> ClientUpstream {
+    ClientUpstream {
+        nets,
+        ids,
+        chain: Some(chain.into()),
+    }
 }
 
 pub(super) fn recursive() -> NativeFeatures {
@@ -45,6 +63,37 @@ pub(super) fn recursive() -> NativeFeatures {
 }
 
 impl NativeServer {
+    pub(crate) fn over(
+        filter: Arc<SharedFilter>,
+        acl: Arc<dyn AccessControl>,
+        rate_limiters: Vec<Arc<dyn RateLimiter>>,
+        chain: impl Into<Chain>,
+        block_ttl: u32,
+    ) -> Self {
+        let features = NativeFeatures {
+            chain: Arc::new(chain.into()),
+            ..NativeFeatures::default()
+        };
+        Self::new(filter, acl, rate_limiters, features, block_ttl)
+    }
+
+    pub(crate) fn with_features(self, features: NativeFeatures) -> Self {
+        update_features(&self, |now| {
+            let (chain, wire) = (now.chain.clone(), now.wire.take());
+            *now = NativeFeatures {
+                chain,
+                wire,
+                ..features
+            };
+        });
+        self
+    }
+
+    pub(crate) fn with_wire_fast_path(self, wire: Option<(WireEntryFactory, CacheHandle)>) -> Self {
+        update_features(&self, |features| features.wire = wire);
+        self
+    }
+
     pub(super) fn with_notify_secondaries(
         mut self,
         secondaries: Vec<(ApName, std::net::IpAddr, Option<ApName>)>,
@@ -87,18 +136,18 @@ pub(super) fn ctx<'a>() -> RequestCtx<'a> {
     }
 }
 
-pub(super) struct TestLane<'a> {
-    pub(super) lane: crate::native::lane::ServerLane<'a>,
+pub(crate) struct TestLane<'a> {
+    pub(super) lane: Box<dyn onetdns_runtime::Lane + 'a>,
+    pub(crate) net: Rc<LaneNet<'a>>,
     poller: &'a onetdns_core::poll::Poller,
     writer: onetdns_proto::Writer,
-    pub(super) out: Outbox,
+    pub(crate) out: Outbox,
 }
 
 #[derive(Default)]
-pub(super) struct Outbox {
-    pub(super) sent: Vec<Message>,
+pub(crate) struct Outbox {
+    pub(crate) sent: Vec<Message>,
     pub(super) silent: usize,
-    pub(super) held: Vec<(onetdns_runtime::Asker, Box<[u8]>, Instant)>,
 }
 
 impl onetdns_runtime::LaneSink for Outbox {
@@ -110,23 +159,21 @@ impl onetdns_runtime::LaneSink for Outbox {
         self.sent
             .push(Message::parse(wire).expect("레인이 보낸 답"));
     }
-
-    fn hold(&mut self, asker: onetdns_runtime::Asker, packet: Box<[u8]>, received: Instant) {
-        self.held.push((asker, packet, received));
-    }
 }
 
 impl<'a> TestLane<'a> {
-    pub(super) fn new(server: &'a NativeServer, poller: &'a onetdns_core::poll::Poller) -> Self {
+    pub(crate) fn new(server: &'a NativeServer, poller: &'a onetdns_core::poll::Poller) -> Self {
+        let net = Rc::new(LaneNet::new(poller, &server.blocking));
         TestLane {
-            lane: crate::native::lane::ServerLane::new(server, poller),
+            lane: Box::new(crate::native::lane::open(server, net.clone())),
+            net,
             poller,
             writer: onetdns_proto::Writer::new(),
             out: Outbox::default(),
         }
     }
 
-    pub(super) fn submit(&mut self, request: &Message) -> onetdns_runtime::LaneDisposition {
+    pub(crate) fn submit(&mut self, request: &Message) -> onetdns_runtime::LaneDisposition {
         self.submit_from(request, &ctx())
     }
 
@@ -135,7 +182,7 @@ impl<'a> TestLane<'a> {
         request: &Message,
         ctx: &RequestCtx,
     ) -> onetdns_runtime::LaneDisposition {
-        use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, Tag};
+        use onetdns_runtime::{Asker, LaneDisposition, LaneSink, Now, Tag};
         let packet = request.try_encode().unwrap();
         let (now, tag) = (Now::read(), Tag::default());
         self.writer.clear();
@@ -153,15 +200,18 @@ impl<'a> TestLane<'a> {
         disposition
     }
 
-    pub(super) fn finish(&mut self) {
-        use onetdns_runtime::Lane;
+    pub(crate) fn finish(&mut self) {
+        self.run_until(|lane| !lane.lane.busy());
+    }
+
+    pub(super) fn run_until(&mut self, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut ready = Vec::new();
         loop {
             let now = Instant::now();
             self.lane
                 .advance(&ready, now, &mut self.writer, &mut self.out);
-            if !self.lane.busy() {
+            if done(self) {
                 return;
             }
             assert!(now < deadline, "레인이 5초 안에 질의를 끝내지 않았습니다");
@@ -172,7 +222,7 @@ impl<'a> TestLane<'a> {
     }
 }
 
-pub(super) fn q(name: &str) -> Message {
+pub(crate) fn q(name: &str) -> Message {
     Message::query(0x1234, ApName::from_str(name).unwrap(), RecordType::A)
 }
 
@@ -238,9 +288,12 @@ impl Resolver for ShapedAnswer {
 }
 
 pub(super) fn shaped_server(with_wire: bool) -> NativeServer {
-    let layer = crate::cache::CacheLayer::new(Arc::new(ShapedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let cache = layer.handle();
-    let server = NativeServer::new(
+    let layer = over(
+        Arc::new(ShapedAnswer),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let cache = layer.handle().clone();
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
@@ -276,11 +329,11 @@ pub(super) fn big_zone_store(n: usize) -> Arc<SnapshotCell<onetdns_authority::Zo
     Arc::new(SnapshotCell::new(Arc::new(zs)))
 }
 
-pub(super) fn spawn_parity_authority() -> SocketAddr {
+pub(crate) fn spawn_parity_authority() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), parity_answer)
 }
 
-fn parity_answer(request: &Message) -> Option<Message> {
+pub(super) fn parity_answer(request: &Message) -> Option<Message> {
     let question = request.questions.first()?;
     let options = |opt| Edns::options_in(opt).next().is_some();
     if request.opt().is_some_and(options) {
@@ -312,6 +365,7 @@ fn parity_answer(request: &Message) -> Option<Message> {
             .answers
             .push(own(60, ApRData::Cname(name("alias.")))),
         "nodata" => response.authorities.push(soa),
+        "v4only" if question.qtype == RecordType::AAAA => response.authorities.push(soa),
         "nx" => {
             response.header.rcode = ResponseCode::NXDomain.0;
             response.authorities.push(soa);
@@ -363,48 +417,36 @@ pub(super) fn recursion(recursor: Recursor, ns_rpz: Option<Arc<SharedFilter>>) -
     })
 }
 
-pub(super) fn parity_server_with(
-    authority: std::net::SocketAddr,
-    parity: Parity,
-    with_lane: bool,
-    recorder: Option<onetdns_control::Recorder>,
-) -> NativeServer {
-    let timeout = std::time::Duration::from_millis(800);
-    let backend = match parity {
+pub(super) fn parity_server_with(authority: SocketAddr, parity: Parity) -> NativeServer {
+    let timeout = Duration::from_millis(800);
+    let base = match parity {
         Parity::Recurse => {
             let recursor = Recursor::new(vec![authority], timeout)
                 .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
-            NativeBackend::Recurse(recursion(recursor, None))
+            Base::Recurse(recursion(recursor, None))
         }
-        Parity::Forward => NativeBackend::forward(Forwarder::new(vec![authority], timeout)),
+        Parity::Forward => Forwarder::new(vec![authority], timeout).into(),
     };
-    let chain = Arc::new(backend.clone());
-    let layer =
-        crate::cache::CacheLayer::new(chain, 64, 1, 0, 86_400, 0, 86_400).with_recorder(recorder);
-    let cache = layer.handle();
-    let server = NativeServer::new(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
+    NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(BlockEngine::empty(
+            BlockResponse::NxDomain,
+        ))),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(layer),
+        over(
+            base,
+            crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+        ),
         60,
-    );
-    if with_lane {
-        server.with_reactor_lane_runtime(Some(backend), cache)
-    } else {
-        server
-    }
+    )
 }
 
 pub(super) fn parity_server_recording(
-    authority: std::net::SocketAddr,
+    authority: SocketAddr,
     parity: Parity,
-    with_lane: bool,
 ) -> (NativeServer, onetdns_control::Stats) {
     let (recorder, stats) = querylog_recorder();
-    let server = parity_server_with(authority, parity, with_lane, Some(recorder.clone()));
+    let server = parity_server_with(authority, parity);
     (server.with_recorder(Some(recorder)), stats)
 }
 
@@ -446,10 +488,10 @@ impl Resolver for FixedAnswer {
     }
 }
 
-pub(super) fn fixed_answer_cache() -> (Arc<dyn Resolver>, crate::cache::CacheHandle) {
-    let layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let handle = layer.handle();
-    (Arc::new(layer), handle)
+pub(super) fn fixed_answer_cache() -> (Over<crate::cache::CacheLayer>, CacheHandle) {
+    let layer = crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400);
+    let handle = layer.handle().clone();
+    (over(Arc::new(FixedAnswer), layer), handle)
 }
 
 pub(super) fn querylog_recorder() -> (onetdns_control::Recorder, onetdns_control::Stats) {

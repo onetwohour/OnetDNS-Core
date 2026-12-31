@@ -57,20 +57,6 @@ fn lane_blockers_are_pinned() {
         ]
     );
     assert_eq!(
-        blockers(Lane::Reactor),
-        [
-            "backend",
-            "fallback_upstreams",
-            "serve_stale_secs",
-            "harden_below_nxdomain",
-            "stub_zones",
-            "name_ratelimit_per_sec",
-            "dnssec",
-            "aggressive_nsec",
-            "cachedb_redis_host",
-        ]
-    );
-    assert_eq!(
         blockers(Lane::Authority),
         [
             "rrset_roundrobin",

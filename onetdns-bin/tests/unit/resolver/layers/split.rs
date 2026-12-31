@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,20 +11,16 @@ use crate::resolver::layers::local_address::{LocalAddressLayer, LocalAddressTabl
 
 #[test]
 fn the_longest_listed_suffix_picks_the_route() {
-    let fwd = Mock::new(3, ResponseCode::NoError.0);
-    let rec = Mock::new(4, ResponseCode::NoError.0);
-    let split = SplitResolver::new(
-        fwd,
-        rec,
+    let routes = SplitRoutes::new(
         Route::Forward,
         &["corp.internal".to_string(), "CORP.internal.".to_string()],
         &["public.corp.internal".to_string()],
     )
     .expect("한 목록 안의 반복은 오류가 아닙니다");
-    let ttl = |name| split.resolve(&query(name, RecordType::A)).unwrap().answers[0].ttl;
-    assert_eq!(ttl("db.corp.internal"), 4);
-    assert_eq!(ttl("www.Public.corp.internal"), 3);
-    assert_eq!(ttl("example.com"), 3);
+    let route = |name| routes.route_for(&Name::from_str(name).unwrap());
+    assert_eq!(route("db.corp.internal"), Route::Recurse);
+    assert_eq!(route("www.Public.corp.internal"), Route::Forward);
+    assert_eq!(route("example.com"), Route::Forward);
 }
 
 #[test]
@@ -31,15 +28,12 @@ fn split_local_and_routing() {
     let fwd = Mock::new(3, ResponseCode::NoError.0);
     let rec = Mock::new(4, ResponseCode::NoError.0);
     let local_ttl = Arc::new(AtomicU32::new(17));
-    let split = SplitResolver::new(
-        fwd.clone(),
-        rec.clone(),
-        Route::Forward,
-        &["corp.internal".to_string()],
-        &[],
-    )
-    .unwrap();
-    let cached = crate::cache::CacheLayer::new(Arc::new(split), 8, 1, 0, 3_600, 0, 3_600);
+    let routes = SplitRoutes::new(Route::Forward, &["corp.internal".to_string()], &[]).unwrap();
+    let split = split_over(routes, fwd, rec);
+    let cached = over(
+        split,
+        crate::cache::CacheLayer::new(8, 1, 0, 3_600, 0, 3_600),
+    );
     let addresses = Arc::new(
         LocalAddressTable::new(
             &[("router.lan".to_string(), Ipv4Addr::new(192, 168, 0, 1))],
@@ -48,7 +42,7 @@ fn split_local_and_routing() {
         )
         .unwrap(),
     );
-    let split = LocalAddressLayer::new(Arc::new(cached), addresses, None);
+    let split = over(cached, LocalAddressLayer::new(addresses, None));
 
     let r0 = split.resolve(&query("router.lan", RecordType::A)).unwrap();
     match &r0.answers[0].rdata {

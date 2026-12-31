@@ -4,6 +4,7 @@ mod memory;
 mod session;
 mod settle;
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
@@ -11,6 +12,8 @@ use std::time::Instant;
 use onetdns_core::poll::{Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::UdpSockets;
+use onetdns_core::{Hashed, HashedMap};
+use onetdns_proto::name::Caseless;
 use onetdns_proto::{Message, Name, Record, RecordType};
 
 use crate::keys::FetchedKeys;
@@ -36,10 +39,17 @@ pub enum SubmitOutcome {
     Full,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    name: Caseless,
+    qtype: RecordType,
+    validate: bool,
+}
+
 struct Root {
     leader: Token,
     merged: Vec<Token>,
-    qname: Name,
+    key: Hashed<Key>,
     answers: Vec<Record>,
     proofs: Vec<Record>,
     aliases: usize,
@@ -112,7 +122,8 @@ pub struct Reactor<'a> {
     slots: Vec<Option<Box<Slot>>>,
     free: Vec<usize>,
     timers: Timers,
-    inflight: HashMap<Vec<u8>, usize>,
+    inflight: HashedMap<Key, usize>,
+    hasher: RandomState,
     key_fetches: HashMap<Vec<u8>, usize>,
     /// Those past the one each root counts for, whoever holds it.
     extra: usize,
@@ -130,7 +141,8 @@ impl<'a> Reactor<'a> {
             slots: Vec::new(),
             free: Vec::new(),
             timers: Timers::default(),
-            inflight: HashMap::new(),
+            inflight: HashedMap::default(),
+            hasher: RandomState::new(),
             key_fetches: HashMap::new(),
             extra: 0,
             memory: Memory::default(),
@@ -158,11 +170,15 @@ impl<'a> Reactor<'a> {
         token: Token,
         now: Instant,
     ) -> SubmitOutcome {
-        let mut key = [0; QUERY_KEY_MAX];
-        let key = query_key(&qname, qtype, validate, &mut key);
+        let key = Key {
+            name: Caseless(qname.clone()),
+            qtype,
+            validate,
+        };
+        let key = Hashed::by(&self.hasher, key);
         let same = self
             .inflight
-            .get(key)
+            .get(&key)
             .and_then(|&idx| self.slots[idx].as_deref_mut());
         if let Some(SlotKind::Root(root)) = same.map(|slot| &mut slot.kind) {
             root.merged.push(token);
@@ -176,7 +192,7 @@ impl<'a> Reactor<'a> {
         let root = Root {
             leader: token,
             merged: Vec::new(),
-            qname: qname.clone(),
+            key: key.clone(),
             answers: Vec::new(),
             proofs: Vec::new(),
             aliases: 0,
@@ -192,7 +208,7 @@ impl<'a> Reactor<'a> {
             depth: 0,
             counted: 0,
         });
-        self.inflight.insert(key.to_vec(), idx);
+        self.inflight.insert(key, idx);
         self.run(r, idx, Call::Ask, now);
         self.settle_all(r, now);
         SubmitOutcome::Accepted
@@ -300,21 +316,6 @@ impl<'a> Reactor<'a> {
         }
         self.memory.fits(self.inflight.len())
     }
-}
-
-/// The longest name, a type, and whether the answer is validated.
-const QUERY_KEY_MAX: usize = 255 + 2 + 1;
-
-fn query_key<'a>(
-    qname: &Name,
-    qtype: RecordType,
-    validate: bool,
-    buf: &'a mut [u8; QUERY_KEY_MAX],
-) -> &'a [u8] {
-    let len = qname.canonical_key_into(buf).map_or(0, <[u8]>::len);
-    let [high, low] = qtype.0.to_be_bytes();
-    buf[len..len + 3].copy_from_slice(&[high, low, u8::from(validate)]);
-    &buf[..len + 3]
 }
 
 #[cfg(test)]

@@ -25,7 +25,6 @@ fn default_chain() -> DefaultChain {
             health_checks: Arc::default(),
             local_ttl,
             local_only_names: Arc::new(layers::LocalOnlyNames::new(true, true, true)),
-            recorder: None,
             shutdown,
             zone_store: Arc::new(SnapshotCell::new(Arc::new(
                 onetdns_authority::ZoneStore::new(),
@@ -62,13 +61,13 @@ fn preparing_a_chain_leaves_the_running_one_alone() {
     drop(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
 
     let slot = chain.cache_slot.get().unwrap();
-    assert!(slot.ptr_eq(&running.cache));
+    assert!(slot.ptr_eq(running.chain.cache().unwrap()));
     assert!(!old_jobs.is_raised());
 
     let installed = chain.install(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
     let slot = chain.cache_slot.get().unwrap();
-    assert!(slot.ptr_eq(&installed.cache));
-    assert!(!slot.ptr_eq(&running.cache));
+    assert!(slot.ptr_eq(installed.chain.cache().unwrap()));
+    assert!(!slot.ptr_eq(running.chain.cache().unwrap()));
     assert!(old_jobs.is_raised());
 }
 
@@ -253,7 +252,7 @@ fn external_cache_context_follows_the_resolution_context() {
 
 struct CdRecorder(Mutex<Vec<bool>>);
 
-impl native::Resolver for CdRecorder {
+impl native::backend::Resolver for CdRecorder {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
         self.0.lock_recover().push(request.header.checking_disabled);
         let mut response = request.clone();
@@ -261,6 +260,18 @@ impl native::Resolver for CdRecorder {
         response.header.rcode = onetdns_proto::ResponseCode::ServFail.0;
         Some(response)
     }
+}
+
+fn recorded(
+    layers: &ChainLayers,
+    cfg: &Config,
+    kind: &ChainBase,
+    shared: Option<&Arc<redis::RedisClient>>,
+) -> (Chain, Arc<CdRecorder>) {
+    let upstream = Arc::new(CdRecorder(Mutex::default()));
+    let backend = Backend::One(native::Base::Blocking(upstream.clone()));
+    let chain = layers.assemble(&ChainPlan::new(cfg), backend, kind, shared);
+    (chain.unwrap(), upstream)
 }
 
 #[test]
@@ -286,24 +297,13 @@ fn validation_wraps_every_forwarding_base() {
             "{backend:?} dnssec={dnssec} route={}",
             matches!(kind, ChainBase::Route { .. })
         );
-        let upstream = Arc::new(CdRecorder(Mutex::default()));
-        let (resolver, _) = chain
-            .layers
-            .wrap_common_layers(
-                &ChainPlan::new(&cfg),
-                upstream.clone(),
-                false,
-                false,
-                kind,
-                None,
-            )
-            .unwrap();
+        let (assembled, upstream) = recorded(&chain.layers, &cfg, &kind, None);
         let query = onetdns_proto::Message::query(
             7,
             onetdns_proto::Name::from_str("example.com.").unwrap(),
             onetdns_proto::RecordType::A,
         );
-        resolver.resolve(&query);
+        assembled.resolve_outcome(&query);
         assert_eq!(
             upstream.0.lock_recover().first().copied(),
             Some(validates),
@@ -315,32 +315,26 @@ fn validation_wraps_every_forwarding_base() {
 #[test]
 fn split_local_answers_mark_the_cache_of_their_own_chain() {
     let mut cfg = forward_config();
+    cfg.backend = BackendKind::Split;
     cfg.local_a = vec![("router.lan".to_string(), "192.168.1.1".parse().unwrap())];
-    let chain = default_chain();
-    let (resolver, cache) = chain
-        .layers
-        .wrap_common_layers(
-            &ChainPlan::new(&cfg),
-            Arc::new(CdRecorder(Mutex::default())),
-            false,
-            true,
-            ChainBase::Route {
-                upstreams: "192.0.2.9".to_string(),
-                anchors: None,
-            },
-            None,
-        )
-        .unwrap();
+    let (chain, _) = recorded(
+        &default_chain().layers,
+        &cfg,
+        &ChainBase::Planned(None),
+        None,
+    );
     let query = onetdns_proto::Message::query(
         7,
         onetdns_proto::Name::from_str("router.lan.").unwrap(),
         onetdns_proto::RecordType::A,
     );
-    assert!(resolver.resolve(&query).is_some());
+    assert!(chain.resolve_outcome(&query).into_response().is_some());
     let key = crate::cache::NormalizedRequestKey::from_request(&query).unwrap();
     assert!(
-        cache
-            .wire_candidate(key.as_slice(), onetdns_core::Uptime::now())
+        chain
+            .cache()
+            .unwrap()
+            .remaining_secs(key.as_slice())
             .is_some(),
         "로컬 주소 답이 이 체인의 캐시에 표시되지 않았습니다"
     );
@@ -361,20 +355,11 @@ fn routes_share_the_default_chain_shared_cache_client() {
         .clone()
         .expect("the plan uses the shared cache");
     shared.wait_until_connected();
-    let (route, _) = chain
-        .layers
-        .wrap_common_layers(
-            &plan,
-            Arc::new(CdRecorder(Mutex::default())),
-            false,
-            false,
-            ChainBase::Route {
-                upstreams: "192.0.2.9".to_string(),
-                anchors: None,
-            },
-            Some(&shared),
-        )
-        .unwrap();
+    let kind = ChainBase::Route {
+        upstreams: "192.0.2.9".to_string(),
+        anchors: None,
+    };
+    let (route, _) = recorded(&chain.layers, &cfg, &kind, Some(&shared));
     let query = |name: &str| {
         onetdns_proto::Message::query(
             7,
@@ -382,8 +367,12 @@ fn routes_share_the_default_chain_shared_cache_client() {
             onetdns_proto::RecordType::A,
         )
     };
-    installed.resolver.resolve(&query("default.example."));
-    route.resolve(&query("route.example."));
+    for (chain, name) in [
+        (&installed.chain, "default.example."),
+        (&route, "route.example."),
+    ] {
+        chain.resolve_outcome(&query(name));
+    }
     shared.wait_for_writes();
     assert_eq!(
         fake.commands.load(Ordering::Acquire),

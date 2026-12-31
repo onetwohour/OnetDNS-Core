@@ -123,30 +123,22 @@ fn a_reader_drops_what_its_busy_spares_have_no_room_for() {
     );
 
     *held.0.lock().unwrap() = true;
-    let stay = Arc::new(AtomicBool::new(true));
-    let lent = std::thread::spawn({
-        let (spares, stay) = (spares.clone(), stay.clone());
-        move || spares.serve(&mut Vec::new(), || stay.load(Ordering::SeqCst))
-    });
-    while let Err(Refused::Unserved(_)) = spares.submit_with(room, || query(src)) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    spares.start(1).unwrap();
+    assert!(spares.submit_with(room, || query(src)).is_ok());
     assert!(eventually(|| entered.load(Ordering::SeqCst) == 2));
     let before = dropped();
     answer_or_hand_off(&spares, QUERY, src, envelope(), &mut out);
     answer_or_hand_off(&spares, QUERY, src, envelope(), &mut out);
     assert!(dropped() > before, "넘치는 질의를 세지 않았습니다");
 
-    stay.store(false, Ordering::SeqCst);
     *held.0.lock().unwrap() = false;
     held.1.notify_all();
-    lent.join().unwrap();
+    assert_eq!(spares.close(None), 0);
     assert_eq!(
         entered.load(Ordering::SeqCst),
         3,
         "자리에 든 질의만 풀어야 합니다"
     );
-    assert_eq!(spares.close(None), 0);
 }
 
 #[test]

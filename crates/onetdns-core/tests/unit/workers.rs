@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
@@ -181,23 +181,16 @@ fn a_job_that_panics_ends_only_itself() {
 #[test]
 fn a_lent_thread_leaves_only_while_no_job_waits() {
     let pool = Pool::taking("test-lent", Closures, usize::MAX, IDLE, || None);
-    assert!(
-        matches!(pool.submit(job(|| {})), Err(Refused::Unserved(_))),
-        "받을 스레드가 없는데 작업을 받았습니다"
-    );
-    let stay = Arc::new(AtomicBool::new(true));
-    let lent = std::thread::spawn({
-        let (pool, stay) = (pool.clone(), stay.clone());
-        move || pool.serve(&mut (), || stay.load(Ordering::SeqCst))
-    });
-    assert!(eventually(|| pool.lock().idle == 1));
     let gate = Arc::new(Gate::default());
     let running = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicUsize::new(0));
-    assert!(pool.submit(blocked(&gate, &running)).is_ok());
+    assert!(pool.hold_with(0, || blocked(&gate, &running)).is_ok());
+    let lent = std::thread::spawn({
+        let pool = pool.clone();
+        move || pool.serve(&mut ())
+    });
     assert!(eventually(|| running.load(Ordering::SeqCst) == 1));
     assert!(pool.submit(counting(&done)).is_ok());
-    stay.store(false, Ordering::SeqCst);
     gate.open();
     lent.join().unwrap();
     assert_eq!(
@@ -229,11 +222,16 @@ fn a_held_job_waits_for_its_owner_to_serve_it() {
         0,
         "빌려준 스레드 없이 작업이 돌았습니다"
     );
-    pool.serve(&mut (), || false);
+    let lent = Instant::now();
+    pool.serve(&mut ());
     assert_eq!(
         done.load(Ordering::SeqCst),
         1,
         "맡은 작업을 풀지 않았습니다"
+    );
+    assert!(
+        lent.elapsed() < Duration::from_secs(5),
+        "빌려준 스레드가 일이 없는데도 남아 있었습니다"
     );
     assert_eq!(pool.lock().threads, 0);
     pool.close(None);
@@ -244,24 +242,6 @@ fn a_held_job_waits_for_its_owner_to_serve_it() {
         ),
         "닫힌 풀이 작업을 맡았습니다"
     );
-}
-
-#[test]
-fn a_woken_lent_thread_asks_its_owner_again() {
-    let pool = Pool::taking("test-woken", Closures, 0, IDLE, || None);
-    let stay = Arc::new(AtomicBool::new(true));
-    let lent = std::thread::spawn({
-        let (pool, stay) = (pool.clone(), stay.clone());
-        move || pool.serve(&mut (), || stay.load(Ordering::SeqCst))
-    });
-    assert!(eventually(|| pool.lock().idle == 1));
-    stay.store(false, Ordering::SeqCst);
-    pool.wake();
-    assert!(
-        eventually(|| lent.is_finished()),
-        "깨운 스레드가 남을지 다시 묻지 않았습니다"
-    );
-    lent.join().unwrap();
 }
 
 #[test]

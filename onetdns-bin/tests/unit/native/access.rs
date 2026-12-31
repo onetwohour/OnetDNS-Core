@@ -1,8 +1,9 @@
 use super::*;
+use crate::resolver::testing::over;
 
 #[test]
 fn acl_denied_query_carries_prohibited_ede() {
-    let srv = NativeServer::new(
+    let srv = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
@@ -126,7 +127,7 @@ fn acl_drop_withholds_cached_wire_answers() {
     use onetdns_runtime::WireDisposition;
 
     let (backend, cache) = fixed_answer_cache();
-    let mut server = NativeServer::new(
+    let mut server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
@@ -172,11 +173,11 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
+    let authority = Arc::new(over(
         Arc::new(FixedAnswer),
-        store.clone(),
+        crate::resolver::layers::AuthorityLayer::new(store.clone()),
     ));
-    let mut server = NativeServer::new(
+    let mut server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),

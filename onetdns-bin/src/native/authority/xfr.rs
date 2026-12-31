@@ -13,6 +13,7 @@ use onetdns_proto::{
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use super::tsig::TsigContext;
+use crate::native::observe::QueryLog;
 use crate::native::query::negotiate_edns;
 use crate::native::response::{base_response, error_resp, finalize};
 use crate::native::NativeServer;
@@ -29,6 +30,7 @@ fn note_unsigned(zone: &ApName, error: &ProtoError) {
 impl NativeServer {
     pub(crate) fn handle_cached_axfr_wire(
         &self,
+        log: &QueryLog,
         request: &Message,
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
@@ -105,7 +107,7 @@ impl NativeServer {
                     let additionals = u16::from_be_bytes([out.buf[10], out.buf[11]]) + 1;
                     out.buf[10..12].copy_from_slice(&additionals.to_be_bytes());
                 }
-                self.rec(
+                log.rec(
                     &filter.client(client),
                     Action::Resolved,
                     Some(&question.name),
@@ -137,9 +139,9 @@ impl NativeServer {
 
     pub(crate) fn handle_axfr(
         &self,
+        log: &QueryLog,
         request: &Message,
         ctx: &RequestCtx,
-        qname: &ApName,
         client: &FilterClient,
         edns: Option<Edns>,
         emit: &mut dyn FnMut(Message) -> bool,
@@ -149,11 +151,8 @@ impl NativeServer {
             .features
             .load()
             .recursion_available(request.header.opcode);
-        let qtype = request
-            .questions
-            .first()
-            .map(|q| q.qtype)
-            .unwrap_or(ApRt(252));
+        let question = request.questions.first()?;
+        let (qname, qtype) = (&question.name, question.qtype);
 
         let store = self.xfr_store.as_ref()?.load();
         if !authority.xfr_allow.contains(&ctx.src.ip()) {
@@ -161,7 +160,7 @@ impl NativeServer {
             if let Some(count) = sampled(&NOT_ALLOWED) {
                 onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "not_in_xfr_allow", count = count, "Refused zone transfer from an address that is not allowed");
             }
-            self.rec(client, Action::Refused, Some(qname), Some(qtype));
+            log.rec(client, Action::Refused, Some(qname), Some(qtype));
             let mut refused = finalize(error_resp(request, ResponseCode::Refused), edns);
             refused.header.recursion_available = recursion_available;
             return emit(refused).then_some(());
@@ -174,7 +173,7 @@ impl NativeServer {
                 if let Some(count) = sampled(&TSIG_FAILED) {
                     onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "tsig", count = count, "Refused zone transfer because TSIG verification failed");
                 }
-                self.rec(client, Action::Refused, Some(qname), Some(qtype));
+                log.rec(client, Action::Refused, Some(qname), Some(qtype));
                 return emit(response).then_some(());
             }
         };
@@ -211,17 +210,17 @@ impl NativeServer {
                     Some(zone.soa_record()),
                     behind(serial),
                 );
-                self.rec(client, Action::Resolved, Some(qname), Some(qtype));
+                log.rec(client, Action::Resolved, Some(qname), Some(qtype));
                 return emit(m).then_some(());
             }
-            self.rec(client, Action::Refused, Some(qname), Some(qtype));
+            log.rec(client, Action::Refused, Some(qname), Some(qtype));
             return emit(reply.single(ResponseCode::Refused, None, false)).then_some(());
         }
 
         if let Some(serial) = ixfr_serial {
             let soa = zone.soa_record();
             if !behind(serial) {
-                self.rec(client, Action::Resolved, Some(qname), Some(qtype));
+                log.rec(client, Action::Resolved, Some(qname), Some(qtype));
                 return reply.stream([soa], emit).then_some(());
             }
             let changes = self
@@ -231,12 +230,12 @@ impl NativeServer {
                 .get(&qname.canonical_key())
                 .and_then(|journal| journal.ixfr_records(serial, soa));
             if let Some(records) = changes {
-                self.rec(client, Action::Resolved, Some(qname), Some(qtype));
+                log.rec(client, Action::Resolved, Some(qname), Some(qtype));
                 return reply.stream(records, emit).then_some(());
             }
         }
 
-        self.rec(client, Action::Resolved, Some(qname), Some(qtype));
+        log.rec(client, Action::Resolved, Some(qname), Some(qtype));
         reply.stream(zone.axfr_records_iter(), emit).then_some(())
     }
 }

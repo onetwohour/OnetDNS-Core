@@ -1,4 +1,4 @@
-use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, Question, RData, Record, RecordType, ResponseCode};
 
 use crate::alias::{cname_owner_is_valid, cname_target, dname_rewrite};
 use crate::walk::NextQuery;
@@ -18,43 +18,40 @@ pub(crate) fn is_closer(cand: &Name, cur: &Name) -> bool {
 }
 
 /// NS records in the answer are about the zone itself.
-pub(crate) fn extract_referral(resp: &Message, qname: &Name) -> (Option<Name>, Vec<Name>) {
+pub(crate) fn referral_zone<'a>(resp: &'a Message, qname: &Name) -> Option<&'a Name> {
     if resp.header.rcode != ResponseCode::NoError.0
         || resp.header.authoritative
         || !resp.answers.is_empty()
     {
-        return (None, vec![]);
+        return None;
     }
-    let mut best: Option<Name> = None;
-    for r in &resp.authorities {
-        if r.class != DnsClass::IN {
-            continue;
+    let cuts = resp.authorities.iter().filter(|record| {
+        record.class == DnsClass::IN
+            && matches!(record.rdata, RData::Ns(_))
+            && is_within(qname, &record.name)
+    });
+    cuts.map(|record| &record.name).reduce(|deepest, name| {
+        if name.num_labels() > deepest.num_labels() {
+            name
+        } else {
+            deepest
         }
-        if let RData::Ns(_) = &r.rdata {
-            if is_within(qname, &r.name)
-                && best
-                    .as_ref()
-                    .is_none_or(|b| r.name.num_labels() > b.num_labels())
-            {
-                best = Some(r.name.clone());
-            }
-        }
-    }
-    let zone = match best {
-        Some(z) => z,
-        None => return (None, vec![]),
-    };
-    let ns: Vec<Name> = resp
+    })
+}
+
+pub(crate) fn referral_servers(resp: &Message, zone: &Name) -> Vec<Name> {
+    let servers = resp
         .authorities
         .iter()
-        .filter_map(|r| match &r.rdata {
-            RData::Ns(n) if r.class == DnsClass::IN && r.name.eq_ignore_case(&zone) => {
-                Some(n.clone())
+        .filter_map(|record| match &record.rdata {
+            RData::Ns(server)
+                if record.class == DnsClass::IN && record.name.eq_ignore_case(zone) =>
+            {
+                Some(server.clone())
             }
             _ => None,
-        })
-        .collect();
-    (Some(zone), ns)
+        });
+    servers.collect()
 }
 
 /// RFC 9156: a server of both parent and child answers from the child, which is a cut too.
@@ -200,10 +197,11 @@ fn retryable_rcode(rcode: u16) -> bool {
     )
 }
 
-pub(crate) fn response_usable_for_iteration(resp: &Message, query: &Message, zone: &Name) -> bool {
-    let Some(question) = query.questions.first() else {
-        return false;
-    };
+pub(crate) fn response_usable_for_iteration(
+    resp: &Message,
+    question: &Question,
+    zone: &Name,
+) -> bool {
     if retryable_rcode(resp.header.rcode) {
         return false;
     }
@@ -212,9 +210,7 @@ pub(crate) fn response_usable_for_iteration(resp: &Message, query: &Message, zon
             is_relevant_positive(resp, &question.name, question.qtype)
                 || is_authoritative_negative(resp, &question.name, zone)
                 || is_bare_authoritative_nodata(resp, &question.name, zone)
-                || extract_referral(resp, &question.name)
-                    .0
-                    .is_some_and(|child| is_closer(&child, zone))
+                || referral_zone(resp, &question.name).is_some_and(|child| is_closer(child, zone))
                 || hidden_zone_cut(resp, &question.name, zone).is_some()
         }
         code if code == ResponseCode::NXDomain.0 => {

@@ -11,12 +11,15 @@ pub use update::UpdateRule;
 
 use std::sync::atomic::Ordering;
 
-use onetdns_control::Action;
+use onetdns_control::{Action, EventDiag, QueryName};
 use onetdns_core::{AclDecision, ClientInfo, RateDecision, RateLimiter};
 use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::native::handler::WirePacket;
+use crate::native::observe::{
+    scanned_query_flags, wire_rcode, wire_response_flags, wire_size, QueryLog,
+};
 use crate::native::{records_resp, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN};
 use crate::resolver::layers::authority_message;
 
@@ -151,11 +154,8 @@ impl NativeServer {
         out: &onetdns_proto::Writer,
         now: std::time::Instant,
     ) {
-        let Some(recorder) = self.events() else {
-            return;
-        };
-        let _timer = onetdns_control::RequestTimer::start_at(now);
-        if out.buf.len() < 4 {
+        let log = QueryLog::new(self.events(), now);
+        if !log.is_on() || out.buf.len() < 4 {
             return;
         }
         let client = match client {
@@ -164,20 +164,16 @@ impl NativeServer {
         };
         let filter = self.filter.load();
         let client = filter.client(client);
-        let qname = onetdns_control::QueryName::Wire(scanned.qname);
-        self.rec_rc_diag_with(
-            recorder,
+        log.rec_diag(
             &client,
             Action::Resolved,
-            qname,
+            QueryName::Wire(scanned.qname),
             Some(ApRt(scanned.qtype)),
-            crate::native::observe::wire_rcode(&out.buf),
             "",
-            None,
-            onetdns_control::EventDiag {
-                flags: crate::native::observe::scanned_query_flags(scanned)
-                    | crate::native::observe::wire_response_flags(&out.buf),
-                response_size: crate::native::observe::wire_size(&out.buf),
+            EventDiag {
+                rcode: wire_rcode(&out.buf),
+                flags: scanned_query_flags(scanned) | wire_response_flags(&out.buf),
+                response_size: wire_size(&out.buf),
                 ..Default::default()
             },
         );

@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_proto::Record as ApRecord;
 
 mod signed;
 

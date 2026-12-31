@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use onetdns_proto::{Name, RecordType, ResponseCode};
 
-use crate::native::Resolver;
+use crate::native::backend::Resolver;
 
 #[test]
 fn name_ratelimit_caps_cache_miss_per_name() {
     let inner = Mock::new(7, 0);
 
-    let layer = NameRateLimitLayer::new(inner.clone() as Arc<dyn Resolver>, 3, 2);
+    let layer = over(
+        inner.clone() as Arc<dyn Resolver>,
+        NameRateLimitLayer::new(3, 2),
+    );
     let mut ok = 0;
     let mut limited = 0;
     for i in 0..10 {
@@ -38,9 +41,11 @@ fn name_ratelimit_caps_cache_miss_per_name() {
 #[test]
 fn name_ratelimit_includes_response_cache_hits() {
     let inner = Mock::new(7, 0);
-    let cache =
-        crate::cache::CacheLayer::new(inner.clone() as Arc<dyn Resolver>, 8, 1, 0, 3_600, 0, 3_600);
-    let layer = NameRateLimitLayer::new(Arc::new(cache), 1, 2);
+    let cache = over(
+        inner.clone() as Arc<dyn Resolver>,
+        crate::cache::CacheLayer::new(8, 1, 0, 3_600, 0, 3_600),
+    );
+    let layer = over(cache, NameRateLimitLayer::new(1, 2));
     let mut limited = 0;
     for _ in 0..4 {
         let response = layer
@@ -64,7 +69,7 @@ fn a_flood_of_names_does_not_use_up_another_names_limit() {
     const PER_SEC: u32 = 20;
     let layer = NameRateLimitLayer {
         counters: new_counters(PER_SEC, 1, usize::MAX),
-        ..NameRateLimitLayer::new(Mock::new(1, 0), PER_SEC, 2)
+        ..NameRateLimitLayer::new(PER_SEC, 2)
     };
     let name = |at: usize| Name::from_str(&format!("n{at}.example")).unwrap();
     let flood = COUNTS_PER_CORE / 2;
@@ -82,7 +87,7 @@ fn one_full_counter_refuses_no_name() {
     const PER_SEC: u32 = 10_000;
     let layer = NameRateLimitLayer {
         counters: new_counters(PER_SEC, 1, 64 * size_of::<AtomicU64>()),
-        ..NameRateLimitLayer::new(Mock::new(1, 0), PER_SEC, 2)
+        ..NameRateLimitLayer::new(PER_SEC, 2)
     };
     layer.counters[0].store(7 << 32 | u64::from(PER_SEC), Ordering::Relaxed);
     let refused = (0..1_000)
@@ -101,7 +106,7 @@ fn the_counters_stay_within_their_memory() {
 
 #[test]
 fn a_flooded_name_stops_writing_its_counters_and_recovers_next_second() {
-    let layer = NameRateLimitLayer::new(Mock::new(1, ResponseCode::NoError.0), 2, 2);
+    let layer = NameRateLimitLayer::new(2, 2);
     let name = Name::from_str("x.flood.example").unwrap();
     let allowed = (0..10).filter(|_| layer.allow_in(&name, 7)).count();
     assert_eq!(allowed, 2, "한도만큼만 허용해야 합니다");

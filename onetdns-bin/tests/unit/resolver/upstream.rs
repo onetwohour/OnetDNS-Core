@@ -1,5 +1,9 @@
 use super::*;
 
+fn client_routes(cfg: &Config) -> Result<Vec<native::ClientUpstream>, String> {
+    build_client_upstream_routes(cfg, Duration::from_secs(1), |backend, _| Ok(backend.into()))
+}
+
 const DIRECT: UpstreamRoute = UpstreamRoute::Direct {
     bootstrap: Vec::new(),
     timeout: Duration::from_secs(1),
@@ -417,7 +421,7 @@ fn invalid_client_route_cannot_leak_to_default_upstream() {
         upstreams: vec!["invalid-upstream".to_string()],
         ..Default::default()
     });
-    assert!(build_client_upstream_routes(&cfg, Duration::from_secs(1)).is_err());
+    assert!(client_routes(&cfg).is_err());
 }
 
 #[test]
@@ -432,9 +436,7 @@ fn a_client_route_finds_its_device_by_the_mac_it_names() {
         upstreams: vec!["192.0.2.53".to_string()],
         ..Default::default()
     });
-    let routes = native::ClientRoutes::new(
-        build_client_upstream_routes(&cfg, Duration::from_secs(1)).unwrap(),
-    );
+    let routes = native::ClientRoutes::new(client_routes(&cfg).unwrap());
     let device = |mac: [u8; 6]| ClientInfo {
         source_ip: "198.51.100.1".parse().unwrap(),
         client_id: Some(ClientId::Neighbor(MacText::new(mac))),
@@ -471,9 +473,7 @@ fn a_client_takes_its_upstreams_from_its_first_profile() {
         upstreams: vec!["198.51.100.53".to_string()],
         ..Default::default()
     });
-    let routes = native::ClientRoutes::new(
-        build_client_upstream_routes(&cfg, Duration::from_secs(1)).unwrap(),
-    );
+    let routes = native::ClientRoutes::new(client_routes(&cfg).unwrap());
     let from = |ip: &str| ClientInfo {
         source_ip: ip.parse().unwrap(),
         client_id: None,

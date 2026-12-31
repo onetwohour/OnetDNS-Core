@@ -1,6 +1,6 @@
 mod link;
 
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, RandomState};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,19 +9,22 @@ use std::time::{Duration, Instant};
 use onetdns_core::poll::{handle, Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, Udp, UdpSockets};
-use onetdns_proto::Message;
+use onetdns_core::{Hashed, HashedMap};
+use onetdns_proto::name::Caseless;
+use onetdns_proto::{DnsClass, Message, Question, RecordType};
 
 use crate::connect::outgoing_bind;
 use crate::deadline::Resend;
 use crate::forwarder::{Forwarder, UpstreamQuery, Walk};
 use crate::stats::Waited;
 use crate::upstream::{Endpoint, Transport};
-use crate::{validate_response, ForwardError};
+use crate::{answers, ForwardError};
 use link::{LinkTry, Links, LINK};
 
 pub type Token = u64;
 
 pub enum Completion {
+    /// With the ID the upstream was asked with.
     Answer(Token, Message, usize),
 
     Fail(Token, ForwardError),
@@ -41,7 +44,8 @@ pub struct ForwardReactor<'a> {
     left: fn() -> usize,
     exchanges: Vec<Option<Box<Exchange>>>,
     free: Vec<usize>,
-    asking: HashMap<Key, usize>,
+    asking: HashedMap<Key, usize>,
+    hasher: RandomState,
     timers: Timers,
     pub done: Vec<Completion>,
     sockets: Sockets<'a>,
@@ -54,32 +58,31 @@ struct Sockets<'a> {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
-    name: Vec<u8>,
-    qtype: u16,
-    qclass: u16,
+    name: Caseless,
+    qtype: RecordType,
+    qclass: DnsClass,
     recursion_desired: bool,
     checking_disabled: bool,
     dnssec_ok: bool,
 }
 
 impl Key {
-    fn of(request: &Message) -> Option<Self> {
-        let question = request.questions.first()?;
-        Some(Key {
-            name: question.name.canonical_key(),
-            qtype: question.qtype.0,
-            qclass: question.qclass.0,
+    fn of(request: &Message, question: &Question) -> Self {
+        Key {
+            name: Caseless(question.name.clone()),
+            qtype: question.qtype,
+            qclass: question.qclass,
             recursion_desired: request.header.recursion_desired,
             checking_disabled: request.header.checking_disabled,
             dnssec_ok: request.dnssec_ok(),
-        })
+        }
     }
 }
 
 struct Exchange {
     ask: Ask,
     walk: Walk,
-    key: Key,
+    key: Hashed<Key>,
     first: Token,
     joined: Vec<Token>,
     attempts: Vec<Attempt>,
@@ -87,7 +90,7 @@ struct Exchange {
 
 struct Ask {
     forwarder: Arc<Forwarder>,
-    request: Message,
+    question: Question,
     query: UpstreamQuery,
     slot: usize,
 }
@@ -111,7 +114,8 @@ impl<'a> ForwardReactor<'a> {
             left: upstream::left,
             exchanges: Vec::new(),
             free: Vec::new(),
-            asking: HashMap::new(),
+            asking: HashedMap::default(),
+            hasher: RandomState::new(),
             timers: Timers::default(),
             done: Vec::new(),
             sockets: Sockets {
@@ -146,9 +150,10 @@ impl<'a> ForwardReactor<'a> {
         if !forwarder.reactor_can_ask() || forwarder.upstreams().is_empty() {
             return Submit::Rejected;
         }
-        let Some(key) = Key::of(request) else {
+        let [question] = &request.questions[..] else {
             return Submit::Rejected;
         };
+        let key = Hashed::by(&self.hasher, Key::of(request, question));
         if let Some(exchange) = self
             .asking
             .get(&key)
@@ -172,7 +177,7 @@ impl<'a> ForwardReactor<'a> {
         let mut exchange = Exchange {
             ask: Ask {
                 forwarder: forwarder.clone(),
-                request: request.clone(),
+                question: question.clone(),
                 query,
                 slot,
             },
@@ -270,10 +275,8 @@ impl<'a> ForwardReactor<'a> {
                 }
             };
             let elapsed = now.saturating_duration_since(started);
-            let (walk, request) = (&mut exchange.walk, &ask.request);
-            if let Some(answer) =
-                walk.settle(&ask.forwarder, upstream, elapsed, waited, result, request)
-            {
+            let walk = &mut exchange.walk;
+            if let Some(answer) = walk.settle(&ask.forwarder, upstream, elapsed, waited, result) {
                 return self.finish(slot, Some((answer, upstream)));
             }
         }
@@ -288,8 +291,10 @@ impl<'a> ForwardReactor<'a> {
             return;
         };
         self.free.push(slot);
-        if self.asking.get(&exchange.key) == Some(&slot) {
-            self.asking.remove(&exchange.key);
+        if let Entry::Occupied(asking) = self.asking.entry(exchange.key) {
+            if *asking.get() == slot {
+                asking.remove();
+            }
         }
         for attempt in exchange.attempts {
             attempt.close(&mut self.sockets);
@@ -333,7 +338,6 @@ impl Exchange {
                             Duration::ZERO,
                             Waited::Behind,
                             Err(error),
-                            &self.ask.request,
                         );
                     }
                 }
@@ -439,7 +443,7 @@ impl Attempt {
         now: Instant,
     ) -> Option<Result<Message, ForwardError>> {
         match &mut self.io {
-            Io::Udp(udp, resend) => match read_answer(udp, self.to, &ask.request, ask.query.id) {
+            Io::Udp(udp, resend) => match read_answer(udp, self.to, &ask.question, ask.query.id) {
                 None if self.deadline <= now => Some(Err(ForwardError::Timeout)),
                 None if resend.due(now) => {
                     let sent = udp.send_to(&ask.query.wire, self.to);
@@ -482,14 +486,14 @@ impl Attempt {
 fn read_answer(
     udp: &Udp,
     to: SocketAddr,
-    request: &Message,
+    question: &Question,
     id: u16,
 ) -> Option<Result<Message, ForwardError>> {
     let received = onetdns_core::udp::receive(udp, |bytes, from| {
         let answer = (from == to).then(|| Message::parse_udp_reply(bytes));
         answer
             .flatten()
-            .filter(|answer| validate_response(request, answer, Some(id)).is_ok())
+            .filter(|answer| answers(question, answer, Some(id)))
     });
     match received {
         Ok(answer) => answer.map(Ok),

@@ -50,7 +50,7 @@ fn a_host_that_keeps_failing_is_asked_less_often() {
 
 struct ShortAlias;
 
-impl native::Resolver for ShortAlias {
+impl native::backend::Resolver for ShortAlias {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
         let question = request.questions.first()?;
         let target = onetdns_proto::Name::from_str("target.example").unwrap();
@@ -74,7 +74,7 @@ impl native::Resolver for ShortAlias {
 
 #[test]
 fn a_host_behind_an_alias_is_kept_no_longer_than_the_alias() {
-    let resolver: Arc<dyn native::Resolver> = Arc::new(ShortAlias);
+    let resolver = Arc::new(Backend::One(native::Base::Blocking(Arc::new(ShortAlias))).into());
     let (addresses, ttl) =
         resolve_host_addresses(&resolver, "alias.example", "test", Duration::from_secs(5)).unwrap();
     assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))]);
@@ -85,7 +85,7 @@ struct SlowAaaa;
 
 const AAAA_DELAY: Duration = Duration::from_secs(3);
 
-impl native::Resolver for SlowAaaa {
+impl native::backend::Resolver for SlowAaaa {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
         let question = request.questions.first()?;
         let mut response = request.clone();
@@ -105,7 +105,7 @@ impl native::Resolver for SlowAaaa {
 
 #[test]
 fn addresses_at_hand_do_not_wait_for_the_other_family() {
-    let resolver: Arc<dyn native::Resolver> = Arc::new(SlowAaaa);
+    let resolver = Arc::new(Backend::One(native::Base::Blocking(Arc::new(SlowAaaa))).into());
     let started = std::time::Instant::now();
     let (addresses, _) =
         resolve_host_addresses(&resolver, "slow.example", "test", AAAA_DELAY * 2).unwrap();

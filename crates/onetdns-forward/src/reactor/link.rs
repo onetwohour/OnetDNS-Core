@@ -17,7 +17,7 @@ use crate::reply::Reply;
 use crate::stats::{UpstreamStat, Waited};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
-use crate::{note_upstream_connect_failure, ForwardError, Lost};
+use crate::{answers, note_upstream_connect_failure, ForwardError, Lost};
 use stream::StreamConn;
 
 /// The rest of the tag is the link's index; an exchange's is its slot.
@@ -719,7 +719,9 @@ impl LinkTry {
         self.stream = None;
         let protocol = self.protocol;
         let lost = match taken {
-            Ok(reply) => match reply.read(&ask.request, protocol.answer_id(), protocol.name()) {
+            Ok(reply) => match reply.read(protocol.name(), |answer| {
+                answers(&ask.question, answer, protocol.answer_id())
+            }) {
                 Ok(answer) => {
                     if matches!(answer, Err(ForwardError::BadResponse)) {
                         links.reject(self.link);

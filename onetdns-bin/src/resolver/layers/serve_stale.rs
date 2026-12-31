@@ -7,9 +7,9 @@ use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::{BoundedMap, Sharded, Uptime};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
-use super::{cap_message_ttls, outcome_to_option, retarget_message};
+use super::{cap_message_ttls, retarget_message};
 use crate::cache::{retarget, CacheEpoch, CacheHandle, FlightKey, NormalizedRequestKey};
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use crate::native::{Cx, ResolveFailure, ResolveOutcome};
 
 #[derive(Clone)]
 struct StaleEntry {
@@ -28,6 +28,7 @@ impl StaleEntry {
 }
 
 type StaleKey = FlightKey;
+type Refresh = dyn Fn(&Message) -> ResolveOutcome + Send + Sync;
 type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
 
 #[derive(Clone, Copy)]
@@ -63,7 +64,7 @@ fn age_fresh_records(records: &mut Vec<Record>, elapsed_secs: u64) {
 }
 
 pub struct ServeStaleLayer {
-    inner: Arc<dyn Resolver>,
+    refresh: Arc<Refresh>,
     store: StaleStore,
     /// Clearing the cache below clears this store too.
     cache: CacheHandle,
@@ -81,7 +82,7 @@ pub struct ServeStaleLayer {
 impl ServeStaleLayer {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        inner: Arc<dyn Resolver>,
+        refresh: impl Fn(&Message) -> ResolveOutcome + Send + Sync + 'static,
         cache: CacheHandle,
         max_stale: Duration,
         cap: usize,
@@ -94,7 +95,7 @@ impl ServeStaleLayer {
     ) -> Self {
         let cap = cap.max(1);
         ServeStaleLayer {
-            inner,
+            refresh: Arc::new(refresh),
             store: Arc::new(Sharded::weighted_maps(cap, crate::cache::ENTRY_ALLOWANCE)),
             cache,
             keep: Keep {
@@ -233,16 +234,6 @@ impl ServeStaleLayer {
         }
     }
 
-    fn settle(
-        &self,
-        epoch: CacheEpoch,
-        request: &Message,
-        key: StaleKey,
-        outcome: &ResolveOutcome,
-    ) {
-        Self::settle_shared(&self.store, self.keep, epoch, request, key, outcome);
-    }
-
     fn cached(&self, key: &[u8]) -> Option<StaleEntry> {
         let now = Uptime::now();
         let epoch = self.cache.epoch();
@@ -316,7 +307,11 @@ impl ServeStaleLayer {
         }
     }
 
-    fn spawn_refresh(&self, request: &Message, key: &StaleKey) -> Option<Follower<ResolveOutcome>> {
+    fn spawn_refresh(
+        &self,
+        request: &Message,
+        key: &StaleKey,
+    ) -> Option<Follower<StaleKey, ResolveOutcome>> {
         if self.stop.is_raised() || self.shutdown.is_raised() {
             return None;
         }
@@ -326,7 +321,7 @@ impl ServeStaleLayer {
         };
         let request = request.clone();
         let key = key.clone();
-        let inner = self.inner.clone();
+        let resolve = self.refresh.clone();
         let store = self.store.clone();
         let stop = self.stop.clone();
         let shutdown = self.shutdown.clone();
@@ -337,7 +332,7 @@ impl ServeStaleLayer {
             if stop.is_raised() || shutdown.is_raised() {
                 return;
             }
-            let outcome = inner.resolve_outcome(&request);
+            let outcome = resolve(&request);
             if !stop.is_raised() && !shutdown.is_raised() {
                 Self::settle_shared(&store, keep, epoch, &request, key, &outcome);
             }
@@ -351,40 +346,95 @@ impl ServeStaleLayer {
     }
 
     /// Later queries do not wait again for a refresh already too slow.
-    fn resolve_with_timeout(
+    async fn resolve_with_timeout(
         &self,
+        cx: &Cx<'_, '_>,
         request: &Message,
         key: &StaleKey,
         entry: &StaleEntry,
         timeout: Duration,
     ) -> Option<ResolveOutcome> {
         let refresh = self.spawn_refresh(request, key);
-        let early = refresh
-            .as_ref()
-            .and_then(|refresh| refresh.wait_until_age(timeout));
+        let early = match &refresh {
+            Some(refresh) => cx.net.land_within(refresh, timeout).await,
+            None => None,
+        };
         if early.as_ref().is_none_or(failed) {
-            if let Some(stale) = self.stale_now(request, key, entry) {
+            if let Some(stale) = self.stale_now(request, key.as_slice(), entry) {
                 return Some(stale);
             }
         }
-        let outcome = early.or_else(|| refresh.map(Follower::land))?;
-        Some(outcome.map_answer(|answer| retarget(answer, request)))
+        Some(early?.map_answer(|answer| retarget(answer, request)))
     }
 
     fn stale_now(
         &self,
         request: &Message,
-        key: &StaleKey,
+        key: &[u8],
         entry: &StaleEntry,
     ) -> Option<ResolveOutcome> {
         let now = Uptime::now();
         if entry.stale_until <= now {
             return None;
         }
-        self.extend_stale_if_configured(key.as_slice(), now);
+        self.extend_stale_if_configured(key, now);
         Some(ResolveOutcome::Response(
             self.build_stale(request, entry, now),
         ))
+    }
+}
+
+impl ServeStaleLayer {
+    pub(crate) fn epoch(&self) -> CacheEpoch {
+        self.cache.epoch()
+    }
+
+    pub(crate) async fn find(&self, cx: &Cx<'_, '_>, request: &Message) -> Option<ResolveOutcome> {
+        if cx.refresh {
+            return None;
+        }
+        let (key, entry) = {
+            let key = NormalizedRequestKey::from_request(request)?;
+            let entry = self.cached(key.as_slice())?;
+            let now = Uptime::now();
+            if entry.fresh_until > now {
+                let fresh = self.build_fresh(request, &entry, now);
+                return Some(ResolveOutcome::Response(fresh));
+            }
+            (key.into_owned(), entry)
+        };
+        if self.stale_first {
+            if let Some(stale) = self.stale_now(request, key.as_slice(), &entry) {
+                self.spawn_refresh(request, &key);
+                return Some(stale);
+            }
+        }
+        let timeout = self.client_timeout?;
+        self.resolve_with_timeout(cx, request, &key, &entry, timeout)
+            .await
+    }
+
+    pub(crate) fn settle(
+        &self,
+        cx: &Cx<'_, '_>,
+        epoch: CacheEpoch,
+        request: &Message,
+        outcome: ResolveOutcome,
+    ) -> ResolveOutcome {
+        let Some(key) = NormalizedRequestKey::from_request(request) else {
+            return outcome;
+        };
+        if !failed(&outcome) {
+            let key = key.into_owned();
+            Self::settle_shared(&self.store, self.keep, epoch, request, key, &outcome);
+            return outcome;
+        }
+        if cx.refresh {
+            return outcome;
+        }
+        self.cached(key.as_slice())
+            .and_then(|entry| self.stale_now(request, key.as_slice(), &entry))
+            .unwrap_or(outcome)
     }
 }
 
@@ -402,57 +452,6 @@ impl Drop for ServeStaleLayer {
     fn drop(&mut self) {
         self.stop.raise();
         self.refreshes.close(None);
-    }
-}
-
-impl Resolver for ServeStaleLayer {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(request))
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        let Some(key) = NormalizedRequestKey::from_request(request) else {
-            return self.inner.resolve_outcome(request);
-        };
-        let now = Uptime::now();
-        let cached = self.cached(key.as_slice());
-
-        if let Some(entry) = cached.as_ref().filter(|entry| entry.fresh_until > now) {
-            return ResolveOutcome::Response(self.build_fresh(request, entry, now));
-        }
-        // Past a fresh hit the key is kept either way.
-        let key = key.into_owned();
-
-        if let Some(entry) = cached.as_ref().filter(|_| self.stale_first) {
-            if let Some(stale) = self.stale_now(request, &key, entry) {
-                self.spawn_refresh(request, &key);
-                return stale;
-            }
-        }
-        if let (Some(entry), Some(timeout)) = (&cached, self.client_timeout) {
-            if let Some(outcome) = self.resolve_with_timeout(request, &key, entry, timeout) {
-                return outcome;
-            }
-        }
-
-        let epoch = self.cache.epoch();
-        let outcome = self.inner.resolve_outcome(request);
-        if !failed(&outcome) {
-            self.settle(epoch, request, key, &outcome);
-            return outcome;
-        }
-        cached
-            .and_then(|entry| self.stale_now(request, &key, &entry))
-            .unwrap_or(outcome)
-    }
-
-    fn refresh(&self, request: &Message) -> ResolveOutcome {
-        let epoch = self.cache.epoch();
-        let outcome = self.inner.refresh(request);
-        if let Some(key) = FlightKey::from_request(request) {
-            self.settle(epoch, request, key, &outcome);
-        }
-        outcome
     }
 }
 

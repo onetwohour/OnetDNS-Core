@@ -8,12 +8,13 @@ fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
         "",
         onetdns_core::BlockResponse::NxDomain,
     );
-    native::NativeServer::new(
+    native::NativeServer::over(
         Arc::new(SharedFilter::from_pointee(engine)),
         Arc::new(acl),
         vec![],
-        Arc::new(native::NativeBackend::forward(
-            onetdns_forward::Forwarder::new(vec![], Duration::from_secs(1)),
+        native::Base::from(onetdns_forward::Forwarder::new(
+            vec![],
+            Duration::from_secs(1),
         )),
         60,
     )

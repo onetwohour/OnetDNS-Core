@@ -48,15 +48,13 @@ pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
 
 pub(crate) fn handler_answering(answer: Ipv4Addr) -> crate::native::NativeServer {
     let engine = onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain);
-    crate::native::NativeServer::new(
+    crate::native::NativeServer::over(
         Arc::new(onetdns_filter::SharedFilter::from_pointee(engine)),
         Arc::new(onetdns_security::IpAcl::allow_all()),
         vec![],
-        Arc::new(crate::native::NativeBackend::forward(
-            onetdns_forward::Forwarder::new(
-                vec![upstream_answering(answer)],
-                Duration::from_secs(2),
-            ),
+        crate::native::Base::from(onetdns_forward::Forwarder::new(
+            vec![upstream_answering(answer)],
+            Duration::from_secs(2),
         )),
         60,
     )

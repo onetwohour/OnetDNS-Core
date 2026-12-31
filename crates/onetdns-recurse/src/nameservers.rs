@@ -235,17 +235,13 @@ impl Recursor {
         if servers.is_empty() {
             return;
         }
-        let mut servers = servers.to_vec();
-        servers.sort_unstable();
-        servers.dedup();
-        servers.truncate(MAX_TOTAL_QUERIES);
         let ttl = ttl_secs.min(self.recursive_cache_ttl_max);
         if ttl == 0 {
             return;
         }
         let key = zone.canonical_key();
         let entry = DelegationEntry {
-            servers: servers.into_boxed_slice(),
+            servers: servers[..servers.len().min(MAX_TOTAL_QUERIES)].into(),
             lifetime: TtlLifetime::new(ttl),
         };
         let bytes = key.len() + entry.footprint();
@@ -263,6 +259,8 @@ impl Recursor {
             let mut servers = servers.to_vec();
             servers.extend(known);
             servers.truncate(MAX_TOTAL_QUERIES);
+            servers.sort_unstable();
+            servers.dedup();
             self.deleg_store(zone, &servers, remaining.min(ttl_secs));
         }
     }

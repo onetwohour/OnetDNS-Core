@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use onetdns_control::Action;
+use onetdns_control::{Action, Rcode};
 use onetdns_core::mac::MacText;
 use onetdns_core::{
     AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, MatchStage, RateDecision,
@@ -26,10 +26,11 @@ use crate::native::response::{
     CloakedBlock,
 };
 use crate::native::{
-    failure_diagnosis, normalized_text_name, policy_transport, EdnsBuffer, InflightGuard,
-    NativeFeatures, NativeServer, ResolveFailure, ResolveOutcome, MAX_LARGE_QUERY_BYTES,
-    OPT_COOKIE, OPT_NSID,
+    aside, failure_diagnosis, normalized_text_name, policy_transport, Cx, EdnsBuffer,
+    InflightGuard, NativeFeatures, NativeServer, ResolveFailure, ResolveOutcome,
+    MAX_LARGE_QUERY_BYTES, OPT_COOKIE, OPT_NSID,
 };
+use crate::resolver::chain::Chain;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayAdmission {
@@ -155,71 +156,89 @@ impl NativeServer {
         RelayAdmission::Allow
     }
 
-    pub(crate) fn handle_inner(
+    pub(super) async fn handle_inner(
         &self,
-        request: &Message,
-        ctx: &RequestCtx,
+        cx: &Cx<'_, '_>,
+        scope: &mut QueryScope<'_>,
+        ctx: &RequestCtx<'_>,
         f: &NativeFeatures,
-        access: (FilterClient, AclDecision),
     ) -> Stage<Option<Message>> {
         let policy = self.policy.load_present();
-        let block_ttl = self.block_ttl.load(Ordering::Acquire);
-        self.run_pipeline(request, ctx, f, policy.as_deref(), block_ttl, access)
+        let policy = policy.as_deref();
+        if let Some(rewrite) = self.apply_request_policy(cx, scope, ctx, f, policy)? {
+            return aside(|| self.rewrite(cx, scope, rewrite)).await;
+        }
+        let _permit = self.acquire_inflight(cx, scope, f)?;
+        let asked = self.request_to_resolve(scope);
+        let outcome = if f.minimal_any(scope.request) {
+            ResolveOutcome::Response(self.minimal_any_answer(&asked))
+        } else {
+            self.unless_full(scope, scope.chain.resolve(cx, &asked).await)?
+        };
+        let resolved = self.take_answer(cx, scope, asked, outcome)?;
+        let resolved = match &f.dns64_prefix {
+            Some(prefix) if scope.qtype == ApRt::AAAA => {
+                aside(|| self.add_dns64(cx, scope, f, prefix, resolved)).await?
+            }
+            _ => resolved,
+        };
+        let resolved = self.pass_errors_on(cx, scope, resolved)?;
+        let rewrite = match self.apply_response_policy(cx, scope, f, policy, resolved)? {
+            Ok(response) => {
+                cx.log.final_answer(&scope.client, scope.request, &response);
+                let edns = scope.resp_edns.take();
+                return ControlFlow::Continue(Some(finalize_answer(response, edns)));
+            }
+            Err(rewrite) => rewrite,
+        };
+        aside(|| self.rewrite(cx, scope, rewrite)).await
     }
 
-    fn run_pipeline(
+    async fn rewrite(
         &self,
-        request: &Message,
-        ctx: &RequestCtx,
-        f: &NativeFeatures,
-        policy: Option<&onetdns_policy::PolicyEngine>,
-        block_ttl: u32,
-        access: (FilterClient, AclDecision),
+        cx: &Cx<'_, '_>,
+        scope: &mut QueryScope<'_>,
+        rewrite: Rewrite,
     ) -> Stage<Option<Message>> {
-        let mut scope = self.admit(request, ctx, f, block_ttl, access)?;
-        self.apply_request_policy(&mut scope, ctx, f, policy)?;
-        let _permit = self.acquire_inflight(&mut scope, f)?;
-        let resolved = self.resolve_query(&mut scope, f)?;
-        self.finish(&mut scope, f, policy, resolved)
-    }
-
-    pub(super) fn finish<'r>(
-        &self,
-        scope: &mut QueryScope<'r>,
-        f: &NativeFeatures,
-        policy: Option<&onetdns_policy::PolicyEngine>,
-        resolved: Resolved<'r>,
-    ) -> Stage<Option<Message>> {
-        let resolved = self.complete_answer(scope, f, resolved)?;
-        let response = self.apply_response_policy(scope, f, policy, resolved)?;
-        self.rec_final_answer(
+        let Rewrite { target, rule, list } = &rewrite;
+        let response = self.rewrite_resp(cx, scope, target).await?;
+        scope.count();
+        let question = (scope.qname, scope.qtype);
+        cx.log.rewrite(
             &scope.client,
-            scope.request,
-            scope.qname,
-            scope.qtype,
+            question,
+            target,
             &response,
+            RuleMatch { rule, list },
         );
-        ControlFlow::Continue(Some(finalize_answer(response, scope.resp_edns.take())))
+        ControlFlow::Break(scope.reply(response, None))
     }
 
-    pub(super) fn fail(
+    /// Breaks without a response when the lane is full: the query then comes again.
+    pub(super) fn unless_full(
         &self,
+        scope: &QueryScope<'_>,
+        outcome: ResolveOutcome,
+    ) -> Stage<ResolveOutcome> {
+        if let ResolveOutcome::Failure(ResolveFailure::Full) = outcome {
+            self.rate_limiters.refund(&scope.client);
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(outcome)
+    }
+
+    fn fail(
+        &self,
+        cx: &Cx<'_, '_>,
         scope: &mut QueryScope<'_>,
         failure: &ResolveFailure,
     ) -> Option<Message> {
         let (reason, class, ede) = failure_diagnosis(failure);
-        let detail = format!(
-            "The DNS query was handled but no response was produced. backend={}, query class={class}",
-            self.resolver_mode(&scope.client)
-        );
-        self.rec_failure(
-            &scope.client,
-            Some(scope.qname),
-            Some(scope.qtype),
-            reason,
-            "resolver",
-            &detail,
-        );
+        let question = Some((scope.qname, scope.qtype));
+        cx.log.failure(&scope.client, question, reason, "resolver", || {
+            let mode = self.resolver_mode(&scope.client);
+            format!("The DNS query was handled but no response was produced. backend={mode}, query class={class}")
+        });
         scope.reply(
             error_resp(scope.request, ResponseCode::ServFail),
             ede.map(|code| (code, ede_text(code))),
@@ -228,13 +247,14 @@ impl NativeServer {
 
     /// A query that passes has exactly one question.
     #[expect(clippy::too_many_lines)]
-    fn admit<'r>(
-        &self,
+    pub(super) fn admit<'r>(
+        &'r self,
+        cx: &Cx<'_, '_>,
         request: &'r Message,
         ctx: &RequestCtx,
-        f: &NativeFeatures,
-        block_ttl: u32,
-        (client, acl): (FilterClient<'r, 'r>, AclDecision),
+        f: &'r NativeFeatures,
+        client: FilterClient<'r, 'r>,
+        acl: AclDecision,
     ) -> Stage<QueryScope<'r>> {
         if request.header.response {
             return ControlFlow::Break(None);
@@ -257,7 +277,8 @@ impl NativeServer {
         if request.header.opcode == 4 || request.header.opcode == 5 {
             if acl == AclDecision::Deny {
                 let zone = &request.questions[0];
-                self.rec(&client, Action::Denied, Some(&zone.name), Some(zone.qtype));
+                cx.log
+                    .rec(&client, Action::Denied, Some(&zone.name), Some(zone.qtype));
                 let edns = with_ede(
                     None,
                     request,
@@ -271,7 +292,7 @@ impl NativeServer {
                 )));
             }
             if self.rate_limiters.check(&client) == RateDecision::Throttle {
-                self.rec_rc(
+                cx.log.rec_rc(
                     &client,
                     Action::Throttled,
                     request.questions.first().map(|question| &question.name),
@@ -293,7 +314,7 @@ impl NativeServer {
         }
 
         if request.header.opcode == 5 {
-            return ControlFlow::Break(self.handle_update(request, ctx, &client));
+            return ControlFlow::Break(self.handle_update(cx.log, request, ctx, &client));
         }
 
         if request.header.opcode == 4 {
@@ -313,9 +334,21 @@ impl NativeServer {
             return ControlFlow::Break(Some(response));
         }
 
-        let mut scope = QueryScope::new(request, f, block_ttl, client, None);
+        let question = &request.questions[0];
+        let route = self.client_upstreams.find(&client);
+        let mut scope = QueryScope {
+            request,
+            edns_buffer: f.edns_buffer,
+            block_ttl: self.block_ttl.load(Ordering::Acquire),
+            client,
+            chain: route.unwrap_or(&f.chain),
+            resp_edns: None,
+            qname: &question.name,
+            qtype: question.qtype,
+            uncounted: false,
+        };
         if acl == AclDecision::Deny {
-            self.rec(
+            cx.log.rec(
                 &scope.client,
                 Action::Denied,
                 Some(scope.qname),
@@ -333,7 +366,7 @@ impl NativeServer {
         }
 
         if self.rate_limiters.check(&scope.client) == RateDecision::Throttle {
-            self.rec_rc(
+            cx.log.rec_rc(
                 &scope.client,
                 Action::Throttled,
                 Some(scope.qname),
@@ -355,26 +388,28 @@ impl NativeServer {
     #[expect(clippy::too_many_lines)]
     fn apply_request_policy(
         &self,
+        cx: &Cx<'_, '_>,
         scope: &mut QueryScope<'_>,
-        ctx: &RequestCtx,
+        ctx: &RequestCtx<'_>,
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
-    ) -> Stage<()> {
+    ) -> Stage<Option<Rewrite>> {
         let request = scope.request;
         let qname = scope.qname;
         let qtype = scope.qtype;
 
         if f.harden_large_queries && ctx.raw.is_some_and(|raw| raw.len() > MAX_LARGE_QUERY_BYTES) {
-            self.rec(&scope.client, Action::Denied, Some(qname), Some(qtype));
+            cx.log
+                .rec(&scope.client, Action::Denied, Some(qname), Some(qtype));
             return ControlFlow::Break(None);
         }
 
         if qtype == ApRt(252) || qtype == ApRt(251) {
             let mut first = None;
             let _ = self.handle_axfr(
+                cx.log,
                 request,
                 ctx,
-                qname,
                 &scope.client,
                 scope.resp_edns.take(),
                 &mut |message| {
@@ -388,13 +423,14 @@ impl NativeServer {
         let qclass = request.questions[0].qclass;
         if qclass.0 == 3 && qtype == ApRt::TXT {
             if let Some((resp, action)) = self.handle_chaos(request, qname, f) {
-                self.rec(&scope.client, action, Some(qname), Some(qtype));
+                cx.log.rec(&scope.client, action, Some(qname), Some(qtype));
                 return ControlFlow::Break(scope.reply(resp, None));
             }
         }
 
         if qclass != DnsClass::IN {
-            self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
+            cx.log
+                .rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
             return ControlFlow::Break(
                 scope.reply(error_resp(request, ResponseCode::Refused), None),
             );
@@ -402,7 +438,8 @@ impl NativeServer {
 
         // Inside the zones, NOERROR would claim that a nonexistent name exists.
         if f.minimal_any(request) && !self.serves_zone_for(qname) {
-            self.rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
+            cx.log
+                .rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
             return ControlFlow::Break(scope.reply(
                 records_resp(request, vec![ApRecord::rfc8482_hinfo(qname.clone())]),
                 None,
@@ -410,12 +447,13 @@ impl NativeServer {
         }
 
         if let Some(recs) = self.view_local_answer(&scope.client, qname, qtype) {
-            self.rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
+            cx.log
+                .rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
             return ControlFlow::Break(scope.reply(records_resp(request, recs), None));
         }
 
         if f.block_aaaa && qtype == ApRt::AAAA {
-            self.rec_rc(
+            cx.log.rec_rc(
                 &scope.client,
                 Action::Blocked,
                 Some(qname),
@@ -446,7 +484,7 @@ impl NativeServer {
                 onetdns_policy::Action::Allow => policy_allow = true,
                 onetdns_policy::Action::Block => {
                     let br = scope.client.engine().default_block();
-                    self.rec_rc(
+                    cx.log.rec_rc(
                         &scope.client,
                         Action::Blocked,
                         Some(qname),
@@ -459,7 +497,8 @@ impl NativeServer {
                     ));
                 }
                 onetdns_policy::Action::Refuse => {
-                    self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
+                    cx.log
+                        .rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
                     return ControlFlow::Break(scope.reply(
                         error_resp(request, ResponseCode::Refused),
                         Some((onetdns_proto::ede_code::PROHIBITED, "refused by policy")),
@@ -467,16 +506,7 @@ impl NativeServer {
                 }
                 onetdns_policy::Action::Rewrite(ip) => {
                     let target = RewriteTarget::ip(ip.into());
-                    let response = self.rewrite_resp(request, qname, qtype, &target, &scope.client);
-                    self.rec_rewrite_response(
-                        &scope.client,
-                        qname,
-                        qtype,
-                        &target,
-                        &response,
-                        "policy",
-                    );
-                    return ControlFlow::Break(scope.reply(response, None));
+                    return ControlFlow::Continue(Some(Rewrite::new(target, "policy")));
                 }
             }
         }
@@ -488,17 +518,20 @@ impl NativeServer {
                 stage,
                 matched,
                 source,
-            } = scope.client.verdict_with_rule(qname, qtype, &mut key);
+            } = scope
+                .client
+                .verdict_with_rule_uncounted(qname, qtype, &mut key);
             let rule = RuleMatch::filter(stage, matched.as_deref(), source);
             match verdict {
-                FilterVerdict::Allow => {}
+                FilterVerdict::Allow => scope.uncounted = true,
                 FilterVerdict::Block(br) => {
-                    self.rec_rc_diag(
+                    Self::count_fast_answer(&scope.client, qname, qtype);
+                    cx.log.rec_rule(
                         &scope.client,
                         Action::Blocked,
                         qname,
                         Some(qtype),
-                        onetdns_control::Rcode::Code(block_rcode(&br, qtype).0),
+                        Rcode::Code(block_rcode(&br, qtype).0),
                         rule,
                     );
                     return ControlFlow::Break(scope.reply(
@@ -507,180 +540,73 @@ impl NativeServer {
                     ));
                 }
                 FilterVerdict::Drop => {
-                    self.rec_dropped(&scope.client, qname, qtype, rule);
+                    Self::count_fast_answer(&scope.client, qname, qtype);
+                    cx.log.dropped(&scope.client, qname, qtype, rule);
                     return ControlFlow::Break(None);
                 }
                 FilterVerdict::Rewrite(target) => {
-                    let response = self.rewrite_resp(request, qname, qtype, &target, &scope.client);
-                    self.rec_rewrite_response(
-                        &scope.client,
-                        qname,
-                        qtype,
-                        &target,
-                        &response,
-                        rule,
-                    );
-                    return ControlFlow::Break(scope.reply(response, None));
+                    scope.uncounted = true;
+                    return ControlFlow::Continue(Some(Rewrite::new(target, rule)));
                 }
             }
         }
 
-        ControlFlow::Continue(())
+        ControlFlow::Continue(None)
     }
 
     fn acquire_inflight(
         &self,
+        cx: &Cx<'_, '_>,
         scope: &mut QueryScope<'_>,
         f: &NativeFeatures,
     ) -> Stage<InflightGuard<'_>> {
         if let Some(guard) = InflightGuard::take(&self.inflight, f.inflight_max) {
             return ControlFlow::Continue(guard);
         }
-        self.rec_overloaded(&scope.client, scope.qname, scope.qtype);
+        cx.log.overloaded(&scope.client, scope.qname, scope.qtype);
         ControlFlow::Break(scope.reply(error_resp(scope.request, ResponseCode::ServFail), None))
     }
 
-    fn resolve_query<'r>(
-        &self,
-        scope: &mut QueryScope<'r>,
-        f: &NativeFeatures,
-    ) -> Stage<Resolved<'r>> {
-        let request = scope.request;
-        let qname = scope.qname;
-        let qtype = scope.qtype;
-
+    fn request_to_resolve<'r>(&self, scope: &QueryScope<'r>) -> Cow<'r, Message> {
         let ss = scope
             .client
             .safe_search()
             .unwrap_or_else(|| self.safe_search.load(Ordering::Relaxed));
-        let mut resolve_name = qname.clone();
-        let mut safe_cname: Option<ApRecord> = None;
-        if ss {
-            if let Some(target) = normalized_text_name(qname)
-                .as_deref()
-                .and_then(onetdns_filter::safesearch::safe_target)
-            {
-                if let Ok(tn) = ApName::from_str(target) {
-                    safe_cname = Some(ApRecord::new(
-                        qname.clone(),
-                        self.local_ttl.load(Ordering::Acquire),
-                        ApRData::Cname(tn.clone()),
-                    ));
-                    resolve_name = tn;
-                }
-            }
+        match ss.then(|| safe_name(scope.qname)).flatten() {
+            Some(safe) => for_resolver(scope.request, &safe),
+            None => for_resolver(scope.request, scope.qname),
         }
+    }
 
-        // Meaningless in a query; left in, they would split the cache key.
-        let normalize_header = request.header.recursion_available || request.header.rcode != 0;
-        let resolve_req =
-            if resolve_name == *qname && request.additionals.is_empty() && !normalize_header {
-                Cow::Borrowed(request)
-            } else {
-                let mut rewritten = request.clone();
-                if let Some(question) = rewritten.questions.first_mut() {
-                    question.name = resolve_name.clone();
-                    question.qtype = qtype;
-                }
-                strip_client_hop_edns(&mut rewritten);
-                rewritten.header.recursion_available = false;
-                rewritten.header.rcode = 0;
-                Cow::Owned(rewritten)
-            };
-
-        onetdns_forward::clear_response_source();
-        let outcome = if f.minimal_any(request) {
-            ResolveOutcome::Response(self.minimal_any_answer(&resolve_req))
-        } else {
-            self.resolve_for(&resolve_req, &scope.client)
-        };
-        let (response, nameserver) = match outcome.into_answer() {
+    fn take_answer<'r>(
+        &self,
+        cx: &Cx<'_, '_>,
+        scope: &mut QueryScope<'_>,
+        request: Cow<'r, Message>,
+        outcome: ResolveOutcome,
+    ) -> Stage<Resolved<'r>> {
+        scope.count();
+        let (mut response, nameserver) = match outcome.into_answer() {
             Ok(answer) => answer,
-            Err(failure) => return ControlFlow::Break(self.fail(scope, &failure)),
+            Err(failure) => return ControlFlow::Break(self.fail(cx, scope, &failure)),
         };
-
+        normalize_recursive_response(&mut response, scope.request);
         ControlFlow::Continue(Resolved {
             response,
-            request: resolve_req,
-            safe_cname,
+            request,
             nameserver,
         })
     }
 
-    fn complete_answer<'r>(
+    fn pass_errors_on<'r>(
         &self,
-        scope: &mut QueryScope<'r>,
-        f: &NativeFeatures,
-        mut resolved: Resolved<'r>,
+        cx: &Cx<'_, '_>,
+        scope: &mut QueryScope<'_>,
+        resolved: Resolved<'r>,
     ) -> Stage<Resolved<'r>> {
-        let request = scope.request;
         let qname = scope.qname;
         let qtype = scope.qtype;
-        let resp = &mut resolved.response;
-
-        normalize_recursive_response(resp, request);
-
-        if let Some(prefix) = f.dns64_prefix {
-            let has_aaaa = resp
-                .answers
-                .iter()
-                .any(|record| matches!(&record.rdata, ApRData::Aaaa(_)));
-            // NOERROR only, or an upstream failure would turn into an answer.
-            if qtype == ApRt::AAAA
-                && resp.header.rcode == ResponseCode::NoError.0
-                && (!has_aaaa || f.dns64_synthall)
-            {
-                let negative_ttl = dns64_negative_ttl(resp);
-                let mut a_request = Message::clone(&resolved.request);
-                if let Some(question) = a_request.questions.first_mut() {
-                    question.qtype = ApRt::A;
-                }
-                let (a_response, a_rule) = match self.resolve_for(&a_request, &scope.client) {
-                    ResolveOutcome::Response(answer) => (Some(answer), None),
-                    ResolveOutcome::NsRule(answer, rule) => (Some(answer), Some(rule)),
-                    ResolveOutcome::Failure(_) => (None, None),
-                };
-                if let Some(mut a_response) = a_response {
-                    normalize_recursive_response(&mut a_response, &a_request);
-                    if a_response.header.rcode == ResponseCode::NoError.0 {
-                        let synthesized =
-                            synthesize_dns64(&a_response.answers, &prefix, negative_ttl);
-                        if !synthesized.is_empty() {
-                            let mut merged = Vec::new();
-
-                            for record in resp.answers.iter().chain(a_response.answers.iter()) {
-                                if matches!(&record.rdata, ApRData::Cname(_) | ApRData::Dname(_))
-                                    && !merged.iter().any(|existing: &ApRecord| {
-                                        existing.name.eq_ignore_case(&record.name)
-                                            && existing.rtype == record.rtype
-                                            && existing.rdata == record.rdata
-                                    })
-                                {
-                                    merged.push(record.clone());
-                                }
-                            }
-                            if f.dns64_synthall {
-                                for record in &resp.answers {
-                                    if matches!(&record.rdata, ApRData::Aaaa(_)) {
-                                        merged.push(record.clone());
-                                    }
-                                }
-                            }
-                            merged.extend(synthesized);
-                            share_aaaa_ttl(&mut merged);
-                            resp.answers = merged;
-
-                            resp.authorities.clear();
-                            resp.header.rcode = ResponseCode::NoError.0;
-                            clear_dnssec_assertion(resp);
-                            if let Some(rule) = a_rule {
-                                resolved.nameserver.get_or_insert(rule);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let resp = &resolved.response;
 
         // RFC 2308 counts this as NODATA, and RFC 4074 warns that SERVFAIL stops IPv4 too.
         if resp.header.rcode == ResponseCode::NoError.0
@@ -698,23 +624,25 @@ impl NativeServer {
         }
 
         if resp.header.rcode == ResponseCode::ServFail.0 {
-            let detail = format!(
-                "The DNS handling path returned a server error response. backend={}",
-                self.resolver_mode(&scope.client)
-            );
-            self.rec_failure(
+            let question = Some((qname, qtype));
+            cx.log.failure(
                 &scope.client,
-                Some(qname),
-                Some(qtype),
+                question,
                 "UPSTREAM_SERVFAIL",
                 "upstream",
-                &detail,
+                || {
+                    let mode = self.resolver_mode(&scope.client);
+                    format!(
+                        "The DNS handling path returned a server error response. backend={mode}"
+                    )
+                },
             );
             let edns = scope.resp_edns.take();
             return ControlFlow::Break(Some(finalize_answer(resolved.response, edns)));
         }
         if resp.header.rcode == ResponseCode::Refused.0 {
-            self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
+            cx.log
+                .rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
             let edns = scope.resp_edns.take();
             return ControlFlow::Break(Some(finalize_answer(resolved.response, edns)));
         }
@@ -722,21 +650,79 @@ impl NativeServer {
         ControlFlow::Continue(resolved)
     }
 
+    async fn add_dns64<'r>(
+        &self,
+        cx: &Cx<'_, '_>,
+        scope: &QueryScope<'_>,
+        f: &NativeFeatures,
+        prefix: &[u8; 16],
+        mut resolved: Resolved<'r>,
+    ) -> Stage<Resolved<'r>> {
+        let resp = &mut resolved.response;
+        let is_aaaa = |record: &&ApRecord| matches!(record.rdata, ApRData::Aaaa(_));
+        // NOERROR only, or an upstream failure would turn into an answer.
+        if resp.header.rcode != ResponseCode::NoError.0
+            || (!f.dns64_synthall && resp.answers.iter().any(|record| is_aaaa(&record)))
+        {
+            return ControlFlow::Continue(resolved);
+        }
+        let mut a_request = Message::clone(&resolved.request);
+        if let Some(question) = a_request.questions.first_mut() {
+            question.qtype = ApRt::A;
+        }
+        let outcome = scope.chain.resolve(cx, &a_request).await;
+        let outcome = self.unless_full(scope, outcome)?;
+        let Ok((mut a_response, rule)) = outcome.into_answer() else {
+            return ControlFlow::Continue(resolved);
+        };
+        normalize_recursive_response(&mut a_response, &a_request);
+        if a_response.header.rcode != ResponseCode::NoError.0 {
+            return ControlFlow::Continue(resolved);
+        }
+        let synthesized = synthesize_dns64(&a_response.answers, prefix, dns64_negative_ttl(resp));
+        if synthesized.is_empty() {
+            return ControlFlow::Continue(resolved);
+        }
+
+        let mut merged: Vec<ApRecord> = Vec::new();
+        for record in resp.answers.iter().chain(&a_response.answers) {
+            let alias = matches!(record.rdata, ApRData::Cname(_) | ApRData::Dname(_));
+            let known = |other: &ApRecord| {
+                other.name.eq_ignore_case(&record.name)
+                    && other.rtype == record.rtype
+                    && other.rdata == record.rdata
+            };
+            if alias && !merged.iter().any(known) {
+                merged.push(record.clone());
+            }
+        }
+        merged.extend(resp.answers.iter().filter(is_aaaa).cloned());
+        merged.extend(synthesized);
+        share_aaaa_ttl(&mut merged);
+        resp.answers = merged;
+        resp.authorities.clear();
+        clear_dnssec_assertion(resp);
+        if let Some(rule) = rule {
+            resolved.nameserver.get_or_insert(rule);
+        }
+        ControlFlow::Continue(resolved)
+    }
+
     #[expect(clippy::too_many_lines)]
     fn apply_response_policy(
         &self,
+        cx: &Cx<'_, '_>,
         scope: &mut QueryScope<'_>,
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
         resolved: Resolved<'_>,
-    ) -> Stage<Message> {
+    ) -> Stage<Result<Message, Rewrite>> {
         let request = scope.request;
         let qname = scope.qname;
         let qtype = scope.qtype;
         let Resolved {
             response: mut resp,
             request: resolve_req,
-            safe_cname,
             nameserver,
         } = resolved;
 
@@ -754,7 +740,8 @@ impl NativeServer {
                 if resp.answers.len() != before
                     && !onetdns_proto::alias::answers_question(&resolve_req, &resp.answers)
                 {
-                    self.rec(&scope.client, Action::Blocked, Some(qname), Some(qtype));
+                    cx.log
+                        .rec(&scope.client, Action::Blocked, Some(qname), Some(qtype));
                     return ControlFlow::Break(scope.reply(
                         policy_negative_resp(
                             request,
@@ -777,7 +764,8 @@ impl NativeServer {
                 .iter()
                 .any(|r| rdata_in_nets(&r.rdata, &f.bogus_nxdomain))
         {
-            self.rec(&scope.client, Action::Blocked, Some(qname), Some(qtype));
+            cx.log
+                .rec(&scope.client, Action::Blocked, Some(qname), Some(qtype));
             return ControlFlow::Break(scope.reply(
                 policy_negative_resp(request, qname, ResponseCode::NXDomain, scope.block_ttl),
                 None,
@@ -791,7 +779,8 @@ impl NativeServer {
             })
         });
         if denied_answer {
-            self.rec(&scope.client, Action::Blocked, Some(qname), Some(qtype));
+            cx.log
+                .rec(&scope.client, Action::Blocked, Some(qname), Some(qtype));
             return ControlFlow::Break(scope.reply(
                 policy_negative_resp(request, qname, ResponseCode::NXDomain, scope.block_ttl),
                 Some((onetdns_proto::ede_code::FILTERED, "answer address denied")),
@@ -803,14 +792,17 @@ impl NativeServer {
             resp.answers.rotate_left(n);
         }
 
-        if let Some(cname) = safe_cname {
-            resp.answers.insert(0, cname);
+        let asked = &resolve_req.questions[0].name;
+        if !asked.eq_ignore_case(qname) {
+            let ttl = self.local_ttl.load(Ordering::Acquire);
+            let alias = ApRecord::new(qname.clone(), ttl, ApRData::Cname(asked.clone()));
+            resp.answers.insert(0, alias);
             clear_dnssec_assertion(&mut resp);
         }
 
         match Self::cname_uncloak(&scope.client, &resp.answers) {
             Some(CloakedBlock::Respond(br)) => {
-                self.rec_rc(
+                cx.log.rec_rc(
                     &scope.client,
                     Action::Blocked,
                     Some(qname),
@@ -822,7 +814,7 @@ impl NativeServer {
                 );
             }
             Some(CloakedBlock::Drop) => {
-                self.rec_dropped(&scope.client, qname, qtype, "");
+                cx.log.dropped(&scope.client, qname, qtype, "");
                 return ControlFlow::Break(None);
             }
             None => {}
@@ -841,7 +833,7 @@ impl NativeServer {
             match v {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(br) => {
-                    self.rec_rc(
+                    cx.log.rec_rc(
                         &scope.client,
                         Action::Blocked,
                         Some(qname),
@@ -854,13 +846,11 @@ impl NativeServer {
                     ));
                 }
                 FilterVerdict::Drop => {
-                    self.rec_dropped(&scope.client, qname, qtype, trigger);
+                    cx.log.dropped(&scope.client, qname, qtype, trigger);
                     return ControlFlow::Break(None);
                 }
-                FilterVerdict::Rewrite(t) => {
-                    let response = self.rewrite_resp(request, qname, qtype, &t, &scope.client);
-                    self.rec_rewrite_response(&scope.client, qname, qtype, &t, &response, trigger);
-                    return ControlFlow::Break(scope.reply(response, None));
+                FilterVerdict::Rewrite(target) => {
+                    return ControlFlow::Continue(Err(Rewrite::new(target, trigger)));
                 }
             }
         }
@@ -890,7 +880,7 @@ impl NativeServer {
                 onetdns_policy::ResponseVerdict::Pass => {}
                 onetdns_policy::ResponseVerdict::Block => {
                     let br = scope.client.engine().default_block();
-                    self.rec_rc(
+                    cx.log.rec_rc(
                         &scope.client,
                         Action::Blocked,
                         Some(qname),
@@ -906,7 +896,8 @@ impl NativeServer {
                     ));
                 }
                 onetdns_policy::ResponseVerdict::Refuse => {
-                    self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
+                    cx.log
+                        .rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
                     return ControlFlow::Break(scope.reply(
                         error_resp(request, ResponseCode::Refused),
                         Some((
@@ -918,39 +909,29 @@ impl NativeServer {
             }
         }
 
-        ControlFlow::Continue(resp)
+        ControlFlow::Continue(Ok(resp))
     }
 }
 
 pub(super) type Stage<T> = ControlFlow<Option<Message>, T>;
 
 pub(super) struct QueryScope<'r> {
-    request: &'r Message,
+    pub(super) request: &'r Message,
     edns_buffer: EdnsBuffer,
     block_ttl: u32,
-    client: FilterClient<'r, 'r>,
+    pub(super) client: FilterClient<'r, 'r>,
+    pub(super) chain: &'r Chain,
     resp_edns: Option<Edns>,
-    qname: &'r ApName,
-    qtype: ApRt,
+    pub(super) qname: &'r ApName,
+    pub(super) qtype: ApRt,
+    /// The filter let it pass, and the rule that did counts once an answer is sure.
+    uncounted: bool,
 }
 
-impl<'r> QueryScope<'r> {
-    pub(super) fn new(
-        request: &'r Message,
-        f: &NativeFeatures,
-        block_ttl: u32,
-        client: FilterClient<'r, 'r>,
-        resp_edns: Option<Edns>,
-    ) -> Self {
-        let question = &request.questions[0];
-        QueryScope {
-            request,
-            edns_buffer: f.edns_buffer,
-            block_ttl,
-            client,
-            resp_edns,
-            qname: &question.name,
-            qtype: question.qtype,
+impl QueryScope<'_> {
+    fn count(&mut self) {
+        if std::mem::take(&mut self.uncounted) {
+            NativeServer::count_fast_answer(&self.client, self.qname, self.qtype);
         }
     }
 
@@ -965,24 +946,25 @@ impl<'r> QueryScope<'r> {
     }
 }
 
-pub(super) struct Resolved<'r> {
+struct Resolved<'r> {
     response: Message,
     request: Cow<'r, Message>,
-    safe_cname: Option<ApRecord>,
     nameserver: Option<FilterVerdict>,
 }
 
-impl<'r> Resolved<'r> {
-    pub(super) fn new(
-        response: Message,
-        nameserver: Option<FilterVerdict>,
-        request: &'r Message,
-    ) -> Self {
-        Resolved {
-            response,
-            request: Cow::Borrowed(request),
-            safe_cname: None,
-            nameserver,
+struct Rewrite {
+    target: RewriteTarget,
+    rule: String,
+    list: String,
+}
+
+impl Rewrite {
+    fn new<'a>(target: RewriteTarget, rule: impl Into<RuleMatch<'a>>) -> Self {
+        let RuleMatch { rule, list } = rule.into();
+        Rewrite {
+            target,
+            rule: rule.into(),
+            list: list.into(),
         }
     }
 }
@@ -1040,7 +1022,38 @@ pub(crate) fn is_client_hop_option(code: u16) -> bool {
 }
 
 /// Upstream they would leak client information and split the cache key.
-pub(crate) fn strip_client_hop_edns(request: &mut Message) {
+fn safe_name(qname: &ApName) -> Option<ApName> {
+    let name = normalized_text_name(qname)?;
+    let safe = onetdns_filter::safesearch::safe_target(&name)?;
+    ApName::from_str(safe).ok()
+}
+
+/// The same question about `name`, without what only this server should read.
+pub(super) fn for_resolver<'r>(request: &'r Message, name: &ApName) -> Cow<'r, Message> {
+    // Meaningless in a query; left in, they would split the cache key.
+    let plain_header = !request.header.recursion_available && request.header.rcode == 0;
+    if plain_header
+        && request.questions.iter().all(|asked| asked.name == *name)
+        && !request.additionals.iter().any(ends_here)
+    {
+        return Cow::Borrowed(request);
+    }
+    let mut asked = request.clone();
+    for question in &mut asked.questions {
+        question.name.clone_from(name);
+    }
+    strip_client_hop_edns(&mut asked);
+    asked.header.recursion_available = false;
+    asked.header.rcode = 0;
+    Cow::Owned(asked)
+}
+
+fn ends_here(record: &ApRecord) -> bool {
+    record.rtype == ApRt(250)
+        || Edns::options_in(record).any(|(code, _)| is_client_hop_option(code))
+}
+
+fn strip_client_hop_edns(request: &mut Message) {
     request
         .additionals
         .retain(|record| record.rtype != ApRt(250));

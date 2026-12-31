@@ -57,6 +57,8 @@ pub(super) enum Entry {
     LocalWire(super::wire::WireEntry),
 
     LocalWireMarker(Arc<LocalWireMarker>),
+
+    Failure { until: Uptime, secs: u16 },
 }
 
 impl Entry {
@@ -65,8 +67,7 @@ impl Entry {
             Self::Structured(entry) => entry.elapsed_secs(now),
             Self::NsRule(entry) => entry.answer.elapsed_secs(now),
             Self::Wire(entry) => entry.elapsed_secs(now),
-            Self::LocalWire(_) => 0,
-            Self::LocalWireMarker(_) => 0,
+            Self::LocalWire(_) | Self::LocalWireMarker(_) | Self::Failure { .. } => 0,
         }
     }
 
@@ -75,8 +76,7 @@ impl Entry {
             Self::Structured(entry) => entry.is_expired_at(elapsed_secs),
             Self::NsRule(entry) => entry.answer.is_expired_at(elapsed_secs),
             Self::Wire(entry) => entry.is_expired_at(elapsed_secs),
-            Self::LocalWire(_) => false,
-            Self::LocalWireMarker(_) => false,
+            Self::LocalWire(_) | Self::LocalWireMarker(_) | Self::Failure { .. } => false,
         }
     }
 
@@ -85,8 +85,8 @@ impl Entry {
             Self::Structured(entry) => entry.remaining_lifetime(now),
             Self::NsRule(entry) => entry.answer.remaining_lifetime(now),
             Self::Wire(entry) => entry.remaining_lifetime(now),
-            Self::LocalWire(_) => Some(u32::MAX),
-            Self::LocalWireMarker(_) => Some(u32::MAX),
+            Self::LocalWire(_) | Self::LocalWireMarker(_) => Some(u32::MAX),
+            Self::Failure { .. } => None,
         }
     }
 
@@ -100,6 +100,7 @@ impl Entry {
             }
             Self::Wire(wire) | Self::LocalWire(wire) => wire.footprint(),
             Self::LocalWireMarker(_) => std::mem::size_of::<LocalWireMarker>(),
+            Self::Failure { .. } => 0,
         }
     }
 

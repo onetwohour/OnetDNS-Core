@@ -76,7 +76,11 @@ fn conflicting_alias_data_is_not_accepted_as_an_answer() {
 
     assert!(cname_target(&response, &qname).is_none());
     assert!(!is_relevant_positive(&response, &qname, RecordType::A));
-    assert!(!response_usable_for_iteration(&response, &query, &zone));
+    assert!(!response_usable_for_iteration(
+        &response,
+        &query.questions[0],
+        &zone
+    ));
 
     response.answers.clear();
     let owner = Name::from_str("example").unwrap();

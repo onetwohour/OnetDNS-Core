@@ -7,18 +7,17 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::udp::DRAIN_LIMIT;
 
-use super::{roles, worker, worker_batch_size, Fallbacks, Shared};
+#[cfg(unix)]
+use super::lane;
+use super::{batch_size, fallbacks, readers, Fallbacks, Reader, Shared};
 use crate::{sys, Handler};
 
 #[derive(Debug, Clone)]
 pub struct UdpConfig {
-    /// Zero derives the count from the cores.
+    /// Zero derives it from the cores.
     pub workers: usize,
 
     pub pin_cores: bool,
-
-    /// Only meaningful on Unix.
-    pub reactor: bool,
 }
 
 impl Default for UdpConfig {
@@ -26,7 +25,6 @@ impl Default for UdpConfig {
         Self {
             workers: 0,
             pin_cores: true,
-            reactor: false,
         }
     }
 }
@@ -41,38 +39,47 @@ pub struct UdpServer {
 }
 
 impl UdpServer {
-    /// Every socket gets a worker: a reuseport group sends datagrams to unread ones too.
     pub fn serve<H: Handler>(
         sockets: Vec<UdpSocket>,
         handler: &Arc<H>,
         cfg: &UdpConfig,
     ) -> io::Result<Self> {
-        let workers = sys::worker_count(cfg.workers).max(sockets.len());
-        let handles = sys::fan_out_udp(&sockets, workers)?;
-        let addr = handles[0].local_addr()?;
-        let shared = Arc::default();
-        let (roles, queues) = roles(handles, sockets.len(), cfg.reactor, handler, &shared)?;
+        let readers = readers(sockets.len(), cfg.workers);
+        let handles = sys::fan_out_udp(&sockets, readers)?;
+        let share = readers.div_ceil(sockets.len());
+        let batch_size = batch_size(readers);
         let mut server = Self {
-            addr,
+            addr: handles[0].local_addr()?,
             shutdown: Arc::default(),
-            threads: Vec::with_capacity(workers),
-            queues,
-            shared,
+            threads: Vec::with_capacity(readers),
+            queues: Vec::with_capacity(readers),
+            shared: Arc::default(),
             sockets,
         };
-        let batch_size = worker_batch_size(workers);
-        for (i, role) in roles.into_iter().enumerate() {
+        for (i, sock) in handles.into_iter().enumerate() {
+            #[cfg(unix)]
+            let post = lane::Post::new(&sock)?;
+            let queue = fallbacks(sock, share, handler.clone(), server.shared.clone())?;
+            server.queues.push(queue.clone());
             let handler = handler.clone();
             let shutdown = server.shutdown.clone();
-            let queue = server.queues[i % server.queues.len()].clone();
             let pin = cfg.pin_cores;
             let builder = std::thread::Builder::new().name(format!("onetdns-udp-{i}"));
-            // On an error the drop of `server` joins the workers started before.
+            // On an error the drop of `server` joins the readers started before.
             server.threads.push(builder.spawn(move || {
                 if pin {
                     sys::pin_to_core(i);
                 }
-                worker(handler, shutdown, batch_size, role, queue);
+                let reader = Reader {
+                    handler: &*handler,
+                    shutdown: &shutdown,
+                    fallbacks: &queue,
+                    batch_size,
+                };
+                #[cfg(unix)]
+                lane::serve(&reader, post);
+                #[cfg(not(unix))]
+                while reader.read() {}
             })?);
         }
         Ok(server)
@@ -99,9 +106,6 @@ impl UdpServer {
             .get_or_init(|| Instant::now() + DRAIN_LIMIT);
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return;
-        }
-        for queue in &self.queues {
-            queue.wake();
         }
         // `stop_reading` wakes them again until none is left, and reports a failure.
         let _ = self.shared.receivers.wake(self.addr);

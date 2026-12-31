@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType};
 
-use super::{answer_message, outcome_to_option};
-use crate::native::{negative_soa, ResolveOutcome, Resolver};
+use super::answer_message;
+use crate::native::negative_soa;
 
 /// RFC 9460.
 const SVCB_KEY_ALPN: u16 = 1;
@@ -54,7 +54,6 @@ impl DdrEndpoint {
 }
 
 pub struct DdrLayer {
-    inner: Arc<dyn Resolver>,
     owner: Name,
     /// An empty NOERROR needs an SOA (RFC 2308), which resolver.arpa owns.
     apex: Name,
@@ -64,7 +63,6 @@ pub struct DdrLayer {
 
 impl DdrLayer {
     pub fn new(
-        inner: Arc<dyn Resolver>,
         name: &str,
         endpoints: &[DdrEndpoint],
         local_ttl: Arc<AtomicU32>,
@@ -92,52 +90,44 @@ impl DdrLayer {
         let apex = Name::from_str("resolver.arpa")
             .map_err(|error| format!("Could not build the resolver.arpa name: {error}"))?;
         Ok(Some(DdrLayer {
-            inner,
             owner,
             apex,
             records,
             local_ttl,
         }))
     }
-}
-
-impl Resolver for DdrLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
 
     /// resolver.arpa is special-use and must not leak upstream.
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if let Some(q) = req.questions.first() {
-            if q.qclass == DnsClass::IN && q.name.eq_ignore_case(&self.owner) {
-                let ttl = self.local_ttl.load(Ordering::Acquire);
-                let answers = if q.qtype == RecordType::SVCB {
-                    self.records
-                        .iter()
-                        .map(|record| {
-                            let mut record = record.clone();
-                            record.name = q.name.clone();
-                            record.ttl = ttl;
-                            record
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
-                response.header.authoritative = true;
-                if response.answers.is_empty() {
-                    response.authorities.push(negative_soa(
-                        self.apex.clone(),
-                        self.apex.clone(),
-                        self.apex.clone(),
-                        ttl,
-                    ));
-                }
-                return ResolveOutcome::Response(response);
-            }
+    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+        let q = req.questions.first()?;
+        if q.qclass != DnsClass::IN || !q.name.eq_ignore_case(&self.owner) {
+            return None;
         }
-        self.inner.resolve_outcome(req)
+        let ttl = self.local_ttl.load(Ordering::Acquire);
+        let answers = if q.qtype == RecordType::SVCB {
+            self.records
+                .iter()
+                .map(|record| {
+                    let mut record = record.clone();
+                    record.name = q.name.clone();
+                    record.ttl = ttl;
+                    record
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
+        response.header.authoritative = true;
+        if response.answers.is_empty() {
+            response.authorities.push(negative_soa(
+                self.apex.clone(),
+                self.apex.clone(),
+                self.apex.clone(),
+                ttl,
+            ));
+        }
+        Some(response)
     }
 }
 

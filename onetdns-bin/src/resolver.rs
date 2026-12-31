@@ -1,4 +1,5 @@
 mod anchors;
+pub(crate) mod chain;
 mod dnssecfwd;
 pub(crate) mod host;
 pub(crate) mod layers;
@@ -20,6 +21,7 @@ use crate::threads::{track_service_thread, JobGroup};
 use crate::{cache, cache::redis, native, tls_material};
 pub(crate) use anchors::read_anchor_file;
 use anchors::{forward_trust_anchors, spawn_ta_signaling, starting_anchors, Rfc5011};
+use chain::{Backend, Cached, Chain, Recursive, Source, Stored};
 use onetdns_edge::dhcp;
 use recursion::{detect_dns53_interception, new_recursor, recursor_roots};
 
@@ -781,9 +783,8 @@ impl JobSignals {
     }
 }
 
-pub(crate) struct PreparedBase {
-    resolver: Arc<dyn native::Resolver>,
-    recursion: Option<Arc<native::Recursion>>,
+struct PreparedBase<B> {
+    base: B,
     jobs: PendingJobs,
     anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
 }
@@ -799,7 +800,7 @@ pub(crate) struct RecursiveBase {
 
 impl RecursiveBase {
     /// The running resolver's tasks go on until the result is installed.
-    fn build(&self, plan: &RecursivePlan) -> BoxResult<PreparedBase> {
+    fn build(&self, plan: &RecursivePlan) -> BoxResult<PreparedBase<Recursive>> {
         let Self {
             block_ttl,
             filter,
@@ -825,27 +826,23 @@ impl RecursiveBase {
             block_ttl: block_ttl.clone(),
             local_ttl: local_ttl.clone(),
         });
-        let mut base: Arc<dyn native::Resolver> =
-            Arc::new(native::NativeBackend::Recurse(recursion.clone()));
+        let mut base = Recursive::from(recursion);
         if plan.harden_below_nxdomain {
-            base = Arc::new(layers::BelowNxdomainLayer::new(
-                base,
+            base.below_nx = Some(layers::BelowNxdomainLayer::new(
                 plan.cache_size,
                 plan.neg_min_ttl,
                 plan.neg_max_ttl,
             ));
         }
         if plan.aggressive_nsec {
-            base = Arc::new(layers::AggressiveNsecLayer::new(
-                base,
+            base.nsec = Some(layers::AggressiveNsecLayer::new(
                 plan.cache_size,
                 plan.neg_min_ttl,
                 plan.neg_max_ttl,
             ));
         }
         Ok(PreparedBase {
-            resolver: base,
-            recursion: Some(recursion),
+            base,
             jobs,
             anchors,
         })
@@ -892,16 +889,18 @@ pub(crate) struct ResolverBase {
 }
 
 impl ResolverBase {
-    fn forward(&self) -> Arc<dyn native::Resolver> {
-        Arc::new(self.forward_slot.clone())
-    }
-
-    fn build(&self, plan: &ChainPlan) -> BoxResult<PreparedBase> {
+    fn build(&self, plan: &ChainPlan) -> BoxResult<PreparedBase<Backend>> {
         Ok(match &plan.base {
-            BasePlan::Recurse(recurse) => self.recurse.build(recurse)?,
+            BasePlan::Recurse(recurse) => {
+                let recurse = self.recurse.build(recurse)?;
+                PreparedBase {
+                    base: Backend::Recurse(recurse.base),
+                    jobs: recurse.jobs,
+                    anchors: recurse.anchors,
+                }
+            }
             BasePlan::Forward => PreparedBase {
-                resolver: self.forward(),
-                recursion: None,
+                base: Backend::Forward(self.forward_slot.clone()),
                 jobs: PendingJobs(None),
                 anchors: None,
             },
@@ -911,23 +910,18 @@ impl ResolverBase {
                 split_recurse,
                 split_forward,
             } => {
-                let default = match default {
-                    SplitTarget::Forward => layers::Route::Forward,
-                    SplitTarget::Recurse => layers::Route::Recurse,
-                };
                 let recurse = self.recurse.build(recurse)?;
                 PreparedBase {
-                    resolver: Arc::new(
-                        layers::SplitResolver::new(
-                            self.forward(),
-                            recurse.resolver,
-                            default,
+                    base: Backend::Split {
+                        routes: layers::SplitRoutes::new(
+                            (*default).into(),
                             split_recurse,
                             split_forward,
                         )
                         .map_err(|error| crate::anyhow!(error))?,
-                    ),
-                    recursion: recurse.recursion,
+                        forward: self.forward_slot.clone(),
+                        recurse: recurse.base,
+                    },
                     jobs: recurse.jobs,
                     anchors: recurse.anchors,
                 }
@@ -945,18 +939,14 @@ pub(crate) struct DefaultChain {
 }
 
 pub(crate) struct PreparedChain {
-    resolver: Arc<dyn native::Resolver>,
-    cache: cache::CacheHandle,
-    recursion: Option<Arc<native::Recursion>>,
+    chain: Chain,
     anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     shared_cache: Option<Arc<redis::RedisClient>>,
     jobs: PendingJobs,
 }
 
 pub(crate) struct InstalledChain {
-    pub(crate) resolver: Arc<dyn native::Resolver>,
-    pub(crate) cache: cache::CacheHandle,
-    pub(crate) recursion: Option<Arc<native::Recursion>>,
+    pub(crate) chain: Chain,
     pub(crate) anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     /// A client per route would multiply the cap on shared cache connections.
     pub(crate) shared_cache: Option<Arc<redis::RedisClient>>,
@@ -965,8 +955,7 @@ pub(crate) struct InstalledChain {
 impl DefaultChain {
     pub(crate) fn prepare(&self, plan: &ChainPlan) -> Result<PreparedChain, String> {
         let PreparedBase {
-            resolver,
-            recursion,
+            base,
             jobs,
             anchors,
         } = self.base.build(plan).map_err(|error| error.to_string())?;
@@ -974,18 +963,12 @@ impl DefaultChain {
             Some(cachedb) => Some(Arc::new(cachedb.start_client()?)),
             None => None,
         };
-        let (resolver, cache) = self.layers.wrap_common_layers(
-            plan,
-            resolver,
-            true,
-            plan.is_split(),
-            ChainBase::Planned(anchors.clone()),
-            shared_cache.as_ref(),
-        )?;
+        let kind = ChainBase::Planned(anchors.clone());
+        let chain = self
+            .layers
+            .assemble(plan, base, &kind, shared_cache.as_ref())?;
         Ok(PreparedChain {
-            resolver,
-            cache,
-            recursion,
+            chain,
             anchors,
             shared_cache,
             jobs,
@@ -994,19 +977,17 @@ impl DefaultChain {
 
     pub(crate) fn install(&self, prepared: PreparedChain) -> InstalledChain {
         let PreparedChain {
-            resolver,
-            cache,
-            recursion,
+            chain,
             anchors,
             shared_cache,
             jobs,
         } = prepared;
-        self.cache_slot.set(cache.clone());
+        if let Some(cache) = chain.cache() {
+            self.cache_slot.set(cache.clone());
+        }
         jobs.adopt(&self.recursor_jobs);
         InstalledChain {
-            resolver,
-            cache,
-            recursion,
+            chain,
             anchors,
             shared_cache,
         }
@@ -1020,269 +1001,263 @@ pub(crate) struct ChainLayers {
     pub(crate) health_checks: Arc<layers::HealthChecks>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,
-    pub(crate) recorder: Option<onetdns_control::Recorder>,
     pub(crate) shutdown: Arc<Signal>,
     pub(crate) zone_store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 
 impl ChainLayers {
-    pub(crate) fn wrap_common_layers(
+    pub(crate) fn assemble(
         &self,
         plan: &ChainPlan,
-        base: Arc<dyn native::Resolver>,
-        report: bool,
-        split_local_addresses: bool,
-        kind: ChainBase,
-        shared_cache: Option<&Arc<redis::RedisClient>>,
-    ) -> Result<(Arc<dyn native::Resolver>, cache::CacheHandle), String> {
-        // layer-order:begin
-        let chain = self.wrap_below_cache(plan, base, report, &kind, shared_cache)?;
-        let (chain, response_cache) = self.wrap_cache(plan, chain);
-        let chain =
-            self.wrap_above_cache(plan, chain, report, split_local_addresses, &response_cache)?;
-        // layer-order:end
-        Ok((chain, response_cache))
-    }
-
-    fn wrap_below_cache(
-        &self,
-        plan: &ChainPlan,
-        mut base: Arc<dyn native::Resolver>,
-        report: bool,
+        backend: Backend,
         kind: &ChainBase,
         shared_cache: Option<&Arc<redis::RedisClient>>,
-    ) -> Result<Arc<dyn native::Resolver>, String> {
+    ) -> Result<Chain, String> {
+        let planned = matches!(kind, ChainBase::Planned(_));
+        let cache = response_cache(plan);
+        let answers = cache.handle().clone();
+        let cached = Arc::new(Cached {
+            cache: Some(cache),
+            source: self.source(plan, backend, kind, shared_cache)?,
+        });
+        let stored = Arc::new(Stored {
+            stale: self.stale_answers(plan, &cached, &answers),
+            cached,
+        });
+        let ipset = plan.ipset.as_ref().map(|ipset| {
+            let (v4, v6) = (ipset.name_v4.clone(), ipset.name_v6.clone());
+            layers::IpsetLayer::new(v4, v6, &ipset.domains)
+        });
+        Ok(Chain {
+            dynamic: self.dynamic_records(plan, planned)?,
+            ddr: self.designated_resolvers(plan, planned)?,
+            acme: plan.acme_challenge.then_some(layers::AcmeChallengeLayer),
+            authority: plan
+                .authority
+                .then(|| layers::AuthorityLayer::new(self.zone_store.clone())),
+            ipset: ipset.transpose()?,
+            dhcp: self.lease_names(plan),
+            stubs: stub_zones(plan)?,
+            name_rate: (plan.name_ratelimit_per_sec > 0).then(|| {
+                layers::NameRateLimitLayer::new(
+                    plan.name_ratelimit_per_sec,
+                    plan.name_ratelimit_labels,
+                )
+            }),
+            local_address: if planned && plan.is_split() {
+                self.local_addresses(plan, &answers)?
+            } else {
+                None
+            },
+            prefetch: self.prefetch(plan, &stored, &answers),
+            stored,
+        })
+    }
+
+    fn source(
+        &self,
+        plan: &ChainPlan,
+        backend: Backend,
+        kind: &ChainBase,
+        shared_cache: Option<&Arc<redis::RedisClient>>,
+    ) -> Result<Source, String> {
         let mut anchors: Vec<_> = match kind {
             ChainBase::Planned(recursor) => recursor.iter().cloned().collect(),
             ChainBase::Route { .. } => Vec::new(),
         };
-        base = Arc::new(layers::LocalOnlyLayer::new(
-            base,
-            self.local_only_names.clone(),
-            self.block_ttl.clone(),
-        ));
-
-        if let Some(fallback) = &plan.fallback {
-            let upstreams = fallback.upstreams("fallback_upstreams")?;
-            if upstreams.is_empty() {
-                return Err("None of the fallback upstream DNS servers could be resolved".into());
+        let fallback = match &plan.fallback {
+            Some(fallback) => {
+                let upstreams = fallback.upstreams("fallback_upstreams")?;
+                if upstreams.is_empty() {
+                    return Err(
+                        "None of the fallback upstream DNS servers could be resolved".into(),
+                    );
+                }
+                let fallback = fallback.forwarder(upstreams);
+                Some(layers::FallbackLayer::new(fallback))
             }
-            let fallback: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::forward(
-                fallback.forwarder(upstreams),
-            ));
-            base = Arc::new(layers::FallbackLayer::new(base, fallback));
-        }
-
+            None => None,
+        };
         // Above the fallback upstreams, so whichever answered is validated.
-        if let Some(validation) = plan.validation.as_ref().filter(|_| kind.forwards(plan)) {
-            let (validation_anchors, policy) = forward_validation(validation, kind)?;
-            if !anchors
-                .iter()
-                .any(|known| Arc::ptr_eq(known, &validation_anchors))
-            {
-                anchors.push(validation_anchors.clone());
+        let validation = match plan.validation.as_ref().filter(|_| kind.forwards(plan)) {
+            Some(validation) => {
+                let (own, policy) = forward_validation(validation, kind)?;
+                if !anchors.iter().any(|known| Arc::ptr_eq(known, &own)) {
+                    anchors.push(own.clone());
+                }
+                Some(dnssecfwd::ForwardValidateLayer::new(own, policy))
             }
-            base = Arc::new(dnssecfwd::ForwardValidateLayer::new(
-                base,
-                validation_anchors,
-                policy,
-            ));
-        }
-
-        if let Some(cachedb) = &plan.cachedb {
-            let redis = shared_cache
-                .cloned()
-                .ok_or("The shared cache client was not prepared for this chain")?;
-            if report {
-                let addr = redis.server();
-                onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
-            }
-            base = Arc::new(layers::CacheDbLayer::new(
-                base,
-                redis,
-                layers::CacheDbScope {
+            None => None,
+        };
+        let shared = match &plan.cachedb {
+            Some(cachedb) => {
+                let redis = shared_cache
+                    .cloned()
+                    .ok_or("The shared cache client was not prepared for this chain")?;
+                if matches!(kind, ChainBase::Planned(_)) {
+                    let addr = redis.server();
+                    onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
+                }
+                let scope = layers::CacheDbScope {
                     secret: cachedb.secret.clone(),
                     context: shared_cache_context(plan, cachedb, kind),
                     anchors,
-                },
-                cachedb.expire_secs,
-                plan.min_ttl,
-                plan.max_ttl,
-            ));
-        }
-
-        match plan.ecs_mode {
-            EcsMode::Send => {
-                if let Some(ip) = plan.ecs_custom_ip {
-                    base = Arc::new(layers::EcsLayer::new(base, ip));
-                }
+                };
+                let (expire, min_ttl, max_ttl) = (cachedb.expire_secs, plan.min_ttl, plan.max_ttl);
+                Some(layers::CacheDbLayer::new(
+                    redis, scope, expire, min_ttl, max_ttl,
+                ))
             }
-            EcsMode::Strip => base = Arc::new(layers::EcsLayer::strip(base)),
-            EcsMode::Off => {}
-        }
-        Ok(base)
+            None => None,
+        };
+        Ok(Source {
+            ecs: match plan.ecs_mode {
+                EcsMode::Send => plan.ecs_custom_ip.map(layers::EcsLayer::new),
+                EcsMode::Strip => Some(layers::EcsLayer::strip()),
+                EcsMode::Off => None,
+            },
+            shared,
+            validation,
+            fallback,
+            local_only: Some(layers::LocalOnlyLayer::new(
+                self.local_only_names.clone(),
+                self.block_ttl.clone(),
+            )),
+            backend,
+        })
     }
 
-    fn wrap_cache(
+    fn stale_answers(
         &self,
         plan: &ChainPlan,
-        mut chain: Arc<dyn native::Resolver>,
-    ) -> (Arc<dyn native::Resolver>, cache::CacheHandle) {
-        let response_cache;
-        {
-            let positive_cache_enabled = plan.cache_enabled && plan.cache_size > 0;
-            let shards = if positive_cache_enabled && plan.sharded_cache {
-                plan.cache_shards
-            } else {
-                1
-            };
-            let cl = cache::CacheLayer::new(
-                chain,
-                plan.cache_size.max(1),
-                shards,
-                plan.min_ttl,
-                plan.max_ttl,
-                plan.neg_min_ttl,
-                plan.neg_max_ttl,
-            )
-            .with_positive_cache(positive_cache_enabled)
-            .with_recorder(self.recorder.clone());
-            response_cache = cl.handle();
-            chain = Arc::new(cl);
+        cached: &Arc<Cached>,
+        answers: &cache::CacheHandle,
+    ) -> Option<layers::ServeStaleLayer> {
+        if plan.serve_stale_secs == 0 {
+            return None;
         }
+        let below = cached.clone();
+        let layer = layers::ServeStaleLayer::new(
+            move |req| below.resolve_here(req),
+            answers.clone(),
+            Duration::from_secs(plan.serve_stale_secs),
+            plan.cache_size,
+            plan.min_ttl,
+            plan.max_ttl,
+            plan.serve_expired_reply_ttl,
+            plan.serve_expired_ttl_reset,
+            (plan.serve_expired_client_timeout_ms > 0)
+                .then(|| Duration::from_millis(plan.serve_expired_client_timeout_ms)),
+            plan.serve_stale_refresh,
+        );
+        Some(layer.with_shutdown(self.shutdown.clone()))
+    }
 
-        if plan.serve_stale_secs > 0 {
-            chain = Arc::new(
-                layers::ServeStaleLayer::new(
-                    chain,
-                    response_cache.clone(),
-                    Duration::from_secs(plan.serve_stale_secs),
-                    plan.cache_size,
-                    plan.min_ttl,
-                    plan.max_ttl,
-                    plan.serve_expired_reply_ttl,
-                    plan.serve_expired_ttl_reset,
-                    (plan.serve_expired_client_timeout_ms > 0)
-                        .then(|| Duration::from_millis(plan.serve_expired_client_timeout_ms)),
-                    plan.serve_stale_refresh,
-                )
-                .with_shutdown(self.shutdown.clone()),
-            );
-        }
-
-        if plan.prefetch {
-            chain = Arc::new(layers::PrefetchLayer::with_policy(
-                chain,
-                response_cache.clone(),
+    fn prefetch(
+        &self,
+        plan: &ChainPlan,
+        stored: &Arc<Stored>,
+        answers: &cache::CacheHandle,
+    ) -> Option<layers::PrefetchLayer> {
+        plan.prefetch.then(|| {
+            let below = stored.clone();
+            layers::PrefetchLayer::with_policy(
+                move |req| below.refresh_here(req),
+                answers.clone(),
                 Duration::from_secs(plan.prefetch_interval_secs),
                 plan.cache_size,
                 plan.prefetch_min_hits,
                 plan.prefetch_ttl_pct,
                 self.shutdown.clone(),
-            ));
-        }
-        (chain, response_cache)
+            )
+        })
     }
 
-    fn wrap_above_cache(
+    fn local_addresses(
         &self,
         plan: &ChainPlan,
-        mut chain: Arc<dyn native::Resolver>,
-        report: bool,
-        split_local_addresses: bool,
-        response_cache: &cache::CacheHandle,
-    ) -> Result<Arc<dyn native::Resolver>, String> {
-        if split_local_addresses && (!plan.local_a.is_empty() || !plan.local_aaaa.is_empty()) {
-            let addresses = layers::LocalAddressTable::new(
-                &plan.local_a,
-                &plan.local_aaaa,
-                self.local_ttl.clone(),
-            )?;
-            chain = Arc::new(layers::LocalAddressLayer::new(
-                chain,
-                Arc::new(addresses),
-                Some(response_cache.clone()),
-            ));
+        answers: &cache::CacheHandle,
+    ) -> Result<Option<layers::LocalAddressLayer>, String> {
+        if plan.local_a.is_empty() && plan.local_aaaa.is_empty() {
+            return Ok(None);
         }
-
-        if plan.name_ratelimit_per_sec > 0 {
-            chain = Arc::new(layers::NameRateLimitLayer::new(
-                chain,
-                plan.name_ratelimit_per_sec,
-                plan.name_ratelimit_labels,
-            ));
-        }
-
-        if !plan.stub_zones.is_empty() {
-            chain = Arc::new(layers::StubLayer::new(chain, stub_resolvers(plan)?)?);
-        }
-
-        if let Some(pool) = self.dhcp_slot.lock_recover().as_ref() {
-            if !plan.dhcp_local_domain.is_empty() {
-                chain = Arc::new(layers::DhcpDnsLayer::new(
-                    chain,
-                    pool.lock_recover().names(),
-                    &plan.dhcp_local_domain,
-                    self.local_ttl.clone(),
-                ));
-            }
-        }
-
-        if let Some(ipset) = &plan.ipset {
-            chain = Arc::new(layers::IpsetLayer::new(
-                chain,
-                ipset.name_v4.clone(),
-                ipset.name_v6.clone(),
-                &ipset.domains,
-            )?);
-        }
-
-        if plan.authority {
-            chain = Arc::new(layers::AuthorityLayer::new(chain, self.zone_store.clone()));
-        }
-
-        if plan.acme_challenge {
-            chain = Arc::new(layers::AcmeChallengeLayer::new(chain));
-        }
-
-        if let Some(ddr) = &plan.ddr {
-            if let Some(layer) = layers::DdrLayer::new(
-                chain.clone(),
-                &ddr.name,
-                &ddr.endpoints,
-                self.local_ttl.clone(),
-            )? {
-                if report {
-                    onetdns_core::info!(
-                        event = "ddr.enabled",
-                        name = %ddr.name,
-                        endpoints = ddr.endpoints.len(),
-                        "Advertising encrypted DNS upgrade (DDR)"
-                    );
-                }
-                chain = Arc::new(layer);
-            }
-        }
-
-        if !plan.dynamic_records.is_empty() {
-            let dl = layers::DynamicRecordLayer::new(
-                chain.clone(),
-                &plan.dynamic_records,
-                &self.health_checks,
-            )?;
-            if !dl.is_empty() {
-                if report {
-                    onetdns_core::info!(
-                        event = "dynamic_records.enabled",
-                        count = plan.dynamic_records.len(),
-                        "Dynamic DNS records are enabled"
-                    );
-                }
-                chain = Arc::new(dl);
-            }
-        }
-        Ok(chain)
+        let ttl = self.local_ttl.clone();
+        let addresses = layers::LocalAddressTable::new(&plan.local_a, &plan.local_aaaa, ttl)?;
+        Ok(Some(layers::LocalAddressLayer::new(
+            Arc::new(addresses),
+            Some(answers.clone()),
+        )))
     }
+
+    fn lease_names(&self, plan: &ChainPlan) -> Option<layers::DhcpDnsLayer> {
+        let pool = self.dhcp_slot.lock_recover().clone()?;
+        if plan.dhcp_local_domain.is_empty() {
+            return None;
+        }
+        let names = pool.lock_recover().names();
+        Some(layers::DhcpDnsLayer::new(
+            names,
+            &plan.dhcp_local_domain,
+            self.local_ttl.clone(),
+        ))
+    }
+
+    fn designated_resolvers(
+        &self,
+        plan: &ChainPlan,
+        report: bool,
+    ) -> Result<Option<layers::DdrLayer>, String> {
+        let Some(ddr) = &plan.ddr else {
+            return Ok(None);
+        };
+        let layer = layers::DdrLayer::new(&ddr.name, &ddr.endpoints, self.local_ttl.clone())?;
+        if report && layer.is_some() {
+            onetdns_core::info!(
+                event = "ddr.enabled",
+                name = %ddr.name,
+                endpoints = ddr.endpoints.len(),
+                "Advertising encrypted DNS upgrade (DDR)"
+            );
+        }
+        Ok(layer)
+    }
+
+    fn dynamic_records(
+        &self,
+        plan: &ChainPlan,
+        report: bool,
+    ) -> Result<Option<layers::DynamicRecordLayer>, String> {
+        let layer = layers::DynamicRecordLayer::new(&plan.dynamic_records, &self.health_checks)?;
+        if layer.is_empty() {
+            return Ok(None);
+        }
+        if report {
+            onetdns_core::info!(
+                event = "dynamic_records.enabled",
+                count = plan.dynamic_records.len(),
+                "Dynamic DNS records are enabled"
+            );
+        }
+        Ok(Some(layer))
+    }
+}
+
+fn response_cache(plan: &ChainPlan) -> cache::CacheLayer {
+    let positive = plan.cache_enabled && plan.cache_size > 0;
+    let shards = if positive && plan.sharded_cache {
+        plan.cache_shards
+    } else {
+        1
+    };
+    cache::CacheLayer::new(
+        plan.cache_size.max(1),
+        shards,
+        plan.min_ttl,
+        plan.max_ttl,
+        plan.neg_min_ttl,
+        plan.neg_max_ttl,
+    )
+    .with_positive_cache(positive)
 }
 
 /// Shares recursion's anchors, so RFC 5011 updates apply at once.
@@ -1327,24 +1302,27 @@ fn forward_validation(
     ))
 }
 
-fn stub_resolvers(plan: &ChainPlan) -> Result<Vec<(String, Arc<dyn native::Resolver>)>, String> {
-    plan.stub_zones
-        .iter()
-        .map(|(suffix, zone)| {
-            let ups = zone.upstreams(&format!("stub zone '{suffix}'"))?;
-            if ups.is_empty() {
-                return Err(format!(
-                    "Stub zone '{suffix}' has no usable upstream DNS servers"
-                ));
-            }
-            let guarded: Arc<dyn native::Resolver> = Arc::new(cache::CacheLayer::failure_guard(
-                Arc::new(native::NativeBackend::forward(zone.forwarder(ups))),
-                plan.cache_size,
+fn stub_zones(plan: &ChainPlan) -> Result<Option<layers::StubLayer>, String> {
+    if plan.stub_zones.is_empty() {
+        return Ok(None);
+    }
+    let zones = plan.stub_zones.iter().map(|(suffix, zone)| {
+        let ups = zone.upstreams(&format!("stub zone '{suffix}'"))?;
+        if ups.is_empty() {
+            return Err(format!(
+                "Stub zone '{suffix}' has no usable upstream DNS servers"
             ));
-            Ok((suffix.clone(), guarded))
-        })
-        .collect()
+        }
+        let mut resolver = Cached::from(Backend::One(zone.forwarder(ups).into()));
+        resolver.cache = Some(cache::CacheLayer::failure_guard(plan.cache_size));
+        Ok((suffix.clone(), resolver))
+    });
+    layers::StubLayer::new(zones.collect::<Result<_, String>>()?).map(Some)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/resolver/testing.rs"]
+pub(crate) mod testing;
 
 #[cfg(test)]
 #[path = "../tests/unit/resolver.rs"]

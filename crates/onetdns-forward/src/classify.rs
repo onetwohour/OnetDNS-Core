@@ -14,10 +14,10 @@ pub(crate) enum RespClass {
     Incomplete,
 }
 
-pub(crate) fn response_class(request: &Message, resp: &Message) -> RespClass {
+pub(crate) fn response_class(resp: &Message) -> RespClass {
     let rcode = resp.header.rcode;
     if rcode == ResponseCode::NXDomain.0 {
-        return if !answers_question(request, &resp.answers) && has_negative_soa(request, resp) {
+        return if !answers_question(resp, &resp.answers) && has_negative_soa(resp) {
             RespClass::Final
         } else {
             RespClass::Incomplete
@@ -29,7 +29,7 @@ pub(crate) fn response_class(request: &Message, resp: &Message) -> RespClass {
     if rcode != ResponseCode::NoError.0 {
         return RespClass::Retryable;
     }
-    if answers_question(request, &resp.answers) || has_negative_soa(request, resp) {
+    if answers_question(resp, &resp.answers) || has_negative_soa(resp) {
         RespClass::Final
     } else {
         RespClass::Incomplete
@@ -41,12 +41,11 @@ pub(crate) fn observe_non_final(
     upstream: &Upstream,
     stat: &UpstreamStat,
     class: RespClass,
-    request: &Message,
     response: &Message,
 ) {
     let count = stat.note_non_final(class);
     if count.is_power_of_two() {
-        let (qname, qtype) = request
+        let (qname, qtype) = response
             .questions
             .first()
             .map(|question| {
@@ -79,11 +78,11 @@ impl RespClass {
 }
 
 /// An SOA from elsewhere proves nothing, or anyone could deny any name.
-fn has_negative_soa(request: &Message, resp: &Message) -> bool {
-    let Some(question) = request.questions.first() else {
+fn has_negative_soa(resp: &Message) -> bool {
+    let Some(question) = resp.questions.first() else {
         return false;
     };
-    let Some(terminal) = chain_end(request, &resp.answers) else {
+    let Some(terminal) = chain_end(resp, &resp.answers) else {
         return false;
     };
     resp.authorities.iter().any(|record| {

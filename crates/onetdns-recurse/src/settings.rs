@@ -156,13 +156,13 @@ impl Recursor {
         self
     }
 
-    pub(crate) fn apply_outgoing_case(&self, query: &mut Message) {
-        for question in &mut query.questions {
-            if self.caps_for_id {
-                question.name = randomize_name_case(&question.name);
-            } else if self.lowercase_outgoing {
-                question.name = question.name.to_ascii_lower_name().into_owned();
-            }
+    pub(crate) fn outgoing_case(&self, name: &Name) -> Name {
+        if self.caps_for_id {
+            randomize_name_case(name)
+        } else if self.lowercase_outgoing {
+            name.to_ascii_lower_name().into_owned()
+        } else {
+            name.clone()
         }
     }
 

@@ -4,8 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use onetdns_proto::{Message, Name, RData, Record, RecordType, Soa};
 
 use super::answer::reply;
+use super::handle::CacheHandle;
 use super::key::{FlightKey, NormalizedRequestKey};
-use super::store::NativeCache;
+use super::store::{CacheEpoch, NativeCache};
+use crate::native::ResolveOutcome;
 
 thread_local! {
     pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -58,10 +60,25 @@ pub(super) fn soa(name: &str, ttl: u32, minimum: u32) -> Record {
     )
 }
 
+impl CacheHandle {
+    pub(crate) fn keep(&self, epoch: CacheEpoch, request: &Message, outcome: &mut ResolveOutcome) {
+        let key = FlightKey::from_request(request).unwrap();
+        let key = self.hashed(key.as_slice());
+        self.store(epoch, key, request, outcome, false);
+        self.remember(epoch, key, outcome);
+    }
+
+    pub(crate) fn stored_outcome(&self, request: &Message) -> Option<ResolveOutcome> {
+        let key = NormalizedRequestKey::from_request(request)?;
+        self.answer(self.hashed(key.as_slice()), request)
+    }
+}
+
 impl NativeCache {
     pub(super) fn get(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;
-        crate::resolver::layers::outcome_to_option(self.answer(key.as_slice(), request)?)
+        self.answer(self.hashed(key.as_slice()), request)?
+            .into_response()
     }
 
     pub(super) fn put(
@@ -78,6 +95,7 @@ impl NativeCache {
         };
         let sections = [answers.to_vec(), authorities.to_vec(), additionals.to_vec()];
         let response = reply(request, rcode, authentic, sections);
-        self.store(self.epoch(), &key, request, &response, None, false);
+        let key = self.hashed(key.as_slice());
+        self.store(self.epoch(), key, request, &response, None, false);
     }
 }

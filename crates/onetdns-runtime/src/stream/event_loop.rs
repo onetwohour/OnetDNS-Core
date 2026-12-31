@@ -678,12 +678,6 @@ impl LaneSink for Sink<'_, '_> {
         };
         self.0.answer(asker.tag, wire, then);
     }
-
-    fn hold(&mut self, asker: Asker, packet: Box<[u8]>, received: Instant) {
-        self.0.touch(asker.tag, |connection, cx| {
-            connection.hold(asker, packet, received, cx)
-        });
-    }
 }
 
 #[cfg(test)]

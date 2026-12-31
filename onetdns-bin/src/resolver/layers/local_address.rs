@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-use super::{answer_message, configured_name_key, outcome_to_option};
-use crate::native::{negative_soa, ResolveFailure, ResolveOutcome, Resolver};
+use super::{answer_message, configured_name_key};
+use crate::native::negative_soa;
 
 pub struct LocalAddressTable {
     addresses: HashMap<Vec<u8>, LocalAddresses>,
@@ -75,50 +75,37 @@ impl LocalAddressTable {
 
 /// Marks its answers, or promotion would take another layer's for fixed ones.
 pub struct LocalAddressLayer {
-    inner: Arc<dyn Resolver>,
     addresses: Arc<LocalAddressTable>,
     wire_cache: Option<crate::cache::CacheHandle>,
 }
 
 impl LocalAddressLayer {
     pub fn new(
-        inner: Arc<dyn Resolver>,
         addresses: Arc<LocalAddressTable>,
         wire_cache: Option<crate::cache::CacheHandle>,
     ) -> Self {
         Self {
-            inner,
             addresses,
             wire_cache,
         }
     }
-}
 
-impl Resolver for LocalAddressLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        let Some(q) = req.questions.first() else {
-            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        };
-        if let Some((answers, ttl)) = self.addresses.local_answer(&q.name, q.qtype) {
-            if let Some(cache) = &self.wire_cache {
-                cache.ensure_local_wire_candidate(req);
-            }
-            let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
-            if response.answers.is_empty() {
-                response.authorities.push(negative_soa(
-                    q.name.clone(),
-                    Name::root(),
-                    Name::root(),
-                    ttl,
-                ));
-            }
-            return ResolveOutcome::Response(response);
+    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+        let q = req.questions.first()?;
+        let (answers, ttl) = self.addresses.local_answer(&q.name, q.qtype)?;
+        if let Some(cache) = &self.wire_cache {
+            cache.ensure_local_wire_candidate(req);
         }
-        self.inner.resolve_outcome(req)
+        let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
+        if response.answers.is_empty() {
+            response.authorities.push(negative_soa(
+                q.name.clone(),
+                Name::root(),
+                Name::root(),
+                ttl,
+            ));
+        }
+        Some(response)
     }
 }
 

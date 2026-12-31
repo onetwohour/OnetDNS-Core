@@ -26,10 +26,7 @@ impl Table {
             .iter()
             .map(|shard| {
                 let state = shard.state.lock_recover();
-                let charged = state.order.iter().map(|(slot, ())| {
-                    let slot = slot.slot();
-                    slot_bytes(slot.key.as_slice(), &slot.entry)
-                });
+                let charged = state.order.iter().map(|(slot, ())| slot.slot().bytes());
                 charged.collect()
             })
             .collect()
@@ -53,14 +50,13 @@ fn answer(index: usize) -> Arc<StructuredEntry> {
 }
 
 fn put(table: &Table, index: usize, entry: Arc<StructuredEntry>) {
-    let key = key(index);
-    let entry = Entry::Structured(entry);
-    let bytes = slot_bytes(key.as_slice(), &entry);
-    table.write(key.as_slice(), |shard| shard.put(key.clone(), entry, bytes));
+    table.write(table.hashed(key(index).as_slice()), |slot| {
+        slot.put(Entry::Structured(entry));
+    });
 }
 
 fn rcode(table: &Table, index: usize) -> Option<u16> {
-    match &*table.find(key(index).as_slice())? {
+    match &*table.find(table.hashed(key(index).as_slice()))? {
         Entry::Structured(entry) => Some(entry.rcode),
         _ => None,
     }
@@ -118,12 +114,47 @@ fn every_key_the_order_holds_stays_findable_through_evictions() {
         for index in 0..64 {
             let key = key(index);
             assert_eq!(
-                table.find(key.as_slice()).is_some(),
+                table.find(table.hashed(key.as_slice())).is_some(),
                 held.iter().any(|(held, _)| *held == key),
                 "{step}번째 쓰기 뒤 {index}번 키를 순서와 다르게 찾았습니다"
             );
         }
     }
+}
+
+#[test]
+fn keys_of_the_same_hash_keep_an_entry_each() {
+    let table = Table::new(16, 1, ENTRY_ALLOWANCE);
+    let keys = [key(1), key(2)];
+    let [one, two] = keys.each_ref().map(|held| {
+        let shared = table.hashed(keys[0].as_slice());
+        shared.map(|_| held.as_slice())
+    });
+    table.write(one, |slot| slot.put(Entry::Structured(answer(1))));
+    assert!(table.find(two).is_none(), "다른 키의 답을 찾았습니다");
+    table.write(two, |slot| slot.put(Entry::Structured(answer(2))));
+    for (key, rcode) in [(one, 1), (two, 2)] {
+        assert!(
+            matches!(&*table.find(key).unwrap(), Entry::Structured(entry) if entry.rcode == rcode)
+        );
+    }
+}
+
+#[test]
+fn keys_spread_over_the_shards() {
+    let table = Table::new(4_096, 16, ENTRY_ALLOWANCE);
+    for index in 0..256 {
+        put(&table, index, answer(index));
+    }
+    let used = table
+        .charged()
+        .iter()
+        .filter(|shard| !shard.is_empty())
+        .count();
+    assert!(
+        used > table.shard_count() / 2,
+        "샤드 {used}개에만 들어갔습니다"
+    );
 }
 
 #[test]
@@ -148,7 +179,7 @@ fn a_replaced_entry_is_freed_only_after_the_read_holding_it_ends() {
     put(&table, 1, first.clone());
     // Taken in the scope, so a failed check ends the read and the writer can finish.
     std::thread::scope(|scope| {
-        let reading = table.find(key(1).as_slice()).unwrap();
+        let reading = table.find(table.hashed(key(1).as_slice())).unwrap();
         let writer = scope.spawn(|| put(&table, 1, answer(2)));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !table.held().contains(&(key(1), Some(2))) {

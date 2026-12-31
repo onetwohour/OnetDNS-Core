@@ -505,7 +505,6 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn hot_settings_that_break_a_lane_close_that_lane() {
     let facts = LaneFacts {
         views_present: false,
@@ -585,58 +584,6 @@ fn hot_settings_that_break_a_lane_close_that_lane() {
             "{key}를 무중단으로 켜면 wire 빠른 경로가 닫혀야 합니다"
         );
     }
-
-    for (key, break_it) in [
-        (
-            "cachedb_redis_host",
-            (|c: &mut Config| c.cachedb_redis_host = Some("127.0.0.1".to_string()))
-                as fn(&mut Config),
-        ),
-        ("serve_stale_secs", |c: &mut Config| c.serve_stale_secs = 60),
-        ("aggressive_nsec", |c: &mut Config| c.aggressive_nsec = true),
-        ("harden_below_nxdomain", |c: &mut Config| {
-            c.harden_below_nxdomain = true
-        }),
-        ("stub_zones", |c: &mut Config| {
-            c.stub_zones.push(onetdns_config::StubZone {
-                suffix: "corp.test".to_string(),
-                servers: vec!["10.0.0.1".to_string()],
-            })
-        }),
-        ("backend", |c: &mut Config| c.backend = BackendKind::Split),
-        ("fallback_upstreams", |c: &mut Config| {
-            c.fallback_upstreams = vec!["9.9.9.9".to_string()]
-        }),
-        ("dnssec", |c: &mut Config| {
-            c.backend = BackendKind::Forward;
-            c.dnssec = true;
-        }),
-    ] {
-        assert!(
-            keys::is_hot(key),
-            "{key}가 무중단 목록에서 빠졌습니다. 테스트를 함께 고치십시오"
-        );
-        let mut cfg = base.clone();
-        cfg.backend = BackendKind::Recurse;
-        break_it(&mut cfg);
-        assert!(
-            !evaluate_lane_gates(&cfg, &facts).reactor,
-            "{key}를 무중단으로 켜면 리액터 레인이 닫혀야 합니다"
-        );
-    }
-
-    let kept = Config {
-        backend: BackendKind::Recurse,
-        rebind_protection: true,
-        bogus_nxdomain: vec!["192.0.2.1/32".parse().unwrap()],
-        recurse_deny_answers: vec!["192.0.2.1/32".parse().unwrap()],
-        recurse_opportunistic_encryption: true,
-        ..base
-    };
-    assert!(
-        evaluate_lane_gates(&kept, &facts).reactor,
-        "레인이 스스로 지키는 설정이 리액터 레인을 닫았습니다"
-    );
 }
 
 #[test]
@@ -767,55 +714,6 @@ fn cookie_secret_survives_reloads_that_keep_its_root() {
 }
 
 #[test]
-fn the_reactor_lane_closes_only_for_layers_the_backend_adds() {
-    let facts = LaneFacts {
-        views_present: false,
-        policy_present: false,
-    };
-    let forwarding = Config {
-        backend: BackendKind::Forward,
-        cache_enabled: true,
-        cache_size: 1000,
-        min_ttl: 0,
-        ..Config::default()
-    };
-    let open = |cfg: &Config| evaluate_lane_gates(cfg, &facts).reactor;
-    assert!(
-        open(&forwarding),
-        "forward 백엔드도 리액터 레인을 열어야 합니다"
-    );
-    for (key, recursion_only) in [
-        (
-            "harden_below_nxdomain",
-            (|c: &mut Config| c.harden_below_nxdomain = true) as fn(&mut Config),
-        ),
-        ("aggressive_nsec", |c: &mut Config| c.aggressive_nsec = true),
-    ] {
-        let mut cfg = forwarding.clone();
-        recursion_only(&mut cfg);
-        assert!(
-            open(&cfg),
-            "{key}는 재귀에만 계층을 더하므로 forward 레인을 닫지 않아야 합니다"
-        );
-    }
-    let validating = Config {
-        dnssec: true,
-        ..forwarding.clone()
-    };
-    assert!(
-        !open(&validating),
-        "forward 답을 검증하는 계층을 레인이 건너뛰면 안 됩니다"
-    );
-    assert!(
-        open(&Config {
-            backend: BackendKind::Recurse,
-            ..validating
-        }),
-        "재귀는 recursor 안에서 검증하므로 레인을 닫지 않아야 합니다"
-    );
-}
-
-#[test]
 fn ddr_keeps_general_lanes_open() {
     let mut cfg = Config {
         backend: BackendKind::Recurse,
@@ -833,7 +731,7 @@ fn ddr_keeps_general_lanes_open() {
             policy_present: false,
         },
     );
-    assert!(gates.wire && gates.reactor);
+    assert!(gates.wire);
 }
 
 #[test]

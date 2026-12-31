@@ -18,7 +18,7 @@ use crate::connect::{outgoing_bind, SourcedPool};
 use crate::deadline::deadline_after;
 use crate::reply::Reply;
 use crate::trust::{tls_cache_scope, Clearance, TlsCacheScope};
-use crate::{note_upstream_connect_failure, ForwardError, Lost};
+use crate::{note_upstream_connect_failure, validate_response, ForwardError, Lost};
 
 /// A flood cannot hold the caller; poll reports the socket again while more waits.
 const READS_PER_PUMP: usize = 64;
@@ -606,7 +606,9 @@ impl QuicConn {
         let Some(reply) = came else {
             return driven.err().map(|error| Err(error.into()));
         };
-        let answer = reply.read(request, Some(0), self.client.protocol().name());
+        let answer = reply.read(self.client.protocol().name(), |answer| {
+            validate_response(request, answer, Some(0)).is_ok()
+        });
         if matches!(answer, Ok(Err(ForwardError::BadResponse))) {
             self.reject();
         }

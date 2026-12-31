@@ -1,4 +1,6 @@
 use super::*;
+use crate::native::backend::Resolver;
+use crate::resolver::testing::over;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
@@ -10,6 +12,16 @@ use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use crate::cache::testing::{rec, soa};
 use crate::cache::FlightKey;
 use crate::native::MAX_LARGE_QUERY_BYTES;
+
+impl CacheLayer {
+    pub(crate) fn resolving(&self) -> usize {
+        self.flights.in_flight()
+    }
+
+    pub(crate) fn followed(&self) -> bool {
+        self.flights.is_followed(|_| true)
+    }
+}
 
 struct AlwaysFails {
     calls: Arc<AtomicUsize>,
@@ -131,7 +143,10 @@ impl Resolver for CnameNodataAnswer {
 
 #[test]
 fn cache_miss_response_is_capped_like_the_stored_copy() {
-    let layer = CacheLayer::new(Arc::new(LongTtlAnswer), 128, 1, 0, 120, 0, 60);
+    let layer = over(
+        Arc::new(LongTtlAnswer),
+        CacheLayer::new(128, 1, 0, 120, 0, 60),
+    );
     let request = Message::query(9, Name::from_str("long.example").unwrap(), RecordType::A);
 
     let miss = layer.resolve(&request).expect("첫 응답");
@@ -157,7 +172,10 @@ fn cache_miss_response_is_capped_like_the_stored_copy() {
 
 #[test]
 fn referral_uses_positive_ttl_cap_instead_of_negative_cap() {
-    let layer = CacheLayer::new(Arc::new(ReferralAnswer), 128, 1, 0, 120, 0, 5);
+    let layer = over(
+        Arc::new(ReferralAnswer),
+        CacheLayer::new(128, 1, 0, 120, 0, 5),
+    );
     let request = Message::query(
         10,
         Name::from_str("www.delegated.example").unwrap(),
@@ -173,7 +191,10 @@ fn referral_uses_positive_ttl_cap_instead_of_negative_cap() {
 
 #[test]
 fn cname_to_nodata_uses_negative_ttl_cap_for_proof() {
-    let layer = CacheLayer::new(Arc::new(CnameNodataAnswer), 128, 1, 0, 120, 0, 5);
+    let layer = over(
+        Arc::new(CnameNodataAnswer),
+        CacheLayer::new(128, 1, 0, 120, 0, 5),
+    );
     let request = Message::query(11, Name::from_str("alias.example").unwrap(), RecordType::A);
 
     let response = layer.resolve(&request).expect("CNAME 뒤 NODATA 응답");
@@ -185,7 +206,10 @@ fn cname_to_nodata_uses_negative_ttl_cap_for_proof() {
 
 #[test]
 fn answer_with_soa_uses_positive_ttl_cap() {
-    let layer = CacheLayer::new(Arc::new(AnswerWithSoa), 128, 1, 0, 120, 0, 5);
+    let layer = over(
+        Arc::new(AnswerWithSoa),
+        CacheLayer::new(128, 1, 0, 120, 0, 5),
+    );
     let request = Message::query(12, Name::from_str("www.example").unwrap(), RecordType::A);
 
     let response = layer.resolve(&request).expect("SOA가 붙은 응답");
@@ -196,20 +220,12 @@ fn answer_with_soa_uses_positive_ttl_cap() {
 #[test]
 fn concurrent_identical_client_queries_share_one_resolution() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let layer = Arc::new(
-        CacheLayer::new(
-            Arc::new(SlowAnswer {
-                calls: calls.clone(),
-            }),
-            128,
-            1,
-            0,
-            86400,
-            0,
-            60,
-        )
-        .with_positive_cache(false),
-    );
+    let layer = Arc::new(over(
+        Arc::new(SlowAnswer {
+            calls: calls.clone(),
+        }),
+        CacheLayer::new(128, 1, 0, 86400, 0, 60).with_positive_cache(false),
+    ));
     let start = Arc::new(Barrier::new(3));
     let mut handles = Vec::new();
 
@@ -266,16 +282,11 @@ impl Resolver for SlowRuled {
 #[test]
 fn followers_and_cache_hits_get_the_nameserver_rule_with_the_answer() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let layer = Arc::new(CacheLayer::new(
+    let layer = Arc::new(over(
         Arc::new(SlowRuled {
             calls: calls.clone(),
         }),
-        128,
-        1,
-        0,
-        86_400,
-        0,
-        60,
+        CacheLayer::new(128, 1, 0, 86_400, 0, 60),
     ));
     let query = |id| Message::query(id, Name::from_str("ruled.example").unwrap(), RecordType::A);
     let start = Arc::new(Barrier::new(3));
@@ -313,38 +324,14 @@ fn followers_and_cache_hits_get_the_nameserver_rule_with_the_answer() {
 }
 
 #[test]
-fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
-    let (recorder, stats) = onetdns_control::channel(
-        64,
-        64,
-        3600,
-        onetdns_control::RecorderOpts {
-            querylog: false,
-            anonymize: None,
-            ignored: vec![],
-            stats_retention_secs: 3600,
-        },
-        onetdns_control::PersistOpts::default(),
+fn a_cache_hit_answers_the_request_that_hit_it() {
+    let layer = over(
+        Arc::new(LongTtlAnswer),
+        CacheLayer::new(128, 1, 0, 120, 0, 60),
     );
-    let layer = CacheLayer::new(Arc::new(LongTtlAnswer), 128, 1, 0, 120, 0, 60)
-        .with_recorder(Some(recorder.clone()));
-    let ask = |request: &Message| {
-        let _timer = onetdns_control::RequestTimer::start();
-        let answer = layer.resolve(request);
-        recorder.record(
-            onetdns_core::Transport::Do53Udp,
-            onetdns_control::Action::Resolved,
-            Ipv4Addr::LOCALHOST.into(),
-            &request.questions[0].name,
-            Some(RecordType::A),
-            false,
-            true,
-        );
-        answer
-    };
     let mut first = Message::query(1, Name::from_str("shape.example").unwrap(), RecordType::A);
     first.header.checking_disabled = true;
-    ask(&first).expect("첫 응답");
+    layer.resolve(&first).expect("첫 응답");
     let mut second = Message::query(
         0x2222,
         Name::from_str("ShApE.example").unwrap(),
@@ -352,14 +339,8 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
     );
     second.header.checking_disabled = true;
 
-    let hit = ask(&second).expect("캐시 응답");
+    let hit = layer.resolve(&second).expect("캐시 응답");
 
-    let snapshot = stats.metrics.snapshot();
-    assert_eq!(
-        (snapshot.cache_lookups, snapshot.cache_hits),
-        (2, 1),
-        "미스 하나와 적중 하나로 세야 합니다"
-    );
     let header = hit.header;
     assert_eq!(header.id, 0x2222);
     assert_eq!(
@@ -374,45 +355,13 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
 }
 
 #[test]
-fn same_thread_leader_flight_is_bypassed_not_joined() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let layer = CacheLayer::new(
-        Arc::new(SlowAnswer {
-            calls: calls.clone(),
-        }),
-        128,
-        1,
-        0,
-        86_400,
-        0,
-        60,
-    )
-    .with_positive_cache(false);
-
-    let request = Message::query(7, Name::from_str("nest.example").unwrap(), RecordType::A);
-    let key = FlightKey::from_request(&request).unwrap();
-    let Joined::Leader(_leader) = layer.flights.join(key) else {
-        panic!("첫 질의는 리더여야 합니다");
-    };
-
-    let response = layer.resolve(&request).expect("bypassed resolution");
-    assert_eq!(response.answers.len(), 1);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-#[test]
 fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let layer = CacheLayer::new(
+    let layer = over(
         Arc::new(SlowAnswer {
             calls: calls.clone(),
         }),
-        128,
-        1,
-        0,
-        86_400,
-        0,
-        60,
+        CacheLayer::new(128, 1, 0, 86_400, 0, 60),
     );
     let query = |id, option_len: usize| {
         let mut option = 65_001u16.to_be_bytes().to_vec();
@@ -457,16 +406,11 @@ fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
 #[test]
 fn non_query_envelopes_bypass_cache_state() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let layer = CacheLayer::new(
+    let layer = over(
         Arc::new(SlowAnswer {
             calls: calls.clone(),
         }),
-        128,
-        1,
-        0,
-        86_400,
-        0,
-        60,
+        CacheLayer::new(128, 1, 0, 86_400, 0, 60),
     );
     let mut request = Message::query(
         1,
@@ -486,18 +430,12 @@ fn non_query_envelopes_bypass_cache_state() {
 #[test]
 fn transient_failure_cache_returns_servfail_instead_of_silence() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let layer = CacheLayer::new(
+    let layer = over(
         Arc::new(AlwaysFails {
             calls: calls.clone(),
         }),
-        128,
-        1,
-        0,
-        86400,
-        0,
-        60,
-    )
-    .with_positive_cache(false);
+        CacheLayer::new(128, 1, 0, 86400, 0, 60).with_positive_cache(false),
+    );
     let request = Message::query(7, Name::from_str("failure.test").unwrap(), RecordType::A);
 
     assert!(
@@ -537,8 +475,10 @@ fn a_failure_for_want_of_a_socket_is_not_remembered() {
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let layer = CacheLayer::new(Arc::new(NoSocket(calls.clone())), 128, 1, 0, 86400, 0, 60)
-        .with_positive_cache(false);
+    let layer = over(
+        Arc::new(NoSocket(calls.clone())),
+        CacheLayer::new(128, 1, 0, 86400, 0, 60).with_positive_cache(false),
+    );
     let request = Message::query(7, Name::from_str("busy.test").unwrap(), RecordType::A);
 
     for _ in 0..2 {
@@ -560,7 +500,7 @@ fn a_query_during_a_refresh_waits_for_its_answer() {
     let slow = SlowAnswer {
         calls: calls.clone(),
     };
-    let layer = CacheLayer::new(Arc::new(slow), 64, 1, 0, 86_400, 0, 60);
+    let layer = over(Arc::new(slow), CacheLayer::new(64, 1, 0, 86_400, 0, 60));
     let request = Message::query(9, Name::from_str("ahead.test").unwrap(), RecordType::A);
 
     std::thread::scope(|scope| {
@@ -593,7 +533,10 @@ impl Resolver for Gated {
 #[test]
 fn a_follower_waits_as_long_as_its_leader() {
     let (open, gate) = std::sync::mpsc::channel();
-    let layer = CacheLayer::new(Arc::new(Gated(Mutex::new(gate))), 64, 1, 0, 86_400, 0, 60);
+    let layer = over(
+        Arc::new(Gated(Mutex::new(gate))),
+        CacheLayer::new(64, 1, 0, 86_400, 0, 60),
+    );
     let request = Message::query(9, Name::from_str("slow.test").unwrap(), RecordType::A);
 
     std::thread::scope(|scope| {
@@ -631,16 +574,11 @@ impl Resolver for RecoversAfterFirst {
 
 #[test]
 fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
-    let layer = CacheLayer::new(
+    let layer = over(
         Arc::new(RecoversAfterFirst(AtomicUsize::new(0))),
-        64,
-        1,
-        0,
-        86_400,
-        0,
-        60,
+        CacheLayer::new(64, 1, 0, 86_400, 0, 60),
     );
-    let handle = layer.handle();
+    let handle = layer.handle().clone();
     let request = Message::query(9, Name::from_str("back.test").unwrap(), RecordType::A);
 
     assert!(layer.resolve(&request).is_none());
@@ -657,16 +595,11 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
         "새 답이 만료되면 복구 이전의 SERVFAIL 이 다시 나갑니다"
     );
 
-    let failing = CacheLayer::new(
+    let failing = over(
         Arc::new(AlwaysFails {
             calls: Arc::default(),
         }),
-        64,
-        1,
-        0,
-        86_400,
-        0,
-        60,
+        CacheLayer::new(64, 1, 0, 86_400, 0, 60),
     );
     failing.refresh(&request);
     assert!(
@@ -677,7 +610,7 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
 
 #[test]
 fn failure_guard_keeps_successful_answer_ttls() {
-    let layer = CacheLayer::failure_guard(Arc::new(LongTtlAnswer), 64);
+    let layer = over(Arc::new(LongTtlAnswer), CacheLayer::failure_guard(64));
     let request = Message::query(
         11,
         Name::from_str("stub.long.example").unwrap(),
@@ -714,8 +647,11 @@ fn a_failure_in_flight_across_a_clear_is_not_remembered() {
         release: Mutex::new(release_rx),
         calls: AtomicUsize::new(0),
     });
-    let layer = Arc::new(CacheLayer::new(upstream.clone(), 64, 1, 0, 86_400, 0, 60));
-    let handle = layer.handle();
+    let layer = Arc::new(over(
+        upstream.clone(),
+        CacheLayer::new(64, 1, 0, 86_400, 0, 60),
+    ));
+    let handle = layer.handle().clone();
     let request = Message::query(
         3,
         Name::from_str("held.failure.test").unwrap(),

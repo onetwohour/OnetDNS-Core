@@ -1,6 +1,7 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+use crate::answers;
 use crate::testing::{answer_for, query};
 
 #[test]
@@ -12,7 +13,9 @@ fn an_answer_an_http_cache_held_expires_that_much_sooner() {
         message: answer.try_encode().unwrap(),
         age: 100,
     };
-    let Ok(Ok(read)) = reply.read(&request, None, "DoH3") else {
+    let Ok(Ok(read)) = reply.read("DoH3", |answer| {
+        answers(&request.questions[0], answer, None)
+    }) else {
         panic!("맞는 답을 받지 않았습니다");
     };
     assert_eq!(read.answers[0].ttl, 200);

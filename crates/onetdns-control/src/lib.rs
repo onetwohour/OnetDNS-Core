@@ -18,9 +18,8 @@ pub use api::{
 };
 pub use dnstap::{DnstapProtocol, DnstapWriter};
 pub use metrics::{
-    channel, Action, AnonymizePrefixes, Metrics, PendingResponse, PersistChange, PersistOpts,
-    QueryEvent, QueryName, Recorder, RecorderOpts, RequestTimer, Stats, StoreOpts, TopLists,
-    Totals,
+    channel, Action, AnonymizePrefixes, Metrics, PersistChange, PersistOpts, QueryEvent, QueryName,
+    QueryRecord, Recorder, RecorderOpts, Stats, StoreOpts, TopLists, Totals,
 };
 pub use password::{hash_password, PasswordError, MIN_PASSWORD_CHARS};
 pub use querylog::{flag, Answers, EventDiag, Rcode};

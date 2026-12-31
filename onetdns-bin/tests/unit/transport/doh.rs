@@ -113,7 +113,7 @@ use onetdns_security::IpAcl;
 use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustStore};
 
 use crate::generation::testing::QueryHandler;
-use crate::native::NativeBackend;
+use crate::native::Base;
 use crate::testing::{upstream_answering, CertifiedClient, CertifiedClients, PathTokens};
 
 fn native_handler() -> Arc<NativeServer> {
@@ -122,14 +122,14 @@ fn native_handler() -> Arc<NativeServer> {
 
 fn native_handler_with(acl: Arc<dyn onetdns_core::AccessControl>) -> Arc<NativeServer> {
     let engine = build_from_str("||blocked.test^\n", "", BlockResponse::NxDomain);
-    Arc::new(NativeServer::new(
+    Arc::new(NativeServer::over(
         Arc::new(SharedFilter::from_pointee(engine)),
         acl,
         vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
+        Base::from(Forwarder::new(
             vec![upstream_answering([9, 9, 9, 9].into())],
             Duration::from_secs(2),
-        ))),
+        )),
         60,
     ))
 }

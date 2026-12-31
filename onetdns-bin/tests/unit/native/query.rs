@@ -43,10 +43,9 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
         request
     }
 
-    let mut first = request(1);
-    let mut second = request(2);
-    strip_client_hop_edns(&mut first);
-    strip_client_hop_edns(&mut second);
+    let name = ApName::from_str("edns-hop.example").unwrap();
+    let (first, second) = (request(1), request(2));
+    let (first, second) = (for_resolver(&first, &name), for_resolver(&second, &name));
 
     assert_eq!(
         first.try_encode().unwrap(),
@@ -61,6 +60,12 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
         .additionals
         .iter()
         .all(|record| record.rtype != ApRt(250)));
+    let again = for_resolver(&first, &name);
+    assert!(matches!(again, Cow::Borrowed(_)), "{again:?}");
+
+    let mut signed = request(1);
+    signed.additionals.remove(0);
+    assert!(for_resolver(&signed, &name).additionals.is_empty());
 }
 
 fn read_cookie(response: &Message) -> Option<Vec<u8>> {

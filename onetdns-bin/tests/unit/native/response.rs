@@ -1,5 +1,6 @@
 use super::*;
 use crate::native::testing::{big_zone_store, ctx, negative_soa_ttl, q, server, shared_filter};
+use crate::resolver::testing::over;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -11,7 +12,8 @@ use onetdns_proto::{
 use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
 use onetdns_security::IpAcl;
 
-use crate::native::{NativeFeatures, NativeServer, Resolver};
+use crate::native::backend::Resolver;
+use crate::native::{NativeFeatures, NativeServer};
 
 #[test]
 fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
@@ -623,9 +625,12 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
             None,
         ),
     ]);
-    let layer = crate::cache::CacheLayer::new(Arc::new(CloakedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let cache = layer.handle();
-    let server = NativeServer::new(
+    let layer = over(
+        Arc::new(CloakedAnswer),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let cache = layer.handle().clone();
+    let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
@@ -690,10 +695,12 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         "차단 대상이 아닌 클라이언트는 참 응답을 받는다"
     );
 
-    let plain_layer =
-        crate::cache::CacheLayer::new(Arc::new(CloakedAnswer), 64, 1, 0, 86_400, 0, 86_400);
-    let plain_cache = plain_layer.handle();
-    let plain = NativeServer::new(
+    let plain_layer = over(
+        Arc::new(CloakedAnswer),
+        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let plain_cache = plain_layer.handle().clone();
+    let plain = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
