@@ -95,7 +95,7 @@ fn a_successor_of_another_protocol_is_refused() {
 #[test]
 fn a_ready_from_a_successor_that_is_gone_does_not_end_the_running_version() {
     let (current, told) = introduced(PROTOCOL);
-    let (worker, theirs, _) = worker(&EXITS);
+    let (worker, theirs, stdin) = worker(&WAITS);
     wire::send(&theirs, &Frame::new(channel::READY)).unwrap();
     drop(theirs);
     let mut successor = Successor {
@@ -106,10 +106,18 @@ fn a_ready_from_a_successor_that_is_gone_does_not_end_the_running_version() {
         trial: None,
     };
     let mut ending = None;
-    let failure = successor
-        .step(&current, &mut ending)
-        .expect("끝난 후속 프로세스의 준비는 믿지 않습니다");
-    assert!(ending.is_none());
+    assert!(successor.step(&current, &mut ending).is_none());
+    assert!(ending.is_none(), "채널을 닫은 뒤의 준비는 믿지 않습니다");
+    drop(stdin);
+    let deadline = Instant::now() + LONG;
+    let failure = loop {
+        if let Some(failure) = successor.step(&current, &mut ending) {
+            break failure;
+        }
+        assert!(Instant::now() < deadline, "끝난 것을 알아채지 못했습니다");
+        successor.worker.process.await_exit(LONG);
+    };
+    assert!(matches!(&failure, Failure::Exited(_)));
     assert!(successor.give_up(None, failure).is_none());
     drop(current);
     assert_eq!(

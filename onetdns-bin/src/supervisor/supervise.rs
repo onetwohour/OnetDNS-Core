@@ -262,12 +262,7 @@ impl Successor {
             }
         }
         // Its channel closes as it exits, before the exit can be seen.
-        if !worker.open {
-            return Some(Failure::Refused(
-                "The new version closed its channel".to_string(),
-            ));
-        }
-        if worker.ready {
+        if worker.ready && worker.open {
             if let Some(trial) = self.trial.take() {
                 if let Err((trial, error)) = trial.commit() {
                     self.trial = Some(trial);
