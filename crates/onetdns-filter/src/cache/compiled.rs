@@ -1,63 +1,36 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use onetdns_proto::RecordType;
-use sha2::{Digest, Sha256};
 
 use super::codec::{
-    decode_name, decode_option, decode_record_types, decode_report, decode_strings, decode_vec,
-    encode_name, encode_option, encode_record_types, encode_report, encode_strings, encode_vec,
-    Decoder, Encoder,
+    decode_option, decode_record_types, decode_report, decode_strings, decode_vec, encode_option,
+    encode_record_types, encode_report, encode_strings, encode_vec, Decoder, Encoder,
 };
 use super::rules::{
     decode_client_rule, decode_local_zones, decode_regex_rule, decode_rewrite_set,
     decode_rewrite_value, decode_rpz_ip, decode_verdict, encode_client_rule, encode_local_zones,
     encode_regex_rule, encode_rewrite_set, encode_rewrite_value, encode_rpz_ip, encode_verdict,
 };
-use super::seal::{open_sealed, seal, unseal, PayloadStream, HEADER_BYTES};
+use super::seal::{open_sealed, seal, PayloadStream, HEADER_BYTES};
 use super::{CacheError, CacheWriteError};
-use crate::compact::DecodeInput;
-use crate::engine::{DomainSet, EngineParts, RewriteException, RpzNameRule, RpzQnames};
+use crate::engine::{DomainSet, EngineParts, RewriteException, RpzAction, RpzNames, NO_SOURCE};
+use crate::names::{NameMap, SourceTable};
 
 pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
 
 /// Its hash is in the header: edit it along with the layout, and older files are rebuilt.
-const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regexes:pattern,source,action(block,block_important,block_typed,allow,allow_important,allow_typed,rewrite,lift_rewrite),types(only,except)|rewrites(target,source):exact,suffix,rules(name,targets)|rewrite_exceptions:domain,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails:last_byte_last|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|rpz_nsdname:zone,name,subdomains,verdict|rpz_zones|sources";
-
-pub fn encode_engine_cache(
-    parts: &mut EngineParts,
-    input_fingerprint: [u8; 32],
-) -> Result<Vec<u8>, CacheError> {
-    parts.finalize_domain_sets();
-
-    let mut payload = Encoder::default();
-    payload.bytes.extend_from_slice(&[0u8; HEADER_BYTES]);
-    encode_parts(&mut payload, parts)?;
-    let mut output = payload.bytes;
-    let payload_len = output.len() - HEADER_BYTES;
-    let payload_digest: [u8; 32] = Sha256::digest(&output[HEADER_BYTES..]).into();
-    output[..HEADER_BYTES].copy_from_slice(&seal(
-        MAGIC,
-        LAYOUT,
-        input_fingerprint,
-        payload_len,
-        payload_digest,
-    ));
-    Ok(output)
-}
+const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain|typed:block,block_except,allow,allow_except|regexes:pattern,source,action(block,block_important,block_typed,allow,allow_important,allow_typed,rewrite,lift_rewrite),types(only,except)|rewrites(target,source):exact,suffix,rules(name,targets)|rewrite_exceptions:domain,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|names:count,blocks(header,labels,records(back,rank,text_end),text),padding,sources(width,first,bytes)|rpz_qnames,rpz_nsdnames:domain_set,root_wildcard(option(action)),actions(zone,verdict)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|sources";
 
 /// Streamed, as the sets can take hundreds of megabytes.
 pub fn write_engine_cache(
-    parts: &mut EngineParts,
+    parts: &EngineParts,
     input_fingerprint: [u8; 32],
     output: &mut (impl Write + Seek),
 ) -> Result<(), CacheWriteError> {
-    parts.finalize_domain_sets();
     output.write_all(&[0u8; HEADER_BYTES])?;
 
     let mut payload = PayloadStream::new(output);
-    encode_domain_sets_streaming(&mut payload, parts)?;
-    let mut write_chunk = |bytes: &[u8]| payload.write(bytes);
-    encode_parts_tail(&mut Encoder::streaming(&mut write_chunk), parts)?;
+    encode_parts(&mut Encoder::new(&mut |bytes| payload.write(bytes)), parts)?;
     let (payload_len, payload_digest) = payload.finish()?;
     let header = seal(
         MAGIC,
@@ -72,30 +45,14 @@ pub fn write_engine_cache(
     Ok(())
 }
 
-pub fn decode_engine_cache(
-    encoded: &[u8],
-    expected_fingerprint: [u8; 32],
-) -> Result<EngineParts, CacheError> {
-    let payload = unseal(encoded, MAGIC, LAYOUT, expected_fingerprint)?;
-    finish_parts(Decoder::new(payload))
-}
-
 /// Read as it goes: the whole file beside the decoded sets would add its size to the peak.
 pub fn read_engine_cache(
     file: &mut (impl Read + Seek),
     expected_fingerprint: [u8; 32],
 ) -> Result<EngineParts, CacheError> {
-    finish_parts(Decoder::new(open_sealed(
-        file,
-        MAGIC,
-        LAYOUT,
-        expected_fingerprint,
-    )?))
-}
-
-fn finish_parts(mut decoder: Decoder<impl DecodeInput>) -> Result<EngineParts, CacheError> {
+    let mut decoder = open_sealed(file, MAGIC, LAYOUT, expected_fingerprint)?;
     let parts = decode_parts(&mut decoder)?;
-    if decoder.input.remaining() != 0 {
+    if decoder.left() != 0 {
         return Err(CacheError::new(
             "Unexpected trailing data in compiled filter cache",
         ));
@@ -104,12 +61,7 @@ fn finish_parts(mut decoder: Decoder<impl DecodeInput>) -> Result<EngineParts, C
 }
 
 fn encode_parts(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheError> {
-    encode_domain_sets(w, parts)?;
-    encode_parts_tail(w, parts)
-}
-
-fn plain_sets(parts: &EngineParts) -> impl Iterator<Item = &DomainSet> {
-    [
+    for set in [
         &parts.block,
         &parts.allow,
         &parts.block_important,
@@ -119,61 +71,23 @@ fn plain_sets(parts: &EngineParts) -> impl Iterator<Item = &DomainSet> {
         &parts.rewrite_refuse,
         &parts.rewrite_nodata,
         &parts.rewrite_nxdomain,
-    ]
-    .into_iter()
-    .chain(parts.rpz_qnames.sets())
-}
-
-fn encode_domain_sets(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheError> {
-    for set in plain_sets(parts) {
-        set.encode_compact(&mut w.bytes).map_err(CacheError::new)?;
+    ] {
+        encode_domain_set(w, set);
     }
     for family in [&parts.typed_block, &parts.typed_allow] {
         encode_vec(w, family, |w, (rtype, set)| {
             w.u16(rtype.0);
-            set.encode_compact(&mut w.bytes).map_err(CacheError::new)
+            encode_domain_set(w, set);
+            Ok(())
         })?;
     }
     for family in [&parts.typed_block_except, &parts.typed_allow_except] {
         encode_vec(w, family, |w, (types, set)| {
             encode_record_types(w, types)?;
-            set.encode_compact(&mut w.bytes).map_err(CacheError::new)
+            encode_domain_set(w, set);
+            Ok(())
         })?;
     }
-    Ok(())
-}
-
-fn encode_domain_sets_streaming<W: Write>(
-    w: &mut PayloadStream<'_, W>,
-    parts: &EngineParts,
-) -> Result<(), CacheError> {
-    for set in plain_sets(parts) {
-        set.encode_compact_chunks(&mut |bytes| w.write(bytes))
-            .map_err(CacheError::new)?;
-    }
-    for family in [&parts.typed_block, &parts.typed_allow] {
-        w.len(family.len())?;
-        for (rtype, set) in family {
-            w.u16(rtype.0);
-            set.encode_compact_chunks(&mut |bytes| w.write(bytes))
-                .map_err(CacheError::new)?;
-        }
-    }
-    for family in [&parts.typed_block_except, &parts.typed_allow_except] {
-        w.len(family.len())?;
-        for (types, set) in family {
-            w.len(types.len())?;
-            for rtype in types {
-                w.u16(rtype.0);
-            }
-            set.encode_compact_chunks(&mut |bytes| w.write(bytes))
-                .map_err(CacheError::new)?;
-        }
-    }
-    Ok(())
-}
-
-fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheError> {
     encode_vec(w, &parts.regexes, encode_regex_rule)?;
     encode_rewrite_set(w, &parts.rewrites)?;
     encode_vec(w, &parts.rewrite_exceptions, |w, exception| {
@@ -182,26 +96,17 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
     })?;
     encode_local_zones(w, &parts.local_zones)?;
     encode_vec(w, &parts.client_rules, encode_client_rule)?;
-    encode_vec(w, parts.rpz_qnames.actions(), encode_verdict)?;
-    encode_option(w, parts.rpz_qnames.root_wildcard().as_ref(), |w, &at| {
-        w.u32(at);
-        Ok(())
-    })?;
+    for names in [&parts.rpz_qnames, &parts.rpz_nsdnames] {
+        encode_rpz_names(w, names)?;
+    }
     for rules in [&parts.rpz_client_ip, &parts.rpz_ip, &parts.rpz_nsip] {
         encode_vec(w, rules, encode_rpz_ip)?;
     }
-    encode_vec(w, &parts.rpz_nsdname, |w, rule| {
-        w.u32(rule.zone);
-        encode_name(w, &rule.name)?;
-        w.u8(u8::from(rule.subdomains));
-        encode_verdict(w, &rule.verdict)
-    })?;
-    w.u32(parts.rpz_zones);
     encode_report(w, &parts.report)?;
     encode_strings(w, &parts.sources)
 }
 
-fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheError> {
+fn decode_parts(r: &mut Decoder<impl Read>) -> Result<EngineParts, CacheError> {
     let block = decode_domain_set(r)?;
     let allow = decode_domain_set(r)?;
     let block_important = decode_domain_set(r)?;
@@ -211,8 +116,6 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
     let rewrite_refuse = decode_domain_set(r)?;
     let rewrite_nodata = decode_domain_set(r)?;
     let rewrite_nxdomain = decode_domain_set(r)?;
-    let rpz_qname = decode_domain_set(r)?;
-    let rpz_qname_wildcard = decode_domain_set(r)?;
     let typed_block = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_domain_set(r)?)))?;
     let typed_allow = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_domain_set(r)?)))?;
     let typed_block_except =
@@ -229,27 +132,11 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
     })?;
     let local_zones = decode_local_zones(r)?;
     let client_rules = decode_vec(r, decode_client_rule)?;
-    let rpz_qname_actions = decode_vec(r, decode_verdict)?;
-    let rpz_qname_root_wildcard = decode_option(r, |r| r.u32())?;
-    let rpz_qnames = RpzQnames::frozen(
-        rpz_qname,
-        rpz_qname_wildcard,
-        rpz_qname_root_wildcard,
-        rpz_qname_actions,
-    )
-    .map_err(CacheError::new)?;
+    let rpz_qnames = decode_rpz_names(r)?;
+    let rpz_nsdnames = decode_rpz_names(r)?;
     let rpz_client_ip = decode_vec(r, decode_rpz_ip)?;
     let rpz_ip = decode_vec(r, decode_rpz_ip)?;
     let rpz_nsip = decode_vec(r, decode_rpz_ip)?;
-    let rpz_nsdname = decode_vec(r, |r| {
-        Ok(RpzNameRule {
-            zone: r.u32()?,
-            name: decode_name(r)?,
-            subdomains: r.boolean()?,
-            verdict: decode_verdict(r)?,
-        })
-    })?;
-    let rpz_zones = r.u32()?;
     let report = decode_report(r)?;
     let sources = decode_strings(r)?;
     Ok(EngineParts {
@@ -272,18 +159,75 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
         local_zones,
         client_rules,
         rpz_qnames,
+        rpz_nsdnames,
         rpz_client_ip,
         rpz_ip,
-        rpz_nsdname,
         rpz_nsip,
-        rpz_zones,
         report,
         sources,
     })
 }
 
-fn decode_domain_set(r: &mut Decoder<impl DecodeInput>) -> Result<DomainSet, CacheError> {
-    DomainSet::decode_compact(&mut r.input).map_err(CacheError::new)
+fn encode_rpz_names(w: &mut Encoder<'_>, names: &RpzNames) -> Result<(), CacheError> {
+    encode_domain_set(w, names.names());
+    encode_option(w, names.root_wildcard().as_ref(), |w, &number| {
+        w.u32(number);
+        Ok(())
+    })?;
+    encode_vec(w, names.actions(), |w, action| {
+        w.u32(action.zone);
+        encode_verdict(w, &action.verdict)
+    })
+}
+
+fn decode_rpz_names(r: &mut Decoder<impl Read>) -> Result<RpzNames, CacheError> {
+    let names = decode_domain_set(r)?;
+    let root_wildcard = decode_option(r, |r| r.u32())?;
+    let actions = decode_vec(r, |r| {
+        let zone = r.u32()?;
+        let verdict = decode_verdict(r)?;
+        Ok(RpzAction { zone, verdict })
+    })?;
+    RpzNames::new(names, root_wildcard, actions.into_boxed_slice()).map_err(CacheError::new)
+}
+
+fn encode_domain_set(w: &mut Encoder<'_>, set: &DomainSet) {
+    for names in set.maps() {
+        let Some(names) = names else {
+            w.u64(0);
+            continue;
+        };
+        w.u64(names.len() as u64);
+        w.u64(names.blocks().len() as u64);
+        w.write(names.blocks());
+        let sources = names.sources();
+        w.u8(sources.width() as u8);
+        w.u32(sources.get(0).unwrap_or(NO_SOURCE));
+        w.write(sources.bytes());
+    }
+}
+
+fn decode_domain_set(r: &mut Decoder<impl Read>) -> Result<DomainSet, CacheError> {
+    let mut names = || {
+        let len = r.size()?;
+        if len == 0 {
+            return Ok(NameMap::default());
+        }
+        let blocks = r.size()?;
+        let blocks = r.take_vec(blocks)?;
+        let width = usize::from(r.u8()?);
+        let first = r.u32()?;
+        let sources = match width {
+            0 => SourceTable::uniform(first, len),
+            _ => {
+                let bytes = r.take_vec(len.saturating_mul(width))?;
+                SourceTable::from_bytes(width, bytes)
+                    .ok_or(CacheError::new("Invalid sources in compiled filter cache"))?
+            }
+        };
+        NameMap::from_blocks(blocks, sources).map_err(CacheError::new)
+    };
+    Ok(DomainSet::new(names()?, names()?))
 }
 
 #[cfg(test)]

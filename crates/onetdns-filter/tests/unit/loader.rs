@@ -1,6 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::{ClientInfo, Transport};
+use onetdns_core::{ClientInfo, FilterVerdict, Transport};
 use onetdns_proto::{Name, RecordType};
 
 #[test]
@@ -47,29 +47,105 @@ fn per_list_source_tracking() {
 }
 
 #[test]
+fn zones_apply_in_order_with_files_before_subscriptions() {
+    let dir = ScratchDir::new();
+    let zone = |name: &str, target: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("bad.example CNAME {target}\n")).unwrap();
+        path
+    };
+    let files = [zone("file.rpz", "rpz-passthru.")];
+    let [first, second] = [zone("first.rpz", "."), zone("second.rpz", "*.")];
+    let feeds = [&first, &second].map(|path| Subscription {
+        name: "zone",
+        path,
+        is_rpz: true,
+    });
+    let verdict = |rpz_files, subscriptions| {
+        let sources = FilterSources {
+            rpz_files,
+            subscriptions,
+            ..FilterSources::default()
+        };
+        let parts = load_parts(&sources, usize::MAX, None, &|| false).unwrap();
+        testing::verdict(
+            &BlockEngine::new(parts, BlockResponse::NxDomain),
+            "bad.example",
+        )
+    };
+    assert_eq!(verdict(&files, &feeds), FilterVerdict::Allow);
+    let blocked = |response| FilterVerdict::Block(response);
+    assert_eq!(verdict(&[], &feeds), blocked(BlockResponse::NxDomain));
+    assert_eq!(verdict(&[], &feeds[1..]), blocked(BlockResponse::NoData));
+}
+
+#[test]
+fn a_build_can_stop_before_each_file_and_before_the_zones_are_built() {
+    let dir = ScratchDir::new();
+    let zone = dir.join("zone.rpz");
+    std::fs::write(&zone, "bad.example CNAME .\n").unwrap();
+    let asked = |zones: usize| {
+        let files = vec![zone.clone(); zones];
+        let sources = FilterSources {
+            rpz_files: &files,
+            ..FilterSources::default()
+        };
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        load_parts(&sources, usize::MAX, None, &stop).unwrap();
+        asked.get()
+    };
+    assert_eq!([0, 1, 2].map(asked), [1, 2, 3]);
+}
+
+#[test]
+fn a_zone_that_cannot_be_read_is_named_in_the_error() {
+    let dir = ScratchDir::new();
+    let missing = dir.join("missing.rpz");
+    let sources = FilterSources {
+        subscriptions: &[Subscription {
+            name: "zone",
+            path: &missing,
+            is_rpz: true,
+        }],
+        ..FilterSources::default()
+    };
+    let error = load_parts(&sources, usize::MAX, None, &|| false).unwrap_err();
+    let place = format!(
+        "Could not read subscription RPZ cache '{}': ",
+        missing.display()
+    );
+    assert!(
+        error.error.to_string().starts_with(&place),
+        "{}",
+        error.error
+    );
+}
+
+#[test]
 fn subscription_rules_keep_their_list_as_source() {
     let dir = ScratchDir::new();
     let first = dir.join("first.list");
     std::fs::write(&first, "# cache header\n||first.example^\n").unwrap();
     let second = dir.join("second.list");
     std::fs::write(&second, "||second.example^\n").unwrap();
-    let parts = load_parts_with_subscriptions(
-        &[] as &[std::path::PathBuf],
-        &[] as &[std::path::PathBuf],
-        &[
-            SubscriptionSource {
-                name: "https://lists.example/first.txt",
-                path: &first,
-            },
-            SubscriptionSource {
-                name: "https://lists.example/second.txt",
-                path: &second,
-            },
+    let subscription = |name, path| Subscription {
+        name,
+        path,
+        is_rpz: false,
+    };
+    let sources = FilterSources {
+        subscriptions: &[
+            subscription("https://lists.example/first.txt", &first),
+            subscription("https://lists.example/second.txt", &second),
         ],
-        &["||inline.example^"],
-        &[],
-    )
-    .unwrap();
+        block_rules: &["||inline.example^"],
+        ..FilterSources::default()
+    };
+    let parts = load_parts(&sources, usize::MAX, None, &|| false).unwrap();
 
     let source_name = |key: &str| {
         parts

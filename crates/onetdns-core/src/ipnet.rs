@@ -69,6 +69,9 @@ struct Spans<T> {
 const NO_NET: u32 = u32::MAX;
 
 impl NetIndex {
+    /// The answer changes at most where a network begins and after it ends.
+    pub const MOST_BYTES_A_NET: usize = 2 * (size_of::<u128>() + size_of::<u32>());
+
     pub fn new<'a>(nets: impl IntoIterator<Item = &'a IpNet>) -> Self {
         Self::ranked(nets.into_iter().zip(0..), |_, _| true)
     }

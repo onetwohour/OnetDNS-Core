@@ -19,7 +19,7 @@ pub fn for_each_record<'t, E>(
         if depth == 0 {
             omits_owner = line.starts_with([' ', '\t']);
         }
-        split_line(line, &mut fields, &mut depth);
+        split_line(line, &mut depth, |field| fields.push(field));
         if depth == 0 && !fields.is_empty() {
             emit(omits_owner, &fields)?;
             fields.clear();
@@ -35,7 +35,7 @@ pub fn fields(text: &str) -> Option<Vec<&str>> {
     let (mut fields, mut depth) = (Vec::new(), 0);
     let whole = text
         .lines()
-        .all(|line| split_line(line, &mut fields, &mut depth));
+        .all(|line| split_line(line, &mut depth, |field| fields.push(field)));
     (whole && depth == 0).then_some(fields)
 }
 
@@ -68,7 +68,8 @@ pub(crate) fn unescape(after: &[u8]) -> Option<(u8, &[u8])> {
     (!byte.is_ascii_digit()).then_some((byte, rest))
 }
 
-fn split_line<'t>(line: &'t str, fields: &mut Vec<&'t str>, depth: &mut usize) -> bool {
+/// `depth` counts the parentheses still open; false when a comment ends the line.
+pub fn split_line<'t>(line: &'t str, depth: &mut usize, mut on_field: impl FnMut(&'t str)) -> bool {
     let width_at = |at: usize| line[at..].chars().next().map_or(0, char::len_utf8);
     let bytes = line.as_bytes();
     let (mut at, mut field, mut quoted) = (0, None, false);
@@ -93,7 +94,9 @@ fn split_line<'t>(line: &'t str, fields: &mut Vec<&'t str>, depth: &mut usize) -
                 _ => line[at..].starts_with(char::is_whitespace),
             };
             if ends_field {
-                fields.extend(field.take().map(|start| &line[start..at]));
+                if let Some(start) = field.take() {
+                    on_field(&line[start..at]);
+                }
                 match byte {
                     b'(' => *depth += 1,
                     b')' => *depth = depth.saturating_sub(1),
@@ -107,7 +110,9 @@ fn split_line<'t>(line: &'t str, fields: &mut Vec<&'t str>, depth: &mut usize) -
         field.get_or_insert(at);
         at = next;
     }
-    fields.extend(field.map(|start| &line[start..]));
+    if let Some(start) = field {
+        on_field(&line[start..]);
+    }
     true
 }
 

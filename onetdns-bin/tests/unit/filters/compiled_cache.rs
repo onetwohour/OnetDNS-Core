@@ -20,9 +20,9 @@ fn compiled_filter_cache_streams_atomically_and_loads() {
     let path = dir.join("filters.bin");
     let fingerprint = [0x5a; 32];
     let mut parts = EngineParts::default();
-    parts.block.add_suffix("blocked.example");
+    parts.block = onetdns_filter::DomainSet::of_domains(["blocked.example"]);
 
-    save_compiled_filter_cache(&path, &mut parts, fingerprint);
+    save_compiled_filter_cache(&path, &parts, fingerprint);
     let restored = load_compiled_filter_cache(&path, fingerprint).unwrap();
     let restored = BlockEngine::new(restored, onetdns_core::BlockResponse::NxDomain);
     let blocked = |name| {

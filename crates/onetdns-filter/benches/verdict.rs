@@ -1,10 +1,8 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
-use onetdns_filter::{
-    build_from_str, parse_rpz_text, BlockEngine, ClientPolicy, EngineParts, RpzNameRule,
-};
+use onetdns_core::{BlockResponse, ClientInfo, Transport};
+use onetdns_filter::{build_from_str, parse_rpz_text, BlockEngine, ClientPolicy, EngineParts};
 use onetdns_proto::{Name, RecordType};
 
 fn make_block_text(n: usize, regexes: bool) -> String {
@@ -158,17 +156,9 @@ fn main() {
     ];
     let answer: [std::net::IpAddr; 1] = ["192.0.2.1".parse().unwrap()];
     for n in [1_000usize, 100_000] {
+        let triggers = (0..n).map(|i| format!("*.ns{i}.bad.example.rpz-nsdname CNAME .\n"));
         let mut parts = EngineParts::default();
-        parts.rpz_nsdname = (0..n)
-            .filter_map(|i| {
-                RpzNameRule::new(
-                    &format!("ns{i}.bad.example"),
-                    true,
-                    FilterVerdict::Block(BlockResponse::NxDomain),
-                    0,
-                )
-            })
-            .collect();
+        parse_rpz_text(&triggers.collect::<String>(), &mut parts);
         let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
         time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
             black_box(engine.rpz_ns_verdict(&asked, black_box(&servers), [], answer));

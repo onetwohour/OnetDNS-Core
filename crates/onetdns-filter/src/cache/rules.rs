@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 
 use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, RewriteTarget};
 
@@ -8,7 +9,6 @@ use super::codec::{
     Decoder, Encoder,
 };
 use super::CacheError;
-use crate::compact::DecodeInput;
 use crate::engine::{
     ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule, Rewrite,
     RewriteSet, RewriteValue, RpzIpRule, StaticZone, TypeSet,
@@ -42,9 +42,7 @@ pub(super) fn encode_regex_rule(w: &mut Encoder<'_>, rule: &RegexRule) -> Result
     Ok(())
 }
 
-pub(super) fn decode_regex_rule(
-    r: &mut Decoder<impl DecodeInput>,
-) -> Result<RegexRule, CacheError> {
+pub(super) fn decode_regex_rule(r: &mut Decoder<impl Read>) -> Result<RegexRule, CacheError> {
     let pattern = r.string()?;
     let source = r.u32()?;
     let action = match r.u8()? {
@@ -78,7 +76,7 @@ fn encode_type_set(w: &mut Encoder<'_>, types: &TypeSet) -> Result<(), CacheErro
     encode_record_types(w, types)
 }
 
-fn decode_type_set(r: &mut Decoder<impl DecodeInput>) -> Result<TypeSet, CacheError> {
+fn decode_type_set(r: &mut Decoder<impl Read>) -> Result<TypeSet, CacheError> {
     let except = r.boolean()?;
     let types = decode_record_types(r)?;
     Ok(if except {
@@ -107,7 +105,7 @@ fn encode_rewrite(w: &mut Encoder<'_>, rewrite: &Rewrite) -> Result<(), CacheErr
     Ok(())
 }
 
-fn decode_rewrite(r: &mut Decoder<impl DecodeInput>) -> Result<Rewrite, CacheError> {
+fn decode_rewrite(r: &mut Decoder<impl Read>) -> Result<Rewrite, CacheError> {
     let target = decode_rewrite_target(r)?;
     Ok(Rewrite::new(target, r.u32()?))
 }
@@ -129,9 +127,7 @@ pub(super) fn encode_rewrite_value(
     Ok(())
 }
 
-pub(super) fn decode_rewrite_value(
-    r: &mut Decoder<impl DecodeInput>,
-) -> Result<RewriteValue, CacheError> {
+pub(super) fn decode_rewrite_value(r: &mut Decoder<impl Read>) -> Result<RewriteValue, CacheError> {
     Ok(match r.u8()? {
         0 => RewriteValue::NxDomain,
         1 => RewriteValue::Refused,
@@ -160,9 +156,7 @@ fn encode_rewrite_map(
     Ok(())
 }
 
-pub(super) fn decode_rewrite_set(
-    r: &mut Decoder<impl DecodeInput>,
-) -> Result<RewriteSet, CacheError> {
+pub(super) fn decode_rewrite_set(r: &mut Decoder<impl Read>) -> Result<RewriteSet, CacheError> {
     let exact = decode_rewrite_map(r)?;
     let suffix = decode_rewrite_map(r)?;
     let entries: Vec<(Box<str>, Vec<Rewrite>)> = decode_vec(r, |r| {
@@ -190,7 +184,7 @@ pub(super) fn decode_rewrite_set(
 }
 
 fn decode_rewrite_map(
-    r: &mut Decoder<impl DecodeInput>,
+    r: &mut Decoder<impl Read>,
 ) -> Result<HashMap<Box<str>, Rewrite>, CacheError> {
     let entries: Vec<(Box<str>, Rewrite)> = decode_vec(r, |r| {
         Ok((r.string()?.into_boxed_str(), decode_rewrite(r)?))
@@ -238,9 +232,7 @@ pub(super) fn encode_local_zones(
     Ok(())
 }
 
-pub(super) fn decode_local_zones(
-    r: &mut Decoder<impl DecodeInput>,
-) -> Result<LocalZoneSet, CacheError> {
+pub(super) fn decode_local_zones(r: &mut Decoder<impl Read>) -> Result<LocalZoneSet, CacheError> {
     let entries = decode_vec(r, |r| {
         let zone = r.string()?;
         let action = match r.u8()? {
@@ -299,9 +291,7 @@ pub(super) fn encode_client_rule(w: &mut Encoder<'_>, rule: &ClientRule) -> Resu
     encode_strings(w, &rule.denyallow)
 }
 
-pub(super) fn decode_client_rule(
-    r: &mut Decoder<impl DecodeInput>,
-) -> Result<ClientRule, CacheError> {
+pub(super) fn decode_client_rule(r: &mut Decoder<impl Read>) -> Result<ClientRule, CacheError> {
     let domain = r.string()?;
     let regex = decode_option(r, |r| r.string())?;
     let allow = r.boolean()?;
@@ -344,7 +334,7 @@ pub(super) fn encode_rpz_ip(w: &mut Encoder<'_>, rule: &RpzIpRule) -> Result<(),
     encode_verdict(w, &rule.verdict)
 }
 
-pub(super) fn decode_rpz_ip(r: &mut Decoder<impl DecodeInput>) -> Result<RpzIpRule, CacheError> {
+pub(super) fn decode_rpz_ip(r: &mut Decoder<impl Read>) -> Result<RpzIpRule, CacheError> {
     let zone = r.u32()?;
     let net = r
         .string()?
@@ -379,9 +369,7 @@ pub(super) fn encode_verdict(
     Ok(())
 }
 
-pub(super) fn decode_verdict(
-    r: &mut Decoder<impl DecodeInput>,
-) -> Result<FilterVerdict, CacheError> {
+pub(super) fn decode_verdict(r: &mut Decoder<impl Read>) -> Result<FilterVerdict, CacheError> {
     match r.u8()? {
         0 => Ok(FilterVerdict::Allow),
         1 => Ok(FilterVerdict::Block(decode_block_response(r)?)),
@@ -413,7 +401,7 @@ fn encode_block_response(w: &mut Encoder<'_>, response: &BlockResponse) {
     }
 }
 
-fn decode_block_response(r: &mut Decoder<impl DecodeInput>) -> Result<BlockResponse, CacheError> {
+fn decode_block_response(r: &mut Decoder<impl Read>) -> Result<BlockResponse, CacheError> {
     match r.u8()? {
         0 => Ok(BlockResponse::NxDomain),
         1 => Ok(BlockResponse::ZeroIp),
@@ -467,7 +455,7 @@ pub(super) fn encode_rewrite_target(
 }
 
 pub(super) fn decode_rewrite_target(
-    r: &mut Decoder<impl DecodeInput>,
+    r: &mut Decoder<impl Read>,
 ) -> Result<RewriteTarget, CacheError> {
     match r.u8()? {
         0 => Ok(RewriteTarget::Records(decode_vec(r, decode_rdata)?)),

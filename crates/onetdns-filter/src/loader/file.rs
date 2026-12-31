@@ -7,7 +7,7 @@ use onetdns_core::memory;
 
 use super::rule::is_rule_line;
 
-/// A one-line list doubles its buffer, and an RPZ zone sits beside its rules.
+/// A one-line list doubles its buffer.
 pub fn max_list_bytes() -> u64 {
     memory::configured() as u64 / 2
 }
@@ -32,7 +32,7 @@ fn read_list_within(list: impl BufRead, max: u64, mut on_line: impl FnMut(&str))
     }
 }
 
-pub(super) fn too_large(max: u64) -> io::Error {
+fn too_large(max: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
@@ -40,6 +40,25 @@ pub(super) fn too_large(max: u64) -> io::Error {
             max >> 20
         ),
     )
+}
+
+pub fn check_rpz_file(path: &Path) -> io::Result<()> {
+    let file = open_regular(path);
+    let read = file.and_then(|file| read_list(BufReader::new(file), |_| {}));
+    read.map_err(unreadable("RPZ file", path))
+}
+
+pub(super) fn unreadable<'a>(
+    label: &'a str,
+    path: &'a Path,
+) -> impl Fn(io::Error) -> io::Error + Copy + 'a {
+    move |error| {
+        let path = path.display();
+        io::Error::new(
+            error.kind(),
+            format!("Could not read {label} '{path}': {error}"),
+        )
+    }
 }
 
 pub(super) fn open_validated_list_file(

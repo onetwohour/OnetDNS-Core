@@ -10,7 +10,7 @@ use crate::ProtoError;
 pub(crate) use ttl::give_one_ttl;
 pub use ttl::{normalize_ttls, MAX_TTL};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordType(pub u16);
 
 #[allow(non_upper_case_globals)]

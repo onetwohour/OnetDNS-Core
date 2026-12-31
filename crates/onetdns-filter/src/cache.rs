@@ -4,9 +4,7 @@ mod parsed;
 mod rules;
 mod seal;
 
-pub use compiled::{
-    decode_engine_cache, encode_engine_cache, read_engine_cache, write_engine_cache,
-};
+pub use compiled::{read_engine_cache, write_engine_cache};
 pub use parsed::{read_parsed_list, write_parsed_list};
 
 use std::fmt;

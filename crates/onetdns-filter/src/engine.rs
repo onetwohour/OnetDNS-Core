@@ -9,20 +9,21 @@ mod rewrite;
 mod rpz;
 #[cfg(test)]
 #[path = "../tests/unit/engine/testing.rs"]
-mod testing;
+pub(crate) mod testing;
 mod verdict;
 
 pub use client::{ClientCond, ClientPolicy, ClientRule, FilterClient};
+pub(crate) use domain_set::SetEdits;
 pub use domain_set::{DomainSet, NO_SOURCE};
 pub use local_zone::{LocalZoneAction, LocalZoneSet, StaticAnswer, StaticZone};
-pub(crate) use name::separates;
 pub use name::{normalize_str, NameKey};
+pub(crate) use name::{separates, KEY_MAX};
 pub use parts::EngineParts;
 pub use pattern::{RegexAction, RegexRule, TypeSet};
 pub use report::{FilterLoadReport, RuleHits, RuleKind, SourceStat};
 pub(crate) use rewrite::Rewrite;
 pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
-pub use rpz::{RpzIpRule, RpzNameRule, RpzQnames};
+pub use rpz::{RpzAction, RpzIpRule, RpzNames};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,7 +32,6 @@ use onetdns_core::{BlockResponse, NetIndex};
 use client::{ClientPolicies, ClientRuleIndex};
 use pattern::Regexes;
 use rewrite::RewriteExceptions;
-use rpz::NsdnameIndex;
 
 #[derive(Debug)]
 pub struct BlockEngine {
@@ -49,7 +49,6 @@ pub struct BlockEngine {
     rpz_client_ip_nets: NetIndex,
     rpz_ip_nets: NetIndex,
     rpz_nsip_nets: NetIndex,
-    rpz_nsdname: NsdnameIndex,
 
     default_block: BlockResponse,
     clients: ClientPolicies,
@@ -59,7 +58,6 @@ pub struct BlockEngine {
 
 impl BlockEngine {
     pub fn new(mut parts: EngineParts, default_block: BlockResponse) -> Self {
-        parts.finalize_domain_sets();
         let has_verdict_rules = parts.domain_sets().iter().any(|set| !set.is_empty())
             || !parts.regexes.is_empty()
             || !parts.rewrites.is_empty()
@@ -75,7 +73,6 @@ impl BlockEngine {
         let rpz_client_ip_nets = rpz::net_index(&parts.rpz_client_ip);
         let rpz_ip_nets = rpz::net_index(&parts.rpz_ip);
         let rpz_nsip_nets = rpz::net_index(&parts.rpz_nsip);
-        let rpz_nsdname = NsdnameIndex::new(&parts.rpz_nsdname);
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -87,7 +84,6 @@ impl BlockEngine {
             rpz_client_ip_nets,
             rpz_ip_nets,
             rpz_nsip_nets,
-            rpz_nsdname,
             default_block,
             clients: ClientPolicies::default(),
             track_hits: false,

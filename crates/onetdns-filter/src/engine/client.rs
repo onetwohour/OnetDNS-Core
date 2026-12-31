@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 
+use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes};
 use onetdns_core::{ClientIndex, ClientInfo, ClientSource, IpNet};
+use onetdns_proto::heap_block;
 
 use super::domain_set::DomainSet;
 use super::name::{covers, suffixes};
 use super::report::RuleKind;
 use super::BlockEngine;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ClientCond {
     Net { negated: bool, net: IpNet },
     Id { negated: bool, id: String },
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ClientRule {
     pub domain: String,
 
@@ -64,7 +66,27 @@ impl ClientRuleIndex {
     }
 }
 
+fn list_bytes<T>(list: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
+    heap_block(list.capacity() * size_of::<T>()) + list.iter().map(heap).sum::<usize>()
+}
+
 impl ClientRule {
+    /// The most that it takes, here and in the index.
+    pub(crate) fn held(&self) -> usize {
+        let text = |text: &String| heap_block(text.capacity());
+        queue_entry_bytes::<Self>()
+            + map_entry_bytes::<(Box<str>, Vec<u32>)>()
+            + heap_block(queue_entry_bytes::<u32>())
+            + 2 * text(&self.domain)
+            + self.regex.as_ref().map_or(0, text)
+            + list_bytes(&self.denyallow, text)
+            + list_bytes(&self.ctags, |(_, tag)| text(tag))
+            + list_bytes(&self.clients, |client| match client {
+                ClientCond::Net { .. } => 0,
+                ClientCond::Id { id, .. } => text(id),
+            })
+    }
+
     pub(super) fn applies(&self, key: &str, client: &ClientInfo, tags: &[String]) -> bool {
         if !self.domain.is_empty() && !covers(&self.domain, key) {
             return false;
@@ -171,23 +193,13 @@ impl ClientPolicy {
         disable_filtering: bool,
         safe_search: Option<bool>,
     ) -> Self {
-        let mut b = DomainSet::default();
-        for d in block {
-            b.add_suffix(d);
-        }
-        b.finalize();
-        let mut a = DomainSet::default();
-        for d in allow {
-            a.add_suffix(d);
-        }
-        a.finalize();
         Self {
             name: String::new(),
             nets,
             ids,
             tags,
-            block: b,
-            allow: a,
+            block: DomainSet::of_domains(block),
+            allow: DomainSet::of_domains(allow),
             disable_filtering,
             safe_search,
             ignore_querylog: false,

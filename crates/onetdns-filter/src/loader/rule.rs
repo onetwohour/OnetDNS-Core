@@ -108,11 +108,7 @@ fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleM
             if is_network_modifier(key) {
                 acc.parts.report.not_applicable += 1;
             } else {
-                *acc.parts
-                    .report
-                    .unsupported_modifier
-                    .entry(key.to_string())
-                    .or_default() += 1;
+                acc.rules_held += acc.parts.report.skip_unsupported(key);
             }
             return None;
         }
@@ -320,8 +316,8 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
         }
     };
 
-    if let Some(slots) = typed_slots(allow, dnstypes, dnstype_excluded) {
-        for slot in slots {
+    if let Some(types) = type_set(dnstypes, dnstype_excluded) {
+        for slot in typed_slots(allow, types) {
             let placement = Placement::Domain {
                 slot,
                 domain: dom.clone(),
@@ -342,7 +338,7 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
 
 fn type_set(mut types: Vec<RecordType>, mut excluded: Vec<RecordType>) -> Option<TypeSet> {
     for list in [&mut types, &mut excluded] {
-        list.sort_by_key(|rtype| rtype.0);
+        list.sort_unstable();
         list.dedup();
     }
     if !excluded.is_empty() {
@@ -351,35 +347,13 @@ fn type_set(mut types: Vec<RecordType>, mut excluded: Vec<RecordType>) -> Option
     (!types.is_empty()).then_some(TypeSet::Only(types))
 }
 
-fn typed_slots(
-    allow: bool,
-    dnstypes: Vec<RecordType>,
-    mut excluded: Vec<RecordType>,
-) -> Option<Vec<Slot>> {
-    if !excluded.is_empty() {
-        excluded.sort_by_key(|t| t.0);
-        excluded.dedup();
-        return Some(vec![if allow {
-            Slot::TypedAllowExcept(excluded)
-        } else {
-            Slot::TypedExcept(excluded)
-        }]);
+fn typed_slots(allow: bool, types: TypeSet) -> Vec<Slot> {
+    let slot = if allow { Slot::TypedAllow } else { Slot::Typed };
+    match types {
+        TypeSet::Except(types) if allow => vec![Slot::TypedAllowExcept(types)],
+        TypeSet::Except(types) => vec![Slot::TypedExcept(types)],
+        TypeSet::Only(types) => types.into_iter().map(slot).collect(),
     }
-    if dnstypes.is_empty() {
-        return None;
-    }
-    Some(
-        dnstypes
-            .into_iter()
-            .map(|t| {
-                if allow {
-                    Slot::TypedAllow(t)
-                } else {
-                    Slot::Typed(t)
-                }
-            })
-            .collect(),
-    )
 }
 
 pub(super) fn is_rule_line(line: &str) -> bool {

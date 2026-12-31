@@ -1,8 +1,10 @@
+use onetdns_core::test_alloc::kept;
 use onetdns_proto::RData;
 
 use super::*;
+use crate::engine::testing::{branching_names, least_room};
 use crate::engine::BlockEngine;
-use crate::loader::testing::verdict;
+use crate::loader::testing::{verdict, zone_of_addresses};
 
 fn blocked(engine: &BlockEngine, asked: &str) -> bool {
     matches!(verdict(engine, asked), FilterVerdict::Block(_))
@@ -20,23 +22,124 @@ Bad.Example.RPZ.example. 300 IN CNAME .
 32.1.2.0.192.rpz-ip.rpz.example. 300 IN CNAME .
 ns.evil.example.rpz-nsdname.rpz.example. 300 IN CNAME .
 outside.example. 300 IN CNAME .
+otherrpz.example. 300 IN CNAME .
 rpz.example.\t3600\tIN\tSOA\tns.rpz.example. admin.rpz.example. 1 3600 600 86400 60
 ",
         &mut parts,
     );
     assert_eq!(parts.rpz_ip.len(), 1, "rpz-ip 트리거 1건");
     assert!(parts.rpz_ip[0].net.contains(&"192.0.2.1".parse().unwrap()));
-    assert_eq!(parts.rpz_nsdname.len(), 1, "rpz-nsdname 트리거 1건");
-    assert_eq!(parts.rpz_nsdname[0].name.to_string(), "ns.evil.example.");
+    assert_eq!(parts.rpz_nsdnames.len(), 1, "rpz-nsdname 트리거 1건");
+    assert!(parts.rpz_nsdnames.lookup("ns.evil.example").is_some());
     let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
     for (asked, expected) in [
         ("bad.example.", true),
         ("a.wild.example.", true),
         ("bad.example.rpz.example.", false),
         ("outside.example.", false),
+        ("other.", false),
         ("rpz.example.", false),
     ] {
         assert_eq!(blocked(&eng, asked), expected, "{asked}");
+    }
+}
+
+#[test]
+fn the_header_of_a_saved_copy_is_no_record() {
+    let mut parts = EngineParts::default();
+    parse_rpz_text(
+        "# onetdns-rpz-url:https://zones.example/policy.rpz
+# onetdns-last-modified: Tue, 29 Dec 2026 00:00:00 GMT
+\u{feff}rpz.example. SOA ns admin (
+# 3600 600 86400 60 )
+bad.example.rpz.example. CNAME .
+worse.example.rpz.example. CNAME (
+. )
+",
+        &mut parts,
+    );
+    assert_eq!(parts.rpz_qnames.len(), 2);
+    let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    assert!(blocked(&eng, "bad.example.") && blocked(&eng, "worse.example."));
+}
+
+fn read_zone(zone: &str) -> RpzZones {
+    let mut zones = RpzZones::default();
+    zones.read_text(zone);
+    zones
+}
+
+fn nets(kind: &str, target: &str) -> String {
+    let hosts = (0x1000..0x3000).step_by(2);
+    let nets = hosts.map(|host| format!("128.{host:x}.zz.d.2001.{kind} CNAME {target}\n"));
+    nets.collect()
+}
+
+#[test]
+fn zones_count_the_most_their_nets_can_hold() {
+    let engine = |zones: RpzZones| {
+        let mut parts = EngineParts::default();
+        zones.build(&mut parts, usize::MAX).unwrap();
+        BlockEngine::new(parts, BlockResponse::NxDomain)
+    };
+    let empty = kept(|| engine(RpzZones::default()));
+    for kind in ["rpz-ip", "rpz-client-ip", "rpz-nsip"] {
+        let measured = [".", "walled.example."].map(|target| {
+            let zone = nets(kind, target);
+            let kept = kept(|| engine(read_zone(&zone))) - empty;
+            let counted = read_zone(&zone).held();
+            assert!(
+                kept <= counted && counted < kept + kept / 4,
+                "{kind} {target}: {counted} 바이트로 셌지만 {kept} 바이트를 쥡니다"
+            );
+            (counted, kept)
+        });
+        let [(counted, kept), (more_counted, more_kept)] = measured;
+        assert!(more_counted - counted >= more_kept - kept, "{kind}");
+    }
+}
+
+#[test]
+fn a_zone_is_read_only_while_all_it_holds_fits() {
+    let names = |mark: &str| -> String {
+        let owners = branching_names(1 << 12).map(|name| format!("{name}{mark} CNAME .\n"));
+        owners.collect()
+    };
+    for zone in [names(""), names(".rpz-nsdname"), nets("rpz-ip", ".")] {
+        let mut whole = RpzZones::default();
+        assert!(whole.read(zone.as_bytes(), usize::MAX).unwrap());
+        let room = whole.held();
+        assert!(RpzZones::default().read(zone.as_bytes(), room).unwrap());
+        let mut part = RpzZones::default();
+        assert!(!part.read(zone.as_bytes(), room / 3).unwrap());
+        assert!(part.held() < room);
+    }
+}
+
+#[test]
+fn all_that_a_zone_builds_shares_the_room() {
+    let owners = |count: usize, mark: &str| -> String {
+        let owners = branching_names(count).map(|name| format!("{name}{mark} CNAME .\n"));
+        owners.collect()
+    };
+    let nets = nets("rpz-ip", ".");
+    for (qnames, nsdnames) in [
+        (owners(1024, ""), owners(16, ".rpz-nsdname")),
+        (owners(16, ""), zone_of_addresses(".rpz-nsdname")),
+    ] {
+        let least_qnames = least_room(|room| read_zone(&qnames).qnames.build(room).is_some());
+        let least_nsdnames = least_room(|room| read_zone(&nsdnames).nsdnames.build(room).is_some());
+        let built = read_zone(&qnames).qnames.build(usize::MAX).unwrap();
+        let unread = read_zone(&nsdnames).nsdnames.held();
+        let zone = [&*nets, &qnames, &nsdnames].concat();
+        let whole = least_room(|room| {
+            let zones = read_zone(&zone);
+            zones.build(&mut EngineParts::default(), room).is_some()
+        });
+        let first = least_qnames + unread;
+        let second = built.storage_bytes() + least_nsdnames;
+        assert_eq!(first > second, nsdnames.contains("CNAME"));
+        assert_eq!(whole, read_zone(&nets).nets_held() + first.max(second));
     }
 }
 
@@ -51,9 +154,9 @@ $ORIGIN RPZ.Example.
         3600 600 86400 60 )
   IN NS ns
 bad.example CNAME .
-$ORIGIN corp.example
+$Origin corp.example
 host A 192.0.2.7
-     AAAA 2001:db8::7
+\tAAAA 2001:db8::7
 @ CNAME rpz-passthru.
 ",
         &mut parts,
@@ -76,6 +179,44 @@ host A 192.0.2.7
         verdict(&eng, "corp.example."),
         FilterVerdict::Allow
     ));
+}
+
+#[test]
+fn a_directive_is_no_record() {
+    let mut parts = EngineParts::default();
+    parse_rpz_text(
+        "$INCLUDE a 192.0.2.1
+rpz.example. SOA ns admin 1 3600 600 86400 60
+bad.example.rpz.example. CNAME .
+",
+        &mut parts,
+    );
+    let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    assert!(blocked(&eng, "bad.example."));
+}
+
+#[test]
+fn only_the_first_field_of_the_data_counts() {
+    let mut parts = EngineParts::default();
+    parse_rpz_text("bad.example CNAME . other.example.\n", &mut parts);
+    let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    assert!(blocked(&eng, "bad.example."));
+}
+
+#[test]
+fn an_address_that_leads_nowhere_blocks() {
+    for (address, expected) in [
+        ("A 0.0.0.0", true),
+        ("A 127.0.0.1", true),
+        ("AAAA ::", true),
+        ("AAAA ::1", true),
+        ("A 192.0.2.1", false),
+    ] {
+        let mut parts = EngineParts::default();
+        parse_rpz_text(&format!("sunk.example {address}\n"), &mut parts);
+        let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+        assert_eq!(blocked(&eng, "sunk.example."), expected, "{address}");
+    }
 }
 
 #[test]
@@ -111,13 +252,28 @@ fn only_the_label_below_the_apex_marks_a_kind() {
 fn malformed_names_are_not_triggers() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
-        ".. CNAME .\na..example CNAME .\nbad!.example CNAME .\n*.*.x.example CNAME .\n",
+        "\
+.. CNAME .
+a..example CNAME .
+bad!.example CNAME .
+*.*.x.example CNAME .
+rpz-nsdname CNAME .
+..rpz-nsdname CNAME .
+",
         &mut parts,
     );
-    let triggers = parts.rpz_qnames.len();
+    let triggers = parts.rpz_qnames.len() + parts.rpz_nsdnames.len();
     let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
     assert!(!blocked(&eng, "."), "루트 질의를 막으면 안 됩니다");
     assert_eq!(triggers, 0, "잘못된 이름은 트리거가 아닙니다");
+}
+
+#[test]
+fn a_label_may_hold_a_hyphen_or_an_underscore() {
+    let mut parts = EngineParts::default();
+    parse_rpz_text("_ad-s.Example CNAME .\n", &mut parts);
+    let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    assert!(blocked(&eng, "_ad-s.example."));
 }
 
 #[test]
@@ -269,7 +425,7 @@ fn rpz_ip_triggers_parsed() {
     assert!(parts.rpz_nsip[0]
         .net
         .contains(&"127.0.0.1".parse().unwrap()));
-    assert_eq!(parts.rpz_nsdname.len(), 2, "rpz-nsdname 트리거 2건");
+    assert_eq!(parts.rpz_nsdnames.len(), 2, "rpz-nsdname 트리거 2건");
     assert!(
         parts.rpz_qnames.is_empty(),
         "NS 트리거가 qname 트리거로 새지 않음"

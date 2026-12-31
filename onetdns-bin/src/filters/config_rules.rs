@@ -1,35 +1,20 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
 
-use onetdns_config::{LocalZone, LocalZoneKind, Rewrite};
-use onetdns_core::fs::open_regular;
+use onetdns_config::{Config, LocalZone, LocalZoneKind};
 use onetdns_core::RewriteTarget;
-use onetdns_filter::{EngineParts, LocalZoneAction, StaticZone};
+use onetdns_filter::{DomainSet, EngineParts, LocalZoneAction, StaticZone};
 
-pub(super) fn merge_config_filters(
-    parts: &mut EngineParts,
-    rewrites: &[Rewrite],
-    local_zones: &[LocalZone],
-    refused_domains: &[String],
-    rpz_files: &[PathBuf],
-) -> Result<(), String> {
-    for h in refused_domains {
-        parts.refuse.add_suffix(h);
-    }
-    for (index, rw) in rewrites.iter().enumerate() {
+pub(super) fn merge_config_filters(config: &Config, parts: &mut EngineParts) -> Result<(), String> {
+    parts.refuse = DomainSet::of_domains(&config.refused_domains);
+    for (index, rw) in config.rewrites.iter().enumerate() {
         let target = parse_rewrite_answer(&rw.answer).ok_or_else(|| {
             format!("rewrites[{index}].answer needs a valid IP address or DNS name")
         })?;
         add_rewrite(parts, &rw.domain, target)
             .map_err(|error| format!("rewrites[{index}].domain: {error}"))?;
     }
-    for (index, lz) in local_zones.iter().enumerate() {
+    for (index, lz) in config.local_zones.iter().enumerate() {
         apply_local_zone(parts, lz).map_err(|error| format!("local_zones[{index}]: {error}"))?;
-    }
-    for f in rpz_files {
-        open_regular(f)
-            .and_then(|file| onetdns_filter::read_rpz_list(file, parts))
-            .map_err(|error| format!("Could not read the RPZ file ({}): {error}", f.display()))?;
     }
     Ok(())
 }

@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use onetdns_config::{parse_hhmm, Config};
 use onetdns_filter::services::{self, Catalog, Service};
 use onetdns_filter::{
-    BlockEngine, ClientPolicy, EngineParts, NoRoom, ParsedListStore, SubscriptionSource,
+    BlockEngine, ClientPolicy, EngineParts, FilterSources, LoadError, ParsedListStore, Subscription,
 };
 
 use super::compiled_cache::{
@@ -51,7 +51,7 @@ pub(crate) struct BuiltFilter {
     pub(super) left_out: Vec<(Source, String)>,
 }
 
-/// Leaves out the largest lists that do not fit: no list server may stop DNS.
+/// Leaves out lists that cannot be used: no list server may stop DNS.
 pub(crate) fn build_filter(
     config: &Config,
     store: &SourceStore,
@@ -71,19 +71,14 @@ pub(crate) fn build_filter(
     let mut lists = store.copies(sources::active(config));
     let mut left_out = Vec::new();
     let parts = loop {
-        let error = match compiled_parts(config, &service_rules, &lists, store, stop) {
+        match compiled_parts(config, &service_rules, &lists, store, stop) {
             Ok(parts) => break parts,
-            Err(error) => error,
-        };
-        let largest = NoRoom::of(&error)
-            .and_then(|no_room| no_room.subscription)
-            .and_then(|at| {
-                let is_blocklist = |list: &ListCopy| list.source.kind == Kind::Blocklist;
-                let mut blocklists = (0..lists.len()).filter(|&at| is_blocklist(&lists[at]));
-                blocklists.nth(at)
-            })
-            .ok_or_else(|| error.to_string())?;
-        left_out.push((lists.remove(largest).source, error.to_string()));
+            Err(LoadError {
+                error,
+                subscription: Some(at),
+            }) => left_out.push((lists.remove(at).source, error.to_string())),
+            Err(failed) => return Err(failed.error.to_string()),
+        }
     };
     let engine = BlockEngine::new(parts, map_block(config))
         .with_clients(policies)
@@ -101,7 +96,7 @@ fn compiled_parts(
     lists: &[ListCopy],
     store: &SourceStore,
     stop: &dyn Fn() -> bool,
-) -> std::io::Result<EngineParts> {
+) -> Result<EngineParts, LoadError> {
     let compile = |parsed: Option<&mut dyn ParsedListStore>| {
         compile(config, service_rules, lists, store.room(), parsed, stop)
     };
@@ -115,9 +110,9 @@ fn compiled_parts(
         return Ok(parts);
     }
     let mut parsed_lists = ParsedListDir::new(dir.join("parsed-lists"));
-    let mut parts = compile(Some(&mut parsed_lists))?;
+    let parts = compile(Some(&mut parsed_lists))?;
     parsed_lists.remove_unused();
-    save_compiled_filter_cache(&cache, &mut parts, fingerprint);
+    save_compiled_filter_cache(&cache, &parts, fingerprint);
     Ok(parts)
 }
 
@@ -128,41 +123,27 @@ fn compile(
     room: usize,
     parsed_lists: Option<&mut dyn ParsedListStore>,
     stop: &dyn Fn() -> bool,
-) -> std::io::Result<EngineParts> {
-    let of_kind = |kind| lists.iter().filter(move |list| list.source.kind == kind);
-    let subscriptions: Vec<SubscriptionSource<'_>> = of_kind(Kind::Blocklist)
-        .map(|list| SubscriptionSource {
-            name: &list.source.url,
-            path: &list.path,
-        })
-        .collect();
+) -> Result<EngineParts, LoadError> {
+    let subscriptions = lists.iter().map(|list| Subscription {
+        name: &list.source.url,
+        path: &list.path,
+        is_rpz: list.source.kind == Kind::Rpz,
+    });
+    let subscriptions: Vec<Subscription<'_>> = subscriptions.collect();
     let block_rules = service_rules.iter().chain(&config.block_rules);
     let block_rules: Vec<&str> = block_rules.map(String::as_str).collect();
     let allow_rules: Vec<&str> = config.allow_rules.iter().map(String::as_str).collect();
-    onetdns_filter::load_parts_with_store(
-        &config.blocklists,
-        &config.allowlists,
-        &subscriptions,
-        room,
-        &block_rules,
-        &allow_rules,
-        parsed_lists,
-        stop,
-        |parts| {
-            merge_config_filters(
-                parts,
-                &config.rewrites,
-                &config.local_zones,
-                &config.refused_domains,
-                &config.rpz_files,
-            )
-            .map_err(std::io::Error::other)?;
-            for feed in of_kind(Kind::Rpz) {
-                onetdns_filter::read_rpz_list(feed.open()?, parts)?;
-            }
-            Ok(())
-        },
-    )
+    let sources = FilterSources {
+        blocklists: &config.blocklists,
+        allowlists: &config.allowlists,
+        rpz_files: &config.rpz_files,
+        subscriptions: &subscriptions,
+        block_rules: &block_rules,
+        allow_rules: &allow_rules,
+    };
+    let mut parts = onetdns_filter::load_parts(&sources, room, parsed_lists, stop)?;
+    merge_config_filters(config, &mut parts).map_err(std::io::Error::other)?;
+    Ok(parts)
 }
 
 fn client_policies(
@@ -207,13 +188,10 @@ pub(crate) fn validate_filter_config(config: &Config) -> Result<(), String> {
     for client in &config.clients {
         named_services(&catalog, &client.blocked_services)?;
     }
-    merge_config_filters(
-        &mut EngineParts::default(),
-        &config.rewrites,
-        &config.local_zones,
-        &config.refused_domains,
-        &config.rpz_files,
-    )
+    for file in &config.rpz_files {
+        onetdns_filter::check_rpz_file(file).map_err(|error| error.to_string())?;
+    }
+    merge_config_filters(config, &mut EngineParts::default())
 }
 
 #[cfg(test)]

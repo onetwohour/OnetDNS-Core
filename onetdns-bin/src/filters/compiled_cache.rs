@@ -115,11 +115,7 @@ pub(super) fn load_compiled_filter_cache(
     }
 }
 
-pub(super) fn save_compiled_filter_cache(
-    path: &Path,
-    parts: &mut EngineParts,
-    fingerprint: [u8; 32],
-) {
+pub(super) fn save_compiled_filter_cache(path: &Path, parts: &EngineParts, fingerprint: [u8; 32]) {
     if let Some(parent) = path.parent() {
         if let Err(error) = std::fs::create_dir_all(parent) {
             onetdns_core::warn!(event = "filter.cache_dir_failed", path = %path.display(), %error, "Could not create the compiled filter cache directory");

@@ -2,6 +2,7 @@ use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::engine::{BlockEngine, EngineParts};
+use crate::loader::RpzZones;
 
 pub(super) fn client() -> ClientInfo<'static> {
     ClientInfo {
@@ -20,6 +21,14 @@ pub(super) fn engine_with(parts: EngineParts) -> BlockEngine {
     BlockEngine::new(parts, BlockResponse::NxDomain)
 }
 
+pub(super) fn rpz_parts(zones: &[&str]) -> EngineParts {
+    let mut read = RpzZones::default();
+    zones.iter().for_each(|zone| read.read_text(zone));
+    let mut parts = EngineParts::default();
+    read.build(&mut parts, usize::MAX).unwrap();
+    parts
+}
+
 pub(super) fn count(engine: &BlockEngine, asked: &str, client: ClientInfo) -> FilterVerdict {
     let mut key = crate::NameKey::default();
     let client = engine.client(client);
@@ -31,4 +40,18 @@ pub(super) fn count(engine: &BlockEngine, asked: &str, client: ClientInfo) -> Fi
 pub(super) fn rule_hits(engine: &BlockEngine) -> Vec<(String, u64)> {
     let top = engine.top_rule_hits(20).into_iter();
     top.map(|hit| (hit.rule, hit.hits)).collect()
+}
+
+pub(crate) fn branching_names(count: usize) -> impl Iterator<Item = String> + Clone {
+    let digits = count.next_power_of_two().ilog2() as usize;
+    (0..count).map(move |n| format!("{n:0digits$b}"))
+}
+
+pub(crate) fn least_room(mut fits: impl FnMut(usize) -> bool) -> usize {
+    let (mut none, mut some) = (0usize, 1 << 26);
+    while some - none > 1 {
+        let room = none.midpoint(some);
+        *(if fits(room) { &mut some } else { &mut none }) = room;
+    }
+    some
 }

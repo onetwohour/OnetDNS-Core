@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use onetdns_proto::{Name, RData, Reader as DnsReader, RecordType, Writer as DnsWriter};
 
 use super::CacheError;
-use crate::compact::DecodeInput;
 use crate::engine::FilterLoadReport;
 
 pub(super) fn encoded_len(value: usize) -> Result<[u8; 4], CacheError> {
@@ -12,26 +12,17 @@ pub(super) fn encoded_len(value: usize) -> Result<[u8; 4], CacheError> {
         .map_err(|_| CacheError::new("Compiled filter cache has too many entries"))
 }
 
-#[derive(Default)]
 pub(super) struct Encoder<'a> {
-    pub(super) bytes: Vec<u8>,
-    chunks: Option<&'a mut dyn FnMut(&[u8])>,
+    output: &'a mut dyn FnMut(&[u8]),
 }
 
 impl<'a> Encoder<'a> {
-    pub(super) fn streaming(chunks: &'a mut dyn FnMut(&[u8])) -> Self {
-        Self {
-            bytes: Vec::new(),
-            chunks: Some(chunks),
-        }
+    pub(super) fn new(output: &'a mut dyn FnMut(&[u8])) -> Self {
+        Self { output }
     }
 
     pub(super) fn write(&mut self, bytes: &[u8]) {
-        if let Some(chunks) = &mut self.chunks {
-            chunks(bytes);
-        } else {
-            self.bytes.extend_from_slice(bytes);
-        }
+        (self.output)(bytes);
     }
 
     pub(super) fn u8(&mut self, value: u8) {
@@ -46,7 +37,7 @@ impl<'a> Encoder<'a> {
         self.write(&value.to_le_bytes());
     }
 
-    fn u64(&mut self, value: u64) {
+    pub(super) fn u64(&mut self, value: u64) {
         self.write(&value.to_le_bytes());
     }
 
@@ -55,7 +46,7 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    fn blob(&mut self, value: &[u8]) -> Result<(), CacheError> {
+    pub(super) fn blob(&mut self, value: &[u8]) -> Result<(), CacheError> {
         self.len(value.len())?;
         self.write(value);
         Ok(())
@@ -64,39 +55,51 @@ impl<'a> Encoder<'a> {
     pub(super) fn string(&mut self, value: &str) -> Result<(), CacheError> {
         self.blob(value.as_bytes())
     }
+}
 
-    pub(super) fn varint(&mut self, mut value: u32) {
-        let mut bytes = [0u8; 5];
-        let mut len = 0;
-        loop {
-            let low = (value & 0x7f) as u8;
-            value >>= 7;
-            if value == 0 {
-                bytes[len] = low;
-                len += 1;
-                break;
-            }
-            bytes[len] = low | 0x80;
-            len += 1;
+const TRUNCATED: CacheError = CacheError("Compiled filter cache is truncated");
+pub(super) const READ_FAILED: CacheError = CacheError("Could not read the compiled filter cache");
+
+pub(super) struct Decoder<R> {
+    input: R,
+    left: usize,
+    taken: Vec<u8>,
+}
+
+impl<R: Read> Decoder<R> {
+    pub(super) fn new(input: R, left: usize) -> Self {
+        Self {
+            input,
+            left,
+            taken: Vec::new(),
         }
-        self.write(&bytes[..len]);
     }
-}
 
-pub(super) struct Decoder<I> {
-    pub(super) input: I,
-}
-
-impl<I: DecodeInput> Decoder<I> {
-    pub(super) fn new(input: I) -> Self {
-        Self { input }
+    pub(super) fn left(&self) -> usize {
+        self.left
     }
 
     pub(super) fn take(&mut self, count: usize) -> Result<&[u8], CacheError> {
-        if count > self.input.remaining() {
-            return Err(CacheError::new("Compiled filter cache is truncated"));
-        }
-        self.input.take(count).map_err(CacheError::new)
+        let mut taken = std::mem::take(&mut self.taken);
+        self.fill(&mut taken, count)?;
+        self.taken = taken;
+        Ok(&self.taken)
+    }
+
+    pub(super) fn take_vec(&mut self, count: usize) -> Result<Vec<u8>, CacheError> {
+        let mut taken = Vec::new();
+        self.fill(&mut taken, count)?;
+        Ok(taken)
+    }
+
+    fn fill(&mut self, taken: &mut Vec<u8>, count: usize) -> Result<(), CacheError> {
+        self.left = self.left.checked_sub(count).ok_or(TRUNCATED)?;
+        taken.clear();
+        taken
+            .try_reserve_exact(count)
+            .map_err(|_| CacheError::new("Out of memory loading compiled filter cache entries"))?;
+        taken.resize(count, 0);
+        self.input.read_exact(taken).map_err(|_| READ_FAILED)
     }
 
     pub(super) fn u8(&mut self) -> Result<u8, CacheError> {
@@ -115,21 +118,25 @@ impl<I: DecodeInput> Decoder<I> {
         )?))
     }
 
-    fn u64(&mut self) -> Result<u64, CacheError> {
+    pub(super) fn u64(&mut self) -> Result<u64, CacheError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(
             |_| CacheError::new("Could not read a 64-bit integer from the compiled filter cache"),
         )?))
     }
 
+    pub(super) fn size(&mut self) -> Result<usize, CacheError> {
+        self.u64()?.try_into().map_err(|_| TRUNCATED)
+    }
+
     pub(super) fn count(&mut self, least_bytes: usize) -> Result<usize, CacheError> {
         let count = self.u32()? as usize;
-        if count > self.input.remaining() / least_bytes {
-            return Err(CacheError::new("Compiled filter cache is truncated"));
+        if count > self.left / least_bytes {
+            return Err(TRUNCATED);
         }
         Ok(count)
     }
 
-    fn blob(&mut self) -> Result<&[u8], CacheError> {
+    pub(super) fn blob(&mut self) -> Result<&[u8], CacheError> {
         let len = self.u32()? as usize;
         self.take(len)
     }
@@ -139,19 +146,6 @@ impl<I: DecodeInput> Decoder<I> {
         let value = std::str::from_utf8(bytes)
             .map_err(|_| CacheError::new("Invalid string in compiled filter cache"))?;
         Ok(value.to_owned())
-    }
-
-    pub(super) fn varint(&mut self) -> Result<u32, CacheError> {
-        let mut value = 0u64;
-        for shift in [0, 7, 14, 21, 28] {
-            let byte = self.u8()?;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return u32::try_from(value)
-                    .map_err(|_| CacheError::new("Oversized number in compiled filter cache"));
-            }
-        }
-        Err(CacheError::new("Oversized number in compiled filter cache"))
     }
 
     pub(super) fn boolean(&mut self) -> Result<bool, CacheError> {
@@ -175,9 +169,9 @@ pub(super) fn encode_vec<T>(
     Ok(())
 }
 
-pub(super) fn decode_vec<I: DecodeInput, T>(
-    r: &mut Decoder<I>,
-    mut decode: impl FnMut(&mut Decoder<I>) -> Result<T, CacheError>,
+pub(super) fn decode_vec<R: Read, T>(
+    r: &mut Decoder<R>,
+    mut decode: impl FnMut(&mut Decoder<R>) -> Result<T, CacheError>,
 ) -> Result<Vec<T>, CacheError> {
     let count = r.count(1)?;
     let mut values = Vec::new();
@@ -194,7 +188,7 @@ pub(super) fn encode_strings(w: &mut Encoder<'_>, values: &[String]) -> Result<(
     encode_vec(w, values, |w, value| w.string(value))
 }
 
-pub(super) fn decode_strings(r: &mut Decoder<impl DecodeInput>) -> Result<Vec<String>, CacheError> {
+pub(super) fn decode_strings(r: &mut Decoder<impl Read>) -> Result<Vec<String>, CacheError> {
     decode_vec(r, |r| r.string())
 }
 
@@ -210,7 +204,7 @@ pub(super) fn encode_record_types(
 }
 
 pub(super) fn decode_record_types(
-    r: &mut Decoder<impl DecodeInput>,
+    r: &mut Decoder<impl Read>,
 ) -> Result<Vec<RecordType>, CacheError> {
     decode_vec(r, |r| Ok(RecordType(r.u16()?)))
 }
@@ -236,9 +230,7 @@ pub(super) fn encode_report(
     Ok(())
 }
 
-pub(super) fn decode_report(
-    r: &mut Decoder<impl DecodeInput>,
-) -> Result<FilterLoadReport, CacheError> {
+pub(super) fn decode_report(r: &mut Decoder<impl Read>) -> Result<FilterLoadReport, CacheError> {
     let rules_total = r.u64()?;
     let rules_skipped = r.u64()?;
     let invalid_regex = r.u64()?;
@@ -273,7 +265,7 @@ pub(super) fn encode_name(w: &mut Encoder<'_>, name: &Name) -> Result<(), CacheE
     w.blob(&wire.buf)
 }
 
-pub(super) fn decode_name(r: &mut Decoder<impl DecodeInput>) -> Result<Name, CacheError> {
+pub(super) fn decode_name(r: &mut Decoder<impl Read>) -> Result<Name, CacheError> {
     let bytes = r.blob()?;
     let mut wire = DnsReader::new(bytes);
     let name = Name::parse(&mut wire)
@@ -298,7 +290,7 @@ pub(super) fn encode_rdata(w: &mut Encoder<'_>, rdata: &RData) -> Result<(), Cac
     w.blob(&wire.buf)
 }
 
-pub(super) fn decode_rdata(r: &mut Decoder<impl DecodeInput>) -> Result<RData, CacheError> {
+pub(super) fn decode_rdata(r: &mut Decoder<impl Read>) -> Result<RData, CacheError> {
     let rtype = RecordType(r.u16()?);
     let bytes = r.blob()?;
     let mut wire = DnsReader::new(bytes);
@@ -329,9 +321,9 @@ pub(super) fn encode_option<T>(
     }
 }
 
-pub(super) fn decode_option<I: DecodeInput, T>(
-    r: &mut Decoder<I>,
-    decode: impl FnOnce(&mut Decoder<I>) -> Result<T, CacheError>,
+pub(super) fn decode_option<R: Read, T>(
+    r: &mut Decoder<R>,
+    decode: impl FnOnce(&mut Decoder<R>) -> Result<T, CacheError>,
 ) -> Result<Option<T>, CacheError> {
     match r.u8()? {
         0 => Ok(None),

@@ -41,6 +41,32 @@ fn a_deferred_change_is_rejected_for_what_a_build_would_reject() {
     };
     let error = validate_filter_config(&bad_rewrite).unwrap_err();
     assert!(error.contains("rewrites[0].domain"), "{error}");
+
+    let dir = ScratchDir::new();
+    let missing_zone = Config {
+        rpz_files: vec![dir.join("missing.rpz")],
+        ..Config::default()
+    };
+    let error = validate_filter_config(&missing_zone).unwrap_err();
+    assert!(error.contains("missing.rpz"), "{error}");
+}
+
+#[test]
+fn a_build_applies_the_rules_of_the_config() {
+    let config = Config {
+        refused_domains: vec!["refused.example".to_string()],
+        rewrites: vec![Rewrite {
+            domain: "router.example".to_string(),
+            answer: "192.0.2.1".to_string(),
+        }],
+        ..Config::default()
+    };
+    let engine = engine_for(&config).unwrap();
+    let verdict = |name| verdict_for(&engine, name, &from_address("192.0.2.9"));
+    let refused = FilterVerdict::Block(onetdns_core::BlockResponse::Refused);
+    assert_eq!(verdict("deep.refused.example"), refused);
+    let address = onetdns_core::RewriteTarget::ip("192.0.2.1".parse().unwrap());
+    assert_eq!(verdict("router.example"), FilterVerdict::Rewrite(address));
 }
 
 #[test]
@@ -252,6 +278,31 @@ fn of_downloaded_lists_that_do_not_fit_together_the_largest_is_left_out() {
     };
     assert_eq!(*left_out, Source::blocklist(&large));
     assert!(error.contains("memory"), "{error}");
+}
+
+#[test]
+fn a_downloaded_list_whose_copy_is_damaged_is_left_out() {
+    let dir = ScratchDir::new();
+    let [kept, damaged] =
+        ["kept", "damaged"].map(|name| format!("https://lists.example/{name}.txt"));
+    let store = SourceStore::offline(&dir.join("lists"));
+    store.save(&Source::blocklist(&damaged), "||damaged.example^\n");
+    for copy in std::fs::read_dir(dir.join("lists")).unwrap() {
+        let path = copy.unwrap().path();
+        let text = [std::fs::read(&path).unwrap(), vec![0xff]].concat();
+        std::fs::write(&path, text).unwrap();
+    }
+    store.save(&Source::blocklist(&kept), "||kept.example^\n");
+    let config = Config {
+        blocklist_urls: vec![damaged.clone(), kept],
+        ..Config::default()
+    };
+    let built = build_filter(&config, &store, &|| false).unwrap();
+    let client = from_address("192.0.2.1");
+    let verdict = verdict_for(&built.engine, "kept.example", &client);
+    assert!(matches!(verdict, FilterVerdict::Block(_)));
+    let left_out: Vec<_> = built.left_out.iter().map(|(source, _)| source).collect();
+    assert_eq!(left_out, [&Source::blocklist(&damaged)]);
 }
 
 #[test]

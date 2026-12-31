@@ -132,39 +132,19 @@ fn static_local_zone_answers_only_listed_names() {
 }
 
 #[test]
-fn empty_suffix_rule_is_rejected_so_both_paths_agree() {
-    for rule in [".", "", ".."] {
+fn a_rule_for_the_root_blocks_nothing() {
+    for (rule, names) in [(".", 1), ("", 1), ("..", 1), ("*.", 2)] {
         let mut set = DomainSet::default();
         set.add_suffix(rule);
         set.add_suffix("blocked.example");
-        assert_eq!(set.len(), 1, "rule={rule:?}");
-        for finalized in [false, true] {
-            if finalized {
-                set.finalize();
-            }
-            assert!(!set.matches(""), "rule={rule:?} finalized={finalized}");
-            assert!(
-                !set.matches("example.com"),
-                "rule={rule:?} finalized={finalized}"
-            );
-            assert!(
-                set.matches("sub.blocked.example"),
-                "rule={rule:?} finalized={finalized}"
-            );
+        assert_eq!(set.len(), names, "{rule:?}");
+        for (name, matches) in [
+            ("", false),
+            ("example.com", false),
+            ("sub.blocked.example", true),
+        ] {
+            assert_eq!(set.matches(name), matches, "{rule:?} {name:?}");
         }
-    }
-
-    let mut set = DomainSet::default();
-    set.add_suffix("*.");
-    set.add_suffix("blocked.example");
-    assert_eq!(set.len(), 2);
-    for finalized in [false, true] {
-        if finalized {
-            set.finalize();
-        }
-        assert!(!set.matches(""), "finalized={finalized}");
-        assert!(!set.matches("example.com"), "finalized={finalized}");
-        assert!(set.matches("sub.blocked.example"), "finalized={finalized}");
     }
 
     let mut parts = EngineParts::default();
@@ -356,17 +336,17 @@ fn from_list(lines: &[&str], user: &[&str]) -> EngineParts {
     let dir = onetdns_core::test_scratch::ScratchDir::new();
     let path = dir.join("malware.list");
     std::fs::write(&path, lines.join("\n")).unwrap();
-    crate::loader::load_parts_with_subscriptions(
-        &[] as &[std::path::PathBuf],
-        &[] as &[std::path::PathBuf],
-        &[crate::loader::SubscriptionSource {
-            name: LIST,
-            path: &path,
-        }],
-        user,
-        &[],
-    )
-    .unwrap()
+    let list = crate::Subscription {
+        name: LIST,
+        path: &path,
+        is_rpz: false,
+    };
+    let sources = crate::FilterSources {
+        subscriptions: &[list],
+        block_rules: user,
+        ..crate::FilterSources::default()
+    };
+    crate::load_parts(&sources, usize::MAX, None, &|| false).unwrap()
 }
 
 #[test]

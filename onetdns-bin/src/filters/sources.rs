@@ -310,7 +310,7 @@ impl SourceStore {
                 event = "filter.list_left_out",
                 url = %source.url,
                 %error,
-                "A filter list does not fit in memory; its rules do not apply"
+                "A filter list is left out; its rules do not apply"
             );
             entries.entry(source).or_default().left_out = Some(error);
         }

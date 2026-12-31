@@ -39,12 +39,14 @@ fn describe_list(list: &ParsedList) -> String {
         .sets
         .iter()
         .map(|(slot, set)| {
-            let names = |run: &KeyRun| run.names().map(str::to_owned).collect::<Vec<_>>();
+            let pieces = |runs: &[Run]| -> Vec<Vec<Box<[u8]>>> {
+                runs.iter().map(|run| run.pieces().to_vec()).collect()
+            };
             format!(
                 "{:?} {:?} {:?}",
                 encode_slot_bytes(slot),
-                names(&set.exact),
-                names(&set.suffix)
+                pieces(&set.exact),
+                pieces(&set.domains)
             )
         })
         .collect();
@@ -56,9 +58,10 @@ fn describe_list(list: &ParsedList) -> String {
 }
 
 fn encode_slot_bytes(slot: &Slot) -> Vec<u8> {
-    let mut w = Encoder::default();
-    encode_slot(&mut w, slot).unwrap();
-    w.bytes
+    let mut bytes = Vec::new();
+    let mut write = |more: &[u8]| bytes.extend_from_slice(more);
+    encode_slot(&mut Encoder::new(&mut write), slot).unwrap();
+    bytes
 }
 
 #[test]
@@ -68,7 +71,6 @@ fn parsed_list_roundtrips_names_slots_lines_and_report() {
     assert_eq!(list.other_lines.len(), 2);
     let encoded = encode_list(&list, [7; 32]);
     let restored = decode_list(&encoded, [7; 32]).unwrap();
-    assert!(matches!(restored.sets[0].1.suffix, KeyRun::Stored { .. }));
     assert_eq!(describe_list(&restored), describe_list(&list));
 }
 
@@ -90,55 +92,66 @@ fn parsed_list_rejects_wrong_key_truncation_and_every_single_byte_corruption() {
 }
 
 #[test]
-fn names_that_grow_past_the_room_left_for_them_are_rejected() {
-    let list = parsed("||ads.example^\n||tracker.ads.example^\n");
-    let (_, set) = &list.sets[0];
-    let mut w = Encoder::default();
-    encode_names(&mut w, &set.suffix).unwrap();
-    let names: usize = set.suffix.names().map(str::len).sum();
-    let left = |mut room: usize| {
-        decode_names(&mut Decoder::new(w.bytes.as_slice()), &mut room).map(|_| room)
-    };
-    assert_eq!(left(names + 3).ok(), Some(3));
-    assert!(left(names - 1).is_err());
+fn a_sealed_list_of_names_out_of_order_is_rejected() {
+    let mut list = parsed("||a.example^\n||b.example^\n");
+    let (_, set) = &mut list.sets[0];
+    let mut runs = set.domains[0].pieces().to_vec();
+    assert_eq!(*runs[0], *b"\0\x09elpmaxe.a\x08\x01b");
+    for (last, whole) in [(b'c', true), (b'a', false)] {
+        *runs[0].last_mut().unwrap() = last;
+        let sealed = reseal(&body_of(&[Kind::Block], &[runs.clone()]), [1; 32]);
+        assert_eq!(decode_list(&sealed, [1; 32]).is_ok(), whole);
+    }
 }
 
 #[test]
-fn sealed_parsed_list_with_names_out_of_order_is_rejected() {
-    let mut list = parsed("||b.example^\n||a.example^\n");
-    let (_, set) = &mut list.sets[0];
-    let mut names: Vec<String> = set.suffix.names().map(str::to_owned).collect();
-    names.reverse();
-    let mut joined = String::new();
-    let mut offsets = vec![0];
-    for name in &names {
-        joined.push_str(name);
-        offsets.push(joined.len() as u32);
+fn a_sealed_list_of_sets_out_of_order_is_rejected() {
+    for (kinds, whole) in [
+        ([Kind::Block, Kind::Allow], true),
+        ([Kind::Allow, Kind::Block], false),
+        ([Kind::Block, Kind::Block], false),
+    ] {
+        let sealed = reseal(&body_of(&kinds, &[]), [1; 32]);
+        assert_eq!(decode_list(&sealed, [1; 32]).is_ok(), whole);
     }
-    set.suffix = KeyRun::Stored {
-        names: joined,
-        offsets,
-    };
-    let encoded = encode_list(&list, [1; 32]);
-    assert!(decode_list(&encoded, [1; 32]).is_err());
+}
+
+#[test]
+fn a_sealed_list_with_bytes_left_over_is_rejected() {
+    let whole = body_of(&[Kind::Block], &[]);
+    assert!(decode_list(&reseal(&whole, [1; 32]), [1; 32]).is_ok());
+    let longer = [&whole[..], &[0]].concat();
+    assert!(decode_list(&reseal(&longer, [1; 32]), [1; 32]).is_err());
+}
+
+fn body_of(kinds: &[Kind], domains: &[Vec<Box<[u8]>>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut write = |more: &[u8]| body.extend_from_slice(more);
+    let mut w = Encoder::new(&mut write);
+    encode_report(&mut w, &Default::default()).unwrap();
+    encode_strings(&mut w, &[]).unwrap();
+    w.len(kinds.len()).unwrap();
+    for &kind in kinds {
+        encode_slot(&mut w, &Slot::Plain(kind)).unwrap();
+        encode_runs(&mut w, &[]).unwrap();
+        encode_vec(&mut w, domains, |w, run| {
+            encode_vec(w, run, |w, piece| w.blob(piece))
+        })
+        .unwrap();
+    }
+    body
+}
+
+fn reseal(body: &[u8], key: [u8; 32]) -> Vec<u8> {
+    let digest = Sha256::digest(body).into();
+    let header = seal(LIST_MAGIC, LIST_LAYOUT, key, body.len(), digest);
+    [&header, body].concat()
 }
 
 #[test]
 fn parsed_list_decoder_never_panics_on_resealed_mutations() {
     let key = [0x44; 32];
     let seed = encode_list(&parsed(PARSED_RULES), key);
-    let reseal = |body: &[u8]| -> Vec<u8> {
-        let mut out = seal(
-            LIST_MAGIC,
-            LIST_LAYOUT,
-            key,
-            body.len(),
-            Sha256::digest(body).into(),
-        )
-        .to_vec();
-        out.extend_from_slice(body);
-        out
-    };
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
         state ^= state << 13;
@@ -156,14 +169,11 @@ fn parsed_list_decoder_never_panics_on_resealed_mutations() {
             8 => body.insert(index, (next() & 0xff) as u8),
             _ => body.truncate(index),
         }
-        if let Ok(restored) = decode_list(&reseal(&body), key) {
+        if let Ok(restored) = decode_list(&reseal(&body, key), key) {
             accepted += 1;
-            for (_, set) in &restored.sets {
-                for run in [&set.exact, &set.suffix] {
-                    let names: Vec<&str> = run.names().collect();
-                    assert!(names
-                        .windows(2)
-                        .all(|pair| crate::compact::reverse_cmp(pair[0], pair[1]).is_lt()));
+            for (_, set) in restored.sets {
+                for run in set.exact.into_iter().chain(set.domains) {
+                    assert!(Run::checked(run.pieces().to_vec()).is_some());
                 }
             }
         }

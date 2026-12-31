@@ -2,9 +2,8 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha256};
 
-use super::codec::encoded_len;
+use super::codec::{Decoder, READ_FAILED};
 use super::CacheError;
-use crate::compact::DecodeInput;
 
 pub(super) fn tag_of(layout: &str) -> [u8; 4] {
     let digest: [u8; 32] = Sha256::digest(layout.as_bytes()).into();
@@ -25,23 +24,6 @@ pub(super) fn seal(
     header[44..52].copy_from_slice(&(payload_len as u64).to_le_bytes());
     header[52..].copy_from_slice(&payload_digest);
     header
-}
-
-pub(super) fn unseal<'a>(
-    encoded: &'a [u8],
-    magic: &[u8; 8],
-    layout: &str,
-    expected_fingerprint: [u8; 32],
-) -> Result<&'a [u8], CacheError> {
-    let digest = check_header(encoded, encoded.len(), magic, layout, expected_fingerprint)?;
-    let payload = &encoded[HEADER_BYTES..];
-    let actual_digest: [u8; 32] = Sha256::digest(payload).into();
-    if digest != actual_digest {
-        return Err(CacheError::new(
-            "Compiled filter cache integrity check failed",
-        ));
-    }
-    Ok(payload)
 }
 
 fn check_header(
@@ -87,16 +69,14 @@ fn check_header(
     Ok(digest)
 }
 
-const READ_FAILED: &str = "Could not read the compiled filter cache";
-
 /// Hashed in a pass of its own, so nothing is decoded before it is known to be intact.
 pub(super) fn open_sealed<'f, R: Read + Seek>(
     file: &'f mut R,
     magic: &[u8; 8],
     layout: &str,
     expected_fingerprint: [u8; 32],
-) -> Result<FileInput<BufReader<&'f mut R>>, CacheError> {
-    let io = |_| CacheError::new(READ_FAILED);
+) -> Result<Decoder<BufReader<&'f mut R>>, CacheError> {
+    let io = |_| READ_FAILED;
     let total = file.seek(SeekFrom::End(0)).map_err(io)?;
     let total = usize::try_from(total).unwrap_or(usize::MAX);
     file.seek(SeekFrom::Start(0)).map_err(io)?;
@@ -125,57 +105,8 @@ pub(super) fn open_sealed<'f, R: Read + Seek>(
     }
     file.seek(SeekFrom::Start(HEADER_BYTES as u64))
         .map_err(io)?;
-    Ok(FileInput {
-        reader: BufReader::with_capacity(STREAM_BUFFER_BYTES, file),
-        buffer: Vec::new(),
-        remaining: payload_len,
-    })
-}
-
-pub(super) struct FileInput<R> {
-    reader: R,
-    buffer: Vec<u8>,
-    remaining: usize,
-}
-
-impl<R: Read> FileInput<R> {
-    fn advance(&mut self, len: usize) -> Result<(), &'static str> {
-        self.remaining = self
-            .remaining
-            .checked_sub(len)
-            .ok_or("Compact map data is truncated")?;
-        Ok(())
-    }
-}
-
-impl<R: Read> DecodeInput for FileInput<R> {
-    fn take(&mut self, len: usize) -> Result<&[u8], &'static str> {
-        self.advance(len)?;
-        self.buffer.clear();
-        self.buffer
-            .try_reserve(len)
-            .map_err(|_| "Out of memory reading the compiled filter cache")?;
-        self.buffer.resize(len, 0);
-        self.reader
-            .read_exact(&mut self.buffer)
-            .map_err(|_| READ_FAILED)?;
-        Ok(&self.buffer)
-    }
-
-    fn take_vec(&mut self, len: usize, error: &'static str) -> Result<Vec<u8>, &'static str> {
-        self.advance(len)?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| error)?;
-        bytes.resize(len, 0);
-        self.reader
-            .read_exact(&mut bytes)
-            .map_err(|_| READ_FAILED)?;
-        Ok(bytes)
-    }
-
-    fn remaining(&self) -> usize {
-        self.remaining
-    }
+    let payload = BufReader::with_capacity(STREAM_BUFFER_BYTES, file);
+    Ok(Decoder::new(payload, payload_len))
 }
 
 /// Magic, layout tag, fingerprint, length and hash.
@@ -243,15 +174,6 @@ impl<'a, W: Write> PayloadStream<'a, W> {
         }
         self.digest.update(&self.buffer);
         self.buffer.clear();
-    }
-
-    pub(super) fn u16(&mut self, value: u16) {
-        self.write(&value.to_le_bytes());
-    }
-
-    pub(super) fn len(&mut self, value: usize) -> Result<(), CacheError> {
-        self.write(&encoded_len(value)?);
-        Ok(())
     }
 
     pub(super) fn finish(mut self) -> std::io::Result<(usize, [u8; 32])> {

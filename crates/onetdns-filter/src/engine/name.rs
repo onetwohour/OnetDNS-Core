@@ -8,7 +8,7 @@ use onetdns_proto::{Labels, Name};
 pub struct NameKey([u8; KEY_MAX]);
 
 /// Each octet of a name takes at most three bytes, as a replacement character does.
-const KEY_MAX: usize = 3 * (MAX_NAME_LEN - 1);
+pub(crate) const KEY_MAX: usize = 3 * (MAX_NAME_LEN - 1);
 
 impl Default for NameKey {
     fn default() -> Self {

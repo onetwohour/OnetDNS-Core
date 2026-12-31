@@ -415,18 +415,17 @@ fn filter_block_records_the_subscription_list() {
     let dir = onetdns_core::test_scratch::ScratchDir::new();
     let list = dir.join("ads.list");
     std::fs::write(&list, "||listed.test^\n").unwrap();
-    let subscriptions = [onetdns_filter::SubscriptionSource {
-        name: "https://lists.example/ads.txt",
-        path: &list,
-    }];
-    let parts = onetdns_filter::load_parts_with_subscriptions(
-        &[] as &[&str],
-        &[] as &[&str],
-        &subscriptions,
-        &["||typed.test^"],
-        &[],
-    )
-    .expect("구독 규칙");
+    let sources = onetdns_filter::FilterSources {
+        subscriptions: &[onetdns_filter::Subscription {
+            name: "https://lists.example/ads.txt",
+            path: &list,
+            is_rpz: false,
+        }],
+        block_rules: &["||typed.test^"],
+        ..Default::default()
+    };
+    let parts = onetdns_filter::load_parts(&sources, usize::MAX, None, &|| false);
+    let parts = parts.expect("구독 규칙");
     let (recorder, stats) = querylog_recorder();
     let upstream = udp_server(([127, 0, 0, 1], 0), |request| {
         let listed = ApName::from_str("listed.test").unwrap();
@@ -462,7 +461,7 @@ fn filter_block_records_the_subscription_list() {
 #[test]
 fn rewrite_uses_local_ttl_instead_of_block_ttl() {
     let mut parts = onetdns_filter::EngineParts::default();
-    parts.block.add_exact("blocked.test");
+    parts.block = onetdns_filter::DomainSet::of_domains(["blocked.test"]);
     parts.rewrites.add_exact(
         "rewrite.test",
         RewriteTarget::ip(Ipv4Addr::new(192, 0, 2, 17).into()),

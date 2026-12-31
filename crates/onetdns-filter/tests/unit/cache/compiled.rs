@@ -3,7 +3,7 @@ use onetdns_core::{
     BlockResponse, ClientInfo, CnameTarget, FilterVerdict, RewriteTarget, Transport,
 };
 use onetdns_proto::{Name, RData};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 
 use crate::cache::seal::tag_of;
 use crate::engine::{
@@ -26,6 +26,16 @@ fn verdict(parts: EngineParts, name: &str, rtype: RecordType) -> String {
     format!("{:?}", engine.verdict(&name, rtype, &client()))
 }
 
+fn written(parts: &EngineParts, fingerprint: [u8; 32]) -> Vec<u8> {
+    let mut file = std::io::Cursor::new(Vec::new());
+    write_engine_cache(parts, fingerprint, &mut file).unwrap();
+    file.into_inner()
+}
+
+fn read(encoded: &[u8], fingerprint: [u8; 32]) -> Result<EngineParts, CacheError> {
+    read_engine_cache(&mut std::io::Cursor::new(encoded), fingerprint)
+}
+
 #[test]
 fn engine_cache_roundtrip_preserves_domain_and_typed_verdicts() {
     let mut parts = EngineParts::default();
@@ -40,15 +50,15 @@ fn engine_cache_roundtrip_preserves_domain_and_typed_verdicts() {
     parts.report.rules_total = 3;
 
     let fingerprint = [7; 32];
-    let encoded = encode_engine_cache(&mut parts, fingerprint).unwrap();
+    let encoded = written(&parts, fingerprint);
     assert_eq!(&encoded[8..12], &tag_of(LAYOUT));
-    let restored = decode_engine_cache(&encoded, fingerprint).unwrap();
+    let restored = read(&encoded, fingerprint).unwrap();
     assert_eq!(
         verdict(restored, "typed.example", RecordType::AAAA),
         "Block(NxDomain)"
     );
 
-    let restored = decode_engine_cache(&encoded, fingerprint).unwrap();
+    let restored = read(&encoded, fingerprint).unwrap();
     assert_eq!(
         verdict(restored, "ok.blocked.example", RecordType::A),
         "Allow"
@@ -68,8 +78,8 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
     ));
     parts.sources = vec!["quiet.txt".into()];
 
-    let encoded = encode_engine_cache(&mut parts, [4; 32]).unwrap();
-    let restored = decode_engine_cache(&encoded, [4; 32]).unwrap();
+    let encoded = written(&parts, [4; 32]);
+    let restored = read(&encoded, [4; 32]).unwrap();
     assert!(
         matches!(
             restored.rpz_ip.first().map(|rule| &rule.verdict),
@@ -91,23 +101,20 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
 
 #[test]
 fn engine_cache_roundtrip_keeps_rpz_zones() {
+    let mut zones = crate::loader::RpzZones::default();
+    zones.read_text("8.0.0.0.10.rpz-ip CNAME .\n*.ns.example.rpz-nsdname CNAME .\n");
+    zones.read_text("32.7.0.0.10.rpz-ip CNAME rpz-passthru.\nb.example.rpz-nsdname CNAME *.\n");
     let mut parts = EngineParts::default();
-    crate::parse_rpz_text(
-        "8.0.0.0.10.rpz-ip CNAME .\n*.ns.example.rpz-nsdname CNAME .\n",
-        &mut parts,
-    );
-    crate::parse_rpz_text(
-        "32.7.0.0.10.rpz-ip CNAME rpz-passthru.\na.ns.example.rpz-nsdname CNAME *.\n",
-        &mut parts,
-    );
-    let encoded = encode_engine_cache(&mut parts, [5; 32]).unwrap();
-    let restored = decode_engine_cache(&encoded, [5; 32]).unwrap();
+    zones.build(&mut parts, usize::MAX).unwrap();
+    let encoded = written(&parts, [5; 32]);
+    let restored = read(&encoded, [5; 32]).unwrap();
     let ip_zones: Vec<u32> = restored.rpz_ip.iter().map(|rule| rule.zone).collect();
-    let name_zones: Vec<u32> = restored.rpz_nsdname.iter().map(|rule| rule.zone).collect();
+    assert_eq!(ip_zones, [0, 1]);
     assert_eq!(
-        (ip_zones, name_zones, restored.rpz_zones),
-        (vec![0, 1], vec![0, 1], 2)
+        restored.rpz_nsdnames.actions(),
+        parts.rpz_nsdnames.actions()
     );
+    assert_eq!(restored.rpz_nsdnames.len(), 2);
     let engine = crate::BlockEngine::new(restored, BlockResponse::NxDomain);
     let ns = [Name::from_str("a.ns.example.").unwrap()];
     assert!(matches!(
@@ -130,8 +137,8 @@ garden.test CNAME *.walled.example.
 ",
         &mut parts,
     );
-    let encoded = encode_engine_cache(&mut parts, [5; 32]).unwrap();
-    let restored = decode_engine_cache(&encoded, [5; 32]).unwrap();
+    let encoded = written(&parts, [5; 32]);
+    let restored = read(&encoded, [5; 32]).unwrap();
     let engine = crate::BlockEngine::new(restored, BlockResponse::NxDomain);
     let ask = |q: &str| {
         format!(
@@ -163,7 +170,7 @@ fn encoded_header_fields_sit_at_pinned_offsets() {
     let mut parts = EngineParts::default();
     parts.block.add_suffix("blocked.example");
     let fingerprint = [0x5a; 32];
-    let encoded = encode_engine_cache(&mut parts, fingerprint).unwrap();
+    let encoded = written(&parts, fingerprint);
 
     assert_eq!(&encoded[..8], MAGIC.as_slice());
     assert_eq!(&encoded[8..12], &tag_of(LAYOUT));
@@ -177,57 +184,14 @@ fn encoded_header_fields_sit_at_pinned_offsets() {
 #[test]
 fn cache_written_with_another_layout_is_rejected() {
     let fingerprint = [0x5a; 32];
-    let encoded = encode_engine_cache(&mut EngineParts::default(), fingerprint).unwrap();
+    let encoded = written(&EngineParts::default(), fingerprint);
     let mut tampered = encoded.clone();
     tampered[8] ^= 0xff;
     assert!(
-        decode_engine_cache(&tampered, fingerprint).is_err(),
+        read(&tampered, fingerprint).is_err(),
         "다른 배치로 적힌 캐시를 받아들였습니다"
     );
-    assert!(decode_engine_cache(&encoded, fingerprint).is_ok());
-}
-
-#[test]
-fn streaming_cache_is_byte_identical_to_the_in_memory_encoder() {
-    fn parts() -> EngineParts {
-        let mut parts = EngineParts::default();
-        parts.block.add_suffix_src("blocked.example", 7);
-        parts.allow.add_exact_src("safe.blocked.example", 3);
-        let mut typed = DomainSet::default();
-        typed.add_suffix("typed.example");
-        parts.typed_block.push((RecordType::AAAA, typed));
-        let mut typed_except = DomainSet::default();
-        typed_except.add_exact("except.example");
-        parts
-            .typed_block_except
-            .push((vec![RecordType::A, RecordType::AAAA], typed_except));
-        parts.no_response.add_suffix_src("quiet.example", 7);
-        let drop = RegexAction::Rewrite(RewriteValue::NoResponse);
-        parts.regexes = vec![
-            RegexRule::new("^ads[0-9]+\\.", RegexAction::Block),
-            RegexRule::new("^scan[0-9]+\\.", drop),
-        ];
-        crate::parse_rpz_text(
-            "rpz.example CNAME .\n*.rpz.example A 192.0.2.9\n",
-            &mut parts,
-        );
-        parts.rpz_ip.push(RpzIpRule::new(
-            "192.0.2.0/24".parse().unwrap(),
-            FilterVerdict::Block(BlockResponse::Custom {
-                v4: Some("192.0.2.1".parse().unwrap()),
-                v6: Some("2001:db8::1".parse().unwrap()),
-            }),
-            0,
-        ));
-        parts.sources = vec!["block.txt".into(), "allow.txt".into()];
-        parts
-    }
-
-    let fingerprint = [0x3c; 32];
-    let expected = encode_engine_cache(&mut parts(), fingerprint).unwrap();
-    let mut streamed = std::io::Cursor::new(Vec::new());
-    write_engine_cache(&mut parts(), fingerprint, &mut streamed).unwrap();
-    assert_eq!(streamed.into_inner(), expected);
+    assert!(read(&encoded, fingerprint).is_ok());
 }
 
 #[test]
@@ -268,7 +232,7 @@ fn streaming_cache_propagates_output_failure() {
         remaining: HEADER_BYTES + 8,
     };
     assert!(matches!(
-        write_engine_cache(&mut parts, [7; 32], &mut output),
+        write_engine_cache(&parts, [7; 32], &mut output),
         Err(CacheWriteError::Io(_))
     ));
 }
@@ -278,42 +242,7 @@ fn engine_cache_rejects_wrong_input_truncation_and_every_single_byte_corruption(
     let mut parts = EngineParts::default();
     parts.block.add_suffix("blocked.example");
     let fingerprint = [3; 32];
-    let encoded = encode_engine_cache(&mut parts, fingerprint).unwrap();
-    assert!(decode_engine_cache(&encoded, [4; 32]).is_err());
-    for end in 0..encoded.len() {
-        assert!(decode_engine_cache(&encoded[..end], fingerprint).is_err());
-    }
-    for index in 0..encoded.len() {
-        let mut damaged = encoded.clone();
-        damaged[index] ^= 0x5a;
-        assert!(decode_engine_cache(&damaged, fingerprint).is_err());
-    }
-}
-
-#[test]
-fn engine_cache_file_reader_restores_and_rejects_like_the_slice_decoder() {
-    let read = |bytes: &[u8], fingerprint| {
-        read_engine_cache(&mut std::io::Cursor::new(bytes), fingerprint)
-    };
-    let mut parts = EngineParts::default();
-    parts.block.add_suffix_src("blocked.example", 0);
-    parts.allow.add_exact_src("ok.blocked.example", 1);
-    let safe = RegexRule::new("^safe\\.", RegexAction::Allow);
-    parts.regexes.push(safe);
-    parts.sources = vec!["block.txt".into(), "allow.txt".into()];
-    let fingerprint = [3; 32];
-    let encoded = encode_engine_cache(&mut parts, fingerprint).unwrap();
-    for name in ["ads.blocked.example", "ok.blocked.example", "safe.example"] {
-        assert_eq!(
-            verdict(read(&encoded, fingerprint).unwrap(), name, RecordType::A),
-            verdict(
-                decode_engine_cache(&encoded, fingerprint).unwrap(),
-                name,
-                RecordType::A
-            ),
-            "파일로 읽은 캐시의 판정이 메모리에서 읽은 판정과 다릅니다: {name}"
-        );
-    }
+    let encoded = written(&parts, fingerprint);
     assert!(read(&encoded, [4; 32]).is_err());
     for end in 0..encoded.len() {
         assert!(read(&encoded[..end], fingerprint).is_err());
@@ -323,8 +252,7 @@ fn engine_cache_file_reader_restores_and_rejects_like_the_slice_decoder() {
         damaged[index] ^= 0x5a;
         assert!(read(&damaged, fingerprint).is_err());
     }
-    let mut longer = encoded.clone();
-    longer.push(0);
+    let longer = [&encoded[..], &[0]].concat();
     assert!(read(&longer, fingerprint).is_err());
 }
 
@@ -352,9 +280,6 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
         FilterVerdict::Block(BlockResponse::Refused),
         0,
     ));
-    parts
-        .rpz_nsdname
-        .push(RpzNameRule::new("ns.example", true, FilterVerdict::Allow, 0).unwrap());
     parts.report.unsupported_modifier.insert("foo".into(), 2);
     let ip = |text: &str| RewriteTarget::ip(text.parse::<std::net::IpAddr>().unwrap());
     parts.rewrites.add_rule("rule.example", ip("192.0.2.2"));
@@ -424,8 +349,8 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
         .insert("hosts.example", LocalZoneAction::Static(listed))
         .unwrap();
 
-    let encoded = encode_engine_cache(&mut parts, [9; 32]).unwrap();
-    let restored = decode_engine_cache(&encoded, [9; 32]).unwrap();
+    let encoded = written(&parts, [9; 32]);
+    let restored = read(&encoded, [9; 32]).unwrap();
     assert_eq!(restored.rewrites.len(), 3);
     let rules = |parts: &EngineParts| -> Vec<(RewriteTarget, u32)> {
         let rules = &parts.rewrites.rules["rule.example"];
@@ -439,12 +364,6 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     assert_eq!(restored.regexes, parts.regexes);
     assert_eq!(restored.client_rules.len(), 1);
     assert_eq!(restored.rpz_client_ip.len(), 1);
-    assert_eq!(restored.rpz_nsdname.len(), 1);
-    assert_eq!(restored.rpz_nsdname[0].name, parts.rpz_nsdname[0].name);
-    assert!(
-        restored.rpz_nsdname[0].subdomains,
-        "`*.` 소유자 표시가 캐시를 거쳐도 남아야 합니다"
-    );
     assert_eq!(restored.report.unsupported_modifier.get("foo"), Some(&2));
     // Static zones are a hash map, so Debug order varies.
     let canonical = |set: &LocalZoneSet| {
@@ -484,6 +403,21 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     ));
 }
 
+fn reseal(body: &[u8], fingerprint: [u8; 32]) -> Vec<u8> {
+    let digest = Sha256::digest(body).into();
+    let header = seal(MAGIC, LAYOUT, fingerprint, body.len(), digest);
+    [&header, body].concat()
+}
+
+#[test]
+fn a_sealed_cache_with_bytes_left_over_is_rejected() {
+    let written = written(&EngineParts::default(), [1; 32]);
+    let body = &written[HEADER_BYTES..];
+    assert!(read(&reseal(body, [1; 32]), [1; 32]).is_ok());
+    let longer = [body, &[0]].concat();
+    assert!(read(&reseal(&longer, [1; 32]), [1; 32]).is_err());
+}
+
 #[test]
 #[expect(clippy::too_many_lines)]
 fn cache_decoder_never_panics_on_resealed_mutations() {
@@ -518,35 +452,25 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
         denyallow: vec!["deny.clients.example".into()],
         ..ClientRule::default()
     });
+    crate::parse_rpz_text(
+        "rpz.example CNAME .
+*.rpz.example A 192.0.2.9
+ok.rpz.example CNAME rpz-passthru.
+ns.example.rpz-nsdname CNAME rpz-passthru.
+",
+        &mut parts,
+    );
     parts.rpz_client_ip.push(RpzIpRule::new(
         "127.0.0.0/8".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::Refused),
         0,
     ));
-    parts
-        .rpz_nsdname
-        .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow, 0).unwrap());
-    crate::parse_rpz_text(
-        "rpz.example CNAME .\n*.rpz.example A 192.0.2.9\nok.rpz.example CNAME rpz-passthru.\n",
-        &mut parts,
-    );
     parts.sources = vec!["block.txt".into(), "allow.txt".into()];
     parts.report.rules_total = 9;
     parts.report.unsupported_modifier.insert("foo".into(), 2);
 
     let fingerprint = [0x33; 32];
-    let seed = encode_engine_cache(&mut parts, fingerprint).expect("시드 캐시 인코딩");
-
-    let reseal = |body: &[u8]| -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_BYTES + body.len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&tag_of(LAYOUT));
-        out.extend_from_slice(&fingerprint);
-        out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        out.extend_from_slice(&<[u8; 32]>::from(Sha256::digest(body)));
-        out.extend_from_slice(body);
-        out
-    };
+    let seed = written(&parts, fingerprint);
 
     // Never below the default: a few mutations may all be rejected.
     let iters = std::env::var("ONETDNS_SWEEP_ITERS")
@@ -573,8 +497,8 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
             8 => body.insert(index, (next() & 0xff) as u8),
             _ => body.truncate(index),
         }
-        let encoded = reseal(&body);
-        if let Ok(restored) = decode_engine_cache(&encoded, fingerprint) {
+        let encoded = reseal(&body, fingerprint);
+        if let Ok(restored) = read(&encoded, fingerprint) {
             accepted += 1;
             let engine = crate::BlockEngine::new(restored, BlockResponse::NxDomain);
             for name in [
@@ -601,7 +525,7 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
         let mut header_damaged = seed.clone();
         let index = (next() % HEADER_BYTES as u64) as usize;
         header_damaged[index] ^= 1 << (next() % 8);
-        assert!(decode_engine_cache(&header_damaged, fingerprint).is_err());
+        assert!(read(&header_damaged, fingerprint).is_err());
     }
 
     assert!(

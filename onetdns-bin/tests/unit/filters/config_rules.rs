@@ -1,5 +1,13 @@
 use super::*;
+use onetdns_config::Rewrite;
 use onetdns_filter::BlockEngine;
+
+fn zones_config(local_zones: Vec<LocalZone>) -> Config {
+    Config {
+        local_zones,
+        ..Config::default()
+    }
+}
 
 #[test]
 fn invalid_rewrite_and_local_zone_cannot_disappear_silently() {
@@ -8,9 +16,13 @@ fn invalid_rewrite_and_local_zone_cannot_disappear_silently() {
         domain: "router.example".to_string(),
         answer: "bad..answer".to_string(),
     }];
-    assert!(merge_config_filters(&mut parts, &rewrites, &[], &[], &[]).is_err());
+    let config = Config {
+        rewrites,
+        ..Config::default()
+    };
+    assert!(merge_config_filters(&config, &mut parts).is_err());
 
-    let zones = vec![LocalZone {
+    let local_zones = vec![LocalZone {
         name: "local".to_string(),
         kind: LocalZoneKind::Static,
         records: vec![
@@ -18,7 +30,7 @@ fn invalid_rewrite_and_local_zone_cannot_disappear_silently() {
             "local target.example".to_string(),
         ],
     }];
-    assert!(merge_config_filters(&mut parts, &[], &zones, &[], &[]).is_err());
+    assert!(merge_config_filters(&zones_config(local_zones), &mut parts).is_err());
 }
 
 #[test]
@@ -32,7 +44,7 @@ fn static_local_zone_from_config_answers_listed_names_only() {
         ],
     }];
     let mut parts = EngineParts::default();
-    merge_config_filters(&mut parts, &[], &zones, &[], &[]).unwrap();
+    merge_config_filters(&zones_config(zones), &mut parts).unwrap();
     let engine = BlockEngine::new(parts, onetdns_core::BlockResponse::ZeroIp);
     let client = onetdns_core::ClientInfo {
         source_ip: "127.0.0.1".parse().unwrap(),
@@ -78,16 +90,12 @@ fn transparent_local_zone_lifts_enclosing_local_zone_only() {
         zone("api.corp.example", LocalZoneKind::Transparent),
         zone("ads.api.corp.example", LocalZoneKind::Transparent),
     ];
-    let no_lists: [PathBuf; 0] = [];
-    let mut parts = onetdns_filter::load_parts_with_subscriptions(
-        &no_lists,
-        &no_lists,
-        &[],
-        &["||ads.api.corp.example^"],
-        &[],
-    )
-    .unwrap();
-    merge_config_filters(&mut parts, &[], &zones, &[], &[]).unwrap();
+    let sources = onetdns_filter::FilterSources {
+        block_rules: &["||ads.api.corp.example^"],
+        ..Default::default()
+    };
+    let mut parts = onetdns_filter::load_parts(&sources, usize::MAX, None, &|| false).unwrap();
+    merge_config_filters(&zones_config(zones), &mut parts).unwrap();
     let engine = BlockEngine::new(parts, onetdns_core::BlockResponse::NxDomain);
     let client = onetdns_core::ClientInfo {
         source_ip: "127.0.0.1".parse().unwrap(),

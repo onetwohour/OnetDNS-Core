@@ -1,36 +1,46 @@
-use std::collections::{BinaryHeap, HashSet};
 use std::io::{self, BufReader};
 use std::path::Path;
 
 use onetdns_core::memory;
+use onetdns_proto::heap_block;
 
-use super::file::{open_validated_list_file, read_list, RulesDigest};
-use super::place::{apply_badfilter, plain_set, Accum, Kind, Placement, Slot};
+use super::file::{open_validated_list_file, read_list, unreadable, RulesDigest};
+use super::place::{put, Accum, Slot, SlotEdits};
 use super::rule::parse_line;
 use super::{checkpoint, ParsedListStore};
-use crate::compact::{reverse_cmp, CompactDomainMap, SourceTable, SourceTableBuilder};
-use crate::engine::{DomainSet, EngineParts};
-use crate::table::{DomainTable, KeyRun};
+use crate::engine::{EngineParts, FilterLoadReport, SetEdits, NO_SOURCE};
+use crate::names::{Edit, NameEdits, Run};
 
 /// Other rules stay text, since `$badfilter` and rewrites act across lists.
 pub struct ParsedList {
     pub(crate) sets: Vec<(Slot, ListSet)>,
     pub(crate) other_lines: Vec<String>,
-    pub(crate) report: crate::engine::FilterLoadReport,
+    pub(crate) report: FilterLoadReport,
 }
 
 pub(crate) struct ListSet {
-    pub(crate) exact: KeyRun,
-    pub(crate) suffix: KeyRun,
+    pub(crate) exact: Vec<Run>,
+    pub(crate) domains: Vec<Run>,
+}
+
+/// `a|` in a modifier becomes a string in a list.
+const PARSED_PER_BYTE: usize = (memory::queue_entry_bytes::<(bool, String)>() + 32) / 2;
+
+fn may_parse(line: &str, room: usize, held: usize) -> bool {
+    line.len() <= room.saturating_sub(held) / PARSED_PER_BYTE
 }
 
 impl ListSet {
-    fn take(set: &mut DomainSet) -> Self {
-        let (exact, suffix) = set.take_tables();
-        Self {
-            exact: KeyRun::Parsed(exact.into_sorted(reverse_cmp)),
-            suffix: KeyRun::Parsed(suffix.into_sorted(reverse_cmp)),
-        }
+    fn held(&self) -> usize {
+        let runs = self.exact.iter().chain(&self.domains);
+        let text: usize = runs.map(Run::held).sum();
+        text + (self.exact.capacity() + self.domains.capacity()) * size_of::<Run>()
+    }
+
+    fn added_by(self, source: u32) -> SetEdits {
+        let [exact, domains] =
+            [self.exact, self.domains].map(|runs| NameEdits::of_runs(runs, Edit::Add(source)));
+        SetEdits { exact, domains }
     }
 }
 
@@ -40,14 +50,14 @@ impl ParsedList {
         room: usize,
         read: impl FnOnce(&mut dyn FnMut(&str)) -> io::Result<()>,
     ) -> io::Result<Option<Self>> {
-        let mut acc = Accum {
-            defer_others: true,
-            ..Accum::new()
-        };
+        let mut acc = Accum::new();
+        acc.defer_others = true;
         let mut other_lines = Vec::new();
         let mut lines_held = 0;
+        let mut fits = true;
         read(&mut |line| {
-            if acc.domains_held + lines_held > room {
+            fits = fits && may_parse(line, room, acc.held() + lines_held);
+            if !fits {
                 return;
             }
             parse_line(line, &mut acc, allow);
@@ -57,44 +67,29 @@ impl ParsedList {
                 other_lines.push(line);
             }
         })?;
-        if acc.domains_held + lines_held > room {
+        if !fits || acc.held() + lines_held > room {
             return Ok(None);
         }
-        let mut parts = acc.parts;
-        let mut sets = Vec::new();
-        for kind in Kind::ALL {
-            let set = plain_set(&mut parts, kind);
-            if !set.is_empty() {
-                sets.push((Slot::Plain(kind), ListSet::take(set)));
-            }
-        }
-        for (rtype, mut set) in parts.typed_block {
-            sets.push((Slot::Typed(rtype), ListSet::take(&mut set)));
-        }
-        for (types, mut set) in parts.typed_block_except {
-            sets.push((Slot::TypedExcept(types), ListSet::take(&mut set)));
-        }
-        for (rtype, mut set) in parts.typed_allow {
-            sets.push((Slot::TypedAllow(rtype), ListSet::take(&mut set)));
-        }
-        for (types, mut set) in parts.typed_allow_except {
-            sets.push((Slot::TypedAllowExcept(types), ListSet::take(&mut set)));
-        }
+        let sets = acc.sets.into_filled().map(|(slot, edits)| {
+            let exact = edits.exact.into_runs();
+            let domains = edits.domains.into_runs();
+            (slot, ListSet { exact, domains })
+        });
         Ok(Some(Self {
-            sets,
+            sets: sets.collect(),
             other_lines,
-            report: parts.report,
+            report: acc.parts.report,
         }))
     }
 
     pub(super) fn held(&self) -> usize {
         let sets = self.sets.iter();
-        let names: usize = sets
-            .map(|(_, set)| set.exact.held() + set.suffix.held())
-            .sum();
-        let lines: usize = self.other_lines.iter().map(String::capacity).sum();
+        let names: usize = sets.map(|(slot, set)| slot.heap_bytes() + set.held()).sum();
+        let lines = self.other_lines.iter();
+        let lines: usize = lines.map(|line| heap_block(line.capacity())).sum();
         names
             + lines
+            + self.report.held()
             + self.sets.capacity() * size_of::<(Slot, ListSet)>()
             + self.other_lines.capacity() * size_of::<String>()
     }
@@ -108,13 +103,7 @@ pub(super) fn load_list(
     store: &mut Option<&mut dyn ParsedListStore>,
 ) -> io::Result<Option<ParsedList>> {
     let mut digest = store.is_some().then(|| RulesDigest::new(allow));
-    let failed = |error: io::Error| {
-        let path = path.display();
-        io::Error::new(
-            error.kind(),
-            format!("Could not read {label} '{path}': {error}"),
-        )
-    };
+    let failed = unreadable(label, path);
     let file = open_validated_list_file(path, digest.as_mut()).map_err(failed)?;
     let digest = digest.map(RulesDigest::finish);
     if let (Some(store), Some(digest)) = (store.as_deref_mut(), &digest) {
@@ -132,285 +121,61 @@ pub(super) fn load_list(
     Ok(list)
 }
 
+/// `None` when the sets take more than `room`.
 pub(super) fn combine(
     lists: Vec<(String, bool, ParsedList)>,
     extra_block: &[&str],
     extra_allow: &[&str],
+    room: usize,
     stop: &dyn Fn() -> bool,
-    tail: impl FnOnce(&mut EngineParts) -> io::Result<()>,
-) -> io::Result<EngineParts> {
+) -> io::Result<Option<(EngineParts, usize)>> {
     let mut acc = Accum::new();
-    let mut slots: Vec<(Slot, Vec<(u32, ListSet)>)> = Vec::new();
+    let mut sets = SlotEdits::default();
+    let mut unread: usize = lists.iter().map(|(_, _, list)| list.held()).sum();
     for (name, allow, list) in lists {
         acc.register_source(name);
-        let ParsedList {
-            sets,
-            other_lines,
-            report,
-        } = list;
         // The list's report already counts these lines.
         let counted = std::mem::take(&mut acc.parts.report);
-        for line in &other_lines {
+        let held = unread + sets.held();
+        unread -= list.held();
+        acc.rules_held += list.report.held();
+        for line in &list.other_lines {
+            if !may_parse(line, room, held + acc.held()) {
+                return Ok(None);
+            }
             parse_line(line, &mut acc, allow);
         }
         acc.parts.report = counted;
-        acc.parts.report.absorb(report);
-        for (slot, set) in sets {
-            let source = acc.cur_source;
-            match slots.iter_mut().find(|(known, _)| *known == slot) {
-                Some((_, runs)) => runs.push((source, set)),
-                None => slots.push((slot, vec![(source, set)])),
-            }
+        acc.parts.report.absorb(list.report);
+        for (slot, set) in list.sets {
+            sets.of(slot).append(set.added_by(acc.cur_source));
         }
     }
-    acc.cur_source = crate::engine::NO_SOURCE;
+    acc.cur_source = NO_SOURCE;
     for rule in extra_block {
         parse_line(rule, &mut acc, false);
     }
     for rule in extra_allow {
         parse_line(rule, &mut acc, true);
     }
-    let cancelled: Vec<(Slot, bool, String)> = acc
-        .cancels
-        .iter()
-        .filter_map(|placement| match placement {
-            Placement::Domain {
-                slot,
-                domain,
-                exact,
-            } => Some((slot.clone(), *exact, crate::engine::normalize_str(domain))),
-            _ => None,
-        })
-        .collect();
-    apply_badfilter(&mut acc);
+    acc.apply_badfilter();
+    for (slot, own) in acc.sets.into_filled() {
+        sets.of(slot).append(own);
+    }
+
     let mut parts = acc.parts;
-    tail(&mut parts)?;
-
-    // The sets still in `parts` rank after every list.
-    for kind in Kind::ALL {
+    let mut held = acc.rules_held + sets.held();
+    for (slot, edits) in sets.into_filled() {
         checkpoint(stop)?;
-        let slot = Slot::Plain(kind);
-        let runs = match slots.iter().position(|(known, _)| *known == slot) {
-            Some(index) => slots.remove(index).1,
-            None => Vec::new(),
+        held -= edits.held();
+        let Some(set) = edits.build(room.saturating_sub(held)) else {
+            return Ok(None);
         };
-        build_set(plain_set(&mut parts, kind), runs, &slot, &cancelled);
+        held += set.storage_bytes();
+        put(&mut parts, slot, set);
     }
-    checkpoint(stop)?;
-    let (mut typed, mut typed_except) = (Vec::new(), Vec::new());
-    let (mut typed_allow, mut typed_allow_except) = (Vec::new(), Vec::new());
-    for (slot, runs) in slots {
-        match slot {
-            Slot::Typed(rtype) => typed.push((rtype, runs)),
-            Slot::TypedExcept(types) => typed_except.push((types, runs)),
-            Slot::TypedAllow(rtype) => typed_allow.push((rtype, runs)),
-            Slot::TypedAllowExcept(types) => typed_allow_except.push((types, runs)),
-            Slot::Plain(_) => {}
-        }
-    }
-    build_typed(&mut parts.typed_block, typed, Slot::Typed, &cancelled);
-    build_typed(
-        &mut parts.typed_block_except,
-        typed_except,
-        Slot::TypedExcept,
-        &cancelled,
-    );
-    build_typed(
-        &mut parts.typed_allow,
-        typed_allow,
-        Slot::TypedAllow,
-        &cancelled,
-    );
-    build_typed(
-        &mut parts.typed_allow_except,
-        typed_allow_except,
-        Slot::TypedAllowExcept,
-        &cancelled,
-    );
-    parts.finalize_domain_sets();
-    Ok(parts)
+    Ok((held <= room).then_some((parts, held)))
 }
-
-fn build_typed<K: Clone + PartialEq>(
-    family: &mut Vec<(K, DomainSet)>,
-    runs: Vec<(K, Vec<(u32, ListSet)>)>,
-    slot_of: impl Fn(K) -> Slot,
-    cancelled: &[(Slot, bool, String)],
-) {
-    let mut own = std::mem::take(family);
-    for (key, runs) in runs {
-        let mut set = match own.iter().position(|(known, _)| *known == key) {
-            Some(index) => own.remove(index).1,
-            None => DomainSet::default(),
-        };
-        build_set(&mut set, runs, &slot_of(key.clone()), cancelled);
-        family.push((key, set));
-    }
-    for (key, mut set) in own {
-        build_set(&mut set, Vec::new(), &slot_of(key.clone()), cancelled);
-        family.push((key, set));
-    }
-}
-
-fn build_set(
-    set: &mut DomainSet,
-    lists: Vec<(u32, ListSet)>,
-    slot: &Slot,
-    cancelled: &[(Slot, bool, String)],
-) {
-    let (own_exact, own_suffix) = set.take_tables();
-    let mut exact_runs = Vec::with_capacity(lists.len());
-    let mut suffix_runs = Vec::with_capacity(lists.len());
-    for (source, ListSet { exact, suffix }) in lists {
-        exact_runs.push((source, exact));
-        suffix_runs.push((source, suffix));
-    }
-    let cancelled_in = |exact: bool| -> HashSet<&str> {
-        cancelled
-            .iter()
-            .filter(|(known, known_exact, _)| known == slot && *known_exact == exact)
-            .map(|(_, _, name)| name.as_str())
-            .collect()
-    };
-    *set = DomainSet::from_built(
-        merge_runs(exact_runs, own_exact, &cancelled_in(true)),
-        merge_runs(suffix_runs, own_suffix, &cancelled_in(false)),
-    );
-}
-
-fn merge_runs(
-    lists: Vec<(u32, KeyRun)>,
-    own: DomainTable,
-    cancelled: &HashSet<&str>,
-) -> Result<CompactDomainMap, DomainTable> {
-    let mut lists: Vec<(u32, KeyRun)> = lists
-        .into_iter()
-        .filter(|(_, run)| !run.is_empty())
-        .collect();
-    let own = (!own.is_empty()).then(|| own.into_sorted(reverse_cmp));
-    if lists.is_empty() {
-        return match own {
-            Some(own) => CompactDomainMap::try_from_sorted(own),
-            None => Ok(CompactDomainMap::default()),
-        };
-    }
-    if lists.len() == 1 && own.is_none() && cancelled.is_empty() {
-        if let Some((source, run)) = lists.pop() {
-            return match run {
-                KeyRun::Parsed(mut sorted) => {
-                    sorted.set_source(source);
-                    CompactDomainMap::try_from_sorted(sorted)
-                }
-                KeyRun::Stored { names, offsets } => {
-                    let sources = SourceTable::uniform(source, offsets.len() - 1);
-                    CompactDomainMap::try_from_staged(names, offsets, sources)
-                }
-            };
-        }
-    }
-
-    let mut inputs: Vec<Box<dyn Iterator<Item = (&str, u32)> + '_>> = lists
-        .iter()
-        .map(|(source, run)| {
-            let source = *source;
-            Box::new(run.names().map(move |name| (name, source))) as Box<dyn Iterator<Item = _>>
-        })
-        .collect();
-    // `$badfilter` was already applied to the last input.
-    let own_input = inputs.len();
-    if let Some(own) = &own {
-        inputs.push(Box::new(own.iter()));
-    }
-    let mut heap = BinaryHeap::with_capacity(inputs.len());
-    for (input, entries) in inputs.iter_mut().enumerate() {
-        if let Some((name, source)) = entries.next() {
-            heap.push(MergeHead {
-                name,
-                input,
-                source,
-            });
-        }
-    }
-    let most_names = lists.iter().map(|(_, run)| run.len()).sum::<usize>()
-        + own.as_ref().map_or(0, |own| own.len());
-    let most_bytes = lists.iter().map(|(_, run)| run.text_len()).sum::<usize>()
-        + own.as_ref().map_or(0, |own| own.text_len());
-    let mut names = String::with_capacity(most_bytes.min(u32::MAX as usize));
-    let mut offsets = Vec::with_capacity(most_names + 1);
-    offsets.push(0u32);
-    let mut sources = SourceTableBuilder::with_capacity(most_names);
-    let mut overflowed = false;
-    while let Some(first) = heap.pop() {
-        let name = first.name;
-        let dropped = cancelled.contains(name);
-        let mut winner = None;
-        let mut current = Some(first);
-        while let Some(head) = current {
-            if winner.is_none() && (!dropped || head.input >= own_input) {
-                winner = Some(head.source);
-            }
-            if let Some((next, source)) = inputs[head.input].next() {
-                heap.push(MergeHead {
-                    name: next,
-                    input: head.input,
-                    source,
-                });
-            }
-            current = if heap.peek().is_some_and(|next| next.name == name) {
-                heap.pop()
-            } else {
-                None
-            };
-        }
-        let Some(source) = winner else {
-            continue;
-        };
-        if names.len() + name.len() >= u32::MAX as usize {
-            if !overflowed {
-                overflowed = true;
-                onetdns_core::warn!(
-                    event = "filter.rule_table_overflow",
-                    "Blocklist exceeds the 32-bit index limit; later rules were not added"
-                );
-            }
-            continue;
-        }
-        names.push_str(name);
-        offsets.push(names.len() as u32);
-        sources.push(source);
-    }
-    // Free the inputs before the automaton is built.
-    drop(inputs);
-    drop(lists);
-    drop(own);
-    CompactDomainMap::try_from_staged(names, offsets, sources.finish())
-}
-
-struct MergeHead<'a> {
-    name: &'a str,
-    input: usize,
-    source: u32,
-}
-
-impl Ord for MergeHead<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        reverse_cmp(other.name, self.name).then_with(|| other.input.cmp(&self.input))
-    }
-}
-
-impl PartialOrd for MergeHead<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for MergeHead<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for MergeHead<'_> {}
 
 #[cfg(test)]
 #[path = "../../tests/unit/loader/list.rs"]

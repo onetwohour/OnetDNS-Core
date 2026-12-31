@@ -2,6 +2,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
+use onetdns_core::memory::tree_bytes;
+use onetdns_proto::heap_block;
+
 use super::domain_set::{DomainSet, NO_SOURCE};
 use super::pattern::RegexRule;
 use super::BlockEngine;
@@ -20,7 +23,28 @@ pub struct FilterLoadReport {
     pub not_applicable: u64,
 }
 
+fn modifier_bytes(modifier: &str) -> usize {
+    let (_, each) = tree_bytes::<String, u64>();
+    each + heap_block(modifier.len())
+}
+
 impl FilterLoadReport {
+    /// The bytes that a modifier not seen before adds.
+    pub(crate) fn skip_unsupported(&mut self, modifier: &str) -> usize {
+        let known = self.unsupported_modifier.len();
+        let count = self.unsupported_modifier.entry(modifier.to_string());
+        *count.or_default() += 1;
+        match self.unsupported_modifier.len() - known {
+            0 => 0,
+            _ => modifier_bytes(modifier),
+        }
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        let modifiers = self.unsupported_modifier.keys();
+        modifiers.map(|modifier| modifier_bytes(modifier)).sum()
+    }
+
     pub(crate) fn absorb(&mut self, other: Self) {
         self.rules_total += other.rules_total;
         self.rules_skipped += other.rules_skipped;
@@ -108,7 +132,7 @@ impl BlockEngine {
         ];
         for (kind, sets) in lists {
             for (rule, count) in sets.into_iter().flat_map(DomainSet::hit_entries) {
-                add(None, kind, rule, count);
+                add(None, kind, Cow::Owned(rule), count);
             }
         }
         for (name, rewrite) in p.rewrites.entries() {
@@ -132,7 +156,7 @@ impl BlockEngine {
         }
         for (client, kind, set) in self.clients.rule_sets() {
             for (rule, count) in set.hit_entries() {
-                add(Some(client), kind, rule, count);
+                add(Some(client), kind, Cow::Owned(rule), count);
             }
         }
 
@@ -214,7 +238,10 @@ impl BlockEngine {
         self.parts
             .domain_sets()
             .into_iter()
-            .chain(self.parts.rpz_qnames.sets())
+            .chain([
+                self.parts.rpz_qnames.names(),
+                self.parts.rpz_nsdnames.names(),
+            ])
             .chain(self.clients.rule_sets().map(|(_, _, set)| set))
             .map(DomainSet::storage_bytes)
             .sum()

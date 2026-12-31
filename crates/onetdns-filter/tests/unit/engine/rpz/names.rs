@@ -1,17 +1,11 @@
 use onetdns_core::{BlockResponse, FilterVerdict, MatchStage, RewriteTarget};
 use onetdns_proto::{RData, RecordType};
 
-use super::RpzQnames;
+use super::{RpzAction, RpzNames};
 use crate::engine::domain_set::DomainSet;
-use crate::engine::testing::{client, count, engine_with, name, rule_hits};
-use crate::engine::{BlockEngine, EngineParts, LocalZoneAction};
-use crate::parse_rpz_text;
-
-fn rpz_parts(zone: &str) -> EngineParts {
-    let mut parts = EngineParts::default();
-    parse_rpz_text(zone, &mut parts);
-    parts
-}
+use crate::engine::testing::{client, count, engine_with, name, rpz_parts, rule_hits};
+use crate::engine::{BlockEngine, LocalZoneAction};
+use crate::names::NameMap;
 
 fn judged(engine: &BlockEngine, asked: &str) -> String {
     let explained = engine.explain(&name(asked), RecordType::A, &client());
@@ -36,7 +30,7 @@ fn records(text: &[&str]) -> FilterVerdict {
 
 #[test]
 fn a_wildcard_owner_covers_only_the_names_under_it() {
-    let engine = engine_with(rpz_parts("*.wild.test CNAME .\n"));
+    let engine = engine_with(rpz_parts(&["*.wild.test CNAME .\n"]));
     assert_eq!(judged(&engine, "wild.test."), "Allow DefaultAllow -");
     assert_eq!(
         judged(&engine, "a.wild.test."),
@@ -50,12 +44,10 @@ fn a_wildcard_owner_covers_only_the_names_under_it() {
 
 #[test]
 fn the_root_wildcard_is_the_farthest_wildcard() {
-    let engine = engine_with(rpz_parts(
-        "* CNAME .
+    let engine = engine_with(rpz_parts(&["* CNAME .
 *.near.test CNAME rpz-passthru.
 exact.test CNAME *.
-",
-    ))
+"]))
     .with_hit_tracking(true);
     for (asked, expected) in [
         ("com.", "Block(NxDomain) Block *"),
@@ -85,15 +77,13 @@ exact.test CNAME *.
 
 #[test]
 fn an_owner_beats_a_wildcard_above_it() {
-    let engine = engine_with(rpz_parts(
-        "example.test CNAME .
+    let engine = engine_with(rpz_parts(&["example.test CNAME .
 *.example.test CNAME rpz-passthru.
 *.rw.test A 192.0.2.1
 www.rw.test CNAME rpz-passthru.
 *.open.test CNAME rpz-passthru.
 bad.open.test CNAME .
-",
-    ));
+"]));
     for (asked, expected) in [
         ("example.test.", "Block(NxDomain) Block example.test"),
         ("www.example.test.", "Allow Allow example.test"),
@@ -111,13 +101,11 @@ bad.open.test CNAME .
 
 #[test]
 fn the_nearest_wildcard_wins() {
-    let engine = engine_with(rpz_parts(
-        "*.near.test CNAME rpz-passthru.
+    let engine = engine_with(rpz_parts(&["*.near.test CNAME rpz-passthru.
 *.sub.near.test CNAME .
 *.far.test CNAME .
 *.sub.far.test CNAME rpz-passthru.
-",
-    ));
+"]));
     for (asked, expected) in [
         ("x.sub.near.test.", "Block(NxDomain) Block sub.near.test"),
         ("sub.near.test.", "Allow Allow near.test"),
@@ -131,16 +119,14 @@ fn the_nearest_wildcard_wins() {
 
 #[test]
 fn local_data_on_one_owner_is_one_answer() {
-    let engine = engine_with(rpz_parts(
-        "host.test A 192.0.2.1
+    let engine = engine_with(rpz_parts(&["host.test A 192.0.2.1
 HOST.test. A 192.0.2.2
 host.test AAAA 2001:db8::1
 moved.test A 192.0.2.3
 moved.test CNAME .
 opened.test CNAME .
 opened.test A 192.0.2.4
-",
-    ));
+"]));
     let verdict = |asked: &str| {
         format!(
             "{:?}",
@@ -160,46 +146,27 @@ opened.test A 192.0.2.4
 }
 
 #[test]
-fn local_data_stops_at_what_one_message_can_carry() {
-    let zone: String = (0..=super::MAX_OWNER_RECORDS as u32)
-        .map(|i| {
-            format!(
-                "many.test A {}\n",
-                std::net::Ipv4Addr::from(0x0a00_0000 + i)
-            )
-        })
-        .collect();
-    let engine = engine_with(rpz_parts(&zone));
-    let FilterVerdict::Rewrite(RewriteTarget::Records(kept)) =
-        engine.verdict(&name("many.test."), RecordType::A, &client())
-    else {
-        panic!("로컬 데이터 답이 아닙니다");
-    };
-    assert_eq!(kept.len(), super::MAX_OWNER_RECORDS);
-}
-
-#[test]
 fn a_trigger_takes_the_stage_of_a_list_rule_with_the_same_answer() {
-    let mut parts = rpz_parts(
-        "listed.test CNAME rpz-passthru.
-kept.test CNAME .
-important.test CNAME rpz-passthru.
-nd.test CNAME *.
-blocked.test CNAME .
-",
-    );
+    let actions = [
+        ("listed.test", FilterVerdict::Allow),
+        ("kept.test", FilterVerdict::Block(BlockResponse::NxDomain)),
+        ("important.test", FilterVerdict::Allow),
+        ("nd.test", FilterVerdict::Block(BlockResponse::NoData)),
+        ("quiet.test", FilterVerdict::Drop),
+        ("refused.test", FilterVerdict::Block(BlockResponse::Refused)),
+        (
+            "blocked.test",
+            FilterVerdict::Block(BlockResponse::NxDomain),
+        ),
+    ];
+    let owners = actions.iter().zip(0..).map(|((owner, _), at)| (*owner, at));
+    let names = DomainSet::new(NameMap::of(owners), NameMap::default());
+    let actions = actions.map(|(_, verdict)| RpzAction { zone: 0, verdict });
+    let mut parts = rpz_parts(&[]);
+    parts.rpz_qnames = RpzNames::new(names, None, Box::new(actions)).unwrap();
     parts.block.add_exact("listed.test");
     parts.allow.add_exact("kept.test");
     parts.block_important.add_exact("important.test");
-    parts
-        .rpz_qnames
-        .insert("quiet.test", false, FilterVerdict::Drop, 0);
-    parts.rpz_qnames.insert(
-        "refused.test",
-        false,
-        FilterVerdict::Block(BlockResponse::Refused),
-        0,
-    );
     let engine = BlockEngine::new(parts, BlockResponse::ZeroIp);
     for (asked, expected) in [
         ("listed.test.", "Allow Allow listed.test"),
@@ -224,13 +191,11 @@ blocked.test CNAME .
 
 #[test]
 fn a_trigger_follows_the_plain_rules_of_its_stage() {
-    let mut parts = rpz_parts(
-        "sub.plain.test CNAME .
+    let mut parts = rpz_parts(&["sub.plain.test CNAME .
 sub.coded.test CNAME .
 both.test A 192.0.2.1
 host.zone.test A 192.0.2.7
-",
-    );
+"]);
     parts.block.add_suffix("plain.test");
     parts.rewrite_nxdomain.add_suffix("coded.test");
     parts
@@ -268,14 +233,12 @@ host.zone.test A 192.0.2.7
 
 #[test]
 fn triggers_count_their_hits_and_the_dashboard_counts_them() {
-    let mut parts = rpz_parts(
-        "a.test CNAME .
+    let mut parts = rpz_parts(&["a.test CNAME .
 *.w.test CNAME .
 ok.test CNAME rpz-passthru.
 rw.test A 192.0.2.1
 kept.test CNAME .
-",
-    );
+"]);
     parts.allow.add_exact("kept.test");
     let engine = engine_with(parts).with_hit_tracking(true);
     assert_eq!((engine.block_count(), engine.allow_count()), (3, 2));
@@ -306,61 +269,13 @@ kept.test CNAME .
         .expect("RPZ 트리거는 목록이 없는 규칙으로 세어야 합니다");
     assert_eq!((inline.rules, inline.hits), (6, 5));
     assert!(
-        engine_with(rpz_parts("a.test CNAME .\n")).domain_storage_bytes() > 0,
+        engine_with(rpz_parts(&["a.test CNAME .\n"])).domain_storage_bytes() > 0,
         "트리거가 차지하는 메모리도 보여야 합니다"
     );
 }
 
-#[test]
-fn a_zone_read_after_freezing_ranks_after_the_frozen_triggers() {
-    let mut parts =
-        rpz_parts("host.test A 192.0.2.1\nold.test CNAME .\n*.w.test CNAME .\n* CNAME *.\n");
-    parts.finalize_domain_sets();
-    parse_rpz_text(
-        "host.test A 192.0.2.2\nold.test CNAME rpz-passthru.\nb.w.test CNAME rpz-passthru.\n\
-         new.test CNAME .\n",
-        &mut parts,
-    );
-    let engine = engine_with(parts);
-    assert_eq!(
-        format!(
-            "{:?}",
-            engine.verdict(&name("host.test."), RecordType::A, &client())
-        ),
-        format!("{:?}", records(&["192.0.2.1"]))
-    );
-    assert_eq!(
-        judged(&engine, "old.test."),
-        "Block(NxDomain) Block old.test"
-    );
-    assert_eq!(judged(&engine, "b.w.test."), "Block(NxDomain) Block w.test");
-    assert_eq!(
-        judged(&engine, "w.test."),
-        "Block(NoData) NoData *",
-        "트리거를 조회용 집합으로 만든 뒤에 영역을 더 읽어도 `*.` 소유자는 그 이름 자체에 맞지 않고, `*` 소유자는 남아 있어야 합니다"
-    );
-    assert_eq!(judged(&engine, "new.test."), "Block(NoData) NoData *");
-
-    let mut parts = rpz_parts("old.test CNAME .\n");
-    parts.finalize_domain_sets();
-    parse_rpz_text("new.test CNAME *.\n", &mut parts);
-    let engine = engine_with(parts);
-    assert_eq!(
-        judged(&engine, "old.test."),
-        "Block(NxDomain) Block old.test"
-    );
-    assert_eq!(
-        judged(&engine, "new.test."),
-        "Block(NoData) NoData new.test"
-    );
-}
-
 fn zones_engine(zones: &[&str]) -> BlockEngine {
-    let mut parts = EngineParts::default();
-    for zone in zones {
-        parse_rpz_text(zone, &mut parts);
-    }
-    engine_with(parts)
+    engine_with(rpz_parts(zones))
 }
 
 #[test]
@@ -417,20 +332,19 @@ fn local_data_of_a_later_zone_does_not_join() {
 }
 
 #[test]
-fn frozen_triggers_must_point_at_an_action() {
-    let mut exact = DomainSet::default();
-    exact.add_exact_src("a.test", 1);
-    exact.finalize();
-    let allow = || vec![FilterVerdict::Allow];
-    assert!(RpzQnames::frozen(exact, DomainSet::default(), None, allow()).is_err());
-    assert!(
-        RpzQnames::frozen(DomainSet::default(), DomainSet::default(), Some(1), allow()).is_err(),
+fn triggers_must_point_at_an_action() {
+    let names = |at| DomainSet::new(NameMap::of([("a.test", at)]), NameMap::of([("b.test", 0)]));
+    let allows = |names, root| {
+        let verdict = FilterVerdict::Allow;
+        let actions = Box::new([RpzAction { zone: 0, verdict }]);
+        let triggers = RpzNames::new(names, root, actions);
+        triggers.map(|triggers| triggers.allow_count()).ok()
+    };
+    assert_eq!(allows(names(1), None), None);
+    assert_eq!(
+        allows(DomainSet::default(), Some(1)),
+        None,
         "루트 와일드카드도 처분을 가리켜야 합니다"
     );
-
-    let mut exact = DomainSet::default();
-    exact.add_exact_src("a.test", 0);
-    exact.finalize();
-    let frozen = RpzQnames::frozen(exact, DomainSet::default(), Some(0), allow());
-    assert_eq!(frozen.map(|triggers| triggers.allow_count()), Ok(2));
+    assert_eq!(allows(names(0), Some(0)), Some(3));
 }

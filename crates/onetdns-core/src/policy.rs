@@ -52,7 +52,7 @@ impl RateLimiter for [Arc<dyn RateLimiter>] {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BlockResponse {
     /// Default; clients give up fastest.
     #[default]
@@ -70,7 +70,7 @@ pub enum BlockResponse {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RewriteTarget {
     Records(Vec<RData>),
 
@@ -91,7 +91,19 @@ impl RewriteTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+impl RewriteTarget {
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Records(rdatas) => {
+                onetdns_proto::heap_block(rdatas.capacity() * std::mem::size_of::<RData>())
+                    + rdatas.iter().map(RData::heap_bytes).sum::<usize>()
+            }
+            Self::Cname(CnameTarget::Name(name) | CnameTarget::Wildcard(name)) => name.heap_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CnameTarget {
     Name(Name),
     /// RPZ's `*.suffix`: the query name with `suffix` appended.
@@ -108,7 +120,7 @@ impl CnameTarget {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FilterVerdict {
     /// The only verdict the wire fast path may store.
     Allow,
@@ -123,13 +135,7 @@ pub enum FilterVerdict {
 impl FilterVerdict {
     pub fn heap_bytes(&self) -> usize {
         match self {
-            Self::Rewrite(RewriteTarget::Records(rdatas)) => {
-                onetdns_proto::heap_block(rdatas.capacity() * std::mem::size_of::<RData>())
-                    + rdatas.iter().map(RData::heap_bytes).sum::<usize>()
-            }
-            Self::Rewrite(RewriteTarget::Cname(
-                CnameTarget::Name(name) | CnameTarget::Wildcard(name),
-            )) => name.heap_bytes(),
+            Self::Rewrite(target) => target.heap_bytes(),
             Self::Allow | Self::Block(_) | Self::Drop => 0,
         }
     }

@@ -6,7 +6,7 @@ use super::local_zone::LocalZoneSet;
 use super::pattern::RegexRule;
 use super::report::FilterLoadReport;
 use super::rewrite::{RewriteException, RewriteSet};
-use super::rpz::{RpzIpRule, RpzNameRule, RpzQnames};
+use super::rpz::{RpzIpRule, RpzNames};
 
 #[derive(Default)]
 pub struct EngineParts {
@@ -42,18 +42,15 @@ pub struct EngineParts {
 
     pub client_rules: Vec<ClientRule>,
 
-    pub rpz_qnames: RpzQnames,
+    pub rpz_qnames: RpzNames,
+
+    pub rpz_nsdnames: RpzNames,
 
     pub rpz_client_ip: Vec<RpzIpRule>,
 
     pub rpz_ip: Vec<RpzIpRule>,
 
-    pub rpz_nsdname: Vec<RpzNameRule>,
-
     pub rpz_nsip: Vec<RpzIpRule>,
-
-    /// Of the rules that match, RPZ takes those of the zone read first.
-    pub(crate) rpz_zones: u32,
 
     pub report: FilterLoadReport,
 
@@ -106,13 +103,6 @@ impl EngineParts {
         sets.extend(self.typed_allow.iter_mut().map(|(_, s)| s));
         sets.extend(self.typed_allow_except.iter_mut().map(|(_, s)| s));
         sets
-    }
-
-    pub(crate) fn finalize_domain_sets(&mut self) {
-        for set in self.domain_sets_mut() {
-            set.finalize();
-        }
-        self.rpz_qnames.finalize();
     }
 }
 

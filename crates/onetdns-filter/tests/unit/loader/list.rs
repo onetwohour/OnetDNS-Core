@@ -1,4 +1,7 @@
 use super::*;
+use crate::engine::testing::{branching_names, least_room};
+use crate::loader::testing::zone_of_addresses;
+use crate::loader::RpzZones;
 use std::net::IpAddr;
 
 use onetdns_core::test_alloc::{kept, peak};
@@ -6,8 +9,8 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{BlockResponse, ClientInfo, Transport};
 use onetdns_proto::{Name, RecordType};
 
-use crate::engine::BlockEngine;
-use crate::loader::{load_parts_with_store, NoRoom, SubscriptionSource};
+use crate::engine::{BlockEngine, DomainSet};
+use crate::loader::{load_parts, FilterSources, Subscription};
 
 const LIST_A: &str = "\
 ! Title: list a
@@ -86,13 +89,12 @@ const EXTRA_BLOCK: &[&str] = &[
 ];
 const EXTRA_ALLOW: &[&str] = &["||user-allow.example^", "||b-only.example^"];
 
-fn tail(parts: &mut EngineParts) -> std::io::Result<()> {
+fn add_config_rules(parts: &mut EngineParts) {
     parts.refuse.add_suffix("cross-cancel.example");
     parts.block.add_suffix("cross-cancel.example");
     parts.block.add_suffix("tail.example");
     parts.block.add_suffix("ads.example");
     parts.refuse.add_exact("user-cancelled.example");
-    Ok(())
 }
 
 fn load_in_one_pass(lists: &[(&str, bool, &str)]) -> EngineParts {
@@ -110,9 +112,8 @@ fn load_in_one_pass(lists: &[(&str, bool, &str)]) -> EngineParts {
     for rule in EXTRA_ALLOW {
         parse_line(rule, &mut acc, true);
     }
-    apply_badfilter(&mut acc);
-    let mut parts = acc.parts;
-    tail(&mut parts).unwrap();
+    let mut parts = acc.into_parts();
+    add_config_rules(&mut parts);
     parts
 }
 
@@ -157,6 +158,14 @@ impl ListFiles {
     }
 }
 
+fn subscription<'a>(name: &'a str, path: &'a std::path::Path) -> Subscription<'a> {
+    Subscription {
+        name,
+        path,
+        is_rpz: false,
+    }
+}
+
 fn load_from_files(
     files: &ListFiles,
     b_text: &str,
@@ -166,21 +175,17 @@ fn load_from_files(
     let b = files.write("b.txt", b_text);
     let c = files.write("c.txt", LIST_C);
     let d = files.write("d.list", LIST_D);
-    load_parts_with_store(
-        &[a, b],
-        &[c],
-        &[SubscriptionSource {
-            name: "https://lists.example/d.txt",
-            path: &d,
-        }],
-        usize::MAX,
-        EXTRA_BLOCK,
-        EXTRA_ALLOW,
-        store,
-        &|| false,
-        tail,
-    )
-    .unwrap()
+    let sources = FilterSources {
+        blocklists: &[a, b],
+        allowlists: &[c],
+        subscriptions: &[subscription("https://lists.example/d.txt", &d)],
+        block_rules: EXTRA_BLOCK,
+        allow_rules: EXTRA_ALLOW,
+        ..FilterSources::default()
+    };
+    let mut parts = load_parts(&sources, usize::MAX, store, &|| false).unwrap();
+    add_config_rules(&mut parts);
+    parts
 }
 
 fn reference(files: &ListFiles, b_text: &str) -> EngineParts {
@@ -367,34 +372,20 @@ fn the_same_rules_as_block_and_allow_are_stored_apart() {
     let files = ListFiles::new();
     let mut store = MemoryStore::default();
     let path = files.write("same.txt", "||same.example^\n");
-    let empty = &[] as &[std::path::PathBuf];
-    let parts = load_parts_with_store(
-        std::slice::from_ref(&path),
-        std::slice::from_ref(&path),
-        &[],
-        usize::MAX,
-        &[],
-        &[],
-        Some(&mut store),
-        &|| false,
-        |_| Ok(()),
-    )
-    .unwrap();
+    let both = FilterSources {
+        blocklists: std::slice::from_ref(&path),
+        allowlists: std::slice::from_ref(&path),
+        ..FilterSources::default()
+    };
+    let parts = load_parts(&both, usize::MAX, Some(&mut store), &|| false).unwrap();
     assert_eq!((store.hits, store.saves), (0, 2));
     assert_eq!(parts.block.len(), 1);
     assert_eq!(parts.allow.len(), 1);
-    load_parts_with_store(
-        empty,
-        std::slice::from_ref(&path),
-        &[],
-        usize::MAX,
-        &[],
-        &[],
-        Some(&mut store),
-        &|| false,
-        |_| Ok(()),
-    )
-    .unwrap();
+    let allowed = FilterSources {
+        blocklists: &[],
+        ..both
+    };
+    load_parts(&allowed, usize::MAX, Some(&mut store), &|| false).unwrap();
     assert_eq!(store.hits, 1);
 }
 
@@ -406,42 +397,24 @@ fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
         files.write("first.txt", "||first.example^\n"),
         files.write("second.txt", "||second.example^\n"),
     ];
-    let no_lists = &[] as &[std::path::PathBuf];
+    let sources = FilterSources {
+        blocklists: &lists,
+        ..FilterSources::default()
+    };
     let asked = std::cell::Cell::new(0);
     let after_first_list = || {
         asked.set(asked.get() + 1);
         asked.get() > 1
     };
-    let error = load_parts_with_store(
-        &lists,
-        no_lists,
-        &[],
-        usize::MAX,
-        &[],
-        &[],
-        Some(&mut store),
-        &after_first_list,
-        |_| Ok(()),
-    )
-    .unwrap_err();
+    let stopped = load_parts(&sources, usize::MAX, Some(&mut store), &after_first_list);
+    let error = stopped.unwrap_err().error;
     assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
     assert_eq!(
         store.saves, 1,
         "멈추기 전에 파싱한 목록이 저장되지 않았습니다"
     );
 
-    let parts = load_parts_with_store(
-        &lists,
-        no_lists,
-        &[],
-        usize::MAX,
-        &[],
-        &[],
-        Some(&mut store),
-        &|| false,
-        |_| Ok(()),
-    )
-    .unwrap();
+    let parts = load_parts(&sources, usize::MAX, Some(&mut store), &|| false).unwrap();
     assert_eq!(store.hits, 1, "멈춘 빌드가 파싱한 목록을 다시 파싱했습니다");
     assert_eq!(parts.block.len(), 2);
 }
@@ -462,11 +435,27 @@ fn a_parsed_list_counts_what_it_holds() {
     let deferred: String = (0..5000)
         .map(|i| format!("/^name{i}\\.example$/\n"))
         .collect();
-    for text in [plain, typed, deferred] {
+    let typed_except: String = (1..400)
+        .map(|i| {
+            let types: Vec<String> = (i..i + 100).map(|n| format!("~TYPE{n}")).collect();
+            format!("||name{i}.example^$dnstype={}\n", types.join("|"))
+        })
+        .collect();
+    let unsupported: String = (0..5000)
+        .map(|i| format!("||name.example^$modifier{i}\n"))
+        .collect();
+    for (text, most) in [
+        (plain, 1),
+        (typed, 1),
+        (typed_except, 1),
+        (deferred, 1),
+        (unsupported, 2),
+    ] {
         let kept = kept(|| parse_within(usize::MAX, &text).unwrap());
-        let held = parse_within(usize::MAX, &text).unwrap().unwrap().held();
+        let list = parse_within(usize::MAX, &text).unwrap().unwrap();
+        let (held, most_overhead) = (list.held(), 32 * (list.other_lines.len() + list.sets.len()));
         assert!(
-            held <= kept && kept - held < kept / 4,
+            held <= most * kept + most_overhead && held > kept - kept / 4,
             "{held} 바이트로 셌지만 {kept} 바이트를 쥡니다"
         );
         let whole = peak(|| parse_within(usize::MAX, &text));
@@ -476,6 +465,273 @@ fn a_parsed_list_counts_what_it_holds() {
             "거절한 목록이 끝까지 읽은 목록만큼 메모리를 썼습니다: {refused}, {whole}"
         );
     }
+}
+
+const FRONTS: [&str; 4] = [
+    "||a.example^",
+    "||a.example^$dnsrewrite=192.0.2.1",
+    "||a.example^$dnsrewrite=192.0.2.1,badfilter",
+    "||a.example^$modifier",
+];
+
+fn longest_line() -> String {
+    format!("||long.example^$denyallow={}", "a|".repeat(5000))
+}
+
+#[test]
+fn a_line_is_parsed_only_in_the_room_the_ones_before_it_leave() {
+    let least = |lines: &[&str]| {
+        let text = lines.join("\n");
+        least_room(|room| parse_within(room, &text).unwrap().is_some())
+    };
+    let long = longest_line();
+    let needed = long.len() * PARSED_PER_BYTE;
+    assert_eq!(least(&[&long]), needed);
+    for front in FRONTS {
+        assert_eq!(least(&[&long, front]), needed, "{front}");
+        let mut acc = Accum::new();
+        acc.defer_others = true;
+        parse_line(front, &mut acc, false);
+        let line = match acc.deferred_line {
+            true => memory::queue_entry_bytes::<String>() + front.len(),
+            false => 0,
+        };
+        assert_eq!(least(&[front, &long]), acc.held() + line + needed);
+    }
+    let typed = "a.b$dnstype=~A";
+    let mut acc = Accum::new();
+    parse_line(typed, &mut acc, false);
+    assert!(acc.held() > typed.len() * PARSED_PER_BYTE);
+    assert_eq!(least(&[typed]), acc.held());
+}
+
+#[test]
+fn a_line_of_a_later_list_takes_only_the_room_the_lists_leave() {
+    let list = |text: &str| parse_within(usize::MAX, text).unwrap().unwrap();
+    let long = longest_line();
+    for front in FRONTS {
+        let least = least_room(|room| {
+            let lists = [front, &long].map(|text| (String::new(), false, list(text)));
+            let combined = combine(lists.into(), &[], &[], room, &|| false);
+            combined.unwrap().is_some()
+        });
+        let mut acc = Accum::new();
+        list(front)
+            .other_lines
+            .iter()
+            .for_each(|line| parse_line(line, &mut acc, false));
+        let mut sets = SlotEdits::default();
+        for (slot, set) in list(front).sets {
+            sets.of(slot).append(set.added_by(0));
+        }
+        let before = sets.held() + acc.held() + list(front).report.held();
+        let needed = long.len() * PARSED_PER_BYTE;
+        assert_eq!(least, before + list(&long).held() + needed, "{front}");
+    }
+}
+
+#[test]
+fn combined_lists_count_every_set_and_rule() {
+    let names = |prefix: &str, suffix: &str| -> String {
+        let names = (0..5000).map(|i| format!("||{prefix}{i}.example^{suffix}\n"));
+        names.collect()
+    };
+    let text = [
+        names("plain", ""),
+        names("important", "$important"),
+        names("typed", "$dnstype=AAAA"),
+        names("rewritten", "$dnsrewrite=192.0.2.1"),
+    ];
+    let text = text.concat();
+    let combined = |room| {
+        let list = parse_within(usize::MAX, &text).unwrap().unwrap();
+        let lists = vec![("list".to_string(), false, list)];
+        combine(lists, &[], &[], room, &|| false).unwrap()
+    };
+    let (parts, held) = combined(usize::MAX).unwrap();
+    let sets = [
+        &parts.block,
+        &parts.block_important,
+        &parts.typed_block[0].1,
+    ];
+    let sets: usize = sets.iter().map(|set| set.storage_bytes()).sum();
+    let mut acc = Accum::new();
+    let rewrites = text.lines().filter(|line| line.contains("rewrite="));
+    rewrites.for_each(|line| parse_line(line, &mut acc, false));
+    let list = parse_within(usize::MAX, &text).unwrap().unwrap();
+    let mut empty = SlotEdits::default();
+    empty.of(Slot::Typed(RecordType::AAAA));
+    let rules = acc.rules_held + list.report.held();
+    assert_eq!(held, sets + rules + empty.held());
+    assert!(combined(held - 1).is_none());
+}
+
+#[test]
+fn rules_outside_the_sets_count_the_most_they_can_hold() {
+    let rules: [(&str, fn(usize, &str) -> String); 11] = [
+        ("dnsrewrite", |i, text| {
+            format!("||name{i}{text}.example^$dnsrewrite=192.0.2.1")
+        }),
+        ("dnsrewrite to a name", |i, text| {
+            format!("||name{i}.example^$dnsrewrite=other{i}{text}.example")
+        }),
+        ("hosts", |i, text| {
+            format!("192.0.2.1 name{i}{text}.example")
+        }),
+        ("exception", |i, text| {
+            format!("@@||name{i}{text}.example^$dnsrewrite=NXDOMAIN")
+        }),
+        ("exception to a name", |i, text| {
+            format!("@@||name{i}.example^$dnsrewrite=other{i}{text}.example")
+        }),
+        ("client domain", |i, text| {
+            format!("||name{i}{text}.example^$client=192.0.2.1")
+        }),
+        ("client", |i, text| {
+            format!("||name{i}.example^$client=phone{i}{text}|192.0.2.1")
+        }),
+        ("ctag", |i, text| {
+            format!("||name{i}.example^$ctag=tv{i}{text}")
+        }),
+        ("denyallow", |i, text| {
+            format!("||name{i}.example^$denyallow=a{i}{text}.b|c.d")
+        }),
+        ("badfilter", |i, text| {
+            format!("||name{i}{text}.example^$badfilter")
+        }),
+        ("modifier", |i, text| {
+            format!("||name.example^$modifier{i}{text}")
+        }),
+    ];
+    let longer = [".", &"a".repeat(31)].concat().repeat(4);
+    for (kind, rule) in rules {
+        let [(counted, kept), (counted_longer, kept_longer)] = ["", &longer].map(|text| {
+            let lines: Vec<String> = (0..=1 << 10).map(|i| rule(i, text)).collect();
+            let mut counted = 0;
+            let kept = kept(|| {
+                let mut acc = Accum::new();
+                for line in &lines {
+                    parse_line(line, &mut acc, false);
+                }
+                counted = acc.held();
+                let cancels = std::mem::take(&mut acc.cancels);
+                (
+                    cancels,
+                    BlockEngine::new(acc.into_parts(), BlockResponse::NxDomain),
+                )
+            });
+            (counted, kept)
+        });
+        assert!(
+            kept <= counted && counted < 4 * kept,
+            "{kind}: {counted} 바이트로 셌지만 {kept} 바이트를 쥡니다"
+        );
+        let (counted, kept) = (counted_longer - counted, kept_longer - kept);
+        assert!(
+            longer.len() << 10 <= kept && kept <= counted,
+            "{kind}: 길어진 만큼 {counted} 바이트로 셌지만 {kept} 바이트를 더 쥡니다"
+        );
+    }
+}
+
+#[test]
+fn every_part_of_a_rule_counts_by_its_length() {
+    const MORE: usize = 1024;
+    let text = "a".repeat(1 + MORE);
+    let label = "abc.def.ghi.jkl.";
+    let name = format!("{}a.b", label.repeat(12));
+    let types = |sign: &str| {
+        let types = (0..=MORE).map(|n| format!("{sign}TYPE{}", 1 + n));
+        types.collect::<Vec<_>>().join("|")
+    };
+    let (only, except) = (types(""), types("~"));
+    let types = MORE * size_of::<RecordType>();
+    let names = vec!["x"; 1 + MORE].join("|");
+    for (short, long, more) in [
+        ("/a/", format!("/{text}/"), MORE),
+        ("/a/$dnstype=A", format!("/a/$dnstype={only}"), types),
+        ("/a/$dnstype=~A", format!("/a/$dnstype={except}"), types),
+        ("@@/a/$dnstype=A", format!("@@/a/$dnstype={only}"), types),
+        ("@@/a/$dnstype=~A", format!("@@/a/$dnstype={except}"), types),
+        ("a.b$dnstype=~A", format!("a.b$dnstype={except}"), types),
+        ("@@a.b$dnstype=~A", format!("@@a.b$dnstype={except}"), types),
+        (
+            "/a/$dnsrewrite=a.b",
+            format!("/a/$dnsrewrite={name}"),
+            12 * label.len(),
+        ),
+        (
+            "@@/a/$dnsrewrite=a.b",
+            format!("@@/a/$dnsrewrite={name}"),
+            12 * label.len(),
+        ),
+        (
+            "a.b$denyallow=x",
+            format!("a.b$denyallow={names}"),
+            MORE * (size_of::<String>() + heap_block(1)),
+        ),
+    ] {
+        for end in ["", ",badfilter"] {
+            let [short, long] = [short, &long].map(|rule| {
+                let mut acc = Accum::new();
+                let end = if rule.contains('$') { end } else { "" };
+                parse_line(&format!("{rule}{end}"), &mut acc, false);
+                assert_eq!(acc.parts.report.rules_skipped, 0);
+                acc.held()
+            });
+            assert!(long - short >= more, "{short} {long} {more}");
+        }
+    }
+}
+
+#[test]
+fn a_rule_that_could_outgrow_the_room_is_not_parsed() {
+    let parts = "a|".repeat(100_000);
+    let room = parts.len() * 40;
+    for rule in [
+        format!("||a.example^$denyallow={parts}"),
+        format!("||a.example^$ctag={parts}"),
+        format!("||a.example^$client={parts}"),
+        format!("||a.example^$dnstype={parts}"),
+    ] {
+        let mut fits = true;
+        let refused = peak(|| fits = parse_within(room, &rule).unwrap().is_some());
+        assert!(!fits && refused < room, "{} {refused}", &rule[..24]);
+        let whole = peak(|| assert!(parse_within(usize::MAX, &rule).unwrap().is_some()));
+        assert!(
+            whole < rule.len() * PARSED_PER_BYTE,
+            "{} {whole}",
+            &rule[..24]
+        );
+    }
+}
+
+#[test]
+fn a_list_whose_rules_outgrow_the_room_is_not_combined() {
+    let files = ListFiles::new();
+    let rules: String = (0..3000)
+        .map(|i| format!("||name{i}.example^$dnsrewrite=192.0.2.1\n"))
+        .collect();
+    let path = files.write("rules.txt", &rules);
+    let list = || {
+        load_list(&path, false, "blocklist", usize::MAX, &mut None)
+            .unwrap()
+            .unwrap()
+    };
+    let held = list().held();
+    let combined = |room, own: &[&str]| {
+        let lists = vec![("list".to_string(), false, list())];
+        combine(lists, own, &[], room, &|| false)
+            .unwrap()
+            .map(|(_, held)| held)
+    };
+    let taken = combined(usize::MAX, &[]).unwrap();
+    assert!(taken > 2 * held, "{taken} {held}");
+    assert_eq!(combined(2 * (held + taken), &[]), Some(taken));
+    assert_eq!(combined(held + taken / 2, &[]), None);
+    let own = format!("||own.example^$denyallow={}", "a.b|".repeat(100_000));
+    let with_own = combined(usize::MAX, &[&own]).unwrap();
+    assert_eq!(combined(with_own - 1, &[&own]), None);
 }
 
 #[test]
@@ -512,29 +768,162 @@ fn of_subscriptions_that_do_not_fit_together_the_largest_is_named() {
     };
     let (few, many) = (held(&small), held(&large));
     let mut load = |file: &std::path::Path, lists: [&std::path::Path; 2], room| {
-        let lists = lists.map(|path| SubscriptionSource { name: "list", path });
-        let no_files = &[] as &[std::path::PathBuf];
-        let (block, allow) = (&[], &[]);
-        load_parts_with_store(
-            &[file],
-            no_files,
-            &lists,
-            room,
-            block,
-            allow,
-            Some(&mut memory),
-            &|| false,
-            |_| Ok(()),
-        )
-        .map(|parts| parts.block.len())
-        .map_err(|error| NoRoom::of(&error).unwrap().subscription)
+        let sources = FilterSources {
+            blocklists: &[file.to_path_buf()],
+            subscriptions: &lists.map(|path| subscription("list", path)),
+            ..FilterSources::default()
+        };
+        load_parts(&sources, room, Some(&mut memory), &|| false)
+            .map(|parts| parts.block.len())
+            .map_err(|error| error.subscription)
     };
-    let room = few + many + few;
-    assert_eq!(load(&small, [&large, &small], room), Ok(550));
-    assert_eq!(load(&small, [&large, &small], room - 1), Err(Some(0)));
-    assert_eq!(load(&small, [&small, &large], room), Ok(550));
-    assert_eq!(load(&small, [&small, &large], room - 1), Err(Some(1)));
+    let lists = few + many + few;
+    for (order, largest) in [([&*large, &*small], 0), ([&*small, &*large], 1)] {
+        assert_eq!(load(&small, order, 2 * lists), Ok(550));
+        for too_little in [lists, lists - 1] {
+            assert_eq!(load(&small, order, too_little), Err(Some(largest)));
+        }
+    }
     assert_eq!(load(&large, [&small, &small], many - 1), Err(None));
+}
+
+#[test]
+fn a_file_that_the_ones_before_it_leave_no_room_for_ends_the_build() {
+    let files = ListFiles::new();
+    let names = |prefix: &str| -> String {
+        let names = (0..500).map(|i| format!("||{prefix}{i}.example^\n"));
+        names.collect()
+    };
+    let [first, second] = ["first", "second"].map(|name| files.write(name, &names(name)));
+    let small = files.write("small", "||small.example^\n");
+    let broken = files.dir.join("broken");
+    std::fs::write(&broken, [0xff]).unwrap();
+    let read = |path: &std::path::Path| {
+        let list = load_list(path, false, "blocklist", usize::MAX, &mut None).unwrap();
+        list.unwrap().held()
+    };
+    let fails = |files: &[&std::path::Path], subscriptions: &[&std::path::Path], room| {
+        let files: Vec<_> = files.iter().map(|path| path.to_path_buf()).collect();
+        let subscriptions = subscriptions.iter().map(|path| subscription("list", path));
+        let sources = FilterSources {
+            blocklists: &files,
+            subscriptions: &subscriptions.collect::<Vec<_>>(),
+            ..FilterSources::default()
+        };
+        let error = load_parts(&sources, room, None, &|| false).unwrap_err();
+        (error.subscription, error.error.kind())
+    };
+    let alone = least_room(|room| {
+        let list = load_list(&second, false, "blocklist", room, &mut None);
+        list.unwrap().is_some()
+    });
+    let room = alone + read(&first) - 1;
+    let full = std::io::ErrorKind::OutOfMemory;
+    assert_eq!(fails(&[&first, &second], &[&small], room), (None, full));
+    assert_eq!(
+        fails(&[], &[&first, &second, &broken], room),
+        (Some(1), full)
+    );
+}
+
+#[test]
+fn zones_take_only_the_room_the_lists_leave() {
+    let files = ListFiles::new();
+    let names = branching_names(1 << 12).map(|name| format!("||{name}.example^\n"));
+    let list = files.write("list.txt", &names.collect::<String>());
+    let plain = branching_names(1 << 9).map(|name| format!("{name} CNAME .\n"));
+    let mut memory = MemoryStore::default();
+    let mut store: Option<&mut dyn ParsedListStore> = Some(&mut memory);
+    let parsed = load_list(&list, false, "blocklist", usize::MAX, &mut store).unwrap();
+    let lists = vec![("list".to_string(), false, parsed.unwrap())];
+    let combined = combine(lists, &[], &[], usize::MAX, &|| false).unwrap();
+    let held = combined.unwrap().1;
+
+    for (zone, grows) in [
+        (plain.collect::<String>(), false),
+        (zone_of_addresses(""), true),
+    ] {
+        let read = || {
+            let mut zones = RpzZones::default();
+            zones.read_text(&zone);
+            zones
+        };
+        let built = least_room(|room| {
+            let built = read().build(&mut EngineParts::default(), room);
+            built.is_some()
+        });
+        assert_eq!(built > read().held(), grows);
+        let zone = [files.write("zone.rpz", &zone)];
+        let sources = FilterSources {
+            blocklists: std::slice::from_ref(&list),
+            rpz_files: &zone,
+            ..FilterSources::default()
+        };
+        let whole =
+            least_room(|room| load_parts(&sources, room, Some(&mut memory), &|| false).is_ok());
+        assert_eq!(whole, held + built.max(read().held()));
+    }
+}
+
+#[test]
+fn a_zone_is_read_only_in_the_room_the_lists_leave() {
+    let files = ListFiles::new();
+    let zone = |owners: usize| -> String {
+        let owners = (0..owners).map(|i| format!("name{i}.example CNAME .\n"));
+        owners.collect()
+    };
+    let list = files.write("list.txt", "||listed.example^\n");
+    let small = files.write("small.rpz", &zone(50));
+    let large = files.write("large.rpz", &zone(50_000));
+    let load = |rpz_files: &[std::path::PathBuf], feeds: &[&std::path::Path], room| {
+        let feeds = feeds.iter().map(|path| Subscription {
+            name: "zone",
+            path,
+            is_rpz: true,
+        });
+        let listed = [subscription("list", &list)];
+        let sources = FilterSources {
+            rpz_files,
+            subscriptions: &listed.into_iter().chain(feeds).collect::<Vec<_>>(),
+            ..FilterSources::default()
+        };
+        load_parts(&sources, room, None, &|| false)
+            .map(|parts| (parts.block.len(), parts.rpz_qnames.len()))
+            .map_err(|error| error.subscription)
+    };
+    let room = 256 << 10;
+    assert_eq!(load(&[], &[&small, &small], room), Ok((1, 50)));
+    assert_eq!(load(&[], &[&large, &small], usize::MAX), Ok((1, 50_000)));
+    assert_eq!(load(&[], &[&large, &small], room), Err(Some(1)));
+    assert_eq!(load(&[], &[&small, &large], room), Err(Some(2)));
+    assert_eq!(
+        load(std::slice::from_ref(&large), &[&small], room),
+        Err(Some(1)),
+        "운영자의 영역이 들어갈 때까지 구독을 큰 것부터 빼야 합니다"
+    );
+}
+
+#[test]
+fn a_list_read_only_in_part_can_still_be_the_largest() {
+    let files = ListFiles::new();
+    let names = |count: usize| -> String {
+        let names = (0..count).map(|i| format!("||name{i}.example^\n"));
+        names.collect()
+    };
+    let list = files.write("list.txt", &names(40_000));
+    let huge = files.write("huge.txt", &names(400_000));
+    let held = |path: &std::path::Path| {
+        let list = load_list(path, false, "blocklist", usize::MAX, &mut None).unwrap();
+        list.unwrap().held()
+    };
+    let sources = FilterSources {
+        subscriptions: &[subscription("list", &list), subscription("huge", &huge)],
+        ..FilterSources::default()
+    };
+    let room = held(&list) * 3 / 2;
+    assert!(held(&huge) > room);
+    let error = load_parts(&sources, room, None, &|| false).unwrap_err();
+    assert_eq!(error.subscription, Some(1));
 }
 
 #[test]

@@ -1,19 +1,23 @@
-mod qname;
+mod names;
 
-pub use qname::RpzQnames;
-pub(super) use qname::RpzTrigger;
+pub use names::RpzNames;
+pub(super) use names::RpzTrigger;
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::net::IpAddr;
 
 use onetdns_core::{FilterVerdict, IpNet, NetIndex};
-use onetdns_proto::name::{parent_canonical_key, MAX_NAME_LEN};
 use onetdns_proto::Name;
 
 use super::client::FilterClient;
 use super::name::NameKey;
 use super::BlockEngine;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RpzAction {
+    pub(crate) zone: u32,
+    pub(crate) verdict: FilterVerdict,
+}
 
 #[derive(Debug, Clone)]
 pub struct RpzIpRule {
@@ -32,100 +36,6 @@ impl RpzIpRule {
             display,
             zone,
         }
-    }
-}
-
-#[derive(Debug, Clone)]
-/// With `subdomains`, only the names under `name`.
-pub struct RpzNameRule {
-    pub(crate) name: Name,
-    pub(crate) subdomains: bool,
-    pub verdict: FilterVerdict,
-    pub(crate) zone: u32,
-}
-
-impl RpzNameRule {
-    pub fn new(domain: &str, subdomains: bool, verdict: FilterVerdict, zone: u32) -> Option<Self> {
-        let name = Name::from_str(domain.trim_end_matches('.')).ok()?;
-        Some(Self {
-            name,
-            subdomains,
-            verdict,
-            zone,
-        })
-    }
-}
-
-/// On one owner the first zone's rule stays, and within one zone the later one.
-#[derive(Debug, Default)]
-pub(super) struct NsdnameIndex {
-    exact: HashMap<Name, usize>,
-    wildcard: HashMap<Name, usize>,
-}
-
-impl NsdnameIndex {
-    pub(super) fn new(rules: &[RpzNameRule]) -> Self {
-        let mut index = Self::default();
-        for (at, rule) in rules.iter().enumerate() {
-            let names = if rule.subdomains {
-                &mut index.wildcard
-            } else {
-                &mut index.exact
-            };
-            let kept = names
-                .entry(rule.name.to_ascii_lower_name().into_owned())
-                .or_insert(at);
-            if rule.zone <= rules[*kept].zone {
-                *kept = at;
-            }
-        }
-        let first_zone = rules.first().map(|rule| rule.zone);
-        if rules.iter().any(|rule| Some(rule.zone) != first_zone) {
-            index.drop_covered(rules);
-        }
-        index
-    }
-
-    /// RPZ takes the first zone's rule, so these can never apply.
-    fn drop_covered(&mut self, rules: &[RpzNameRule]) {
-        let covered = |name: &Name, at: usize| {
-            let mut buf = [0; MAX_NAME_LEN];
-            name.canonical_key_into(&mut buf).is_some_and(|key| {
-                std::iter::successors(parent_canonical_key(key), |key| parent_canonical_key(key))
-                    .filter_map(|parent| self.wildcard.get(parent))
-                    .any(|&other| rules[other].zone < rules[at].zone)
-            })
-        };
-        let dead: Vec<(bool, Name)> = [(false, &self.exact), (true, &self.wildcard)]
-            .into_iter()
-            .flat_map(|(subdomains, names)| {
-                names
-                    .iter()
-                    .filter(|&(name, &at)| covered(name, at))
-                    .map(move |(name, _)| (subdomains, name.clone()))
-            })
-            .collect();
-        for (subdomains, name) in dead {
-            let names = if subdomains {
-                &mut self.wildcard
-            } else {
-                &mut self.exact
-            };
-            names.remove(&name);
-        }
-    }
-
-    fn triggered(&self, ns: &Name) -> Option<usize> {
-        if self.exact.is_empty() && self.wildcard.is_empty() {
-            return None;
-        }
-        let mut buf = [0; MAX_NAME_LEN];
-        let key = ns.canonical_key_into(&mut buf)?;
-        let found = self.exact.get(key).or_else(|| {
-            std::iter::successors(parent_canonical_key(key), |key| parent_canonical_key(key))
-                .find_map(|parent| self.wildcard.get(parent))
-        });
-        found.copied()
     }
 }
 
@@ -162,7 +72,7 @@ impl BlockEngine {
     }
 
     pub fn has_rpz_ns(&self) -> bool {
-        !self.parts.rpz_nsdname.is_empty() || !self.parts.rpz_nsip.is_empty()
+        !self.parts.rpz_nsdnames.is_empty() || !self.parts.rpz_nsip.is_empty()
     }
 
     pub fn rpz_ip_rules(
@@ -201,12 +111,13 @@ impl BlockEngine {
         if !self.has_rpz_ns() {
             return None;
         }
-        let rules = &self.parts.rpz_nsdname;
+        let triggers = &self.parts.rpz_nsdnames;
+        let mut key = NameKey::default();
         let by_name = ns_names
             .into_iter()
-            .filter_map(|ns| Some((ns, &rules[self.rpz_nsdname.triggered(ns)?])))
+            .filter_map(|ns| Some((ns, triggers.action(key.normalize(ns.labels())?)?)))
             .max_by(|(a, x), (b, y)| y.zone.cmp(&x.zone).then_with(|| a.canonical_cmp(b)))
-            .map(|(_, rule)| &rule.verdict);
+            .map(|(_, action)| &action.verdict);
         let by_address = || {
             address_trigger(&self.rpz_nsip_nets, &self.parts.rpz_nsip, ns_ips)
                 .map(|rule| &rule.verdict)

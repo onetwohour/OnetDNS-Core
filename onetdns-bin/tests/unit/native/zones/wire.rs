@@ -197,8 +197,7 @@ fn answers_alike(server: &NativeServer, request: &Message) -> Message {
 #[test]
 fn a_zones_answer_passes_the_filter_and_safe_search() {
     let mut parts = onetdns_filter::EngineParts::default();
-    parts.block.add_suffix("mail.plain.test");
-    parts.block.add_suffix("sub.plain.test");
+    parts.block = onetdns_filter::DomainSet::of_domains(["mail.plain.test", "sub.plain.test"]);
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let server = serving(&[zone("plain.test", None)], vec![], false);
     server.filter.store(Arc::new(engine));

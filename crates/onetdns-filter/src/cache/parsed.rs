@@ -1,22 +1,20 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use onetdns_core::memory;
 use onetdns_proto::RecordType;
 
 use super::codec::{
-    decode_record_types, decode_report, decode_strings, encode_record_types, encode_report,
-    encode_strings, Decoder, Encoder,
+    decode_record_types, decode_report, decode_strings, decode_vec, encode_record_types,
+    encode_report, encode_strings, encode_vec, Decoder, Encoder,
 };
 use super::seal::{open_sealed, seal, PayloadStream, HEADER_BYTES};
 use super::{CacheError, CacheWriteError};
-use crate::compact::DecodeInput;
 use crate::loader::{Kind, ListSet, ParsedList, Slot};
-use crate::table::KeyRun;
+use crate::names::Run;
 
 const LIST_MAGIC: &[u8; 8] = b"ONETLST\0";
 
 /// Edit along with the layout, like `LAYOUT` of the compiled file.
-const LIST_LAYOUT: &str = "report|other_lines|sets:slot(plain:kind|typed:type|typed_except:types|typed_allow:type|typed_allow_except:types),exact,suffix|names:count,bytes,(shared_suffix,head_len,head)*";
+const LIST_LAYOUT: &str = "report|other_lines|sets:slot(plain:kind|typed:type|typed_except:types|typed_allow:type|typed_allow_except:types),exact,domains|runs:(pieces:bytes((shared,added,text)*)*)*";
 
 pub fn write_parsed_list(
     list: &ParsedList,
@@ -25,10 +23,7 @@ pub fn write_parsed_list(
 ) -> Result<(), CacheWriteError> {
     output.write_all(&[0u8; HEADER_BYTES])?;
     let mut payload = PayloadStream::new(output);
-    {
-        let mut write_chunk = |bytes: &[u8]| payload.write(bytes);
-        encode_parsed_list(&mut Encoder::streaming(&mut write_chunk), list)?;
-    }
+    encode_parsed_list(&mut Encoder::new(&mut |bytes| payload.write(bytes)), list)?;
     let (payload_len, payload_digest) = payload.finish()?;
     let header = seal(LIST_MAGIC, LIST_LAYOUT, key, payload_len, payload_digest);
     output.seek(SeekFrom::Start(0))?;
@@ -42,9 +37,9 @@ pub fn read_parsed_list(
     file: &mut (impl Read + Seek),
     key: [u8; 32],
 ) -> Result<ParsedList, CacheError> {
-    let mut decoder = Decoder::new(open_sealed(file, LIST_MAGIC, LIST_LAYOUT, key)?);
+    let mut decoder = open_sealed(file, LIST_MAGIC, LIST_LAYOUT, key)?;
     let list = decode_list_payload(&mut decoder)?;
-    if decoder.input.remaining() != 0 {
+    if decoder.left() != 0 {
         return Err(CacheError::new(
             "Unexpected trailing data in compiled filter cache",
         ));
@@ -58,28 +53,27 @@ fn encode_parsed_list(w: &mut Encoder<'_>, list: &ParsedList) -> Result<(), Cach
     w.len(list.sets.len())?;
     for (slot, set) in &list.sets {
         encode_slot(w, slot)?;
-        encode_names(w, &set.exact)?;
-        encode_names(w, &set.suffix)?;
+        encode_runs(w, &set.exact)?;
+        encode_runs(w, &set.domains)?;
     }
     Ok(())
 }
 
-fn decode_list_payload(r: &mut Decoder<impl DecodeInput>) -> Result<ParsedList, CacheError> {
+fn decode_list_payload(r: &mut Decoder<impl Read>) -> Result<ParsedList, CacheError> {
     let report = decode_report(r)?;
     let other_lines = decode_strings(r)?;
     let set_count = r.count(1)?;
     let mut sets: Vec<(Slot, ListSet)> = Vec::new();
-    let mut room = memory::configured();
     for _ in 0..set_count {
         let slot = decode_slot(r)?;
-        if sets.iter().any(|(known, _)| *known == slot) {
+        if sets.last().is_some_and(|(last, _)| *last >= slot) {
             return Err(CacheError::new(
-                "Compiled filter cache has a duplicate domain set",
+                "Compiled filter cache has domain sets out of order",
             ));
         }
-        let exact = decode_names(r, &mut room)?;
-        let suffix = decode_names(r, &mut room)?;
-        sets.push((slot, ListSet { exact, suffix }));
+        let exact = decode_runs(r)?;
+        let domains = decode_runs(r)?;
+        sets.push((slot, ListSet { exact, domains }));
     }
     Ok(ParsedList {
         sets,
@@ -116,7 +110,7 @@ fn encode_slot(w: &mut Encoder<'_>, slot: &Slot) -> Result<(), CacheError> {
     Ok(())
 }
 
-fn decode_slot(r: &mut Decoder<impl DecodeInput>) -> Result<Slot, CacheError> {
+fn decode_slot(r: &mut Decoder<impl Read>) -> Result<Slot, CacheError> {
     let tag = r.u8()?;
     if let Some(kind) = Kind::ALL.get(usize::from(tag)) {
         return Ok(Slot::Plain(*kind));
@@ -126,7 +120,7 @@ fn decode_slot(r: &mut Decoder<impl DecodeInput>) -> Result<Slot, CacheError> {
         SLOT_TYPED_ALLOW => Ok(Slot::TypedAllow(RecordType(r.u16()?))),
         SLOT_TYPED_EXCEPT | SLOT_TYPED_ALLOW_EXCEPT => {
             let types = decode_record_types(r)?;
-            if types.is_empty() || !types.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            if types.is_empty() || !types.windows(2).all(|pair| pair[0] < pair[1]) {
                 return Err(CacheError::new(
                     "Invalid record type set in compiled filter cache",
                 ));
@@ -143,78 +137,20 @@ fn decode_slot(r: &mut Decoder<impl DecodeInput>) -> Result<Slot, CacheError> {
     }
 }
 
-fn encode_names(w: &mut Encoder<'_>, run: &KeyRun) -> Result<(), CacheError> {
-    w.len(run.len())?;
-    w.len(run.names().map(str::len).sum())?;
-    let mut previous: &[u8] = &[];
-    for name in run.names() {
-        let name = name.as_bytes();
-        let shared = previous
-            .iter()
-            .rev()
-            .zip(name.iter().rev())
-            .take_while(|(left, right)| left == right)
-            .count();
-        let head = &name[..name.len() - shared];
-        w.varint(shared as u32);
-        w.varint(head.len() as u32);
-        w.write(head);
-        previous = name;
-    }
-    Ok(())
+fn encode_runs(w: &mut Encoder<'_>, runs: &[Run]) -> Result<(), CacheError> {
+    encode_vec(w, runs, |w, run| {
+        encode_vec(w, run.pieces(), |w, piece| w.blob(piece))
+    })
 }
 
-/// Names repeat their suffixes, so a small file may hold far more than its size.
-fn decode_names(r: &mut Decoder<impl DecodeInput>, room: &mut usize) -> Result<KeyRun, CacheError> {
-    let count = r.count(2)?;
-    let bytes = r.u32()? as usize;
-    *room = room.checked_sub(bytes).ok_or(CacheError::new(
-        "Out of memory loading compiled filter cache entries",
-    ))?;
-    let mut names: Vec<u8> = Vec::new();
-    let mut offsets: Vec<u32> = Vec::new();
-    names
-        .try_reserve_exact(bytes)
-        .and_then(|()| offsets.try_reserve_exact(count + 1))
-        .map_err(|_| CacheError::new("Out of memory loading compiled filter cache entries"))?;
-    offsets.push(0);
-    let mut previous = 0..0;
-    for index in 0..count {
-        let shared = r.varint()? as usize;
-        let head_len = r.varint()? as usize;
-        let head = r.take(head_len)?;
-        if shared > previous.len() || names.len() + head.len() + shared > bytes {
-            return Err(CacheError::new("Invalid name in compiled filter cache"));
-        }
-        let start = names.len();
-        names.extend_from_slice(head);
-        names.extend_from_within(previous.end - shared..previous.end);
-        let name = start..names.len();
-        let ordered = index == 0
-            || names[previous]
-                .iter()
-                .rev()
-                .lt(names[name.clone()].iter().rev());
-        if !ordered {
-            return Err(CacheError::new(
-                "Compiled filter cache names are out of order",
-            ));
-        }
-        offsets.push(names.len() as u32);
-        previous = name;
-    }
-    if names.len() != bytes {
-        return Err(CacheError::new("Invalid name in compiled filter cache"));
-    }
-    let names = String::from_utf8(names)
-        .map_err(|_| CacheError::new("Invalid string in compiled filter cache"))?;
-    if !offsets
-        .iter()
-        .all(|offset| names.is_char_boundary(*offset as usize))
-    {
-        return Err(CacheError::new("Invalid string in compiled filter cache"));
-    }
-    Ok(KeyRun::Stored { names, offsets })
+fn decode_runs(r: &mut Decoder<impl Read>) -> Result<Vec<Run>, CacheError> {
+    decode_vec(r, |r| {
+        let pieces = decode_vec(r, |r| {
+            let bytes = r.u32()? as usize;
+            Ok(r.take_vec(bytes)?.into_boxed_slice())
+        })?;
+        Run::checked(pieces).ok_or(CacheError::new("Invalid names in compiled filter cache"))
+    })
 }
 
 #[cfg(test)]

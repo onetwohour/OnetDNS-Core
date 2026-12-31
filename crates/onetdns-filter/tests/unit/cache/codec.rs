@@ -4,7 +4,7 @@ fn decode_three(bytes: &[u8]) -> (Result<Vec<u8>, CacheError>, usize) {
     let mut payload = 3u32.to_le_bytes().to_vec();
     payload.extend_from_slice(bytes);
     let mut reads = 0;
-    let decoded = decode_vec(&mut Decoder::new(payload.as_slice()), |r| {
+    let decoded = decode_vec(&mut Decoder::new(payload.as_slice(), payload.len()), |r| {
         reads += 1;
         r.u8()
     });

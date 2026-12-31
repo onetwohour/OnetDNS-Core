@@ -1,6 +1,4 @@
-use std::mem::size_of;
-
-use super::codec::filled_vec;
+use super::Trie;
 
 /// About 0.4% of names outside the set pass.
 const PREFILTER_BITS_PER_NAME: usize = 12;
@@ -19,33 +17,52 @@ const PREFILTER_SALTS: [u32; 8] = [
     0x5c6b_fb31,
 ];
 
-#[derive(Debug, Default)]
 /// Eight bits in one 64-byte block, so a check reads one cache line.
+#[derive(Debug, Default)]
 pub(super) struct Prefilter {
-    pub(super) blocks: Box<[[u64; 8]]>,
+    blocks: Box<[[u64; 8]]>,
 }
 
 impl Prefilter {
-    pub(super) fn for_names(names: usize) -> Option<Self> {
+    pub(super) fn bytes_for(names: usize) -> usize {
         if names < PREFILTER_MIN_NAMES {
-            return None;
+            return 0;
         }
-        let blocks = names
-            .checked_mul(PREFILTER_BITS_PER_NAME)?
-            .div_ceil(PREFILTER_BLOCK_BITS);
-        let blocks = filled_vec(
-            blocks,
-            [0u64; 8],
-            "Out of memory storing the compact filter prefilter",
-        )
-        .ok()?;
-        Some(Self {
-            blocks: blocks.into_boxed_slice(),
-        })
+        let blocks = (names * PREFILTER_BITS_PER_NAME).div_ceil(PREFILTER_BLOCK_BITS);
+        blocks * size_of::<[u64; 8]>()
     }
 
-    pub(super) fn insert(&mut self, name: &[u8]) {
-        let hash = name_hash(name);
+    pub(super) fn of(names: &Trie) -> Self {
+        let blocks = Self::bytes_for(names.len()) / size_of::<[u64; 8]>();
+        let mut filter = Self {
+            blocks: vec![[0; 8]; blocks].into_boxed_slice(),
+        };
+        if filter.blocks.is_empty() {
+            return filter;
+        }
+        let mut left = vec![(names.root(), NAME_HASH_SEED)];
+        while let Some((block, state)) = left.pop() {
+            let Some(block) = block else {
+                filter.insert(finish(state));
+                continue;
+            };
+            if block.terminal() {
+                filter.insert(finish(state));
+            }
+            for (label, edge) in block.edges() {
+                let state = edge
+                    .text
+                    .iter()
+                    .rev()
+                    .copied()
+                    .fold(absorb(state, label), absorb);
+                left.push((edge.child.and_then(|at| names.block(at)), state));
+            }
+        }
+        filter
+    }
+
+    fn insert(&mut self, hash: u64) {
         let index = self.block_index(hash);
         for (word, bits) in self.blocks[index].iter_mut().enumerate() {
             *bits |= prefilter_bit(hash, word);
@@ -111,7 +128,7 @@ fn absorb(state: u64, byte: u8) -> u64 {
 
 /// The byte step alone leaves the high bits weak.
 #[inline]
-pub(super) fn finish(mut hash: u64) -> u64 {
+fn finish(mut hash: u64) -> u64 {
     hash ^= hash >> 33;
     hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
     hash ^= hash >> 33;
@@ -125,5 +142,5 @@ fn prefilter_bit(hash: u64, word: usize) -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/compact/prefilter.rs"]
+#[path = "../../tests/unit/names/prefilter.rs"]
 mod tests;

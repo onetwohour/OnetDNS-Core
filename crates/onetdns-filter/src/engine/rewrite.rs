@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 
+use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes};
 use onetdns_core::RewriteTarget;
+use onetdns_proto::heap_block;
 
 use super::domain_set::NO_SOURCE;
 use super::name::{normalize_str, suffixes};
@@ -68,22 +70,21 @@ impl RewriteSet {
         self.exact.len() + self.suffix.len() + self.rules.values().map(Vec::len).sum::<usize>()
     }
 
-    pub(crate) fn remove(&mut self, domain: &str, exact: bool, target: &RewriteTarget) {
-        let key = normalize_str(domain);
-        if exact {
-            if self
-                .exact
-                .get(key.as_str())
-                .is_some_and(|rewrite| rewrite.target == *target)
-            {
-                self.exact.remove(key.as_str());
-            }
-        } else if let Some(rules) = self.rules.get_mut(key.as_str()) {
-            rules.retain(|rewrite| rewrite.target != *target);
-            if rules.is_empty() {
-                self.rules.remove(key.as_str());
-            }
-        }
+    /// The most that one more rule takes.
+    pub(crate) fn rule_bytes(domain: &str, target: &RewriteTarget) -> usize {
+        map_entry_bytes::<(Box<str>, Vec<Rewrite>)>()
+            + heap_block(queue_entry_bytes::<Rewrite>())
+            + heap_block(domain.len())
+            + target.heap_bytes()
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str, bool, &RewriteTarget) -> bool) {
+        self.exact
+            .retain(|name, rewrite| keep(name, true, &rewrite.target));
+        self.rules.retain(|name, rules| {
+            rules.retain(|rewrite| keep(name, false, &rewrite.target));
+            !rules.is_empty()
+        });
     }
 
     pub(super) fn get(
@@ -118,7 +119,7 @@ impl RewriteSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RewriteValue {
     NxDomain,
     Refused,
@@ -127,11 +128,31 @@ pub enum RewriteValue {
     Answer(RewriteTarget),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+impl RewriteValue {
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Answer(target) => target.heap_bytes(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 /// `None` lifts every `$dnsrewrite` rule for the names it covers.
 pub struct RewriteException {
     pub domain: String,
     pub value: Option<RewriteValue>,
+}
+
+impl RewriteException {
+    /// The most that it takes, here and in the index.
+    pub(crate) fn held(&self) -> usize {
+        let value = self.value.as_ref().map_or(0, RewriteValue::heap_bytes);
+        queue_entry_bytes::<Self>()
+            + map_entry_bytes::<(Box<str>, Vec<Option<RewriteValue>>)>()
+            + heap_block(queue_entry_bytes::<Option<RewriteValue>>())
+            + 2 * (heap_block(self.domain.capacity()) + value)
+    }
 }
 
 #[derive(Debug, Default)]

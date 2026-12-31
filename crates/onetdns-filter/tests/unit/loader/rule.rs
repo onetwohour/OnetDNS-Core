@@ -1,7 +1,7 @@
 use super::*;
 use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
 
-use crate::engine::BlockEngine;
+use crate::engine::{BlockEngine, Rewrite};
 use crate::loader::build_from_str;
 use crate::loader::testing::verdict;
 
@@ -116,6 +116,96 @@ fn badfilter_disables_rule() {
         verdict(&eng, "example.com."),
         FilterVerdict::Allow
     ));
+}
+
+#[test]
+fn a_type_named_twice_counts_once() {
+    let mut acc = Accum::new();
+    parse_line("||typed.example^$dnstype=AAAA|A|AAAA", &mut acc, false);
+    let typed = acc.into_parts().typed_block;
+    let types: Vec<RecordType> = typed.iter().map(|(rtype, _)| *rtype).collect();
+    assert_eq!(types, [RecordType::A, RecordType::AAAA]);
+    let slots = |rule| {
+        let mut acc = Accum::new();
+        parse_line(rule, &mut acc, false);
+        let sets = acc.sets.into_filled();
+        let sets = sets.map(|(slot, edits)| (slot, edits.held()));
+        (sets.collect::<Vec<_>>(), acc.parts.regexes)
+    };
+    for (twice, once) in [
+        ("a.b$dnstype=A|MX|A", "a.b$dnstype=A|MX"),
+        ("a.b$dnstype=~A|~MX|~A", "a.b$dnstype=~A|~MX"),
+        ("/a/$dnstype=A|MX|A", "/a/$dnstype=A|MX"),
+    ] {
+        assert!(slots(twice) == slots(once), "{twice}");
+    }
+}
+
+#[test]
+fn an_unsupported_modifier_counts_once() {
+    let mut acc = Accum::new();
+    parse_line("a.b$modifier", &mut acc, false);
+    let once = acc.held();
+    assert!(once > 0);
+    parse_line("c.d$modifier", &mut acc, false);
+    assert_eq!(acc.held(), once);
+    assert_eq!(acc.parts.report.unsupported_modifier["modifier"], 2);
+}
+
+#[test]
+fn a_cancelled_rule_leaves_the_others_as_if_it_was_never_written() {
+    let placed = |lines: [&str; 3]| {
+        let mut acc = Accum::new();
+        for line in lines {
+            parse_line(line, &mut acc, false);
+        }
+        let parts = acc.into_parts();
+        let target = |rewrite: &Rewrite| format!("{:?}", rewrite.target);
+        let exact = parts.rewrites.exact.iter();
+        let exact = exact.map(|(name, rewrite)| (name.clone(), true, vec![target(rewrite)]));
+        let rules = parts.rewrites.rules.iter();
+        let rules = rules.map(|(name, rules)| {
+            let targets = rules.iter().map(target).collect();
+            (name.clone(), false, targets)
+        });
+        let mut rewrites: Vec<(_, _, Vec<String>)> = exact.chain(rules).collect();
+        rewrites.sort();
+        let rules = (parts.regexes, parts.client_rules, parts.rewrite_exceptions);
+        assert_eq!(parts.report.rules_skipped, 0);
+        (rules, rewrites)
+    };
+    for (one, other) in [
+        (
+            "||x.example^$dnsrewrite=192.0.2.1",
+            "||x.example^$dnsrewrite=192.0.2.2",
+        ),
+        (
+            "||x.example^$dnsrewrite=192.0.2.1",
+            "||y.example^$dnsrewrite=192.0.2.1",
+        ),
+        ("||x.example^$dnsrewrite=192.0.2.1", "192.0.2.1 x.example"),
+        ("192.0.2.1 x.example", "192.0.2.1 y.example"),
+        (
+            "||X.Example^$dnsrewrite=192.0.2.1",
+            "||y.example^$dnsrewrite=192.0.2.1",
+        ),
+        ("/x/", "/x/$important"),
+        ("/x/", "/y/"),
+        ("||x.example^$client=a", "||x.example^$client=b"),
+        (
+            "@@||x.example^$dnsrewrite",
+            "@@||x.example^$dnsrewrite=NXDOMAIN",
+        ),
+    ] {
+        for (kept, gone) in [(one, other), (other, one)] {
+            let join = if gone.contains('$') { ',' } else { '$' };
+            let cancel = format!("{gone}{join}badfilter");
+            let alone = placed([kept, "", ""]);
+            assert_eq!(placed([kept, gone, &cancel]), alone, "{gone}");
+            assert_eq!(placed([&cancel, gone, kept]), alone, "{gone}");
+            assert_ne!(placed([kept, gone, ""]), alone, "{gone}");
+        }
+    }
 }
 
 #[test]
