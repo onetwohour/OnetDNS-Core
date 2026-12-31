@@ -13,13 +13,12 @@ mod web;
 
 pub use h1::H1;
 pub use h2::H2;
-pub use headers::valid_doh_request_headers;
-pub(crate) use headers::Content;
+pub use headers::{doh_request, Content};
 pub use oblivious::{
     Oblivious, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
     OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
-pub use site::{Need, Reply, Request, Site};
+pub use site::{ask, target_to_keep, Need, Reply, Request, Site};
 pub use target::{get_dns_param, match_doh_path};
 #[cfg(any(test, feature = "test-server"))]
 pub use test_server::{DohAnswer, TestServer, TestWeb};
@@ -43,11 +42,48 @@ pub enum AppResponse<'a> {
     Reset,
 }
 
+pub trait Framing {
+    type Sent;
+
+    fn reply<'f>(
+        self,
+        status: &'f str,
+        fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
+        body: Cow<'_, [u8]>,
+    ) -> Self::Sent;
+
+    fn reset(self) -> Self::Sent;
+}
+
 impl AppResponse<'_> {
     pub fn into_http1(self) -> Vec<u8> {
         let mut out = Vec::new();
         h1::write_app_response(&mut out, self);
         out
+    }
+
+    pub fn send<F: Framing>(self, framing: F) -> F::Sent {
+        match self {
+            AppResponse::Status(status) => {
+                // RFC 9110: a 405 lists the accepted methods.
+                let allow =
+                    (status == STATUS_METHOD_NOT_ALLOWED).then_some(("allow", ALLOWED_METHODS));
+                framing.reply(status, allow.into_iter(), Cow::Borrowed(&[]))
+            }
+            AppResponse::Dns { wire, max_age } => {
+                let cache_control = DohCacheControl(max_age).value();
+                let fields = [
+                    ("content-type", "application/dns-message"),
+                    ("cache-control", cache_control.as_str()),
+                ];
+                framing.reply("200", fields.into_iter(), Cow::Borrowed(wire))
+            }
+            AppResponse::Http(http) => {
+                let fields = field_pairs(&http.fields);
+                framing.reply(&http.status, fields, Cow::Owned(http.body))
+            }
+            AppResponse::Reset => framing.reset(),
+        }
     }
 }
 

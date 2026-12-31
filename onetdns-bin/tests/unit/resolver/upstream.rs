@@ -73,10 +73,11 @@ fn native_upstreams_mixes_all_transports() {
     assert_eq!(ups[2].transport, Transport::Tcp);
     assert_eq!(
         ups[3].transport,
-        Transport::Doh {
-            server_name: "dns.google".into(),
-            path: "/dns-query".into()
-        }
+        Transport::Doh(HttpServer::new(
+            HttpVersion::Two,
+            "dns.google",
+            "/dns-query"
+        ))
     );
     assert_eq!(
         ups[4].transport,
@@ -90,10 +91,11 @@ fn native_upstreams_mixes_all_transports() {
     );
     assert_eq!(
         ups[5].transport,
-        Transport::Doh3 {
-            server_name: "dns.google".into(),
-            path: "/dns-query".into()
-        }
+        Transport::Doh(HttpServer::new(
+            HttpVersion::Three,
+            "dns.google",
+            "/dns-query"
+        ))
     );
     assert_eq!(
         ups[5].endpoint,
@@ -115,8 +117,7 @@ fn ohttp_upstreams_carry_the_relay_and_the_gateway() {
     assert_eq!(
         up.transport,
         Transport::Ohttp {
-            server_name: "relay.example".into(),
-            path: "/relay".into(),
+            relay: HttpServer::new(HttpVersion::Two, "relay.example", "/relay"),
             target_host: "[2001:db8::2]:8443".into(),
             target_path: "/dns-query".into(),
             target_name: "2001:db8::2".into(),
@@ -144,6 +145,39 @@ fn ohttp_upstreams_carry_the_relay_and_the_gateway() {
 }
 
 #[test]
+fn an_oblivious_scheme_says_how_to_reach_the_relay() {
+    let to = "192.0.2.1/p?targethost=198.51.100.2&targetpath=/q#relay.example";
+    for (scheme, version) in [
+        ("odoh", HttpVersion::Two),
+        ("odoh+h3", HttpVersion::Three),
+        ("ODoH+H3", HttpVersion::Three),
+        ("ohttp", HttpVersion::Two),
+        ("ohttp+h3", HttpVersion::Three),
+    ] {
+        let up = parse_native_upstream(&format!("{scheme}://{to}"), &DIRECT).unwrap();
+        let (Transport::Odoh {
+            proxy: server,
+            target_addr,
+            ..
+        }
+        | Transport::Ohttp {
+            relay: server,
+            target_addr,
+            ..
+        }) = &up.transport
+        else {
+            panic!("{scheme}: {:?}", up.transport);
+        };
+        assert_eq!(server.version, version, "{scheme}");
+        assert_eq!(target_addr.to_string(), "198.51.100.2:443", "{scheme}");
+        let shown = format!("{}://", scheme.to_ascii_lowercase());
+        assert!(up.label().starts_with(&shown), "{}", up.label());
+        let at = Endpoint::Direct("192.0.2.1:443".parse().unwrap());
+        assert_eq!(up.endpoint, at, "{scheme}");
+    }
+}
+
+#[test]
 fn odoh_upstreams_carry_the_proxy_and_the_target() {
     let up = parse_native_upstream(
         "odoh://192.0.2.1/proxy?targethost=198.51.100.2:8443&targetpath=/dns-query#proxy.example",
@@ -168,8 +202,11 @@ fn odoh_upstreams_carry_the_proxy_and_the_target() {
     assert_eq!(
         up.transport,
         Transport::Odoh {
-            server_name: "proxy.example".into(),
-            path: "/proxy?targethost=198.51.100.2%3A8443&targetpath=%2Fdns-query".into(),
+            proxy: HttpServer::new(
+                HttpVersion::Two,
+                "proxy.example",
+                "/proxy?targethost=198.51.100.2%3A8443&targetpath=%2Fdns-query"
+            ),
             target_name: "198.51.100.2".into(),
             target_addr: "198.51.100.2:8443".parse().unwrap(),
         }
@@ -213,10 +250,11 @@ fn hostname_upstream_needs_bootstrap_but_ip_literal_does_not() {
     );
     assert_eq!(
         up.transport,
-        Transport::Doh3 {
-            server_name: "cloudflare-dns.com".into(),
-            path: "/dns-query".into()
-        }
+        Transport::Doh(HttpServer::new(
+            HttpVersion::Three,
+            "cloudflare-dns.com",
+            "/dns-query"
+        ))
     );
     assert!(!url_uses_hostname(
         "h3://1.1.1.1/dns-query#cloudflare-dns.com"
@@ -234,10 +272,7 @@ fn parses_doh_defaults_and_overrides() {
     );
     assert_eq!(
         up.transport,
-        Transport::Doh {
-            server_name: "1.1.1.1".into(),
-            path: "/dns-query".into()
-        }
+        Transport::Doh(HttpServer::new(HttpVersion::Two, "1.1.1.1", "/dns-query"))
     );
 
     let up = parse_native_upstream("https://9.9.9.9:8443/resolve#dns.quad9.net", &DIRECT).unwrap();
@@ -247,10 +282,11 @@ fn parses_doh_defaults_and_overrides() {
     );
     assert_eq!(
         up.transport,
-        Transport::Doh {
-            server_name: "dns.quad9.net".into(),
-            path: "/resolve".into()
-        }
+        Transport::Doh(HttpServer::new(
+            HttpVersion::Two,
+            "dns.quad9.net",
+            "/resolve"
+        ))
     );
 }
 
@@ -275,10 +311,11 @@ fn parses_doq_and_doh3() {
     );
     assert_eq!(
         up.transport,
-        Transport::Doh3 {
-            server_name: "cloudflare-dns.com".into(),
-            path: "/dns-query".into()
-        }
+        Transport::Doh(HttpServer::new(
+            HttpVersion::Three,
+            "cloudflare-dns.com",
+            "/dns-query"
+        ))
     );
 }
 

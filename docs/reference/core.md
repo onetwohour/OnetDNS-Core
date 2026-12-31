@@ -248,7 +248,7 @@ listen_doh = ["0.0.0.0:443"]
 odoh_target = true
 ```
 
-Answers Oblivious DoH (RFC 9230) on the `listen_doh` listeners: encrypted queries an ODoH proxy POSTs to `doh_path`, and the key configuration at `/.well-known/odohconfigs`. Requires `listen_doh`; DoH3 does not serve Oblivious DoH. The key is created on first use as `odoh-target.key` next to the configuration file and kept across restarts. Queries arrive from the proxy's address, so client policy, ACLs, rate limits and the query log all see the proxy, not the client behind it. See [Oblivious DoH](../encrypted-dns.md#oblivious-doh).
+Answers Oblivious DoH (RFC 9230) on the `listen_doh` and `listen_doh3` listeners: encrypted queries an ODoH proxy POSTs to `doh_path`, and the key configuration at `/.well-known/odohconfigs`. Requires an address in `listen_doh` or `listen_doh3`. The key is created on first use as `odoh-target.key` next to the configuration file and kept across restarts. Queries arrive from the proxy's address, so client policy, ACLs, rate limits and the query log all see the proxy, not the client behind it. See [Oblivious DoH](../encrypted-dns.md#oblivious-doh).
 
 ### `odoh_proxy_targets`
 
@@ -262,7 +262,7 @@ listen_doh = ["0.0.0.0:443"]
 odoh_proxy_targets = ["https://odoh.example.net/dns-query"]
 ```
 
-Makes the `listen_doh` listeners an Oblivious DoH proxy for these targets, each written as `https://host[:port]/path`, with `#name` to set the TLS server name as in `upstream_urls`. A client names the target in the `targethost` and `targetpath` query parameters of a POST to `doh_path`; a request for a host, port or path not listed gets HTTP 403, so the proxy relays nowhere else. Empty, the default, turns the proxy off. Requires `listen_doh`.
+Makes the `listen_doh` and `listen_doh3` listeners an Oblivious DoH proxy for these targets, each written as `https://host[:port]/path`, with `#name` to set the TLS server name as in `upstream_urls`. A client names the target in the `targethost` and `targetpath` query parameters of a POST to `doh_path`; a request for a host, port or path not listed gets HTTP 403, so the proxy relays nowhere else. Empty, the default, turns the proxy off. Requires an address in `listen_doh` or `listen_doh3`.
 
 The proxy cannot read what it relays. The relayed messages are not in the query log; the ACL and rate limits still apply to the client that sends them. Each target sees every relayed query as coming from this server. A target given by hostname is looked up when first used and again when its TTL runs out, through `bootstrap`, or while that is empty, the way this server resolves names itself. See [Oblivious DoH](../encrypted-dns.md#oblivious-doh).
 
@@ -278,7 +278,7 @@ listen_doh = ["0.0.0.0:443"]
 ohttp_gateway = true
 ```
 
-Runs an Oblivious HTTP gateway (RFC 9458) for DoH on the `listen_doh` listeners: the key configuration by GET at `/.well-known/ohttp-gateway`, and encrypted DoH requests for `doh_path` POSTed to the same path. Requires `listen_doh`; DoH3 does not serve it. The key is created on first use as `ohttp-gateway.key` next to the configuration file and kept across restarts. Requests arrive from the relay's address, so client policy, ACLs, rate limits and the query log all see the relay, not the client behind it. With `ddr_name` set, DDR announces the gateway with the `ohttp` parameter. See [Oblivious HTTP](../encrypted-dns.md#oblivious-http).
+Runs an Oblivious HTTP gateway (RFC 9458) for DoH on the `listen_doh` and `listen_doh3` listeners: the key configuration by GET at `/.well-known/ohttp-gateway`, and encrypted DoH requests for `doh_path` POSTed to the same path. Requires an address in `listen_doh` or `listen_doh3`. The key is created on first use as `ohttp-gateway.key` next to the configuration file and kept across restarts. Requests arrive from the relay's address, so client policy, ACLs, rate limits and the query log all see the relay, not the client behind it. With `ddr_name` set, DDR announces the gateway with the `ohttp` parameter. See [Oblivious HTTP](../encrypted-dns.md#oblivious-http).
 
 ### `ohttp_relays`
 
@@ -295,7 +295,7 @@ path = "/relay/example"
 gateway = "https://gateway.example.net/.well-known/ohttp-gateway"
 ```
 
-Oblivious HTTP relay resources (RFC 9458) on the `listen_doh` listeners. Each entry's `path` takes `message/ohttp-req` requests by POST and sends them to its `gateway`, written as `https://host[:port]/path`, with `#name` to set the TLS server name as in `upstream_urls`. A `path` starts with `/`, appears once, and is none of `doh_path`, the paths under it, `/.well-known/ohttp-gateway` and `/.well-known/odohconfigs`. Empty, the default, turns the relay off. Requires `listen_doh`; DoH3 does not serve it.
+Oblivious HTTP relay resources (RFC 9458) on the `listen_doh` and `listen_doh3` listeners. Each entry's `path` takes `message/ohttp-req` requests by POST and sends them to its `gateway`, written as `https://host[:port]/path`, with `#name` to set the TLS server name as in `upstream_urls`. A `path` starts with `/`, appears once, and is none of `doh_path`, the paths under it, `/.well-known/ohttp-gateway` and `/.well-known/odohconfigs`. Empty, the default, turns the relay off. Requires an address in `listen_doh` or `listen_doh3`.
 
 The relay cannot read what it relays and passes on none of the client's header fields. Relayed requests are not in the query log; the ACL and rate limits still apply to the client that sends them. A gateway given by hostname is looked up when first used and again when its TTL runs out, through `bootstrap`, or while that is empty, the way this server resolves names itself. See [Oblivious HTTP](../encrypted-dns.md#oblivious-http).
 

@@ -2,7 +2,7 @@ use super::*;
 
 fn encoded(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut section = Vec::new();
-    encode_field_section(&mut section, headers);
+    encode_field_section(&mut section, headers.iter().copied());
     section
 }
 
@@ -88,7 +88,7 @@ fn sections_stay_within_their_bound() {
     ];
     for headers in cases {
         let section = encoded(headers);
-        assert!(section.len() <= max_field_section_len(headers));
+        assert!(section.len() <= max_field_section_len(headers.iter().copied()));
         let fields = decoded(&section).unwrap();
         assert_eq!(fields.iter().collect::<Vec<_>>(), headers);
     }

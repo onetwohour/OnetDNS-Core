@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::poll::{AsSocket, Interest, Pipe};
-use onetdns_http2::{H2Connection, H2Error, H2Response};
+use onetdns_http2::{H2Connection, H2Error, Payload};
 use onetdns_tls::{TlsConnection, TrustStore};
 
 use super::{LinkServer, Protocol};
@@ -36,7 +36,7 @@ enum App {
         queued: Vec<u8>,
         taken: bool,
     },
-    Http(Box<H2Connection>),
+    Http(Box<H2Connection>, Payload),
 }
 
 const ONLY: u64 = 0;
@@ -50,9 +50,7 @@ impl StreamConn {
         let key: TlsKey = (server.endpoint.clone(), server.name.into(), scope);
         let cfg = match server.protocol {
             Protocol::Dot => Some(dot::client_config(&key, trust)),
-            Protocol::Doh | Protocol::Odoh | Protocol::Ohttp => {
-                Some(doh::client_config(&key, trust))
-            }
+            Protocol::Http2(_) => Some(doh::client_config(&key, trust)),
             Protocol::Tcp | Protocol::Dnscrypt | Protocol::Quic(_) => None,
         };
         let clearance = match cfg {
@@ -89,7 +87,7 @@ impl StreamConn {
         match &self.app {
             App::Framed { .. } => true,
             App::Packet { taken, .. } => !taken,
-            App::Http(h2) => !h2.is_going_away(),
+            App::Http(h2, _) => !h2.is_going_away(),
         }
     }
 
@@ -97,13 +95,13 @@ impl StreamConn {
         match &self.app {
             App::Framed { .. } => in_flight <= usize::from(u16::MAX),
             App::Packet { .. } => in_flight == 0,
-            App::Http(h2) => h2.can_send(len),
+            App::Http(h2, _) => h2.can_send(len),
         }
     }
 
     /// An HTTP/2 server acknowledges a PING before it works on the query.
     pub(super) fn probe(&mut self) -> Duration {
-        if let App::Http(h2) = &mut self.app {
+        if let App::Http(h2, _) = &mut self.app {
             h2.ping();
         }
         silence_limit(self.stream.rtt())
@@ -141,12 +139,8 @@ impl StreamConn {
                 *taken = true;
                 Ok(ONLY)
             }
-            App::Http(h2) => {
-                let (name, path) = (server.name, server.path);
-                let sent = match server.protocol.media() {
-                    Some(media) => h2.oblivious(name, path, query, media),
-                    None => h2.query(name, path, query),
-                };
+            App::Http(h2, payload) => {
+                let sent = h2.request(server.name, server.path, Some(query), *payload);
                 let stream = sent.map_err(|error| {
                     let protocol = server.protocol.name();
                     ForwardError::Io(match error {
@@ -169,7 +163,7 @@ impl StreamConn {
                 }
             }
             App::Packet { queued, .. } => queued.clear(),
-            App::Http(h2) => {
+            App::Http(h2, _) => {
                 if let Ok(stream) = u32::try_from(stream) {
                     h2.cancel(stream);
                 }
@@ -222,7 +216,7 @@ impl StreamConn {
 impl App {
     fn of(protocol: Protocol) -> Self {
         match protocol {
-            Protocol::Doh | Protocol::Odoh | Protocol::Ohttp => App::Http(Box::default()),
+            Protocol::Http2(sealed) => App::Http(Box::default(), sealed.into()),
             Protocol::Dnscrypt => App::Packet {
                 queued: Vec::new(),
                 taken: false,
@@ -237,14 +231,14 @@ impl App {
     fn keep_session(&self, key: &TlsKey, tls: &mut TlsConnection) {
         match self {
             App::Framed { .. } | App::Packet { .. } => dot::keep_session(key, tls),
-            App::Http(_) => doh::keep_session(key, tls),
+            App::Http(..) => doh::keep_session(key, tls),
         }
     }
 
     fn output(&mut self) -> &mut Vec<u8> {
         match self {
             App::Framed { queued, .. } | App::Packet { queued, .. } => queued,
-            App::Http(h2) => h2.output(),
+            App::Http(h2, _) => h2.output(),
         }
     }
 
@@ -270,22 +264,12 @@ impl App {
                 arrived(ONLY, Reply::Dns { message, age: 0 });
                 Ok(())
             }),
-            App::Http(h2) => h2
+            App::Http(h2, _) => h2
                 .receive_bytes(bytes, |stream, response| {
-                    arrived(u64::from(stream), reply(response));
+                    arrived(u64::from(stream), response.into());
                 })
                 .map_err(|_| ForwardError::BadResponse),
         })
-    }
-}
-
-fn reply(response: H2Response) -> Reply {
-    match response {
-        H2Response::Body { body, age } => Reply::Dns { message: body, age },
-        H2Response::Status(status) => Reply::Status(status),
-        H2Response::NoRoom => Reply::NoRoom,
-        H2Response::Reset => Reply::Reset,
-        H2Response::Refused => Reply::Refused,
     }
 }
 

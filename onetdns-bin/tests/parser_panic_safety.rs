@@ -418,7 +418,6 @@ fn parsers_never_panic_on_malformed_input() {
                     onetdns_quic::qpack::decode(qq, &mut onetdns_http2::Fields::default(), |_| {
                         true
                     });
-                let _ = onetdns_quic::h3::parse_frames(qq);
                 let _ = onetdns_quic::params::TransportParams::decode(qq);
             });
         }

@@ -19,5 +19,6 @@ pub use settings::{
     KeyExchange, ListenAddrs, LocalAnswer, LocalZone, LocalZoneKind, NotifyTarget,
     ObliviousUpstreamPath, OhttpRelay, PolicyRule, RaftPeer, Rewrite, ScheduleWindow,
     SecondaryZone, SplitTarget, StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule,
-    UpstreamStrategy, UserConfig, ViewConfig, WasmPluginConfig, WhenDown, ZoneConfig,
+    UpstreamScheme, UpstreamStrategy, UserConfig, ViewConfig, WasmPluginConfig, WhenDown,
+    ZoneConfig,
 };

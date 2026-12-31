@@ -95,7 +95,7 @@ impl TargetKey {
         &self,
         message: &[u8],
     ) -> Result<(Zeroizing<Vec<u8>>, ResponseKey), OdohError> {
-        let (key_id, encrypted) = parse_message(message, QUERY)?;
+        let (key_id, aad, encrypted) = parse_message(message, QUERY)?;
         if key_id != self.config.key_id {
             return Err(OdohError::UnknownKey);
         }
@@ -104,7 +104,7 @@ impl TargetKey {
         }
         let (enc, ciphertext) = encrypted.split_at(N_ENC);
         let mut context = hpke::setup_receiver(enc, &self.secret, QUERY_INFO)?;
-        let mut plaintext = Zeroizing::new(context.open(&query_aad(key_id), ciphertext)?);
+        let mut plaintext = Zeroizing::new(context.open(aad, ciphertext)?);
         let dns_len = plaintext_dns_len(&plaintext)?;
         let nonce = onetdns_core::rng::random_array();
         let mut secret = Zeroizing::new([0u8; N_K]);
@@ -129,10 +129,15 @@ pub struct ResponseKey {
 
 impl ResponseKey {
     pub fn seal(self, dns: &[u8]) -> Result<Vec<u8>, OdohError> {
-        let plaintext = Zeroizing::new(padded_plaintext(dns, RESPONSE_PADDING_BLOCK, N_T)?);
-        let aad = response_aad(&self.nonce);
-        let sealed = hpke::seal(&self.key, &self.aead_nonce, &aad, &plaintext);
-        Ok(encode_message(RESPONSE, &self.nonce, &sealed))
+        let padding = padding(dns.len(), RESPONSE_PADDING_BLOCK, N_T)?;
+        let sealed = 4 + dns.len() + padding + N_T;
+        let (mut message, aad) = begin_message(RESPONSE, &self.nonce, sealed);
+        let start = message.len();
+        put_padded(&mut message, dns, padding);
+        let (head, plaintext) = message.split_at_mut(start);
+        let tag = hpke::seal(&self.key, &self.aead_nonce, &head[..aad], plaintext);
+        message.extend_from_slice(&tag);
+        Ok(message)
     }
 }
 
@@ -187,13 +192,18 @@ impl PublicConfig {
     }
 
     pub fn seal_query(&self, dns: &[u8]) -> Result<(Vec<u8>, PendingQuery), OdohError> {
-        let plaintext = Zeroizing::new(padded_plaintext(dns, QUERY_PADDING_BLOCK, N_ENC + N_T)?);
+        let padding = padding(dns.len(), QUERY_PADDING_BLOCK, N_ENC + N_T)?;
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(4 + dns.len() + padding));
+        put_padded(&mut plaintext, dns, padding);
         let (enc, mut context) = hpke::setup_sender(&self.public_key, QUERY_INFO)?;
-        let sealed = context.seal(&query_aad(&self.key_id), &plaintext)?;
-        let mut encrypted = Vec::with_capacity(N_ENC + sealed.len());
-        encrypted.extend_from_slice(&enc);
-        encrypted.extend_from_slice(&sealed);
-        let message = encode_message(QUERY, &self.key_id, &encrypted);
+        let sealed = N_ENC + plaintext.len() + N_T;
+        let (mut message, aad) = begin_message(QUERY, &self.key_id, sealed);
+        message.extend_from_slice(&enc);
+        let start = message.len();
+        message.extend_from_slice(&plaintext);
+        let (head, sealed) = message.split_at_mut(start);
+        let tag = context.seal(&head[..aad], sealed)?;
+        message.extend_from_slice(&tag);
         Ok((message, PendingQuery { context, plaintext }))
     }
 }
@@ -205,16 +215,11 @@ pub struct PendingQuery {
 
 impl PendingQuery {
     pub fn open_response(&self, message: &[u8]) -> Result<Vec<u8>, OdohError> {
-        let (nonce, encrypted) = parse_message(message, RESPONSE)?;
+        let (nonce, aad, encrypted) = parse_message(message, RESPONSE)?;
         let mut secret = Zeroizing::new([0u8; N_K]);
         self.context.export(b"odoh response", &mut *secret)?;
         let (key, aead_nonce) = response_keys(&secret, &self.plaintext, nonce)?;
-        let plaintext = Zeroizing::new(hpke::open(
-            &key,
-            &aead_nonce,
-            &response_aad(nonce),
-            encrypted,
-        )?);
+        let plaintext = Zeroizing::new(hpke::open(&key, &aead_nonce, aad, encrypted)?);
         let dns_len = plaintext_dns_len(&plaintext)?;
         Ok(plaintext[2..2 + dns_len].to_vec())
     }
@@ -237,31 +242,19 @@ fn response_keys(
     Ok((key, aead_nonce))
 }
 
-fn query_aad(key_id: &[u8]) -> Vec<u8> {
-    let mut aad = vec![QUERY];
-    put_u16_len(&mut aad, key_id);
-    aad
-}
-
-fn response_aad(nonce: &[u8]) -> Vec<u8> {
-    let mut aad = vec![RESPONSE];
-    put_u16_len(&mut aad, nonce);
-    aad
-}
-
-fn padded_plaintext(dns: &[u8], block: usize, overhead: usize) -> Result<Vec<u8>, OdohError> {
-    if dns.is_empty() {
+fn padding(dns: usize, block: usize, overhead: usize) -> Result<usize, OdohError> {
+    if dns == 0 {
         return Err(OdohError::Malformed);
     }
     let room = usize::from(u16::MAX) - overhead - 4;
-    if dns.len() > room {
-        return Err(OdohError::TooLong);
-    }
-    let padding = ((block - dns.len() % block) % block).min(room - dns.len());
-    let mut out = Vec::with_capacity(4 + dns.len() + padding);
-    put_u16_len(&mut out, dns);
-    put_u16_len(&mut out, &vec![0; padding]);
-    Ok(out)
+    let spare = room.checked_sub(dns).ok_or(OdohError::TooLong)?;
+    Ok((dns.next_multiple_of(block) - dns).min(spare))
+}
+
+fn put_padded(out: &mut Vec<u8>, dns: &[u8], padding: usize) {
+    put_u16_len(out, dns);
+    out.extend_from_slice(&(padding as u16).to_be_bytes());
+    out.resize(out.len() + padding, 0);
 }
 
 fn plaintext_dns_len(plaintext: &[u8]) -> Result<usize, OdohError> {
@@ -278,26 +271,28 @@ fn plaintext_dns_len(plaintext: &[u8]) -> Result<usize, OdohError> {
     Ok(dns.len())
 }
 
-fn encode_message(message_type: u8, key_id: &[u8], encrypted: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + key_id.len() + encrypted.len());
+fn begin_message(message_type: u8, key_id: &[u8], sealed: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(5 + key_id.len() + sealed);
     out.push(message_type);
     put_u16_len(&mut out, key_id);
-    put_u16_len(&mut out, encrypted);
-    out
+    let aad = out.len();
+    out.extend_from_slice(&(sealed as u16).to_be_bytes());
+    (out, aad)
 }
 
-fn parse_message(message: &[u8], expected_type: u8) -> Result<(&[u8], &[u8]), OdohError> {
+fn parse_message(message: &[u8], expected_type: u8) -> Result<(&[u8], &[u8], &[u8]), OdohError> {
     let mut reader = Reader(message);
     if reader.u8()? != expected_type {
         return Err(OdohError::Malformed);
     }
     let key_id = reader.u16_prefixed()?;
+    let aad = &message[..message.len() - reader.0.len()];
     let encrypted = reader.u16_prefixed()?;
     reader.finish()?;
     if encrypted.is_empty() {
         return Err(OdohError::Malformed);
     }
-    Ok((key_id, encrypted))
+    Ok((key_id, aad, encrypted))
 }
 
 fn put_u16_len(out: &mut Vec<u8>, field: &[u8]) {

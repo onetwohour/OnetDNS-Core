@@ -109,13 +109,20 @@ fn both_sides_reach_the_rfc_key_schedule() {
     }
 }
 
+fn sealed(sender: &mut SenderContext, aad: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut out = message.to_vec();
+    let tag = sender.seal(aad, &mut out).unwrap();
+    out.extend_from_slice(&tag);
+    out
+}
+
 #[test]
 fn sealing_in_sequence_matches_the_rfc_ciphertexts() {
     let (_, mut sender, mut receiver) = vector_contexts();
     let pt = hex(PT);
     for seq in 0..=256u64 {
         let aad = format!("Count-{seq}");
-        let ct = sender.seal(aad.as_bytes(), &pt).unwrap();
+        let ct = sealed(&mut sender, aad.as_bytes(), &pt);
         if let Some((_, want)) = ENCRYPTIONS.iter().find(|(at, _)| *at == seq) {
             assert_eq!(ct, hex(want), "sequence {seq}");
         }
@@ -147,7 +154,7 @@ fn exports_match_the_rfc_values() {
 #[test]
 fn a_failed_open_leaves_the_sequence_where_it_was() {
     let (_, mut sender, mut receiver) = vector_contexts();
-    let first = sender.seal(b"", b"first").unwrap();
+    let first = sealed(&mut sender, b"", b"first");
     let mut tampered = first.clone();
     tampered[0] ^= 1;
     assert_eq!(receiver.open(b"", &tampered), Err(HpkeError::Open));
@@ -180,7 +187,7 @@ fn fresh_ephemeral_keys_still_reach_the_receiver() {
     let (other_enc, _) = setup_sender(&sk_r.public_key(), b"info").unwrap();
     assert_ne!(enc, other_enc, "each setup draws a new ephemeral key");
     let mut receiver = setup_receiver(&enc, &sk_r, b"info").unwrap();
-    let ct = sender.seal(b"aad", b"message").unwrap();
+    let ct = sealed(&mut sender, b"aad", b"message");
     assert_eq!(receiver.open(b"aad", &ct).unwrap(), b"message");
 
     let mut wrong_info = setup_receiver(&enc, &sk_r, b"other").unwrap();

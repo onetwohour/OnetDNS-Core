@@ -1,9 +1,67 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use onetdns_http2::ObliviousMedia;
+
 use crate::sealed::{Keeper, Sealer};
 use crate::socks5::{self, Socks5Proxy};
 use crate::{dnscrypt, odoh, ohttp};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpVersion {
+    Two,
+    Three,
+}
+
+impl HttpVersion {
+    pub(crate) fn label(self, sealed: Option<ObliviousMedia>) -> &'static str {
+        match (sealed, self) {
+            (None, HttpVersion::Two) => "doh",
+            (None, HttpVersion::Three) => "doh3",
+            (Some(ObliviousMedia::Odoh), _) => "odoh",
+            (Some(ObliviousMedia::Ohttp), _) => "ohttp",
+        }
+    }
+
+    pub(crate) fn name(self, sealed: Option<ObliviousMedia>) -> &'static str {
+        match (sealed, self) {
+            (None, HttpVersion::Two) => "DoH",
+            (None, HttpVersion::Three) => "DoH3",
+            (Some(ObliviousMedia::Odoh), _) => "ODoH",
+            (Some(ObliviousMedia::Ohttp), _) => "OHTTP",
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            HttpVersion::Two => "",
+            HttpVersion::Three => "+h3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpServer {
+    pub version: HttpVersion,
+    pub name: String,
+    pub path: String,
+}
+
+impl HttpServer {
+    pub fn new(version: HttpVersion, name: impl Into<String>, path: impl Into<String>) -> Self {
+        HttpServer {
+            version,
+            name: name.into(),
+            path: path.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for HttpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.name, self.path)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport {
@@ -15,18 +73,10 @@ pub enum Transport {
         server_name: String,
     },
 
-    Doh {
-        server_name: String,
-        path: String,
-    },
+    Doh(HttpServer),
 
     Doq {
         server_name: String,
-    },
-
-    Doh3 {
-        server_name: String,
-        path: String,
     },
 
     Dnscrypt {
@@ -36,15 +86,13 @@ pub enum Transport {
     },
 
     Odoh {
-        server_name: String,
-        path: String,
+        proxy: HttpServer,
         target_name: String,
         target_addr: SocketAddr,
     },
 
     Ohttp {
-        server_name: String,
-        path: String,
+        relay: HttpServer,
         target_host: String,
         target_path: String,
         target_name: String,
@@ -135,10 +183,14 @@ impl Upstream {
     pub fn doh(addr: SocketAddr, server_name: impl Into<String>, path: impl Into<String>) -> Self {
         Upstream {
             endpoint: Endpoint::Direct(addr),
-            transport: Transport::Doh {
-                server_name: server_name.into(),
-                path: path.into(),
-            },
+            transport: Transport::Doh(HttpServer::new(HttpVersion::Two, server_name, path)),
+        }
+    }
+
+    pub fn doh3(addr: SocketAddr, server_name: impl Into<String>, path: impl Into<String>) -> Self {
+        Upstream {
+            endpoint: Endpoint::Direct(addr),
+            transport: Transport::Doh(HttpServer::new(HttpVersion::Three, server_name, path)),
         }
     }
 
@@ -155,10 +207,7 @@ impl Upstream {
                 host: host.into(),
                 port,
             },
-            transport: Transport::Doh {
-                server_name: server_name.into(),
-                path: path.into(),
-            },
+            transport: Transport::Doh(HttpServer::new(HttpVersion::Two, server_name, path)),
         }
     }
 
@@ -187,9 +236,11 @@ impl Upstream {
             Transport::Udp => self.endpoint.to_string(),
             Transport::Tcp => format!("tcp://{}", self.endpoint),
             Transport::Dot { server_name } => format!("tls://{server_name}"),
-            Transport::Doh { server_name, path } => format!("https://{server_name}{path}"),
+            Transport::Doh(server) => match server.version {
+                HttpVersion::Two => format!("https://{server}"),
+                HttpVersion::Three => format!("h3://{server}"),
+            },
             Transport::Doq { server_name } => format!("quic://{server_name}"),
-            Transport::Doh3 { server_name, path } => format!("h3://{server_name}{path}"),
             Transport::Dnscrypt {
                 provider_name,
                 resolver,
@@ -198,17 +249,15 @@ impl Upstream {
                 Some(_) => format!("dnscrypt://{provider_name} via {}", self.endpoint),
                 None => format!("dnscrypt://{provider_name}"),
             },
-            Transport::Odoh {
-                server_name, path, ..
-            } => format!("odoh://{server_name}{path}"),
+            Transport::Odoh { proxy, .. } => format!("odoh{}://{proxy}", proxy.version.suffix()),
             Transport::Ohttp {
-                server_name,
-                path,
+                relay,
                 target_host,
                 target_path,
                 ..
             } => format!(
-                "ohttp://{server_name}{path}?targethost={target_host}&targetpath={target_path}"
+                "ohttp{}://{relay}?targethost={target_host}&targetpath={target_path}",
+                relay.version.suffix()
             ),
         }
     }
@@ -230,17 +279,15 @@ impl Upstream {
     }
 
     pub fn odoh(
-        proxy: SocketAddr,
-        server_name: impl Into<String>,
-        path: impl Into<String>,
+        addr: SocketAddr,
+        proxy: HttpServer,
         target_name: impl Into<String>,
         target_addr: SocketAddr,
     ) -> Self {
         Upstream {
-            endpoint: Endpoint::Direct(proxy),
+            endpoint: Endpoint::Direct(addr),
             transport: Transport::Odoh {
-                server_name: server_name.into(),
-                path: path.into(),
+                proxy,
                 target_name: target_name.into(),
                 target_addr,
             },
@@ -248,33 +295,21 @@ impl Upstream {
     }
 
     pub fn ohttp(
-        relay: SocketAddr,
-        server_name: impl Into<String>,
-        path: impl Into<String>,
+        addr: SocketAddr,
+        relay: HttpServer,
         target_host: impl Into<String>,
         target_path: impl Into<String>,
         target_name: impl Into<String>,
         target_addr: SocketAddr,
     ) -> Self {
         Upstream {
-            endpoint: Endpoint::Direct(relay),
+            endpoint: Endpoint::Direct(addr),
             transport: Transport::Ohttp {
-                server_name: server_name.into(),
-                path: path.into(),
+                relay,
                 target_host: target_host.into(),
                 target_path: target_path.into(),
                 target_name: target_name.into(),
                 target_addr,
-            },
-        }
-    }
-
-    pub fn doh3(addr: SocketAddr, server_name: impl Into<String>, path: impl Into<String>) -> Self {
-        Upstream {
-            endpoint: Endpoint::Direct(addr),
-            transport: Transport::Doh3 {
-                server_name: server_name.into(),
-                path: path.into(),
             },
         }
     }
@@ -294,9 +329,8 @@ impl Upstream {
             Transport::Udp
             | Transport::Tcp
             | Transport::Dot { .. }
-            | Transport::Doh { .. }
-            | Transport::Doq { .. }
-            | Transport::Doh3 { .. } => None,
+            | Transport::Doh(_)
+            | Transport::Doq { .. } => None,
             Transport::Dnscrypt {
                 provider_name,
                 public_key,

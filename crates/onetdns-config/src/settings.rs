@@ -38,8 +38,12 @@ pub use formats::{configured_name_key, configured_suffix, parse_hhmm};
 pub use listen::{bind_overlap, dns_endpoint_conflicts, ListenAddrs};
 pub use load::{decode_config, ConfigError};
 pub use tls::validate_acme_request;
-pub use upstream::{parse_oblivious_upstream_path, redact_url_credentials, ObliviousUpstreamPath};
-pub(crate) use upstream::{parse_upstream_proxy, valid_upstream_spec, DEFAULT_UPSTREAM_URLS};
+pub use upstream::{
+    parse_oblivious_upstream_path, redact_url_credentials, ObliviousUpstreamPath, UpstreamScheme,
+};
+pub(crate) use upstream::{
+    parse_upstream_proxy, valid_upstream_spec, DEFAULT_UPSTREAM_URLS, UPSTREAM_FORMS,
+};
 
 use std::collections::HashSet;
 

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use onetdns_http2::bhttp::{Control, Message as Bhttp};
+use onetdns_http2::bhttp::{self, Control, Message as Bhttp};
 use onetdns_http2::server::OHTTP_GATEWAY_PATH;
 use onetdns_tls::hpke::{self, HpkeError, PrivateKey, SenderContext, N_ENC, N_K, N_N, N_PK, N_T};
 use onetdns_tls::TrustStore;
@@ -135,9 +135,19 @@ pub struct ResponseKey {
 }
 
 impl ResponseKey {
-    pub fn seal(self, response: &[u8]) -> Vec<u8> {
-        let sealed = hpke::seal(&self.key, &self.aead_nonce, b"", response);
-        [&self.nonce[..], &sealed].concat()
+    pub fn seal(self, answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
+        self.finish(bhttp::doh_response(answer, |len| self.begin(len)))
+    }
+
+    fn begin(&self, response: usize) -> Vec<u8> {
+        buffer(&[&self.nonce], response)
+    }
+
+    fn finish(&self, mut sealed: Vec<u8>) -> Vec<u8> {
+        let response = &mut sealed[RESPONSE_NONCE_LEN..];
+        let tag = hpke::seal(&self.key, &self.aead_nonce, b"", response);
+        sealed.extend_from_slice(&tag);
+        sealed
     }
 }
 
@@ -187,14 +197,14 @@ impl KeyConfig {
         )
     }
 
-    pub fn encapsulate(&self, request: &[u8]) -> Result<(Vec<u8>, PendingRequest), HpkeError> {
+    pub fn encapsulate(&self, request: &Bhttp) -> Result<(Vec<u8>, PendingRequest), HpkeError> {
         let header = header(self.key_id);
         let (enc, mut context) = hpke::setup_sender(&self.public_key, &request_info(&header))?;
-        let sealed = context.seal(b"", request)?;
-        Ok((
-            [&header[..], &enc, &sealed].concat(),
-            PendingRequest { context, enc },
-        ))
+        let start = |len| buffer(&[&header, &enc], len);
+        let mut sealed = request.encode(REQUEST_PADDING_BLOCK, start);
+        let tag = context.seal(b"", &mut sealed[HEADER_LEN + N_ENC..])?;
+        sealed.extend_from_slice(&tag);
+        Ok((sealed, PendingRequest { context, enc }))
     }
 }
 
@@ -213,6 +223,15 @@ impl PendingRequest {
         let (key, aead_nonce) = response_key(&secret, &self.enc, nonce)?;
         hpke::open(&key, &aead_nonce, b"", sealed).map(Zeroizing::new)
     }
+}
+
+fn buffer(head: &[&[u8]], message: usize) -> Vec<u8> {
+    let len: usize = head.iter().map(|part| part.len()).sum();
+    let mut out = Vec::with_capacity(len + message + N_T);
+    for part in head {
+        out.extend_from_slice(part);
+    }
+    out
 }
 
 fn header(key_id: u8) -> [u8; HEADER_LEN] {
@@ -283,10 +302,10 @@ impl Sealing for Gateway {
     ) -> Result<(Vec<u8>, PendingRequest), ForwardError> {
         let request = Bhttp {
             control: Control::Request {
-                method: b"POST".to_vec(),
-                scheme: b"https".to_vec(),
-                authority: self.host.as_bytes().to_vec(),
-                path: self.path.as_bytes().to_vec(),
+                method: b"POST",
+                scheme: b"https",
+                authority: self.host.as_bytes(),
+                path: self.path.as_bytes(),
             },
             fields: [
                 (&b"content-type"[..], &b"application/dns-message"[..]),
@@ -294,10 +313,10 @@ impl Sealing for Gateway {
             ]
             .into_iter()
             .collect(),
-            content: query.to_vec(),
+            content: query.into(),
         };
         config
-            .encapsulate(&request.encode(REQUEST_PADDING_BLOCK))
+            .encapsulate(&request)
             .map_err(|_| ForwardError::BadResponse)
     }
 
@@ -307,13 +326,12 @@ impl Sealing for Gateway {
         pending: &PendingRequest,
         answer: &[u8],
     ) -> Result<Vec<u8>, ForwardError> {
-        let response = pending
-            .open_response(answer)
-            .ok()
-            .and_then(|plaintext| Bhttp::decode_each(&plaintext, |_, _| {}).ok())
-            .ok_or(ForwardError::BadResponse)?;
+        let opened = pending.open_response(answer);
+        let plaintext = opened.map_err(|_| ForwardError::BadResponse)?;
+        let response =
+            Bhttp::decode_each(&plaintext, |_, _| {}).map_err(|_| ForwardError::BadResponse)?;
         match response.control {
-            Control::Response(200) => Ok(response.content),
+            Control::Response(200) => Ok(response.content.into_owned()),
             Control::Response(status) => Err(ForwardError::Io(format!(
                 "The OHTTP gateway answered DoH status {status}"
             ))),

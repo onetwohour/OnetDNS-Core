@@ -51,13 +51,13 @@ const TRAILER_RESPONSE: &str = "
         0140c800 1d546869 7320636f 6e74656e 7420636f 6e746169 6e732043 524c462e
         0d0a0d07 74726169 6c657204 74657874";
 
-fn hello_request() -> Message {
+fn hello_request() -> Message<'static> {
     Message {
         control: Control::Request {
-            method: b"GET".to_vec(),
-            scheme: b"https".to_vec(),
-            authority: Vec::new(),
-            path: b"/hello.txt".to_vec(),
+            method: b"GET",
+            scheme: b"https",
+            authority: b"",
+            path: b"/hello.txt",
         },
         fields: fields(&[
             (
@@ -67,7 +67,7 @@ fn hello_request() -> Message {
             ("host", "www.example.com"),
             ("accept-language", "en, mi"),
         ]),
-        content: Vec::new(),
+        content: Cow::default(),
     }
 }
 
@@ -76,7 +76,7 @@ fn requests_decode_from_both_framings_of_the_rfc_example() {
     let known = hex(KNOWN_LENGTH_REQUEST);
     assert_eq!(Message::decode(&known), Ok(hello_request()));
     assert_eq!(
-        hello_request().encode(1),
+        hello_request().encode(1, Vec::with_capacity),
         known,
         "the encoder writes figure 8 byte for byte"
     );
@@ -93,7 +93,8 @@ fn requests_decode_from_both_framings_of_the_rfc_example() {
 
 #[test]
 fn responses_decode_past_informational_responses_and_trailers() {
-    let response = Message::decode(&hex(INFORMATIONAL_RESPONSE)).unwrap();
+    let bytes = hex(INFORMATIONAL_RESPONSE);
+    let response = Message::decode(&bytes).unwrap();
     assert_eq!(response.control, Control::Response(200));
     assert_eq!(response.fields.iter().len(), 8);
     assert_eq!(
@@ -105,28 +106,29 @@ fn responses_decode_past_informational_responses_and_trailers() {
         Some((&b"content-type"[..], &b"text/plain"[..]))
     );
     assert_eq!(
-        response.content,
-        b"Hello World! My content includes a trailing CRLF.\r\n"
+        *response.content,
+        *b"Hello World! My content includes a trailing CRLF.\r\n"
     );
 
-    let response = Message::decode(&hex(TRAILER_RESPONSE)).unwrap();
+    let bytes = hex(TRAILER_RESPONSE);
+    let response = Message::decode(&bytes).unwrap();
     assert_eq!(response.control, Control::Response(200));
     assert!(response.fields.is_empty());
-    assert_eq!(response.content, b"This content contains CRLF.\r\n");
+    assert_eq!(*response.content, *b"This content contains CRLF.\r\n");
 }
 
 #[test]
 /// RFC 9458's example request ends right after its control data.
 fn a_message_may_end_after_its_control_data() {
-    let request =
-        Message::decode(&hex("00034745540568747470730b6578616d706c652e636f6d012f")).unwrap();
+    let bytes = hex("00034745540568747470730b6578616d706c652e636f6d012f");
+    let request = Message::decode(&bytes).unwrap();
     assert_eq!(
         request.control,
         Control::Request {
-            method: b"GET".to_vec(),
-            scheme: b"https".to_vec(),
-            authority: b"example.com".to_vec(),
-            path: b"/".to_vec(),
+            method: b"GET",
+            scheme: b"https",
+            authority: b"example.com",
+            path: b"/",
         }
     );
     assert!(request.fields.is_empty() && request.content.is_empty());
@@ -248,15 +250,15 @@ fn varints_take_every_length_the_format_allows() {
 fn doh_request(method: &str, path: &str, lines: &[(&str, &str)], content: &[u8]) -> Vec<u8> {
     Message {
         control: Control::Request {
-            method: method.as_bytes().to_vec(),
-            scheme: b"https".to_vec(),
-            authority: b"dns.test".to_vec(),
-            path: path.as_bytes().to_vec(),
+            method: method.as_bytes(),
+            scheme: b"https",
+            authority: b"dns.test",
+            path: path.as_bytes(),
         },
         fields: fields(lines),
-        content: content.to_vec(),
+        content: content.into(),
     }
-    .encode(1)
+    .encode(1, Vec::with_capacity)
 }
 
 const DNS: (&str, &str) = ("content-type", "application/dns-message");
@@ -327,18 +329,24 @@ fn doh_requests_get_the_status_the_doh_listener_would_give() {
     assert_eq!(query("GET", "/dns-query?dns=AAAB", &[], b"q"), Err("400"));
     assert_eq!(query("GET", "/dns-query", &[], b""), Err("400"));
 
-    let mut http = Message::decode(&doh_request("POST", "/dns-query", &[DNS], b"q")).unwrap();
+    let secure = doh_request("POST", "/dns-query", &[DNS], b"q");
+    let mut http = Message::decode(&secure).unwrap();
     if let Control::Request { scheme, .. } = &mut http.control {
-        *scheme = b"http".to_vec();
+        *scheme = b"http";
     }
-    assert_eq!(doh_query(&http.encode(1), "/dns-query"), Err("400"));
+    let http = http.encode(1, Vec::with_capacity);
+    assert_eq!(doh_query(&http, "/dns-query"), Err("400"));
     assert_eq!(doh_query(b"\x04", "/dns-query"), Err("400"));
     assert_eq!(doh_query(&hex("0140c8"), "/dns-query"), Err("400"));
 }
 
+fn response_to(answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
+    doh_response(answer, Vec::with_capacity)
+}
+
 #[test]
 fn doh_responses_are_padded_binary_http() {
-    let bytes = doh_response(Ok((b"answer", 60)));
+    let bytes = response_to(Ok((b"answer", 60)));
     assert_eq!(bytes.len(), RESPONSE_PADDING_BLOCK);
     let response = Message::decode(&bytes).unwrap();
     assert_eq!(response.control, Control::Response(200));
@@ -346,15 +354,16 @@ fn doh_responses_are_padded_binary_http() {
         response.fields,
         fields(&[DNS, ("cache-control", "private, max-age=60")])
     );
-    assert_eq!(response.content, b"answer");
+    assert_eq!(*response.content, *b"answer");
 
-    let long = doh_response(Ok((&[1; 1000], 0)));
+    let long = response_to(Ok((&[1; 1000], 0)));
     assert_eq!(long.len() % RESPONSE_PADDING_BLOCK, 0);
 
-    let refused = Message::decode(&doh_response(Err("405"))).unwrap();
+    let refused = response_to(Err("405"));
+    let refused = Message::decode(&refused).unwrap();
     assert_eq!(refused.control, Control::Response(405));
     assert_eq!(refused.fields, fields(&[("allow", ALLOWED_METHODS)]));
-    let too_long = doh_response(Ok((&vec![0; MAX_DNS_MESSAGE + 1], 0)));
+    let too_long = response_to(Ok((&vec![0; MAX_DNS_MESSAGE + 1], 0)));
     assert_eq!(
         Message::decode(&too_long).unwrap().control,
         Control::Response(502)
@@ -365,8 +374,18 @@ fn doh_responses_are_padded_binary_http() {
 fn a_doh_response_is_one_buffer_of_its_padded_length() {
     for len in [0, 6, 64, 1000, 20_000] {
         let answer = vec![1; len];
-        let padded = doh_response(Ok((&answer, 60))).len();
-        let peak = onetdns_core::test_alloc::peak(|| doh_response(Ok((&answer, 60))));
+        let padded = response_to(Ok((&answer, 60))).len();
+        let peak = onetdns_core::test_alloc::peak(|| response_to(Ok((&answer, 60))));
         assert_eq!(peak, padded, "{len} 바이트 답");
     }
+}
+
+#[test]
+fn a_message_goes_on_a_buffer_that_already_holds_something() {
+    let alone = response_to(Ok((b"answer", 60)));
+    let after = doh_response(Ok((b"answer", 60)), |len| {
+        assert_eq!(len, alone.len());
+        b"head".to_vec()
+    });
+    assert_eq!(after, [b"head", &alone[..]].concat());
 }

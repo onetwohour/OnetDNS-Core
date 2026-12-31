@@ -15,7 +15,7 @@ mod client {
     use crate::forwarder::Forwarder;
     use crate::testing::reactor::Lane;
     use crate::testing::tls::server_config;
-    use crate::upstream::Upstream;
+    use crate::upstream::{HttpServer, HttpVersion, Upstream};
 
     const LIMIT: Duration = Duration::from_secs(5);
 
@@ -126,7 +126,12 @@ mod client {
     fn lane(server: &ProxyAndTarget, trust: &Arc<TrustStore>) -> Lane {
         let target = format!("dns.test:{}", server.addr.port());
         let path = proxy_request_path("/dns-query", &target, "/dns-query");
-        let upstream = Upstream::odoh(server.addr, "dns.test", path, "dns.test", server.addr);
+        let upstream = Upstream::odoh(
+            server.addr,
+            HttpServer::new(HttpVersion::Two, "dns.test", path),
+            "dns.test",
+            server.addr,
+        );
         Forwarder::with_upstreams(vec![upstream], LIMIT)
             .with_trust(trust.clone())
             .on_a_lane()
@@ -406,9 +411,33 @@ fn plaintexts_are_padded_to_the_rfc_8467_blocks() {
     let (over, _) = config.seal_query(&[1; 130]).unwrap();
     assert_eq!(over.len(), short.len() + QUERY_PADDING_BLOCK);
 
-    let padded = padded_plaintext(&[7; 470], RESPONSE_PADDING_BLOCK, N_T).unwrap();
-    assert_eq!((padded.len() - 4) % RESPONSE_PADDING_BLOCK, 0);
+    let added = padding(470, RESPONSE_PADDING_BLOCK, N_T).unwrap();
+    assert_eq!((470 + added) % RESPONSE_PADDING_BLOCK, 0);
+    let mut padded = Vec::new();
+    put_padded(&mut padded, &[7; 470], added);
     assert_eq!(plaintext_dns_len(&padded), Ok(470));
+}
+
+#[test]
+fn a_message_is_sealed_with_its_own_head_in_one_buffer() {
+    let target = target();
+    let (query, _) = client_config(&target).seal_query(&[1; 20]).unwrap();
+    assert_eq!(query.capacity(), query.len());
+
+    let (_, key) = target.open_query(&query).unwrap();
+    let (secret, aead_nonce) = (key.key.clone(), key.aead_nonce);
+    let sealed = key.seal(&[2; 30]).unwrap();
+    assert_eq!(sealed.capacity(), sealed.len());
+    let (nonce, rest) = sealed[3..].split_at(RESPONSE_NONCE_LEN);
+    let aad = [&[2, 0, 16], nonce].concat();
+    assert_eq!(
+        usize::from(rest[0]) << 8 | usize::from(rest[1]),
+        rest.len() - 2
+    );
+    let plaintext = hpke::open(&secret, &aead_nonce, &aad, &rest[2..]).unwrap();
+    assert_eq!(plaintext.len(), 4 + RESPONSE_PADDING_BLOCK);
+    assert_eq!(plaintext[..32], [&[0, 30][..], &[2; 30]].concat());
+    assert_eq!(plaintext[32..34], 438u16.to_be_bytes());
 }
 
 #[test]
@@ -423,7 +452,7 @@ fn padding_never_outgrows_the_length_field() {
         1 + 2 + RESPONSE_NONCE_LEN + 2 + usize::from(u16::MAX)
     );
     assert_eq!(
-        padded_plaintext(&[1; 65_516], RESPONSE_PADDING_BLOCK, N_T),
+        padding(largest.len() + 1, RESPONSE_PADDING_BLOCK, N_T),
         Err(OdohError::TooLong)
     );
     assert_eq!(
@@ -557,11 +586,12 @@ fn tampering_and_wrong_types_are_rejected() {
 
 #[test]
 fn nonzero_padding_is_a_decryption_failure() {
-    let mut plaintext = padded_plaintext(&[1; 3], QUERY_PADDING_BLOCK, N_ENC + N_T).unwrap();
+    let mut plaintext = Vec::new();
+    put_padded(&mut plaintext, &[1; 3], 125);
     *plaintext.last_mut().unwrap() = 1;
     assert_eq!(plaintext_dns_len(&plaintext), Err(OdohError::Decrypt));
     assert_eq!(
-        padded_plaintext(&[], QUERY_PADDING_BLOCK, N_ENC + N_T),
+        padding(0, QUERY_PADDING_BLOCK, N_ENC + N_T),
         Err(OdohError::Malformed)
     );
 }

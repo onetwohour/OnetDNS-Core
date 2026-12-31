@@ -45,10 +45,6 @@ fn unusable_protocol_values_are_rejected() {
     }
     Config::from_toml_str("acme_directory_url = \"http://127.0.0.1:14000/dir\"\nacme_challenge = \"dns01\"\nacme_domains = [\"*.example.com\", \"dns.example.com\"]\nacme_contact_email = \"ops@example.com\"\nacme_cert_file = \"c.pem\"\nacme_key_file = \"k.pem\"\necs_mode = \"send\"\necs_custom_ip = \"203.0.113.0\"\nquery_source = \"127.0.0.1\"\nedns_tcp_keepalive_secs = 6553\n")
         .expect("쓸 수 있는 값은 받아들인다");
-    Config::from_toml_str("listen_doh = [\"127.0.0.1:8443\"]\nodoh_target = true\n")
-        .expect("an ODoH target with a DoH listener");
-    Config::from_toml_str("listen_doh = [\"127.0.0.1:8443\"]\nohttp_gateway = true\n")
-        .expect("an OHTTP gateway with a DoH listener");
     let relays = Config::from_toml_str(
         "listen_doh = [\"127.0.0.1:8443\"]\n[[ohttp_relays]]\npath = \"/relay/a\"\ngateway = \"https://gw.example/.well-known/ohttp-gateway\"\n[[ohttp_relays]]\npath = \"/dns-queryx\"\ngateway = \"https://[2001:db8::1]:8443/g#gw.example\"\n",
     )
@@ -60,6 +56,34 @@ fn unusable_protocol_values_are_rejected() {
     );
     Config::from_toml_str("listen_doh = [\"127.0.0.1:8443\"]\nodoh_proxy_targets = [\"https://odoh.example/dns-query\", \"https://[2001:db8::1]:8443/q#odoh.example\"]\n")
         .expect("ODoH proxy targets with a DoH listener");
+}
+
+#[test]
+fn oblivious_services_need_a_listener_that_speaks_http() {
+    let services = [
+        ("odoh_target", "odoh_target = true\n"),
+        ("ohttp_gateway", "ohttp_gateway = true\n"),
+        (
+            "odoh_proxy_targets",
+            "odoh_proxy_targets = [\"https://odoh.example/q\"]\n",
+        ),
+        (
+            "ohttp_relays",
+            "[[ohttp_relays]]\npath = \"/relay\"\ngateway = \"https://gw.example/g\"\n",
+        ),
+    ];
+    for (key, service) in services {
+        for listener in ["listen_doh", "listen_doh3"] {
+            let text = format!("{listener} = [\"127.0.0.1:8443\"]\n{service}");
+            Config::from_toml_str(&text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        }
+        for listener in ["", "listen_doq = [\"127.0.0.1:853\"]\n"] {
+            let text = format!("{listener}{service}");
+            let error = Config::from_toml_str(&text).unwrap_err().to_string();
+            let named = [key, "listen_doh or listen_doh3"].map(|part| error.contains(part));
+            assert_eq!(named, [true; 2], "{error}");
+        }
+    }
 }
 
 #[test]

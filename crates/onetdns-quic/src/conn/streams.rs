@@ -9,21 +9,55 @@ use crate::frame::{self, Frame};
 use crate::params::MAX_STREAMS_LIMIT;
 use crate::varint;
 
-#[derive(Default)]
 pub(super) struct StreamRecv {
-    asm: Reasm,
-    buf: Vec<u8>,
+    /// None once this side has asked for no more of it.
+    data: Option<Gathered>,
     fin_offset: Option<u64>,
     highest_offset: u64,
 }
 
+#[derive(Default)]
+struct Gathered {
+    asm: Reasm,
+    buf: Vec<u8>,
+}
+
+impl Default for StreamRecv {
+    fn default() -> Self {
+        Self {
+            data: Some(Gathered::default()),
+            fin_offset: None,
+            highest_offset: 0,
+        }
+    }
+}
+
 impl StreamRecv {
+    fn held(&self) -> usize {
+        self.data.as_ref().map_or(0, Gathered::held)
+    }
+
+    fn is_whole(&self) -> bool {
+        match &self.data {
+            Some(data) => self.fin_offset == Some(data.asm.recv_offset),
+            // Kept past its end only while some of it is still in `arrived`.
+            None => self.fin_offset.is_some(),
+        }
+    }
+
+    fn handed_on(&self) -> u64 {
+        let data = self.data.as_ref();
+        data.map_or(self.highest_offset, Gathered::handed_on)
+    }
+}
+
+impl Gathered {
     fn held(&self) -> usize {
         self.asm.retained_payload_bytes() + self.buf.capacity()
     }
 
-    fn is_whole(&self) -> bool {
-        self.fin_offset == Some(self.asm.recv_offset)
+    fn handed_on(&self) -> u64 {
+        self.asm.recv_offset - self.buf.len() as u64
     }
 }
 
@@ -128,7 +162,7 @@ impl Connection {
                 return Ok(());
             }
             received = stream.highest_offset;
-            handed_on = stream.asm.recv_offset - stream.buf.len() as u64;
+            handed_on = stream.handed_on();
         }
         self.recv_window.receive(final_size - received)?;
         self.recv_window.untaken -= final_size - handed_on;
@@ -327,24 +361,31 @@ impl Connection {
         if past_end || (fin && end < sr.highest_offset) {
             return Err(QuicError::FinalSize);
         }
-        if end > sr.highest_offset {
-            self.recv_window.receive(end - sr.highest_offset)?;
-            sr.highest_offset = end;
-        }
-        let held = sr.held();
-        let was_whole = sr.is_whole();
-        let mut newly = sr.asm.push(offset, data)?;
+        let more = end.saturating_sub(sr.highest_offset);
+        self.recv_window.receive(more)?;
+        sr.highest_offset += more;
+        let (held, was_whole) = (sr.held(), sr.is_whole());
         if fin {
             sr.fin_offset = Some(end);
         }
+        let Some(Gathered { asm, buf }) = &mut sr.data else {
+            self.recv_window.untaken -= more;
+            if fin && !was_whole {
+                self.remove_recv_stream(id);
+                self.end_recv(id);
+            }
+            self.data_taken();
+            return Ok(());
+        };
+        let mut newly = asm.push(offset, data)?;
         if whole {
-            if sr.buf.is_empty() {
-                sr.buf = std::mem::take(&mut newly);
+            if buf.is_empty() {
+                *buf = std::mem::take(&mut newly);
                 // Data joined from pieces can have room to spare.
-                sr.buf.shrink_to(message_end(&sr.buf).unwrap_or(usize::MAX));
+                buf.shrink_to(message_end(buf).unwrap_or(usize::MAX));
             } else {
-                let end = message_end(&sr.buf).unwrap_or(usize::MAX);
-                extend_within(&mut sr.buf, &newly, end);
+                let end = message_end(buf).unwrap_or(usize::MAX);
+                extend_within(buf, &newly, end);
             }
         }
         let ended = !was_whole && sr.is_whole();
@@ -355,9 +396,9 @@ impl Connection {
                 self.arrive(id, newly, ended);
             }
         } else if ended {
-            if let Some(stream) = self.remove_recv_stream(id) {
+            if let Some(data) = self.remove_recv_stream(id).and_then(|stream| stream.data) {
                 self.end_recv(id);
-                self.arrive(id, stream.buf, true);
+                self.arrive(id, data.buf, true);
             }
         }
         Ok(())
@@ -388,12 +429,27 @@ impl Connection {
         self.send_stream_owned(id, message, true)
     }
 
-    /// Past the peer's stream limit it would be taken as a violation.
+    /// Past the peer's stream limit the frame would be taken as a violation.
     pub fn stop_sending(&mut self, id: u64, error_code: u64) {
         if self.is_closed() || self.recv_stream_ended(id) || !self.peer_allows_stream(id) {
             return;
         }
-        self.queue_app_frame(Frame::StopSending { id, error_code });
+        let stream = self.streams.entry(id).or_default();
+        let whole = stream.is_whole();
+        let Some(data) = stream.data.take() else {
+            return;
+        };
+        let ends = stream.fin_offset.is_some();
+        self.recv_window.untaken -= stream.highest_offset - data.handed_on();
+        self.recv_payload -= data.held();
+        if !whole {
+            if ends {
+                self.remove_recv_stream(id);
+                self.end_recv(id);
+            }
+            self.queue_app_frame(Frame::StopSending { id, error_code });
+        }
+        self.data_taken();
     }
 
     pub fn abandon(&mut self, id: u64, error_code: u64) {
@@ -436,15 +492,17 @@ impl Connection {
         while let Some((id, data, fin)) = self.arrived.pop_front() {
             self.recv_payload -= data.capacity();
             self.recv_window.untaken -= data.len() as u64;
-            if fin {
-                if self.remove_recv_stream(id).is_some() {
-                    self.end_recv(id);
-                }
-            } else if !self.streams.contains_key(&id) {
-                // Reset since.
-                continue;
+            // One that came whole in one frame was never listed; any other left out was reset.
+            let wanted = match self.streams.get(&id) {
+                Some(stream) => stream.data.is_some(),
+                None => fin,
+            };
+            if fin && self.remove_recv_stream(id).is_some() {
+                self.end_recv(id);
             }
-            return Some((id, data, fin));
+            if wanted {
+                return Some((id, data, fin));
+            }
         }
         None
     }

@@ -9,8 +9,8 @@ use onetdns_runtime::Handler;
 use onetdns_tls::ServerConfig;
 
 use super::super::testing::{
-    client_config, counting, listen_with, memory_per_connection, session_with, tls_service, Taking,
-    LONGER_SECRETS,
+    answer_in_bhttp, client_config, counting, doh_in_bhttp, http_service, listen_with,
+    memory_per_connection, self_signed_alpn, session_with, tls_service, Taking, LONGER_SECRETS,
 };
 
 fn serve(
@@ -18,98 +18,17 @@ fn serve(
     handler: Arc<NativeServer>,
     oblivious: Option<Arc<ObliviousDoh>>,
 ) -> StreamListener {
-    let doh = |handler| Doh {
-        oblivious,
-        ..doh(handler)
-    };
-    listen_with(tls, doh, handler)
+    listen_with(tls, |handler| doh_serving(handler, oblivious), handler)
 }
 
-fn freshness_of(message: &Message) -> u32 {
-    http_freshness_secs(&message.try_encode().unwrap())
-}
-
-fn soa(minimum: u32) -> onetdns_proto::RData {
-    onetdns_proto::RData::Soa(Box::new(onetdns_proto::Soa {
-        mname: onetdns_proto::Name::from_str("ns.example.com").unwrap(),
-        rname: onetdns_proto::Name::from_str("hostmaster.example.com").unwrap(),
-        serial: 1,
-        refresh: 7200,
-        retry: 3600,
-        expire: 1_209_600,
-        minimum,
-    }))
-}
-
-#[test]
-fn http_freshness_never_outlives_the_dns_answer() {
-    let name = onetdns_proto::Name::from_str("host.example.com").unwrap();
-
-    let mut positive = Message::default();
-    positive.answers.push(onetdns_proto::Record::new(
-        name.clone(),
-        900,
-        onetdns_proto::RData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
-    ));
-    positive.answers.push(onetdns_proto::Record::new(
-        name.clone(),
-        120,
-        onetdns_proto::RData::A(std::net::Ipv4Addr::new(192, 0, 2, 2)),
-    ));
-    assert_eq!(freshness_of(&positive), 120, "답변부 최소 TTL");
-
-    let mut negative = Message::default();
-    negative
-        .authorities
-        .push(onetdns_proto::Record::new(name.clone(), 3600, soa(300)));
-    assert_eq!(freshness_of(&negative), 300, "SOA MINIMUM을 넘지 못한다");
-
-    let mut shorter_soa_ttl = Message::default();
-    shorter_soa_ttl
-        .authorities
-        .push(onetdns_proto::Record::new(name.clone(), 60, soa(300)));
-    assert_eq!(freshness_of(&shorter_soa_ttl), 60);
-
-    let mut beside_ns = negative.clone();
-    let ns = onetdns_proto::RData::Ns(name.clone());
-    beside_ns
-        .authorities
-        .push(onetdns_proto::Record::new(name.clone(), 5, ns));
-    assert_eq!(
-        freshness_of(&beside_ns),
-        300,
-        "NS 는 부정 응답의 수명이 아니다"
-    );
-
-    let mut behind_alias = Message::default();
-    behind_alias.answers.push(onetdns_proto::Record::new(
-        name.clone(),
-        120,
-        onetdns_proto::RData::Cname(onetdns_proto::Name::from_str("gone.example.com").unwrap()),
-    ));
-    behind_alias
-        .authorities
-        .push(onetdns_proto::Record::new(name, 3600, soa(5)));
-    assert_eq!(
-        freshness_of(&behind_alias),
-        5,
-        "별칭 뒤 부정 응답도 SOA MINIMUM 을 넘지 못한다"
-    );
-
-    assert_eq!(
-        freshness_of(&Message::default()),
-        0,
-        "근거가 없으면 신선하다고 말하지 않는다"
-    );
-}
 use std::io::{Read, Write};
 
 use onetdns_core::BlockResponse;
 use onetdns_core::SnapshotCell;
 use onetdns_filter::build_from_str;
-use onetdns_forward::odoh::{PublicConfig, Relay, TargetKey};
+use onetdns_forward::odoh::{proxy_request_path, PublicConfig, Relay, TargetKey};
 use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
-use onetdns_forward::Forwarder;
+use onetdns_forward::{Forwarder, HttpServer, HttpVersion};
 use onetdns_http2::frame::{self, flags, frame_type, FrameHeader};
 use onetdns_http2::hpack;
 use onetdns_proto::{Message, Name as ApName, RData as ApRData, RecordType};
@@ -120,7 +39,10 @@ use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustSt
 use crate::generation::testing::QueryHandler;
 use crate::native::testing::AlwaysThrottle;
 use crate::native::Base;
+use crate::native::NativeServer;
 use crate::testing::{upstream_answering, CertifiedClient, CertifiedClients, PathTokens};
+use crate::transport::oblivious::relay::Destination;
+use crate::transport::oblivious::ObliviousDoh;
 
 fn native_handler() -> Arc<NativeServer> {
     native_handler_with(IpAcl::allow_all())
@@ -143,17 +65,6 @@ fn native_handler_with(acl: IpAcl) -> Arc<NativeServer> {
 
 fn self_signed() -> (ServerConfig, Arc<TrustStore>) {
     self_signed_alpn(vec![b"h2".to_vec()])
-}
-
-fn self_signed_alpn(alpn: Vec<Vec<u8>>) -> (ServerConfig, Arc<TrustStore>) {
-    let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
-    let cert_der = certs[0].clone();
-    let key_der = key.clone();
-    let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-    let cfg = ServerConfig::from_pkcs8(cert_der, &key_der)
-        .unwrap()
-        .with_alpn(alpn);
-    (cfg, trust)
 }
 
 fn read_frame<S: Read>(s: &mut S) -> Option<(FrameHeader, Vec<u8>)> {
@@ -476,10 +387,7 @@ fn odoh_queries_resolve_through_the_doh_listener() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn ohttp_requests_resolve_through_the_doh_listener() {
-    use onetdns_http2::bhttp::{Control, Message as Bhttp};
-
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let gateway = ObliviousDoh::gateway(GatewayKey::new(PrivateKey::generate()));
     let l = serve(tls, native_handler(), Some(Arc::new(gateway)));
@@ -502,21 +410,10 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
     );
 
     let send = |method: &str, path: String, content: Vec<u8>| {
-        let dns = (&b"content-type"[..], &b"application/dns-message"[..]);
-        let fields = (method == "POST").then_some(dns).into_iter().collect();
-        let request = Bhttp {
-            control: Control::Request {
-                method: method.as_bytes().to_vec(),
-                scheme: b"https".to_vec(),
-                authority: b"dns.test".to_vec(),
-                path: path.into_bytes(),
-            },
-            fields,
-            content,
-        };
+        let request = doh_in_bhttp(method.as_bytes(), path.as_bytes(), &content);
         let (encapsulated, client) = KeyConfig::from_keys(&keys)
             .unwrap()
-            .encapsulate(&request.encode(1))
+            .encapsulate(&request)
             .unwrap();
         let (head, body) = https_post_path_h1(
             l.addr(),
@@ -528,15 +425,13 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("content-type: message/ohttp-res"), "{head}");
         assert!(head.contains("cache-control: private, no-store"), "{head}");
-        let plaintext = client.open_response(&body).unwrap();
-        assert_eq!(plaintext.len() % 468, 0, "the answer is padded");
-        Bhttp::decode(&plaintext).unwrap()
+        answer_in_bhttp(&client, &body)
     };
     let ask = |name: &str, id: u16| {
         let query = Message::query(id, ApName::from_str(name).unwrap(), RecordType::A);
-        let response = send("POST", "/dns-query".into(), query.try_encode().unwrap());
-        assert_eq!(response.control, Control::Response(200));
-        Message::parse(&response.content).unwrap()
+        let (status, answer) = send("POST", "/dns-query".into(), query.try_encode().unwrap());
+        assert_eq!(status, 200);
+        Message::parse(&answer).unwrap()
     };
     let allowed = ask("allowed.test", 0x7171);
     assert_eq!(allowed.header.id, 0x7171);
@@ -563,27 +458,27 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
         ),
         Vec::new(),
     );
-    assert_eq!(by_get.control, Control::Response(200));
-    assert_eq!(Message::parse(&by_get.content).unwrap().header.id, 0x7373);
+    assert_eq!(by_get.0, 200);
+    assert_eq!(Message::parse(&by_get.1).unwrap().header.id, 0x7373);
 
     let mut update = query.clone();
     update.header.opcode = 5;
     let refused = send("POST", "/dns-query".into(), update.try_encode().unwrap());
-    assert_eq!(refused.control, Control::Response(200));
+    assert_eq!(refused.0, 200);
     assert_eq!(
-        Message::parse(&refused.content).unwrap().header.rcode,
+        Message::parse(&refused.1).unwrap().header.rcode,
         onetdns_proto::ResponseCode::Refused.0
     );
     let elsewhere = send("POST", "/other".into(), query.try_encode().unwrap());
-    assert_eq!(elsewhere.control, Control::Response(404));
+    assert_eq!(elsewhere.0, 404);
     let at_root = send("POST", "/".into(), query.try_encode().unwrap());
-    assert_eq!(at_root.control, Control::Response(200));
-    assert_eq!(Message::parse(&at_root.content).unwrap().header.id, 0x7373);
+    assert_eq!(at_root.0, 200);
+    assert_eq!(Message::parse(&at_root.1).unwrap().header.id, 0x7373);
 
     let stale = GatewayKey::new(PrivateKey::generate());
     let (encapsulated, _) = KeyConfig::from_keys(stale.keys())
         .unwrap()
-        .encapsulate(b"request")
+        .encapsulate(&doh_in_bhttp(b"POST", b"/dns-query", b"query"))
         .unwrap();
     let (head, _) = https_post_path_h1(
         l.addr(),
@@ -681,11 +576,10 @@ fn odoh_proxy_relays_only_to_listed_targets() {
     // The certificate does not cover an IP, so the TLS name is given apart.
     let upstream = onetdns_forward::Upstream::odoh(
         proxy.addr(),
-        "dns.test",
-        onetdns_forward::odoh::proxy_request_path(
-            "/dns-query",
-            &target.addr().to_string(),
-            "/dns-query",
+        HttpServer::new(
+            HttpVersion::Two,
+            "dns.test",
+            proxy_request_path("/dns-query", &target.addr().to_string(), "/dns-query"),
         ),
         "dns.test",
         target.addr(),
@@ -712,10 +606,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn ohttp_relay_passes_requests_to_its_gateway() {
-    use onetdns_http2::bhttp::{Control, Message as Bhttp};
-
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let key = GatewayKey::new(PrivateKey::generate());
     let keys = key.keys().to_vec();
@@ -743,19 +634,8 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         ApName::from_str("allowed.test").unwrap(),
         RecordType::A,
     );
-    let request = Bhttp {
-        control: Control::Request {
-            method: b"POST".to_vec(),
-            scheme: b"https".to_vec(),
-            authority: b"dns.test".to_vec(),
-            path: b"/dns-query".to_vec(),
-        },
-        fields: [(&b"content-type"[..], &b"application/dns-message"[..])]
-            .into_iter()
-            .collect(),
-        content: query.try_encode().unwrap(),
-    }
-    .encode(1);
+    let wire = query.try_encode().unwrap();
+    let request = doh_in_bhttp(b"POST", b"/dns-query", &wire);
     let send = |relay: SocketAddr, path: &str, keys: &[u8]| {
         let (encapsulated, client) = KeyConfig::from_keys(keys)
             .unwrap()
@@ -776,9 +656,9 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         let (head, body, client) = send(relay.addr(), "/relay", &keys);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("content-type: message/ohttp-res"), "{head}");
-        let response = Bhttp::decode(&client.open_response(&body).unwrap()).unwrap();
-        assert_eq!(response.control, Control::Response(200));
-        let answer = Message::parse(&response.content).unwrap();
+        let (status, answer) = answer_in_bhttp(&client, &body);
+        assert_eq!(status, 200);
+        let answer = Message::parse(&answer).unwrap();
         assert_eq!(answer.header.id, 0x7171);
         assert!(matches!(
             answer.answers[0].rdata,
@@ -789,8 +669,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
     // The certificate does not cover an IP, so the TLS name is given apart.
     let upstream = onetdns_forward::Upstream::ohttp(
         relay.addr(),
-        "dns.test",
-        "/relay",
+        HttpServer::new(HttpVersion::Two, "dns.test", "/relay"),
         "dns.test",
         "/dns-query",
         "dns.test",
@@ -951,10 +830,12 @@ fn what_has_no_answer_in_dns_is_a_bad_request_and_the_rest_a_dns_error() {
 }
 
 fn doh(handler: Arc<NativeServer>) -> Doh {
+    doh_serving(handler, None)
+}
+
+fn doh_serving(handler: Arc<NativeServer>, oblivious: Option<Arc<ObliviousDoh>>) -> Doh {
     Doh {
-        handler,
-        path: "/dns-query".to_string(),
-        oblivious: None,
+        service: http_service(handler, oblivious),
         dashboard: None,
     }
 }
@@ -1096,10 +977,7 @@ fn target_session(lane: Arc<dyn Handler>) -> (TlsStream<TestSession>, PublicConf
     let key = TargetKey::new(PrivateKey::generate());
     let config = PublicConfig::from_configs(&key.configs()).unwrap();
     let service = Arc::new(ObliviousDoh::target(key));
-    let protocol = |handler| Doh {
-        oblivious: Some(service),
-        ..doh(handler)
-    };
+    let protocol = |handler| doh_serving(handler, Some(service));
     let (tls, agreed) = agreed(b"h2");
     let mut session = session_with(tls, protocol, lane);
     let client = client_handshake(&mut session, agreed).unwrap();
@@ -1200,10 +1078,7 @@ fn relays_pass_admission_before_anything_is_sent() {
     for (change, told) in changes {
         let handler = native_handler();
         let proxy = ObliviousDoh::proxy(Relay::default(), &["https://odoh.example/q"]);
-        let protocol = |_| Doh {
-            oblivious: Some(Arc::new(proxy)),
-            ..doh(handler.clone())
-        };
+        let protocol = |_| doh_serving(handler.clone(), Some(Arc::new(proxy)));
         let (tls, agreed) = agreed(b"http/1.1");
         let mut session = session_with(tls, protocol, Arc::new(Taking::default()));
         let mut client = client_handshake(&mut session, agreed).unwrap();
@@ -1228,10 +1103,7 @@ fn relays_pass_admission_before_anything_is_sent() {
 #[test]
 fn a_message_being_relayed_counts_against_its_connection() {
     let proxy = ObliviousDoh::proxy(Relay::default(), &["https://127.0.0.1:1/q"]);
-    let protocol = |_| Doh {
-        oblivious: Some(Arc::new(proxy)),
-        ..doh(native_handler())
-    };
+    let protocol = |_| doh_serving(native_handler(), Some(Arc::new(proxy)));
     let (tls, agreed) = agreed(b"http/1.1");
     let mut session = session_with(tls, protocol, Arc::new(Taking::default()));
     let mut client = client_handshake(&mut session, agreed).unwrap();

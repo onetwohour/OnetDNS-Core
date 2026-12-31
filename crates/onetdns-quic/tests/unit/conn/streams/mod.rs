@@ -13,6 +13,7 @@ use crate::doq::{DoqClient, DoqResponse, MAX_STREAM_BYTES};
 use crate::frame;
 use crate::h3::H3Client;
 use crate::params::TransportParams;
+use crate::testing::unfinished_head;
 
 mod taking;
 
@@ -48,6 +49,17 @@ fn sent_stream_data(conn: &Connection, stream: u64) -> Vec<u8> {
         .flat_map(|range| conn.send_streams.resend(range).unwrap())
         .copied()
         .collect()
+}
+
+impl Connection {
+    pub(crate) fn asked_to_stop(&self) -> Vec<(u64, u64)> {
+        let frames = self.out_frames_app.iter();
+        let stopped = frames.filter_map(|frame| match frame {
+            OutFrame::Frame(Frame::StopSending { id, error_code }) => Some((*id, *error_code)),
+            _ => None,
+        });
+        stopped.collect()
+    }
 }
 
 fn sent_frames(conn: &Connection) -> Vec<&OutFrame> {
@@ -187,9 +199,7 @@ fn an_h3_client_keeps_room_for_every_response() {
     let mut client = H3Client::new(conn);
     let asked: Vec<u64> = (1..=3)
         .map(|requests| {
-            let id = client
-                .send_request("dns.example", "/dns-query", b"\x00\x00 query")
-                .unwrap();
+            let id = client.ask(b"\x00\x00 query").unwrap();
             assert_room(&client, requests);
             id
         })
@@ -200,7 +210,7 @@ fn an_h3_client_keeps_room_for_every_response() {
     for &id in &asked {
         client
             .conn_mut()
-            .on_stream(id, 0, false, vec![0; MAX_DNS_MESSAGE])
+            .on_stream(id, 0, false, unfinished_head(MAX_DNS_MESSAGE))
             .unwrap();
     }
     while let Some(dg) = server.take_datagram() {
@@ -799,15 +809,7 @@ fn stop_sending_skips_streams_that_already_ended() {
     for id in [0, 4, 8] {
         conn.stop_sending(id, 0x010c);
     }
-    let stopped: Vec<u64> = conn
-        .out_frames_app
-        .iter()
-        .filter_map(|frame| match frame {
-            OutFrame::Frame(Frame::StopSending { id, .. }) => Some(*id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(stopped, [8]);
+    assert_eq!(conn.asked_to_stop(), [(8, 0x010c)]);
 }
 
 #[test]

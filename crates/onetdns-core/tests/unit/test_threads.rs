@@ -1,0 +1,22 @@
+use std::sync::{Condvar, Mutex};
+
+use super::*;
+use crate::MutexExt;
+
+#[test]
+fn a_thread_is_seen_to_sleep_each_time_it_does_and_not_once_it_ends() {
+    let (turn, changed) = (Mutex::new(0), Condvar::new());
+    std::thread::scope(|scope| {
+        let mut waiter = spawn(scope, || {
+            let turn = turn.lock_recover();
+            drop(changed.wait_while(turn, |turn| *turn < 2).unwrap());
+        });
+        for next in 1..=2 {
+            let slept = waiter.sleeps();
+            *turn.lock_recover() = next;
+            changed.notify_one();
+            assert!(slept, "{next}번째로 잠든 것을 보지 못했습니다");
+        }
+        assert!(!waiter.sleeps(), "끝난 스레드가 잔다고 합니다");
+    });
+}

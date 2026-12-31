@@ -4,8 +4,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_config::{Config, UpstreamStrategy};
-use onetdns_forward::{Endpoint, Socks5Proxy, Transport, Upstream};
+use onetdns_config::{Config, UpstreamScheme, UpstreamStrategy};
+use onetdns_forward::odoh::proxy_request_path;
+use onetdns_forward::{Endpoint, HttpServer, HttpVersion, Socks5Proxy, Transport, Upstream};
 
 use super::chain::{Backend, Chain};
 use crate::native;
@@ -136,7 +137,7 @@ pub fn url_uses_hostname(url: &str) -> bool {
         return false;
     };
     is_name(parsed.host)
-        || matches!(parsed.scheme.as_str(), "odoh" | "ohttp")
+        || parsed.scheme.is_oblivious()
             && parsed
                 .path
                 .as_deref()
@@ -147,7 +148,7 @@ pub fn url_uses_hostname(url: &str) -> bool {
 
 /// Without a scheme it is plain DNS.
 pub(crate) struct UpstreamUrl<'a> {
-    pub(crate) scheme: String,
+    pub(crate) scheme: UpstreamScheme,
     pub(crate) host: &'a str,
     pub(crate) port: Option<u16>,
     pub(crate) path: Option<String>,
@@ -175,7 +176,7 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
         ));
     }
     let parsed = parse_upstream_url(url)?;
-    let port = parsed.port;
+    let port = parsed.port.unwrap_or(parsed.scheme.default_port());
     let sni = || parsed.server_name();
     let doh_path = || {
         parsed
@@ -186,17 +187,17 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
     let (bootstrap, timeout) = match route {
         UpstreamRoute::Direct { bootstrap, timeout } => (bootstrap, *timeout),
         UpstreamRoute::Socks5(proxy) => {
-            return match parsed.scheme.as_str() {
-                "tls" => Some(Upstream::dot_via(
+            return match parsed.scheme {
+                UpstreamScheme::Tls => Some(Upstream::dot_via(
                     Arc::clone(proxy),
                     parsed.host,
-                    port.unwrap_or(853),
+                    port,
                     sni(),
                 )),
-                "https" => Some(Upstream::doh_via(
+                UpstreamScheme::Https => Some(Upstream::doh_via(
                     Arc::clone(proxy),
                     parsed.host,
-                    port.unwrap_or(443),
+                    port,
                     sni(),
                     doh_path(),
                 )),
@@ -204,60 +205,39 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
             };
         }
     };
-    let ip = resolve_host(parsed.host, bootstrap, timeout)?;
-    match parsed.scheme.as_str() {
-        "udp" => Some(Upstream::udp(SocketAddr::new(ip, port.unwrap_or(53)))),
-        "tcp" => Some(Upstream::tcp(SocketAddr::new(ip, port.unwrap_or(53)))),
-        "tls" => Some(Upstream::dot(
-            SocketAddr::new(ip, port.unwrap_or(853)),
-            sni(),
-        )),
-        "https" => Some(Upstream::doh(
-            SocketAddr::new(ip, port.unwrap_or(443)),
-            sni(),
-            doh_path(),
-        )),
-        "quic" => Some(Upstream::doq(
-            SocketAddr::new(ip, port.unwrap_or(853)),
-            sni(),
-        )),
-        "h3" => Some(Upstream::doh3(
-            SocketAddr::new(ip, port.unwrap_or(443)),
-            sni(),
-            doh_path(),
-        )),
-        "odoh" => {
-            let odoh = onetdns_config::parse_oblivious_upstream_path(parsed.path.as_deref()?)?;
-            let (target_name, target_port) = split_authority(odoh.target_host)?;
-            let target_ip = resolve_host(target_name, bootstrap, timeout)?;
-            Some(Upstream::odoh(
-                SocketAddr::new(ip, port.unwrap_or(443)),
-                sni(),
-                onetdns_forward::odoh::proxy_request_path(
-                    odoh.relay_path,
-                    odoh.target_host,
-                    odoh.target_path,
-                ),
-                target_name,
-                SocketAddr::new(target_ip, target_port.unwrap_or(443)),
-            ))
+    let addr = SocketAddr::new(resolve_host(parsed.host, bootstrap, timeout)?, port);
+    let relayed = || {
+        let to = onetdns_config::parse_oblivious_upstream_path(parsed.path.as_deref()?)?;
+        let (name, port) = split_authority(to.target_host)?;
+        let ip = resolve_host(name, bootstrap, timeout)?;
+        Some((to, name, SocketAddr::new(ip, port.unwrap_or(443))))
+    };
+    let http = |h3, path| {
+        let version = if h3 {
+            HttpVersion::Three
+        } else {
+            HttpVersion::Two
+        };
+        HttpServer::new(version, sni(), path)
+    };
+    Some(match parsed.scheme {
+        UpstreamScheme::Udp => Upstream::udp(addr),
+        UpstreamScheme::Tcp => Upstream::tcp(addr),
+        UpstreamScheme::Tls => Upstream::dot(addr, sni()),
+        UpstreamScheme::Https => Upstream::doh(addr, sni(), doh_path()),
+        UpstreamScheme::Quic => Upstream::doq(addr, sni()),
+        UpstreamScheme::H3 => Upstream::doh3(addr, sni(), doh_path()),
+        UpstreamScheme::Odoh { h3 } => {
+            let (to, name, target) = relayed()?;
+            let path = proxy_request_path(to.relay_path, to.target_host, to.target_path);
+            Upstream::odoh(addr, http(h3, path), name, target)
         }
-        "ohttp" => {
-            let ohttp = onetdns_config::parse_oblivious_upstream_path(parsed.path.as_deref()?)?;
-            let (target_name, target_port) = split_authority(ohttp.target_host)?;
-            let target_ip = resolve_host(target_name, bootstrap, timeout)?;
-            Some(Upstream::ohttp(
-                SocketAddr::new(ip, port.unwrap_or(443)),
-                sni(),
-                ohttp.relay_path,
-                ohttp.target_host,
-                ohttp.target_path,
-                target_name,
-                SocketAddr::new(target_ip, target_port.unwrap_or(443)),
-            ))
+        UpstreamScheme::Ohttp { h3 } => {
+            let (to, name, target) = relayed()?;
+            let relay = http(h3, to.relay_path.to_string());
+            Upstream::ohttp(addr, relay, to.target_host, to.target_path, name, target)
         }
-        _ => None,
-    }
+    })
 }
 
 pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
@@ -281,8 +261,8 @@ pub(crate) fn parse_upstream_url(url: &str) -> Option<UpstreamUrl<'_>> {
         return None;
     }
     let (scheme, rest) = match url.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => ("udp".to_string(), url),
+        Some((scheme, rest)) => (UpstreamScheme::of(scheme)?, rest),
+        None => (UpstreamScheme::Udp, url),
     };
 
     let (rest, sni) = match rest.split_once('#') {

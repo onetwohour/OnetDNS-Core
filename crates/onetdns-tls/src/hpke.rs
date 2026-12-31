@@ -4,7 +4,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::aead::{aead_open, aead_seal, Aead};
+use crate::aead::{aead_open, Aead, AeadKey};
 
 pub const KEM_ID: u16 = 0x0020;
 pub const KDF_ID: u16 = 0x0001;
@@ -117,12 +117,12 @@ pub fn setup_receiver(
 pub struct SenderContext(KeySchedule);
 
 impl SenderContext {
-    pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, HpkeError> {
+    pub fn seal(&mut self, aad: &[u8], message: &mut [u8]) -> Result<[u8; N_T], HpkeError> {
         let nonce = self.0.nonce();
         let next = self.0.seq.checked_add(1).ok_or(HpkeError::MessageLimit)?;
-        let sealed = aead_seal(Aead::Aes128Gcm, &*self.0.key, &nonce, aad, plaintext);
+        let tag = seal(&self.0.key, &nonce, aad, message);
         self.0.seq = next;
-        Ok(sealed)
+        Ok(tag)
     }
 
     pub fn export(&self, context: &[u8], out: &mut [u8]) -> Result<(), HpkeError> {
@@ -217,8 +217,10 @@ pub fn expand(prk: &[u8; N_H], info: &[u8], out: &mut [u8]) -> Result<(), HpkeEr
 }
 
 /// `nonce` must never repeat under one key.
-pub fn seal(key: &[u8; N_K], nonce: &[u8; N_N], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    aead_seal(Aead::Aes128Gcm, key, nonce, aad, plaintext)
+pub fn seal(key: &[u8; N_K], nonce: &[u8; N_N], aad: &[u8], message: &mut [u8]) -> [u8; N_T] {
+    AeadKey::new(Aead::Aes128Gcm, key)
+        .and_then(|key| key.seal_detached(nonce, aad, message))
+        .expect("Cipher key length must match the algorithm")
 }
 
 pub fn open(

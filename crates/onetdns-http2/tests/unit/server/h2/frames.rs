@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::ALLOWED_METHODS;
 
 fn waiting() -> H2<()> {
     let mut conn = driven();

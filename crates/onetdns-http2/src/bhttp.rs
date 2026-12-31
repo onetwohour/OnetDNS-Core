@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::server::{
     get_dns_param, Content, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
@@ -12,35 +14,35 @@ const RESPONSE_PADDING_BLOCK: usize = 468;
 const STATUS_EXPECTATION_FAILED: &str = "417";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Control {
+pub enum Control<'a> {
     Request {
-        method: Vec<u8>,
-        scheme: Vec<u8>,
-        authority: Vec<u8>,
-        path: Vec<u8>,
+        method: &'a [u8],
+        scheme: &'a [u8],
+        authority: &'a [u8],
+        path: &'a [u8],
     },
     Response(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    pub control: Control,
+pub struct Message<'a> {
+    pub control: Control<'a>,
     pub fields: Fields,
-    pub content: Vec<u8>,
+    pub content: Cow<'a, [u8]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
 
-impl Message {
-    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+impl<'a> Message<'a> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, Malformed> {
         let mut fields = Fields::default();
         let message = Self::decode_each(bytes, |name, value| fields.push(name, value))?;
         Ok(Self { fields, ..message })
     }
 
     pub fn decode_each(
-        bytes: &[u8],
+        bytes: &'a [u8],
         mut each: impl FnMut(&[u8], &[u8]),
     ) -> Result<Self, Malformed> {
         let mut skip = |_: &[u8], _: &[u8]| {};
@@ -52,10 +54,10 @@ impl Message {
         let known_length = framing < 2;
         let control = if framing % 2 == 0 {
             Control::Request {
-                method: reader.prefixed()?.to_vec(),
-                scheme: reader.prefixed()?.to_vec(),
-                authority: reader.prefixed()?.to_vec(),
-                path: reader.prefixed()?.to_vec(),
+                method: reader.prefixed()?,
+                scheme: reader.prefixed()?,
+                authority: reader.prefixed()?,
+                path: reader.prefixed()?,
             }
         } else {
             loop {
@@ -81,12 +83,13 @@ impl Message {
         })
     }
 
-    pub fn encode(&self, block: usize) -> Vec<u8> {
-        encode(&self.control, self.fields.iter(), &self.content, block)
+    pub fn encode(&self, block: usize, start: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
+        let fields = self.fields.iter();
+        encode(&self.control, fields, &self.content, block, start)
     }
 }
 
-impl Control {
+impl Control<'_> {
     fn encoded_len(&self) -> usize {
         match self {
             Control::Request {
@@ -126,10 +129,11 @@ impl Control {
 }
 
 fn encode<'f>(
-    control: &Control,
+    control: &Control<'_>,
     fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
     content: &[u8],
     block: usize,
+    start: impl FnOnce(usize) -> Vec<u8>,
 ) -> Vec<u8> {
     let section = fields
         .clone()
@@ -137,7 +141,8 @@ fn encode<'f>(
         .sum::<usize>();
     let len = control.encoded_len() + prefixed_len(section) + prefixed_len(content.len()) + 1;
     let padded = len.next_multiple_of(block);
-    let mut out = Vec::with_capacity(padded);
+    let mut out = start(padded);
+    let end = out.len() + padded;
     control.encode(&mut out);
     put_varint(&mut out, section as u64);
     for (name, value) in fields {
@@ -146,7 +151,7 @@ fn encode<'f>(
     }
     put_prefixed(&mut out, content);
     put_varint(&mut out, 0);
-    out.resize(padded, 0);
+    out.resize(end, 0);
     out
 }
 
@@ -198,11 +203,11 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
     if path_only != doh_path.as_bytes() && path_only != b"/" {
         return Err("404");
     }
-    let carried = Content::of(&method, content_type, declared)?;
+    let carried = Content::of(method, content_type, declared)?;
     carried.check(content.len(), true)?;
     let query = match carried.media {
-        None => get_dns_param(&path).ok_or(STATUS_BAD_REQUEST)?,
-        Some(Media::Dns) => content,
+        None => get_dns_param(path).ok_or(STATUS_BAD_REQUEST)?,
+        Some(Media::Dns) => content.into_owned(),
         Some(_) => return Err(STATUS_UNSUPPORTED_MEDIA_TYPE),
     };
     if query.is_empty() {
@@ -211,7 +216,10 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
     Ok(query)
 }
 
-pub fn doh_response(answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
+pub fn doh_response(
+    answer: Result<(&[u8], u32), &'static str>,
+    start: impl FnOnce(usize) -> Vec<u8>,
+) -> Vec<u8> {
     match answer {
         Ok((wire, max_age)) if wire.len() <= MAX_DNS_MESSAGE => {
             let cache_control = DohCacheControl(max_age).value();
@@ -224,19 +232,21 @@ pub fn doh_response(answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
                 fields.into_iter(),
                 wire,
                 RESPONSE_PADDING_BLOCK,
+                start,
             )
         }
-        Ok(_) => status_response(STATUS_BAD_GATEWAY),
-        Err(status) => status_response(status),
+        Ok(_) => status_response(STATUS_BAD_GATEWAY, start),
+        Err(status) => status_response(status, start),
     }
 }
 
-fn status_response(status: &str) -> Vec<u8> {
+fn status_response(status: &str, start: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
     // RFC 9110: a 405 lists the accepted methods.
     let allow = (status == STATUS_METHOD_NOT_ALLOWED)
         .then_some((&b"allow"[..], ALLOWED_METHODS.as_bytes()));
     let control = Control::Response(status.parse().unwrap_or(500));
-    encode(&control, allow.into_iter(), &[], RESPONSE_PADDING_BLOCK)
+    let fields = allow.into_iter();
+    encode(&control, fields, &[], RESPONSE_PADDING_BLOCK, start)
 }
 
 struct Reader<'a> {
@@ -308,18 +318,18 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn content(&mut self, known_length: bool) -> Result<Vec<u8>, Malformed> {
+    fn content(&mut self, known_length: bool) -> Result<Cow<'a, [u8]>, Malformed> {
         if self.rest.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Cow::default());
         }
         if known_length {
-            return Ok(self.prefixed()?.to_vec());
+            return Ok(Cow::Borrowed(self.prefixed()?));
         }
         let mut content = Vec::new();
         loop {
             let chunk = self.prefixed()?;
             if chunk.is_empty() {
-                return Ok(content);
+                return Ok(Cow::Owned(content));
             }
             content.extend_from_slice(chunk);
         }

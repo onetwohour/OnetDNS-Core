@@ -40,7 +40,7 @@ pub use socks5::Socks5Proxy;
 pub use stats::UpstreamStatReport;
 pub use trust::{clear_revocation_hook, set_key_exchange_policy, set_revocation_hook};
 pub use udp::UPSTREAM_UDP_PAYLOAD;
-pub use upstream::{Endpoint, Transport, Upstream};
+pub use upstream::{Endpoint, HttpServer, HttpVersion, Transport, Upstream};
 
 use std::cell::RefCell;
 use std::io::ErrorKind;

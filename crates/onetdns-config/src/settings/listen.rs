@@ -15,29 +15,18 @@ impl Config {
                 self.doh_path
             ));
         }
-        if self.odoh_target && self.listen_doh.is_empty() {
-            return invalid(
-                "odoh_target needs a DoH listener in listen_doh; Oblivious DoH is served there"
-                    .into(),
-            );
-        }
-        if !self.odoh_proxy_targets.is_empty() && self.listen_doh.is_empty() {
-            return invalid(
-                "odoh_proxy_targets needs a DoH listener in listen_doh; the Oblivious DoH proxy runs there"
-                    .into(),
-            );
-        }
-        if self.ohttp_gateway && self.listen_doh.is_empty() {
-            return invalid(
-                "ohttp_gateway needs a DoH listener in listen_doh; the Oblivious HTTP gateway runs there"
-                    .into(),
-            );
-        }
-        if !self.ohttp_relays.is_empty() && self.listen_doh.is_empty() {
-            return invalid(
-                "ohttp_relays needs a DoH listener in listen_doh; the Oblivious HTTP relay runs there"
-                    .into(),
-            );
+        let served_over_http = [
+            ("odoh_target", self.odoh_target),
+            ("odoh_proxy_targets", !self.odoh_proxy_targets.is_empty()),
+            ("ohttp_gateway", self.ohttp_gateway),
+            ("ohttp_relays", !self.ohttp_relays.is_empty()),
+        ];
+        if self.listen_doh.is_empty() && self.listen_doh3.is_empty() {
+            if let Some((key, _)) = served_over_http.iter().find(|(_, set)| *set) {
+                return invalid(format!(
+                    "{key} needs an address in listen_doh or listen_doh3, where it is served"
+                ));
+            }
         }
         let doh_prefix = self.doh_path.trim_end_matches('/');
         for (index, relay) in self.ohttp_relays.iter().enumerate() {
@@ -52,7 +41,7 @@ impl Config {
                 );
             if !valid_doh_path(path) || taken {
                 return invalid(format!(
-                    "ohttp_relays[{index}].path needs a path starting with / that the DoH listener does not already serve: {path:?}"
+                    "ohttp_relays[{index}].path needs a path starting with / that the DoH listeners do not already serve: {path:?}"
                 ));
             }
             if self.ohttp_relays[..index]

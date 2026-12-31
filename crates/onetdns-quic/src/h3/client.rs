@@ -1,27 +1,88 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use onetdns_core::memory::{queue_room, Budget, Buffer, Holder, Share};
 use onetdns_http2::server::{StackStr, MAX_DNS_MESSAGE};
-use onetdns_http2::Fields;
+use onetdns_http2::{After, Awaited, Fields, HttpResponse, Payload, ResponseHead};
 
 use super::control::Control;
-use super::message::{encode_message, extract_dns_response, Extracted, H3Response};
+use super::message::{decoded, encode_message, Broken, Message, Read};
 use super::{close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED};
 use crate::conn::{Connection, QuicError, Role};
+use crate::qpack;
+
+struct Asked {
+    payload: Payload,
+    message: Message,
+    awaited: Option<Awaited>,
+    held: Option<Buffer>,
+}
+
+enum Ends {
+    /// After one malformed response the next on that connection cannot be trusted.
+    Connection(H3Error),
+    Status(u16),
+}
+
+impl From<Broken> for Ends {
+    fn from(broken: Broken) -> Self {
+        Ends::Connection(match broken {
+            Broken::Connection(error) => error,
+            Broken::Message => H3Error::Message,
+        })
+    }
+}
+
+impl Asked {
+    fn read(&mut self, buf: &mut Buffer) -> Result<(), Ends> {
+        let Self {
+            payload,
+            message,
+            awaited,
+            ..
+        } = self;
+        let len = message.read(buf, Role::Client, |part| match part {
+            Read::Head(section) => {
+                let mut head = ResponseHead::new(*payload);
+                let valid = Fields::lend(|list| {
+                    qpack::decode_each(section, list, |name, value| head.field(name, value))
+                });
+                let after = decoded(valid)?.then(|| head.after()).flatten();
+                match after.ok_or(Broken::Message)? {
+                    After::Head => Ok(false),
+                    After::Nothing(status) => Err(Ends::Status(status)),
+                    After::Body(body) => {
+                        *awaited = Some(body);
+                        Ok(true)
+                    }
+                }
+            }
+            Read::Content(len) => {
+                let within = awaited.is_some_and(|awaited| len <= awaited.limit());
+                within.then_some(true).ok_or(Broken::Message.into())
+            }
+        })?;
+        buf.truncate(len);
+        Ok(())
+    }
+
+    fn end(&self, body: Vec<u8>) -> Result<HttpResponse, Ends> {
+        self.message.end(body.len())?;
+        let response = self.awaited.and_then(|awaited| awaited.complete(body));
+        Ok(response.ok_or(Broken::Message)?)
+    }
+}
 
 pub struct H3Client {
     conn: Connection,
 
     next_bidi: u64,
-    resp: HashMap<u64, Buffer>,
 
-    ready: VecDeque<(u64, H3Response, Option<Share>)>,
+    ready: VecDeque<(u64, HttpResponse, Option<Share>)>,
     control: Control,
-    fields: Fields,
 
     /// What the server's GOAWAY leaves out can be asked again on another connection.
-    in_flight: HashSet<u64>,
+    in_flight: HashMap<u64, Asked>,
     budget: Arc<Budget>,
 }
 
@@ -31,11 +92,9 @@ impl H3Client {
         H3Client {
             conn,
             next_bidi: 0,
-            resp: HashMap::new(),
             ready: VecDeque::new(),
             control: Control::new(Role::Client),
-            fields: Fields::default(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             budget: Holder::UpstreamResponses.budget().clone(),
         }
     }
@@ -53,35 +112,33 @@ impl H3Client {
         self.control.send_setup(&mut self.conn)
     }
 
-    /// RFC 8484: transaction ID 0. RFC 9114: no new requests after GOAWAY.
+    /// RFC 9114: no new requests after GOAWAY.
     pub fn send_request(
         &mut self,
         authority: &str,
         path: &str,
-        query: &[u8],
+        body: &[u8],
+        payload: Payload,
     ) -> Result<u64, QuicError> {
         if self.is_going_away() {
             return Err(QuicError::GoingAway);
         }
         self.maybe_send_setup()?;
         let id = self.next_bidi << 2;
-        let len_s = StackStr::<20>::new(query.len());
-        let headers: [(&[u8], &[u8]); 6] = [
-            (b":method", b"POST"),
-            (b":scheme", b"https"),
-            (b":authority", authority.as_bytes()),
-            (b":path", path.as_bytes()),
-            (b"content-type", b"application/dns-message"),
-            (b"content-length", len_s.as_str().as_bytes()),
-        ];
-        let mut message = encode_message(&headers, query);
-        let id_at = message.len() - query.len();
-        if let Some(header_id) = message.get_mut(id_at..id_at + 2) {
-            header_id.fill(0);
-        }
-        self.conn.send_stream_owned(id, message, true)?;
+        let length = StackStr::<20>::new(body.len());
+        let fields = payload.request_fields(authority, path, Some(length.as_str()));
+        let mut request = encode_message(fields, body);
+        let body_at = request.len() - body.len();
+        payload.clear_id(&mut request[body_at..]);
+        self.conn.send_stream_owned(id, request, true)?;
         self.next_bidi += 1;
-        self.in_flight.insert(id);
+        let asked = Asked {
+            payload,
+            message: Message::default(),
+            awaited: None,
+            held: None,
+        };
+        self.in_flight.insert(id, asked);
         self.keep_room_for_responses();
         Ok(id)
     }
@@ -89,29 +146,6 @@ impl H3Client {
     fn keep_room_for_responses(&mut self) {
         let responses = self.in_flight.len() as u64 * MAX_DNS_MESSAGE as u64;
         self.conn.allow_peer_data(responses);
-    }
-
-    /// After one malformed response the next on that connection cannot be trusted.
-    fn try_extract(&mut self, id: u64, response: Buffer) -> Result<(), QuicError> {
-        let (message, share) = response.into_parts();
-        match extract_dns_response(&mut self.fields, message) {
-            Extracted::Done(response) => {
-                self.in_flight.remove(&id);
-                let share = matches!(response, H3Response::Dns { .. }).then_some(share);
-                self.ready.push_back((id, response, share));
-                Ok(())
-            }
-            Extracted::Fatal(error) => Err(error.into()),
-            Extracted::Bad | Extracted::Refused(_) | Extracted::Unpaid => {
-                Err(H3Error::Message.into())
-            }
-        }
-    }
-
-    fn refuse_response(&mut self, id: u64) {
-        self.in_flight.remove(&id);
-        self.ready.push_back((id, H3Response::NoRoom, None));
-        self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
     }
 
     pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
@@ -141,7 +175,7 @@ impl H3Client {
             }
         }
         if self.control.peer.goaway.is_some() {
-            let left_out: Vec<u64> = (self.in_flight.iter().copied())
+            let left_out: Vec<u64> = (self.in_flight.keys().copied())
                 .filter(|&id| self.left_out(id))
                 .collect();
             for id in left_out {
@@ -153,24 +187,35 @@ impl H3Client {
     }
 
     fn on_response(&mut self, id: u64, data: Vec<u8>, fin: bool) -> Result<(), QuicError> {
-        // What the server sent before it saw STOP_SENDING still arrives.
-        if self.left_out(id) || !self.in_flight.contains(&id) {
+        let Some(asked) = self.in_flight.get_mut(&id) else {
             return Ok(());
-        }
-        let held = match self.resp.remove(&id) {
+        };
+        let held = match asked.held.take() {
             None => Buffer::adopt(Share::new(self.budget.clone()), data).ok(),
-            Some(mut response) => response.extend(&data, usize::MAX).then_some(response),
+            Some(mut held) => held.extend(&data, usize::MAX).then_some(held),
         };
-        let Some(response) = held else {
-            self.refuse_response(id);
+        let Some(mut buf) = held else {
+            self.end(id, HttpResponse::NoRoom, None);
             return Ok(());
         };
-        if fin {
-            self.try_extract(id, response)
-        } else {
-            self.resp.insert(id, response);
-            Ok(())
+        let read = asked.read(&mut buf);
+        if read.is_ok() && !fin {
+            asked.held = Some(buf);
+            return Ok(());
         }
+        let (body, share) = buf.into_parts();
+        match read.and_then(|()| asked.end(body)) {
+            Ok(response) => self.end(id, response, Some(share)),
+            Err(Ends::Status(status)) => self.end(id, HttpResponse::Status(status), None),
+            Err(Ends::Connection(error)) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, id: u64, response: HttpResponse, share: Option<Share>) {
+        self.in_flight.remove(&id);
+        self.ready.push_back((id, response, share));
+        self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
     }
 
     fn left_out(&self, id: u64) -> bool {
@@ -178,18 +223,17 @@ impl H3Client {
     }
 
     fn end_unanswered(&mut self, id: u64, unprocessed: bool) {
-        self.resp.remove(&id);
-        if self.in_flight.remove(&id) {
+        if self.in_flight.remove(&id).is_some() {
             let result = if unprocessed {
-                H3Response::Unprocessed
+                HttpResponse::Refused
             } else {
-                H3Response::Reset
+                HttpResponse::Reset
             };
             self.ready.push_back((id, result, None));
         }
     }
 
-    pub fn next_response(&mut self) -> Option<(u64, H3Response)> {
+    pub fn next_response(&mut self) -> Option<(u64, HttpResponse)> {
         let (id, response, _) = self.ready.pop_front()?;
         if let Some(room) = queue_room(self.ready.len(), self.ready.capacity()) {
             self.ready.shrink_to(room);
@@ -198,8 +242,7 @@ impl H3Client {
     }
 
     pub fn cancel(&mut self, id: u64) {
-        if self.in_flight.remove(&id) {
-            self.resp.remove(&id);
+        if self.in_flight.remove(&id).is_some() {
             self.conn.abandon(id, H3_REQUEST_CANCELLED);
         }
     }

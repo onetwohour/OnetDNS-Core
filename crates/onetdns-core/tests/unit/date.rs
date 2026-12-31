@@ -14,6 +14,12 @@ fn known_times_convert_both_ways() {
             [2106, 2, 7, 6, 28, 15],
         ),
         (b"19691231235959", -1, [1969, 12, 31, 23, 59, 59]),
+        (b"00000101000000", -62_167_219_200, [0, 1, 1, 0, 0, 0]),
+        (
+            b"99991231235959",
+            253_402_300_799,
+            [9999, 12, 31, 23, 59, 59],
+        ),
     ] {
         assert_eq!(unix_from_digits(digits), Some(unix));
         assert_eq!(utc_from_unix(unix), utc);
@@ -42,7 +48,8 @@ fn every_day_of_four_centuries_follows_the_one_before() {
 
 #[test]
 fn a_time_no_clock_shows_is_refused() {
-    assert!(unix_from_digits(b"20161231235960").is_some(), "윤초");
+    let leap = unix_from_digits(b"20161231235960");
+    assert_eq!(leap, unix_from_digits(b"20170101000000"), "윤초");
     for digits in [
         b"20260001000000",
         b"20261301000000",
@@ -54,6 +61,7 @@ fn a_time_no_clock_shows_is_refused() {
         b"20260101240000",
         b"20260101006000",
         b"20260101000061",
+        b"99991231235960",
         b"2026010100000 ",
         b"+2026010100000",
     ] {

@@ -309,7 +309,7 @@ impl Connection {
     pub(super) fn due(&self, idle: Option<Duration>) -> Option<Instant> {
         let at = match &self.link {
             Link::Tcp(tcp) => tcp.due(&self.common, idle),
-            Link::Udp(udp) => udp.due(&self.common),
+            Link::Udp(udp) => udp.session.due(),
         };
         at.into_iter().chain(self.drained_by()).min()
     }

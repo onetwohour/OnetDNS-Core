@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Instant;
 
+use onetdns_http2::{HttpResponse, Payload};
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::{
-    doq, h3, Connection, DoqClient, DoqResponse, H3Client, H3Error, H3Response, QuicError,
-    MAX_RECV_UDP_PAYLOAD,
+    doq, h3, Connection, DoqClient, DoqResponse, H3Client, H3Error, QuicError, MAX_RECV_UDP_PAYLOAD,
 };
 use onetdns_tls::{ClientConfig, InsecureVerifier, KeyExchangePolicy};
 
@@ -72,13 +72,13 @@ impl Protocol for H3Client {
     }
 
     fn ask(&mut self, server: SocketAddr, query: &[u8]) -> Result<u64, QuicError> {
-        self.send_request(&server.to_string(), PATH, query)
+        self.send_request(&server.to_string(), PATH, query, Payload::Dns)
     }
 
     fn answer(&mut self) -> Option<(u64, Option<Vec<u8>>)> {
         self.next_response()
             .map(|(stream, response)| match response {
-                H3Response::Dns { body, .. } => (stream, Some(body)),
+                HttpResponse::Body { body, .. } => (stream, Some(body)),
                 _ => (stream, None),
             })
     }

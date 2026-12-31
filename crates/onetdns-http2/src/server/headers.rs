@@ -92,15 +92,15 @@ pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static
     })
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Content {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Content {
     pub media: Option<Media>,
     length: usize,
     declared: bool,
 }
 
 impl Content {
-    pub fn of(
+    pub(crate) fn of(
         method: &[u8],
         media: Option<Media>,
         declared: Option<usize>,
@@ -125,11 +125,11 @@ impl Content {
         })
     }
 
-    pub fn declared(self) -> Option<usize> {
+    pub(super) fn declared(self) -> Option<usize> {
         self.declared.then_some(self.length)
     }
 
-    pub fn limit(self) -> usize {
+    pub(super) fn limit(self) -> usize {
         self.length
     }
 
@@ -145,14 +145,10 @@ impl Content {
     }
 }
 
-pub fn valid_doh_request_headers(
-    headers: &Fields,
-    body_len: usize,
-) -> Result<(&[u8], Option<Media>), &'static str> {
+pub fn doh_request(headers: &Fields) -> Result<(&[u8], Content), &'static str> {
     let head = request_head(headers)?;
     let content = Content::of(head.method, head.media, head.content_length)?;
-    content.check(body_len, true)?;
-    Ok((head.path, content.media))
+    Ok((head.path, content))
 }
 
 #[cfg(test)]

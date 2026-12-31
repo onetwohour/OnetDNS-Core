@@ -17,7 +17,7 @@ use crate::quic::{self, QuicConn};
 use crate::reply::Reply;
 use crate::stats::{UpstreamStat, Waited};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
-use crate::upstream::{Endpoint, Transport, Upstream};
+use crate::upstream::{Endpoint, HttpServer, HttpVersion, Transport, Upstream};
 use crate::{note_upstream_connect_failure, ForwardError, Lost};
 use stream::StreamConn;
 
@@ -34,31 +34,27 @@ struct LinkServer<'a> {
 
 impl<'a> From<&'a Upstream> for LinkServer<'a> {
     fn from(upstream: &'a Upstream) -> Self {
+        let http = |server: &'a HttpServer, sealed| {
+            let protocol = match server.version {
+                HttpVersion::Two => Protocol::Http2(sealed),
+                HttpVersion::Three => Protocol::Quic(quic::Protocol::Http3(sealed)),
+            };
+            (server.name.as_str(), server.path.as_str(), protocol)
+        };
         let (name, path, protocol) = match &upstream.transport {
             Transport::Udp | Transport::Tcp => ("", "", Protocol::Tcp),
             Transport::Dot { server_name } => (server_name.as_str(), "", Protocol::Dot),
-            Transport::Doh { server_name, path } => {
-                (server_name.as_str(), path.as_str(), Protocol::Doh)
-            }
+            Transport::Doh(server) => http(server, None),
             Transport::Doq { server_name } => (
                 server_name.as_str(),
                 "",
                 Protocol::Quic(quic::Protocol::Doq),
             ),
-            Transport::Doh3 { server_name, path } => (
-                server_name.as_str(),
-                path.as_str(),
-                Protocol::Quic(quic::Protocol::Doh3),
-            ),
             Transport::Dnscrypt { provider_name, .. } => {
                 (provider_name.as_str(), "", Protocol::Dnscrypt)
             }
-            Transport::Odoh {
-                server_name, path, ..
-            } => (server_name.as_str(), path.as_str(), Protocol::Odoh),
-            Transport::Ohttp {
-                server_name, path, ..
-            } => (server_name.as_str(), path.as_str(), Protocol::Ohttp),
+            Transport::Odoh { proxy, .. } => http(proxy, Some(ObliviousMedia::Odoh)),
+            Transport::Ohttp { relay, .. } => http(relay, Some(ObliviousMedia::Ohttp)),
         };
         LinkServer {
             endpoint: &upstream.endpoint,
@@ -73,11 +69,9 @@ impl<'a> From<&'a Upstream> for LinkServer<'a> {
 enum Protocol {
     Tcp,
     Dot,
-    Doh,
+    Http2(Option<ObliviousMedia>),
     Quic(quic::Protocol),
     Dnscrypt,
-    Odoh,
-    Ohttp,
 }
 
 impl Protocol {
@@ -85,11 +79,9 @@ impl Protocol {
         match self {
             Protocol::Tcp => "tcp",
             Protocol::Dot => "dot",
-            Protocol::Doh => "doh",
+            Protocol::Http2(sealed) => HttpVersion::Two.label(sealed),
             Protocol::Quic(quic) => quic.label(),
             Protocol::Dnscrypt => "dnscrypt",
-            Protocol::Odoh => "odoh",
-            Protocol::Ohttp => "ohttp",
         }
     }
 
@@ -97,25 +89,20 @@ impl Protocol {
         match self {
             Protocol::Tcp => "TCP",
             Protocol::Dot => "DoT",
-            Protocol::Doh => "DoH",
+            Protocol::Http2(sealed) => HttpVersion::Two.name(sealed),
             Protocol::Quic(quic) => quic.name(),
             Protocol::Dnscrypt => "DNSCrypt",
-            Protocol::Odoh => "ODoH",
-            Protocol::Ohttp => "OHTTP",
         }
     }
 
     /// DoH and QUIC tell queries apart by stream and send them with ID 0.
     fn answer_id(self) -> Option<u16> {
-        matches!(self, Protocol::Doh | Protocol::Quic(_)).then_some(0)
-    }
-
-    fn media(self) -> Option<ObliviousMedia> {
-        match self {
-            Protocol::Odoh => Some(ObliviousMedia::Odoh),
-            Protocol::Ohttp => Some(ObliviousMedia::Ohttp),
-            _ => None,
-        }
+        use quic::Protocol::{Doq, Http3};
+        matches!(
+            self,
+            Protocol::Http2(None) | Protocol::Quic(Doq | Http3(None))
+        )
+        .then_some(0)
     }
 }
 
@@ -264,7 +251,7 @@ impl Link {
                 };
                 Conn::Quic(QuicConn::open(key, trust, now)?)
             }
-            (Endpoint::Direct(_), _) | (_, Protocol::Dot | Protocol::Doh) => {
+            (Endpoint::Direct(_), _) | (_, Protocol::Dot | Protocol::Http2(None)) => {
                 Conn::Stream(StreamConn::open(server, scope, trust)?)
             }
             // Sending these directly would go around the proxy the operator chose.

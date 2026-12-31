@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::time::Instant;
 
 use super::queries::Turn;
 use super::{Common, Context, Engine};
@@ -64,11 +63,8 @@ impl Udp {
     }
 
     pub(super) fn settle(&mut self, common: &mut Common, cx: &mut Context<'_>) -> bool {
-        // Until its turn there is only the hello to acknowledge, which its answer does.
-        if common.next != Next::Handshake {
-            self.session.allow(common.room_for(self.session.held()));
-            self.transmit(cx);
-        }
+        self.session.allow(common.room_for(self.session.held()));
+        self.transmit(cx);
         if !common.pay(self.session.held(), cx) {
             self.close(common, cx);
             common.pay(self.session.held(), cx);
@@ -86,10 +82,5 @@ impl Udp {
         };
         self.session.close(why, cx.now.instant);
         self.transmit(cx);
-    }
-
-    pub(super) fn due(&self, common: &Common) -> Option<Instant> {
-        let waits = common.next == Next::Handshake;
-        self.session.due().filter(|_| !waits)
     }
 }

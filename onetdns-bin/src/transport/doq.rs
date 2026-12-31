@@ -3,42 +3,118 @@ use std::net::SocketAddr;
 use onetdns_proto::walk::{record_at, skip_questions};
 use onetdns_proto::{RecordType, EDNS_TCP_KEEPALIVE};
 use onetdns_quic::{doq, Connection};
-use onetdns_runtime::stream::{refusal, Ending};
-use onetdns_runtime::Transport;
+use onetdns_runtime::stream::{refusal, Asked, Ending, Next};
+use onetdns_runtime::{RequestCtx, Transport};
 
-use super::quic::{record, Protocol, Query};
+use super::quic::{low_bits, record, Largest, Protocol, ServerConn, Turn};
 
 pub(super) struct Doq;
 
-impl Protocol for Doq {
-    type Conn = Connection;
+pub(super) struct DoqConn {
+    quic: Connection,
+    waiting: Option<(u64, Vec<u8>)>,
+}
 
-    const TRANSPORT: Transport = Transport::DoQ;
-    const UNANSWERED: u64 = doq::UNSPECIFIED_ERROR;
+impl ServerConn for DoqConn {
+    const STREAM_BYTES: usize = Connection::PEER_STREAM_BYTES;
+    const REQUEST_BYTES: usize = doq::MAX_STREAM_BYTES;
+    const UNI_STREAMS: u64 = doq::PEER_UNI_STREAMS;
 
-    /// RFC 9250 makes a query that breaks its rules fatal to the connection.
-    fn next_query(
-        &self,
-        conn: &mut Connection,
-        client: SocketAddr,
-        _ceiling: usize,
-    ) -> Option<Query> {
-        while conn.next_reset().is_some() {}
-        let (stream, wire) = conn.next_stream_request()?;
-        if let Some((stage, reason)) = refusal(&wire).or_else(|| violation(&wire)) {
-            record::<Self>(stage, client, reason);
-            conn.close(doq::PROTOCOL_ERROR, reason);
-            return None;
+    fn from_quic(quic: Connection) -> Self {
+        Self {
+            quic,
+            waiting: None,
         }
-        Some(Query {
-            stream,
-            wire,
-            token: None,
-        })
     }
 
-    fn frame(wire: &[u8]) -> Vec<u8> {
-        doq::message(wire).unwrap_or_default()
+    fn quic(&self) -> &Connection {
+        &self.quic
+    }
+
+    fn quic_mut(&mut self) -> &mut Connection {
+        &mut self.quic
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    fn retained_payload_bytes(&self) -> usize {
+        let waiting = self.waiting.as_ref();
+        self.quic.retained_payload_bytes() + waiting.map_or(0, |(_, query)| query.capacity())
+    }
+}
+
+impl DoqConn {
+    /// RFC 9250 makes a query that breaks its rules fatal to the connection.
+    fn next_query(&mut self, client: SocketAddr) -> Option<(u64, Vec<u8>)> {
+        if let Some(waiting) = self.waiting.take() {
+            return Some(waiting);
+        }
+        while self.quic.next_reset().is_some() {}
+        let (stream, query) = self.quic.next_stream_request()?;
+        if let Some((stage, reason)) = refusal(&query).or_else(|| violation(&query)) {
+            record::<Doq>(stage, client, reason);
+            self.quic.close(doq::PROTOCOL_ERROR, reason);
+            return None;
+        }
+        Some((stream, query))
+    }
+
+    fn reply(&mut self, stream: u64, wire: &[u8], largest: &mut Largest) {
+        if wire.is_empty() {
+            let _ = self.quic.reset_stream(stream, doq::UNSPECIFIED_ERROR);
+            return;
+        }
+        let message = doq::message(wire).unwrap_or_default();
+        largest.answered(message.capacity());
+        let _ = self.quic.send_stream_owned(stream, message, true);
+    }
+}
+
+impl Protocol for Doq {
+    type Conn = DoqConn;
+
+    const TRANSPORT: Transport = Transport::DoQ;
+
+    fn ask(&self, conn: &mut DoqConn, turn: Turn<'_, '_>) -> Next {
+        let Turn {
+            queries,
+            client,
+            largest,
+            ..
+        } = turn;
+        while let Some((stream, query)) = conn.next_query(client) {
+            largest.asked(query.capacity());
+            let ctx = RequestCtx {
+                src: client,
+                transport: Self::TRANSPORT,
+                raw: Some(&query),
+                auth_identity: conn.quic.client_auth_identity(),
+            };
+            let wire = match queries.ask(low_bits(stream), &query, &ctx) {
+                Asked::Answer(wire) => wire,
+                Asked::Silent => &[],
+                Asked::Later => continue,
+                Asked::Full => {
+                    conn.waiting = Some((stream, query));
+                    return Next::Room;
+                }
+            };
+            conn.reply(stream, wire, largest);
+        }
+        Next::Input
+    }
+
+    fn answer(
+        &self,
+        conn: &mut DoqConn,
+        stream: u32,
+        wire: &[u8],
+        _: SocketAddr,
+        largest: &mut Largest,
+    ) {
+        conn.reply(conn.quic.recent_stream(stream), wire, largest);
     }
 
     fn close(why: Ending) -> (u64, &'static str) {

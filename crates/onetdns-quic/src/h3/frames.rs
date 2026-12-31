@@ -38,40 +38,6 @@ pub(super) fn frame_header(buf: &[u8]) -> Option<(u64, u64, usize)> {
     Some((frame_type, len, type_len + len_len))
 }
 
-/// Stops before a frame that is cut short.
-#[derive(Clone)]
-pub struct Frames<'a> {
-    unread: &'a [u8],
-}
-
-impl<'a> Frames<'a> {
-    pub(super) fn new(buf: &'a [u8]) -> Self {
-        Self { unread: buf }
-    }
-
-    pub(super) fn unread(&self) -> usize {
-        self.unread.len()
-    }
-}
-
-impl<'a> Iterator for Frames<'a> {
-    type Item = (u64, &'a [u8]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (frame_type, len, start) = frame_header(self.unread)?;
-        let end = start.checked_add(usize::try_from(len).ok()?)?;
-        let payload = self.unread.get(start..end)?;
-        self.unread = &self.unread[end..];
-        Some((frame_type, payload))
-    }
-}
-
-pub fn parse_frames(buf: &[u8]) -> Option<Frames<'_>> {
-    let mut frames = Frames::new(buf);
-    frames.by_ref().for_each(drop);
-    (frames.unread() == 0).then_some(Frames::new(buf))
-}
-
 #[cfg(test)]
 #[path = "../../tests/unit/h3/frames.rs"]
 mod tests;

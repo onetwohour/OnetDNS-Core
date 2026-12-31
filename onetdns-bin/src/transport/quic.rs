@@ -4,21 +4,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::CONNECTION_BYTES;
-use onetdns_core::token::TokenIdentity;
 use onetdns_core::SnapshotCell;
-use onetdns_http2::server::MAX_DNS_MESSAGE;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::{ResetKey, TOKEN_LEN};
 use onetdns_quic::retry::{parse_initial_header, RetryKey};
-use onetdns_quic::{doq, h3, packet, Cid, ClosePeriod, Connection, H3Connection, QuicError};
+use onetdns_quic::{packet, Cid, ClosePeriod, Connection, QuicError};
 use onetdns_runtime::stream::{
-    Asked, DatagramService, DatagramSession, Ending, Greeting, Next, Queries, Route,
+    DatagramService, DatagramSession, Ending, Greeting, Next, Queries, Route,
 };
-use onetdns_runtime::{observe, RequestCtx, Transport};
+use onetdns_runtime::{observe, Transport};
 use onetdns_tls::ServerConfig;
 
-use super::doh::auth_identity;
 use crate::native::NativeServer;
 
 /// By RFC 9000, most middleboxes forget a UDP flow idle for longer.
@@ -37,68 +34,16 @@ pub(super) trait ServerConn: 'static {
     fn quic(&self) -> &Connection;
     fn quic_mut(&mut self) -> &mut Connection;
 
+    fn is_waiting(&self) -> bool;
+
     fn retained_payload_bytes(&self) -> usize;
-    fn untaken_stream_bytes(&self) -> u64;
-    fn allow_peer_data(&mut self, window: u64);
-}
-
-impl ServerConn for Connection {
-    const STREAM_BYTES: usize = Connection::PEER_STREAM_BYTES;
-    const REQUEST_BYTES: usize = doq::MAX_STREAM_BYTES;
-    const UNI_STREAMS: u64 = doq::PEER_UNI_STREAMS;
-
-    fn from_quic(quic: Connection) -> Self {
-        quic
-    }
-
-    fn quic(&self) -> &Connection {
-        self
-    }
-
-    fn quic_mut(&mut self) -> &mut Connection {
-        self
-    }
-
-    fn retained_payload_bytes(&self) -> usize {
-        Connection::retained_payload_bytes(self)
-    }
 
     fn untaken_stream_bytes(&self) -> u64 {
-        Connection::untaken_stream_bytes(self)
+        self.quic().untaken_stream_bytes()
     }
 
     fn allow_peer_data(&mut self, window: u64) {
-        Connection::allow_peer_data(self, window);
-    }
-}
-
-impl ServerConn for H3Connection {
-    const STREAM_BYTES: usize = H3Connection::PEER_STREAM_BYTES;
-    const REQUEST_BYTES: usize = MAX_DNS_MESSAGE;
-    const UNI_STREAMS: u64 = h3::PEER_UNI_STREAMS;
-
-    fn from_quic(quic: Connection) -> Self {
-        H3Connection::new(quic)
-    }
-
-    fn quic(&self) -> &Connection {
-        self.conn()
-    }
-
-    fn quic_mut(&mut self) -> &mut Connection {
-        self.conn_mut()
-    }
-
-    fn retained_payload_bytes(&self) -> usize {
-        H3Connection::retained_payload_bytes(self)
-    }
-
-    fn untaken_stream_bytes(&self) -> u64 {
-        H3Connection::untaken_stream_bytes(self)
-    }
-
-    fn allow_peer_data(&mut self, window: u64) {
-        H3Connection::allow_peer_data(self, window);
+        self.quic_mut().allow_peer_data(window);
     }
 }
 
@@ -107,17 +52,16 @@ pub(super) trait Protocol: Send + Sync + 'static {
 
     const TRANSPORT: Transport;
 
-    const UNANSWERED: u64;
+    fn ask(&self, conn: &mut Self::Conn, turn: Turn<'_, '_>) -> Next;
 
-    /// `ceiling` is for DoH3, whose header compression lets a request outgrow its bytes.
-    fn next_query(
+    fn answer(
         &self,
         conn: &mut Self::Conn,
+        stream: u32,
+        wire: &[u8],
         client: SocketAddr,
-        ceiling: usize,
-    ) -> Option<Query>;
-
-    fn frame(wire: &[u8]) -> Vec<u8>;
+        largest: &mut Largest,
+    );
 
     fn close(why: Ending) -> (u64, &'static str);
 
@@ -127,10 +71,17 @@ pub(super) trait Protocol: Send + Sync + 'static {
     }
 }
 
-pub(super) struct Query {
-    pub stream: u64,
-    pub wire: Vec<u8>,
-    pub token: Option<TokenIdentity>,
+pub(super) struct Turn<'a, 'q> {
+    pub queries: &'a mut Queries<'q>,
+    pub client: SocketAddr,
+    /// For DoH3, whose header compression lets a request outgrow its bytes.
+    pub ceiling: usize,
+    pub largest: &'a mut Largest,
+}
+
+/// The low bits tell a stream apart from the others that may still be open.
+pub(super) fn low_bits(stream: u64) -> u32 {
+    (stream >> 2) as u32
 }
 
 pub(super) fn record<P: Protocol>(stage: &'static str, client: SocketAddr, detail: impl Display) {
@@ -290,14 +241,13 @@ impl<P: Protocol> DatagramService for QuicService<P> {
             epoch: self.epoch,
             ceiling,
             largest,
-            waiting: None,
         })
     }
 }
 
 /// 0 until it has had one, which then counts as the largest there can be.
 #[derive(Clone, Copy, Default)]
-struct Largest {
+pub(super) struct Largest {
     query: usize,
     answer: usize,
 }
@@ -311,6 +261,14 @@ fn or_most(largest: usize) -> usize {
 }
 
 impl Largest {
+    pub(super) fn asked(&mut self, bytes: usize) {
+        self.query = self.query.max(bytes);
+    }
+
+    pub(super) fn answered(&mut self, bytes: usize) {
+        self.answer = self.answer.max(bytes);
+    }
+
     fn streams<C: ServerConn>(self, room: usize) -> u64 {
         let answer = or_most(self.answer);
         let messages = or_most(self.query) + answer + Connection::sent_packets_bytes(answer);
@@ -322,17 +280,6 @@ impl Largest {
         streams
             .saturating_mul(or_most(self.query) as u64)
             .max(unfinished.saturating_add(C::REQUEST_BYTES as u64))
-    }
-
-    fn reply<P: Protocol>(&mut self, conn: &mut P::Conn, stream: u64, wire: &[u8]) {
-        let quic = conn.quic_mut();
-        if wire.is_empty() {
-            let _ = quic.reset_stream(stream, P::UNANSWERED);
-            return;
-        }
-        let framed = P::frame(wire);
-        self.answer = self.answer.max(framed.capacity());
-        let _ = quic.send_stream_owned(stream, framed, true);
     }
 }
 
@@ -350,7 +297,6 @@ struct QuicSession<P: Protocol> {
     epoch: Instant,
     ceiling: usize,
     largest: Largest,
-    waiting: Option<Query>,
 }
 
 impl<P: Protocol> QuicSession<P> {
@@ -361,11 +307,8 @@ impl<P: Protocol> QuicSession<P> {
     }
 
     fn kept(&self) -> usize {
-        let waiting = self.waiting.as_ref();
         match &self.state {
-            State::Open(conn) => {
-                conn.retained_payload_bytes() + waiting.map_or(0, |query| query.wire.capacity())
-            }
+            State::Open(conn) => conn.retained_payload_bytes(),
             State::Closing(period, _) => period.retained_bytes(),
             State::Over => 0,
         }
@@ -388,29 +331,13 @@ impl<P: Protocol> QuicSession<P> {
             let answered = conn.quic_mut().answer_hello();
             report::<P>(conn.quic_mut(), self.client, answered);
         }
-        let next = |conn: &mut _| self.protocol.next_query(conn, self.client, self.ceiling);
-        while let Some(query) = self.waiting.take().or_else(|| next(conn)) {
-            self.largest.query = self.largest.query.max(query.wire.capacity());
-            let certificate = conn.quic().client_auth_identity();
-            let ctx = RequestCtx {
-                src: self.client,
-                transport: P::TRANSPORT,
-                raw: Some(&query.wire),
-                auth_identity: auth_identity(certificate, query.token.as_ref()),
-            };
-            // The low bits tell the stream apart from the others that may still be open.
-            let wire = match queries.ask((query.stream >> 2) as u32, &query.wire, &ctx) {
-                Asked::Answer(wire) => wire,
-                Asked::Silent => &[],
-                Asked::Later => continue,
-                Asked::Full => {
-                    self.waiting = Some(query);
-                    return Next::Room;
-                }
-            };
-            self.largest.reply::<P>(conn, query.stream, wire);
-        }
-        Next::Input
+        let turn = Turn {
+            queries,
+            client: self.client,
+            ceiling: self.ceiling,
+            largest: &mut self.largest,
+        };
+        self.protocol.ask(conn, turn)
     }
 
     /// The client's word on the round trip cannot keep it longer than an idle one.
@@ -428,7 +355,6 @@ impl<P: Protocol> QuicSession<P> {
             }
             None => State::Over,
         };
-        self.waiting = None;
     }
 }
 
@@ -469,8 +395,9 @@ impl<P: Protocol> DatagramSession for QuicSession<P> {
 
     fn answer(&mut self, stream: u32, wire: &[u8]) {
         if let State::Open(conn) = &mut self.state {
-            let stream = conn.quic().recent_stream(stream);
-            self.largest.reply::<P>(conn, stream, wire);
+            let largest = &mut self.largest;
+            self.protocol
+                .answer(conn, stream, wire, self.client, largest);
         }
     }
 
@@ -529,7 +456,7 @@ impl<P: Protocol> DatagramSession for QuicSession<P> {
 
     fn is_delivered(&self) -> bool {
         match &self.state {
-            State::Open(conn) => self.waiting.is_none() && conn.quic().is_delivered(),
+            State::Open(conn) => !conn.is_waiting() && conn.quic().is_delivered(),
             State::Closing(..) | State::Over => true,
         }
     }

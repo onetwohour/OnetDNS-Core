@@ -9,7 +9,8 @@ use crate::settings::{
     BlockResponseKind, ClientConfig, CookieMode, DynamicRecord, EcsMode, KeyExchange, LocalZone,
     NotifyTarget, OhttpRelay, PolicyRule, Rewrite, ScheduleWindow, SecondaryZone, SplitTarget,
     StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule, UpstreamStrategy, UserConfig,
-    ViewConfig, WasmPluginConfig, ZoneConfig, DEFAULT_UPSTREAM_URLS, WASM_FAIL_MODE_VALUES,
+    ViewConfig, WasmPluginConfig, ZoneConfig, DEFAULT_UPSTREAM_URLS, UPSTREAM_FORMS,
+    WASM_FAIL_MODE_VALUES,
 };
 use crate::toml::Value;
 use crate::Mode;
@@ -350,10 +351,7 @@ fn upstream_specs(value: &Value, plain_ip: bool) -> Result<Vec<String>, Problem>
     for (index, spec) in specs.iter().enumerate() {
         if !valid_upstream_spec(spec, plain_ip) {
             let ip = if plain_ip { "an IP or " } else { "" };
-            return Err(Problem::new(format_args!(
-                "expected {ip}udp|tcp|tls|https|quic|h3|odoh|ohttp://host[:port] or an sdns:// DNSCrypt stamp"
-            ))
-            .at(index));
+            return Err(Problem::new(format_args!("expected {ip}{UPSTREAM_FORMS}")).at(index));
         }
     }
     Ok(specs)

@@ -17,6 +17,7 @@ fs-test-faults = []
 fuzz = []
 test-sockets = []
 test-scratch = []
+test-threads = []
 test-workers = []
 test-alloc = []
 

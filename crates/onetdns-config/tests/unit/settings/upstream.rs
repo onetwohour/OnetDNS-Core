@@ -75,17 +75,18 @@ fn upstream_proxy_refuses_upstreams_it_cannot_carry() {
     let error = dnscrypt.validate().unwrap_err().to_string();
     assert!(error.contains("DNSCrypt"), "{error}");
 
-    let mut odoh = base.clone();
-    odoh.upstream_urls =
-        vec!["odoh://192.0.2.1/proxy?targethost=198.51.100.2&targetpath=/dns-query".into()];
-    let error = odoh.validate().unwrap_err().to_string();
-    assert!(error.contains("Oblivious DoH"), "{error}");
-
-    let mut ohttp = base.clone();
-    ohttp.upstream_urls =
-        vec!["ohttp://192.0.2.1/relay?targethost=198.51.100.2&targetpath=/dns-query".into()];
-    let error = ohttp.validate().unwrap_err().to_string();
-    assert!(error.contains("Oblivious HTTP"), "{error}");
+    for (scheme, name) in [
+        ("odoh", "Oblivious DoH"),
+        ("odoh+h3", "Oblivious DoH"),
+        ("ohttp", "Oblivious HTTP"),
+        ("ohttp+h3", "Oblivious HTTP"),
+    ] {
+        let mut oblivious = base.clone();
+        let path = "192.0.2.1/relay?targethost=198.51.100.2&targetpath=/dns-query";
+        oblivious.upstream_urls = vec![format!("{scheme}://{path}")];
+        let error = oblivious.validate().unwrap_err().to_string();
+        assert!(error.contains(name), "{scheme}: {error}");
+    }
 
     let mut client = base.clone();
     client.clients = vec![ClientConfig {
@@ -313,16 +314,12 @@ fn naming_one_upstream_list_drops_the_other_default() {
         (1, 0),
         "DNSCrypt 는 암호화입니다"
     );
-    let odoh = Config::from_toml_str(
-        "upstream_urls = [\"odoh://192.0.2.1/proxy?targethost=198.51.100.2&targetpath=/dns-query\"]
-",
-    )
-    .unwrap();
-    assert_eq!(
-        odoh.upstream_url_counts(),
-        (1, 0),
-        "Oblivious DoH 는 암호화입니다"
-    );
+    for scheme in ["odoh", "odoh+h3", "ohttp", "ohttp+h3"] {
+        let to = "192.0.2.1/proxy?targethost=198.51.100.2&targetpath=/dns-query";
+        let text = format!("upstream_urls = [\"{scheme}://{to}\"]\n");
+        let counts = Config::from_toml_str(&text).unwrap().upstream_url_counts();
+        assert_eq!(counts, (1, 0), "{scheme} 는 암호화입니다");
+    }
 }
 
 #[test]
@@ -432,27 +429,22 @@ fn parses_numeric_upstream_endpoints_for_loop_checks() {
         Some("127.0.0.1:5300".parse().unwrap())
     );
     assert!(numeric_upstream_endpoint("https://dns.example/dns-query").is_none());
+    for scheme in ["odoh", "odoh+h3", "ohttp", "ohttp+h3"] {
+        let to = "192.0.2.1/proxy?targethost=127.0.0.1:8443&targetpath=/dns-query#proxy.example";
+        let url = format!("{scheme}://{to}");
+        assert_eq!(
+            numeric_upstream_endpoints(&url).collect::<Vec<_>>(),
+            [
+                "192.0.2.1:443".parse().unwrap(),
+                "127.0.0.1:8443".parse().unwrap()
+            ],
+            "{scheme}: the server behind the relay is checked as well"
+        );
+    }
+    let plain = "https://192.0.2.1/q?targethost=127.0.0.1&targetpath=/dns-query";
     assert_eq!(
-        numeric_upstream_endpoints(
-            "odoh://192.0.2.1/proxy?targethost=127.0.0.1:8443&targetpath=/dns-query#proxy.example"
-        )
-        .collect::<Vec<_>>(),
-        [
-            "192.0.2.1:443".parse().unwrap(),
-            "127.0.0.1:8443".parse().unwrap()
-        ],
-        "the target is checked as well as the proxy"
-    );
-    assert_eq!(
-        numeric_upstream_endpoints(
-            "ohttp://192.0.2.1/relay?targethost=127.0.0.1:8443&targetpath=/dns-query"
-        )
-        .collect::<Vec<_>>(),
-        [
-            "192.0.2.1:443".parse().unwrap(),
-            "127.0.0.1:8443".parse().unwrap()
-        ],
-        "the gateway is checked as well as the relay"
+        numeric_upstream_endpoints(plain).collect::<Vec<_>>(),
+        ["192.0.2.1:443".parse().unwrap()]
     );
 }
 
@@ -483,11 +475,15 @@ fn oblivious_upstreams_name_a_relay_path_and_a_target() {
         parse_oblivious_upstream_path("/p?targethost=[2001:db8::1]:8443&targetpath=/q").is_some()
     );
 
-    let accepted = "upstream_urls = [\"odoh://proxy.example/proxy?targethost=odoh.example&targetpath=/dns-query\"]\n";
-    Config::from_toml_str(accepted).expect("an ODoH upstream");
-    let accepted = "upstream_urls = [\"ohttp://relay.example/relay?targethost=dns.example&targetpath=/dns-query\"]\n";
-    Config::from_toml_str(accepted).expect("an OHTTP upstream");
+    for scheme in ["odoh", "odoh+h3", "ohttp", "OHTTP+H3"] {
+        let to = "relay.example/relay?targethost=dns.example&targetpath=/dns-query";
+        let accepted = format!("upstream_urls = [\"{scheme}://{to}\"]\n");
+        Config::from_toml_str(&accepted).expect(scheme);
+    }
     for rejected in [
+        "upstream_urls = [\"https+h3://dns.example/dns-query\"]\n",
+        "upstream_urls = [\"odoh+h2://p.example/p?targethost=t.example&targetpath=/q\"]\n",
+        "upstream_urls = [\"odoh+h3://p.example/p\"]\n",
         "upstream_urls = [\"ohttp://relay.example/relay\"]\n",
         "upstream_urls = [\"odoh://proxy.example/proxy\"]\n",
         "upstream_urls = [\"odoh://proxy.example?targethost=odoh.example&targetpath=/q\"]\n",

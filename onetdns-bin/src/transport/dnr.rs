@@ -94,7 +94,6 @@ pub(crate) fn encrypted_endpoints(cfg: &Config) -> Vec<(DdrEndpoint, Vec<IpAddr>
     // RFC 9461 wants a URI template with the dns variable.
     let dohpath = format!("{}{{?dns}}", cfg.doh_path);
     let mut out: Vec<(DdrEndpoint, Vec<IpAddr>)> = Vec::new();
-    // The Oblivious HTTP gateway runs on the DoH listeners only.
     for (priority, alpn, addrs, path, ohttp) in [
         (
             1u16,
@@ -103,7 +102,13 @@ pub(crate) fn encrypted_endpoints(cfg: &Config) -> Vec<(DdrEndpoint, Vec<IpAddr>
             Some(dohpath.clone()),
             cfg.ohttp_gateway,
         ),
-        (2, &["h3"][..], &cfg.listen_doh3, Some(dohpath), false),
+        (
+            2,
+            &["h3"][..],
+            &cfg.listen_doh3,
+            Some(dohpath),
+            cfg.ohttp_gateway,
+        ),
         (3, &["dot"][..], &cfg.listen_dot, None, false),
         (4, &["doq"][..], &cfg.listen_doq, None, false),
     ] {

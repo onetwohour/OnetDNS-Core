@@ -115,6 +115,19 @@ fn a_refused_buffer_appends_nothing() {
 }
 
 #[test]
+fn a_cut_buffer_keeps_its_room_for_what_comes_next() {
+    let mut buffer = Buffer::new(Share::new(Arc::new(Budget::new(100))));
+    assert!(buffer.extend(&[1; 40], 1000));
+    let room = buffer.bytes.capacity();
+    buffer.truncate(10);
+    assert_eq!(&*buffer, &[1; 10]);
+    assert_eq!(
+        (buffer.bytes.capacity(), buffer.share().held()),
+        (room, room)
+    );
+}
+
+#[test]
 fn an_adopted_buffer_pays_for_its_capacity() {
     let budget = Arc::new(Budget::new(100));
     let mut bytes = Vec::with_capacity(60);

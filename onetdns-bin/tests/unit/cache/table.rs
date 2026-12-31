@@ -1,8 +1,8 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
 
 use onetdns_core::test_alloc;
+use onetdns_core::test_threads::spawn;
 
 use crate::cache::entry::{Content, Kind};
 use crate::cache::key::{FlightKey, NormalizedRequestKey};
@@ -304,22 +304,19 @@ fn a_replaced_entry_is_freed_only_after_the_read_holding_it_ends() {
     // Taken in the scope, so a failed check ends the read and the writer can finish.
     std::thread::scope(|scope| {
         let reading = table.find(table.hashed(key(1).as_slice())).unwrap();
-        let writer = scope.spawn(|| {
+        let mut writer = spawn(scope, || {
             let before = test_alloc::held();
             for _ in 0..overwrites {
                 put(&table, 1, 2);
             }
             test_alloc::held() - before
         });
-        crate::testing::wait_until("쓰기가 항목을 바꾸지 못했습니다", || {
-            table.each(Entry::lifetime_secs).concat() == [2]
-        });
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(!writer.is_finished(), "읽고 있는 항목을 해제했습니다");
+        assert!(writer.sleeps(), "읽고 있는 항목을 해제했습니다");
+        assert_eq!(table.each(Entry::lifetime_secs).concat(), [2]);
         assert_eq!(reading.lifetime_secs(), 1);
         drop(reading);
         assert_eq!(
-            writer.join().unwrap(),
+            writer.thread.join().unwrap(),
             0,
             "읽기가 끝난 뒤에는 교체된 항목을 해제해야 합니다"
         );

@@ -9,7 +9,7 @@ use onetdns_tls::KeyExchangePolicy;
 use crate::forwarder::Forwarder;
 use crate::testing::proxy::{self, Mode, Request};
 use crate::testing::tls::{dot_upstream, Script};
-use crate::upstream::Upstream;
+use crate::upstream::{HttpServer, HttpVersion, Upstream};
 use crate::{ForwardError, Socks5Proxy};
 
 fn dot_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
@@ -294,17 +294,17 @@ fn a_silent_proxy_times_out_at_the_deadline() {
 fn only_dot_and_doh_go_through_a_proxy() {
     let proxy = proxy::spawn(Mode::Open, &[]);
     let name = || String::from("dns.test");
+    let relay = || HttpServer::new(HttpVersion::Two, name(), "/relay");
     for direct in [
         Upstream::udp(proxy.addr),
         Upstream::tcp(proxy.addr),
         Upstream::doq(proxy.addr, name()),
         Upstream::doh3(proxy.addr, name(), "/dns-query"),
         Upstream::dnscrypt(proxy.addr, name(), [7; 32], None),
-        Upstream::odoh(proxy.addr, name(), "/proxy", name(), proxy.addr),
+        Upstream::odoh(proxy.addr, relay(), name(), proxy.addr),
         Upstream::ohttp(
             proxy.addr,
-            name(),
-            "/relay",
+            relay(),
             name(),
             "/dns-query",
             name(),

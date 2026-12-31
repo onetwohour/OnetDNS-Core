@@ -14,10 +14,7 @@ use self::streams::{
 };
 use super::headers::request_head;
 use super::site::{ask, ask_web, is_for_web, target_to_keep, Need, Reply, Site};
-use super::{
-    field_pairs, AppResponse, Content, DohCacheControl, StackStr, ALLOWED_METHODS, MAX_DNS_MESSAGE,
-    STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
-};
+use super::{AppResponse, Content, Framing, StackStr, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST};
 use crate::fields::Fields;
 use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, write_frame_with, FrameHeader,
@@ -469,7 +466,7 @@ impl<E> H2<E> {
                 Ok(content) => content,
                 Err(status) => return self.refuse(out, stream, AppResponse::Status(status), ended),
             };
-            let target = target_to_keep(site, head.path, content.media);
+            let target = target_to_keep(site.doh_path(), head.path, content.media);
             if ended {
                 let reply = ask(site, stream.id, target, content.media, &[]);
                 if !matches!(reply, Reply::Full) {
@@ -585,29 +582,12 @@ impl<E> H2<E> {
         response: AppResponse<'_>,
         request_open: bool,
     ) {
-        match response {
-            AppResponse::Status(status) => {
-                // RFC 9110: a 405 lists the accepted methods.
-                let allow =
-                    (status == STATUS_METHOD_NOT_ALLOWED).then_some(("allow", ALLOWED_METHODS));
-                let (fields, body) = (allow.into_iter(), Cow::Borrowed(&[][..]));
-                self.reply(out, stream, status, fields, body, request_open);
-            }
-            AppResponse::Dns { wire, max_age } => {
-                let cache_control = DohCacheControl(max_age).value();
-                let fields = [
-                    ("content-type", "application/dns-message"),
-                    ("cache-control", cache_control.as_str()),
-                ];
-                let (fields, body) = (fields.into_iter(), Cow::Borrowed(wire));
-                self.reply(out, stream, "200", fields, body, request_open);
-            }
-            AppResponse::Http(http) => {
-                let (fields, body) = (field_pairs(&http.fields), Cow::Owned(http.body));
-                self.reply(out, stream, &http.status, fields, body, request_open);
-            }
-            AppResponse::Reset => self.resets.send(out, stream.id, error_code::CANCEL),
-        }
+        response.send(Answering {
+            conn: self,
+            out,
+            stream,
+            request_open,
+        });
     }
 
     fn reply<'f>(
@@ -705,6 +685,33 @@ impl<E> H2<E> {
                 self.resets.send(out, id, error_code::STREAM_CLOSED);
             }
         }
+    }
+}
+
+struct Answering<'a, E> {
+    conn: &'a mut H2<E>,
+    out: &'a mut Vec<u8>,
+    stream: Stream,
+    request_open: bool,
+}
+
+impl<E> Framing for Answering<'_, E> {
+    type Sent = ();
+
+    fn reply<'f>(
+        self,
+        status: &'f str,
+        fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
+        body: Cow<'_, [u8]>,
+    ) {
+        let (out, open) = (self.out, self.request_open);
+        self.conn
+            .reply(out, self.stream, status, fields, body, open);
+    }
+
+    fn reset(self) {
+        let resets = &mut self.conn.resets;
+        resets.send(self.out, self.stream.id, error_code::CANCEL);
     }
 }
 

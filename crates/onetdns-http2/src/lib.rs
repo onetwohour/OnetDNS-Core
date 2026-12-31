@@ -12,7 +12,9 @@ pub(crate) mod wire;
 #[path = "../tests/unit/testing.rs"]
 mod testing;
 
-pub use client::{H2Client, H2Connection, H2Response, ObliviousMedia};
+pub use client::{
+    After, Awaited, H2Client, H2Connection, HttpResponse, ObliviousMedia, Payload, ResponseHead,
+};
 pub use fields::Fields;
 pub use server::{
     AppResponse, DohCacheControl, HttpReply, Need, Oblivious, Refusal, Reply, Request, Site, Web,
@@ -67,113 +69,11 @@ pub fn is_connection_specific_field(name: &[u8]) -> bool {
     )
 }
 
-/// RFC 9111.
-pub fn age_seconds(value: &[u8]) -> u32 {
-    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-        return 0;
-    }
-    value.iter().fold(0u32, |secs, digit| {
-        secs.saturating_mul(10)
-            .saturating_add(u32::from(digit - b'0'))
-    })
-}
-
 pub fn valid_trailer_field(name: &[u8], value: &[u8]) -> bool {
     valid_header_field(name, value)
         && !name.starts_with(b":")
         && !is_connection_specific_field(name)
         && name != b"te"
-}
-
-pub struct ResponseHead {
-    media: Option<&'static str>,
-    status: Option<u16>,
-    length: Option<usize>,
-    age: u32,
-    content_types: usize,
-    expected_type: bool,
-    regular_seen: bool,
-}
-
-impl ResponseHead {
-    pub fn new(media: Option<&'static str>) -> Self {
-        Self {
-            media,
-            status: None,
-            length: None,
-            age: 0,
-            content_types: 0,
-            expected_type: false,
-            regular_seen: false,
-        }
-    }
-
-    pub fn field(&mut self, name: &[u8], value: &[u8]) -> bool {
-        if !valid_header_field(name, value) {
-            return false;
-        }
-        if name.starts_with(b":") {
-            if self.regular_seen || name != b":status" || self.status.is_some() {
-                return false;
-            }
-            if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
-                return false;
-            }
-            let parsed = ((value[0] - b'0') as u16) * 100
-                + ((value[1] - b'0') as u16) * 10
-                + (value[2] - b'0') as u16;
-            if !(100..=599).contains(&parsed) || parsed == 101 {
-                return false;
-            }
-            self.status = Some(parsed);
-            return true;
-        }
-
-        self.regular_seen = true;
-        if is_connection_specific_field(name) || name == b"te" {
-            return false;
-        }
-        if name == b"content-length" {
-            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return false;
-            }
-            let parsed = std::str::from_utf8(value)
-                .ok()
-                .and_then(|text| text.parse().ok());
-            let Some(length) = parsed else {
-                return false;
-            };
-            return self.length.replace(length).is_none();
-        }
-        if name == b"content-type" {
-            self.content_types += 1;
-            self.expected_type = self
-                .media
-                .is_none_or(|media| value.eq_ignore_ascii_case(media.as_bytes()));
-        } else if name == b"age" {
-            self.age = self.age.max(age_seconds(value));
-        }
-        true
-    }
-
-    pub fn status(&self) -> Option<u16> {
-        self.status
-    }
-
-    pub fn length(&self) -> Option<usize> {
-        self.length
-    }
-
-    pub fn age(&self) -> u32 {
-        self.age
-    }
-
-    pub fn typed(&self) -> bool {
-        match self.media {
-            Some(_) => self.content_types == 1 && self.expected_type,
-            None => self.content_types <= 1,
-        }
-    }
 }
 
 /// Doubles as `Vec` does, but not past the most the buffer is asked to hold.

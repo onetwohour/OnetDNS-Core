@@ -3,9 +3,11 @@ use std::alloc::System;
 use onetdns_core::test_alloc::Counting;
 
 use crate::frame::{frames, Frame};
+use crate::h3::FRAME_HEADERS;
 use crate::packet::{begin, seal, Header};
 use crate::protect::PacketKeys;
 use crate::retry::write_retry;
+use crate::varint;
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
@@ -88,4 +90,12 @@ pub(crate) fn build_retry(
         out.extend_from_slice(token);
     });
     packet
+}
+
+pub(crate) fn unfinished_head(sent: usize) -> Vec<u8> {
+    let mut stream = Vec::new();
+    varint::write(&mut stream, FRAME_HEADERS);
+    varint::write(&mut stream, 1 << 20);
+    stream.resize(sent, 0x5a);
+    stream
 }

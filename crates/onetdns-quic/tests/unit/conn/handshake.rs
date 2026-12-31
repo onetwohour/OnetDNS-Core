@@ -830,6 +830,37 @@ fn each_held_hello_waits_until_it_is_answered() {
 }
 
 #[test]
+fn a_held_hello_is_not_acknowledged_apart_from_its_answer() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    server.hold_hellos();
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let mut datagram = Vec::new();
+    while client.next_datagram(&mut datagram) {
+        server.recv_datagram(&mut datagram).unwrap();
+    }
+    assert!(server.has_hello());
+    assert!(
+        !server.next_datagram(&mut datagram),
+        "답에 앞서 ACK 를 보냈습니다"
+    );
+    server.answer_hello().unwrap();
+    assert!(server.next_datagram(&mut datagram));
+    client.recv_datagram(&mut datagram).unwrap();
+    pump(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+}
+
+#[test]
 fn a_closed_connection_has_no_hello_to_answer() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),

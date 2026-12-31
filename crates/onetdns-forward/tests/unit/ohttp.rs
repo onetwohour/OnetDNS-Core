@@ -25,8 +25,11 @@ fn the_rfc_example_decapsulates_and_encapsulates() {
         *request,
         hex("00034745540568747470730b6578616d706c652e636f6d012f")
     );
+    let example = hex("0140c8");
+    let mut sealed = response.begin(example.len());
+    sealed.extend_from_slice(&example);
     assert_eq!(
-        response.seal(&hex("0140c8")),
+        response.finish(sealed),
         hex("c789e7151fcba46158ca84b04464910d86f9013e404feea014e7be4a441f234f857fbd")
     );
 }
@@ -70,11 +73,28 @@ fn requests_for_other_keys_or_damaged_ones_are_refused() {
 fn a_client_round_trip_carries_the_response() {
     let key = GatewayKey::new(PrivateKey::generate());
     let config = KeyConfig::from_keys(key.keys()).unwrap();
-    let (encapsulated, pending) = config.encapsulate(b"request").unwrap();
-    let (request, response) = key.open_request(&encapsulated).unwrap();
-    assert_eq!(*request, b"request");
-    let response = response.seal(b"response");
-    assert_eq!(*pending.open_response(&response).unwrap(), b"response");
+    let request = Bhttp {
+        control: Control::Request {
+            method: b"POST",
+            scheme: b"https",
+            authority: b"dns.test",
+            path: b"/dns-query",
+        },
+        fields: Default::default(),
+        content: (&b"query"[..]).into(),
+    };
+    let (encapsulated, pending) = config.encapsulate(&request).unwrap();
+    assert_eq!(encapsulated.capacity(), encapsulated.len());
+    let (opened, response) = key.open_request(&encapsulated).unwrap();
+    assert_eq!(opened.len() % REQUEST_PADDING_BLOCK, 0);
+    assert_eq!(Bhttp::decode(&opened), Ok(request));
+
+    let response = response.seal(Ok((b"answer", 60)));
+    assert_eq!(response.capacity(), response.len());
+    let opened = pending.open_response(&response).unwrap();
+    let opened = Bhttp::decode(&opened).unwrap();
+    assert_eq!(opened.control, Control::Response(200));
+    assert_eq!(*opened.content, *b"answer");
     assert!(pending
         .open_response(&response[..RESPONSE_NONCE_LEN - 1])
         .is_err());
@@ -130,7 +150,7 @@ mod client {
     use crate::forwarder::Forwarder;
     use crate::odoh::{Relay, Relayed};
     use crate::testing::tls::server_config;
-    use crate::upstream::Upstream;
+    use crate::upstream::{HttpServer, HttpVersion, Upstream};
 
     const LIMIT: Duration = Duration::from_secs(5);
 
@@ -174,7 +194,7 @@ mod client {
                 ..
             }) = bhttp::Message::decode(&request)
             {
-                self.authorities.lock_recover().push(authority);
+                self.authorities.lock_recover().push(authority.to_vec());
             }
             let query = bhttp::doh_query(&request, "/dns-query").unwrap();
             let request = Message::parse(&query).unwrap();
@@ -194,7 +214,7 @@ mod client {
             } else {
                 Ok((&body[..], 60))
             };
-            let sealed = key.seal(&bhttp::doh_response(answer));
+            let sealed = key.seal(answer);
             AppResponse::Http(HttpReply::sealed(ObliviousMedia::Ohttp, sealed))
         }
 
@@ -253,8 +273,7 @@ mod client {
         let target_host = format!("dns.test:{}", server.addr.port());
         let upstream = Upstream::ohttp(
             server.addr,
-            "dns.test",
-            "/relay",
+            HttpServer::new(HttpVersion::Two, "dns.test", "/relay"),
             target_host.clone(),
             "/dns-query",
             "dns.test",

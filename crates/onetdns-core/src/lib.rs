@@ -48,6 +48,8 @@ pub mod test_alloc;
 pub mod test_scratch;
 #[cfg(any(test, feature = "test-sockets"))]
 pub mod test_sockets;
+#[cfg(any(test, feature = "test-threads"))]
+pub mod test_threads;
 pub mod timers;
 pub mod token;
 pub mod udp;

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
+use onetdns_core::test_threads::spawn;
 use onetdns_core::HttpsOrigin;
 use onetdns_runtime::stream::PlainDns;
 use onetdns_tls::{ClientConfig, InsecureVerifier, TlsStream};
@@ -263,15 +264,16 @@ fn closing_waits_for_a_request_that_is_arriving() {
     client.set_read_timeout(Some(WAIT)).unwrap();
     client.write_all(b"GET /v1/auth HTTP/1.1\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    let closing = std::thread::spawn(move || shared.control.close());
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!closing.is_finished(), "답하지 않고 닫았습니다");
-    let rest = format!("Host: {control}\r\n\r\n");
-    client.write_all(rest.as_bytes()).unwrap();
-    let mut response = String::new();
-    client.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-    closing.join().unwrap();
+    std::thread::scope(|scope| {
+        let mut closing = spawn(scope, || shared.control.close());
+        assert!(closing.sleeps(), "답하지 않고 닫았습니다");
+        let rest = format!("Host: {control}\r\n\r\n");
+        client.write_all(rest.as_bytes()).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        closing.thread.join().unwrap();
+    });
     generation.stop().unwrap();
 }
 

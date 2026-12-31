@@ -1,3 +1,4 @@
+use onetdns_http2::HttpResponse;
 use onetdns_proto::Message;
 
 use crate::{age_answer, ForwardError, Lost};
@@ -8,6 +9,18 @@ pub(crate) enum Reply {
     Reset,
     NoRoom,
     Refused,
+}
+
+impl From<HttpResponse> for Reply {
+    fn from(response: HttpResponse) -> Self {
+        match response {
+            HttpResponse::Body { body, age } => Reply::Dns { message: body, age },
+            HttpResponse::Status(status) => Reply::Status(status),
+            HttpResponse::NoRoom => Reply::NoRoom,
+            HttpResponse::Reset => Reply::Reset,
+            HttpResponse::Refused => Reply::Refused,
+        }
+    }
 }
 
 impl Reply {

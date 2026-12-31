@@ -1,16 +1,24 @@
 use super::*;
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use onetdns_core::test_alloc;
-use onetdns_quic::qpack;
+use onetdns_forward::odoh::{PublicConfig, TargetKey};
+use onetdns_http2::server::MAX_DNS_MESSAGE;
+use onetdns_http2::ODOH_MEDIA_TYPE;
+use onetdns_quic::{doq, h3, qpack};
 use onetdns_runtime::stream::TestQueries;
+use onetdns_tls::hpke::PrivateKey;
 
 use crate::testing::query;
 use crate::transport::doh3::Doh3;
 use crate::transport::doq::Doq;
+use crate::transport::oblivious::ObliviousDoh;
 use crate::transport::testing::{
-    certificate, client_config, h3_post, handler, quic_client, quic_service, Taking,
+    certificate, client_config, h3_frames, h3_parts, h3_post, h3_request, handler, http_service,
+    quic_client, quic_service, Taking, DNS_MEDIA_TYPE,
 };
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4433);
@@ -49,12 +57,12 @@ fn doq_service(reset: &ResetKey) -> QuicService<Doq> {
     service(Doq, b"doq", reset)
 }
 
-fn doh3_service() -> QuicService<Doh3> {
-    let protocol = Doh3 {
-        path: "/dns-query".into(),
-        handler: handler(),
-    };
-    service(protocol, b"h3", &ResetKey::generate())
+fn doh3_service(oblivious: Option<Arc<ObliviousDoh>>) -> QuicService<Doh3> {
+    service(
+        Doh3(http_service(handler(), oblivious)),
+        b"h3",
+        &ResetKey::generate(),
+    )
 }
 
 fn taking(later: bool) -> Taking {
@@ -168,7 +176,7 @@ impl<P: Protocol> Link<P> {
     }
 
     fn settle(&mut self) {
-        if self.session.is_none() || self.next == Next::Handshake {
+        if self.session.is_none() {
             return;
         }
         let room = self.room();
@@ -249,9 +257,41 @@ impl Link<Doq> {
 
 impl Link<Doh3> {
     fn doh3(lane: Taking, memory: usize) -> Self {
+        Self::serving(None, lane, memory)
+    }
+
+    fn serving(oblivious: Option<Arc<ObliviousDoh>>, lane: Taking, memory: usize) -> Self {
         let mut client = quic_client(b"h3", b"CLIENTID", client_config());
         client.read_streams_as_they_arrive();
-        Self::new(doh3_service(), client, lane, memory).met()
+        Self::new(doh3_service(oblivious), client, lane, memory).met()
+    }
+
+    fn target(lane: Taking) -> (Self, PublicConfig) {
+        let key = TargetKey::new(PrivateKey::generate());
+        let config = PublicConfig::from_configs(&key.configs()).unwrap();
+        let service = Arc::new(ObliviousDoh::target(key));
+        (Self::serving(Some(service), lane, PLENTY), config)
+    }
+
+    fn post(&mut self, stream: u64, media: &str, body: &[u8]) {
+        let request = h3_request("POST", "/dns-query", media, body);
+        self.client.send_stream(stream, &request, true).unwrap();
+    }
+
+    fn responses(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let mut responses = BTreeMap::<u64, Vec<u8>>::new();
+        while let Some((stream, data, _)) = self.client.next_readable() {
+            // The server opens odd streams of its own.
+            if stream % 2 == 0 {
+                responses.entry(stream).or_default().extend(data);
+            }
+        }
+        let bodies = responses.into_iter().map(|(stream, response)| {
+            let (fields, body) = h3_parts(&response);
+            assert_eq!(fields.get(b":status"), Some(&b"200"[..]));
+            (stream, body)
+        });
+        bodies.collect()
     }
 }
 
@@ -444,18 +484,34 @@ fn a_connection_is_first_allowed_what_it_has_room_for() {
     }
 }
 
+fn assert_small_messages_earn_streams<P: Protocol>(mut link: Link<P>, request: &[u8]) {
+    let ask = |link: &mut Link<P>, streams: Range<u32>| {
+        for stream in streams.map(|at| u64::from(at) * 4) {
+            link.client.send_stream(stream, request, true).unwrap();
+        }
+        for _ in 0..20 {
+            link.exchange();
+        }
+    };
+    ask(&mut link, 0..1);
+    link.answer(&busy_query());
+    link.settle();
+    let params = link.client.peer_transport_params().unwrap();
+    let more = 4 * params.initial_max_streams_bidi as u32;
+    ask(&mut link, 1..1 + more);
+    let taken = link.waiting();
+    assert_eq!(
+        taken, more,
+        "질의와 답 가운데 하나만 작다고 알면 두 배쯤에 그칩니다"
+    );
+}
+
 #[test]
 fn a_peer_with_room_gets_more_streams_than_it_was_first_allowed() {
-    let mut link = Link::doq(taking(true), PLENTY);
-    link.ask(&busy_query(), 1);
-    link.finish(100);
-    let params = link.client.peer_transport_params().unwrap();
-    let twice = 2 * params.initial_max_streams_bidi as u32;
-    link.ask(&busy_query(), twice);
-    for _ in 0..20 {
-        link.exchange();
-    }
-    assert_eq!(link.waiting(), twice);
+    let query = doq::message(&busy_query()).unwrap();
+    assert_small_messages_earn_streams(Link::doq(taking(true), PLENTY), &query);
+    let request = h3_post("/dns-query", &busy_query());
+    assert_small_messages_earn_streams(Link::doh3(taking(true), PLENTY), &request);
 }
 
 #[test]
@@ -601,7 +657,6 @@ fn leaves_one_unanswered<P: Protocol>(mut link: Link<P>, request: &[u8], error: 
     assert_eq!(link.client.next_reset(), Some((0, error)));
     assert_eq!(link.client.next_reset(), None);
     let streams = std::iter::from_fn(|| link.client.next_readable()).map(|data| data.0);
-    // The server opens odd streams of its own.
     let answered: Vec<u64> = streams.filter(|id| id % 2 == 0).collect();
     assert_eq!(answered, [4]);
     assert!(!link.client.is_closed());
@@ -827,7 +882,7 @@ fn the_header_list_of_a_request_has_the_room_of_its_connection() {
     let plain = h3_post("/dns-query", &busy_query());
     let mut request = Vec::new();
     let mut list = onetdns_http2::Fields::default();
-    for (kind, payload) in h3::parse_frames(&plain).unwrap() {
+    for (kind, payload) in h3_frames(&plain) {
         let mut payload = payload.to_vec();
         if kind == h3::FRAME_HEADERS {
             payload.extend([0xc0 | 58; 1_200]);
@@ -847,6 +902,80 @@ fn the_header_list_of_a_request_has_the_room_of_its_connection() {
         assert_eq!(link.client.next_reset().is_none(), taken == 1);
         assert_eq!(link.close_seen(), None);
     }
+}
+
+#[test]
+fn sealed_queries_over_http3_are_opened_once_and_in_turns() {
+    let (mut link, config) = Link::target(Taking::default());
+    let query = busy_query();
+    let pending = [0, 4].map(|stream| {
+        let (message, pending) = config.seal_query(&query).unwrap();
+        link.post(stream, ODOH_MEDIA_TYPE, &message);
+        pending
+    });
+    link.queries.turn = false;
+    link.exchange();
+    assert_eq!(link.next, Next::Handshake);
+    assert!(!link.session().is_delivered(), "기다리는 질의를 잊었습니다");
+
+    link.queries.turn = true;
+    link.resume();
+    assert_eq!(link.next, Next::Room);
+
+    link.queries.turn = false;
+    link.lane.room.store(2, Ordering::Relaxed);
+    link.resume();
+    assert_eq!(link.next, Next::Handshake);
+    let first = link.responses();
+    link.queries.turn = true;
+    link.resume();
+    assert_eq!(link.next, Next::Input);
+    let second = link.responses();
+    for (stream, pending, answers) in [(0, &pending[0], first), (4, &pending[1], second)] {
+        let [(answered, sealed)] = &answers[..] else {
+            panic!("답이 {}개 왔습니다", answers.len());
+        };
+        assert_eq!(*answered, stream);
+        assert_eq!(pending.open_response(sealed).unwrap(), query);
+    }
+}
+
+#[test]
+fn a_late_answer_is_sealed_only_for_the_stream_that_asked_so() {
+    let (mut link, config) = Link::target(taking(true));
+    let query = busy_query();
+    link.post(0, DNS_MEDIA_TYPE, &query);
+    let (message, pending) = config.seal_query(&query).unwrap();
+    link.post(4, ODOH_MEDIA_TYPE, &message);
+    link.post(8, DNS_MEDIA_TYPE, &query);
+    link.exchange();
+    assert_eq!(link.waiting(), 3);
+    link.answer(&query);
+    link.settle();
+    let answers = link.responses();
+    let [(0, first), (4, sealed), (8, last)] = &answers[..] else {
+        panic!("답이 {}개 왔습니다", answers.len());
+    };
+    assert_eq!((first, last), (&query, &query));
+    assert_eq!(pending.open_response(sealed).unwrap(), query);
+    link.exchange();
+    assert!(link.session().is_delivered());
+}
+
+#[test]
+fn a_connection_sends_what_it_has_while_a_query_waits_for_its_turn() {
+    let (mut link, config) = Link::target(taking(true));
+    let query = busy_query();
+    link.post(0, DNS_MEDIA_TYPE, &query);
+    link.exchange();
+    link.queries.turn = false;
+    let (message, _) = config.seal_query(&query).unwrap();
+    link.post(4, ODOH_MEDIA_TYPE, &message);
+    link.exchange();
+    assert_eq!((link.next, link.waiting()), (Next::Handshake, 1));
+    link.answer(&query);
+    link.settle();
+    assert_eq!(link.responses(), [(0, query)]);
 }
 
 #[test]
@@ -870,7 +999,7 @@ fn a_stopping_doh3_connection_refuses_new_requests() {
 #[test]
 fn a_doh3_connection_stopped_in_its_handshake_closes() {
     let client = quic_client(b"h3", b"CLIENTID", client_config());
-    let mut link = Link::new(doh3_service(), client, taking(false), PLENTY);
+    let mut link = Link::new(doh3_service(None), client, taking(false), PLENTY);
     link.queries.turn = false;
     // The first round proves its address.
     link.exchange();
@@ -909,7 +1038,7 @@ fn allocations_for<P: Protocol>(mut link: Link<P>, request: &[u8], rested: bool)
 #[test]
 fn a_query_answered_at_once_allocates_its_messages_alone() {
     let query = busy_query();
-    for (rested, expected) in [(false, (2, 3)), (true, (2 + 5, 3 + 4))] {
+    for (rested, expected) in [(false, (2, 2)), (true, (2 + 5, 2 + 4))] {
         let request = doq::message(&query).unwrap();
         let doq = allocations_for(Link::doq(taking(false), PLENTY), &request, rested);
         let request = h3_post("/dns-query", &query);

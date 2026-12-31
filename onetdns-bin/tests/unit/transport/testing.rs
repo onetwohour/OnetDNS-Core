@@ -9,11 +9,14 @@ use onetdns_core::poll::{readable, Poller};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{test_alloc, udp, upstream, BlockResponse, MutexExt, SnapshotCell};
 use onetdns_filter::build_from_str;
+use onetdns_forward::ohttp::PendingRequest;
 use onetdns_forward::Forwarder;
+use onetdns_http2::bhttp::{Control, Message as Bhttp};
+use onetdns_http2::Fields;
 use onetdns_proto::{Message, Name, RecordType, Writer};
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
-use onetdns_quic::{h3, qpack, Connection};
+use onetdns_quic::{h3, qpack, varint, Connection};
 use onetdns_runtime::stream::{
     PlainDns, QueryService, Service, StreamConfig, StreamListener, Streams, TestSession,
 };
@@ -21,8 +24,11 @@ use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag};
 use onetdns_security::IpAcl;
 use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, ServerConfig, TlsConnection, TlsError,
+    TrustStore,
 };
 
+use super::http::HttpService;
+use super::oblivious::ObliviousDoh;
 use super::quic::{self, QuicService};
 use super::tls::{Protocol, TlsService};
 use crate::native::{Base, NativeServer};
@@ -261,43 +267,112 @@ pub(super) fn quic_client(alpn: &[u8], cid: &[u8], config: ClientConfig) -> Conn
     Connection::new_client(config, b"SERVERID", cid, transport).unwrap()
 }
 
-pub(super) fn h3_post(path: &str, query: &[u8]) -> Vec<u8> {
-    let length = query.len().to_string();
-    let headers: [(&[u8], &[u8]); 6] = [
-        (b":method", b"POST"),
+pub(super) const DNS_MEDIA_TYPE: &str = "application/dns-message";
+
+pub(super) fn h3_request(method: &str, path: &str, media: &str, body: &[u8]) -> Vec<u8> {
+    let length = body.len().to_string();
+    let mut headers = vec![
+        (&b":method"[..], method.as_bytes()),
         (b":scheme", b"https"),
         (b":authority", b"dns.test"),
         (b":path", path.as_bytes()),
-        (b"content-type", b"application/dns-message"),
-        (b"content-length", length.as_bytes()),
     ];
+    if method == "POST" {
+        headers.push((b"content-type", media.as_bytes()));
+        headers.push((b"content-length", length.as_bytes()));
+    }
     let mut section = Vec::new();
-    qpack::encode_field_section(&mut section, &headers);
+    qpack::encode_field_section(&mut section, headers);
     let mut request = Vec::new();
     h3::encode_frame(&mut request, h3::FRAME_HEADERS, &section);
-    h3::encode_frame(&mut request, h3::FRAME_DATA, query);
+    if method == "POST" {
+        h3::encode_frame(&mut request, h3::FRAME_DATA, body);
+    }
     request
 }
 
-pub(super) fn h3_response(stream: &[u8]) -> (String, Option<Message>) {
-    let mut status = String::new();
-    let mut answer = None;
-    let frames = h3::parse_frames(stream).expect("응답이 온전한 HTTP/3 프레임이 아닙니다");
-    for (kind, payload) in frames {
+pub(super) fn h3_post(path: &str, query: &[u8]) -> Vec<u8> {
+    h3_request("POST", path, DNS_MEDIA_TYPE, query)
+}
+
+pub(super) fn self_signed_alpn(alpn: Vec<Vec<u8>>) -> (ServerConfig, Arc<TrustStore>) {
+    let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
+    let cert_der = certs[0].clone();
+    let key_der = key.clone();
+    let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
+    let cfg = ServerConfig::from_pkcs8(cert_der, &key_der)
+        .unwrap()
+        .with_alpn(alpn);
+    (cfg, trust)
+}
+
+pub(super) fn http_service(
+    handler: Arc<NativeServer>,
+    oblivious: Option<Arc<ObliviousDoh>>,
+) -> HttpService {
+    HttpService {
+        handler,
+        path: "/dns-query".into(),
+        oblivious,
+    }
+}
+
+pub(super) fn doh_in_bhttp<'a>(method: &'a [u8], path: &'a [u8], query: &'a [u8]) -> Bhttp<'a> {
+    let dns = (&b"content-type"[..], &b"application/dns-message"[..]);
+    Bhttp {
+        control: Control::Request {
+            method,
+            scheme: b"https",
+            authority: b"dns.test",
+            path,
+        },
+        fields: (method == b"POST").then_some(dns).into_iter().collect(),
+        content: query.into(),
+    }
+}
+
+pub(super) fn answer_in_bhttp(client: &PendingRequest, sealed: &[u8]) -> (u16, Vec<u8>) {
+    let plaintext = client.open_response(sealed).unwrap();
+    assert_eq!(plaintext.len() % 468, 0, "답의 크기가 드러납니다");
+    let response = Bhttp::decode(&plaintext).unwrap();
+    let Control::Response(status) = response.control else {
+        panic!("요청이 답으로 왔습니다");
+    };
+    (status, response.content.into_owned())
+}
+
+pub(super) fn h3_frames(mut stream: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut frames = Vec::new();
+    while !stream.is_empty() {
+        let (kind, at) = varint::read(stream).expect("프레임 종류가 없습니다");
+        let (len, more) = varint::read(&stream[at..]).expect("프레임 길이가 없습니다");
+        let (payload, rest) = stream[at + more..].split_at(len as usize);
+        frames.push((kind, payload));
+        stream = rest;
+    }
+    frames
+}
+
+pub(super) fn h3_parts(stream: &[u8]) -> (Fields, Vec<u8>) {
+    let mut fields = Fields::default();
+    let mut body = Vec::new();
+    for (kind, payload) in h3_frames(stream) {
         match kind {
             h3::FRAME_HEADERS => {
-                let mut fields = onetdns_http2::Fields::default();
                 qpack::decode(payload, &mut fields, |_| true).expect("응답 헤더를 읽지 못했습니다");
-                if let Some(value) = fields.get(b":status") {
-                    status = String::from_utf8_lossy(value).into_owned();
-                }
             }
-            h3::FRAME_DATA if !payload.is_empty() => {
-                answer = Some(Message::parse(payload).unwrap())
-            }
+            h3::FRAME_DATA => body.extend_from_slice(payload),
             _ => {}
         }
     }
+    (fields, body)
+}
+
+pub(super) fn h3_response(stream: &[u8]) -> (String, Option<Message>) {
+    let (fields, body) = h3_parts(stream);
+    let status = fields.get(b":status").unwrap_or_default();
+    let status = String::from_utf8_lossy(status).into_owned();
+    let answer = (!body.is_empty()).then(|| Message::parse(&body).unwrap());
     (status, answer)
 }
 

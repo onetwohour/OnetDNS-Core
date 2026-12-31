@@ -244,10 +244,14 @@ fn read_line(fields: &mut Fields, buf: &[u8], pos: &mut usize) -> Option<()> {
     Some(())
 }
 
-pub fn encode_field_section(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
+pub fn encode_field_section<T: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
+    fields: impl IntoIterator<Item = (T, T)>,
+) {
     // Required Insert Count and Base.
     out.extend_from_slice(&[0, 0]);
-    for &(name, value) in headers {
+    for (name, value) in fields {
+        let (name, value) = (name.as_ref(), value.as_ref());
         match static_index(name, value) {
             Some((index, true)) => push_int(out, index, 6, 0xc0),
             Some((index, false)) => {
@@ -263,9 +267,12 @@ pub fn encode_field_section(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
     }
 }
 
-pub(crate) fn max_field_section_len(headers: &[(&[u8], &[u8])]) -> usize {
-    headers.iter().fold(2, |len, (name, value)| {
-        len + int_len(name.len(), 3) + name.len() + int_len(value.len(), 7) + value.len()
+pub(crate) fn max_field_section_len<T: AsRef<[u8]>>(
+    fields: impl IntoIterator<Item = (T, T)>,
+) -> usize {
+    fields.into_iter().fold(2, |len, (name, value)| {
+        let (name, value) = (name.as_ref().len(), value.as_ref().len());
+        len + int_len(name, 3) + name + int_len(value, 7) + value
     })
 }
 

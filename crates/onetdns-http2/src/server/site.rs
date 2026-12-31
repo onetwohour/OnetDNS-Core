@@ -62,21 +62,16 @@ pub(super) fn is_for_web(
     site.web().is_some() && !serves_dns(method, target, media, site.doh_path(), relays)
 }
 
-pub(super) fn target_to_keep<'t>(
-    site: &impl Site,
-    target: &'t [u8],
-    media: Option<Media>,
-) -> &'t [u8] {
-    let plain = || match_doh_path(target, site.doh_path()) == Some(None);
-    if media == Some(Media::Dns) && plain() {
+/// Empty for the DoH path, which most requests name.
+pub fn target_to_keep<'t>(doh_path: &str, target: &'t [u8], media: Option<Media>) -> &'t [u8] {
+    if media == Some(Media::Dns) && match_doh_path(target, doh_path) == Some(None) {
         &[]
     } else {
         target
     }
 }
 
-/// An empty `target` stands for the DoH path.
-pub(super) fn ask<'s, S: Site>(
+pub fn ask<'s, S: Site>(
     site: &'s mut S,
     stream: u32,
     target: &[u8],

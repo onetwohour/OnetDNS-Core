@@ -656,6 +656,7 @@ name = "onetdns-dnsload"
 version = "0.0.0"
 dependencies = [
  "onetdns-core",
+ "onetdns-http2",
  "onetdns-proto",
  "onetdns-quic",
  "onetdns-tls",

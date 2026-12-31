@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use onetdns_config::Config;
-use onetdns_forward::{TrustStore, Upstream};
+use onetdns_forward::{HttpServer, HttpVersion, TrustStore, Upstream};
 use onetdns_proto::{Message, RecordType};
 
 use super::client::{
@@ -216,7 +216,14 @@ impl Probe<'_> {
         }
 
         let upstream_doh = loopback(self.upstream.ports["doh"]);
-        for addr in &cfg.listen_doh {
+        let by_h2 = cfg.listen_doh.iter().map(|addr| (addr, HttpVersion::Two));
+        let by_h3 = cfg.listen_doh3.iter();
+        let by_h3 = by_h3.map(|addr| (addr, HttpVersion::Three));
+        for (addr, version) in by_h2.chain(by_h3) {
+            let over = match version {
+                HttpVersion::Two => "HTTP/2",
+                HttpVersion::Three => "HTTP/3",
+            };
             let target_host = format!("127.0.0.1:{}", upstream_doh.port());
             let proxies = cfg
                 .odoh_proxy_targets
@@ -226,11 +233,14 @@ impl Probe<'_> {
             let result = forwarder_exchange(
                 Upstream::odoh(
                     *addr,
-                    SERVER_NAME,
-                    onetdns_forward::odoh::proxy_request_path(
-                        &cfg.doh_path,
-                        &target_host,
-                        "/dns-query",
+                    HttpServer::new(
+                        version,
+                        SERVER_NAME,
+                        onetdns_forward::odoh::proxy_request_path(
+                            &cfg.doh_path,
+                            &target_host,
+                            "/dns-query",
+                        ),
                     ),
                     UPSTREAM_NAME,
                     upstream_doh,
@@ -239,7 +249,7 @@ impl Probe<'_> {
                 &request,
             );
             record(
-                format!("ODoH proxy {addr}"),
+                format!("ODoH proxy over {over} {addr}"),
                 match (proxies && !mtls, result) {
                     (true, result) if rejected => unverified(addr, result),
                     (true, result) => judge(addr, false, result, &|answer| {
@@ -257,8 +267,7 @@ impl Probe<'_> {
                 let result = forwarder_exchange(
                     Upstream::ohttp(
                         *addr,
-                        SERVER_NAME,
-                        relay.path.clone(),
+                        HttpServer::new(version, SERVER_NAME, relay.path.clone()),
                         UPSTREAM_NAME,
                         "/dns-query",
                         UPSTREAM_NAME,
@@ -268,7 +277,7 @@ impl Probe<'_> {
                     &request,
                 );
                 record(
-                    format!("OHTTP relay {addr}{}", relay.path),
+                    format!("OHTTP relay over {over} {addr}{}", relay.path),
                     if mtls {
                         expect_refused(result, NO_CLIENT_CERT)
                     } else if rejected {

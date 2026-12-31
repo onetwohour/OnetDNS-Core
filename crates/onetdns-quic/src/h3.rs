@@ -8,12 +8,14 @@ mod server;
 mod testing;
 
 pub use client::H3Client;
-pub use frames::{encode_frame, parse_frames, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS};
-pub use message::{answer, H3DnsRequest, H3Response};
-pub use server::H3Connection;
+pub use frames::{encode_frame, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS};
+pub use message::encode_response;
+pub use server::{H3Connection, H3Request};
 
 use crate::conn::{Connection, QuicError};
 
+/// RFC 9114.
+const H3_NO_ERROR: u64 = 0x0100;
 /// RFC 9114.
 const H3_REQUEST_REJECTED: u64 = 0x010b;
 /// RFC 9114.
@@ -43,7 +45,7 @@ pub enum H3Error {
 impl H3Error {
     pub fn code(self) -> u64 {
         match self {
-            Self::NoError => 0x0100,
+            Self::NoError => H3_NO_ERROR,
             Self::GeneralProtocol => 0x0101,
             Self::Internal => 0x0102,
             Self::StreamCreation => 0x0103,

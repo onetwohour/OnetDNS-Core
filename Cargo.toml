@@ -89,6 +89,10 @@ libc = "0.2"
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
 
+# Unoptimized, hashing the debug binary uses up the update tests' waits.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

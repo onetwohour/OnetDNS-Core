@@ -14,7 +14,8 @@ use crate::testing::{answer_for, query};
 use crate::trust::tls_cache_scope;
 use crate::upstream::Upstream;
 
-const PROTOCOLS: [Protocol; 2] = [Protocol::Doq, Protocol::Doh3];
+const DOH3: Protocol = Protocol::Http3(None);
+const PROTOCOLS: [Protocol; 2] = [Protocol::Doq, DOH3];
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 44);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const EARLY: Duration = Duration::from_secs(10);
@@ -33,7 +34,7 @@ fn answer_all(query: &Message, _: &Arrival) -> Act {
 fn lane_to(protocol: Protocol, upstream: &QuicUpstream) -> Lane {
     let server = match protocol {
         Protocol::Doq => Upstream::doq(upstream.addr, "dns.test"),
-        Protocol::Doh3 => Upstream::doh3(upstream.addr, "dns.test", "/dns-query"),
+        Protocol::Http3(_) => Upstream::doh3(upstream.addr, "dns.test", "/dns-query"),
     };
     let forwarder = Forwarder::with_upstreams(vec![server], TIMEOUT);
     forwarder.with_trust(upstream.trust.clone()).on_a_lane()
@@ -364,7 +365,7 @@ fn a_datagram_longer_than_any_packet_leaves_the_connection_up() {
 
 #[test]
 fn a_connection_dropped_with_its_thread_tells_the_server() {
-    for (protocol, no_error) in [(Protocol::Doq, 0x0), (Protocol::Doh3, 0x100)] {
+    for (protocol, no_error) in [(Protocol::Doq, 0x0), (DOH3, 0x100)] {
         let upstream = serve(protocol, answer_all);
         let lane = lane_to(protocol, &upstream);
         lane.resolve(&query("bye.test")).unwrap();
@@ -375,7 +376,7 @@ fn a_connection_dropped_with_its_thread_tells_the_server() {
 
 #[test]
 fn an_answer_to_another_question_closes_the_connection() {
-    for (protocol, protocol_error) in [(Protocol::Doq, 0x2), (Protocol::Doh3, 0x101)] {
+    for (protocol, protocol_error) in [(Protocol::Doq, 0x2), (DOH3, 0x101)] {
         let upstream = serve(protocol, |asked, _| {
             let mut other = asked.clone();
             other.questions = query("other.test").questions;
@@ -397,7 +398,7 @@ fn an_answer_to_another_question_closes_the_connection() {
 fn a_query_that_cannot_go_out_closes_with_an_internal_error() {
     for (protocol, cancelled, internal_error) in [
         (Protocol::Doq, doq::REQUEST_CANCELLED, 0x1),
-        (Protocol::Doh3, h3::H3_REQUEST_CANCELLED, 0x102),
+        (DOH3, h3::H3_REQUEST_CANCELLED, 0x102),
     ] {
         let upstream = serve(protocol, answer_all);
         let mut conn = connect(protocol, &upstream);
@@ -511,7 +512,7 @@ fn session_cache_drops_expired_tickets_and_keeps_every_upstream() {
     let key = |port| Key {
         addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         name: "dns.example".to_string(),
-        protocol: Protocol::Doh3,
+        protocol: DOH3,
         scope: tls_cache_scope(&TrustStore::empty()),
     };
     let mut sessions = HashMap::from([(key(1), session(0, 1))]);
@@ -530,10 +531,10 @@ fn session_cache_drops_expired_tickets_and_keeps_every_upstream() {
 
 #[test]
 fn a_goaway_moves_the_next_query_to_a_new_connection() {
-    let upstream = serve(Protocol::Doh3, |query, _| {
+    let upstream = serve(DOH3, |query, _| {
         Act::AnswerAndGoAway(answer_for(query, ADDRESS))
     });
-    let lane = lane_to(Protocol::Doh3, &upstream);
+    let lane = lane_to(DOH3, &upstream);
     for _ in 0..2 {
         lane.resolve(&query("asked.test")).unwrap();
     }
@@ -544,14 +545,14 @@ fn a_goaway_moves_the_next_query_to_a_new_connection() {
 #[test]
 fn a_request_the_server_leaves_unprocessed_is_asked_again_at_once() {
     for refused in [2, 1] {
-        let upstream = serve(Protocol::Doh3, move |query, arrival| {
+        let upstream = serve(DOH3, move |query, arrival| {
             if arrival.queries == refused {
                 Act::Refuse
             } else {
                 answer_all(query, arrival)
             }
         });
-        let lane = lane_to(Protocol::Doh3, &upstream);
+        let lane = lane_to(DOH3, &upstream);
         let asked = Instant::now();
         for _ in 0..2 {
             lane.resolve(&query("asked.test")).unwrap();
@@ -588,11 +589,11 @@ fn an_error_page_fails_only_its_query() {
     for size in [22, 200 * 1024] {
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = asked.clone();
-        let upstream = serve(Protocol::Doh3, move |_, arrival| {
+        let upstream = serve(DOH3, move |_, arrival| {
             counted.store(arrival.queries, Ordering::Relaxed);
             Act::Page(b"404", vec![b'x'; size])
         });
-        let lane = lane_to(Protocol::Doh3, &upstream);
+        let lane = lane_to(DOH3, &upstream);
         for _ in 0..2 {
             let result = lane.resolve(&query("asked.test"));
             let status = "DoH3 non-200 status: 404".to_string();
@@ -613,8 +614,8 @@ fn an_error_page_fails_only_its_query() {
 
 #[test]
 fn a_success_status_without_a_dns_message_closes_the_connection() {
-    let upstream = serve(Protocol::Doh3, |_, _| Act::Page(b"200", b"<html>".to_vec()));
-    let result = lane_to(Protocol::Doh3, &upstream).resolve(&query("asked.test"));
+    let upstream = serve(DOH3, |_, _| Act::Page(b"200", b"<html>".to_vec()));
+    let result = lane_to(DOH3, &upstream).resolve(&query("asked.test"));
     assert_eq!(result.err(), Some(ForwardError::BadResponse));
     assert_eq!(told(&upstream), (0x101, None));
 }

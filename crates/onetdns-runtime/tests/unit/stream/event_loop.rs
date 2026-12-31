@@ -159,7 +159,7 @@ fn a_connection_waits_for_its_handshake_only_once() {
 }
 
 #[test]
-fn a_connection_keeps_still_until_its_turn_for_the_handshake() {
+fn a_connection_goes_on_sending_while_it_waits_for_its_turn() {
     by_hand(|serving, engine, _| {
         let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
         let clients = [1, 2].map(|route| Correspondent::of(socket.local_addr().unwrap(), route));
@@ -169,10 +169,11 @@ fn a_connection_keeps_still_until_its_turn_for_the_handshake() {
         }
         serving.turn(engine);
         assert_eq!([clients[0].hears(), clients[0].hears()], ["!", "shaken"]);
+        assert_eq!(clients[1].hears(), "!");
         let waiting = &serving.slots[serving.shaking[0] as usize].connection;
-        assert_eq!(waiting.as_ref().unwrap().due(None), None);
-        clients[1].socket.set_nonblocking(true).unwrap();
-        assert!(clients[1].socket.recv(&mut [0; 8]).is_err());
+        assert!(waiting.as_ref().unwrap().due(None).is_some());
+        serving.turn(engine);
+        assert_eq!(clients[1].hears(), "shaken");
     });
 }
 

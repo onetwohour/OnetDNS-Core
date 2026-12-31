@@ -12,6 +12,56 @@ pub(crate) const DEFAULT_UPSTREAM_URLS: [&str; 2] = [
     "h3://1.0.0.1/dns-query#cloudflare-dns.com",
 ];
 
+pub(crate) const UPSTREAM_FORMS: &str =
+    "udp|tcp|tls|https|quic|h3|odoh[+h3]|ohttp[+h3]://host[:port] or an sdns:// DNSCrypt stamp";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamScheme {
+    Udp,
+    Tcp,
+    Tls,
+    Https,
+    Quic,
+    H3,
+    Odoh { h3: bool },
+    Ohttp { h3: bool },
+}
+
+impl UpstreamScheme {
+    pub fn of(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "udp" => Self::Udp,
+            "tcp" => Self::Tcp,
+            "tls" => Self::Tls,
+            "https" => Self::Https,
+            "quic" => Self::Quic,
+            "h3" => Self::H3,
+            "odoh" => Self::Odoh { h3: false },
+            "odoh+h3" => Self::Odoh { h3: true },
+            "ohttp" => Self::Ohttp { h3: false },
+            "ohttp+h3" => Self::Ohttp { h3: true },
+            _ => return None,
+        })
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Udp | Self::Tcp => 53,
+            Self::Tls | Self::Quic => 853,
+            Self::Https | Self::H3 | Self::Odoh { .. } | Self::Ohttp { .. } => 443,
+        }
+    }
+
+    pub fn is_oblivious(self) -> bool {
+        matches!(self, Self::Odoh { .. } | Self::Ohttp { .. })
+    }
+}
+
+fn split_scheme(url: &str) -> Option<(UpstreamScheme, &str)> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    Some((UpstreamScheme::of(scheme)?, rest))
+}
+
 /// An `@` left in `user:pa/ss@host` may follow a password, so then nothing is shown.
 pub fn redact_url_credentials(input: &str) -> String {
     let Some((scheme, rest)) = input.split_once("://") else {
@@ -84,28 +134,24 @@ impl Config {
                     .map(|url| (format!("upstreams of client '{}'", client.name), url))
             }));
         for (label, url) in urls {
-            let scheme = url
-                .trim()
-                .split_once("://")
-                .map(|(scheme, _)| scheme.to_ascii_lowercase());
-            match scheme.as_deref() {
-                Some("tls" | "https") => {}
-                Some("sdns") => {
-                    return invalid(format!(
-                        "{label} has a DNSCrypt server, but DNSCrypt runs over UDP and cannot go through `upstream_proxy`; use tls:// or https://"
-                    ));
-                }
-                Some("odoh" | "ohttp") => {
+            if url.trim().starts_with("sdns://") {
+                return invalid(format!(
+                    "{label} has a DNSCrypt server, but DNSCrypt runs over UDP and cannot go through `upstream_proxy`; use tls:// or https://"
+                ));
+            }
+            match split_scheme(url).map(|(scheme, _)| scheme) {
+                Some(UpstreamScheme::Tls | UpstreamScheme::Https) => {}
+                Some(UpstreamScheme::Odoh { .. } | UpstreamScheme::Ohttp { .. }) => {
                     return invalid(format!(
                         "{label} has {url}, but Oblivious DoH and Oblivious HTTP upstreams cannot go through `upstream_proxy`; use tls:// or https://"
                     ));
                 }
-                Some("quic" | "h3") => {
+                Some(UpstreamScheme::Quic | UpstreamScheme::H3) => {
                     return invalid(format!(
                         "{label} has {url}, but QUIC cannot go through `upstream_proxy`: SOCKS5 carries only TCP, and proxying QUIC over HTTP/3 (CONNECT-UDP) is not supported; use tls:// or https://"
                     ));
                 }
-                _ => {
+                Some(UpstreamScheme::Udp | UpstreamScheme::Tcp) | None => {
                     return invalid(format!(
                         "{label} has {url}, which is plain DNS and cannot go through `upstream_proxy`; use tls:// or https://"
                     ));
@@ -229,12 +275,8 @@ impl Config {
 }
 
 fn upstream_url_is_encrypted(url: &str) -> bool {
-    url.trim().split_once("://").is_some_and(|(scheme, _)| {
-        matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "tls" | "https" | "quic" | "h3" | "odoh" | "ohttp" | "sdns"
-        )
-    })
+    let plain = |(scheme, _)| matches!(scheme, UpstreamScheme::Udp | UpstreamScheme::Tcp);
+    url.trim().starts_with("sdns://") || split_scheme(url).is_some_and(|parts| !plain(parts))
 }
 
 pub(crate) fn parse_upstream_proxy(raw: &str) -> Option<SocketAddr> {
@@ -266,16 +308,9 @@ pub(crate) fn valid_upstream_spec(raw: &str, allow_plain_ip: bool) -> bool {
         return crate::stamp::dnscrypt_upstream(raw).is_some();
     }
 
-    let Some((scheme, rest)) = raw.split_once("://") else {
+    let Some((scheme, rest)) = split_scheme(raw) else {
         return false;
     };
-    let scheme = scheme.to_ascii_lowercase();
-    if !matches!(
-        scheme.as_str(),
-        "udp" | "tcp" | "tls" | "https" | "quic" | "h3" | "odoh" | "ohttp"
-    ) {
-        return false;
-    }
     if rest.is_empty() || rest.matches('#').count() > 1 {
         return false;
     }
@@ -291,8 +326,7 @@ pub(crate) fn valid_upstream_spec(raw: &str, allow_plain_ip: bool) -> bool {
 
     let (authority, path) = endpoint.split_at(endpoint.find('/').unwrap_or(endpoint.len()));
     valid_authority(authority.trim())
-        && (!matches!(scheme.as_str(), "odoh" | "ohttp")
-            || parse_oblivious_upstream_path(path).is_some())
+        && (!scheme.is_oblivious() || parse_oblivious_upstream_path(path).is_some())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -369,12 +403,8 @@ fn valid_authority(authority: &str) -> bool {
 }
 
 fn numeric_upstream_endpoints(raw: &str) -> impl Iterator<Item = SocketAddr> {
-    let target = raw
-        .trim()
-        .split_once("://")
-        .filter(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("odoh") || scheme.eq_ignore_ascii_case("ohttp")
-        })
+    let target = split_scheme(raw)
+        .filter(|(scheme, _)| scheme.is_oblivious())
         .and_then(|(_, rest)| {
             let endpoint = rest.split('#').next().unwrap_or_default();
             parse_oblivious_upstream_path(&endpoint[endpoint.find('/')?..])
@@ -391,16 +421,12 @@ fn numeric_upstream_endpoint(raw: &str) -> Option<SocketAddr> {
     if raw.starts_with("sdns://") {
         return crate::stamp::dnscrypt_upstream(raw).map(|stamp| stamp.addr);
     }
-    let (scheme, rest) = raw
-        .split_once("://")
-        .map(|(scheme, rest)| (scheme.to_ascii_lowercase(), rest))
-        .unwrap_or_else(|| ("udp".to_string(), raw));
-    let default_port = match scheme.as_str() {
-        "udp" | "tcp" => 53,
-        "tls" | "quic" => 853,
-        "https" | "h3" | "odoh" | "ohttp" => 443,
-        _ => return None,
+    let (scheme, rest) = if raw.contains("://") {
+        split_scheme(raw)?
+    } else {
+        (UpstreamScheme::Udp, raw)
     };
+    let default_port = scheme.default_port();
     let authority = rest
         .split('#')
         .next()

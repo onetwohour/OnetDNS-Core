@@ -826,13 +826,22 @@ fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -
     };
     reconcile(&plain).expect("DoH 리스너 열기");
 
-    std::fs::write(dir.join(key_file), "not hex").unwrap();
-    let error = reconcile(&enable(plain.clone())).expect_err("깨진 키 파일로 켜면 안 됩니다");
+    let key_file = dir.join(key_file);
+    let mut enabled = enable(plain);
+    std::fs::write(&key_file, "not hex").unwrap();
+    let error = reconcile(&enabled).expect_err("깨진 키 파일로 켜면 안 됩니다");
     assert!(error.contains("corrupted"), "{error}");
     assert!(
         TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok(),
         "키를 읽기 전에 기존 DoH 리스너를 닫았습니다"
     );
 
+    std::fs::remove_file(&key_file).unwrap();
+    reconcile(&enabled).expect("새 키로 다시 열기");
+    std::fs::write(&key_file, "not hex").unwrap();
+    reconcile(&enabled).expect("열린 리스너는 키를 다시 읽지 않습니다");
+    enabled.listen_doh.push(free_addr());
+    let error = reconcile(&enabled).expect_err("새 리스너가 키 없이 열렸습니다");
+    assert!(error.contains("corrupted"), "{error}");
     generation.close();
 }

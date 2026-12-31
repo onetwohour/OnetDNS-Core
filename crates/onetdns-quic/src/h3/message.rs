@@ -1,293 +1,241 @@
-use onetdns_http2::server::{
-    get_dns_param, valid_doh_request_headers, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST,
-    STATUS_UNSUPPORTED_MEDIA_TYPE,
-};
-use onetdns_http2::{valid_trailer_field, Fields, ResponseHead};
+use std::borrow::Cow;
+use std::ops::Range;
+
+use onetdns_http2::server::Framing;
+use onetdns_http2::{valid_trailer_field, AppResponse, Fields};
 
 use super::frames::{
-    encode_frame, frame_header_len, is_reserved_http2_frame, parse_frames, Frames,
-    FRAME_CANCEL_PUSH, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID,
-    FRAME_PUSH_PROMISE, FRAME_SETTINGS,
+    encode_frame, frame_header, frame_header_len, is_reserved_http2_frame, FRAME_CANCEL_PUSH,
+    FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID, FRAME_PUSH_PROMISE, FRAME_SETTINGS,
 };
 use super::H3Error;
 use crate::conn::Role;
 use crate::{qpack, varint};
 
-/// RFC 9114: connection errors, so before the content.
-fn check_message_frames(frames: Frames<'_>, role: Role) -> Result<(), H3Error> {
-    let mut headers_seen = false;
-    for (frame_type, _) in frames {
-        match frame_type {
-            FRAME_SETTINGS | FRAME_CANCEL_PUSH | FRAME_GOAWAY | FRAME_MAX_PUSH_ID => {
-                return Err(H3Error::FrameUnexpected)
-            }
-            FRAME_PUSH_PROMISE if role == Role::Client => return Err(H3Error::IdError),
-            FRAME_PUSH_PROMISE => return Err(H3Error::FrameUnexpected),
-            FRAME_DATA if !headers_seen => return Err(H3Error::FrameUnexpected),
-            FRAME_HEADERS => headers_seen = true,
-            t if is_reserved_http2_frame(t) => return Err(H3Error::FrameUnexpected),
-            _ => {}
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy, Default)]
+pub(super) struct Message {
+    at: At,
+    part: Part,
+    content: usize,
 }
 
-pub(super) enum Extracted<T> {
-    Done(T),
-    Bad,
-    /// The QPACK state may differ from the peer's now.
-    Fatal(H3Error),
-    Refused(&'static [u8]),
-    Unpaid,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum At {
+    #[default]
+    Frame,
+    Content(u64),
+    Unknown(u64),
 }
 
-#[derive(Debug, Clone)]
-pub struct H3DnsRequest {
-    pub stream_id: u64,
-    buf: Vec<u8>,
-    wire_len: usize,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Part {
+    #[default]
+    Head,
+    Content,
+    Trailers,
 }
 
-impl H3DnsRequest {
-    pub fn wire(&self) -> &[u8] {
-        &self.buf[..self.wire_len]
-    }
+enum Kind {
+    Fields,
+    Content,
+    Unknown,
+}
 
-    pub fn path(&self) -> &[u8] {
-        &self.buf[self.wire_len..]
-    }
+pub(super) enum Read<'a> {
+    Head(&'a [u8]),
+    Content(usize),
+}
 
-    pub fn into_wire(mut self) -> Vec<u8> {
-        self.buf.truncate(self.wire_len);
-        self.buf
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Broken {
+    Connection(H3Error),
+    Message,
+}
+
+impl From<H3Error> for Broken {
+    fn from(error: H3Error) -> Self {
+        Broken::Connection(error)
     }
 }
 
 /// RFC 9204: a section that does not decode is a connection error.
-fn decoded<T>(outcome: Option<bool>) -> Result<bool, Extracted<T>> {
-    outcome.ok_or(Extracted::Fatal(H3Error::DecompressionFailed))
+pub(super) fn decoded(outcome: Option<bool>) -> Result<bool, Broken> {
+    outcome.ok_or(H3Error::DecompressionFailed.into())
 }
 
-/// A front end that reads one request another way could be bypassed.
-pub(super) fn extract_dns_request(
-    head: &mut Fields,
-    limit: usize,
-    sid: u64,
-    buf: &[u8],
-) -> Extracted<H3DnsRequest> {
-    let Some(frames) = parse_frames(buf) else {
-        return Extracted::Fatal(H3Error::FrameError);
-    };
-    if let Err(error) = check_message_frames(frames.clone(), Role::Server) {
-        return Extracted::Fatal(error);
-    }
-    let mut head_section: Option<&[u8]> = None;
-    let mut trailer_section: Option<&[u8]> = None;
-    for (t, payload) in frames.clone() {
-        match t {
-            FRAME_HEADERS | FRAME_DATA if trailer_section.is_some() => {
-                return Extracted::Fatal(H3Error::FrameUnexpected)
-            }
-            FRAME_HEADERS if head_section.is_none() => head_section = Some(payload),
-            FRAME_HEADERS => trailer_section = Some(payload),
-            _ => {}
+impl At {
+    fn content(len: u64) -> Self {
+        match len {
+            0 => At::Frame,
+            left => At::Content(left),
         }
     }
-    let Some(head_section) = head_section else {
-        return Extracted::Bad;
-    };
-    let kept = qpack::decode(head_section, head, |fields| {
-        fields.retained_bytes() <= limit
-    });
-    let request = match decoded(kept) {
-        Ok(true) => dns_request(head, sid, frames),
-        Ok(false) => Extracted::Unpaid,
-        Err(outcome) => return outcome,
-    };
-    if let Some(section) = trailer_section {
-        match decoded(qpack::decode_each(section, head, valid_trailer_field)) {
-            Ok(true) => {}
-            Ok(false) => return Extracted::Bad,
-            Err(outcome) => return outcome,
+
+    fn unknown(len: u64) -> Self {
+        match len {
+            0 => At::Frame,
+            left => At::Unknown(left),
         }
     }
-    request
 }
 
-fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H3DnsRequest> {
-    let body = frames
-        .filter(|&(frame_type, _)| frame_type == FRAME_DATA)
-        .map(|(_, payload)| payload);
-    let body_len = body.clone().map(<[u8]>::len).fold(0, usize::saturating_add);
-    let (path, media) = match valid_doh_request_headers(head, body_len) {
-        Ok(request) => request,
-        Err(STATUS_BAD_REQUEST) => return Extracted::Bad,
-        Err(status) => return Extracted::Refused(status.as_bytes()),
-    };
-    let mut buf = match media {
-        Some(Media::Dns) => body.fold(
-            Vec::with_capacity(body_len + path.len()),
-            |mut wire, payload| {
-                wire.extend_from_slice(payload);
-                wire
-            },
-        ),
-        Some(_) => return Extracted::Refused(STATUS_UNSUPPORTED_MEDIA_TYPE.as_bytes()),
-        None => match get_dns_param(path) {
-            Some(mut wire) => {
-                wire.reserve_exact(path.len());
-                wire
-            }
-            None => return Extracted::Bad,
-        },
-    };
-    let wire_len = buf.len();
-    buf.extend_from_slice(path);
-    Extracted::Done(H3DnsRequest {
-        stream_id,
-        buf,
-        wire_len,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum H3Response {
-    /// `age` is RFC 9111's.
-    Dns {
-        body: Vec<u8>,
-        age: u32,
-    },
-    /// A 200 without a DNS message is one too.
-    NotDns(u16),
-    Unprocessed,
-    Reset,
-    NoRoom,
-}
-
-/// HTTP/3 has no 101. Which HEADERS is final shows only once it is decoded.
-fn read_final_head(
-    scratch: &mut Fields,
-    frames: &mut Frames<'_>,
-) -> Result<Option<(u16, ResponseHead)>, Extracted<H3Response>> {
-    for (t, payload) in frames {
-        match t {
-            FRAME_HEADERS => {
-                let mut head = ResponseHead::new(Some("application/dns-message"));
-                let valid = decoded(qpack::decode_each(payload, scratch, |name, value| {
-                    head.field(name, value)
-                }))?;
-                match head.status() {
-                    Some(status) if valid && status >= 200 => return Ok(Some((status, head))),
-                    Some(_) if valid => {}
-                    _ => return Err(Extracted::Bad),
+impl Message {
+    /// Returns how much of `buf` is in use: the content, then what cannot be read yet.
+    pub(super) fn read<E: From<Broken>>(
+        &mut self,
+        buf: &mut [u8],
+        role: Role,
+        mut each: impl FnMut(Read<'_>) -> Result<bool, E>,
+    ) -> Result<usize, E> {
+        let mut at = self.content;
+        loop {
+            let unread = &buf[at..];
+            match self.at {
+                At::Frame => {
+                    let Some((frame_type, len, start)) = frame_header(unread) else {
+                        break;
+                    };
+                    let kind = self.kind(frame_type, role).map_err(Broken::from)?;
+                    if let Kind::Fields = kind {
+                        let end = usize::try_from(len)
+                            .ok()
+                            .and_then(|len| len.checked_add(start));
+                        let Some(section) = end.and_then(|end| unread.get(start..end)) else {
+                            break;
+                        };
+                        self.fields(section, &mut each)?;
+                        at += start + section.len();
+                        continue;
+                    }
+                    self.at = match kind {
+                        Kind::Content => At::content(len),
+                        _ => At::unknown(len),
+                    };
+                    at += start;
+                }
+                At::Content(_) | At::Unknown(_) if unread.is_empty() => break,
+                At::Content(left) => {
+                    let taken = left.min(unread.len() as u64) as usize;
+                    pull(buf, at..at + taken, self.content);
+                    at += taken;
+                    self.content += taken;
+                    self.at = At::content(left - taken as u64);
+                    each(Read::Content(self.content))?;
+                }
+                At::Unknown(left) => {
+                    let passed = left.min(unread.len() as u64);
+                    at += passed as usize;
+                    self.at = At::unknown(left - passed);
                 }
             }
-            FRAME_DATA => return Err(Extracted::Bad),
-            _ => {}
         }
+        let len = self.content + buf.len() - at;
+        pull(buf, at..buf.len(), self.content);
+        Ok(len)
     }
-    Ok(None)
-}
 
-pub(super) fn extract_dns_response(
-    scratch: &mut Fields,
-    mut message: Vec<u8>,
-) -> Extracted<H3Response> {
-    let Some(mut frames) = parse_frames(&message) else {
-        return Extracted::Fatal(H3Error::FrameError);
-    };
-    if let Err(error) = check_message_frames(frames.clone(), Role::Client) {
-        return Extracted::Fatal(error);
+    /// RFC 9114: a frame cut short by the stream's end is a connection error.
+    pub(super) fn end(self, len: usize) -> Result<(), Broken> {
+        if self.at != At::Frame || len != self.content {
+            return Err(H3Error::FrameError.into());
+        }
+        if self.part == Part::Head {
+            return Err(Broken::Message);
+        }
+        Ok(())
     }
-    let (status, head) = match read_final_head(scratch, &mut frames) {
-        Ok(Some(head)) => head,
-        Ok(None) => return Extracted::Bad,
-        Err(outcome) => return outcome,
-    };
-    let mut trailer_seen = false;
-    let mut body_len = 0;
-    for (t, payload) in frames {
-        match t {
-            FRAME_HEADERS | FRAME_DATA if trailer_seen => {
-                return Extracted::Fatal(H3Error::FrameUnexpected)
-            }
-            FRAME_HEADERS => {
-                match decoded(qpack::decode_each(payload, scratch, valid_trailer_field)) {
-                    Ok(true) => {}
-                    Ok(false) => return Extracted::Bad,
-                    Err(outcome) => return outcome,
-                }
-                trailer_seen = true;
-            }
-            FRAME_DATA => body_len += payload.len(),
-            _ => {}
+
+    fn kind(self, frame_type: u64, role: Role) -> Result<Kind, H3Error> {
+        match (frame_type, self.part) {
+            (FRAME_HEADERS, Part::Head | Part::Content) => Ok(Kind::Fields),
+            (FRAME_DATA, Part::Content) => Ok(Kind::Content),
+            (FRAME_PUSH_PROMISE, _) if role == Role::Client => Err(H3Error::IdError),
+            (
+                FRAME_HEADERS | FRAME_DATA | FRAME_PUSH_PROMISE | FRAME_SETTINGS
+                | FRAME_CANCEL_PUSH | FRAME_GOAWAY | FRAME_MAX_PUSH_ID,
+                _,
+            ) => Err(H3Error::FrameUnexpected),
+            (reserved, _) if is_reserved_http2_frame(reserved) => Err(H3Error::FrameUnexpected),
+            _ => Ok(Kind::Unknown),
         }
     }
-    if head.length().is_some_and(|length| length != body_len) {
-        return Extracted::Bad;
-    }
-    if status == 200 && head.typed() && body_len <= MAX_DNS_MESSAGE {
-        keep_data(&mut message);
-        Extracted::Done(H3Response::Dns {
-            body: message,
-            age: head.age(),
-        })
-    } else {
-        Extracted::Done(H3Response::NotDns(status))
+
+    fn fields<E: From<Broken>>(
+        &mut self,
+        section: &[u8],
+        each: &mut impl FnMut(Read<'_>) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        if self.part == Part::Head {
+            if each(Read::Head(section))? {
+                self.part = Part::Content;
+            }
+            return Ok(());
+        }
+        self.part = Part::Trailers;
+        let valid = Fields::lend(|list| qpack::decode_each(section, list, valid_trailer_field));
+        match decoded(valid)? {
+            true => Ok(()),
+            false => Err(Broken::Message.into()),
+        }
     }
 }
 
-fn keep_data(message: &mut Vec<u8>) {
-    let (mut read, mut kept) = (0, 0);
-    loop {
-        let mut frames = Frames::new(&message[read..]);
-        let Some((frame_type, payload)) = frames.next() else {
-            break;
-        };
-        let end = message.len() - frames.unread();
-        let start = end - payload.len();
-        if frame_type == FRAME_DATA {
-            message.copy_within(start..end, kept);
-            kept += end - start;
-        }
-        read = end;
+/// Bytes already in their place stay, or a head that comes in pieces would be moved each time.
+fn pull(buf: &mut [u8], from: Range<usize>, to: usize) {
+    if from.start > to {
+        buf.copy_within(from, to);
     }
-    message.truncate(kept);
 }
+
+pub(super) type FieldLine<'a> = (&'a str, &'a str);
 
 /// The length is known only once the section is written, so it is rotated in front.
-fn push_headers_frame(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
+fn push_headers_frame<'f>(out: &mut Vec<u8>, fields: impl Iterator<Item = FieldLine<'f>>) {
     varint::write(out, FRAME_HEADERS);
     let start = out.len();
-    qpack::encode_field_section(out, headers);
+    qpack::encode_field_section(out, fields);
     let len = (out.len() - start) as u64;
     varint::write(out, len);
     out[start..].rotate_right(varint::len(len));
 }
 
-fn head_capacity(headers: &[(&[u8], &[u8])], body_len: usize) -> usize {
-    let section = qpack::max_field_section_len(headers);
-    frame_header_len(FRAME_HEADERS, section) + section + frame_header_len(FRAME_DATA, body_len)
-}
-
-pub(super) fn encode_message(headers: &[(&[u8], &[u8])], body: &[u8]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(head_capacity(headers, body.len()) + body.len());
-    push_headers_frame(&mut message, headers);
+pub(super) fn encode_message<'f>(
+    fields: impl Iterator<Item = FieldLine<'f>> + Clone,
+    body: &[u8],
+) -> Vec<u8> {
+    let section = qpack::max_field_section_len(fields.clone());
+    let head = frame_header_len(FRAME_HEADERS, section) + section;
+    let frames = head + frame_header_len(FRAME_DATA, body.len()) + body.len();
+    let mut message = Vec::with_capacity(frames);
+    push_headers_frame(&mut message, fields);
     if !body.is_empty() {
         encode_frame(&mut message, FRAME_DATA, body);
     }
     message
 }
 
-/// RFC 8484: `max_age` is at most the lowest TTL.
-pub fn answer(dns: &[u8], max_age: u32) -> Vec<u8> {
-    let cache_control = onetdns_http2::DohCacheControl(max_age).value();
-    let headers: [(&[u8], &[u8]); 3] = [
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-        (b"cache-control", cache_control.as_str().as_bytes()),
-    ];
-    encode_message(&headers, dns)
+struct Encoding;
+
+impl Framing for Encoding {
+    type Sent = Option<Vec<u8>>;
+
+    fn reply<'f>(
+        self,
+        status: &'f str,
+        fields: impl Iterator<Item = FieldLine<'f>> + Clone,
+        body: Cow<'_, [u8]>,
+    ) -> Self::Sent {
+        let status = std::iter::once((":status", status));
+        Some(encode_message(status.chain(fields), &body))
+    }
+
+    fn reset(self) -> Self::Sent {
+        None
+    }
+}
+
+pub fn encode_response(response: AppResponse<'_>) -> Option<Vec<u8>> {
+    response.send(Encoding)
 }
 
 #[cfg(test)]

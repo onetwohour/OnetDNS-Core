@@ -1,18 +1,13 @@
 mod connection;
+mod response;
 
 use std::io::{Read, Write};
 
 use crate::frame::frame_type;
 use crate::wire::read_frame_into;
 use crate::H2Error;
-pub use connection::{H2Connection, H2Response};
-use connection::{Payload, KEY_CONFIGS};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObliviousMedia {
-    Odoh,
-    Ohttp,
-}
+pub use connection::H2Connection;
+pub use response::{After, Awaited, HttpResponse, ObliviousMedia, Payload, ResponseHead};
 
 pub struct H2Client<S> {
     stream: S,
@@ -46,8 +41,7 @@ impl<S: Read + Write> H2Client<S> {
         path: &str,
         dns_wire: &[u8],
     ) -> Result<(Vec<u8>, u32), H2Error> {
-        let stream = self.conn.query(authority, path, dns_wire)?;
-        self.response(stream, false, |_| {})
+        self.request(authority, path, Some(dns_wire), Payload::Dns, false, |_| {})
     }
 
     /// A server acknowledges a PING before it works on the query, so silence means it is gone.
@@ -58,9 +52,14 @@ impl<S: Read + Write> H2Client<S> {
         dns_wire: &[u8],
         on_alive: impl FnOnce(&mut S),
     ) -> Result<(Vec<u8>, u32), H2Error> {
-        self.conn.ping();
-        let stream = self.conn.query(authority, path, dns_wire)?;
-        self.response(stream, true, on_alive)
+        self.request(
+            authority,
+            path,
+            Some(dns_wire),
+            Payload::Dns,
+            true,
+            on_alive,
+        )
     }
 
     pub fn oblivious_probed(
@@ -71,12 +70,19 @@ impl<S: Read + Write> H2Client<S> {
         media: ObliviousMedia,
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
-        self.request(authority, path, Some(message), media.into(), true, on_alive)
-            .map(|(body, _)| body)
+        self.request(
+            authority,
+            path,
+            Some(message),
+            Some(media).into(),
+            true,
+            on_alive,
+        )
+        .map(|(body, _)| body)
     }
 
     pub fn key_configs(&mut self, authority: &str, path: &str) -> Result<Vec<u8>, H2Error> {
-        self.request(authority, path, None, KEY_CONFIGS, false, |_| {})
+        self.request(authority, path, None, Payload::KeyConfigs, false, |_| {})
             .map(|(body, _)| body)
     }
 
@@ -141,14 +147,14 @@ impl<S: Read + Write> H2Client<S> {
     }
 }
 
-fn answer(response: H2Response) -> Result<(Vec<u8>, u32), H2Error> {
+fn answer(response: HttpResponse) -> Result<(Vec<u8>, u32), H2Error> {
     match response {
-        H2Response::Body { body, age } => Ok((body, age)),
-        H2Response::Status(status) => Err(H2Error::BadStatus(status)),
-        H2Response::NoRoom => Err(H2Error::NoRoom),
-        H2Response::Refused => Err(H2Error::Refused),
+        HttpResponse::Body { body, age } => Ok((body, age)),
+        HttpResponse::NoRoom => Err(H2Error::NoRoom),
+        HttpResponse::Refused => Err(H2Error::Refused),
         // The connection is replaced rather than trusted after its server reset a request.
-        H2Response::Reset => Err(H2Error::Protocol),
+        HttpResponse::Status(200) | HttpResponse::Reset => Err(H2Error::Protocol),
+        HttpResponse::Status(status) => Err(H2Error::BadStatus(status)),
     }
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -99,17 +99,29 @@ fn data_not_taken_keeps_its_place_in_the_window() {
     assert_eq!(window.raise(100), Some(160));
 }
 
+fn client_with_window(window: u64) -> Connection {
+    let mut tp = TransportParams::client_defaults();
+    tp.initial_max_data = window;
+    let config = client_cfg(vec![b"doq".to_vec()]);
+    Connection::new_client(config, b"INITDCID", b"CLIENTID", tp).unwrap()
+}
+
+#[test]
+fn a_client_gets_the_window_of_a_stopped_stream_back() {
+    let mut client = client_with_window(8);
+    client.read_streams_as_they_arrive();
+    client.send_dns_message(0, b"query").unwrap();
+    client.peer_max_streams_bidi = 1;
+    client.on_stream(0, 1, false, b"bcdef".to_vec()).unwrap();
+    client.stop_sending(0, 0x0100);
+    assert_eq!(client.recv_window.limit, 6 + 8);
+    client.on_stream(0, 6, false, b"ghijkl".to_vec()).unwrap();
+    assert_eq!(client.recv_window.limit, 12 + 8);
+}
+
 #[test]
 fn a_client_gets_the_window_of_a_reset_stream_back() {
-    let mut tp = TransportParams::client_defaults();
-    tp.initial_max_data = 8;
-    let mut client = Connection::new_client(
-        client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID",
-        b"CLIENTID",
-        tp,
-    )
-    .unwrap();
+    let mut client = client_with_window(8);
     client.send_dns_message(0, b"query").unwrap();
     client
         .on_stream(0, 0, false, b"\x00\x09abc".to_vec())
@@ -130,15 +142,7 @@ fn a_client_keeps_its_first_window_as_it_takes_data() {
             .collect()
     };
     for whole in [true, false] {
-        let mut tp = TransportParams::client_defaults();
-        tp.initial_max_data = 8;
-        let mut client = Connection::new_client(
-            client_cfg(vec![b"doq".to_vec()]),
-            b"INITDCID",
-            b"CLIENTID",
-            tp,
-        )
-        .unwrap();
+        let mut client = client_with_window(8);
         if !whole {
             client.read_streams_as_they_arrive();
         }
@@ -213,7 +217,9 @@ fn walked_recv_payload(conn: &Connection) -> usize {
 
 fn walked_untaken(conn: &Connection) -> u64 {
     let kept = |stream: &StreamRecv| {
-        stream.highest_offset - stream.asm.recv_offset + stream.buf.len() as u64
+        stream.data.as_ref().map_or(0, |data| {
+            stream.highest_offset - data.asm.recv_offset + data.buf.len() as u64
+        })
     };
     let streams: u64 = conn.streams.values().map(kept).sum();
     let arrived = conn.arrived.iter().map(|(_, data, _)| data.len() as u64);
@@ -245,7 +251,8 @@ fn stream_data_is_held_once_and_counted_as_held() {
             usize::try_from(state % u64::try_from(bound).unwrap()).unwrap()
         };
         let mut arrived: HashMap<u64, Vec<u8>> = HashMap::new();
-        let mut delivered = std::collections::HashSet::new();
+        let mut delivered = HashSet::new();
+        let (mut sent, mut stopped) = (HashSet::new(), HashSet::new());
         for step in 0..3000 {
             let stream = u64::try_from(step / 25 + random(8)).unwrap();
             let id = stream << 2;
@@ -253,12 +260,14 @@ fn stream_data_is_held_once_and_counted_as_held() {
                 0 => conn.on_reset_stream(id, 0x10, LENGTH as u64).unwrap(),
                 1..=4 if whole => {
                     for (id, query) in conn.take_stream_requests() {
+                        assert!(!stopped.contains(&id), "거절한 {id} 스트림이 나왔습니다");
                         assert!(delivered.insert(id), "{id} 스트림이 두 번 나왔습니다");
                         assert_eq!(query, message(id >> 2)[2..]);
                     }
                 }
                 1..=4 => {
                     for (id, data, end) in conn.take_readable() {
+                        assert!(!stopped.contains(&id), "거절한 {id} 스트림이 나왔습니다");
                         let so_far = arrived.entry(id).or_default();
                         so_far.extend(data);
                         if end {
@@ -267,7 +276,14 @@ fn stream_data_is_held_once_and_counted_as_held() {
                         }
                     }
                 }
+                5 if sent.contains(&id) => {
+                    if !conn.recv_stream_ended(id) {
+                        stopped.insert(id);
+                    }
+                    conn.stop_sending(id, 0x10);
+                }
                 _ => {
+                    sent.insert(id);
                     let offset = random(LENGTH);
                     let end = offset + 1 + random(LENGTH - offset);
                     let piece = message(stream)[offset..end].to_vec();
@@ -281,14 +297,78 @@ fn stream_data_is_held_once_and_counted_as_held() {
             if whole {
                 assert!(conn.arrived.iter().all(|(_, _, fin)| *fin));
             } else {
-                assert!(conn
-                    .streams
-                    .values()
-                    .all(|stream| stream.buf.capacity() == 0));
+                assert!(conn.streams.values().all(|stream| stream
+                    .data
+                    .as_ref()
+                    .is_none_or(|data| data.buf.capacity() == 0)));
             }
         }
         assert!(delivered.len() > 32, "{}개만 나왔습니다", delivered.len());
+        assert!(stopped.len() > 16, "{}개만 거절했습니다", stopped.len());
     }
+}
+
+#[test]
+fn a_stream_asked_to_stop_only_counts_against_the_window() {
+    let mut tp = TransportParams::server_defaults();
+    tp.initial_max_data = 8;
+    let mut conn = Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID", tp);
+    conn.read_streams_as_they_arrive();
+    conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
+    conn.on_stream(0, 4, false, b"ef".to_vec()).unwrap();
+    conn.stop_sending(0, 0x0100);
+    conn.stop_sending(0, 0x0100);
+    assert_eq!(conn.asked_to_stop(), [(0, 0x0100)]);
+    assert_eq!((conn.recv_payload, conn.untaken_stream_bytes()), (2, 2));
+    assert_eq!(conn.take_readable(), []);
+    assert_eq!((conn.recv_payload, conn.untaken_stream_bytes()), (0, 0));
+
+    conn.on_stream(0, 6, false, b"gh".to_vec()).unwrap();
+    assert_eq!((conn.recv_payload, conn.untaken_stream_bytes()), (0, 0));
+    let past = conn.on_stream(0, 8, false, b"i".to_vec());
+    assert_eq!(past, Err(QuicError::FlowControl));
+    conn.allow_peer_data(1);
+    let cut = conn.on_stream(0, 7, true, vec![]);
+    assert_eq!(cut, Err(QuicError::FinalSize));
+    conn.on_stream(0, 8, true, b"i".to_vec()).unwrap();
+    assert!(conn.streams.is_empty(), "끝난 스트림의 상태가 남았습니다");
+    assert_eq!(conn.take_readable(), []);
+}
+
+#[test]
+fn a_stream_that_came_whole_is_dropped_without_a_word() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    conn.read_streams_as_they_arrive();
+    conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
+    conn.on_stream(0, 2, true, b"cd".to_vec()).unwrap();
+    conn.stop_sending(0, 0x0100);
+    assert_eq!(conn.asked_to_stop(), []);
+    conn.on_stream(0, 2, true, b"cd".to_vec()).unwrap();
+    conn.on_reset_stream(0, 0x10, 4).unwrap();
+    assert_eq!(conn.take_readable(), []);
+    assert_eq!(conn.take_resets(), []);
+    assert!(conn.streams.is_empty(), "끝난 스트림의 상태가 남았습니다");
+}
+
+#[test]
+fn a_stream_whose_end_is_known_leaves_nothing_once_stopped() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    conn.read_streams_as_they_arrive();
+    conn.on_stream(0, 4, true, b"ef".to_vec()).unwrap();
+    conn.stop_sending(0, 0x0100);
+    assert_eq!(conn.asked_to_stop(), [(0, 0x0100)]);
+    assert!(conn.streams.is_empty(), "끝난 스트림의 상태가 남았습니다");
+    conn.on_stream(0, 0, false, b"abcd".to_vec()).unwrap();
+    assert_eq!((conn.recv_payload, conn.untaken_stream_bytes()), (0, 0));
+    assert_eq!(conn.take_readable(), []);
 }
 
 #[test]

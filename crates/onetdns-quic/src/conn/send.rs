@@ -228,6 +228,10 @@ impl Connection {
             let period = closed.period_mut();
             return period.is_some_and(|period| period.next_datagram(out));
         }
+        // The answer to a held hello also acknowledges it.
+        if self.has_hello() {
+            return false;
+        }
         self.refill_burst_credit();
         let mut dg = Datagram {
             buf: out,

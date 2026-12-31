@@ -168,6 +168,6 @@ fn ddr_endpoints_follow_the_configured_encrypted_listeners() {
     cfg.ohttp_gateway = true;
     cfg.listen_doh3 = vec!["127.0.0.1:443".parse().unwrap()];
     for endpoint in ddr_endpoints_from(&cfg) {
-        assert_eq!(endpoint.ohttp, endpoint.alpn == ["h2"], "{endpoint:?}");
+        assert_eq!(endpoint.ohttp, endpoint.alpn != ["dot"], "{endpoint:?}");
     }
 }

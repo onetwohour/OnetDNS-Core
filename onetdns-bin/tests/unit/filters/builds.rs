@@ -1,5 +1,6 @@
 use super::*;
-use std::time::Duration;
+
+use onetdns_core::test_threads::spawn;
 
 use crate::testing::wait_until;
 
@@ -88,12 +89,8 @@ fn replacing_a_file_waits_for_the_running_build_without_stopping_it() {
     let builds = FilterBuilds::default();
     let turn = builds.rebuild_turn(builds.request()).unwrap();
     std::thread::scope(|scope| {
-        let replace = scope.spawn(|| drop(builds.idle_turn()));
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            !replace.is_finished(),
-            "빌드가 읽는 파일을 빌드 도중에 바꿉니다"
-        );
+        let mut replace = spawn(scope, || drop(builds.idle_turn()));
+        assert!(replace.sleeps(), "빌드가 읽는 파일을 빌드 도중에 바꿉니다");
         assert!(
             !turn.superseded(),
             "파일을 바꾸려고 기다리는 작업이 도는 빌드를 멈춥니다"

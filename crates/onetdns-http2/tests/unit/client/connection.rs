@@ -1,22 +1,8 @@
 use super::*;
-use crate::hpack;
+use crate::{hpack, ObliviousMedia};
 
-fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
-    headers.iter().copied().collect()
-}
-
-fn response_metadata(headers: &Fields, payload: Payload) -> Option<ResponseHead> {
-    let mut head = ResponseHead::new(payload.response_type);
-    let valid = headers.iter().all(|(name, value)| head.field(name, value));
-    final_status(&head, payload).filter(|_| valid).map(|_| head)
-}
-
-fn status_and_length(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
-    response_metadata(headers, payload).and_then(|head| Some((head.status()?, head.length())))
-}
-
-fn fresh(body: &[u8]) -> H2Response {
-    H2Response::Body {
+fn fresh(body: &[u8]) -> HttpResponse {
+    HttpResponse::Body {
         body: body.to_vec(),
         age: 0,
     }
@@ -41,7 +27,7 @@ fn feed(
     frame_flags: u8,
     stream: u32,
     payload: &[u8],
-) -> Result<Vec<(u32, H2Response)>, H2Error> {
+) -> Result<Vec<(u32, HttpResponse)>, H2Error> {
     let header = FrameHeader::new(kind, frame_flags, stream, payload.len() as u32);
     let mut ended = Vec::new();
     conn.receive(header, payload, |stream, response| {
@@ -62,7 +48,8 @@ fn connected(values: &[(u16, u32)]) -> H2Connection {
 }
 
 fn query(conn: &mut H2Connection) -> u32 {
-    conn.query("dns.test", "/dns-query", b"query").unwrap()
+    conn.request("dns.test", "/dns-query", Some(b"query"), Payload::Dns)
+        .unwrap()
 }
 
 fn head(status: &str) -> Vec<u8> {
@@ -72,7 +59,7 @@ fn head(status: &str) -> Vec<u8> {
     ])
 }
 
-fn answer(conn: &mut H2Connection, stream: u32, body: &[u8]) -> Vec<(u32, H2Response)> {
+fn answer(conn: &mut H2Connection, stream: u32, body: &[u8]) -> Vec<(u32, HttpResponse)> {
     respond(conn, stream, flags::END_STREAM, body)
 }
 
@@ -81,7 +68,7 @@ fn respond(
     stream: u32,
     data_flags: u8,
     body: &[u8],
-) -> Vec<(u32, H2Response)> {
+) -> Vec<(u32, HttpResponse)> {
     let ended = feed(
         conn,
         frame_type::HEADERS,
@@ -103,86 +90,6 @@ fn goaway(last_stream: u32) -> Vec<u8> {
 }
 
 #[test]
-fn response_heads_that_break_a_rule_are_rejected() {
-    let duplicate: [(&[u8], &[u8]); 3] = [
-        (b":status", b"200"),
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-    ];
-    assert!(response_metadata(&owned_headers(&duplicate), DNS).is_none());
-
-    let late_status = owned_headers(&[
-        (b"content-type", b"application/dns-message"),
-        (b":status", b"200"),
-    ]);
-    assert!(response_metadata(&late_status, DNS).is_none());
-
-    let two_lengths = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-        (b"content-length", b"3"),
-        (b"content-length", b"4"),
-    ]);
-    assert!(response_metadata(&two_lengths, DNS).is_none());
-
-    let bad_type: [(&[u8], &[u8]); 2] = [(b":status", b"200"), (b"content-type", b"text/plain")];
-    assert!(response_metadata(&owned_headers(&bad_type), DNS).is_none());
-
-    let two_types = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-        (b"content-type", b"application/dns-message"),
-    ]);
-    assert!(response_metadata(&two_types, DNS).is_none());
-
-    let oversized = (MAX_DNS_MESSAGE + 1).to_string();
-    let oversized_headers = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-        (b"content-length", oversized.as_bytes()),
-    ]);
-    assert!(response_metadata(&oversized_headers, DNS).is_none());
-}
-
-#[test]
-fn oblivious_responses_carry_their_own_media_type() {
-    let dns_typed = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-    ]);
-    assert!(response_metadata(&dns_typed, ODOH).is_none());
-
-    let largest = crate::server::MAX_ODOH_MESSAGE.to_string();
-    let message = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"application/oblivious-dns-message"),
-        (b"content-length", largest.as_bytes()),
-    ]);
-    assert_eq!(
-        status_and_length(&message, ODOH),
-        Some((200, Some(crate::server::MAX_ODOH_MESSAGE)))
-    );
-    assert!(
-        response_metadata(&message, DNS).is_none(),
-        "a DoH query must not take an ODoH message for an answer"
-    );
-
-    let encapsulated = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"message/ohttp-res"),
-    ]);
-    assert_eq!(status_and_length(&encapsulated, OHTTP), Some((200, None)));
-    let request_typed = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"message/ohttp-req"),
-    ]);
-    assert!(
-        response_metadata(&request_typed, OHTTP).is_none(),
-        "a relay must not pass on a request as a response"
-    );
-}
-
-#[test]
 fn an_oblivious_request_names_the_media_type_of_its_protocol() {
     let odoh = "application/oblivious-dns-message";
     for (media, content_type, accept) in [
@@ -194,7 +101,7 @@ fn an_oblivious_request_names_the_media_type_of_its_protocol() {
         ),
     ] {
         let mut conn = connected(&[]);
-        let stream = conn.oblivious("relay.test", "/relay", b"sealed", media);
+        let stream = conn.request("relay.test", "/relay", Some(b"sealed"), Some(media).into());
         let sent = frames(conn.output());
         assert_eq!(
             (sent[0].0, sent[0].2),
@@ -224,7 +131,7 @@ fn only_memory_bounds_an_encapsulated_response() {
     let mut conn = connected(&[]);
     conn.budget = Arc::new(Budget::new(usize::MAX));
     let stream = conn
-        .request("relay.test", "/", Some(b"query"), OHTTP)
+        .request("relay.test", "/", Some(b"query"), Payload::Ohttp)
         .unwrap();
     let head = hpack::encode_response(&[(":status", "200"), ("content-type", "message/ohttp-res")]);
     feed(
@@ -247,14 +154,17 @@ fn only_memory_bounds_an_encapsulated_response() {
 
 #[test]
 fn a_body_past_its_announced_length_ends_the_connection() {
-    for payload in [DNS, OHTTP] {
+    for (payload, media) in [
+        (Payload::Dns, "application/dns-message"),
+        (Payload::Ohttp, "message/ohttp-res"),
+    ] {
         let mut conn = connected(&[]);
         let stream = conn
             .request("dns.test", "/", Some(b"query"), payload)
             .unwrap();
         let head = hpack::encode_response(&[
             (":status", "200"),
-            ("content-type", payload.response_type.unwrap()),
+            ("content-type", media),
             ("content-length", "3"),
         ]);
         feed(
@@ -282,7 +192,7 @@ fn a_response_without_room_ends_only_its_stream() {
 
     assert_eq!(
         respond(&mut conn, refused, 0, &[2; 130]),
-        [(refused, H2Response::NoRoom)]
+        [(refused, HttpResponse::NoRoom)]
     );
     let cancel = error_code::CANCEL.to_be_bytes().to_vec();
     assert!(frames(conn.output()).contains(&(frame_type::RST_STREAM, 0, refused, cancel)));
@@ -304,74 +214,16 @@ fn a_response_without_room_ends_only_its_stream() {
 }
 
 #[test]
-fn error_status_is_not_judged_as_a_dns_answer() {
-    let html = owned_headers(&[(b":status", b"404"), (b"content-type", b"text/html")]);
-    assert_eq!(status_and_length(&html, DNS), Some((404, None)));
-
-    let page_length = (MAX_DNS_MESSAGE + 1).to_string();
-    let long_page = owned_headers(&[
-        (b":status", b"404"),
-        (b"content-type", b"text/html"),
-        (b"content-length", page_length.as_bytes()),
-    ]);
-    assert_eq!(
-        status_and_length(&long_page, DNS),
-        Some((404, Some(MAX_DNS_MESSAGE + 1)))
-    );
-
-    let bare = owned_headers(&[(b":status", b"503")]);
-    assert_eq!(status_and_length(&bare, DNS), Some((503, None)));
-}
-
-#[test]
-/// RFC 8484 has a DoH client take the Age off the TTLs.
-fn the_age_of_a_cached_response_comes_with_it() {
-    let age_of = |values: &[&[u8]]| {
-        let mut headers: Vec<(&[u8], &[u8])> = vec![
-            (b":status", b"200"),
-            (b"content-type", b"application/dns-message"),
-        ];
-        headers.extend(values.iter().map(|value| (&b"age"[..], *value)));
-        response_metadata(&owned_headers(&headers), DNS).map(|head| head.age())
-    };
-    assert_eq!(age_of(&[]), Some(0));
-    assert_eq!(age_of(&[b"250"]), Some(250));
-    assert_eq!(age_of(&[b"30", b"250", b"7"]), Some(250));
-    assert_eq!(age_of(&[b"-5"]), Some(0));
-    assert_eq!(age_of(&[b"99999999999"]), Some(u32::MAX));
-}
-
-#[test]
-fn response_headers_reject_invalid_field_syntax() {
-    let valid: [(&[u8], &[u8]); 2] = [
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-    ];
-    for (name, value) in [
-        (&b"bad\0name"[..], &b"value"[..]),
-        (&b"x-test"[..], &b"bad\rvalue"[..]),
-        (&b"x-test"[..], &b" leading"[..]),
-        (&b"te"[..], &b"trailers"[..]),
-    ] {
-        let mut headers = owned_headers(&valid);
-        headers.push(name, value);
-        assert!(
-            response_metadata(&headers, DNS).is_none(),
-            "{name:?}: {value:?}"
-        );
-    }
-
-    let mut bad_length = owned_headers(&valid);
-    bad_length.push(b"content-length", b"+3");
-    assert!(response_metadata(&bad_length, DNS).is_none());
-}
-
-#[test]
 /// RFC 8484 asks for ID 0 so caches can share answers.
 fn a_query_is_a_dns_message_post_with_id_zero() {
     let mut conn = connected(&[]);
     let stream = conn
-        .query("dns.test", "/dns-query", &[0xab, 0xcd, 1, 2])
+        .request(
+            "dns.test",
+            "/dns-query",
+            Some(&[0xab, 0xcd, 1, 2]),
+            Payload::Dns,
+        )
         .unwrap();
     assert_eq!(stream, 1);
     let sent = frames(conn.output());
@@ -398,6 +250,20 @@ fn a_query_is_a_dns_message_post_with_id_zero() {
 }
 
 #[test]
+fn a_page_in_place_of_an_answer_ends_only_its_stream() {
+    let mut conn = connected(&[]);
+    let [page, asked] = [(); 2].map(|()| query(&mut conn));
+    conn.output().clear();
+    let head = hpack::encode_response(&[(":status", "200"), ("content-type", "text/html")]);
+    let (kind, whole) = (frame_type::HEADERS, flags::END_HEADERS);
+    let ended = feed(&mut conn, kind, whole, page, &head).unwrap();
+    assert_eq!(ended, [(page, HttpResponse::Status(200))]);
+    let cancel = error_code::CANCEL.to_be_bytes().to_vec();
+    assert!(frames(conn.output()).contains(&(frame_type::RST_STREAM, 0, page, cancel)));
+    assert_eq!(answer(&mut conn, asked, b"dns"), [(asked, fresh(b"dns"))]);
+}
+
+#[test]
 fn responses_on_one_connection_end_in_any_order() {
     let mut conn = connected(&[]);
     let streams: Vec<u32> = (0..3).map(|_| query(&mut conn)).collect();
@@ -419,7 +285,7 @@ fn streams_open_only_as_far_as_the_server_allows() {
         "서버의 SETTINGS 전에 한도를 넘겨 열었습니다"
     );
     assert!(matches!(
-        conn.query("dns.test", "/dns-query", b"query"),
+        conn.request("dns.test", "/dns-query", Some(b"query"), Payload::Dns),
         Err(H2Error::Refused)
     ));
 
@@ -441,7 +307,8 @@ fn a_body_goes_out_only_within_the_servers_windows() {
     let mut conn = connected(&[]);
     let body = vec![1u8; 30_000];
     for _ in 0..2 {
-        conn.query("dns.test", "/dns-query", &body).unwrap();
+        conn.request("dns.test", "/dns-query", Some(&body), Payload::Dns)
+            .unwrap();
     }
     assert!(conn.can_send(5_535) && !conn.can_send(5_536));
     feed(
@@ -468,7 +335,7 @@ fn goaway_refuses_only_the_streams_after_the_one_it_names() {
     let mut conn = connected(&[]);
     let [first, named, after] = [(); 3].map(|()| query(&mut conn));
     let ended = feed(&mut conn, frame_type::GOAWAY, 0, 0, &goaway(named)).unwrap();
-    assert_eq!(ended, [(after, H2Response::Refused)]);
+    assert_eq!(ended, [(after, HttpResponse::Refused)]);
     assert!(conn.is_going_away() && !conn.can_send(0));
     for stream in [first, named] {
         assert_eq!(
@@ -485,10 +352,10 @@ fn a_reset_ends_only_its_stream() {
     let code = |code: u32| code.to_be_bytes();
     let refusal = code(error_code::REFUSED_STREAM);
     let ended = feed(&mut conn, frame_type::RST_STREAM, 0, refused, &refusal).unwrap();
-    assert_eq!(ended, [(refused, H2Response::Refused)]);
+    assert_eq!(ended, [(refused, HttpResponse::Refused)]);
     let internal = code(error_code::INTERNAL_ERROR);
     let ended = feed(&mut conn, frame_type::RST_STREAM, 0, reset, &internal).unwrap();
-    assert_eq!(ended, [(reset, H2Response::Reset)]);
+    assert_eq!(ended, [(reset, HttpResponse::Reset)]);
     assert!(conn.can_send(5));
 }
 
@@ -745,7 +612,7 @@ fn stream_ids_never_wrap_into_the_reserved_bit() {
     conn.next_id = MAX_STREAM_ID;
     assert_eq!(query(&mut conn), MAX_STREAM_ID);
     assert!(matches!(
-        conn.query("dns.test", "/dns-query", b"query"),
+        conn.request("dns.test", "/dns-query", Some(b"query"), Payload::Dns),
         Err(H2Error::Refused)
     ));
 }
@@ -759,7 +626,7 @@ fn a_header_block_past_one_frame_is_not_sent() {
     // Huffman coding takes six bits for each.
     let path = "/".repeat(2 * DEFAULT_MAX_FRAME);
     assert!(matches!(
-        conn.query("dns.test", &path, b"query"),
+        conn.request("dns.test", &path, Some(b"query"), Payload::Dns),
         Err(H2Error::Protocol)
     ));
     assert!(conn.output().is_empty());

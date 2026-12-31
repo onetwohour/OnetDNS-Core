@@ -2,11 +2,11 @@ use super::*;
 use onetdns_config::Config;
 use onetdns_forward::odoh::{PublicConfig, Relay};
 use onetdns_forward::ohttp::KeyConfig;
-use onetdns_http2::bhttp::{Control, Message as Bhttp};
 use onetdns_proto::{Name, RecordType};
 use onetdns_tls::hpke::PrivateKey;
 
 use super::relay::TargetLookup;
+use crate::transport::testing::{answer_in_bhttp, doh_in_bhttp};
 
 const PEER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 9);
 
@@ -210,7 +210,8 @@ fn a_message_for_another_key_is_told_from_a_malformed_one() {
     let gateways = [(); 2].map(|()| GatewayKey::new(PrivateKey::generate()));
     let targets = [(); 2].map(|()| TargetKey::new(PrivateKey::generate()));
     let config = KeyConfig::from_keys(gateways[1].keys()).unwrap();
-    let (to_other_gateway, _) = config.encapsulate(b"request").unwrap();
+    let request = doh_in_bhttp(b"POST", b"/dns-query", b"query");
+    let (to_other_gateway, _) = config.encapsulate(&request).unwrap();
     let config = PublicConfig::from_configs(&targets[1].configs()).unwrap();
     let (to_other_target, _) = config.seal_query(b"query").unwrap();
     for (sealed, status) in [
@@ -234,19 +235,7 @@ fn a_gateway_says_inside_the_encapsulation_what_a_target_says_outside() {
 
     let gateway = GatewayKey::new(PrivateKey::generate());
     let through_gateway = |path: &[u8], seal: Option<Result<&[u8], &'static str>>| {
-        let request = Bhttp {
-            control: Control::Request {
-                method: b"POST".to_vec(),
-                scheme: b"https".to_vec(),
-                authority: Vec::new(),
-                path: path.to_vec(),
-            },
-            fields: [(&b"content-type"[..], &b"application/dns-message"[..])]
-                .into_iter()
-                .collect(),
-            content: dns.clone(),
-        }
-        .encode(1);
+        let request = doh_in_bhttp(b"POST", path, &dns);
         let config = KeyConfig::from_keys(gateway.keys()).unwrap();
         let (message, client) = config.encapsulate(&request).unwrap();
         let response = match Sealed::Ohttp(&gateway, &message).open("/dns-query", peer) {
@@ -262,15 +251,14 @@ fn a_gateway_says_inside_the_encapsulation_what_a_target_says_outside() {
         assert!(response.starts_with(b"HTTP/1.1 200 "));
         let body = response.windows(4).position(|at| at == b"\r\n\r\n");
         let sealed = &response[body.unwrap() + 4..];
-        Bhttp::decode(&client.open_response(sealed).unwrap()).unwrap()
+        answer_in_bhttp(&client, sealed)
     };
     let answered = through_gateway(b"/dns-query", Some(Ok(b"answer")));
-    assert_eq!(answered.control, Control::Response(200));
-    assert_eq!(answered.content, b"answer");
+    assert_eq!(answered, (200, b"answer".to_vec()));
     let refused = through_gateway(b"/dns-query", Some(Err("429")));
-    assert_eq!(refused.control, Control::Response(429));
+    assert_eq!(refused.0, 429);
     let elsewhere = through_gateway(b"/other", None);
-    assert_eq!(elsewhere.control, Control::Response(404));
+    assert_eq!(elsewhere.0, 404);
 
     let target = TargetKey::new(PrivateKey::generate());
     let config = PublicConfig::from_configs(&target.configs()).unwrap();

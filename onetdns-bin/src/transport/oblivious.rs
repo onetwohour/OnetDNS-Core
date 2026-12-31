@@ -11,7 +11,7 @@ use onetdns_runtime::observe;
 use zeroize::Zeroizing;
 
 use self::relay::{Destination, Forwarder};
-use super::doh::http_freshness_secs;
+use super::http::http_freshness_secs;
 use crate::native::error_resp;
 use crate::resolver::upstream::split_authority;
 
@@ -183,8 +183,7 @@ impl AnswerKey {
             },
             (AnswerKey::Ohttp(key), answer) => {
                 let answer = answer.map(|wire| (wire, http_freshness_secs(wire)));
-                let response = bhttp::doh_response(answer);
-                (ObliviousMedia::Ohttp, key.seal(&response))
+                (ObliviousMedia::Ohttp, key.seal(answer))
             }
         };
         AppResponse::Http(HttpReply::sealed(media, sealed))

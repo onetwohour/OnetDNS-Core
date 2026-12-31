@@ -21,7 +21,7 @@ pub use conn::{
     MIN_INITIAL_DATAGRAM,
 };
 pub use doq::{DoqClient, DoqResponse};
-pub use h3::{H3Client, H3Connection, H3Error, H3Response};
+pub use h3::{H3Client, H3Connection, H3Error, H3Request};
 
 use onetdns_tls::keyschedule::{hkdf_expand_label_into, hkdf_extract, Hash};
 

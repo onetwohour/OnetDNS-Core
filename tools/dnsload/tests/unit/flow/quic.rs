@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_http2::server::AppResponse;
+use onetdns_quic::h3::encode_response;
 use onetdns_quic::H3Connection;
 use onetdns_tls::ServerConfig;
 
@@ -48,13 +50,17 @@ impl Server for H3Connection {
     }
 
     fn query(&mut self) -> Option<(u64, Vec<u8>)> {
-        let request = self.next_request(usize::MAX).unwrap()?;
-        assert_eq!(request.path(), PATH.as_bytes());
-        Some((request.stream_id, request.into_wire()))
+        let request = self.next_request(PATH, usize::MAX).unwrap()?;
+        assert_eq!(*request.target, []);
+        Some((request.stream, request.body))
     }
 
     fn reply(&mut self, stream: u64, message: &[u8]) {
-        self.send_response(stream, message, 0).unwrap();
+        let response = AppResponse::Dns {
+            wire: message,
+            max_age: 0,
+        };
+        self.respond(stream, encode_response(response));
     }
 
     fn conn(&mut self) -> &mut Connection {

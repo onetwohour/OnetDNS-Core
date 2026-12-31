@@ -15,7 +15,7 @@ chacha20 = "0.9"
 zeroize.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["test-alloc"] }
+onetdns-core = { workspace = true, features = ["fuzz", "test-alloc"] }
 rcgen = "0.13"
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 

@@ -1,7 +1,7 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
+use crate::test_threads::{spawn, Watched};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -16,24 +16,20 @@ fn a_signal_ends_the_waits_before_and_after_it_is_raised() {
         |signal| any_ready([(signal.socket().unwrap(), Interest::Read)], LONG).unwrap(),
     ];
     let started = Instant::now();
-    let signal = Arc::new(Signal::default());
-    let waiting = waits.map(|wait| {
-        let signal = signal.clone();
-        std::thread::spawn(move || wait(&signal))
+    let signal = &Signal::default();
+    std::thread::scope(|scope| {
+        let mut waiting = waits.map(|wait| spawn(scope, move || wait(signal)));
+        let slept = waiting.iter_mut().all(Watched::sleeps);
+        signal.raise();
+        assert!(slept, "신호가 없는데 깨어났습니다");
+        for waiting in waiting {
+            assert!(waiting.thread.join().unwrap());
+        }
     });
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(
-        waiting.iter().all(|waiting| !waiting.is_finished()),
-        "신호가 없는데 깨어났습니다"
-    );
-    signal.raise();
-    for waiting in waiting {
-        assert!(waiting.join().unwrap());
-    }
     let raised_first = Signal::default();
     raised_first.raise();
     for wait in waits {
-        assert!(wait(&signal));
+        assert!(wait(signal));
         assert!(wait(&raised_first));
     }
     assert!(started.elapsed() < LONG, "신호에 깨어나지 않았습니다");

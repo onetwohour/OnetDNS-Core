@@ -12,7 +12,7 @@ use super::formats::{
     TOKEN_IDENTITY_HINT,
 };
 use super::load::ConfigError;
-use super::upstream::valid_upstream_spec;
+use super::upstream::{valid_upstream_spec, UPSTREAM_FORMS};
 use crate::toml::Value;
 
 type Check = fn(&Entry) -> Result<(), ConfigError>;
@@ -310,7 +310,7 @@ fn check_upstream(entry: &Entry, field: &str, item: usize, raw: &str) -> Result<
         return Ok(());
     }
     Err(ConfigError::Invalid(format!(
-        "{entry}.{field}[{item}]: expected an IP or udp|tcp|tls|https|quic|h3|odoh|ohttp://host[:port] or an sdns:// DNSCrypt stamp"
+        "{entry}.{field}[{item}]: expected an IP or {UPSTREAM_FORMS}"
     )))
 }
 

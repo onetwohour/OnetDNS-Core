@@ -141,6 +141,11 @@ impl<'a> P<'a> {
         match self.s.get(self.i) {
             Some(b'{') => self.object(depth + 1),
             Some(b'[') => self.array(depth + 1),
+            _ => self.scalar(),
+        }
+    }
+    fn scalar(&mut self) -> Result<Json, String> {
+        match self.s.get(self.i) {
             Some(b'"') => Ok(Json::Str(self.string()?)),
             Some(b't') => self.lit("true", Json::Bool(true)),
             Some(b'f') => self.lit("false", Json::Bool(false)),

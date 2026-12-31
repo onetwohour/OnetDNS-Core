@@ -5,8 +5,9 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_http2::server::AppResponse;
 use onetdns_proto::Message;
-use onetdns_quic::h3::{encode_frame, FRAME_DATA, FRAME_HEADERS};
+use onetdns_quic::h3::{encode_frame, encode_response, FRAME_DATA, FRAME_HEADERS};
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::{
     doq, h3, qpack, varint, Connection, H3Connection, H3Error, PeerClose, QuicError,
@@ -88,9 +89,11 @@ impl Server {
     fn take_queries(&mut self) -> Vec<(u64, Vec<u8>)> {
         match self {
             Server::Doq(conn) => std::iter::from_fn(|| conn.next_stream_request()).collect(),
-            Server::Doh3(h3c) => std::iter::from_fn(|| h3c.next_request(usize::MAX).unwrap())
-                .map(|request| (request.stream_id, request.into_wire()))
-                .collect(),
+            Server::Doh3(h3c) => {
+                std::iter::from_fn(|| h3c.next_request("/dns-query", usize::MAX).unwrap())
+                    .map(|request| (request.stream, request.body))
+                    .collect()
+            }
         }
     }
 
@@ -98,7 +101,14 @@ impl Server {
         let wire = answer.try_encode().unwrap();
         match self {
             Server::Doq(conn) => conn.send_dns_message(stream, &wire).is_ok(),
-            Server::Doh3(h3c) => h3c.send_response(stream, &wire, 0).is_ok(),
+            Server::Doh3(h3c) => {
+                let response = AppResponse::Dns {
+                    wire: &wire,
+                    max_age: 0,
+                };
+                h3c.respond(stream, encode_response(response));
+                true
+            }
         }
     }
 
@@ -124,7 +134,7 @@ impl Server {
     fn send_page(&mut self, stream: u64, status: &[u8], body: &[u8]) {
         let headers: [(&[u8], &[u8]); 2] = [(b":status", status), (b"content-type", b"text/html")];
         let mut section = Vec::new();
-        qpack::encode_field_section(&mut section, &headers);
+        qpack::encode_field_section(&mut section, headers);
         let mut response = Vec::new();
         encode_frame(&mut response, FRAME_HEADERS, &section);
         encode_frame(&mut response, FRAME_DATA, body);

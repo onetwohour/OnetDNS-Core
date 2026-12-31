@@ -11,10 +11,10 @@ Incoming encrypted DNS uses `listen_dot`, `listen_doh`, `listen_doh3`, `listen_d
 | DNS over HTTPS/3 | `listen_doh3` | UDP 443, path `/dns-query` | HTTP/3-capable client and matching certificate |
 | DNS over QUIC (DoQ) | `listen_doq` | UDP 853 | DoQ-capable client and matching certificate |
 | DNSCrypt | `listen_dnscrypt` | Configured UDP/TCP port | DNSCrypt provider information/stamp |
-| Oblivious DoH target | `listen_doh` with `odoh_target` | Same as DoH | Reached through an ODoH proxy; see [Oblivious DoH](#oblivious-doh) |
-| Oblivious DoH proxy | `listen_doh` with `odoh_proxy_targets` | Same as DoH | ODoH client; relays only to the listed targets |
-| Oblivious HTTP gateway | `listen_doh` with `ohttp_gateway` | Same as DoH, path `/.well-known/ohttp-gateway` | Reached through an OHTTP relay; see [Oblivious HTTP](#oblivious-http) |
-| Oblivious HTTP relay | `listen_doh` with `ohttp_relays` | Same as DoH, each relay's `path` | Passes encrypted requests to one gateway; see [Oblivious HTTP](#oblivious-http) |
+| Oblivious DoH target | `listen_doh` or `listen_doh3` with `odoh_target` | Same as DoH or DoH3 | Reached through an ODoH proxy; see [Oblivious DoH](#oblivious-doh) |
+| Oblivious DoH proxy | `listen_doh` or `listen_doh3` with `odoh_proxy_targets` | Same as DoH or DoH3 | ODoH client; relays only to the listed targets |
+| Oblivious HTTP gateway | `listen_doh` or `listen_doh3` with `ohttp_gateway` | Same as DoH or DoH3, path `/.well-known/ohttp-gateway` | Reached through an OHTTP relay; see [Oblivious HTTP](#oblivious-http) |
+| Oblivious HTTP relay | `listen_doh` or `listen_doh3` with `ohttp_relays` | Same as DoH or DoH3, each relay's `path` | Passes encrypted requests to one gateway; see [Oblivious HTTP](#oblivious-http) |
 
 The ports shown are conventional; each transport is enabled by setting its listener. The host firewall and any cloud network rule must permit the corresponding TCP or UDP traffic. Let in ICMP "fragmentation needed" and ICMPv6 "packet too big" as well: TCP needs them to find the path MTU, and without them connections across a path with a smaller MTU can hang.
 
@@ -61,16 +61,16 @@ DoH uses HTTP over TLS/TCP; DoH3 uses HTTP/3 over QUIC/UDP. A browser may suppor
 
 Oblivious DoH (ODoH, RFC 9230) splits what one DoH server learns between two parties. The client encrypts its query to a **target** and sends it through a **proxy**. The proxy sees the client's address but not the query; the target decrypts and answers the query but sees only the proxy's address. OnetDNS can be the target or the proxy for other clients, as below, and can itself be a client: see [Oblivious DoH upstreams](resolution.md#oblivious-doh-upstreams).
 
-To act as a target, turn it on for the DoH listeners:
+To act as a target, turn it on for the DoH and DoH3 listeners:
 
 ```toml
 listen_doh = ["0.0.0.0:443"]
 odoh_target = true
 ```
 
-The listener then also accepts `application/oblivious-dns-message` POSTs on `doh_path` and publishes its key configuration at `https://dns.example.com/.well-known/odohconfigs`. Ordinary DoH keeps working on the same listener. DoH3 listeners do not serve ODoH.
+Every address in `listen_doh` and `listen_doh3` then also accepts `application/oblivious-dns-message` POSTs on `doh_path` and publishes the key configuration at `https://dns.example.com/.well-known/odohconfigs`. Ordinary DoH keeps working on the same listeners.
 
-The target key is created on first use as `odoh-target.key` next to the configuration file and kept across restarts and upgrades. OnetDNS never replaces it on its own: a damaged file stops the DoH listener with an error. To change the key, delete the file and restart OnetDNS; clients holding the old configuration get HTTP 401 and fetch the new one. Anyone who can read the file can decrypt previously captured queries to this target, so protect it like the TLS private key.
+The target key is created on first use as `odoh-target.key` next to the configuration file and kept across restarts and upgrades. OnetDNS never replaces it on its own: a damaged file keeps the DoH and DoH3 listeners from starting, with an error. To change the key, delete the file and restart OnetDNS; clients holding the old configuration get HTTP 401 and fetch the new one. Anyone who can read the file can decrypt previously captured queries to this target, so protect it like the TLS private key.
 
 **Every ODoH query appears to come from the proxy.** Client policy, ACLs, rate limits, client-specific rules and the query log key on the proxy's address (or the proxy's mTLS client identity), never on the client behind it. All clients of one proxy share its policy and its per-client rate limit; if you rate-limit clients, list the proxy in `rate_limit_allow` or the proxy's users will be throttled together. For the same reason, dynamic updates, NOTIFY and zone transfers that arrive through ODoH are refused, even when the proxy's address is in `update_allow` or `xfr_allow`.
 
@@ -94,13 +94,13 @@ listen_doh = ["0.0.0.0:443"]
 ohttp_gateway = true
 ```
 
-The DoH listeners then publish the key configuration (`application/ohttp-keys`) by GET at `https://dns.example.com/.well-known/ohttp-gateway`, and take encrypted requests (`message/ohttp-req`) POSTed to the same URL, as RFC 9540 describes. Each request must be a DoH request for `doh_path`, by POST or GET, and is answered like DoH from the relay. Answers are padded to a multiple of 468 bytes before encryption, so the relay cannot tell them apart by size. With `ddr_name` set, the DoH entries in DDR answers carry the `ohttp` parameter, which tells clients the gateway exists. DoH3 listeners do not serve OHTTP.
+The DoH and DoH3 listeners then publish the key configuration (`application/ohttp-keys`) by GET at `https://dns.example.com/.well-known/ohttp-gateway`, and take encrypted requests (`message/ohttp-req`) POSTed to the same URL, as RFC 9540 describes. Each request must be a DoH request for `doh_path`, by POST or GET, and is answered like DoH from the relay. Answers are padded to a multiple of 468 bytes before encryption, so the relay cannot tell them apart by size. With `ddr_name` set, the DoH and DoH3 entries in DDR answers carry the `ohttp` parameter, which tells clients the gateway exists.
 
-The gateway key is created on first use as `ohttp-gateway.key` next to the configuration file and kept across restarts and upgrades. It is separate from the ODoH target key, so either can be replaced without the other. OnetDNS never replaces it on its own: a damaged file stops the DoH listener with an error. To change the key, delete the file and restart OnetDNS. Requests made with the old key configuration then get HTTP 422 until the client fetches the new one. Protect the file like the TLS private key.
+The gateway key is created on first use as `ohttp-gateway.key` next to the configuration file and kept across restarts and upgrades. It is separate from the ODoH target key, so either can be replaced without the other. OnetDNS never replaces it on its own: a damaged file keeps the DoH and DoH3 listeners from starting, with an error. To change the key, delete the file and restart OnetDNS. Requests made with the old key configuration then get HTTP 422 until the client fetches the new one. Protect the file like the TLS private key.
 
 As with ODoH, **every OHTTP request appears to come from the relay.** Client policy, ACLs, rate limits, client-specific rules and the query log key on the relay's address, and dynamic updates, NOTIFY and zone transfers are refused.
 
-OnetDNS can also be the relay. Each `ohttp_relays` entry names a path on the DoH listeners and the one gateway it forwards to:
+OnetDNS can also be the relay. Each `ohttp_relays` entry names a path on the DoH and DoH3 listeners and the one gateway it forwards to:
 
 ```toml
 listen_doh = ["0.0.0.0:443"]

@@ -263,7 +263,6 @@ fn quic_parsers_no_panic_on_adversarial_input() {
         let _ = parse_frames(&v);
         let _ = crate::varint::read(&v);
         let _ = crate::qpack::decode(&v, &mut fields, |_| true);
-        let _ = crate::h3::parse_frames(&v);
         let _ = crate::params::TransportParams::decode(&v);
     }
 }

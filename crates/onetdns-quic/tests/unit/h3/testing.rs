@@ -1,5 +1,6 @@
 use crate::conn::Connection;
 use crate::h3::control::UNI_CONTROL;
+use crate::h3::frames::frame_header;
 use crate::h3::{
     encode_frame, H3Client, H3Connection, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS,
     PEER_UNI_STREAMS,
@@ -7,8 +8,27 @@ use crate::h3::{
 use crate::params::TransportParams;
 use crate::{qpack, varint};
 
-pub(super) fn fresh(body: &[u8]) -> crate::h3::H3Response {
-    crate::h3::H3Response::Dns {
+pub(super) fn message(frames: &[(u64, &[u8])]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for (frame_type, payload) in frames {
+        encode_frame(&mut stream, *frame_type, payload);
+    }
+    stream
+}
+
+pub(super) fn frames_in(mut stream: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut frames = Vec::new();
+    while let Some((frame_type, len, start)) = frame_header(stream) {
+        let (frame, rest) = stream.split_at(start + len as usize);
+        frames.push((frame_type, &frame[start..]));
+        stream = rest;
+    }
+    assert!(stream.is_empty(), "온전하지 않은 프레임이 남았습니다");
+    frames
+}
+
+pub(super) fn fresh(body: &[u8]) -> onetdns_http2::HttpResponse {
+    onetdns_http2::HttpResponse::Body {
         body: body.to_vec(),
         age: 0,
     }
@@ -16,7 +36,7 @@ pub(super) fn fresh(body: &[u8]) -> crate::h3::H3Response {
 
 pub(super) fn encoded_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut section = Vec::new();
-    qpack::encode_field_section(&mut section, headers);
+    qpack::encode_field_section(&mut section, headers.iter().copied());
     section
 }
 

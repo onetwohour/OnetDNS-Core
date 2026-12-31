@@ -5,17 +5,18 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::{poll, udp, upstream, MutexExt};
+use onetdns_http2::{ObliviousMedia, Payload};
 use onetdns_proto::Message;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::{
-    doq, h3, Connection, DoqClient, DoqResponse, H3Client, H3Error, H3Response, QuicError,
-    MAX_RECV_UDP_PAYLOAD,
+    doq, h3, Connection, DoqClient, DoqResponse, H3Client, H3Error, QuicError, MAX_RECV_UDP_PAYLOAD,
 };
 use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
 
 use crate::connect::outgoing_bind;
 use crate::reply::Reply;
 use crate::trust::{Clearance, TlsCacheScope};
+use crate::upstream::HttpVersion;
 use crate::{validate_response, ForwardError, Lost};
 
 /// A flood cannot hold the caller; poll reports the socket again while more waits.
@@ -26,35 +27,35 @@ static SESSIONS: LazyLock<Mutex<HashMap<Key, TlsSession>>> = LazyLock::new(Mutex
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Protocol {
     Doq,
-    Doh3,
+    Http3(Option<ObliviousMedia>),
 }
 
 impl Protocol {
     fn alpn(self) -> &'static [u8] {
         match self {
             Protocol::Doq => b"doq",
-            Protocol::Doh3 => b"h3",
+            Protocol::Http3(_) => b"h3",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Protocol::Doq => "doq",
-            Protocol::Doh3 => "doh3",
+            Protocol::Http3(sealed) => HttpVersion::Three.label(sealed),
         }
     }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Protocol::Doq => "DoQ",
-            Protocol::Doh3 => "DoH3",
+            Protocol::Http3(sealed) => HttpVersion::Three.name(sealed),
         }
     }
 
     fn server_uni_streams(self) -> u64 {
         match self {
             Protocol::Doq => doq::PEER_UNI_STREAMS,
-            Protocol::Doh3 => h3::PEER_UNI_STREAMS,
+            Protocol::Http3(_) => h3::PEER_UNI_STREAMS,
         }
     }
 }
@@ -77,7 +78,7 @@ enum Close {
 
 enum Client {
     Doq(Box<DoqClient>),
-    Doh3(Box<H3Client>),
+    Http3(Box<H3Client>, Option<ObliviousMedia>),
 }
 
 impl Client {
@@ -90,39 +91,39 @@ impl Client {
             .map_err(|error| ForwardError::Io(format!("Could not create QUIC client: {error}")))?;
         Ok(match protocol {
             Protocol::Doq => Client::Doq(Box::new(DoqClient::new(conn))),
-            Protocol::Doh3 => Client::Doh3(Box::new(H3Client::new(conn))),
+            Protocol::Http3(sealed) => Client::Http3(Box::new(H3Client::new(conn)), sealed),
         })
     }
 
     fn protocol(&self) -> Protocol {
         match self {
             Client::Doq(_) => Protocol::Doq,
-            Client::Doh3(_) => Protocol::Doh3,
+            Client::Http3(_, sealed) => Protocol::Http3(*sealed),
         }
     }
 
     fn send(&mut self, query: &[u8], name: &str, path: &str) -> Result<u64, QuicError> {
         match self {
             Client::Doq(doq) => doq.send_query(query),
-            Client::Doh3(h3) => h3.send_request(name, path, query),
+            Client::Http3(h3, sealed) => h3.send_request(name, path, query, Payload::from(*sealed)),
         }
     }
 
     fn cancel(&mut self, stream: u64) {
         match self {
             Client::Doq(doq) => doq.cancel(stream),
-            Client::Doh3(h3) => h3.cancel(stream),
+            Client::Http3(h3, _) => h3.cancel(stream),
         }
     }
 
     fn going_away(&self) -> bool {
-        matches!(self, Client::Doh3(h3) if h3.is_going_away())
+        matches!(self, Client::Http3(h3, _) if h3.is_going_away())
     }
 
     fn awaits_answer(&self) -> bool {
         match self {
             Client::Doq(doq) => doq.awaits_answer(),
-            Client::Doh3(h3) => h3.awaits_answer(),
+            Client::Http3(h3, _) => h3.awaits_answer(),
         }
     }
 
@@ -137,16 +138,9 @@ impl Client {
                     each(stream, reply);
                 }
             }
-            Client::Doh3(h3) => {
+            Client::Http3(h3, _) => {
                 while let Some((stream, response)) = h3.next_response() {
-                    let reply = match response {
-                        H3Response::Dns { body, age } => Reply::Dns { message: body, age },
-                        H3Response::NotDns(status) => Reply::Status(status),
-                        H3Response::Unprocessed => Reply::Refused,
-                        H3Response::Reset => Reply::Reset,
-                        H3Response::NoRoom => Reply::NoRoom,
-                    };
-                    each(stream, reply);
+                    each(stream, response.into());
                 }
             }
         }
@@ -162,7 +156,7 @@ impl Client {
                 };
                 doq.conn_mut().close(code, reason);
             }
-            Client::Doh3(h3) => h3.close(match why {
+            Client::Http3(h3, _) => h3.close(match why {
                 Close::NoError => H3Error::NoError,
                 Close::Protocol => H3Error::GeneralProtocol,
                 Close::Internal => H3Error::Internal,
@@ -173,21 +167,21 @@ impl Client {
     fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
         match self {
             Client::Doq(doq) => doq.conn_mut().recv_datagram(datagram),
-            Client::Doh3(h3) => h3.recv_datagram(datagram),
+            Client::Http3(h3, _) => h3.recv_datagram(datagram),
         }
     }
 
     fn conn(&self) -> &Connection {
         match self {
             Client::Doq(doq) => doq.conn(),
-            Client::Doh3(h3) => h3.conn(),
+            Client::Http3(h3, _) => h3.conn(),
         }
     }
 
     fn conn_mut(&mut self) -> &mut Connection {
         match self {
             Client::Doq(doq) => doq.conn_mut(),
-            Client::Doh3(h3) => h3.conn_mut(),
+            Client::Http3(h3, _) => h3.conn_mut(),
         }
     }
 }

@@ -6,6 +6,7 @@ pub(crate) mod doh;
 mod doh3;
 mod doq;
 mod dot;
+mod http;
 pub(crate) mod oblivious;
 mod plain;
 mod quic;
@@ -32,6 +33,7 @@ use crate::atomic_file::atomic_write_private;
 use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native;
 use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
+use http::HttpService;
 use oblivious::relay::{Destination, Forwarder, TargetLookup};
 use oblivious::ObliviousDoh;
 use plain::PlainListener;
@@ -129,7 +131,7 @@ fn open_oblivious(
     Ok(service.serves().then(|| Arc::new(service)))
 }
 
-fn doh_listener_variant(cfg: &Config) -> String {
+fn http_listener_variant(cfg: &Config, loops: usize) -> String {
     let mut variant = cfg.doh_path.clone();
     if cfg.odoh_target {
         variant.push_str("|odoh");
@@ -144,11 +146,25 @@ fn doh_listener_variant(cfg: &Config) -> String {
     for relay in &cfg.ohttp_relays {
         variant.push_str(&format!("|ohttp-relay={}>{}", relay.path, relay.gateway));
     }
+    variant.push_str(&format!("|{loops}"));
     variant
 }
 
 fn encrypted_listener_key(kind: &str, addr: &SocketAddr, variant: &str) -> String {
     format!("{kind}|{addr}|{variant}")
+}
+
+fn all_open<L>(
+    live: &Mutex<Vec<(String, L)>>,
+    kind: &str,
+    addrs: &[SocketAddr],
+    variant: &str,
+) -> bool {
+    let live = live.lock_recover();
+    addrs.iter().all(|addr| {
+        let key = encrypted_listener_key(kind, addr, variant);
+        live.iter().any(|(have, _)| *have == key)
+    })
 }
 
 enum KeyFileError {
@@ -883,13 +899,26 @@ fn reconcile_encrypted(
     let self_signed_file = self_signed_file.as_deref();
     let loops = worker_count(cfg.workers);
 
+    let http_variant = http_listener_variant(cfg, loops);
+    let http_open = all_open(&set.doh, "doh", &cfg.listen_doh, &http_variant)
+        && all_open(&set.doh3, "doh3", &cfg.listen_doh3, &http_variant);
+    let http = HttpService {
+        handler: handler.clone(),
+        path: cfg.doh_path.clone(),
+        // Before any listener closes, so a bad key file leaves the old ones up.
+        oblivious: if http_open {
+            None
+        } else {
+            open_oblivious(cfg, config_path, lookup)?
+        },
+    };
+
     // What is fixed when a listener opens is part of its key.
     macro_rules! sync_one {
         ($field:ident, $addrs:expr, $kind:literal, $open:expr) => {{
             let mut live = set.$field.lock_recover();
             let path_part = match $kind {
-                "doh" => format!("{}|{loops}", doh_listener_variant(cfg)),
-                "doh3" => format!("{}|{loops}", cfg.doh_path),
+                "doh" | "doh3" => http_variant.clone(),
                 _ => loops.to_string(),
             };
             let wanted: Vec<(String, SocketAddr)> = $addrs
@@ -951,27 +980,11 @@ fn reconcile_encrypted(
     }
     if !cfg.listen_doh.is_empty() || !set.doh.lock_recover().is_empty() {
         let tls_cfg = slots()?.doh.clone();
-        // Before any listener closes, so a bad key file leaves the old ones up.
-        let variant = format!("{}|{loops}", doh_listener_variant(cfg));
-        let opening = {
-            let live = set.doh.lock_recover();
-            cfg.listen_doh.iter().any(|addr| {
-                let key = encrypted_listener_key("doh", addr, &variant);
-                !live.iter().any(|(have, _)| *have == key)
-            })
-        };
-        let oblivious = if opening {
-            open_oblivious(cfg, config_path, lookup)?
-        } else {
-            None
-        };
         sync_one!(doh, cfg.listen_doh, "doh", |addr| set
             .tcp_sockets(SocketRole::Doh, addr, loops)
             .and_then(|sockets| {
                 let doh = doh::Doh {
-                    handler: handler.clone(),
-                    path: cfg.doh_path.clone(),
-                    oblivious: oblivious.clone(),
+                    service: http.clone(),
                     dashboard: Some(set.dashboard.at(addr)),
                 };
                 let service = TlsService::new(tls_cfg.clone(), doh);
@@ -997,10 +1010,7 @@ fn reconcile_encrypted(
         sync_one!(doh3, cfg.listen_doh3, "doh3", |addr| set
             .udp_sockets(SocketRole::Doh3, addr, loops)
             .and_then(|sockets| {
-                let protocol = doh3::Doh3 {
-                    path: cfg.doh_path.clone(),
-                    handler: handler.clone(),
-                };
+                let protocol = doh3::Doh3(http.clone());
                 let (tls, count) = (tls_cfg.clone(), sockets.len());
                 let service = QuicService::new(protocol, tls, handler.clone(), reset, count);
                 set.streams(handler, loops)?.listen_udp(sockets, service)

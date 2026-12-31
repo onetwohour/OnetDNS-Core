@@ -7,49 +7,11 @@ use crate::frame::{
     FRAME_HEADER_LEN, PREFACE,
 };
 use crate::hpack::{encode_field, Decoder};
-use crate::server::{StackStr, MAX_DNS_MESSAGE};
+use crate::server::StackStr;
 use crate::wire::{payload_len, strip_headers, strip_padding};
-use crate::{valid_trailer_field, Fields, H2Error, ObliviousMedia, ResponseHead};
-
-#[derive(Clone, Copy)]
-pub(super) struct Payload {
-    request_type: Option<&'static str>,
-    response_type: Option<&'static str>,
-    max_body: Option<usize>,
-}
-
-const DNS: Payload = Payload {
-    request_type: Some("application/dns-message"),
-    response_type: Some("application/dns-message"),
-    max_body: Some(MAX_DNS_MESSAGE),
+use crate::{
+    valid_trailer_field, After, Awaited, Fields, H2Error, HttpResponse, Payload, ResponseHead,
 };
-
-const ODOH: Payload = Payload {
-    request_type: Some(crate::server::ODOH_MEDIA_TYPE),
-    response_type: Some(crate::server::ODOH_MEDIA_TYPE),
-    max_body: Some(crate::server::MAX_ODOH_MESSAGE),
-};
-
-const OHTTP: Payload = Payload {
-    request_type: Some(crate::server::OHTTP_REQUEST_MEDIA_TYPE),
-    response_type: Some(crate::server::OHTTP_RESPONSE_MEDIA_TYPE),
-    max_body: None,
-};
-
-pub(super) const KEY_CONFIGS: Payload = Payload {
-    request_type: None,
-    response_type: None,
-    max_body: None,
-};
-
-impl From<ObliviousMedia> for Payload {
-    fn from(media: ObliviousMedia) -> Self {
-        match media {
-            ObliviousMedia::Odoh => ODOH,
-            ObliviousMedia::Ohttp => OHTTP,
-        }
-    }
-}
 
 /// Never raised, so the server can have no more than this outstanding.
 const INITIAL_WINDOW: u32 = 65_535;
@@ -61,33 +23,6 @@ const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 /// RFC 9113 recommends that a server allow at least this many.
 const STREAMS_BEFORE_SETTINGS: u32 = 100;
 
-fn final_status(head: &ResponseHead, payload: Payload) -> Option<u16> {
-    let status = head.status()?;
-    let within = |max| head.length().is_none_or(|length| length <= max);
-    let fits = head.typed() && payload.max_body.is_none_or(within);
-    (status != 200 || fits).then_some(status)
-}
-
-fn complete(body: Vec<u8>, length: Option<usize>, age: u32) -> Result<H2Response, H2Error> {
-    if length.is_some_and(|length| length != body.len()) {
-        return Err(H2Error::Protocol);
-    }
-    Ok(H2Response::Body { body, age })
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum H2Response {
-    Body {
-        body: Vec<u8>,
-        age: u32,
-    },
-    Status(u16),
-    NoRoom,
-    Reset,
-    /// Sending the request again on another connection is safe.
-    Refused,
-}
-
 struct Open {
     id: u32,
     payload: Payload,
@@ -96,11 +31,7 @@ struct Open {
 
 enum Phase {
     Head,
-    Body {
-        length: Option<usize>,
-        age: u32,
-        held: Option<Buffer>,
-    },
+    Body(Awaited, Option<Buffer>),
 }
 
 pub struct H2Connection {
@@ -172,43 +103,13 @@ impl H2Connection {
         self.going_away
     }
 
-    /// RFC 8484: DNS ID 0, so that caches can share answers.
-    pub fn query(&mut self, authority: &str, path: &str, query: &[u8]) -> Result<u32, H2Error> {
-        let (stream, body_at) = self.open_stream(authority, path, Some(query), DNS)?;
-        if let Some(id) = self.out.get_mut(body_at..body_at + 2) {
-            id.fill(0);
-        }
-        Ok(stream)
-    }
-
-    pub fn oblivious(
-        &mut self,
-        authority: &str,
-        path: &str,
-        message: &[u8],
-        media: ObliviousMedia,
-    ) -> Result<u32, H2Error> {
-        self.request(authority, path, Some(message), media.into())
-    }
-
-    pub(super) fn request(
+    pub fn request(
         &mut self,
         authority: &str,
         path: &str,
         body: Option<&[u8]>,
         payload: Payload,
     ) -> Result<u32, H2Error> {
-        self.open_stream(authority, path, body, payload)
-            .map(|(stream, _)| stream)
-    }
-
-    fn open_stream(
-        &mut self,
-        authority: &str,
-        path: &str,
-        body: Option<&[u8]>,
-        payload: Payload,
-    ) -> Result<(u32, usize), H2Error> {
         let len = body.map_or(0, <[u8]>::len);
         if !self.can_send(len) {
             return Err(H2Error::Refused);
@@ -217,23 +118,10 @@ impl H2Connection {
         self.return_window();
         let block_at = self.out.len() + FRAME_HEADER_LEN;
         self.out.resize(block_at, 0);
-        let method = if body.is_some() { "POST" } else { "GET" };
-        let fields = [
-            (":method", method),
-            (":scheme", "https"),
-            (":authority", authority),
-            (":path", path),
-        ];
-        for (name, value) in fields {
+        let length = body.map(|_| StackStr::<20>::new(len));
+        let length = length.as_ref().map(StackStr::as_str);
+        for (name, value) in payload.request_fields(authority, path, length) {
             encode_field(&mut self.out, name, value);
-        }
-        if let Some(media_type) = payload.response_type {
-            encode_field(&mut self.out, "accept", media_type);
-        }
-        if let (Some(media_type), Some(body)) = (payload.request_type, body) {
-            encode_field(&mut self.out, "content-type", media_type);
-            let length = StackStr::<20>::new(body.len());
-            encode_field(&mut self.out, "content-length", length.as_str());
         }
         let block = self.out.len() - block_at;
         // Past one frame the block would need CONTINUATION, which this side does not send.
@@ -266,6 +154,9 @@ impl H2Connection {
                 }
             }
         }
+        if let Some(first) = self.out.get_mut(body_at..body_at + 2) {
+            payload.clear_id(first);
+        }
         self.next_id = id + 2;
         self.send_window -= len as i64;
         self.open.push(Open {
@@ -273,7 +164,7 @@ impl H2Connection {
             payload,
             phase: Phase::Head,
         });
-        Ok((id, body_at))
+        Ok(id)
     }
 
     pub fn ping(&mut self) {
@@ -336,7 +227,7 @@ impl H2Connection {
     pub fn receive_bytes(
         &mut self,
         bytes: &[u8],
-        mut each: impl FnMut(u32, H2Response),
+        mut each: impl FnMut(u32, HttpResponse),
     ) -> Result<usize, H2Error> {
         let mut taken = 0;
         while let Some(header) = FrameHeader::parse(&bytes[taken..]) {
@@ -355,7 +246,7 @@ impl H2Connection {
         &mut self,
         header: FrameHeader,
         payload: &[u8],
-        mut each: impl FnMut(u32, H2Response),
+        mut each: impl FnMut(u32, HttpResponse),
     ) -> Result<(), H2Error> {
         if !self.peer_settings_seen {
             if header.frame_type != frame_type::SETTINGS || header.has_flag(flags::ACK) {
@@ -433,7 +324,7 @@ impl H2Connection {
         &mut self,
         header: FrameHeader,
         payload: &[u8],
-        each: &mut impl FnMut(u32, H2Response),
+        each: &mut impl FnMut(u32, HttpResponse),
     ) -> Result<(), H2Error> {
         let Some(&last) = payload.first_chunk::<4>().filter(|_| payload.len() >= 8) else {
             return Err(H2Error::Protocol);
@@ -445,7 +336,7 @@ impl H2Connection {
         self.going_away = true;
         let answered = self.open.partition_point(|open| open.id <= last);
         for open in self.open.drain(answered..) {
-            each(open.id, H2Response::Refused);
+            each(open.id, HttpResponse::Refused);
         }
         Ok(())
     }
@@ -454,7 +345,7 @@ impl H2Connection {
         &mut self,
         header: FrameHeader,
         payload: &[u8],
-        each: &mut impl FnMut(u32, H2Response),
+        each: &mut impl FnMut(u32, HttpResponse),
     ) -> Result<(), H2Error> {
         let Ok(code) = <[u8; 4]>::try_from(payload) else {
             return Err(H2Error::Protocol);
@@ -464,9 +355,9 @@ impl H2Connection {
         };
         self.open.remove(at);
         let response = if u32::from_be_bytes(code) == error_code::REFUSED_STREAM {
-            H2Response::Refused
+            HttpResponse::Refused
         } else {
-            H2Response::Reset
+            HttpResponse::Reset
         };
         each(header.stream_id, response);
         Ok(())
@@ -495,7 +386,7 @@ impl H2Connection {
         &mut self,
         header: FrameHeader,
         payload: &[u8],
-        each: &mut impl FnMut(u32, H2Response),
+        each: &mut impl FnMut(u32, HttpResponse),
     ) -> Result<(), H2Error> {
         if !header.has_flag(flags::END_HEADERS) {
             return Err(H2Error::Protocol);
@@ -508,10 +399,9 @@ impl H2Connection {
         };
         let end_stream = header.has_flag(flags::END_STREAM);
         let open = &mut self.open[at];
-        let payload = open.payload;
         let response = match &mut open.phase {
             // HEADERS after the final response are trailers, and trailers end the stream.
-            Phase::Body { length, age, held } => {
+            Phase::Body(awaited, held) => {
                 let valid = self
                     .dec
                     .decode_each(block, &mut self.fields, valid_trailer_field);
@@ -521,37 +411,32 @@ impl H2Connection {
                 let body = held
                     .take()
                     .map_or_else(Vec::new, |held| held.into_parts().0);
-                complete(body, *length, *age)?
+                awaited.complete(body).ok_or(H2Error::Protocol)?
             }
             Phase::Head => {
-                let mut head = ResponseHead::new(payload.response_type);
+                let mut head = ResponseHead::new(open.payload);
                 let valid = self
                     .dec
                     .decode_each(block, &mut self.fields, |name, value| {
                         head.field(name, value)
                     });
-                let status = final_status(&head, payload)
-                    .filter(|_| valid == Some(true))
-                    .ok_or(H2Error::Protocol)?;
-                match status {
-                    // An interim response has no body and does not end the stream.
-                    100..=199 if end_stream => return Err(H2Error::Protocol),
-                    100..=199 => return Ok(()),
-                    200 if end_stream => complete(Vec::new(), head.length(), head.age())?,
-                    200 => {
-                        open.phase = Phase::Body {
-                            length: head.length(),
-                            age: head.age(),
-                            held: None,
-                        };
+                let after = head.after().filter(|_| valid == Some(true));
+                match after.ok_or(H2Error::Protocol)? {
+                    After::Head if end_stream => return Err(H2Error::Protocol),
+                    After::Head => return Ok(()),
+                    After::Body(awaited) if end_stream => {
+                        awaited.complete(Vec::new()).ok_or(H2Error::Protocol)?
+                    }
+                    After::Body(awaited) => {
+                        open.phase = Phase::Body(awaited, None);
                         return Ok(());
                     }
-                    status => H2Response::Status(status),
+                    After::Nothing(status) => HttpResponse::Status(status),
                 }
             }
         };
         self.open.remove(at);
-        if matches!(response, H2Response::Status(_)) && !end_stream {
+        if matches!(response, HttpResponse::Status(_)) && !end_stream {
             self.reset(id);
         }
         each(id, response);
@@ -562,7 +447,7 @@ impl H2Connection {
         &mut self,
         header: FrameHeader,
         payload: &[u8],
-        each: &mut impl FnMut(u32, H2Response),
+        each: &mut impl FnMut(u32, HttpResponse),
     ) -> Result<(), H2Error> {
         // Padding takes window too.
         let used = payload.len() as u32;
@@ -575,25 +460,26 @@ impl H2Connection {
             return Ok(());
         };
         let open = &mut self.open[at];
-        let Phase::Body { length, age, held } = &mut open.phase else {
+        let Phase::Body(awaited, held) = &mut open.phase else {
             return Err(H2Error::Protocol);
         };
         let data = strip_padding(payload, header.flags)?;
-        let limit = length.or(open.payload.max_body).unwrap_or(usize::MAX);
+        let limit = awaited.limit();
         if data.len() > limit - held.as_ref().map_or(0, |held| held.len()) {
             return Err(H2Error::Protocol);
         }
         let ended = header.has_flag(flags::END_STREAM);
         let response = if ended && held.is_none() {
-            complete(data.to_vec(), *length, *age)?
+            awaited.complete(data.to_vec()).ok_or(H2Error::Protocol)?
         } else {
             let mut body = held
                 .take()
                 .unwrap_or_else(|| Buffer::new(Share::new(self.budget.clone())));
             if !body.extend(data, limit) {
-                H2Response::NoRoom
+                HttpResponse::NoRoom
             } else if ended {
-                complete(body.into_parts().0, *length, *age)?
+                let body = body.into_parts().0;
+                awaited.complete(body).ok_or(H2Error::Protocol)?
             } else {
                 *held = Some(body);
                 if used > 0 {

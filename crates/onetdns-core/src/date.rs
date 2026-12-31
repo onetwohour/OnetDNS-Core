@@ -1,4 +1,5 @@
 const DAY: i64 = 86_400;
+const YEAR_10000: i64 = 253_402_300_800;
 
 pub fn unix_from_digits(text: &[u8; 14]) -> Option<i64> {
     if !text.iter().all(u8::is_ascii_digit) {
@@ -10,7 +11,8 @@ pub fn unix_from_digits(text: &[u8; 14]) -> Option<i64> {
     let days = days_from_civil(date);
     // A leap second is second 60.
     let shown = civil_from_days(days) == date && hour < 24 && minute < 60 && second <= 60;
-    shown.then_some(days * DAY + hour * 3600 + minute * 60 + second)
+    let unix = days * DAY + hour * 3600 + minute * 60 + second;
+    (shown && unix < YEAR_10000).then_some(unix)
 }
 
 pub fn digits_from_unix(unix: i64) -> [u8; 14] {

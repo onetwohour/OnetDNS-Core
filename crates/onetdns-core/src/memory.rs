@@ -432,6 +432,10 @@ impl Buffer {
         true
     }
 
+    pub fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+
     /// Their room stays, paid for, for the bytes that come next.
     pub fn consume(&mut self, count: usize) {
         self.bytes.drain(..count);
