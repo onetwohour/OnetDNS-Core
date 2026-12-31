@@ -1,5 +1,5 @@
 use super::*;
-use crate::transport::tls_configs_from;
+use crate::transport::{PreparedTls, TicketKeys};
 use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
@@ -16,47 +16,107 @@ fn a_self_signed_host_takes_precedence_over_certificate_files() {
 }
 
 #[test]
-fn the_served_key_is_checked_against_the_served_leaf() {
-    let material = |host| {
-        let (cert, key) = onetdns_transport::generate_self_signed_pem(host).unwrap();
-        onetdns_transport::parse_pem(&cert, &key).unwrap()
-    };
-    let signer = |(certs, key): &(Vec<Vec<u8>>, Vec<u8>)| {
-        let served = onetdns_tls::ServerConfig::from_chain_pkcs8(certs.clone(), key).unwrap();
-        Signer {
-            scheme: served.sign_scheme,
-            sign: served.sign.clone(),
-        }
-    };
-    let (served, other) = (material("dns.example"), material("other.example"));
-    let (info, key_matches) = inspect_served(&served.0, &signer(&served)).unwrap();
-    assert!(key_matches, "서비스 중인 키를 맞지 않는다고 했습니다");
+fn a_self_signed_certificate_is_a_whole_chain() {
+    let made = SelfSigned::server("dns.example");
+    let info = inspect_chain(&[made.certificate().to_vec()]).unwrap();
     assert!(info.self_signed && info.chain_links_valid && info.all_times_valid);
-    let (_, key_matches) = inspect_served(&served.0, &signer(&other)).unwrap();
-    assert!(!key_matches, "다른 키로 서명하는데 맞는다고 했습니다");
+    assert!(info.chain_constraints_valid);
 }
 
 #[test]
 fn the_self_signed_certificate_is_kept_while_its_host_stays() {
     let dir = ScratchDir::new();
     let file = self_signed_file(Some(&dir.join("OnetDNS.toml"))).unwrap();
+    let served = |host, file| self_signed_identity(host, file).chain()[0].clone();
 
-    let (first, _) = self_signed_material("dns.example", Some(&file)).unwrap();
-    assert!(self_signed_is_kept(Some(&file), &first[0]));
-    let (again, _) = self_signed_material("dns.example", Some(&file)).unwrap();
-    assert_eq!(first, again, "다시 시작하면 인증서가 바뀝니다");
+    for host in ["dns.example", "192.0.2.1", "2001:db8::1"] {
+        let first = served(host, Some(&file));
+        assert!(self_signed_is_kept(Some(&file), &first));
+        assert_eq!(
+            served(host, Some(&file)),
+            first,
+            "다시 시작하면 인증서가 바뀝니다: {host}"
+        );
 
-    let (other, _) = self_signed_material("other.example", Some(&file)).unwrap();
-    assert_ne!(first, other, "다른 호스트에 이전 인증서를 썼습니다");
-    assert!(!self_signed_is_kept(Some(&file), &first[0]));
-    assert!(self_signed_is_kept(Some(&file), &other[0]));
+        let other = served("other.example", Some(&file));
+        assert_ne!(first, other, "다른 호스트에 이전 인증서를 썼습니다");
+        assert!(!self_signed_is_kept(Some(&file), &first));
+        assert!(self_signed_is_kept(Some(&file), &other));
+    }
+    assert!(!self_signed_is_kept(None, &served("dns.example", None)));
+}
 
-    let (unkept, _) = self_signed_material("dns.example", None).unwrap();
-    assert!(!self_signed_is_kept(None, &unkept[0]));
+#[test]
+fn a_saved_certificate_that_cannot_be_served_is_replaced() {
+    let dir = ScratchDir::new();
+    let file = dir.join("tls-self-signed.pem");
+    let (one, other) = (
+        SelfSigned::server("dns.example"),
+        SelfSigned::server("dns.example"),
+    );
+    for kept in [
+        String::new(),
+        one.certificate_pem(),
+        [one.certificate_pem().as_str(), &other.key_pem()].concat(),
+    ] {
+        std::fs::write(&file, &kept).unwrap();
+        let served = self_signed_identity("dns.example", Some(&file));
+        assert_ne!(served.chain()[0], one.certificate(), "{kept}");
+        assert!(self_signed_is_kept(Some(&file), &served.chain()[0]));
+    }
 }
 
 fn config(text: &str) -> Config {
     Config::from_toml_str(text).unwrap()
+}
+
+#[test]
+fn a_chain_clients_would_refuse_is_not_served() {
+    let identity = |made: &SelfSigned, above: Option<&SelfSigned>| {
+        let above = above.map(SelfSigned::certificate_pem).unwrap_or_default();
+        let chain = [made.certificate_pem(), above].concat();
+        Identity::from_pem(chain.as_bytes(), made.key_pem().as_bytes()).unwrap()
+    };
+    let server = SelfSigned::server("dns.example");
+    assert_eq!(require_servable(&identity(&server, None)), Ok(()));
+    let stranger = SelfSigned::server("other.example");
+    let client = SelfSigned::client("client.example");
+    for (refused, why) in [
+        (identity(&server, Some(&stranger)), "do not link"),
+        (identity(&client, None), "EKU"),
+    ] {
+        let error = require_servable(&refused).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
+fn encrypted_dns_asks_for_client_certificates_and_the_control_plane_does_not() {
+    let material = |client_ca| TlsMaterial {
+        identity: Arc::new(SelfSigned::server("dns.example").into_identity()),
+        client_ca,
+    };
+    let asking = material(Some(Arc::new(TrustStore::empty())));
+    let cfg = config("tls_key_exchange = \"require_hybrid\"\n");
+    let dns = native_tls_config(&cfg, &[b"dot"], &asking, None);
+    let control = control_tls_config(&cfg, &asking);
+    assert!(dns.client_ca.is_some() && dns.resumption.is_none());
+    assert!(control.client_ca.is_none() && control.resumption.is_some());
+    let open = native_tls_config(&cfg, &[b"dot"], &material(None), None);
+    assert!(open.client_ca.is_none() && open.resumption.is_some());
+
+    let hybrid = onetdns_tls::KeyExchangePolicy::RequireHybrid;
+    assert_eq!(
+        [&dns, &control].map(|tls| tls.key_exchange == hybrid),
+        [true, false]
+    );
+    let cfg = config("control_tls_key_exchange = \"require_hybrid\"\n");
+    let dns = native_tls_config(&cfg, &[b"dot"], &asking, None);
+    let control = control_tls_config(&cfg, &asking);
+    assert_eq!(
+        [&dns, &control].map(|tls| tls.key_exchange == hybrid),
+        [false, true]
+    );
 }
 
 #[test]
@@ -141,7 +201,8 @@ fn an_uploaded_certificate_without_tls_cert_goes_next_to_the_config() {
     let dir = ScratchDir::new();
     let config_path = dir.join("OnetDNS.toml");
     std::fs::write(&config_path, "tls_self_signed_host = \"dns.example\"\n").unwrap();
-    let (cert, key) = onetdns_transport::generate_self_signed_pem("dns.example").unwrap();
+    let made = SelfSigned::server("dns.example");
+    let (cert, key) = (made.certificate_pem(), made.key_pem());
     let body = format!(
         "{{\"certificate_chain\":{},\"private_key\":{}}}",
         onetdns_core::json::escape(&cert),
@@ -176,15 +237,9 @@ fn every_encrypted_transport_presents_the_same_self_signed_certificate() {
         tls_self_signed_host: Some("localhost".to_string()),
         ..Config::default()
     };
-    let material = native_tls_material(&cfg, None).expect("TLS 인증서를 읽지 못했습니다");
-    let (dot, doh, doq, doh3) =
-        tls_configs_from(&cfg, &material, crate::transport::TicketKeys::default())
-            .expect("TLS 설정을 만들지 못했습니다");
-    assert!(!dot.cert_chain.is_empty(), "인증서 체인이 비었습니다");
-    assert_eq!(dot.cert_chain, doh.cert_chain, "DoH가 다른 인증서를 냅니다");
-    assert_eq!(dot.cert_chain, doq.cert_chain, "DoQ가 다른 인증서를 냅니다");
-    assert_eq!(
-        dot.cert_chain, doh3.cert_chain,
-        "DoH3가 다른 인증서를 냅니다"
-    );
+    let tls = PreparedTls::load(&cfg, None, TicketKeys::default()).unwrap();
+    let served = tls.dot.identity.chain();
+    for other in [&tls.doh, &tls.doq, &tls.doh3] {
+        assert_eq!(other.identity.chain(), served);
+    }
 }

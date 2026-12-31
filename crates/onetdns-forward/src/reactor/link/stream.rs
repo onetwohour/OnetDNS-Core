@@ -1,29 +1,25 @@
-use std::net::TcpStream;
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use onetdns_core::poll::{AsSocket, Interest, Pipe};
 use onetdns_http2::{H2Connection, H2Error, Payload};
-use onetdns_tls::{TlsConnection, TrustStore};
+use onetdns_tls::{ClientConfig, TlsSession};
 
 use super::{LinkServer, Protocol, Reached};
-use crate::connect::{outgoing_bind, TlsKey};
 use crate::deadline::silence_limit;
 use crate::framing::{carry, framed, messages};
 use crate::reply::Reply;
 use crate::socks5::Tunnel;
 use crate::stream::Stream;
-use crate::trust::{Clearance, TlsCacheScope};
+use crate::trust::Clearance;
 use crate::upstream::Endpoint;
-use crate::{doh, dot, next_id, ForwardError};
+use crate::{next_id, ForwardError};
 
 pub(super) struct StreamConn {
-    key: TlsKey,
     app: App,
     stream: Stream,
     clearance: Clearance,
     plain: Vec<u8>,
-    resumes: bool,
 }
 
 enum App {
@@ -45,19 +41,12 @@ const ONLY: u64 = 0;
 impl StreamConn {
     pub(super) fn open(
         server: LinkServer<'_>,
-        scope: TlsCacheScope,
-        trust: &Arc<TrustStore>,
-        resumes: bool,
+        source: SocketAddr,
+        tls: Option<(ClientConfig, Clearance)>,
     ) -> Result<Self, ForwardError> {
-        let key: TlsKey = (server.endpoint.clone(), server.name.into(), scope);
-        let cfg = match server.protocol {
-            Protocol::Dot => Some(dot::client_config(&key, trust)),
-            Protocol::Http2(_) => Some(doh::client_config(&key, trust)),
-            Protocol::Tcp | Protocol::Dnscrypt | Protocol::Quic(_) => None,
-        };
-        let clearance = match cfg {
-            Some(_) => scope.clearance(),
-            None => Clearance::Given,
+        let (cfg, clearance) = match tls {
+            Some((cfg, clearance)) => (Some(cfg), clearance),
+            None => (None, Clearance::Given),
         };
         let addr = server.endpoint.addr();
         let tunnel = match server.endpoint {
@@ -66,16 +55,18 @@ impl StreamConn {
         };
         Ok(StreamConn {
             app: App::of(server.protocol),
-            stream: Stream::connect(addr, outgoing_bind(addr), tunnel, cfg)?,
+            stream: Stream::connect(addr, source, tunnel, cfg)?,
             clearance,
-            key,
             plain: Vec::new(),
-            resumes,
         })
     }
 
+    pub(super) fn take_session(&mut self) -> Option<TlsSession> {
+        self.stream.tls_mut()?.take_session()
+    }
+
     pub(super) fn rest(&mut self) -> bool {
-        drop(self.stream.tls_mut().and_then(TlsConnection::take_session));
+        drop(self.take_session());
         self.plain = Vec::new();
         if let App::Http(h2, _) = &mut self.app {
             h2.rest();
@@ -216,11 +207,10 @@ impl StreamConn {
         let read = self
             .stream
             .drive(&mut |data| app.take(plain, data, &mut arrived));
-        let up = self.is_up() || read.is_ok() && self.cleared()?;
-        let flushed = self.flush();
-        if let Some(tls) = self.stream.tls_mut().filter(|_| up && self.resumes) {
-            self.app.keep_session(&self.key, tls);
+        if read.is_ok() && !self.is_up() {
+            self.cleared()?;
         }
+        let flushed = self.flush();
         let heard = read?;
         flushed.map(|()| heard || checked)
     }
@@ -230,7 +220,7 @@ impl StreamConn {
             return Ok(false);
         };
         self.clearance
-            .settle(tls.is_resumed(), tls.verified_chain(), &self.key.1)
+            .settle(tls.is_resumed(), tls.verified_chain())
             .inspect_err(|_| self.stream.reject_peer_certificate())
     }
 }
@@ -247,13 +237,6 @@ impl App {
                 next_id: next_id(),
                 queued: Vec::new(),
             },
-        }
-    }
-
-    fn keep_session(&self, key: &TlsKey, tls: &mut TlsConnection) {
-        match self {
-            App::Framed { .. } | App::Packet { .. } => dot::keep_session(key, tls),
-            App::Http(..) => doh::keep_session(key, tls),
         }
     }
 

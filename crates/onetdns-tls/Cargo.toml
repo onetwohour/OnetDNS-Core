@@ -25,5 +25,8 @@ zeroize.workspace = true
 rcgen = "0.13"
 onetdns-core = { workspace = true, features = ["rsa-test-sign", "test-scratch", "test-sockets"] }
 
+[features]
+test-certs = []
+
 [lints]
 workspace = true

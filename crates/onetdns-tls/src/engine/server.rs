@@ -4,8 +4,8 @@ use zeroize::Zeroizing;
 
 use super::{psk_binder, Common, Keys, Level, Output, Secret, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::cert::{
-    certificate_message, certificate_request_message, certificate_verify_content,
-    certificate_verify_message, CertificateList, CertificateVerify, REQUESTED_SIGNATURE_SCHEMES,
+    certificate_request_message, certificate_verify_content, certificate_verify_message,
+    CertificateList, CertificateVerify, REQUESTED_SIGNATURE_SCHEMES,
 };
 use crate::config::ServerConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
@@ -299,10 +299,12 @@ impl Server {
             keys.send(&certificate_request_message(), common);
         }
         if !common.resumed {
-            keys.send(&certificate_message(&cfg.cert_chain), common);
+            keys.send(&cfg.identity.message, common);
             let hash = keys.transcript.hash();
-            let verify = certificate_verify_message(&hash, true, cfg.sign_scheme, &*cfg.sign);
-            keys.send(&verify, common);
+            keys.send(
+                &certificate_verify_message(&hash, true, &cfg.identity),
+                common,
+            );
         }
         let finished = keys.verify_data(&keys.handshake.server);
         let finished = HandshakeMsg::new(HandshakeType::Finished, finished);

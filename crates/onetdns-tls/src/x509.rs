@@ -1,10 +1,12 @@
 mod algorithm;
 mod extension;
+mod issue;
 mod time;
 
 pub(crate) use algorithm::rsa_public_key_components;
 pub use algorithm::{scheme_from_sig_algid, PublicKeyAlgorithm};
 pub(crate) use extension::{extensions, Extension};
+pub use issue::{certificate_request, generate_p256, SelfSigned, MAX_VALIDITY_DAYS};
 pub use time::{encode_time, parse_time};
 
 use std::net::IpAddr;
@@ -15,8 +17,9 @@ use crate::cert::verify_signature;
 use crate::der::{self, bit_string_bytes, Der};
 use crate::TlsError;
 use algorithm::{public_key_algorithm_from_algid, public_key_encoding_valid};
-use extension::{parse_extensions, ParsedExt};
+use extension::{parse_extensions, KeyIds, ParsedExt};
 
+const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
 const KU_KEY_CERT_SIGN: u16 = 1 << 5;
 
@@ -204,14 +207,26 @@ impl<'a> TbsHead<'a> {
     }
 }
 
-pub(crate) fn names(der: &[u8]) -> Result<(&[u8], &[u8]), TlsError> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Entity<'a> {
+    pub(crate) name: &'a [u8],
+    /// A hint: nothing makes it match the key.
+    pub(crate) key_id: Option<&'a [u8]>,
+}
+
+pub(crate) fn entities(der: &[u8]) -> Result<(Entity<'_>, Entity<'_>), TlsError> {
     let mut top = Der::new(der);
     let (_, tbs) = Der::new(top.expect(der::SEQUENCE)?).next_raw()?;
     if !top.is_empty() || tbs.tag != der::SEQUENCE {
         return Err(TlsError::BadCert);
     }
     let head = TbsHead::read(tbs.value)?;
-    Ok((head.issuer_raw, head.subject_raw))
+    let key_ids = KeyIds::read(head.rest).unwrap_or_default();
+    let entity = |name, key_id| Entity { name, key_id };
+    Ok((
+        entity(head.issuer_raw, key_ids.issuer),
+        entity(head.subject_raw, key_ids.subject),
+    ))
 }
 
 impl X509 {
@@ -417,7 +432,6 @@ pub(crate) fn peer_host(host: &str) -> PeerHost<'_> {
 }
 
 fn distinguished_name_label(raw: &[u8]) -> Option<String> {
-    const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
     const OID_O: &[u8] = &[0x55, 0x04, 0x0a];
     let mut top = Der::new(raw);
     let mut name = Der::new(top.expect(der::SEQUENCE).ok()?);

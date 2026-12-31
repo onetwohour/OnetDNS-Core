@@ -385,8 +385,8 @@ fn doq_answers_client_with_zero_length_connection_id() {
 #[test]
 fn rejected_handshake_reaches_the_client() {
     let mut tls = certificate().with_alpn(vec![b"doq".to_vec()]);
-    let ca = [tls.cert_chain[0].as_slice()];
-    tls.client_ca = Some(onetdns_tls::TrustStore::from_ders(ca));
+    let ca = [tls.identity.chain()[0].as_slice()];
+    tls.client_ca = Some(Arc::new(onetdns_tls::TrustStore::from_ders(ca)));
     let service = quic_service(Doq, tls, handler(), &ResetKey::generate(), SOCKET + 1);
     let mut link = Link::new(service, doq_client(), taking(false), PLENTY);
     for _ in 0..5 {

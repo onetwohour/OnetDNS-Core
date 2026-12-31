@@ -12,7 +12,7 @@ use onetdns_quic::params::TransportParams;
 use onetdns_quic::{
     doq, h3, qpack, varint, Connection, H3Connection, H3Error, PeerClose, QuicError,
 };
-use onetdns_tls::{signer_from_pkcs8_der, ServerConfig, ServerResumption, TrustStore};
+use onetdns_tls::{Identity, ServerConfig, ServerResumption, TrustStore};
 
 use crate::quic::random_cid;
 
@@ -36,6 +36,7 @@ pub(crate) enum Act {
 pub(crate) struct Arrival {
     pub(crate) connection: usize,
     pub(crate) early: bool,
+    pub(crate) resumed: bool,
     pub(crate) queries: usize,
 }
 
@@ -159,21 +160,16 @@ fn server_config(alpn: &[u8], name: &str) -> (Arc<ServerConfig>, Arc<TrustStore>
     let generated = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
     let cert_der = generated.cert.der().to_vec();
     let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-    let (sign_scheme, sign) = signer_from_pkcs8_der(&generated.key_pair.serialize_der()).unwrap();
+    let key = generated.key_pair.serialize_der();
+    let identity = Identity::from_pkcs8(vec![cert_der], &key).unwrap();
     let resumption = ServerResumption {
         max_early_data: 0xffff_ffff,
         ..ServerResumption::secure_default()
     };
-    let config = Arc::new(ServerConfig {
-        cert_chain: vec![cert_der],
-        sign_scheme,
-        sign,
-        alpn: vec![alpn.to_vec()],
-        client_ca: None,
-        resumption: Some(resumption),
-        key_exchange: Default::default(),
-    });
-    (config, trust)
+    let config = ServerConfig::new(identity)
+        .with_alpn(vec![alpn.to_vec()])
+        .with_resumption(resumption);
+    (Arc::new(config), trust)
 }
 
 pub(crate) fn quic_upstream(
@@ -235,6 +231,7 @@ pub(crate) fn quic_upstream(
                 let arrival = Arrival {
                     connection: *connection,
                     early: server.conn_mut().early_data_accepted(),
+                    resumed: server.conn_mut().is_resumed(),
                     queries,
                 };
                 match act(query, &arrival) {

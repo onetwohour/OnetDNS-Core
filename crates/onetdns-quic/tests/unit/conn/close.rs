@@ -176,7 +176,10 @@ fn tls_rejection_reaches_the_peer_as_a_crypto_error() {
 fn closing_before_confirmation_uses_every_space_with_keys() {
     let ca = rcgen::generate_simple_self_signed(vec!["client.example".to_string()]).unwrap();
     let mut cfg = (*server_cfg(vec![b"doq".to_vec()])).clone();
-    cfg.client_ca = Some(onetdns_tls::TrustStore::from_ders([ca.cert.der().as_ref()]));
+    cfg.client_ca = Some(Arc::new(onetdns_tls::TrustStore::from_ders([ca
+        .cert
+        .der()
+        .as_ref()])));
     let mut server = Connection::new_server(
         Arc::new(cfg),
         b"SERVERID",

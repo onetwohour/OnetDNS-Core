@@ -10,7 +10,7 @@ use onetdns_core::poll::{AsSocket, Interest, Pipe, Poller, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, left};
 use onetdns_http2::ObliviousMedia;
-use onetdns_tls::TrustStore;
+use onetdns_tls::{TlsSession, TrustStore};
 
 use crate::connect::outgoing_bind;
 use crate::idle::{self, Idle, SharedIdle};
@@ -105,6 +105,15 @@ impl Protocol {
         }
     }
 
+    fn alpn(self) -> Option<&'static [u8]> {
+        match self {
+            Protocol::Dot => Some(b"dot"),
+            Protocol::Http2(_) => Some(b"h2"),
+            Protocol::Quic(quic) => Some(quic.alpn()),
+            Protocol::Tcp | Protocol::Dnscrypt => None,
+        }
+    }
+
     /// DoH and QUIC tell queries apart by stream and send them with ID 0.
     fn answer_id(self) -> Option<u16> {
         use quic::Protocol::{Doq, Http3};
@@ -157,6 +166,16 @@ impl Conn {
             Conn::Quic(quic) if quic.is_up() => Reached::Service,
             Conn::Quic(_) => Reached::Nothing,
             Conn::Stream(stream) => stream.reached(),
+        }
+    }
+
+    fn take_session(&mut self) -> Option<TlsSession> {
+        if self.reached() != Reached::Service {
+            return None;
+        }
+        match self {
+            Conn::Quic(quic) => quic.take_session(),
+            Conn::Stream(stream) => stream.take_session(),
         }
     }
 
@@ -253,23 +272,25 @@ struct Sent {
 
 impl Link {
     fn open(to: Destination<'_>, peer: Peer, now: Instant) -> Result<Self, ForwardError> {
-        let Destination { server, trust, .. } = to;
-        let scope = peer.scope;
-        let conn = match (server.endpoint, server.protocol) {
-            (&Endpoint::Direct(addr), Protocol::Quic(protocol)) => {
-                let key = quic::Key {
-                    addr,
-                    name: server.name.to_string(),
-                    protocol,
-                    scope,
-                };
-                Conn::Quic(QuicConn::open(key, trust, now)?)
+        let server = to.server;
+        let tls = server.protocol.alpn().map(|alpn| {
+            let (name, scope) = (&peer.name, peer.scope);
+            let session = match to.shared {
+                true => None,
+                false => to.stat.resumption.session(scope),
+            };
+            let cfg = scope.client_config(name, alpn, to.trust, session);
+            (cfg, scope.clearance(name))
+        });
+        let conn = match (server.endpoint, server.protocol, tls) {
+            (&Endpoint::Direct(addr), Protocol::Quic(protocol), Some(tls)) => {
+                Conn::Quic(QuicConn::open(peer.source, addr, protocol, tls, now)?)
             }
-            (Endpoint::Direct(_), _) | (_, Protocol::Dot | Protocol::Http2(None)) => {
-                Conn::Stream(StreamConn::open(server, scope, trust, !to.shared)?)
+            (Endpoint::Direct(_), _, tls) | (_, Protocol::Dot | Protocol::Http2(None), tls) => {
+                Conn::Stream(StreamConn::open(server, peer.source, tls)?)
             }
             // Sending these directly would go around the proxy the operator chose.
-            (Endpoint::Socks5 { .. }, _) => {
+            (Endpoint::Socks5 { .. }, ..) => {
                 return Err(ForwardError::Io(
                     "Only DoT and DoH upstreams can go through a SOCKS5 proxy".into(),
                 ))
@@ -434,6 +455,11 @@ impl Link {
             Conn::Quic(quic) => quic.drive(now, arrived).map(|()| true),
             Conn::Stream(stream) => stream.drive(arrived),
         };
+        if !self.shared {
+            if let Some(session) = conn.take_session() {
+                self.stat.resumption.keep(self.peer.scope, session);
+            }
+        }
         let late = conn.handshaking() && self.connect_by <= now;
         match driven {
             Err(error) => self.fail(error, woken),

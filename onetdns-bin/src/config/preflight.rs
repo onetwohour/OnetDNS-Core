@@ -6,7 +6,6 @@ use crate::native::config::build_policy_engine;
 use crate::resolver::read_anchor_file;
 use crate::resolver::upstream::ensure_resolution_sources_not_self;
 use crate::tls_material;
-use crate::tls_material::load_client_ca;
 use crate::zones::check_sources;
 
 pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
@@ -25,12 +24,10 @@ pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
         }
     }
     edge_service_preflight(cfg)?;
-    if let Some(path) = &cfg.tls_client_ca {
-        load_client_ca(path)?;
-    }
+    tls_material::client_ca(cfg)?;
     // The self-signed certificate is made at startup, so it cannot be missing.
     if cfg.tls_enabled() && cfg.tls_self_signed_host.is_none() {
-        tls_material::native_tls_material(cfg, None)?;
+        tls_material::served_identity(cfg, None)?;
     }
     let services = cfg.blocked_services.iter().chain(
         cfg.clients

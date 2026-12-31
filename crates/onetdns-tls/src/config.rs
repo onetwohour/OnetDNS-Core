@@ -1,23 +1,18 @@
 use std::sync::Arc;
 
-use onetdns_core::ml_dsa::{self, MlDsa44, MlDsa65, MlDsa87, ParameterSet};
-
-use crate::cert::certificate_chain_is_valid;
+use crate::identity::Identity;
 use crate::keyschedule::suite_params;
-use crate::msg::consts::*;
 use crate::msg::is_host_name;
 use crate::negotiate::KeyExchangePolicy;
-use crate::x509::X509;
+use crate::trust::TrustStore;
 
 #[derive(Clone)]
 pub struct ServerConfig {
-    pub cert_chain: Vec<Vec<u8>>,
-    pub sign_scheme: u16,
-    pub sign: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>,
+    pub identity: Arc<Identity>,
 
     pub alpn: Vec<Vec<u8>>,
 
-    pub client_ca: Option<crate::trust::TrustStore>,
+    pub client_ca: Option<Arc<TrustStore>>,
 
     pub resumption: Option<ServerResumption>,
 
@@ -46,28 +41,14 @@ impl ServerResumption {
 }
 
 impl ServerConfig {
-    pub fn from_pkcs8(cert_der: Vec<u8>, key_pkcs8_der: &[u8]) -> Option<Self> {
-        Self::from_chain_pkcs8(vec![cert_der], key_pkcs8_der)
-    }
-
-    pub fn from_chain_pkcs8(cert_chain: Vec<Vec<u8>>, key_pkcs8_der: &[u8]) -> Option<Self> {
-        if !certificate_chain_is_valid(&cert_chain, false) {
-            return None;
-        }
-        let (sign_scheme, sign, public_key) = signing_key_from_pkcs8_der(key_pkcs8_der)?;
-        let leaf = X509::parse(&cert_chain[0]).ok()?;
-        if leaf.public_key != public_key {
-            return None;
-        }
-        Some(ServerConfig {
-            cert_chain,
-            sign_scheme,
-            sign,
+    pub fn new(identity: impl Into<Arc<Identity>>) -> Self {
+        ServerConfig {
+            identity: identity.into(),
             alpn: Vec::new(),
             client_ca: None,
             resumption: None,
             key_exchange: KeyExchangePolicy::PreferHybrid,
-        })
+        }
     }
 
     pub fn with_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
@@ -75,8 +56,8 @@ impl ServerConfig {
         self
     }
 
-    pub fn with_client_ca(mut self, store: crate::trust::TrustStore) -> Self {
-        self.client_ca = Some(store);
+    pub fn with_client_ca(mut self, store: impl Into<Arc<TrustStore>>) -> Self {
+        self.client_ca = Some(store.into());
         self
     }
 
@@ -89,87 +70,6 @@ impl ServerConfig {
         self.key_exchange = policy;
         self
     }
-}
-
-#[derive(Clone)]
-pub struct ClientCert {
-    pub chain: Vec<Vec<u8>>,
-    pub sign_scheme: u16,
-    pub sign: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>,
-}
-
-impl ClientCert {
-    pub fn from_pkcs8(chain: Vec<Vec<u8>>, key_pkcs8_der: &[u8]) -> Option<Self> {
-        if !certificate_chain_is_valid(&chain, false) {
-            return None;
-        }
-        let (sign_scheme, sign) = signer_from_pkcs8_der(key_pkcs8_der)?;
-        Some(ClientCert {
-            chain,
-            sign_scheme,
-            sign,
-        })
-    }
-}
-
-pub(crate) type Signer = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
-
-pub fn signer_from_pkcs8_der(der: &[u8]) -> Option<(u16, Signer)> {
-    signing_key_from_pkcs8_der(der).map(|(scheme, sign, _)| (scheme, sign))
-}
-
-pub fn pkcs8_public_key(der: &[u8]) -> Option<Vec<u8>> {
-    signing_key_from_pkcs8_der(der).map(|(_, _, public_key)| public_key)
-}
-
-fn signing_key_from_pkcs8_der(der: &[u8]) -> Option<(u16, Signer, Vec<u8>)> {
-    use p256::pkcs8::DecodePrivateKey;
-    if let Ok(secret) = p256::SecretKey::from_pkcs8_der(der) {
-        use p256::elliptic_curve::sec1::ToSec1Point;
-        let public_key = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
-        let signing = p256::ecdsa::SigningKey::from(secret);
-        let f = move |content: &[u8]| -> Vec<u8> {
-            use p256::ecdsa::{signature::Signer, Signature};
-            let sig: Signature = signing.sign(content);
-            sig.to_der().as_bytes().to_vec()
-        };
-        return Some((ECDSA_SECP256R1_SHA256, Arc::new(f), public_key));
-    }
-    ml_dsa_signing_key(der)
-}
-
-fn ml_dsa_signing_key(der: &[u8]) -> Option<(u16, Signer, Vec<u8>)> {
-    use crate::der::{self, Der};
-    let mut outer = Der::new(der);
-    let mut info = Der::new(outer.expect(der::SEQUENCE).ok()?);
-    if !outer.is_empty() || !matches!(info.expect(der::INTEGER).ok()?, [0] | [1]) {
-        return None;
-    }
-    let mut algorithm = Der::new(info.expect(der::SEQUENCE).ok()?);
-    let oid = algorithm.expect(der::OID).ok()?;
-    if !algorithm.is_empty() {
-        return None;
-    }
-    let private_key = info.expect(der::OCTET_STRING).ok()?;
-    match oid {
-        x if x == MlDsa44::OID => ml_dsa_signer::<MlDsa44>(MLDSA44, private_key),
-        x if x == MlDsa65::OID => ml_dsa_signer::<MlDsa65>(MLDSA65, private_key),
-        x if x == MlDsa87::OID => ml_dsa_signer::<MlDsa87>(MLDSA87, private_key),
-        _ => None,
-    }
-}
-
-fn ml_dsa_signer<P: ParameterSet + 'static>(
-    scheme: u16,
-    private_key: &[u8],
-) -> Option<(u16, Signer, Vec<u8>)> {
-    let key = ml_dsa::SigningKey::<P>::from_private_key(private_key)?;
-    let public_key = key.public_key().to_vec();
-    Some((
-        scheme,
-        Arc::new(move |content: &[u8]| key.sign(content)),
-        public_key,
-    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -188,13 +88,13 @@ pub struct ClientConfig {
 
     pub verify_name: bool,
 
-    pub roots: Option<Arc<crate::trust::TrustStore>>,
+    pub roots: Option<Arc<TrustStore>>,
 
     pub insecure_verifier: Option<InsecureVerifier>,
 
     pub alpn: Vec<Vec<u8>>,
 
-    pub client_cert: Option<ClientCert>,
+    pub identity: Option<Arc<Identity>>,
 
     pub session: Option<crate::session::TlsSession>,
 
@@ -223,13 +123,6 @@ pub(crate) fn client_config_wire_is_valid(cfg: &ClientConfig) -> bool {
     if !is_host_name(cfg.server_name.as_bytes()) || !alpn_protocols_are_valid(&cfg.alpn) {
         return false;
     }
-    if cfg
-        .client_cert
-        .as_ref()
-        .is_some_and(|certificate| !certificate_chain_is_valid(&certificate.chain, false))
-    {
-        return false;
-    }
     cfg.session.as_ref().is_none_or(|session| {
         session.server_name == cfg.server_name
             && suite_params(session.suite).is_some_and(|(hash, _)| session.psk.len() == hash.len())
@@ -245,8 +138,7 @@ pub(crate) fn client_config_wire_is_valid(cfg: &ClientConfig) -> bool {
 }
 
 pub(crate) fn server_config_wire_is_valid(cfg: &ServerConfig) -> bool {
-    certificate_chain_is_valid(&cfg.cert_chain, false)
-        && alpn_protocols_are_valid(&cfg.alpn)
+    alpn_protocols_are_valid(&cfg.alpn)
         && cfg.resumption.as_ref().is_none_or(|resumption| {
             resumption.lifetime_secs <= crate::session::MAX_TICKET_LIFETIME_SECS
         })
@@ -257,10 +149,10 @@ impl Default for ClientConfig {
         ClientConfig {
             server_name: String::new(),
             verify_name: true,
-            roots: Some(crate::trust::TrustStore::system().clone()),
+            roots: None,
             insecure_verifier: None,
             alpn: Vec::new(),
-            client_cert: None,
+            identity: None,
             session: None,
             enable_early_data: false,
             send_key_share: true,

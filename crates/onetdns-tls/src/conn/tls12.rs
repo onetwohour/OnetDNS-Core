@@ -76,7 +76,7 @@ impl Tls12 {
         let alpn = validate_server_hello(&cfg, hello, reply)?;
         let suite = tls12::suite_info(reply.cipher_suite).ok_or(TlsError::Internal)?;
         let mut client = Self {
-            signed: cfg.client_cert.is_some().then(Vec::new),
+            signed: cfg.identity.is_some().then(Vec::new),
             state: State::Certificate(cfg),
             reader,
             is_client: true,
@@ -98,8 +98,9 @@ impl Tls12 {
         hello: &ClientHello,
         out: &mut Vec<u8>,
     ) -> Result<Self, TlsError> {
-        validate_client_hello(hello, cfg.sign_scheme)?;
-        let key_type = KeyType::of(cfg.sign_scheme).ok_or(TlsError::HandshakeFailure)?;
+        let own = &*cfg.identity;
+        validate_client_hello(hello, own.scheme)?;
+        let key_type = KeyType::of(own.scheme).ok_or(TlsError::HandshakeFailure)?;
         let suite = tls12::choose_server_suite(&hello.cipher_suites, key_type)
             .ok_or(TlsError::HandshakeFailure)?;
         let offered = hello
@@ -132,17 +133,14 @@ impl Tls12 {
         let exchange = new_key_exchange(group)?;
         let params = tls12::ecdh_params(group, &exchange.public_bytes());
         let signed = tls12::ske_signed_content(&hello.random, &server_random, &params);
-        let signature = (cfg.sign)(&signed);
+        let signature = own.sign(&signed);
 
         let mut flight = reply.to_handshake().encode();
         for (kind, body) in [
-            (
-                HandshakeType::Certificate,
-                tls12::certificate(&cfg.cert_chain),
-            ),
+            (HandshakeType::Certificate, tls12::certificate(&own.chain)),
             (
                 HandshakeType::ServerKeyExchange,
-                tls12::server_key_exchange(&params, cfg.sign_scheme, &signature),
+                tls12::server_key_exchange(&params, own.scheme, &signature),
             ),
             (HandshakeType::ServerHelloDone, Vec::new()),
         ] {
@@ -283,8 +281,8 @@ impl Tls12 {
         write: &mut Option<RecordLayer>,
         out: &mut Vec<u8>,
     ) -> Result<State, TlsError> {
-        let own = cfg.client_cert.as_ref();
-        let own = own.filter(|own| request.is_some_and(|asked| asked.accepts(own.sign_scheme)));
+        let own = cfg.identity.as_deref();
+        let own = own.filter(|own| request.is_some_and(|asked| asked.accepts(own.scheme)));
         let mut flight = Vec::new();
         if request.is_some() {
             let chain = own.map_or(&[][..], |own| own.chain.as_slice());
@@ -297,8 +295,8 @@ impl Tls12 {
         if let Some(own) = own {
             let signed = self.signed.take().ok_or(TlsError::Internal)?;
             let verify = CertificateVerify {
-                algorithm: own.sign_scheme,
-                signature: (own.sign)(&signed),
+                algorithm: own.scheme,
+                signature: own.sign(&signed),
             };
             self.send(
                 HandshakeType::CertificateVerify,

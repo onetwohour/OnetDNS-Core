@@ -1,11 +1,14 @@
 use super::*;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::channel;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_core::poll::any_ready;
+use onetdns_tls::TrustStore;
 
+use crate::connect::outgoing_bind;
+use crate::reactor::link::Conn;
 use crate::testing::tls::{dot_upstream, Script};
 use crate::testing::{query, tls_first_read_recorder};
 use crate::trust::{clear_revocation_hook, set_revocation_hook, tls_cache_scope};
@@ -18,8 +21,10 @@ fn dot(addr: SocketAddr) -> Upstream {
 }
 
 fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> StreamConn {
-    let scope = tls_cache_scope(trust);
-    StreamConn::open((&dot(addr)).into(), scope, trust, true).unwrap()
+    let (scope, name) = (tls_cache_scope(trust), Arc::from("dns.test"));
+    let cfg = scope.client_config(&name, b"dot", trust, None);
+    let tls = Some((cfg, scope.clearance(&name)));
+    StreamConn::open((&dot(addr)).into(), outgoing_bind(addr), tls).unwrap()
 }
 
 fn turn(conn: &mut StreamConn) -> (bool, Vec<u64>) {
@@ -95,9 +100,7 @@ fn a_dnscrypt_connection_takes_one_packet() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = Upstream::dnscrypt(addr, "2.dnscrypt-cert.test", [0; 32], None);
-    let trust = Arc::new(TrustStore::empty());
-    let mut conn =
-        StreamConn::open((&server).into(), tls_cache_scope(&trust), &trust, true).unwrap();
+    let mut conn = StreamConn::open((&server).into(), outgoing_bind(addr), None).unwrap();
     assert!(conn.takes_queries() && conn.has_room(1, 0));
     let sent = conn.send(&[7], (&server).into(), |_| false).unwrap();
     assert!(!conn.takes_queries() && !conn.has_room(1, 1));
@@ -163,6 +166,25 @@ fn a_server_is_not_taken_for_silent_while_it_is_checked() {
     drop(pass);
     let (heard, _) = turn(&mut conn);
     assert!(heard && conn.is_up());
+}
+
+#[test]
+fn a_session_is_kept_only_from_a_server_that_was_checked() {
+    let upstream = dot_upstream(Ipv4Addr::new(10, 0, 2, 5), Script::Each);
+    let mut conn = connect(upstream.addr, &upstream.trust);
+    let wire = query("ticket.test").try_encode().unwrap();
+    conn.send(&wire, (&dot(upstream.addr)).into(), |_| false)
+        .unwrap();
+    while turn(&mut conn).1.is_empty() {}
+    for (clearance, kept) in [(Clearance::Refused, false), (Clearance::Given, true)] {
+        conn.clearance = clearance;
+        let mut link = Conn::Stream(conn);
+        assert_eq!(link.take_session().is_some(), kept);
+        let Conn::Stream(same) = link else {
+            unreachable!()
+        };
+        conn = same;
+    }
 }
 
 #[test]

@@ -5,8 +5,6 @@ mod classify;
 mod connect;
 mod deadline;
 mod dnscrypt;
-mod doh;
-mod dot;
 mod exchange;
 mod forwarder;
 mod framing;

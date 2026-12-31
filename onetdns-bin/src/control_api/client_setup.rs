@@ -15,24 +15,18 @@ impl ControlDeps {
         };
         let address = text("address").map(parse_address).transpose()?;
         let cfg = self.runtime_cfg.load();
-        let (chain, signer) = match self.tls_slot_handle.lock_recover().as_ref() {
-            Some(slots) => {
-                let (chain, signer) = slots.served_certificate();
-                (chain, Some(signer))
-            }
-            None => (Vec::new(), None),
-        };
+        let slots = self.tls_slot_handle.lock_recover().clone();
+        let identity = slots.map(|slots| slots.identity());
         let kept = || {
             let file = crate::tls_material::self_signed_file(self.config_path.as_deref());
-            chain
-                .first()
-                .is_some_and(|leaf| crate::tls_material::self_signed_is_kept(file.as_deref(), leaf))
+            identity.as_ref().is_some_and(|identity| {
+                crate::tls_material::self_signed_is_kept(file.as_deref(), &identity.chain()[0])
+            })
         };
         let served = Served {
             listeners: self.listener_reg.lock_recover().clone(),
             chain_changes_on_restart: cfg.tls_self_signed_host.is_some() && !kept(),
-            chain,
-            signer,
+            identity,
             dnscrypt: self.dnscrypt_identity.lock_recover().clone(),
         };
         let endpoints = Endpoints::new(
@@ -127,7 +121,7 @@ impl ControlDeps {
         };
         let endpoints = self.endpoints(&request)?;
         let profile = endpoints.apple_profile(transport, &ssids)?.into_bytes();
-        Ok(endpoints.sign_profile(&profile)?.unwrap_or(profile))
+        Ok(endpoints.sign_profile(&profile).unwrap_or(profile))
     }
 }
 

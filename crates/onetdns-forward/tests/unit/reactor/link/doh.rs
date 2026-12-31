@@ -83,7 +83,7 @@ fn doh_reused_zombie_fails_fast_then_reconnects() {
         addr,
         trust,
         accepts,
-        signatures,
+        resumed,
         ..
     } = doh_server_ex(Ipv4Addr::new(8, 8, 8, 8), true);
     let fwd = Forwarder::with_upstreams(
@@ -103,9 +103,9 @@ fn doh_reused_zombie_fails_fast_then_reconnects() {
     assert_eq!(r.header.id, 0x2);
     assert_eq!(accepts.load(Ordering::Relaxed), 2, "좀비 실패 후 새 연결");
     assert_eq!(
-        signatures.load(Ordering::Relaxed),
+        resumed.load(Ordering::Relaxed),
         1,
-        "재접속은 TLS 1.3 PSK-DHE 재개라 인증서 서명이 없어야 함"
+        "재접속이 TLS 세션을 재개하지 않았습니다"
     );
     assert!(
         elapsed < Duration::from_secs(2),

@@ -27,7 +27,7 @@ use crate::resolver::upstream::build_forward_backend;
 use crate::resolver::PreparedChain;
 use crate::threads::JobGroup;
 use crate::tls_material::install_upstream_tls_policy;
-use crate::transport::{ListenerSet, PreparedTls, TlsSlots};
+use crate::transport::{ListenerSet, PreparedTls, TicketKeys, TlsSlots};
 use crate::zones::notify::NotifyTargets;
 use crate::zones::signing::ZoneSigners;
 use crate::zones::{check_zone_files, read_sources, Basis, SourceRead, ZoneBuild, ZoneState};
@@ -486,7 +486,7 @@ impl HotApplyDeps {
         let serves_tls = next.tls_enabled() || next.control_listen_https.is_some();
         let tls = match slots {
             Some(slots) if groups.contains(&ApplyGroup::Tls) && serves_tls => Some((
-                TlsSlots::prepare(next, self.self_signed_tls.as_deref())?,
+                PreparedTls::load(next, self.self_signed_tls.as_deref(), TicketKeys::default())?,
                 slots,
             )),
             _ => None,

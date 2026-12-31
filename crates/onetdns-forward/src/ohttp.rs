@@ -8,9 +8,9 @@ use onetdns_tls::hpke::{self, HpkeError, PrivateKey, SenderContext, N_ENC, N_K, 
 use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
 
-use crate::sealed::{Fetched, Sealing};
+use crate::sealed::{key_configs, Fetched, Sealing};
 use crate::trust::TlsCacheScope;
-use crate::{doh, ForwardError};
+use crate::ForwardError;
 
 const REQUEST_LABEL: &[u8] = b"message/bhttp request";
 const RESPONSE_LABEL: &[u8] = b"message/bhttp response";
@@ -284,7 +284,7 @@ impl Sealing for Gateway {
         scope: TlsCacheScope,
         deadline: Instant,
     ) -> Result<Fetched<KeyConfig>, ForwardError> {
-        let keys = doh::key_configs(self.server(), OHTTP_GATEWAY_PATH, trust, scope, deadline)?;
+        let keys = key_configs(self.server(), OHTTP_GATEWAY_PATH, trust, scope, deadline)?;
         KeyConfig::from_keys(&keys)
             .map(Fetched::daily)
             .ok_or_else(|| {

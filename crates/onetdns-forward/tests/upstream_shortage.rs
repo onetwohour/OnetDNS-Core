@@ -16,7 +16,7 @@ use onetdns_forward::reactor::{
 use onetdns_forward::{ConnectionExchange, Forwarder, Upstream, MIN_PATIENCE};
 use onetdns_http2::{AppResponse, HttpReply, ObliviousMedia, TestServer};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
-use onetdns_tls::{server_handshake, ServerConfig, TlsStream, TrustStore};
+use onetdns_tls::{server_handshake, Identity, ServerConfig, TlsStream, TrustStore};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 const SLOW: u16 = 500;
@@ -161,8 +161,9 @@ fn odoh_target(answer: Vec<u8>) -> (SocketAddr, Arc<RelayServer>) {
     let pair = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
     let certificate = pair.cert.der().to_vec();
     let trust = TrustStore::from_ders([certificate.as_slice()]);
-    let tls = ServerConfig::from_pkcs8(certificate, &pair.key_pair.serialize_der()).unwrap();
-    let tls = Arc::new(tls.with_alpn(vec![b"h2".to_vec()]));
+    let identity = Identity::from_pkcs8(vec![certificate], &pair.key_pair.serialize_der());
+    let tls = ServerConfig::new(identity.unwrap()).with_alpn(vec![b"h2".to_vec()]);
+    let tls = Arc::new(tls);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {

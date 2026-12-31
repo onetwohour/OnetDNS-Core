@@ -47,9 +47,9 @@ fn a_failed_authorization_reports_the_ca_reason() {
 #[test]
 fn account_key_pem_roundtrip() {
     let k = AccountKey::generate();
-    let pem = k.to_pkcs8_pem();
+    let pem = k.to_pem();
     assert!(pem.contains("BEGIN PRIVATE KEY"));
-    let k2 = AccountKey::from_pkcs8_pem(&pem).unwrap();
+    let k2 = AccountKey::from_pem(&pem).unwrap();
 
     assert_eq!(k.thumbprint(), k2.thumbprint());
 }
@@ -72,17 +72,6 @@ fn jws_structure_and_signature_verifies() {
 
     let hdr = String::from_utf8(onetdns_core::from_base64url(protected).unwrap()).unwrap();
     assert!(hdr.contains("\"alg\":\"ES256\"") && hdr.contains("\"jwk\""));
-}
-
-#[test]
-fn csr_has_spki_and_san() {
-    let k = AccountKey::generate();
-    let domains = vec!["a.test".to_string(), "b.test".to_string()];
-    let csr = build_csr(&domains, &k);
-    assert_eq!(csr[0], 0x30);
-
-    assert!(csr.windows(6).any(|w| w == b"a.test"));
-    assert!(csr.windows(6).any(|w| w == b"b.test"));
 }
 
 type Seen = Arc<Mutex<Vec<(String, String)>>>;

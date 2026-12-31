@@ -159,7 +159,8 @@ fn self_signed(name: &str) -> (Arc<onetdns_tls::ServerConfig>, Vec<u8>) {
     let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
     let certificate = ck.cert.der().to_vec();
     let key = ck.key_pair.serialize_der();
-    let config = onetdns_tls::ServerConfig::from_pkcs8(certificate.clone(), &key).unwrap();
+    let identity = onetdns_tls::Identity::from_pkcs8(vec![certificate.clone()], &key).unwrap();
+    let config = onetdns_tls::ServerConfig::new(identity);
     (Arc::new(config), certificate)
 }
 

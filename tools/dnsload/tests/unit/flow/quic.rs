@@ -5,7 +5,7 @@ use std::time::Duration;
 use onetdns_http2::server::AppResponse;
 use onetdns_quic::h3::encode_response;
 use onetdns_quic::H3Connection;
-use onetdns_tls::ServerConfig;
+use onetdns_tls::{SelfSigned, ServerConfig};
 
 use super::*;
 use crate::{drive, Plan, Tally, Transport};
@@ -75,8 +75,7 @@ struct Seen {
 }
 
 fn serve<S: Server>(socket: &UdpSocket, streams: u64, alpn: &[u8], stop: &AtomicBool) -> Vec<Seen> {
-    let (certificates, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
-    let config = ServerConfig::from_pkcs8(certificates[0].clone(), &key).unwrap();
+    let config = ServerConfig::new(SelfSigned::server("dns.test").into_identity());
     let config = Arc::new(config.with_alpn(vec![alpn.to_vec()]));
     let mut clients: HashMap<SocketAddr, (S, Seen)> = HashMap::new();
     let mut buffer = [0; DATAGRAM];

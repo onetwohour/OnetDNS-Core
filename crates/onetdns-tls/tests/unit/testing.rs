@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use onetdns_core::ml_dsa::ParameterSet;
 use onetdns_core::rsa::RsaHash;
 
 use crate::aead::Aead;
 use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
+use crate::der::tlv;
 use crate::handshake::HandshakeMsg;
+use crate::identity::{Identity, Key};
 use crate::msg::{consts, Extension};
 use crate::record::{header, ContentType};
 use crate::TlsError;
@@ -80,7 +84,26 @@ pub(crate) fn insecure_test_client(server_name: &str) -> ClientConfig {
 
 pub(crate) fn self_signed_server(name: &str) -> ServerConfig {
     let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
-    ServerConfig::from_pkcs8(ck.cert.der().to_vec(), &ck.key_pair.serialize_der()).unwrap()
+    let chain = vec![ck.cert.der().to_vec()];
+    ServerConfig::new(identity(chain, &ck.key_pair.serialize_der()))
+}
+
+pub(crate) fn identity(chain: Vec<Vec<u8>>, key: &[u8]) -> Arc<Identity> {
+    Arc::new(Identity::from_pkcs8(chain, key).unwrap())
+}
+
+pub(crate) fn signing_as(
+    certificate: Vec<u8>,
+    scheme: u16,
+    sign: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+) -> Arc<Identity> {
+    let key = Key {
+        scheme,
+        public: Vec::new(),
+        sign: Box::new(sign),
+        seed: Default::default(),
+    };
+    Arc::new(Identity::new(vec![certificate], key))
 }
 
 pub(crate) fn issued_certificate(name: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -99,26 +122,15 @@ pub(crate) fn issued_certificate(name: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (ca.der().to_vec(), leaf.der().to_vec(), key.serialize_der())
 }
 
-pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    match content.len() {
-        n if n < 0x80 => out.push(n as u8),
-        n if n < 0x100 => out.extend([0x81, n as u8]),
-        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
-    }
-    out.extend_from_slice(content);
-    out
-}
-
 pub(crate) fn ml_dsa_pkcs8<P: ParameterSet>(private_key: &[u8]) -> Vec<u8> {
     use crate::der::{INTEGER, OCTET_STRING, OID, SEQUENCE};
-    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, P::OID));
+    let algorithm = tlv(SEQUENCE, &tlv(OID, P::OID));
     let content = [
-        der_tlv(INTEGER, &[0]),
+        tlv(INTEGER, &[0]),
         algorithm,
-        der_tlv(OCTET_STRING, private_key),
+        tlv(OCTET_STRING, private_key),
     ];
-    der_tlv(SEQUENCE, &content.concat())
+    tlv(SEQUENCE, &content.concat())
 }
 
 pub(crate) fn ml_dsa_cert<P: ParameterSet>(
@@ -130,56 +142,46 @@ pub(crate) fn ml_dsa_cert<P: ParameterSet>(
     use crate::der::{BIT_STRING, BOOLEAN, INTEGER, OCTET_STRING, OID, SEQUENCE, SET};
     use onetdns_core::ml_dsa::SigningKey;
     let key = SigningKey::<P>::from_seed(&seed);
-    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, P::OID));
+    let algorithm = tlv(SEQUENCE, &tlv(OID, P::OID));
     let dn = |name: &str| {
-        let cn = [
-            der_tlv(OID, &[0x55, 0x04, 0x03]),
-            der_tlv(0x0c, name.as_bytes()),
-        ];
-        der_tlv(SEQUENCE, &der_tlv(SET, &der_tlv(SEQUENCE, &cn.concat())))
+        let cn = [tlv(OID, &[0x55, 0x04, 0x03]), tlv(0x0c, name.as_bytes())];
+        tlv(SEQUENCE, &tlv(SET, &tlv(SEQUENCE, &cn.concat())))
     };
-    let bits = |bytes: &[u8]| der_tlv(BIT_STRING, &[&[0], bytes].concat());
+    let bits = |bytes: &[u8]| tlv(BIT_STRING, &[&[0], bytes].concat());
     let (issuer_seed, issuer_name) = issuer.unwrap_or((seed, name));
     let san = [
-        der_tlv(OID, &[0x55, 0x1d, 0x11]),
-        der_tlv(
-            OCTET_STRING,
-            &der_tlv(SEQUENCE, &der_tlv(0x82, name.as_bytes())),
-        ),
+        tlv(OID, &[0x55, 0x1d, 0x11]),
+        tlv(OCTET_STRING, &tlv(SEQUENCE, &tlv(0x82, name.as_bytes()))),
     ];
-    let mut extensions = der_tlv(SEQUENCE, &san.concat());
+    let mut extensions = tlv(SEQUENCE, &san.concat());
     if ca {
         let basic_constraints = [
-            der_tlv(OID, &[0x55, 0x1d, 0x13]),
-            der_tlv(BOOLEAN, &[0xff]),
-            der_tlv(OCTET_STRING, &der_tlv(SEQUENCE, &der_tlv(BOOLEAN, &[0xff]))),
+            tlv(OID, &[0x55, 0x1d, 0x13]),
+            tlv(BOOLEAN, &[0xff]),
+            tlv(OCTET_STRING, &tlv(SEQUENCE, &tlv(BOOLEAN, &[0xff]))),
         ];
-        extensions.extend(der_tlv(SEQUENCE, &basic_constraints.concat()));
+        extensions.extend(tlv(SEQUENCE, &basic_constraints.concat()));
     }
     let tbs = [
-        der_tlv(0xa0, &der_tlv(INTEGER, &[2])),
-        der_tlv(INTEGER, &[1]),
+        tlv(0xa0, &tlv(INTEGER, &[2])),
+        tlv(INTEGER, &[1]),
         algorithm.clone(),
         dn(issuer_name),
-        der_tlv(
+        tlv(
             SEQUENCE,
-            &[
-                der_tlv(0x17, b"250101000000Z"),
-                der_tlv(0x17, b"491231235959Z"),
-            ]
-            .concat(),
+            &[tlv(0x17, b"250101000000Z"), tlv(0x17, b"491231235959Z")].concat(),
         ),
         dn(name),
-        der_tlv(
+        tlv(
             SEQUENCE,
             &[algorithm.clone(), bits(key.public_key())].concat(),
         ),
-        der_tlv(0xa3, &der_tlv(SEQUENCE, &extensions)),
+        tlv(0xa3, &tlv(SEQUENCE, &extensions)),
     ];
-    let tbs = der_tlv(SEQUENCE, &tbs.concat());
+    let tbs = tlv(SEQUENCE, &tbs.concat());
     let signature = SigningKey::<P>::from_seed(&issuer_seed).sign(&tbs);
-    let cert = der_tlv(SEQUENCE, &[tbs, algorithm, bits(&signature)].concat());
-    (cert, ml_dsa_pkcs8::<P>(&der_tlv(0x80, &seed)))
+    let cert = tlv(SEQUENCE, &[tbs, algorithm, bits(&signature)].concat());
+    (cert, ml_dsa_pkcs8::<P>(&tlv(0x80, &seed)))
 }
 
 /// With an EC key the key-type check would reject before the scheme is tested.
@@ -222,7 +224,7 @@ pub(crate) fn rsa_certificate(
 pub(crate) fn rsa_signer(
     key: std::sync::Arc<onetdns_core::rsa::testsign::TestRsaKey>,
     scheme: u16,
-) -> std::sync::Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync> {
+) -> impl Fn(&[u8]) -> Vec<u8> + Send + Sync {
     let (hash, pss) = match scheme {
         consts::RSA_PKCS1_SHA256 => (RsaHash::Sha256, false),
         consts::RSA_PSS_RSAE_SHA256 => (RsaHash::Sha256, true),
@@ -230,11 +232,11 @@ pub(crate) fn rsa_signer(
         consts::RSA_PSS_RSAE_SHA512 => (RsaHash::Sha512, true),
         other => panic!("Not an RSA signature scheme: {other:#06x}"),
     };
-    std::sync::Arc::new(move |content: &[u8]| {
+    move |content: &[u8]| {
         if pss {
             key.sign_pss(hash, content, &vec![0x5a; hash.digest_len()])
         } else {
             key.sign_pkcs1(hash, content)
         }
-    })
+    }
 }

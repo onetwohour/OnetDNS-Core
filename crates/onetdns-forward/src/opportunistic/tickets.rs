@@ -20,7 +20,7 @@ pub(crate) fn client_config(server: SocketAddr, encryption: Encryption) -> Clien
         roots: None,
         insecure_verifier: Some(InsecureVerifier::dangerously_disable_certificate_verification()),
         alpn: vec![encryption.name().into()],
-        client_cert: None,
+        identity: None,
         session: session.flatten(),
         enable_early_data: resumes,
         send_key_share: true,

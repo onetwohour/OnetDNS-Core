@@ -33,7 +33,7 @@ fn listen(tls: ServerConfig, handler: Arc<NativeServer>) -> StreamListener<UdpSo
 
 fn known(client: &CertifiedClient) -> ClientConfig {
     ClientConfig {
-        client_cert: Some(client.cert.clone()),
+        identity: Some(client.identity.clone()),
         ..client_config()
     }
 }

@@ -13,7 +13,6 @@ onetdns-tls = { path = "../../crates/onetdns-tls" }
 
 [dev-dependencies]
 onetdns-core = { path = "../../crates/onetdns-core", features = ["test-scratch"] }
-onetdns-transport = { path = "../../crates/onetdns-transport" }
 
 [profile.release]
 opt-level = 3

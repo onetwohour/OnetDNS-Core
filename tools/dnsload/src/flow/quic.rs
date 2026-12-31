@@ -191,7 +191,7 @@ impl<P: Protocol> Link<P> {
                 InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![P::ALPN.to_vec()],
-            client_cert: None,
+            identity: None,
             session: None,
             enable_early_data: false,
             send_key_share: true,

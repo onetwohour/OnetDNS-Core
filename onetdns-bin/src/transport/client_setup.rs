@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use onetdns_config::Config;
-use onetdns_tls::{TrustStore, X509};
+use onetdns_tls::{Identity, TrustStore, X509};
 use sha2::{Digest, Sha256};
 
 use super::dnscrypt::DnscryptIdentity;
@@ -81,27 +81,19 @@ impl Transport {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Signer {
-    pub(crate) scheme: u16,
-    pub(crate) sign: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>,
-}
-
 pub(crate) struct Served {
     /// Kind, configured address, bound address.
     pub(crate) listeners: Vec<(&'static str, String, String)>,
-    pub(crate) chain: Vec<Vec<u8>>,
-    pub(crate) signer: Option<Signer>,
+    pub(crate) identity: Option<Arc<Identity>>,
     pub(crate) chain_changes_on_restart: bool,
     pub(crate) dnscrypt: Option<DnscryptIdentity>,
 }
 
 struct ServedCertificate {
-    der: Vec<Vec<u8>>,
+    identity: Arc<Identity>,
     parsed: Vec<X509>,
     trusted: bool,
     ephemeral: bool,
-    signer: Option<Signer>,
 }
 
 pub(crate) struct Endpoints {
@@ -148,10 +140,10 @@ impl Endpoints {
 
         let mut hostname = None;
         let mut certificate = None;
-        if !served.chain.is_empty() {
+        if let Some(identity) = served.identity {
             hostname = requested.map(|name| name.trim_end_matches('.').to_ascii_lowercase());
-            let parsed = served
-                .chain
+            let parsed = identity
+                .chain()
                 .iter()
                 .map(|der| X509::parse(der))
                 .collect::<Result<Vec<_>, _>>()
@@ -179,15 +171,14 @@ impl Endpoints {
                     .map(|name| name.to_ascii_lowercase());
             }
             let trusted = hostname.as_deref().is_some_and(|name| {
-                let chain = served.chain.iter().map(Vec::as_slice);
+                let chain = identity.chain().iter().map(Vec::as_slice);
                 onetdns_tls::verify_chain(chain, store, name, now).is_ok()
             });
             certificate = Some(ServedCertificate {
-                der: served.chain,
+                identity,
                 parsed,
                 trusted,
                 ephemeral: served.chain_changes_on_restart,
-                signer: served.signer,
             });
         }
 
@@ -333,7 +324,7 @@ impl Endpoints {
             return Err("The tls_self_signed_host certificate could not be kept in a file, so it changes at every start and a profile made from it would stop working after a restart. Run with a config file, or create a certificate with `OnetDNS --cli cert --host <name>` and set tls_cert and tls_key".to_string());
         }
         let leaf = &cert.parsed[0];
-        let max_days = onetdns_transport::tls::MAX_VALIDITY_DAYS;
+        let max_days = onetdns_tls::x509::MAX_VALIDITY_DAYS;
         if leaf.eku_server_auth != Some(true)
             || leaf.not_after - leaf.not_before >= max_days * 86400
         {
@@ -387,7 +378,7 @@ impl Endpoints {
             if top.verify_self_signed().is_err() {
                 return Err("The served chain does not include its root certificate, so the profile cannot carry it. Append the root to the tls_cert file".to_string());
             }
-            let der = cert.der.last().map(Vec::as_slice).unwrap_or_default();
+            let chain = cert.identity.chain();
             let name = top.subject_label().unwrap_or_else(|| hostname.to_string());
             payloads.push_str("<dict>\n");
             payloads.push_str(&plist_entries(&[(
@@ -396,7 +387,7 @@ impl Endpoints {
             )]));
             payloads.push_str(&format!(
                 "<key>PayloadContent</key>\n<data>{}</data>\n",
-                onetdns_core::to_base64(der)
+                onetdns_core::to_base64(&chain[chain.len() - 1])
             ));
             payloads.push_str(&payload_header(
                 &name,
@@ -444,18 +435,9 @@ impl Endpoints {
     }
 
     /// A device would not trust a signature from a certificate that is not trusted.
-    pub(crate) fn sign_profile(&self, profile: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let Some(cert) = self.certificate.as_ref().filter(|cert| cert.trusted) else {
-            return Ok(None);
-        };
-        let Some(signer) = cert
-            .signer
-            .as_ref()
-            .filter(|signer| signer.scheme == onetdns_tls::msg::consts::ECDSA_SECP256R1_SHA256)
-        else {
-            return Ok(None);
-        };
-        cms::signed_data(profile, &cert.der, signer.scheme, &*signer.sign).map(Some)
+    pub(crate) fn sign_profile(&self, profile: &[u8]) -> Option<Vec<u8>> {
+        let cert = self.certificate.as_ref().filter(|cert| cert.trusted)?;
+        cms::signed_data(profile, &cert.identity)
     }
 }
 

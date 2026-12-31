@@ -1,6 +1,6 @@
 mod common;
 
-use common::{production_files, read, rel, root, rust_sources};
+use common::{production_files, read, rel, root, rust_sources, string_literals};
 use std::path::PathBuf;
 
 const MIN_LOG_CALLS: usize = 400;
@@ -104,33 +104,6 @@ fn balanced_end(source: &str, from: usize) -> usize {
     index.saturating_sub(1)
 }
 
-fn plain_strings(body: &str) -> Vec<String> {
-    let bytes = body.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'"' {
-            let start = index + 1;
-            let mut end = start;
-            while end < bytes.len() {
-                match bytes[end] {
-                    b'\\' => end += 2,
-                    b'"' => break,
-                    _ => end += 1,
-                }
-            }
-            if end >= bytes.len() {
-                break;
-            }
-            out.push(body[start..end].to_string());
-            index = end + 1;
-            continue;
-        }
-        index += body[index..].chars().next().map_or(1, char::len_utf8);
-    }
-    out
-}
-
 fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
@@ -172,7 +145,7 @@ fn macro_calls(where_: &str, source: &str) -> Vec<LogCall> {
             let body_start = cursor + 1;
             let body_end = balanced_end(source, body_start);
             let body = &source[body_start..body_end];
-            let strings = plain_strings(body);
+            let strings = string_literals(body);
             let event = event_code(body);
             out.push(LogCall {
                 where_: where_.to_string(),
@@ -181,7 +154,7 @@ fn macro_calls(where_: &str, source: &str) -> Vec<LogCall> {
                 event,
                 message: strings
                     .last()
-                    .map(|text| text.replace("\\n", " ").trim().to_string())
+                    .map(|(_, text)| text.replace("\\n", " ").trim().to_string())
                     .unwrap_or_default(),
             });
         }
@@ -190,111 +163,11 @@ fn macro_calls(where_: &str, source: &str) -> Vec<LogCall> {
     out
 }
 
-/// Single-line literals only: multi-line ones are help text.
-fn string_literals(source: &str) -> Vec<(usize, String)> {
-    every_literal(source)
+fn single_line_literals(source: &str) -> Vec<(usize, &str)> {
+    string_literals(source)
         .into_iter()
         .filter(|(_, value)| !value.contains("\\n") && value.chars().count() <= 600)
         .collect()
-}
-
-fn every_literal(source: &str) -> Vec<(usize, String)> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    let mut block_depth = 0usize;
-    while index < bytes.len() {
-        if block_depth > 0 {
-            if source[index..].starts_with("/*") {
-                block_depth += 1;
-                index += 2;
-            } else if source[index..].starts_with("*/") {
-                block_depth -= 1;
-                index += 2;
-            } else {
-                index += source[index..].chars().next().map_or(1, char::len_utf8);
-            }
-            continue;
-        }
-        if source[index..].starts_with("//") {
-            index = source[index..]
-                .find('\n')
-                .map_or(bytes.len(), |offset| index + offset + 1);
-            continue;
-        }
-        if source[index..].starts_with("/*") {
-            block_depth = 1;
-            index += 2;
-            continue;
-        }
-
-        let raw_start = if source[index..].starts_with("br") || source[index..].starts_with("cr") {
-            index + 1
-        } else {
-            index
-        };
-        if bytes.get(raw_start) == Some(&b'r') {
-            let mut quote = raw_start + 1;
-            while bytes.get(quote) == Some(&b'#') {
-                quote += 1;
-            }
-            if bytes.get(quote) == Some(&b'"') {
-                let hashes = quote - raw_start - 1;
-                let terminator = format!("\"{}", "#".repeat(hashes));
-                let Some(offset) = source[quote + 1..].find(&terminator) else {
-                    return out;
-                };
-                let end = quote + 1 + offset;
-                let value = &source[quote + 1..end];
-                out.push((source[..index].matches('\n').count() + 1, value.to_string()));
-                index = end + terminator.len();
-                continue;
-            }
-        }
-
-        let char_quote = if bytes[index] == b'\'' {
-            Some(index)
-        } else if source[index..].starts_with("b'") {
-            Some(index + 1)
-        } else {
-            None
-        };
-        if let Some(start) = char_quote {
-            let mut end = start + 1;
-            end += if bytes.get(end) == Some(&b'\\') { 2 } else { 1 };
-            if bytes.get(end) == Some(&b'\'') {
-                index = end + 1;
-                continue;
-            }
-        }
-
-        let quote = if bytes[index] == b'"' {
-            Some(index)
-        } else if source[index..].starts_with("b\"") || source[index..].starts_with("c\"") {
-            Some(index + 1)
-        } else {
-            None
-        };
-        if let Some(start) = quote {
-            let mut end = start + 1;
-            while end < bytes.len() {
-                match bytes[end] {
-                    b'\\' => end += 2,
-                    b'"' => break,
-                    _ => end += 1,
-                }
-            }
-            if end >= bytes.len() {
-                return out;
-            }
-            let value = &source[start + 1..end];
-            out.push((source[..index].matches('\n').count() + 1, value.to_string()));
-            index = end + 1;
-            continue;
-        }
-        index += source[index..].chars().next().map_or(1, char::len_utf8);
-    }
-    out
 }
 
 fn all_log_calls() -> Vec<LogCall> {
@@ -398,8 +271,8 @@ fn user_facing_errors_avoid_implementation_wording() {
     for path in paths {
         let name = rel(&path);
         let text = read(&path);
-        for (line, value) in string_literals(&text) {
-            let hits = contains_any(&value, BANNED_IN_PUBLIC);
+        for (line, value) in single_line_literals(&text) {
+            let hits = contains_any(value, BANNED_IN_PUBLIC);
             if !hits.is_empty() {
                 found.push(format!("{name}:{line} {value:?} {hits:?}"));
             }
@@ -421,8 +294,8 @@ fn runtime_strings_are_english() {
             continue;
         }
         let text = read(&path);
-        for (line, value) in every_literal(&text) {
-            if has_korean(&value) {
+        for (line, value) in string_literals(&text) {
+            if has_korean(value) {
                 let shown: String = value.chars().take(80).collect();
                 found.push(format!("{name}:{line} {shown:?}"));
             }
@@ -440,8 +313,8 @@ fn no_terse_diagnostic_remains() {
     let mut found = Vec::new();
     for path in production_sources() {
         let text = read(&path);
-        for (line, value) in string_literals(&text) {
-            let hits = contains_any(&value, TERSE_DIAGNOSTICS);
+        for (line, value) in single_line_literals(&text) {
+            let hits = contains_any(value, TERSE_DIAGNOSTICS);
             if !hits.is_empty() {
                 found.push(format!("{}:{line} {value:?} {hits:?}", rel(&path)));
             }
@@ -456,18 +329,21 @@ fn no_terse_diagnostic_remains() {
 
 #[test]
 fn the_string_scanner_behaves() {
-    let sample = concat!(
-        "const A: &str = \"first\";\n",
-        "const RAW: &str = r#\"raw \" quote\"#;\n",
-        "let quote = '\"'; // \"comment\"\n",
-        "/* \"block comment\" */\n",
-        "const B: &[u8] = b\"last\";"
-    );
-    let values: Vec<String> = string_literals(sample)
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect();
-    assert_eq!(values, vec!["first", "raw \" quote", "last"]);
+    let sample = r###"const A: &str = "첫\n줄";
+const RAW: &str = r#"raw " quote"#;
+let quote = '"'; let tick = '\''; // "comment"
+/* "block /* comment" */ */ fn f<'a>(_: &'a str) {}
+let two = "둘\
+줄"; let bytes = b"\"";
+r"\\한글""###;
+    let found = [
+        (1, r"첫\n줄"),
+        (2, "raw \" quote"),
+        (5, "둘\\\n줄"),
+        (6, "\\\""),
+        (7, r"\\한글"),
+    ];
+    assert_eq!(string_literals(sample), found);
 
     let source = "    warn!(event = \"a.b\", client = %addr, \"무엇이 잘못됐는지\");\n";
     let calls = macro_calls("보기", source);

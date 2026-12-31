@@ -348,15 +348,8 @@ impl Worker {
     fn new(shared: Arc<Shared>, tls: Option<RedisTls>, auth: Option<RedisAuth>) -> Self {
         let tls = tls.map(|tls| ClientConfig {
             server_name: tls.server_name,
-            verify_name: true,
             roots: Some(tls.roots),
-            insecure_verifier: None,
-            alpn: Vec::new(),
-            client_cert: None,
-            session: None,
-            enable_early_data: false,
-            send_key_share: true,
-            key_exchange: onetdns_tls::KeyExchangePolicy::PreferHybrid,
+            ..Default::default()
         });
         Worker {
             found: shared.server.address(),

@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::config::{ClientCert, ServerResumption};
+use crate::config::ServerResumption;
 use crate::conn::testing::{
     answer, converse, first_hello, records, talk, test_peer_crypto, valid_tls12_hellos, Party,
 };
@@ -10,7 +10,8 @@ use crate::negotiate::KeyExchangePolicy::{PreferHybrid, RequireHybrid};
 use crate::negotiate::TLS13_SUITES;
 use crate::record::MAX_FRAGMENT;
 use crate::testing::{
-    insecure_test_client, issued_certificate, record, replace_extension, self_signed_server,
+    identity, insecure_test_client, issued_certificate, record, replace_extension,
+    self_signed_server,
 };
 use crate::tls12;
 use crate::trust::TrustStore;
@@ -45,8 +46,7 @@ fn wrong_hostname_rejected() {
 fn handshake_verifies_chain_to_trust_store() {
     let (ca, leaf, key) = issued_certificate("dns.example");
     let (other_ca, _, _) = issued_certificate("other.example");
-    let server = ServerConfig::from_pkcs8(leaf, &key)
-        .unwrap()
+    let server = ServerConfig::new(identity(vec![leaf], &key))
         .with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let client = |root: &[u8]| {
         Party::client(ClientConfig {
@@ -77,7 +77,7 @@ fn verified_chain_ends_at_the_stored_root_not_a_presented_impostor() {
         fake.subject_raw, root.subject_raw,
         "가짜 루트는 진짜 루트와 이름이 같아야 시험이 성립한다"
     );
-    let server = ServerConfig::from_chain_pkcs8(vec![leaf, impostor], &key).unwrap();
+    let server = ServerConfig::new(identity(vec![leaf, impostor], &key));
     let trusting = ClientConfig {
         server_name: "dns.example".to_string(),
         roots: Some(Arc::new(TrustStore::from_ders([ca.as_slice()]))),
@@ -115,11 +115,11 @@ fn handshake_by_address_completes_without_sni() {
 fn mtls_takes_only_a_certificate_the_client_ca_issued() {
     let (ca, leaf, key) = issued_certificate("client.example");
     let (_, other_leaf, other_key) = issued_certificate("other.example");
-    let both = |client_cert| {
+    let both = |own| {
         let server = self_signed_server("localhost");
         let store = TrustStore::from_ders([ca.as_slice()]);
         let client = ClientConfig {
-            client_cert,
+            identity: own,
             ..insecure_test_client("localhost")
         };
         (
@@ -128,20 +128,20 @@ fn mtls_takes_only_a_certificate_the_client_ca_issued() {
         )
     };
 
-    let (client, server) = both(ClientCert::from_pkcs8(vec![leaf], &key));
+    let (client, server) = both(Some(identity(vec![leaf], &key)));
     let (_, server) = talk(client, server);
     assert!(server.client_auth_identity().is_some());
 
-    for (case, client_cert, error, description) in [
+    for (case, own, error, description) in [
         ("인증서 없음", None, TlsError::CertificateRequired, 116),
         (
             "다른 CA 의 인증서",
-            ClientCert::from_pkcs8(vec![other_leaf], &other_key),
+            Some(identity(vec![other_leaf], &other_key)),
             TlsError::UnknownCa,
             48,
         ),
     ] {
-        let (client, server) = both(client_cert);
+        let (client, server) = both(own);
         let (client, server) = converse(client, server);
         assert_eq!(server.error(), Some(error), "{case}");
         let mut alert = client.unread(&server);

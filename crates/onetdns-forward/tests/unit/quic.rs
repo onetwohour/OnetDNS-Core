@@ -2,10 +2,12 @@ use super::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use onetdns_proto::RData;
 
+use crate::connect::outgoing_bind;
 use crate::forwarder::Forwarder;
 use crate::opportunistic::{tickets, Encryption};
 use crate::testing::quic::{quic_upstream, slow_upstream, Act, Arrival, QuicUpstream};
@@ -40,17 +42,16 @@ fn lane_to(protocol: Protocol, upstream: &QuicUpstream) -> Lane {
     forwarder.with_trust(upstream.trust.clone()).on_a_lane()
 }
 
-fn key(protocol: Protocol, upstream: &QuicUpstream) -> Key {
-    Key {
-        addr: upstream.addr,
-        name: "dns.test".to_string(),
-        protocol,
-        scope: tls_cache_scope(&upstream.trust),
-    }
+fn connect(protocol: Protocol, upstream: &QuicUpstream) -> QuicConn {
+    resume(protocol, upstream, None)
 }
 
-fn connect(protocol: Protocol, upstream: &QuicUpstream) -> QuicConn {
-    QuicConn::open(key(protocol, upstream), &upstream.trust, Instant::now()).unwrap()
+fn resume(protocol: Protocol, upstream: &QuicUpstream, session: Option<TlsSession>) -> QuicConn {
+    let (addr, name) = (upstream.addr, Arc::from("dns.test"));
+    let scope = tls_cache_scope(&upstream.trust);
+    let cfg = scope.client_config(&name, protocol.alpn(), &upstream.trust, session);
+    let tls = (cfg, scope.clearance(&name));
+    QuicConn::open(outgoing_bind(addr), addr, protocol, tls, Instant::now()).unwrap()
 }
 
 fn ask(conn: &mut QuicConn) -> Result<Message, ForwardError> {
@@ -334,8 +335,9 @@ fn a_connection_starts_over_with_its_own_clock_and_pings() {
     let upstream = serve(Protocol::Doq, answer_all);
     let bind = outgoing_bind(upstream.addr);
     let config = || tickets::client_config(upstream.addr, Encryption::Doq);
+    let tls = (config(), Clearance::Given);
     let now = Instant::now();
-    let mut conn = QuicConn::open_unauthenticated(bind, upstream.addr, config(), now).unwrap();
+    let mut conn = QuicConn::open(bind, upstream.addr, Protocol::Doq, tls, now).unwrap();
     ask(&mut conn).unwrap();
     conn.created -= Duration::from_secs(60);
     conn.pings = (2, 1);
@@ -457,10 +459,12 @@ fn a_connection_that_resumes_is_not_checked_for_revocation_again() {
             Ok(())
         }));
         let upstream = serve(protocol, answer_all);
+        let mut session = None;
         for resumed in [false, true] {
-            let mut conn = connect(protocol, &upstream);
+            let mut conn = resume(protocol, &upstream, session);
             ask(&mut conn).unwrap();
             assert_eq!(conn.client.conn().is_resumed(), resumed);
+            session = conn.take_session();
         }
         crate::trust::clear_revocation_hook();
         assert_eq!(checks.load(Ordering::Relaxed), 1, "{}", protocol.name());
@@ -476,15 +480,13 @@ fn a_new_connection_resumes_without_early_data() {
             counted.fetch_add(usize::from(arrival.early), Ordering::Relaxed);
             answer_all(query, arrival)
         });
+        let mut session = None;
         for resumed in [false, true] {
-            let mut conn = connect(protocol, &upstream);
+            let mut conn = resume(protocol, &upstream, session);
             ask(&mut conn).unwrap();
-            assert_eq!(
-                conn.client.conn().is_resumed(),
-                resumed,
-                "{}",
-                protocol.name()
-            );
+            let seen = conn.client.conn().is_resumed();
+            assert_eq!(seen, resumed, "{}", protocol.name());
+            session = conn.take_session();
         }
         assert_eq!(
             early.load(Ordering::Relaxed),
@@ -493,40 +495,6 @@ fn a_new_connection_resumes_without_early_data() {
             protocol.name()
         );
     }
-}
-
-#[test]
-fn session_cache_drops_expired_tickets_and_keeps_every_upstream() {
-    let session = |obtained_at_ms, lifetime_secs| TlsSession {
-        server_name: "dns.example".to_string(),
-        suite: 0x1301,
-        psk: vec![1; 32],
-        ticket: vec![2; 32],
-        lifetime_secs,
-        age_add: 0,
-        max_early_data: 0,
-        alpn: Some(b"h3".to_vec()),
-        server_transport_params: Vec::new(),
-        obtained_at_ms,
-    };
-    let key = |port| Key {
-        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        name: "dns.example".to_string(),
-        protocol: DOH3,
-        scope: tls_cache_scope(&TrustStore::empty()),
-    };
-    let mut sessions = HashMap::from([(key(1), session(0, 1))]);
-    let upstreams = 1_000;
-    for port in 2..upstreams + 2 {
-        let fresh = session(u64::from(port), 3600);
-        cache_session(&mut sessions, key(port), fresh, 2_000);
-    }
-    assert_eq!(
-        sessions.len(),
-        usize::from(upstreams),
-        "업스트림마다 받은 티켓이 남아야 합니다"
-    );
-    assert!(!sessions.contains_key(&key(1)), "만료된 티켓이 남았습니다");
 }
 
 #[test]

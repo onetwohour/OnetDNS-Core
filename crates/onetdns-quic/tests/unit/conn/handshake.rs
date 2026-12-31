@@ -1048,7 +1048,9 @@ fn a_server_keeps_the_identity_its_client_certificate_proved() {
         .signed_by(&leaf_key, &ca, &ca_key)
         .unwrap();
     let server_cfg = ServerConfig {
-        client_ca: Some(onetdns_tls::TrustStore::from_ders([ca.der().as_ref()])),
+        client_ca: Some(Arc::new(onetdns_tls::TrustStore::from_ders([ca
+            .der()
+            .as_ref()]))),
         ..(*server_cfg(vec![b"doq".to_vec()])).clone()
     };
     let mut server = Connection::new_server(
@@ -1056,12 +1058,12 @@ fn a_server_keeps_the_identity_its_client_certificate_proved() {
         b"SERVERID",
         TransportParams::server_defaults(),
     );
-    let client_cert =
-        onetdns_tls::ClientCert::from_pkcs8(vec![leaf.der().to_vec()], &leaf_key.serialize_der())
+    let own =
+        onetdns_tls::Identity::from_pkcs8(vec![leaf.der().to_vec()], &leaf_key.serialize_der())
             .unwrap();
     let mut client = Connection::new_client(
         onetdns_tls::ClientConfig {
-            client_cert: Some(client_cert),
+            identity: Some(Arc::new(own)),
             ..client_cfg(vec![b"doq".to_vec()])
         },
         b"INITDCID",

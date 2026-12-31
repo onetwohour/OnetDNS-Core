@@ -17,21 +17,9 @@ fn dot_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
     (upstream.addr, upstream.trust)
 }
 
-fn dot_server_ex(
-    ip: Ipv4Addr,
-) -> (
-    SocketAddr,
-    Arc<TrustStore>,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-) {
+fn dot_server_ex(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>, Arc<AtomicUsize>) {
     let upstream = dot_upstream(ip, Script::Each);
-    (
-        upstream.addr,
-        upstream.trust,
-        upstream.accepts,
-        upstream.signatures,
-    )
+    (upstream.addr, upstream.trust, upstream.accepts)
 }
 
 fn q(id: u16, name: &str) -> Message {
@@ -85,7 +73,7 @@ fn dot_offers_the_groups_the_key_exchange_policy_allows() {
 
 #[test]
 fn dot_does_not_reuse_a_connection_made_under_another_key_exchange_policy() {
-    let (addr, trust, accepts, _) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 9));
+    let (addr, trust, accepts) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 9));
     let fwd = Forwarder::with_upstreams(
         vec![Upstream::dot(addr, "dns.test")],
         Duration::from_secs(5),
@@ -105,7 +93,7 @@ fn dot_does_not_reuse_a_connection_made_under_another_key_exchange_policy() {
 
 #[test]
 fn dot_does_not_reuse_a_connection_from_another_source() {
-    let (addr, trust, accepts, _) = dot_server_ex(Ipv4Addr::new(8, 8, 4, 4));
+    let (addr, trust, accepts) = dot_server_ex(Ipv4Addr::new(8, 8, 4, 4));
     let fwd = Forwarder::with_upstreams(
         vec![Upstream::dot(addr, "dns.test")],
         Duration::from_secs(5),
@@ -191,7 +179,7 @@ fn named(addr: SocketAddr) -> [(&'static str, IpAddr); 1] {
 
 #[test]
 fn dot_through_socks5_lets_the_proxy_resolve_the_name() {
-    let (addr, trust, accepts, _signatures) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 1));
+    let (addr, trust, accepts) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 1));
     let proxy = proxy::spawn(Mode::Open, &named(addr));
     let fwd = Forwarder::with_upstreams(
         vec![via(Socks5Proxy::new(proxy.addr), addr.port(), "dns.test")],
@@ -219,7 +207,7 @@ fn dot_through_socks5_lets_the_proxy_resolve_the_name() {
 
 #[test]
 fn dot_through_socks5_authenticates_with_the_configured_credentials() {
-    let (addr, trust, accepts, _signatures) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 2));
+    let (addr, trust, accepts) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 2));
     let proxy = proxy::spawn(Mode::Password("user", "secret"), &named(addr));
     let resolve = |proxy_config: Socks5Proxy| {
         Forwarder::with_upstreams(
@@ -357,7 +345,7 @@ fn dot_through_socks5_reconnects_with_session_resumption() {
     );
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
     assert_eq!(
-        upstream.signatures.load(Ordering::Relaxed),
+        upstream.resumed.load(Ordering::Relaxed),
         1,
         "새 터널에서 TLS 세션을 재개하지 않았습니다"
     );

@@ -30,7 +30,7 @@ fn gen_ca_and_leaf_with_name(ca_name: &str) -> (X509, X509, SigningKey, Vec<u8>)
 }
 
 fn ecdsa_sha256_algid() -> Vec<u8> {
-    seq(&tlv(
+    sequence(&tlv(
         der::OID,
         &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
     ))
@@ -97,7 +97,7 @@ fn build_basic_ocsp_custom(
     single_extensions: &[Vec<u8>],
     response_extensions: &[Vec<u8>],
 ) -> Vec<u8> {
-    let alg = seq(&{
+    let alg = sequence(&{
         let mut a = tlv(der::OID, OID_SHA1);
         a.extend_from_slice(&[0x05, 0x00]);
         a
@@ -106,7 +106,7 @@ fn build_basic_ocsp_custom(
     cert_id.extend(tlv(der::OCTET_STRING, &name_hash));
     cert_id.extend(tlv(der::OCTET_STRING, &key_hash));
     cert_id.extend(tlv(der::INTEGER, &serial));
-    let cert_id = seq(&cert_id);
+    let cert_id = sequence(&cert_id);
 
     let cert_status = if status_tag == 0 {
         vec![0x80, 0x00]
@@ -122,25 +122,28 @@ fn build_basic_ocsp_custom(
         single.extend(tlv(der::context(0), &gen_time(next_update_at)));
     }
     if !single_extensions.is_empty() {
-        single.extend(tlv(der::context(1), &seq(&single_extensions.concat())));
+        single.extend(tlv(der::context(1), &sequence(&single_extensions.concat())));
     }
-    let single = seq(&single);
-    let responses = seq(&single);
+    let single = sequence(&single);
+    let responses = sequence(&single);
 
     let responder_id = tlv(der::context(1), &responder_name);
     let mut rd = responder_id;
     rd.extend(gen_time(produced_at));
     rd.extend(responses);
     if !response_extensions.is_empty() {
-        rd.extend(tlv(der::context(1), &seq(&response_extensions.concat())));
+        rd.extend(tlv(
+            der::context(1),
+            &sequence(&response_extensions.concat()),
+        ));
     }
-    let tbs = seq(&rd);
+    let tbs = sequence(&rd);
 
     let sig = sign_tbs(signing, &tbs);
     let mut basic = tbs;
     basic.extend(ecdsa_sha256_algid());
     basic.extend(sig);
-    seq(&basic)
+    sequence(&basic)
 }
 
 fn gen_time(unix: i64) -> Vec<u8> {
@@ -354,8 +357,8 @@ fn delegated_response(
         &[],
     );
     let mut fields = Der::new(&basic).expect(der::SEQUENCE).unwrap().to_vec();
-    fields.extend(tlv(der::context(0), &seq(&certs.concat())));
-    wrap_ocsp(&seq(&fields))
+    fields.extend(tlv(der::context(0), &sequence(&certs.concat())));
+    wrap_ocsp(&sequence(&fields))
 }
 
 #[test]
@@ -433,7 +436,7 @@ fn ocsp_critical_extensions_are_rejected() {
 
 #[test]
 fn explicit_extensions_reject_trailing_bytes() {
-    let list = seq(&ext(&[0x2a, 0x03, 0x04], false, &[0x05, 0x00]));
+    let list = sequence(&ext(&[0x2a, 0x03, 0x04], false, &[0x05, 0x00]));
     assert_eq!(explicit_extensions(&list).map(|list| list.len()), Ok(1));
     let mut trailing = list;
     trailing.push(0);
@@ -449,19 +452,19 @@ fn wrap_ocsp(basic: &[u8]) -> Vec<u8> {
     let rt = tlv(der::OID, OID_OCSP_BASIC);
     let mut rb_inner = rt;
     rb_inner.extend(tlv(der::OCTET_STRING, basic));
-    let response_bytes = tlv(der::context(0), &seq(&rb_inner));
+    let response_bytes = tlv(der::context(0), &sequence(&rb_inner));
     let mut body = status;
     body.extend(response_bytes);
-    seq(&body)
+    sequence(&body)
 }
 
 fn sign_crl(signing: &SigningKey, tbs_fields: &[u8]) -> Vec<u8> {
-    let tbs = seq(tbs_fields);
+    let tbs = sequence(tbs_fields);
     let sig = sign_tbs(signing, &tbs);
     let mut crl = tbs;
     crl.extend(ecdsa_sha256_algid());
     crl.extend(sig);
-    seq(&crl)
+    sequence(&crl)
 }
 
 fn build_crl(signing: &SigningKey, issuer: &X509, revoked_serials: &[&[u8]], now: i64) -> Vec<u8> {
@@ -469,14 +472,14 @@ fn build_crl(signing: &SigningKey, issuer: &X509, revoked_serials: &[&[u8]], now
     for s in revoked_serials {
         let mut entry = tlv(der::INTEGER, s);
         entry.extend(gen_time(now - 3600));
-        revoked_list.extend(seq(&entry));
+        revoked_list.extend(sequence(&entry));
     }
     let mut tbs = ecdsa_sha256_algid();
     tbs.extend_from_slice(&issuer.subject_raw);
     tbs.extend(gen_time(now - 600));
     tbs.extend(gen_time(now + 86400));
     if !revoked_list.is_empty() {
-        tbs.extend(seq(&revoked_list));
+        tbs.extend(sequence(&revoked_list));
     }
     sign_crl(signing, &tbs)
 }
@@ -487,7 +490,7 @@ fn ext(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
         body.extend_from_slice(&[der::BOOLEAN, 0x01, 0xFF]);
     }
     body.extend(tlv(der::OCTET_STRING, value));
-    seq(&body)
+    sequence(&body)
 }
 
 fn build_crl_v2(
@@ -501,16 +504,16 @@ fn build_crl_v2(
     let mut entry = tlv(der::INTEGER, serial);
     entry.extend(gen_time(now - 3600));
     if !entry_extensions.is_empty() {
-        entry.extend(seq(&entry_extensions.concat()));
+        entry.extend(sequence(&entry_extensions.concat()));
     }
     let mut tbs = tlv(der::INTEGER, &[1]);
     tbs.extend(ecdsa_sha256_algid());
     tbs.extend_from_slice(&issuer.subject_raw);
     tbs.extend(gen_time(now - 600));
     tbs.extend(gen_time(now + 86400));
-    tbs.extend(seq(&seq(&entry)));
+    tbs.extend(sequence(&sequence(&entry)));
     if !crl_extensions.is_empty() {
-        tbs.extend(tlv(der::context(0), &seq(&crl_extensions.concat())));
+        tbs.extend(tlv(der::context(0), &sequence(&crl_extensions.concat())));
     }
     sign_crl(signing, &tbs)
 }
@@ -708,7 +711,7 @@ fn crl_extensions_it_cannot_interpret_are_rejected() {
     let unknown_oid: &[u8] = &[0x2a, 0x03, 0x04];
     let null = [0x05, 0x00];
     let delta = |critical| ext(OID_DELTA_CRL_INDICATOR, critical, &tlv(der::INTEGER, &[5]));
-    let scope = |fields: &[u8]| ext(OID_ISSUING_DISTRIBUTION_POINT, true, &seq(fields));
+    let scope = |fields: &[u8]| ext(OID_ISSUING_DISTRIBUTION_POINT, true, &sequence(fields));
     let full_name = tlv(
         der::context(0),
         &tlv(der::context(0), &tlv(0x86, b"http://crl.test/7.crl")),

@@ -31,7 +31,7 @@ use onetdns_http2::hpack;
 use onetdns_proto::{Message, Name as ApName, RData as ApRData, RecordType};
 use onetdns_security::IpAcl;
 use onetdns_tls::hpke::PrivateKey;
-use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustStore};
+use onetdns_tls::{client_handshake, ClientConfig, Identity, TlsStream, TrustStore};
 
 use crate::generation::testing::QueryHandler;
 use crate::native::testing::AlwaysThrottle;
@@ -76,7 +76,7 @@ fn doh_post(
     addr: SocketAddr,
     trust: Arc<TrustStore>,
     path: &str,
-    client_cert: Option<&ClientCert>,
+    identity: Option<Arc<Identity>>,
     query: &[u8],
 ) -> (String, Vec<u8>) {
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
@@ -84,10 +84,9 @@ fn doh_post(
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
-        verify_name: true,
         roots: Some(trust.clone()),
         alpn: vec![b"h2".to_vec()],
-        client_cert: client_cert.cloned(),
+        identity,
         ..Default::default()
     };
     let conn = client_handshake(&mut tcp, cfg).expect("클라 핸드셰이크");
@@ -197,7 +196,13 @@ fn a_client_certificate_identifies_the_doh_client() {
     let post = |path: &str, name: &str, client: &CertifiedClient| {
         let query = Message::query(0, ApName::from_str(name).unwrap(), RecordType::A);
         let query = query.try_encode().unwrap();
-        doh_post(l.addr(), trust.clone(), path, Some(&client.cert), &query)
+        doh_post(
+            l.addr(),
+            trust.clone(),
+            path,
+            Some(client.identity.clone()),
+            &query,
+        )
     };
     let answer = |path: &str, name: &str, client: &CertifiedClient| {
         let (status, body) = post(path, name, client);
@@ -261,7 +266,6 @@ fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Ve
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
-        verify_name: true,
         roots: Some(trust.clone()),
         alpn: vec![b"http/1.1".to_vec()],
         ..Default::default()
@@ -318,7 +322,6 @@ fn a_doh_connection_ends_with_close_notify() {
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
-        verify_name: true,
         roots: Some(trust.clone()),
         alpn: vec![b"http/1.1".to_vec()],
         ..Default::default()
@@ -731,7 +734,6 @@ fn doh_drops_listed_clients_without_an_http_status() {
     let l = serve(tls, handler.clone(), ObliviousDoh::default());
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
-        verify_name: true,
         roots: Some(trust.clone()),
         alpn: vec![b"h2".to_vec()],
         ..Default::default()
@@ -1180,7 +1182,6 @@ fn a_stopped_listener_sends_its_h2_clients_away_before_it_closes() {
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let config = ClientConfig {
         server_name: "dns.test".into(),
-        verify_name: true,
         roots: Some(trust),
         alpn: vec![b"h2".to_vec()],
         ..Default::default()

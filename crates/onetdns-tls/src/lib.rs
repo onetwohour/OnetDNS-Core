@@ -6,6 +6,7 @@ pub mod der;
 pub mod engine;
 pub mod handshake;
 pub mod hpke;
+mod identity;
 pub mod keyschedule;
 pub mod kx;
 pub mod msg;
@@ -25,15 +26,13 @@ pub mod x509;
 pub use aead::{Aead, RecordCrypto};
 pub use cert::CertificateRequestMsg;
 pub use cert::{certificate_verify_content, verify_signature, CertificateList, CertificateVerify};
-pub use config::{
-    pkcs8_public_key, signer_from_pkcs8_der, ClientCert, ClientConfig, InsecureVerifier,
-    ServerConfig, ServerResumption,
-};
+pub use config::{ClientConfig, InsecureVerifier, ServerConfig, ServerResumption};
 pub use conn::{
     client_handshake, server_handshake, ReadWrite, TlsConnection, TlsHandshake, TlsStream,
 };
 pub use engine::{Handshake, Level, Output, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
 pub use handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
+pub use identity::{p256_from_pem, p256_to_pem, Identity, IdentityError};
 pub use keyschedule::{Hash, KeySchedule, Transcript};
 pub use kx::KeyExchange;
 pub use msg::{ClientHello, Extension, ServerHello, HRR_RANDOM};
@@ -43,7 +42,7 @@ pub use revoke::{build_ocsp_request, check_ocsp_response, Crl, RevocationStatus}
 pub use session::{ResumptionState, Ticketer, TlsSession};
 pub use trust::{verify_chain, verify_client_chain, TrustStore};
 pub use wire::{Reader, Writer};
-pub use x509::X509;
+pub use x509::{SelfSigned, X509};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsError {

@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use onetdns_tls::engine::{Level, Secret, SecretPair};
 use onetdns_tls::msg::consts::TLS_AES_128_GCM_SHA256;
-use onetdns_tls::{ClientConfig, ServerConfig};
-use p256::pkcs8::DecodePrivateKey;
+use onetdns_tls::{ClientConfig, Identity, ServerConfig};
 
 use crate::cid::Cid;
 use crate::conn::spaces::{SpaceState, Spaces, APP, HANDSHAKE, INITIAL};
@@ -16,28 +15,13 @@ use crate::testing::{build_retry, parse_frames, protect};
 
 pub(super) fn server_cfg(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {
     let ck = rcgen::generate_simple_self_signed(vec!["dns.example".to_string()]).unwrap();
-    let cert_der = ck.cert.der().as_ref().to_vec();
-    let key_der = ck.key_pair.serialize_der();
-    let signing = p256::ecdsa::SigningKey::from(p256::SecretKey::from_pkcs8_der(&key_der).unwrap());
-    Arc::new(ServerConfig {
-        cert_chain: vec![cert_der],
-        sign_scheme: 0x0403,
-        sign: Arc::new(move |content| {
-            use p256::ecdsa::{signature::Signer, Signature};
-            let sig: Signature = signing.sign(content);
-            sig.to_der().as_bytes().to_vec()
-        }),
-        alpn,
-        client_ca: None,
-        resumption: None,
-        key_exchange: Default::default(),
-    })
+    let identity = Identity::from_pkcs8(vec![ck.cert.der().to_vec()], &ck.key_pair.serialize_der());
+    Arc::new(ServerConfig::new(identity.unwrap()).with_alpn(alpn))
 }
 
 pub(super) fn client_cfg(alpn: Vec<Vec<u8>>) -> ClientConfig {
     ClientConfig {
         server_name: "dns.example".to_string(),
-        verify_name: true,
         roots: None,
         insecure_verifier: Some(
             onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),

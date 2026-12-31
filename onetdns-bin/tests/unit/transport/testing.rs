@@ -23,8 +23,8 @@ use onetdns_runtime::stream::{
 use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, Relay, RequestCtx, Tag};
 use onetdns_security::IpAcl;
 use onetdns_tls::{
-    client_handshake, ClientConfig, InsecureVerifier, ServerConfig, TlsConnection, TlsError,
-    TrustStore,
+    client_handshake, ClientConfig, InsecureVerifier, SelfSigned, ServerConfig, TlsConnection,
+    TlsError, TrustStore,
 };
 
 use super::http::HttpService;
@@ -59,8 +59,7 @@ pub(super) fn handler() -> Arc<NativeServer> {
 }
 
 pub(super) fn certificate() -> ServerConfig {
-    let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
-    ServerConfig::from_pkcs8(certs[0].clone(), &key).unwrap()
+    ServerConfig::new(SelfSigned::server("dns.test").into_identity())
 }
 
 pub(super) fn listen_with<P: Protocol>(
@@ -313,14 +312,9 @@ pub(super) fn h3_post(path: &str, query: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn self_signed_alpn(alpn: Vec<Vec<u8>>) -> (ServerConfig, Arc<TrustStore>) {
-    let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
-    let cert_der = certs[0].clone();
-    let key_der = key.clone();
-    let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-    let cfg = ServerConfig::from_pkcs8(cert_der, &key_der)
-        .unwrap()
-        .with_alpn(alpn);
-    (cfg, trust)
+    let cfg = certificate().with_alpn(alpn);
+    let trust = TrustStore::from_ders([cfg.identity.chain()[0].as_slice()]);
+    (cfg, Arc::new(trust))
 }
 
 pub(super) fn http_service(handler: Arc<NativeServer>, oblivious: ObliviousDoh) -> HttpService {

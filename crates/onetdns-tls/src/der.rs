@@ -106,6 +106,22 @@ impl<'a> Der<'a> {
     }
 }
 
+pub fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let len = value.len().to_be_bytes();
+    let (first, digits) = match value.len() {
+        short @ 0..0x80 => (short as u8, &[][..]),
+        long => {
+            let digits = &len[long.leading_zeros() as usize / 8..];
+            (0x80 | digits.len() as u8, digits)
+        }
+    };
+    [&[tag, first], digits, value].concat()
+}
+
+pub fn sequence(value: &[u8]) -> Vec<u8> {
+    tlv(SEQUENCE, value)
+}
+
 /// DER writes true as 0xFF only.
 pub fn boolean_value(value: &[u8]) -> Result<bool, TlsError> {
     match value {

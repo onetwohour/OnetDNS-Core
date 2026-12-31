@@ -1,3 +1,4 @@
+use onetdns_core::pem;
 use onetdns_proto::{Name, RData, Record, RecordType};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::SigningKey;
@@ -111,21 +112,24 @@ impl SignKey {
     }
 
     fn to_pkcs8_pem(&self) -> Option<Zeroizing<String>> {
-        match self {
-            SignKey::EcdsaP256(key) => key.to_pkcs8_pem(Default::default()).ok(),
-            SignKey::Ed25519(key) => key.to_pkcs8_pem(Default::default()).ok(),
-            SignKey::MlDsa44(key) => key.to_pkcs8_pem(Default::default()).ok(),
-        }
+        let der = match self {
+            SignKey::EcdsaP256(key) => key.to_pkcs8_der(),
+            SignKey::Ed25519(key) => key.to_pkcs8_der(),
+            SignKey::MlDsa44(key) => key.to_pkcs8_der(),
+        };
+        let text = pem::encode("PRIVATE KEY", der.ok()?.as_bytes());
+        Some(Zeroizing::new(text))
     }
 
-    fn from_pkcs8_pem(pem: &str) -> Option<Self> {
-        if let Ok(key) = SigningKey::from_pkcs8_pem(pem) {
+    fn from_pkcs8_pem(text: &str) -> Option<Self> {
+        let der = pem::private_key(text.as_bytes(), "PRIVATE KEY")?;
+        if let Ok(key) = SigningKey::from_pkcs8_der(&der) {
             return Some(SignKey::EcdsaP256(key));
         }
-        if let Ok(key) = ed25519_dalek::SigningKey::from_pkcs8_pem(pem) {
+        if let Ok(key) = ed25519_dalek::SigningKey::from_pkcs8_der(&der) {
             return Some(SignKey::Ed25519(Box::new(key)));
         }
-        MlDsa44Key::from_pkcs8_pem(pem).ok().map(SignKey::MlDsa44)
+        MlDsa44Key::from_pkcs8_der(&der).ok().map(SignKey::MlDsa44)
     }
 }
 

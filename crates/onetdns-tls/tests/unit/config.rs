@@ -1,5 +1,6 @@
 use super::*;
-use crate::testing::{der_tlv, ml_dsa_cert, ml_dsa_pkcs8};
+use crate::msg::consts::TLS_AES_128_GCM_SHA256;
+use crate::testing::self_signed_server;
 
 #[test]
 fn secure_resumption_default_refuses_early_data() {
@@ -8,6 +9,12 @@ fn secure_resumption_default_refuses_early_data() {
         0,
         "안티리플레이 없이 0-RTT를 받으면 재생된 질의를 그대로 처리한다"
     );
+}
+
+#[test]
+fn a_client_trusts_nobody_until_it_is_told_whom() {
+    let client = ClientConfig::default();
+    assert!(client.verify_name && client.roots.is_none() && client.insecure_verifier.is_none());
 }
 
 #[test]
@@ -41,43 +48,11 @@ fn invalid_wire_configuration_is_rejected_before_handshake() {
     cfg.session.as_mut().unwrap().alpn = Some(b"h3".to_vec());
     assert!(!client_config_wire_is_valid(&cfg));
 
-    let mut server = ServerConfig {
-        cert_chain: vec![vec![1]],
-        sign_scheme: ECDSA_SECP256R1_SHA256,
-        sign: Arc::new(|_| Vec::new()),
-        alpn: Vec::new(),
-        client_ca: None,
-        resumption: Some(ServerResumption {
-            ticketer: Arc::new(crate::session::Ticketer::from_key([1; 32])),
-            lifetime_secs: crate::session::MAX_TICKET_LIFETIME_SECS,
-            max_early_data: 0,
-        }),
-        key_exchange: Default::default(),
-    };
+    let mut server = self_signed_server("dns.example").with_resumption(ServerResumption {
+        lifetime_secs: crate::session::MAX_TICKET_LIFETIME_SECS,
+        ..ServerResumption::secure_default()
+    });
     assert!(server_config_wire_is_valid(&server));
     server.resumption.as_mut().unwrap().lifetime_secs += 1;
     assert!(!server_config_wire_is_valid(&server));
-}
-
-#[test]
-fn ml_dsa_44_keys_load_only_with_a_seed() {
-    use crate::der::{OCTET_STRING, SEQUENCE};
-    let seed = [0x43; 32];
-    let (cert, seed_form) = ml_dsa_cert::<MlDsa44>(seed, "dns.test", false, None);
-    assert!(ServerConfig::from_pkcs8(cert.clone(), &seed_form).is_some());
-
-    let expanded = der_tlv(OCTET_STRING, &[0; 2560]);
-    let both = [der_tlv(OCTET_STRING, &seed), expanded.clone()].concat();
-    let both = ml_dsa_pkcs8::<MlDsa44>(&der_tlv(SEQUENCE, &both));
-    assert!(
-        ServerConfig::from_pkcs8(cert.clone(), &both).is_none(),
-        "시드와 맞지 않는 확장 키는 거부해야 한다"
-    );
-    assert!(ServerConfig::from_pkcs8(cert.clone(), &ml_dsa_pkcs8::<MlDsa44>(&expanded)).is_none());
-
-    let (_, other_key) = ml_dsa_cert::<MlDsa44>([0x44; 32], "dns.test", false, None);
-    assert!(
-        ServerConfig::from_pkcs8(cert, &other_key).is_none(),
-        "인증서와 다른 키는 거부해야 합니다"
-    );
 }

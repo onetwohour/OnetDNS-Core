@@ -102,17 +102,9 @@ impl Write for Replay {
     }
 }
 
-/// Never verified: the server uses these only after its ServerHello.
 fn probe_server() -> Arc<ServerConfig> {
-    Arc::new(ServerConfig {
-        cert_chain: vec![vec![0x30, 0x00]],
-        sign_scheme: onetdns_tls::msg::consts::ECDSA_SECP256R1_SHA256,
-        sign: Arc::new(|_| Vec::new()),
-        alpn: Vec::new(),
-        client_ca: None,
-        resumption: None,
-        key_exchange: Default::default(),
-    })
+    let identity = onetdns_tls::SelfSigned::server("probe.test").into_identity();
+    Arc::new(ServerConfig::new(identity))
 }
 
 /// A HelloRetryRequest has the same form and counts as an answer.

@@ -20,19 +20,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::fs::{read_regular, read_regular_text};
+use onetdns_core::fs::read_regular_text;
 use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_forward::odoh::TargetKey;
 use onetdns_forward::ohttp::GatewayKey;
 use onetdns_runtime::stream::{StreamConfig, StreamListener, Streams};
 use onetdns_runtime::{bind_tcp, bind_udp, worker_count};
+use onetdns_tls::{Identity, ServerConfig};
 use zeroize::Zeroizing;
 
 use crate::atomic_file::atomic_write_private;
 use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native;
-use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
+use crate::tls_material::{control_tls_config, native_tls_config, TlsMaterial, TlsSource};
 use http::HttpService;
 use oblivious::ObliviousDoh;
 use plain::PlainListener;
@@ -176,33 +177,14 @@ fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>
 
 /// All slots always come from one certificate; only ALPN differs.
 pub(crate) struct TlsSlots {
-    dot: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
-    doh: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
-    doq: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
-    doh3: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
-    control: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
+    dot: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
+    doh: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
+    doq: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
+    doh3: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
+    control: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     /// From the private key, so connections made before a restart can still be reset.
     quic_reset: onetdns_quic::reset::ResetKey,
-    live_files: Mutex<LiveTlsFiles>,
-}
-
-#[derive(PartialEq, Eq)]
-struct LiveTlsFiles {
-    certs: Vec<Vec<u8>>,
-    client_ca: Option<Vec<u8>>,
-}
-
-fn live_tls_files(cfg: &Config, certs: Vec<Vec<u8>>) -> Result<LiveTlsFiles, String> {
-    let client_ca = match &cfg.tls_client_ca {
-        Some(path) => Some(read_regular(path).map_err(|error| {
-            format!(
-                "Could not read the mTLS CA file ({}): {error}",
-                path.display()
-            )
-        })?),
-        None => None,
-    };
-    Ok(LiveTlsFiles { certs, client_ca })
+    live: Mutex<TlsMaterial>,
 }
 
 #[derive(Default)]
@@ -240,35 +222,30 @@ impl TlsSlots {
         if let Some(slots) = handle.lock_recover().clone() {
             return Ok(slots);
         }
-        let slots = Arc::new(TlsSlots::from_config(cfg, self_signed_file, tickets())?);
+        let tls = PreparedTls::load(cfg, self_signed_file, tickets())?;
+        let slots = Arc::new(TlsSlots::new(tls));
         *handle.lock_recover() = Some(slots.clone());
         Ok(slots)
     }
 
-    fn from_config(
-        cfg: &Config,
-        self_signed_file: Option<&std::path::Path>,
-        tickets: TicketKeys,
-    ) -> Result<Self, String> {
-        let material = native_tls_material(cfg, self_signed_file)?;
-        let (dot, doh, doq, doh3) = tls_configs_from(cfg, &material, tickets)?;
-        let control = control_tls_config(cfg, &material)?;
-        Ok(TlsSlots {
-            dot: Arc::new(onetdns_core::SnapshotCell::new(dot)),
-            doh: Arc::new(onetdns_core::SnapshotCell::new(doh)),
-            doq: Arc::new(onetdns_core::SnapshotCell::new(doq)),
-            doh3: Arc::new(onetdns_core::SnapshotCell::new(doh3)),
-            control: Arc::new(onetdns_core::SnapshotCell::new(control)),
-            quic_reset: onetdns_quic::reset::ResetKey::derive(&material.1),
-            live_files: Mutex::new(live_tls_files(cfg, material.0)?),
-        })
+    fn new(tls: PreparedTls) -> Self {
+        let slot = |config| Arc::new(onetdns_core::SnapshotCell::new(config));
+        TlsSlots {
+            dot: slot(tls.dot),
+            doh: slot(tls.doh),
+            doq: slot(tls.doq),
+            doh3: slot(tls.doh3),
+            control: slot(tls.control),
+            quic_reset: onetdns_quic::reset::ResetKey::derive(tls.material.identity.seed()),
+            live: Mutex::new(tls.material),
+        }
     }
 
     pub(crate) fn control_certificate(
         handle: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
         cfg: &Config,
         self_signed_file: Option<&std::path::Path>,
-    ) -> Result<Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>, String> {
+    ) -> Result<Arc<onetdns_core::SnapshotCell<ServerConfig>>, String> {
         let slots = Self::get_or_build(handle, cfg, self_signed_file, TicketKeys::default)?;
         Ok(slots.control.clone())
     }
@@ -278,72 +255,38 @@ impl TlsSlots {
         &self,
         cfg: &Config,
     ) -> Result<Vec<&'static str>, String> {
-        if cfg.tls_self_signed_host.is_some() || cfg.tls_cert.is_none() || cfg.tls_key.is_none() {
+        let Some(TlsSource::Files(cert, key)) = TlsSource::of(cfg) else {
             return Ok(Vec::new());
-        }
+        };
         // Under this lock, or a reapply and the watcher could mix two certificates.
-        let mut live = self.live_files.lock_recover();
-        let material = native_tls_material(cfg, None)?;
-        let fresh = live_tls_files(cfg, material.0.clone())?;
-        let mut changed = Vec::new();
-        if live.certs != fresh.certs {
-            changed.push("tls_cert");
+        let mut live = self.live.lock_recover();
+        let (fresh, changed) = live.refreshed(cfg, cert, key)?;
+        if !changed.is_empty() {
+            let tls = PreparedTls::new(cfg, fresh, TicketKeys::default());
+            self.replace(&mut live, tls);
         }
-        if live.client_ca != fresh.client_ca {
-            changed.push("tls_client_ca");
-        }
-        if changed.is_empty() {
-            return Ok(changed);
-        }
-        let (dot, doh, doq, doh3) = tls_configs_from(cfg, &material, TicketKeys::default())?;
-        let control = control_tls_config(cfg, &material)?;
-        self.dot.store(dot);
-        self.doh.store(doh);
-        self.doq.store(doq);
-        self.doh3.store(doh3);
-        self.control.store(control);
-        *live = fresh;
         Ok(changed)
     }
 
-    pub(crate) fn prepare(
-        cfg: &Config,
-        self_signed_file: Option<&std::path::Path>,
-    ) -> Result<PreparedTls, String> {
-        let material = native_tls_material(cfg, self_signed_file)?;
-        let files = live_tls_files(cfg, material.0.clone())?;
-        let (dot, doh, doq, doh3) = tls_configs_from(cfg, &material, TicketKeys::default())?;
-        Ok(PreparedTls {
-            dot,
-            doh,
-            doq,
-            doh3,
-            control: control_tls_config(cfg, &material)?,
-            files,
-        })
+    pub(crate) fn install(&self, tls: PreparedTls) {
+        self.replace(&mut self.live.lock_recover(), tls);
     }
 
-    pub(crate) fn install(&self, prepared: PreparedTls) {
-        let mut live = self.live_files.lock_recover();
-        self.dot.store(prepared.dot);
-        self.doh.store(prepared.doh);
-        self.doq.store(prepared.doq);
-        self.doh3.store(prepared.doh3);
-        self.control.store(prepared.control);
-        *live = prepared.files;
+    fn replace(&self, live: &mut TlsMaterial, tls: PreparedTls) {
+        self.dot.store(tls.dot);
+        self.doh.store(tls.doh);
+        self.doq.store(tls.doq);
+        self.doh3.store(tls.doh3);
+        self.control.store(tls.control);
+        *live = tls.material;
     }
 
-    pub(crate) fn served_certificate(&self) -> (Vec<Vec<u8>>, client_setup::Signer) {
-        let served = self.dot.load();
-        let signer = client_setup::Signer {
-            scheme: served.sign_scheme,
-            sign: served.sign.clone(),
-        };
-        (served.cert_chain.clone(), signer)
+    pub(crate) fn identity(&self) -> Arc<Identity> {
+        self.live.lock_recover().identity.clone()
     }
 
     pub(crate) fn ticket_keys(&self) -> TicketKeys {
-        let key = |slot: &onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>| {
+        let key = |slot: &onetdns_core::SnapshotCell<ServerConfig>| {
             slot.load()
                 .resumption
                 .as_ref()
@@ -359,45 +302,35 @@ impl TlsSlots {
 }
 
 pub(crate) struct PreparedTls {
-    dot: Arc<onetdns_tls::ServerConfig>,
-    doh: Arc<onetdns_tls::ServerConfig>,
-    doq: Arc<onetdns_tls::ServerConfig>,
-    doh3: Arc<onetdns_tls::ServerConfig>,
-    control: Arc<onetdns_tls::ServerConfig>,
-    files: LiveTlsFiles,
+    pub(crate) dot: Arc<ServerConfig>,
+    pub(crate) doh: Arc<ServerConfig>,
+    pub(crate) doq: Arc<ServerConfig>,
+    pub(crate) doh3: Arc<ServerConfig>,
+    control: Arc<ServerConfig>,
+    material: TlsMaterial,
 }
 
-#[allow(clippy::type_complexity)]
-pub(crate) fn tls_configs_from(
-    cfg: &Config,
-    material: &(Vec<Vec<u8>>, Vec<u8>),
-    tickets: TicketKeys,
-) -> Result<
-    (
-        Arc<onetdns_tls::ServerConfig>,
-        Arc<onetdns_tls::ServerConfig>,
-        Arc<onetdns_tls::ServerConfig>,
-        Arc<onetdns_tls::ServerConfig>,
-    ),
-    String,
-> {
-    let TicketKeys {
-        dot,
-        doh,
-        doq,
-        doh3,
-    } = tickets;
-    Ok((
-        native_tls_config(cfg, vec![b"dot".to_vec()], material, dot)?,
-        native_tls_config(
-            cfg,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+impl PreparedTls {
+    pub(crate) fn load(
+        cfg: &Config,
+        self_signed_file: Option<&std::path::Path>,
+        tickets: TicketKeys,
+    ) -> Result<Self, String> {
+        let material = TlsMaterial::load(cfg, self_signed_file)?;
+        Ok(Self::new(cfg, material, tickets))
+    }
+
+    fn new(cfg: &Config, material: TlsMaterial, tickets: TicketKeys) -> Self {
+        let config = |alpn: &[&[u8]], key| native_tls_config(cfg, alpn, &material, key);
+        Self {
+            dot: config(&[b"dot"], tickets.dot),
+            doh: config(&[b"h2", b"http/1.1"], tickets.doh),
+            doq: config(&[b"doq"], tickets.doq),
+            doh3: config(&[b"h3"], tickets.doh3),
+            control: control_tls_config(cfg, &material),
             material,
-            doh,
-        )?,
-        native_tls_config(cfg, vec![b"doq".to_vec()], material, doq)?,
-        native_tls_config(cfg, vec![b"h3".to_vec()], material, doh3)?,
-    ))
+        }
+    }
 }
 
 /// New listeners open before old ones close, so nobody finds a gap.

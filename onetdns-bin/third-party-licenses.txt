@@ -22,9 +22,6 @@ aes-gcm 0.10.3, MIT License
 base16ct 1.0.0, MIT License
     Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
     Copyright (c) 2022-2025 The RustCrypto Project Developers
-base64ct 1.8.3, MIT License
-    Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
-    Copyright (c) 2021-2025 The RustCrypto Project Developers
 block-buffer 0.10.4, MIT License
     Copyright (c) 2018-2019 The RustCrypto Project Developers
 block-buffer 0.12.1, MIT License
@@ -128,8 +125,6 @@ p256 0.14.0, MIT License
     Copyright (c) 2020-2026 RustCrypto Developers
 p384 0.14.0, MIT License
     Copyright (c) 2020-2021 RustCrypto Developers
-pem-rfc7468 1.0.0, MIT License
-    Copyright (c) 2021-2025 The RustCrypto Project Developers
 pkcs8 0.11.0, MIT License
     Copyright (c) 2020-2026 The RustCrypto Project Developers
 poly1305 0.8.0, MIT License

@@ -9,8 +9,7 @@ use onetdns_tls::hpke::{
 use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
 
-use crate::doh;
-use crate::sealed::{Fetched, Sealing};
+use crate::sealed::{key_configs, Fetched, Sealing};
 use crate::trust::TlsCacheScope;
 use crate::ForwardError;
 
@@ -355,7 +354,7 @@ impl Sealing for Target {
         scope: TlsCacheScope,
         deadline: Instant,
     ) -> Result<Fetched<PublicConfig>, ForwardError> {
-        let configs = doh::key_configs(self.server(), ODOH_CONFIGS_PATH, trust, scope, deadline)?;
+        let configs = key_configs(self.server(), ODOH_CONFIGS_PATH, trust, scope, deadline)?;
         PublicConfig::from_configs(&configs)
             .map(Fetched::daily)
             .map_err(|error| ForwardError::Io(error.to_string()))

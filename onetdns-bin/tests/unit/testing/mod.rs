@@ -59,21 +59,21 @@ pub(crate) fn handler_answering(answer: Ipv4Addr) -> crate::native::NativeServer
 }
 
 pub(crate) struct CertifiedClient {
-    pub(crate) cert: onetdns_tls::ClientCert,
+    pub(crate) identity: Arc<onetdns_tls::Identity>,
     pub(crate) id: String,
 }
 
 impl CertifiedClient {
     fn new() -> (Self, Vec<u8>) {
-        let (cert, key) =
-            onetdns_transport::tls::self_signed_client_material("client.test").unwrap();
+        let made = onetdns_tls::SelfSigned::client("client.test");
+        let cert = made.certificate().to_vec();
         let mut id = String::from("mtls:");
         onetdns_core::push_hex(
             &mut id,
             &onetdns_tls::X509::parse(&cert).unwrap().spki_sha256,
         );
         let client = Self {
-            cert: onetdns_tls::ClientCert::from_pkcs8(vec![cert.clone()], &key).unwrap(),
+            identity: Arc::new(made.into_identity()),
             id,
         };
         (client, cert)

@@ -235,14 +235,15 @@ impl Client {
         keys.transcript.add(message);
         let application = keys.application_secrets();
         if let Some(requested) = requested {
-            let own = self.cfg.client_cert.as_ref();
-            let own = own.filter(|own| tls13_signature_scheme_allowed(own.sign_scheme, &requested));
-            let chain = own.map_or(&[][..], |own| own.chain.as_slice());
-            keys.send(&certificate_message(chain), common);
-            if let Some(own) = own {
-                let hash = keys.transcript.hash();
-                let verify = certificate_verify_message(&hash, false, own.sign_scheme, &*own.sign);
-                keys.send(&verify, common);
+            let own = self.cfg.identity.as_deref();
+            let own = own.filter(|own| tls13_signature_scheme_allowed(own.scheme, &requested));
+            match own {
+                Some(own) => {
+                    keys.send(&own.message, common);
+                    let hash = keys.transcript.hash();
+                    keys.send(&certificate_verify_message(&hash, false, own), common);
+                }
+                None => keys.send(&certificate_message(&[]), common),
             }
         }
         let finished = keys.verify_data(&keys.handshake.client);

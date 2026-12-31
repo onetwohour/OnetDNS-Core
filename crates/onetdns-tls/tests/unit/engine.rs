@@ -2,13 +2,14 @@ use super::*;
 
 use std::collections::VecDeque;
 
-use crate::config::{ClientCert, ServerResumption};
+use crate::config::ServerResumption;
 use crate::engine::testing::{
     client_config, quic_client, quic_server, resumable_pair, resuming, run_handshake, server_config,
 };
+use crate::identity::Identity;
 use crate::msg::consts::*;
 use crate::testing::{
-    handshake_messages, insecure_test_client, issued_certificate, self_signed_server,
+    handshake_messages, identity, insecure_test_client, issued_certificate, self_signed_server,
 };
 use crate::trust::TrustStore;
 
@@ -130,19 +131,19 @@ fn alpn_is_agreed_on_or_refused() {
     }
 }
 
-fn mtls_pair() -> (ServerConfig, ClientCert) {
+fn mtls_pair() -> (ServerConfig, Arc<Identity>) {
     let (ca, leaf, key) = issued_certificate("client.example");
     let store = TrustStore::from_ders([ca.as_slice()]);
-    let client_cert = ClientCert::from_pkcs8(vec![leaf], &key).unwrap();
-    (server_config().with_client_ca(store), client_cert)
+    let own = identity(vec![leaf], &key);
+    (server_config().with_client_ca(store), own)
 }
 
 #[test]
 fn a_client_identity_is_given_out_once_the_handshake_is_done() {
-    let (server_cfg, client_cert) = mtls_pair();
+    let (server_cfg, own) = mtls_pair();
     let flight = |server: &mut Handshake| {
         let mut client = quic_client(ClientConfig {
-            client_cert: Some(client_cert.clone()),
+            identity: Some(own.clone()),
             ..client_config()
         });
         client.send_to(server).unwrap();

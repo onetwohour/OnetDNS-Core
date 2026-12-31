@@ -9,8 +9,10 @@ use zeroize::Zeroizing;
 use onetdns_core::json::{self, Json};
 use onetdns_core::memory::Paid;
 use onetdns_core::signal::Signal;
-use onetdns_core::{push_base64, read_base64, to_base64url, MutexExt};
+use onetdns_core::{to_base64url, MutexExt};
 use onetdns_http::Resp;
+use onetdns_tls::x509::{certificate_request, generate_p256};
+use onetdns_tls::{p256_from_pem, p256_to_pem};
 
 static DNS01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -45,79 +47,24 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn der_len(len: usize, out: &mut Vec<u8>) {
-    if len < 0x80 {
-        out.push(len as u8);
-    } else {
-        let mut b = Vec::new();
-        let mut l = len;
-        while l > 0 {
-            b.push((l & 0xff) as u8);
-            l >>= 8;
-        }
-        b.reverse();
-        out.push(0x80 | b.len() as u8);
-        out.extend_from_slice(&b);
-    }
-}
-
-pub(crate) fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut v = vec![tag];
-    der_len(content.len(), &mut v);
-    v.extend_from_slice(content);
-    v
-}
-
-pub(crate) fn seq(content: &[u8]) -> Vec<u8> {
-    tlv(0x30, content)
-}
-
-/// SubjectPublicKeyInfo header for an uncompressed P-256 key.
-const SPKI_PREFIX: &[u8] = &[
-    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-];
-const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
-const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
-const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
-const OID_EXTENSION_REQUEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
-
 pub struct AccountKey {
     signing: SigningKey,
 }
 
 impl AccountKey {
     pub fn generate() -> AccountKey {
-        let secret = loop {
-            let mut b = Zeroizing::new([0u8; 32]);
-            onetdns_tls::sys::fill_random(&mut b[..]);
-            if let Ok(sk) = p256::SecretKey::from_slice(&b[..]) {
-                break sk;
-            }
-        };
         AccountKey {
-            signing: SigningKey::from(secret),
+            signing: SigningKey::from(generate_p256()),
         }
     }
 
-    /// Also SEC1 (`EC PRIVATE KEY`).
-    pub fn from_pkcs8_pem(pem: &str) -> Option<AccountKey> {
-        let der = pem_block(pem, "PRIVATE KEY").or_else(|| pem_block(pem, "EC PRIVATE KEY"))?;
-        use p256::pkcs8::DecodePrivateKey;
-        let secret = p256::SecretKey::from_pkcs8_der(&der)
-            .ok()
-            .or_else(|| p256::SecretKey::from_sec1_der(&der).ok())?;
-        Some(AccountKey {
-            signing: SigningKey::from(secret),
-        })
+    pub fn from_pem(pem: &str) -> Option<AccountKey> {
+        let signing = SigningKey::from(p256_from_pem(pem.as_bytes())?);
+        Some(AccountKey { signing })
     }
 
-    pub fn to_pkcs8_pem(&self) -> Zeroizing<String> {
-        use p256::pkcs8::EncodePrivateKey;
-        let der = p256::SecretKey::from(self.signing.clone())
-            .to_pkcs8_der()
-            .expect("Could not convert the P-256 private key to PKCS#8");
-        der_to_pem(der.as_bytes(), "PRIVATE KEY")
+    pub fn to_pem(&self) -> Zeroizing<String> {
+        p256_to_pem(&p256::SecretKey::from(self.signing.clone()))
     }
 
     fn coords(&self) -> ([u8; 32], [u8; 32]) {
@@ -166,11 +113,6 @@ impl AccountKey {
         sig.to_bytes().to_vec()
     }
 
-    fn sign_der(&self, msg: &[u8]) -> Vec<u8> {
-        let sig: Signature = self.signing.sign(msg);
-        sig.to_der().as_bytes().to_vec()
-    }
-
     /// The JWK goes in until the account exists, its URL after.
     pub fn jws(&self, url: &str, payload: &str, nonce: &str, kid: Option<&str>) -> String {
         let protected = match kid {
@@ -199,73 +141,6 @@ impl AccountKey {
             "{{\"protected\":\"{p_b64}\",\"payload\":\"{payload_b64}\",\"signature\":\"{sig}\"}}"
         )
     }
-}
-
-/// Modern clients read only subjectAltName.
-pub fn build_csr(domains: &[String], cert_key: &AccountKey) -> Vec<u8> {
-    let (x, y) = cert_key.coords();
-    let mut point = vec![0x04];
-    point.extend_from_slice(&x);
-    point.extend_from_slice(&y);
-    let mut spki = SPKI_PREFIX.to_vec();
-    spki.extend_from_slice(&point);
-
-    let cn = domains.first().cloned().unwrap_or_default();
-    let mut attr = tlv(0x06, OID_CN);
-    attr.extend(tlv(0x0c, cn.as_bytes()));
-    let subject = seq(&tlv(0x31, &seq(&attr)));
-
-    let mut san_names = Vec::new();
-    for d in domains {
-        san_names.extend(tlv(0x82, d.as_bytes()));
-    }
-    let san_value = seq(&san_names);
-    let mut san_ext = tlv(0x06, OID_SAN);
-    san_ext.extend(tlv(0x04, &san_value));
-    let extensions = seq(&seq(&san_ext));
-
-    let mut ext_req = tlv(0x06, OID_EXTENSION_REQUEST);
-    ext_req.extend(tlv(0x31, &extensions));
-    let attributes = tlv(0xa0, &seq(&ext_req));
-
-    let mut cri = tlv(0x02, &[0x00]);
-    cri.extend(subject);
-    cri.extend(spki);
-    cri.extend(attributes);
-    let cri = seq(&cri);
-
-    let sig = cert_key.sign_der(&cri);
-    let mut sig_bits = vec![0x00];
-    sig_bits.extend_from_slice(&sig);
-
-    let mut csr = cri;
-    csr.extend(seq(&tlv(0x06, OID_ECDSA_SHA256)));
-    csr.extend(tlv(0x03, &sig_bits));
-    seq(&csr)
-}
-
-fn pem_block(pem: &str, label: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let begin = format!("-----BEGIN {label}-----");
-    let end = format!("-----END {label}-----");
-    let s = pem.find(&begin)? + begin.len();
-    let e = pem[s..].find(&end)? + s;
-    let mut der = Zeroizing::new(Vec::new());
-    read_base64(&[&pem[s..e]], &mut der)?;
-    Some(der)
-}
-
-fn der_to_pem(der: &[u8], label: &str) -> Zeroizing<String> {
-    let mut b64 = Zeroizing::new(String::new());
-    push_base64(&mut b64, der);
-    let mut body = Zeroizing::new(String::new());
-    for line in b64.as_bytes().chunks(64) {
-        body.push_str(&String::from_utf8_lossy(line));
-        body.push('\n');
-    }
-    Zeroizing::new(format!(
-        "-----BEGIN {label}-----\n{}-----END {label}-----\n",
-        body.as_str()
-    ))
 }
 
 pub struct Directory {
@@ -418,7 +293,7 @@ impl AcmeClient {
         for authz_url in &order.authorizations {
             self.do_authz(authz_url, provision)?;
         }
-        let csr = build_csr(domains, cert_key);
+        let csr = certificate_request(domains, &cert_key.signing);
         self.finalize(&order.finalize, &csr)?;
         let cert_url = self.poll_order_cert(&order.url)?;
         self.download_cert(&cert_url)
@@ -620,11 +495,11 @@ pub fn run_issue(
 ) -> Result<IssueResult, String> {
     let account_key = match &p.account_key_pem {
         Some(pem) => {
-            AccountKey::from_pkcs8_pem(pem.as_str()).ok_or("Could not parse the account key PEM")?
+            AccountKey::from_pem(pem.as_str()).ok_or("Could not parse the account key PEM")?
         }
         None => AccountKey::generate(),
     };
-    let account_key_pem = account_key.to_pkcs8_pem();
+    let account_key_pem = account_key.to_pem();
 
     let mut client = AcmeClient::new(account_key, &p.directory_url, resolver, stop)?;
     let account_url = client.register_account(p.contact.as_deref())?;
@@ -642,7 +517,7 @@ pub fn run_issue(
     }
 
     let cert_key = AccountKey::generate();
-    let cert_key_pem = cert_key.to_pkcs8_pem();
+    let cert_key_pem = cert_key.to_pem();
 
     let http01 = |token: &str, keyauth: &str| onetdns_control::set_acme_http01(token, keyauth);
     let dns01 = |name: &str, txt: &str| set_dns01(name, txt);

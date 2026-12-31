@@ -2,17 +2,15 @@ use onetdns_core::ml_dsa;
 
 use crate::config::ClientConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
+use crate::identity::Identity;
 use crate::msg::consts;
 use crate::sys::now_epoch;
 use crate::wire::{Reader, Writer};
 use crate::x509::X509;
 use crate::TlsError;
 
-pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>], allow_empty: bool) -> bool {
-    if chain.is_empty() {
-        return allow_empty;
-    }
-    if chain.iter().any(Vec::is_empty) {
+pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>]) -> bool {
+    if chain.is_empty() || chain.iter().any(Vec::is_empty) {
         return false;
     }
     chain
@@ -248,12 +246,11 @@ pub(crate) fn certificate_message(chain: &[Vec<u8>]) -> HandshakeMsg {
 pub(crate) fn certificate_verify_message(
     transcript_hash: &[u8],
     server: bool,
-    scheme: u16,
-    sign: &dyn Fn(&[u8]) -> Vec<u8>,
+    own: &Identity,
 ) -> HandshakeMsg {
     let verify = CertificateVerify {
-        algorithm: scheme,
-        signature: sign(&certificate_verify_content(transcript_hash, server)),
+        algorithm: own.scheme,
+        signature: own.sign(&certificate_verify_content(transcript_hash, server)),
     };
     HandshakeMsg::new(HandshakeType::CertificateVerify, verify.encode())
 }

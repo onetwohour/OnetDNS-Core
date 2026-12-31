@@ -21,7 +21,6 @@ onetdns-runtime.workspace = true
 onetdns-forward.workspace = true
 onetdns-recurse.workspace = true
 onetdns-security.workspace = true
-onetdns-transport.workspace = true
 onetdns-tls.workspace = true
 onetdns-http2.workspace = true
 onetdns-quic.workspace = true
@@ -47,7 +46,7 @@ libc.workspace = true
 onetdns-core = { workspace = true, features = ["fs-test-faults", "fuzz", "test-alloc", "test-scratch", "test-sockets", "test-threads", "test-workers"] }
 onetdns-http = { workspace = true, features = ["resp-test-parse"] }
 onetdns-runtime = { workspace = true, features = ["test-session"] }
-onetdns-transport = { workspace = true, features = ["test-certs"] }
+onetdns-tls = { workspace = true, features = ["test-certs"] }
 wat = "1"
 
 [lints]

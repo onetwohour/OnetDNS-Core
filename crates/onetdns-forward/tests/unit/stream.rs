@@ -39,7 +39,6 @@ impl<S: Read + Write> ReadWrite for S {}
 fn client_config(trust: &Arc<TrustStore>) -> ClientConfig {
     ClientConfig {
         server_name: "dns.test".into(),
-        verify_name: true,
         roots: Some(trust.clone()),
         ..Default::default()
     }

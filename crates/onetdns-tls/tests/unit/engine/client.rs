@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::Arc;
 
-use crate::config::{ClientCert, ServerConfig};
+use crate::config::ServerConfig;
 use crate::engine::testing::{
     client_config, is_retry, quic_client, quic_server, remove_extension, resumable_pair, resuming,
     run_handshake, server_config,
@@ -9,8 +9,8 @@ use crate::engine::testing::{
 use crate::engine::Handshake;
 use crate::kx::SEED_LEN;
 use crate::testing::{
-    handshake_messages, insecure_test_client, issued_certificate, replace_extension,
-    rsa_certificate, rsa_signer,
+    handshake_messages, identity, insecure_test_client, issued_certificate, replace_extension,
+    rsa_certificate, rsa_signer, signing_as,
 };
 use crate::trust::TrustStore;
 use crate::wire::Writer;
@@ -327,7 +327,7 @@ fn a_retried_hello_offers_a_session_of_the_same_hash() {
 fn quic_engine_verified_chain_ends_at_the_stored_root() {
     let (ca, leaf, key) = issued_certificate("dns.example");
     let (impostor, _, _) = issued_certificate("dns.example");
-    let server_cfg = ServerConfig::from_chain_pkcs8(vec![leaf.clone(), impostor], &key).unwrap();
+    let server_cfg = ServerConfig::new(identity(vec![leaf.clone(), impostor], &key));
     let mut client = quic_client(ClientConfig {
         server_name: "dns.example".to_string(),
         roots: Some(Arc::new(TrustStore::from_ders([ca.as_slice()]))),
@@ -356,10 +356,9 @@ fn quic_engine_client_accepts_only_certificate_verify_schemes_rfc_8446_allows() 
         (RSA_PSS_RSAE_SHA512, Err(TlsError::IllegalParameter)),
         (RSA_PKCS1_SHA256, Err(TlsError::IllegalParameter)),
     ] {
+        let sign = rsa_signer(key.clone(), scheme);
         let mut server = quic_server(ServerConfig {
-            cert_chain: vec![certificate.clone()],
-            sign_scheme: scheme,
-            sign: rsa_signer(key.clone(), scheme),
+            identity: signing_as(certificate.clone(), scheme, sign),
             ..server_config()
         });
         let mut client = quic_client(client_config());
@@ -376,11 +375,9 @@ fn a_client_signs_only_with_a_scheme_the_server_asked_for() {
     let store = TrustStore::from_ders([ca.as_slice()]);
     let mut server = quic_server(server_config().with_client_ca(store));
     let mut client = quic_client(ClientConfig {
-        client_cert: Some(ClientCert {
-            chain: vec![leaf],
-            sign_scheme: RSA_PKCS1_SHA256,
-            sign: Arc::new(|_: &[u8]| unreachable!("TLS 1.3 에서 쓸 수 없는 방식으로 서명했다")),
-        }),
+        identity: Some(signing_as(leaf, RSA_PKCS1_SHA256, |_: &[u8]| {
+            unreachable!("TLS 1.3 에서 쓸 수 없는 방식으로 서명했다")
+        })),
         ..client_config()
     });
     client.send_to(&mut server).unwrap();

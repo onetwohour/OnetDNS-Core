@@ -14,7 +14,7 @@ use onetdns_tls::TrustStore;
 use crate::deadline::deadline_after;
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::{answers, note_upstream_connect_failure, ForwardError};
-pub(crate) use keys::Fetched;
+pub(crate) use keys::{key_configs, Fetched};
 use keys::{Current, Keys};
 
 type Landed = Result<(), ForwardError>;

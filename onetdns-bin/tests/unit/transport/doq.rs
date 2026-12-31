@@ -93,7 +93,7 @@ fn a_client_certificate_identifies_the_doq_client() {
     let listener = listen_quic(Doq, tls, clients.server());
     clients.assert_told_apart(|name, client| {
         let config = ClientConfig {
-            client_cert: Some(client.cert.clone()),
+            identity: Some(client.identity.clone()),
             ..client_config()
         };
         ask(&listener, name, config)

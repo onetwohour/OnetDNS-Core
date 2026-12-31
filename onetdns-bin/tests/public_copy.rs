@@ -1,6 +1,6 @@
 mod common;
 
-use common::{production_files, read, rel, root};
+use common::{production_files, read, rel, root, string_literals};
 
 const FORBIDDEN_EXACT: &[&str] = &[
     "invalid content-length",
@@ -78,49 +78,6 @@ fn dashboard_file(name: &str) -> String {
     read(&root().join(format!("{DASHBOARD}/{name}")))
 }
 
-fn string_literals(source: &str) -> Vec<(usize, String)> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    let mut line = 1usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\n' => {
-                line += 1;
-                index += 1;
-            }
-            b'"' => {
-                let start_line = line;
-                let mut value = String::new();
-                index += 1;
-                while index < bytes.len() && bytes[index] != b'"' {
-                    if bytes[index] == b'\\' && index + 1 < bytes.len() {
-                        if bytes[index + 1] == b'n' {
-                            value.push(' ');
-                        } else {
-                            value.push('\\');
-                            value.push(bytes[index + 1] as char);
-                        }
-                        line += usize::from(bytes[index + 1] == b'\n');
-                        index += 2;
-                        continue;
-                    }
-                    if bytes[index] == b'\n' {
-                        line += 1;
-                    }
-                    let ch = source[index..].chars().next().unwrap_or('"');
-                    value.push(ch);
-                    index += ch.len_utf8();
-                }
-                index += 1;
-                out.push((start_line, value));
-            }
-            _ => index += source[index..].chars().next().map_or(1, char::len_utf8),
-        }
-    }
-    out
-}
-
 fn public_sources() -> Vec<(String, String)> {
     production_files(&[
         "onetdns-bin/src",
@@ -147,7 +104,7 @@ fn no_terse_or_untranslated_public_message_remains() {
     let mut found = Vec::new();
     for (path, source) in public_sources() {
         for (line, value) in string_literals(&source) {
-            if FORBIDDEN_EXACT.contains(&value.as_str()) {
+            if FORBIDDEN_EXACT.contains(&value) {
                 found.push(format!("{path}:{line} {value:?}"));
             }
         }
@@ -244,14 +201,4 @@ fn the_dashboard_toml_example_is_a_valid_config() {
         4,
         "TOML 예시의 번역을 모두 찾지 못했습니다: {examples:?}"
     );
-}
-
-#[test]
-fn the_parsing_helpers_behave() {
-    let source = "let x = \"첫\";\nlet y = \"둘\\n셋\";\nlet z = \"넷\\\n다섯\"; \"여섯\"";
-    let literals = string_literals(source);
-    assert_eq!(literals[0], (1, "첫".to_string()));
-    assert_eq!(literals[1], (2, "둘 셋".to_string()));
-    assert_eq!(literals[2].0, 3);
-    assert_eq!(literals[3], (4, "여섯".to_string()));
 }

@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::config::{ClientCert, ClientConfig};
+use crate::config::ClientConfig;
 use crate::engine::testing::{
     client_config, is_retry, quic_client, quic_server, remove_extension, resumable_pair, resuming,
     run_handshake, server_config,
@@ -11,8 +11,8 @@ use crate::msg::ServerHello;
 use crate::negotiate::KeyExchangePolicy::{PreferHybrid, RequireHybrid};
 use crate::session::ResumptionState;
 use crate::testing::{
-    handshake_messages, insecure_test_client, issued_certificate, replace_extension,
-    rsa_certificate, rsa_signer, self_signed_server,
+    handshake_messages, identity, insecure_test_client, issued_certificate, replace_extension,
+    rsa_certificate, rsa_signer, self_signed_server, signing_as,
 };
 use crate::trust::TrustStore;
 
@@ -380,7 +380,7 @@ fn a_server_that_asks_for_a_certificate_does_not_resume() {
     let store = TrustStore::from_ders([ca.as_slice()]);
     let mut server = quic_server(server_cfg.with_client_ca(store));
     let mut client = quic_client(ClientConfig {
-        client_cert: ClientCert::from_pkcs8(vec![leaf], &key),
+        identity: Some(identity(vec![leaf], &key)),
         ..resuming(session)
     });
     run_handshake(&mut client, &mut server);
@@ -427,11 +427,11 @@ fn server_takes_only_client_signature_schemes_it_asked_for() {
         let store = TrustStore::from_ders([certificate.as_slice()]);
         let mut server = quic_server(server_config().with_client_ca(store));
         let mut client = quic_client(ClientConfig {
-            client_cert: Some(ClientCert {
-                chain: vec![certificate.clone()],
-                sign_scheme: RSA_PSS_RSAE_SHA256,
-                sign: rsa_signer(key.clone(), scheme),
-            }),
+            identity: Some(signing_as(
+                certificate.clone(),
+                RSA_PSS_RSAE_SHA256,
+                rsa_signer(key.clone(), scheme),
+            )),
             ..client_config()
         });
         client.send_to(&mut server).unwrap();

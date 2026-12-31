@@ -6,7 +6,6 @@ use std::thread;
 use onetdns_core::ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ParameterSet};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
-use crate::config::ClientCert;
 use crate::conn::io::{ALERT_USER_CANCELED, CHANGE_CIPHER_SPEC};
 use crate::conn::testing::{
     converse, encrypted_records, records, talk, test_peer_crypto, test_tls13_connection, NoIo,
@@ -15,7 +14,7 @@ use crate::conn::testing::{
 use crate::handshake::HandshakeMsg;
 use crate::keyschedule::Hash;
 use crate::session::ClientResumption;
-use crate::testing::{insecure_test_client, ml_dsa_cert, self_signed_server};
+use crate::testing::{identity, insecure_test_client, ml_dsa_cert, self_signed_server};
 use crate::trust::TrustStore;
 
 struct Scripted {
@@ -516,8 +515,7 @@ fn a_configuration_that_does_not_fit_the_wire_sends_nothing() {
         client_handshake(&mut NoIo, nameless).err(),
         Some(TlsError::Internal)
     );
-    let mut bare = self_signed_server("localhost");
-    bare.cert_chain.clear();
+    let bare = self_signed_server("localhost").with_alpn(vec![Vec::new()]);
     assert_eq!(
         server_handshake(&mut NoIo, Arc::new(bare)).err(),
         Some(TlsError::Internal)
@@ -648,7 +646,7 @@ fn large_certificate_handshake_spans_tls13_records() {
         ));
     let certificate = params.self_signed(&key).unwrap().der().to_vec();
     assert!(certificate.len() > MAX_FRAGMENT);
-    let server = ServerConfig::from_pkcs8(certificate, &key.serialize_der()).unwrap();
+    let server = ServerConfig::new(identity(vec![certificate], &key.serialize_der()));
     talk(
         Party::client(insecure_test_client("localhost")),
         Party::server(server),
@@ -674,18 +672,14 @@ fn ml_dsa_certificates_serve_only_tls13() {
             "다른 키로는 서명이 맞지 않아야 합니다"
         );
 
-        let server = ServerConfig::from_pkcs8(leaf_der, &leaf_key).expect("ML-DSA 키");
-        assert_eq!(server.sign_scheme, scheme);
+        let server = ServerConfig::new(identity(vec![leaf_der], &leaf_key));
+        assert_eq!(server.identity.scheme, scheme);
         let client = ClientConfig {
             server_name: "dns.test".to_string(),
             roots: Some(Arc::new(ca())),
-            client_cert: ClientCert::from_pkcs8(vec![client_der], &client_key),
+            identity: Some(identity(vec![client_der], &client_key)),
             ..Default::default()
         };
-        assert!(
-            client.client_cert.is_some(),
-            "ML-DSA 클라이언트 키를 읽어야 합니다"
-        );
         let (_, mutual) = talk(
             Party::client(client.clone()),
             Party::server(server.clone().with_client_ca(ca())),

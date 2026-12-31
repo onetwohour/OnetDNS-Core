@@ -201,27 +201,12 @@ fn first_definitive(
     unknown
 }
 
-pub fn pem_chain_to_ders(pem: &str) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = pem;
-    let begin = "-----BEGIN CERTIFICATE-----";
-    let end = "-----END CERTIFICATE-----";
-    while let Some(b) = rest.find(begin) {
-        let after = &rest[b + begin.len()..];
-        let Some(e) = after.find(end) else { break };
-        if let Some(der) = onetdns_core::from_base64(&after[..e]) {
-            out.push(der);
-        }
-        rest = &after[e + end.len()..];
-    }
-    out
-}
-
 pub fn check_pem_chain_json(
     pem: &str,
     resolver: onetdns_http::HostResolver,
 ) -> Result<String, String> {
-    let ders = pem_chain_to_ders(pem);
+    let ders: Option<Vec<_>> = onetdns_core::pem::certificates(pem.as_bytes()).collect();
+    let ders = ders.ok_or("The PEM data contains a corrupted certificate")?;
     if ders.len() < 2 {
         return Err(
             "At least two PEM certificates are needed: the server certificate and its issuer"

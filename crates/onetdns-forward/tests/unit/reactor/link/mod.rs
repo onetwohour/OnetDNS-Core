@@ -1,3 +1,5 @@
+mod doh;
+mod dot;
 mod resting;
 mod sharing;
 
@@ -84,7 +86,7 @@ fn queries_share_one_connection(alpn: &'static [u8], upstream_at: fn(SocketAddr)
 
 #[test]
 fn queries_to_a_doq_upstream_share_one_connection() {
-    queries_share_one_connection(b"doq", |addr| Upstream::doq(addr, "dns.test"));
+    queries_share_one_connection(b"doq", doq_at);
 }
 
 #[test]
@@ -419,6 +421,18 @@ fn an_unreachable_quic_upstream_moves_on_after_its_share_of_the_time() {
         waited < Duration::from_millis(1_800),
         "닿지 않는 업스트림이 전체 시간을 다 썼습니다: {waited:?}"
     );
+}
+
+fn dot_at(addr: SocketAddr) -> Upstream {
+    Upstream::dot(addr, "dns.test")
+}
+
+fn doq_at(addr: SocketAddr) -> Upstream {
+    Upstream::doq(addr, "dns.test")
+}
+
+fn doh3_at(addr: SocketAddr) -> Upstream {
+    Upstream::doh3(addr, "dns.test", "/dns-query")
 }
 
 fn doh_at(addr: SocketAddr) -> Upstream {
@@ -918,7 +932,7 @@ fn ended_connection_is_replaced_by_a_resumed_one(
     );
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
     assert_eq!(
-        upstream.signatures.load(Ordering::Relaxed),
+        upstream.resumed.load(Ordering::Relaxed),
         1,
         "새 연결이 세션을 재개하지 않고 핸드셰이크를 처음부터 했습니다"
     );
@@ -929,7 +943,7 @@ fn a_dot_connection_the_server_ended_is_replaced_by_a_resumed_one() {
     let address = Ipv4Addr::new(10, 0, 2, 4);
     ended_connection_is_replaced_by_a_resumed_one(
         dot_upstream(address, Script::Ends),
-        |addr| Upstream::dot(addr, "dns.test"),
+        dot_at,
         address,
     );
 }
@@ -971,4 +985,45 @@ fn a_dot_upstream_that_fails_its_handshake_moves_the_walk_on() {
         started.elapsed() < Duration::from_secs(1),
         "실패한 핸드셰이크를 시도 시간이 끝날 때까지 기다렸습니다"
     );
+}
+
+fn resumptions_by_each_forwarder(
+    upstream: Upstream,
+    trust: &Arc<TrustStore>,
+    resumed: &AtomicUsize,
+) -> [usize; 3] {
+    let forwarder = || {
+        Forwarder::with_upstreams(vec![upstream.clone()], Duration::from_secs(5))
+            .with_trust(trust.clone())
+    };
+    let first = forwarder();
+    let reloaded = forwarder().succeeding(&first);
+    [first, reloaded, forwarder()].map(|forwarder| {
+        forwarder.on_a_lane().resolve(&query("asked.test")).unwrap();
+        resumed.load(Ordering::Relaxed)
+    })
+}
+
+#[test]
+fn a_reloaded_upstream_resumes_its_session_and_another_does_not() {
+    let address = Ipv4Addr::new(10, 0, 4, 1);
+    let over_tls = [
+        (dot_upstream(address, Script::Each), dot_at as fn(_) -> _),
+        (answering_doh_upstream(address), doh_at),
+    ];
+    for (upstream, at) in over_tls {
+        let counts =
+            resumptions_by_each_forwarder(at(upstream.addr), &upstream.trust, &upstream.resumed);
+        assert_eq!(counts, [0, 1, 1]);
+    }
+    for (alpn, at) in [(&b"doq"[..], doq_at as fn(_) -> _), (b"h3", doh3_at)] {
+        let resumed = Arc::new(AtomicUsize::new(0));
+        let counted = resumed.clone();
+        let upstream = quic_upstream(alpn, "dns.test", move |query, arrival| {
+            counted.fetch_add(arrival.resumed.into(), Ordering::Relaxed);
+            Act::Answer(answer_for(query, address))
+        });
+        let counts = resumptions_by_each_forwarder(at(upstream.addr), &upstream.trust, &resumed);
+        assert_eq!(counts, [0, 1, 1]);
+    }
 }

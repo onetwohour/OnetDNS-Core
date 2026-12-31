@@ -78,3 +78,75 @@ pub fn rel(path: &Path) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
+
+/// Outside comments, with the line each starts on and its escapes as written.
+pub fn string_literals(source: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let (mut rest, mut line) = (source, 1);
+    while !rest.is_empty() {
+        let (len, literal) = token(rest);
+        found.extend(literal.map(|text| (line, text)));
+        line += rest[..len].matches('\n').count();
+        rest = &rest[len..];
+    }
+    found
+}
+
+fn token(rest: &str) -> (usize, Option<&str>) {
+    let to_the_end = (rest.len(), None);
+    if rest.starts_with("//") {
+        return (rest.find('\n').unwrap_or(rest.len()), None);
+    }
+    if rest.starts_with("/*") {
+        return (block_comment(rest), None);
+    }
+    if let Some(body) = rest.strip_prefix('"') {
+        let mut escaped = false;
+        let end = body.find(|ch| {
+            let ends = ch == '"' && !escaped;
+            escaped = ch == '\\' && !escaped;
+            ends
+        });
+        return end.map_or(to_the_end, |end| (end + 2, Some(&body[..end])));
+    }
+    if let Some(raw) = rest.strip_prefix('r') {
+        let body = raw.trim_start_matches('#');
+        let hashes = raw.len() - body.len();
+        if let Some(body) = body.strip_prefix('"') {
+            let close = format!("\"{}", "#".repeat(hashes));
+            return body
+                .find(&close)
+                .map_or(to_the_end, |end| (end + 3 + 2 * hashes, Some(&body[..end])));
+        }
+    }
+    let first = rest.chars().next().map_or(0, char::len_utf8);
+    (character(rest).unwrap_or(first), None)
+}
+
+fn character(rest: &str) -> Option<usize> {
+    let body = rest.strip_prefix('\'')?;
+    let mut chars = body.char_indices();
+    let escaped = chars.next()?.1 == '\\';
+    let (end, _) = chars.skip(escaped.into()).find(|(_, ch)| *ch == '\'')?;
+    let one = body[..end].chars().count() == 1;
+    (escaped || one).then_some(end + 2)
+}
+
+fn block_comment(rest: &str) -> usize {
+    let (mut depth, mut at) = (0, 0);
+    while let Some(two) = rest.as_bytes().get(at..at + 2) {
+        match two {
+            b"/*" => depth += 1,
+            b"*/" => depth -= 1,
+            _ => {
+                at += 1;
+                continue;
+            }
+        }
+        at += 2;
+        if depth == 0 {
+            return at;
+        }
+    }
+    rest.len()
+}

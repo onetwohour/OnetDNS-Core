@@ -485,6 +485,39 @@ fn leaf_eku_server_auth_required() {
 }
 
 #[test]
+fn only_an_authority_that_may_sign_certificates_extends_a_path() {
+    type Change = fn(&mut CertificateParams);
+    let changes: [(Change, bool); 3] = [
+        (|_| {}, true),
+        (|params| params.is_ca = IsCa::ExplicitNoCa, false),
+        (
+            |params| params.key_usages = vec![KeyUsagePurpose::CrlSign],
+            false,
+        ),
+    ];
+    for (at, (change, allowed)) in changes.into_iter().enumerate() {
+        let expected = allowed.then_some(()).ok_or(TlsError::BadCert);
+        let (root, root_key) = root_ca_with(|_| {});
+        let key = KeyPair::generate().unwrap();
+        let mut params = ca_params("OnetDNS Test Intermediate");
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        change(&mut params);
+        let above = params.signed_by(&key, &root, &root_key).unwrap();
+        let leaf = leaf_signed_by("host.example", &above, &key, |_| {});
+        let store = TrustStore::from_ders([root.der().as_ref()]);
+        let chain = [leaf.as_slice(), above.der()];
+        let path = verify_chain(chain, &store, "host.example", now());
+        assert_eq!(path.map(drop), expected, "중간 인증서 {at}");
+
+        let (root, root_key) = root_ca_with(change);
+        let leaf = leaf_signed_by("host.example", &root, &root_key, |_| {});
+        let store = TrustStore::from_ders([root.der().as_ref()]);
+        let path = verify_chain([leaf.as_slice()], &store, "host.example", now());
+        assert_eq!(path.is_ok(), allowed, "저장소의 루트 {at}");
+    }
+}
+
+#[test]
 fn intermediate_ca_eku_is_applied_to_the_whole_path() {
     let (root, root_key) = root_ca_with(|_| {});
     let store = TrustStore::from_ders([root.der().as_ref()]);
@@ -546,6 +579,27 @@ fn name_constraints_apply_to_intermediate_certificate_names() {
         Err(TlsError::BadCert),
         "루트의 Name Constraints는 중간 CA SAN에도 적용되어야 함"
     );
+}
+
+#[test]
+fn an_intermediates_name_constraints_bind_what_it_issued() {
+    let (root, root_key) = root_ca_with(|_| {});
+    let store = TrustStore::from_ders([root.der().as_ref()]);
+    let key = KeyPair::generate().unwrap();
+    let mut params = ca_params("OnetDNS Test Intermediate");
+    params.name_constraints = Some(RcNameConstraints {
+        permitted_subtrees: vec![GeneralSubtree::DnsName("example".into())],
+        excluded_subtrees: vec![],
+    });
+    let above = params.signed_by(&key, &root, &root_key).unwrap();
+    for (host, expected) in [
+        ("host.example", Ok(())),
+        ("host.evil", Err(TlsError::BadCert)),
+    ] {
+        let leaf = leaf_signed_by(host, &above, &key, |_| {});
+        let path = verify_chain([leaf.as_slice(), above.der()], &store, host, now());
+        assert_eq!(path.map(drop), expected, "{host}");
+    }
 }
 
 #[test]
@@ -816,16 +870,29 @@ fn rcgen_pem(der: &[u8]) -> String {
     format!("-----BEGIN CERTIFICATE-----\n{b}\n-----END CERTIFICATE-----\n")
 }
 
-fn ca_named(
-    name: &str,
-    key: &KeyPair,
-    issuer: Option<(&rcgen::Certificate, &KeyPair)>,
-) -> rcgen::Certificate {
+fn fingerprints(path: &[X509]) -> Vec<[u8; 32]> {
+    path.iter().map(|cert| cert.cert_sha256).collect()
+}
+
+fn sha256_of<const N: usize>(ders: [&[u8]; N]) -> [[u8; 32]; N] {
+    ders.map(|der| X509::parse(der).unwrap().cert_sha256)
+}
+
+fn ca_params(name: &str) -> CertificateParams {
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, name);
+    params
+}
+
+fn ca_named(
+    name: &str,
+    key: &KeyPair,
+    issuer: Option<(&rcgen::Certificate, &KeyPair)>,
+) -> rcgen::Certificate {
+    let params = ca_params(name);
     match issuer {
         Some((issuer, issuer_key)) => params.signed_by(key, issuer, issuer_key),
         None => params.self_signed(key),
@@ -927,10 +994,33 @@ fn a_stale_store_root_gives_way_to_the_cross_signed_copy_above_it() {
         root_by_bridge.der(),
         bridge.der(),
     ];
-    assert_eq!(
-        path.iter().map(|cert| cert.cert_sha256).collect::<Vec<_>>(),
-        expected.map(|der| X509::parse(der).unwrap().cert_sha256),
-    );
+    assert_eq!(fingerprints(&path), sha256_of(expected));
+}
+
+#[test]
+fn stale_store_roots_do_not_use_up_the_checks() {
+    let root_key = KeyPair::generate().unwrap();
+    let root = ca_named("OnetDNS Test Root", &root_key, None);
+    let stale = |name: &str| {
+        let mut params = ca_params(name);
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        params.self_signed(&KeyPair::generate().unwrap()).unwrap()
+    };
+    let (upper_key, lower_key) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+    let upper = ca_named("OnetDNS Test Upper", &upper_key, Some((&root, &root_key)));
+    let lower = ca_named("OnetDNS Test Lower", &lower_key, Some((&upper, &upper_key)));
+    let leaf = leaf_signed_by("host.example", &lower, &lower_key, |_| {});
+    let store = TrustStore::from_ders([
+        root.der().as_ref(),
+        stale("OnetDNS Test Upper").der().as_ref(),
+        stale("OnetDNS Test Lower").der().as_ref(),
+    ]);
+
+    let chain = [leaf.as_slice(), lower.der(), upper.der()];
+    let path = verify_chain(chain, &store, "host.example", now()).unwrap();
+    let expected = [leaf.as_slice(), lower.der(), upper.der(), root.der()];
+    assert_eq!(fingerprints(&path), sha256_of(expected));
 }
 
 #[test]
@@ -972,7 +1062,7 @@ fn the_descent_stops_at_the_first_certificate_its_issuer_did_not_sign() {
 }
 
 #[test]
-fn a_key_seen_twice_on_the_path_is_rejected() {
+fn authorities_that_signed_each_other_do_not_trap_the_walk() {
     let (top, top_key) = root_ca_with(|_| {});
     let store = TrustStore::from_ders([top.der().as_ref()]);
     let a_key = KeyPair::generate().unwrap();
@@ -983,17 +1073,14 @@ fn a_key_seen_twice_on_the_path_is_rejected() {
     let leaf = leaf_signed_by("host.example", &a_by_b, &a_key, |_| {});
     let (a, b, b_top): (&[u8], &[u8], &[u8]) = (a_by_b.der(), b_by_a.der(), b_by_top.der());
 
-    let direct = [leaf.as_slice(), a, b_top];
-    assert_eq!(
-        verify_chain(direct, &store, "host.example", now()).map(drop),
-        Ok(())
-    );
-    let looped = [leaf.as_slice(), a, b, a, b_top];
+    let looped = [leaf.as_slice(), a, b];
     assert_eq!(
         verify_chain(looped, &store, "host.example", now()).map(drop),
-        Err(TlsError::BadCert),
-        "교차 서명한 두 CA 의 고리를 받아들였습니다"
+        Err(TlsError::UnknownCa)
     );
+    let left = [leaf.as_slice(), a, b, a, b_top];
+    let path = verify_chain(left, &store, "host.example", now()).unwrap();
+    assert_eq!(fingerprints(&path), sha256_of([&leaf, a, b_top, top.der()]));
 }
 
 #[test]
@@ -1029,29 +1116,120 @@ fn each_signature_on_the_path_is_checked_once() {
 }
 
 #[test]
-fn the_walk_reads_only_while_each_certificate_names_the_next() {
+fn certificates_come_in_any_order_and_some_lead_nowhere() {
     let (root, root_key) = root_ca_with(|_| {});
     let store = TrustStore::from_ders([root.der().as_ref()]);
-    let leaf = leaf_signed_by("host.example", &root, &root_key, |_| {});
-    let above = [leaf.as_slice(), b"not a certificate".as_slice()];
-    assert_eq!(
-        verify_chain(above, &store, "host.example", now()).map(drop),
-        Ok(()),
-        "경로 위의 항목을 읽었습니다"
-    );
-
-    let int_key = KeyPair::generate().unwrap();
-    let int = ca_named(
-        "OnetDNS Test Intermediate",
-        &int_key,
-        Some((&root, &root_key)),
-    );
-    let leaf = leaf_signed_by("host.example", &int, &int_key, |_| {});
+    let (a_key, b_key) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+    let a = ca_named("OnetDNS Test A", &a_key, Some((&root, &root_key)));
+    let b = ca_named("OnetDNS Test B", &b_key, Some((&a, &a_key)));
+    let leaf = leaf_signed_by("host.example", &b, &b_key, |_| {});
     let other = ca_named("OnetDNS Test Other", &KeyPair::generate().unwrap(), None);
-    let broken = [leaf.as_slice(), other.der(), int.der()];
-    assert_eq!(
-        verify_chain(broken, &store, "host.example", now()).map(drop),
-        Err(TlsError::UnknownCa),
-        "이름이 끊긴 뒤의 인증서로 이어 갔습니다"
+    let (a, b, other): (&[u8], &[u8], &[u8]) = (a.der(), b.der(), other.der());
+    let broken = b"not a certificate".as_slice();
+
+    let expected = sha256_of([&leaf, b, a, root.der()]);
+    for above in [
+        vec![b, a],
+        vec![a, b],
+        vec![a, other, broken, b],
+        vec![root.der(), a, leaf.as_slice(), b],
+    ] {
+        let chain = [vec![leaf.as_slice()], above].concat();
+        let path = verify_chain(chain, &store, "host.example", now()).unwrap();
+        assert_eq!(fingerprints(&path), expected);
+    }
+    for above in [vec![], vec![a], vec![b, other], vec![broken]] {
+        let chain = [vec![leaf.as_slice()], above].concat();
+        assert_eq!(
+            verify_chain(chain, &store, "host.example", now()).map(drop),
+            Err(TlsError::UnknownCa)
+        );
+    }
+}
+
+#[test]
+fn a_certificate_an_authority_issued_itself_takes_none_of_the_path_length() {
+    let (root, root_key) = root_ca_with(|params| {
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+    });
+    let store = TrustStore::from_ders([root.der().as_ref()]);
+    let (old_key, new_key) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+    let old = ca_named("OnetDNS Test Old", &old_key, Some((&root, &root_key)));
+    for (name, allowed) in [("OnetDNS Test Old", true), ("OnetDNS Test New", false)] {
+        let mut params = ca_params(name);
+        params.use_authority_key_identifier_extension = true;
+        let new = params.signed_by(&new_key, &old, &old_key).unwrap();
+        let leaf = leaf_signed_by("host.example", &new, &new_key, |params| {
+            params.use_authority_key_identifier_extension = true;
+        });
+        for above in [[new.der(), old.der()], [old.der(), new.der()]] {
+            let chain = [leaf.as_slice(), above[0], above[1]];
+            let path = verify_chain(chain, &store, "host.example", now());
+            let expected = [leaf.as_slice(), new.der(), old.der(), root.der()];
+            let found = path.is_ok_and(|path| fingerprints(&path) == sha256_of(expected));
+            assert_eq!(found, allowed, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_key_identifier_no_certificate_has_leaves_every_namesake_to_try() {
+    let (root, root_key) = root_ca_with(|_| {});
+    let store = TrustStore::from_ders([root.der().as_ref()]);
+    let key = KeyPair::generate().unwrap();
+    let issued = |id: &[u8]| {
+        let mut params = ca_params("OnetDNS Test Intermediate");
+        params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(id.to_vec());
+        params.signed_by(&key, &root, &root_key).unwrap()
+    };
+    let (sent, meant) = (issued(b"first"), issued(b"second"));
+    let rekeyed = ca_named(
+        "OnetDNS Test Intermediate",
+        &KeyPair::generate().unwrap(),
+        None,
     );
+    let leaf = leaf_signed_by("host.example", &meant, &key, |params| {
+        params.use_authority_key_identifier_extension = true;
+    });
+    let chain = [leaf.as_slice(), rekeyed.der(), sent.der()];
+    let path = verify_chain(chain, &store, "host.example", now()).unwrap();
+    let expected = [leaf.as_slice(), sent.der(), root.der()];
+    assert_eq!(fingerprints(&path), sha256_of(expected));
+}
+
+#[test]
+fn an_issuer_that_does_not_fit_gives_way_to_its_namesake() {
+    let (root, root_key) = root_ca_with(|_| {});
+    let store = TrustStore::from_ders([root.der().as_ref()]);
+    let named = |key: &KeyPair, change: &dyn Fn(&mut CertificateParams)| {
+        let mut params = ca_params("OnetDNS Test Intermediate");
+        change(&mut params);
+        params.signed_by(key, &root, &root_key).unwrap()
+    };
+    let key = KeyPair::generate().unwrap();
+    let fits = named(&key, &|_| {});
+    let rekeyed = named(&KeyPair::generate().unwrap(), &|_| {});
+    let expired = named(&key, &|params| {
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    });
+    let without_key_id = named(&key, &|params| params.is_ca = IsCa::NoCa);
+    let leaf = leaf_signed_by("host.example", &fits, &key, |_| {});
+    for (other, error) in [
+        (&rekeyed, TlsError::BadCert),
+        (&without_key_id, TlsError::BadCert),
+        (&expired, TlsError::CertificateExpired),
+    ] {
+        let alone = [leaf.as_slice(), other.der()];
+        assert_eq!(
+            verify_chain(alone, &store, "host.example", now()).map(drop),
+            Err(error)
+        );
+        let beside = [leaf.as_slice(), other.der(), fits.der()];
+        let path = verify_chain(beside, &store, "host.example", now()).unwrap();
+        assert_eq!(
+            fingerprints(&path),
+            sha256_of([&leaf, fits.der(), root.der()])
+        );
+    }
 }

@@ -299,24 +299,20 @@ fn ml_dsa_44_signed_zone_validates_and_persists() {
 fn ml_dsa_44_pkcs8_pem(choice: &[u8], oid: &str, parameters: bool) -> String {
     use p256::pkcs8::der::asn1::{AnyRef, OctetStringRef};
     use p256::pkcs8::{
-        AlgorithmIdentifierRef, LineEnding, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument,
+        AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument,
     };
     let algorithm = AlgorithmIdentifierRef {
         oid: ObjectIdentifier::new(oid).unwrap(),
         parameters: parameters.then_some(AnyRef::NULL),
     };
     let info = PrivateKeyInfoRef::new(algorithm, OctetStringRef::new(choice).unwrap());
-    SecretDocument::encode_msg(&info)
-        .unwrap()
-        .to_pem("PRIVATE KEY", LineEnding::LF)
-        .unwrap()
-        .to_string()
+    let der = SecretDocument::encode_msg(&info).unwrap();
+    onetdns_core::pem::encode("PRIVATE KEY", der.as_bytes())
 }
 
 #[test]
 /// The seed form of RFC 9881, which OpenSSL reads.
 fn ml_dsa_44_keys_are_saved_as_their_seed() {
-    use p256::pkcs8::SecretDocument;
     const ML_DSA_44: &str = "2.16.840.1.101.3.4.3.17";
     let seed = [43u8; 32];
     let signer = ZoneSigner::generate_with(n("example.com"), seed, SignAlgorithm::MlDsa44);
@@ -326,11 +322,8 @@ fn ml_dsa_44_keys_are_saved_as_their_seed() {
     let expanded = [&[0x04, 0x82, 0x0a, 0x00][..], &[0u8; 2560]].concat();
     let saved = signer.to_pkcs8_pem().unwrap();
     assert_eq!(
-        SecretDocument::from_pem(&saved).unwrap().1.as_bytes(),
-        SecretDocument::from_pem(&ml_dsa_44_pkcs8_pem(&alone, ML_DSA_44, false))
-            .unwrap()
-            .1
-            .as_bytes(),
+        *saved,
+        ml_dsa_44_pkcs8_pem(&alone, ML_DSA_44, false),
         "키는 시드만 담은 형식으로 저장해야 합니다"
     );
     assert_eq!(

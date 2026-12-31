@@ -59,28 +59,15 @@ pub(super) fn h3_pair_with_server_tp(
     session: Option<onetdns_tls::TlsSession>,
     server_tp: TransportParams,
 ) -> (H3Client, H3Connection) {
-    use p256::pkcs8::DecodePrivateKey;
-    use std::sync::Arc;
     let ck = rcgen::generate_simple_self_signed(vec!["dns.example".to_string()]).unwrap();
-    let cert_der = ck.cert.der().as_ref().to_vec();
-    let key_der = ck.key_pair.serialize_der();
-    let signing = p256::ecdsa::SigningKey::from(p256::SecretKey::from_pkcs8_der(&key_der).unwrap());
+    let key = ck.key_pair.serialize_der();
+    let identity = onetdns_tls::Identity::from_pkcs8(vec![ck.cert.der().to_vec()], &key);
     let scfg = onetdns_tls::ServerConfig {
-        cert_chain: vec![cert_der],
-        sign_scheme: 0x0403,
-        sign: Arc::new(move |content| {
-            use p256::ecdsa::{signature::Signer, Signature};
-            let sig: Signature = signing.sign(content);
-            sig.to_der().as_bytes().to_vec()
-        }),
-        alpn: vec![b"h3".to_vec()],
-        client_ca: None,
         resumption,
-        key_exchange: Default::default(),
+        ..onetdns_tls::ServerConfig::new(identity.unwrap()).with_alpn(vec![b"h3".to_vec()])
     };
     let ccfg = onetdns_tls::ClientConfig {
         server_name: "dns.example".to_string(),
-        verify_name: true,
         roots: None,
         insecure_verifier: Some(
             onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
@@ -91,7 +78,11 @@ pub(super) fn h3_pair_with_server_tp(
         session,
         ..Default::default()
     };
-    let server = H3Connection::new(Connection::new_server(Arc::new(scfg), b"SRV0", server_tp));
+    let server = H3Connection::new(Connection::new_server(
+        std::sync::Arc::new(scfg),
+        b"SRV0",
+        server_tp,
+    ));
     let client =
         H3Client::new(Connection::new_client(ccfg, b"DCID0000", b"CLI0", h3_params()).unwrap());
     (client, server)

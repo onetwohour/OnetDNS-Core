@@ -6,6 +6,7 @@ use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
 use onetdns_core::IpNet;
+use onetdns_tls::SelfSigned;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 
@@ -390,16 +391,30 @@ fn an_address_this_machine_lacks_points_to_the_wildcard() {
     );
 }
 
+fn slots_of(cfg: &Config, self_signed_file: Option<&std::path::Path>) -> TlsSlots {
+    TlsSlots::new(PreparedTls::load(cfg, self_signed_file, TicketKeys::default()).unwrap())
+}
+
+#[test]
+fn every_transport_keeps_its_own_ticket_key() {
+    let cfg = Config {
+        tls_self_signed_host: Some("localhost".to_string()),
+        ..Config::default()
+    };
+    let keys = || TicketKeys::from_each([1, 2, 3, 4].map(|byte| Some([byte; 32].into())));
+    let slots = TlsSlots::new(PreparedTls::load(&cfg, None, keys()).unwrap());
+    assert_eq!(slots.ticket_keys().each(), keys().each());
+}
+
 #[test]
 fn replacing_the_certificate_file_swaps_the_live_certificate() {
     let dir = ScratchDir::new();
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
     let write = |host: &str| {
-        let (cert, key) =
-            onetdns_transport::generate_self_signed_pem(host).expect("자체 서명 인증서");
-        std::fs::write(&cert_path, cert).expect("인증서 저장");
-        std::fs::write(&key_path, key).expect("개인키 저장");
+        let made = SelfSigned::server(host);
+        std::fs::write(&cert_path, made.certificate_pem()).expect("인증서 저장");
+        std::fs::write(&key_path, made.key_pem().as_bytes()).expect("개인키 저장");
     };
     write("first.test");
 
@@ -408,8 +423,8 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
         tls_key: Some(key_path.clone()),
         ..Config::default()
     };
-    let slots = TlsSlots::from_config(&cfg, None, TicketKeys::default()).expect("슬롯 생성");
-    let before = slots.dot.load().cert_chain.clone();
+    let slots = slots_of(&cfg, None);
+    let before = slots.dot.load().identity.clone();
 
     assert!(
         slots
@@ -427,26 +442,35 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
         vec!["tls_cert"],
         "갱신된 인증서를 읽지 못했습니다"
     );
-    let after = slots.dot.load().cert_chain.clone();
-    assert_ne!(before, after, "수신 주소가 이전 인증서를 계속 내밉니다");
-    for other in [&slots.doh, &slots.doq, &slots.doh3] {
-        assert_eq!(
-            other.load().cert_chain,
-            after,
+    let after = slots.identity();
+    assert_ne!(
+        before.chain(),
+        after.chain(),
+        "수신 주소가 이전 인증서를 계속 내밉니다"
+    );
+    for served in [
+        &slots.dot,
+        &slots.doh,
+        &slots.doq,
+        &slots.doh3,
+        &slots.control,
+    ] {
+        assert!(
+            Arc::ptr_eq(&served.load().identity, &after),
             "전송 하나만 새 인증서로 갈렸습니다"
         );
     }
 
     let ca_path = dir.join("ca.pem");
-    let (first_ca, _) =
-        onetdns_transport::generate_self_signed_pem("ca-one.test").expect("CA 하나");
-    std::fs::write(&ca_path, first_ca).expect("CA 저장");
+    let write_ca = |name| {
+        std::fs::write(&ca_path, SelfSigned::server(name).certificate_pem()).expect("CA 저장")
+    };
+    write_ca("ca-one.test");
     let mtls = Config {
         tls_client_ca: Some(ca_path.clone()),
         ..cfg.clone()
     };
-    let mtls_slots =
-        TlsSlots::from_config(&mtls, None, TicketKeys::default()).expect("mTLS 슬롯 생성");
+    let mtls_slots = slots_of(&mtls, None);
     assert!(
         mtls_slots
             .refresh_certificate_files(&mtls)
@@ -454,8 +478,7 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
             .is_empty(),
         "CA 번들이 그대로인데 교체했습니다"
     );
-    let (second_ca, _) = onetdns_transport::generate_self_signed_pem("ca-two.test").expect("CA 둘");
-    std::fs::write(&ca_path, second_ca).expect("CA 교체");
+    write_ca("ca-two.test");
     assert_eq!(
         mtls_slots
             .refresh_certificate_files(&mtls)
@@ -770,12 +793,7 @@ fn quic_reset_key_follows_the_private_key() {
         tls_self_signed_host: Some("dns.test".into()),
         ..Config::default()
     };
-    let token = |file: Option<&std::path::Path>| {
-        TlsSlots::from_config(&cfg, file, TicketKeys::default())
-            .unwrap()
-            .quic_reset
-            .token(b"SERVERID")
-    };
+    let token = |file: Option<&std::path::Path>| slots_of(&cfg, file).quic_reset.token(b"SERVERID");
 
     let first = token(Some(&kept));
     assert_eq!(token(Some(&kept)), first, "a restart with the same key");

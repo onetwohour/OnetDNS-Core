@@ -1,4 +1,5 @@
 use super::*;
+use crate::der::tlv;
 
 #[test]
 fn pss_scheme_requires_matching_hash_mgf_and_salt() {
@@ -36,16 +37,6 @@ fn public_key_algorithm_restricts_signature_schemes() {
 
 #[test]
 fn rsa_public_key_der_is_canonical_and_meets_security_floor() {
-    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag];
-        if body.len() < 128 {
-            out.push(body.len() as u8);
-        } else {
-            out.extend_from_slice(&[0x82, (body.len() >> 8) as u8, body.len() as u8]);
-        }
-        out.extend_from_slice(body);
-        out
-    }
     fn key(modulus: &[u8], exponent: &[u8]) -> Vec<u8> {
         let mut body = tlv(der::INTEGER, modulus);
         body.extend_from_slice(&tlv(der::INTEGER, exponent));

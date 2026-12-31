@@ -132,13 +132,12 @@ fn a_relaying_dnscrypt_listener_gets_a_relay_stamp() {
         };
         let served = Served {
             listeners: vec![("dnscrypt", String::new(), "0.0.0.0:5443".to_string())],
-            chain: Vec::new(),
+            identity: None,
             chain_changes_on_restart: false,
             dnscrypt: Some(DnscryptIdentity {
                 provider_name: "2.dnscrypt-cert.onetdns".to_string(),
                 public_key: [7; 32],
             }),
-            signer: None,
         };
         Endpoints::new(
             &cfg,
@@ -167,16 +166,14 @@ fn a_relaying_dnscrypt_listener_gets_a_relay_stamp() {
 }
 
 fn serving(host: &str, kinds: &[(&'static str, &str)]) -> (Served, Vec<u8>) {
-    let (chain, key) = onetdns_transport::self_signed_material(host).unwrap();
-    let (scheme, sign) = onetdns_tls::signer_from_pkcs8_der(&key).unwrap();
-    let leaf = chain[0].clone();
+    let made = onetdns_tls::SelfSigned::server(host);
+    let leaf = made.certificate().to_vec();
     let served = Served {
         listeners: kinds
             .iter()
             .map(|(kind, bound)| (*kind, bound.to_string(), bound.to_string()))
             .collect(),
-        chain,
-        signer: Some(Signer { scheme, sign }),
+        identity: Some(Arc::new(made.into_identity())),
         chain_changes_on_restart: false,
         dnscrypt: None,
     };
@@ -225,8 +222,7 @@ fn a_listener_on_one_address_needs_no_address_from_the_request() {
     let stamps = |requested: Option<&str>| {
         let served = Served {
             listeners: listeners.clone(),
-            chain: Vec::new(),
-            signer: None,
+            identity: None,
             chain_changes_on_restart: false,
             dnscrypt: Some(DnscryptIdentity {
                 provider_name: "2.dnscrypt-cert.onetdns".to_string(),
@@ -390,7 +386,7 @@ fn a_path_token_goes_only_where_doh_carries_it() {
 fn only_a_certificate_trusted_here_signs_the_profile() {
     let (e, _) = profile_endpoints(&[("doh", "0.0.0.0:443")]);
     assert_eq!(
-        e.sign_profile(b"<plist/>").unwrap(),
+        e.sign_profile(b"<plist/>"),
         None,
         "이 컴퓨터가 믿지 않는 인증서로 서명했습니다"
     );
@@ -402,7 +398,6 @@ fn only_a_certificate_trusted_here_signs_the_profile() {
     assert!(!profile.contains("com.apple.security.root"));
     let signed = e
         .sign_profile(profile.as_bytes())
-        .unwrap()
         .expect("믿는 인증서로 서명하지 않았습니다");
     let carries = |part: &[u8]| signed.windows(part.len()).any(|window| window == part);
     assert!(

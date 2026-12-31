@@ -13,8 +13,9 @@ use crate::deadline::{deadline_after, kept_try_until};
 use crate::framing::{carry, first, framed};
 use crate::idle::{self, Idle, SharedIdle};
 use crate::opportunistic::{self, tickets, EncryptedRoute, Encryption};
-use crate::quic::QuicConn;
+use crate::quic::{self, QuicConn};
 use crate::stream::Stream;
+use crate::trust::Clearance;
 use crate::{validate_response, with_query_wire, ForwardError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,7 +101,8 @@ impl Conn {
         match path.encryption {
             Some(Encryption::Doq) => {
                 let config = config(Encryption::Doq);
-                let conn = QuicConn::open_unauthenticated(bind, server, config, now)?;
+                let tls = (config, Clearance::Given);
+                let conn = QuicConn::open(bind, server, quic::Protocol::Doq, tls, now)?;
                 Ok(Conn::Doq {
                     conn: Box::new(conn),
                     resumable: false,

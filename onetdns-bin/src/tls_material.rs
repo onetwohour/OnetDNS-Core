@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use onetdns_config::{Config, KeyExchange};
 use onetdns_core::fs::{read_regular, read_regular_text};
+use onetdns_core::pem;
 use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
+use onetdns_tls::{Identity, SelfSigned, ServerConfig, TrustStore, X509};
 use zeroize::Zeroizing;
 
 use crate::atomic_file::{atomic_write_private, commit_cert_key, rollback_cert_key};
@@ -18,23 +20,72 @@ use crate::config::edit::{
 };
 use crate::error::{BoxResult, Context};
 use crate::generation::ConfigTextSlot;
-use crate::transport::client_setup::Signer;
 use crate::transport::TlsSlots;
 
 /// One for all transports: a client that pinned one could not connect over another.
-pub(crate) fn native_tls_material(
+#[derive(Clone)]
+pub(crate) struct TlsMaterial {
+    pub(crate) identity: Arc<Identity>,
+    pub(crate) client_ca: Option<Arc<TrustStore>>,
+}
+
+impl TlsMaterial {
+    pub(crate) fn load(cfg: &Config, self_signed_file: Option<&Path>) -> Result<Self, String> {
+        Ok(Self {
+            identity: Arc::new(served_identity(cfg, self_signed_file)?),
+            client_ca: client_ca(cfg)?,
+        })
+    }
+
+    /// Reads the key only when the certificate changed.
+    pub(crate) fn refreshed(
+        &self,
+        cfg: &Config,
+        cert: &Path,
+        key: &Path,
+    ) -> Result<(Self, Vec<&'static str>), String> {
+        let (mut fresh, mut changed) = (self.clone(), Vec::new());
+        if read_chain(cert)? != self.identity.chain() {
+            fresh.identity = Arc::new(load_identity(cert, key)?);
+            changed.push("tls_cert");
+        }
+        let client_ca = client_ca(cfg)?;
+        let contents = |store: &Option<Arc<TrustStore>>| store.as_ref().map(|ca| ca.cache_key());
+        if contents(&client_ca) != contents(&self.client_ca) {
+            fresh.client_ca = client_ca;
+            changed.push("tls_client_ca");
+        }
+        Ok((fresh, changed))
+    }
+}
+
+pub(crate) fn served_identity(
     cfg: &Config,
     self_signed_file: Option<&Path>,
-) -> Result<(Vec<Vec<u8>>, Vec<u8>), String> {
+) -> Result<Identity, String> {
     match TlsSource::of(cfg) {
         Some(TlsSource::SelfSigned(host)) => {
             onetdns_core::warn!(event = "tls.self_signed_in_use", host = %host, "Serving TLS with a self-signed certificate; clients connect only if they trust it or skip certificate verification");
-            self_signed_material(host, self_signed_file)
+            Ok(self_signed_identity(host, self_signed_file))
         }
-        Some(TlsSource::Files(cert, key)) => onetdns_transport::load_pem(cert, key)
-            .map_err(|error| format!("Could not read the TLS certificate or private key: {error}")),
+        Some(TlsSource::Files(cert, key)) => load_identity(cert, key),
         None => Err("There is no TLS certificate for the encrypted DNS listening addresses; set tls_cert and tls_key, or tls_self_signed_host".to_string()),
     }
+}
+
+pub(crate) fn load_identity(cert: &Path, key: &Path) -> Result<Identity, String> {
+    let (chain, secret) = (read_pem(cert)?, Zeroizing::new(read_pem(key)?));
+    Identity::from_pem(&chain, &secret)
+        .map_err(|error| format!("{error}: {} / {}", cert.display(), key.display()))
+}
+
+fn read_chain(cert: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let chain: Option<_> = pem::certificates(&read_pem(cert)?).collect();
+    chain.ok_or_else(|| format!("The certificate file is corrupted: {}", cert.display()))
+}
+
+fn read_pem(path: &Path) -> Result<Vec<u8>, String> {
+    read_regular(path).map_err(|error| format!("Could not read {}: {error}", path.display()))
 }
 
 pub(crate) enum TlsSource<'a> {
@@ -69,26 +120,23 @@ pub(crate) fn self_signed_file(config_path: Option<&Path>) -> Option<PathBuf> {
 /// A kept certificate with less left is replaced.
 const SELF_SIGNED_RENEW_SECS: i64 = 30 * 86400;
 
-fn self_signed_material(
-    host: &str,
-    file: Option<&Path>,
-) -> Result<(Vec<Vec<u8>>, Vec<u8>), String> {
+fn self_signed_identity(host: &str, file: Option<&Path>) -> Identity {
     // Listener setup and a hot apply can both get here.
     static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = CREATE.lock_recover();
-    if let Some(material) = file.and_then(|file| kept_self_signed(file, host)) {
-        return Ok(material);
+    if let Some(identity) = file.and_then(|file| kept_self_signed(file, host)) {
+        return identity;
     }
-    let (cert, key) = onetdns_transport::generate_self_signed_pem(host)
-        .map_err(|error| format!("Could not create a self-signed TLS certificate: {error}"))?;
-    let key = Zeroizing::new(key);
-    let material = onetdns_transport::parse_pem(&cert, &key)
-        .map_err(|error| format!("Could not create a self-signed TLS certificate: {error}"))?;
-    let Some(file) = file else {
-        return Ok(material);
-    };
-    let text = Zeroizing::new(format!("{cert}{}", key.as_str()));
-    match atomic_write_private(file, text.as_bytes()) {
+    let made = SelfSigned::server(host);
+    if let Some(file) = file {
+        keep_self_signed(file, host, &made);
+    }
+    made.into_identity()
+}
+
+fn keep_self_signed(file: &Path, host: &str, made: &SelfSigned) {
+    let text = [made.certificate_pem().as_str(), &made.key_pem()].concat();
+    match atomic_write_private(file, Zeroizing::new(text).as_bytes()) {
         Ok(()) => {
             onetdns_core::info!(event = "tls.self_signed_created", host = %host, path = %file.display(), "Created a self-signed certificate and saved it for later starts")
         }
@@ -96,71 +144,59 @@ fn self_signed_material(
             onetdns_core::warn!(event = "tls.self_signed_save_failed", path = %file.display(), %error, "Could not save the self-signed certificate; a new one will be made at the next start, and clients that pinned this one will stop connecting")
         }
     }
-    Ok(material)
 }
 
-fn kept_self_signed(file: &Path, host: &str) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+fn kept_self_signed(file: &Path, host: &str) -> Option<Identity> {
     if !file.exists() {
         return None;
     }
-    let (certs, key) = match onetdns_transport::load_pem(file, file) {
-        Ok(material) => material,
+    let identity = match load_identity(file, file) {
+        Ok(identity) => identity,
         Err(error) => {
             onetdns_core::warn!(event = "tls.self_signed_unreadable", path = %file.display(), %error, "Could not use the saved self-signed certificate; making a new one");
             return None;
         }
     };
-    let leaf = onetdns_tls::X509::parse(certs.first()?).ok()?;
+    let leaf = X509::parse(&identity.chain()[0]).ok()?;
     let usable = leaf.matches_hostname(host)
-        && leaf.not_after - onetdns_core::unix_now() as i64 > SELF_SIGNED_RENEW_SECS
-        && onetdns_transport::verify_key_matches_cert(&certs[0], &key).is_ok();
-    usable.then_some((certs, key))
+        && leaf.not_after - onetdns_core::unix_now() as i64 > SELF_SIGNED_RENEW_SECS;
+    usable.then_some(identity)
 }
 
 pub(crate) fn self_signed_is_kept(file: Option<&Path>, leaf: &[u8]) -> bool {
-    let Some(text) = file.and_then(|file| read_regular_text(file).ok()) else {
-        return false;
-    };
-    let text = Zeroizing::new(text);
-    revoke::pem_chain_to_ders(&text)
-        .first()
-        .is_some_and(|kept| kept.as_slice() == leaf)
+    let kept = file.and_then(|file| read_chain(file).ok());
+    kept.is_some_and(|chain| chain.first().is_some_and(|kept| kept == leaf))
 }
 
 pub(crate) fn native_tls_config(
     cfg: &Config,
-    alpn: Vec<Vec<u8>>,
-    material: &(Vec<Vec<u8>>, Vec<u8>),
+    alpn: &[&[u8]],
+    material: &TlsMaterial,
     ticket_key: Option<Zeroizing<[u8; 32]>>,
-) -> Result<Arc<onetdns_tls::ServerConfig>, String> {
-    let mut sc = server_config(material)?
-        .with_alpn(alpn)
+) -> Arc<ServerConfig> {
+    let config = ServerConfig::new(material.identity.clone())
+        .with_alpn(alpn.iter().map(|protocol| protocol.to_vec()).collect())
         .with_key_exchange(key_exchange_policy(cfg.tls_key_exchange));
-    if let Some(ca_path) = &cfg.tls_client_ca {
-        sc = sc.with_client_ca(load_client_ca(ca_path)?);
-    }
-
-    if cfg.tls_client_ca.is_none() {
-        let mut resumption = onetdns_tls::ServerResumption::secure_default();
-        if let Some(key) = ticket_key {
-            resumption.ticketer = Arc::new(onetdns_tls::Ticketer::from_key(*key));
+    Arc::new(match &material.client_ca {
+        Some(store) => config.with_client_ca(store.clone()),
+        None => {
+            let mut resumption = onetdns_tls::ServerResumption::secure_default();
+            if let Some(key) = ticket_key {
+                resumption.ticketer = Arc::new(onetdns_tls::Ticketer::from_key(*key));
+            }
+            config.with_resumption(resumption)
         }
-        sc = sc.with_resumption(resumption);
-    }
-    Ok(Arc::new(sc))
+    })
 }
 
 /// Without `tls_client_ca`: browsers present no client certificate.
-pub(crate) fn control_tls_config(
-    cfg: &Config,
-    material: &(Vec<Vec<u8>>, Vec<u8>),
-) -> Result<Arc<onetdns_tls::ServerConfig>, String> {
-    Ok(Arc::new(
-        server_config(material)?
+pub(crate) fn control_tls_config(cfg: &Config, material: &TlsMaterial) -> Arc<ServerConfig> {
+    Arc::new(
+        ServerConfig::new(material.identity.clone())
             .with_alpn(vec![b"http/1.1".to_vec()])
             .with_resumption(onetdns_tls::ServerResumption::secure_default())
             .with_key_exchange(key_exchange_policy(cfg.control_tls_key_exchange)),
-    ))
+    )
 }
 
 pub(crate) fn install_upstream_tls_policy(cfg: &Config, resolver: onetdns_http::HostResolver) {
@@ -175,35 +211,25 @@ fn key_exchange_policy(setting: KeyExchange) -> onetdns_tls::KeyExchangePolicy {
     }
 }
 
-fn server_config(
-    (certs, key): &(Vec<Vec<u8>>, Vec<u8>),
-) -> Result<onetdns_tls::ServerConfig, String> {
-    if certs.is_empty() {
-        return Err("The TLS certificate chain is empty".to_string());
-    }
-    onetdns_tls::ServerConfig::from_chain_pkcs8(certs.clone(), key).ok_or_else(|| {
-        "The TLS certificate and private key do not match, or the format is not supported"
-            .to_string()
-    })
-}
-
-pub(crate) fn load_client_ca(path: &std::path::Path) -> Result<onetdns_tls::TrustStore, String> {
+pub(crate) fn client_ca(cfg: &Config) -> Result<Option<Arc<TrustStore>>, String> {
+    let Some(path) = &cfg.tls_client_ca else {
+        return Ok(None);
+    };
     let pem = read_regular(path).map_err(|error| {
         format!(
             "Could not read the mTLS CA file ({}): {error}",
             path.display()
         )
     })?;
-    onetdns_tls::TrustStore::try_from_pem(&pem).map_err(|error| {
+    let store = TrustStore::try_from_pem(&pem).map_err(|error| {
         format!("The mTLS CA file contains a corrupted or unsupported certificate: {error}")
-    })
+    })?;
+    Ok(Some(Arc::new(store)))
 }
 
-pub(crate) fn cachedb_redis_roots(
-    ca: Option<&std::path::Path>,
-) -> Result<Arc<onetdns_tls::TrustStore>, String> {
+pub(crate) fn cachedb_redis_roots(ca: Option<&std::path::Path>) -> Result<Arc<TrustStore>, String> {
     let Some(path) = ca else {
-        return Ok(onetdns_tls::TrustStore::system().clone());
+        return Ok(TrustStore::system().clone());
     };
     let pem = read_regular(path).map_err(|error| {
         format!(
@@ -211,7 +237,7 @@ pub(crate) fn cachedb_redis_roots(
             path.display()
         )
     })?;
-    let roots = onetdns_tls::TrustStore::try_from_pem(&pem).map_err(|error| {
+    let roots = TrustStore::try_from_pem(&pem).map_err(|error| {
         format!(
             "The shared cache TLS CA file contains a corrupted or unsupported certificate: {error}"
         )
@@ -220,7 +246,8 @@ pub(crate) fn cachedb_redis_roots(
 }
 
 pub(crate) fn gen_cert(host: String, cert_out: PathBuf, key_out: PathBuf) -> BoxResult<()> {
-    let (cert_pem, key_pem) = onetdns_transport::generate_self_signed_pem(&host)?;
+    let made = SelfSigned::server(&host);
+    let (cert_pem, key_pem) = (made.certificate_pem(), made.key_pem());
     commit_cert_key(&cert_out, cert_pem.as_bytes(), &key_out, key_pem.as_bytes()).with_context(
         || {
             format!(
@@ -239,47 +266,17 @@ pub(crate) fn gen_cert(host: String, cert_out: PathBuf, key_out: PathBuf) -> Box
 }
 
 pub(crate) struct TlsMaterialInfo {
-    pub(crate) parsed: Vec<onetdns_tls::X509>,
+    pub(crate) parsed: Vec<X509>,
     pub(crate) all_times_valid: bool,
     pub(crate) chain_links_valid: bool,
     pub(crate) chain_constraints_valid: bool,
     pub(crate) self_signed: bool,
 }
 
-pub(crate) fn inspect_tls_material(
-    certs: &[Vec<u8>],
-    key: &[u8],
-) -> Result<TlsMaterialInfo, String> {
-    let cert0 = certs
-        .first()
-        .ok_or("The certificate chain is empty".to_string())?;
-    if onetdns_tls::ServerConfig::from_chain_pkcs8(certs.to_vec(), key).is_none() {
-        return Err(
-            "Could not parse the certificate and private key; ECDSA P-256 or ML-DSA in PKCS#8 is required"
-                .to_string(),
-        );
-    }
-    onetdns_transport::verify_key_matches_cert(cert0, key).map_err(|e| e.to_string())?;
-    inspect_chain(certs)
-}
-
-pub(crate) fn inspect_served(
-    certs: &[Vec<u8>],
-    signer: &Signer,
-) -> Result<(TlsMaterialInfo, bool), String> {
-    let material = inspect_chain(certs)?;
-    let probe = b"OnetDNS served key check";
-    let key_matches = material.parsed.first().is_some_and(|leaf| {
-        leaf.verify_signature(signer.scheme, probe, &(signer.sign)(probe))
-            .is_ok()
-    });
-    Ok((material, key_matches))
-}
-
-fn inspect_chain(certs: &[Vec<u8>]) -> Result<TlsMaterialInfo, String> {
-    let parsed: Vec<onetdns_tls::X509> = certs
+pub(crate) fn inspect_chain(certs: &[Vec<u8>]) -> Result<TlsMaterialInfo, String> {
+    let parsed: Vec<X509> = certs
         .iter()
-        .map(|der| onetdns_tls::X509::parse(der).map_err(|e| e.to_string()))
+        .map(|der| X509::parse(der).map_err(|e| e.to_string()))
         .collect::<Result<_, _>>()?;
     let leaf = parsed
         .first()
@@ -313,8 +310,8 @@ fn inspect_chain(certs: &[Vec<u8>]) -> Result<TlsMaterialInfo, String> {
 }
 
 /// Material that cannot be served would fail every new connection.
-fn require_servable_tls_material(certs: &[Vec<u8>], key: &[u8]) -> Result<(), String> {
-    let info = inspect_tls_material(certs, key)?;
+fn require_servable(identity: &Identity) -> Result<(), String> {
+    let info = inspect_chain(identity.chain())?;
     if !info.all_times_valid {
         return Err(
             "The certificate chain contains a certificate that is not yet valid or has expired"
@@ -368,10 +365,10 @@ pub(crate) fn tls_configure(
     let (cert_path, key_path, chain_len, material_backup) = if let (Some(cpem), Some(kpem)) =
         (inline_cert, inline_key)
     {
-        let (certs, key) = onetdns_transport::parse_pem(cpem, kpem)
+        let identity = Identity::from_pem(cpem.as_bytes(), kpem.as_bytes())
             .map_err(|e| format!("PEM certificate and private key validation failed: {e}"))?;
-        let chain_len = certs.len();
-        require_servable_tls_material(&certs, &key)?;
+        let chain_len = identity.chain().len();
+        require_servable(&identity)?;
         let beside = |name: &str| {
             path.as_deref()
                 .and_then(Path::parent)
@@ -398,10 +395,9 @@ pub(crate) fn tls_configure(
         let key_p = requested_key_path
             .map(PathBuf::from)
             .ok_or("Enter a key_path file path or a private_key value")?;
-        let (certs, key) = onetdns_transport::load_pem(&cert_p, &key_p)
-            .map_err(|e| format!("Could not load the PEM data: {e}"))?;
-        let chain_len = certs.len();
-        require_servable_tls_material(&certs, &key)?;
+        let identity = load_identity(&cert_p, &key_p)?;
+        let chain_len = identity.chain().len();
+        require_servable(&identity)?;
         (cert_p, key_p, chain_len, None)
     };
 
@@ -673,13 +669,8 @@ impl AcmeRenewal {
             return;
         };
         // The first certificate is requested by hand.
-        let Ok((certs, _)) = onetdns_transport::load_pem(&files.cert, &files.key) else {
-            return;
-        };
-        let Some(leaf) = certs
-            .first()
-            .and_then(|der| onetdns_tls::X509::parse(der).ok())
-        else {
+        let chain = read_chain(&files.cert).unwrap_or_default();
+        let Some(leaf) = chain.first().and_then(|der| X509::parse(der).ok()) else {
             return;
         };
         let now = onetdns_core::unix_now() as i64;

@@ -221,7 +221,6 @@ fn exchange(req: &Req, url: &Url, mut tcp: DeadlineTcp) -> Result<Resp, HttpErro
             let roots = req.roots.as_ref().unwrap_or_else(|| TrustStore::system());
             let cfg = ClientConfig {
                 server_name: url.host.clone(),
-                verify_name: true,
                 roots: Some(roots.clone()),
                 alpn: vec![b"http/1.1".to_vec()],
                 ..Default::default()

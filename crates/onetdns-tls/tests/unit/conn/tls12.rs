@@ -4,13 +4,12 @@ use std::sync::{Arc, Mutex};
 use ed25519_dalek::Signer;
 use onetdns_core::ml_dsa::MlDsa44;
 
-use crate::config::ClientCert;
 use crate::conn::testing::{
     answer, first_hello, first_server_hello, records, talk, valid_tls12_hellos, OwnedRecord, Party,
 };
 use crate::testing::{
-    handshake_messages, insecure_test_client, issued_certificate, ml_dsa_cert, record,
-    rsa_certificate, rsa_signer, self_signed_server,
+    handshake_messages, identity, insecure_test_client, issued_certificate, ml_dsa_cert, record,
+    rsa_certificate, rsa_signer, self_signed_server, signing_as,
 };
 use crate::trust::TrustStore;
 
@@ -131,8 +130,9 @@ fn answer_in_tls12(client: &Party, cfg: &ServerConfig, suite: u16) -> Vec<OwnedR
     let share = KeyExchange::from_seed(X25519, &[0x31; 32]).unwrap();
     let params = tls12::ecdh_params(X25519, &share.public_bytes());
     let signed = tls12::ske_signed_content(&first_hello(client).random, &reply.random, &params);
-    let exchange = tls12::server_key_exchange(&params, cfg.sign_scheme, &(cfg.sign)(&signed));
-    let chain = tls12::certificate(&cfg.cert_chain);
+    let exchange =
+        tls12::server_key_exchange(&params, cfg.identity.scheme, &cfg.identity.sign(&signed));
+    let chain = tls12::certificate(&cfg.identity.chain);
     [
         reply.to_handshake(),
         HandshakeMsg::new(HandshakeType::Certificate, chain),
@@ -197,11 +197,11 @@ fn a_tls12_client_signs_every_message_so_far() {
     };
     let mut client = Party::client(ClientConfig {
         alpn: vec![b"dot".to_vec()],
-        client_cert: Some(ClientCert {
-            chain: cfg.cert_chain.clone(),
-            sign_scheme: ECDSA_SECP256R1_SHA256,
-            sign: Arc::new(sign),
-        }),
+        identity: Some(signing_as(
+            cfg.identity.chain[0].clone(),
+            ECDSA_SECP256R1_SHA256,
+            sign,
+        )),
         ..insecure_test_client("dns.example")
     });
     let suite = tls12::suites::ECDHE_ECDSA_AES128_GCM_SHA256;
@@ -273,21 +273,13 @@ fn tls12_server_key_exchange_is_signed_with_the_key_its_suite_names() {
     let certificate = certificate.self_signed(&key).unwrap().der().to_vec();
     let seed: [u8; 32] = key.serialize_der()[16..48].try_into().unwrap();
     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let ed25519 = ServerConfig {
-        cert_chain: vec![certificate],
-        sign_scheme: ED25519,
-        sign: Arc::new(move |content| key.sign(content).to_bytes().to_vec()),
-        ..p256.clone()
-    };
+    let sign = move |content: &[u8]| key.sign(content).to_bytes().to_vec();
+    let ed25519 = ServerConfig::new(signing_as(certificate, ED25519, sign));
     let (certificate, key) = rsa_certificate("dns.example");
-    let rsa = ServerConfig {
-        cert_chain: vec![certificate],
-        sign_scheme: RSA_PSS_RSAE_SHA256,
-        sign: rsa_signer(key, RSA_PSS_RSAE_SHA256),
-        ..p256.clone()
-    };
+    let sign = rsa_signer(key, RSA_PSS_RSAE_SHA256);
+    let rsa = ServerConfig::new(signing_as(certificate, RSA_PSS_RSAE_SHA256, sign));
     let (certificate, key) = ml_dsa_cert::<MlDsa44>([7; 32], "dns.example", false, None);
-    let ml_dsa = ServerConfig::from_pkcs8(certificate, &key).unwrap();
+    let ml_dsa = ServerConfig::new(identity(vec![certificate], &key));
 
     let ecdsa_suite = tls12::suites::ECDHE_ECDSA_AES128_GCM_SHA256;
     let rsa_suite = tls12::suites::ECDHE_RSA_AES128_GCM_SHA256;
@@ -318,7 +310,7 @@ fn tls12_server_key_exchange_is_signed_with_the_key_its_suite_names() {
             };
             let case = format!(
                 "스위트 {suite:#06x}, 서명 방식 {:#06x}, 위조 {forged}",
-                server.sign_scheme
+                server.identity.scheme
             );
             let answered = records(&client.sent).len() == 4;
             assert_eq!(answered, expected.is_none(), "{case}");
@@ -363,8 +355,7 @@ fn tls12_wrong_hostname_rejected() {
 #[test]
 fn tls12_chain_verification_and_alpn() {
     let (ca, leaf, key) = issued_certificate("dns.example");
-    let server = ServerConfig::from_pkcs8(leaf, &key)
-        .unwrap()
+    let server = ServerConfig::new(identity(vec![leaf], &key))
         .with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let client = ClientConfig {
         server_name: "dns.example".to_string(),

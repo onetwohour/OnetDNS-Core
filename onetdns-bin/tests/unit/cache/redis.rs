@@ -394,9 +394,9 @@ fn rejected_credentials_keep_the_connection_from_queries() {
 
 #[test]
 fn tls_connection_checks_the_certificate_name() {
-    let (certs, key) = onetdns_transport::self_signed_material("redis.test").unwrap();
-    let roots = Arc::new(TrustStore::from_ders([certs[0].as_slice()]));
-    let server = Arc::new(onetdns_tls::ServerConfig::from_pkcs8(certs[0].clone(), &key).unwrap());
+    let made = onetdns_tls::SelfSigned::server("redis.test");
+    let roots = Arc::new(TrustStore::from_ders([made.certificate()]));
+    let server = Arc::new(onetdns_tls::ServerConfig::new(made.into_identity()));
     let fake = FakeRedis::start(Behavior {
         tls: Some(server),
         ..Behavior::default()

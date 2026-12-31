@@ -292,7 +292,7 @@ mod opportunistic_encryption {
     use onetdns_core::test_sockets::free_addr;
     use onetdns_forward::OpportunisticEncryption;
     use onetdns_proto::ResponseCode;
-    use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig};
+    use onetdns_tls::{server_handshake, Identity, ServerConfig};
 
     const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
 
@@ -328,16 +328,9 @@ mod opportunistic_encryption {
         fn start(ip: Ipv4Addr) -> Self {
             let ck =
                 rcgen::generate_simple_self_signed(vec!["unrelated.test".to_string()]).unwrap();
-            let (sign_scheme, sign) = signer_from_pkcs8_der(&ck.key_pair.serialize_der()).unwrap();
-            let cfg = Arc::new(ServerConfig {
-                cert_chain: vec![ck.cert.der().to_vec()],
-                sign_scheme,
-                sign,
-                alpn: vec![b"dot".to_vec()],
-                client_ca: None,
-                resumption: None,
-                key_exchange: Default::default(),
-            });
+            let key = ck.key_pair.serialize_der();
+            let identity = Identity::from_pkcs8(vec![ck.cert.der().to_vec()], &key).unwrap();
+            let cfg = Arc::new(ServerConfig::new(identity).with_alpn(vec![b"dot".to_vec()]));
             let listener = TcpListener::bind((ip, 0)).unwrap();
             let server = Self {
                 port: listener.local_addr().unwrap().port(),

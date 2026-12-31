@@ -1,8 +1,9 @@
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use onetdns_core::poll::{pipe, Pipe};
-use onetdns_tls::{KeyExchangePolicy, TrustStore, X509};
+use onetdns_core::MutexExt;
+use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TrustStore, X509};
 
 use crate::ForwardError;
 
@@ -16,16 +17,47 @@ pub(crate) struct TlsCacheScope {
 }
 
 impl TlsCacheScope {
-    pub(crate) fn key_exchange(self) -> KeyExchangePolicy {
-        self.key_exchange
+    /// 0-RTT stays off: an on-path attacker could replay it, and it has no forward secrecy.
+    pub(crate) fn client_config(
+        self,
+        host: &str,
+        alpn: &[u8],
+        trust: &Arc<TrustStore>,
+        session: Option<TlsSession>,
+    ) -> ClientConfig {
+        ClientConfig {
+            server_name: host.to_string(),
+            roots: Some(trust.clone()),
+            alpn: vec![alpn.to_vec()],
+            session,
+            enable_early_data: false,
+            key_exchange: self.key_exchange,
+            ..Default::default()
+        }
     }
 
-    pub(crate) fn clearance(self) -> Clearance {
+    pub(crate) fn clearance(self, host: &Arc<str>) -> Clearance {
         if self.revocation_generation == 0 {
             Clearance::Given
         } else {
-            Clearance::Owed(RevocationCheck::current())
+            Clearance::Owed(RevocationCheck::current(), host.clone())
         }
+    }
+}
+
+/// A resumed connection skips the certificate, so a session belongs to its policy.
+#[derive(Default)]
+pub(crate) struct Resumption(Mutex<Option<(TlsCacheScope, TlsSession)>>);
+
+impl Resumption {
+    pub(crate) fn session(&self, scope: TlsCacheScope) -> Option<TlsSession> {
+        let kept = self.0.lock_recover();
+        let (of, session) = kept.as_ref()?;
+        (*of == scope).then(|| session.clone())
+    }
+
+    pub(crate) fn keep(&self, scope: TlsCacheScope, session: TlsSession) {
+        *self.0.lock_recover() = Some((scope, session));
     }
 }
 
@@ -121,10 +153,10 @@ impl RevocationCheck {
     }
 
     /// On a thread of its own, as the check may wait on the network.
-    fn start(self, verified_chain: &[X509], host: &str) -> Result<Checking, ForwardError> {
+    fn start(self, verified_chain: &[X509], host: Arc<str>) -> Result<Checking, ForwardError> {
         let (done, running) = pipe()?;
         let (tell, verdict) = sync_channel(1);
-        let (chain, host) = (verified_chain.to_vec(), host.to_owned());
+        let chain = verified_chain.to_vec();
         std::thread::Builder::new()
             .name("revocation-check".into())
             .spawn(move || {
@@ -136,7 +168,7 @@ impl RevocationCheck {
 }
 
 pub(crate) enum Clearance {
-    Owed(RevocationCheck),
+    Owed(RevocationCheck, Arc<str>),
     Checking(Checking),
     Given,
     Refused,
@@ -153,11 +185,10 @@ impl Clearance {
         &mut self,
         resumed: bool,
         verified_chain: &[X509],
-        host: &str,
     ) -> Result<bool, ForwardError> {
         let refused = |why: &str| Err(ForwardError::Certificate(why.into()));
         *self = match std::mem::replace(self, Clearance::Refused) {
-            Clearance::Owed(check) if !resumed => {
+            Clearance::Owed(check, host) if !resumed => {
                 Clearance::Checking(check.start(verified_chain, host)?)
             }
             Clearance::Checking(checking) => match checking.verdict.try_recv() {
@@ -167,7 +198,7 @@ impl Clearance {
                     return refused("The certificate revocation check stopped");
                 }
             },
-            Clearance::Owed(_) | Clearance::Given => Clearance::Given,
+            Clearance::Owed(..) | Clearance::Given => Clearance::Given,
             Clearance::Refused => return refused("The server's certificate was refused"),
         };
         Ok(self.is_given())

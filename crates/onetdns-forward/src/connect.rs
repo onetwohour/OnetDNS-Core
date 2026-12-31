@@ -8,11 +8,6 @@ use std::time::Instant;
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{upstream, MutexExt};
 
-use crate::trust::TlsCacheScope;
-use crate::upstream::Endpoint;
-
-pub(crate) type TlsKey = (Endpoint, String, TlsCacheScope);
-
 pub(crate) type UpstreamTcp = DeadlineTcp<upstream::Socket<TcpStream>>;
 
 type QuerySource = (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>);

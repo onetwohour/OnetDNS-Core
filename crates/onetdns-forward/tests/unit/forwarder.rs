@@ -9,6 +9,7 @@ use onetdns_proto::{Name, RData, Record, ResponseCode};
 use crate::deadline::INITIAL_RTO;
 use crate::stats::Waited;
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
+use crate::upstream::{HttpServer, HttpVersion};
 
 impl Forwarder {
     pub(crate) fn record_upstream_result(&self, index: usize, elapsed: Duration, success: bool) {
@@ -330,6 +331,22 @@ fn query_statistics_penalizes_parseable_servfail() {
         other.stats[1].unmeasured(),
         "다른 상위 서버의 통계를 가져왔습니다"
     );
+}
+
+#[test]
+fn targets_behind_one_proxy_keep_their_own_records() {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+    let to = |target| {
+        let proxy = HttpServer::new(HttpVersion::Two, "proxy.test", "/proxy");
+        Upstream::odoh(addr, proxy, target, addr)
+    };
+    let upstreams = || ["a.test", "b.test"].map(to).to_vec();
+    let forwarder = Forwarder::with_upstreams(upstreams(), Duration::from_secs(2));
+    let rebuilt =
+        Forwarder::with_upstreams(upstreams(), Duration::from_secs(2)).succeeding(&forwarder);
+    for (kept, made) in forwarder.stats.iter().zip(&rebuilt.stats) {
+        assert!(Arc::ptr_eq(kept, made));
+    }
 }
 
 #[test]

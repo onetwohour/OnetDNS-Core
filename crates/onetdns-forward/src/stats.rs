@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use crate::classify::RespClass;
 use crate::deadline::{INITIAL_RTO, MIN_PATIENCE};
+use crate::trust::Resumption;
 
-/// Written by every exchange and read by every ranked query, so no lock.
+/// Written by every exchange and read by every ranked query, so no lock but for a handshake.
 #[derive(Default)]
 pub(crate) struct UpstreamStat {
     latency: AtomicU64,
@@ -18,6 +19,7 @@ pub(crate) struct UpstreamStat {
     keeps_answering: AtomicBool,
     answers_once: AtomicBool,
     awaited_late: AtomicBool,
+    pub(crate) resumption: Resumption,
 }
 
 pub(crate) struct Late(Arc<UpstreamStat>);

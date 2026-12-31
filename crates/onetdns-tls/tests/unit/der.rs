@@ -112,3 +112,16 @@ fn parameters_end_or_are_one_null() {
     assert!(!accepted(&[NULL, 0x00, NULL, 0x00]));
     assert!(!accepted(&[OCTET_STRING, 0x00]));
 }
+
+#[test]
+fn what_is_written_reads_back_at_every_length_form() {
+    for len in [0, 1, 0x7f, 0x80, 0xff, 0x100, 0xffff, 0x1_0000] {
+        let value = vec![0x5a; len];
+        let written = tlv(OCTET_STRING, &value);
+        assert_eq!(written.len(), written.capacity(), "{len}");
+        let mut read = Der::new(&written);
+        assert_eq!(read.expect(OCTET_STRING).unwrap(), value, "{len}");
+        assert!(read.is_empty(), "{len}");
+    }
+    assert_eq!(sequence(&[NULL, 0]), [SEQUENCE, 2, NULL, 0]);
+}

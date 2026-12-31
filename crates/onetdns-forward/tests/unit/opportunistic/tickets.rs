@@ -1,21 +1,8 @@
 use super::*;
 
-const SERVER: ([u8; 4], u16) = ([192, 0, 2, 1], 853);
+use crate::testing::tls::ticket;
 
-fn ticket(byte: u8, len: usize) -> TlsSession {
-    TlsSession {
-        server_name: String::new(),
-        suite: 0,
-        psk: Vec::new(),
-        ticket: vec![byte; len],
-        lifetime_secs: 3600,
-        age_add: 0,
-        max_early_data: 0,
-        alpn: None,
-        server_transport_params: Vec::new(),
-        obtained_at_ms: onetdns_core::unix_now_ms(),
-    }
-}
+const SERVER: ([u8; 4], u16) = ([192, 0, 2, 1], 853);
 
 fn taken(tickets: &mut Tickets) -> Option<u8> {
     let now = onetdns_core::unix_now_ms();

@@ -1,28 +1,23 @@
-use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{poll, udp, upstream, MutexExt};
+use onetdns_core::{poll, udp, upstream};
 use onetdns_http2::{ObliviousMedia, Payload};
 use onetdns_proto::Message;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::{
     doq, h3, Connection, DoqClient, DoqResponse, H3Client, H3Error, QuicError, MAX_RECV_UDP_PAYLOAD,
 };
-use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
+use onetdns_tls::{ClientConfig, TlsSession};
 
-use crate::connect::outgoing_bind;
 use crate::reply::Reply;
-use crate::trust::{Clearance, TlsCacheScope};
+use crate::trust::Clearance;
 use crate::upstream::HttpVersion;
 use crate::{validate_response, ForwardError, Lost};
 
 /// A flood cannot hold the caller; poll reports the socket again while more waits.
 const READS_PER_PUMP: usize = 64;
-
-static SESSIONS: LazyLock<Mutex<HashMap<Key, TlsSession>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Protocol {
@@ -31,7 +26,7 @@ pub(crate) enum Protocol {
 }
 
 impl Protocol {
-    fn alpn(self) -> &'static [u8] {
+    pub(crate) fn alpn(self) -> &'static [u8] {
         match self {
             Protocol::Doq => b"doq",
             Protocol::Http3(_) => b"h3",
@@ -58,15 +53,6 @@ impl Protocol {
             Protocol::Http3(_) => h3::PEER_UNI_STREAMS,
         }
     }
-}
-
-/// A resumed connection skips the certificate, so a ticket belongs to its policy.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Key {
-    pub(crate) addr: SocketAddr,
-    pub(crate) name: String,
-    pub(crate) protocol: Protocol,
-    pub(crate) scope: TlsCacheScope,
 }
 
 #[derive(Clone, Copy)]
@@ -193,11 +179,6 @@ pub(crate) struct QuicConn {
     created: Instant,
     /// Read through `unanswered_pings`, which knows of what came since.
     pings: (u32, u64),
-    identity: Option<Identity>,
-}
-
-struct Identity {
-    key: Key,
     clearance: Clearance,
 }
 
@@ -209,25 +190,22 @@ impl Drop for QuicConn {
 
 impl QuicConn {
     pub(crate) fn open(
-        key: Key,
-        trust: &Arc<TrustStore>,
-        now: Instant,
-    ) -> Result<Self, ForwardError> {
-        let (addr, protocol) = (key.addr, key.protocol);
-        let cfg = client_tls_config(&key, trust);
-        let clearance = key.scope.clearance();
-        let identity = Identity { key, clearance };
-        let bind = outgoing_bind(addr);
-        Self::start(bind, addr, protocol, cfg, Some(identity), now)
-    }
-
-    pub(crate) fn open_unauthenticated(
         bind: SocketAddr,
         addr: SocketAddr,
-        cfg: ClientConfig,
+        protocol: Protocol,
+        (cfg, clearance): (ClientConfig, Clearance),
         now: Instant,
     ) -> Result<Self, ForwardError> {
-        Self::start(bind, addr, Protocol::Doq, cfg, None, now)
+        let sock = upstream::udp(bind)?;
+        aim(&sock, addr)?;
+        Ok(QuicConn {
+            sock,
+            out: Vec::new(),
+            client: Client::new(protocol, cfg)?,
+            created: now,
+            pings: (0, 0),
+            clearance,
+        })
     }
 
     pub(crate) fn reconnect(
@@ -240,30 +218,10 @@ impl QuicConn {
         self.end();
         self.sock.reopen(bind)?;
         aim(&self.sock, addr)?;
-        self.client = Client::new(Protocol::Doq, cfg)?;
+        self.client = Client::new(self.client.protocol(), cfg)?;
         self.created = now;
         self.pings = (0, 0);
         Ok(())
-    }
-
-    fn start(
-        bind: SocketAddr,
-        addr: SocketAddr,
-        protocol: Protocol,
-        cfg: ClientConfig,
-        identity: Option<Identity>,
-        now: Instant,
-    ) -> Result<Self, ForwardError> {
-        let sock = upstream::udp(bind)?;
-        aim(&sock, addr)?;
-        Ok(QuicConn {
-            sock,
-            out: Vec::new(),
-            client: Client::new(protocol, cfg)?,
-            created: now,
-            pings: (0, 0),
-            identity,
-        })
     }
 
     /// Without the notice the server holds the connection until its idle deadline.
@@ -282,12 +240,11 @@ impl QuicConn {
 
     /// The socket stays unread meanwhile: the next packet out would carry the queries.
     pub(crate) fn checking(&self) -> Option<&poll::Pipe> {
-        self.identity.as_ref()?.clearance.checking()
+        self.clearance.checking()
     }
 
     pub(crate) fn is_up(&self) -> bool {
-        let identity = self.identity.as_ref();
-        !self.handshaking() && identity.is_none_or(|identity| identity.clearance.is_given())
+        !self.handshaking() && self.clearance.is_given()
     }
 
     pub(crate) fn takes_queries(&self) -> bool {
@@ -375,9 +332,7 @@ impl QuicConn {
         if let Some(error) = self.down(self.clock(now)) {
             return Err(error);
         }
-        self.flush(now)?;
-        self.keep_ticket();
-        Ok(())
+        self.flush(now)
     }
 
     fn take_datagrams(&mut self, clock: u64) -> Result<(), ForwardError> {
@@ -413,12 +368,9 @@ impl QuicConn {
     }
 
     fn cleared(&mut self) -> Result<bool, ForwardError> {
-        let Some(Identity { key, clearance }) = &mut self.identity else {
-            return Ok(true);
-        };
         let conn = self.client.conn_mut();
-        clearance
-            .settle(conn.is_resumed(), conn.verified_chain(), &key.name)
+        self.clearance
+            .settle(conn.is_resumed(), conn.verified_chain())
             .inspect_err(|_| conn.reject_peer_certificate("Certificate revocation check failed"))
     }
 
@@ -468,17 +420,6 @@ impl QuicConn {
         }
     }
 
-    fn keep_ticket(&mut self) {
-        let Some(identity) = &self.identity else {
-            return;
-        };
-        if let Some(session) = self.client.conn_mut().take_new_session() {
-            let now_ms = onetdns_core::unix_now_ms();
-            let mut sessions = SESSIONS.lock_recover();
-            cache_session(&mut sessions, identity.key.clone(), session, now_ms);
-        }
-    }
-
     pub(crate) fn wake_by(&self) -> Option<Instant> {
         if self.checking().is_some() {
             return None;
@@ -516,37 +457,6 @@ impl QuicConn {
 fn aim(sock: &UdpSocket, addr: SocketAddr) -> std::io::Result<()> {
     sock.connect(addr)?;
     sock.set_nonblocking(true)
-}
-
-/// 0-RTT stays off: an on-path attacker could replay it, and it has no forward secrecy.
-fn client_tls_config(key: &Key, trust: &Arc<TrustStore>) -> ClientConfig {
-    ClientConfig {
-        server_name: key.name.clone(),
-        verify_name: true,
-        roots: Some(trust.clone()),
-        alpn: vec![key.protocol.alpn().to_vec()],
-        session: cached_session(key),
-        enable_early_data: false,
-        key_exchange: key.scope.key_exchange(),
-        ..Default::default()
-    }
-}
-
-fn cached_session(key: &Key) -> Option<TlsSession> {
-    let now_ms = onetdns_core::unix_now_ms();
-    let sessions = SESSIONS.lock_recover();
-    let session = sessions.get(key)?;
-    session.is_fresh(now_ms).then(|| session.clone())
-}
-
-fn cache_session(
-    sessions: &mut HashMap<Key, TlsSession>,
-    key: Key,
-    session: TlsSession,
-    now_ms: u64,
-) {
-    sessions.retain(|_, cached| cached.is_fresh(now_ms));
-    sessions.insert(key, session);
 }
 
 /// A predictable connection ID lets an off-path attacker impersonate the connection.

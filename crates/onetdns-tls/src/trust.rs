@@ -1,10 +1,13 @@
 //! A root the peer sends is matched against the store, whose copy sets the constraints.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use crate::x509::{IpConstraint, NameConstraints, X509};
+use onetdns_core::pem;
+
+use crate::x509::{entities, Entity, IpConstraint, NameConstraints, X509};
 use crate::TlsError;
 
 #[derive(Debug, Clone)]
@@ -69,27 +72,16 @@ impl TrustStore {
     }
 
     pub fn from_pem(pem: &[u8]) -> Self {
-        Self::from_certificates(
-            pem_certs(pem)
-                .iter()
-                .filter_map(|der| X509::parse(der).ok()),
-        )
+        let ders = pem::certificates(pem).flatten();
+        Self::from_certificates(ders.filter_map(|der| X509::parse(&der).ok()))
     }
 
     /// For bundles the operator names: skipping would lose a root meant to be trusted.
     pub fn try_from_pem(pem: &[u8]) -> Result<Self, TlsError> {
-        const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
-        const END: &[u8] = b"-----END CERTIFICATE-----";
-        let mut certificates = Vec::new();
-        let mut rest = pem;
-        while let Some(begin) = find(rest, BEGIN) {
-            let after = &rest[begin + BEGIN.len()..];
-            let end = find(after, END).ok_or(TlsError::Decode)?;
-            let der = onetdns_core::from_base64(&after[..end]).ok_or(TlsError::Decode)?;
-            certificates.push(X509::parse(&der)?);
-            rest = &after[end + END.len()..];
-        }
-        let store = Self::from_certificates(certificates);
+        let certificates: Result<Vec<_>, _> = pem::certificates(pem)
+            .map(|der| X509::parse(&der.ok_or(TlsError::Decode)?))
+            .collect();
+        let store = Self::from_certificates(certificates?);
         if store.is_empty() {
             return Err(TlsError::BadCert);
         }
@@ -212,13 +204,13 @@ fn load_system_root_ders() -> Vec<Vec<u8>> {
 
 fn read_pem_bundle(path: &Path) -> Vec<Vec<u8>> {
     onetdns_core::fs::read_regular(path)
-        .map(|pem| pem_certs(&pem))
+        .map(|pem| pem::certificates(&pem).flatten().collect())
         .unwrap_or_default()
 }
 
 /// A second certificate the peer sent may never have been verified.
 pub fn verify_chain<'c>(
-    chain: impl IntoIterator<Item = &'c [u8], IntoIter: Clone>,
+    chain: impl IntoIterator<Item = &'c [u8]>,
     store: &TrustStore,
     hostname: &str,
     now: i64,
@@ -227,7 +219,7 @@ pub fn verify_chain<'c>(
 }
 
 pub fn verify_client_chain<'c>(
-    chain: impl IntoIterator<Item = &'c [u8], IntoIter: Clone>,
+    chain: impl IntoIterator<Item = &'c [u8]>,
     store: &TrustStore,
     now: i64,
 ) -> Result<X509, TlsError> {
@@ -250,13 +242,13 @@ enum ChainUsage<'a> {
 }
 
 fn verify_chain_for<'c>(
-    chain: impl Iterator<Item = &'c [u8]> + Clone,
+    mut chain: impl Iterator<Item = &'c [u8]>,
     store: &TrustStore,
     usage: ChainUsage<'_>,
     now: i64,
 ) -> Result<Vec<X509>, TlsError> {
-    let mut above = chain.clone();
-    let leaf = X509::parse(above.next().ok_or(TlsError::BadCert)?)?;
+    let der = chain.next().ok_or(TlsError::BadCert)?;
+    let leaf = X509::parse(der)?;
     let fits = match usage {
         ChainUsage::Server(hostname) => {
             leaf.matches_hostname(hostname) && leaf.allows_server_auth()
@@ -283,8 +275,7 @@ fn verify_chain_for<'c>(
         }
         return Ok(vec![root.clone()]);
     }
-    let anchor = anchor_for(&leaf, above, store, now)?;
-    descend(anchor, chain, leaf, usage, now)
+    path_to_root((der, leaf), chain, store, usage, now)
 }
 
 fn allows_chain_usage(cert: &X509, usage: ChainUsage<'_>) -> bool {
@@ -294,127 +285,145 @@ fn allows_chain_usage(cert: &X509, usage: ChainUsage<'_>) -> bool {
     }
 }
 
-struct Anchor<'s> {
-    depth: usize,
-    signed: Option<X509>,
-    /// The peer's could have its name constraints stripped.
-    root: &'s X509,
+struct Step<'c> {
+    der: &'c [u8],
+    /// The step this one may have signed.
+    signed: usize,
 }
 
-/// Peers often send their root cross-signed by an older one this side does not know.
-fn anchor_for<'c, 's>(
-    leaf: &X509,
-    mut above: impl Iterator<Item = &'c [u8]>,
-    store: &'s TrustStore,
-    now: i64,
-) -> Result<Anchor<'s>, TlsError> {
-    let mut issuer: &[u8] = &leaf.issuer_raw;
-    let mut current = None;
-    let mut depth = 0;
-    let mut failure = None;
-    let mut misses = 0;
-    loop {
-        let roots = store.roots_named(issuer);
-        if !roots.is_empty() {
-            let signed = current.map(X509::parse).transpose()?;
-            let cert = signed.as_ref().unwrap_or(leaf);
-            let mut miss = false;
-            for root in roots {
-                let tried = if !root.allows_cert_sign() {
-                    TlsError::BadCert
-                } else if !root.valid_at(now) {
-                    TlsError::CertificateExpired
-                } else if cert.verify_signed_by(root).is_ok() {
-                    return Ok(Anchor {
-                        depth,
-                        signed,
-                        root,
-                    });
-                } else {
-                    miss = true;
-                    TlsError::BadCert
-                };
-                failure.get_or_insert(tried);
-            }
-            // The peer picks these checks, so a second miss ends the walk.
-            misses += usize::from(miss);
-            if misses == 2 {
-                break;
-            }
-        }
-        let Some(der) = above.next() else { break };
-        let (next_issuer, subject) = crate::x509::names(der)?;
-        if subject != issuer {
-            break;
-        }
-        current = Some(der);
-        depth += 1;
-        issuer = next_issuer;
+struct Unused<'c>(BTreeMap<(Entity<'c>, usize), &'c [u8]>);
+
+impl<'c> Unused<'c> {
+    fn new(certs: impl Iterator<Item = &'c [u8]>) -> Self {
+        let subject = |(at, der)| Some(((entities(der).ok()?.1, at), der));
+        Self(certs.enumerate().filter_map(subject).collect())
     }
-    Err(failure.unwrap_or(TlsError::UnknownCa))
+
+    fn first(&self, from: Entity<'c>) -> Option<(Entity<'c>, usize)> {
+        let (&first, _) = self.0.range((from, 0)..).next()?;
+        (first.0.name == from.name).then_some(first)
+    }
+
+    fn take(&mut self, issuer: Entity<'c>) -> impl Iterator<Item = &'c [u8]> + use<'_, 'c> {
+        let keyed = issuer.key_id.is_some()
+            && self
+                .first(issuer)
+                .is_some_and(|(subject, _)| subject == issuer);
+        let from = if keyed {
+            issuer
+        } else {
+            Entity {
+                key_id: None,
+                ..issuer
+            }
+        };
+        std::iter::from_fn(move || {
+            let first = self.first(from)?;
+            (!keyed || first.0 == issuer).then(|| self.0.remove(&first))?
+        })
+    }
 }
 
-/// From the root down, so the peer gets checks only of what a real CA signed.
-fn descend<'c>(
-    anchor: Anchor<'_>,
-    chain: impl Iterator<Item = &'c [u8]> + Clone,
-    leaf: X509,
+/// RFC 8446: above the leaf any order goes, and some may lead nowhere.
+fn path_to_root<'c>(
+    (der, leaf): (&'c [u8], X509),
+    above: impl Iterator<Item = &'c [u8]>,
+    store: &TrustStore,
     usage: ChainUsage<'_>,
     now: i64,
 ) -> Result<Vec<X509>, TlsError> {
-    let mut path = vec![anchor.root.clone()];
+    let mut unused = Unused::new(above);
+    let mut steps = vec![Step { der, signed: 0 }];
+    let mut failure = TlsError::UnknownCa;
+    let mut misses = 0;
+    let mut at = 0;
+    while let Some(step) = steps.get(at) {
+        let (issuer, _) = entities(step.der)?;
+        let mut miss = false;
+        for root in store.roots_named(issuer.name) {
+            if !root.valid_at(now) {
+                failure = TlsError::CertificateExpired;
+                continue;
+            }
+            miss = true;
+            match descend(root, (&steps, at), &leaf, usage, now) {
+                Ok(path) => return Ok(path),
+                Err(error) => failure = error,
+            }
+        }
+        // The peer picks these checks, so a second miss ends the walk.
+        misses += usize::from(miss);
+        if misses == 2 {
+            break;
+        }
+        steps.extend(unused.take(issuer).map(|der| Step { der, signed: at }));
+        at += 1;
+    }
+    Err(failure)
+}
+
+/// From the root down, so the peer gets checks only of what a real CA signed.
+fn descend(
+    root: &X509,
+    (steps, mut at): (&[Step<'_>], usize),
+    leaf: &X509,
+    usage: ChainUsage<'_>,
+    now: i64,
+) -> Result<Vec<X509>, TlsError> {
+    let mut path = Vec::new();
     // RFC 5280: non-self-issued intermediates still allowed below.
-    let mut below = anchor.root.path_len;
-    let mut step = |cert: X509, verified: bool, is_leaf: bool| {
-        let issuer = path.last().ok_or(TlsError::Internal)?;
-        if !issuer.is_ca || !issuer.allows_cert_sign() || !allows_chain_usage(issuer, usage) {
-            return Err(TlsError::BadCert);
-        }
-        if !verified && cert.verify_signed_by(issuer).is_err() {
-            return Err(TlsError::BadCert);
-        }
-        if !cert.valid_at(now) {
-            return Err(TlsError::CertificateExpired);
-        }
-        if !is_leaf {
-            if path
-                .iter()
-                .any(|above| above.spki_sha256 == cert.spki_sha256)
-            {
-                return Err(TlsError::BadCert);
-            }
-            if cert.subject_raw != cert.issuer_raw {
-                below = match below {
-                    Some(0) => return Err(TlsError::BadCert),
-                    left => left.map(|left| left - 1),
-                };
-            }
-            below = match (below, cert.path_len) {
-                (Some(left), Some(own)) => Some(left.min(own)),
-                (left, own) => left.or(own),
+    let mut below = root.path_len;
+    while at != 0 {
+        let step = &steps[at];
+        let cert = X509::parse(step.der)?;
+        check_link(root, &path, &cert, usage, now)?;
+        if cert.subject_raw != cert.issuer_raw {
+            below = match below {
+                Some(0) => return Err(TlsError::BadCert),
+                left => left.map(|left| left - 1),
             };
         }
-        if path
-            .iter()
-            .filter_map(|above| above.name_constraints.as_ref())
-            .any(|nc| !name_constraints_ok(nc, &cert.san_dns, &cert.san_ip))
-        {
-            return Err(TlsError::BadCert);
-        }
+        below = match (below, cert.path_len) {
+            (Some(left), Some(own)) => Some(left.min(own)),
+            (left, own) => left.or(own),
+        };
         path.push(cert);
-        Ok(())
-    };
-    if let Some(signed) = anchor.signed {
-        step(signed, true, false)?;
-        // Read again, not kept from the walk: that could hold every entry of the message.
-        for depth in (1..anchor.depth).rev() {
-            let der = chain.clone().nth(depth).ok_or(TlsError::Internal)?;
-            step(X509::parse(der)?, false, false)?;
-        }
+        at = step.signed;
     }
-    step(leaf, anchor.depth == 0, true)?;
+    check_link(root, &path, leaf, usage, now)?;
+    path.push(leaf.clone());
     path.reverse();
+    path.push(root.clone());
     Ok(path)
+}
+
+fn check_link(
+    root: &X509,
+    above: &[X509],
+    cert: &X509,
+    usage: ChainUsage<'_>,
+    now: i64,
+) -> Result<(), TlsError> {
+    let issuer = above.last().unwrap_or(root);
+    if !issuer.is_ca || !issuer.allows_cert_sign() || !allows_chain_usage(issuer, usage) {
+        return Err(TlsError::BadCert);
+    }
+    if cert.verify_signed_by(issuer).is_err() {
+        return Err(TlsError::BadCert);
+    }
+    if !cert.valid_at(now) {
+        return Err(TlsError::CertificateExpired);
+    }
+    let mut above = above.iter().chain([root]);
+    let allowed = above.all(|above| {
+        let constraints = above.name_constraints.as_ref();
+        constraints.is_none_or(|nc| name_constraints_ok(nc, &cert.san_dns, &cert.san_ip))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(TlsError::BadCert)
+    }
 }
 
 /// Every constraint above in the chain applies.
@@ -486,26 +495,6 @@ fn dns_in_subtree(name: &str, constraint: &str) -> bool {
         return true;
     }
     name == c || name.ends_with(&format!(".{c}"))
-}
-
-fn pem_certs(pem: &[u8]) -> Vec<Vec<u8>> {
-    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
-    const END: &[u8] = b"-----END CERTIFICATE-----";
-    let mut out = Vec::new();
-    let mut rest = pem;
-    while let Some(b) = find(rest, BEGIN) {
-        let after = &rest[b + BEGIN.len()..];
-        let Some(e) = find(after, END) else { break };
-        if let Some(der) = onetdns_core::from_base64(&after[..e]) {
-            out.push(der);
-        }
-        rest = &after[e + END.len()..];
-    }
-    out
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 #[cfg(test)]

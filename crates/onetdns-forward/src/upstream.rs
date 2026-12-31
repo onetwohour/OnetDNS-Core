@@ -227,6 +227,9 @@ impl Upstream {
                 resolver: Some(resolver),
                 ..
             } => format!("{} {resolver}", self.label()),
+            Transport::Odoh { target_name, .. } => {
+                format!("{} {target_name} {}", self.label(), self.endpoint)
+            }
             _ => format!("{} {}", self.label(), self.endpoint),
         }
     }

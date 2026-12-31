@@ -1,6 +1,6 @@
 //! A revoked status counts whatever its times; a good one only while it is current.
 
-use crate::der::{self, bit_string_bytes, Der, Tlv};
+use crate::der::{self, bit_string_bytes, sequence, tlv, Der, Tlv};
 use crate::x509::{extensions, parse_time, scheme_from_sig_algid, Extension, X509};
 use crate::TlsError;
 
@@ -29,33 +29,6 @@ fn sha1(data: &[u8]) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
-fn der_len(len: usize, out: &mut Vec<u8>) {
-    if len < 0x80 {
-        out.push(len as u8);
-    } else {
-        let mut b = Vec::new();
-        let mut l = len;
-        while l > 0 {
-            b.push((l & 0xff) as u8);
-            l >>= 8;
-        }
-        b.reverse();
-        out.push(0x80 | b.len() as u8);
-        out.extend_from_slice(&b);
-    }
-}
-
-fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut v = vec![tag];
-    der_len(content.len(), &mut v);
-    v.extend_from_slice(content);
-    v
-}
-
-fn seq(content: &[u8]) -> Vec<u8> {
-    tlv(der::SEQUENCE, content)
-}
-
 fn explicit_extensions(explicit: &[u8]) -> Result<Vec<Extension<'_>>, TlsError> {
     let mut outer = Der::new(explicit);
     let list = outer.expect(der::SEQUENCE)?;
@@ -71,18 +44,18 @@ pub fn build_ocsp_request(leaf: &X509, issuer: &X509) -> Vec<u8> {
 
     let mut alg_inner = tlv(der::OID, OID_SHA1);
     alg_inner.extend_from_slice(&[0x05, 0x00]);
-    let alg = seq(&alg_inner);
+    let alg = sequence(&alg_inner);
 
     let mut cert_id = alg;
     cert_id.extend(tlv(der::OCTET_STRING, &name_hash));
     cert_id.extend(tlv(der::OCTET_STRING, &key_hash));
     cert_id.extend(tlv(der::INTEGER, &leaf.serial));
-    let cert_id = seq(&cert_id);
+    let cert_id = sequence(&cert_id);
 
-    let request = seq(&cert_id);
-    let request_list = seq(&request);
-    let tbs_request = seq(&request_list);
-    seq(&tbs_request)
+    let request = sequence(&cert_id);
+    let request_list = sequence(&request);
+    let tbs_request = sequence(&request_list);
+    sequence(&tbs_request)
 }
 
 /// Signed by the issuer or by a certificate it authorized for OCSP.

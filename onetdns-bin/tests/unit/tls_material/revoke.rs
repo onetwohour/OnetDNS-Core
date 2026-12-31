@@ -17,8 +17,8 @@ fn off_mode_passes() {
 
 #[test]
 fn missing_issuer_softfails_or_hardfails() {
-    let (certs, _key) = onetdns_transport::self_signed_material("leaf.test").unwrap();
-    let leaf = X509::parse(&certs[0]).unwrap();
+    let made = onetdns_tls::SelfSigned::server("leaf.test");
+    let leaf = X509::parse(made.certificate()).unwrap();
     let soft = RevocationChecker::new(RevocationMode::Ocsp, true);
     assert_eq!(
         soft.check_chain(std::slice::from_ref(&leaf)).unwrap(),
@@ -118,11 +118,4 @@ fn urls_share_one_budget() {
         ["hang"],
         "예산을 다 쓰면 다음 주소를 시도하지 않아야 한다"
     );
-}
-
-#[test]
-fn pem_chain_decodes_multiple() {
-    let (cert_pem, _key_pem) = onetdns_transport::generate_self_signed_pem("a.test").unwrap();
-    let two = format!("{cert_pem}\n{cert_pem}");
-    assert_eq!(pem_chain_to_ders(&two).len(), 2);
 }

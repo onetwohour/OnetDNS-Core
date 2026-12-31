@@ -1,4 +1,5 @@
 use super::*;
+use crate::der::tlv;
 
 #[test]
 fn nameconstraints_unsupported_form_rejected() {
@@ -43,11 +44,21 @@ fn duplicate_extension_rejected() {
     assert!(parse_extensions(&one).is_ok());
 }
 
-/// All test inputs are shorter than 128 bytes.
-fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
-    out.extend_from_slice(content);
-    out
+#[test]
+fn only_a_key_identifier_names_the_issuers_key() {
+    let serial = der::context(2) & !0x20;
+    for (field, expected) in [
+        (AUTHORITY_KEY_IDENTIFIER, Some(&b"key"[..])),
+        (serial, None),
+    ] {
+        let value = der::sequence(&tlv(field, b"key"));
+        let parts = tlv(
+            der::context(3),
+            &one_extension(OID_AUTHORITY_KEY_ID, None, &value),
+        );
+        let ids = KeyIds::read(Der::new(&parts)).unwrap();
+        assert_eq!(ids.issuer, expected);
+    }
 }
 
 fn one_extension(oid: &[u8], critical: Option<&[u8]>, value: &[u8]) -> Vec<u8> {

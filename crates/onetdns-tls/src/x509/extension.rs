@@ -4,20 +4,23 @@ use super::{IpConstraint, NameConstraints};
 use crate::der::{self, bit_string_bytes, Der};
 use crate::TlsError;
 
-const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+pub(super) const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 /// Tells server authentication from client authentication.
-const OID_EKU: &[u8] = &[0x55, 0x1d, 0x25];
+pub(super) const OID_EKU: &[u8] = &[0x55, 0x1d, 0x25];
 const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
 
 /// Holds the OCSP address.
 const OID_AIA: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01];
 const OID_CRL_DP: &[u8] = &[0x55, 0x1d, 0x1f];
+const OID_SUBJECT_KEY_ID: &[u8] = &[0x55, 0x1d, 0x0e];
+const OID_AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1d, 0x23];
+const AUTHORITY_KEY_IDENTIFIER: u8 = 0x80;
 const OID_AD_OCSP: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
 
-const EKU_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
-const EKU_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+pub(super) const EKU_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+pub(super) const EKU_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 const EKU_OCSP_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09];
 const EKU_ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 
@@ -72,6 +75,38 @@ pub(crate) fn extensions(seq_content: &[u8]) -> Result<Vec<Extension<'_>>, TlsEr
         });
     }
     Ok(out)
+}
+
+#[derive(Default)]
+pub(super) struct KeyIds<'a> {
+    pub(super) issuer: Option<&'a [u8]>,
+    pub(super) subject: Option<&'a [u8]>,
+}
+
+impl<'a> KeyIds<'a> {
+    pub(super) fn read(mut rest: Der<'a>) -> Result<Self, TlsError> {
+        let mut ids = Self::default();
+        while !rest.is_empty() {
+            let part = rest.next()?;
+            if part.tag != der::context(3) {
+                continue;
+            }
+            let mut list = Der::new(part.der().expect(der::SEQUENCE)?);
+            while !list.is_empty() {
+                let mut extension = Der::new(list.expect(der::SEQUENCE)?);
+                let oid = extension.expect(der::OID)?;
+                if oid == OID_SUBJECT_KEY_ID {
+                    let value = extension.expect(der::OCTET_STRING)?;
+                    ids.subject = Some(only_value(value, der::OCTET_STRING)?);
+                } else if oid == OID_AUTHORITY_KEY_ID {
+                    let value = extension.expect(der::OCTET_STRING)?;
+                    let first = Der::new(only_value(value, der::SEQUENCE)?).next()?;
+                    ids.issuer = (first.tag == AUTHORITY_KEY_IDENTIFIER).then_some(first.value);
+                }
+            }
+        }
+        Ok(ids)
+    }
 }
 
 pub(super) fn parse_extensions(ext_data: &[u8]) -> Result<ParsedExt, TlsError> {

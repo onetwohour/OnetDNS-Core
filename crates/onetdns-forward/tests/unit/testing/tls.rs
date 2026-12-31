@@ -10,8 +10,8 @@ use onetdns_http2::frame::{error_code, flags, frame_type, write_frame, FrameHead
 use onetdns_http2::{DohAnswer, TestServer};
 use onetdns_proto::Message;
 use onetdns_tls::{
-    server_handshake, signer_from_pkcs8_der, ServerConfig, ServerResumption, TlsConnection,
-    TlsError, TlsStream, TrustStore,
+    server_handshake, Identity, ServerConfig, ServerResumption, TlsConnection, TlsError,
+    TlsSession, TlsStream, TrustStore,
 };
 
 use super::answer_for;
@@ -20,7 +20,7 @@ pub(crate) struct TlsUpstream {
     pub(crate) addr: SocketAddr,
     pub(crate) trust: Arc<TrustStore>,
     pub(crate) accepts: Arc<AtomicUsize>,
-    pub(crate) signatures: Arc<AtomicUsize>,
+    pub(crate) resumed: Arc<AtomicUsize>,
     pub(crate) over: Receiver<()>,
 }
 
@@ -28,16 +28,8 @@ pub(crate) fn server_config(alpn: &[u8]) -> (ServerConfig, Arc<TrustStore>) {
     let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
     let cert_der = ck.cert.der().to_vec();
     let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-    let (sign_scheme, sign) = signer_from_pkcs8_der(&ck.key_pair.serialize_der()).unwrap();
-    let config = ServerConfig {
-        cert_chain: vec![cert_der],
-        sign_scheme,
-        sign,
-        alpn: vec![alpn.to_vec()],
-        client_ca: None,
-        resumption: None,
-        key_exchange: Default::default(),
-    };
+    let identity = Identity::from_pkcs8(vec![cert_der], &ck.key_pair.serialize_der()).unwrap();
+    let config = ServerConfig::new(identity).with_alpn(vec![alpn.to_vec()]);
     (config, trust)
 }
 
@@ -46,16 +38,9 @@ fn tls_upstream(
     serve: impl Fn(TlsConnection, TcpStream) + Send + Sync + 'static,
 ) -> TlsUpstream {
     let (config, trust) = server_config(alpn);
-    let signatures = Arc::new(AtomicUsize::new(0));
-    let (signed, sign) = (signatures.clone(), config.sign.clone());
-    let config = Arc::new(ServerConfig {
-        sign: Arc::new(move |content: &[u8]| {
-            signed.fetch_add(1, Ordering::Relaxed);
-            sign(content)
-        }),
-        resumption: Some(ServerResumption::secure_default()),
-        ..config
-    });
+    let config = Arc::new(config.with_resumption(ServerResumption::secure_default()));
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let resumptions = resumed.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
@@ -69,8 +54,10 @@ fn tls_upstream(
             };
             accepted.fetch_add(1, Ordering::Relaxed);
             let (config, serve, done) = (config.clone(), serve.clone(), done.clone());
+            let resumptions = resumptions.clone();
             std::thread::spawn(move || {
                 if let Ok(conn) = server_handshake(&mut stream, config) {
+                    resumptions.fetch_add(conn.is_resumed().into(), Ordering::Relaxed);
                     serve(conn, stream);
                     let _ = done.send(());
                 }
@@ -81,7 +68,7 @@ fn tls_upstream(
         addr,
         trust,
         accepts,
-        signatures,
+        resumed,
         over,
     }
 }
@@ -352,4 +339,19 @@ fn write_message(
     let mut framed = u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
     framed.extend_from_slice(&wire);
     conn.write_app(stream, &framed)
+}
+
+pub(crate) fn ticket(byte: u8, len: usize) -> TlsSession {
+    TlsSession {
+        server_name: String::new(),
+        suite: 0,
+        psk: Vec::new(),
+        ticket: vec![byte; len],
+        lifetime_secs: 3600,
+        age_add: 0,
+        max_early_data: 0,
+        alpn: None,
+        server_transport_params: Vec::new(),
+        obtained_at_ms: onetdns_core::unix_now_ms(),
+    }
 }

@@ -25,6 +25,7 @@ pub mod order;
 pub mod origin;
 pub mod pace;
 pub mod parallel;
+pub mod pem;
 pub mod places;
 pub mod policy;
 pub mod poll;
