@@ -1,5 +1,3 @@
-//! RFC 9462 DDR: announces the encrypted listeners in _dns.resolver.arpa SVCB records.
-
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -8,34 +6,30 @@ use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType};
 use super::{answer_message, outcome_to_option};
 use crate::native::{negative_soa, ResolveOutcome, Resolver};
 
-/// SvcParamKey alpn, RFC 9460.
+/// RFC 9460.
 const SVCB_KEY_ALPN: u16 = 1;
 
-/// SvcParamKey port, RFC 9460.
+/// RFC 9460.
 const SVCB_KEY_PORT: u16 = 3;
 
-/// SvcParamKey dohpath, RFC 9461.
+/// RFC 9461.
 const SVCB_KEY_DOHPATH: u16 = 7;
 
-/// SvcParamKey ohttp, RFC 9540. Its value is empty.
+/// RFC 9540. Its value is empty.
 const SVCB_KEY_OHTTP: u16 = 8;
 
-/// One encrypted transport to announce.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DdrEndpoint {
     /// Lower is tried first.
     pub priority: u16,
-    /// h2 or h3 for DoH.
     pub alpn: &'static [&'static str],
     pub port: u16,
-    /// URI template; DoH only.
     pub dohpath: Option<String>,
-    /// An Oblivious HTTP gateway serves this DoH endpoint at the same host and port.
     pub ohttp: bool,
 }
 
 impl DdrEndpoint {
-    /// In ascending key order, as SVCB records and DNR options both require.
+    /// In ascending key order, as SVCB and DNR both require.
     pub fn svc_params(&self) -> Result<Vec<(u16, Box<[u8]>)>, String> {
         let mut params: Vec<(u16, Box<[u8]>)> = Vec::with_capacity(4);
         let mut alpn = Vec::new();
@@ -59,21 +53,16 @@ impl DdrEndpoint {
     }
 }
 
-/// Lets clients that ask over Do53 upgrade to DoH, DoT, or DoQ. The records depend on neither the
-/// client nor the time, so they are built once and cloned per query with the current `local_ttl`.
 pub struct DdrLayer {
     inner: Arc<dyn Resolver>,
     owner: Name,
-    /// resolver.arpa, the owner of the SOA in a NODATA to other types: an empty NOERROR needs one
-    /// (RFC 2308), or the outer response check turns it into SERVFAIL.
+    /// An empty NOERROR needs an SOA (RFC 2308), which resolver.arpa owns.
     apex: Name,
     records: Vec<Record>,
     local_ttl: Arc<AtomicU32>,
 }
 
 impl DdrLayer {
-    /// `name` is the authentication name clients check the TLS certificate against. Fails on an
-    /// invalid name; None without endpoints.
     pub fn new(
         inner: Arc<dyn Resolver>,
         name: &str,
@@ -117,8 +106,7 @@ impl Resolver for DdrLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// Other types at this name get NODATA: resolver.arpa is special-use and must not leak
-    /// upstream.
+    /// resolver.arpa is special-use and must not leak upstream.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if let Some(q) = req.questions.first() {
             if q.qclass == DnsClass::IN && q.name.eq_ignore_case(&self.owner) {

@@ -1,34 +1,26 @@
-//! The connection IDs the peer issues and retires.
-
 use super::error::QuicError;
 use super::Connection;
 use crate::cid::Cid;
 use crate::frame::Frame;
 
-/// The most a peer may have this side keep, the fewest RFC 9000 lets a side ask for: this side
-/// sends to one, and needs the other only when the peer retires that one.
+/// The fewest RFC 9000 lets a side ask for.
 pub(super) const PEER_CID_LIMIT: u64 = 2;
 
-/// A connection ID the peer issued; this side sends to it.
 #[derive(Clone, Copy, Default)]
 pub(super) struct PeerCid {
     /// The handshake connection ID is 0.
     pub(super) sequence: u64,
     pub(super) cid: Cid,
-    /// A client cannot send a reset token in its transport parameters, so the server's entry for
-    /// sequence 0 has none.
+    /// A client cannot send one, so the server's entry for sequence 0 has none.
     pub(super) reset_token: Option<[u8; 16]>,
 }
 
-/// The connection IDs the peer issued, [`PEER_CID_LIMIT`] at most.
 #[derive(Default)]
 pub(super) struct PeerCids {
-    /// RFC 9000 forbids recognizing a reset by a retired ID's token, so only this one's counts.
+    /// RFC 9000: a retired ID's token no longer marks a reset.
     pub(super) in_use: PeerCid,
     pub(super) spare: Option<PeerCid>,
-    /// Every sequence below it is retired.
     retire_prior_to: u64,
-    /// Retired, but the packet that said so is not acknowledged yet.
     pub(super) retiring: Vec<u64>,
 }
 
@@ -43,14 +35,7 @@ impl PeerCids {
 }
 
 impl Connection {
-    /// Follows RFC 9000: a larger retire_prior_to retires earlier IDs before the new one is added,
-    /// and if the ID in use was retired, the smallest remaining sequence takes over. An ID arriving
-    /// late with an already retired sequence is not added, only retired. The same frame again, as a
-    /// retransmission, is not an error.
-    ///
-    /// Frame when this side sends with a zero-length ID, or when the same sequence or ID comes with
-    /// different content. ConnectionIdLimit when live IDs exceed the advertised limit or too many
-    /// retirements are pending.
+    /// RFC 9000: retirement first, and a retransmitted frame is no error.
     pub(super) fn on_new_connection_id(
         &mut self,
         issued: PeerCid,
@@ -99,11 +84,7 @@ impl Connection {
         }
     }
 
-    /// The sequence is remembered until the packet carrying the retirement is acknowledged, so the
-    /// same notice is not queued again. RFC 9000 asks to handle unacknowledged retirements up to
-    /// twice this side's limit and allows CONNECTION_ID_LIMIT_ERROR beyond that; without a cap, a
-    /// peer that never acknowledges could keep issuing IDs and grow this side's notices without
-    /// end.
+    /// RFC 9000 caps unacknowledged retirements at twice the limit.
     fn retire_peer_cid(&mut self, sequence: u64) -> Result<(), QuicError> {
         let retiring = &mut self.peer_cids.retiring;
         if retiring.contains(&sequence) {

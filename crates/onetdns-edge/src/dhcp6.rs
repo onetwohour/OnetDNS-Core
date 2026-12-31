@@ -1,9 +1,3 @@
-//! DHCPv6 server that hands out addresses and announces this server as DNS. Leases persist to a
-//! file, so a client keeps its address across restarts.
-//!
-//! The protocol has no authentication, so limits are the whole defense: without caps on client ID
-//! length and lease count, made-up IDs could exhaust every address and all memory.
-
 mod message;
 mod pool;
 mod reply;
@@ -26,9 +20,8 @@ pub struct Dhcp6Config {
     pub range_start: Ipv6Addr,
     pub range_end: Ipv6Addr,
     pub dns: Vec<Ipv6Addr>,
-    /// OPTION_V6_DNR values, in priority order.
     pub dnr: Vec<Vec<u8>>,
-    /// Interface that joins the multicast group; 0 for the OS default.
+    /// 0 is the OS default.
     pub interface_index: u32,
     pub lease_secs: u32,
 

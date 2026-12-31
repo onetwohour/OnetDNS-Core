@@ -6,7 +6,6 @@ pub(super) fn interface_index(server_ip: Ipv4Addr) -> io::Result<u32> {
     interface_name(&Addrs::load()?, server_ip).map(|(_, index)| index)
 }
 
-/// Makes each received datagram report its arrival interface.
 pub(super) fn report_arrival_interface(socket: &UdpSocket) -> io::Result<()> {
     let on: libc::c_int = 1;
     // SAFETY: `on` is an int alive for the call, and its exact length is passed.
@@ -26,7 +25,6 @@ pub(super) fn report_arrival_interface(socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-/// Fails with `WouldBlock` when no datagram has arrived.
 pub(super) fn recv_with_interface(
     socket: &UdpSocket,
     buf: &mut [u8],
@@ -53,8 +51,7 @@ pub(super) fn recv_with_interface(
         unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_DONTWAIT) };
     let len = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
     let mut interface = None;
-    // SAFETY: Kernel-filled control data is walked only with the CMSG macros, within
-    // msg_controllen.
+    // SAFETY: walks kernel-filled control data only with the CMSG macros.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&raw const message);
         while !header.is_null() {
@@ -69,8 +66,6 @@ pub(super) fn recv_with_interface(
     Ok((len, interface))
 }
 
-/// The IP_PKTINFO interface index picks the way out, so no broadcast route is needed. The
-/// source address is the server address.
 pub(super) fn send_on_interface(
     socket: &UdpSocket,
     index: u32,
@@ -120,8 +115,7 @@ pub(super) fn send_on_interface(
         (*header).cmsg_len = libc::CMSG_LEN(info_len) as _;
         std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<libc::in_pktinfo>(), info);
     }
-    // SAFETY: The address, buffer, and control data `message` points to live for the whole
-    // call.
+    // SAFETY: what `message` points to lives for the whole call.
     let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const message, 0) };
     if sent < 0 {
         return Err(io::Error::last_os_error());
@@ -135,7 +129,6 @@ pub(super) fn send_on_interface(
     Ok(())
 }
 
-/// The list from getifaddrs, freed once on drop.
 struct Addrs(*mut libc::ifaddrs);
 
 impl Addrs {
@@ -198,7 +191,6 @@ fn interface_name(addrs: &Addrs, server_ip: Ipv4Addr) -> io::Result<(std::ffi::C
     Ok((name, index))
 }
 
-/// Index and MAC of the Ethernet interface holding the server address.
 fn interface(server_ip: Ipv4Addr) -> io::Result<(u32, [u8; 6])> {
     let addrs = Addrs::load()?;
     let (name, index) = interface_name(&addrs, server_ip)?;

@@ -1,9 +1,4 @@
-//! Each config key must be wired to behavior. Being in `KEYS` with dashboard text proves nothing:
-//! a key nobody reads has both.
-//!
-//! A key counts as read when its field is read outside the config crate's key table, or by real
-//! logic such as validation in the settings module. The table, the readers that fill it and the
-//! effective config only move values around, so they are not counted.
+//! The key table and the readers that fill it only move values, so they are not counted.
 
 mod common;
 
@@ -53,8 +48,6 @@ fn every_config_key_is_wired_to_behavior() {
     );
 }
 
-/// A fake key in the real table would break the build, so the predicate is tested alone;
-/// without this, the test above could pass forever unnoticed.
 #[test]
 fn the_check_actually_finds_an_unread_key() {
     let fields = ["used_key", "never_read"];

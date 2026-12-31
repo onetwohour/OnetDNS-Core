@@ -1,5 +1,3 @@
-//! DNSSEC keys: validation, trust anchors, and the NSEC3 work limit.
-
 use onetdns_dnssec::MAX_NSEC3_ITERATIONS;
 
 use super::choices::BackendKind;
@@ -8,9 +6,7 @@ use super::load::ConfigError;
 use crate::keys::Config;
 
 impl Config {
-    /// The AD bit set by an upstream is never trusted: recursion validates along referrals, and
-    /// forwarding builds the chain by asking upstreams for DNSKEY and DS. Everything reporting
-    /// validation as on must use this, or operators would trust unvalidated answers.
+    /// The AD bit of an upstream counts for nothing here.
     pub fn dnssec_validation_active(&self) -> bool {
         self.dnssec
     }

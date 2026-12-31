@@ -1,6 +1,3 @@
-//! Where zone data comes from. The zone directory and the database backends implement one trait,
-//! and every zone text ends in parse_zone, so guarding the parser guards every input path.
-
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Write};
@@ -39,22 +36,13 @@ pub fn read_zone_text(path: &Path) -> Result<Paid<String>, String> {
     Ok(Paid::new(text, share))
 }
 
-/// Where the text of a zone is kept and how it is read. A change to the zone keeps its home.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZoneHome {
-    /// What gave the zone, such as a configured source, whose watcher removes the zone once the
-    /// source no longer has it.
     pub source: Option<Arc<str>>,
-    /// The file that holds the text.
     pub file: Option<Arc<Path>>,
-    /// What relative names in the text are read against until its first `$ORIGIN`.
     pub origin: Option<Arc<str>>,
 }
 
-/// Content digest of the text a zone was read from. Two reads of the same text give the same zone,
-/// and before rewriting a zone file this server compares it with the file's current digest so
-/// outside edits are not overwritten. Modification times are coarse and editors may preserve them,
-/// so content is compared instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceDigest([u8; 32]);
 
@@ -80,7 +68,6 @@ impl SourceDigest {
         (Self(hasher.finalize().into()), marked)
     }
 
-    /// Whether `hex` writes this digest, in lower case.
     pub(crate) fn is_hex(&self, hex: &str) -> bool {
         onetdns_core::from_lower_hex_array(hex) == Some(self.0)
     }
@@ -121,9 +108,6 @@ impl<W: Write> ZoneText<W> {
     }
 }
 
-/// The zone `text` holds: `held` as it is when it was read from the same text. Every source reads
-/// through this, so no source takes a zone text another would refuse. `held` must have been read
-/// against the same origin.
 pub(crate) fn read_source_zone(
     text: &str,
     default_origin: &str,
@@ -144,7 +128,6 @@ pub fn load_zone_file(path: &Path, default_origin: &str) -> Result<Zone, String>
     read_zone_file_over(path, default_origin, None)
 }
 
-/// [`read_source_zone`] with the text in the file at `path`.
 fn read_zone_file_over(
     path: &Path,
     default_origin: &str,
@@ -157,25 +140,17 @@ fn read_zone_file_over(
     Ok(zone)
 }
 
-/// A place zones come from, read again and again. It remembers what it gave last, so a poll that
-/// finds nothing changed costs little.
 pub trait ZoneSource: Send {
-    /// Every zone the source has now, or None when it has the ones it gave last. Fails entirely if
-    /// any zone fails: leaving that one out would make it seem to vanish. A failure leaves what the
-    /// source gave last standing, so the next poll reads again.
+    /// One zone that fails fails the read: left out, it would seem to have vanished.
     fn poll(&mut self) -> Result<Option<ZoneStore>, String>;
 
-    /// Whether the source can be read at all as it is set, told without reaching it.
     fn check(&self) -> Result<(), String> {
         Ok(())
     }
 
-    /// Names the source in messages; an error of `poll` leaves it out.
     fn describe(&self) -> String;
 }
 
-/// The zones a source gave last, each under the key the source keeps it by. Empty until a read
-/// succeeds, which is not the same as a read that found no zones.
 pub(crate) struct HeldZones<K>(Option<BTreeMap<K, Zone>>);
 
 impl<K> Default for HeldZones<K> {
@@ -192,7 +167,6 @@ impl<K: Ord> HeldZones<K> {
         self.0.as_ref()?.get(key)
     }
 
-    /// None until a read succeeds.
     pub(crate) fn len(&self) -> Option<usize> {
         self.0.as_ref().map(BTreeMap::len)
     }
@@ -211,7 +185,6 @@ impl<K: Ord> HeldZones<K> {
     }
 }
 
-/// What a database keeps: the text of each zone under its origin, an empty one being the root.
 impl HeldZones<String> {
     pub(crate) fn read_row(
         &self,
@@ -225,7 +198,6 @@ impl HeldZones<String> {
         Ok(())
     }
 
-    /// [`HeldZones::replace`] for the rows of `source`.
     pub(crate) fn replace_rows(
         &mut self,
         source: &str,
@@ -240,10 +212,8 @@ impl HeldZones<String> {
     }
 }
 
-/// Reads every zone-extension file in a directory.
 pub struct DirZoneSource {
     dir: PathBuf,
-    /// Each file as it stood before it was read.
     stamps: BTreeMap<PathBuf, FileStamp>,
     held: HeldZones<PathBuf>,
 }
@@ -273,8 +243,6 @@ impl DirZoneSource {
 }
 
 impl ZoneSource for DirZoneSource {
-    /// The file name without extension is the origin; a directive in the file can override it. Only
-    /// files whose stamp moved are read.
     fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
         let mut stamps = BTreeMap::new();
         let mut read = BTreeMap::new();
@@ -284,7 +252,6 @@ impl ZoneSource for DirZoneSource {
         for path in files {
             let stamp =
                 FileStamp::of(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-            // Deleted since it was listed.
             if !stamp.exists() {
                 continue;
             }

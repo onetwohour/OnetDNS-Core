@@ -1,5 +1,3 @@
-//! URL parsing and redirect resolution.
-
 use super::HttpError;
 
 #[derive(Clone, Copy)]
@@ -15,8 +13,6 @@ pub(super) struct Url {
     pub(super) path: String,
 }
 
-/// Strict about ports and brackets: accepting an ambiguous form could connect somewhere
-/// other than intended.
 pub(super) fn parse_url(s: &str) -> Result<Url, HttpError> {
     if s.is_empty()
         || s.chars()
@@ -101,7 +97,6 @@ pub(super) fn parse_url(s: &str) -> Result<Url, HttpError> {
     })
 }
 
-/// Omits the port when it is the scheme's default.
 pub(super) fn host_header(url: &Url) -> String {
     let default = matches!(url.scheme, Scheme::Http if url.port == 80)
         || matches!(url.scheme, Scheme::Https if url.port == 443);
@@ -159,7 +154,6 @@ pub(super) fn resolve_redirect(current: &str, location: &str) -> Result<String, 
     Ok(format!("{scheme}://{host}{}", normalize_path(&merged)))
 }
 
-/// Removes `.` and `..` segments.
 fn normalize_path(path: &str) -> String {
     let (path_part, suffix) = match path.find(['?', '#']) {
         Some(i) => (&path[..i], &path[i..]),

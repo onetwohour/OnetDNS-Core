@@ -1,6 +1,3 @@
-//! Shares DHCPv4 bindings with the servers in `cluster_peers`: each sends its own to the others
-//! every 30 seconds, and each takes in those newer than what it holds.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +12,6 @@ use onetdns_edge::dhcp;
 use crate::config::RestartHook;
 use crate::threads::JobGroup;
 
-/// Starts the thread sending bindings to the other servers.
 fn spawn_lease_sync(
     pool: Arc<Mutex<dhcp::LeasePool>>,
     peers: Vec<String>,
@@ -65,7 +61,6 @@ fn spawn_lease_sync(
         .map(Some)
 }
 
-/// Posts one request of bindings to a peer.
 fn send(
     url: &str,
     token: &str,
@@ -82,7 +77,6 @@ fn send(
     answer(response)
 }
 
-/// How a peer answered one request.
 #[derive(Debug, PartialEq)]
 enum Answer {
     Took,
@@ -106,8 +100,7 @@ fn answer(response: onetdns_http::Resp) -> Result<Answer, String> {
     }
 }
 
-/// Sends `items` in one request, or in halves while the peer answers that a request is too large.
-/// Returns how many requests the peer took.
+/// In halves while the peer answers that a request is too large.
 fn deliver(
     items: &[String],
     post: &mut impl FnMut(&str) -> Result<Answer, String>,
@@ -142,8 +135,6 @@ fn binding_json(binding: &dhcp::Binding) -> String {
     )
 }
 
-/// Runs only with a DHCPv4 pool, cluster peers and a control token; a config change stops and joins
-/// the previous job, then starts a new one.
 pub(crate) fn lease_sync_restart(
     jobs: Arc<JobGroup>,
     dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
@@ -178,7 +169,7 @@ pub(crate) fn lease_sync_restart(
     })
 }
 
-/// Takes in the bindings a peer sent; one malformed entry rejects the whole batch.
+/// One malformed entry rejects the whole batch.
 pub(crate) fn apply_lease_sync(
     pool: &Arc<Mutex<dhcp::LeasePool>>,
     body: &str,

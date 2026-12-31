@@ -94,7 +94,6 @@ fn handshake_wrapping() {
 }
 
 #[test]
-/// As an out-of-order message.
 fn wrong_handshake_type_rejected() {
     let hs = HandshakeMsg::new(HandshakeType::Finished, vec![0; 10]);
     assert_eq!(
@@ -108,7 +107,6 @@ fn wrong_handshake_type_rejected() {
 }
 
 #[test]
-/// Accepting them would let implementation differences steer negotiation.
 fn noncanonical_extensions_and_hello_fields_are_rejected() {
     let extension = Extension::supported_versions_server(TLS13);
     let mut encoded = Writer::new();
@@ -154,7 +152,6 @@ fn noncanonical_extensions_and_hello_fields_are_rejected() {
 }
 
 #[test]
-/// Each reason matches the alert RFC 8446 sets.
 fn tls13_server_hello_rejections_name_their_alert() {
     let hello = hello_with(vec![
         Extension::supported_versions_client(&[TLS13]),
@@ -259,8 +256,6 @@ fn tls13_server_hello_rejections_name_their_alert() {
 }
 
 #[test]
-/// The chosen group must be among the supported groups with no key share sent in the first
-/// hello, and the request must change something in the hello.
 fn hello_retry_request_may_select_another_offered_group_or_carry_only_a_cookie() {
     let hello = hello_with(vec![
         Extension::supported_versions_client(&[TLS13]),
@@ -359,7 +354,6 @@ fn selected_alpn_names_the_reason_for_rejection() {
 }
 
 #[test]
-/// The binder's coverage would be wrong.
 fn tls13_psk_extension_must_be_last() {
     let mut ch = ClientHello {
         legacy_version: TLS12,
@@ -404,7 +398,6 @@ fn hello_with(extensions: Vec<Extension>) -> ClientHello {
 }
 
 #[test]
-/// Extensions this stack does not interpret are not looked into.
 fn client_hello_rejects_malformed_extensions_it_interprets() {
     let interpreted = [
         Extension::server_name("dns.example"),
@@ -483,7 +476,6 @@ fn client_hello_rejects_malformed_extensions_it_interprets() {
 }
 
 #[test]
-/// Well-formed but with no usable name is accepted.
 fn server_name_list_must_be_well_formed() {
     let list = |entries: &[(u8, &[u8])]| {
         let mut w = Writer::new();
@@ -531,8 +523,6 @@ fn server_name_list_must_be_well_formed() {
 }
 
 #[test]
-/// Without a PSK offer, signature_algorithms and supported_groups; with one,
-/// psk_key_exchange_modes; supported_groups and key_share go together.
 fn tls13_hello_requires_the_extensions_rfc_8446_mandates() {
     let versions = || Extension::supported_versions_client(&[TLS13]);
     let groups = || Extension::supported_groups(&[X25519]);

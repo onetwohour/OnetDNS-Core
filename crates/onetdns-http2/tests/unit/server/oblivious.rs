@@ -14,8 +14,6 @@ use crate::testing::{read_frame, send_frame};
 use crate::wire::{strip_headers, strip_padding};
 use crate::{Fields, H2Error, ObliviousMedia};
 
-/// Reverses the message; "unknown" stands for another key, "drop" for a relay refused outright
-/// and "unanswered" for a query the resolver does not answer.
 struct EchoTarget {
     is_target: bool,
 }
@@ -34,7 +32,6 @@ impl Oblivious for EchoTarget {
         }
     }
 
-    /// Echoes where it would relay; a few hosts stand for the ways a relay ends.
     fn proxy(&self, target_host: &str, target_path: &str, message: &[u8]) -> ObliviousReply {
         match target_host {
             "denied.example" => ObliviousReply::ProxyError {
@@ -55,8 +52,6 @@ impl Oblivious for EchoTarget {
     }
 }
 
-/// Reverses the request; "unknown" stands for a key it does not hold and "unanswered" for a
-/// query the resolver does not answer.
 struct EchoGateway;
 
 impl ObliviousHttp for EchoGateway {
@@ -81,8 +76,6 @@ impl ObliviousHttp for EchoGateway {
     }
 }
 
-/// Relays at /relay to a gateway that reverses the request; "refused" stands for a gateway
-/// answering 503 and "denied" for a client the relay does not admit.
 struct EchoRelay;
 
 impl ObliviousHttp for EchoRelay {
@@ -179,7 +172,6 @@ fn h1_routes_encapsulated_requests_to_the_gateway() {
 }
 
 #[test]
-/// The gateway takes encapsulated requests at its own path only, and its path is not a DoH path.
 fn h1_refuses_gateway_requests_it_cannot_serve() {
     let at_doh_path = h1_gateway_post(
         "/dns-query",
@@ -255,8 +247,6 @@ fn h1_routes_oblivious_messages_to_the_target() {
 }
 
 #[test]
-/// A token in the path means nothing for a relayed message, and a listener that is not a
-/// target treats the type like any other it does not take.
 fn h1_refuses_oblivious_messages_it_cannot_serve() {
     let with_token = h1_oblivious_post("/dns-query/0123abcd", b"abc", TARGET);
     assert!(with_token.starts_with("HTTP/1.1 404 "), "{with_token}");
@@ -347,7 +337,6 @@ fn h1_serves_configs_only_on_a_target() {
     assert!(plain.starts_with("HTTP/1.1 404 "), "{plain}");
 }
 
-/// Sends one request on a stream and returns the response header fields and body.
 fn h2_request_on(
     client: &mut TcpStream,
     sid: u32,
@@ -600,8 +589,6 @@ fn h2_serves_the_gateway_beside_doh() {
 }
 
 #[test]
-/// The client half of ODoH and OHTTP: configs by GET, messages by POST in each protocol's media
-/// type, and a stale key as status 401.
 fn h2_client_fetches_configs_and_sends_oblivious_messages() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

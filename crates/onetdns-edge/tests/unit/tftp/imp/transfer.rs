@@ -4,8 +4,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::sync::mpsc;
 
 #[test]
-/// A transfer whose disk job fails, or whose disk thread is gone, ends with an ERROR, so the
-/// peer does not send again until it gives up (RFC 1350).
 fn a_failed_disk_job_ends_the_transfer_with_an_error() {
     let root = ScratchDir::new();
     std::fs::write(root.join("boot.bin"), [1u8; 10]).unwrap();

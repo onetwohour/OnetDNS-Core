@@ -1,7 +1,3 @@
-//! Threads that resolve what waits on upstreams. A pool belongs to one owner, such as the reader of
-//! a socket or a listener, so owners share no lock. Outsiders decide how many queries wait, so the
-//! process bounds together the threads that pools start when all of theirs are busy.
-
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -13,11 +9,10 @@ use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use crate::memory::{queue_entry_bytes, queue_room};
 use crate::places::{Place, Places};
 
-/// std's default thread stack, the one base workers resolve on.
+/// std's default.
 pub const STACK_BYTES: usize = 2 << 20;
 
-/// How long an extra worker stays without work: shorter starts threads for every burst, longer
-/// keeps a burst's stacks after it.
+/// Shorter starts threads for every burst, longer keeps a burst's stacks after it.
 pub const IDLE: Duration = Duration::from_secs(30);
 
 static RUNNING: Places = Places::new();
@@ -30,23 +25,19 @@ pub fn limit() -> usize {
     paid.min(crate::upstream::left())
 }
 
-/// The place of one extra worker; dropping it gives the place back.
 #[must_use]
 pub struct Extra {
     _place: Place<'static>,
 }
 
 impl Extra {
-    /// None while the process runs as many extra workers as it may.
     pub fn try_new() -> Option<Self> {
         RUNNING.take(limit()).map(|place| Self { _place: place })
     }
 }
 
-/// What the threads of a pool do with its jobs.
 pub trait Work: Send + Sync + 'static {
     type Job: Send + 'static;
-    /// What a thread keeps from one job to the next.
     type Local;
 
     fn local(&self) -> Self::Local;
@@ -54,7 +45,6 @@ pub trait Work: Send + Sync + 'static {
     fn run(&self, local: &mut Self::Local, job: Self::Job);
 }
 
-/// Work whose jobs are closures.
 pub struct Closures;
 
 impl Work for Closures {
@@ -68,12 +58,9 @@ impl Work for Closures {
     }
 }
 
-/// What a pool gives back when it does not take a job.
 #[derive(Debug)]
 pub enum Refused<T> {
-    /// Every thread is busy and what waits leaves no room for the job, or the pool has closed.
     Full(T),
-    /// No thread serves the pool and none can start.
     Unserved(T),
 }
 
@@ -92,33 +79,25 @@ impl<T> Refused<T> {
     }
 }
 
-/// One source of jobs, such as a connection, in a pool from [`Pool::taking_turns`]. Flows with jobs
-/// waiting take one job each in turn.
 #[derive(Default)]
 pub struct Flow {
-    /// The turn its next job takes, unless the pool has moved past it.
     next: u64,
 }
 
-/// What a job of type `J` makes a pool hold while it waits, besides what the job points to.
 pub const fn waiting_bytes<J>() -> usize {
     queue_entry_bytes::<Waiting<J>>()
 }
 
-/// The jobs waiting for a thread, each with the bytes it was counted as.
 enum Jobs<J> {
-    /// Taken in the order they came.
     Arrival(VecDeque<(J, usize)>),
-    /// Taken by turn, and in the order they came within a turn.
     Turns(Turns<J>),
 }
 
 struct Turns<J> {
     waiting: BinaryHeap<Waiting<J>>,
-    /// The turn of the job taken last. A flow with nothing waiting starts there, so time without
-    /// jobs earns it no turns ahead of the others.
+    /// A flow with nothing waiting starts here, so idling earns no turns.
     now: u64,
-    /// Jobs pushed so far, which orders the jobs of one turn.
+    /// Orders the jobs of one turn.
     arrivals: u64,
 }
 
@@ -172,8 +151,6 @@ impl<J> Jobs<J> {
         }
     }
 
-    /// A job without a flow takes the current turn. Jobs that go in the order they came ignore
-    /// `flow`.
     fn push(&mut self, flow: Option<&mut Flow>, job: J, bytes: usize) {
         let turns = match self {
             Jobs::Arrival(jobs) => return jobs.push_back((job, bytes)),
@@ -193,7 +170,6 @@ impl<J> Jobs<J> {
         turns.arrivals += 1;
     }
 
-    /// Gives back the room a backlog left ([`queue_room`]).
     fn pop(&mut self) -> Option<(J, usize)> {
         match self {
             Jobs::Arrival(jobs) => {
@@ -214,7 +190,6 @@ impl<J> Jobs<J> {
         }
     }
 
-    /// Every waiting job, leaving none.
     fn take(&mut self) -> Self {
         match self {
             Jobs::Arrival(jobs) => Jobs::Arrival(std::mem::take(jobs)),
@@ -227,13 +202,10 @@ impl<J> Jobs<J> {
     }
 }
 
-/// The threads serving one owner: base threads it starts, threads its owner lends, and extra
-/// threads that start in free `Extra` places while none is idle and leave after `IDLE` without
-/// work. A job waits behind busy threads only while what waits fits in the pool's capacity.
+/// A job waits behind busy threads only while what waits fits the capacity.
 pub struct Pool<W: Work> {
     work: W,
     name: &'static str,
-    /// Bytes of jobs that may wait while every thread is busy.
     capacity: usize,
     idle_for: Duration,
     place: fn() -> Option<Extra>,
@@ -246,21 +218,16 @@ struct State<J> {
     jobs: Jobs<J>,
     bytes: usize,
     threads: usize,
-    /// Threads waiting for a job, and ones still starting.
     idle: usize,
-    /// Threads the pool started that may still run, joined when it closes.
     started: Vec<JoinHandle<()>>,
     closed: bool,
 }
 
 impl<W: Work> Pool<W> {
-    /// No threads until the first job. Jobs are taken in the order they came.
     pub fn new(name: &'static str, work: W, capacity: usize) -> Arc<Self> {
         Self::taking(name, work, capacity, IDLE, Extra::try_new)
     }
 
-    /// `new`, for jobs of several flows that take turns ([`Pool::submit_in_turn`]), so a flow
-    /// with many jobs waiting does not hold up the others.
     pub fn taking_turns(name: &'static str, work: W, capacity: usize) -> Arc<Self> {
         Self::build(name, work, capacity, IDLE, Extra::try_new, Jobs::turns())
     }
@@ -271,7 +238,6 @@ impl<W: Work> Pool<W> {
         Self::taking(name, work, capacity, IDLE, || None)
     }
 
-    /// Extra threads take their places from `place` and leave after `idle_for` without work.
     fn taking(
         name: &'static str,
         work: W,
@@ -314,8 +280,6 @@ impl<W: Work> Pool<W> {
         &self.work
     }
 
-    /// Starts `count` base threads, which stay until the pool closes. On an error the ones started
-    /// before it stay as well.
     pub fn start(self: &Arc<Self>, count: usize) -> std::io::Result<()> {
         let mut state = self.lock();
         for _ in 0..count {
@@ -324,9 +288,7 @@ impl<W: Work> Pool<W> {
         Ok(())
     }
 
-    /// Hands a job to an idle thread, or to a new one in a free `Extra` place; with neither, the
-    /// job waits behind the busy threads if `bytes` more fit. `make` builds the job only once the
-    /// pool takes it, so a refused job is never built.
+    /// `make` runs only once the pool takes the job.
     pub fn submit_with<F>(self: &Arc<Self>, bytes: usize, make: F) -> Result<(), Refused<F>>
     where
         F: FnOnce() -> W::Job,
@@ -334,7 +296,6 @@ impl<W: Work> Pool<W> {
         self.submit_as(None, bytes, make)
     }
 
-    /// `submit_with` for a job of `flow`, in a pool from [`Pool::taking_turns`].
     pub fn submit_in_turn<F>(
         self: &Arc<Self>,
         flow: &mut Flow,
@@ -379,8 +340,6 @@ impl<W: Work> Pool<W> {
         Ok(())
     }
 
-    /// Queues a job `submit_with` gave back as unserved, for its owner to run by lending a thread
-    /// with [`Pool::serve`]. Refused as full when `bytes` more do not fit or the pool has closed.
     pub fn hold_with<F>(&self, bytes: usize, make: F) -> Result<(), Refused<F>>
     where
         F: FnOnce() -> W::Job,
@@ -396,15 +355,12 @@ impl<W: Work> Pool<W> {
         Ok(())
     }
 
-    /// `submit_with` for a job already built, counted as its inline size.
     pub fn submit(self: &Arc<Self>, job: W::Job) -> Result<(), Refused<W::Job>> {
         self.submit_with(std::mem::size_of::<W::Job>(), || job)
             .map_err(|refused| refused.map(|job| job()))
     }
 
-    /// Lends the calling thread to the pool until `stay` turns false while no job waits, or the
-    /// pool closes. Asks `stay` only when it wakes without a job, so whoever changes the answer
-    /// calls `wake`.
+    /// Asks `stay` only when it wakes without a job, so whoever changes it calls `wake`.
     pub fn serve(&self, local: &mut W::Local, stay: impl Fn() -> bool) {
         let mut state = self.lock();
         state.threads += 1;
@@ -413,16 +369,13 @@ impl<W: Work> Pool<W> {
         self.serve_jobs(local, None, stay);
     }
 
-    /// Wakes the threads waiting for a job, so a lent one asks its owner again whether to stay.
     pub fn wake(&self) {
         // Under the lock, so a lent thread between asking and waiting does not miss it.
         drop(self.lock());
         self.ready.notify_all();
     }
 
-    /// Takes no more jobs; the threads finish what waits and leave. Joins the threads the pool
-    /// started, or with a `deadline` only those that have left by then, and returns how many of
-    /// them ended outside a request boundary. Threads lent to the pool are their owner's to join.
+    /// Returns how many ended outside a request boundary.
     pub fn close(&self, deadline: Option<Instant>) -> usize {
         let mut state = self.lock();
         state.closed = true;
@@ -451,8 +404,6 @@ impl<W: Work> Pool<W> {
             .count()
     }
 
-    /// `close`, except that the jobs still waiting are dropped rather than run: for an owner that
-    /// can no longer use what they would produce.
     pub fn abandon(&self, deadline: Option<Instant>) -> usize {
         let waiting = {
             let mut state = self.lock();
@@ -464,8 +415,7 @@ impl<W: Work> Pool<W> {
         self.close(deadline)
     }
 
-    /// Starts a thread that serves until the pool closes, or until `rest` passes without a job.
-    /// The caller holds `state`, so the thread counts as idle before it can look for work.
+    /// With `state` held, the thread counts as idle before it can look for work.
     fn spawn(
         self: &Arc<Self>,
         state: &mut State<W::Job>,
@@ -490,8 +440,7 @@ impl<W: Work> Pool<W> {
                 Ok(())
             }
             Err(error) => {
-                // Only every power-of-two failure, so running out of threads does not flood the
-                // log.
+                // Only at powers of two, so running out of threads does not flood the log.
                 static FAILURES: AtomicU64 = AtomicU64::new(0);
                 let count = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
                 if count.is_power_of_two() {
@@ -508,10 +457,6 @@ impl<W: Work> Pool<W> {
         }
     }
 
-    /// Takes jobs until the pool closes with none waiting, until `rest` passes without a job, or
-    /// until `stay` turns false; it never leaves a job waiting. `stay` is asked whenever the thread
-    /// wakes without a job. The thread counts among the pool's threads and idle ones until it
-    /// returns. A job's panic ends only that job.
     fn serve_jobs(&self, local: &mut W::Local, rest: Option<Duration>, stay: impl Fn() -> bool) {
         let mut state = self.lock();
         loop {

@@ -66,8 +66,6 @@ fn new_key_held_down_then_promoted() {
 }
 
 #[test]
-/// When a pending key was last seen decides whether its observation stayed continuous, so a
-/// restart that lost the time would restart the hold-down.
 fn seeing_a_pending_key_again_needs_saving() {
     let zone = n("example.com");
     let now = 1_700_000_000u64;
@@ -88,9 +86,6 @@ fn seeing_a_pending_key_again_needs_saving() {
 }
 
 #[test]
-/// Looking again when [`refresh_secs`] says, or after a failed look when [`retry_secs`] says,
-/// keeps the observation continuous, also when the TTL is shorter than RFC 5011 lets a
-/// resolver look.
 fn a_key_seen_on_schedule_completes_hold_down() {
     let zone = n("example.com");
     let start = 1_700_000_000u64;

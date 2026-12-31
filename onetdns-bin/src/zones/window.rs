@@ -1,51 +1,37 @@
-//! How many requests to keep in flight to one peer, and how long to wait before sending one again:
-//! as few as still get them all through in time, opened by one for each answer, so a burst leaves as
-//! answers come back instead of at once, halved when requests are lost, and resent on RFC 6298's
-//! timer.
-
 use std::time::{Duration, Instant};
 
 /// Requests to one peer that a 16-bit message ID can tell apart.
 pub(super) const MESSAGE_IDS: usize = 1 << 16;
 
-/// The resend timeout until an answer has timed the round trip (RFC 6298).
+/// RFC 6298.
 pub(super) const INITIAL_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// RFC 6298 rounds a measured timeout up to this, so an answer that is late is not resent.
+/// RFC 6298 rounds a measured timeout up to this.
 const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// RFC 6298 lets a backed-off timeout stop growing here.
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Requests in flight to one peer, how long its answers take, and how many it answered since the
-/// window last let requests go.
 #[derive(Default)]
 pub(super) struct Window {
     in_flight: usize,
-    /// From sending a request to handling its answer, smoothed as RFC 6298 smooths round trips.
+    /// Smoothed as RFC 6298 does.
     round_trip: Option<Duration>,
-    /// How far answers stray from `round_trip`, smoothed as RFC 6298 does.
     variation: Duration,
-    /// The shortest round trip since the window last emptied: one without the queue the window's own
-    /// requests build at a slower peer.
+    /// Without the queue the window's own requests build at a slower peer.
     fastest: Option<Duration>,
     /// Doublings of the timeout since an answer last timed a round trip.
     backoff: u32,
     answered: usize,
-    /// The most in flight once requests were lost (RFC 5681).
+    /// Set once requests were lost (RFC 5681).
     limit: Option<usize>,
-    /// Answers in a full window toward the next step of `limit`.
     toward_limit: usize,
-    /// When a loss last halved `limit`. A request sent before then was lost to the same congestion.
+    /// A request sent before then was lost to the same congestion.
     halved_at: Option<Instant>,
 }
 
 impl Window {
-    /// How many more may go now. The window is the fewest in flight that still get `requests`
-    /// requests through within `within` at the fastest round trip (Little's law), one until the
-    /// first answer, and no more than the message IDs or the limit losses set. It grows by at most
-    /// one for each answer since the last call, as TCP's slow start does (RFC 5681), and lets one
-    /// go when nothing is in flight.
+    /// Little's law at the fastest round trip, one more for each answer as in slow start.
     pub(super) fn room(&mut self, requests: usize, within: Duration) -> usize {
         let grown = self
             .answered
@@ -78,10 +64,7 @@ impl Window {
         self.in_flight += 1;
     }
 
-    /// A request left flight, answered after `round_trip` or not at all. Only the answer to a
-    /// request sent once times the round trip: one resent could be answering any copy (Karn's rule).
-    /// An answer to a full window raises the limit by one for each window answered, as TCP's
-    /// congestion avoidance does (RFC 5681).
+    /// Only one sent once times the round trip (Karn's rule).
     pub(super) fn landed(&mut self, round_trip: Option<Duration>) {
         let full = self.limit.is_some_and(|limit| self.in_flight >= limit);
         self.in_flight = self.in_flight.saturating_sub(1);
@@ -112,9 +95,7 @@ impl Window {
         self.variation = variation;
     }
 
-    /// A request sent once at `sent` went unanswered for its timeout and leaves flight. The loss
-    /// limits the window to half of what was in flight (RFC 5681), once for each congestion: a
-    /// request sent before the last halving was lost to the congestion that caused it.
+    /// Halved once for each congestion (RFC 5681).
     pub(super) fn lost(&mut self, sent: Instant, now: Instant) {
         if self.halved_at.is_none_or(|at| sent >= at) {
             self.limit = Some((self.in_flight / 2).max(1));
@@ -124,8 +105,7 @@ impl Window {
         self.in_flight = self.in_flight.saturating_sub(1);
     }
 
-    /// How long to wait for an answer before sending a request again: RFC 6298's timeout from the
-    /// round trips answers took, `initial` until one has, doubled for each expiry since.
+    /// `initial` until an answer has timed the round trip.
     pub(super) fn timeout(&self, initial: Duration) -> Duration {
         let measured = match self.round_trip {
             None => initial,
@@ -139,10 +119,7 @@ impl Window {
             .min(MAX_TIMEOUT)
     }
 
-    /// A request went unanswered for `waited`. If that is the whole timeout, the timeout doubles and
-    /// stays doubled until an answer times a round trip again: otherwise a peer slower than the
-    /// timeout would have every request resent, and Karn's rule would leave its round trip never
-    /// timed. Requests that time out together double it once, as TCP's single timer does.
+    /// Stays doubled until an answer times a round trip, or a slow peer never would.
     pub(super) fn expired(&mut self, waited: Duration, initial: Duration) {
         if waited >= self.timeout(initial) {
             self.backoff = self.backoff.saturating_add(1);

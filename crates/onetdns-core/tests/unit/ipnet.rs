@@ -130,7 +130,6 @@ fn parse_and_contains_v4() {
 }
 
 #[test]
-/// Left set, one range would compare unequal to itself.
 fn host_bits_are_masked() {
     let net: IpNet = "127.0.0.1/8".parse().unwrap();
     assert_eq!(net.network(), ip("127.0.0.0"));

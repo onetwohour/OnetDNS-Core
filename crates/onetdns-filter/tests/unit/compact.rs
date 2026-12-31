@@ -63,7 +63,6 @@ fn matches_borrow_the_query_instead_of_retaining_domain_text() {
 }
 
 #[test]
-/// Otherwise another party's domain would match this server's rule.
 fn suffix_match_requires_a_dns_label_boundary() {
     let map = compact(&[("example.com", 1), ("ample.net", 2)]);
     assert!(map.lookup_suffix("notexample.com").is_none());
@@ -219,7 +218,6 @@ fn empty_map_is_queryable_without_special_allocation() {
 }
 
 #[test]
-/// A recursive walk would overflow the stack.
 fn pathological_key_length_does_not_use_the_call_stack() {
     let key = "a".repeat(100_000);
     let map = compact(&[(&key, 7)]);

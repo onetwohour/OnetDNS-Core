@@ -2,7 +2,6 @@ use super::*;
 use crate::h3::encode_frame;
 use crate::h3::testing::{encoded_headers, fresh};
 
-/// The head of a DNS POST with a body of `len` bytes.
 fn post_head(len: usize) -> Vec<u8> {
     let len = len.to_string();
     encoded_headers(&[
@@ -173,9 +172,6 @@ fn assert_bad_request(buf: &[u8]) {
 }
 
 #[test]
-/// The HTTP/1.1 and HTTP/2 paths answer 415 and 405 too; transports of one server must give the
-/// same answer. A repeated content-type stays 400, since it lets front and back ends read the
-/// same bytes differently.
 fn request_rejections_carry_the_matching_status() {
     let dns = b"\x12\x34dns";
     let build = |headers: &[(&[u8], &[u8])]| {
@@ -236,7 +232,6 @@ fn request_rejections_carry_the_matching_status() {
 }
 
 #[test]
-/// Bad frame order is a connection error; the others reject only that request.
 fn request_rejects_bad_frame_order_duplicate_pseudo_and_length_mismatch() {
     let mut data_first = Vec::new();
     encode_frame(&mut data_first, FRAME_DATA, b"dns");
@@ -411,8 +406,6 @@ fn response_rejects_invalid_field_syntax() {
 }
 
 #[test]
-/// content-type and the DNS body limit are DoH rules, not HTTP message format. Treating them as
-/// malformed would close the whole connection with H3_MESSAGE_ERROR on one 404 text/html.
 fn answers_without_a_dns_message_are_not_malformed() {
     fn answer(headers: &[(&[u8], &[u8])], body: &[u8]) -> H3Response {
         match extract_dns_response(
@@ -495,8 +488,7 @@ fn answers_without_a_dns_message_are_not_malformed() {
         ),
         fresh(dns)
     );
-    // RFC 8484 has a DoH client take the Age off the TTLs, so the answer carries it up. Of
-    // several, the largest counts.
+    // RFC 8484 has a DoH client take the Age off the TTLs.
     assert_eq!(
         answer(
             &[
@@ -515,8 +507,6 @@ fn answers_without_a_dns_message_are_not_malformed() {
 }
 
 #[test]
-/// Bad message content rejects only that message, but RFC 9114 and RFC 9204 make bad frame
-/// layout and undecodable headers connection errors.
 fn message_stream_frame_errors_close_the_connection() {
     let headers = encoded_headers(&[
         (b":method", b"POST"),
@@ -609,8 +599,6 @@ fn message(head: &[u8], rest: &[(u64, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
-/// RFC 9114 allows one trailer section at the end and 1xx interim responses before the final
-/// one; rejecting them breaks conforming peers.
 fn trailers_and_interim_responses_are_accepted() {
     let dns: &[u8] = b"\x12\x34dns";
     let trailer = encoded_headers(&[(b"x-checksum", b"abc")]);
@@ -645,9 +633,6 @@ fn trailers_and_interim_responses_are_accepted() {
 }
 
 #[test]
-/// HEADERS or DATA after trailers is a frame layout error and closes the connection.
-/// Pseudo-headers or connection-specific fields in trailers, a 101, a body after an interim
-/// response, and a response with no final head are message errors only.
 fn trailer_and_interim_violations_are_rejected() {
     let dns: &[u8] = b"\x12\x34dns";
     let request_head = post_head(dns.len());
@@ -745,8 +730,6 @@ fn an_answer_says_what_it_is_and_how_long_it_stays_fresh() {
 }
 
 #[test]
-/// The body is taken in the buffer the response arrived in, whatever frames it is split over and
-/// whatever frames lie between.
 fn a_body_in_pieces_is_taken_in_place() {
     let dns: &[u8] = b"\x12\x34 an answer in three pieces";
     let trailer = encoded_headers(&[(b"x-checksum", b"abc")]);

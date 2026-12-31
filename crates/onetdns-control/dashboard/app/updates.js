@@ -1,8 +1,5 @@
-// Update checks and installs.
-
 const UPDATE_CHANNELS = [['stable','정식판'],['alpha','알파']];
-// 접속할 때 새 릴리스를 다시 확인하려면 마지막 확인에서 이만큼(초) 지나야 한다. 새로고침할 때마다
-// 확인하면 출발 주소당 요청 수가 제한된 GitHub API 를 그 한도까지 부를 수 있다.
+// Seconds. GitHub limits API requests per source address.
 const UPDATE_VISIT_CHECK_AGE = 60*60;
 
 class Updates extends Part {
@@ -15,9 +12,7 @@ class Updates extends Part {
     if(fresh())this.setState({update:r.body});
     return r.body;
   }
-  // 접속할 때 마지막 확인이 없거나 오래됐으면 새 릴리스를 확인한다. 확인은 관리자만 시작할 수 있다.
-  // 주기 확인을 끈 노드는 운영자가 시키지 않은 바깥 연결을 원하지 않으므로 여기서도 확인하지 않는다.
-  // 결과는 버튼으로 확인할 때와 달리 알림 없이 화면에만 반영한다.
+  // With periodic checks off, the operator wants no outside connection unasked.
   async checkUpdateOnVisit(u){
     if(!u||this.state.authRole!=='admin'||u.participating!==true||u.release_check===false||u.task||this._updateWatch)return;
     const checkedAt=Number(u.checked_at);
@@ -31,7 +26,6 @@ class Updates extends Part {
     await this.followUpdate(watch,id);
   }
   goUpdate=()=>this.app.go('operations')();
-  // A result from the old channel no longer shows, so the new one is checked right away.
   setUpdateChannel=async(next)=>{
     const u=this.state.update;
     if(next===u.channel||!await this.app.config.cset({update_channel:next}))return;
@@ -53,9 +47,7 @@ class Updates extends Part {
     this.setState({updateBusy:kind});
     await this.followUpdate(watch,r.body.id);
   };
-  // 설치와 되돌리기가 끝나면 서버가 다시 시작해 작업 결과를 못 받은 채 연결이 끊길 수 있다.
-  // 끊김은 다시 시작하는 중으로 보고, 다시 붙었을 때의 401에서 페이지를 다시 읽는다(authExpired).
-  // 인계로 바뀌면 세션이 이어지므로, 실행 중인 버전이 바뀐 것을 보고 페이지를 다시 읽는다.
+  // The restart can cut the connection before the result arrives.
   async followUpdate(watch,id){
     const current=()=>this._updateWatch===watch;
     const finish=()=>{this._updateWatch=null;this.setState({updateBusy:null});};
@@ -85,7 +77,6 @@ class Updates extends Part {
       if(!current())return;
     }
   }
-  /** Tells what the check found, by the status `u` read after it. */
   toastUpdateCheck(u){
     const {result,new_version:version,detail}=u||{};
     if(result==='up_to_date')return this.toastMsg('최신 버전입니다');
@@ -126,7 +117,6 @@ class Updates extends Part {
       checkedAt:u.checked_at?this.app.language.relTime(u.checked_at):'',
       releaseUrl,applyLabel:this.tr('{version} 버전 설치',{version:newVersion}),rollbackLabel:this.tr('{version} 버전으로 되돌리기',{version:rollbackTo}),
       onCheck:this.updateTask('check'),onApply:this.updateTask('apply'),onRollback:this.updateTask('rollback')};
-    // 운영 화면에서는 바로 아래 업데이트 절이 같은 상태를 보인다.
     let banner='',bannerAction=false;
     if(s.view!=='operations'){
       if(task&&task!=='check')banner=busyText;

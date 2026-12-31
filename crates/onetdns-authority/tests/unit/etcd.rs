@@ -6,8 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use onetdns_core::test_sockets::deadline_accept;
 
-/// The endpoint name is never looked up through the operating system, which may be this
-/// server.
 #[test]
 fn hostname_requires_explicit_bootstrap_address() {
     let (_, ca_der) = self_signed("etcd.test");
@@ -19,8 +17,6 @@ fn hostname_requires_explicit_bootstrap_address() {
     assert!(error.contains("separate DNS server"), "{error}");
 }
 
-/// Connects to the resolved address but keeps the name for the Host header and certificate
-/// check. The name is resolved at each read, so a lookup that fails fails that read alone.
 #[test]
 fn bootstrap_address_preserves_hostname_authority() {
     let (server_config, ca_der) = self_signed("etcd.test");
@@ -77,11 +73,9 @@ fn endpoint_parser_handles_ipv6_and_refuses_paths() {
     assert!(endpoint_parts("http://host/path").is_err());
 }
 
-/// What an etcd for range queries answers, and whether each query so far asked for keys alone.
 #[derive(Default)]
 struct FakeEtcd {
     cluster: u64,
-    /// Origin, value and the revision it was set at.
     zones: Vec<(&'static str, Vec<u8>, u64)>,
     asked: Vec<bool>,
 }
@@ -161,7 +155,6 @@ fn fake_etcd(zones: Vec<(&'static str, Vec<u8>, u64)>) -> (String, Arc<Mutex<Fak
     (format!("http://{addr}"), etcd)
 }
 
-/// A server certificate for `name`, and the DER to trust it by.
 fn self_signed(name: &str) -> (Arc<onetdns_tls::ServerConfig>, Vec<u8>) {
     let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
     let certificate = ck.cert.der().to_vec();
@@ -170,9 +163,6 @@ fn self_signed(name: &str) -> (Arc<onetdns_tls::ServerConfig>, Vec<u8>) {
     (Arc::new(config), certificate)
 }
 
-/// etcd over TLS requiring authentication: issues `tok-<generation>` and rejects requests
-/// without the current token, so raising the returned generation expires the issued one. Also
-/// returns the endpoint, the request heads it saw, and the DER to trust.
 fn fake_etcd_auth(
     zones: Vec<(&'static str, String)>,
 ) -> (String, Arc<Mutex<Vec<String>>>, Vec<u8>, Arc<AtomicU64>) {
@@ -323,7 +313,6 @@ fn only_a_changed_revision_fetches_the_values_again() {
 }
 
 #[test]
-/// Left out, a zone whose value cannot be read would seem to have been deleted.
 fn a_value_that_cannot_be_read_fails_the_read() {
     let text = zone_text("a.test");
     let (endpoint, etcd) = fake_etcd(vec![("a.test", text.clone().into_bytes(), 1)]);
@@ -335,7 +324,7 @@ fn a_value_that_cannot_be_read_fails_the_read() {
         assert!(error.contains("a.test"), "{error}");
     }
 
-    // A cluster built anew, whose key happens to have the revision the old one had.
+    // A new cluster whose key happens to have the revision the old one had.
     let rebuilt = text.replace("10.0.0.1", "10.0.0.2").into_bytes();
     etcd.lock().unwrap().zones[0] = ("a.test", rebuilt, 1);
     assert!(
@@ -345,7 +334,6 @@ fn a_value_that_cannot_be_read_fails_the_read() {
 }
 
 #[test]
-/// The answer is read up to the budget of a source; parsing it must not stop shorter.
 fn a_range_answer_over_a_mebibyte_loads() {
     let mut text = zone_text("etcd-big.test");
     for index in 0..6_000 {
@@ -368,7 +356,6 @@ fn rejects_https_without_trust_store() {
     assert!(err.contains("needs a CA"), "{err}");
 }
 
-/// Gets a token, reuses it, and signs in again when it is rejected.
 #[test]
 fn auth_token_flow() {
     let (endpoint, observed, ca_der, generation) =
@@ -461,7 +448,6 @@ fn plain_http_reaches_only_loopback_and_never_carries_credentials() {
     );
 }
 
-/// `check` judged the endpoint, not where a redirect leads.
 #[test]
 fn a_redirect_is_an_error() {
     let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -490,8 +476,6 @@ fn a_redirect_is_an_error() {
     );
 }
 
-/// Go's HTTP server sends a body of unknown length in chunks, and ends the session with
-/// close_notify after either framing.
 #[test]
 fn https_etcd_self_tls() {
     use onetdns_tls::server_handshake;

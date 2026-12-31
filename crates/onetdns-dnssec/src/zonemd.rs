@@ -1,6 +1,3 @@
-//! ZONEMD (RFC 8976): the digest of a whole zone, checked when it is loaded and computed again when
-//! this server changes the zone.
-
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 use crate::records::Rrsig;
@@ -13,7 +10,6 @@ const SIMPLE: u8 = 1;
 const SHA384: u8 = 1;
 const SHA512: u8 = 2;
 
-/// The digest length of a hash algorithm this server computes.
 fn digest_len(hash_alg: u8) -> Option<usize> {
     match hash_alg {
         SHA384 => Some(48),
@@ -22,19 +18,14 @@ fn digest_len(hash_alg: u8) -> Option<usize> {
     }
 }
 
-/// Checks that a transferred zone is complete; RRSIG covers single RRsets, while this catches
-/// dropped records.
 pub struct Zonemd {
-    /// When it differs from the zone's serial there is nothing to compute.
     pub serial: u32,
     pub scheme: u8,
     pub hash_alg: u8,
-    /// Its length must match the algorithm.
     pub digest: Vec<u8>,
 }
 
 impl Zonemd {
-    /// `None` when the type differs or the 6-byte header is short.
     pub fn from_record(rec: &Record) -> Option<Zonemd> {
         if rec.rtype.0 != ZONEMD_TYPE {
             return None;
@@ -62,7 +53,6 @@ impl Zonemd {
     }
 }
 
-/// Whether `record` is a digest of the zone at `apex`.
 pub(crate) fn at_apex(record: &Record, apex: &Name) -> bool {
     record.rtype.0 == ZONEMD_TYPE && record.name.eq_ignore_case(apex)
 }
@@ -73,16 +63,12 @@ pub enum ZonemdResult {
 
     Absent,
 
-    /// A supported ZONEMD exists and none matches; the zone must not be accepted.
     Mismatch,
 
-    /// Every ZONEMD has an unknown scheme, algorithm or length.
     Unsupported,
 }
 
-/// Verified when any apex ZONEMD matches; RFC 8976 allows several. Unsupported and Mismatch are
-/// kept apart because the first is a lack of means and the second a broken zone. Records whose
-/// serial differs from `soa_serial` are skipped.
+/// RFC 8976 allows several; one that matches is enough.
 pub fn verify_zonemd(records: &[Record], apex: &Name, soa_serial: u32) -> ZonemdResult {
     let zonemds: Vec<&Record> = records.iter().filter(|r| at_apex(r, apex)).collect();
     if zonemds.is_empty() {
@@ -113,8 +99,6 @@ pub fn verify_zonemd(records: &[Record], apex: &Name, soa_serial: u32) -> Zonemd
     }
 }
 
-/// The algorithm of a digest of the zone at `apex` that this server computes; `None` for every
-/// other record.
 fn computed(record: &Record, apex: &Name) -> Option<u8> {
     at_apex(record, apex)
         .then(|| Zonemd::from_record(record))
@@ -123,16 +107,13 @@ fn computed(record: &Record, apex: &Name) -> Option<u8> {
         .map(|zonemd| zonemd.hash_alg)
 }
 
-/// Whether the zone at `apex` has a digest [`refresh_zonemd`] keeps.
 pub fn has_zonemd(records: &[Record], apex: &Name) -> bool {
     records
         .iter()
         .any(|record| computed(record, apex).is_some())
 }
 
-/// Makes the digests of a zone match what it holds now, with each RRset under the one TTL it is
-/// served with. One this server cannot compute is dropped: a validator that can would refuse the
-/// zone.
+/// One this server cannot compute is dropped: a validator that can would refuse the zone.
 pub fn refresh_zonemd(records: &mut Vec<Record>) {
     let soa = records.iter().find_map(|record| match &record.rdata {
         RData::Soa(soa) => Some((record.name.clone(), soa.serial)),
@@ -165,7 +146,6 @@ pub fn refresh_zonemd(records: &mut Vec<Record>) {
     }
 }
 
-/// Drops the digests of `records` this server cannot compute, and all but one for each algorithm.
 pub(crate) fn keep_computed(records: &mut Vec<Record>, apex: &Name) {
     let mut kept = Vec::new();
     records.retain(|record| {

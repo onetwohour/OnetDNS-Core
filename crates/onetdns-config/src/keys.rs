@@ -1,8 +1,3 @@
-//! Every config key once: its field, type, default and dashboard group. The schema lists them in
-//! this order; the dashboard keeps it within a group and orders the groups itself. The key's type
-//! decides how it is read, checked and shown; a row names a reader or a display only where its
-//! type is not enough.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
@@ -35,25 +30,13 @@ keys! {
         listen_doh3: Vec<SocketAddr> = vec![];
         listen_dnscrypt: Vec<SocketAddr> = vec![];
         dnscrypt_provider_name: String = "2.dnscrypt-cert.onetdns".to_string();
-        /// Pass anonymized DNSCrypt queries arriving on `listen_dnscrypt` on to their server.
         dnscrypt_relay: bool = false;
         dnscrypt_relay_ports: Vec<u16> = vec![443], meta: "443";
-        /// Targets a relayed query may reach though they are not public addresses or are this
-        /// server.
         dnscrypt_relay_allow_targets: Vec<IpNet> = vec![], meta: "192.168.1.0/24";
         doh_path: String = "/dns-query".to_string();
-        /// Answers Oblivious DoH (RFC 9230) on the DoH listeners: relayed queries POSTed to
-        /// `doh_path` and the key config at /.well-known/odohconfigs. Queries count as coming from
-        /// the proxy.
         odoh_target: bool = false;
-        /// Oblivious DoH targets the DoH listeners relay to, as `https://host[:port]/path[#sni]`;
-        /// empty turns the proxy off. A proxy request whose `targethost` and `targetpath` match no
-        /// entry is refused, so the proxy never relays anywhere else.
         odoh_proxy_targets: Vec<String> = vec![];
-        /// Runs an Oblivious HTTP gateway (RFC 9458) for DoH on the DoH listeners, at
-        /// /.well-known/ohttp-gateway (RFC 9540). Queries count as coming from the relay.
         ohttp_gateway: bool = false;
-        /// Oblivious HTTP relay resources on the DoH listeners; empty turns the relay off.
         ohttp_relays: Vec<OhttpRelay> = vec![];
         proxy_protocol_ports: Vec<u16> = vec![];
         proxy_protocol_trusted: Vec<IpNet> = vec![], meta: "127.0.0.1/32";
@@ -67,11 +50,9 @@ keys! {
         fallback_upstreams: Vec<String> = vec![], meta: "IP or URL", read: read_fallback_upstreams;
         upstream_strategy: UpstreamStrategy = UpstreamStrategy::QueryStatistics;
         upstream_concurrency: usize = 0;
-        /// Of DoT, DoH, DoQ and DoH3 upstreams, and of ODoH and OHTTP relays and targets.
         upstream_tls_key_exchange: KeyExchange = KeyExchange::PreferHybrid;
         query_source: Option<Ipv4Addr> = None;
         query_source_v6: Option<Ipv6Addr> = None;
-        /// SOCKS5 proxy that forwarding upstreams are reached through.
         upstream_proxy: Option<SocketAddr> = None,
             meta: "socks5://127.0.0.1:9050",
             read: read_upstream_proxy,
@@ -129,8 +110,6 @@ keys! {
             meta: "Requires DNSSEC validation and recursive resolution";
         recurse_deny_server: Vec<IpNet> = vec![];
         recurse_allow_server: Vec<IpNet> = vec![];
-        /// RFC 9539: authoritative servers that answer over DoT or DoQ are asked that way, without
-        /// authentication.
         recurse_opportunistic_encryption: bool = false;
         recurse_deny_answers: Vec<IpNet> = vec![];
         recurse_allow_answers: Vec<IpNet> = vec![];
@@ -223,16 +202,11 @@ keys! {
         tls_key: Option<PathBuf> = None;
         tls_self_signed_host: Option<String> = None;
         tls_client_ca: Option<PathBuf> = None;
-        /// Of the DoT, DoH, DoQ and DoH3 listeners.
         tls_key_exchange: KeyExchange = KeyExchange::PreferHybrid;
         tls_revocation: String = "off".to_string(), values: &["off", "crl", "ocsp", "both"];
         tls_revocation_softfail: bool = true;
     }
     other {
-        /// Authentication name advertised by DDR (RFC 9462); empty disables DDR. With a name,
-        /// `_dns.resolver.arpa` SVCB queries list the encrypted listeners so clients upgrade from
-        /// Do53 on their own. Clients verify TLS against this name, so the certificate must carry
-        /// it.
         ddr_name: String = String::new();
     }
     acme {
@@ -289,17 +263,14 @@ keys! {
         dhcp6_range_start: Option<String> = None;
         dhcp6_range_end: Option<String> = None;
         dhcp6_dns: Vec<String> = vec![];
-        /// 0 uses the OS default.
         dhcp6_interface_index: u32 = 0;
         dhcp6_lease_file: Option<String> = None;
         mac_vendor_db: Option<String> = None;
         tftp_enable: bool = false;
         tftp_root: Option<String> = None;
         tftp_listen: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 69)), meta: "127.0.0.1:69";
-        /// Sources allowed to read besides loopback.
         tftp_read_allow: Vec<IpNet> = vec![];
         tftp_writable: bool = false;
-        /// Sources allowed to write besides loopback.
         tftp_write_allow: Vec<IpNet> = vec![];
         tftp_allow_overwrite: bool = false;
         ra_enable: bool = false;
@@ -310,8 +281,6 @@ keys! {
         ra_interval: u64 = 600, meta: "seconds";
         ra_mtu: u32 = 0;
         ra_interface_index: u32 = 0;
-        /// Sent as the RDNSS option, for hosts that learn DNS servers only from router
-        /// advertisements.
         ra_dns: Vec<String> = vec![];
     }
     network {
@@ -321,12 +290,10 @@ keys! {
         cachedb_redis_host: Option<String> = None;
         cachedb_redis_port: u16 = 6379;
         cachedb_redis_expire_secs: u64 = 0, meta: "seconds";
-        /// Shared secret authenticating the values stored in the Redis cache.
         cachedb_redis_secret: SecretString = SecretString::default();
         cachedb_redis_username: Option<String> = None;
         cachedb_redis_password: Option<SecretString> = None;
         cachedb_redis_tls: bool = false;
-        /// Without it the system trust store is used.
         cachedb_redis_tls_ca: Option<PathBuf> = None;
     }
     cluster {
@@ -335,7 +302,6 @@ keys! {
         cluster_node_id: u64 = 0;
         cluster_raft_listen: Option<String> = None;
         cluster_raft_peers: Vec<String> = vec![];
-        /// Shared key authenticating cluster nodes.
         cluster_raft_secret: SecretString = SecretString::default();
         cluster_raft_node_key: SecretString = SecretString::default();
         cluster_raft_next_node_key: SecretString = SecretString::default();
@@ -348,17 +314,11 @@ keys! {
     }
     control {
         control_listen: Option<SocketAddr> = None;
-        /// Serves the dashboard and API over HTTPS on any address, answering only at
-        /// `control_public_origins`.
         control_listen_https: Option<SocketAddr> = None, meta: "0.0.0.0:8554";
         control_tls_key_exchange: KeyExchange = KeyExchange::PreferHybrid;
         control_public_origins: Vec<HttpsOrigin> = vec![],
             meta: "https://admin.example.com";
-        /// Only requests from these ranges may use a `control_public_origins` Host, and only then
-        /// is the client address read from X-Forwarded-For.
         control_trusted_proxies: Vec<IpNet> = vec![], meta: "127.0.0.1/32";
-        /// Remote clients allowed to use the management server; empty allows all. Direct
-        /// `control_listen` requests are not checked.
         control_allow: Vec<IpNet> = vec![], meta: "198.51.100.0/24";
         control_token: SecretString = SecretString::default(), show: |_, _| {};
         control_admin_tokens: Vec<SecretString> = vec![], show: show_control_admin_tokens;
@@ -374,7 +334,6 @@ keys! {
         anonymize_client_ip_v4_prefix: u8 = 24;
         anonymize_client_ip_v6_prefix: u8 = 48;
         querylog_ignored: Vec<String> = vec![];
-        /// Not set: `querylog` beside the config file. Empty: off.
         querylog_dir: Option<PathBuf> = None;
         querylog_max_bytes: u64 = 1 << 30, meta: "size";
         stats_retention_secs: u64 = 0, meta: "seconds";
@@ -382,13 +341,11 @@ keys! {
         persist_flush_secs: u64 = 30, meta: "seconds";
         dnstap_file: Option<PathBuf> = None;
         dnstap_identity: String = String::new();
-        /// Off stops only the periodic check; an administrator can still check and apply by hand.
         release_check: bool = true;
         update_channel: UpdateChannel = UpdateChannel::Stable;
     }
 }
 
-/// Trimmed, as every user reads them, so a list names each upstream one way.
 fn upstream_specs(value: &Value, plain_ip: bool) -> Result<Vec<String>, Problem> {
     let mut specs = Vec::<String>::read(value)?;
     for spec in &mut specs {
@@ -452,7 +409,6 @@ fn show_zones_etcd_password(config: &Config, out: &mut Shown) {
     out.raw("zones_etcd_auth", config.zones_etcd_password.is_some());
 }
 
-/// `control_token` is an admin token too.
 fn show_control_admin_tokens(config: &Config, out: &mut Shown) {
     let tokens = config.control_admin_tokens.len() + usize::from(!config.control_token.is_empty());
     out.raw("control_admin_tokens", tokens);

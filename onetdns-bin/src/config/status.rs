@@ -1,5 +1,3 @@
-//! Whether the config file holds the settings that run.
-
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -13,11 +11,7 @@ use super::{
 };
 use crate::generation::StartFailureSlot;
 
-/// The config text as a request that does not edit it holds it. Such requests take turns for as
-/// long as they hold the text: each also holds the config it builds from the text, which its
-/// request memory does not count and nothing bounds, so one at a time keeps that to one config's
-/// worth however many arrive at once. Edits take the config write lock instead, so a run of reads
-/// cannot hold them up.
+/// One reader at a time, as nothing bounds the config each builds from the text.
 pub(crate) struct SavedText {
     text: SecretString,
     _turn: MutexGuard<'static, ()>,
@@ -29,7 +23,6 @@ impl SavedText {
         TURN.lock_recover()
     }
 
-    /// Reads the file at `path` once the requests before have let their text go.
     pub(crate) fn read(path: &std::path::Path) -> Result<Self, String> {
         let turn = Self::turn();
         let text = Config::read_text(path).map_err(|error| error.to_string())?;
@@ -39,7 +32,6 @@ impl SavedText {
         })
     }
 
-    /// `text`, for a server that started without a config file.
     pub(crate) fn started(text: SecretString) -> Self {
         let turn = Self::turn();
         Self { text, _turn: turn }
@@ -54,7 +46,6 @@ impl Deref for SavedText {
     }
 }
 
-/// The config as written in the file, tagged with the text it was read from.
 pub(crate) fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> SavedConfig {
     let Some(path) = path else {
         return SavedConfig {
@@ -83,15 +74,11 @@ pub(crate) fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> 
     }
 }
 
-/// The tag `saved_config` gives the file as it is now.
 pub(crate) fn saved_config_etag(path: Option<&std::path::Path>) -> Option<String> {
     let text = SavedText::read(path?).ok()?;
     Some(onetdns_control::config_etag(&text))
 }
 
-/// Keys applying the file would change, and those among them that restart the service. Normalized
-/// like the file-apply path and judged by `service_restart_keys`, so what the dashboard asks before
-/// applying matches the actual result.
 fn config_changed_keys_for_status(
     runtime: &Config,
     desired: &Config,
@@ -102,7 +89,6 @@ fn config_changed_keys_for_status(
     (changed, restart)
 }
 
-/// The keys applying the file would change, and those that restart the service.
 type Pending = Result<(Vec<String>, Vec<String>), String>;
 
 fn pending(text: &str, runtime: &Config) -> Pending {
@@ -110,19 +96,17 @@ fn pending(text: &str, runtime: &Config) -> Pending {
     Ok(config_changed_keys_for_status(runtime, &desired))
 }
 
-/// The last status, kept while the running config and the file's text stay the same.
 #[derive(Default)]
 pub(crate) struct StatusMemo(Mutex<Option<Judged>>);
 
 struct Judged {
-    /// Keeps the old config's allocation, so a new config cannot take its address and pass for it.
+    /// A weak reference keeps the address taken, so no new config can pass for this one.
     runtime: Weak<Config>,
     etag: String,
     pending: Pending,
 }
 
 impl StatusMemo {
-    /// `pending` for `text`, whose tag is `etag`.
     fn pending(&self, text: &str, etag: &str, runtime: &Arc<Config>) -> Pending {
         let same = |found: &&Judged| {
             found.etag == etag && std::ptr::eq(found.runtime.as_ptr(), Arc::as_ptr(runtime))
@@ -140,12 +124,7 @@ impl StatusMemo {
     }
 }
 
-/// Whether the file and the running config diverge, plus the keys that could restart under the
-/// current config. The dashboard polls this. The key classification depends on the current config,
-/// client routes for example, so it travels here to follow config changes made after the page
-/// opened. `etag` is the tag of the file, as its `ETag` header has it. `start_error` is why the
-/// file as it is now did not start. `failed` is locked only to compare texts, since a generation
-/// becoming ready waits for it.
+/// `failed` is locked only to compare texts, as a generation becoming ready waits for it.
 pub(crate) fn config_status_json(
     path: Option<&std::path::Path>,
     runtime: &Arc<Config>,
@@ -193,9 +172,7 @@ pub(crate) fn config_status_json(
     }
 }
 
-/// Refuses unless the config file holds the settings that run. Restarting into another version
-/// starts from the file, and a file that never ran here can keep that version from starting: it
-/// would then be blamed and reverted, and the reverted one would fail on the same file.
+/// Restarting into another version on a file that never ran would blame that version.
 pub(crate) fn file_runs(path: Option<&std::path::Path>, runtime: &Config) -> Result<(), String> {
     let Some(path) = path else {
         return Ok(());

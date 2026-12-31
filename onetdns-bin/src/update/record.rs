@@ -1,7 +1,4 @@
-//! Update records and the startup decision. The record is the only state saying how far this node's
-//! update has come: one key=value per line. Versions on both sides of an update read each other's
-//! records, so the format is part of the update contract. Keys this version does not know are
-//! skipped; a record that breaks the format otherwise is stale and removed.
+//! Versions on both sides of an update read this format, so it is part of the contract.
 
 use onetdns_core::to_hex;
 
@@ -9,13 +6,9 @@ use super::{decode_sha256, version::Version, CONTRACT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
-    /// Record written; swapping, or swapped and waiting to start.
     Pending,
-    /// The new version is on trial.
     Trial,
-    /// The new version got ready and was committed.
     Committed,
-    /// The trial failed and the previous version was restored.
     Reverted,
 }
 
@@ -54,17 +47,12 @@ pub(crate) struct Record {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartupAction {
-    /// Mark the record trial and start a trial run.
     StartTrial,
-    /// Swapped; only the start remains. The record is left alone.
+    /// Swapped; only the start remains.
     AwaitActivation,
-    /// An earlier trial ended with neither commit nor revert; revert it.
     Revert,
-    /// A committed update, kept for rollback.
     Keep,
-    /// A reverted update; report the reason and keep it.
     ReportReverted,
-    /// A stale record that does not match the current executable; remove it.
     Discard,
 }
 
@@ -73,9 +61,7 @@ fn version_field(value: &str) -> Option<String> {
 }
 
 impl Record {
-    /// None outside the contract format: a repeated or missing key, a malformed value, another
-    /// contract number, or a reason on a record that is not reverted. The caller removes such
-    /// records.
+    /// None outside the contract format; the caller removes such records.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut format = None;
         let mut state = None;
@@ -118,7 +104,6 @@ impl Record {
         })
     }
 
-    /// Newlines in the reason become spaces.
     pub(crate) fn encode(&self) -> String {
         let mut text = format!(
             "format={CONTRACT}\nstate={}\nfrom={}\nto={}\nfrom_sha256={}\nto_sha256={}\n",
@@ -136,10 +121,7 @@ impl Record {
         text
     }
 
-    /// `own_version` is the starting binary's version, `installed` the SHA-256 of the executable at
-    /// the install path. The hash is compared too because the record and the file can diverge:
-    /// after a crash before the swap, or a file replaced by hand, the version can match while the
-    /// record is stale.
+    /// The hash counts too: after a crash before the swap the version alone could match.
     pub(crate) fn startup_action(&self, own_version: &str, installed: &[u8; 32]) -> StartupAction {
         let runs_to = own_version == self.to && *installed == self.to_sha256;
         let runs_from_with_to_installed = own_version == self.from && *installed == self.to_sha256;

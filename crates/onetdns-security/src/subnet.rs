@@ -4,8 +4,7 @@ use onetdns_core::{ClientInfo, IpNet, NetIndex, RateDecision, RateLimiter};
 
 use crate::bucket::TokenBucket;
 
-/// Per-address limits are useless against IPv6: a single /64 gives an attacker practically
-/// unlimited sources. Keying by prefix makes them share one budget.
+/// One IPv6 /64 gives an attacker practically unlimited sources.
 pub struct SubnetRateLimiter {
     inner: TokenBucket<IpAddr>,
     v4_prefix: u8,
@@ -14,7 +13,6 @@ pub struct SubnetRateLimiter {
 }
 
 impl SubnetRateLimiter {
-    /// `v4_prefix` is clamped to the family's maximum. IPv6 usually uses /56 or /64.
     pub fn new(per_second: u32, burst: u32, v4_prefix: u8, v6_prefix: u8) -> Option<Self> {
         Some(Self {
             inner: TokenBucket::new(per_second, burst)?,
@@ -40,8 +38,7 @@ impl SubnetRateLimiter {
 }
 
 impl RateLimiter for SubnetRateLimiter {
-    /// Exemptions are checked against the original address: after truncation an exempt range and
-    /// its neighbours share a key, and the exemption would spread to them.
+    /// Before truncation, or the neighbours of an exempt range would be exempt too.
     fn check(&self, client: &ClientInfo) -> RateDecision {
         if self.allow.contains(&client.source_ip) {
             return RateDecision::Permit;

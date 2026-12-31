@@ -5,7 +5,6 @@ use onetdns_proto::RecordType;
 
 use crate::engine::testing::{client, name};
 
-/// A policy known by its one tag.
 fn policy(tag: &str, nets: Vec<IpNet>, ids: Vec<String>) -> ClientPolicy {
     ClientPolicy::with_options(nets, ids, vec![tag.to_string()], &[], &[], false, None)
 }
@@ -31,7 +30,6 @@ fn tag(found: Option<&ClientPolicy>) -> Option<&str> {
 }
 
 #[test]
-/// The query log shows which client entry a query matched and what matched it.
 fn a_match_names_its_entry_and_what_matched_it() {
     let policies = ClientPolicies::new(vec![
         policy("kids", nets(&["192.0.2.0/24"]), ids(&["tv"])).named("Kids")
@@ -116,7 +114,7 @@ fn the_first_listed_policy_wins_by_address_or_id() {
     assert_eq!(found("198.51.100.1", None), None);
 }
 
-/// Picks the same small spaces of addresses, networks, and IDs over and over, so policies overlap.
+/// Picks from the same small spaces, so policies overlap.
 struct Picker(u64);
 
 impl Picker {
@@ -146,7 +144,6 @@ impl Picker {
         format!("{address}/{prefix}").parse().unwrap()
     }
 
-    /// One of a few IDs, a hardware address among them, each ASCII letter in either case.
     fn id(&mut self) -> String {
         let id = ["kids", "Guest-1", "tv", "ÄÖ-x", "lab", "aa-bb:cc-dd:ee-0f"][self.below(6)];
         id.chars()
@@ -161,7 +158,6 @@ impl Picker {
     }
 }
 
-/// The first policy whose IDs name the client or whose networks hold the address, by a scan.
 fn scanned<'a>(
     list: &'a [ClientPolicy],
     client: &ClientInfo,

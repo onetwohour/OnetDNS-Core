@@ -1,11 +1,4 @@
-//! Logical lines of RFC 1035 master file text.
-
-/// Calls `emit` with each logical line of `text` and whether it began with whitespace, which means
-/// the record leaves out its owner. Comments are dropped, parentheses join the physical lines of one
-/// record, as long records like SOA use, and one space stands between two tokens. Inside quotes or
-/// after a backslash, whitespace, `;`, `(`, and `)` are text and stay. A leading BOM is dropped. If
-/// the text ends with a parenthesis still open, the last piece is passed on anyway; swallowing it
-/// would let a truncated file pass silently.
+/// Text that ends inside parentheses still passes its last piece on, so a cut file shows.
 pub fn for_each_logical_line<E>(
     text: &str,
     mut emit: impl FnMut(bool, &str) -> Result<(), E>,
@@ -38,8 +31,6 @@ pub fn for_each_logical_line<E>(
     Ok(())
 }
 
-/// Appends the tokens of `line`. Returns the parenthesis depth after it, and whether it held
-/// anything but whitespace and a comment.
 fn append_tokens(line: &str, out: &mut String, mut depth: i64) -> (i64, bool) {
     let mut quoted = false;
     let mut content = false;

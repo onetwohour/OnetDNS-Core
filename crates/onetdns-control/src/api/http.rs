@@ -1,5 +1,3 @@
-//! HTTP/1.1 requests to the control plane, their cookies, and the responses.
-
 use std::borrow::Cow;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -19,17 +17,14 @@ use super::route::{is_state_changing_request, refuse_unlisted_field, route};
 use super::websocket::Handshake;
 use super::AppState;
 
-/// The methods the API knows. Any other gets 501 before it reaches a handler, as RFC 9110 asks.
+/// Any other gets 501, as RFC 9110 asks.
 const METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 
-/// For direct loopback connections.
 pub(super) const SESSION_COOKIE: &str = "onetdns_session";
 
-/// For requests to an HTTPS public origin. Browsers accept a `__Host-` cookie only with Secure,
-/// Path=/ and no Domain, so other subdomains cannot overwrite it.
+/// Browsers take a `__Host-` cookie only without Domain, so no subdomain can overwrite it.
 pub(super) const SECURE_SESSION_COOKIE: &str = "__Host-onetdns_session";
 
-/// Strips the line ending; `None` when malformed.
 fn http_line(value: &str) -> Option<&str> {
     let value = value.strip_suffix("\r\n")?;
     (!value.bytes().any(|byte| matches!(byte, b'\r' | b'\n'))).then_some(value)
@@ -42,14 +37,13 @@ fn http_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
-/// Control characters are refused; a line break in a value would smuggle in a new header.
+/// A line break in a value would smuggle in a header.
 fn http_field_value(value: &str) -> bool {
     value
         .bytes()
         .all(|byte| byte == b'\t' || (byte >= b' ' && byte != 0x7f))
 }
 
-/// The connection a request came on.
 #[derive(Clone, Copy)]
 pub(super) struct ConnInfo {
     pub(super) peer: SocketAddr,
@@ -57,14 +51,12 @@ pub(super) struct ConnInfo {
     pub(super) https: bool,
 }
 
-/// What a request leads to.
 pub(super) enum Outcome {
     Response(Response),
-    /// The connection goes on as a dashboard's.
     Dashboard(Subscriber),
 }
 
-/// Whether a `Prefer` header value contains `respond-async` (RFC 7240).
+/// RFC 7240.
 fn prefers_respond_async(value: &str) -> bool {
     value.split(',').any(|preference| {
         preference
@@ -74,10 +66,7 @@ fn prefers_respond_async(value: &str) -> bool {
     })
 }
 
-/// `received` holds the whole request, in memory a share of `st.requests` pays for. Checks the
-/// request line and headers within limits, Host and Origin, takes the body, authenticates, then
-/// routes. State-changing requests take the mutation lock, or concurrent config applies overwrite
-/// each other.
+/// `received` holds the whole request.
 pub(super) fn answer(received: Buffer, conn: ConnInfo, st: &AppState) -> Outcome {
     parse_and_serve(received, conn, st).unwrap_or_else(|halt| Outcome::Response(halt.response()))
 }
@@ -85,8 +74,7 @@ pub(super) fn answer(received: Buffer, conn: ConnInfo, st: &AppState) -> Outcome
 fn parse_and_serve(received: Buffer, conn: ConnInfo, st: &AppState) -> Result<Outcome, Halt> {
     let peer = Some(conn.peer);
     let (head, head_len) = read_head(&received, st.requests.limit(), peer)?;
-    // The CA sends the domain being issued as Host. This read-only GET returns only values meant
-    // to be public, so rebinding gains nothing and the Host check is skipped.
+    // The CA sends the domain as Host. The values are public, so rebinding gains nothing.
     if head.method == "GET" && head.path().starts_with("/.well-known/acme-challenge/") {
         let caller = Caller::direct(peer);
         let answer = route(&head.method, head.path(), "", "", "", &caller, st);
@@ -96,11 +84,8 @@ fn parse_and_serve(received: Buffer, conn: ConnInfo, st: &AppState) -> Result<Ou
     accept(&head, received, head_len, conn, st)?.serve(st)
 }
 
-/// Why a request gets no further than its checks.
 pub(super) enum Halt {
-    /// The status and the reason to refuse it with.
     Refused(&'static str, &'static str),
-    /// The memory for requests cannot hold this one now. It fits once others are answered.
     Overloaded,
 }
 
@@ -120,7 +105,6 @@ impl Halt {
     }
 }
 
-/// Turns a request away for want of memory.
 pub(super) fn overloaded(peer: Option<SocketAddr>) -> Halt {
     record_control_error(
         "request_budget",
@@ -130,7 +114,6 @@ pub(super) fn overloaded(peer: Option<SocketAddr>) -> Halt {
     Halt::Overloaded
 }
 
-/// Refuses a request too large for the memory requests may hold even when no other holds any.
 pub(super) fn too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
     record_control_error("body_too_large", peer, bytes);
     Halt::Refused("413 Payload Too Large", "Request body is too large")
@@ -140,7 +123,6 @@ fn bad_request<T>(reason: &'static str) -> Result<T, Halt> {
     Err(Halt::Refused("400 Bad Request", reason))
 }
 
-/// A request line and the header fields the control plane reads.
 #[derive(Default)]
 struct Head {
     method: String,
@@ -156,7 +138,6 @@ struct Head {
     csrf: Option<String>,
     respond_async: bool,
     if_match: Option<String>,
-    /// `If-None-Match: *`. Tags there ask about cached copies, which no response here allows.
     create_only: bool,
     /// The dashboard marks the requests it makes on its own.
     background: bool,
@@ -164,8 +145,6 @@ struct Head {
 }
 
 impl Head {
-    /// Routes match the path alone; with the query string, `/?x=1` and `/healthz?src=lb` would 404
-    /// or 401.
     fn path(&self) -> &str {
         self.target
             .split_once('?')
@@ -176,7 +155,6 @@ impl Head {
         self.authorization.as_deref().unwrap_or("")
     }
 
-    /// Takes in one header field; fields the control plane does not read are skipped.
     fn read_field(&mut self, name: &str, value: &str) -> Result<(), Halt> {
         let is = |field: &str| name.eq_ignore_ascii_case(field);
         if is("content-length") {
@@ -241,7 +219,6 @@ impl Head {
     }
 }
 
-/// Keeps a header field that may appear only once.
 fn once(
     field: &mut Option<String>,
     value: impl Into<String>,
@@ -254,7 +231,6 @@ fn once(
     Ok(())
 }
 
-/// Joins the values of a repeated list field with commas, as one field carries them.
 fn append_list(list: &mut String, value: &str) {
     if !list.is_empty() {
         list.push(',');
@@ -262,14 +238,11 @@ fn append_list(list: &mut String, value: &str) {
     list.push_str(value);
 }
 
-/// The head at the start of `received` and its length. The share of `received` then also pays
-/// for the head's fields, [`head_fields`] bytes.
 fn read_head(
     received: &Buffer,
     limit: usize,
     peer: Option<SocketAddr>,
 ) -> Result<(Head, usize), Halt> {
-    // Without its end, the head is all of `received`; the parser finds what is missing.
     let len = received
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -288,7 +261,7 @@ fn read_head(
     Ok((parse_head(text)?, len))
 }
 
-/// Fields copied out of a head of `len` bytes take at most twice that: a joined list doubles.
+/// Joining a list field at most doubles it.
 fn head_fields(len: usize) -> usize {
     2 * len
 }
@@ -301,7 +274,6 @@ fn head_too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
     )
 }
 
-/// The request line and header fields in `text`, refusing what breaks HTTP/1.1 framing.
 fn parse_head(text: &str) -> Result<Head, Halt> {
     let mut lines = text.split_inclusive('\n');
     let Some(request_line) = lines.next().and_then(http_line) else {
@@ -356,19 +328,15 @@ fn parse_head(text: &str) -> Result<Head, Halt> {
     bad_request("HTTP headers were not fully received")
 }
 
-/// A request that passed every check before its handler.
 struct Request<'a> {
     head: &'a Head,
     caller: Caller,
     session: &'a str,
     body: String,
-    /// Pays for `body`, the JSON its handler parses from it, and the head's fields.
     paid: Share,
     head_len: usize,
 }
 
-/// Checks who sent the request, its size, and its CSRF token, then takes the body from `received`,
-/// the whole request, whose head is its first `head_len` bytes.
 fn accept<'a>(
     head: &'a Head,
     received: Buffer,
@@ -423,8 +391,7 @@ fn accept<'a>(
         );
         return Err(Halt::Refused("403 Forbidden", "CSRF check failed"));
     }
-    // The dashboard marks the requests it makes on its own and opens its stream on its own. Counted
-    // as activity, they would keep an unattended screen signed in until the absolute limit.
+    // Counted as activity, these would keep an unattended screen signed in.
     if bearer.is_empty() && !head.background && head.path() != "/v1/dashboard/ws" {
         st.auth.note_activity(session);
     }
@@ -439,7 +406,6 @@ fn accept<'a>(
     })
 }
 
-/// Records why `control_caller` turned the request away.
 fn host_refusal(rejection: HostRejection, peer: Option<SocketAddr>) -> Halt {
     let (stage, detail, status, reason) = match rejection {
         HostRejection::Misdirected => (
@@ -465,8 +431,6 @@ fn host_refusal(rejection: HostRejection, peer: Option<SocketAddr>) -> Halt {
     Halt::Refused(status, reason)
 }
 
-/// Takes the body that follows the head once its content type fits the path. The share then pays
-/// for the body, the most its parser holds, and the head's fields; without a body, for the fields.
 fn take_body(
     head: &Head,
     received: Buffer,
@@ -515,7 +479,6 @@ fn take_body(
 }
 
 impl Request<'_> {
-    /// Hands the request to the handler for its path.
     fn serve(self, st: &AppState) -> Result<Outcome, Halt> {
         let Self {
             head,
@@ -527,7 +490,7 @@ impl Request<'_> {
         } = self;
         let auth = head.authorization();
         let (method, path) = (head.method.as_str(), head.path());
-        // Setup and sign-in come before any session, so `route` never sees their bodies.
+        // Before any session, so `route` never sees these bodies.
         if matches!((method, path), ("POST", "/v1/setup" | "/v1/login")) {
             if let Some((status, ctype, text)) = refuse_unlisted_field(method, path, &body) {
                 let response = Response::new(status, ctype, "", text.into_bytes());
@@ -557,7 +520,6 @@ impl Request<'_> {
                     st,
                 );
                 drop(body);
-                // The head stays until the request is answered.
                 paid.resize(paid.held(), head_fields(head_len));
                 let etag = answer
                     .etag
@@ -573,7 +535,7 @@ impl Request<'_> {
     }
 }
 
-/// The response pays like a request. Unpaid, a read is refused, but a change still goes out.
+/// Unpaid, a read is refused, but a change still goes out.
 fn pay_for_response(
     st: &AppState,
     method: &str,
@@ -598,7 +560,6 @@ fn pay_for_response(
     Err(overloaded(peer))
 }
 
-/// A Content-Type value without its parameters; empty when there is none.
 fn media_type(value: Option<&str>) -> &str {
     value
         .and_then(|raw| raw.split(';').next())
@@ -606,7 +567,7 @@ fn media_type(value: Option<&str>) -> &str {
         .trim()
 }
 
-/// Refusing content types a browser can send without a preflight is the CSRF defense.
+/// The CSRF defense: refuses what a browser can send without a preflight.
 fn content_type_allowed(method: &str, path: &str, value: Option<&str>) -> bool {
     if matches!(method, "GET" | "HEAD" | "OPTIONS") {
         return true;
@@ -637,7 +598,6 @@ fn content_type_allowed(method: &str, path: &str, value: Option<&str>) -> bool {
     media_type == "application/json"
 }
 
-/// Paths whose body is a fragment of the config file.
 fn takes_config_fragment(path: &str) -> bool {
     matches!(
         path,
@@ -645,7 +605,6 @@ fn takes_config_fragment(path: &str) -> bool {
     )
 }
 
-/// Joins repeated Cookie headers.
 fn append_cookie_header(cookie: &mut String, value: &str) {
     let value = value.trim();
     if value.is_empty() {
@@ -657,7 +616,6 @@ fn append_cookie_header(cookie: &mut String, value: &str) {
     cookie.push_str(value);
 }
 
-/// Every value of the cookie named `key`; names can repeat.
 fn session_cookies<'a>(cookie: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> + Clone {
     cookie.split(';').filter_map(move |part| {
         let (name, value) = part.split_once('=')?;
@@ -666,9 +624,7 @@ fn session_cookies<'a>(cookie: &'a str, key: &'a str) -> impl Iterator<Item = &'
     })
 }
 
-/// Picks the valid one among several session cookies. Browsers send same-named cookies with
-/// different paths or domains, and taking only the first can make a stale value look like a
-/// sign-out.
+/// Browsers send same-named cookies of other paths too, so the first may be stale.
 fn select_session_cookie<'a>(
     mut candidates: impl Iterator<Item = &'a str> + Clone,
     auth: &Auth,
@@ -683,7 +639,7 @@ fn control_security_headers() -> &'static str {
     "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
 }
 
-/// UTF-8 for text, which browsers may otherwise read as ISO-8859-1; none for JSON, always UTF-8.
+/// Browsers may otherwise read text as ISO-8859-1.
 fn charset(ctype: &str) -> &'static str {
     let named = ctype
         .as_bytes()
@@ -696,17 +652,15 @@ fn charset(ctype: &str) -> &'static str {
     }
 }
 
-/// A response, which goes out in pieces as the client takes them.
 pub(super) struct Response {
     head: Vec<u8>,
     body: Cow<'static, [u8]>,
-    /// How much of the two has been written.
     written: usize,
     paid: Option<Share>,
 }
 
 impl Response {
-    /// Sizes the head before writing it, so the buffer is allocated once and holds nothing more.
+    /// Sizes the head before writing it, so the buffer is allocated once.
     pub(super) fn new(
         status: &str,
         ctype: &str,
@@ -745,7 +699,6 @@ impl Response {
         }
     }
 
-    /// A body built into the binary takes no memory of its own.
     fn held(&self) -> usize {
         let body = match &self.body {
             Cow::Owned(body) => body.capacity(),
@@ -754,8 +707,7 @@ impl Response {
         self.head.capacity() + body
     }
 
-    /// Appends to `out` as much as a client has the time of one message to take. False once that
-    /// was the last of it.
+    /// At most what a client has the time of one message to take. False after the last of it.
     pub(super) fn write(&mut self, out: &mut Vec<u8>) -> bool {
         let len = self.head.len() + self.body.len();
         let end = len.min(self.written + MAX_DNS_WIRE_LEN);
@@ -778,8 +730,7 @@ impl Response {
     }
 }
 
-/// A `max_age` of 0 deletes the cookie. Secure is set only for an HTTPS public origin; some
-/// browsers do not store a Secure cookie over plain loopback HTTP.
+/// Some browsers do not store a Secure cookie over plain loopback HTTP.
 pub(super) fn session_cookie_header(caller: &Caller, token: &str, max_age: u64) -> String {
     let secure = if caller.public() { " Secure;" } else { "" };
     format!(

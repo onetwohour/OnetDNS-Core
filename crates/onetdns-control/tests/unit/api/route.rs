@@ -9,7 +9,6 @@ use crate::api::testing::{
 };
 
 #[test]
-/// A shared DoH listener forwards only DASHBOARD_PATHS, so every routed path must be in it.
 fn every_routed_path_is_a_dashboard_path() {
     let production = production_source();
     let mut routed = Vec::new();
@@ -35,8 +34,6 @@ fn every_routed_path_is_a_dashboard_path() {
 }
 
 #[test]
-/// Without stripping, one parameter on the console URL gives 404, and a health check calling
-/// with `?src=lb` gets 401 and reports the service dead.
 fn a_query_string_does_not_change_which_route_answers() {
     for (target, expected) in [
         ("/?utm_source=mail", "HTTP/1.1 200 OK"),
@@ -56,8 +53,6 @@ fn a_query_string_does_not_change_which_route_answers() {
 }
 
 #[test]
-/// Browsers request this path on their own; a 401 would make admins read their own browser's
-/// lines as break-in attempts.
 fn the_tab_icon_is_served_without_authentication() {
     let response = raw_control_request(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(
@@ -81,7 +76,6 @@ fn plain_text_answers_declare_utf8_on_the_routed_path() {
 }
 
 #[test]
-/// The parameters come from the query string, and a bad one is a 400 that names it.
 fn a_read_only_token_searches_the_query_log() {
     let st = test_state("adm", "ro");
     let (status, body) = call(
@@ -144,7 +138,6 @@ fn the_history_answers_the_ranges_the_dashboard_offers() {
             .and_then(|ts| ts.as_u64())
             .unwrap();
         assert!(last < number("now_ms") && number("now_ms") <= last + bucket * 1_000);
-        // Nothing was measured, which is not the same as an average of 0.
         assert!(matches!(
             listed[0].get("avg_latency_ms"),
             Some(json::Json::Null)
@@ -312,7 +305,6 @@ fn rbac_unauthenticated_401() {
 }
 
 #[test]
-/// The default callback reports no listen address, so only the role check is tested.
 fn resolving_a_name_is_allowed_for_readonly_sessions() {
     let st = test_state("adm", "ro");
     assert_ne!(
@@ -342,8 +334,6 @@ fn resolving_a_name_is_allowed_for_readonly_sessions() {
 }
 
 #[test]
-/// Read-only callers see the status so the dashboard knows what to show; registering a service
-/// that starts on every boot is admin-only. The default callback reports unsupported.
 fn boot_service_is_admin_only_and_reports_unsupported_platforms() {
     let st = test_state("adm", "ro");
 
@@ -399,8 +389,6 @@ fn boot_service_is_admin_only_and_reports_unsupported_platforms() {
 }
 
 #[test]
-/// A missing version is 400; a version differing from the last check, or a job the current
-/// state cannot run, is 409.
 fn update_routes_check_roles_and_the_confirmed_version() {
     let st = test_state("adm", "ro");
     assert_eq!(call(&st, "GET", "/v1/system/update", "ro", "").0, 200);
@@ -453,8 +441,6 @@ fn update_routes_check_roles_and_the_confirmed_version() {
 }
 
 #[test]
-/// A node-local job that changes no config; through consensus it would be refused on followers
-/// or fail while the config file is unreadable.
 fn update_routes_do_not_go_through_cluster_write() {
     let base = test_state("adm", "ro");
     let mut controls = Controls::noop();
@@ -507,7 +493,6 @@ fn rbac_readonly_can_get_but_not_mutate() {
 }
 
 #[test]
-/// Otherwise someone holding a session could guess the password through a password change.
 fn a_wrong_current_password_counts_as_a_wrong_password() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
@@ -531,7 +516,7 @@ fn a_wrong_current_password_counts_as_a_wrong_password() {
             &st,
         )
         .status;
-        // Another test checking a password from loopback holds this network's KDF slot.
+        // KDF slots are process-wide, so another test may hold them.
         if status_code(status) != 503 {
             break status_code(status);
         }
@@ -740,7 +725,6 @@ fn schema_upstream_test_cache_flush_endpoints() {
 }
 
 #[test]
-/// The body of a client change is closed, so it lists the fields that replace a MAC address.
 fn a_client_change_takes_a_new_mac_address() {
     let st = test_state("adm", "ro");
     let body = r#"{"name":"kid","mac":"da:a1:19:00:00:01","new_mac":"06:a1:19:00:00:02"}"#;
@@ -1281,8 +1265,6 @@ fn top_rules_endpoint() {
 }
 
 #[test]
-/// Caught by the Host check, issuance would always fail behind a proxy; other paths must stay
-/// blocked for the same Host.
 fn acme_challenge_answers_any_host_but_other_paths_do_not() {
     set_acme_http01("hosttoken", "hosttoken.thumb");
     let answer = raw_control_request(

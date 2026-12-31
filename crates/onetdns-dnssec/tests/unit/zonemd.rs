@@ -96,7 +96,6 @@ fn a_digest_is_of_the_set_of_records_without_the_digest_and_its_signature() {
     assert_ne!(with(signature("ns1.example", ZONEMD_TYPE)), expected);
 }
 
-/// A digest of `len` zero bytes under an old serial, which no zone matches.
 fn stale_digest(apex: &Name, scheme: u8, hash_alg: u8, len: usize) -> Record {
     let mut raw = 1u32.to_be_bytes().to_vec();
     raw.extend_from_slice(&[scheme, hash_alg]);
@@ -141,7 +140,6 @@ fn a_refresh_keeps_one_digest_for_each_algorithm_this_server_computes() {
 }
 
 #[test]
-/// A digest covers the TTLs the zone is served with, and an RRset is served under its smallest.
 fn a_refreshed_digest_covers_the_ttls_the_zone_is_served_with() {
     let (mut zone, apex) = rfc_zone();
     let host = Name::from_str("two.example").unwrap();

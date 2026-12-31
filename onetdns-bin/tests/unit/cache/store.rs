@@ -9,10 +9,9 @@ impl NativeCache {
     }
 }
 
-/// Moves the stored answer for `request` `secs` seconds into the past.
 fn backdate(cache: &NativeCache, request: &Message, secs: u64) {
     let key = CacheKey::from_request(request).unwrap();
-    // The read ends before the write, which may wait for every read, this thread's included.
+    // The read ends before the write, which may wait for every read, this thread's too.
     let entry = {
         let found = cache.find(key.as_slice()).unwrap();
         let Entry::Structured(stored) = &*found else {
@@ -33,8 +32,6 @@ fn backdate(cache: &NativeCache, request: &Message, secs: u64) {
 }
 
 #[test]
-/// An authority can answer with thousands of records. Counted as one entry each, a few thousand such
-/// answers held gigabytes.
 fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
     let query =
         |id: u16, name: &str| Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
@@ -68,7 +65,6 @@ fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
 }
 
 #[test]
-/// A tenth of a one-entry shard's budget is less than any answer weighs.
 fn a_cache_of_one_entry_still_holds_an_answer() {
     let cache = NativeCache::new(1, 16, 0, 86400, 0, 60);
     let request = Message::query(1, Name::from_str("one.weight.test").unwrap(), RecordType::A);
@@ -96,7 +92,6 @@ fn positive_hit_decrements_ttl() {
 }
 
 #[test]
-/// Exceeding it would use more memory than configured.
 fn shard_count_and_total_entries_never_exceed_configured_capacity() {
     fn fill(cache: &NativeCache, count: usize) {
         for index in 0..count {
@@ -200,7 +195,6 @@ fn authenticated_cache_is_capped_by_rrsig_expiration() {
 }
 
 #[test]
-/// Without AD, the operator's TTL floor still does not extend past the RRSIG lifetime.
 fn unauthenticated_signed_cache_is_capped_by_rrsig_expiration() {
     let cache = NativeCache::new(16, 1, 120, 86_400, 0, 60);
     let request = Message::query(
@@ -231,9 +225,6 @@ fn unauthenticated_signed_cache_is_capped_by_rrsig_expiration() {
 }
 
 #[test]
-/// The covered RRset is not in the envelope, so what the signature covers cannot be bound.
-/// Without AD it is stored under the RRSIG's own caps; with AD it is not stored, so a trimmed
-/// response cannot set the lifetime.
 fn direct_rrsig_query_is_cacheable_only_when_not_authenticated() {
     let cache = NativeCache::new(16, 1, 120, 86_400, 0, 60);
     let request = Message::query(
@@ -312,8 +303,6 @@ fn failures_are_remembered_for_as_many_questions_as_answers() {
 }
 
 #[test]
-/// Queries joined on one try each report its failure; counting each would double the wait as many
-/// times.
 fn a_failure_reported_while_remembered_is_not_a_repeat() {
     let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
     let request = Message::query(9, Name::from_str("joined.test").unwrap(), RecordType::A);
@@ -454,7 +443,6 @@ fn zero_max_ttl_disables_positive_and_negative_storage() {
 }
 
 #[test]
-/// Extending them together would keep expired glue alive.
 fn cached_sections_age_independently_without_extending_glue() {
     let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
     let name = Name::from_str("answer.ttl.test").unwrap();
@@ -482,7 +470,6 @@ fn cached_sections_age_independently_without_extending_glue() {
 }
 
 #[test]
-/// Served, it would read as an empty NOERROR: NODATA for a name that has the record.
 fn an_expired_answer_is_removed_instead_of_served() {
     let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
     let request = Message::query(

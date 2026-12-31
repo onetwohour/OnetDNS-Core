@@ -1,8 +1,5 @@
-//! Dynamic updates to zones with DNSSEC: those this server signs, and those signed elsewhere.
-
 use super::*;
 
-/// `sig.test`, which the server signs with NSEC. It was signed a day ago and is far from expiry.
 fn signed_ddns_fixture() -> (
     Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
     NativeServer,
@@ -38,7 +35,6 @@ fn signed_ddns_fixture() -> (
 }
 
 #[test]
-/// An update signs the RRsets it changed, not the whole zone.
 fn ddns_on_a_signed_zone_signs_only_what_changed() {
     let (store, srv, file) = signed_ddns_fixture();
     let signature = |owner: &str, covered: ApRt| {
@@ -108,10 +104,6 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
 }
 
 #[test]
-/// In a zone this server signs, each name with data also holds an RRSIG and an NSEC. Counted as
-/// other data, they would skip every CNAME add, so an address turned into an alias or a new alias
-/// target would be acknowledged and lost; deleting the apex would remove them alone and move the
-/// serial.
 fn ddns_in_a_zone_it_signs_judges_a_name_by_its_data_alone() {
     let (store, srv, _file) = signed_ddns_fixture();
     let tcp = RequestCtx {
@@ -171,8 +163,6 @@ fn ddns_in_a_zone_it_signs_judges_a_name_by_its_data_alone() {
 }
 
 #[test]
-/// Signing drops these types and makes its own, so an update writing one would be acknowledged and
-/// then lost. A zone this server does not sign keeps them as data.
 fn ddns_refuses_types_signing_makes_in_a_zone_it_signs() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -223,9 +213,7 @@ fn ddns_refuses_types_signing_makes_in_a_zone_it_signs() {
 }
 
 #[test]
-/// Only a zone's signer can make the signatures and denial proofs a change needs, so a zone that
-/// publishes DNSKEY while this server does not sign it takes no update, as BIND refuses one without
-/// the zone's keys. Nor can an update turn a zone into one.
+/// BIND refuses an update without the zone's keys too.
 fn ddns_refuses_to_change_a_zone_signed_elsewhere() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),

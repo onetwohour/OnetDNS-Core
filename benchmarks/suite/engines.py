@@ -24,11 +24,9 @@ from sandbox import NETWORK, ROOT, UPSTREAM
 PORT, DOT_PORT, DOH_PORT = 53, 853, 443
 # Every name and type the mix can ask, so an equalized cache never evicts.
 CACHE_ENTRIES = 3 * (UNIVERSE + ABSENT)
-# For engines that budget their cache in bytes: 512 bytes for each entry. An engine that evicted
-# anyway would show load on the upstream during the hit legs.
+# 512 bytes an entry, for engines that budget their cache in bytes.
 CACHE_MIB = CACHE_ENTRIES * 512 >> 20
-# Upstream queries an engine may have outstanding: a leg at 10k queries a second keeps a second's
-# worth waiting on retries at most.
+# At 10k queries a second, a second's worth of misses.
 INFLIGHT = 10_000
 
 
@@ -51,7 +49,6 @@ class Engine:
     kind = ""
     roles = frozenset({"forward"})
     transports = frozenset({"udp", "tcp"})
-    # How the harness can have it ask the upstream; an encrypted one must trust `Setup.cert`.
     upstreams = frozenset({"udp"})
 
     def __init__(self, label: str, path: Path):
@@ -122,7 +119,6 @@ class OnetDNS(Engine):
             "release_check": False,
             "log_level": "warn",
         }
-        # Only the legs that need them, so the others keep the listeners every engine has.
         if setup.transport == "doq":
             config["listen_doq"] = config["listen_dot"]
         if setup.transport == "doh3":
@@ -248,7 +244,7 @@ class PowerDNSRecursor(Engine):
             "incoming": {"listen": [f"127.0.0.1:{PORT}"], "allow_from": ["127.0.0.0/8"],
                          "pdns_distributes_queries": False, "reuseport": True},
             "recursor": recursor,
-            # The world's servers sit in RFC 2544's network for benchmarks; none is off limits.
+            # The upstream is in RFC 2544's network, which it would not ask by default.
             "outgoing": {"dont_query": []},
             "logging": {"disable_syslog": True, "loglevel": 3},
             "dnssec": {"validation": "validate" if setup.role == "validate" else "off"},
@@ -313,8 +309,7 @@ class Dnsmasq(Engine):
         argv = [str(self.path), "-k", "--conf-file=/dev/null", f"--port={PORT}",
                 "--listen-address=127.0.0.1", "--bind-interfaces", "--no-resolv", "--no-hosts",
                 f"--server={UPSTREAM}", "--log-facility=-", f"--pid-file={work / 'dnsmasq.pid'}",
-                # It is root already, so it does not call setgroups, which an unprivileged user
-                # namespace refuses.
+                # Root already, so it skips setgroups, which a user namespace refuses.
                 "--user=root", "--group=root"]
         if not setup.defaults:
             argv += [f"--cache-size={CACHE_ENTRIES}", f"--dns-forward-max={INFLIGHT}"]

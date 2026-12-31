@@ -6,7 +6,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::SnapshotCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A source whose zones the test sets, and which counts how often it was read.
 struct Script {
     given: Mutex<Result<Vec<Zone>, String>>,
     reads: AtomicUsize,
@@ -39,7 +38,6 @@ impl ZoneSource for Scripted {
     }
 }
 
-/// The source `script` as a config names it; `key` changes when that config does.
 fn spec(name: &str, key: &str, script: &Arc<Script>) -> SourceSpec<'static> {
     let script = script.clone();
     SourceSpec {
@@ -50,7 +48,6 @@ fn spec(name: &str, key: &str, script: &Arc<Script>) -> SourceSpec<'static> {
     }
 }
 
-/// Zones started from `cfg` and, in that order, the sources of these names.
 fn started_with<'s>(
     cfg: &Config,
     sources: impl IntoIterator<Item = (&'s str, &'s Arc<Script>)>,
@@ -65,7 +62,6 @@ fn started_with<'s>(
     zones
 }
 
-/// The next look of the zone watch at the source of that name.
 fn refresh(zones: &ZoneState, name: &str) {
     let running = zones.ledger.lock_recover().running();
     let source = running.iter().find(|source| source.name() == name);
@@ -76,14 +72,12 @@ fn zone_name(origin: &str) -> Name {
     Name::from_str(origin).unwrap()
 }
 
-/// The serial served at `origin`, and the source that gave it.
 fn served(zones: &ZoneState, origin: &str) -> Option<(u32, Option<String>)> {
     let store = zones.store.load();
     let zone = store.zone_exact(&zone_name(origin))?;
     Some((zone.soa().serial, zone.source_name().map(str::to_string)))
 }
 
-/// `zones` with nothing queued for NOTIFY.
 fn quiet(zones: ZoneState) -> ZoneState {
     ZoneState {
         notify: super::super::notify::NotifySender::queue_only(),
@@ -92,8 +86,6 @@ fn quiet(zones: ZoneState) -> ZoneState {
 }
 
 #[test]
-/// A name resolved when the source is made turns a lookup that fails once into a source that cannot
-/// be opened, which fails the start.
 fn an_etcd_source_named_by_host_is_made_without_resolving_the_name() {
     let mut cfg = Config {
         zones_etcd: Some("https://etcd.test:2379".into()),
@@ -110,8 +102,6 @@ fn an_etcd_source_named_by_host_is_made_without_resolving_the_name() {
 }
 
 #[test]
-/// A change to the SQL URL password alone opens the source again, while neither its name nor its
-/// key holds the password.
 fn sql_source_credentials_are_redacted_and_change_source_identity() {
     let with = |password: &str| Config {
         zones_postgres: Some(format!("postgres://dns:{password}@127.0.0.1/zones").into()),
@@ -141,8 +131,6 @@ fn sql_source_credentials_are_redacted_and_change_source_identity() {
 }
 
 #[test]
-/// `bootstrap` belongs to the resolver chain, but an etcd server given by name is looked up there
-/// too, and its running source keeps asking the servers it was opened with.
 fn a_bootstrap_change_reopens_only_a_source_that_goes_by_it() {
     let with = |etcd: Option<&str>, bootstrap: &str| Config {
         zones_etcd: etcd.map(Into::into),
@@ -163,8 +151,6 @@ fn a_bootstrap_change_reopens_only_a_source_that_goes_by_it() {
 }
 
 #[test]
-/// Dynamic update reads, computes, and swaps under the zone change lock. A watch swapping the zone
-/// in between would have its change overwritten by the update's result, built from the older zone.
 fn source_reload_waits_for_an_in_flight_zone_mutation() {
     let script = Script::giving([tiny_zone("race.test", 1)]);
     let zones = started_with(&Config::default(), [("script", &script)]);
@@ -191,9 +177,6 @@ fn source_reload_waits_for_an_in_flight_zone_mutation() {
 }
 
 #[test]
-/// The store tells which zones a source gave: one the build read is removed once the source drops
-/// it, and another source's zones stay. A zone the source changed under the same serial loses its
-/// journal, which ends at the old content.
 fn a_source_reload_replaces_only_what_the_source_changed() {
     let unchanged = tiny_zone("kept.test", 1);
     let other = Script::giving([tiny_zone("other.test", 1)]);
@@ -258,7 +241,6 @@ fn a_source_reload_replaces_only_what_the_source_changed() {
     );
 }
 
-/// Serves `origins` from one file each in a zone directory.
 fn directory(origins: &[&str]) -> (ScratchDir, Config, ZoneState) {
     let dir = ScratchDir::new();
     for origin in origins {
@@ -281,8 +263,6 @@ fn directory(origins: &[&str]) -> (ScratchDir, Config, ZoneState) {
 }
 
 #[test]
-/// The zone directory is a source like the others: the watch removes the first zone file deleted
-/// after startup, and rereading unchanged files leaves the store as it is.
 fn a_zone_dir_watcher_continues_from_the_store_build() {
     let (dir, _, zones) = directory(&["kept.test", "gone.test"]);
     let name = dir_source_name(&dir);
@@ -305,8 +285,6 @@ fn a_zone_dir_watcher_continues_from_the_store_build() {
 }
 
 #[test]
-/// A source opened again under another policy cannot be read just then: what it gave before stays
-/// served. One the config no longer names takes its zones along.
 fn a_store_build_keeps_the_zones_of_a_source_it_cannot_read() {
     let (dir, mut config, zones) = directory(&["kept.test"]);
     std::fs::remove_dir_all(&*dir).unwrap();
@@ -326,8 +304,6 @@ fn a_store_build_keeps_the_zones_of_a_source_it_cannot_read() {
 }
 
 #[test]
-/// The watch reads a source without the zone change lock, so a config apply can drop the source
-/// while its answer is on the way.
 fn a_source_the_config_dropped_changes_nothing_when_it_answers_late() {
     let script = Script::giving([tiny_zone("retired.test", 1)]);
     let cfg = Config::default();
@@ -344,8 +320,6 @@ fn a_source_the_config_dropped_changes_nothing_when_it_answers_late() {
         "설정에서 빠진 원본의 늦은 응답이 영역을 되살렸습니다"
     );
 
-    // Opened again under the same name, it is another source, and the old answer still counts for
-    // nothing.
     let read = read_specs(
         vec![spec("script", "reopened", &script)],
         ZonemdPolicy::of(&cfg),
@@ -361,8 +335,6 @@ fn a_source_the_config_dropped_changes_nothing_when_it_answers_late() {
 }
 
 #[test]
-/// The running source knows what it gave last. Read anew for every rebuild, it would go on
-/// comparing with the older answer and miss a change put back in between.
 fn a_rebuild_reads_no_running_source() {
     let script = Script::giving([tiny_zone("kept.test", 1), tiny_zone("gone.test", 1)]);
     let cfg = Config::default();
@@ -373,7 +345,6 @@ fn a_rebuild_reads_no_running_source() {
         &Arc::new(Mutex::new(None)),
     );
     reload(&config_write_lock().lock()).unwrap();
-    // A config apply names the sources again, and takes the running one for the same key.
     let cfg = Config::default();
     let named = vec![spec("script", "script", &script)];
     let read = read_specs(named, ZonemdPolicy::of(&cfg), &running).unwrap();
@@ -389,7 +360,6 @@ fn a_rebuild_reads_no_running_source() {
     assert_eq!(served(&zones, "gone.test"), None);
 }
 
-/// `origin` with a ZONEMD record, whose digest matches unless `broken`.
 fn digested(origin: &str, serial: u32, broken: bool) -> Zone {
     let text = format!(
         "{}@ IN ZONEMD {serial} 1 1 {}\n",
@@ -406,7 +376,6 @@ fn digested(origin: &str, serial: u32, broken: bool) -> Zone {
 }
 
 #[test]
-/// The running source checks by the policy it was opened with, so it cannot go on under another.
 fn a_zonemd_policy_change_checks_the_zones_of_every_source_again() {
     let (dir, mut config, _) = directory(&["plain.test"]);
     let broken = format!(
@@ -429,8 +398,6 @@ fn a_zonemd_policy_change_checks_the_zones_of_every_source_again() {
 }
 
 #[test]
-/// The zone stays whether the watch reads the broken one or the source is opened again, unless the
-/// copy held fails the policy too.
 fn a_zone_that_fails_zonemd_leaves_the_copy_held_served() {
     let checked = Config {
         zonemd_check: true,
@@ -484,8 +451,6 @@ fn a_zone_that_fails_zonemd_leaves_the_copy_held_served() {
 }
 
 #[test]
-/// Of the sources with a zone of one name the last one's is served, and the next one's once that is
-/// gone. The other sources do not change then, so nothing would read them again.
 fn a_name_several_sources_give_falls_back_to_the_last_that_still_has_it() {
     let first = Script::giving([tiny_zone("both.test", 1)]);
     let middle = Script::giving([tiny_zone("both.test", 3)]);
@@ -496,7 +461,6 @@ fn a_name_several_sources_give_falls_back_to_the_last_that_still_has_it() {
     let from = |source: &str, serial| Some((serial, Some(source.to_string())));
     assert_eq!(served(&zones, "both.test"), from("last", 5));
 
-    // What waits follows its source without being served.
     first.now_gives([tiny_zone("both.test", 2), tiny_zone("late.test", 2)]);
     let zones = quiet(zones);
     refresh(&zones, "first");
@@ -518,7 +482,6 @@ fn a_name_several_sources_give_falls_back_to_the_last_that_still_has_it() {
     refresh(&zones, "middle");
     assert_eq!(served(&zones, "both.test"), from("first", 2));
 
-    // The later source gets the name back, and the other one waits again.
     for serial in [6, 7] {
         last.now_gives([tiny_zone("both.test", serial)]);
         refresh(&zones, "last");
@@ -541,8 +504,6 @@ fn a_name_several_sources_give_falls_back_to_the_last_that_still_has_it() {
 }
 
 #[test]
-/// A config apply lets go of the ledger between building the zones and serving them. What changed
-/// meanwhile is not in the build, whether it is served or waits.
 fn a_build_is_out_of_date_once_a_zone_served_or_waiting_changed() {
     let first = Script::giving([tiny_zone("both.test", 1)]);
     let last = Script::giving([tiny_zone("both.test", 5)]);
@@ -562,7 +523,6 @@ fn a_build_is_out_of_date_once_a_zone_served_or_waiting_changed() {
 }
 
 #[test]
-/// A rebuild keeps what waits: the source gave it once and gives it again only when it changes.
 fn a_rebuild_keeps_the_zones_that_wait_for_a_name() {
     let first = Script::giving([tiny_zone("both.test", 1)]);
     let last = Script::giving([tiny_zone("both.test", 5)]);
@@ -580,7 +540,6 @@ fn a_rebuild_keeps_the_zones_that_wait_for_a_name() {
         served(&zones, "both.test").map(|(serial, _)| serial),
         Some(5)
     );
-    // The config drops the source whose zone is served.
     built_from(&zones, &cfg, &[first_only(&running[0])]).unwrap();
     assert_eq!(
         served(&zones, "both.test"),
@@ -590,8 +549,6 @@ fn a_rebuild_keeps_the_zones_that_wait_for_a_name() {
 }
 
 #[test]
-/// Expiry, a catalog and the management API take zones away too, and the source that also has the
-/// name does not change when they do.
 fn a_removed_zone_gives_its_name_to_the_source_that_has_it() {
     let script = Script::giving([tiny_zone("both.test", 1)]);
     let zones = serving(
@@ -633,8 +590,6 @@ fn a_removed_zone_gives_its_name_to_the_source_that_has_it() {
 }
 
 #[test]
-/// The management API saves to the directory while the watch or a rebuild may be reading it, and an
-/// answer from before the save must not undo it.
 fn a_directory_read_before_an_edit_does_not_undo_the_edit() {
     let (dir, config, zones) = directory(&["edited.test"]);
     let before = DirZoneSource::new(dir.to_path_buf())

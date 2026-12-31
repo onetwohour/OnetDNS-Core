@@ -1,8 +1,3 @@
-//! DNS Cookies (RFC 7873): a cheap round-trip proof against spoofed source addresses. The server
-//! keeps no state: the server cookie is a keyed hash of the client cookie and the source address,
-//! so a returned cookie that matches proves the address received our response. This keeps the
-//! server from being reflected in amplification attacks.
-
 use std::net::IpAddr;
 
 use crate::siphash::SipHasher24;
@@ -11,7 +6,7 @@ use zeroize::Zeroize;
 /// RFC 9018 layout: version 1, reserved 3, timestamp 4, hash 8.
 pub const SERVER_COOKIE_LEN: usize = 16;
 
-/// A client cookie and the longest server cookie RFC 7873 allows; another server's may be that long.
+/// A client cookie and the longest server cookie RFC 7873 allows.
 pub const MAX_COOKIE_LEN: usize = 40;
 
 const COOKIE_VERSION: u8 = 1;
@@ -19,32 +14,27 @@ const COOKIE_VERSION: u8 = 1;
 /// RFC 9018 recommends one hour.
 const ACCEPT_PAST_SECS: i64 = 3600;
 
-/// RFC 9018 recommends five minutes, for servers of one anycast set whose clocks differ.
+/// RFC 9018 recommends five minutes, for anycast servers whose clocks differ.
 const ACCEPT_FUTURE_SECS: i64 = 300;
 
 /// RFC 9018 recommends rotating the server secret monthly.
 const SECRET_EPOCH_SECS: u32 = 30 * 24 * 60 * 60;
 
-/// Domain separation for the per-epoch SipHash keys.
 const EPOCH_KEY_CONTEXT: &[u8] = b"OnetDNS DNS Cookie epoch key v1";
 
 pub struct CookieKeeper {
     k0: u64,
     k1: u64,
-    /// Derive a 30-day epoch key from `k0` and `k1` for each cookie's timestamp.
     rotating: bool,
 }
 
 pub struct CookieCheck {
-    /// Echoed back in the response.
     pub client: [u8; 8],
 
-    /// False means the round trip is not proven yet.
     pub valid: bool,
 }
 
 impl CookieKeeper {
-    /// Cookie keys rotate every 30 days.
     pub fn random() -> Self {
         let mut secret = onetdns_core::random_array::<16>();
         let keeper = Self::from_master_secret(&secret);
@@ -52,8 +42,6 @@ impl CookieKeeper {
         keeper
     }
 
-    /// Instances must share the secret to accept each other's cookies; otherwise a client repeats
-    /// the round trip every time it reaches another node.
     pub fn from_secret(secret: &[u8; 16]) -> Self {
         Self {
             k0: u64::from_le_bytes([
@@ -68,10 +56,6 @@ impl CookieKeeper {
         }
     }
 
-    /// Derives the server secret for each 30-day epoch from `secret` and the timestamp in the
-    /// cookie, without state or locks. A cookie from just before a boundary still validates with
-    /// the previous epoch key inside the acceptance window, and nodes sharing the root accept each
-    /// other's cookies.
     pub fn from_master_secret(secret: &[u8; 16]) -> Self {
         let mut keeper = Self::from_secret(secret);
         keeper.rotating = true;
@@ -94,10 +78,6 @@ impl CookieKeeper {
         (derive(0), derive(1))
     }
 
-    /// RFC 9018 layout: version (1), reserved (3), timestamp (4), then a SipHash-2-4 (8) over the
-    /// rest. The source address must be part of the hash, or a cookie received once could be
-    /// attached to any spoofed address. When validating, `stamp` is the timestamp read from the
-    /// received cookie.
     pub fn server_cookie_at(&self, client_cookie: &[u8], ip: IpAddr, stamp: u32) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0] = COOKIE_VERSION;
@@ -119,7 +99,6 @@ impl CookieKeeper {
         self.server_cookie_at(client_cookie, ip, unix_now())
     }
 
-    /// Client cookie (8) followed by server cookie (16).
     pub fn response_cookie(&self, client_cookie: &[u8; 8], ip: IpAddr) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + SERVER_COOKIE_LEN);
         out.extend_from_slice(client_cookie);
@@ -127,14 +106,10 @@ impl CookieKeeper {
         out
     }
 
-    /// Only 8 bytes (client cookie only) or 16 to 40 bytes are well-formed; anything else returns
-    /// `None`. An invalid server cookie still returns the client cookie, so the caller can answer
-    /// with a fresh cookie and invite a retry.
     pub fn parse_and_validate(&self, cookie: &[u8], ip: IpAddr) -> Option<CookieCheck> {
         self.parse_and_validate_at(cookie, ip, unix_now())
     }
 
-    /// Takes `now` so tests can pin the epoch and window boundaries.
     fn parse_and_validate_at(&self, cookie: &[u8], ip: IpAddr, now: u32) -> Option<CookieCheck> {
         if cookie.len() != 8 && !(16..=MAX_COOKIE_LEN).contains(&cookie.len()) {
             return None;
@@ -146,9 +121,6 @@ impl CookieKeeper {
         Some(CookieCheck { client, valid })
     }
 
-    /// Recomputes the hash with the timestamp read from the cookie and rejects the cookie outside
-    /// the window even when the hash matches: without a window a leaked cookie would stay valid
-    /// forever.
     fn server_part_is_ours_at(
         &self,
         server: &[u8],
@@ -179,8 +151,7 @@ fn unix_now() -> u32 {
     onetdns_core::unix_now() as u32
 }
 
-/// Constant time, even for short inputs: an early exit would let an attacker guess the server
-/// cookie byte by byte.
+/// Constant time: an early exit would give the cookie away byte by byte.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

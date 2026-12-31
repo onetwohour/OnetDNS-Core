@@ -1,6 +1,3 @@
-//! Full-screen console for `run` in an interactive terminal: status on top, the log below. Log
-//! lines go to a ring in memory instead of stderr while it is up.
-
 mod term;
 mod view;
 mod width;
@@ -18,21 +15,16 @@ use onetdns_core::{MutexExt, SnapshotCell};
 
 const TICK: Duration = Duration::from_millis(200);
 
-/// Saved terminal state while the console is up. Drawing happens under this lock, so `leave`
-/// never restores the terminal in the middle of a frame.
+/// Drawing happens under this lock, so `leave` never cuts into a frame.
 static ACTIVE: Mutex<Option<term::Saved>> = Mutex::new(None);
-/// Set while the log goes to the console instead of stderr, which starts before the console is
-/// up when it waits for the terminal.
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<view::Log> = Mutex::new(view::Log::new());
-/// Printed after the terminal is restored; on screen they would vanish with the console.
+/// Printed after the terminal is restored, or they would vanish with the console.
 static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// What one configuration generation serves. Each generation replaces it.
 #[derive(Clone)]
 pub(crate) struct Generation {
     pub(crate) cfg: Arc<SnapshotCell<Config>>,
-    /// Set once the generation answers queries.
     pub(crate) ready: Arc<AtomicBool>,
     pub(crate) listeners: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     pub(crate) upstreams: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
@@ -42,7 +34,6 @@ pub(crate) type GenerationSlot = Arc<Mutex<Option<Generation>>>;
 pub(crate) type MetricsSlot =
     Arc<Mutex<Option<(onetdns_control::Recorder, onetdns_control::Stats)>>>;
 
-/// Stdin, stdout and stderr are all a terminal and the log is not JSON.
 pub(crate) fn wanted() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal()
@@ -52,7 +43,6 @@ pub(crate) fn wanted() -> bool {
         && term::usable()
 }
 
-/// Leaves the console when dropped.
 pub(crate) struct Session(());
 
 impl Drop for Session {
@@ -66,22 +56,17 @@ impl Drop for Session {
     }
 }
 
-/// The drawing thread, or what it needs until `start_drawing` starts it.
 enum Drawer {
     Waiting(Feed, Arc<Signal>, Option<Wait>),
     Running(JoinHandle<()>),
 }
 
-/// Blocks until another process lets go of the terminal and returns true, or returns false once
-/// the flag is set.
 pub(crate) type Wait = Box<dyn FnOnce(&AtomicBool) -> bool + Send>;
 
 static DRAWER: Mutex<Option<Drawer>> = Mutex::new(None);
 static DONE: AtomicBool = AtomicBool::new(false);
 
-/// Switches the terminal and takes over the log. `None` when the terminal cannot host the
-/// console; the log then stays on stderr. Nothing is drawn until `start_drawing`. With `wait`,
-/// the terminal switches once it returns, and the log is kept for the console meanwhile.
+/// Draws nothing until `start_drawing`. With `wait`, switches once that returns.
 pub(crate) fn start(
     metrics: MetricsSlot,
     generation: GenerationSlot,
@@ -118,8 +103,7 @@ pub(crate) fn start(
     Some(Session(()))
 }
 
-/// Starts the drawing thread once. Call it after privileges are dropped: Linux refuses to drop
-/// them while another thread runs.
+/// After privileges are dropped: Linux refuses that while another thread runs.
 pub(crate) fn start_drawing() {
     let mut drawer = DRAWER.lock_recover();
     if !matches!(*drawer, Some(Drawer::Waiting(..))) {
@@ -152,7 +136,7 @@ pub(crate) fn start_drawing() {
     }
 }
 
-/// Session::drop joins this thread before it leaves, so the terminal entered here is restored.
+/// Session::drop joins this thread first, so the terminal entered here is restored.
 fn enter_late() -> bool {
     match term::enter() {
         Some(saved) => {
@@ -170,9 +154,7 @@ fn enter_late() -> bool {
     }
 }
 
-/// Restores the terminal and sends the log back to stderr. Lines kept while the console waited
-/// for the terminal are printed. Safe to call more than once and from any thread; call it before
-/// exec or exit, which skip destructors.
+/// Call before exec or exit, which skip destructors.
 pub(crate) fn leave() {
     let mut active = ACTIVE.lock_recover();
     let entered = match active.take() {
@@ -196,12 +178,10 @@ pub(crate) fn leave() {
     }
 }
 
-/// Whether the console holds the log, or waits for the terminal to; it shows the statistics.
 pub(crate) fn showing() -> bool {
     CAPTURED.load(Ordering::Acquire)
 }
 
-/// Lines the server prints for the operator, such as the dashboard address.
 pub(crate) fn print_block(lines: &[String]) {
     if CAPTURED.load(Ordering::Acquire) {
         let mut log = LOG.lock_recover();
@@ -217,8 +197,7 @@ pub(crate) fn print_block(lines: &[String]) {
     println!();
 }
 
-/// The supervisor parent's copy of the terminal settings. A child that is killed leaves the
-/// terminal as its console set it, so the parent puts it back.
+/// A killed child leaves the terminal as its console set it.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct ChildConsole(term::Saved);
 
@@ -231,8 +210,7 @@ impl ChildConsole {
     pub(crate) fn child_exited(&self, status: std::process::ExitStatus) {
         #[cfg(unix)]
         let killed = std::os::unix::process::ExitStatusExt::signal(&status).is_some();
-        // A worker that ends on its own leaves the console first; one that is ended exits with
-        // the code its killer chose.
+        // One that is ended exits with the code its killer chose.
         #[cfg(windows)]
         let killed = !matches!(
             status.code(),
@@ -243,8 +221,7 @@ impl ChildConsole {
         }
     }
 
-    /// Carries the settings across the supervisor's exec of a new version, when the terminal may
-    /// already be in the console's state.
+    /// The terminal may already be in the console's state then.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn encode(&self) -> String {
         onetdns_core::to_hex(&self.0.to_bytes())
@@ -300,8 +277,7 @@ fn install_panic_hook() {
     });
 }
 
-/// Ctrl+C reaches a supervisor parent too, which would otherwise start this process again, so
-/// quitting sends it the same way.
+/// Ctrl+C also reaches a supervisor parent, which would otherwise start this again.
 fn quit(stop: &Signal) {
     stop.raise();
     #[cfg(unix)]
@@ -366,8 +342,7 @@ fn draw_until(mut feed: Feed, stop: &Signal) {
     }
 }
 
-/// The rows of `frame` that differ from `shown`, each over a cleared line: a terminal that draws a
-/// row narrower than counted would otherwise leave the end of the old one.
+/// Each on a cleared line, as a terminal may draw a row narrower than counted.
 fn changes(frame: &[String], shown: &[String]) -> String {
     let mut out = String::new();
     for (index, row) in frame.iter().enumerate() {
@@ -378,7 +353,6 @@ fn changes(frame: &[String], shown: &[String]) -> String {
     out
 }
 
-/// The address the dashboard answers on, over HTTP when it has both.
 fn dashboard_url(cfg: &Config) -> Option<String> {
     cfg.control_listen
         .map(|addr| format!("http://{addr}/"))
@@ -396,11 +370,9 @@ struct Feed {
     usage: Usage,
 }
 
-/// This process's CPU and memory use, read once a second. CPU is a share of one core, as `top`
-/// shows it, so a process busy on several cores goes over 100%.
+/// CPU is a share of one core, so several busy cores go over 100%.
 #[derive(Default)]
 struct Usage {
-    /// When it was last read, and the CPU time then.
     last: Option<(Instant, Option<Duration>)>,
     shown: view::Usage,
 }
@@ -453,7 +425,7 @@ fn own_resident_memory() -> Option<u64> {
 #[derive(Default)]
 struct Rate {
     last: Option<(Instant, u64)>,
-    /// Oldest first; the last is the current rate.
+    /// Oldest first.
     recent: VecDeque<f64>,
 }
 

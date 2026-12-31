@@ -1,5 +1,3 @@
-//! What loading skipped, and the counts the dashboard shows.
-
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
@@ -8,19 +6,16 @@ use super::pattern::{CompiledRegex, RegexMatcher};
 use super::BlockEngine;
 
 #[derive(Debug, Default, Clone)]
-/// Shown on the dashboard.
 pub struct FilterLoadReport {
     pub rules_total: u64,
     pub rules_skipped: u64,
 
-    /// Count per unsupported modifier.
     pub unsupported_modifier: BTreeMap<String, u64>,
 
     pub invalid_regex: u64,
 
     pub invalid_pattern: u64,
 
-    /// Rules that mean nothing for DNS blocking.
     pub not_applicable: u64,
 }
 
@@ -60,13 +55,11 @@ impl FilterLoadReport {
     }
 }
 
-/// What a rule is. The same text can be a rule of each kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleKind {
     Block,
     Allow,
     Rewrite,
-    /// An RPZ query name trigger, whatever its action.
     Rpz,
     LocalZone,
 }
@@ -85,24 +78,20 @@ impl RuleKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleHits {
-    /// A name, or a regex written as `/pattern/`.
     pub rule: String,
     pub kind: RuleKind,
-    /// The name of the client entry the rule stands in.
     pub client: Option<String>,
     pub hits: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct SourceStat {
-    /// `None` for the rules of no list.
     pub source: Option<String>,
     pub rules: u64,
     pub hits: u64,
 }
 
 impl BlockEngine {
-    /// The `n` rules hit most, each once for its kind and the client entry it stands in.
     pub fn top_rule_hits(&self, n: usize) -> Vec<RuleHits> {
         let p = &self.parts;
         let mut hits: HashMap<(Cow<str>, RuleKind, Option<&str>), u64> = HashMap::new();
@@ -160,7 +149,6 @@ impl BlockEngine {
             .collect()
     }
 
-    /// Every regex rule and the kind it is.
     fn regex_rules(&self) -> impl Iterator<Item = (RuleKind, &CompiledRegex)> {
         let block = [
             &self.regex_block,

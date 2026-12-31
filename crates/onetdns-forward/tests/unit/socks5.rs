@@ -28,8 +28,6 @@ fn connect_request_sends_addresses_as_addresses_and_names_as_names() {
 }
 
 #[test]
-/// The TLS handshake starts right after the reply, so a bound address left unread would be
-/// taken for the server's first TLS record.
 fn the_whole_reply_is_consumed_for_every_address_type() {
     let proxy = Socks5Proxy::new("127.0.0.1:1080".parse().unwrap());
     for reply in [

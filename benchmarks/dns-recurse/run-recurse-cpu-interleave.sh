@@ -1,17 +1,5 @@
 #!/bin/sh
-# 재귀 정상상태를 QPS가 아니라 해석당 CPU로 판정한다.
-#
-# 이 호스트에서 정상상태 QPS 드리프트는 두 엔진 모두 23~25%라 8% 마진을 가릴 수 없다.
-# 워밍 탓이 아니다 — 엔진을 한 번만 시작하고 잇달아 재도 같은 폭으로 흔들리고, 같은 창에서
-# Unbound가 더 크게 흔들린 회차도 있다. 호스트에서 오는 것이다.
-#
-# 그래서 권한 축에서 쓰던 방법을 그대로 옮긴다. 프로세스 CPU(utime+stime)를 완료 질의 수로
-# 나누면 같은 창 드리프트가 1.8% 남짓으로 내려가 마진이 드리프트의 서너 배가 된다.
-# 라운드마다 두 엔진의 순서를 뒤집어 순서 편향까지 통제하고, **라운드 안의 비율로만**
-# 판정한다 — 창은 시간에 따라 함께 열화하므로 절대값을 라운드 밖으로 인용하지 말 것.
-#
-# usage: unshare -rn sh -c 'ip link set lo up; sh run-recurse-cpu-interleave.sh BENCHDIR ONETDNS_BIN [ROUNDS] [RATE]'
-# BENCHDIR 예: /home/ubuntu/onetdns-bench/recurse
+# In `unshare -rn` with lo up: sh run-recurse-cpu-interleave.sh BENCHDIR BIN [ROUNDS] [RATE]
 set -eu
 
 H=${1:?usage: run-recurse-cpu-interleave.sh BENCHDIR ONETDNS_BIN [ROUNDS] [RATE]}
@@ -56,17 +44,13 @@ done
 
 TICKS=$(getconf CLK_TCK)
 
-# /proc/PID/stat의 utime+stime. 프로세스 이름에 공백·괄호가 들어갈 수 있어
-# (NSD가 실제로 "nsd: main" 꼴이다) 마지막 ") "까지 잘라낸 뒤에 곳을 센다.
-# cutime/cstime은 더하지 않는다 — 거둬들인 자식의 CPU라 이 축이 재려는 것과 다르고,
-# 다른 하네스도 utime+stime으로 통일돼 있다.
+# The process name may hold spaces and parentheses, so cut up to the last ") ".
 proc_cpu() {
   stat=$(cat "/proc/$1/stat" 2>/dev/null || echo "")
   [ -n "$stat" ] || { echo 0; return; }
   printf '%s' "${stat##*") "}" | awk '{print $12 + $13}'
 }
 
-# 엔진 하나를 시작해 워밍한 뒤 계측 구간의 CPU와 완료 질의 수를 측정한다.
 round() {
   label=$1
   shift
@@ -80,7 +64,6 @@ round() {
     wait "$tpid" 2>/dev/null || true
     return 0
   fi
-  # 콜드 재귀를 계측 구간 밖으로 밀어낸다. 이 축은 정상상태를 측정하는 것이다.
   taskset -c 1 dnsperf -s 127.0.0.1 -p 5300 -d "$Q" -l 5 -Q "$RATE" -q 50 -c 1 -T 1 \
     >/dev/null 2>&1 || true
 

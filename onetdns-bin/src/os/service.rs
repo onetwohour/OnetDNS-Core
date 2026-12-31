@@ -1,5 +1,3 @@
-//! Windows service registration and execution, bound to the service control manager directly.
-
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -265,7 +263,6 @@ fn bool_result(value: i32) -> io::Result<()> {
     }
 }
 
-/// Rejects embedded NULs.
 fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut wide: Vec<u16> = value.encode_wide().collect();
     if wide.contains(&0) {
@@ -278,8 +275,7 @@ fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-/// Quotes one argument by the Windows command-line rules, since one line is split back into
-/// arguments. Backslashes before a quote double.
+/// Backslashes before a quote double.
 fn escape_argument(value: &OsStr) -> io::Result<Vec<u16>> {
     let units: Vec<u16> = value.encode_wide().collect();
     if units.contains(&0) {
@@ -330,7 +326,6 @@ fn service_command(executable: &OsStr, arguments: &[OsString]) -> io::Result<Vec
     Ok(command)
 }
 
-/// NUL-terminated.
 fn command_parameters(arguments: &[OsString]) -> io::Result<Vec<u16>> {
     let mut line = Vec::new();
     for (index, argument) in arguments.iter().enumerate() {
@@ -368,7 +363,7 @@ pub fn status() -> BoxResult<(bool, bool)> {
     Ok((true, running))
 }
 
-/// Access denied is the usual failure here, and the OS text does not say what to do.
+/// The OS text of an access denied error does not say what to do.
 fn describe(error: io::Error) -> io::Error {
     let message = match error.raw_os_error() {
         Some(win32::ERROR_ACCESS_DENIED) => {
@@ -381,7 +376,6 @@ fn describe(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), message)
 }
 
-/// Pins the config to an absolute path.
 pub fn install(config: Option<PathBuf>) -> BoxResult<String> {
     let manager = ScHandle::new(unsafe {
         win32::OpenSCManagerW(
@@ -432,7 +426,6 @@ pub fn install(config: Option<PathBuf>) -> BoxResult<String> {
     ))
 }
 
-/// Installs from any console, asking for administrator rights through UAC when they are missing.
 pub fn install_elevating(config: Option<PathBuf>) -> BoxResult<String> {
     if is_elevated()? {
         return install(config);
@@ -452,7 +445,6 @@ pub fn install_elevating(config: Option<PathBuf>) -> BoxResult<String> {
     ))
 }
 
-/// Removes from any console, asking for administrator rights through UAC when they are missing.
 pub fn uninstall_elevating() -> BoxResult<String> {
     if is_elevated()? {
         return uninstall();
@@ -489,8 +481,7 @@ fn is_elevated() -> io::Result<bool> {
     result.map(|()| elevated != 0)
 }
 
-/// Runs this executable as administrator and waits. Its console closes with it, so only the exit
-/// code comes back.
+/// Its console closes with it, so only the exit code comes back.
 fn run_elevated(arguments: &[OsString]) -> BoxResult<()> {
     let executable = wide_nul(std::env::current_exe()?.as_os_str())?;
     let parameters = command_parameters(arguments)?;
@@ -540,8 +531,7 @@ fn run_elevated(arguments: &[OsString]) -> BoxResult<()> {
     Ok(())
 }
 
-/// A supervisor that gives up stops the service with an error, which is a non-crash failure, so
-/// recovery has to be switched on for those too.
+/// A service that stops with an error did not crash, so recovery needs this flag.
 fn set_recovery(service: &ScHandle) -> io::Result<()> {
     let mut actions = RECOVERY_DELAYS_MS.map(|delay| win32::ScAction {
         Type: win32::SC_ACTION_RESTART,
@@ -645,9 +635,7 @@ extern "system" fn service_control_handler(
     }
 }
 
-/// The service process is the supervisor, and reports its start and stop to the service manager.
-/// It registers the event log source at every start, so an installation that an update replaced
-/// gets it too.
+/// Registers the event log source each time, for installations an update replaced.
 fn service_run() -> BoxResult<()> {
     if let Err(error) = onetdns_core::system_log::register_source() {
         onetdns_core::warn!(
@@ -695,9 +683,7 @@ fn service_run() -> BoxResult<()> {
     ended.map(drop)
 }
 
-/// The service-specific code the service stops with. A code lets the recovery action start the
-/// service again: after an error, and when only the installed version's supervisor can run its
-/// workers.
+/// A code lets the recovery action start the service again.
 fn stop_code(ended: &BoxResult<Ended>) -> Option<u32> {
     match ended {
         Ok(Ended::Stopped) => None,

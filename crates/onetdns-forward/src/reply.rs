@@ -1,30 +1,17 @@
-//! What an encrypted upstream sent back for a query, and what the query makes of it.
-
 use onetdns_proto::Message;
 
 use crate::{age_answer, validate_response, ForwardError, Lost};
 
-/// What a server sent back for one query.
 pub(crate) enum Reply {
-    /// A DNS message, not yet checked against the query, and the seconds an HTTP cache held it;
-    /// 0 off HTTP.
     Dns { message: Vec<u8>, age: u32 },
-    /// An HTTP status and no DNS message.
     Status(u16),
-    /// The server reset the stream.
     Reset,
-    /// This side had no room for the answer.
     NoRoom,
-    /// The server left the query unprocessed, for another connection to take: it refused the
-    /// stream, or is going away.
     Refused,
 }
 
 impl Reply {
-    /// What the reply is to `request`, sent over `protocol` with the ID `id` unless a DNS message
-    /// was matched to it by ID already. An outer Err means the request is lost and another
-    /// connection may answer it, an inner one that it failed. An inner BadResponse means the server
-    /// broke the protocol, so nothing else on its connection can be trusted.
+    /// An outer Err means that another connection may answer, an inner one that it failed.
     pub(crate) fn read(
         self,
         request: &Message,
@@ -49,7 +36,6 @@ impl Reply {
     }
 }
 
-/// The answer in `body`, its TTLs short of the `age` an HTTP cache gave it.
 fn read_answer(
     body: &[u8],
     request: &Message,

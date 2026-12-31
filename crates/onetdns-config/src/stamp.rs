@@ -1,21 +1,15 @@
-//! DNS stamps (`sdns://`) naming a DNSCrypt server, as upstream settings take them, optionally
-//! followed by `#` and the stamp of an Anonymized DNSCrypt relay to reach it through. Both carry an
-//! IP address, so they need no bootstrap lookup.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 const DNSCRYPT: u8 = 0x01;
 const DNSCRYPT_RELAY: u8 = 0x81;
 
-/// The port a DNSCrypt or relay stamp implies when it names none.
+/// What a stamp without a port means.
 const DEFAULT_PORT: u16 = 443;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnscryptUpstream {
     pub addr: SocketAddr,
-    /// The provider's Ed25519 key, which signs its certificates.
     pub public_key: [u8; 32],
-    /// Certificates are fetched as TXT records of this name.
     pub provider_name: String,
     pub relay: Option<SocketAddr>,
 }
@@ -60,7 +54,6 @@ fn take_lp<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(value)
 }
 
-/// An IP address with an optional port, IPv6 in brackets.
 fn address(raw: &[u8]) -> Option<SocketAddr> {
     let text = std::str::from_utf8(raw).ok()?;
     if let Ok(addr) = text.parse::<SocketAddr>() {
@@ -76,7 +69,6 @@ fn address(raw: &[u8]) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, DEFAULT_PORT))
 }
 
-/// Without padding, as stamps are written.
 fn base64url(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut acc = 0u32;

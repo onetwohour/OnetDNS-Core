@@ -2,7 +2,6 @@ use super::*;
 use onetdns_core::client::ClientSource;
 
 impl MacCache {
-    /// Names these neighbors and reads no table. Lookups answer once `follow` wants them.
     pub(crate) fn fixed(neighbors: HashMap<IpAddr, onetdns_core::mac::MacText>) -> Arc<Self> {
         let cache = Self::default();
         let neighbors = neighbors.into_iter().map(|(ip, mac)| (ip, Some(mac)));
@@ -12,7 +11,6 @@ impl MacCache {
     }
 }
 
-/// Names a MAC address, so lookups answer, and trusts `relays`.
 fn naming_mac(relays: &[&str]) -> Config {
     let mut cfg = Config::default();
     cfg.acl_deny_ids.push("02:00:00:00:00:00".into());
@@ -21,8 +19,6 @@ fn naming_mac(relays: &[&str]) -> Config {
 }
 
 #[test]
-/// A config that names a MAC address turns lookups on whenever it arrives, and off when it
-/// leaves.
 fn lookups_follow_the_config() {
     let c = MacCache::fixed(HashMap::from([(
         "192.168.1.5".parse().unwrap(),
@@ -51,8 +47,6 @@ fn lookups_follow_the_config() {
 }
 
 #[test]
-/// A relay the config trusts names the device it relays for whether or not the config names a
-/// MAC address; any other source is named by its own.
 fn only_a_trusted_relay_names_the_device_it_relays_for() {
     let [relay, other]: [IpAddr; 2] = ["192.168.1.1", "192.168.1.5"].map(|ip| ip.parse().unwrap());
     let own = MacText::new([0x02, 0, 0, 0, 0, 1]);
@@ -137,8 +131,6 @@ fn a_lease_names_only_an_address_the_neighbor_table_does_not_list() {
 }
 
 #[test]
-/// The first config that names a MAC address starts the refresh thread, no later one starts a
-/// second, and dropping the cache ends it.
 fn the_refresh_thread_runs_once_until_the_cache_is_dropped() {
     let c = MacCache::default();
     let running = |c: &MacCache| match &*c.refresh.lock_recover() {

@@ -3,7 +3,6 @@ use std::time::Duration;
 use crate::zones::secondary::testing::{axfr_fetch, axfr_test_server};
 
 #[test]
-/// Accepting it would use a transfer cut midway as a whole zone.
 fn axfr_rejects_transfer_without_closing_soa() {
     let (address, server) = axfr_test_server(false, false);
     let origin = onetdns_proto::Name::from_str("example.test").unwrap();

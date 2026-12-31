@@ -1,7 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
-/// The file a rewrite writes for `leases` leases.
 fn whole(leases: usize) -> String {
     format!("HEADER\n{}", "lease\n".repeat(leases))
 }
@@ -60,7 +59,6 @@ fn a_wall_clock_moved_against_uptime_writes_the_file_whole() {
     let mut log = LeaseLog::new(path.clone());
     stage(&mut log, 1).unwrap().write().unwrap();
 
-    // As if the wall clock was an hour behind when the file was written.
     let now = Clocks::now();
     log.clocks = Clocks {
         wall: now.wall - 3_600,

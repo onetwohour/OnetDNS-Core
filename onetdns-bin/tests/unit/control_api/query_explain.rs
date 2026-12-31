@@ -3,9 +3,6 @@ use onetdns_config::Config;
 use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
-/// The block rcode follows the configured block mode, and a name in a local zone is answered by
-/// the zone, not forwarded; an explanation that differs would contradict the real response on
-/// the same screen.
 fn explain_matches_block_response_and_local_zone() {
     let scratch = ScratchDir::new();
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
@@ -58,8 +55,6 @@ fn explain_matches_block_response_and_local_zone() {
 }
 
 #[test]
-/// The live path forwards a client whose profile has upstreams there, whatever the backend; an
-/// explanation naming the server's path would send the operator to the wrong place.
 fn explain_names_the_upstreams_of_the_clients_profile() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
@@ -102,8 +97,6 @@ fn explain_names_the_upstreams_of_the_clients_profile() {
 }
 
 #[test]
-/// With `block_aaaa`, the query path answers an AAAA question with no records before the policy
-/// and the filter run, so an explanation that forwards it would name a path no query takes.
 fn explain_shows_aaaa_answered_before_the_policy() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
@@ -130,8 +123,6 @@ fn explain_shows_aaaa_answered_before_the_policy() {
 }
 
 #[test]
-/// The stub layer wraps the server's chain and every client route, so a name under a stub zone
-/// goes to that zone's servers even for a client with its own upstreams.
 fn explain_sends_names_under_a_stub_zone_to_its_servers() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
@@ -186,9 +177,6 @@ fn explain_sends_names_under_a_stub_zone_to_its_servers() {
 }
 
 #[test]
-/// An explanation with the block rcode would make the operator expect an answer that never
-/// comes. A name the policy decides skips the filter, so it must not be explained as no
-/// response.
 fn explain_reports_noresponse_as_dropped() {
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
         "||quiet.example^$dnsrewrite=NORESPONSE",
@@ -245,7 +233,6 @@ fn explain_reports_noresponse_as_dropped() {
 }
 
 #[test]
-/// Otherwise the preview would lie.
 fn simulate_policy_normalizes_qname_like_live_path() {
     let policy = onetdns_policy::PolicyEngine::new(
         onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
@@ -345,7 +332,6 @@ fn policy_previews_find_a_client_however_its_id_is_typed() {
     }
 }
 
-/// An address that cannot be read must not turn into an answer about this computer.
 #[test]
 fn policy_previews_answer_only_for_the_address_asked_about() {
     let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);

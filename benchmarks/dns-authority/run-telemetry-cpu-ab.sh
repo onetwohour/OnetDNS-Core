@@ -1,15 +1,5 @@
 #!/bin/sh
-# 기본 텔레메트리의 종단 CPU 비용을 같은 OnetDNS 바이너리 안에서 교대 측정한다.
-#
 # usage: sh run-telemetry-cpu-ab.sh WORKDIR ONETDNS_BIN [OWNERS=100000]
-#   TELEMETRY_ROUNDS=N       교대 라운드 수(기본 12)
-#   TELEMETRY_SECONDS=N      dnsperf 레그 길이(기본 6초)
-#   TELEMETRY_DNS_PORT=N     DNS 포트(기본 15454)
-#   TELEMETRY_CONTROL_PORT=N 컨트롤 플레인 포트(기본 18553)
-#
-# off는 --no-web, on은 인증된 루프백 컨트롤 플레인과 통계 수집을 켠다. 그 밖의
-# 권한 존·worker·CPU affinity·부하는 같다. 판정 축은 프로세스 전체
-# utime+stime / 완료 질의이며, QPS와 payload 마이크로벤치는 보조 지표다.
 set -eu
 
 if [ "$#" -lt 2 ]; then
@@ -156,7 +146,6 @@ leg() {
     return
   fi
 
-  # 존 페이지와 워커를 같은 조건으로 데운 뒤 기준 계수를 잡는다.
   taskset -c "$CLIENT_CPU" dnsperf -s 127.0.0.1 -p "$DNS_PORT" -d "$Q" \
     -c 20 -q 40 -T 1 -l 1 >/dev/null 2>&1 || true
   sleep 0.05
@@ -174,7 +163,7 @@ leg() {
   cpu_before=$(proc_cpu "$PID")
   taskset -c "$CLIENT_CPU" dnsperf -s 127.0.0.1 -p "$DNS_PORT" -d "$Q" \
     -c 20 -q 40 -T 1 -l "$DURATION" >"$perf" 2>&1 || true
-  # collector의 최대 idle 주기(20ms)보다 길게 양쪽 모두 기다려 마지막 슬롯 비용도 센다.
+  # Longer than the collector's longest idle wait of 20 ms, so its last slot counts.
   sleep 0.05
   cpu_after=$(proc_cpu "$PID")
 

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-/// Holds at most one wake-up per slot, so the queue is no longer than the table.
+/// At most one wake-up per slot, so the queue is no longer than the table.
 #[derive(Default)]
 pub struct Timers {
     queue: BTreeSet<(Instant, usize)>,
@@ -9,8 +9,7 @@ pub struct Timers {
 }
 
 impl Timers {
-    /// An earlier wake-up stays, even one left by the slot's last occupant: `due` returns the slot
-    /// then, and the caller arms it again for what it still waits for.
+    /// An earlier wake-up stays; the caller arms the slot again when it comes.
     pub fn arm(&mut self, slot: usize, at: Instant) {
         if slot >= self.armed.len() {
             self.armed.resize(slot + 1, None);

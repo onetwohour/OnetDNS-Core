@@ -1,6 +1,3 @@
-//! What the MySQL and PostgreSQL sources share: the server hashes every row, and only rows whose
-//! hash changed are fetched and parsed again.
-
 use std::collections::{BTreeMap, HashSet};
 
 use crate::source::HeldZones;
@@ -18,24 +15,18 @@ pub(crate) trait Query {
 }
 
 pub(crate) struct Dialect {
-    /// Hex SHA-256 of the `zone` column in UTF-8, as the rows are read.
     pub(crate) digest: &'static str,
-    /// Appends a literal equal to the text byte for byte, whatever it contains.
     pub(crate) literal: fn(&mut String, &str),
 }
 
-/// The zones the last poll that succeeded read, by origin as stored.
 #[derive(Default)]
 pub(crate) struct RowCache {
     held: HeldZones<String>,
-    /// Whether the last poll got no hashes, so only the first such poll warns.
     unhashed: bool,
 }
 
 impl RowCache {
-    /// The zones of the table, or None when they are the ones given last. A row is unchanged when
-    /// the server's hash is that of the text its held zone was parsed from, so one that changes
-    /// between the two queries still shows at the next poll. `source` names the table's database.
+    /// The hash is of the text parsed, so a row changed between the two queries shows next time.
     pub(crate) fn poll(
         &mut self,
         source: &str,
@@ -130,8 +121,7 @@ impl NamedRows {
     }
 }
 
-/// Identifiers cannot be bound, so the name goes into the query text as it is, and only letters,
-/// digits, underscore and dot are allowed.
+/// Goes into the query as it is: identifiers cannot be bound.
 pub(crate) fn check_table(name: &str) -> Result<(), String> {
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     if name.is_empty() || !name.chars().all(plain) {

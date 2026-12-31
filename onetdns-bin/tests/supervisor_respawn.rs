@@ -1,14 +1,3 @@
-//! Which executable the server starts processes from while that executable changes. Package
-//! managers and the self-update replace it by rename; a supervisor that restarted a dead child from
-//! the install path would find another file there, and the restart would fail or start a different
-//! build. A version swapped in by an update, in contrast, starts on trial: committed once ready,
-//! and if it exits before that, the install path is restored to the previous executable and exec'd.
-//!
-//! An update applied while the server runs is handed over to a process started beside it, and no
-//! query may fail meanwhile.
-//!
-//! The real binary is copied to a temporary directory and run both supervised and as a single
-//! process. Only the handoff tests also run on Windows.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use onetdns_core::test_scratch::ScratchDir;
@@ -34,21 +23,15 @@ use std::time::{Duration, Instant};
 /// Enough for a slow first start on CI.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(15);
-/// The install path's file name.
 const PROGRAM: &str = if cfg!(windows) {
     "OnetDNS.exe"
 } else {
     "OnetDNS"
 };
 
-/// Serializes writing executables and spawning processes. Tests run on threads of one process, and
-/// a descriptor one thread opened for writing is copied into a child another thread spawns
-/// meanwhile, where it stays until that child execs; running the file then fails with ETXTBSY.
-/// spawn returns after the child execs, so writing and spawning under this lock leave no child
-/// holding a write descriptor.
+/// A child forked while another thread writes an executable keeps it from running.
 static EXEC_LOCK: Mutex<()> = Mutex::new(());
 
-/// Keeps working after a test panicked while holding it.
 fn exec_lock() -> std::sync::MutexGuard<'static, ()> {
     EXEC_LOCK
         .lock()
@@ -60,7 +43,6 @@ fn spawn(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
-/// Like Command::output, but spawns through spawn and does not hold the lock while waiting.
 fn output_of(command: &mut Command) -> std::io::Result<std::process::Output> {
     command
         .stdin(Stdio::null())
@@ -74,17 +56,11 @@ struct Event {
     pid: i32,
 }
 
-/// Cleaned up on drop, so a failed assertion leaves no process or port behind.
 struct Server {
-    /// Also the child's argv[0].
     program: PathBuf,
-    /// exec keeps the PID.
     process: Child,
-    /// None means stderr closed.
     events: Receiver<Option<Event>>,
-    /// Shown on failure.
     log: Arc<Mutex<Vec<String>>>,
-    /// Children that reported ready; ended here if the supervisor failed to.
     children: Vec<i32>,
 }
 
@@ -146,8 +122,6 @@ impl Server {
         self.process.id() as i32
     }
 
-    /// Earlier events are dropped, and events from `exclude` are skipped. Returns the PID that
-    /// logged it; fails if the server exits first or time runs out.
     fn wait_for(&self, name: &str, exclude: Option<i32>) -> i32 {
         let deadline = Instant::now() + EVENT_TIMEOUT;
         loop {
@@ -182,7 +156,6 @@ impl Server {
         self.log.lock().expect("기록 잠금").join("\n")
     }
 
-    /// Signals `pid` only when it runs this test's binary.
     #[cfg(unix)]
     fn signal_if_ours(&self, pid: i32, signal: libc::c_int) {
         if self.runs_ours(pid) {
@@ -197,8 +170,7 @@ impl Server {
         argv0(pid).as_deref() == Some(self.program.as_os_str().as_bytes())
     }
 
-    /// An update renames the executable a process runs, so a process counts as ours while its
-    /// executable is in this test's directory.
+    /// An update renames the executable a process runs, so go by its directory.
     #[cfg(target_os = "macos")]
     fn runs_ours(&self, pid: i32) -> bool {
         let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
@@ -218,7 +190,6 @@ impl Server {
             .is_some_and(|dir| Some(dir) == ours.as_deref())
     }
 
-    /// Stops `pid` where it is, when it runs this test's binary.
     fn freeze(&self, pid: i32) {
         #[cfg(unix)]
         self.signal_if_ours(pid, libc::SIGSTOP);
@@ -229,7 +200,6 @@ impl Server {
         }
     }
 
-    /// Ends `pid` at once, when it runs this test's binary.
     fn kill(&self, pid: i32) {
         #[cfg(unix)]
         self.signal_if_ours(pid, libc::SIGKILL);
@@ -239,8 +209,7 @@ impl Server {
         }
     }
 
-    /// A handle to `pid` while it runs an executable in this test's directory, so a reused PID is
-    /// never touched.
+    /// A handle, so a reused PID is never touched.
     #[cfg(windows)]
     fn open_if_ours(&self, pid: i32) -> Option<std::os::windows::io::OwnedHandle> {
         win32::open_running_in(pid, self.program.parent()?)
@@ -262,8 +231,7 @@ impl Drop for Server {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        // Windows cannot delete a running executable, so each child is opened while the
-        // supervisor is still its parent and waited for once it is gone.
+        // Windows cannot delete a running executable, so wait for the children too.
         #[cfg(windows)]
         let children: Vec<_> = children_of(self.pid())
             .into_iter()
@@ -289,7 +257,6 @@ fn parse_event(line: &str) -> Option<Event> {
     Some(Event { name, pid })
 }
 
-/// None once it has exited.
 #[cfg(target_os = "linux")]
 fn argv0(pid: i32) -> Option<Vec<u8>> {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
@@ -310,7 +277,6 @@ fn install_copy(dir: &Path) -> PathBuf {
     program
 }
 
-/// Lowercase hex, as update records use.
 fn sha256_hex(path: &Path) -> String {
     use sha2::{Digest, Sha256};
 
@@ -360,11 +326,8 @@ fn listing(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A directory as an update leaves it right after swapping the install path.
 struct Swapped {
-    /// The install path, holding the new version.
     program: PathBuf,
-    /// The executable from before the swap.
     previous: PathBuf,
     record: PathBuf,
     new_sha256: String,
@@ -372,9 +335,7 @@ struct Swapped {
 }
 
 impl Swapped {
-    /// Puts this binary at the install path and the same binary with bytes appended at .previous,
-    /// so only the hash differs, and writes a pending record. Both have the same version, so the
-    /// record's from and to match.
+    /// The same binary with bytes appended, so only the hash differs.
     fn prepare(dir: &Path) -> Self {
         let program = install_copy(dir);
         let previous = dir.join(format!("OnetDNS.previous{}", std::env::consts::EXE_SUFFIX));
@@ -410,7 +371,6 @@ impl Swapped {
         std::fs::read_to_string(&self.record).expect("업데이트 기록을 읽지 못했습니다")
     }
 
-    /// The same record a finished trial leaves.
     fn commit(&self) {
         let record = self
             .record_text()
@@ -418,7 +378,6 @@ impl Swapped {
         std::fs::write(&self.record, record).expect("업데이트 기록을 쓰지 못했습니다");
     }
 
-    /// The install path and .previous must be unchanged, so they remain usable for rollback.
     #[cfg(target_os = "linux")]
     fn assert_committed(&self) {
         let record = self.record_text();
@@ -431,7 +390,6 @@ impl Swapped {
         );
     }
 
-    /// The record must hold `reason`.
     #[cfg(target_os = "linux")]
     fn assert_reverted(&self, reason: &str) {
         assert_eq!(
@@ -451,9 +409,6 @@ impl Swapped {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// The install path holds a file that cannot run. A supervisor restarting from that path would fail
-/// and exit, and the next ready notice would never come. The restarted child must also keep its
-/// process name and argv[0], so pgrep and service managers still find it.
 fn child_restarts_from_the_running_image_after_the_binary_is_replaced() {
     let dir = &ScratchDir::new();
     let program = install_copy(dir);
@@ -486,7 +441,6 @@ fn child_restarts_from_the_running_image_after_the_binary_is_replaced() {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// Left running, the worker would keep the ports the restarted service needs.
 fn the_worker_ends_when_its_supervisor_is_killed() {
     let dir = &ScratchDir::new();
     let program = install_copy(dir);
@@ -527,10 +481,6 @@ fn supervised_trial_that_becomes_ready_is_committed() {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// Holding the listen port makes the new version's child exit before it gets ready. The supervisor
-/// reverts, execs, and reports the reverted update under the same PID. Once the port is released,
-/// the restored executable's child gets ready; if it tries to bind before the release and fails,
-/// the supervisor starts it again.
 fn supervised_trial_that_fails_before_ready_starts_the_previous_executable() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
@@ -565,9 +515,6 @@ fn single_process_trial_that_becomes_ready_is_committed() {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// A single process has no supervisor to start it again, so the exec'd previous executable also
-/// fails while the port is held; this test only checks that the exec'd process reports the reverted
-/// update.
 fn single_process_trial_that_fails_before_ready_execs_the_previous_executable() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
@@ -584,9 +531,6 @@ fn single_process_trial_that_fails_before_ready_execs_the_previous_executable() 
 
 #[cfg(target_os = "linux")]
 #[test]
-/// Rolling back goes through the same preflight and swap as installing a new version: the real
-/// binary checks its own copy with --version and --cli check. The next start trial-runs the
-/// restored executable and commits it.
 fn cli_rollback_installs_the_previous_executable_for_a_trial() {
     let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
@@ -634,7 +578,6 @@ fn cli_rollback_installs_the_previous_executable_for_a_trial() {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// Not even a lock file may appear in the install directory when there is nothing to roll back.
 fn cli_rollback_without_an_update_leaves_the_directory_alone() {
     let dir = &ScratchDir::new();
     let program = install_copy(dir);
@@ -659,18 +602,13 @@ fn cli_rollback_without_an_update_leaves_the_directory_alone() {
     assert_eq!(listing(dir), before);
 }
 
-/// Answered from `rewrites`, so no query leaves the machine. Also the name on the TLS certificate.
 const LOCAL_NAME: &str = "handoff.test";
-/// The default `dnscrypt_provider_name`.
 const DNSCRYPT_PROVIDER: &str = "2.dnscrypt-cert.onetdns";
 const CONTROL_TOKEN: &str = "handoff-test-control-token-0123456789";
 const ADMIN_PASSWORD: &str = "handoff-test-password";
-/// A query unanswered this long counts as lost.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
-/// Keeps the TCP lanes from piling up TIME_WAIT sockets.
 const QUERY_PACE: Duration = Duration::from_millis(20);
-/// Longer than the successor takes to start answering, so the predecessor has counted more
-/// queries by then than the successor counts by itself.
+/// Longer than the successor takes to start, so the predecessor has counted more.
 const LOAD_BEFORE_UPDATE: Duration = Duration::from_secs(4);
 const TYPE_A: u16 = 1;
 const TYPE_TXT: u16 = 16;
@@ -685,29 +623,22 @@ struct Ports {
     control: u16,
 }
 
-/// What a lane may see while the processes trade sockets.
 #[derive(Clone, Copy, PartialEq)]
 enum Promise {
     Answered,
-    /// QUIC connection state stays with the old process, so a query on a connection it closes can
-    /// fail; the client connects again.
+    /// QUIC state stays with the old process, so a query on a connection it closes can fail.
     Reconnects,
 }
 
-/// An install directory right after an update, serving every DNS transport and the management
-/// API, each on its own free port.
 struct Handoff {
     swapped: Swapped,
     config: PathBuf,
     ports: Ports,
-    /// Trusts the server's self-signed certificate.
     trust: Arc<TrustStore>,
-    /// Kept to ask again once the load stops.
     quic: Vec<(&'static str, Arc<Forwarder>)>,
 }
 
 impl Handoff {
-    /// The update is committed, so the management API can roll it back.
     fn prepare(dir: &Path) -> Self {
         let swapped = Swapped::prepare(dir);
         swapped.commit();
@@ -782,8 +713,7 @@ impl Handoff {
         }
     }
 
-    /// One lane per transport. Do53 TCP opens a new connection per query; the others keep theirs
-    /// as clients do, and connect again once the process that served it closes it.
+    /// The lanes other than Do53 TCP keep their connections, as clients do.
     fn lanes(&self) -> Vec<(&'static str, Promise, Ask)> {
         let ports = &self.ports;
         let udp = connected_udp(ports.dns);
@@ -838,7 +768,6 @@ impl Handoff {
         lanes
     }
 
-    /// The QUIC clients from the lanes get answers again.
     fn assert_quic_reconnected(&self) {
         for (name, forwarder) in &self.quic {
             if let Err(error) = ask_forwarder(forwarder, 1) {
@@ -847,8 +776,6 @@ impl Handoff {
         }
     }
 
-    /// Creates the first account with the setup code, as the dashboard does, and returns its
-    /// session cookie.
     fn sign_in(&self, dir: &Path) -> String {
         let code = std::fs::read_to_string(dir.join("setup-code.txt"))
             .expect("설정 코드를 읽지 못했습니다");
@@ -893,8 +820,6 @@ impl Handoff {
             .unwrap_or_else(|| panic!("통계 응답에 total 이 없습니다:\n{response}"))
     }
 
-    /// The resolver public key and client magic in the DNSCrypt certificate, which clients
-    /// encrypt their queries with.
     fn dnscrypt_resolver_key(&self) -> Vec<u8> {
         let socket = connected_udp(self.ports.dnscrypt);
         let request = query(1, DNSCRYPT_PROVIDER, TYPE_TXT);
@@ -910,7 +835,6 @@ impl Handoff {
         cert[72..112].to_vec()
     }
 
-    /// Starts a rollback, as the dashboard does, once the management API takes it.
     fn request_rollback(&self) {
         let deadline = Instant::now() + EVENT_TIMEOUT;
         loop {
@@ -947,7 +871,6 @@ fn bearer() -> String {
     format!("Authorization: Bearer {CONTROL_TOKEN}\r\n")
 }
 
-/// The whole response, status line first.
 fn http(port: u16, method: &str, path: &str, headers: &str, body: &str) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(loopback(port))?;
     stream.set_read_timeout(Some(EVENT_TIMEOUT))?;
@@ -1049,13 +972,10 @@ type Ask = Box<dyn FnMut(u16) -> Result<(), String> + Send>;
 #[derive(Default)]
 struct Tally {
     answered: u64,
-    /// Failures a lane's promise does not allow.
     failures: Vec<String>,
-    /// Failures a lane's promise allows.
     allowed: u64,
 }
 
-/// Each lane asks in turn on its own thread until finished.
 struct Load {
     stop: Arc<AtomicBool>,
     lanes: Vec<std::thread::JoinHandle<Tally>>,
@@ -1147,7 +1067,7 @@ fn children_of(parent: i32) -> Vec<i32> {
         .collect()
 }
 
-/// Only the server's own children: a console the supervisor gets also shows up as its child.
+/// A console the supervisor gets also shows up as its child.
 #[cfg(windows)]
 fn children_of(parent: i32) -> Vec<i32> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -1230,7 +1150,6 @@ mod win32 {
         pub fn NtSuspendProcess(process: isize) -> i32;
     }
 
-    /// A handle to `pid` while it runs an executable in `dir`.
     pub fn open_running_in(pid: i32, dir: &Path) -> Option<OwnedHandle> {
         // SAFETY: takes no pointers; the result is checked before use.
         let handle = unsafe {
@@ -1264,7 +1183,6 @@ mod win32 {
         (named && image_dir.eq_ignore_ascii_case(&dir.display().to_string())).then_some(process)
     }
 
-    /// Terminates the process and waits until it has exited.
     pub fn end(process: &OwnedHandle) {
         // SAFETY: the handle is open with PROCESS_TERMINATE and SYNCHRONIZE.
         unsafe {
@@ -1290,18 +1208,13 @@ fn assert_no_query_failed(load: Load, server: &Server) {
     );
 }
 
-/// Logged once the successor is the supervisor's only child. A Linux or macOS supervisor then runs
-/// from the install path; a Windows supervisor stays the version it started as.
+/// Only a Windows supervisor stays the version it started as.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const SUPERVISING_THE_SUCCESSOR: &str = "supervisor.update_exec";
 #[cfg(windows)]
 const SUPERVISING_THE_SUCCESSOR: &str = "supervisor.predecessor_ended";
 
 #[test]
-/// A rollback through the management API starts the previous executable beside the running worker,
-/// which hands its sockets and state over. Queries keep being answered on every transport but
-/// QUIC, whose clients connect again; the counts, the dashboard session, and the DNSCrypt key
-/// carry over; and the successor is then the supervisor's only child.
 fn an_update_hands_over_without_failing_a_query() {
     let dir = &ScratchDir::new();
     let handoff = Handoff::prepare(dir);
@@ -1320,7 +1233,6 @@ fn an_update_hands_over_without_failing_a_query() {
     let children = children_of(server.pid());
     server.children.extend(&children);
     let counted_after = handoff.total_queries();
-    // Lets the successor answer under the supervisor's new image for a while.
     std::thread::sleep(Duration::from_secs(1));
     assert_no_query_failed(load, &server);
     handoff.assert_quic_reconnected();
@@ -1357,9 +1269,6 @@ fn an_update_hands_over_without_failing_a_query() {
 }
 
 #[test]
-/// The successor is stopped as soon as its trial begins, before the running worker notices the
-/// link on its next wake and gives it sockets, and killed once the handoff starts. The running
-/// worker takes its sockets back and serves on, and the rollback is put back.
 fn a_successor_that_dies_during_the_handoff_fails_no_query() {
     let dir = &ScratchDir::new();
     let handoff = Handoff::prepare(dir);

@@ -1,7 +1,3 @@
-//! Swaps the verified executable into the install path. An operator rollback runs the same steps
-//! with .previous as the source. This only swaps; the caller starts the new version in whatever way
-//! the server runs.
-
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -16,13 +12,11 @@ use super::VERSION;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Long enough to connect to zone source databases.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
-/// Check output shown to the operator is cut here.
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// How long to keep reading output after the check exits, in case a grandchild holds the pipe.
+/// A grandchild may hold the pipe after the check exits.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
-/// Lock wait when undoing a new version that failed to start, once the process that applied it lets
-/// go.
+/// The process that applied the update is letting go of the lock.
 const UNDO_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 const _: () = assert!(
@@ -36,10 +30,7 @@ pub(crate) struct Swapped {
     pub(crate) to: String,
 }
 
-/// Checked before the download: takes the lock and releases it at once. A read-only install
-/// directory or an unfinished earlier update fails here, before the executable is fetched. The lock
-/// is not held during the download, so a server starting meanwhile does not wait for it; applying
-/// takes it again. Returns the directory the download goes to.
+/// The lock is not held during the download, so a server starting meanwhile does not wait.
 pub(crate) fn ready_to_apply() -> Result<&'static Path, String> {
     let install = install::current()?;
     let _lock = install
@@ -49,7 +40,6 @@ pub(crate) fn ready_to_apply() -> Result<&'static Path, String> {
     Ok(install.dir())
 }
 
-/// Before the swap, the new binary must accept `config`, the server's config file.
 pub(crate) fn apply(
     executable: File,
     sha256: &[u8; 32],
@@ -85,16 +75,14 @@ pub(crate) fn apply(
 
 const NOTHING_TO_ROLL_BACK: &str = "There is no confirmed update to go back from";
 
-/// Checked before locking, from the record alone, so nothing creates a lock file in the install
-/// directory when there is nothing to roll back. The executable hash is checked after locking.
+/// From the record alone, so nothing creates a lock file when there is no rollback.
 pub(crate) fn rollback_ready() -> Result<(), String> {
     committed(install::current()?)
         .map(|_| ())
         .ok_or_else(|| NOTHING_TO_ROLL_BACK.to_string())
 }
 
-/// Stages .previous as .new and runs the same preflight as an apply. .previous is kept if the
-/// preflight or swap fails: it is the only copy of the previous version.
+/// Keeps .previous on failure: it is the only copy of the previous version.
 pub(crate) fn rollback(config: Option<&Path>) -> Result<Swapped, String> {
     rollback_ready()?;
     let install = install::current()?;
@@ -132,8 +120,7 @@ pub(crate) fn rollback(config: Option<&Path>) -> Result<Swapped, String> {
     result
 }
 
-/// Restores the previous executable when the swapped-in version could not start. This process is
-/// the previous version and the record is pending; after the restore, the record becomes reverted.
+/// This process is the previous version.
 pub(crate) fn undo_unstarted(reason: &str) -> Result<(), String> {
     let install = install::current()?;
     let lock = install
@@ -156,8 +143,7 @@ pub(crate) fn undo_unstarted(reason: &str) -> Result<(), String> {
     }
 }
 
-/// The version an operator can roll back to; None without a committed update. Hashes are not
-/// checked, so status queries do not read executables; the rollback itself checks them.
+/// Hashes are not checked, so status queries read no executables; the rollback checks them.
 pub(crate) fn rollback_target() -> Option<String> {
     let install = install::current().ok()?;
     committed(install)
@@ -175,9 +161,7 @@ fn committed(install: &Install) -> Option<Record> {
         .filter(|record| record.state == State::Committed && record.to == VERSION)
 }
 
-/// A pending or trial record that matches the current executable means that update is on trial or
-/// waiting for one. A record that does not match is stale, removed by the next start, and safe to
-/// overwrite.
+/// A record that does not match the executable is stale and safe to overwrite.
 fn refuse_unfinished(install: &Install) -> Result<(), String> {
     let text = install.read_record().map_err(|error| {
         format!(
@@ -223,10 +207,7 @@ fn rollback_record(install: &Install) -> Result<Record, String> {
         .ok_or_else(|| NOTHING_TO_ROLL_BACK.to_string())
 }
 
-/// The record goes first. Dying after the swap but before the record would start the new executable
-/// without a trial; dying before the swap leaves a record the next start sees as stale and removes.
-/// On failure the record is put back as it was, so a confirmed update can still be rolled back; the
-/// caller cleans up .new.
+/// The record goes first: dying after the swap without it would start with no trial.
 fn swap(install: &Install, lock: &UpdateLock, pending: Record) -> Result<Swapped, String> {
     let earlier = install
         .read_record()
@@ -265,7 +246,6 @@ fn swap(install: &Install, lock: &UpdateLock, pending: Record) -> Result<Swapped
     })
 }
 
-/// Checks that the new executable runs on this machine and accepts the current config.
 fn preflight(executable: &Path, version: &str, config: Option<&Path>) -> Result<(), String> {
     let mut command = Command::new(executable);
     command.arg("--version");
@@ -312,8 +292,7 @@ impl Finished {
     }
 }
 
-/// Only the start of the output is kept; the rest is read and dropped, since an unread pipe fills
-/// up and the check never exits.
+/// The rest is read and dropped, since a full pipe would keep the check from exiting.
 fn run_bounded(mut command: Command, timeout: Duration) -> Result<Finished, String> {
     command
         .stdin(Stdio::null())
@@ -350,8 +329,7 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Result<Finished, Stri
     })
 }
 
-/// Linux refuses to execute a file open for writing (ETXTBSY). A child forked by another thread at
-/// the same moment holds our write handle until it execs, so this retries briefly.
+/// Linux gives ETXTBSY while a child forked by another thread holds our write handle.
 pub(super) fn spawn(command: &mut Command) -> Result<Child, String> {
     #[cfg(target_os = "linux")]
     for _ in 0..20 {
@@ -374,7 +352,6 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Reads the pipe to the end on its own thread, keeping only the start.
 fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     if let Some(mut pipe) = pipe {
@@ -403,7 +380,6 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
     receiver
 }
 
-/// Waits at most OUTPUT_GRACE.
 fn collect(receiver: Receiver<Vec<u8>>) -> String {
     receiver
         .recv_timeout(OUTPUT_GRACE)

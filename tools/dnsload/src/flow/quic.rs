@@ -1,5 +1,3 @@
-//! DoQ and DoH3: each query on a stream of its own.
-
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Instant;
@@ -17,15 +15,12 @@ const PATH: &str = "/dns-query";
 
 pub(crate) trait Protocol {
     const ALPN: &'static [u8];
-    /// The unidirectional streams the server may open.
     const SERVER_STREAMS: u64;
 
     fn new(conn: Connection) -> Self;
 
-    /// Sends `query` on a new stream and returns the stream.
     fn ask(&mut self, server: SocketAddr, query: &[u8]) -> Result<u64, QuicError>;
 
-    /// The next stream that ended, with its DNS message if it had one.
     fn answer(&mut self) -> Option<(u64, Option<Vec<u8>>)>;
 
     fn arrive(&mut self, datagram: &mut [u8]) -> Result<(), QuicError>;
@@ -103,14 +98,10 @@ impl Protocol for H3Client {
 
 const DATAGRAM: usize = MAX_RECV_UDP_PAYLOAD as usize;
 
-/// Its connection opens with the first query, and another takes the place of one that closed or
-/// has carried its share.
 pub(crate) struct Quic<P: Protocol> {
     server: SocketAddr,
-    /// The queries a connection carries, or none without a limit.
     share: Option<u64>,
     link: Option<Link<P>>,
-    /// Holds one datagram, on its way in or out.
     buffer: Vec<u8>,
 }
 
@@ -119,7 +110,6 @@ struct Link<P: Protocol> {
     client: P,
     opened: Instant,
     carried: u64,
-    /// The IDs of the queries that wait for an answer, by stream.
     waiting: HashMap<u64, u16>,
 }
 
@@ -149,8 +139,7 @@ impl<P: Protocol> Flow for Quic<P> {
             }
         }
         let Some(link) = &mut self.link else {
-            // Its key exchange takes long enough that the thread sees to its other clients before
-            // it opens another. Otherwise they would all send at once.
+            // A key exchange takes long, so the thread sees to its other clients before the next.
             self.link = Link::open(self.server).ok();
             return false;
         };
@@ -187,7 +176,6 @@ impl<P: Protocol> Flow for Quic<P> {
             };
             let now = link.clock();
             link.client.conn().set_now(now);
-            // An error closes the connection, which the next query sees.
             let _ = link.client.arrive(&mut self.buffer[..len]);
         }
     }

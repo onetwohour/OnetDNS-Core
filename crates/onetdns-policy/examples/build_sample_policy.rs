@@ -1,4 +1,3 @@
-/// Builds the sample policy plugin.
 fn main() {
     let wasm = wat::parse_str(include_str!("sample_policy.wat")).expect("WAT 컴파일");
     let out = std::env::args()

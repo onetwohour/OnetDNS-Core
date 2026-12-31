@@ -114,7 +114,6 @@ pub(super) fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(once(0)).collect()
 }
 
-/// Takes NUL-terminated paths from [`wide`].
 pub(super) fn move_replacing(src: &[u16], dst: &[u16]) -> io::Result<()> {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
@@ -142,10 +141,7 @@ fn private_sddl(accounts: &BTreeSet<String>) -> String {
     format!("D:P{listed}{PRIVATE_RULES}")
 }
 
-/// Accounts a private file names besides `OW`. The owner alone is not enough: what an elevated
-/// process or a service writes is owned by Administrators or SYSTEM, which locks out the user
-/// who runs OnetDNS without elevation. Only account SIDs count; SDDL aliases such as `BA` and
-/// `WD` are groups or already listed.
+/// What an elevated process writes is owned by a group, which would lock out the user.
 fn kept_accounts(
     current: &str,
     folder_owner: Option<&str>,
@@ -167,7 +163,7 @@ fn kept_accounts(
         .collect()
 }
 
-/// Reads what [`kept_accounts`] needs. Anything unreadable only leaves the ACL narrower.
+/// Anything unreadable only leaves the ACL narrower.
 fn accounts_for(file: &Path, replaced: Option<&Path>) -> io::Result<BTreeSet<String>> {
     let current = current_user()?;
     let folder = file
@@ -193,7 +189,6 @@ fn owner_of(path: &Path) -> Option<String> {
         .ok()
 }
 
-/// This process's account in SDDL form, so that well-known accounts come back as aliases.
 fn current_user() -> io::Result<String> {
     let mut token = null_mut();
     // SAFETY: the pseudo handle needs no closing and `token` receives a handle closed below.
@@ -238,11 +233,10 @@ fn current_user() -> io::Result<String> {
     Descriptor::from_sddl(&format!("O:{raw}"))?.owner()
 }
 
-/// A self-relative security descriptor holding a DACL.
 pub(super) enum Descriptor {
-    /// From `ConvertStringSecurityDescriptorToSecurityDescriptorW`; freed with `LocalFree`.
+    /// Freed with `LocalFree`.
     Local(*mut c_void),
-    /// From `GetFileSecurityW`. `u64` words keep the pointer alignment it needs.
+    /// `u64` words keep the pointer alignment it needs.
     Owned(Vec<u64>),
 }
 
@@ -256,13 +250,11 @@ impl Drop for Descriptor {
 }
 
 impl Descriptor {
-    /// A private ACL for `file`. `replaced` is the file it will replace, if any.
     pub(super) fn private(file: &Path, replaced: Option<&Path>) -> io::Result<Self> {
         Self::from_sddl(&private_sddl(&accounts_for(file, replaced)?))
     }
 
-    /// This copy of `template`'s ACL, for `file` to replace it. A private ACL names the
-    /// accounts that must keep access, since `OW` will mean the replacement's owner.
+    /// `OW` will mean the replacement's owner, so the accounts must be named.
     pub(super) fn keeping_access(self, file: &Path, template: &Path) -> io::Result<Self> {
         let mut sddl = self.to_sddl()?;
         if !self.is_protected() || !sddl.contains(";;;OW)") {
@@ -295,7 +287,6 @@ impl Descriptor {
         Ok(Descriptor::Local(memory))
     }
 
-    /// The DACL of `path`, or `None` when the file does not exist.
     pub(super) fn of_file(path: &Path) -> io::Result<Option<Self>> {
         Self::read(path, DACL_SECURITY_INFORMATION)
     }
@@ -358,7 +349,6 @@ impl Descriptor {
         (read != 0).then_some(control)
     }
 
-    /// Whether the DACL takes entries from its folder through automatic inheritance.
     pub(super) fn inherits_automatically(&self) -> bool {
         self.control().is_some_and(|control| {
             control & SE_DACL_AUTO_INHERITED != 0 && control & SE_DACL_PROTECTED == 0
@@ -370,7 +360,6 @@ impl Descriptor {
             .is_some_and(|control| control & SE_DACL_PROTECTED != 0)
     }
 
-    /// Sets this DACL's explicit entries on `path` and inherits the rest from its folder.
     pub(super) fn apply_inheriting(&self, path: &Path) -> io::Result<()> {
         let mut present = 0i32;
         let mut dacl = null_mut();
@@ -408,7 +397,6 @@ impl Descriptor {
         self.sddl(DACL_SECURITY_INFORMATION)
     }
 
-    /// The owner as a SID string or an SDDL alias.
     fn owner(&self) -> io::Result<String> {
         let sddl = self.sddl(OWNER_SECURITY_INFORMATION)?;
         sddl.strip_prefix("O:")

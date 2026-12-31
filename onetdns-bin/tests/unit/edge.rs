@@ -64,7 +64,6 @@ fn persisted_server_duid_uses_the_exact_wire_length_range() {
 }
 
 #[test]
-/// A file too large to hold a DUID or not text is corrupted like bad hex, not an error.
 fn an_oversized_or_binary_duid_file_is_replaced() {
     let dir = ScratchDir::new();
     let lease_path = dir.join("dhcp6-duid");
@@ -85,7 +84,6 @@ fn an_oversized_or_binary_duid_file_is_replaced() {
 }
 
 #[test]
-/// An empty list from a running server and one from a stopped server read differently.
 fn the_leases_say_which_families_run() {
     let vendor = mac::VendorDb::builtin();
     let running = |json: &str, key: &str| {
@@ -108,8 +106,6 @@ fn pool_saving_reservations_to(
 }
 
 #[test]
-/// A pool whose service runs, as after a start that failed partway, keeps the file in step
-/// itself; reading the file again would drop what it has not saved yet.
 fn the_edge_part_lends_the_lease_file_of_a_stopped_pool_only() {
     let dir = ScratchDir::new();
     let kept = pool_saving_to(Some(dir.join("leases")), None);
@@ -156,8 +152,6 @@ fn the_edge_part_lends_the_lease_file_of_a_stopped_pool_only() {
 }
 
 #[test]
-/// The DNS layer and the control API go on reading the pool they were given, so undoing a
-/// change that turned DHCP off puts the same pool back.
 fn an_undone_change_that_turned_dhcp_off_puts_the_same_pool_back() {
     let pool = lease_sync_pool();
     let identity = dhcp::ClientIdentity::from_text("id:0102").unwrap();
@@ -165,7 +159,6 @@ fn an_undone_change_that_turned_dhcp_off_puts_the_same_pool_back() {
     assert!(pool
         .lock_recover()
         .commit(&identity, [2, 0, 0, 0, 0, 1], ip, None));
-    // Without addresses, going back starts no DHCP service.
     let on = Config {
         dhcp_enable: true,
         ..Config::default()
@@ -201,7 +194,6 @@ fn an_undone_change_that_turned_dhcp_off_puts_the_same_pool_back() {
 }
 
 #[test]
-/// A client could get an assignment a restart forgets, and lose its lease then.
 fn a_reservation_change_that_cannot_be_saved_changes_nothing() {
     let dir = ScratchDir::new();
     let folder = dir.join("static");
@@ -233,7 +225,6 @@ fn a_reservation_change_that_cannot_be_saved_changes_nothing() {
 }
 
 #[test]
-/// A restart forgets an assignment that was not saved; a lease it ended would stay gone.
 fn an_unsaved_reservation_ends_no_lease() {
     let dir = ScratchDir::new();
     let reserve = |lease_file: &str, static_file: std::path::PathBuf| {
@@ -247,7 +238,6 @@ fn an_unsaved_reservation_ends_no_lease() {
         dhcp::save_unlocked(&pool);
         let body = "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.100\"}";
         let saved = apply_static_add(&pool, body).is_ok();
-        // Whatever saves the leases next writes what the pool holds.
         dhcp::save_unlocked(&pool);
         let restarted = pool_saving_to(Some(lease_file), None);
         let kept = !restarted.lock_recover().snapshot().is_empty();
@@ -297,7 +287,6 @@ fn static_reservation_api_uses_one_identity_model() {
 }
 
 #[test]
-/// Each retry would stop at the same service, and the services after it would never start.
 fn a_service_that_cannot_start_leaves_the_others_to_start() {
     let services = JobGroup::default();
     let wanted = vec!["tftp:a".to_string(), "dhcp6:b".to_string()];
@@ -372,7 +361,6 @@ const DHCP4: &str = "dhcp_enable = true\ndhcp_server_ip = \"192.168.1.1\"\n\
                      dhcp_range_end = \"192.168.1.199\"\n";
 
 #[test]
-/// DNR announces what DDR does, at the DNS server address DHCP already hands out.
 fn dhcp_announces_the_ddr_endpoints_through_dnr() {
     let ddr = "ddr_name = \"dns.example\"\ntls_self_signed_host = \"dns.example\"\n\
                listen_doh = [\"192.168.1.1:443\"]\nlisten_dot = [\"127.0.0.1:853\"]\n";
@@ -409,7 +397,6 @@ fn dnr_inputs_change_the_dhcp_identity() {
             "{ddr}listen_doh = [\"0.0.0.0:443\"]\ndoh_path = \"/q\"\n"
         ))
     );
-    // Without ddr_name the listeners do not reach DHCP.
     let tls = "tls_self_signed_host = \"dns.example\"\n";
     assert_eq!(
         keys(&format!("{tls}listen_doh = [\"0.0.0.0:443\"]\n")),
@@ -418,8 +405,6 @@ fn dnr_inputs_change_the_dhcp_identity() {
 }
 
 #[test]
-/// Clients renew with the identifier their leases came under, and a server with another one
-/// refuses them until they rebind.
 fn a_running_dhcp6_server_keeps_its_identifier_where_the_lease_file_goes() {
     let dir = ScratchDir::new();
     let moved = dir.join("moved");

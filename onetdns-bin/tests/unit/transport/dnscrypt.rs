@@ -34,7 +34,6 @@ fn the_provider_key_survives_a_restart() {
     assert_eq!(restored.provider_public_key(), first.provider_public_key());
 }
 
-/// Whether the relay built from `settings` passes a sealed-looking packet on to `target`.
 fn relays_to(settings: &str, target: &str) -> bool {
     let cfg = Config::from_toml_str(&format!("dnscrypt_relay = true\n{settings}")).unwrap();
     let packet = relay::wrap(target.parse().unwrap(), &[0x42; 256]);
@@ -42,8 +41,6 @@ fn relays_to(settings: &str, target: &str) -> bool {
 }
 
 #[test]
-/// A relay is an open path to whatever address a stranger names, so by default it reaches
-/// only public servers on port 443 other than this one.
 fn the_relay_reaches_only_public_servers_on_allowed_ports() {
     assert!(
         relay(&Config::default()).is_none(),
@@ -95,7 +92,6 @@ fn native_handler(acl: onetdns_security::IpAcl, upstream: SocketAddr) -> Arc<Nat
     ))
 }
 
-/// A plain DNS server answering every query with `answers` A records.
 fn many_answers_upstream(answers: u8) -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), move |request| {
         let address = |index| onetdns_proto::RData::A([192, 0, 2, index].into());
@@ -110,9 +106,6 @@ fn many_answers_upstream(answers: u8) -> SocketAddr {
 }
 
 #[test]
-/// The relay in front is another OnetDNS listener, so this covers both ends. The answer does
-/// not fit the first UDP query, so the client asks the relay again over TCP and the relay still
-/// passes it on over UDP.
 fn a_query_through_a_relay_is_answered_by_the_listener() {
     let stop = Arc::<Signal>::default();
     let handler = native_handler(
@@ -182,8 +175,6 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
 }
 
 #[test]
-/// The answer does not fit the UDP query, so the client asks again over TCP, and dnstap tells
-/// the two responses apart.
 fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
     let dir = ScratchDir::new();
     let path = dir.join("tap.fstrm");
@@ -245,7 +236,6 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
     );
 }
 
-/// Answers every query after `delay`, each on its own thread.
 fn slow_upstream(delay: Duration) -> SocketAddr {
     let socket = Arc::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let addr = socket.local_addr().unwrap();
@@ -268,7 +258,6 @@ fn slow_upstream(delay: Duration) -> SocketAddr {
 }
 
 #[test]
-/// One reader: queries waiting on the upstream go to spares, so the socket goes on being read.
 fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
     const DELAY: Duration = Duration::from_millis(200);
     const CLIENTS: u16 = 8;
@@ -332,7 +321,6 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
     );
 }
 
-/// Answers every query with `.0` A records.
 struct Addresses(u8);
 
 impl crate::native::Resolver for Addresses {
@@ -352,7 +340,6 @@ impl crate::native::Resolver for Addresses {
     }
 }
 
-/// A UDP pipeline whose answers go through the response cache, which the wire path reads too.
 fn cached_pipeline(addresses: u8) -> Pipeline {
     let layer =
         crate::cache::CacheLayer::new(Arc::new(Addresses(addresses)), 64, 1, 0, 86_400, 0, 86_400);
@@ -384,7 +371,6 @@ fn query_for(name: &str) -> Vec<u8> {
 }
 
 #[test]
-/// A spare's answer lands in the wire cache, so only the first query for a name is handed off.
 fn the_reader_answers_what_a_spare_resolved_before() {
     let pipeline = cached_pipeline(1);
     let src: SocketAddr = "192.0.2.10:5353".parse().unwrap();
@@ -406,8 +392,6 @@ fn the_reader_answers_what_a_spare_resolved_before() {
 }
 
 #[test]
-/// Without EDNS a Do53 client takes 512 bytes. DNSCrypt sends a longer answer whole when the
-/// query packet allows it, and keeps it out of the wire cache Do53 clients hit too.
 fn an_answer_too_long_for_do53_is_sent_whole_but_not_cached() {
     let pipeline = cached_pipeline(40);
     let src: SocketAddr = "192.0.2.10:5353".parse().unwrap();

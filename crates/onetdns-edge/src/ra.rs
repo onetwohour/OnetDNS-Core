@@ -1,9 +1,3 @@
-//! IPv6 router advertisements carrying a prefix, sent periodically and in answer to router
-//! solicitations. Needs a raw socket, so it runs only on Linux.
-//!
-//! Checking received solicitations is the whole of its safety: without the hop limit, source scope,
-//! and checksum checks, packets from off-link would get answers.
-
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -14,8 +8,7 @@ use onetdns_core::signal::Signal;
 
 const ICMP6_RA: u8 = 134;
 const ICMP6_RS: u8 = 133;
-/// Neighbor discovery must not be fragmented (RFC 6980), so an advertisement fits the IPv6 minimum
-/// MTU after the 40-byte header.
+/// RFC 6980 forbids fragments, and every IPv6 link carries this much.
 const MAX_RA_LEN: usize = 1280 - 40;
 
 #[derive(Debug, Clone)]
@@ -23,10 +16,8 @@ pub struct RaConfig {
     pub prefix: Ipv6Addr,
     pub prefix_len: u8,
 
-    /// M flag: get addresses from DHCPv6.
     pub managed: bool,
 
-    /// O flag: get other settings from DHCPv6.
     pub other: bool,
     /// 0 means not a default router.
     pub router_lifetime: u16,
@@ -34,23 +25,19 @@ pub struct RaConfig {
     pub preferred_lifetime: u32,
     pub mtu: Option<u32>,
 
-    /// Sent as the RDNSS option (RFC 8106); empty leaves it out.
     pub dns: Vec<Ipv6Addr>,
 
-    /// Sent as Encrypted DNS options, in priority order, as far as they fit.
     pub dnr: Vec<crate::dnr::Instance<Ipv6Addr>>,
 
-    /// Sent as the source link-layer address option.
     pub source_mac: Option<[u8; 6]>,
 
-    /// Seconds between advertisements; 0 turns advertising off.
+    /// In seconds; 0 turns advertising off.
     pub interval: u64,
 
     pub interface_index: u32,
 }
 
 impl Default for RaConfig {
-    /// No prefix means no advertisements.
     fn default() -> Self {
         RaConfig {
             prefix: Ipv6Addr::UNSPECIFIED,
@@ -70,7 +57,6 @@ impl Default for RaConfig {
     }
 }
 
-/// Options not configured are left out.
 pub(crate) fn build_ra(cfg: &RaConfig) -> Vec<u8> {
     let mut m = Vec::with_capacity(64);
     m.push(ICMP6_RA);
@@ -96,8 +82,7 @@ pub(crate) fn build_ra(cfg: &RaConfig) -> Vec<u8> {
         m.extend_from_slice(&mtu.to_be_bytes());
     }
 
-    // The length byte counts 8-byte units, so one option holds 127 addresses at most; the config
-    // allows fewer.
+    // The length byte counts 8-byte units, so one option holds 127 addresses at most.
     if !cfg.dns.is_empty() {
         let servers = &cfg.dns[..cfg.dns.len().min(127)];
         m.push(25);
@@ -131,7 +116,6 @@ pub(crate) fn build_ra(cfg: &RaConfig) -> Vec<u8> {
     m
 }
 
-/// Encrypted DNS options in an advertisement `build_ra` made.
 fn dnr_option_count(ra: &[u8]) -> usize {
     let mut count = 0;
     let mut offset = 16;
@@ -142,14 +126,12 @@ fn dnr_option_count(ra: &[u8]) -> usize {
     count
 }
 
-/// RFC 8106 asks for at least three advertisement intervals, so one lost advertisement does not
-/// expire the servers.
+/// RFC 8106: three intervals, so one lost advertisement does not expire the servers.
 fn rdnss_lifetime(interval: u64) -> u32 {
     u32::try_from(interval.saturating_mul(3)).unwrap_or(u32::MAX)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-/// Includes the pseudo-header.
 pub(crate) fn icmpv6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, payload: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut add = |bytes: &[u8]| {
@@ -174,7 +156,6 @@ pub(crate) fn icmpv6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, payload: &[u8]) ->
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-/// Every option length must walk exactly to the end; a zero length or leftover bytes fail it.
 pub(crate) fn is_router_solicitation(icmp: &[u8]) -> bool {
     if icmp.len() < 8 || icmp[0] != ICMP6_RS || icmp[1] != 0 || icmp[4..8] != [0, 0, 0, 0] {
         return false;
@@ -198,10 +179,7 @@ pub(crate) fn is_router_solicitation(icmp: &[u8]) -> bool {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-/// Hop limit 255 is the only proof the packet crossed no router; without it, the source scope, and
-/// the checksum, off-link senders could drive this server.
-///
-/// An unspecified source must not carry a link-layer address option, which the spec forbids.
+/// Hop limit 255 proves that the packet crossed no router.
 fn valid_router_solicitation_context(
     icmp: &[u8],
     source: Ipv6Addr,
@@ -232,25 +210,20 @@ fn valid_router_solicitation_context(
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-/// Option 1 holds only a 6-byte Ethernet address, so devices with other lengths are filtered here.
-/// An all-zero address means none and is left out.
+/// Option 1 holds a 6-byte Ethernet address; all zeros means none.
 fn parse_link_layer_address(text: &str) -> Option<[u8; 6]> {
     onetdns_core::mac::parse_mac(text).filter(|mac| *mac != [0; 6])
 }
 
 #[cfg(target_os = "linux")]
-/// With a size cap.
 fn read_sysfs_entry(path: &std::path::Path) -> Option<String> {
-    /// Neither an interface index nor an address is longer.
     const MAX_SYSFS_ENTRY: u64 = 128;
 
     onetdns_core::fs::read_text_limited(path, MAX_SYSFS_ENTRY).ok()
 }
 
 #[cfg(target_os = "linux")]
-/// Reads sysfs: an ioctl would need the request number and struct offsets pinned by hand, and those
-/// vary by architecture. `interface_index` 0 means no device was chosen. None when the device or
-/// its address cannot be found.
+/// Through sysfs, as the ioctl's number and struct vary by architecture.
 fn interface_mac(interface_index: u32) -> Option<[u8; 6]> {
     if interface_index == 0 {
         return None;
@@ -267,9 +240,7 @@ fn interface_mac(interface_index: u32) -> Option<[u8; 6]> {
     None
 }
 
-/// Does not start without an interval or a prefix. The socket opens before the thread, so a start
-/// that cannot open it fails. Nothing goes out before `announce` is raised: hosts keep what an
-/// advertisement told them for its lifetimes, so one from a change that is undone stays with them.
+/// Hosts keep what an advertisement said, so none goes out before `announce`.
 pub fn spawn_ra(
     cfg: RaConfig,
     shutdown: Arc<Signal>,
@@ -279,8 +250,7 @@ pub fn spawn_ra(
         return Ok(None);
     }
 
-    // With the link-layer address, hosts use the default route without a neighbor solicitation
-    // round trip.
+    // With the link-layer address hosts need no neighbor solicitation for the route.
     #[cfg(target_os = "linux")]
     let cfg = RaConfig {
         source_mac: cfg

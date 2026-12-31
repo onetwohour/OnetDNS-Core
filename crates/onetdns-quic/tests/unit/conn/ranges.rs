@@ -38,7 +38,6 @@ fn numbers_merge_into_ranges_whatever_the_order() {
 }
 
 #[test]
-/// Streams end about in order, so the common case must not cost memory for each.
 fn numbers_from_zero_need_no_entry() {
     let mut ranges = StreamRanges::default();
     for number in [1u64, 0, 3, 2, 4] {

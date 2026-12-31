@@ -50,25 +50,18 @@ pub enum Role {
     Client,
 }
 
-/// One QUIC connection, sans-IO: datagrams and the current time come in, datagrams to send come
-/// out. Most connections are idle most of the time, so what only a handshake or a query needs is
-/// held apart and given back after it.
+/// What only a handshake or a query needs is held apart, as most connections are idle.
 pub struct Connection {
     role: Role,
 
-    /// A server has it from the first Initial until the handshake ends. A client keeps it for the
-    /// session tickets.
     tls: Option<Box<Handshake>>,
-    /// None once the handshake is confirmed.
     opening: Option<Box<Opening>>,
     spaces: Spaces,
     local_cid: Cid,
     peer_cids: PeerCids,
     handshake_complete: bool,
-    /// A server confirms when the handshake completes, a client when it receives HANDSHAKE_DONE.
-    /// Confirmation drops the Initial and Handshake spaces and arms the application PTO.
+    /// A server confirms when the handshake completes, a client on HANDSHAKE_DONE.
     handshake_confirmed: bool,
-    /// Kept after the server TLS state is dropped.
     handshake_resumed: bool,
     handshake_early_accepted: bool,
     client_auth_identity: Option<Box<str>>,
@@ -76,41 +69,28 @@ pub struct Connection {
     closed: Option<Box<Closed>>,
 
     out_frames_app: FrameQueue,
-    /// Frames a newer value replaces: MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA and PATH_RESPONSE.
-    /// Kept apart from out_frames_app so replacing one does not walk the data waiting to go out.
+    /// Apart from `out_frames_app`, so replacing one does not walk the data waiting there.
     out_limits: FrameQueue,
 
-    /// Streams some of whose data has come. One that comes whole in one frame is never here.
     streams: CountedMap<u64, StreamRecv>,
-    /// Streams whose data has all come or that were reset, so an ID cannot be reopened.
     ended_recv: StreamRanges,
     reset_streams: VecDeque<(u64, u64)>,
-    /// Stream data to be taken, and whether it ends its stream: whole streams, or pieces in the
-    /// order they came.
     arrived: VecDeque<(u64, Vec<u8>, bool)>,
-    /// What `streams` and `arrived` hold in stream data, by capacity.
     recv_payload: usize,
-    /// Stream data waits for its stream to end and is taken whole.
     whole_streams: bool,
     recv_window: RecvWindow,
-    /// The window a client keeps open as its caller takes data.
     client_window: u64,
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
-    /// The peer's bidirectional streams: those opened, one past the highest number seen, and
-    /// those done both ways.
     peer_opened_bidi: u64,
     peer_retired_bidi: u64,
-    /// The stream limits the peer has been sent, which RFC 9000 holds it to. They trail the
-    /// local ones while a MAX_STREAMS frame waits behind a full congestion window.
+    /// Trails the local limit while MAX_STREAMS waits behind a full congestion window.
     sent_max_streams_bidi: u64,
     sent_max_streams_uni: u64,
 
     send_streams: SendStreams,
-    /// Streams whose sending part takes no more data: its last is queued, or it was reset.
     ended_send: StreamRanges,
-    /// This side's streams opened, bidirectional and unidirectional. RFC 9000 has a stream open
-    /// every lower one of its kind.
+    /// Bidirectional, then unidirectional. RFC 9000: a stream opens every lower one of its kind.
     opened: [u64; 2],
     send_total: u64,
     peer_max_data: u64,
@@ -122,11 +102,9 @@ pub struct Connection {
 
     last_activity_ms: u64,
 
-    /// The shorter of what the two sides advertise; 0 when neither does.
     idle_timeout_ms: u64,
 
-    /// An ack-eliciting packet went out since the last packet received. Only the first one
-    /// restarts the idle timer, so probes to a peer that is gone cannot keep the connection open.
+    /// Only the first such packet restarts the idle timer, so probes cannot keep a dead peer.
     sent_since_receive: bool,
 
     peer_ack_delay_exponent: u64,
@@ -136,20 +114,16 @@ pub struct Connection {
 
     rttvar_ms: u64,
 
-    /// When the first RTT sample came; until then the RTT fields hold RFC 9002's initial guesses.
+    /// Until then the RTT fields hold RFC 9002's initial guesses.
     first_rtt_sample_ms: Option<u64>,
 
     min_rtt_ms: u64,
 
-    /// Taken with the smoothed RTT, so a sample inflated by load does not trigger early loss
-    /// detection.
+    /// With the smoothed RTT, so load on one sample does not trigger early loss detection.
     latest_rtt_ms: u64,
 
-    /// Consecutive PTO expirations; each doubles the next deadline.
     pto_count: u32,
-    /// Packets the next datagrams may send past the congestion window, which a PTO sets. A probe
-    /// held by the window would stall recovery: the window opens only on acknowledgments, which
-    /// come only after a probe goes out.
+    /// Held by a full window, a probe could never bring the ACK that opens the window.
     probes: u8,
 
     cwnd: u64,
@@ -158,23 +132,16 @@ pub struct Connection {
 
     bytes_in_flight: u64,
 
-    /// Bytes this side may still send back to back; `refill_burst_credit` tops it up.
     burst_credit: u64,
 
-    /// When time last added to `burst_credit`.
     credit_refilled_ms: u64,
 
-    /// Packets sent before it do not shrink the window again.
     recovery_start_ms: Option<u64>,
 
-    /// The suite TLS negotiated, or Initial's until it does. Its AEAD caps how far the keys may be
-    /// used.
     suite: Suite,
 
-    /// Received packets that failed authentication, under any key.
     auth_failures: u64,
 
-    /// None until 1-RTT keys are installed.
     key_update: Option<KeyUpdate>,
 
     send_key_phase: bool,
@@ -182,7 +149,6 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Closed from the start when `local_cid` is empty or longer than QUIC version 1 allows.
     pub fn new_server(cfg: Arc<ServerConfig>, local_cid: &[u8], tp: TransportParams) -> Self {
         let tp = normalize_local_transport_params(tp);
         let local_cid = Cid::new(local_cid).filter(|cid| !cid.is_empty());
@@ -216,7 +182,7 @@ impl Connection {
         let mut conn = Self::new(Role::Client, scid, &tp);
         conn.client_window = tp.initial_max_data;
         conn.tls = Some(Box::new(tls));
-        // What a server remembers to have allowed holds until its parameters come, for 0-RTT.
+        // What a server allowed before holds until its parameters come, for 0-RTT.
         if let Some(remembered) = remembered {
             conn.take_peer_limits(&remembered);
         }

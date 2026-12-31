@@ -1,5 +1,3 @@
-//! Entries of table arrays such as `[[clients]]` and `[[zones]]`, and how each is read.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -16,7 +14,6 @@ use crate::toml::Value;
 pub struct WasmPluginConfig {
     pub path: PathBuf,
     pub name: Option<String>,
-    /// Overrides the global setting.
     pub fail_mode: Option<String>,
 }
 
@@ -38,7 +35,6 @@ pub struct ClientConfig {
 
     pub disable_filtering: bool,
 
-    /// `None` follows the global setting.
     pub safe_search: Option<bool>,
 
     pub blocked_services: Vec<String>,
@@ -51,20 +47,16 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    /// The IDs that select this profile besides its networks: client IDs and MAC addresses.
     pub fn matched_ids(&self) -> impl Iterator<Item = &str> {
         self.client_ids.iter().chain(&self.mac).map(String::as_str)
     }
 
-    /// The domains `block` names, each with its subdomains. An entry is a name, `*.name` or the
-    /// rule spelling `||name^`; anything else names nothing.
     pub fn blocked_domains(&self) -> impl Iterator<Item = &str> {
         self.block
             .iter()
             .filter_map(|entry| listed_domain(entry, false))
     }
 
-    /// As `blocked_domains`; an entry may also be the exception spelling `@@||name^`.
     pub fn allowed_domains(&self) -> impl Iterator<Item = &str> {
         self.allow
             .iter()
@@ -72,7 +64,6 @@ impl ClientConfig {
     }
 }
 
-/// The domain a client's `block` or `allow` entry names.
 pub(super) fn listed_domain(entry: &str, allow: bool) -> Option<&str> {
     let entry = entry.trim();
     let entry = match entry.strip_prefix("@@") {
@@ -97,7 +88,6 @@ pub struct ViewConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserConfig {
     pub name: String,
-    /// Never the plain password.
     pub password_hash: SecretString,
     pub role: String,
 }
@@ -107,13 +97,10 @@ pub enum LocalZoneKind {
     #[default]
     Refuse,
 
-    /// Answers with the configured block response; ordinary allow rules win.
     Deny,
 
-    /// Only names with records answer; other names in the zone get NXDOMAIN.
     Static,
 
-    /// The zone and every name under it get the same answer.
     Redirect,
 
     AlwaysNull,
@@ -140,23 +127,16 @@ pub struct LocalZone {
     pub name: String,
     pub kind: LocalZoneKind,
 
-    /// redirect takes bare IP addresses or DNS names; static takes "name value" so each name has
-    /// its own answer.
     pub records: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalAnswer {
     Addresses(Vec<IpAddr>),
-    /// Normalized name.
     Alias(String),
 }
 
 impl LocalZone {
-    /// Groups `records` into answers per name. Validation and runtime both call this, so a value
-    /// that passes validation is never refused at runtime or the other way round. Mixing addresses
-    /// and CNAME on one name, or two CNAMEs, leaves no single answer and is refused. Empty unless
-    /// static or redirect; an error names the position in `records` and the reason.
     pub fn answers(&self) -> Result<Vec<(String, LocalAnswer)>, String> {
         let per_name = match self.kind {
             LocalZoneKind::Static => true,
@@ -254,27 +234,21 @@ pub struct Rewrite {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-/// Answers chosen by probing state.
 pub struct DynamicRecord {
     pub name: String,
     pub qtype: String,
-    /// How one of several values is chosen.
     pub mode: String,
     pub values: Vec<String>,
     pub ttl: u32,
-    /// 0 disables probing.
     pub probe_port: u16,
-    /// Only for failover with probing.
     pub when_down: WhenDown,
 }
 
-/// What failover answers while every address failed its last probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WhenDown {
     /// Answering nothing would take the name down on one failed probe.
     #[default]
     First,
-    /// The addresses up at the latest round of probes that found any up; the first until one has.
     LastKnownHealthy,
     NoData,
     ServFail,
@@ -292,12 +266,9 @@ impl WhenDown {
     }
 }
 
-/// An Oblivious HTTP relay resource (RFC 9458): requests POSTed to `path` on the DoH listeners go
-/// to `gateway` and nowhere else.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OhttpRelay {
     pub path: String,
-    /// `https://host[:port]/path[#sni]`.
     pub gateway: String,
 }
 
@@ -316,29 +287,21 @@ pub struct ZoneConfig {
 
     pub dnssec_sign: bool,
 
-    /// Empty means ecdsap256 (algorithm 13). ed25519 (algorithm 15, RFC 8080) signs far cheaper,
-    /// but validators that do not know algorithm 15 treat the zone as insecure rather than bogus,
-    /// so the default stays. mldsa44 (algorithm 18) resists quantum attack, but its signatures
-    /// move every signed answer to TCP, and few validators know it yet.
+    /// Validators without algorithm 15 treat its zones as insecure, so 13 is the default.
     pub dnssec_algorithm: String,
 
     pub dnssec_key: Option<PathBuf>,
 
-    /// Key-signing key; only with a split key.
     pub dnssec_ksk: Option<PathBuf>,
 
-    /// Next key, published ahead of a rollover.
     pub dnssec_key_next: Option<PathBuf>,
 
-    /// NSEC3 hashes names in denial-of-existence proofs.
     pub dnssec_nsec3: bool,
 
-    /// Higher counts cost validators more.
     pub dnssec_nsec3_iterations: u16,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-/// Zone served from a transfer from another server.
 pub struct SecondaryZone {
     pub origin: String,
 
@@ -360,7 +323,6 @@ pub struct NotifyTarget {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TsigKeyConfig {
-    /// Carried in requests.
     pub name: String,
 
     pub secret: SecretString,
@@ -390,13 +352,10 @@ pub struct PolicyRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// One dynamic update permission rule.
 pub struct UpdatePolicyRule {
     pub action: String,
-    /// Matches only requests signed with this key.
     pub identity: String,
     pub name: String,
-    /// Empty means every type.
     pub types: Vec<String>,
 }
 
@@ -439,7 +398,6 @@ fn gnamed_ip<T: FromStr>(r: &Value, k: &str) -> Vec<(String, T)> {
         .collect()
 }
 
-/// Fail open, or fail closed in two ways.
 pub(crate) const WASM_FAIL_MODE_VALUES: [&str; 3] = ["closed-refuse", "closed-block", "open"];
 
 impl Item for ClientConfig {
@@ -691,8 +649,6 @@ impl Item for TsigKeyConfig {
 impl Item for WasmPluginConfig {
     const KIND: Kind = Kind::Strings;
 
-    /// Never ignores a field: a typo silently dropping a setting would leave the operator
-    /// believing it is on.
     fn read(value: &Value) -> Result<Self, Problem> {
         let Value::Table(table) = value else {
             return match value.as_str() {

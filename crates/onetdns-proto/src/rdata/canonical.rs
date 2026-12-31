@@ -1,12 +1,7 @@
-//! Canonical form (RFC 4034): RDATA as a signature covers it, and what tells two records apart.
-//! The canonical order of names is [`Name::canonical_cmp`](crate::Name::canonical_cmp).
-
 use super::{obsolete, RData, Record, RecordType};
 
 impl RData {
-    /// Lowercases names only in the types RFC 4034 and RFC 3597 list; lowercasing others would
-    /// diverge from the signer. Other unparsed RDATA is used as received, so unknown types still
-    /// validate.
+    /// RFC 4034 and RFC 3597 list the types whose names are lowercased; signers leave the rest.
     pub fn canonical(&self) -> Vec<u8> {
         let mut out = Vec::new();
         self.push_canonical(&mut out);
@@ -125,8 +120,7 @@ impl RData {
 }
 
 impl Record {
-    /// The record in canonical form without its TTL, which RFC 2181 leaves out when comparing
-    /// records. Two records are the same record exactly when their keys are equal.
+    /// RFC 2181 leaves the TTL out when comparing records.
     pub fn canonical_key(&self) -> Vec<u8> {
         let mut out = self.name.canonical_key();
         out.extend_from_slice(&self.rtype.0.to_be_bytes());

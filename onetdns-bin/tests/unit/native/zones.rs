@@ -1,5 +1,3 @@
-//! Answers from local zones: the authority wire lane, referrals, ANY, transfers, and NOTIFY.
-
 use super::*;
 
 #[test]
@@ -158,8 +156,6 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
         }] if *address == Ipv4Addr::new(192, 0, 2, 99)
     ));
 
-    // A query with one empty OPT is the fast path's, but its bytes must match the structured path
-    // exactly; almost every real client asks this way.
     let mut with_edns = request.clone();
     with_edns
         .additionals
@@ -189,7 +185,6 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     );
     assert!(echoed.options.is_empty());
 
-    // Every shape that needs something in the response or the truncation ladder falls back.
     let mut with_do = request.clone();
     let mut do_edns = Edns::default();
     do_edns.dnssec_ok = true;
@@ -327,9 +322,6 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
 }
 
 #[test]
-/// A local-only layer blocking every name sits inside the authority layer, with NSID and padding
-/// on. Queries without options get the same bytes from the fast path; queries asking for NSID or
-/// TXT go to the structured path.
 #[expect(clippy::too_many_lines)]
 fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     use onetdns_runtime::WireDisposition;
@@ -645,8 +637,7 @@ impl RateLimiter for ActivePermitLimiter {
     fn refund(&self, _client: &ClientInfo) {}
 }
 
-/// Deterministically mimics `DynamicRateLimiter::replace` installing a limiter mid-dispatch, where
-/// a control plane thread would cut in.
+/// Mimics `DynamicRateLimiter::replace` installing a limiter mid-dispatch.
 struct LateActivatingLimiter {
     asked: std::sync::atomic::AtomicUsize,
 }
@@ -658,7 +649,6 @@ impl RateLimiter for LateActivatingLimiter {
 
     fn refund(&self, _client: &ClientInfo) {}
 
-    /// Off only on the first call.
     fn is_active(&self) -> bool {
         self.asked.fetch_add(1, Ordering::Relaxed) != 0
     }
@@ -696,8 +686,6 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
     );
     let packet = request.try_encode().unwrap();
     let mut output = onetdns_proto::Writer::with_limit(1232);
-    // The limiter came on after being seen off, so no client was built. This must fall back rather
-    // than panic; falling back is always correct.
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Fallback
@@ -709,11 +697,7 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
 }
 
 #[test]
-/// RFC 8482 allows the minimal response only in the answer section and otherwise requires the
-/// standard algorithms. Synthesizing before resolution would turn a missing name into NOERROR,
-/// revealing existence, and set neither a negative cache nor AA. Synthesis is also skipped when
-/// QNAME has a CNAME, per RFC 8482. The zone answers without the chain, whose answer would carry
-/// every record of the name.
+/// RFC 8482 allows it only for a name that exists and holds no CNAME.
 fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     use std::sync::atomic::AtomicUsize;
 
@@ -793,7 +777,6 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
         "영역이 답할 minimal ANY 를 체인에 물었습니다"
     );
 
-    // DO asks for the conventional answer, which only the chain gives.
     let mut signed = query("host.any.test");
     let mut edns = Edns::default();
     edns.dnssec_ok = true;
@@ -895,8 +878,6 @@ fn axfr_large_zone_streams_multiple_envelopes() {
     );
     assert_eq!(cached_wires, first_cached, "lazy AXFR wire cache is reused");
 
-    // The pre-encoded transfer is recorded as the one it stands in for; a transfer the transport
-    // stopped partway is recorded as cut short.
     {
         let (recorder, stats) = onetdns_control::channel(
             8,
@@ -985,10 +966,6 @@ fn axfr_large_zone_streams_multiple_envelopes() {
 }
 
 #[test]
-/// Records metrics like the structured path. Refusing the path whenever a recorder exists would
-/// disable it in every deployment with a control plane, and answering without recording would drop
-/// authoritative answers from the dashboard. The feature set is read once per query, even when the
-/// ACL needs a client as in Personal mode.
 fn authority_wire_answers_are_recorded_like_the_structured_path() {
     let zone_text = "$ORIGIN rec.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
     let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
@@ -1148,8 +1125,6 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
 }
 
 #[test]
-/// Only the refresh task knows which catalog a member belongs to, so the primary of several
-/// catalogs may sign with the key of any of them.
 fn a_primary_of_several_catalogs_may_sign_with_any_of_their_keys() {
     use onetdns_dnssec::tsig;
 
@@ -1217,8 +1192,7 @@ fn a_primary_of_several_catalogs_may_sign_with_any_of_their_keys() {
 }
 
 #[test]
-/// A TSIG the server cannot check must not pass as unsigned. RFC 8945 answers a MAC shorter than
-/// half the hash output with FORMERR, not BADSIG.
+/// RFC 8945 answers a MAC shorter than half the hash output with FORMERR, not BADSIG.
 fn an_unverifiable_tsig_is_a_format_error() {
     use onetdns_dnssec::tsig;
 
@@ -1249,7 +1223,7 @@ fn an_unverifiable_tsig_is_a_format_error() {
     else {
         panic!("서명한 요청은 TSIG 로 끝나야 합니다");
     };
-    // The 32-octet HMAC-SHA256 MAC is followed by the original ID, error, and other length.
+    // The 32-octet MAC is followed by the original ID, error, and other length.
     let mac_at = rdata.len() - 6 - 32;
     rdata.drain(mac_at + 8..mac_at + 32);
     rdata[mac_at - 2..mac_at].copy_from_slice(&8u16.to_be_bytes());
@@ -1266,8 +1240,6 @@ fn an_unverifiable_tsig_is_a_format_error() {
 }
 
 #[test]
-/// A transfer over UDP is signed before the response passes the common post-processing, which must
-/// leave it as signed: minimal responses would otherwise drop the TSIG.
 fn a_signed_transfer_over_udp_keeps_its_signature() {
     use onetdns_dnssec::tsig;
 
@@ -1332,9 +1304,6 @@ fn a_signed_transfer_over_udp_keeps_its_signature() {
 }
 
 #[test]
-/// RA says whether the server resolves names outside its zones. Every way the native server answers
-/// follows the current features, so an authoritative-only server never claims it and a hot apply
-/// reaches the fast paths too.
 fn ra_follows_whether_the_server_offers_recursion() {
     let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
         "$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n",

@@ -6,7 +6,6 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Daily interop regression check against public resolvers (Cloudflare, AdGuard).
     - cron: "17 6 * * *"
 
 env:
@@ -24,8 +23,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 tools/verify_rust_structure.py
 
-  # Style and static-analysis gate. Platform independent, so it runs once on Ubuntu.
-  # A failure in fmt, clippy or rustdoc blocks CI.
   lint:
     name: fmt · clippy · rustdoc (gated)
     runs-on: ubuntu-latest
@@ -39,8 +36,7 @@ jobs:
       - name: rustfmt (deny diffs)
         run: cargo fmt --all --check
 
-      # The tools are separate workspaces, so the steps above skip them. Their lockfiles record
-      # the version of the onetdns crates they use and must follow each version bump.
+      # The tools are separate workspaces, so the steps above skip them.
       - name: tool workspaces (rustfmt, lockfile)
         if: ${{ !cancelled() }}
         run: |
@@ -49,8 +45,6 @@ jobs:
             cargo metadata --locked --format-version 1 --manifest-path "$tool/Cargo.toml" > /dev/null
           done
 
-      # Zero clippy warnings. Subjective lints are allowed in [workspace.lints.clippy];
-      # the groups that catch real bugs stay denied.
       - name: clippy (deny warnings)
         if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -61,7 +55,6 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
-  # Build and test gate on every OS: no compiler warnings, whole workspace test suite green.
   test:
     name: build · test
     strategy:
@@ -78,8 +71,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # Linux routes all of 127.0.0.0/8 to loopback; macOS configures only 127.0.0.1.
-      # Some tests bind a separate loopback address per server to emulate a delegation
-      # hierarchy, so give macOS the same range instead of chasing single addresses.
       - name: Add loopback aliases (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -96,7 +87,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo build --workspace --release
 
-  # Lightweight edge build without the dashboard. Ubuntu only.
   minimal-build:
     name: minimal build (no dashboard)
     runs-on: ubuntu-latest
@@ -107,7 +97,6 @@ jobs:
       - name: Build minimal
         run: cargo build -p onetdns --no-default-features --profile release-min
 
-  # Pointer-width and Linux socket ABI regressions for low-end 32-bit deployments.
   pointer-width-32:
     name: i686 build · test (${{ matrix.target }})
     strategy:
@@ -135,9 +124,7 @@ jobs:
         env:
           CARGO_BUILD_RUSTFLAGS: "-D warnings"
 
-  # The musl targets built for releases take cfg branches no other job compiles, such as
-  # 32-bit musl and ARM where c_char is unsigned. Compile them here so a break shows up
-  # before a release tag is pushed, not after.
+  # No other job compiles these cfg branches, such as 32-bit musl and unsigned c_char.
   release-targets:
     name: release target check (musl)
     runs-on: ubuntu-latest
@@ -157,8 +144,6 @@ jobs:
         env:
           CARGO_BUILD_RUSTFLAGS: "-D warnings"
 
-  # Supply-chain gate: RustSec advisories, yanked crates, licenses and sources, checked
-  # against the deny.toml policy.
   supply-chain:
     name: cargo-deny · license notices
     runs-on: ubuntu-latest
@@ -185,18 +170,14 @@ jobs:
         run: cargo test -p onetdns --test parser_panic_safety -- --nocapture
         env:
           ONETDNS_SWEEP_ITERS: "1000000"
-      # The compiled filter cache is read from disk. Its envelope carries a SHA-256, so the
-      # body parser is only reached when a mutated file is resealed; that sweep lives in the
-      # filter crate and runs separately.
+      # The cache file carries its SHA-256, so mutations reach its parser only when resealed.
       - name: Sweep resealed compiled-filter-cache mutations
         if: ${{ !cancelled() }}
         run: cargo test -p onetdns-filter --release cache_decoder_never_panics -- --nocapture
         env:
           ONETDNS_SWEEP_ITERS: "1000000"
 
-  # The policy plugin interpreter against the official WebAssembly 3.0 core test scripts: every
-  # top-level .wast file of WebAssembly/testsuite at a pinned commit. Move the pin on purpose,
-  # after reading what the new scripts test.
+  # Read what the new test scripts check before moving the pinned commit.
   wasm-spec:
     name: WebAssembly 3.0 spec tests
     runs-on: ubuntu-latest
@@ -218,10 +199,7 @@ jobs:
           # Release for speed, but an arithmetic overflow in the interpreter must still panic.
           CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
 
-  # Differential test of the TLS first-message parsers against rustls. It is a separate
-  # workspace so rustls never enters the shipped dependency graph. It fails when the TLS
-  # server answers a ClientHello that rustls still rejects after the extensions this stack
-  # ignores are dropped.
+  # A separate workspace, so rustls never enters the shipped dependency graph.
   tls-diff:
     name: TLS parser differential (rustls, 10M)
     runs-on: ubuntu-latest
@@ -236,8 +214,6 @@ jobs:
         env:
           CARGO_BUILD_RUSTFLAGS: "-D warnings"
 
-  # Interop with standard clients (dig, kdig) and dnsperf. Serves a local authoritative
-  # zone, so nothing outside the runner is involved.
   interop:
     name: protocol interop (dig · kdig · dnsperf)
     runs-on: ubuntu-latest
@@ -321,18 +297,12 @@ jobs:
       - name: Supervisor — privilege drop and privileged-port recovery
         run: |
           set -eu
-          # After dropping privileges the supervisor re-executes its own binary and re-reads
-          # the zone file as the unprivileged user. /home/runner is 0750 and nobody cannot
-          # traverse it, so stage the files in a world-traversable directory, as a real
-          # deployment would.
+          # /home/runner is 0750, so the unprivileged user could not reach the files there.
           WORK=/tmp/onetdns-privdrop
           rm -rf "$WORK"
           mkdir -m 755 "$WORK"
           install -m 755 target/release/OnetDNS "$WORK/OnetDNS"
           install -m 644 interop.zone privdrop.toml "$WORK/"
-          # On failure, dump process state and privdrop.log. Without it there is no way to
-          # tell whether the supervisor died or failed to bind the port, and the log is the
-          # only place the server writes the cause.
           diagnose() {
             echo "::group::Privilege drop diagnostics"
             echo "--- supervisor PID file: $(cat "$WORK/priv-supervisor.pid" 2>/dev/null || echo missing)"
@@ -379,9 +349,7 @@ jobs:
           OLD_CHILD=$(pgrep -P "$PARENT" | head -n 1 || true)
           test -n "$OLD_CHILD"
           echo "supervisor $PARENT and child $OLD_CHILD serve port 535 as uid 65534"
-          # Capabilities and no_new_privs belong to each thread, and /proc/<pid>/status shows
-          # only the main thread. A thread started before the drop loses every capability and
-          # never gets the lock, so check every thread of every process.
+          # /proc/<pid>/status shows only the main thread, and privileges belong to each thread.
           cat > "$WORK/check-privileges.py" <<'PY'
           import glob, re, sys
           required = sum(1 << bit for bit in (10, 11, 12, 13))
@@ -449,8 +417,6 @@ jobs:
           grep -q "ns1.interop.test" kdig.out
           grep -qi "flags:.*aa" kdig.out
 
-      # Encrypted transports are checked with standard clients too; testing Do53 alone
-      # would let a broken DoT or DoH listener pass CI.
       - name: kdig — DoT (RFC 7858)
         run: |
           set -e
@@ -488,11 +454,7 @@ jobs:
           done
           exit 1
 
-  # Checks that the in-house QUIC, HTTP/3 and TLS stacks interoperate with real public
-  # resolvers (Cloudflare, AdGuard). It needs the external network, so it runs only on
-  # schedule or manual dispatch and never blocks: an outside outage must not break the
-  # build. It catches interop regressions such as the DoQ flow-control clamp and covers
-  # what kdig cannot, like publicly trusted certificates and HTTP/3.
+  # Uses the external network, so an outside outage must not block a merge.
   live-interop:
     name: live interop (Cloudflare · AdGuard)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -512,9 +474,7 @@ jobs:
           sudo apt-get install -y knot-dnsutils
           cargo test -p onetdns --test live_matrix -- --ignored --nocapture live_matrix_external
 
-  # Single stable status check for branch protection. Keep the external live-interop
-  # job out of this gate because it is intentionally non-blocking and only runs on
-  # schedule or manual dispatch.
+  # The one check branch protection requires, so every job that must pass is in `needs`.
   merge-gate:
     name: merge gate
     if: always()

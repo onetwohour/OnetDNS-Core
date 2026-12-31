@@ -75,8 +75,6 @@ fn a_comma_comes_only_between_items() {
 }
 
 #[test]
-/// Reading each character by checking all the text after it takes time growing with the square
-/// of the length; this string then takes tens of seconds.
 fn a_long_string_of_wide_characters_parses_in_one_pass() {
     let text = format!("\"{}\"", "한".repeat(200_000));
     let started = std::time::Instant::now();
@@ -89,7 +87,6 @@ fn a_long_string_of_wide_characters_parses_in_one_pass() {
 }
 
 #[test]
-/// Without the depth bound the stack overflows. A container past it is refused even empty.
 fn rejects_excessive_depth_and_duplicate_keys() {
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     assert!(parse(&nested(MAX_JSON_DEPTH)).is_ok());
@@ -98,7 +95,6 @@ fn rejects_excessive_depth_and_duplicate_keys() {
 }
 
 #[test]
-/// Brackets in a string open no containers, so they cost what any other text costs.
 fn brackets_in_a_string_cost_what_other_text_costs() {
     let text = |byte: &str| format!("[\"{}\"]", byte.repeat(1000));
     assert_eq!(memory_bound(&text("[")), memory_bound(&text("a")));

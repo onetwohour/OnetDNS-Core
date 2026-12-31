@@ -1,5 +1,3 @@
-//! Every set and rule an engine is built from.
-
 use onetdns_core::RewriteTarget;
 use onetdns_proto::RecordType;
 
@@ -12,7 +10,6 @@ use super::rewrite::{RewriteException, RewriteSet};
 use super::rpz::{RpzIpRule, RpzNameRule, RpzQnames};
 
 #[derive(Default)]
-/// Every set and rule that makes up an engine: the result of loading, and what the cache stores.
 pub struct EngineParts {
     pub block: DomainSet,
     pub allow: DomainSet,
@@ -20,11 +17,9 @@ pub struct EngineParts {
     pub block_important: DomainSet,
     pub allow_important: DomainSet,
 
-    /// The config's refused names.
     pub refuse: DomainSet,
 
-    /// `$dnsrewrite` rules that answer with a response code. They have sets of their own so
-    /// `rewrite_exceptions` lifts them and nothing else.
+    /// Apart from `refuse`, so `rewrite_exceptions` lifts these and nothing else.
     pub no_response: DomainSet,
     pub rewrite_refuse: DomainSet,
     pub rewrite_nodata: DomainSet,
@@ -44,7 +39,6 @@ pub struct EngineParts {
     pub regex_block_important: Vec<RegexRule>,
     pub regex_allow_important: Vec<RegexRule>,
 
-    /// `$dnsrewrite` rules, like the code sets above.
     pub regex_refuse: Vec<RegexRule>,
     pub regex_nodata: Vec<RegexRule>,
     pub regex_no_response: Vec<RegexRule>,
@@ -66,28 +60,21 @@ pub struct EngineParts {
 
     pub client_rules: Vec<ClientRule>,
 
-    /// Matched on the query name.
     pub rpz_qnames: RpzQnames,
 
-    /// Matched on the client's address.
     pub rpz_client_ip: Vec<RpzIpRule>,
 
-    /// Matched on addresses in the answer.
     pub rpz_ip: Vec<RpzIpRule>,
 
-    /// Matched on nameserver names in the answer.
     pub rpz_nsdname: Vec<RpzNameRule>,
 
-    /// Matched on those nameservers' addresses.
     pub rpz_nsip: Vec<RpzIpRule>,
 
-    /// RPZ zones read so far. Each rule keeps the number of its zone, and of the rules that match,
-    /// RPZ takes those of the zone read first.
+    /// Of the rules that match, RPZ takes those of the zone read first.
     pub(crate) rpz_zones: u32,
 
     pub report: FilterLoadReport,
 
-    /// The lists this engine was built from.
     pub sources: Vec<String>,
 }
 

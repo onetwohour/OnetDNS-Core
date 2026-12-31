@@ -1,10 +1,5 @@
 #!/bin/sh
-# 권한 TCP 질의와 대형 AXFR를 OnetDNS·BIND 9·NSD·Knot 사이에서 인터리브로 측정한다.
-#
 # usage: sh run-authority-tcp-xfr-interleave.sh WORKDIR ONETDNS_BIN [OWNERS=100000]
-#
-# 서버는 CPU 2, 부하기는 CPU 3에 고정한다. 각 레그는 TCP 정답과 AXFR의 양 끝 SOA,
-# 전체 레코드 수를 먼저 검증하며, 어느 하나라도 틀리면 그 레그 수치를 무효화한다.
 set -eu
 
 W=${1:?workdir}

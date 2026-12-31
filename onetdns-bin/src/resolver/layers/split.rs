@@ -1,5 +1,3 @@
-//! Split backend: forwards or recurses by name suffix.
-
 use std::sync::Arc;
 
 use onetdns_proto::{Message, Name};
@@ -16,7 +14,6 @@ pub enum Route {
 
 pub struct SplitResolver {
     forward: Arc<dyn Resolver>,
-    /// Used when no list matches.
     recurse: Arc<dyn Resolver>,
     default: Route,
     routes: SuffixMap<Route>,

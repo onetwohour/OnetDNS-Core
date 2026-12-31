@@ -5,14 +5,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Hosts without IPv6 cannot open the listener at all.
 fn ipv6_available() -> bool {
     TcpListener::bind("[::1]:0").is_ok()
 }
 
 #[test]
-/// A loop that skipped a lasting failure would spin, and one that paused for a lost connection
-/// would let any peer slow it down by resetting connections before they are taken.
 fn only_a_failure_of_the_connection_itself_lets_accept_continue() {
     for kind in [
         io::ErrorKind::ConnectionReset,
@@ -85,7 +82,6 @@ fn a_prepared_listener_hands_out_connections_that_neither_block_nor_delay() {
         prepare(&listener).unwrap();
         let addr = listener.local_addr().unwrap();
         let (returned, waiting) = mpsc::channel::<()>();
-        // Ends an accept that waits.
         let late = thread::spawn(move || {
             let waits = waiting.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
             waits.then(|| TcpStream::connect(addr))

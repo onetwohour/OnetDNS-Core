@@ -45,7 +45,6 @@ impl Resolver for SlowAnswer {
     }
 }
 
-/// Answers at once with TTLs far above any configured cap.
 struct LongTtlAnswer;
 
 impl Resolver for LongTtlAnswer {
@@ -67,7 +66,6 @@ impl Resolver for LongTtlAnswer {
     }
 }
 
-/// Empty answer section that is not negative.
 struct ReferralAnswer;
 
 impl Resolver for ReferralAnswer {
@@ -91,7 +89,6 @@ impl Resolver for ReferralAnswer {
     }
 }
 
-/// A positive answer that also carries its zone's SOA.
 struct AnswerWithSoa;
 
 impl Resolver for AnswerWithSoa {
@@ -112,7 +109,6 @@ impl Resolver for AnswerWithSoa {
     }
 }
 
-/// NODATA after a CNAME, with the SOA that proves it.
 struct CnameNodataAnswer;
 
 impl Resolver for CnameNodataAnswer {
@@ -134,8 +130,6 @@ impl Resolver for CnameNodataAnswer {
 }
 
 #[test]
-/// A miss sends the upstream response as is; capping only the stored copy would give the first
-/// client a longer TTL than later ones, and that client is often a downstream cache.
 fn cache_miss_response_is_capped_like_the_stored_copy() {
     let layer = CacheLayer::new(Arc::new(LongTtlAnswer), 128, 1, 0, 120, 0, 60);
     let request = Message::query(9, Name::from_str("long.example").unwrap(), RecordType::A);
@@ -178,7 +172,6 @@ fn referral_uses_positive_ttl_cap_instead_of_negative_cap() {
 }
 
 #[test]
-/// Chosen by negative meaning, not by whether the answer section is empty.
 fn cname_to_nodata_uses_negative_ttl_cap_for_proof() {
     let layer = CacheLayer::new(Arc::new(CnameNodataAnswer), 128, 1, 0, 120, 0, 5);
     let request = Message::query(11, Name::from_str("alias.example").unwrap(), RecordType::A);
@@ -191,7 +184,6 @@ fn cname_to_nodata_uses_negative_ttl_cap_for_proof() {
 }
 
 #[test]
-/// An SOA beside the answer does not make it negative.
 fn answer_with_soa_uses_positive_ttl_cap() {
     let layer = CacheLayer::new(Arc::new(AnswerWithSoa), 128, 1, 0, 120, 0, 5);
     let request = Message::query(12, Name::from_str("www.example").unwrap(), RecordType::A);
@@ -254,8 +246,6 @@ fn concurrent_identical_client_queries_share_one_resolution() {
     }
 }
 
-/// `SlowAnswer`'s answer, as the recursive backend hands it up when a rule names a name server it
-/// met.
 struct SlowRuled {
     calls: Arc<AtomicUsize>,
 }
@@ -274,7 +264,6 @@ impl Resolver for SlowRuled {
 }
 
 #[test]
-/// Only the response policy knows which clients the rule applies to.
 fn followers_and_cache_hits_get_the_nameserver_rule_with_the_answer() {
     let calls = Arc::new(AtomicUsize::new(0));
     let layer = Arc::new(CacheLayer::new(
@@ -339,7 +328,6 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
     );
     let layer = CacheLayer::new(Arc::new(LongTtlAnswer), 128, 1, 0, 120, 0, 60)
         .with_recorder(Some(recorder.clone()));
-    // Lookups count with the record of the request they belong to, as the handler records it.
     let ask = |request: &Message| {
         let _timer = onetdns_control::RequestTimer::start();
         let answer = layer.resolve(request);
@@ -386,7 +374,6 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
 }
 
 #[test]
-/// Waiting on itself would deadlock.
 fn same_thread_leader_flight_is_bypassed_not_joined() {
     let calls = Arc::new(AtomicUsize::new(0));
     let layer = CacheLayer::new(
@@ -497,7 +484,6 @@ fn non_query_envelopes_bypass_cache_state() {
 }
 
 #[test]
-/// Silence would leave the client waiting until its deadline.
 fn transient_failure_cache_returns_servfail_instead_of_silence() {
     let calls = Arc::new(AtomicUsize::new(0));
     let layer = CacheLayer::new(
@@ -539,8 +525,6 @@ fn transient_failure_cache_returns_servfail_instead_of_silence() {
 }
 
 #[test]
-/// A failure for want of a socket says nothing about the question; remembering it would answer
-/// SERVFAIL after sockets are free again.
 fn a_failure_for_want_of_a_socket_is_not_remembered() {
     struct NoSocket(Arc<AtomicUsize>);
     impl Resolver for NoSocket {
@@ -570,7 +554,6 @@ fn a_failure_for_want_of_a_socket_is_not_remembered() {
     );
 }
 
-/// Resolved apart from it, the query could store an answer that the slower refresh overwrites.
 #[test]
 fn a_query_during_a_refresh_waits_for_its_answer() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -637,7 +620,6 @@ fn a_follower_waits_as_long_as_its_leader() {
     });
 }
 
-/// Fails the first query and answers the rest.
 struct RecoversAfterFirst(AtomicUsize);
 
 impl Resolver for RecoversAfterFirst {
@@ -694,8 +676,6 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
 }
 
 #[test]
-/// Stub zones go through this layer; capping to its own limit would make every stub zone answer
-/// a 1-second one that barely stays in downstream caches.
 fn failure_guard_keeps_successful_answer_ttls() {
     let layer = CacheLayer::failure_guard(Arc::new(LongTtlAnswer), 64);
     let request = Message::query(
@@ -707,7 +687,6 @@ fn failure_guard_keeps_successful_answer_ttls() {
     assert_eq!(response.answers[0].ttl, 86_400);
 }
 
-/// Holds the first query until released, and fails every query.
 struct HeldFailure {
     entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
@@ -727,9 +706,6 @@ impl Resolver for HeldFailure {
 }
 
 #[test]
-/// Remembering it would answer SERVFAIL for that name for the whole period after the clear;
-/// when the clear came from enabling a local-only category, a name meant to be answered without
-/// upstream would stay failed.
 fn a_failure_in_flight_across_a_clear_is_not_remembered() {
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();

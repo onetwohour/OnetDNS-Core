@@ -5,8 +5,6 @@ use crate::record::RecordReader;
 use crate::testing::record;
 
 #[test]
-/// Upper layers may treat only an EOF at a record boundary as a clean close; treating a
-/// mid-record EOF the same would miss a truncation.
 fn read_record_separates_boundary_eof_from_truncation() {
     let truncated = TlsError::Io(std::io::ErrorKind::UnexpectedEof);
     let mut buf = Vec::new();
@@ -22,8 +20,6 @@ fn read_record_separates_boundary_eof_from_truncation() {
 }
 
 #[test]
-/// A warning-level user_canceled is a closure alert, not an error; a record holding only that
-/// yields nothing so the following close_notify is read. In 1.3 the level is ignored.
 fn close_notify_is_distinct_from_fatal_alerts() {
     let handshake_failure = TlsError::PeerAlert {
         level: 2,
@@ -53,7 +49,6 @@ fn close_notify_is_distinct_from_fatal_alerts() {
 }
 
 #[test]
-/// Alerts and a ChangeCipherSpec still count in plaintext, and handshake data does not.
 fn protected_handshake_data_comes_only_in_handshake_records() {
     let sealed = |content_type, plaintext: &[u8]| {
         encrypted_records(&[(content_type, plaintext)]).into_inner()

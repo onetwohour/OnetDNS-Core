@@ -1,19 +1,16 @@
-//! How the automaton's states lie in memory, one block each, and how a block is read.
-
 use super::dawg::Packed;
 use super::{CompactDomainMap, NONE};
 
-/// A little-endian `u16`: the edge count in the low bits, the terminal flag in the top bit.
+/// A little-endian `u16`: the edge count, and the terminal flag in the top bit.
 pub(super) const STATE_HEADER_BYTES: usize = 2;
 pub(super) const HEADER_COUNT_MASK: u16 = 0x1ff;
 pub(super) const HEADER_TERMINAL: u16 = 1 << 15;
-/// Little-endian `u32`s: the target block, the output added to the rank, and the tail position.
+/// Three little-endian `u32`s: target block, output added to the rank, tail position.
 const EDGE_RECORD_BYTES: usize = 12;
 
-/// The length fits in one byte.
+/// The length is one byte.
 const MAX_EDGE_TAIL: usize = 255;
 
-/// One state's block.
 #[derive(Clone, Copy)]
 pub(super) struct Block<'a> {
     pub(super) labels: &'a [u8],
@@ -22,7 +19,6 @@ pub(super) struct Block<'a> {
 }
 
 impl Block<'_> {
-    /// Target block, rank output, and tail position.
     #[inline]
     pub(super) fn edge(self, position: usize) -> Option<(u32, u32, u32)> {
         let at = position * EDGE_RECORD_BYTES;
@@ -69,7 +65,6 @@ impl CompactDomainMap {
         })
     }
 
-    /// Every block with its position, in layout order, up to the first one that does not fit.
     pub(super) fn blocks(&self) -> impl Iterator<Item = (usize, Block<'_>)> + '_ {
         let mut at = 0usize;
         std::iter::from_fn(move || {
@@ -81,7 +76,6 @@ impl CompactDomainMap {
     }
 
     #[inline]
-    /// Empty when there are none.
     pub(super) fn edge_tail(&self, at: u32) -> Option<&[u8]> {
         let at = at as usize;
         if at == 0 {
@@ -97,11 +91,7 @@ impl CompactDomainMap {
             .is_some_and(|header| header & HEADER_TERMINAL != 0)
     }
 
-    /// Folds branchless intermediate states so one edge consumes several bytes, then writes every
-    /// remaining state as one block. A state with one outgoing edge, not terminal, and no rank to
-    /// add is only a pass-through, yet it would cost a header and an edge record for one byte of
-    /// information. Each such run is stored once after the leading edge's label, and several edges
-    /// can point at the same run.
+    /// A state with one edge only passes on; a run of them becomes the tail of one edge.
     pub(super) fn lay_out(packed: Packed) -> (Box<[u8]>, Box<[u8]>) {
         let Packed {
             states,
@@ -109,17 +99,12 @@ impl CompactDomainMap {
             targets,
             counts,
         } = packed;
-        // The root is never folded; folding it would lose the start. A first edge adds only its
-        // state's terminal flag to the rank, so a non-terminal state with one edge adds nothing.
+        // The root is where a walk starts, so it is never folded.
         let passthrough = |index: usize| -> bool {
             index != 0 && states[index].edge_count() == 1 && !states[index].terminal()
         };
 
-        // A state where folding stopped at the length limit must stay: removing it as a
-        // pass-through would leave that edge with no target. So where folding stops is settled
-        // first, and positions come after. Where it stops depends on the order states are walked
-        // in, so the order stays fixed: highest first, each new stop right after the state that
-        // made it.
+        // A state where folding stopped at the length limit is an edge's target and stays.
         let mut keep: Vec<bool> = (0..states.len()).map(|index| !passthrough(index)).collect();
         let mut stops = Vec::new();
         for start in (0..states.len()).rev().filter(|index| !passthrough(*index)) {
@@ -142,9 +127,7 @@ impl CompactDomainMap {
             }
         }
 
-        // A kept state's slot is where its block starts; a folded state's is where the tail
-        // entering it starts, once written. No index needs both. Blocks follow in state order, so
-        // every block position is known before any block is written.
+        // A kept state's slot is where its block starts, a folded one's where its tail starts.
         let mut slot = vec![NONE; states.len()];
         let mut size = 0usize;
         for index in 0..states.len() {
@@ -156,7 +139,7 @@ impl CompactDomainMap {
         debug_assert!(size <= u32::MAX as usize, "callers check blocks_fit");
 
         let mut blocks = Vec::with_capacity(size);
-        // Position 0 is left empty so it cannot collide with the none marker.
+        // Position 0 means none.
         let mut tail_bytes = vec![0u8];
         for index in 0..states.len() {
             if !keep[index] {
@@ -204,9 +187,7 @@ impl CompactDomainMap {
     }
 }
 
-/// Block positions are `u32`. Every edge consumes at least one name byte and every state but the
-/// root is entered by an edge, so the blocks take at most one header and one labelled edge record
-/// per name byte, plus the root header.
+/// An edge takes at least one name byte, and every state but the root has one leading in.
 pub(super) fn blocks_fit(name_bytes: usize) -> bool {
     name_bytes
         .checked_mul(STATE_HEADER_BYTES + 1 + EDGE_RECORD_BYTES)

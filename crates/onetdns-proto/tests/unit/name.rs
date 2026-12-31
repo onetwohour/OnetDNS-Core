@@ -1,30 +1,23 @@
 use super::*;
 
 #[test]
-/// Without decoding, names in zone files from other servers change silently: a label containing
-/// a dot becomes two, and a decimal escape stays four characters. The writer must match too, so
-/// exporting to a file and reading back does not change names.
 fn escapes_in_names_are_decoded_and_written_back() {
-    // \X removes the character's special meaning: one label containing a dot.
     let dotted = Name::from_str(r"a\.b.example").unwrap();
     let labels: Vec<&[u8]> = dotted.labels().collect();
     assert_eq!(labels, vec![b"a.b".as_slice(), b"example".as_slice()]);
 
-    // \DDD is the octet the decimal number names; 065 is A.
     let decimal = Name::from_str(r"esc\065ape.example").unwrap();
     let labels: Vec<&[u8]> = decimal.labels().collect();
     assert_eq!(labels[0], b"escAape".as_slice());
 
-    // A space is written as a decimal escape too.
     let spaced = Name::from_str(r"sp\032ace.example").unwrap();
     assert_eq!(spaced.labels().next().unwrap(), b"sp ace".as_slice());
 
-    // The writer must escape again for a round trip.
     for name in [r"a\.b.example", r"esc\065ape.example", r"sp\032ace.example"] {
         let parsed = Name::from_str(name).unwrap();
         let written = parsed.to_ascii_lower();
         let again = Name::from_str(&written).unwrap();
-        // The writer lowercases, so compare case-insensitively; in DNS these are the same name.
+        // The writer lowercases, so compare case-insensitively.
         assert!(
             parsed.eq_ignore_case(&again),
             "{name} 이 왕복하지 않습니다: {written}"
@@ -36,7 +29,6 @@ fn escapes_in_names_are_decoded_and_written_back() {
         );
     }
 
-    // Only an unescaped trailing dot marks the root.
     assert_eq!(
         Name::from_str("example.").unwrap(),
         Name::from_str("example").unwrap()
@@ -51,7 +43,6 @@ fn escapes_in_names_are_decoded_and_written_back() {
         "255를 넘는 십진값은 거부한다"
     );
 
-    // Plain names come out unchanged.
     assert_eq!(
         Name::from_str("www.example.com").unwrap().to_ascii_lower(),
         "www.example.com"
@@ -59,8 +50,6 @@ fn escapes_in_names_are_decoded_and_written_back() {
 }
 
 #[test]
-/// Names are keyed and saved by their text, so a byte the writer leaves unescaped would make two
-/// names one key, or change a name in a saved zone.
 fn every_byte_in_a_label_reads_back_from_both_texts() {
     let dotted = Name::from_str(r"a\.b.example").unwrap();
     let separate = Name::from_str("a.b.example").unwrap();
@@ -89,8 +78,6 @@ fn every_byte_in_a_label_reads_back_from_both_texts() {
 }
 
 #[test]
-/// A name is shown from a buffer on the stack; one that did not fit would fail to format, and
-/// `to_string` would panic.
 fn the_longest_name_of_escapes_is_shown_whole() {
     let labels = [63, 63, 63, 61].map(|len| vec![0xFF; len]);
     let name = Name::from_labels(Vec::from(labels)).unwrap();
@@ -114,7 +101,6 @@ fn roundtrip_simple() {
 }
 
 #[test]
-/// Copying every time would allocate per name.
 fn clone_shares_immutable_label_storage() {
     let name = Name::from_str("www.example.com").unwrap();
     let cloned = name.clone();
@@ -144,8 +130,6 @@ fn contiguous_wire_preserves_label_views_and_reverse_iteration() {
     assert!(!name.ends_with_ignore_case(&Name::from_str("x.test").unwrap()));
 }
 
-/// The rebind allow list matches with this, so a configured U+FFFD must not cover a raw 0xFF
-/// label that lossy text would show the same way.
 #[test]
 fn suffix_matching_compares_raw_label_octets() {
     let configured = Name::from_str("\u{fffd}").unwrap();
@@ -174,7 +158,6 @@ fn compression_pointer() {
 }
 
 #[test]
-/// Allowing it would let a loop spin forever.
 fn rejects_forward_pointer_loop() {
     let buf = [0xC0u8, 0x00];
     let mut r = Reader::new(&buf);
@@ -206,8 +189,6 @@ fn root_names_from_different_messages_share_no_storage() {
 }
 
 #[test]
-/// Storage holds one whole name; trailing bytes, a pointer, or a label or name over its limit
-/// would otherwise be read as some other name.
 fn an_uncompressed_wire_name_is_taken_whole_or_refused() {
     let wire_of = |lens: &[usize]| -> Vec<u8> {
         let labels = lens
@@ -317,7 +298,6 @@ fn backward_pointer_chain(count: usize) -> (Vec<u8>, usize) {
     (wire, last)
 }
 
-/// The longest name, with the root and every label behind its own pointer.
 fn pointer_per_label() -> (Vec<u8>, usize) {
     let mut wire = vec![0u8];
     let mut target = 0usize;
@@ -332,7 +312,6 @@ fn pointer_per_label() -> (Vec<u8>, usize) {
 }
 
 #[test]
-/// Without a cap, a short packet keeps the parser busy.
 fn wire_parse_bounds_pointer_jumps() {
     let (wire, start) = pointer_per_label();
     let mut reader = Reader::new(&wire);
@@ -431,13 +410,9 @@ fn to_ascii_lower_name_folds_case_and_shares_when_already_lower() {
         .collect();
     assert_eq!(folded.len(), 1, "소문자로 바꾼 뒤에는 키가 하나여야 합니다");
 
-    // Borrowed when already lowercase, so aggregation does not touch even the reference count
-    // per query.
     assert!(matches!(lower.to_ascii_lower_name(), Cow::Borrowed(_)));
     assert!(matches!(mixed.to_ascii_lower_name(), Cow::Owned(_)));
 
-    // A label length of 65 cannot be built to test that length octets never overlap uppercase,
-    // so check the maximum, 63.
     let long = Name::from_labels(vec![vec![b'A'; 63]]).unwrap();
     assert_eq!(long.to_ascii_lower_name().to_ascii_lower(), "a".repeat(63));
     assert_eq!(long.to_ascii_lower_name().num_labels(), 1);

@@ -155,7 +155,6 @@ fn dhcp_dns_forward_reverse_and_delegate() {
 }
 
 #[test]
-/// A lease answers to its name, forward and reverse, only when the name is one label.
 fn a_name_that_is_not_one_label_has_no_records() {
     let mut pool = pool();
     let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];

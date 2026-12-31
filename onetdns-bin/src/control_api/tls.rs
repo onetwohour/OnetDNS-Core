@@ -1,5 +1,3 @@
-//! Management API: TLS certificates.
-
 use super::*;
 use crate::tls_material::{
     acme_issue, inspect_served, inspect_tls_material, tls_configure, AcmeFiles, AcmeRequest,
@@ -23,8 +21,7 @@ impl ControlDeps {
         )
     }
 
-    /// Checks the certificate the encrypted listeners serve, else the configured files: that the
-    /// key matches it and that validity and the chain hold. Trust and names are not checked.
+    /// Does not check trust or names.
     pub(super) fn tls_validate(&self) -> Result<String, String> {
         let served = self
             .tls_slot_handle
@@ -105,8 +102,7 @@ impl ControlDeps {
         )
     }
 
-    /// Reads the live config: values captured at startup would keep issuing with the old
-    /// directory URL and domains after an ACME config change.
+    /// Reads the live config, as the ACME settings may have changed since startup.
     pub(super) fn acme_issue(&self, body: &str) -> Result<String, String> {
         let request = AcmeRequest::parse(body, &self.runtime_cfg.load())?;
         if !request.recorded_in(&self.runtime_cfg.load()) {

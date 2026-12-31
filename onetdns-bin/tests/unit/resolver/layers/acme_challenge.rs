@@ -22,7 +22,6 @@ fn a_pending_challenge_is_answered_with_authority() {
 }
 
 #[test]
-/// The CA may ask in any case.
 fn the_challenge_label_is_matched_in_any_case() {
     let name = "_acme-challenge.case-test.example";
     crate::tls_material::acme::set_dns01(name, "proof");

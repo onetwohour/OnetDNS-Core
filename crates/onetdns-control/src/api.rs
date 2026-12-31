@@ -1,7 +1,3 @@
-//! Control-plane REST API and dashboard server, a hand-written HTTP/1.1 server. Event loops carry
-//! its connections, and only complete requests reach a thread. Routes before authentication stay
-//! minimal, and state-changing requests are serialized.
-
 mod admission;
 mod audit;
 mod auth;
@@ -46,24 +42,19 @@ use onetdns_core::SnapshotCell;
 
 use crate::metrics::Stats;
 
-/// Status line, content type and body.
 pub type ApiResponse = (&'static str, &'static str, String);
 
 #[derive(Clone)]
-/// Everything the control server needs to handle requests.
 pub struct AppState {
     pub stats: Stats,
     pub auth: Arc<Auth>,
     pub audit: AuditLog,
     pub controls: Arc<Controls>,
 
-    /// Until set, the server reports not ready.
     pub readiness: Arc<std::sync::atomic::AtomicBool>,
 
-    /// Replaced whole on config reload.
     pub proxy: Arc<SnapshotCell<ProxyPolicy>>,
 
-    /// Pays for requests from the first byte read until they are answered, their bodies and the
-    /// JSON parsed from them included; `request_budget` in production.
+    /// Pays for each request from its first byte until it is answered.
     pub requests: Arc<Budget>,
 }

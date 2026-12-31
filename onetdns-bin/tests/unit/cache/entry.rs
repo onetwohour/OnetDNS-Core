@@ -6,7 +6,6 @@ use crate::cache::testing::rec;
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-/// A larger fixed cost means fewer entries fit in the same memory.
 fn cache_entry_fixed_overhead_stays_small() {
     use crate::cache::FlightKey;
 
@@ -30,7 +29,6 @@ fn cache_entry_fixed_overhead_stays_small() {
 #[test]
 #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
 fn bench_structured_entry_hit() {
-    /// Layout with spare `Vec` capacity, for comparison.
     struct LegacyStructuredEntry {
         answers: Vec<Record>,
         authorities: Box<[Record]>,

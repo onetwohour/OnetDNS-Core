@@ -1,8 +1,3 @@
-//! DNSCrypt upstream. The provider's certificate is fetched from the server itself, checked against
-//! the key in the stamp and kept per upstream until it is due for refresh. Queries go over UDP and
-//! are asked again over TCP when the answer comes back truncated. With a relay, every packet goes to
-//! it with the server's address in front, certificate lookups included.
-
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -20,18 +15,15 @@ use crate::deadline::deadline_after;
 use crate::udp::udp_roundtrip;
 use crate::{validate_response, ForwardError};
 
-/// The protocol draft suggests refreshing hourly; servers publish the next certificate well before
-/// the current one ends.
+/// The protocol draft suggests refreshing hourly.
 const CERT_REFRESH_SECS: u32 = 3_600;
 
-/// When to fetch again a certificate that ends at `ts_end`: in an hour, or halfway to its end if
-/// that is sooner. A failed refresh goes by the same rule, so retries come faster as the end nears.
+/// Halfway to its end if sooner, so retries come faster as the end nears.
 fn next_refresh(now: u32, ts_end: u32) -> u32 {
     now.saturating_add(CERT_REFRESH_SECS.min(ts_end.saturating_sub(now) / 2))
 }
 
-/// Where the UDP query size starts. The server's answer may be no larger than the query, so this
-/// leaves room for most answers; the draft allows starting here.
+/// The answer may be no larger than the query; the draft allows starting here.
 const UDP_QUERY_START: usize = 512;
 
 /// The largest multiple of the packet step that does not fragment.
@@ -40,7 +32,6 @@ const UDP_QUERY_MAX: usize =
 
 const UDP_QUERY_STEP: usize = 64;
 
-/// The server to ask and how to trust it, as a DNSCrypt stamp gives them.
 pub(crate) struct Server<'a> {
     pub(crate) addr: SocketAddr,
     pub(crate) provider_name: &'a str,
@@ -49,7 +40,6 @@ pub(crate) struct Server<'a> {
 }
 
 impl Server<'_> {
-    /// Where to send `packet` for the server, and what to send.
     fn route<'p>(&self, packet: &'p [u8]) -> (SocketAddr, Cow<'p, [u8]>) {
         match self.relay {
             Some(relay) => (relay, Cow::Owned(relay::wrap(self.addr, packet))),
@@ -64,8 +54,6 @@ struct Active {
     refresh_at: AtomicU32,
 }
 
-/// What a DNSCrypt upstream learns while it is asked: its certificate, and how large a UDP query
-/// lets its answers through. The upstream's clones share it; upstreams compare by configuration.
 #[derive(Clone, Default)]
 pub struct DnscryptState(Arc<State>);
 
@@ -85,11 +73,8 @@ impl std::fmt::Debug for DnscryptState {
 }
 
 struct State {
-    /// Every query reads it, so each thread loads it without taking a lock the others take.
     active: OnceLock<SnapshotCell<Active>>,
-    /// Set while one query refreshes a certificate the others keep using.
     refreshing: AtomicBool,
-    /// Queries that find no valid certificate wait for the one fetching it.
     fetches: FlightTable<(), Result<(), ForwardError>>,
     /// 0 until a truncated answer first grows it.
     udp_query_len: AtomicUsize,
@@ -111,8 +96,6 @@ fn unix_now() -> u32 {
 }
 
 impl State {
-    /// The session to seal with. A certificate due for refresh is fetched again by one query while
-    /// the others keep using it; a failed refresh keeps it until it expires.
     fn session(
         &self,
         server: &Server<'_>,
@@ -143,8 +126,6 @@ impl State {
             .filter(|active| now <= active.ts_end)
     }
 
-    /// With no valid certificate held, one query fetches it and the others wait for that until
-    /// their deadlines.
     fn first(
         &self,
         server: &Server<'_>,
@@ -168,7 +149,6 @@ impl State {
         fetched
     }
 
-    /// Fetches a certificate and keeps the session it makes.
     fn fetch(
         &self,
         server: &Server<'_>,
@@ -206,7 +186,6 @@ impl State {
             .max(UDP_QUERY_START)
     }
 
-    /// A larger query would have let the answer through over UDP.
     fn grow_udp_query(&self, sent: usize) {
         let grown = (sent + UDP_QUERY_STEP).min(UDP_QUERY_MAX);
         self.udp_query_len.fetch_max(grown, Ordering::Relaxed);
@@ -244,8 +223,7 @@ pub(crate) fn exchange(
         // The relay passes it on over UDP, where the answer may be no larger than the query.
         relay::MAX_PACKET
     } else {
-        // Random padding up to 256 bytes hides the query length on TCP, where the answer size
-        // does not depend on it.
+        // Hides the query's length on TCP, where the answer's size does not depend on it.
         let extra = usize::from(onetdns_core::ephemeral_random_array::<1>()[0] % 4) * 64;
         QUERY_OVERHEAD + wire.len() + 1 + extra
     };
@@ -259,9 +237,7 @@ pub(crate) fn exchange(
         .ok_or(ForwardError::BadResponse)
 }
 
-/// TXT records of the provider name, each holding one certificate. UDP waits as long as a path with
-/// no measured round trip is given, so TCP, which the spec falls back to on any UDP failure, keeps
-/// the rest of the budget.
+/// The spec falls back to TCP on any UDP failure, so UDP gets only part of the time.
 fn fetch_certificate(server: &Server<'_>, deadline: Instant) -> Result<Certificate, ForwardError> {
     let name = Name::from_str(server.provider_name).map_err(|_| ForwardError::BadResponse)?;
     let id = crate::next_id();
@@ -322,7 +298,7 @@ fn fetch_certificate(server: &Server<'_>, deadline: Instant) -> Result<Certifica
     })
 }
 
-/// One transaction per connection, as DNSCrypt servers close after answering.
+/// DNSCrypt servers close after answering.
 fn tcp_roundtrip(
     dest: SocketAddr,
     packet: &[u8],

@@ -8,7 +8,6 @@ impl DoqClient {
 }
 
 #[test]
-/// Answers come back in any order, each to its own query, and the transaction ID goes out as 0.
 fn queries_on_one_connection_each_get_their_own_answer() {
     let (client, mut server) = established_doq_pair();
     let mut client = DoqClient::new(client);
@@ -39,7 +38,6 @@ fn queries_on_one_connection_each_get_their_own_answer() {
 }
 
 #[test]
-/// A reset is the server's answer to that query alone.
 fn a_reset_stream_ends_only_its_query() {
     let (client, mut server) = established_doq_pair();
     let mut client = DoqClient::new(client);
@@ -66,7 +64,6 @@ fn a_reset_stream_ends_only_its_query() {
 }
 
 #[test]
-/// The server learns it need not answer, and an answer already on its way is not reported.
 fn a_cancelled_query_asks_the_server_to_stop_and_gives_no_result() {
     let (client, mut server) = established_doq_pair();
     let mut client = DoqClient::new(client);
@@ -90,7 +87,6 @@ fn a_cancelled_query_asks_the_server_to_stop_and_gives_no_result() {
 }
 
 #[test]
-/// A query cancelled before it went out never reaches the server; its stream is reset instead.
 fn a_query_cancelled_before_it_is_sent_never_reaches_the_server() {
     let (client, mut server) = established_doq_pair();
     let mut client = DoqClient::new(client);

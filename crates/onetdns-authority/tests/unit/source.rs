@@ -2,7 +2,6 @@ use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use std::io::Write;
 
-/// Minimal zone with SOA, NS, and glue.
 fn write_zone(dir: &Path, name: &str, origin: &str) -> PathBuf {
     let p = dir.join(format!("{name}.zone"));
     let text = format!(
@@ -14,7 +13,6 @@ fn write_zone(dir: &Path, name: &str, origin: &str) -> PathBuf {
 }
 
 #[test]
-/// The digest is what the file is compared with before this server writes it again.
 fn a_signed_mark_holds_only_for_the_text_it_was_made_for() {
     let marked = |text: &str| {
         let (digest, marked) = SourceDigest::of_marked(text);
@@ -75,7 +73,6 @@ fn dir_source_loads_all_zones() {
 }
 
 #[test]
-/// An editor or a restore can keep the length and the modification time of the file it writes.
 fn a_directory_gives_its_zones_again_only_when_a_file_changed() {
     let dir = ScratchDir::new();
     write_zone(&dir, "a", "alpha.test");

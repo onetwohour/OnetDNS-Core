@@ -2,7 +2,6 @@ use super::*;
 use crate::querylog::testing::batch;
 use std::sync::atomic::Ordering;
 
-/// A budget no hold in these tests fills.
 fn room() -> Arc<Budget> {
     Arc::new(Budget::new(usize::MAX))
 }
@@ -20,7 +19,6 @@ fn ids(log: &RecentLog) -> Vec<u64> {
 fn trimming_cuts_inside_and_across_chunks() {
     let mut log = RecentLog::default();
     log.push(1, &batch(1, 4), 4);
-    // Not contiguous, so a second chunk.
     log.push(10, &batch(10, 3), 3);
     assert_eq!(ids(&log), [1, 2, 3, 4, 10, 11, 12]);
     log.trim(5, 0);
@@ -76,7 +74,6 @@ fn appending_keeps_only_what_the_other_log_kept() {
     ours.push(1, &batch(1, 4), 4);
     ours.trim(2, 0);
     ours.shift_ids(3);
-    // Shifting renumbers; the records keep their old times.
     assert_eq!(ours.iter().map(|(id, _)| id).collect::<Vec<_>>(), [6, 7]);
     theirs.append(ours);
     assert_eq!(theirs.len(), 5);
@@ -100,8 +97,6 @@ fn appending_keeps_only_what_the_other_log_kept() {
 }
 
 #[test]
-/// A reader has missed records only when they were trimmed, or dropped after it subscribed; not
-/// when IDs were skipped.
 fn evictions_tell_readers_what_they_missed() {
     let mut log = RecentLog::default();
     log.push(1, &batch(1, 4), 4);
@@ -172,7 +167,6 @@ fn a_hold_keeps_for_the_store_what_trimming_drops() {
     let mut log = RecentLog::default();
     log.push(1, &batch(1, 2), 2);
     log.hold_from(2, &metrics, &room());
-    // Gaps start new chunks, so the trim takes part of one, a whole one and a single record.
     log.push(5, &batch(5, 2), 2);
     log.push(9, &batch(9, 2), 2);
     log.trim(1, 0);
@@ -194,7 +188,6 @@ fn a_hold_keeps_for_the_store_what_trimming_drops() {
 }
 
 #[test]
-/// A successor's log is renumbered behind its predecessor's; the store still gets IDs in order.
 fn a_hold_keeps_its_order_behind_older_records() {
     let metrics = Arc::new(Metrics::default());
     let mut ours = RecentLog::default();
@@ -214,8 +207,6 @@ fn a_hold_keeps_its_order_behind_older_records() {
 }
 
 #[test]
-/// The hold lets its oldest go only as far as the share needs, so it keeps all of the share but
-/// a chunk.
 fn a_hold_drops_its_oldest_past_its_share() {
     let metrics = Arc::new(Metrics::default());
     let dropped = || metrics.dropped_store_events.load(Ordering::Relaxed);

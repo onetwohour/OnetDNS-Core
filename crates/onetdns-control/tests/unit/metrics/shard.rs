@@ -17,8 +17,6 @@ impl Shard {
 }
 
 #[test]
-/// A graph bin's hit rate comes from the growth between two reads, which must not pass 100%
-/// however the reads fall between the counts.
 fn hits_never_grow_more_than_lookups_between_reads() {
     const HITS: usize = 200_000;
     let shards = Shards::default();
@@ -75,7 +73,6 @@ fn shards_stay_small_and_apart() {
 }
 
 #[test]
-/// A record the share cannot make room for is dropped; the totals still count it.
 fn a_record_the_share_cannot_pay_for_is_dropped_but_counted() {
     let record = vec![0u8; 1000];
     let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);

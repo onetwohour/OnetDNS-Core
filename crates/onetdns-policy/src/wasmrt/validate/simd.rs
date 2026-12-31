@@ -1,5 +1,3 @@
-//! The vector instructions (prefix 0xFD).
-
 use super::Compiler;
 use crate::wasmrt::op::{ConstValue, Op};
 use crate::wasmrt::types::ValType;
@@ -123,7 +121,6 @@ impl Compiler<'_, '_, '_> {
     }
 }
 
-/// Operand and result types of the SIMD instructions without immediates, by opcode.
 fn simd_sig(op: u16) -> Option<(&'static [ValType], ValType)> {
     const V: &[ValType] = &[V128];
     const VV: &[ValType] = &[V128, V128];

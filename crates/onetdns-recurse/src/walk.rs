@@ -1,5 +1,3 @@
-//! The walk down the delegations from the closest known zone cut to the answer.
-
 use std::net::SocketAddr;
 
 use onetdns_proto::{DnsClass, Message, Name, Record, RecordType, ResponseCode};
@@ -18,37 +16,25 @@ pub(crate) struct Walk {
     pub(crate) qname: Name,
     pub(crate) qtype: RecordType,
 
-    /// Labels settled so far: how far minimization has got.
     depth: usize,
 
-    /// Turned off, falling back to the full name, when a server rejects minimization.
     minimize: bool,
 
-    /// Steps from the root, the material for the DNSSEC chain. The last is the zone asked now, so
-    /// there is always one.
     pub(crate) chain: Vec<ZoneStep>,
 
-    /// How many of that zone's servers failed before more were found.
     failed: usize,
 
-    /// For the current zone's name servers without a known address. Only made once every server
-    /// known fails to answer.
     pub(crate) lookups: NsLookups,
 
-    /// Collect each delegation's DS evidence. Off without validation, which spares the copies, and
-    /// from the first delegation without a supported DS down, as the chain of trust ends there.
     collect_ds: bool,
 
-    /// Steps of the chain already looked at for keys to fetch.
     pub(crate) keys_seen: usize,
 }
 
 pub(crate) struct NextQuery {
     pub(crate) target: usize,
     pub(crate) is_final: bool,
-    /// Only a suffix while minimizing.
     pub(crate) mname: Name,
-    /// NS while minimizing.
     pub(crate) mtype: RecordType,
 }
 
@@ -69,13 +55,9 @@ pub(crate) struct PendingReferral {
     ns_names: Vec<Name>,
 
     pub(crate) addrs: Vec<SocketAddr>,
-    /// For caching.
     pub(crate) address_ttl: Option<u32>,
-    /// DS and its denial proof fetched from the parent, only for cuts revealed in an answer
-    /// section. A referral carries DS evidence in its authority section, an authoritative answer
-    /// does not; without it a signed zone would drop to Insecure unproven.
+    /// An answer carries no DS as a referral does, and without it a signed zone is Insecure.
     pub(crate) ds_evidence: Option<Vec<Record>>,
-    /// For the zone's name servers without glue.
     pub(crate) lookups: NsLookups,
 }
 
@@ -84,16 +66,13 @@ pub(crate) enum StepOutcome {
 
     Continue,
 
-    /// No name server came with an address; look them up, then `finish_referral`.
     NeedAddress(Box<PendingReferral>),
 
-    /// A cut revealed in an answer section; ask the current zone for the DS, then `descend`.
     NeedDs(Box<PendingReferral>),
 
     Failed(RecurseError),
 }
 
-/// Where a walk begins. Below the root, `trust` holds the keys the chain is validated from.
 pub(crate) struct WalkStart {
     pub(crate) zone: Name,
     pub(crate) servers: Vec<SocketAddr>,
@@ -109,7 +88,6 @@ impl WalkStart {
         }
     }
 
-    /// To ask the zone of `step` for what it holds itself.
     pub(crate) fn at(step: &ZoneStep) -> Self {
         Self {
             zone: step.zone.clone(),
@@ -120,7 +98,6 @@ impl WalkStart {
 }
 
 impl Walk {
-    /// `validate` collects what the chain is validated with.
     pub(crate) fn start(qname: Name, qtype: RecordType, start: WalkStart, validate: bool) -> Self {
         let WalkStart {
             zone,
@@ -162,12 +139,10 @@ impl Walk {
         &self.step().zone
     }
 
-    /// The zone's servers not known to fail.
     pub(crate) fn servers(&self) -> &[SocketAddr] {
         &self.step().servers[self.failed..]
     }
 
-    /// Goes on with servers `found` for the zone once those known had failed.
     pub(crate) fn add_servers(&mut self, found: &[SocketAddr]) {
         if let Some(step) = self.chain.last_mut() {
             self.failed = step.servers.len();
@@ -175,8 +150,7 @@ impl Walk {
         }
     }
 
-    /// While minimizing, asks NS with one more label each time; sending the full name at once would
-    /// tell every server on the path what the client is after.
+    /// One more label each time, or every server on the path would learn the full name.
     pub(crate) fn next_query(&self) -> NextQuery {
         let total = self.qname.num_labels();
         let target = if self.minimize {
@@ -194,7 +168,6 @@ impl Walk {
     }
 }
 
-/// One step of the chain: a zone and its delegation evidence.
 pub(crate) struct ZoneStep {
     pub(crate) zone: Name,
     pub(crate) servers: Vec<SocketAddr>,
@@ -202,30 +175,21 @@ pub(crate) struct ZoneStep {
     pub(crate) ns_names: Vec<Name>,
     pub(crate) ds_records: Vec<Record>,
     pub(crate) ds_rrsigs: Vec<onetdns_dnssec::Rrsig>,
-    /// DS absence proven with NSEC.
     pub(crate) ds_nsec_records: Vec<Record>,
-    /// DS absence proven with NSEC3.
     pub(crate) ds_nsec3_records: Vec<Record>,
     pub(crate) ds_denial_rrsigs: Vec<Record>,
-    /// Parsed DS, the trust basis for the next step.
     pub(crate) ds: Vec<onetdns_dnssec::Ds>,
-    /// Only on the first step of a walk that started below the root: the zone's keys as validated
-    /// earlier, which the chain is validated from.
     pub(crate) start_trust: Option<ValidatedKeyEntry>,
 }
 
 impl ZoneStep {
-    /// Whether the delegation has a DS to validate the zone's keys with. Past the first one without
-    /// it the chain of trust is Insecure.
     pub(crate) fn has_supported_ds(&self) -> bool {
         !self.ds_records.is_empty() && self.ds.iter().any(onetdns_dnssec::ds_is_supported)
     }
 }
 
 impl Recursor {
-    /// The deepest cached delegation for `qname`, with the keys a chain starting there is validated
-    /// from. When validating, a zone whose keys are not established cannot be a start: the chain
-    /// above it would go unchecked.
+    /// A zone whose keys are not established cannot be a start: nothing above it is checked.
     pub(crate) fn cached_walk_start(
         &self,
         qname: &Name,
@@ -249,13 +213,7 @@ impl Recursor {
         })
     }
 
-    /// The order makes this safe. At the final step the answer must be for the question sent, and
-    /// an NXDOMAIN must come from a server authoritative for the name. A referral is followed only
-    /// when it is closer than the current zone and contains the query name: the bailiwick check,
-    /// without which any server could lead this one into another zone. An NXDOMAIN during
-    /// minimization is retried with the full name, as some servers answer empty non-terminals that
-    /// way. An empty authoritative answer without a delegation means the name is inside the current
-    /// zone, as for an empty non-terminal; referral hardening stops only when the path is suspect.
+    /// Bailiwick: a referral must lead closer to the name, or any server could lead elsewhere.
     #[expect(clippy::too_many_lines)]
     pub(crate) fn advance(
         &self,
@@ -279,8 +237,7 @@ impl Recursor {
         if plan.is_final {
             strip_out_of_bailiwick_dnames(&mut resp, walk.zone());
             let positive = is_relevant_positive(&resp, &walk.qname, walk.qtype);
-            // An unvalidated positive answer is complete as it is; anything else needs the zone it
-            // came from as the chain's last step.
+            // An unvalidated positive answer is complete as it is.
             if walk.collect_ds || !positive {
                 if let Some(apex) = hidden_zone_cut(&resp, &walk.qname, walk.zone()) {
                     rtrace!(
@@ -410,7 +367,6 @@ impl Recursor {
         }
     }
 
-    /// Follows a cut revealed in an answer section, which carries no DS.
     fn follow_cut(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
         if walk.collect_ds {
             StepOutcome::NeedDs(Box::new(pending))
@@ -419,8 +375,7 @@ impl Recursor {
         }
     }
 
-    /// Descends as soon as the parent gave one address. Resolving the names without glue first
-    /// would turn each into a resolution from the root and exhaust the budget.
+    /// At the first address: resolving every name first would exhaust the budget.
     pub(crate) fn descend(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
         rtrace!(
             "Following a delegation: have_address={}, need_address={}",
@@ -494,8 +449,6 @@ impl Recursor {
     }
 }
 
-/// Becomes the delegation cache lifetime. In the authority section for a referral, in the answer
-/// section for a cut revealed by an authoritative answer.
 fn min_ns_ttl(resp: &Message, zone: &Name) -> Option<u32> {
     resp.authorities
         .iter()

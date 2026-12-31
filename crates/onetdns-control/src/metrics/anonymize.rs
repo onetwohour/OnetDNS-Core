@@ -1,11 +1,8 @@
-//! Masking client addresses to their leading bits, and the setting readers load in one step.
-
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use onetdns_core::ipnet::IpNet;
 
-/// Leading bits kept of each client address when anonymizing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonymizePrefixes {
     pub v4: u8,
@@ -17,7 +14,6 @@ impl AnonymizePrefixes {
         self.network(ip).network()
     }
 
-    /// What anonymizing leaves of `ip`.
     pub(super) fn network(self, ip: IpAddr) -> IpNet {
         let ip = ip.to_canonical();
         let prefix = if ip.is_ipv4() { self.v4 } else { self.v6 };
@@ -37,7 +33,6 @@ impl AnonymizeState {
         Self::decode(self.0.load(Ordering::Acquire))
     }
 
-    /// Returns the previous setting.
     pub(super) fn swap(&self, prefixes: Option<AnonymizePrefixes>) -> Option<AnonymizePrefixes> {
         Self::decode(self.0.swap(Self::encode(prefixes), Ordering::AcqRel))
     }

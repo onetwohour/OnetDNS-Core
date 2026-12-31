@@ -1,5 +1,3 @@
-//! The map as bytes: writing it, and reading it back with the whole structure checked.
-
 use super::layout::{Block, HEADER_COUNT_MASK, HEADER_TERMINAL};
 use super::prefilter::Prefilter;
 use super::source::{decode_source_table, source_wire_len, SOURCE_EMPTY};
@@ -19,9 +17,7 @@ impl CompactDomainMap {
         Ok(())
     }
 
-    /// Validates the whole structure after reading: block bounds, edge targets, cycles,
-    /// reachability, and partial ranks. Using it with any of these wrong would send the verdict
-    /// path into an infinite loop or a wrong read.
+    /// A wrong edge would send a lookup into a loop or out of bounds, so every one is checked.
     pub(crate) fn decode_from(input: &mut impl DecodeInput) -> Result<Self, &'static str> {
         let states_len = read_u32(input)? as usize;
         let entries_len = read_u32(input)? as usize;
@@ -61,7 +57,6 @@ impl CompactDomainMap {
             prefilter: Prefilter::default(),
             sources,
         };
-        // Validation visits every name anyway, so the prefilter is filled on the way.
         let mut prefilter = Prefilter::for_names(map.len());
         map.validate_decoded(|name| {
             if let Some(prefilter) = prefilter.as_mut() {
@@ -74,8 +69,7 @@ impl CompactDomainMap {
 
     #[expect(clippy::too_many_lines)]
     fn validate_decoded(&self, mut each_name: impl FnMut(&str)) -> Result<(), &'static str> {
-        // The blocks must parse one after another up to the end, and an edge may point only where
-        // one starts; any other position would read labels out of record bytes.
+        // An edge into the middle of a block would read labels out of record bytes.
         let len = self.states.len();
         let mut starts = filled_vec(
             len.div_ceil(64),
@@ -124,7 +118,7 @@ impl CompactDomainMap {
                 if index_of(target).is_none() {
                     return Err("Invalid compact filter edge target");
                 }
-                // Position 0 is the none marker and must not be read as bytes.
+                // Position 0 is the none marker.
                 if tail != 0 {
                     let tail = tail as usize;
                     let Some(length) = self.tail_bytes.get(tail).map(|value| *value as usize)
@@ -232,12 +226,9 @@ impl CompactDomainMap {
     }
 }
 
-/// What the cache decoders read from: bytes in memory, or a cache file read as it goes.
 pub(crate) trait DecodeInput {
-    /// The next `len` bytes, valid until the next read.
     fn take(&mut self, len: usize) -> Result<&[u8], &'static str>;
 
-    /// The next `len` bytes in a buffer of their own; a file reads them straight into it.
     fn take_vec(&mut self, len: usize, error: &'static str) -> Result<Vec<u8>, &'static str>;
 
     fn remaining(&self) -> usize;
@@ -274,7 +265,6 @@ fn read_u8(input: &mut impl DecodeInput) -> Result<u8, &'static str> {
     Ok(input.take(1)?[0])
 }
 
-/// Fails past the limit.
 pub(super) fn reserved_vec<T>(len: usize, error: &'static str) -> Result<Vec<T>, &'static str> {
     let mut values = Vec::new();
     values.try_reserve_exact(len).map_err(|_| error)?;

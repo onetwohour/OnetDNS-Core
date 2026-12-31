@@ -4,7 +4,6 @@ use super::*;
 use crate::zones::secondary::testing::{answer_soa, soa_query, soa_test_server, zone_entry};
 
 impl SecondarySoaProber {
-    /// Queries out and zones waiting their turn.
     pub(crate) fn len(&self) -> usize {
         let waiting: usize = self
             .queries
@@ -15,7 +14,6 @@ impl SecondarySoaProber {
         self.queries.pending.len() + waiting
     }
 
-    /// Queries out to `primary`, without the zones waiting their turn.
     pub(crate) fn in_flight(&self, primary: SocketAddr) -> usize {
         self.queries
             .pending
@@ -25,7 +23,6 @@ impl SecondarySoaProber {
     }
 }
 
-/// Uses the real serial prober.
 fn probe_soa_serial(
     address: std::net::SocketAddr,
     origin: &str,
@@ -42,7 +39,6 @@ fn probe_soa_serial(
     next_result(&mut prober, &keys, 1).result
 }
 
-/// The prober's next finished query.
 fn next_result(
     prober: &mut SecondarySoaProber,
     keys: &crate::zones::tsig::TsigKeys,
@@ -63,7 +59,6 @@ fn next_result(
     }
 }
 
-/// The zone a query that reached `primary` asks about.
 fn asked(primary: &std::net::UdpSocket) -> String {
     soa_query(primary).0.questions[0].name.to_ascii_lower()
 }
@@ -123,7 +118,6 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
     );
 }
 
-/// Polls `prober` when it next has work no answer brings, or at `until` if that comes first.
 fn poll_when_due(prober: &mut SecondarySoaProber, until: Instant) -> Vec<SecondarySoaProbeResult> {
     let due = prober
         .wake_at()
@@ -133,9 +127,6 @@ fn poll_when_due(prober: &mut SecondarySoaProber, until: Instant) -> Vec<Seconda
     prober.poll(&Default::default(), |_| 2)
 }
 
-/// A query unanswered within its primary's timeout goes out again as it was, and gives its place to
-/// the next zone. The answer to a resent query ends its check but, since it could be to either copy,
-/// does not time the round trip (Karn's rule); the answer to one sent once does.
 #[test]
 fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -219,7 +210,6 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
     );
 }
 
-/// A query whose deadline comes before its first resend was lost all the same.
 #[test]
 fn a_query_failing_before_its_first_resend_still_shrinks_the_window() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -240,9 +230,7 @@ fn a_query_failing_before_its_first_resend_still_shrinks_the_window() {
     );
 }
 
-/// An unanswered query goes out again each time its timeout passes, the timeout doubling each
-/// time, until its check fails at its deadline: from the 1s initial timeout, at 0, 1 and 3s within
-/// a 4s deadline.
+/// At 0, 1 and 3 s within a 4 s deadline.
 #[test]
 fn an_unanswered_query_is_resent_on_a_doubling_timeout_until_its_deadline() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -513,7 +501,6 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
 }
 
 #[test]
-/// A serial that did not fit is left to the transfer, which asks over TCP.
 fn a_truncated_answer_gives_no_serial() {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
@@ -532,7 +519,6 @@ fn a_truncated_answer_gives_no_serial() {
     server.join().unwrap();
 }
 
-/// One probe against a primary that answers the query wire with whatever `respond` makes of it.
 fn probe_signed(
     key: onetdns_dnssec::tsig::TsigKey,
     respond: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static,
@@ -549,7 +535,6 @@ fn probe_signed(
     result
 }
 
-/// The query with its TSIG removed, turned into a response.
 fn reply_to(wire: &[u8]) -> onetdns_proto::Message {
     let mut response = onetdns_proto::Message::parse(wire).unwrap();
     response.additionals.clear();
@@ -557,7 +542,6 @@ fn reply_to(wire: &[u8]) -> onetdns_proto::Message {
     response
 }
 
-/// Otherwise the probe waits out its timeout and the log says only that.
 #[test]
 fn a_primary_with_a_skewed_clock_fails_the_probe_with_its_time() {
     use onetdns_dnssec::tsig::{self, TsigKey, WireVerification};
@@ -567,7 +551,6 @@ fn a_primary_with_a_skewed_clock_fails_the_probe_with_its_time() {
         vec![9; 32],
     )
     .unwrap();
-    // The primary takes the query but signs its answer 400 seconds ahead of us.
     let primary_key = key.clone();
     let ahead = probe_signed(key.clone(), move |wire| {
         let WireVerification::Valid { tsig, .. } =
@@ -580,7 +563,6 @@ fn a_primary_with_a_skewed_clock_fails_the_probe_with_its_time() {
         tsig::sign_response_message(&mut response, &primary_key, unix_now() + 400, &tsig).unwrap();
         response.try_encode().unwrap()
     });
-    // The primary runs 400 seconds behind, so it refuses the query and sends its time.
     let primary_key = key.clone();
     let behind = probe_signed(key, move |wire| {
         let primary_now = unix_now() - 400;
@@ -605,7 +587,6 @@ fn a_primary_with_a_skewed_clock_fails_the_probe_with_its_time() {
 }
 
 #[test]
-/// Otherwise a serial injected by someone else would be trusted.
 fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
     use onetdns_proto::{DnsClass, Message, RData, Record, RecordType, Soa};
 

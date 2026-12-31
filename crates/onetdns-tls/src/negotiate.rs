@@ -1,6 +1,3 @@
-//! What the handshake settles: suites, groups, signature schemes, key shares, and resumption, and
-//! the TLS 1.3 server hellos that carry them.
-
 use zeroize::Zeroizing;
 
 use crate::aead;
@@ -13,15 +10,14 @@ use crate::session::TlsSession;
 use crate::sys::{fill_random, random_32};
 use crate::TlsError;
 
-/// TLS 1.3 suites, over TCP and QUIC alike, in preference order for a CPU with AES instructions.
+/// In preference order for a CPU with AES instructions.
 pub const TLS13_SUITES: [u16; 3] = [
     TLS_AES_128_GCM_SHA256,
     TLS_CHACHA20_POLY1305_SHA256,
     TLS_AES_256_GCM_SHA384,
 ];
 
-/// TLS 1.3 groups in preference order, post-quantum hybrids first. RFC 8446 makes secp256r1
-/// mandatory.
+/// RFC 8446 makes secp256r1 mandatory.
 pub const TLS13_GROUPS: [u16; 5] = [
     X25519MLKEM768,
     SECP256R1MLKEM768,
@@ -29,22 +25,18 @@ pub const TLS13_GROUPS: [u16; 5] = [
     X25519,
     SECP256R1,
 ];
-/// The hybrids that lead `TLS13_GROUPS`.
+/// Those that lead `TLS13_GROUPS`.
 const HYBRID_GROUPS: usize = 3;
 
-/// Which key exchanges a handshake may settle on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum KeyExchangePolicy {
-    /// A hybrid group first, then a classical one or, over TCP, TLS 1.2.
     #[default]
     PreferHybrid,
-    /// A hybrid group over TLS 1.3 or no handshake. Early data is refused too: it is keyed by an
-    /// earlier handshake, which may have been classical.
+    /// Early data is refused too: an earlier handshake, maybe classical, keys it.
     RequireHybrid,
 }
 
 impl KeyExchangePolicy {
-    /// The groups a handshake may agree on, in preference order.
     pub fn groups(self) -> &'static [u16] {
         match self {
             Self::PreferHybrid => &TLS13_GROUPS,
@@ -57,8 +49,7 @@ impl KeyExchangePolicy {
     }
 }
 
-/// Signature schemes a client accepts from servers. RSA PKCS#1 is listed for certificate
-/// signatures only: RFC 8446 forbids it in CertificateVerify.
+/// RFC 8446 allows RSA PKCS#1 for certificate signatures only.
 pub const CLIENT_SIGNATURE_SCHEMES: [u16; 9] = [
     ED25519,
     ECDSA_SECP256R1_SHA256,
@@ -82,17 +73,12 @@ pub(crate) fn new_key_exchange(group: u16) -> Result<KeyExchange, TlsError> {
     KeyExchange::from_seed(group, &*seed).ok_or(TlsError::Internal)
 }
 
-/// This side's share answering `peer`, the peer's in `group`, and the secret agreed.
-/// `IllegalParameter` when `peer` is malformed.
 pub(crate) fn respond(group: u16, peer: &[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), TlsError> {
     let mut seed = Zeroizing::new([0u8; crate::kx::SEED_LEN]);
     fill_random(&mut *seed);
     KeyExchange::respond(group, peer, &*seed).ok_or(TlsError::IllegalParameter)
 }
 
-/// The ServerHello answering `hello` with `suite` and a key share agreed with `client_share`, the
-/// client's share in `group`, and the shared secret. With `resumed` it accepts the client's first
-/// PSK. `IllegalParameter` for a malformed client share.
 pub(crate) fn server_hello(
     hello: &ClientHello,
     suite: u16,
@@ -118,7 +104,6 @@ pub(crate) fn server_hello(
     Ok((reply.to_handshake(), secret))
 }
 
-/// Asks the client that sent `hello` for a key share in `group`.
 pub(crate) fn hello_retry_request(hello: &ClientHello, suite: u16, group: u16) -> HandshakeMsg {
     let request = ServerHello {
         legacy_version: TLS12,
@@ -133,8 +118,6 @@ pub(crate) fn hello_retry_request(hello: &ClientHello, suite: u16, group: u16) -
     request.to_handshake()
 }
 
-/// The key shares a client's first hello carries: X25519MLKEM768, and X25519 for servers without
-/// it when `policy` allows one.
 pub(crate) fn client_key_shares(
     send: bool,
     policy: KeyExchangePolicy,
@@ -166,8 +149,6 @@ pub(crate) fn client_shared_secret(
         .ok_or(TlsError::IllegalParameter)
 }
 
-/// Whether the ServerHello resumes `offered`, the session the client offered; `hash` is that of the
-/// suite the server chose.
 pub(crate) fn server_resumes(
     sh: &ServerHello,
     offered: Option<&TlsSession>,
@@ -192,8 +173,6 @@ pub(crate) enum ServerKeyShare {
     Retry(u16),
 }
 
-/// Picks the client's key share in the order of `groups`, else asks for a retry with one of them
-/// the client lists. `HandshakeFailure` when there is no common group.
 pub(crate) fn choose_server_key_share(
     ch: &ClientHello,
     groups: &[u16],
@@ -221,8 +200,7 @@ pub(crate) fn choose_server_key_share(
         .ok_or(TlsError::HandshakeFailure)
 }
 
-/// RFC 8446 requires the retried hello to carry exactly one share, for the requested group;
-/// otherwise `IllegalParameter`. The public value is checked during key agreement.
+/// RFC 8446: exactly one share, for the requested group.
 pub(crate) fn retry_key_share(ch: &ClientHello, group: u16) -> Result<Vec<u8>, TlsError> {
     let shares = ch
         .ext(EXT_KEY_SHARE)

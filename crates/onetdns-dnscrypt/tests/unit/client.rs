@@ -46,7 +46,6 @@ fn a_certificate_verifies_only_under_its_provider_key_and_window() {
     );
 }
 
-/// A certificate from `provider` with the given serial and window.
 fn signed(provider: &Provider, serial: u32, ts_start: u32, ts_end: u32) -> Vec<u8> {
     use ed25519_dalek::Signer;
     let mut signed = provider.resolver_pk.to_vec();
@@ -98,8 +97,6 @@ fn the_highest_valid_serial_wins_and_invalid_ones_are_skipped() {
 }
 
 #[test]
-/// The server side of this crate opens what the client seals and the client opens the answer;
-/// a response to another nonce is refused.
 fn a_sealed_query_round_trips_through_the_server_path() {
     let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
     let cert = Certificate::verify(

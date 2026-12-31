@@ -60,8 +60,7 @@ fn duplicate_critical_uni_stream_is_rejected() {
 
 #[test]
 fn a_stream_type_is_read_once_however_it_is_cut() {
-    // Each value is written in eight bytes, and a type the data repeats would be read as a second
-    // stream of its kind.
+    // In eight bytes, as a repeated type would be read as a second stream of its kind.
     let long = |stype: u64| (stype | 0xc0 << 56).to_be_bytes();
     for (stype, known) in [
         (UNI_CONTROL, true),
@@ -99,8 +98,6 @@ fn data_of_an_unknown_stream_is_not_read_as_another_type() {
 
 const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 
-/// A SETTINGS payload with a known setting and an unknown one, each of two varints of more than a
-/// byte.
 fn settings() -> Vec<u8> {
     let mut payload = Vec::new();
     for value in [MAX_FIELD_SECTION_SIZE, 16_384, 0x1f * 7 + 0x21, 1 << 40] {
@@ -211,8 +208,6 @@ fn settings_reject_repeated_known_ids_and_truncated_values() {
 }
 
 #[test]
-/// This side never allows server push, so every CANCEL_PUSH is H3_ID_ERROR; only a client may
-/// send MAX_PUSH_ID.
 fn control_stream_rejects_frames_that_belong_elsewhere() {
     let cases: [(u64, Role, Result<(), H3Error>); 14] = [
         (FRAME_DATA, Role::Server, Err(H3Error::FrameUnexpected)),
@@ -251,8 +246,6 @@ fn control_stream_rejects_frames_that_belong_elsewhere() {
 }
 
 #[test]
-/// A server's GOAWAY carries only client-initiated bidirectional stream IDs. Neither frame may
-/// go back on an earlier ID, and content longer or shorter than one value is a frame error.
 fn control_frame_identifiers_follow_rfc_9114() {
     let id = |value: u64| {
         let mut out = Vec::new();
@@ -355,8 +348,6 @@ fn control_frame_identifiers_follow_rfc_9114() {
 }
 
 #[test]
-/// A push stream cannot be opened toward a server, and for a client that allows no push its
-/// push ID cannot exist.
 fn uni_stream_errors_carry_their_rfc_codes() {
     let mut push = Vec::new();
     varint::write(&mut push, UNI_PUSH);
@@ -389,7 +380,6 @@ fn uni_stream_errors_carry_their_rfc_codes() {
 }
 
 #[test]
-/// A zero table capacity and Stream Cancellation are all a peer may send on its QPACK streams.
 fn qpack_streams_take_what_a_peer_without_a_table_sends() {
     let mut control = Control::new(Role::Server);
     let mut encoder = Vec::new();
@@ -428,8 +418,6 @@ fn what_a_peer_sends_on_its_streams_is_not_held() {
 }
 
 #[test]
-/// What the peer's open unidirectional streams hold is no more than counted, the table they wait in
-/// included.
 fn open_uni_streams_hold_no_more_than_counted() {
     let mut control = Control::new(Role::Server);
     let before = control.retained_payload_bytes();

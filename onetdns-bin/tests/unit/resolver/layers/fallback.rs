@@ -208,7 +208,6 @@ fn no_fallback_on_proven_nodata() {
     assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
 }
 
-/// Hands up its answer with the rule of a name server it met.
 struct RuledMock;
 
 impl Resolver for RuledMock {

@@ -289,7 +289,6 @@ fn servers_to_upstreams_ip_and_tls() {
 }
 
 #[test]
-/// A stamp carries its own address, so it needs no bootstrap servers.
 fn a_dnscrypt_stamp_is_an_upstream_without_bootstrap() {
     let stamp = "sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFsigxDIuUso_OQhzIjIuZG5zY3J5cHQuZGVmYXVsdC5uczEuYWRndWFyZC5jb20";
     assert!(!url_uses_hostname(stamp));
@@ -374,7 +373,6 @@ fn malformed_authority_is_rejected() {
 }
 
 #[test]
-/// The proxy gets the host as written: nothing is looked up here, even with bootstrap set.
 fn proxy_route_passes_host_names_to_the_proxy() {
     let cfg = Config {
         bootstrap: vec!["192.0.2.53".parse().unwrap()],
@@ -458,8 +456,6 @@ fn a_client_route_finds_its_device_by_the_mac_it_names() {
 }
 
 #[test]
-/// A profile without upstreams still takes the clients it matches first, or a later profile's
-/// upstreams would serve a client its policy did not come from.
 fn a_client_takes_its_upstreams_from_its_first_profile() {
     use onetdns_core::{ClientInfo, Transport};
 

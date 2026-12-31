@@ -1,5 +1,3 @@
-//! Peers, tickets, and flight edits the tests of several modules share.
-
 use std::sync::Arc;
 
 use super::{Handshake, Level, Output, SecretPair};
@@ -30,7 +28,6 @@ pub(super) fn quic_client(cfg: ClientConfig) -> Handshake {
 }
 
 impl Handshake {
-    /// The handshake data in the output, which keeps the secrets.
     pub(super) fn take_crypto(&mut self) -> Vec<(Level, Vec<u8>)> {
         let mut crypto = Vec::new();
         self.common.output.retain_mut(|output| match output {
@@ -43,7 +40,6 @@ impl Handshake {
         crypto
     }
 
-    /// The secrets in the output, which keeps the handshake data.
     pub(super) fn take_secrets(&mut self) -> Vec<SecretPair> {
         let mut secrets = Vec::new();
         self.common.output.retain(|output| match output {
@@ -62,15 +58,12 @@ impl Handshake {
         ClientHello::from_handshake(&handshake_messages(&data)[0]).unwrap()
     }
 
-    /// Hands `peer` the handshake data in the output, up to the first error.
     pub(super) fn send_to(&mut self, peer: &mut Handshake) -> Result<(), TlsError> {
         self.take_crypto()
             .into_iter()
             .try_for_each(|(level, data)| peer.provide(level, &data))
     }
 
-    /// The ServerHello or HelloRetryRequest a server sends for `hello`. It sends nothing for one it
-    /// refuses.
     pub(super) fn answer(&mut self, hello: &ClientHello) -> Result<ServerHello, TlsError> {
         let result = self.provide(Level::Initial, &hello.to_handshake().encode());
         let crypto = self.take_crypto();
@@ -81,8 +74,6 @@ impl Handshake {
     }
 }
 
-/// Runs the handshake to its end. Returns the secrets both sides came to; a ticket stays in the
-/// output of the server.
 pub(super) fn run_handshake(client: &mut Handshake, server: &mut Handshake) -> Vec<SecretPair> {
     client.send_to(server).unwrap();
     server.send_to(client).unwrap();
@@ -102,8 +93,6 @@ pub(super) fn remove_extension(hello: &mut ClientHello, ext_type: u16) {
     extensions.retain(|extension| extension.ext_type != ext_type);
 }
 
-/// A server that resumes, and a session from a ticket of its own. The ticket holds what `edit`
-/// makes of the state, and a PSK as long as the hash of its suite.
 pub(super) fn resumable_pair(
     edit: impl FnOnce(&mut ResumptionState),
 ) -> (ServerConfig, TlsSession) {
@@ -140,7 +129,6 @@ pub(super) fn resumable_pair(
     (server_config().with_resumption(resumption), session)
 }
 
-/// Offers `session`, with early data when its protocol comes first.
 pub(super) fn resuming(session: TlsSession) -> ClientConfig {
     ClientConfig {
         alpn: vec![b"doq".to_vec(), b"h3".to_vec()],

@@ -1,26 +1,19 @@
-//! A denial's RRsets as the layer stores them: grouped with their signatures from a validated
-//! response, and read back with the TTL each record has left.
-
 use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::Uptime;
 use onetdns_proto::{Name, Record, RecordType};
 
-/// One RRset with the signatures over it, each record with its expiry. Versions of a zone share it.
 pub(super) struct Proof {
     pub(super) owner: Name,
     pub(super) rtype: RecordType,
-    /// The owner hash of an NSEC3; empty for other types.
     pub(super) hash: Box<[u8]>,
     pub(super) records: Vec<(Record, Uptime)>,
     pub(super) signatures: Vec<(Record, Uptime)>,
-    /// When the last record expires.
     pub(super) expiry: Uptime,
 }
 
 impl Proof {
-    /// None without records, or for an NSEC3 whose owner is not a hash.
     pub(super) fn new(
         records: Vec<(Record, Uptime)>,
         signatures: Vec<(Record, Uptime)>,
@@ -42,7 +35,6 @@ impl Proof {
         })
     }
 
-    /// Records and signatures, as the store counts them.
     pub(super) fn len(&self) -> usize {
         self.records.len() + self.signatures.len()
     }
@@ -52,7 +44,6 @@ impl Proof {
     }
 }
 
-/// TTLs set to the time left until expiry; expired records are left out.
 pub(super) fn aged(records: &[(Record, Uptime)], now: Uptime) -> impl Iterator<Item = Record> + '_ {
     records
         .iter()
@@ -64,9 +55,7 @@ pub(super) fn aged(records: &[(Record, Uptime)], now: Uptime) -> impl Iterator<I
         })
 }
 
-/// Groups records into RRsets with the signatures over them; None when an RRset has no signature
-/// valid now. A signature over an RRset the response does not carry is dropped: kept, it could
-/// pair with an older copy it never signed.
+/// A signature over an RRset not in the response could pair with an older copy.
 pub(super) fn signed_proofs(eligible: Vec<Record>, now: Uptime) -> Option<Vec<Arc<Proof>>> {
     let now_secs = onetdns_core::unix_now() as u32;
     let mut keyed: Vec<(Vec<u8>, u16, bool, Record)> = eligible

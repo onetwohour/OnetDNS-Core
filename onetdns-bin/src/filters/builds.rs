@@ -1,5 +1,3 @@
-//! Whose turn it is to build the filter, so one build runs at a time and the newest inputs win.
-
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use onetdns_core::MutexExt;
@@ -7,28 +5,22 @@ use onetdns_core::MutexExt;
 #[derive(Default)]
 struct BuildQueue {
     running: bool,
-    /// Configuration changes waiting for the turn. They go before rebuilds, and a running rebuild
-    /// stops for them.
+    /// They go before rebuilds, and a running rebuild stops for them.
     changes_waiting: usize,
-    /// Rebuild requests so far. A build reflects every request made before it started.
+    /// A build reflects every request made before it started.
     requests: u64,
-    /// The requests the installed engine reflects.
     covered: u64,
 }
 
-/// Runs one filter build at a time, so a build that started earlier cannot replace a newer engine.
-/// A rebuild stops at its next checkpoint once a newer request or a configuration change waits:
-/// that build reads newer inputs, and its engine would replace this one anyway.
+/// One at a time, so an older build cannot replace a newer engine.
 #[derive(Default)]
 pub(crate) struct FilterBuilds {
     queue: Mutex<BuildQueue>,
     free: Condvar,
 }
 
-/// The right to build. Dropping it lets the next build run.
 pub(crate) struct BuildTurn<'a> {
     builds: &'a FilterBuilds,
-    /// The requests made before this build started.
     reflects: u64,
 }
 
@@ -39,13 +31,11 @@ impl FilterBuilds {
         queue.requests
     }
 
-    /// `None` once an installed engine reflects `request`.
     pub(super) fn rebuild_turn(&self, request: u64) -> Option<BuildTurn<'_>> {
         let queue = self.wait_while(|queue| queue.running || queue.changes_waiting > 0);
         (queue.covered < request).then(|| self.begin(queue))
     }
 
-    /// For a configuration change, which goes ahead of waiting rebuilds and stops a running one.
     pub(crate) fn change_turn(&self) -> BuildTurn<'_> {
         self.queue.lock_recover().changes_waiting += 1;
         let mut queue = self.wait_while(|queue| queue.running);
@@ -53,7 +43,7 @@ impl FilterBuilds {
         self.begin(queue)
     }
 
-    /// For replacing a file that builds read. It waits for a running build instead of stopping it.
+    /// For replacing a file that builds read.
     pub(super) fn idle_turn(&self) -> BuildTurn<'_> {
         self.begin(self.wait_while(|queue| queue.running || queue.changes_waiting > 0))
     }
@@ -79,7 +69,6 @@ impl BuildTurn<'_> {
         queue.requests > self.reflects || queue.changes_waiting > 0
     }
 
-    /// Records that the engine this turn built is the one running.
     pub(crate) fn installed(&self) {
         let mut queue = self.builds.queue.lock_recover();
         queue.covered = queue.covered.max(self.reflects);

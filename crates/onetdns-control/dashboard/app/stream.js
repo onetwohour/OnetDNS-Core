@@ -1,23 +1,17 @@
-// The live stream: query log entries, counters and job states.
-
-// Query log entries kept in the browser.
 const LOG_CAP = 5000;
 
 class Stream extends Part {
-  // The number and time of the last query the socket brought, or null. It goes on from there after a break.
+  // The last query the socket brought. After a break it goes on from there.
   _last = null;
   // Queries numbered below this were deleted on the server.
   _deletedBelow = 0;
-  // How many messages of each type the socket brought.
   _heard = {};
   _pendingEvents = [];
-  /** `metrics`, `top` and `history` are as the server last gave them, null before it did. */
   initial(){ return {connectionState:'connecting',restOnline:false,streamOnline:false,metrics:null,top:null,history:null,jobs:[],log:[]}; }
   start(){
     this.app.every(10000,()=>{
       if(!this.state.loggedIn||this.state.streamOnline)return;
-      // REST가 다시 답하는데 실시간 연결만 죽어 있으면 늘어난 재연결 간격을 되돌리고 곧장 붙는다.
-      // 이것이 없으면 오래 끊긴 뒤 서버가 살아나도 최대 30초를 더 기다린다.
+      // REST answers again, so the reconnect delay that grew meanwhile is dropped.
       const loaded=this.loadDashboardFallback();
       loaded.then(alive=>{
         if(!alive||this._ws||this._socketClosed||!this.state.loggedIn)return;
@@ -38,9 +32,8 @@ class Stream extends Part {
     if(this._ws){this._ws.onclose=null;try{this._ws.close();}catch(e){}this._ws=null;}
     this._last=null;this._deletedBelow=0;
   }
-  /** The range of the graph on the screen, if it has one. */
   graphRange(state){ return state.view==='dashboard'?state.qpsRange:null; }
-  /** Called after each render. The server sends the history of one graph, until it is asked for another or none. */
+  // The server sends the history of one graph, until it is asked for another or none.
   updated(prevState){
     const range=this.graphRange(this.state);
     if(!prevState||range===this.graphRange(prevState))return;
@@ -50,7 +43,6 @@ class Stream extends Part {
   sendSocket(message){
     if(this._ws&&this._ws.readyState===WebSocket.OPEN) this._ws.send(JSON.stringify(message));
   }
-  // The range may have changed since this history was asked for.
   applyHistory(history){ if(history.range_secs===this.graphRange(this.state))this.setState({history}); }
   applyJobs(items){
     if(!Array.isArray(items)) return;
@@ -59,7 +51,6 @@ class Stream extends Part {
   handleSocketMessage(message){
     if(!message||typeof message!=='object') return;
     if(message.type==='hello'){
-      // 다시 붙은 서버의 버전이 다르면 인계나 재시작으로 바뀐 것이므로 새 버전의 화면을 받는다.
       if(typeof message.version==='string'){
         if(this._serverVersion&&this._serverVersion!==message.version)return this.app.session.reloadAfterHandoff(message.version);
         this._serverVersion=message.version;
@@ -78,7 +69,6 @@ class Stream extends Part {
       this.ingest(query);
     }
   }
-  /** `loaded` is a REST load made just before: should the socket fail before it opens, the retry goes by it rather than load again. */
   openSocket(loaded){
     clearTimeout(this._socketRetry);
     if(this._socketClosed||!this.state.loggedIn) return;
@@ -105,11 +95,7 @@ class Stream extends Part {
       this.scheduleReconnect(generation);
     };
   }
-  /**
-   * 끊긴 사이의 화면을 REST로 먼저 맞추고, 그 응답을 보고 다시 붙을 시점을 정한다.
-   * 서버가 답하고 있으면 물러설 이유가 없다 -- 설정을 바꿔 다시 뜨는 동안 간격을
-   * 늘리면 서버가 살아난 뒤에도 수십 초를 더 기다리게 된다.
-   */
+  // No backoff while REST answers, as when the server restarts for a config change.
   scheduleReconnect(generation){
     clearTimeout(this._socketRetry);
     const probe=this._loaded||this.loadDashboardFallback();
@@ -125,11 +111,7 @@ class Stream extends Part {
     });
   }
   expectRestart(){ this._restartUntil=Date.now()+15000; this._socketRetryMs=1000; }
-  /**
-   * A logged query as the server gave it. Its texts and colours are made when it is shown: they
-   * follow the language and the rules. Numbers repeat once a server without a store starts over, so
-   * `id` has the time too.
-   */
+  // Numbers repeat once a server without a store starts over, so `id` has the time too.
   transform(ev){
     const text=key=>String(ev[key]||''),number=key=>Number(ev[key])||0;
     return {id:number('id')+'-'+number('ts_ms'),seq:number('id'),tsMs:number('ts_ms'),
@@ -142,7 +124,7 @@ class Stream extends Part {
     const byId=new Map(items.map(query=>[query.id,query]));
     return [...byId.values()].sort((a,b)=>b.tsMs-a.tsMs||b.seq-a.seq).slice(0,LOG_CAP);
   }
-  // Events are applied in batches: a render per query freezes the page under load.
+  // A render per query freezes the page under load, so events are applied in batches.
   ingest(e){
     if(e.seq<this._deletedBelow)return;
     const pending=this._pendingEvents;
@@ -156,32 +138,26 @@ class Stream extends Part {
     this._pendingEvents=[];
     if(batch.length) this.setState(s=>({log:this.prependLog(batch,s.log)}));
   };
-  // `batch` is newest first. When it already sorts above the whole log, as live stream events
-  // do, it goes on top without re-sorting the log; anything else takes the full merge.
+  // `batch` is newest first, and from the live stream newer than the whole log.
   prependLog(batch,log){
     const after=(a,b)=>a.seq>b.seq&&a.tsMs>=b.tsMs;
     const ordered=batch.every((e,i)=>i===0||after(batch[i-1],e));
     if(batch.length&&ordered&&(!log.length||after(batch[batch.length-1],log[0]))) return batch.concat(log).slice(0,LOG_CAP);
     return this.mergeLog([...batch,...log]);
   }
-  // Only the newest of what came in during a break, so the socket still goes on from its own last query.
+  // Leaves `_last` alone, so the socket still goes on from its own last query.
   applyRecentEvents(items){
     const queries=(Array.isArray(items)?items:[]).map(ev=>this.transform(ev)).filter(query=>query.seq>=this._deletedBelow);
     if(queries.length)this.setState(state=>({log:this.mergeLog([...queries,...state.log])}));
   }
-  /** The queries the page has. Taken before the server is asked to delete its log, for `forget`. */
   heldQueries(){ return new Set([...this.state.log,...this._pendingEvents]); }
-  /** Drops `held` after the server deleted its log, and what came since of the queries numbered below `before`. */
   forget(held,before){
     const kept=query=>query.seq>=before&&!held.has(query);
-    // The server has no query below `before` to go on from.
     this._deletedBelow=before;if(this._last&&this._last.seq<before)this._last=null;
     this._pendingEvents=this._pendingEvents.filter(kept);
     this.setState(state=>({log:state.log.filter(kept)}));
   }
-  /** Taken before a request: whether the socket brought no newer message of a type since. */
   quietSocket(){ const heard={...this._heard}; return type=>heard[type]===this._heard[type]; }
-  /** Reads what the socket brings while it is down. Resolves to whether the server answered; a call while one runs gets that one. */
   loadDashboardFallback(){
     if(!this.state.loggedIn)return Promise.resolve(false);
     return this._fallback||(this._fallback=Promise.all([this.loadStats(),this.loadTop(),this.loadHistory(),this.loadJobs(true)])

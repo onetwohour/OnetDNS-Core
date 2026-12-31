@@ -1,12 +1,10 @@
-//! HPACK header compression (RFC 7541). The dynamic table is compression context shared for the
-//! whole connection: one wrong table update desyncs every later header, so errors are connection
-//! errors, not stream errors.
+//! The table is shared by the connection, so an error in it ends the connection.
 
 use crate::fields::{Coded, Fields};
 use crate::huffman;
 use crate::table::{entry_size, Table};
 
-/// The RFC 7541 static table; indexes start at 1.
+/// RFC 7541; indexes start at 1.
 const STATIC: [(&str, &str); 61] = [
     (":authority", ""),
     (":method", "GET"),
@@ -71,9 +69,7 @@ const STATIC: [(&str, &str); 61] = [
     ("www-authenticate", ""),
 ];
 
-/// Reads an HPACK integer whose first byte holds `prefix_bits` bits of the value. Returns the value
-/// and the bytes consumed; `None` when it would overflow, since continuation bytes could otherwise
-/// go on forever.
+/// `None` on overflow: continuation bytes could otherwise go on for ever.
 pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Option<(u64, usize)> {
     if !(1..=8).contains(&prefix_bits) {
         return None;
@@ -105,7 +101,6 @@ pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Option<(u64, usize)> {
     Some((value, i))
 }
 
-/// `first_high` holds the indicator bits above the prefix in the first byte.
 pub fn encode_int(out: &mut Vec<u8>, value: u64, prefix_bits: u8, first_high: u8) {
     let mask = (1u16 << prefix_bits) as u64 - 1;
     if value < mask {
@@ -121,7 +116,7 @@ pub fn encode_int(out: &mut Vec<u8>, value: u64, prefix_bits: u8, first_high: u8
     out.push(v as u8);
 }
 
-/// A string and the bytes it took. A set high bit means Huffman encoding.
+/// The high bit means Huffman.
 fn read_string(buf: &[u8]) -> Option<(Coded<'_>, usize)> {
     let huffman = buf.first()? & 0x80 != 0;
     let (len, n) = decode_int(buf, 7)?;
@@ -135,7 +130,6 @@ fn read_string(buf: &[u8]) -> Option<(Coded<'_>, usize)> {
     Some((string, end))
 }
 
-/// Huffman is used only when it comes out shorter.
 fn encode_string(out: &mut Vec<u8>, s: &[u8], use_huffman: bool) {
     if use_huffman && s.is_ascii() {
         let len = huffman::encoded_len(s);
@@ -149,16 +143,12 @@ fn encode_string(out: &mut Vec<u8>, s: &[u8], use_huffman: bool) {
     out.extend_from_slice(s);
 }
 
-/// Keeps the dynamic table for the whole connection.
 pub struct Decoder {
-    /// Its limit is the size advertised to the peer.
     table: Table,
-    /// What table size updates set, within that limit.
     max_size: usize,
 }
 
 impl Decoder {
-    /// `max_size` is the table size advertised to the peer.
     pub fn new(max_size: u16) -> Self {
         Decoder {
             table: Table::new(max_size),
@@ -166,12 +156,10 @@ impl Decoder {
         }
     }
 
-    /// The memory its table holds.
     pub fn retained_bytes(&self) -> usize {
         self.table.retained_bytes()
     }
 
-    /// Static entries come first, then dynamic ones, newest first. Index 0 is invalid.
     fn lookup(&self, index: u64) -> Option<(&[u8], &[u8])> {
         let i = usize::try_from(index).ok()?.checked_sub(1)?;
         if let Some((name, value)) = STATIC.get(i) {
@@ -181,8 +169,7 @@ impl Decoder {
         self.table.get(self.table.len().checked_sub(newer + 1)?)
     }
 
-    /// Evicts the oldest entries until the new one fits, then adds it as the newest. An entry
-    /// larger than the whole table empties it and is not added.
+    /// RFC 7541: an entry larger than the table empties it.
     fn insert(&mut self, name: &[u8], value: &[u8]) {
         let size = entry_size(name.len() + value.len());
         self.table.evict_to(self.max_size.saturating_sub(size));
@@ -191,8 +178,7 @@ impl Decoder {
         }
     }
 
-    /// Refuses a size above the advertised limit; accepting it would let the peer decide this
-    /// side's memory use.
+    /// Above the advertised limit the peer would decide this side's memory use.
     fn set_max(&mut self, m: usize) -> bool {
         if m > self.table.limit() {
             return false;
@@ -202,7 +188,6 @@ impl Decoder {
         true
     }
 
-    /// Decodes `buf` into `out` while `keep` agrees, the rest only into the table.
     pub fn decode(
         &mut self,
         buf: &[u8],
@@ -220,7 +205,6 @@ impl Decoder {
         Some(kept)
     }
 
-    /// Hands each field in `buf` to `each` through `scratch`; true if `each` took them all.
     pub fn decode_each(
         &mut self,
         buf: &[u8],
@@ -238,7 +222,6 @@ impl Decoder {
         Some(took)
     }
 
-    /// Appends each field in `buf` to `out`, then calls `after`, which may clear it.
     fn each_field(
         &mut self,
         mut buf: &[u8],
@@ -262,7 +245,7 @@ impl Decoder {
             } else if first & 0x20 != 0 {
                 let (new_size, n) = decode_int(buf, 5)?;
                 let new_size = usize::try_from(new_size).ok()?;
-                // Anywhere but the start of a block, the two tables would part ways.
+                // Anywhere but at the start of a block, the two tables would part ways.
                 if started
                     || size_updates >= 2
                     || first_size_update.is_some_and(|first| new_size < first)
@@ -284,8 +267,6 @@ impl Decoder {
         Some(())
     }
 
-    /// Appends a literal field to `out` and returns the bytes it took. The name comes as an index
-    /// or a string.
     fn read_literal(&self, buf: &[u8], prefix_bits: u8, out: &mut Fields) -> Option<usize> {
         let (name_index, mut pos) = decode_int(buf, prefix_bits)?;
         let name = if name_index == 0 {
@@ -301,8 +282,7 @@ impl Decoder {
     }
 }
 
-/// Appends one field and never touches the dynamic table. DoH messages carry a few fields, so
-/// compression gains little, and having no encoder table state is simpler.
+/// Without the dynamic table: DoH messages carry too few fields to gain.
 pub fn encode_field(out: &mut Vec<u8>, name: &str, value: &str) {
     if let Some(first) = STATIC.iter().position(|&(n, _)| n == name) {
         // Entries of one name are next to each other.
@@ -319,7 +299,6 @@ pub fn encode_field(out: &mut Vec<u8>, name: &str, value: &str) {
     encode_string(out, value.as_bytes(), true);
 }
 
-/// A new header block holding `headers`.
 pub fn encode_response(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for &(name, value) in headers {

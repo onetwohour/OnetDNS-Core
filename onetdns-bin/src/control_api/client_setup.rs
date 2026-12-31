@@ -1,12 +1,9 @@
-//! Management API: DNS stamps and Apple configuration profiles for clients.
-
 use super::*;
 use crate::transport::client_setup::{parse_address, Endpoints, Served, Transport};
 use onetdns_core::json::Json;
 use onetdns_core::token::TokenIdentity;
 
 impl ControlDeps {
-    /// With a `token`, the endpoints name the client that token belongs to.
     fn endpoints(&self, request: &Json) -> Result<Endpoints, String> {
         let token = self.listed_token(request)?;
         let text = |key: &str| {
@@ -52,7 +49,7 @@ impl ControlDeps {
         })
     }
 
-    /// A token no client entry lists would make a profile or stamp that the server refuses.
+    /// The server refuses a token that no client entry lists.
     fn listed_token(&self, request: &Json) -> Result<Option<String>, String> {
         let Some(token) = request.get("token") else {
             return Ok(None);
@@ -106,8 +103,6 @@ impl ControlDeps {
         ))
     }
 
-    /// The CMS SignedData of the plist when a certificate this machine trusts can sign it, else the
-    /// plist itself.
     pub(super) fn client_apple_profile(&self, body: &str) -> Result<Vec<u8>, String> {
         let request = parse_body(body)?;
         let protocol = request

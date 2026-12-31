@@ -13,7 +13,6 @@ fn the_ranges_are_sorted_and_apart() {
 }
 
 #[test]
-/// The widths a terminal that follows Unicode East Asian Width gives these characters.
 fn characters_take_the_columns_a_terminal_gives_them() {
     for (ch, width) in [
         ('a', 1),

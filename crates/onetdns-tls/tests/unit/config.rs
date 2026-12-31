@@ -2,7 +2,6 @@ use super::*;
 use crate::testing::{der_tlv, ml_dsa_cert, ml_dsa_pkcs8};
 
 #[test]
-/// Without anti-replay, 0 is a correctness condition, not a policy.
 fn secure_resumption_default_refuses_early_data() {
     assert_eq!(
         ServerResumption::secure_default().max_early_data,
@@ -61,8 +60,6 @@ fn invalid_wire_configuration_is_rejected_before_handshake() {
 }
 
 #[test]
-/// RFC 9881 allows a seed, an expanded key, or both; only forms with a seed are read, and an
-/// expanded key beside the seed must be the one the seed expands to.
 fn ml_dsa_44_keys_load_only_with_a_seed() {
     use crate::der::{OCTET_STRING, SEQUENCE};
     let seed = [0x43; 32];

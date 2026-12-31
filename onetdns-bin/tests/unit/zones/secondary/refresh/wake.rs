@@ -1,10 +1,6 @@
-//! What a round starts, and what ends the wait after it: what the task waits on, and a stop.
-
 use super::*;
 
 #[test]
-/// Parsers start before connections, so the places parsers free by taking received transfers go
-/// to waiting transfers in the same round, not after the next wake.
 fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
     let (_listener, _udp, primary) = tcp_udp_pair();
     let mut refresh = refresh_for(
@@ -87,8 +83,7 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
     refresh.prober.start(job);
     let mut done = Vec::new();
     refresh.collect_probes(&mut done);
-    // A wait may end a little early, on a timer tick or a stray datagram, and the task waits
-    // again; one more wait for each still catches a task that wakes early over and over.
+    // A wait may end a little early, on a timer tick or a stray datagram.
     let started = std::time::Instant::now();
     for _ in 0..3 {
         refresh.wait(&Signal::default());
@@ -123,7 +118,6 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
 fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
     let (answering, soa_server) = soa_test_server(1, Duration::from_millis(50), None);
     let (primary, axfr_server) = axfr_test_server(true, false);
-    // Held at the serial the SOA server answers, so its check ends there.
     let held = transferred(soa_zone("asked.test", 1, [86_400, 3_600, 604_800]));
     let mut refresh = refresh_for(
         vec![
@@ -206,7 +200,6 @@ fn a_stop_wakes_the_running_task_at_once() {
     .unwrap()
     .unwrap();
     server.join().unwrap();
-    // The answer is in, so the task sleeps with nothing due for a day.
     std::thread::sleep(Duration::from_millis(100));
 
     let stopping = std::time::Instant::now();

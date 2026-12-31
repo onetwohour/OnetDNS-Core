@@ -2,7 +2,6 @@ use super::*;
 use crate::zones::secondary::testing::{catalog_entry, zone_name};
 
 impl Schedule {
-    /// Transfers waiting for a connection.
     pub(crate) fn waiting(&self) -> usize {
         self.waiting.len()
     }
@@ -17,7 +16,6 @@ fn origin_of(job: Option<SecondaryRefreshJob>) -> Option<String> {
     job.map(|job| job.entry.name.to_ascii_lower())
 }
 
-/// The held zones past their expiry at `now`.
 fn expired(schedule: &mut Schedule, now: u64) -> Vec<String> {
     std::iter::from_fn(|| schedule.pop_expired(now))
         .map(|entry| entry.name.to_ascii_lower())
@@ -121,8 +119,6 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
 }
 
 #[test]
-/// Anyone who can forge the primary's address can send NOTIFY without end. A check per NOTIFY would
-/// make this server query the primary once per forged packet.
 fn notify_checks_that_find_nothing_back_off_to_the_regular_delay() {
     let name = zone_name("flooded.test");
     let mut schedule = Schedule::default();

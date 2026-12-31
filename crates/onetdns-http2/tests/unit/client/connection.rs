@@ -5,19 +5,16 @@ fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
     headers.iter().copied().collect()
 }
 
-/// The head the client reads in `headers`, if it takes it.
 fn response_metadata(headers: &Fields, payload: Payload) -> Option<ResponseHead> {
     let mut head = ResponseHead::new(payload.response_type);
     let valid = headers.iter().all(|(name, value)| head.field(name, value));
     final_status(&head, payload).filter(|_| valid).map(|_| head)
 }
 
-/// The status and content length `response_metadata` reads.
 fn status_and_length(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
     response_metadata(headers, payload).and_then(|head| Some((head.status()?, head.length())))
 }
 
-/// The body a 200 response ends with, from no HTTP cache.
 fn fresh(body: &[u8]) -> H2Response {
     H2Response::Body {
         body: body.to_vec(),
@@ -25,10 +22,8 @@ fn fresh(body: &[u8]) -> H2Response {
     }
 }
 
-/// Type, flags, stream and payload.
 type Frame = (u8, u8, u32, Vec<u8>);
 
-/// The frames in `bytes`.
 fn frames(mut bytes: &[u8]) -> Vec<Frame> {
     let mut frames = Vec::new();
     while let Some(header) = FrameHeader::parse(bytes) {
@@ -40,7 +35,6 @@ fn frames(mut bytes: &[u8]) -> Vec<Frame> {
     frames
 }
 
-/// Hands `conn` one frame and returns the responses it ended.
 fn feed(
     conn: &mut H2Connection,
     kind: u8,
@@ -56,7 +50,6 @@ fn feed(
     Ok(ended)
 }
 
-/// A connection that took the server's SETTINGS, with `values`, and sent what it had queued.
 fn connected(values: &[(u16, u32)]) -> H2Connection {
     let mut conn = H2Connection::new();
     let payload: Vec<u8> = values
@@ -79,7 +72,6 @@ fn head(status: &str) -> Vec<u8> {
     ])
 }
 
-/// Answers `stream` with `body` and returns the responses that ended.
 fn answer(conn: &mut H2Connection, stream: u32, body: &[u8]) -> Vec<(u32, H2Response)> {
     respond(conn, stream, flags::END_STREAM, body)
 }
@@ -153,7 +145,6 @@ fn response_heads_that_break_a_rule_are_rejected() {
 }
 
 #[test]
-/// An ODoH request takes back only its own media type, within the ObliviousDoHMessage cap.
 fn oblivious_responses_carry_their_own_media_type() {
     let dns_typed = owned_headers(&[
         (b":status", b"200"),
@@ -276,7 +267,6 @@ fn a_response_without_room_ends_only_its_stream() {
 }
 
 #[test]
-/// Rejecting them would turn a status error into a protocol error.
 fn error_status_is_not_judged_as_a_dns_answer() {
     let html = owned_headers(&[(b":status", b"404"), (b"content-type", b"text/html")]);
     assert_eq!(status_and_length(&html, DNS), Some((404, None)));
@@ -297,8 +287,7 @@ fn error_status_is_not_judged_as_a_dns_answer() {
 }
 
 #[test]
-/// RFC 8484 has a DoH client take the Age off the TTLs, so the answer must carry it up. Of
-/// several, the largest counts; a malformed one is absent and an oversized one the largest.
+/// RFC 8484 has a DoH client take the Age off the TTLs.
 fn the_age_of_a_cached_response_comes_with_it() {
     let age_of = |values: &[&[u8]]| {
         let mut headers: Vec<(&[u8], &[u8])> = vec![
@@ -383,7 +372,6 @@ fn responses_on_one_connection_end_in_any_order() {
 }
 
 #[test]
-/// A stream past the server's limit would be refused.
 fn streams_open_only_as_far_as_the_server_allows() {
     let mut conn = H2Connection::new();
     for _ in 0..STREAMS_BEFORE_SETTINGS {
@@ -409,7 +397,6 @@ fn streams_open_only_as_far_as_the_server_allows() {
 }
 
 #[test]
-/// A body past the window would break flow control.
 fn a_body_goes_out_only_within_the_servers_windows() {
     let conn = connected(&[(settings::INITIAL_WINDOW_SIZE, 4)]);
     assert!(conn.can_send(4) && !conn.can_send(5));
@@ -440,8 +427,6 @@ fn a_body_goes_out_only_within_the_servers_windows() {
 }
 
 #[test]
-/// RFC 9113: the server answers the streams up to the one a GOAWAY names and processed none after
-/// it, which can go to another connection.
 fn goaway_refuses_only_the_streams_after_the_one_it_names() {
     let mut conn = connected(&[]);
     let [first, named, after] = [(); 3].map(|()| query(&mut conn));
@@ -457,7 +442,6 @@ fn goaway_refuses_only_the_streams_after_the_one_it_names() {
 }
 
 #[test]
-/// A reset ends one request, not the connection.
 fn a_reset_ends_only_its_stream() {
     let mut conn = connected(&[]);
     let [refused, reset] = [(); 2].map(|()| query(&mut conn));
@@ -472,7 +456,6 @@ fn a_reset_ends_only_its_stream() {
 }
 
 #[test]
-/// RFC 9113: a stream in the idle state takes no frame but HEADERS from its opener and PRIORITY.
 fn frames_for_streams_never_opened_break_the_protocol() {
     let cases: [(u8, u32, Vec<u8>); 5] = [
         (frame_type::HEADERS, 3, head("200")),
@@ -497,8 +480,6 @@ fn frames_for_streams_never_opened_break_the_protocol() {
 }
 
 #[test]
-/// The server may send on a stream until it reads the reset. Its DATA still takes connection
-/// window, however many streams were left since.
 fn frames_for_a_stream_given_up_are_dropped_in_step() {
     let mut conn = connected(&[]);
     let left: Vec<u32> = (0..20).map(|_| query(&mut conn)).collect();
@@ -590,8 +571,6 @@ fn a_head_with_a_forbidden_field_ends_the_connection() {
 }
 
 #[test]
-/// While another response is awaited the server may need the window to finish it; with none, the
-/// next request carries it.
 fn the_window_owed_waits_for_the_next_request_only_when_nothing_is_awaited() {
     let mut conn = connected(&[]);
     let [first, second] = [(); 2].map(|()| query(&mut conn));
@@ -617,7 +596,6 @@ fn the_window_owed_waits_for_the_next_request_only_when_nothing_is_awaited() {
 }
 
 #[test]
-/// Without the check a server could make this side hold any amount of unreturned window.
 fn data_past_the_window_given_breaks_the_protocol() {
     let mut conn = connected(&[]);
     let stream = query(&mut conn);
@@ -634,8 +612,6 @@ fn data_past_the_window_given_breaks_the_protocol() {
 }
 
 #[test]
-/// A request given up while the output still holds it is taken out whole, before the connection
-/// preface goes too: the server never sees it, and its window comes back. One handed over is reset.
 fn a_request_given_up_before_it_is_sent_never_goes() {
     let mut conn = H2Connection::new();
     let first = query(&mut conn);
@@ -738,8 +714,6 @@ fn stream_ids_never_wrap_into_the_reserved_bit() {
 }
 
 #[test]
-/// It would need CONTINUATION, which this side does not send. Nothing of it goes out, and the
-/// window owed stays owed.
 fn a_header_block_past_one_frame_is_not_sent() {
     let mut conn = connected(&[]);
     let stream = query(&mut conn);

@@ -1,9 +1,3 @@
-//! HTTP/2 for DoH, Oblivious DoH and the DoH Oblivious HTTP gateway only, not a general HTTP/2
-//! stack. Only what they use is implemented: the client sends POST with application/dns-message or
-//! application/oblivious-dns-message, and GET only for ODoH target configs. Neither side handles
-//! server push or priority. A listener shared with a web server forwards other requests to it as
-//! HTTP/1.1 (`server::Web`).
-
 pub mod bhttp;
 pub mod client;
 pub mod fields;
@@ -29,10 +23,7 @@ pub use server::{
 #[cfg(any(test, feature = "test-server"))]
 pub use server::{TestServer, TestWeb};
 
-/// Whether a header field follows the HTTP/2 rules: a lowercase name of token characters, and a
-/// value without NUL, CR, LF, or leading or trailing whitespace. This is the header injection
-/// defense: a CR or LF in a value could create headers or split the response. A pseudo-header may
-/// start with `:`, but no other `:` may appear in the name.
+/// A CR or LF in a value could make headers or split the response.
 pub fn valid_header_field(name: &[u8], value: &[u8]) -> bool {
     let token = name.strip_prefix(b":").unwrap_or(name);
     if token.is_empty()
@@ -48,7 +39,6 @@ pub fn valid_header_field(name: &[u8], value: &[u8]) -> bool {
     valid_field_value(value)
 }
 
-/// A tchar of RFC 9110, either case.
 pub(crate) fn token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
@@ -70,8 +60,7 @@ pub(crate) fn token_byte(byte: u8) -> bool {
         )
 }
 
-/// Fields that apply to one connection, which HTTP/2 and HTTP/3 messages may not carry. TE is one
-/// too, except in request headers with the value trailers.
+/// TE may stand in request headers, with the value trailers.
 pub fn is_connection_specific_field(name: &[u8]) -> bool {
     matches!(
         name,
@@ -79,8 +68,7 @@ pub fn is_connection_specific_field(name: &[u8]) -> bool {
     )
 }
 
-/// The seconds an Age field value says an HTTP cache held a response (RFC 9111). A value too large
-/// to hold counts as the largest, and a malformed one as absent, which is 0.
+/// RFC 9111.
 pub fn age_seconds(value: &[u8]) -> u32 {
     if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
         return 0;
@@ -91,8 +79,6 @@ pub fn age_seconds(value: &[u8]) -> u32 {
     })
 }
 
-/// Trailers may not carry pseudo-headers, connection-specific fields, or TE. Their values are never
-/// used to read a DNS message.
 pub fn valid_trailer_field(name: &[u8], value: &[u8]) -> bool {
     valid_header_field(name, value)
         && !name.starts_with(b":")
@@ -100,10 +86,7 @@ pub fn valid_trailer_field(name: &[u8], value: &[u8]) -> bool {
         && name != b"te"
 }
 
-/// A response head read a field at a time, by the rules HTTP/2 and HTTP/3 share: `:status` once
-/// and before every other field, no connection-specific field or TE, and one content-length.
 pub struct ResponseHead {
-    /// The content type a body must have, when one is asked for.
     media: Option<&'static str>,
     status: Option<u16>,
     length: Option<usize>,
@@ -126,7 +109,6 @@ impl ResponseHead {
         }
     }
 
-    /// Takes the next field; false if it breaks a rule.
     pub fn field(&mut self, name: &[u8], value: &[u8]) -> bool {
         if !valid_header_field(name, value) {
             return false;
@@ -183,12 +165,10 @@ impl ResponseHead {
         self.length
     }
 
-    /// Seconds an HTTP cache held the response; of several Age fields, the largest.
     pub fn age(&self) -> u32 {
         self.age
     }
 
-    /// One content type, the one asked for; with none asked for, at most one.
     pub fn typed(&self) -> bool {
         match self.media {
             Some(_) => self.content_types == 1 && self.expected_type,
@@ -197,8 +177,7 @@ impl ResponseHead {
     }
 }
 
-/// Makes room for `len` items in a buffer kept from use to use. It doubles as `Vec` does, but not
-/// past `limit`, the most the buffer is ever asked to hold, so keeping it costs no more than that.
+/// Doubles as `Vec` does, but not past the most the buffer is asked to hold.
 pub(crate) fn reserve_within<T>(buf: &mut Vec<T>, len: usize, limit: usize) {
     if len > buf.capacity() {
         let grown = (2 * buf.capacity()).min(limit).max(len);
@@ -219,20 +198,13 @@ pub(crate) fn valid_field_value(value: &[u8]) -> bool {
 #[derive(Debug)]
 pub enum H2Error {
     Io,
-    /// The connection must be closed, not reused.
     Protocol,
 
-    /// Reconnecting recovers.
     Closed,
 
-    /// The server processed nothing of the request: it was never sent, or the server refused its
-    /// stream or left it out of a GOAWAY. Sending it again on a new connection is safe.
     Refused,
 
-    /// The upstream answered with this non-200 status. Only that stream ended, so the connection
-    /// stays usable.
     BadStatus(u16),
 
-    /// No memory was left to gather the response. Only that stream ended.
     NoRoom,
 }

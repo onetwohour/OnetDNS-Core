@@ -9,8 +9,6 @@ fn blocked(engine: &BlockEngine, asked: &str) -> bool {
 }
 
 #[test]
-/// A zone transfer writes every owner as an absolute name ending in the zone's name, and repeats
-/// the SOA at the end. Reading the full owner as the trigger would miss every query.
 fn a_zone_transfer_dump_is_read_below_its_soa_owner() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
@@ -43,8 +41,6 @@ rpz.example.\t3600\tIN\tSOA\tns.rpz.example. admin.rpz.example. 1 3600 600 86400
 }
 
 #[test]
-/// Relative names hang off the current `$ORIGIN`, `@` is the origin, and a line that leaves out
-/// its owner adds a record to the owner above it.
 fn origins_and_omitted_owners_follow_the_master_file() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
@@ -83,7 +79,6 @@ host A 192.0.2.7
 }
 
 #[test]
-/// A zone may hold a trigger for a top-level domain; `*.zip` covers the whole TLD.
 fn a_top_level_domain_is_a_trigger() {
     let mut parts = EngineParts::default();
     parse_rpz_text("zip CNAME .\n*.mov CNAME .\n", &mut parts);
@@ -101,8 +96,6 @@ fn a_top_level_domain_is_a_trigger() {
 }
 
 #[test]
-/// RPZ marks a trigger's kind with the label right below the apex. A name that holds a mark
-/// further down is an ordinary name.
 fn only_the_label_below_the_apex_marks_a_kind() {
     let mut parts = EngineParts::default();
     parse_rpz_text("x.rpz-ip.example CNAME .\n", &mut parts);
@@ -115,8 +108,6 @@ fn only_the_label_below_the_apex_marks_a_kind() {
 }
 
 #[test]
-/// An owner of empty labels would normalize to the root name and block the root queries a
-/// resolver primes with.
 fn malformed_names_are_not_triggers() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
@@ -130,9 +121,6 @@ fn malformed_names_are_not_triggers() {
 }
 
 #[test]
-/// A zone without an SOA is the origin's. A CNAME target without the final dot is relative to the
-/// origin, as in any zone, and the special targets are known with or without it. A target that
-/// starts with `*.` stands for the query name followed by the rest.
 fn cname_targets_follow_the_origin() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
@@ -164,8 +152,6 @@ far-wild CNAME *.Garden.Example.
 }
 
 #[test]
-/// The root and `*.` over it are the NXDOMAIN and NODATA targets however the zone writes them. `*.`
-/// as a wildcard target would point every name at itself.
 fn special_targets_are_known_after_the_origin_is_applied() {
     let mut parts = EngineParts::default();
     parse_rpz_text("nx.test CNAME @\nnd.test CNAME *\n", &mut parts);
@@ -181,8 +167,6 @@ fn special_targets_are_known_after_the_origin_is_applied() {
 }
 
 #[test]
-/// The `*` owner right below the apex covers every name but the root. Allow-list zones block all
-/// names with it and open a few with `rpz-passthru.`.
 fn the_apex_wildcard_covers_every_name_but_the_root() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
@@ -337,8 +321,6 @@ fn rpz_wildcard_cname_is_nodata() {
 }
 
 #[test]
-/// If an exact owner covered subdomains, one allow rule would open the whole zone; if rpz-drop
-/// were read as a CNAME, a name meant to be blocked would resolve to that name.
 fn rpz_owner_scope_and_special_targets() {
     let mut parts = EngineParts::default();
     let rpz = "\
@@ -372,8 +354,6 @@ tcp.example.com CNAME rpz-tcp-only.
 }
 
 #[test]
-/// Silence chosen by a fetched zone makes a block look like an outage. A fixed response would
-/// give clients different answers for the same block depending on the list format.
 fn rpz_drop_answers_with_the_configured_block_response() {
     let mut parts = EngineParts::default();
     parse_rpz_text("drop.example.com CNAME rpz-drop.\n", &mut parts);

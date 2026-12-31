@@ -1,5 +1,3 @@
-//! Calls, returns, branches, and unwinding to an exception handler.
-
 use std::sync::Arc;
 
 use super::{Flow, Frame, FuncKind, HostFunc, InstData, Store};
@@ -9,7 +7,6 @@ use crate::wasmrt::value::{Ref, Value};
 use crate::wasmrt::Error;
 
 impl Store {
-    /// Calls a function from the host with the arguments given.
     pub fn invoke(&mut self, func: u32, args: &[Value]) -> Result<Vec<Value>, Error> {
         let ty = self.funcs[func as usize].ty.func().expect("function type");
         if args.len() != ty.params.len() {
@@ -55,7 +52,6 @@ impl Store {
         Ok(())
     }
 
-    /// A frame for a call whose arguments are on top of the stack.
     fn frame(
         &mut self,
         inst: Arc<InstData>,
@@ -81,7 +77,6 @@ impl Store {
         })
     }
 
-    /// Calls `func`, whose arguments are on top of the stack, from the frame `f`.
     pub(super) fn call(&mut self, func: u32, f: &mut Frame) -> Result<Flow, Error> {
         let callee = &self.funcs[func as usize];
         let ty = callee.ty.func().expect("function type");
@@ -147,7 +142,6 @@ impl Store {
         }
     }
 
-    /// Unwinds from the op before `f.pc` to the innermost matching handler.
     pub(super) fn throw(&mut self, exn: u32, f: &mut Frame, entry: usize) -> Result<(), Error> {
         loop {
             let at = f.pc - 1;

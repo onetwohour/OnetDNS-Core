@@ -1,6 +1,3 @@
-//! One walk and its exchanges: the servers of each step asked in turn, and replies matched to what
-//! was sent.
-
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,37 +18,29 @@ use crate::ttl::min_optional_ttl;
 use crate::walk::{NextQuery, PendingReferral, StepOutcome, Walk, WalkStart};
 use crate::{RecurseError, Recursor};
 
-/// What a session opens and watches its sockets with.
 pub(super) struct Place<'p, 'a> {
     pub(super) udp: &'p mut UdpSockets<'a>,
-    /// The session's slot.
     pub(super) tag: u32,
-    /// No socket is left for a session that already has one.
     pub(super) crowded: bool,
 }
 
 struct Attempt {
     rung: Rung,
-    /// Kept as sent; the reply is matched against it.
     sent: Message,
     sent_at: Instant,
     deadline: Instant,
-    /// When to look at it though its socket is quiet.
     due: Instant,
     via: Via,
 }
 
 enum Via {
-    /// The session's UDP socket.
     Udp(Resend),
     Connection(Box<ConnectionExchange>),
 }
 
-/// An exchange that ended with a reply.
 struct Answered {
     rung: Rung,
     sent: Message,
-    /// None when it was not timed.
     rtt: Option<Duration>,
 }
 
@@ -60,12 +49,10 @@ impl Attempt {
         matches!(self.via, Via::Udp(_))
     }
 
-    /// Whether `socket` is its connection's.
     fn waits_on(&self, socket: Handle) -> bool {
         matches!(&self.via, Via::Connection(connection) if connection.waits_on(socket))
     }
 
-    /// Does what is due. Some once the exchange is over.
     fn go_on(
         &mut self,
         udp: &[Option<Udp>; 2],
@@ -94,7 +81,6 @@ impl Attempt {
     }
 }
 
-/// A walk without a server to ask, until an address is found for one.
 pub(super) struct AddressWait {
     pub(super) lookups: NsLookups,
     pub(super) found: Vec<SocketAddr>,
@@ -103,9 +89,7 @@ pub(super) struct AddressWait {
 }
 
 enum After {
-    /// A delegation that came without a usable address.
     Descend(Box<PendingReferral>),
-    /// Every server known failed, for this reason.
     AskAgain(RecurseError),
 }
 
@@ -119,7 +103,6 @@ impl AddressWait {
         }
     }
 
-    /// Leaves out a server of `walk` that failed already.
     pub(super) fn add(&mut self, r: &Recursor, walk: &Walk, addrs: &[IpAddr], ttl: u32) {
         let failed: &[SocketAddr] = match &self.after {
             After::AskAgain(_) => &walk.step().servers,
@@ -138,40 +121,28 @@ impl AddressWait {
 pub(super) enum SessionEnd {
     Done(Message),
     Failed(RecurseError),
-    /// Not over: `resume` it once an address is found.
     NeedAddress(AddressWait),
 }
 
 pub(super) struct Session {
     pub(super) walk: Walk,
     pub(super) validate: bool,
-    /// The walk began at a cached delegation.
     from_cache: bool,
     pub(super) budget: QueryBudget,
     steps: usize,
-    /// One step a label and one a delegation; only answers that lead nowhere take more.
     step_cap: usize,
     plan: NextQuery,
-    /// The cut whose DS the step asks for.
     ds_of: Option<Box<PendingReferral>>,
-    /// Exchanges the step has not started, the next one last.
     left: Vec<Rung>,
     per_server: Duration,
     attempts: Vec<Attempt>,
-    /// When to start the next exchange beside the one under way. None while no socket is to be had
-    /// for it, until that one ends.
     ask_next_at: Option<Instant>,
-    /// The step's last reply that could not be used.
     unusable: Option<Message>,
-    /// The server whose reply the walk went on from last.
     pub(super) answered_by: Option<SocketAddr>,
-    /// For IPv4 and IPv6, this walk's alone and kept from step to step.
     udp: [Option<Udp>; 2],
 }
 
 impl Session {
-    /// Begins at `start`, else at the closest cached delegation, else at the root. `ask` sends the
-    /// first query.
     pub(super) fn new(
         r: &Recursor,
         qname: Name,
@@ -244,8 +215,6 @@ impl Session {
         self.ask(r, place, now)
     }
 
-    /// What `error` leads to: a walk that began at a cached delegation begins again at the root,
-    /// as the servers cached may be gone.
     pub(super) fn start_over(
         &mut self,
         r: &Recursor,
@@ -272,8 +241,6 @@ impl Session {
         self.ask(r, place, now)
     }
 
-    /// Starts the exchanges that are due. The step is over once none is under way and none is left
-    /// to start.
     fn go_on_asking(
         &mut self,
         r: &Recursor,
@@ -352,7 +319,7 @@ impl Session {
             }
         };
         self.ask_next_at = Some(now + rung.patience(usual));
-        // Most steps have one at a time, and `push` alone would make room for four.
+        // `push` alone would make room for four, and most steps have one.
         self.attempts.reserve_exact(1);
         self.attempts.push(Attempt {
             rung,
@@ -365,7 +332,6 @@ impl Session {
         Ok(())
     }
 
-    /// Closes the UDP sockets no exchange is waited for on, except the one to ask `next` from.
     fn close_idle(&mut self, next: Option<SocketAddr>, sockets: &mut UdpSockets<'_>) {
         for (of, udp) in self.udp.iter_mut().enumerate() {
             let waiting = self.attempts.iter().filter(|attempt| attempt.is_over_udp());
@@ -377,7 +343,6 @@ impl Session {
         }
     }
 
-    /// An exchange ended without an answer after `given`, so the next is due.
     fn failed(
         &mut self,
         r: &Recursor,
@@ -409,7 +374,6 @@ impl Session {
         None
     }
 
-    /// No server is left to ask, or no time.
     fn step_over(
         &mut self,
         r: &Recursor,
@@ -424,7 +388,6 @@ impl Session {
         }
     }
 
-    /// Every server known failed for `error`; the zone may have others whose address is not known.
     fn exhausted(&mut self, r: &Recursor, error: RecurseError, now: Instant) -> SessionEnd {
         if now < self.budget.deadline && self.walk.lookups.left(r) > 0 {
             let lookups = std::mem::take(&mut self.walk.lookups);
@@ -440,7 +403,6 @@ impl Session {
             || self.attempts.iter().any(|attempt| attempt.waits_on(socket))
     }
 
-    /// The poller found `socket` ready, which the session waits on.
     pub(super) fn on_ready(
         &mut self,
         r: &Recursor,
@@ -455,8 +417,7 @@ impl Session {
         }
         let mut open = self.udp.iter().flatten();
         let udp = open.find(|udp| handle(&***udp) == socket)?;
-        // One datagram per call, so a flood of forged ones at this port cannot keep the thread from
-        // the other sockets; the poller reports the socket again while more wait.
+        // One a call, so a flood of forged datagrams cannot keep the thread from other sockets.
         let received = onetdns_core::udp::receive(udp, |bytes, from| {
             Message::parse_udp_reply(bytes).map(|reply| (reply, from))
         });
@@ -464,9 +425,7 @@ impl Session {
         self.on_datagram(r, place, reply, from, now)
     }
 
-    /// The server's address, the ID and the question must match what was sent, or the reply may be
-    /// forged. One that is cut short, or does not echo the name's case, sends the query to the same
-    /// server over TCP, which a forger cannot answer.
+    /// A mismatch may be forged. A forger cannot answer over TCP.
     fn on_datagram(
         &mut self,
         r: &Recursor,
@@ -578,7 +537,6 @@ impl Session {
         self.go_on_from(r, place, reply, now)
     }
 
-    /// Also at the zone's other servers, which the next query may ask.
     fn probe_encryption(&self, r: &Recursor, answered: IpAddr, request: &Message) {
         let Some(encryption) = r.opportunistic else {
             return;
@@ -592,9 +550,7 @@ impl Session {
         }
     }
 
-    /// Drops the exchanges still under way, noting how long each went unanswered. One over
-    /// encryption may include a handshake, so it is no RTT sample; when it outlasted its patience,
-    /// later queries do not wait on that route.
+    /// One over encryption may include a handshake, so it is no RTT sample.
     fn give_up_the_rest(&mut self, r: &Recursor, now: Instant) {
         for attempt in self.attempts.drain(..) {
             let Rung { endpoint, over, .. } = attempt.rung;
@@ -697,8 +653,6 @@ impl Session {
         }
     }
 
-    /// Where to ask for the keys of the next zone the walk entered, unless they are known, being
-    /// fetched, or not needed to validate the answer.
     pub(super) fn next_unkeyed(
         &mut self,
         r: &Recursor,
@@ -727,7 +681,6 @@ impl Session {
         Some(WalkStart::at(step))
     }
 
-    /// When to call `on_timers` though no socket is ready.
     pub(super) fn next_wake(&self) -> Option<Instant> {
         let may_ask = !self.left.is_empty() && self.attempts.len() < MAX_EXCHANGES_PER_QUERY;
         let ask_next = self.ask_next_at.filter(|_| may_ask);
@@ -743,7 +696,6 @@ impl Session {
         self.udp.iter().flatten().count() + connections.count()
     }
 
-    /// Gives up its UDP sockets, and with them their ports.
     pub(super) fn close(&mut self, sockets: &mut UdpSockets<'_>) {
         for udp in self.udp.iter_mut().filter_map(Option::take) {
             sockets.close(udp);
@@ -751,20 +703,17 @@ impl Session {
     }
 }
 
-/// Out of the one of a session's UDP sockets that reaches `server`.
 fn send(udp: &[Option<Udp>; 2], query: &Message, server: SocketAddr) -> Result<(), ForwardError> {
     let udp = udp[family(server)].as_ref().ok_or(ForwardError::Busy)?;
     onetdns_forward::with_query_wire(query, |wire| udp.send_to(wire, server))??;
     Ok(())
 }
 
-/// Which of a session's UDP sockets reaches `server`.
 fn family(server: SocketAddr) -> usize {
     usize::from(server.is_ipv6())
 }
 
-/// Running out of upstream sockets or file descriptors fails here first. This runs per query, so
-/// only power-of-two counts are logged.
+/// Runs per query, so only powers of two are logged.
 fn note_no_socket(error: &std::io::Error) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;

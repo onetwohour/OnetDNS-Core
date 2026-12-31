@@ -27,8 +27,7 @@ fn endpoints(dnssec: bool, address: Option<&str>) -> Endpoints {
 
 #[test]
 fn doh_stamp_matches_a_published_one() {
-    // Cloudflare's published stamp sets the no-log and no-filter bits too; the layout after
-    // the props is what this checks.
+    // Cloudflare's published stamp, which also sets the no-log and no-filter bits.
     let mut e = endpoints(true, Some("1.0.0.1"));
     e.hostname = Some("dns.cloudflare.com".to_string());
     let stamp = e.stamp(Transport::Doh, 443, e.address).unwrap().unwrap();
@@ -111,7 +110,7 @@ fn a_stamp_missing_a_required_part_is_left_out() {
 
 #[test]
 fn dnscrypt_stamp_matches_a_published_one() {
-    // AdGuard's published stamp also sets the no-log bit.
+    // AdGuard's published stamp, which also sets the no-log bit.
     let mut published = decode("sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFsigxDIuUso_OQhzIjIuZG5zY3J5cHQuZGVmYXVsdC5uczEuYWRndWFyZC5jb20");
     let mut e = endpoints(true, Some("94.140.14.14"));
     e.dnscrypt = Some(DnscryptIdentity {
@@ -127,8 +126,6 @@ fn dnscrypt_stamp_matches_a_published_one() {
 }
 
 #[test]
-/// Each DNSCrypt listener also gets a relay stamp when relaying is on: the type, then the
-/// address alone, with no properties.
 fn a_relaying_dnscrypt_listener_gets_a_relay_stamp() {
     let stamps = |relay: bool| {
         let cfg = Config {

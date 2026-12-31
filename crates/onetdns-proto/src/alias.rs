@@ -1,17 +1,10 @@
-//! Following CNAME and DNAME through an answer section (RFC 1034, RFC 6672).
-
 use crate::{DnsClass, Message, Name, RData, Record, RecordType};
 
-/// The aliases a walk follows from the question, so it looks at one name more than this. A longer
-/// chain counts as unanswered, and so does a loop.
 pub const MAX_ALIASES: usize = 16;
 
-/// Where the answers lead from one name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Alias<'a> {
-    /// The CNAME at the name points here.
     Cname(&'a Name),
-    /// The DNAME `record` at an ancestor of the name rewrites it to `target`.
     Dname { record: &'a Record, target: Name },
 }
 
@@ -24,13 +17,10 @@ impl Alias<'_> {
     }
 }
 
-/// The answers lead one name two ways, or to a name that cannot exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AliasConflict;
 
-/// The alias `answers` give `name`. A DNAME at an ancestor decides, the longest owner first, and a
-/// CNAME at the name is then the one a server synthesized from it, so it must match. Following
-/// either one when they disagree would make the answer depend on which was read.
+/// RFC 6672: a CNAME beside a DNAME that applies was synthesized from it, so both must agree.
 pub fn next_alias<'a>(
     name: &Name,
     class: DnsClass,
@@ -49,21 +39,14 @@ pub fn next_alias<'a>(
     Ok(Some(Alias::Dname { record, target }))
 }
 
-/// Whether `answers` answer the question: the walk from it reaches a name holding the asked type.
-/// False on a conflict or a chain longer than `MAX_ALIASES`: caching such a response as an answer
-/// would let a peer that sent only unrelated records occupy the cache.
 pub fn answers_question(request: &Message, answers: &[Record]) -> bool {
     walk(request, answers).is_some_and(|(_, answered)| answered)
 }
 
-/// The name the walk from the question stops at, which a negative answer is about. None on a
-/// conflict or a chain longer than `MAX_ALIASES`.
 pub fn chain_end(request: &Message, answers: &[Record]) -> Option<Name> {
     walk(request, answers).map(|(end, _)| end)
 }
 
-/// Follows the aliases from the question until a name holds the asked type, ANY taking any record
-/// and so a CNAME too (RFC 1034), or no alias leads on. Returns that name and whether it answers.
 fn walk(request: &Message, answers: &[Record]) -> Option<(Name, bool)> {
     let question = request.questions.first()?;
     let mut current = question.name.clone();
@@ -82,7 +65,6 @@ fn walk(request: &Message, answers: &[Record]) -> Option<(Name, bool)> {
     None
 }
 
-/// Records other than the CNAME's own signatures and NSEC beside it are a conflict.
 fn cname_at<'a>(
     name: &Name,
     class: DnsClass,

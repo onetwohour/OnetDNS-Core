@@ -1,5 +1,3 @@
-//! One rule line in AdGuard, ABP, or hosts syntax, read into the placement it makes.
-
 use std::net::IpAddr;
 
 use onetdns_core::RewriteTarget;
@@ -28,8 +26,7 @@ struct RuleMods<'a> {
     denyallow: Vec<String>,
 }
 
-/// Browser-only modifiers that mean nothing to a DNS server are counted as not applicable, not as
-/// errors; counting them as errors would bury real problems in the report.
+/// Counted as not applicable, or real errors would drown in the report.
 fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleMods<'a>> {
     let mut out = RuleMods {
         important: false,
@@ -201,8 +198,6 @@ fn route_regex_rule(pat: &str, m: RuleMods, allow: bool, acc: &mut Accum) {
     acc.emit(Placement::Regex { slot, pattern }, badfilter);
 }
 
-/// Formats are told apart by prefix: `||` is a domain, `@@` an allow rule, `/` a regex, anything
-/// else a hosts line or a bare domain.
 #[expect(clippy::too_many_lines)]
 pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
     let line = line.trim();
@@ -296,7 +291,7 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
                     continue;
                 }
                 let domain = host.to_string();
-                // In an allow list the line only exempts the name; the address is not used.
+                // In an allow list the line only exempts the name.
                 let placement = if allow || is_unspecified_or_loopback(&ip) {
                     Placement::Domain {
                         slot: Slot::Plain(Kind::of(allow, important)),
@@ -344,8 +339,6 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
     acc.emit(placement, badfilter);
 }
 
-/// The per-type sets a `$dnstype` rule lands in, or None without one. Exclusions win over
-/// inclusions.
 fn typed_slots(
     allow: bool,
     dnstypes: Vec<RecordType>,
@@ -377,7 +370,6 @@ fn typed_slots(
     )
 }
 
-/// Takes a trimmed line. Anything else is a blank line or a comment and does not change the filter.
 pub(super) fn is_rule_line(line: &str) -> bool {
     !(line.is_empty() || line.starts_with('#') || line.starts_with('!'))
 }
@@ -387,7 +379,6 @@ fn skip_invalid_pattern(acc: &mut Accum) {
     acc.parts.report.invalid_pattern += 1;
 }
 
-/// Browser-only modifiers, which do not apply to a DNS server.
 fn is_network_modifier(key: &str) -> bool {
     matches!(
         key,
@@ -439,9 +430,6 @@ fn is_network_modifier(key: &str) -> bool {
     )
 }
 
-/// Places a `$dnsrewrite` rule; `value` is None for `$dnsrewrite` without one. In an allow rule it
-/// is an exception that lifts the `$dnsrewrite` rules with that value, or all of them without one,
-/// and never answers by itself.
 fn dnsrewrite_placement(
     pattern: String,
     regex: bool,
@@ -492,7 +480,6 @@ fn dnsrewrite_placement(
     })
 }
 
-/// Takes `VALUE` or `RCODE;RRTYPE;VALUE`; the full form with an empty value answers with the code.
 fn parse_dnsrewrite(value: &str) -> Option<RewriteValue> {
     let segs: Vec<&str> = value.split(';').collect();
     let val = match segs.as_slice() {
@@ -541,13 +528,11 @@ fn looks_like_domain(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
 }
 
-/// The addresses that mean blocked in hosts format.
+/// The addresses that mean blocked in hosts files.
 pub(super) fn is_unspecified_or_loopback(ip: &IpAddr) -> bool {
     ip.is_unspecified() || ip.is_loopback()
 }
 
-/// The dashboard shows the reason.
-/// `allow` is whether the rule goes into an allow list, where every rule is an exception.
 pub fn validate_rule(line: &str, allow: bool) -> Result<(), String> {
     let trimmed = line.trim();
     if !is_rule_line(trimmed) {

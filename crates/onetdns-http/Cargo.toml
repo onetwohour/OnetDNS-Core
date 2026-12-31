@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-# 원시 바이트로 응답을 만드는 Resp::parsed 를 외부 크레이트 테스트에 노출한다.
 resp-test-parse = []
 
 [dependencies]

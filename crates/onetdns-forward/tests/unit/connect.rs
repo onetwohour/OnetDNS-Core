@@ -13,8 +13,6 @@ fn upstream_connections_send_without_waiting_for_acks() {
 }
 
 #[test]
-/// A config on trial may still be refused, so only the preparing thread's lookups leave from
-/// its address.
 fn a_trial_source_stays_on_its_thread() {
     let upstream: SocketAddr = "192.0.2.1:853".parse().unwrap();
     let running = outgoing_bind(upstream);

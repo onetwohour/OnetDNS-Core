@@ -1,7 +1,3 @@
-//! Linux starts workers from this supervisor's own image through /proc/self/exe; macOS has no such
-//! path and starts them from the install path. On both, a successor that took over is handed to the
-//! supervisor of its own version by exec.
-
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -19,14 +15,11 @@ use crate::generation::handoff::wire::{Frame, Reader, Stream};
 use crate::generation::handoff::LinkError;
 use crate::tui::ChildConsole;
 
-/// The image this parent is running. The install path would name another version after an
-/// update's rename, or gain a ` (deleted)` suffix.
+/// The install path would name another version after an update.
 #[cfg(target_os = "linux")]
 pub(super) const SELF_IMAGE: &str = "/proc/self/exe";
-/// Set when a supervisor execs a new version: the PID of the worker it hands down and the
-/// descriptor of its end of that worker's channel.
+/// The PID of the worker handed down and the descriptor of its channel.
 const ADOPT_ENV: &str = "ONETDNS_SUPERVISOR_ADOPT";
-/// The terminal settings handed down with it.
 const CONSOLE_ENV: &str = "ONETDNS_SUPERVISOR_CONSOLE";
 #[cfg(target_os = "linux")]
 const PR_SET_DUMPABLE: libc::c_int = 4;
@@ -73,7 +66,6 @@ impl Process {
         }
     }
 
-    /// Asks it to shut down.
     pub(super) fn stop(&self) {
         self.signal(libc::SIGTERM);
     }
@@ -94,14 +86,12 @@ impl Process {
     }
 }
 
-/// A worker restarted after a crash runs this supervisor's own version.
 #[cfg(target_os = "linux")]
 pub(super) fn worker_image() -> BoxResult<PathBuf> {
     Ok(PathBuf::from(SELF_IMAGE))
 }
 
-/// After an update's rename no path names this supervisor's own image, so workers run the install
-/// path. The supervisor execs the version it holds once that version is confirmed.
+/// On macOS no path names this supervisor's own image after an update.
 #[cfg(target_os = "macos")]
 pub(super) fn worker_image() -> BoxResult<PathBuf> {
     crate::update::install::current()
@@ -122,8 +112,7 @@ pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
     process.env(CHANNEL_ENV, worker_fd.to_string());
     #[cfg(target_os = "linux")]
     crate::os::net::harden_child_env(&mut process);
-    // SAFETY: Runs between fork and exec and calls only fcntl, which is async-signal-safe. The
-    // worker's end is the one descriptor kept open across exec.
+    // SAFETY: runs between fork and exec and calls only fcntl, which is async-signal-safe.
     unsafe {
         process.pre_exec(move || {
             if libc::fcntl(worker_fd, libc::F_SETFD, 0) < 0 {
@@ -144,7 +133,6 @@ pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
     ))
 }
 
-/// The worker a supervisor of the previous version handed down when it exec'd this one.
 pub(super) fn adopted() -> BoxResult<Option<(Process, Stream)>> {
     let Some(named) = std::env::var_os(ADOPT_ENV) else {
         return Ok(None);
@@ -170,14 +158,12 @@ pub(super) fn adopted() -> BoxResult<Option<(Process, Stream)>> {
     Ok(Some((Process { pid }, channel)))
 }
 
-/// The terminal settings a supervisor of the previous version handed down with its worker.
 pub(super) fn handed_down_console() -> Option<ChildConsole> {
     let text = std::env::var(CONSOLE_ENV).ok();
     std::env::remove_var(CONSOLE_ENV);
     ChildConsole::decode(&text?)
 }
 
-/// Replaces this supervisor with the installed version, which goes on supervising `worker`.
 /// Returns only when exec failed, with the reason.
 pub(super) fn exec_adopting(worker: &Worker, console: Option<&ChildConsole>) -> String {
     let install = match crate::update::install::current() {
@@ -203,13 +189,11 @@ pub(super) fn exec_adopting(worker: &Worker, console: Option<&ChildConsole>) -> 
     format!("Could not start {}: {error}", install.path().display())
 }
 
-/// A Unix supervisor follows every update by replacing itself.
 pub(super) fn follow_install() -> Result<(), String> {
     Err(supersede())
 }
 
-/// Execs the installed version in this process's place. Returns only when exec failed, with the
-/// reason.
+/// Returns only when exec failed, with the reason.
 pub(super) fn supersede() -> String {
     match crate::update::install::current() {
         Ok(install) => format!(
@@ -221,7 +205,6 @@ pub(super) fn supersede() -> String {
     }
 }
 
-/// Workers inherit the core limit.
 pub(super) fn harden() -> BoxResult<()> {
     disable_core_dumps()
         .with_context(|| "Could not disable core dumps in the supervisor process")?;
@@ -231,7 +214,7 @@ pub(super) fn harden() -> BoxResult<()> {
     Ok(())
 }
 
-/// A dump would hold keys and tokens, and writing a large one delays the restart.
+/// A dump would hold keys and tokens.
 fn disable_core_dumps() -> io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: 0,
@@ -251,8 +234,7 @@ fn disable_process_dumping() -> io::Result<()> {
     Ok(())
 }
 
-/// A child started through `SELF_IMAGE` is named exe, which hides it from top, pgrep and OOM
-/// records. Call before starting threads; they inherit the name.
+/// Else it is named exe, which hides it from top, pgrep and OOM records.
 #[cfg(target_os = "linux")]
 fn restore_process_name() -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -270,7 +252,6 @@ fn restore_process_name() -> io::Result<()> {
     Ok(())
 }
 
-/// Blocks dumps and restores the process name of a worker, before it starts threads.
 #[cfg(target_os = "linux")]
 pub(super) fn prepare_worker() -> BoxResult<()> {
     disable_process_dumping()
@@ -281,25 +262,21 @@ pub(super) fn prepare_worker() -> BoxResult<()> {
     Ok(())
 }
 
-/// A macOS worker starts from the install path, which gives it its name.
 #[cfg(target_os = "macos")]
 pub(super) fn prepare_worker() -> BoxResult<()> {
     Ok(())
 }
 
-/// Bytes the system has available and the current worker uses.
 #[cfg(target_os = "linux")]
 pub(super) fn memory(current: &Process) -> Option<(u64, u64)> {
     memory_of(&current.pid.to_string())
 }
 
-/// Bytes the system has available and this process uses.
 #[cfg(target_os = "linux")]
 pub(crate) fn own_memory() -> Option<(u64, u64)> {
     memory_of("self")
 }
 
-/// CPU time this process has used, in user and kernel mode together.
 pub(crate) fn own_cpu_time() -> Option<std::time::Duration> {
     // SAFETY: All-zero bits are a valid rusage.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -315,7 +292,6 @@ pub(crate) fn own_cpu_time() -> Option<std::time::Duration> {
     Some(time(usage.ru_utime)? + time(usage.ru_stime)?)
 }
 
-/// `pid` names a directory under /proc.
 #[cfg(target_os = "linux")]
 fn memory_of(pid: &str) -> Option<(u64, u64)> {
     let read = |path: &str, field: &str| {
@@ -330,7 +306,6 @@ fn memory_of(pid: &str) -> Option<(u64, u64)> {
     ))
 }
 
-/// A field in kB from `/proc/meminfo` or `/proc/<pid>/status`.
 #[cfg(target_os = "linux")]
 fn kib(text: &str, field: &str) -> Option<u64> {
     text.lines()
@@ -342,19 +317,17 @@ fn kib(text: &str, field: &str) -> Option<u64> {
         .ok()
 }
 
-/// Bytes the system has available and the current worker uses.
 #[cfg(target_os = "macos")]
 pub(super) fn memory(current: &Process) -> Option<(u64, u64)> {
     memory_of(current.pid)
 }
 
-/// Bytes the system has available and this process uses.
 #[cfg(target_os = "macos")]
 pub(crate) fn own_memory() -> Option<(u64, u64)> {
     memory_of(libc::pid_t::try_from(std::process::id()).ok()?)
 }
 
-/// Available is the share of memory the kernel reports for its memory pressure level.
+/// Available is the share the kernel reports for its memory pressure level.
 #[cfg(target_os = "macos")]
 fn memory_of(pid: libc::pid_t) -> Option<(u64, u64)> {
     let total: u64 = sysctl(c"hw.memsize")?;
@@ -369,7 +342,6 @@ fn memory_of(pid: libc::pid_t) -> Option<(u64, u64)> {
     (filled == size).then_some((total / 100 * level, info.pti_resident_size))
 }
 
-/// A sysctl value exactly the size of `T`.
 #[cfg(target_os = "macos")]
 fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
     let mut value = T::default();
@@ -395,8 +367,6 @@ pub(super) fn status_text(status: ExitStatus) -> String {
     }
 }
 
-/// A frame of `kind` carrying one end of a link. The descriptor goes to whichever process reads
-/// the frame.
 pub(super) fn with_stream(
     kind: u8,
     stream: Stream,
@@ -416,8 +386,7 @@ pub(super) fn take_stream(mut frame: Frame) -> Result<Stream, LinkError> {
     Ok(UnixStream::from(frame.fds.remove(0)))
 }
 
-/// The descriptor came through the environment, so it is checked to be an open Unix stream socket
-/// before this process owns it, and closed on exec so the processes it starts do not inherit it.
+/// The descriptor came through the environment, so it is checked first.
 pub(super) fn adopt(named: &str) -> BoxResult<Stream> {
     let invalid = || {
         crate::anyhow!(format!(
@@ -463,17 +432,13 @@ pub(super) fn adopt(named: &str) -> BoxResult<Stream> {
     if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(invalid());
     }
-    // SAFETY: Whoever named this descriptor passed it to this process alone, and the variable
-    // naming it is gone, so nothing else owns it.
+    // SAFETY: passed to this process alone, and the variable naming it is gone.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     debug_assert_eq!(owned.as_raw_fd(), fd);
     Ok(UnixStream::from(owned))
 }
 
-/// Stops this worker once the supervisor is gone. The supervisor holds its end of the channel for
-/// the worker's whole life, across its own exec too, so the end of the stream means it died without
-/// stopping the worker, which would otherwise keep the ports a restarted service needs. Windows
-/// keeps the worker in a job object instead.
+/// The supervisor holds its end for life, so the end of the stream means it died.
 pub(super) fn watch_supervisor(channel: &Stream) -> BoxResult<()> {
     let closed = until_released(channel)?;
     std::thread::Builder::new()
@@ -491,8 +456,6 @@ pub(super) fn watch_supervisor(channel: &Stream) -> BoxResult<()> {
     Ok(())
 }
 
-/// Waits until the other end closes `link`: the predecessor does after leaving the console, the
-/// supervisor when it dies.
 #[cfg(target_os = "linux")]
 pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     let link = link
@@ -516,10 +479,7 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     }))
 }
 
-/// Waits until the other end closes `link`: the predecessor does after leaving the console, the
-/// supervisor when it dies. Messages go on over the same link meanwhile, so readable data must not
-/// end the wait: an edge-triggered read filter wakes on each change, and only its end-of-file flag
-/// counts.
+/// Messages go on over the link, so only the end-of-file flag counts.
 #[cfg(target_os = "macos")]
 pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     let link = link

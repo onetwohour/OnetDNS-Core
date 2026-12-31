@@ -13,7 +13,6 @@ use crate::dhcp6::testing::{
 };
 use onetdns_core::unix_now;
 
-/// The message to every server about one address of the client.
 fn to_every_server(msg_type: u8, duid: &[u8], iaid: [u8; 4], address: Ipv6Addr) -> Message {
     Message {
         msg_type,
@@ -22,7 +21,6 @@ fn to_every_server(msg_type: u8, duid: &[u8], iaid: [u8; 4], address: Ipv6Addr) 
     }
 }
 
-/// The message to this server about one address of the client.
 fn about_address(
     msg_type: u8,
     duid: &[u8],
@@ -37,7 +35,6 @@ fn about_address(
     message
 }
 
-/// Solicits and requests an address for the IA, as a client does.
 fn lease(duid: &[u8], iaid: [u8; 4], pool: &mut Lease6Pool, cfg: &Dhcp6Config) -> Ipv6Addr {
     let address = assigned_address(&answer(&solicit(duid, iaid), pool, cfg).unwrap());
     let request = about_address(REQUEST, duid, iaid, address, cfg);
@@ -48,14 +45,12 @@ fn lease(duid: &[u8], iaid: [u8; 4], pool: &mut Lease6Pool, cfg: &Dhcp6Config) -
     address
 }
 
-/// The top-level status code.
 fn status(message: &Message) -> Option<u16> {
     Some(u16::from_be_bytes(
         message.option(OPT_STATUS_CODE)?.try_into().unwrap(),
     ))
 }
 
-/// Of the only IA.
 fn ia_status(message: &Message) -> Option<u16> {
     let ia = message.option(OPT_IA_NA).expect("IA_NA 하나");
     let (_, status) = Options(&ia[12..])
@@ -64,7 +59,6 @@ fn ia_status(message: &Message) -> Option<u16> {
     Some(u16::from_be_bytes(status.try_into().unwrap()))
 }
 
-/// In request order.
 fn assigned_ias(message: &Message) -> Vec<([u8; 4], Ipv6Addr)> {
     message
         .options
@@ -77,7 +71,6 @@ fn assigned_ias(message: &Message) -> Vec<([u8; 4], Ipv6Addr)> {
         .collect()
 }
 
-/// Of the only IA.
 fn assigned_address(message: &Message) -> Ipv6Addr {
     let [(_, address)] = assigned_ias(message)[..] else {
         panic!("IA 하나에 주소가 있어야 합니다");
@@ -97,7 +90,6 @@ fn ia_lifetimes(message: &Message) -> (u32, u32, u32, u32) {
 }
 
 #[test]
-/// Neither saturates in the T2 computation nor loses the infinity meaning.
 fn large_lease_lifetime_keeps_rfc_renewal_timers() {
     for lease in [u32::MAX - 1, u32::MAX] {
         let mut c = cfg();
@@ -128,7 +120,6 @@ fn large_lease_lifetime_keeps_rfc_renewal_timers() {
 }
 
 #[test]
-/// Truncation at the receive buffer must not hide a trailing duplicate CLIENT_ID.
 fn receive_capacity_covers_tail_option_validation() {
     let c = cfg();
     let mut request = solicit(b"tail-dup", [0, 0, 0, 1]);
@@ -155,7 +146,6 @@ fn unknown_options_are_ignored() {
 }
 
 #[test]
-/// The worst-case multi-IA response is checked against the UDP limit before any state changes.
 fn multi_ia_response_budget_is_checked_before_state_changes() {
     let mut c = cfg();
     c.range_end = "2001:db8::ffff".parse().unwrap();
@@ -175,7 +165,6 @@ fn multi_ia_response_budget_is_checked_before_state_changes() {
         let per_ia = 4 + ia_na_option([0; 4], Ipv6Addr::UNSPECIFIED).1.len();
         1 + (MAX_STANDARD_IPV6_UDP_PAYLOAD - one.unwrap().encode().len()) / per_ia
     };
-    // Requested DNR options count against the same budget.
     assert!(capacity(true) < capacity(false));
 
     for asks_for_dnr in [false, true] {
@@ -289,8 +278,7 @@ fn only_a_reply_that_binds_leaves_a_lease_file_write() {
 }
 
 #[test]
-/// Devices that saw the O flag in a router advertisement ask for DNS servers only this way.
-/// Requests carrying IA options or naming another server are dropped per RFC 9915.
+/// RFC 9915.
 fn information_request_gets_dns_servers() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -352,7 +340,6 @@ fn request_commits_the_address_advertised_to_each_duid() {
 }
 
 #[test]
-/// A mismatched IAADDR changes no state.
 fn request_and_release_require_the_owned_ia_address() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -414,7 +401,6 @@ fn an_address_that_is_only_offered_cannot_be_renewed_released_or_declined() {
 }
 
 #[test]
-/// Missing, truncated, or repeated IA_NA is refused.
 fn address_messages_require_one_well_formed_ia_na() {
     let c = cfg();
     let address = "2001:db8::100".parse().unwrap();
@@ -480,7 +466,6 @@ fn address_messages_require_one_well_formed_ia_na() {
 }
 
 #[test]
-/// A repeated or another server's SERVER_ID cannot commit a valid offer.
 fn request_requires_one_server_id() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -518,7 +503,6 @@ fn same_duid_can_hold_distinct_iaids() {
 }
 
 #[test]
-/// Knowing the advertised address is not enough to commit the offer under another IAID.
 fn request_cannot_switch_the_offered_iaid() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -533,7 +517,6 @@ fn request_cannot_switch_the_offered_iaid() {
 }
 
 #[test]
-/// busybox udhcpc6 sends its Request with the IAID alone.
 fn a_request_without_an_address_hint_commits_the_offer() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -565,7 +548,6 @@ fn solicit_handles_multiple_identity_associations() {
 }
 
 #[test]
-/// Releasing one IA leaves the others.
 fn multiple_identity_associations_have_independent_lifecycles() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -599,7 +581,7 @@ fn multiple_identity_associations_have_independent_lifecycles() {
 }
 
 #[test]
-/// Per RFC 9915.
+/// RFC 9915.
 fn solicit_with_server_id_is_discarded() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -611,8 +593,6 @@ fn solicit_with_server_id_is_discarded() {
 }
 
 #[test]
-/// A device whose duplicate address detection found its address in use declines it. Asking again,
-/// neither it nor another device gets that address.
 fn a_declined_address_goes_to_no_device() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -638,7 +618,6 @@ fn a_declined_address_goes_to_no_device() {
 }
 
 #[test]
-/// Only the IA's own lease can be declined, and only by a Decline sent to this server.
 fn a_decline_takes_only_the_ias_own_lease() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -670,8 +649,6 @@ fn a_decline_takes_only_the_ias_own_lease() {
 }
 
 #[test]
-/// A device whose Renew went unanswered, because a restart gave this server a new identifier for
-/// example, rebinds with every server. This server extends the leases it holds.
 fn rebind_extends_the_leases_this_server_holds() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -703,9 +680,6 @@ fn rebind_extends_the_leases_this_server_holds() {
 }
 
 #[test]
-/// An address outside the range is for the server that gave it to answer, so a Rebind naming only
-/// such addresses gets no reply. One in the range that the IA does not hold gets NoBinding, so the
-/// device stops using an address this server may give to another.
 fn rebind_answers_only_for_addresses_in_the_range() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -737,8 +711,6 @@ fn rebind_answers_only_for_addresses_in_the_range() {
 }
 
 #[test]
-/// A device that may have moved to another link asks whether its addresses are still on this one.
-/// Every /64 the range reaches is, and the pool does not change.
 fn confirm_says_whether_the_addresses_are_on_this_link() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);

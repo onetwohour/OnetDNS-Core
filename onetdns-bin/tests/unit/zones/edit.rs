@@ -15,7 +15,6 @@ fn apply(zones: &ZoneState, zone: &Zone) -> Result<ZoneApplyResult, ChangeError>
 }
 
 #[test]
-/// Otherwise the file and memory would disagree.
 fn failed_zone_persistence_keeps_store_and_ixfr_journal_unchanged() {
     let dir = ScratchDir::new();
     let path = dir.join("no-parent").join("atomic.test.zone");
@@ -54,7 +53,6 @@ fn a_zone_text_with_no_room_for_reading_it_back_is_refused() {
 
 #[cfg(unix)]
 #[test]
-/// A restart or the watcher would otherwise read the change reported as not saved.
 fn a_zone_save_that_fails_after_the_rename_leaves_the_file_as_it_was() {
     let dir = ScratchDir::new();
     let path = dir.join("sync.test.zone");
@@ -78,9 +76,6 @@ fn a_zone_save_that_fails_after_the_rename_leaves_the_file_as_it_was() {
 }
 
 #[test]
-/// Also covers the management API and re-signing. When creating a zone not in memory, an
-/// existing file of the same name is not overwritten either: the watcher may not have read it
-/// yet.
 fn zone_mutation_refuses_to_overwrite_an_externally_edited_file() {
     let dir = ScratchDir::new();
     let path = dir.join("edit.test.zone");
@@ -116,8 +111,6 @@ fn zone_mutation_refuses_to_overwrite_an_externally_edited_file() {
 }
 
 #[test]
-/// A mark on a zone this server did not sign would vouch for signatures it never made. The keys
-/// are those of the zone the config names, so a zone of that name from a source stays unsigned.
 fn a_zone_change_marks_only_a_zone_this_server_signed() {
     let dir = ScratchDir::new();
     let name = onetdns_proto::Name::from_str("signed.test").unwrap();
@@ -150,9 +143,6 @@ fn a_zone_change_marks_only_a_zone_this_server_signed() {
 }
 
 #[test]
-/// Moving the serial of a zone signed elsewhere would leave its SOA under a signature over the
-/// old serial. So a record edit fails, and only the zone given whole, signed again under a later
-/// serial, replaces it, exactly as given.
 fn a_zone_signed_elsewhere_changes_only_whole_and_as_given() {
     let signed = |serial: u32, extra: &str| {
         let unsigned = onetdns_authority::parse_zone(

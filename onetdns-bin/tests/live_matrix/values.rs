@@ -1,20 +1,10 @@
-//! The values each config key takes in the live matrix. The first value of every key together is
-//! the base config, which must be valid; the others are what the pairwise rows vary.
-//!
-//! A value is the right-hand side of `key = value` with placeholders the run fills in:
-//! `{dir}` the row's directory, `{p:NAME}` a free port of this row, `{u:NAME}` a port of the
-//! upstream server, `{u:stamp}` its DNSCrypt stamp, `{socks}` the SOCKS5 proxy, and `{tok}`,
-//! `{tok2}`, `{ro}`, `{pwhash}`, `{raftkey}`, `{raftnext}`, `{raftpeer}` test credentials. List
-//! downloads refuse loopback hosts, so list URLs only check that the refusal leaves the server
-//! running.
-//! An empty value leaves the key out, so the server uses its default.
+//! The first values make the base config, which must be valid. An empty one is left out.
 
 pub const UNSET: &str = "";
 
 pub struct Domain {
     pub key: &'static str,
     pub local: &'static [&'static str],
-    /// `None` uses the local values.
     pub external: Option<&'static [&'static str]>,
 }
 
@@ -27,11 +17,9 @@ impl Domain {
     }
 }
 
-/// A key the matrix leaves at its default, and why.
 pub struct Excluded {
     pub key: &'static str,
     pub reason: &'static str,
-    /// The external run varies it after all.
     pub external: Option<&'static [&'static str]>,
 }
 
@@ -47,11 +35,9 @@ macro_rules! d {
 const UP_DOT: &str = r#"["tls://127.0.0.1:{u:dot}#up.live.test"]"#;
 
 pub static DOMAINS: &[Domain] = &[
-    // general
     d!("mode", [r#""personal""#, r#""public""#]),
     d!("backend", [r#""forward""#, r#""recurse""#, r#""split""#]),
     d!("workers", [UNSET, "2"]),
-    // listen
     d!("do_udp", [UNSET, "false"]),
     d!("do_tcp", [UNSET, "false"]),
     d!(
@@ -96,9 +82,7 @@ pub static DOMAINS: &[Domain] = &[
     ),
     d!("proxy_protocol_ports", [UNSET, "[{p:dns}]"]),
     d!("proxy_protocol_trusted", [UNSET, r#"["127.0.0.1/32"]"#]),
-    // upstream. odoh:// and ohttp:// are external only: the target's TLS name is its targethost,
-    // which locally is either an IP the test certificate cannot name or a name only a bootstrap
-    // server on port 53 could resolve.
+    // The relays are external only: locally no name reaches the target's certificate.
     d!(
         "upstream_urls",
         [
@@ -131,13 +115,12 @@ pub static DOMAINS: &[Domain] = &[
         [UNSET, r#""require_hybrid""#],
         external[UNSET]
     ),
-    // Loopback cannot reach public upstreams, so the external run uses this host's own address.
+    // Loopback cannot reach public upstreams.
     d!("query_source", [UNSET, r#""127.0.0.1""#], external [UNSET, r#""{src4}""#]),
     d!("query_source_v6", [UNSET, r#""::1""#], external [UNSET, r#""{src6}""#]),
     d!("upstream_proxy", [UNSET, r#""socks5://127.0.0.1:{socks}""#]),
     d!("upstream_proxy_username", [UNSET, r#""live""#]),
     d!("upstream_proxy_password", [UNSET, r#""live-pass""#]),
-    // cache
     d!("cache_size", [UNSET, "16"]),
     d!("min_ttl", [UNSET, "60"]),
     d!("max_ttl", [UNSET, "3600"]),
@@ -156,7 +139,6 @@ pub static DOMAINS: &[Domain] = &[
     d!("prefetch_ttl_pct", [UNSET, "50"]),
     d!("prefetch_interval_secs", [UNSET, "5"]),
     d!("rrset_roundrobin", [UNSET, "true"]),
-    // query
     d!("query_timeout_secs", [UNSET, "2"]),
     d!("max_inflight", [UNSET, "64"]),
     d!("edns_buffer_size", [UNSET, "512", "4096"]),
@@ -171,7 +153,6 @@ pub static DOMAINS: &[Domain] = &[
     d!("ecs_custom_ip", [UNSET, r#""203.0.113.1""#]),
     d!("dns64_prefix", [UNSET, r#""64:ff9b::/96""#]),
     d!("dns64_synthall", [UNSET, "true"]),
-    // filtering
     d!("blocklists", [UNSET, r#"["{dir}/block.txt"]"#]),
     d!("allowlists", [UNSET, r#"["{dir}/allow.txt"]"#]),
     d!(
@@ -249,7 +230,6 @@ pub static DOMAINS: &[Domain] = &[
             r#"[{ days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], start = "00:00", end = "23:59" }]"#,
         ]
     ),
-    // security
     d!("acl_allow", [UNSET, r#"["127.0.0.0/8", "::1/128"]"#]),
     d!("acl_deny", [UNSET, r#"["198.51.100.0/24"]"#]),
     d!("acl_drop", [UNSET, r#"["203.0.113.0/24"]"#]),
@@ -272,15 +252,13 @@ pub static DOMAINS: &[Domain] = &[
     d!("nsid", [UNSET, r#""live1""#]),
     d!("identity", [UNSET, r#""live-id""#]),
     d!("version", [UNSET, r#""live-version""#]),
-    // dnssec
     d!("dnssec", [UNSET, "true"]),
     d!("dnssec_strict", [UNSET, "false"]),
     d!("val_permissive_mode", [UNSET, "true"]),
     d!("dnssec_accept_expired", [UNSET, "true"]),
     d!("ignore_cd_flag", [UNSET, "false"]),
     d!("dnssec_rfc5011", [UNSET, "true"]),
-    // A generated root key, as saved state and as a DNSKEY record, which only the loopback-only
-    // local run can use; the external run gets the real root's DS records.
+    // The external run gets the real root's DS records instead of a generated key.
     d!(
         "dnssec_anchor_file",
         [UNSET, r#""{dir}/root.key""#, r#""{dir}/root.dnskey""#],
@@ -299,7 +277,6 @@ pub static DOMAINS: &[Domain] = &[
             r#"["probe.test", "live.test", "corp.example"]"#,
         ]
     ),
-    // recursion
     d!("do_ip4", [UNSET, "false"]),
     d!("do_ip6", [UNSET, "false"]),
     d!("prefer_ip4", [UNSET, "true"]),
@@ -339,7 +316,6 @@ pub static DOMAINS: &[Domain] = &[
             r#"[{ name = "loop", clients = ["127.0.0.0/8"], local_a = [["view.live.test", "192.0.2.60"]] }]"#,
         ]
     ),
-    // tls
     d!("tls_cert", [r#""{dir}/server.pem""#, UNSET]),
     d!("tls_key", [r#""{dir}/server.key""#, UNSET]),
     d!("tls_self_signed_host", [UNSET, r#""live.test""#]),
@@ -353,7 +329,7 @@ pub static DOMAINS: &[Domain] = &[
     d!("tls_revocation", [UNSET, r#""ocsp""#]),
     d!("tls_revocation_softfail", [UNSET, "false"]),
     d!("ddr_name", [UNSET, r#""live.test""#]),
-    // acme: issuance runs only when asked through the API, which the matrix never does
+    // Issuance runs only when asked through the API, which the matrix never does.
     d!(
         "acme_directory_url",
         [UNSET, r#""https://127.0.0.1:{p:acme}/directory""#]
@@ -367,7 +343,6 @@ pub static DOMAINS: &[Domain] = &[
     ),
     d!("acme_cert_file", [UNSET, r#""{dir}/acme/fullchain.pem""#]),
     d!("acme_key_file", [UNSET, r#""{dir}/acme/privkey.pem""#]),
-    // authority
     d!(
         "zones",
         [
@@ -418,7 +393,6 @@ pub static DOMAINS: &[Domain] = &[
         ]
     ),
     d!("update_tsig_required", [UNSET, "true"]),
-    // edge services that stay on loopback
     d!("mac_vendor_db", [UNSET, r#""{dir}/oui.txt""#]),
     d!("tftp_enable", [UNSET, "true"]),
     d!("tftp_root", [r#""{dir}/tftp""#, UNSET]),
@@ -430,11 +404,10 @@ pub static DOMAINS: &[Domain] = &[
     d!("tftp_writable", [UNSET, "true"]),
     d!("tftp_write_allow", [UNSET, r#"["127.0.0.1/32"]"#]),
     d!("tftp_allow_overwrite", [UNSET, "true"]),
-    // network
     d!("ipset_name_v4", [UNSET, r#""onetdns-live-v4""#]),
     d!("ipset_name_v6", [UNSET, r#""onetdns-live-v6""#]),
     d!("ipset_domains", [UNSET, r#"["probe.test"]"#]),
-    // Nothing listens on the Redis port: the cache must keep working while Redis is down.
+    // Nothing listens there: the cache must keep working while Redis is down.
     d!("cachedb_redis_host", [UNSET, r#""127.0.0.1""#]),
     d!("cachedb_redis_port", [UNSET, "{p:redis}"]),
     d!("cachedb_redis_expire_secs", [UNSET, "60"]),
@@ -446,7 +419,7 @@ pub static DOMAINS: &[Domain] = &[
     d!("cachedb_redis_password", [UNSET, r#""live-pass""#]),
     d!("cachedb_redis_tls", [UNSET, "true"]),
     d!("cachedb_redis_tls_ca", [UNSET, r#""{dir}/client-ca.pem""#]),
-    // cluster: the peers never answer, as when the other nodes are down
+    // The peers never answer, as when the other nodes are down.
     d!("cluster_peers", [UNSET, r#"["http://127.0.0.1:{p:peer}"]"#]),
     d!("cluster_raft", [UNSET, "true"]),
     d!("cluster_node_id", [UNSET, "1"]),
@@ -461,7 +434,6 @@ pub static DOMAINS: &[Domain] = &[
     ),
     d!("cluster_raft_node_key", [UNSET, r#""{raftkey}""#]),
     d!("cluster_raft_next_node_key", [UNSET, r#""{raftnext}""#]),
-    // policy
     d!(
         "policy",
         [
@@ -481,7 +453,6 @@ pub static DOMAINS: &[Domain] = &[
         "wasm_fail_mode",
         [r#""closed-refuse""#, r#""closed-block""#, r#""open""#]
     ),
-    // control
     d!("control_listen", [r#""127.0.0.1:{p:control}""#, UNSET]),
     // The last value shares the DoH address when listen_doh is set.
     d!(
@@ -553,7 +524,6 @@ const DATABASE: &str = "needs a running database server";
 const PORT_53: &str =
     "takes addresses only and always queries port 53, where the harness cannot listen";
 
-/// Values this platform cannot serve, with the reason.
 pub static UNIX_ONLY: &[(&str, &str, &str)] = &[(
     "tftp_enable",
     "true",

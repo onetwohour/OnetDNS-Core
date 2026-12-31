@@ -3,9 +3,7 @@ use std::io::Read;
 use crate::frame::{flags, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
 use crate::{reserve_within, H2Error};
 
-/// Reads a frame, its payload into `payload`, which keeps its capacity from frame to frame. Checks
-/// the length cap before growing it; trusting the declared length would let one 9-byte header
-/// allocate 16 MiB.
+/// Checked before growing: one 9-byte header can declare 16 MiB.
 pub(crate) fn read_frame_into<S: Read>(
     stream: &mut S,
     payload: &mut Vec<u8>,
@@ -24,8 +22,7 @@ pub(crate) fn read_frame_into<S: Read>(
     Ok(h)
 }
 
-/// The payload length `header` declares. This side never advertises a larger frame size than the
-/// default, so a longer frame breaks the protocol.
+/// This side never advertises more than the default.
 pub(crate) fn payload_len(header: &FrameHeader) -> Result<usize, H2Error> {
     let len = header.length as usize;
     if len > DEFAULT_MAX_FRAME {
@@ -34,7 +31,6 @@ pub(crate) fn payload_len(header: &FrameHeader) -> Result<usize, H2Error> {
     Ok(len)
 }
 
-/// Distinguishes a closed connection from other errors.
 fn read_exact<S: Read>(stream: &mut S, buf: &mut [u8]) -> Result<(), H2Error> {
     match stream.read_exact(buf) {
         Ok(()) => Ok(()),
@@ -43,8 +39,6 @@ fn read_exact<S: Read>(stream: &mut S, buf: &mut [u8]) -> Result<(), H2Error> {
     }
 }
 
-/// Removes padding and priority fields from a HEADERS payload, leaving the header block. A pad
-/// length larger than the remaining payload is refused instead of underflowing.
 pub(crate) fn strip_headers(payload: &[u8], fl: u8) -> Result<&[u8], H2Error> {
     let mut p = payload;
     let mut pad = 0usize;
@@ -64,7 +58,6 @@ pub(crate) fn strip_headers(payload: &[u8], fl: u8) -> Result<&[u8], H2Error> {
     Ok(&p[..p.len() - pad])
 }
 
-/// Removes padding from a DATA payload, with the same length check as `strip_headers`.
 pub(crate) fn strip_padding(payload: &[u8], fl: u8) -> Result<&[u8], H2Error> {
     if fl & flags::PADDED == 0 {
         return Ok(payload);

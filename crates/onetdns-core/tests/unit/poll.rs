@@ -120,7 +120,7 @@ fn waited(poller: &Poller, timeout: Duration) -> Vec<Ready> {
     ready
 }
 
-/// Linux reports a closed socket until a child process that another test is starting lets go of it.
+/// On Linux a child another test is starting may hold a closed socket for a moment.
 fn assert_settles_on(poller: &Poller, mut expected: Vec<u32>) {
     expected.sort_unstable();
     let started = Instant::now();
@@ -310,7 +310,7 @@ fn a_waker_ends_waits_until_it_is_cleared() {
         scope.spawn(|| waker.wake());
         assert_eq!(waited(&poller, SOON).len(), 1);
     });
-    // On Unix more than the stream has room for. Windows may still deliver some after the clear.
+    // More than the stream holds on Unix. Windows may deliver some after the clear.
     let wakes = if cfg!(unix) { 1000 } else { 1 };
     for _ in 0..wakes {
         waker.wake();
@@ -347,7 +347,6 @@ fn a_waker_ends_a_wait_without_a_limit() {
 }
 
 #[test]
-/// A peer that keeps a socket readable would otherwise wake every wait at once.
 fn a_paced_wait_starts_no_sooner_than_its_pace_after_the_last() {
     let sockets: Vec<_> = (0..256)
         .map(|_| crate::udp::bind(([127, 0, 0, 1], 0)).unwrap())
@@ -380,7 +379,6 @@ fn signals_during_a_wait_do_not_start_its_timeout_over() {
         assert!(!readable(&socket, timeout).unwrap());
         started.elapsed()
     });
-    // A wait that starts over at each signal is still waiting when these stop.
     crate::test_sockets::interrupt(&waiter, timeout * 20);
     let waited = waiter.join().unwrap();
     assert!(

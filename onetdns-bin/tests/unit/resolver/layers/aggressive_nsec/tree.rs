@@ -43,8 +43,6 @@ fn key_of(kept: &Proof) -> u16 {
     u16::from_be_bytes([kept.hash[0], kept.hash[1]])
 }
 
-/// The proofs in order and the depth of the deepest leaf, after checking that every node holds
-/// what it says it does.
 fn checked(tree: &ProofTree) -> (Vec<&Proof>, usize) {
     fn walk<'a>(subtree: &'a Subtree, proofs: &mut Vec<&'a Proof>) -> usize {
         let start = proofs.len();
@@ -89,8 +87,6 @@ fn checked(tree: &ProofTree) -> (Vec<&Proof>, usize) {
     (proofs, depth)
 }
 
-/// Checks that the tree holds exactly the proofs of `model` that outlive `after`, and that it
-/// finds for each target what the sorted list of them would.
 fn assert_holds(
     tree: &ProofTree,
     model: &BTreeMap<u16, (usize, Uptime)>,
@@ -156,7 +152,6 @@ fn proofs_match_a_sorted_map_through_writes_and_removals() {
     for _ in 0..30_000 {
         let key = random(20_000) as u16;
         let records = 1 + random(3) as usize;
-        // A few outlive the rest, so the last removal leaves them scattered over the tree.
         let expiry = match random(1_000) {
             0 => last,
             n => [gone, soon, later][n as usize % 3],
@@ -210,7 +205,6 @@ fn a_write_drops_the_expired_proofs_of_the_leaf_it_lands_in() {
     assert_eq!(tree.records(), 1);
 }
 
-/// The address of every node.
 fn nodes(tree: &ProofTree) -> Vec<*const ()> {
     fn walk(subtree: &Subtree, nodes: &mut Vec<*const ()>) {
         match &subtree.node {

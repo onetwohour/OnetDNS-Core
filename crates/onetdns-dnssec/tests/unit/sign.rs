@@ -43,8 +43,7 @@ fn zone_records() -> Vec<Record> {
 }
 
 #[test]
-/// RFC 9077: an aggressive resolver would otherwise deny names for the whole MINIMUM after the SOA
-/// itself expired.
+/// RFC 9077.
 fn denial_records_take_the_lower_of_the_soa_ttl_and_minimum() {
     let signer = ZoneSigner::generate(n("example.com"), [5u8; 32]);
     let nsec3 = DenialMode::Nsec3(Nsec3Params::default());
@@ -209,7 +208,6 @@ fn ed25519_signed_zone_validates_and_persists() {
     crate::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
         .expect("알고리즘 15 서명이 이 서버의 검증기를 통과해야 합니다");
 
-    // The DNSKEY RRset must validate too, or the chain of trust breaks.
     let keyset: Vec<Record> = signed
         .iter()
         .filter(|r| r.name.eq_ignore_case(&n("example.com")) && r.rtype.0 == 48)
@@ -225,14 +223,12 @@ fn ed25519_signed_zone_validates_and_persists() {
         .expect("DNSKEY RRset 자기 서명도 검증되어야 합니다");
     assert!(signer.ds().is_some(), "부모에 올릴 DS가 나와야 합니다");
 
-    // The key must survive a restart through PEM.
     let pem = signer.to_pkcs8_pem().expect("Ed25519 PEM 내보내기");
     let restored = ZoneSigner::from_pkcs8_pem(&pem, n("example.com")).expect("Ed25519 PEM 읽기");
     assert_eq!(restored.algorithm(), SignAlgorithm::Ed25519);
     assert_eq!(restored.dnskey().public_key, signer.dnskey().public_key);
     assert_eq!(restored.dnskey().key_tag(), signer.dnskey().key_tag());
 
-    // A stored key says which algorithm it is.
     let p256_pem = ZoneSigner::generate(n("example.com"), [7u8; 32])
         .to_pkcs8_pem()
         .expect("P-256 PEM");
@@ -294,7 +290,6 @@ fn ml_dsa_44_signed_zone_validates_and_persists() {
     assert_eq!(restored.dnskey(), signer.dnskey());
 }
 
-/// An ML-DSA-44 private key in one of the RFC 9881 choices.
 fn ml_dsa_44_pkcs8_pem(choice: &[u8], oid: &str, parameters: bool) -> String {
     use p256::pkcs8::der::asn1::{AnyRef, OctetStringRef};
     use p256::pkcs8::{
@@ -313,8 +308,7 @@ fn ml_dsa_44_pkcs8_pem(choice: &[u8], oid: &str, parameters: bool) -> String {
 }
 
 #[test]
-/// The key is saved as the RFC 9881 seed alone, the form OpenSSL reads, in a PKCS#8 wrapper naming
-/// ML-DSA-44 without parameters. Which RFC 9881 forms load is `onetdns_core::ml_dsa`'s to decide.
+/// The seed form of RFC 9881, which OpenSSL reads.
 fn ml_dsa_44_keys_are_saved_as_their_seed() {
     use p256::pkcs8::SecretDocument;
     const ML_DSA_44: &str = "2.16.840.1.101.3.4.3.17";
@@ -377,7 +371,6 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
     }
     let first = sign_zone(&records, &signer, now);
 
-    // With no change every signature is reused, byte for byte.
     let again = sign_zone_reusing(&records, &signer, now + 60, &DenialMode::Nsec, &first);
     assert_eq!(
         again.new_signatures, 0,
@@ -399,7 +392,6 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
         "내용이 그대로면 지난 서명을 그대로 써야 합니다"
     );
 
-    // Changing one address re-signs only that RRset.
     let mut changed = records.clone();
     for record in &mut changed {
         if record.name.eq_ignore_case(&n("h007.example.com")) {
@@ -436,7 +428,6 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
         untouched(&after),
         "안 바뀐 이웃은 지난 서명을 유지해야 합니다"
     );
-    // Reused signatures must still validate.
     let rrset: Vec<Record> = after
         .iter()
         .filter(|r| r.name.eq_ignore_case(&n("h008.example.com")) && r.rtype == RecordType::A)
@@ -451,7 +442,6 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
     crate::validate_rrset(&rrset, &rrsigs, &[signer.dnskey()], (now + 60) as u32)
         .expect("물려받은 서명도 검증되어야 합니다");
 
-    // No reuse close to expiry.
     let late = now + VALIDITY - REUSE_MIN_REMAINING / 2;
     let refreshed = sign_zone_reusing(&records, &signer, late, &DenialMode::Nsec, &first).records;
     assert_ne!(
@@ -460,7 +450,6 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
         "만료가 가까운 서명은 새로 만들어야 합니다"
     );
 
-    // No reuse across keys.
     let other = ZoneSigner::generate(n("example.com"), [22u8; 32]);
     let foreign = sign_zone_reusing(&records, &other, now + 60, &DenialMode::Nsec, &first).records;
     assert_ne!(
@@ -489,8 +478,6 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
 }
 
 #[test]
-/// A digest left over from before the signing, or from before an edit, fails the zone at every
-/// server that checks it.
 fn signing_brings_the_zone_digest_up_to_date() {
     let apex = n("example.com");
     let signer = ZoneSigner::generate(apex.clone(), [23u8; 32]);
@@ -548,7 +535,6 @@ fn signing_brings_the_zone_digest_up_to_date() {
 }
 
 #[test]
-/// An added record may come with another TTL than the rest of its RRset.
 fn an_rrset_is_signed_under_the_one_ttl_it_is_served_with() {
     let signer = ZoneSigner::generate(n("example.com"), [24u8; 32]);
     let mut records = zone_records();
@@ -576,7 +562,6 @@ fn an_rrset_is_signed_under_the_one_ttl_it_is_served_with() {
 fn parallel_signing_matches_the_sequential_order_and_signs_everything() {
     use std::net::Ipv4Addr;
 
-    // Large enough to cross the parallel threshold.
     let owners = PARALLEL_SIGN_MIN_RRSETS * 4;
     let signer = ZoneSigner::generate(n("example.com"), [9u8; 32]);
     let now = 1_700_000_000u64;
@@ -595,7 +580,6 @@ fn parallel_signing_matches_the_sequential_order_and_signs_everything() {
         "병렬 경로를 실제로 태우는 크기여야 합니다"
     );
 
-    // Signatures follow the sorted RRset order whatever the core count.
     let sig_keys: Vec<(Vec<Vec<u8>>, u16)> = signed
         .iter()
         .filter(|r| r.rtype.0 == 46)
@@ -605,7 +589,6 @@ fn parallel_signing_matches_the_sequential_order_and_signs_everything() {
     sorted.sort();
     assert_eq!(sig_keys, sorted, "서명이 정규 순서를 벗어났습니다");
 
-    // No RRset may be left unsigned.
     let mut unsigned: Vec<String> = Vec::new();
     let signed_set: std::collections::HashSet<(Vec<Vec<u8>>, u16)> = sig_keys.into_iter().collect();
     for record in signed.iter().filter(|r| r.rtype.0 != 46) {
@@ -615,7 +598,6 @@ fn parallel_signing_matches_the_sequential_order_and_signs_everything() {
     }
     assert!(unsigned.is_empty(), "서명이 빠진 RRset: {unsigned:?}");
 
-    // The signatures must also validate.
     let target = n("h00000.example.com");
     let rrset: Vec<Record> = signed
         .iter()
@@ -757,8 +739,6 @@ fn nsec3_signed_zone_validates() {
     crate::validate_rrset(&set, &sigs, &[signer.dnskey()], now as u32).expect("NSEC3 RRSIG 검증");
 }
 
-/// An empty non-terminal has no records but exists in the tree; leaving it out would prove it
-/// absent.
 #[test]
 fn denial_chains_include_empty_nonterminals() {
     let signer = ZoneSigner::generate(n("example.com"), [31u8; 32]);
@@ -1060,7 +1040,7 @@ fn ksk_zsk_split_signs_and_validates() {
     crate::validate_rrset(&rrset, &asigs, &keys, now as u32).expect("A(ZSK) 검증");
 }
 
-/// Seeds of two keys sharing a key tag: 65,537 keys cannot all have different 16-bit tags.
+/// 65,537 keys cannot all have different 16-bit tags.
 fn seeds_sharing_a_tag() -> ([u8; 32], [u8; 32]) {
     let mut first_with_tag = std::collections::HashMap::new();
     (0u32..=65_536)
@@ -1078,8 +1058,6 @@ fn seeds_sharing_a_tag() -> ([u8; 32], [u8; 32]) {
 }
 
 #[test]
-/// A new key can share the old key's tag, and an RRSIG names its key only by tag. The old key's
-/// signatures kept under the new key fail once the old key leaves the DNSKEY set.
 fn resigning_with_a_new_key_of_the_old_tag_signs_everything_again() {
     let (old_seed, new_seed) = seeds_sharing_a_tag();
     let old = ZoneSigner::generate(n("example.com"), old_seed);
@@ -1094,7 +1072,6 @@ fn resigning_with_a_new_key_of_the_old_tag_signs_everything_again() {
         "옛 키의 서명을 새 키의 서명으로 다시 썼습니다"
     );
 
-    // The set also holding the new key does not make the old key's signatures its own.
     let mut both: Vec<Record> = previous
         .iter()
         .filter(|record| record.rtype.0 != 48)
@@ -1110,8 +1087,6 @@ fn resigning_with_a_new_key_of_the_old_tag_signs_everything_again() {
 }
 
 #[test]
-/// A KSK rollover publishes both KSKs, so the DNSKEY RRset stays the same. The old KSK's signature
-/// kept under a new KSK of its tag leaves no signature by the key the DS names.
 fn a_new_ksk_of_the_old_tag_signs_the_dnskey_rrset_again() {
     let (old_seed, new_seed) = seeds_sharing_a_tag();
     let ksk = |seed| ZoneSigner::generate(n("example.com"), seed).dnskey();

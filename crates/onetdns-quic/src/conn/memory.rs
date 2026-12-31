@@ -1,6 +1,3 @@
-//! What a connection holds in separate buffers, counted by capacity, and giving back what an idle
-//! one does not need.
-
 use std::collections::VecDeque;
 
 use onetdns_core::memory::{tree_bytes, CountedMap};
@@ -10,8 +7,7 @@ use super::close::Closed;
 use super::handshake::Opening;
 use super::Connection;
 
-/// What a std B-tree of `len` entries from `K` to `V` holds. An empty one holds nothing only if
-/// it never held an entry, as an emptied tree keeps its root leaf.
+/// An emptied tree keeps its root leaf.
 pub(super) fn btree_retained_bytes<K, V>(len: usize) -> usize {
     if len == 0 {
         return 0;
@@ -25,8 +21,6 @@ fn queue_bytes<T>(queue: &VecDeque<T>) -> usize {
 }
 
 impl Connection {
-    /// Mutable payload bytes the connection holds in separate buffers, for the server listener's
-    /// global budget. The struct itself is left to the listener, which knows where it keeps it.
     pub fn retained_payload_bytes(&self) -> usize {
         let tls = self.tls.as_ref().map_or(0, |tls| {
             size_of::<Handshake>() + tls.retained_payload_bytes()
@@ -54,8 +48,6 @@ impl Connection {
         handshake + identity + self.peer_cids.retained_bytes() + received + sent
     }
 
-    /// Gives back the room of everything that has emptied, once nothing is in flight. An idle
-    /// client may never send another query.
     pub(super) fn rest(&mut self) {
         if self.bytes_in_flight > 0 {
             return;

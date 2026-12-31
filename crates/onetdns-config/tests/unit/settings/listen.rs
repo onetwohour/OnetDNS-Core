@@ -1,8 +1,6 @@
 use super::*;
 
 #[test]
-/// A source address that fails to parse would turn into none, and an unknown ACME method would
-/// run as another, so the stored value and the behavior would disagree.
 fn unusable_protocol_values_are_rejected() {
     for text in [
         "query_source = \"not-an-ip\"\n",
@@ -65,7 +63,6 @@ fn unusable_protocol_values_are_rejected() {
 }
 
 #[test]
-/// A URI template would change these, so DDR and DNR would advertise a path no listener has.
 fn a_doh_path_a_uri_template_would_change_is_rejected() {
     for path in ["/a{b}", "/dns'query", "/쿼리", "/a|b", "/q%4", "/q%zz"] {
         let text = format!("doh_path = \"{path}\"\n");
@@ -119,8 +116,6 @@ fn rejects_same_transport_listener_conflict() {
 }
 
 #[test]
-/// DNSCrypt opens each address for both UDP and TCP; listed on the UDP side only, a port shared
-/// with DoT or DoH would pass the check and then silently lose a listener at startup.
 fn dnscrypt_address_conflicts_with_tcp_listeners_too() {
     let doh = "listen_doh = [\"127.0.0.1:8443\"]\nlisten_dnscrypt = [\"127.0.0.1:8443\"]\n";
     assert!(
@@ -143,14 +138,12 @@ fn dnscrypt_address_conflicts_with_tcp_listeners_too() {
 
 #[test]
 fn ddr_name_requires_a_reachable_encrypted_listener() {
-    // Nothing to advertise would send clients somewhere they cannot reach.
     assert!(Config::from_toml_str("ddr_name = \"dns.example.net\"\n").is_err());
     assert!(Config::from_toml_str(
         "ddr_name = \"dns.example.net\"\nlisten_dnscrypt = [\"127.0.0.1:5443\"]\n"
     )
     .is_err());
 
-    // Encrypted listeners need a certificate source.
     const CERT: &str = "tls_self_signed_host = \"dns.example.net\"\n";
     for key in ["listen_dot", "listen_doh", "listen_doq", "listen_doh3"] {
         let toml = format!("ddr_name = \"dns.example.net\"\n{key} = [\"127.0.0.1:8853\"]\n{CERT}");
@@ -167,6 +160,5 @@ fn ddr_name_requires_a_reachable_encrypted_listener() {
     assert!(Config::from_toml_str(&with_dot("dns example")).is_err());
     assert!(Config::from_toml_str(&with_dot(&"a".repeat(64))).is_err());
 
-    // Empty, the default, requires nothing.
     assert!(Config::from_toml_str("ddr_name = \"\"\n").is_ok());
 }

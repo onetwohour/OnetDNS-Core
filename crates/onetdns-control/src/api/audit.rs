@@ -1,5 +1,3 @@
-//! The audit log of control requests: who did what, and what was denied.
-
 mod disk;
 
 use std::collections::VecDeque;
@@ -25,7 +23,6 @@ fn audit_action(method: &str) -> &'static str {
     }
 }
 
-/// `fallback` when empty.
 pub(super) fn audit_identity(value: &str, fallback: &str) -> String {
     let cleaned: String = value
         .chars()
@@ -42,8 +39,7 @@ pub(super) fn bearer_actor(token: &str) -> String {
     credential_fingerprint("token", &[token])
 }
 
-/// A name that is not an account may be a password typed into the wrong field, so the log keeps
-/// only its keyed fingerprint.
+/// It may be a password typed into the wrong field, so only its keyed fingerprint is logged.
 pub(super) fn login_actor(auth: &Auth, name: &str) -> String {
     if name.trim().is_empty() {
         "anonymous".to_string()
@@ -68,11 +64,7 @@ pub(super) fn audit_actor(auth: &Auth, bearer: &str, session: &str) -> String {
     }
 }
 
-/// The body may hold passwords or tokens, so it is filtered, not logged as is. `id` names what the
-/// request acted on: the one its body gives, else the one its answer gives what it created. No
-/// endpoint puts a secret in an `id`, even beside one, as an answer with a new token does. A field
-/// sent is not a setting changed, since a value can be sent as it was; what a change changed comes
-/// from its answer.
+/// The body may hold secrets, so it is filtered. No endpoint puts a secret in an `id`.
 fn audit_request_detail(method: &str, path: &str, body: &str, answer: &[u8]) -> String {
     if method == "GET" {
         return String::new();
@@ -113,7 +105,7 @@ fn body_detail(path: &str, body: &str) -> Vec<String> {
             parts.push(format!("request_keys={}", keys.join(",")));
         }
 
-        // Values are logged only for these keys; any other may hold a secret.
+        // Any other key may hold a secret.
         const SAFE_TARGETS: [&str; 8] = [
             "name", "id", "service", "kind", "mac", "new_mac", "adapter", "port",
         ];
@@ -136,7 +128,6 @@ fn body_detail(path: &str, body: &str) -> Vec<String> {
     parts
 }
 
-/// The settings an answer lists as changed; none when it changed none.
 fn changed_keys(answer: &json::Json) -> Option<String> {
     let keys: Vec<&str> = answer
         .get("changed")?
@@ -147,7 +138,6 @@ fn changed_keys(answer: &json::Json) -> Option<String> {
     (!keys.is_empty()).then(|| keys.join(","))
 }
 
-/// None unless a scalar.
 fn logged_value(value: &json::Json) -> Option<String> {
     match value {
         json::Json::Str(value) => Some(value.clone()),
@@ -164,7 +154,6 @@ fn role_name(role: Option<Role>) -> &'static str {
 struct AuditEntry {
     ts_ms: u64,
     actor: String,
-    /// `None` for a caller that did not authenticate.
     role: Option<Role>,
     method: String,
     action: &'static str,
@@ -201,8 +190,7 @@ pub(super) struct AuditContext<'a> {
 }
 
 #[derive(Clone)]
-/// Recent audit entries in fixed-size rings. Callers that did not authenticate get a ring of their
-/// own, so however many of them fail, they cannot push out who changed what.
+/// Callers without credentials get a ring of their own, so they cannot push out changes.
 pub struct AuditLog {
     rings: Arc<Rings>,
     cap: usize,
@@ -217,9 +205,7 @@ struct Rings {
 
 struct Ring {
     entries: VecDeque<AuditEntry>,
-    /// `None` keeps the entries in memory only.
     path: Option<PathBuf>,
-    /// Open while this process saves the entries.
     file: Option<disk::AuditFile>,
 }
 
@@ -267,7 +253,6 @@ impl AuditLog {
         Self::with(cap, None, None)
     }
 
-    /// Keeps the entries in `dir` from `start_saving` on.
     pub fn in_dir(dir: &Path, cap: usize) -> Self {
         Self::with(
             cap,
@@ -276,16 +261,13 @@ impl AuditLog {
         )
     }
 
-    /// Reads the saved entries, then saves each new one until `stop_saving`. Only the process
-    /// serving the management API saves, and it reads first, so it goes on from what the process
-    /// before it wrote.
+    /// Only the process serving the API saves, and it first reads what the last one wrote.
     pub fn start_saving(&self) {
         for ring in [&self.rings.authenticated, &self.rings.unauthenticated] {
             ring.lock_recover().start_saving(self.cap);
         }
     }
 
-    /// Closes the files so the process taking over the management API saves from here on.
     pub fn stop_saving(&self) {
         for ring in [&self.rings.authenticated, &self.rings.unauthenticated] {
             ring.lock_recover().file = None;
@@ -367,13 +349,11 @@ impl AuditLog {
         ring.lock_recover().push(entry, self.cap);
 
         let role = role_name(role);
-        // Diagnostic POSTs change nothing. Logging them as changes would add hundreds of lines per
-        // investigation and bury the real changes; the audit log above already has them.
+        // Diagnostic POSTs change nothing and would bury the real changes.
         if is_state_changing_request(method, path) || status >= 400 {
             let detail = (!detail.is_empty()).then_some(detail);
             if status >= 400 {
-                // Failures are logged on the 1st, 2nd, 4th, ... occurrence with the count, so one
-                // client retrying a wrong token many times a second does not flood the log.
+                // At powers of two, so a client retrying a wrong token does not flood the log.
                 let count = self.rings.failures.count(method, path, status);
                 if should_log_repeated_failure(count) {
                     match detail {

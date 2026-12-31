@@ -1,5 +1,4 @@
-/// Paths the management server serves. An entry ending in `/` (except `/`) covers everything
-/// under it.
+/// An entry ending in `/` covers everything under it.
 pub const DASHBOARD_PATHS: &[&str] = &[
     "/",
     "/v1/",
@@ -16,8 +15,6 @@ pub const DASHBOARD_PATHS: &[&str] = &[
     "/metrics",
 ];
 
-/// The dashboard path `path` collides with. With `subtree`, `path` also covers everything under it,
-/// as `doh_path` does.
 pub fn dashboard_path_overlap(path: &str, subtree: bool) -> Option<&'static str> {
     let under = |inner: &str, outer: &str| {
         inner
@@ -32,19 +29,13 @@ pub fn dashboard_path_overlap(path: &str, subtree: bool) -> Option<&'static str>
     })
 }
 
-/// One HTTPS web origin, the address the management UI is served under behind a reverse proxy.
-/// Normalized to the form browsers send in Origin: lowercase scheme and host, default port 443
-/// dropped. Browsers drop the default port too, so keeping it would compare one origin as two
-/// values.
+/// In the form browsers send as Origin: lowercase, without port 443.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpsOrigin {
-    /// Host and port to compare with the Host header, such as admin.example.com or
-    /// admin.example.com:8443.
     authority: String,
 }
 
 impl HttpsOrigin {
-    /// Reads `https://host[:port]`; rejects any path, query, or user info.
     pub fn parse(value: &str) -> Option<Self> {
         let scheme = value.get(..8)?;
         if !scheme.eq_ignore_ascii_case("https://") {
@@ -54,7 +45,6 @@ impl HttpsOrigin {
         Some(Self { authority })
     }
 
-    /// Ignores case and an explicit default port.
     pub fn matches_host(&self, host: &str) -> bool {
         parse_authority(host).is_some_and(|authority| authority == self.authority)
     }
@@ -70,8 +60,6 @@ impl std::fmt::Display for HttpsOrigin {
     }
 }
 
-/// Names become lowercase DNS names; addresses are IPv4 or bracketed IPv6, an IPv6 address in one
-/// spelling whichever it was written in. Drops port 443 and rejects 0 or out-of-range ports.
 fn parse_authority(value: &str) -> Option<String> {
     let (host, port) = if let Some(rest) = value.strip_prefix('[') {
         let (inner, after) = rest.split_once(']')?;

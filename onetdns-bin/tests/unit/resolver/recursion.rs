@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// With IPv4 off and no hints, IPv4 roots would leave recursion nowhere to start.
 fn the_built_in_roots_follow_the_address_family() {
     let roots = |toml: &str| {
         recursor_roots(&Config::from_toml_str(&format!("backend = \"recurse\"\n{toml}")).unwrap())

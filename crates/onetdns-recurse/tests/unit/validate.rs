@@ -888,8 +888,6 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
 }
 
 #[test]
-/// That verdict must be cached; otherwise the zone's next query cannot start from the cached
-/// delegation and walks from the root again.
 #[expect(clippy::too_many_lines)]
 fn unsigned_delegation_is_insecure_not_servfail() {
     const PORT: u16 = 5402;
@@ -1036,10 +1034,7 @@ fn unsigned_delegation_is_insecure_not_servfail() {
 }
 
 #[test]
-/// RFC 9276 asks for EDE 27 when many NSEC3 iterations lead to insecure or SERVFAIL. A broken
-/// signature (EDE 6) and a refused computation call for different action: the first is a broken
-/// zone, the second needs lower parameters. Both are SERVFAIL, so checking the rcode alone
-/// cannot tell them apart.
+/// RFC 9276 asks for EDE 27, which tells high iterations apart from a broken signature.
 fn excessive_nsec3_iterations_report_their_own_ede() {
     let plain = bogus_servfail(
         &make_query(&Name::from_str("bogus.example").unwrap(), RecordType::A),

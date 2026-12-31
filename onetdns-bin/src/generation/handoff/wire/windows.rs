@@ -1,6 +1,3 @@
-//! Frames over a named pipe pair. Sockets are duplicated into the peer process, and their
-//! WSAPROTOCOL_INFOW records follow the payload.
-
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{
@@ -150,15 +147,11 @@ mod win32 {
     }
 }
 
-/// One end of a duplex byte pipe, opened for overlapped I/O so reads and writes can time out.
 pub(crate) struct Pipe {
     handle: OwnedHandle,
-    /// The process that sockets sent on this end are duplicated into.
     peer: AtomicU32,
-    /// Milliseconds, or NO_TIMEOUT.
     read_timeout: AtomicU64,
     write_timeout: AtomicU64,
-    /// Reads return WouldBlock rather than wait when nothing has arrived.
     nonblocking: AtomicBool,
 }
 
@@ -179,7 +172,6 @@ impl Pipe {
         }
     }
 
-    /// Another handle to the same end, for watching it from another thread.
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
         let clone = Self::from_handle(self.handle.try_clone()?);
         clone.set_peer(self.peer.load(Ordering::Relaxed));
@@ -191,7 +183,6 @@ impl Pipe {
         Ok(())
     }
 
-    /// True once the other end is closed and everything it sent has been read.
     pub(crate) fn peer_closed(&self) -> bool {
         self.available()
             .is_err_and(|error| error.raw_os_error() == Some(win32::ERROR_BROKEN_PIPE))
@@ -230,7 +221,6 @@ impl Pipe {
         Ok(())
     }
 
-    /// Zero once the other end is closed.
     pub(crate) fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         if self.nonblocking.load(Ordering::Relaxed) {
             match self.available() {
@@ -286,8 +276,6 @@ impl Pipe {
         self.handle.as_raw_handle().cast()
     }
 
-    /// Starts an operation with `start` and waits for it to end, cancelling it once `timeout`
-    /// milliseconds pass.
     fn overlapped_io(
         &self,
         timeout: u64,
@@ -329,16 +317,14 @@ impl Pipe {
             return Ok(transferred as usize);
         }
         let error = io::Error::last_os_error();
-        // A zero wait reports an operation still running as incomplete rather than timed out.
+        // A zero wait reports an operation still running as incomplete, not timed out.
         if !matches!(
             error.raw_os_error(),
             Some(win32::WAIT_TIMEOUT | win32::ERROR_IO_INCOMPLETE)
         ) {
             return Err(error);
         }
-        // The operation still uses `overlapped` and the caller's buffer, so it must end before
-        // they go away. It may also have finished just now.
-        // SAFETY: As above; the second call waits for the cancelled operation to end.
+        // SAFETY: as above; the second call waits until the operation lets go of the buffer.
         unsafe {
             win32::CancelIoEx(self.raw(), &raw mut overlapped);
             if win32::GetOverlappedResult(self.raw(), &raw mut overlapped, &raw mut transferred, 1)
@@ -357,8 +343,7 @@ fn millis(timeout: Option<Duration>) -> u64 {
     })
 }
 
-/// Both ends of a new pipe, neither inheritable. The pipe allows one client, and the second end
-/// is that client, so no other process can have connected to it.
+/// The pipe allows one client, and the second end is that client.
 pub(crate) fn pair() -> io::Result<(Pipe, Pipe)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = onetdns_core::unix_now_ns();
@@ -451,7 +436,6 @@ pub(super) fn read_some(
     stream.read(buf)
 }
 
-/// Opens the sockets the peer duplicated into this process.
 pub(super) fn attach(bytes: &[u8]) -> Result<Vec<Passed>, LinkError> {
     if bytes.len() % ATTACHED != 0 {
         return Err(LinkError::Unreadable);
@@ -486,7 +470,7 @@ pub(super) fn attach(bytes: &[u8]) -> Result<Vec<Passed>, LinkError> {
         .collect()
 }
 
-/// WSASocketW needs Winsock started, which the standard library does on its first socket.
+/// WSASocketW needs Winsock started, which std does on its first socket.
 fn winsock_started() -> Result<(), LinkError> {
     static STARTED: OnceLock<bool> = OnceLock::new();
     let started = *STARTED

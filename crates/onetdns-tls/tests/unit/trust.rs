@@ -39,7 +39,7 @@ fn tls_leaf_requires_digital_signature_key_usage() {
 }
 
 #[test]
-/// The value `openssl pkey -pubin -outform DER | openssl dgst -sha256` prints for the key.
+/// From `openssl pkey -pubin -outform DER | openssl dgst -sha256`.
 fn client_identity_is_the_hex_sha256_of_the_spki() {
     use sha2::{Digest, Sha256};
 
@@ -53,8 +53,6 @@ fn client_identity_is_the_hex_sha256_of_the_spki() {
 }
 
 #[test]
-/// Two keys that share their leading bytes are two clients: the P-256 point (x, p - y) shares
-/// the first 33 bytes of its encoding with (x, y).
 fn client_identity_covers_the_whole_key() {
     const P256_PRIME: [u8; 32] = [
         0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -104,8 +102,6 @@ fn pinned_self_signed_leaf_verifies() {
 }
 
 #[test]
-/// A certificate that does not match a pin has no CA to find an issuer with either, so it is
-/// rejected with unknown_ca.
 fn certificate_pin_requires_exact_der_fingerprint() {
     let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
     let pinned_der = ck.cert.der().to_vec();
@@ -121,9 +117,6 @@ fn certificate_pin_requires_exact_der_fingerprint() {
 }
 
 #[test]
-/// With a root whose issuer name matches but whose signature does not, the alert is
-/// bad_certificate; with that root expired, certificate_expired. unknown_ca is only for no
-/// matching root.
 fn located_issuer_failures_keep_their_own_alerts() {
     let (trusted, _) = root_ca_with(|_| {});
     let (impostor, impostor_key) = root_ca_with(|_| {});
@@ -177,10 +170,7 @@ fn wrong_hostname_rejected() {
     );
 }
 
-/// The shape real public servers often send: the peer sends its root as a copy cross-signed by
-/// an older root, and the store holds only the self-signed root, not the cross-signer. Returns
-/// the self-signed root DER, the leaf, the intermediate, and the cross-signed root DER, in that
-/// order.
+/// Public servers often send their root as a copy cross-signed by an older root.
 fn cross_signed_root_chain(host: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let bridge_key = KeyPair::generate().unwrap();
     let mut bridge_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -229,8 +219,6 @@ fn cross_signed_root_chain(host: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-/// Once a trusted root is reached partway up, nothing above needs checking. Looking only at the
-/// top would fail every server, such as dns.google, that sends a cross-signed copy.
 fn cross_signed_root_at_chain_top_still_anchors() {
     let (root_self, leaf_der, mid_der, cross_der) = cross_signed_root_chain("host.example");
     let store = TrustStore::from_ders([root_self.as_slice()]);
@@ -247,7 +235,6 @@ fn cross_signed_root_at_chain_top_still_anchors() {
 }
 
 #[test]
-/// Keeps "ignore the top" from turning into "accept anything".
 fn chain_without_any_trusted_link_is_still_rejected() {
     let (_root_self, leaf_der, mid_der, cross_der) = cross_signed_root_chain("host.example");
     let (other_root, _) = ca_and_leaf("other.example");
@@ -394,7 +381,6 @@ fn pem_parse_extracts_cert() {
 }
 
 #[test]
-/// Skipping would start without the root.
 fn explicit_pem_bundle_rejects_any_corrupted_certificate() {
     let (ca_der, _) = ca_and_leaf("host.example");
     let pem = format!(
@@ -446,8 +432,6 @@ fn with_unverifiable_sig_algid(der: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-/// A root is where verification starts, not something verified. Dropping older roots
-/// self-signed with SHA-1 would distrust every chain leading to them.
 fn root_with_unverifiable_self_signature_still_anchors() {
     let (ca_der, leaf_der) = ca_and_leaf("dns.test");
     let patched_ca = with_unverifiable_sig_algid(&ca_der);
@@ -656,7 +640,6 @@ fn pathlen_zero_blocks_intermediate() {
 }
 
 #[test]
-/// The central path for bypassing name constraints.
 fn presented_top_cannot_strip_stored_name_constraints() {
     let root_key = KeyPair::generate().unwrap();
     let mut rp = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -783,8 +766,6 @@ fn presented_root_still_enforces_stored_pathlen_zero() {
 }
 
 #[test]
-/// The appended certificate shares the root's name but has a different key. On the path, the
-/// revocation check would trust a forged revocation response signed with that key.
 fn root_issued_leaf_path_ends_at_the_stored_root_not_a_presented_impostor() {
     let (root, root_key) = root_ca_with(|_| {});
     let store = TrustStore::from_ders([root.der().as_ref()]);
@@ -875,7 +856,6 @@ fn ca_named(
     .unwrap()
 }
 
-/// The result, and how many signatures it checked.
 fn counting_signatures(
     verify: impl FnOnce() -> Result<Vec<X509>, TlsError>,
 ) -> (Result<Vec<X509>, TlsError>, usize) {

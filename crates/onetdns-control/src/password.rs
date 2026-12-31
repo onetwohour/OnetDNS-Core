@@ -1,9 +1,3 @@
-//! Dashboard password hashing with PBKDF2-HMAC-SHA256. The iteration count is stored in the hash
-//! string, so it can grow later without breaking older hashes.
-//!
-//! Verification is CPU-heavy and reachable before authentication, so concurrent runs are capped;
-//! otherwise login attempts alone could stall the server.
-
 use hmac::{Hmac, Mac};
 use onetdns_core::{from_hex, to_hex, MutexExt};
 use sha2::Sha256;
@@ -12,24 +6,19 @@ use std::sync::{LazyLock, Mutex};
 type HmacSha256 = Hmac<Sha256>;
 
 const DEFAULT_ITERS: u32 = 600_000;
-/// Stored hashes below this are refused. No version ever stored fewer, so raising it would lock out
-/// passwords set by older versions.
+/// Raising it would lock out passwords that older versions stored.
 const MIN_ITERS: u32 = 100_000;
 const SALT_LEN: usize = 16;
 const HLEN: usize = 32;
-/// Who holds each slot: a caller's key, or `None` for a caller without one. A key holds one slot
-/// at most, so one caller cannot keep everyone else's password checks waiting. One slot per CPU but
-/// one, so login attempts cannot take every CPU from serving.
+/// All CPUs but one, and one slot a caller, as anyone can try to sign in.
 static KDF_SLOTS: LazyLock<Mutex<Box<[Option<Option<[u8; 32]>>]>>> = LazyLock::new(|| {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     Mutex::new(vec![None; cpus.saturating_sub(1).max(1)].into_boxed_slice())
 });
 
-/// One KDF slot, held until dropped.
 pub(crate) struct KdfSlot(usize);
 
 impl KdfSlot {
-    /// `None` when every slot is taken or `caller` already holds one.
     pub(crate) fn acquire(caller: Option<[u8; 32]>) -> Option<Self> {
         let mut slots = KDF_SLOTS.lock_recover();
         if caller.is_some() && slots.contains(&Some(caller)) {
@@ -47,8 +36,7 @@ impl Drop for KdfSlot {
     }
 }
 
-/// The password keys the HMAC once and the keyed state is cloned per iteration, so its length costs
-/// one pass whatever the iteration count.
+/// The password keys the HMAC once, so its length costs one pass.
 fn pbkdf2(password: &[u8], salt: &[u8], iters: u32, out: &mut [u8]) {
     let iters = iters.max(1);
     let blocks = out.len().div_ceil(HLEN);
@@ -73,14 +61,12 @@ fn pbkdf2(password: &[u8], salt: &[u8], iters: u32, out: &mut [u8]) {
     }
 }
 
-/// NIST SP 800-63B-4 requires this of a password that is the only authentication factor, as here.
-/// Checked only when a password is set, so passwords stored under a lower minimum still sign in.
+/// NIST SP 800-63B-4's minimum where the password is the only factor.
 pub const MIN_PASSWORD_CHARS: usize = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordError {
     TooShort,
-    /// No KDF slot free; cannot hash right now.
     Busy,
 }
 
@@ -96,14 +82,11 @@ impl std::fmt::Display for PasswordError {
     }
 }
 
-/// Stores salt and iteration count in the result. Length rules are checked here; left to each
-/// caller, one forgotten check would store a hash nobody can sign in with. Shares the verification
-/// concurrency cap, since creating the first account is reachable before authentication.
+/// Checks the length rules here, so no caller can store a hash nobody can sign in with.
 pub fn hash_password(pw: &str) -> Result<String, PasswordError> {
     hash_password_with_acquire(pw, || KdfSlot::acquire(None))
 }
 
-/// `acquire` is replaced in tests to simulate saturation.
 fn hash_password_with_acquire(
     pw: &str,
     acquire: impl FnOnce() -> Option<KdfSlot>,
@@ -113,7 +96,6 @@ fn hash_password_with_acquire(
     Ok(derive_password_hash(pw))
 }
 
-/// hash_password checks the same; for callers that want to reject early, before expensive work.
 pub fn check_new_password(pw: &str) -> Result<(), PasswordError> {
     if pw.chars().count() < MIN_PASSWORD_CHARS {
         return Err(PasswordError::TooShort);
@@ -121,7 +103,6 @@ pub fn check_new_password(pw: &str) -> Result<(), PasswordError> {
     Ok(())
 }
 
-/// Without the length rules.
 fn derive_password_hash(pw: &str) -> String {
     let salt = onetdns_core::rng::random_array::<SALT_LEN>();
     let mut dk = [0u8; HLEN];
@@ -134,8 +115,7 @@ fn derive_password_hash(pw: &str) -> String {
     )
 }
 
-/// Runs in the caller's `_slot`; constant-time. Without a stored hash it still derives one, so a
-/// name that is not an account takes as long.
+/// Without a stored hash it still derives one, so an unknown name takes as long.
 pub(crate) fn verify_password(_slot: &KdfSlot, pw: &str, stored: Option<&str>) -> bool {
     let Some(stored) = stored else {
         let mut dk = [0u8; HLEN];
@@ -170,12 +150,11 @@ pub(crate) fn verify_password(_slot: &KdfSlot, pw: &str, stored: Option<&str>) -
     ct_eq(&dk, &expect)
 }
 
-/// From the RNG, so it cannot be predicted.
 pub(crate) fn new_session_token() -> String {
     to_hex(&onetdns_core::rng::random_array::<32>())
 }
 
-/// Constant-time. Do not add an early return: timing would reveal the right hash byte by byte.
+/// Constant time: an early return would reveal the right hash byte by byte.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

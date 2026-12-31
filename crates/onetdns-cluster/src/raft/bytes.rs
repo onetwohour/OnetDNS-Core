@@ -1,9 +1,5 @@
-//! How messages, the state file and the WAL write their values: integers in big endian, and byte
-//! strings behind a 32-bit length.
-
 use super::LogEntry;
 
-/// The term, index and length before an entry's data.
 pub(super) const ENTRY_HEADER_LEN: usize = 8 + 8 + 4;
 
 impl LogEntry {
@@ -38,18 +34,13 @@ fn put_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u32).to_be_bytes());
 }
 
-/// Set in the kind of a value a reader must understand to go on; a reader skips other kinds it
-/// does not know.
+/// Set in a kind that a reader must understand; it skips others it does not know.
 pub const MUST_UNDERSTAND: u64 = 1 << 63;
 
-/// Reads past the values a release adds after the fixed fields of a format, each a kind and its
-/// bytes. `what` names the format in errors.
 pub fn skip_later_values(bytes: &[u8], what: &str) -> Result<(), String> {
     read_later_values(bytes, what, |_, _| Ok(false))
 }
 
-/// Like [`skip_later_values`], but hands each value to `known`, which reads the kinds this release
-/// knows and returns false for the others.
 pub(crate) fn read_later_values<'a>(
     bytes: &'a [u8],
     what: &str,
@@ -66,8 +57,6 @@ pub(crate) fn read_later_values<'a>(
     Ok(())
 }
 
-/// What is left to read. The bytes are untrusted: nothing here allocates more than their length
-/// calls for.
 pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {

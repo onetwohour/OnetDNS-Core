@@ -1,10 +1,3 @@
-//! Stores compiled filter sets on disk and reads them back. Reparsing the lists takes tens of
-//! seconds; keeping the built sets makes restarts that much faster. Each list's parsed names are
-//! kept as well, so a build after one list changed parses only that list.
-//!
-//! The file is untrusted input. The header's input fingerprint and payload hash reject tampering,
-//! and the parsers behind them must still not panic on any bytes.
-
 mod codec;
 mod compiled;
 mod parsed;
@@ -19,7 +12,6 @@ pub use parsed::{read_parsed_list, write_parsed_list};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// The reason is for diagnostics; the whole file is discarded either way.
 pub struct CacheError(&'static str);
 
 impl CacheError {

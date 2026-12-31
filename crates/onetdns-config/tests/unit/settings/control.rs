@@ -61,8 +61,6 @@ fn management_credentials_are_shared_and_redacted() {
 }
 
 #[test]
-/// Without `control_listen_https` the two keys go together, proxies must be local and origins
-/// path-less HTTPS. Origins are normalized to the form browsers send in Origin.
 fn dashboard_reverse_proxy_settings_are_validated() {
     let parsed = Config::from_toml_str(
         "control_trusted_proxies = [\"127.0.0.1/32\"]\n\
@@ -95,7 +93,6 @@ fn dashboard_reverse_proxy_settings_are_validated() {
 }
 
 #[test]
-/// Only the identical address is shared; an overlapping one is still a conflict.
 fn the_dashboard_shares_only_an_identical_doh_address() {
     const BASE: &str = "control_public_origins = [\"https://dns.example.com\"]\n\
                             tls_self_signed_host = \"dns.example.com\"\n";
@@ -176,8 +173,6 @@ fn control_allow_needs_a_remote_listener() {
 }
 
 #[test]
-/// The HTTPS listener may bind any address but needs a certificate and a public origin, the
-/// only Host it answers.
 fn the_https_dashboard_listener_needs_a_certificate_and_a_public_origin() {
     const CERT: &str = "tls_self_signed_host = \"admin.example.com\"\n";
     const ORIGIN: &str = "control_public_origins = [\"https://admin.example.com:8554\"]\n";
@@ -202,9 +197,6 @@ fn the_https_dashboard_listener_needs_a_certificate_and_a_public_origin() {
 }
 
 #[test]
-/// With no account, first-admin setup opens the control plane; with accounts, sign-in does. A
-/// token is only one way in, so warning about its absence would make a working config look
-/// broken.
 fn control_listen_without_token_is_not_an_advisory() {
     let cfg = Config {
         control_listen: Some("127.0.0.1:8553".parse().unwrap()),
@@ -215,7 +207,6 @@ fn control_listen_without_token_is_not_an_advisory() {
 }
 
 #[test]
-/// Plain HTTP carries the token in the clear, and nothing past validation checks the address again.
 fn plain_http_control_listens_only_on_loopback() {
     let listening_on = |addr: &str| Config {
         control_listen: Some(addr.parse().unwrap()),

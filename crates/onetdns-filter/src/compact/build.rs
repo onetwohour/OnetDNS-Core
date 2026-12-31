@@ -1,5 +1,3 @@
-//! From sorted names to a map, with the table handed back when compaction is abandoned.
-
 use std::mem::size_of;
 
 use super::dawg::DawgBuilder;
@@ -32,10 +30,7 @@ fn collect_sources(sorted: &SortedDomains) -> SourceTable {
     sources.finish()
 }
 
-/// Picks from a sample whether going through a small contiguous input beats overlapping the large
-/// builder with the sorted table. Random or DGA lists build large automata, so dropping the 16-byte
-/// sorted entries first is better; lists whose suffixes overlap well build small automata, so
-/// building straight from the source has a lower peak.
+/// Random names build a large automaton, so their table is worth dropping before.
 fn staging_reduces_peak(sorted: &SortedDomains, total_bytes: usize) -> bool {
     const SAMPLE_ENTRIES: usize = 32 * 1024;
     if sorted.len() <= SAMPLE_ENTRIES {
@@ -56,10 +51,7 @@ fn staging_reduces_peak(sorted: &SortedDomains, total_bytes: usize) -> bool {
     )
 }
 
-/// Whether the builder estimate scaled up from the sample exceeds the contiguous input. Counted in
-/// u64, not usize: sample bytes times entries easily passes 4 GiB, and on 32-bit platforms a
-/// saturated value becomes smaller after dividing by the sample count. That flips the decision, so
-/// the platform with the least memory would pick the higher peak. `sample_entries` must not be 0.
+/// In u64: sample bytes times entries passes 4 GiB, and saturating flips the decision.
 fn staging_beats_direct(
     sample_bytes: u64,
     sample_entries: u64,
@@ -78,9 +70,7 @@ fn staging_beats_direct(
 }
 
 impl CompactDomainMap {
-    /// After building, checks that the automaton accepts every entry. If one is missing,
-    /// compaction is abandoned and the table is returned as is: using more memory beats silently
-    /// using a wrong set.
+    /// A set that lost an entry must not be used, so the table is returned instead.
     pub(crate) fn try_from_table(table: DomainTable) -> Result<Self, DomainTable> {
         if table.is_empty() {
             return Ok(Self::default());
@@ -91,7 +81,6 @@ impl CompactDomainMap {
         Self::try_from_sorted(table.into_sorted(reverse_cmp))
     }
 
-    /// Takes names sorted with [`reverse_cmp`], each once.
     pub(crate) fn try_from_sorted(sorted: SortedDomains) -> Result<Self, DomainTable> {
         let entry_count = sorted.len();
         let fallback = |sorted: &SortedDomains| {
@@ -133,8 +122,6 @@ impl CompactDomainMap {
         Ok(Self::from_builder(builder, sources))
     }
 
-    /// Takes names back to back, sorted with [`reverse_cmp`] and each once, with `offsets` holding
-    /// where each starts followed by the total length, and one source per name.
     pub(crate) fn try_from_staged(
         domains: String,
         offsets: Vec<u32>,

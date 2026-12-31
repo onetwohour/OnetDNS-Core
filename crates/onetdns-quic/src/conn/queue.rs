@@ -1,7 +1,4 @@
-//! What the send side holds once data is framed: frames waiting to go out, and packets awaiting
-//! acknowledgment. Each container counts the memory it holds as entries come and go. A peer that
-//! withholds acknowledgments can leave tens of thousands of entries here, so nothing that runs per
-//! packet, per frame or per answer may walk them.
+//! A peer that withholds ACKs fills these, so nothing that runs per packet may walk them.
 
 use std::collections::VecDeque;
 use std::mem::size_of;
@@ -11,8 +8,6 @@ use onetdns_core::memory::queue_room;
 
 use crate::frame::Frame;
 
-/// The stream data a STREAM frame carries, by where it lies in its stream. The data stays with the
-/// stream until the peer acknowledges it, and a lost range is read from there again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct StreamRange {
     pub(super) id: u64,
@@ -22,7 +17,6 @@ pub(super) struct StreamRange {
 }
 
 impl StreamRange {
-    /// Keeps the first `n` bytes and returns the rest, which takes the FIN.
     pub(super) fn split_off(&mut self, n: usize) -> StreamRange {
         let rest = StreamRange {
             offset: self.offset + n as u64,
@@ -35,7 +29,6 @@ impl StreamRange {
     }
 }
 
-/// A frame waiting to go out, or kept with its packet until the peer acknowledges it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum OutFrame {
     Frame(Frame),
@@ -54,7 +47,6 @@ impl From<StreamRange> for OutFrame {
     }
 }
 
-/// Heap the frame owns, by capacity.
 fn frame_heap(frame: &OutFrame) -> usize {
     match frame {
         OutFrame::Frame(Frame::Ack { ranges, .. }) => ranges.capacity() * size_of::<(u64, u64)>(),
@@ -64,8 +56,7 @@ fn frame_heap(frame: &OutFrame) -> usize {
     }
 }
 
-/// Whether `new` makes `queued` stale: a newer limit of the same kind, or a newer PATH_RESPONSE on
-/// this connection's single path.
+/// A newer PATH_RESPONSE supersedes too: this connection has one path.
 fn supersedes(new: &Frame, queued: &OutFrame) -> bool {
     let OutFrame::Frame(queued) = queued else {
         return false;
@@ -79,11 +70,9 @@ fn supersedes(new: &Frame, queued: &OutFrame) -> bool {
     }
 }
 
-/// Frames in the order they go out.
 #[derive(Default, Clone)]
 pub(super) struct FrameQueue {
     frames: VecDeque<OutFrame>,
-    /// Heap the queued frames own.
     heap: usize,
 }
 
@@ -94,7 +83,6 @@ impl FrameQueue {
         self.frames.push_back(frame);
     }
 
-    /// Puts back a frame taken from the front.
     pub(super) fn push_front(&mut self, frame: OutFrame) {
         self.heap += frame_heap(&frame);
         self.frames.push_front(frame);
@@ -106,14 +94,12 @@ impl FrameQueue {
         Some(frame)
     }
 
-    /// Moves the frames of `other` behind these.
     pub(super) fn append(&mut self, other: &mut FrameQueue) {
         self.heap += std::mem::take(&mut other.heap);
         self.frames.append(&mut other.frames);
     }
 
-    /// Replaces the queued frame `frame` makes stale, or appends it. Walks the queue, so it is
-    /// for a queue of limits, which holds one frame per limit.
+    /// Walks the queue, so only for one that holds a frame per limit.
     pub(super) fn supersede(&mut self, frame: Frame) {
         match self
             .frames
@@ -138,7 +124,6 @@ impl FrameQueue {
         self.frames.is_empty()
     }
 
-    /// Gives back the room of an empty queue.
     pub(super) fn rest(&mut self) {
         if self.is_empty() {
             *self = FrameQueue::default();
@@ -166,20 +151,15 @@ impl<T: Into<OutFrame>> FromIterator<T> for FrameQueue {
     }
 }
 
-/// Kept until acknowledged or declared lost.
 pub(super) struct SentPacket {
     pub(super) pn: u64,
     pub(super) time_ms: u64,
-    /// Counted as bytes in flight.
     pub(super) size: u64,
-    /// The frames it would resend if lost, numbered as the list kept them; none once a PTO moved
-    /// them.
     pub(super) frames: Range<u64>,
 }
 
 enum Slot {
     Live(SentPacket),
-    /// Acknowledged or lost; the number keeps the list searchable.
     Gone(u64),
 }
 
@@ -199,29 +179,19 @@ impl Slot {
     }
 }
 
-/// Packets awaiting acknowledgment, in packet number order, and the frames they would resend. A
-/// packet acknowledged or lost leaves a hole that goes once it reaches either end. Loss detection
-/// after an acknowledgment clears every packet a few numbers below it, so holes stay next to the
-/// largest acknowledged packet, and an acknowledged range costs a search rather than a pass over
-/// every packet in flight. The frames of all packets lie in one queue in the order they were kept,
-/// so a packet allocates nothing of its own; a leaving packet's frames are taken, and the places
-/// they leave go once they reach the front.
+/// One queue for the frames of all packets, so a packet allocates nothing of its own.
 #[derive(Default)]
 pub(super) struct SentPackets {
     slots: VecDeque<Slot>,
     frames: VecDeque<Option<OutFrame>>,
-    /// Frames gone from the front, so frame `n` lies at `n - dropped`.
+    /// Frame `n` lies at `n - dropped`.
     dropped: u64,
-    /// The first frame of the packet being built; those before it belong to listed packets.
     building: u64,
     live: usize,
-    /// Heap the kept frames own.
     heap: usize,
-    /// Sizes of the live packets.
     in_flight: u64,
 }
 
-/// The frames of a packet that left the list, each taken as it is read; those not read go too.
 pub(super) struct Taken<'a> {
     frames: std::collections::vec_deque::IterMut<'a, Option<OutFrame>>,
     heap: &'a mut usize,
@@ -244,24 +214,19 @@ impl Drop for Taken<'_> {
 }
 
 impl SentPackets {
-    /// What a packet carrying one range of stream data keeps at the least: its slot and that range,
-    /// each in a full queue.
     pub(super) const ONE_RANGE_BYTES: usize = size_of::<Slot>() + size_of::<Option<OutFrame>>();
 
-    /// Keeps `frame` to resend if the packet being built is lost.
     pub(super) fn keep(&mut self, frame: OutFrame) {
         self.heap += frame_heap(&frame);
         self.frames.push_back(Some(frame));
     }
 
-    /// The frames kept for the packet being built.
     pub(super) fn building(&self) -> impl Iterator<Item = &OutFrame> {
         let start = (self.building - self.dropped) as usize;
         self.frames.range(start..).flatten()
     }
 
-    /// Lists the packet being built with the frames kept since the last. Packet numbers only grow,
-    /// so the list stays sorted.
+    /// Packet numbers only grow, so the list stays sorted.
     pub(super) fn push(&mut self, pn: u64, time_ms: u64, size: u64) {
         debug_assert!(self.slots.back().is_none_or(|slot| slot.pn() < pn));
         let end = self.dropped + self.frames.len() as u64;
@@ -284,7 +249,6 @@ impl SentPackets {
         self.in_flight
     }
 
-    /// Those numbered up to `largest`, oldest first.
     pub(super) fn up_to(&self, largest: u64) -> impl Iterator<Item = &SentPacket> {
         self.slots
             .iter()
@@ -292,7 +256,6 @@ impl SentPackets {
             .filter_map(Slot::live)
     }
 
-    /// Removes those numbered `low..=high` and hands each to `removed` with its frames.
     pub(super) fn remove_range(
         &mut self,
         low: u64,
@@ -312,8 +275,6 @@ impl SentPackets {
         self.trim();
     }
 
-    /// Removes those numbered up to `largest` that `lost` picks and hands each to `removed` with
-    /// its frames.
     pub(super) fn remove_lost(
         &mut self,
         largest: u64,
@@ -335,9 +296,6 @@ impl SentPackets {
         self.trim();
     }
 
-    /// Moves the frames `keep` picks from the oldest packets that still carry some into `out`,
-    /// while `more` accepts the packet's size, and drops the rest. The packets stay, for
-    /// acknowledgment and RTT.
     pub(super) fn requeue_oldest(
         &mut self,
         out: &mut FrameQueue,
@@ -364,7 +322,6 @@ impl SentPackets {
         *self = SentPackets::default();
     }
 
-    /// Gives back the room of an empty list.
     pub(super) fn rest(&mut self) {
         if self.is_empty() {
             self.clear();
@@ -396,8 +353,7 @@ impl SentPackets {
         }
     }
 
-    /// Where `frames` lie in the queue. A packet's frames stay until it leaves or a PTO moves them,
-    /// so none of them is gone from the front.
+    /// A packet's frames stay until it leaves, so none of them is gone from the front.
     fn at(&self, frames: &Range<u64>) -> Range<usize> {
         if frames.is_empty() {
             return 0..0;

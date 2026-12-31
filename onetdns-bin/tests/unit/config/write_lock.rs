@@ -2,7 +2,6 @@ use super::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Whether `waiter` ends within a time no working wait comes near.
 fn ends<T>(waiter: &std::thread::JoinHandle<T>) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !waiter.is_finished() && Instant::now() < deadline {
@@ -17,8 +16,6 @@ fn waiter(lock: &Arc<ConfigWriteLock>, stop: &Arc<Signal>) -> std::thread::JoinH
 }
 
 #[test]
-/// A thread that stops Raft while holding the lock waits for the apply thread, which waits for
-/// the lock.
 fn a_waiter_told_to_stop_gives_the_wait_up() {
     let lock = Arc::new(ConfigWriteLock::new());
     let stop = Arc::<Signal>::default();

@@ -1,6 +1,3 @@
-//! Instantiation: checking imports against the module's types, allocating its memories,
-//! tables, globals and tags, and running its segments and start function.
-
 use std::sync::Arc;
 
 use super::{
@@ -85,8 +82,7 @@ impl Store {
         }
     }
 
-    /// Instantiates a module with imports in the module's import order. A trap in a segment or
-    /// the start function leaves the writes before it in place, as the specification requires.
+    /// As specified, a trap leaves the writes before it in place.
     pub fn instantiate(&mut self, module: &Arc<Module>, imports: &[Extern]) -> Result<u32, Error> {
         let inst = Arc::new(self.link(module, imports)?);
         self.allocate(&inst)?;
@@ -99,8 +95,6 @@ impl Store {
         Ok(id)
     }
 
-    /// Maps each index space of the module to store addresses: the imports first, then the
-    /// definitions `allocate` adds.
     fn link(&self, module: &Arc<Module>, imports: &[Extern]) -> Result<InstData, Error> {
         if imports.len() != module.imports.len() {
             return Err(Error::link("unknown import"));
@@ -156,7 +150,6 @@ impl Store {
         })
     }
 
-    /// Adds the module's own functions, globals, tables, memories, tags and segments to the store.
     fn allocate(&mut self, inst: &Arc<InstData>) -> Result<(), Error> {
         let module = &inst.module;
         let imported = module.imported;
@@ -209,8 +202,6 @@ impl Store {
         Ok(())
     }
 
-    /// Writes the active segments into their tables and memories, then drops the segments no
-    /// instruction can use again.
     fn run_segments(&mut self, inst: &Arc<InstData>) -> Result<(), Error> {
         let module = &inst.module;
         for (i, elem) in module.elems.iter().enumerate() {
@@ -236,7 +227,6 @@ impl Store {
         Ok(())
     }
 
-    /// Evaluates a constant expression on top of the stack.
     fn eval_const(&mut self, inst: &Arc<InstData>, code: &Code) -> Result<Value, Error> {
         let sp = self.stack.len();
         for op in code.ops.iter() {

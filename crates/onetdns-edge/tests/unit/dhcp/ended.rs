@@ -59,7 +59,6 @@ fn the_record_that_lapses_soonest_goes_first() {
     assert!(kept(&ended).is_empty());
 }
 
-/// The lines a save adds, without a rewrite, replay to the records in memory.
 #[test]
 fn the_file_says_what_the_records_say() {
     let dir = onetdns_core::test_scratch::ScratchDir::new();

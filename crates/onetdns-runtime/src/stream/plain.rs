@@ -1,5 +1,3 @@
-//! Plain DNS over TCP, after the PROXY header of a front proxy.
-
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -16,8 +14,6 @@ pub struct PlainDns {
 }
 
 impl PlainDns {
-    /// With `trusted_proxies`, every connection must come from one of them and start with a PROXY
-    /// header.
     pub fn new(trusted_proxies: Option<Vec<IpNet>>) -> Self {
         Self { trusted_proxies }
     }
@@ -47,9 +43,7 @@ impl Service for PlainDns {
     }
 }
 
-/// The client is the proxy itself until its header names another.
 struct Proxied {
-    /// How much of the header is yet to come, once its start says how long it is.
     left: Option<usize>,
     messages: Messages,
 }
@@ -92,7 +86,6 @@ impl Session for Proxied {
 }
 
 impl Proxied {
-    /// Returns how long the header is, or what it needs first.
     fn parse_header(&mut self, input: &[u8]) -> Result<usize, Next> {
         match parse(input) {
             ProxyParse::Addr(client, len) => {

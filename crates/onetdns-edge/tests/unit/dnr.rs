@@ -1,10 +1,10 @@
 use super::*;
 
-/// `doh1.example.com.` from the RFC 9463 example, 18 bytes.
+/// `doh1.example.com.` from the RFC 9463 example.
 const ADN: &[u8] = b"\x04doh1\x07example\x03com\x00";
-/// alpn h2, port 443, dohpath `/q{?dns}`; 25 bytes.
+/// alpn h2, port 443, dohpath `/q{?dns}`.
 const DOH_PARAMS: &[u8] = b"\x00\x01\x00\x03\x02h2\x00\x03\x00\x02\x01\xbb\x00\x07\x00\x08/q{?dns}";
-/// alpn h2, port 443, dohpath `/{?dns}`; 24 bytes.
+/// alpn h2, port 443, dohpath `/{?dns}`.
 const SHORT_DOH_PARAMS: &[u8] =
     b"\x00\x01\x00\x03\x02h2\x00\x03\x00\x02\x01\xbb\x00\x07\x00\x07/{?dns}";
 
@@ -106,7 +106,6 @@ fn ra_option_bytes_are_padded_to_eight() {
     expected.extend_from_slice(&[0; 7]);
     assert_eq!(option, expected);
 
-    // A body of whole units gets no padding.
     let mut exact = instance(vec![addr]);
     exact.params = Box::from(SHORT_DOH_PARAMS);
     let option = exact.ra(1_800).unwrap();

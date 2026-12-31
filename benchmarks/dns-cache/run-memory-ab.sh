@@ -112,9 +112,7 @@ run_one() {
     sleep 0.3
 }
 
-# 권한 서버를 두 후보 중 하나로 시작하면 그 쪽만 텍스트 페이지를 공유해 Pss가 낮게 나온다.
-# 같은 파일을 매핑한 프로세스끼리 Pss를 나눠 갖기 때문이다. 실측에서 그 차이가 2.2 MiB로
-# 재려는 차이보다 컸다. 별도 사본으로 시작해 어느 쪽도 공유하지 않게 한다.
+# A copy, so that no engine shares its text pages, which would lower that engine's Pss.
 authority_bin=$(mktemp)
 cp "$candidate" "$authority_bin"
 chmod +x "$authority_bin"

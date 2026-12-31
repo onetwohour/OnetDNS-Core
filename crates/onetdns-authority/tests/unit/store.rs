@@ -18,8 +18,6 @@ fn tiny(origin: &str, serial: u32) -> Zone {
 }
 
 #[test]
-/// A DS RRset sits on the parent side of the cut, so the parent answers it although the child
-/// zone holds the name.
 fn ds_at_a_child_apex_is_answered_by_the_parent() {
     let parent = parse_zone(
         "$ORIGIN example.\n@ 60 IN SOA ns hostmaster 1 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\nchild 60 IN NS ns.child\nns.child 60 IN A 192.0.2.2\nchild 60 IN TYPE43 \\# 4 000d0200\n",
@@ -87,8 +85,6 @@ fn store_matches_most_specific_zone() {
 }
 
 #[test]
-/// Lookups try only the depths some origin has. A depth that gains a zone must be tried again,
-/// one that loses its last zone must stop answering, and the deepest zone must still win.
 fn lookups_follow_origin_depths_as_zones_come_and_go() {
     let root = parse_zone(
         "$TTL 60\n. IN SOA ns.root. host.root. 1 60 60 3600 60\n. IN NS ns.root.\nns.root. IN A 192.0.2.1\n",
@@ -223,8 +219,7 @@ fn changes_agree_with_a_plain_map_as_the_store_grows_and_shrinks() {
         let mut add = Vec::new();
         for _ in 0..random(8) + 1 {
             let origin = format!("z{}.test", random(NAMES));
-            // Removals are rare in the first half and common in the second, so the store grows
-            // past a shard boundary and then shrinks back below it.
+            // Rare removals at first and common ones later cross a shard boundary both ways.
             if random(if round < 150 { 8 } else { 4 }) < if round < 150 { 1 } else { 3 } {
                 remove.push(origin);
             } else {
@@ -300,8 +295,6 @@ fn changes_agree_with_a_plain_map_as_the_store_grows_and_shrinks() {
 }
 
 #[test]
-/// The published catalog is rebuilt when this ID moves, so an ID that stays while origins come
-/// or go leaves it stale, and so does one a store built apart happens to share.
 fn the_origin_set_id_moves_only_when_origins_come_or_go() {
     let store = ZoneStore::from_iter([tiny("a.test", 1), tiny("b.test", 1)]);
     let id = store.origin_set_id();

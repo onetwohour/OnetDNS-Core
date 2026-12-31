@@ -1,5 +1,3 @@
-//! The server's side of the handshake.
-
 use std::sync::Arc;
 
 use zeroize::Zeroizing;
@@ -26,19 +24,15 @@ use crate::x509::X509;
 use crate::TlsError;
 
 pub(super) struct Server {
-    /// Shared, so certificates and trust stores are not copied per connection.
     cfg: Arc<ServerConfig>,
     transport_params: Option<Vec<u8>>,
     state: State,
 }
 
-/// What this side waits for, with what it needs then.
 enum State {
-    /// With what this side asked for, after a HelloRetryRequest.
     ClientHello(Option<Retry>),
     Certificate(Answered),
     CertificateVerify(Answered, Box<X509>),
-    /// With the identity the client proved, when this side asked for one.
     Finished(Answered, Option<String>),
     Done(Option<String>),
     Failed,
@@ -47,14 +41,11 @@ enum State {
 struct Retry {
     suite: u16,
     group: u16,
-    /// Through the HelloRetryRequest.
     transcript: Transcript,
 }
 
-/// What the hello this side answered leaves for the end of the handshake.
 struct Answered {
     keys: Keys,
-    /// The client's SNI, which a ticket is bound to.
     server_name: Option<String>,
     takes_tickets: bool,
 }
@@ -126,7 +117,6 @@ impl Server {
         Ok(())
     }
 
-    /// `on_message` for a ClientHello already parsed.
     pub(super) fn on_client_hello(
         &mut self,
         message: &HandshakeMsg,
@@ -140,12 +130,7 @@ impl Server {
         Ok(())
     }
 
-    /// Answers with the whole flight, or asks for another hello when none of the key shares fits.
-    /// It asks only when the retried hello can finish the handshake: a retry cannot change the
-    /// groups or the application protocols, so a hello with none in common is refused at once. The
-    /// retried hello is then answered on its own, and this side sends no cookie to check in it. A
-    /// client that does not list the scheme of this side's certificate still gets it, as RFC 8446
-    /// allows, and decides itself.
+    /// A retry cannot change the groups or protocols, so none in common fails at once.
     fn answer(
         &self,
         message: &HandshakeMsg,
@@ -232,8 +217,7 @@ impl Server {
         })
     }
 
-    /// The application protocol of the handshake. RFC 9001 lets only QUIC carry transport
-    /// parameters, and makes ALPN mandatory there.
+    /// RFC 9001 makes ALPN mandatory for QUIC.
     fn agree_protocol(&self, hello: &ClientHello) -> Result<Option<Vec<u8>>, TlsError> {
         let over_quic = hello.ext(EXT_QUIC_TRANSPORT_PARAMETERS).is_some();
         match (&self.transport_params, over_quic) {
@@ -248,10 +232,7 @@ impl Server {
         Ok(alpn)
     }
 
-    /// The state in the client's first ticket and the key schedule its PSK starts, when this side
-    /// resumes from it: the ticket is this server's, for this name and protocol, has not expired,
-    /// and was made under the hash chosen now; RFC 8446 does not ask for the same suite. A binder
-    /// that does not match fails the handshake, or a copied ticket would do.
+    /// A binder that does not match fails, or a copied ticket would do.
     fn resume(
         &self,
         hello: &ClientHello,
@@ -289,7 +270,6 @@ impl Server {
         Ok((!expired).then_some((state, schedule)))
     }
 
-    /// Early data goes only with the suite of the ticket.
     fn takes_early_data(&self, hello: &ClientHello, state: &ResumptionState, suite: u16) -> bool {
         hello.ext(EXT_EARLY_DATA).is_some()
             && self.max_early_data() > 0
@@ -306,7 +286,6 @@ impl Server {
             .map_or(0, |resumption| resumption.max_early_data)
     }
 
-    /// EncryptedExtensions through Finished, then the application secrets.
     fn send_flight(&self, keys: &mut Keys, common: &mut Common) {
         let cfg = &self.cfg;
         let extensions = encrypted_extensions(
@@ -332,8 +311,6 @@ impl Server {
         common.output.push(Output::Secrets(application));
     }
 
-    /// The ticket to resume with, for a client that takes them; the transcript ends at its
-    /// Finished.
     fn ticket(
         &self,
         answered: Answered,
@@ -378,7 +355,6 @@ impl Server {
         )))
     }
 
-    /// Some once the handshake is done and the client proved a certificate from the client CA.
     pub(super) fn client_identity(&self) -> Option<&str> {
         match &self.state {
             State::Done(identity) => identity.as_deref(),
@@ -409,7 +385,6 @@ impl Server {
 }
 
 impl Retry {
-    /// Asks the client that sent `hello`, which `message` holds, for a key share in `group`.
     fn ask(
         message: &HandshakeMsg,
         hello: &ClientHello,

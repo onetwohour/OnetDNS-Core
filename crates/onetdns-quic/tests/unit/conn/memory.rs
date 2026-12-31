@@ -10,7 +10,6 @@ use crate::conn::testing::{
 use crate::frame::Frame;
 use crate::params::TransportParams;
 
-/// A server past its handshake.
 fn open_server() -> Connection {
     let mut conn = keyed_server();
     conn.opening = None;
@@ -50,7 +49,6 @@ fn server_connection_keeps_tls_config_shared_through_initial() {
 }
 
 #[test]
-/// Results read from outside must survive the release.
 fn server_releases_completed_tls_state_and_config_generation() {
     let config = server_cfg(vec![b"doq".to_vec()]);
     let mut server = Connection::new_server(
@@ -184,7 +182,6 @@ fn every_part_of_a_connection_is_counted() {
 }
 
 #[test]
-/// A busy connection would take the room again for its next query.
 fn empty_room_goes_back_only_once_nothing_is_in_flight() {
     let mut conn = open_server();
     let least = conn.retained_payload_bytes();

@@ -43,7 +43,6 @@ fn upstream_proxy_is_parsed_and_its_password_kept_secret() {
 }
 
 #[test]
-/// A query sent around the proxy would reveal what the proxy is there to hide.
 fn upstream_proxy_refuses_upstreams_it_cannot_carry() {
     let base = Config {
         upstreams: vec![],
@@ -162,7 +161,6 @@ fn fallback_upstreams_accept_supported_urls_without_defaults() {
 }
 
 #[test]
-/// The list and its removal both go by the address every user reads, so padding names nothing.
 fn a_padded_upstream_url_is_read_without_its_padding() {
     let cfg = Config::from_toml_str(
         "upstream_urls = [\" tls://9.9.9.9#dns.quad9.net \"]\nfallback_upstreams = [\"\\t1.1.1.1\"]\n",
@@ -185,8 +183,6 @@ fn upstream_schemes_accept_only_canonical_names() {
 }
 
 #[test]
-/// The forwarder would read a userinfo as part of the host name and log it, password included,
-/// when that name does not resolve.
 fn upstreams_carry_no_credentials() {
     for url in [
         "https://user:secret@dns.example:443/dns-query",
@@ -213,8 +209,6 @@ fn upstreams_carry_no_credentials() {
 const ADGUARD_DNSCRYPT: &str = "sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFsigxDIuUso_OQhzIjIuZG5zY3J5cHQuZGVmYXVsdC5uczEuYWRndWFyZC5jb20";
 
 #[test]
-/// Every place that takes an upstream takes a DNSCrypt stamp; a damaged one or a stamp of
-/// another kind is refused when the config is read.
 fn dnscrypt_stamps_are_upstreams() {
     for key in ["upstream_urls", "fallback_upstreams"] {
         let text = format!("{key} = [\"{ADGUARD_DNSCRYPT}\"]\n");
@@ -240,8 +234,6 @@ fn dnscrypt_stamps_are_upstreams() {
 }
 
 #[test]
-/// Selection goes by round-trip time, so plain always wins; mixed defaults would send queries
-/// from someone who wrote one list to servers never chosen.
 fn naming_one_upstream_list_drops_the_other_default() {
     let defaults = Config::from_toml_str("").unwrap();
     assert!(
@@ -287,7 +279,6 @@ fn naming_one_upstream_list_drops_the_other_default() {
         "섞이지 않았는데 섞였다고 알렸습니다"
     );
 
-    // Control: written plain upstreams stay and the mix is advised.
     let mixed = Config::from_toml_str(
         "upstreams = [\"9.9.9.9\"]\nupstream_urls = [\"tls://1.1.1.1:853#cloudflare-dns.com\"]\n",
     )
@@ -302,7 +293,6 @@ fn naming_one_upstream_list_drops_the_other_default() {
         "섞였다는 것을 알리지 않았습니다"
     );
 
-    // `upstream_urls` also takes plain servers, and only the scheme tells them apart.
     let plain_urls =
         Config::from_toml_str("upstream_urls = [\"udp://9.9.9.9\", \"TCP://9.9.9.9\"]\n").unwrap();
     assert_eq!(plain_urls.upstream_url_counts(), (0, 2));
@@ -348,7 +338,6 @@ fn client_upstreams_require_matcher() {
 }
 
 #[test]
-/// The address is needed for diagnostics.
 fn url_credentials_are_redacted_without_hiding_endpoint() {
     assert_eq!(
         redact_url_credentials("postgres://alice:p%40ss@127.0.0.1:5432/zones?sslmode=disable"),
@@ -362,7 +351,6 @@ fn url_credentials_are_redacted_without_hiding_endpoint() {
 }
 
 #[test]
-/// The zone sources read a '?', '#' or '@' left unencoded as part of the password.
 fn url_passwords_are_hidden_where_the_zone_sources_end_them() {
     assert_eq!(
         redact_url_credentials("postgres://dns:pa?ss@db:5432/zones"),
@@ -383,7 +371,6 @@ fn url_passwords_are_hidden_where_the_zone_sources_end_them() {
 }
 
 #[test]
-/// Queries would loop forever.
 fn rejects_direct_dns_self_reference() {
     assert!(
         Config::from_toml_str("listen = [\"127.0.0.1:53\"]\nupstreams = [\"127.0.0.1\"]\n")

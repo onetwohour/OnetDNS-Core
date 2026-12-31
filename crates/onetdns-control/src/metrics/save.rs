@@ -1,5 +1,3 @@
-//! Saving the stats file, logging the same failure at most once a minute.
-
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
@@ -16,20 +14,15 @@ pub struct PersistOpts {
 
     pub flush_secs: u64,
 
-    /// On-disk query log.
     pub querylog_store: Option<StoreOpts>,
 }
 
-/// Fingerprint of the last failure, and when it was reported.
 struct LastFailure {
-    /// Fingerprint, so the path itself is not kept.
     path: u64,
-    /// Fingerprint, so the error text is not kept.
     message: u64,
     at: Instant,
 }
 
-/// Suppresses repeated warnings.
 pub(super) struct PersistWarnings {
     /// Per-process seed, so input cannot choose fingerprint collisions.
     fingerprint_state: RandomState,
@@ -65,7 +58,6 @@ impl PersistWarnings {
     }
 }
 
-/// [`Stats::save_file`], counting and warning when it fails.
 pub(super) fn flush_stats(
     stats: &Stats,
     path: &Path,

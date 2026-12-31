@@ -1,8 +1,4 @@
-//! Regex engine that advances a set of threads together instead of backtracking, so time is linear
-//! in the input length. Rules come from operators and lists; with a backtracking engine one rule
-//! could take exponential time. Instruction count and nesting depth are capped too.
-//!
-//! Works on bytes, which is enough for domain names.
+//! Threads advance together, so time is linear and no pattern can backtrack for ever.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -49,11 +45,10 @@ const MAX_REPEAT: u32 = 1000;
 /// So one rule cannot use up memory.
 const MAX_INSTS: usize = 200_000;
 
-/// Deeply nested patterns would otherwise overflow the stack.
+/// A deeply nested pattern would overflow the stack.
 const MAX_PARSE_DEPTH: usize = 200;
 
 #[derive(Clone, Copy)]
-/// Restored on leaving the group that changed them.
 struct Flags {
     ci: bool,
     dotall: bool,
@@ -100,7 +95,6 @@ impl<'a> Parser<'a> {
         self.extended = f.extended;
     }
 
-    /// In extended mode.
     fn skip_x_ws(&mut self) {
         if !self.extended {
             return;
@@ -205,7 +199,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Rewinds when it is not a bound.
     fn try_parse_bounds(&mut self) -> Result<Option<(u32, Option<u32>)>, Error> {
         let start = self.pos;
         self.bump();
@@ -298,7 +291,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Checks the depth limit.
     fn parse_group(&mut self) -> Result<Ast, Error> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
@@ -415,7 +407,6 @@ impl<'a> Parser<'a> {
         Ok(Ast::Class { negated, ranges })
     }
 
-    /// Under case-insensitivity both cases go in.
     fn push_class_range(&self, ranges: &mut Vec<(u8, u8)>, lo: u8, hi: u8) {
         ranges.push((lo, hi));
         if self.ci {
@@ -491,8 +482,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// The byte an escape stands for. A letter or digit this engine does not implement is an
-    /// error: other engines give it a meaning, so matching the letter itself would match other names.
+    /// An error: other engines give the escape a meaning, so taking the letter would mismatch.
     fn escaped_byte(&mut self, e: u8) -> Result<u8, Error> {
         Ok(match e {
             b'n' => b'\n',
@@ -657,8 +647,6 @@ impl Compiler {
         Ok(())
     }
 
-    /// Copies the node `min` times, then makes the rest optional branches. Without the repeat limit
-    /// this expansion would blow up the instruction count.
     fn compile_repeat(&mut self, node: &Ast, min: u32, max: Option<u32>) -> Result<(), Error> {
         for _ in 0..min {
             self.compile(node)?;
@@ -694,11 +682,9 @@ impl Compiler {
     }
 }
 
-/// Thread set with constant-time insert, lookup, and clear. It is cleared for every input byte, so
-/// clearing must not cost its size.
+/// Cleared for every input byte, so clearing must not cost its size.
 struct SparseSet {
     gen: Vec<u32>,
-    /// Clearing only bumps this.
     cur: u32,
     dense: Vec<usize>,
 }
@@ -736,7 +722,6 @@ impl SparseSet {
     }
 }
 
-/// Reused across runs, so matching does not allocate.
 struct Scratch {
     clist: SparseSet,
     nlist: SparseSet,
@@ -764,12 +749,11 @@ fn word_boundary(input: &[u8], pos: usize) -> bool {
 #[derive(Debug)]
 struct Prog {
     insts: Vec<Inst>,
-    /// Then the run does not retry from later positions.
     start_anchored: bool,
 }
 
 impl Prog {
-    /// An instruction already in the set is not added again, which is what keeps time linear.
+    /// One that is in the set is not added again, which keeps time linear.
     fn add_thread(
         &self,
         list: &mut SparseSet,
@@ -822,7 +806,6 @@ impl Prog {
         })
     }
 
-    /// Advances every candidate together one byte at a time and never backtracks.
     fn run(
         &self,
         input: &[u8],
@@ -918,7 +901,6 @@ pub struct Regex {
 }
 
 impl Regex {
-    /// Fails on bad syntax or past the limits.
     pub fn new(pattern: &str) -> Result<Regex, Error> {
         Ok(Regex {
             prog: compile_pattern(pattern)?,
@@ -931,13 +913,11 @@ impl Regex {
 }
 
 #[derive(Debug)]
-/// Matches when any pattern matches.
 pub struct RegexSet {
     prog: Option<Prog>,
 }
 
 impl RegexSet {
-    /// One bad pattern fails the whole set.
     pub fn new<I, S>(patterns: I) -> Result<RegexSet, Error>
     where
         I: IntoIterator<Item = S>,

@@ -6,7 +6,6 @@ use crate::raft::testing::{tick_until_vote_request, Cluster, MAX_ENTRY_BYTES};
 use crate::raft::{Config, Snapshot};
 
 #[test]
-/// A minority committing would give two answers.
 fn minority_partition_cannot_commit_and_converges_after_heal() {
     let mut cluster = Cluster::new(5);
     let dropped = HashSet::new();
@@ -149,7 +148,6 @@ fn proposed_entries_are_handed_out_and_marked_in_order() {
     assert_eq!(node.last_index(), before);
 }
 
-/// Makes `node` the leader with `voter`'s pre-vote and vote.
 fn win_election(node: &mut RaftNode, voter: NodeId) {
     let Msg::RequestVote { term, .. } = tick_until_vote_request(node) else {
         unreachable!();
@@ -356,7 +354,6 @@ fn stale_success_response_cannot_regress_peer_progress() {
 }
 
 #[test]
-/// Kept, its progress would send each heartbeat one batch and then jump past the follower's log.
 fn a_follower_that_lost_its_log_catches_up_without_waiting_for_heartbeats() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     node.role = Role::Leader;
@@ -438,7 +435,6 @@ fn malformed_appends_leave_the_log_alone() {
 }
 
 #[test]
-/// A follower far behind catches up in several messages.
 fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
     let mut node = RaftNode::new(1, vec![1, 2], Config::default());
     node.snapshot = Some(Snapshot {
@@ -477,7 +473,6 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
     assert_eq!(sent(&node), (10, 1), "헤더까지 더하면 둘은 들어가지 않는다");
 }
 
-/// Fills an empty log with the largest changes, then smaller ones, down to `smallest` bytes.
 fn fill(node: &mut RaftNode, smallest: usize) {
     let mut entry = LogEntry {
         term: 1,
@@ -494,7 +489,6 @@ fn fill(node: &mut RaftNode, smallest: usize) {
 }
 
 #[test]
-/// Its changes stay refused until earlier ones are applied, but a new leader can still commit them.
 fn a_full_log_refuses_changes_and_takes_the_no_op() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     node.current_term = 1;
@@ -520,7 +514,6 @@ fn a_full_log_refuses_changes_and_takes_the_no_op() {
 }
 
 #[test]
-/// Stopping instead would take down a node that only applies slowly.
 fn a_follower_takes_what_its_log_has_room_for() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     fill(&mut node, MAX_ENTRY_BYTES);
@@ -552,7 +545,6 @@ fn a_follower_takes_what_its_log_has_room_for() {
 }
 
 #[test]
-/// The two would exchange the same refused entries as fast as the network allows.
 fn a_leader_waits_for_the_heartbeat_when_nothing_new_was_taken() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     win_election(&mut node, 2);
@@ -581,7 +573,6 @@ fn a_leader_waits_for_the_heartbeat_when_nothing_new_was_taken() {
     ));
 }
 
-/// An append from node 3 with entries of `term` after `prev_log_index`.
 fn append(term: u64, prev_log_index: u64, prev_log_term: u64, count: u64, commit: u64) -> Msg {
     Msg::AppendEntries {
         term,
@@ -599,7 +590,6 @@ fn append(term: u64, prev_log_index: u64, prev_log_term: u64, count: u64, commit
     }
 }
 
-/// The index `node` says it matches after `message` from node 3, or `None` when it refuses.
 fn matched(node: &mut RaftNode, message: Msg) -> Option<u64> {
     match node.step(3, message).as_slice() {
         [Output {
@@ -616,7 +606,6 @@ fn matched(node: &mut RaftNode, message: Msg) -> Option<u64> {
 }
 
 #[test]
-/// What follows may still conflict with the leader's log.
 fn an_append_commits_only_the_entries_it_covers() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     assert_eq!(matched(&mut node, append(1, 0, 0, 5, 0)), Some(5));
@@ -631,8 +620,6 @@ fn an_append_commits_only_the_entries_it_covers() {
 }
 
 #[test]
-/// The follower would refuse every append otherwise: the leader steps back on each refusal, away
-/// from the entries the follower still holds.
 fn appends_that_start_behind_the_snapshot_are_accepted() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     assert_eq!(matched(&mut node, append(1, 0, 0, 10, 10)), Some(10));
@@ -653,7 +640,6 @@ fn appends_that_start_behind_the_snapshot_are_accepted() {
 }
 
 #[test]
-/// Its peers may have replaced the entries they acknowledged then.
 fn a_leader_elected_again_forgets_its_earlier_progress() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     assert_eq!(matched(&mut node, append(1, 0, 0, 5, 0)), Some(5));
@@ -680,7 +666,6 @@ fn a_leader_elected_again_forgets_its_earlier_progress() {
 }
 
 #[test]
-/// Waiting for the first refusal would cost every election a round trip.
 fn a_new_leader_sends_its_no_op_at_once() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     let Msg::RequestVote { term, .. } = tick_until_vote_request(&mut node) else {

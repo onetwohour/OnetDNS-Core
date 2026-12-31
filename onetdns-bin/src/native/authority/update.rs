@@ -1,5 +1,3 @@
-//! Dynamic updates (RFC 2136): access rules, prerequisite checks and applying the change.
-
 mod named;
 
 use std::collections::HashMap;
@@ -24,13 +22,10 @@ use crate::zones::{
 use named::NamedRecords;
 
 #[derive(Clone)]
-/// One rule on who may change what.
 pub struct UpdateRule {
     grant: bool,
-    /// Only requests signed with this key; `None` matches all.
     identity: Option<ApName>,
     name: UpdateRuleName,
-    /// Empty matches every type.
     types: Vec<u16>,
 }
 
@@ -38,12 +33,10 @@ pub struct UpdateRule {
 enum UpdateRuleName {
     Any,
     Exact(ApName),
-    /// The name and everything below it.
     Subtree(ApName),
 }
 
 impl UpdateRule {
-    /// `None` when the name is malformed.
     pub fn new(grant: bool, identity: &str, name: &str, types: Vec<u16>) -> Option<Self> {
         let raw_identity = identity.trim();
         if raw_identity != "*" && raw_identity.contains('*') {
@@ -92,8 +85,7 @@ fn update_name_matches(rule_name: &UpdateRuleName, qname: &ApName) -> bool {
     }
 }
 
-/// The first matching rule decides. With none the update is denied: a default grant would open
-/// every zone that has no rules.
+/// The first matching rule decides. None denies, or a zone without rules is open.
 fn update_granted(
     rules: &[UpdateRule],
     identity: Option<&ApName>,
@@ -114,17 +106,16 @@ fn update_granted(
     false
 }
 
-/// An empty RDATA means delete.
 fn update_rdata_is_empty(record: &ApRecord) -> bool {
     matches!(&record.rdata, ApRData::Unknown(rtype, bytes) if *rtype == record.rtype.0 && bytes.is_empty())
 }
 
-/// RFC 2136 refuses query and meta types; ANY stays for the prerequisites and deletes that use it.
+/// RFC 2136 refuses query and meta types.
 fn prohibited_update_type(rtype: ApRt) -> bool {
     !rtype.is_data() && rtype != ApRt::ANY
 }
 
-/// The 4-byte address and 1-byte protocol at the start of WKS RDATA, or what there is of them.
+/// The 4-byte address and 1-byte protocol that start WKS RDATA.
 fn wks_endpoint(record: &ApRecord) -> &[u8] {
     match &record.rdata {
         ApRData::Unknown(11, bytes) => &bytes[..bytes.len().min(5)],
@@ -132,9 +123,7 @@ fn wks_endpoint(record: &ApRecord) -> &[u8] {
     }
 }
 
-/// RFC 2136 ignores an SOA replacement that moves the serial back, compared with RFC 1982
-/// arithmetic. An equal serial passes; nothing changed, so the server bumps it later. False
-/// without a current SOA or when `incoming` is not an SOA.
+/// RFC 2136 ignores one that moves the serial back.
 fn soa_update_moves_forward(current: Option<u32>, incoming: &ApRecord) -> bool {
     let Some(now) = current else {
         return false;
@@ -146,8 +135,6 @@ fn soa_update_moves_forward(current: Option<u32>, incoming: &ApRecord) -> bool {
 }
 
 impl NativeServer {
-    /// The client must pass the address range, the key and the rules. Prerequisites are checked
-    /// first, and if any fails nothing changes.
     pub(crate) fn handle_update(
         &self,
         request: &Message,
@@ -160,18 +147,15 @@ impl NativeServer {
             reply(ResponseCode::Refused.0)
         };
 
-        // RFC 2136 treats only the zone count and ZTYPE as format errors. A wrong ZCLASS names a
-        // zone this server does not hold, which gets NOTAUTH below.
+        // Only these are format errors; a wrong ZCLASS gets NOTAUTH below (RFC 2136).
         if request.questions.len() != 1 || request.questions[0].qtype != ApRt::SOA {
             return reply(ResponseCode::FormErr.0);
         }
-        // Senders outside the list are refused before the zone change lock too, so they cannot hold
-        // it.
+        // Before the lock too, so refused senders cannot hold it.
         if !self.authority.load().update_allow.contains(&ctx.src.ip()) {
             return refused();
         }
-        // A config apply swaps these settings and the zones together under this lock, so the zone
-        // and its signer below come from the same config.
+        // Under this lock the zone and its signer come from the same config.
         let mut ledger = self.ledger.lock_recover();
         let authority = self.authority.load();
         if !authority.update_allow.contains(&ctx.src.ip()) {
@@ -241,7 +225,7 @@ impl NativeServer {
         }
         let old_recs = zone_records_without_closing_soa(zone);
         let recs = records.into_records();
-        // Only the zone's signer can make the signatures and denial proofs the change needs.
+        // Only the zone's signer can make the signatures and proofs the change needs.
         if signer.is_none() && (has_apex_dnskey(&old_recs) || has_apex_dnskey(&recs)) {
             onetdns_core::warn!(event = "authority.ddns_signed_elsewhere", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update to a zone this server does not sign but which publishes, or would publish, DNSKEY at its apex");
             self.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
@@ -272,8 +256,7 @@ impl NativeServer {
     }
 }
 
-/// Signs and saves the changed zone, then serves it, returning its serial. `None` when it could not,
-/// with the reason logged; nothing changes then.
+/// `None` when nothing changed, with the reason logged.
 fn commit(
     store: &SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
@@ -295,7 +278,6 @@ fn commit(
     None
 }
 
-/// The UPDATE response with `rcode`, signed with the request's key when it had one.
 fn update_response(request: &Message, rcode: u16, tsig: Option<&TsigContext>) -> Message {
     let mut m = base_response(request);
     m.header.opcode = 5;
@@ -308,8 +290,6 @@ fn update_response(request: &Message, rcode: u16, tsig: Option<&TsigContext>) ->
     m
 }
 
-/// Checks the prerequisite section against the zone's records (RFC 2136). The error is the rcode
-/// of the first prerequisite that fails.
 fn check_prerequisites(
     zone: &onetdns_authority::Zone,
     records: &NamedRecords,
@@ -319,8 +299,7 @@ fn check_prerequisites(
     let mut required_sets: HashMap<(Vec<u8>, u16), Vec<Vec<u8>>> = HashMap::new();
 
     for p in prerequisites {
-        // RFC 2136's pseudocode checks TTL before the zone range, which decides the error for a
-        // request wrong on both.
+        // RFC 2136 checks TTL first, which decides the error when both are wrong.
         if p.ttl != 0 {
             return Err(ResponseCode::FormErr.0);
         }
@@ -388,19 +367,15 @@ fn check_prerequisites(
     Ok(())
 }
 
-/// What one RR of the update section does (RFC 2136).
+/// RFC 2136 tells these apart by class.
 enum Change<'a> {
-    /// Class IN: adds the RR, or replaces the one it supersedes.
     Add(&'a ApRecord),
-    /// Class ANY, type ANY: deletes every RRset at the name.
     DeleteName(&'a ApName),
-    /// Class ANY: deletes the RRset.
     DeleteRrset(&'a ApName, ApRt),
-    /// Class NONE: deletes the RR.
     DeleteRr(&'a ApRecord),
 }
 
-/// Reads the whole update section before any of it is applied, so a bad RR changes nothing.
+/// All of it before any is applied, so a bad RR changes nothing.
 fn read_changes<'a>(
     zone: &onetdns_authority::Zone,
     updates: &'a [ApRecord],
@@ -439,10 +414,7 @@ fn read_changes<'a>(
         .collect()
 }
 
-/// Applies the update section to `records`, and tells whether a record changed. The signer of a
-/// zone this server signs makes the signatures and denial proofs again, so there the changes see
-/// the data alone: an RRSIG beside a CNAME is not other data, and deleting a name whose data stays
-/// changes nothing. The prerequisites saw the zone as served.
+/// Without signatures and denial proofs, which the signer makes again.
 fn apply_changes(
     records: &mut NamedRecords,
     changes: Vec<Change<'_>>,
@@ -460,8 +432,7 @@ fn apply_changes(
 }
 
 impl Change<'_> {
-    /// RFC 2136 skips some changes instead of failing the message; those leave `records` as they
-    /// were.
+    /// RFC 2136 skips some changes instead of failing the message.
     fn apply(self, records: &mut NamedRecords, apex: &ApName) {
         match self {
             Change::Add(u) => {
@@ -471,9 +442,7 @@ impl Change<'_> {
                     return;
                 }
                 let owner = records.owner(&u.name);
-                // CNAME cannot coexist with other data, either way round: skip only this RR.
-                // Failing the whole message would lose the valid updates with it; RFC 2136
-                // processes the rest and answers NOERROR.
+                // RFC 2136 skips only this RR: a CNAME cannot coexist with other data.
                 let conflicting_cname = if u.rtype == ApRt::CNAME {
                     owner.has_other_than(ApRt::CNAME)
                 } else {
@@ -482,9 +451,7 @@ impl Change<'_> {
                 if conflicting_cname {
                     return;
                 }
-                // RFC 2136 allows one CNAME and one SOA per name, and treats WKS with the same
-                // address and protocol as the same record. Other types replace only the record
-                // they equal.
+                // RFC 2136: one CNAME and one SOA a name, one WKS an address and protocol.
                 if u.rtype == ApRt::CNAME || u.rtype == ApRt::SOA {
                     owner.remove_type(u.rtype);
                 } else if u.rtype == ApRt(11) {
@@ -509,9 +476,7 @@ impl Change<'_> {
                     return;
                 }
                 let owner = records.owner(&u.name);
-                // Deleting the apex's last NS would leave the zone without an authoritative
-                // server, so RFC 2136 skips this RR. Below the apex an NS is a delegation, and
-                // removing the last one is normal.
+                // RFC 2136 keeps the apex's last NS.
                 if u.rtype == ApRt::NS && u.name.eq_ignore_case(apex) && !owner.has_other_record(u)
                 {
                     return;
@@ -522,7 +487,6 @@ impl Change<'_> {
     }
 }
 
-/// The first update RR the policy refuses. An empty policy refuses none.
 fn refused_by_policy<'a>(
     policy: &[UpdateRule],
     identity: Option<&ApName>,
@@ -536,8 +500,7 @@ fn refused_by_policy<'a>(
         .find(|u| !update_granted(policy, identity, &u.name, u.rtype.0))
 }
 
-/// The first update RR of a type that signing makes. In a zone this server signs, signing drops
-/// those and makes its own, so the update would be acknowledged and then lost.
+/// Signing would replace it, so the update would be acknowledged and then lost.
 fn made_by_signing(updates: &[ApRecord]) -> Option<&ApRecord> {
     updates
         .iter()

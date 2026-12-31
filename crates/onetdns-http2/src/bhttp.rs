@@ -1,7 +1,3 @@
-//! Binary HTTP messages (RFC 9292), the plaintext of Oblivious HTTP, and the DoH requests and
-//! responses an Oblivious HTTP gateway carries in them. Decoding takes both framings and rejects
-//! whatever RFC 9292 calls invalid; encoding writes the known-length framing.
-
 use crate::server::{
     get_dns_param, Content, DohAnswer, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
@@ -9,12 +5,10 @@ use crate::server::{
 };
 use crate::{token_byte, valid_field_value, Fields};
 
-/// RFC 8467's block for DNS responses. Padding the whole response to it hides the answer's size
-/// from anyone who sees only the encapsulated response.
+/// RFC 8467. Padding the whole response hides the answer's size.
 const RESPONSE_PADDING_BLOCK: usize = 468;
 
-/// RFC 9458 requires an error for a 100-continue expectation; the encapsulation cannot carry an
-/// interim response.
+/// RFC 9458: the encapsulation cannot carry an interim response.
 const STATUS_EXPECTATION_FAILED: &str = "417";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,19 +16,15 @@ pub enum Control {
     Request {
         method: Vec<u8>,
         scheme: Vec<u8>,
-        /// Empty when the request had none.
         authority: Vec<u8>,
         path: Vec<u8>,
     },
-    /// The final status. Informational responses before it are checked and dropped.
     Response(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub control: Control,
-    /// The header section, names in the case they were sent. Trailers are checked and dropped:
-    /// DoH has no use for them.
     pub fields: Fields,
     pub content: Vec<u8>,
 }
@@ -49,7 +39,6 @@ impl Message {
         Ok(Self { fields, ..message })
     }
 
-    /// Decodes `bytes`, handing the header fields to `each` instead of keeping them.
     pub fn decode_each(
         bytes: &[u8],
         mut each: impl FnMut(&[u8], &[u8]),
@@ -92,8 +81,6 @@ impl Message {
         })
     }
 
-    /// Known-length framing with an empty trailer section, padded with zeros to a multiple of
-    /// `block` bytes.
     pub fn encode(&self, block: usize) -> Vec<u8> {
         encode(&self.control, self.fields.iter(), &self.content, block)
     }
@@ -138,7 +125,6 @@ impl Control {
     }
 }
 
-/// See [`Message::encode`]. Writes into one buffer of the padded length.
 fn encode<'f>(
     control: &Control,
     fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
@@ -164,9 +150,6 @@ fn encode<'f>(
     out
 }
 
-/// The DNS query a Binary HTTP request for DoH at `doh_path` or `/` carries, read as the DoH listener
-/// reads one. `Err` is the status to answer with. The authority is not checked: the gateway only
-/// ever answers for this server's own DoH path.
 pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str> {
     let mut refused = None;
     let mut content_type = None;
@@ -228,8 +211,6 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
     Ok(query)
 }
 
-/// The Binary HTTP response carrying a DoH answer, or a status in its place, padded to a multiple
-/// of RFC 8467's response block.
 pub fn doh_response(answer: Result<DohAnswer, &'static str>) -> Vec<u8> {
     match answer {
         Ok(answer) if answer.body.len() <= MAX_DNS_MESSAGE => {
@@ -245,14 +226,13 @@ pub fn doh_response(answer: Result<DohAnswer, &'static str>) -> Vec<u8> {
                 RESPONSE_PADDING_BLOCK,
             )
         }
-        // An answer that cannot be sent is a server problem, as on the DoH path.
         Ok(_) => status_response(STATUS_BAD_GATEWAY),
         Err(status) => status_response(status),
     }
 }
 
 fn status_response(status: &str) -> Vec<u8> {
-    // A 405 must list the accepted methods, or the client cannot know what to retry with.
+    // RFC 9110: a 405 lists the accepted methods.
     let allow = (status == STATUS_METHOD_NOT_ALLOWED)
         .then_some((&b"allow"[..], ALLOWED_METHODS.as_bytes()));
     let control = Control::Response(status.parse().unwrap_or(500));
@@ -268,7 +248,7 @@ impl<'a> Reader<'a> {
         Self { rest }
     }
 
-    /// Checks the length against what is left before slicing, so no length field sizes anything.
+    /// Checked before slicing, so no length field sizes anything.
     fn take(&mut self, len: u64) -> Result<&'a [u8], Malformed> {
         let len = usize::try_from(len).map_err(|_| Malformed)?;
         if len > self.rest.len() {
@@ -279,7 +259,6 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    /// A QUIC variable-length integer.
     fn varint(&mut self) -> Result<u64, Malformed> {
         let first = *self.rest.first().ok_or(Malformed)?;
         let bytes = self.take(1 << (first >> 6))?;
@@ -295,8 +274,7 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
-    /// A field section. A message may end where a section would start, which stands for an empty
-    /// one; ending anywhere inside a section is invalid.
+    /// A message may end where a section would start, which stands for an empty one.
     fn section(
         &mut self,
         known_length: bool,
@@ -355,8 +333,7 @@ fn check_line(
     regular_seen: &mut bool,
 ) -> Result<(), Malformed> {
     let token = match name.strip_prefix(b":") {
-        // Control data carries these five. Other pseudo-fields come before the regular ones and
-        // never in trailers.
+        // Pseudo-fields come before the regular ones and never in trailers.
         Some(_)
             if trailers
                 || *regular_seen
@@ -380,7 +357,7 @@ fn check_line(
     Ok(())
 }
 
-/// Callers pass in-memory lengths and status codes, all far below the 2^62 limit.
+/// All lengths here are in memory, far below the 2^62 limit.
 fn put_varint(out: &mut Vec<u8>, value: u64) {
     match value {
         0..=0x3f => out.push(value as u8),
@@ -404,7 +381,6 @@ fn put_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// What [`put_prefixed`] writes for `len` bytes.
 fn prefixed_len(len: usize) -> usize {
     varint_len(len as u64) + len
 }

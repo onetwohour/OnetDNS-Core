@@ -1,11 +1,8 @@
-//! One domain set: exact names and suffixes, each with the list it came from.
-
 use super::hits::HitCounters;
 use super::name::{normalize_str, suffixes};
 use crate::compact::{CompactDomainMap, CompactMatch};
 use crate::table::DomainTable;
 
-/// The source of a rule that came from no list.
 pub const NO_SOURCE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
@@ -13,13 +10,10 @@ struct DomainMatch<'a> {
     key: &'a str,
     source: u32,
     is_exact: bool,
-    /// Position in the compact data, for hit counting.
     compact_index: Option<usize>,
 }
 
 #[derive(Debug, Default)]
-/// One domain set: a table while loading, the minimal automaton once frozen. An edit thaws it back
-/// into a table until the next freeze.
 pub struct DomainSet {
     exact: DomainTable,
     suffixes: DomainTable,
@@ -68,7 +62,6 @@ impl DomainSet {
         self.add_exact_src(domain, NO_SOURCE);
     }
 
-    /// Also matches subdomains.
     pub fn add_suffix(&mut self, domain: &str) {
         self.add_suffix_src(domain, NO_SOURCE);
     }
@@ -100,7 +93,6 @@ impl DomainSet {
         }
     }
 
-    /// Thaws first if frozen.
     pub fn remove_exact(&mut self, domain: &str) {
         Self::thaw(
             &mut self.exact,
@@ -111,7 +103,6 @@ impl DomainSet {
         self.exact_hits = None;
     }
 
-    /// Thaws first if frozen.
     pub fn remove_suffix(&mut self, domain: &str) {
         Self::thaw(
             &mut self.suffixes,
@@ -122,7 +113,6 @@ impl DomainSet {
         self.suffix_hits = None;
     }
 
-    /// Each half is the built automaton, or the table kept when building was abandoned.
     pub(crate) fn from_built(
         exact: Result<CompactDomainMap, DomainTable>,
         suffix: Result<CompactDomainMap, DomainTable>,
@@ -143,7 +133,6 @@ impl DomainSet {
         set
     }
 
-    /// Exact and suffix entries as tables, leaving the set empty.
     pub(crate) fn take_tables(&mut self) -> (DomainTable, DomainTable) {
         Self::thaw(
             &mut self.exact,
@@ -163,7 +152,6 @@ impl DomainSet {
         tables
     }
 
-    /// Once, after loading.
     pub(super) fn finalize(&mut self) {
         Self::compact(&mut self.exact, &mut self.exact_compact);
         Self::compact(&mut self.suffixes, &mut self.suffix_compact);
@@ -175,7 +163,6 @@ impl DomainSet {
         self.suffix_hits = Some(HitCounters::new(&self.suffix_compact, &self.suffixes));
     }
 
-    /// On failure the table stays.
     fn compact(map: &mut DomainTable, compact: &mut CompactDomainMap) {
         if map.is_empty() {
             return;
@@ -187,7 +174,6 @@ impl DomainSet {
         }
     }
 
-    /// Needed before edits.
     fn thaw(map: &mut DomainTable, compact: &mut CompactDomainMap, hits: &mut Option<HitCounters>) {
         if compact.is_empty() {
             return;
@@ -249,8 +235,7 @@ impl DomainSet {
         self.find(normalized, false).map(|(_, source)| source)
     }
 
-    /// The matching rule's name and source from one lookup, counting the hit when `count` is set.
-    /// Inline, so that a miss costs the rule ladder one call per set.
+    /// Inline: a miss costs the rule ladder one call per set.
     #[inline(always)]
     pub(super) fn find<'a>(&self, normalized: &'a str, count: bool) -> Option<(&'a str, u32)> {
         let found = self.matched_kv(normalized)?;
@@ -260,12 +245,11 @@ impl DomainSet {
         Some((found.key, found.source))
     }
 
-    /// Also counts the hit.
     pub fn hit<'a>(&self, normalized: &'a str) -> Option<&'a str> {
         self.find(normalized, true).map(|(key, _)| key)
     }
 
-    /// Out of line, so that a lookup that counts nothing does not save the registers counting uses.
+    /// Out of line, so a lookup that counts nothing does not save registers for it.
     #[inline(never)]
     fn count_hit(&self, found: &DomainMatch<'_>) {
         let counters = if found.is_exact {
@@ -278,8 +262,7 @@ impl DomainSet {
         }
     }
 
-    /// Exact match first, then the longest suffix. Suffixes match only at label boundaries;
-    /// otherwise evil-example.com would match an example.com rule.
+    /// At label boundaries, or evil-example.com would match a rule for example.com.
     fn matched_kv<'a>(&self, normalized: &'a str) -> Option<DomainMatch<'a>> {
         if self.is_empty() {
             return None;

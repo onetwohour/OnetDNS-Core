@@ -1,15 +1,13 @@
-//! A blocked Bloom filter over a map's names, checked before the automaton is walked.
-
 use std::mem::size_of;
 
 use super::codec::filled_vec;
 
-/// About 0.4% of names outside the set pass a [`Prefilter`] this size.
+/// About 0.4% of names outside the set pass.
 const PREFILTER_BITS_PER_NAME: usize = 12;
 const PREFILTER_BLOCK_BITS: usize = 512;
-/// In smaller sets a walk that finds nothing ends about as fast as hashing every suffix.
+/// In smaller sets a walk that finds nothing is about as fast as hashing every suffix.
 const PREFILTER_MIN_NAMES: usize = 256;
-/// One odd multiplier per word, so a name's bits in the eight words are independent.
+/// Odd, so the eight bits of a name are independent.
 const PREFILTER_SALTS: [u32; 8] = [
     0x47b6_137b,
     0x4497_4d91,
@@ -22,17 +20,12 @@ const PREFILTER_SALTS: [u32; 8] = [
 ];
 
 #[derive(Debug, Default)]
-/// A blocked Bloom filter over a map's names. A name sets one bit in each word of one 64-byte
-/// block, so a check reads one cache line. A name it rejects is not in the map; one it passes is
-/// still walked, so it never decides a match.
+/// Eight bits in one 64-byte block, so a check reads one cache line.
 pub(super) struct Prefilter {
-    /// Empty means every name may be in the map.
     pub(super) blocks: Box<[[u64; 8]]>,
 }
 
 impl Prefilter {
-    /// Empty, sized for `names`. None for a set too small to gain from one, or when it cannot be
-    /// allocated; every lookup then walks, which is still correct.
     pub(super) fn for_names(names: usize) -> Option<Self> {
         if names < PREFILTER_MIN_NAMES {
             return None;
@@ -64,7 +57,7 @@ impl Prefilter {
         (((hash >> 32) * self.blocks.len() as u64) >> 32) as usize
     }
 
-    /// Checks all eight words without stopping early, so no branch waits on the block's load.
+    /// No early exit, so no branch waits on the block's load.
     #[inline]
     fn passes(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block_index(hash)];
@@ -78,9 +71,7 @@ impl Prefilter {
         self.blocks.is_empty() || self.passes(name_hash(name))
     }
 
-    /// Whether any suffix starting at a label boundary may be in the map. The hash is built from
-    /// the end, so each suffix's hash is on hand when its boundary is reached. Every boundary is
-    /// checked before deciding, so the blocks load in parallel.
+    /// Hashed from the end, so every suffix's hash is at hand and the blocks load in parallel.
     #[inline]
     pub(super) fn may_contain_suffix(&self, name: &[u8]) -> bool {
         if self.blocks.is_empty() {
@@ -104,7 +95,6 @@ impl Prefilter {
 
 const NAME_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// Hashes from the last byte to the first, as [`Prefilter::may_contain_suffix`] reads suffixes.
 #[inline]
 fn name_hash(name: &[u8]) -> u64 {
     finish(
@@ -119,7 +109,7 @@ fn absorb(state: u64, byte: u8) -> u64 {
     (state ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
 }
 
-/// Spreads every input bit over the whole word; the byte step alone leaves the high bits weak.
+/// The byte step alone leaves the high bits weak.
 #[inline]
 pub(super) fn finish(mut hash: u64) -> u64 {
     hash ^= hash >> 33;

@@ -1,5 +1,4 @@
-//! CMS SignedData (RFC 5652) carrying its content, the form of a signed Apple configuration
-//! profile.
+//! RFC 5652.
 
 use onetdns_tls::der::{context, INTEGER, OCTET_STRING, OID, SET};
 use onetdns_tls::msg::consts::ECDSA_SECP256R1_SHA256;
@@ -15,8 +14,6 @@ const OID_MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 
-/// Signs `content` with the key of `chain[0]` and carries the whole chain. `sign` returns a DER
-/// signature under the TLS signature `scheme`; only ECDSA P-256 with SHA-256 is accepted.
 pub(crate) fn signed_data(
     content: &[u8],
     chain: &[Vec<u8>],
@@ -40,7 +37,7 @@ pub(crate) fn signed_data(
             &tlv(OCTET_STRING, &Sha256::digest(content)),
         ),
     ]);
-    // The signature covers the attributes tagged as a SET, not as the [0] they are sent under.
+    // Signed tagged as a SET, not as the [0] they are sent under.
     let signature = sign(&tlv(SET, &attributes));
 
     let mut signer = tlv(INTEGER, &[1]);

@@ -12,7 +12,6 @@ fn name(text: &str) -> Name {
     Name::from_str(text).unwrap()
 }
 
-/// The signatures in `signed` over each of `records`.
 fn with_signatures(signed: &[Record], records: &[Record]) -> Vec<Record> {
     let mut out = records.to_vec();
     for record in records {
@@ -65,7 +64,6 @@ fn wildcard_expansion_requires_authenticated_denial_proof() {
     let mut budget = VerificationBudget::new();
     assert!(wildcard_expansion_proof(&authorities, &qname, 3, &zone, &mut budget).is_some());
 
-    // The expanded answer carries the wildcard's own signature under the queried name.
     let expanded: Vec<Record> = with_signatures(&signed, &of_type(&signed, RecordType::A))
         .into_iter()
         .map(|record| Record {
@@ -188,7 +186,6 @@ fn a_denial_keeps_only_the_records_it_validated() {
         &signer,
         NOW,
     );
-    // Every NSEC in the zone, so the proof has to be picked out of them.
     let authorities = with_signatures(
         &signed,
         &[
@@ -295,7 +292,6 @@ fn a_denial_keeps_only_the_records_it_validated() {
     }
 }
 
-/// Each of `types` as a one-record RRset at `owner` in `example.test`, with its signature.
 fn signed_rrsets(signer: &ZoneSigner, owner: &Name, types: &[u16]) -> Vec<Record> {
     let records: Vec<Record> = types
         .iter()
@@ -304,7 +300,6 @@ fn signed_rrsets(signer: &ZoneSigner, owner: &Name, types: &[u16]) -> Vec<Record
     with_signatures(&sign_zone(&records, signer, NOW), &records)
 }
 
-/// The types of the RRsets in `records`, in order.
 fn rrset_types(records: &[Record]) -> Vec<u16> {
     records
         .iter()
@@ -313,7 +308,6 @@ fn rrset_types(records: &[Record]) -> Vec<u16> {
         .collect()
 }
 
-/// One response may take several validations, as a forward answer does for each alias it follows.
 #[test]
 fn the_validations_of_one_response_share_its_failures() {
     let apex = name("example.test");
@@ -327,7 +321,6 @@ fn the_validations_of_one_response_share_its_failures() {
     };
     let rtype = RecordType(65280);
     let host = |index: usize| name(&format!("h{index}.example.test"));
-    // The owner's RRset with `broken` failing copies of its signature ahead of the real one.
     let answer = |owner: &Name, broken: usize| {
         let rrset = signed_rrsets(&signer, owner, &[rtype.0]);
         let real = of_type(&rrset, RecordType::RRSIG).remove(0);

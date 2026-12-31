@@ -1,13 +1,3 @@
-//! Operational logs and user-facing errors must stay readable English. Whoever reads the log in an
-//! outage did not write the code, and implementation terms or bare values do not say what went
-//! wrong. Losing the logs is the same problem, so call and event-code counts have floors.
-//!
-//! Server text is English only; the dashboard and schema dictionaries handle other languages, so
-//! the schema dictionary is exempt from the Hangul check. Tests are not scanned.
-//!
-//! The floors are pinned on purpose; lower them only for a change that deliberately removes
-//! logging.
-
 mod common;
 
 use common::{production_files, read, rel, root, rust_sources};
@@ -19,8 +9,7 @@ const MIN_EXPLICIT_EVENTS: usize = 350;
 
 const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 
-/// Implementation terms with an operator's word to replace them. "upstream" is not one: the config
-/// key is upstream_urls and the dashboard uses the same word.
+/// "upstream" is not one: the config key is upstream_urls, and the dashboard uses it.
 const BANNED_IN_PUBLIC: &[&str] = &[
     "zone backend",
     "subscription backend",
@@ -53,7 +42,6 @@ const TERSE_DIAGNOSTICS: &[&str] = &[
 /// Its Korean is translation data for the dashboard, not server text.
 const LOCALIZATION_SOURCES: &[&str] = &["crates/onetdns-config/src/schema/copy.rs"];
 
-/// Messages that are only a value, with nothing saying what it is.
 const DYNAMIC_ONLY: &[&str] = &["{label}", "{warning}", "{error}"];
 
 struct LogCall {
@@ -86,7 +74,6 @@ fn production_sources() -> Vec<PathBuf> {
     out
 }
 
-/// Skips string and char literals.
 fn balanced_end(source: &str, from: usize) -> usize {
     let bytes = source.as_bytes();
     let mut depth = 1usize;
@@ -117,7 +104,6 @@ fn balanced_end(source: &str, from: usize) -> usize {
     index.saturating_sub(1)
 }
 
-/// Escapes are kept as written.
 fn plain_strings(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
     let mut out = Vec::new();
@@ -145,12 +131,10 @@ fn plain_strings(body: &str) -> Vec<String> {
     out
 }
 
-/// Keeps `my_error!` from matching `error!`.
 fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Empty when absent.
 fn event_code(body: &str) -> String {
     for head in ["event = \"", "event=\""] {
         if let Some(at) = body.find(head) {
@@ -206,7 +190,7 @@ fn macro_calls(where_: &str, source: &str) -> Vec<LogCall> {
     out
 }
 
-/// Single-line literals only, as (line, value); multi-line ones are help text, not error messages.
+/// Single-line literals only: multi-line ones are help text.
 fn string_literals(source: &str) -> Vec<(usize, String)> {
     every_literal(source)
         .into_iter()
@@ -214,7 +198,6 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Every literal as (line, value), skipping comments and char literals.
 fn every_literal(source: &str) -> Vec<(usize, String)> {
     let bytes = source.as_bytes();
     let mut out = Vec::new();
@@ -362,7 +345,6 @@ fn every_log_call_says_something() {
     );
 }
 
-/// Operators search logs and paste them into issues, so they stay in one language.
 #[test]
 fn log_messages_are_english() {
     let korean: Vec<String> = all_log_calls()
@@ -487,7 +469,6 @@ fn the_string_scanner_behaves() {
         .collect();
     assert_eq!(values, vec!["first", "raw \" quote", "last"]);
 
-    // Takes the last string and the event code from the macro body.
     let source = "    warn!(event = \"a.b\", client = %addr, \"무엇이 잘못됐는지\");\n";
     let calls = macro_calls("보기", source);
     assert_eq!(calls.len(), 1);
@@ -495,7 +476,6 @@ fn the_string_scanner_behaves() {
     assert_eq!(calls[0].event, "a.b");
     assert_eq!(calls[0].message, "무엇이 잘못됐는지");
 
-    // A macro whose name only ends the same is not a log call.
     assert!(macro_calls("보기", "    my_error!(\"x\");\n").is_empty());
 }
 

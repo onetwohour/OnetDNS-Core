@@ -1,6 +1,3 @@
-//! Answers this server's authoritative zones ahead of recursion, with DNSSEC signatures and denial
-//! proofs.
-
 use std::sync::Arc;
 
 use onetdns_proto::{Edns, Message, Name, Record, RecordType, ResponseCode};
@@ -10,7 +7,6 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 pub struct AuthorityLayer {
     inner: Arc<dyn Resolver>,
-    /// Swapped as a whole on reload.
     store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 
@@ -54,12 +50,10 @@ impl Resolver for AuthorityLayer {
     }
 }
 
-/// Adds signatures, and denial proofs for negative answers, when the client set DO.
 fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone) {
     let rrsig_t = RecordType(46);
     let nsec_t = RecordType(47);
-    // Decided before signing: added RRSIGs share owners with aliases and would look like other
-    // types there, breaking the terminal-name walk.
+    // Before signing: added RRSIGs would look like other types at an alias.
     let terminal = onetdns_proto::alias::chain_end(m, &m.answers);
     let has_requested_answer = onetdns_proto::alias::answers_question(m, &m.answers);
 
@@ -77,8 +71,7 @@ fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone) {
 
     let pairs = unique_rrsets(&m.answers, &[rrsig_t]);
 
-    // RFC 4035: an RRset a wildcard made proves that its own name does not exist, and behind an
-    // alias that name is not the question's.
+    // RFC 4035: a wildcard's RRset needs proof that its own name does not exist.
     let mut expanded: Vec<Name> = Vec::new();
     for (owner, t) in pairs {
         let sigs = sigs_for(&owner, t);
@@ -140,9 +133,7 @@ fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone) {
     }
 }
 
-/// The NSEC3 proof for `target` when the zone denies with NSEC3, else the NSEC one, each record
-/// with its signatures. A wildcard answer that leads to a denial needs two proofs, which can share
-/// records, so a record already in the section is not added again.
+/// The two proofs of a wildcard answer can share records.
 fn push_denial_proof(
     m: &mut Message,
     zone: &onetdns_authority::Zone,

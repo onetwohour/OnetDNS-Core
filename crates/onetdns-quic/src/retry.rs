@@ -1,9 +1,3 @@
-//! Retry packets and address validation tokens. Before a connection opens, the client shows it can
-//! receive at its address, so a spoofed source cannot make this side send large replies to someone
-//! else.
-//!
-//! Tokens are authenticated; a client that could forge one would skip validation.
-
 use std::net::IpAddr;
 
 use onetdns_tls::aead::{Aead, AeadKey, TAG_LEN};
@@ -16,20 +10,18 @@ use crate::packet::{ptype, VERSION_1};
 /// Bump when the token format changes.
 const TOKEN_VERSION: u8 = 1;
 const TOKEN_TAG_LEN: usize = 16;
-/// Fixed by RFC 9001.
+/// RFC 9001.
 const RETRY_INTEGRITY_KEY: [u8; 16] = [
     0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
 ];
-/// Fixed by RFC 9001.
+/// RFC 9001.
 const RETRY_INTEGRITY_NONCE: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 ];
 
 #[derive(Clone)]
-/// Issues and checks tokens; generated per process.
 pub struct RetryKey([u8; 32]);
 
-/// Fields read from an Initial packet before decryption.
 pub struct InitialHeader<'a> {
     pub dcid: &'a [u8],
     pub scid: &'a [u8],
@@ -43,8 +35,6 @@ impl RetryKey {
         Self(key)
     }
 
-    /// Writes to `out` the Retry packet that asks the client of `header` to come back from `ip`
-    /// with a token for `retry_scid`, issued at `now` on the caller's clock.
     pub fn write_retry(
         &self,
         out: &mut Vec<u8>,
@@ -58,8 +48,6 @@ impl RetryKey {
         });
     }
 
-    /// Binds the token to the client address, the original connection ID, and the time, and
-    /// authenticates all of it.
     fn write_token(
         &self,
         out: &mut Vec<u8>,
@@ -80,8 +68,6 @@ impl RetryKey {
         out.extend_from_slice(&tag[..TOKEN_TAG_LEN]);
     }
 
-    /// Returns the original destination connection ID when the token is for this address and was
-    /// issued at `oldest` or later.
     pub fn validate(&self, token: &[u8], ip: IpAddr, dcid: &[u8], oldest: u64) -> Option<Cid> {
         if token.len() < 1 + 8 + 1 + 4 + 1 + 1 + TOKEN_TAG_LEN {
             return None;
@@ -137,8 +123,7 @@ pub fn parse_initial_header(packet: &[u8]) -> Option<InitialHeader<'_>> {
     pos += dcid_len;
     let scid_len = *packet.get(pos)? as usize;
     pos += 1;
-    // A zero-length source connection ID is valid and msquic uses one by default; rejecting it
-    // would drop those clients' Initial packets silently.
+    // msquic sends a zero-length source ID by default.
     if scid_len > MAX_CID_LEN {
         return None;
     }
@@ -154,8 +139,6 @@ pub fn parse_initial_header(packet: &[u8]) -> Option<InitialHeader<'_>> {
     Some(InitialHeader { dcid, scid, token })
 }
 
-/// Writes to `out` a Retry packet for a client whose Initial went to `odcid`; `token` writes the
-/// token.
 pub(crate) fn write_retry(
     out: &mut Vec<u8>,
     odcid: &[u8],
@@ -164,7 +147,7 @@ pub(crate) fn write_retry(
     token: impl FnOnce(&mut Vec<u8>),
 ) {
     out.clear();
-    // The integrity tag covers the original destination connection ID, then the packet.
+    // The tag covers the original destination ID, then the packet.
     out.push(odcid.len() as u8);
     out.extend_from_slice(odcid);
     let packet = out.len();
@@ -180,15 +163,14 @@ pub(crate) fn write_retry(
     out.extend_from_slice(&tag);
 }
 
-/// The Retry integrity tag of RFC 9001 over `pseudo_packet`.
+/// RFC 9001.
 fn integrity_tag(pseudo_packet: &[u8]) -> [u8; TAG_LEN] {
     AeadKey::new(Aead::Aes128Gcm, &RETRY_INTEGRITY_KEY)
         .and_then(|key| key.seal_detached(&RETRY_INTEGRITY_NONCE, pseudo_packet, &mut []))
         .expect("The key fits AES-128-GCM, and an empty message always seals")
 }
 
-/// The tag shows the sender saw the client's Initial; without this check, an off-path attacker
-/// could inject a Retry.
+/// Without this check an off-path attacker could inject a Retry.
 pub(crate) fn verify_integrity(odcid: &[u8], packet: &[u8]) -> bool {
     let Some(body) = packet.len().checked_sub(TAG_LEN) else {
         return false;
@@ -255,7 +237,7 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-/// Constant time; an early return would let timing reveal the tag.
+/// Constant time: an early return would reveal the tag.
 fn ct_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;

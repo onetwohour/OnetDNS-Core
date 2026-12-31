@@ -1,7 +1,3 @@
-//! ACME certificate issuance. The protocol is only JSON and signatures, so it is handled here
-//! without a separate client. This server answers the challenges itself: dns-01 through its own
-//! DNS answers, http-01 through the control plane.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,7 +12,6 @@ use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_http::Resp;
 
-/// Pending dns-01 answers, by name.
 static DNS01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn dns01_store() -> &'static Mutex<HashMap<String, String>> {
@@ -30,7 +25,6 @@ pub fn set_dns01(name: &str, txt: &str) {
     );
 }
 
-/// `None` when no challenge is pending for the name.
 pub fn dns01_txt(name: &str) -> Option<String> {
     dns01_store()
         .lock_recover()
@@ -38,7 +32,7 @@ pub fn dns01_txt(name: &str) -> Option<String> {
         .cloned()
 }
 
-/// Must run once the challenge ends, or the name keeps answering the value.
+/// Run once the challenge ends, or the name keeps answering the value.
 pub(crate) fn clear_dns01(name: &str) {
     dns01_store()
         .lock_recover()
@@ -111,7 +105,6 @@ const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_EXTENSION_REQUEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
 
-/// A P-256 key for the account or the certificate.
 pub struct AccountKey {
     signing: SigningKey,
 }
@@ -130,7 +123,7 @@ impl AccountKey {
         }
     }
 
-    /// Accepts PKCS#8 and SEC1 (`EC PRIVATE KEY`).
+    /// Also SEC1 (`EC PRIVATE KEY`).
     pub fn from_pkcs8_pem(pem: &str) -> Option<AccountKey> {
         let der = pem_block(pem, "PRIVATE KEY").or_else(|| pem_block(pem, "EC PRIVATE KEY"))?;
         use p256::pkcs8::DecodePrivateKey;
@@ -168,8 +161,7 @@ impl AccountKey {
         (x, y)
     }
 
-    /// Members in lexicographic order with no whitespace: the thumbprint hashes this exact string,
-    /// so another order would name another account.
+    /// The thumbprint hashes this exact string: lexicographic order, no whitespace.
     pub fn jwk_json(&self) -> String {
         let (x, y) = self.coords();
         format!(
@@ -179,7 +171,6 @@ impl AccountKey {
         )
     }
 
-    /// The JWK thumbprint, which identifies the account.
     pub fn thumbprint(&self) -> String {
         b64url(&sha256(self.jwk_json().as_bytes()))
     }
@@ -203,7 +194,7 @@ impl AccountKey {
         sig.to_der().as_bytes().to_vec()
     }
 
-    /// The protected header carries the JWK before the account exists and the account URL after.
+    /// The JWK goes in until the account exists, its URL after.
     pub fn jws(&self, url: &str, payload: &str, nonce: &str, kid: Option<&str>) -> String {
         let protected = match kid {
             Some(k) => format!(
@@ -233,8 +224,7 @@ impl AccountKey {
     }
 }
 
-/// The first domain is the subject CN and every domain goes into subjectAltName, which modern
-/// clients read.
+/// Modern clients read only subjectAltName.
 pub fn build_csr(domains: &[String], cert_key: &AccountKey) -> Vec<u8> {
     let (x, y) = cert_key.coords();
     let mut point = vec![0x04];
@@ -357,7 +347,6 @@ pub(crate) fn b64_decode(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     Some(out)
 }
 
-/// URLs from the CA's directory.
 pub struct Directory {
     pub new_nonce: String,
     pub new_account: String,
@@ -377,7 +366,6 @@ pub struct AcmeClient {
     account_url: Option<String>,
     timeout: Duration,
     resolver: onetdns_http::HostResolver,
-    /// Ends every request once raised; see `onetdns_http::Req::stop_on`.
     stop: Arc<Signal>,
 }
 
@@ -413,7 +401,6 @@ impl AcmeClient {
         })
     }
 
-    /// Uses the nonce from the previous response when there is one, saving a round trip.
     fn fresh_nonce(&mut self) -> Result<String, String> {
         if let Some(n) = self.nonce.take() {
             return Ok(n);
@@ -426,7 +413,6 @@ impl AcmeClient {
         replay_nonce(&resp).ok_or("Response has no Replay-Nonce header".to_string())
     }
 
-    /// Keeps the nonce the response carries.
     fn send(&mut self, url: &str, payload: &str, jwk: bool) -> Result<Resp, String> {
         let nonce = self.fresh_nonce()?;
         let kid = if jwk {
@@ -446,9 +432,7 @@ impl AcmeClient {
         Ok(resp)
     }
 
-    /// The CA's 2xx answer to a signed request, or `failed` with the reason the CA gave. A request
-    /// refused for its nonce goes once more with the nonce the refusal carries, which RFC 8555 has
-    /// the CA accept.
+    /// RFC 8555: one refused for its nonce may go again with the new one.
     fn post(&mut self, url: &str, payload: &str, jwk: bool, failed: &str) -> Result<Resp, String> {
         let answer = match answered(self.send(url, payload, jwk)?) {
             Err(problem) if problem.bad_nonce => answered(self.send(url, payload, jwk)?),
@@ -457,8 +441,6 @@ impl AcmeClient {
         answer.map_err(|problem| format!("{failed} (HTTP {}): {}", problem.status, problem.detail))
     }
 
-    /// Reads an object of the CA, which answers only signed requests, and how long the CA asks to
-    /// wait before reading it again.
     fn object(&mut self, url: &str) -> Result<(Paid<Json>, Option<Duration>), String> {
         let failed = format!("Could not read the ACME server's answer ({url})");
         let resp = self.post(url, "", false, &failed)?;
@@ -467,8 +449,7 @@ impl AcmeClient {
         Ok((object, retry_after))
     }
 
-    /// Waits between reads as long as it has waited so far, or longer when Retry-After asks, so
-    /// the reads grow with the logarithm of the time the CA takes, whatever the CA asks.
+    /// As long as it has waited so far, so the reads grow with the time's logarithm.
     fn poll<T>(
         &mut self,
         url: &str,
@@ -504,7 +485,6 @@ impl AcmeClient {
         Ok(url.to_string())
     }
 
-    /// Places the order, answers each domain's challenge, submits the CSR and waits for issuance.
     pub fn issue(
         &mut self,
         domains: &[String],
@@ -554,8 +534,7 @@ impl AcmeClient {
         })
     }
 
-    /// Sets the answer before asking for validation and clears it afterwards; otherwise the name
-    /// keeps answering the challenge value.
+    /// Cleared afterwards, or the name keeps answering the challenge value.
     fn do_authz(&mut self, authz_url: &str, provision: &Provision) -> Result<(), String> {
         let (authz, _) = self.object(authz_url)?;
         if status(&authz) == Some("valid") {
@@ -658,14 +637,12 @@ fn status(object: &Json) -> Option<&str> {
     object.get("status")?.as_str()
 }
 
-/// What the CA said when it refused a request.
 struct Problem {
     status: u16,
     bad_nonce: bool,
     detail: String,
 }
 
-/// The response when it is a 2xx, or else the problem document RFC 8555 has the CA send.
 fn answered(resp: Resp) -> Result<Resp, Problem> {
     let status = resp.status;
     if (200..300).contains(&status) {
@@ -707,13 +684,10 @@ pub struct IssueParams {
     pub domains: Vec<String>,
     pub contact: Option<String>,
     pub challenge: String,
-    /// Generated when absent.
     pub account_key_pem: Option<Zeroizing<String>>,
-    /// Registers the account without requesting a certificate.
     pub account_only: bool,
 }
 
-/// The account key is reused for the next issuance.
 pub struct IssueResult {
     pub account_url: String,
     pub account_key_pem: Zeroizing<String>,
@@ -721,9 +695,6 @@ pub struct IssueResult {
     pub cert_key_pem: Option<Zeroizing<String>>,
 }
 
-/// With `account_only` it stops after registration, to obtain the account key ahead of issuance.
-/// `stop` is the generation's shutdown signal: an issuance in progress when it ends is abandoned
-/// rather than holding up the shutdown.
 pub fn run_issue(
     p: IssueParams,
     timeout: Duration,
@@ -774,7 +745,6 @@ pub fn run_issue(
     })
 }
 
-/// The CA gives the reason on the challenge that failed.
 fn authz_failure(authz: &Json) -> String {
     let domain = authz
         .get("identifier")

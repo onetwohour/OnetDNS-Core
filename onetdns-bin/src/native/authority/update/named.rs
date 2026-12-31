@@ -1,24 +1,19 @@
-//! The zone's records at the names one update names, so each prerequisite and change looks only at
-//! the records of its own name instead of scanning the zone.
-
 use std::collections::{BTreeMap, HashMap};
 
 use onetdns_proto::name::MAX_NAME_LEN;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 pub(super) struct NamedRecords {
-    /// Records at names the update does not name. Nothing changes them.
     rest: Vec<Record>,
     owners: HashMap<Vec<u8>, Owner>,
 }
 
-/// One name's records by type, then by canonical RDATA (`RData::canonical`), so two records share
-/// an entry exactly when RFC 2136 compares them equal. A type with no records has no entry.
+/// By type, then canonical RDATA, as RFC 2136 compares records.
 #[derive(Clone, Default)]
 pub(super) struct Owner(BTreeMap<u16, BTreeMap<Vec<u8>, Record>>);
 
 impl NamedRecords {
-    /// Sorts `records` by whether `names` hold their owner. Later lookups must use one of `names`.
+    /// Later lookups must use one of `names`.
     pub(super) fn split<'a>(
         records: Vec<Record>,
         names: impl IntoIterator<Item = &'a Name>,
@@ -42,7 +37,6 @@ impl NamedRecords {
         Self { rest, owners }
     }
 
-    /// `name` given as its canonical key.
     pub(super) fn get(&self, name: &[u8]) -> Option<&Owner> {
         self.owners.get(name)
     }
@@ -51,15 +45,12 @@ impl NamedRecords {
         self.owners.entry(name.canonical_key()).or_default()
     }
 
-    /// Drops the records of the types `drop` picks from the named owners.
     pub(super) fn drop_types(&mut self, drop: impl Fn(RecordType) -> bool) {
         for owner in self.owners.values_mut() {
             owner.0.retain(|&rtype, _| !drop(RecordType(rtype)));
         }
     }
 
-    /// Runs `change`, and tells whether it changed what the named owners serve. Only named owners
-    /// can change.
     pub(super) fn changed_by(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.owners.clone();
         change(self);
@@ -85,8 +76,7 @@ impl Owner {
         self.0.is_empty()
     }
 
-    /// The records as the zone serves them: in canonical form, each with the TTL the zone build
-    /// gives its set (RFC 2181).
+    /// With the TTL the zone build gives its set (RFC 2181).
     fn served(&self) -> Vec<(Vec<u8>, u32)> {
         let mut records: Vec<Record> = self
             .0
@@ -109,14 +99,12 @@ impl Owner {
         self.0.len() > usize::from(self.has(rtype))
     }
 
-    /// Whether the name holds a record of `record`'s type other than `record`.
     pub(super) fn has_other_record(&self, record: &Record) -> bool {
         self.0
             .get(&record.rtype.0)
             .is_some_and(|set| set.len() > usize::from(set.contains_key(&record.rdata.canonical())))
     }
 
-    /// The canonical RDATA of the `rtype` records, in order and each once.
     pub(super) fn rdata(&self, rtype: RecordType) -> impl Iterator<Item = &[u8]> {
         self.0
             .get(&rtype.0)
@@ -134,7 +122,6 @@ impl Owner {
             })
     }
 
-    /// Adds `record`, replacing the record it equals.
     pub(super) fn add(&mut self, record: &Record) {
         self.0
             .entry(record.rtype.0)
@@ -151,7 +138,6 @@ impl Owner {
         }
     }
 
-    /// Removes the `rtype` records `matches` picks.
     pub(super) fn remove_matching(&mut self, rtype: RecordType, matches: impl Fn(&Record) -> bool) {
         if let Some(set) = self.0.get_mut(&rtype.0) {
             set.retain(|_, record| !matches(record));

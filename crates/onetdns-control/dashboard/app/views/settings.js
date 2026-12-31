@@ -1,10 +1,8 @@
 const GROUP_ORDER = ['general','network','listen','security','upstream','recursion','query','policy','cache','filtering','dnssec','tls','acme','authority','dhcp','cluster','control','other'];
 const QUICK_NUMBERS = ['cache_size','min_ttl','max_ttl','neg_min_ttl','neg_max_ttl','query_timeout_secs','max_inflight','edns_buffer_size','cache_shards','serve_stale_secs','serve_expired_reply_ttl','prefetch_interval_secs','prefetch_min_hits','prefetch_ttl_pct','blocked_response_ttl','recursion_limit','cname_limit','dname_limit'];
 const QUICK_SWITCHES = ['cache_enabled','prefetch','serve_stale_refresh','sharded_cache','rrset_roundrobin','aggressive_nsec','dnssec_strict','deny_any','minimal_responses','harden_below_nxdomain','rebind_protection','hide_identity','hide_version','track_rule_hits'];
-// What each unit of a setting is called, by its name on the server.
 const UNIT_NAMES = {ms:'밀리초',s:'초',seconds:'초',m:'분',h:'시간',d:'일',B:'바이트',bytes:'바이트',entries:'항목',hits:'적중',hops:'단계',threads:'스레드',qps:'초당 건수'};
-// 전용 편집 화면이 따로 있는 설정과 그 화면. '전체 설정' 목록에서는 빼되 검색에는
-// 남겨 어디서 바꾸는지 알려 준다. 값은 화면 id이거나 설정 화면 안의 '빠른 설정'이다.
+// Left out of the full list but kept in the search, which says where each is changed.
 const DEDICATED_HOME = {
   upstreams:'upstreams', upstream_urls:'upstreams', root_hints:'upstreams', upstream_strategy:'upstreams',
   backend:'upstreams', dnssec:'upstreams', recurse_opportunistic_encryption:'upstreams', split_default:'upstreams', split_recurse:'upstreams', split_forward:'upstreams',
@@ -15,9 +13,7 @@ const DEDICATED_HOME = {
   rewrites:'lists', clients:'clients', control_admin_tokens:'tokens', control_readonly_tokens:'tokens',
   ...Object.fromEntries([...QUICK_NUMBERS,...QUICK_SWITCHES,'block_response'].map(key=>[key,'settings-quick']))
 };
-// What a dedicated screen leaves to the TOML editor, for a setting it covers only in part.
 const DEDICATED_REST = {clients:'이름, 식별자, 필터 사용 여부 외의 항목은 아래 TOML 직접 편집에서 바꿉니다.'};
-// The label of the switch that turns serve_stale_secs on and off.
 const SERVE_STALE = '만료된 캐시 응답 제공';
 
 class SettingsView extends View {
@@ -32,13 +28,11 @@ class SettingsView extends View {
   toggleQuickSettings=()=>this.setState(s=>({quickSettingsOpen:!s.quickSettingsOpen}));
   stage(key,value){ this.app.config.stageConfig({[key]:value}); }
   setBlockMode=(m)=>()=>this.stage('block_response',m);
-  /** A period of 0 turns it off. Turning it on again brings the last period back. */
   toggleServeStale=()=>{
     const secs=Number(this.app.config.setting('serve_stale_secs'))||0,saved=Number(this.state.cfgSaved.serve_stale_secs)||0;
     if(secs>0)this._staleSecs=secs;
     this.stage('serve_stale_secs',secs>0?0:this._staleSecs||saved||86400);
   };
-  /** The box for an integer, and the picker of its unit. The number stays when another unit is picked. */
   numberInput(fd,label){
     const key=fd.key,config=this.app.config,value=config.setting(key),[suffix,factor]=config.unitStep(key,fd.units,value);
     const box=config.typedInput(key,value==null?'':Number.isSafeInteger(value)?String(value/factor):String(value),text=>integerOf(text,factor));
@@ -52,21 +46,17 @@ class SettingsView extends View {
     return {...box,onInput:e=>{use(suffix);box.onInput(e);},
       unitDd:{...this.picker('unit_'+key,this.tr('{label} 단위',{label}),suffix,fd.units.map(([name])=>[name,this.unitName(name)]),pick),id:'cfg-'+key+'-units'}};
   }
-  /**
-   * The box for text. A setting without a default is removed when its box is empty, because an empty
-   * host or path makes the server refuse the whole configuration.
-   */
+  // An empty host or path makes the server refuse the whole configuration.
   textInput(fd){
     const value=this.app.config.setting(fd.key);
     return {value:value==null?'':String(value),placeholder:this.t('(미설정)'),onInput:e=>{const text=e.target.value;this.stage(fd.key,text===''&&fd.nullable?null:text);}};
   }
-  // 비밀 설정은 저장된 값을 돌려받지 않으므로 이번에 입력한 초안만 보여 준다. 빈 입력란은
-  // "지운다"가 아니라 "바꾸지 않는다"이다.
+  // The server never sends a stored secret, so an empty field means unchanged.
   secretInput(fd){
     const config=this.app.config;
     return {value:String(this.state.configDraft[fd.key]??''),onInput:e=>{const text=e.target.value;if(text==='')config.unstageConfig(fd.key);else this.stage(fd.key,text);}};
   }
-  /** The query log goes to a folder beside the config file unless another is set; an empty path keeps it off the disk. */
+  // By default the log goes beside the config file; an empty path keeps it off the disk.
   querylogDirInput(fd){
     const box=this.textInput(fd),value=this.app.config.setting(fd.key),kept=value!=='';
     return {...box,placeholder:this.t('(기본 폴더)'),hasStore:true,kept,...switchStyle(kept,SWITCH,'var(--accent)','var(--border)'),
@@ -80,13 +70,11 @@ class SettingsView extends View {
   }
   unitName(unit){ return this.t(UNIT_NAMES[unit]||String(unit||'')); }
   schemaApplyMode(key){ if((this.state.schemaHot||[]).includes(key))return 'hot';if((this.state.schemaConditional||[]).includes(key))return 'conditional';return 'restart'; }
-  // 거의 모든 설정이 무중단이다. 배지는 재시작할 수 있는 것에만 하나 붙인다.
   schemaApplyMeta(key){ return this.schemaApplyMode(key)==='hot'?{label:'',color:''}:{label:this.t('서비스 다시 시작'),color:'var(--block)'}; }
   settingHelp(fd){
     const localized=this.app.config.fieldText(fd,'description');
     return localized||this.t('이 설정에 대한 설명이 없습니다.');
   }
-  /** What every control of a setting shows of it. */
   fieldRow(fd){
     const key=fd.key,label=this.app.config.fieldText(fd,'label')||key,id='cfg-'+key,unit=fd.units.length?'':this.unitName(fd.unit);
     const helpId=id+'-help',unitId=id+'-unit';
@@ -113,7 +101,6 @@ class SettingsView extends View {
     if(fd.kind==='array')return {...row,isArr:true,...this.app.config.listInput(fd.key)};
     return {...row,isStr:true,kept:true,...(fd.key==='querylog_dir'?this.querylogDirInput(fd):this.textInput(fd))};
   }
-  /** The settings that match the search, by group, and those that are changed elsewhere. */
   buildSchemaGroups(){
     const q=this.state.forms.cfgSearch.trim().toLowerCase(),groups=new Map(),elsewhere=[];
     for(const fd of this.state.schema){
@@ -127,10 +114,6 @@ class SettingsView extends View {
     const at=({id})=>GROUP_ORDER.includes(id)?GROUP_ORDER.indexOf(id):GROUP_ORDER.length;
     return {groups:[...groups.values()].sort((a,b)=>at(a)-at(b)),elsewhere};
   }
-  /**
-   * 전용 화면에서 관리하는 설정을 검색 결과에 알려 준다. 이 목록이 없으면 검색이
-   * 화면 절반만 뒤지고도 "없다"고 답한다.
-   */
   dedicatedHint(key,label,help,home){
     const quick=home==='settings-quick',name=quick?this.t('빠른 설정'):this.app.views[home].title(),rest=DEDICATED_REST[key];
     return {key,label,help:[help,rest&&this.t(rest)].filter(Boolean).join(' '),
@@ -139,13 +122,8 @@ class SettingsView extends View {
       onGo:quick?this.openQuickSetting(key):this.app.go(home)};
   }
   openQuickSetting=(key)=>()=>this.setState({quickSettingsOpen:true},()=>{const el=document.getElementById('cfg-'+key);if(el){el.focus({preventScroll:true});el.scrollIntoView({block:'center'});}});
-  /**
-   * 검증 결과와 비교 결과는 그 결과를 낸 입력에만 해당한다. 입력이 바뀐 뒤에도 남겨 두거나
-   * 늦게 도착한 이전 입력의 응답을 보여 주면, 고친 입력이 여전히 틀렸다고 읽힌다.
-   */
   onConfigText=(e)=>{const val=e.target.value;this.setState(s=>({forms:{...s.forms,config:val},configValid:null,diff:null}));};
   validateConfig=()=>{ const text=this.state.forms.config||''; this.apiSend('/v1/config/validate','POST',text).then(r=>{ if((this.state.forms.config||'')!==text)return; this.setState({configValid:r.ok?this.t('설정이 유효합니다'):(this.t('설정이 유효하지 않습니다')+': '+this.errorText(r))}); this.toastMsg(r.ok?'검증 통과':'검증 실패',!r.ok); }); };
-  // 비교는 파일과 실행 중인 설정에 대한 것이라 둘 중 하나가 바뀌면 낡는다.
   diffConfig=()=>{ const {cfgSaved,cfgApplied}=this.state,text=this.state.forms.config||''; this.apiSend('/v1/config/diff','POST',text).then(r=>{ if((this.state.forms.config||'')!==text)return; if(r.ok&&r.body)this.setState({diff:{cfgSaved,cfgApplied,answer:r.body}}); this.toastMsg(r.ok?'변경 비교를 마쳤습니다':'변경 내용을 비교하지 못했습니다',!r.ok); }); };
   diffModel(){
     const {diff,cfgSaved,cfgApplied}=this.state;
@@ -181,7 +159,6 @@ class SettingsView extends View {
       cfgNums,blockModes,cfgToggles,schemaShown,
       schemaCount:found?this.tr('{n}개 항목',{n:found.toLocaleString(this.app.language.locale())}):this.t('검색어와 일치하는 설정이 없습니다.'),
       schemaElsewhere:elsewhere,schemaHasElsewhere:elsewhere.length>0,
-      // 검색 결과는 모든 분류를 보여 준다.
       schemaHasCats:!searching,
       cfgCatDD:open?this.picker('cfgCat',this.t('설정 분류'),open.id,groups.map(g=>[g.id,g.name]),id=>this.setState({cfgCat:id})):null
     };

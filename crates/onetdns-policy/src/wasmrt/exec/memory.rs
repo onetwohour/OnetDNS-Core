@@ -1,6 +1,3 @@
-//! Linear memories and tables: bounds checks, loads and stores, growth, and copying in
-//! from segments.
-
 use super::Store;
 use crate::wasmrt::module::PAGE;
 use crate::wasmrt::value::{Ref, Value};
@@ -14,7 +11,6 @@ pub(super) fn oob_table() -> Error {
     Error::trap("out of bounds table access")
 }
 
-/// `start..start + len` within `size`, or None.
 pub(super) fn span(start: u64, len: u64, size: usize) -> Option<std::ops::Range<usize>> {
     let end = start.checked_add(len)?;
     (end <= size as u64).then(|| start as usize..end as usize)
@@ -53,8 +49,7 @@ impl Store {
         Ok(())
     }
 
-    /// `Ok(None)` is the -1 a refused grow returns; zeroing the new pages costs fuel like a fill,
-    /// and running out of it traps.
+    /// `Ok(None)` is the -1 a refused grow returns.
     pub(super) fn memory_grow(&mut self, m: usize, n: u64) -> Result<Option<u64>, Error> {
         let mem = &self.mems[m];
         let old = mem.data.len() as u64 / PAGE;
@@ -80,7 +75,6 @@ impl Store {
         Ok(Some(old))
     }
 
-    /// As [`Self::memory_grow`].
     pub(super) fn table_grow(&mut self, t: usize, n: u64, init: Ref) -> Result<Option<u64>, Error> {
         let table = &self.tables[t];
         let old = table.elems.len() as u64;

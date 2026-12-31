@@ -1,14 +1,9 @@
-//! One signature or digest against one key: the algorithms, the key and signature formats,
-//! and the validity period.
-
 use onetdns_proto::{Name, Record};
 
 use crate::p256fast;
 use crate::records::{digest, ds_digest_input, Dnskey, Ds, Rrsig};
 use crate::DnssecError;
 
-/// The signed data is the RRSIG header and the canonical RRset: lowercase owner, original TTL,
-/// RDATA order. This runs the public-key operation, so callers must cap the attempts.
 pub fn verify_rrsig(rrset: &[Record], rrsig: &Rrsig, key: &Dnskey) -> Result<(), DnssecError> {
     let first = validate_rrset_shape(rrset)?;
     if rrsig.algorithm != key.algorithm || !rrsig_applies_to_rrset(rrsig, first) {
@@ -31,7 +26,6 @@ pub(crate) fn validate_rrset_shape(rrset: &[Record]) -> Result<&Record, DnssecEr
     Ok(first)
 }
 
-/// Cheap checks before any public-key operation.
 pub(crate) fn rrsig_applies_to_rrset(rrsig: &Rrsig, first: &Record) -> bool {
     rrsig.type_covered == first.rtype.0
         && usize::from(rrsig.labels) <= first.name.num_labels()
@@ -42,12 +36,10 @@ pub(crate) fn signature_algorithm_supported(algorithm: u8) -> bool {
     matches!(algorithm, 8 | 10 | 13 | 14 | 15 | 18)
 }
 
-/// ML-DSA-44.
 pub(crate) fn is_post_quantum(algorithm: u8) -> bool {
     algorithm == 18
 }
 
-/// The public-key operation for one candidate that passed the structural checks.
 pub(crate) fn verify_rrsig_crypto(
     rrset: &[Record],
     rrsig: &Rrsig,
@@ -107,7 +99,7 @@ fn verify_ecdsa_p256(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Dnssec
     p256fast::verify(pubkey, &digest, sig).map_err(|()| DnssecError::BadSignature)
 }
 
-/// The modulus floor is below TLS's, since org, nl and other zones still sign with 1024-bit ZSKs.
+/// Below TLS's floor: org, nl and other zones still sign with 1024-bit ZSKs.
 fn verify_rsa(pubkey: &[u8], msg: &[u8], sig: &[u8], sha512: bool) -> Result<(), DnssecError> {
     use onetdns_core::rsa::{verify_pkcs1_min_bits, RsaError, RsaHash, MIN_MODULUS_BITS_DNSSEC};
     let (e, n) = parse_rfc3110(pubkey).ok_or(DnssecError::BadKey)?;
@@ -124,8 +116,7 @@ fn verify_rsa(pubkey: &[u8], msg: &[u8], sig: &[u8], sha512: bool) -> Result<(),
 
 const MIN_RSA_MODULUS_BYTES: usize = onetdns_core::rsa::MIN_MODULUS_BITS_DNSSEC as usize / 8;
 
-/// RFC 3110: an exponent length that does not fit one byte comes as 0 and two bytes. A zero length
-/// or one past the end is rejected.
+/// RFC 3110: an exponent length over one byte comes as 0 and two bytes.
 fn parse_rfc3110(raw: &[u8]) -> Option<(&[u8], &[u8])> {
     if raw.is_empty() {
         return None;
@@ -179,28 +170,22 @@ fn verify_ecdsa_p384(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Dnssec
         .map_err(|_| DnssecError::BadSignature)
 }
 
-/// RFC 1982 serial comparison. A plain comparison would treat a wrapped time as forever past and
-/// every signature as expired.
+/// RFC 1982.
 fn serial_le(a: u32, b: u32) -> bool {
     b.wrapping_sub(a) < 0x8000_0000
 }
 
-/// Also honours the global accept-expired setting.
 pub fn rrsig_time_valid(rrsig: &Rrsig, now: u32) -> bool {
     rrsig_time_valid_accepting(rrsig, now, false)
 }
 
-/// `accept_expired` passes expired signatures; it is a stopgap for bad clocks and does not stop
-/// replay.
 pub fn rrsig_time_valid_accepting(rrsig: &Rrsig, now: u32, accept_expired: bool) -> bool {
     serial_le(rrsig.inception, now) && (accept_expired || serial_le(now, rrsig.expiration))
 }
 
-/// For machines with badly wrong clocks; it weakens the defense.
+/// For machines with badly wrong clocks.
 static ACCEPT_EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// An escape hatch for hosts without clock sync: expired, long-revoked signatures pass. Not for
-/// production.
 pub fn set_accept_expired(v: bool) {
     ACCEPT_EXPIRED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -209,15 +194,12 @@ pub(crate) fn accept_expired_now() -> bool {
     ACCEPT_EXPIRED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The algorithms `verify_rrsig` supports, with digests 2 and 4. SHA-1 is excluded for its
-/// collisions. A delegation with only unsupported DS records is Insecure, not Bogus.
+/// SHA-1 is left out for its collisions.
 pub fn ds_is_supported(ds: &Ds) -> bool {
     signature_algorithm_supported(ds.algorithm) && matches!(ds.digest_type, 2 | 4)
 }
 
-/// RFC 4034 signed data, byte-identical for signer and validator: lowercase owner, RDATA in
-/// canonical order, the RRSIG's original TTL rather than the received one, and type_covered as
-/// the type.
+/// RFC 4034.
 pub fn signed_data(rrsig: &Rrsig, rrset: &[Record]) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -246,8 +228,7 @@ pub fn signed_data(rrsig: &Rrsig, rrset: &[Record]) -> Vec<u8> {
     out
 }
 
-/// Fewer RRSIG labels than the name means wildcard expansion, and the signature covers
-/// `*.<encloser>`. On failure the name is returned unchanged and validation fails closed.
+/// Fewer labels than the name means it was expanded from `*.<encloser>`.
 pub(crate) fn owner_for_signing(name: &Name, labels: u8) -> Name {
     let labels = labels as usize;
     if name.num_labels() > labels {

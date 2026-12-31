@@ -1,6 +1,3 @@
-//! Resolving a host name through bootstrap servers instead of this server's own resolver, for the
-//! hosts the server itself connects to: upstreams and list downloads.
-
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -11,10 +8,7 @@ use crate::deadline::deadline_after;
 use crate::udp::udp_exchange;
 use crate::{next_id, with_query_wire};
 
-/// Connecting to an encrypted upstream needs its address, and that lookup cannot go through the
-/// upstream itself, so a separate bootstrap server is used. Only addresses on the queried name's
-/// CNAME chain are accepted; using addresses of other names in the response would let the bootstrap
-/// server steer this server anywhere.
+/// Only addresses on the name's own alias chain, or the server could steer this one anywhere.
 pub fn resolve_via_bootstrap(
     host: &str,
     bootstrap: &[std::net::IpAddr],
@@ -38,8 +32,7 @@ fn resolve_via(
     }
     let deadline = deadline_after(timeout);
     let mut current = Name::from_str(host).ok()?;
-    // One budget for the whole chain, however many responses it takes. Each step spends at least
-    // one alias, so a loop ends too.
+    // One budget for the whole chain, so a loop ends too.
     let mut aliases_left = MAX_ALIASES;
     let mut chain_ttl: Option<u32> = None;
     loop {
@@ -51,8 +44,7 @@ fn resolve_via(
                 if remaining.is_zero() {
                     return None;
                 }
-                // Each try left gets an even share, so a server that does not answer leaves the
-                // others their turn.
+                // An even share, so a server that does not answer leaves the others their turn.
                 let tries_left = (2 - round) * servers.len() - index;
                 let share = remaining / u32::try_from(tries_left).unwrap_or(u32::MAX);
                 q.header.id = next_id();
@@ -87,9 +79,6 @@ fn resolve_via(
     }
 }
 
-/// Collects addresses only for names on the alias chain, following at most `limit` aliases. A
-/// response whose chains disagree or run past the limit is discarded whole. Where the chain ends
-/// comes with the lowest TTL on the way and the number of aliases followed.
 fn bootstrap_answer(
     response: &Message,
     start: &onetdns_proto::Name,

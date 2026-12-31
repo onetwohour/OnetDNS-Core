@@ -1,5 +1,3 @@
-//! One zone's proofs: those that may deny a name, and the answer synthesized from them.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -9,18 +7,12 @@ use onetdns_proto::{Name, Record, RecordType, ResponseCode};
 use super::proof::{aged, Proof};
 use super::tree::ProofTree;
 
-/// Denial proofs collected from one zone. Cloning it copies two root pointers, and a write then
-/// copies one path of a tree, not the zone.
 #[derive(Clone, Default)]
 pub(super) struct NsecZoneEntry {
-    /// Source of the negative TTL.
     soa: Option<Arc<Proof>>,
-    /// By owner name in canonical order.
     nsec: ProofTree,
-    /// By owner hash.
     nsec3: ProofTree,
-    /// Hash algorithm, iterations, and salt that every stored NSEC3 shares. Mixing parameters would
-    /// deny names that exist, or the reverse.
+    /// Mixing NSEC3 parameters would deny names that exist.
     nsec3_parameters: Option<(u8, u16, Vec<u8>)>,
 }
 
@@ -29,8 +21,6 @@ impl NsecZoneEntry {
         self.soa.as_ref().map_or(0, |soa| soa.len()) + self.nsec.records() + self.nsec3.records()
     }
 
-    /// Replaces the stored RRset of the same owner and type. An NSEC3 with other parameters
-    /// replaces every stored NSEC3.
     pub(super) fn put(&mut self, proof: Arc<Proof>, now: Uptime) {
         let target = proof.clone();
         match proof.rtype {
@@ -59,14 +49,11 @@ impl NsecZoneEntry {
         }
     }
 
-    /// Drops expired proofs.
     pub(super) fn purge(&mut self, now: Uptime) {
         self.nsec.drop_expiring(now);
         self.nsec3.drop_expiring(now);
     }
 
-    /// Drops the NSEC and NSEC3 proofs that expire first until the zone holds at most `room`
-    /// records.
     pub(super) fn trim_to(&mut self, room: usize) {
         while self.records() > room {
             let tree = match (self.nsec.next_expiry(), self.nsec3.next_expiry()) {
@@ -101,7 +88,6 @@ impl NsecZoneEntry {
         onetdns_dnssec::hash_covers(&proof.hash, &nsec3.next_hashed, hash).then_some(proof)
     }
 
-    /// The NSEC and NSEC3 RRsets that may prove `qname` absent.
     fn denial_candidates(&self, qname: &Name) -> (Vec<&Proof>, Vec<&Proof>) {
         let mut nsecs = Vec::with_capacity(5);
         Self::push(&mut nsecs, self.nsec_exact(qname));
@@ -162,7 +148,6 @@ impl NsecZoneEntry {
         (nsecs, nsec3s)
     }
 
-    /// Skips duplicates.
     fn push<'a>(proofs: &mut Vec<&'a Proof>, proof: Option<&'a Proof>) {
         if let Some(proof) = proof {
             if !proofs.iter().any(|kept| std::ptr::eq(*kept, proof)) {
@@ -172,7 +157,6 @@ impl NsecZoneEntry {
     }
 }
 
-/// `*.encloser`.
 fn wildcard_name(encloser: &Name) -> Option<Name> {
     let mut labels = Vec::with_capacity(encloser.labels().len() + 1);
     labels.push(b"*".to_vec());
@@ -180,16 +164,13 @@ fn wildcard_name(encloser: &Name) -> Option<Name> {
     Name::from_labels(labels).ok()
 }
 
-/// A stored zone. Never changed in place: a write builds a new one, so queries read it without a
-/// lock.
+/// Never changed in place, so queries read it without a lock.
 pub(super) struct NsecZone {
     pub(super) entry: NsecZoneEntry,
-    /// Set by queries that use the zone, so eviction gives it a second chance.
     pub(super) used: AtomicBool,
 }
 
 impl NsecZone {
-    /// The rcode, the SOA with the denial proofs, and their signatures.
     pub(super) fn synthesize(
         &self,
         qname: &Name,

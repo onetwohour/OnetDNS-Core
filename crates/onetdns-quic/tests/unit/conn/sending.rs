@@ -21,8 +21,6 @@ fn first(streams: &mut SendStreams) -> Option<u64> {
     streams.first_turn().map(|next| next.id)
 }
 
-/// Sends up to `len` bytes of the stream whose turn it is, and returns the range sent with the
-/// frame written for it, read back.
 fn send(streams: &mut SendStreams, len: usize) -> Option<(StreamRange, Frame)> {
     let id = first(streams)?;
     let mut out = Vec::new();
@@ -32,7 +30,6 @@ fn send(streams: &mut SendStreams, len: usize) -> Option<(StreamRange, Frame)> {
     Some((range, frames.remove(0)))
 }
 
-/// Sends every turn whole and returns the streams in the order they came.
 fn drain(streams: &mut SendStreams) -> Vec<u64> {
     let mut order = Vec::new();
     while let Some((range, _)) = send(streams, usize::MAX) {
@@ -41,7 +38,6 @@ fn drain(streams: &mut SendStreams) -> Vec<u64> {
     order
 }
 
-/// The counters match the entries, and each entry is in exactly the place its turn says.
 fn check(streams: &SendStreams) {
     let heap: usize = streams.streams.values().map(|s| s.data.capacity()).sum();
     assert_eq!(streams.heap, heap);
@@ -83,8 +79,6 @@ fn check(streams: &SendStreams) {
 }
 
 #[test]
-/// A stream sent in part keeps its turn, so each answer is whole as soon as it can be, and holds
-/// its data, once and in the buffer it came in, until the peer has acknowledged all of it.
 fn a_stream_keeps_its_turn_until_sent_and_its_data_until_acknowledged() {
     let mut streams = SendStreams::default();
     streams.add(0, bytes(0, 10), true);
@@ -149,8 +143,6 @@ fn a_stream_keeps_its_turn_until_sent_and_its_data_until_acknowledged() {
 }
 
 #[test]
-/// A stream that has not queued its FIN drops its data once the peer has all of it, and what it
-/// queues next goes on from where it was.
 fn an_acknowledged_stream_without_its_fin_drops_its_data() {
     let mut streams = SendStreams::default();
     streams.add(2, bytes(0, 5), false);
@@ -224,8 +216,6 @@ fn streams_over_the_limit_return_in_order_as_it_rises() {
 }
 
 #[test]
-/// A stopped stream frees its data at once, whatever it waited for, and tells how much of it went
-/// out.
 fn a_stopped_stream_frees_its_data_at_once() {
     let mut streams = SendStreams::default();
     streams.add(16, bytes(0, 100), true);
@@ -276,8 +266,6 @@ fn an_idle_connection_keeps_only_what_its_streams_still_owe() {
 }
 
 #[test]
-/// What the streams hold is no more than they count, also once streams that waited over the limit
-/// or were given up there have left.
 fn send_streams_hold_no_more_than_they_count() {
     let mut counted = 0;
     let kept = test_alloc::kept(|| {
@@ -303,7 +291,6 @@ fn send_streams_hold_no_more_than_they_count() {
     );
 }
 
-/// What a stream should hold, kept beside [`SendStreams`] by the random test.
 #[derive(Default)]
 struct Expected {
     queued: u64,
@@ -314,8 +301,6 @@ struct Expected {
     finished: bool,
 }
 
-/// [`SendStreams`] beside what each of its streams should hold, and the ranges sent and not yet
-/// acknowledged.
 struct Model {
     streams: SendStreams,
     expected: HashMap<u64, Expected>,
@@ -341,8 +326,6 @@ impl Model {
         stream.sealed = fin;
     }
 
-    /// Sends up to `len` bytes of the stream whose turn it is, checking the frame against what that
-    /// stream should send next.
     fn send(&mut self, len: usize) -> Option<u64> {
         let (range, frame) = send(&mut self.streams, len)?;
         let stream = self.expected.get_mut(&range.id).unwrap();
@@ -375,7 +358,6 @@ impl Model {
         self.expected.get_mut(&range.id).unwrap().owed -= range.len + usize::from(range.fin);
     }
 
-    /// A lost range reads back what was sent, unless its stream was stopped.
     fn resend(&self, at: usize) {
         let range = self.in_flight[at];
         let resent = self.streams.resend(&range);
@@ -386,7 +368,6 @@ impl Model {
         }
     }
 
-    /// Each stream not stopped owes, and has left to send, what it should.
     fn check(&self) {
         check(&self.streams);
         for (&id, stream) in &self.expected {
@@ -407,8 +388,6 @@ impl Model {
         }
     }
 
-    /// Ends every stream, sends all of it and acknowledges it, after which nothing is held and
-    /// every stream not stopped was sent whole.
     fn finish(mut self) {
         let open: Vec<u64> = self
             .expected
@@ -436,9 +415,6 @@ impl Model {
 }
 
 #[test]
-/// Whatever order data arrives, is sent, waits, is acknowledged, lost and stopped in, the counters
-/// match the entries, every stream's frames are contiguous and in order, a lost range reads back
-/// what was sent, and every byte of a stream not stopped is sent once and held until acknowledged.
 fn stream_data_comes_out_whole_in_any_order() {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
     let mut below = |bound: usize| {

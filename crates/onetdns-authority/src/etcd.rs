@@ -1,6 +1,3 @@
-//! Zone source backed by etcd through its v3 JSON gateway over HTTP/1.1, instead of a gRPC stack.
-//! Every key under the prefix is one zone.
-
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::IpAddr;
@@ -16,30 +13,23 @@ use crate::budget::{budget, no_room, share};
 use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
-/// For the whole request, not each read.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTHENTICATE: &str = "/v3/auth/authenticate";
 
-/// Keys are zone origins and values zone text.
 pub struct EtcdZoneSource {
     pub endpoint: String,
 
-    /// Every key under it is a zone.
     pub prefix: String,
 
-    /// Used instead of the system resolver, which could be this server itself.
+    /// The system resolver could be this server.
     resolver: Option<onetdns_http::HostResolver>,
 
-    /// Required for https.
     tls: Option<Arc<TrustStore>>,
 
-    /// `None` connects without authentication.
     creds: Option<(String, onetdns_core::SecretString)>,
 
-    /// Reused so each request does not sign in again.
     token: Option<onetdns_core::SecretString>,
 
-    /// Told by the last read; None when the read after it failed.
     seen: Option<Revisions>,
     held: HeldZones<String>,
 }
@@ -78,7 +68,6 @@ impl EtcdZoneSource {
         Self::new(endpoint, "/onetdns/zones/")
     }
 
-    /// Required for https endpoints.
     pub fn with_tls(mut self, roots: TrustStore) -> Self {
         self.tls = Some(Arc::new(roots));
         self
@@ -93,9 +82,6 @@ impl EtcdZoneSource {
         self
     }
 
-    /// Resolves the endpoint name at each request, so a name that does not resolve fails that read
-    /// alone. The system resolver could loop back through this server during startup. TLS still
-    /// verifies the certificate against the endpoint name.
     pub fn with_resolver(mut self, resolver: onetdns_http::HostResolver) -> Self {
         self.resolver = Some(resolver);
         self
@@ -105,8 +91,7 @@ impl EtcdZoneSource {
         endpoint_parts(&self.endpoint).map(|parts| parts.host)
     }
 
-    /// Plain http reaches only this machine and never carries credentials: etcd takes the password
-    /// itself, and zone data could be read or replaced on the way.
+    /// Plain http carries no credentials and reaches only this machine.
     fn checked_endpoint(&self) -> Result<EndpointParts, String> {
         let parts = endpoint_parts(&self.endpoint)?;
         if parts.https {
@@ -132,7 +117,6 @@ impl EtcdZoneSource {
         Ok(parts)
     }
 
-    /// Reuses the token when there is one; `None` without credentials.
     fn ensure_token(&mut self) -> Result<Option<onetdns_core::SecretString>, String> {
         let Some((user, pass)) = &self.creds else {
             return Ok(None);
@@ -154,9 +138,6 @@ impl EtcdZoneSource {
         Ok(self.token.clone())
     }
 
-    /// Gets a new token and retries once when the server rejects the current one; retrying only
-    /// once keeps wrong credentials from signing in endlessly. Refuses https without roots, since
-    /// TLS that does not verify the server would let any server feed zones.
     fn request(&mut self, path: &str, body: &str) -> Result<Paid<Json>, String> {
         let endpoint = self.checked_endpoint()?;
         if endpoint.https && self.tls.is_none() {
@@ -183,9 +164,7 @@ impl EtcdZoneSource {
         }
     }
 
-    /// A new connection per call; etcd is called a few times per reload, so keeping one open is
-    /// not worth the state. A redirect is an error: `check` judged the endpoint, not where a
-    /// redirect would lead.
+    /// A redirect is an error: `check` judged the endpoint, not where it leads.
     fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<Paid<Json>, HttpError> {
         let mut req = onetdns_http::post(url, Some(HTTP_TIMEOUT))
             .budget(budget().clone())
@@ -207,7 +186,6 @@ impl EtcdZoneSource {
             401 => Err(HttpError::Unauthorized),
             status => {
                 let mut said = Vec::new();
-                // What arrived says more than the status alone.
                 let _ = resp.body.take(200).read_to_end(&mut said);
                 let said = String::from_utf8_lossy(&said);
                 Err(HttpError::Other(format!(
@@ -217,8 +195,6 @@ impl EtcdZoneSource {
         }
     }
 
-    /// The keys under the prefix. With `keys_only`, values are left out: change detection needs
-    /// only keys and revisions, not the zone text every cycle.
     fn range(&mut self, keys_only: bool) -> Result<Paid<Json>, String> {
         let key = b64(self.prefix.as_bytes());
         let range_end = b64(&prefix_end(self.prefix.as_bytes()));
@@ -241,7 +217,6 @@ impl EtcdZoneSource {
             let origin = key
                 .strip_prefix(&self.prefix)
                 .ok_or_else(|| format!("etcd returned a key outside the prefix: '{}'", *key))?;
-            // The prefix itself names no zone.
             if !origin.is_empty() {
                 let text = text_field(entry, "value")
                     .map_err(|error| format!("The value of etcd key {}: {error}", *key))?;
@@ -277,7 +252,6 @@ fn entries(answer: &Json) -> impl Iterator<Item = &Json> {
     pairs.into_iter().flatten()
 }
 
-/// The text in a field, which etcd sends in base64 and leaves out when it is empty.
 fn text_field(entry: &Json, key: &str) -> Result<Paid<String>, String> {
     let share = share();
     let Some(field) = entry.get(key) else {
@@ -306,8 +280,7 @@ fn num_field(j: &Json, key: &str) -> u64 {
     }
 }
 
-/// The prefix with its last byte incremented. When every byte is 0xff there is nothing to
-/// increment, and the single 0 byte returned means all keys to etcd.
+/// All 0xff has no successor; etcd takes a single 0 byte as all keys.
 fn prefix_end(prefix: &[u8]) -> Vec<u8> {
     let mut end = prefix.to_vec();
     for i in (0..end.len()).rev() {
@@ -322,7 +295,6 @@ fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 
 #[derive(Debug)]
 enum HttpError {
-    /// Kept apart so the caller can drop the token and sign in again.
     Unauthorized,
     Other(String),
 }
@@ -347,13 +319,10 @@ impl From<onetdns_http::HttpError> for HttpError {
 
 struct EndpointParts {
     https: bool,
-    /// Also the name the TLS certificate is checked against.
     host: String,
-    /// As written, for the request URL.
     authority: String,
 }
 
-/// Refuses a path or control characters, which would end up in the request URL.
 fn endpoint_parts(endpoint: &str) -> Result<EndpointParts, String> {
     let (https, authority) = endpoint
         .strip_prefix("https://")

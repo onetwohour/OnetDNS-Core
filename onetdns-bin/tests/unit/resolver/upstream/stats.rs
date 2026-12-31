@@ -27,8 +27,6 @@ fn upstream_stats_persist_roundtrip() {
 }
 
 #[test]
-/// What a later release adds and an earlier one lacks: a reader skips names it does not know
-/// and reads missing ones as zero or empty, and refuses the whole file for a malformed value.
 fn upstream_stats_read_names_they_do_not_know_and_misses() {
     let current = r#"{"reports":[{"label":"x","queries":3,"ok":2,"fail":1,"ewma_ms":4.5}]}"#;
     let read = |text: &str| match parse_upstream_stats(text) {

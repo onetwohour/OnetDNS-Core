@@ -1,5 +1,3 @@
-//! Cache keys: TTL bounds, serve-stale, and prefetch.
-
 use onetdns_core::bounded_map::MAX_CAPACITY;
 
 use super::load::ConfigError;

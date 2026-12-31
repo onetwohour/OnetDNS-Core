@@ -1,18 +1,12 @@
-//! DHCPv4 messages (RFC 2131, RFC 2132): the BOOTP header, its options, and the client
-//! identity they carry.
-
 use std::net::Ipv4Addr;
 
 use onetdns_core::{from_hex, from_hex_array, push_hex};
 
-/// The DHCP magic cookie, which starts the options.
 pub(super) const MAGIC: [u8; 4] = [99, 130, 83, 99];
 
-/// Length of the fixed BOOTP header.
 pub(super) const FIXED_LEN: usize = 236;
-/// Largest UDP payload a standard IPv4 datagram carries.
 const MAX_STANDARD_IPV4_UDP_PAYLOAD: usize = u16::MAX as usize - 20 - 8;
-/// One byte over the limit, so an oversized datagram is seen as such instead of cut to fit.
+/// One byte over the limit, so an oversized datagram shows as such.
 pub(super) const DHCP4_RECV_CAPACITY: usize = MAX_STANDARD_IPV4_UDP_PAYLOAD + 1;
 
 pub(super) const BROADCAST_FLAG: u16 = 0x8000;
@@ -48,8 +42,6 @@ pub(super) fn standard_dhcp4_datagram_len(received: usize) -> Option<usize> {
     (received <= MAX_STANDARD_IPV4_UDP_PAYLOAD).then_some(received)
 }
 
-/// Longest value, after joining fragments, of an option this server keeps whole; `None` for the
-/// rest.
 fn retained_option_limit(code: u8) -> Option<usize> {
     match code {
         OPT_OVERLOAD | OPT_MSG_TYPE => Some(1),
@@ -59,7 +51,7 @@ fn retained_option_limit(code: u8) -> Option<usize> {
     }
 }
 
-/// Appends an RFC 3396 fragment to the single buffer kept per option code.
+/// RFC 3396.
 fn append_option_fragment(
     options: &mut Vec<(u8, Vec<u8>)>,
     code: u8,
@@ -81,7 +73,6 @@ fn append_option_fragment(
     Some(())
 }
 
-/// Checks a whole option field and keeps only the supported options, in RFC 3396 order.
 fn scan_option_field(
     field: &[u8],
     allow_overload: bool,
@@ -107,8 +98,7 @@ fn scan_option_field(
             return None;
         }
         match code {
-            // Kept only as whether it lists DNR, so no length or repetition refuses the message
-            // or grows the buffer.
+            // Kept only as whether it lists DNR.
             OPT_PARAMETER_REQUEST_LIST => {
                 if value.contains(&crate::dnr::OPTION_V4_DNR)
                     && !options.iter().any(|(kept, _)| *kept == code)
@@ -116,7 +106,7 @@ fn scan_option_field(
                     options.push((code, vec![crate::dnr::OPTION_V4_DNR]));
                 }
             }
-            // Past two bytes the size is malformed and reads as absent, so it stops growing there.
+            // Past two bytes it is malformed and reads as absent.
             OPT_MAX_MESSAGE_SIZE => match options.iter_mut().find(|(kept, _)| *kept == code) {
                 Some((_, kept)) => kept.extend(value.iter().take(3 - kept.len())),
                 None => options.push((code, value.iter().take(3).copied().collect())),
@@ -132,7 +122,6 @@ fn scan_option_field(
     None
 }
 
-/// Checks each kept option's length once its fragments are joined.
 fn retained_options_are_valid(options: &[(u8, Vec<u8>)]) -> bool {
     options.iter().all(|(code, value)| match *code {
         OPT_REQUESTED_IP | OPT_SERVER_ID => value.len() == 4,
@@ -140,7 +129,7 @@ fn retained_options_are_valid(options: &[(u8, Vec<u8>)]) -> bool {
         OPT_CLIENT_ID => (2..=255).contains(&value.len()),
         OPT_OVERLOAD => value.len() == 1 && matches!(value[0], 1..=3),
         OPT_MSG_TYPE => value.len() == 1,
-        // They only shape the reply, so a malformed value must not cost the client its address.
+        // A malformed value only shapes the reply, so it must not cost the client its address.
         OPT_PARAMETER_REQUEST_LIST | OPT_MAX_MESSAGE_SIZE => true,
         _ => false,
     })
@@ -153,19 +142,15 @@ pub struct DhcpMessage {
     pub flags: u16,
     pub ciaddr: Ipv4Addr,
     pub yiaddr: Ipv4Addr,
-    /// Next server, for network boot.
     pub siaddr: Ipv4Addr,
     pub giaddr: Ipv4Addr,
 
     pub chaddr: [u8; 6],
-    /// Option 61. When absent, `chaddr` identifies the client.
     pub(super) client_identifier: Option<std::sync::Arc<[u8]>>,
     pub options: Vec<(u8, Vec<u8>)>,
 }
 
 impl DhcpMessage {
-    /// Rejects the whole message when an option runs past the end: accepting what came before
-    /// would treat a truncated request as complete.
     pub(crate) fn parse(buf: &[u8]) -> Option<DhcpMessage> {
         if buf.len() < FIXED_LEN + 4
             || buf.len() > MAX_STANDARD_IPV4_UDP_PAYLOAD
@@ -266,7 +251,6 @@ impl DhcpMessage {
         (value.len() == 1).then_some(value[0])
     }
 
-    /// Option 12 without control characters and whitespace.
     pub(crate) fn hostname(&self) -> Option<String> {
         let raw = self.option(OPT_HOSTNAME)?;
         let s: String = std::str::from_utf8(raw)
@@ -285,7 +269,6 @@ impl DhcpMessage {
     }
 }
 
-/// Only BOOTREQUESTs reach the option parser.
 pub(super) fn parse_client_request(buf: &[u8]) -> Option<DhcpMessage> {
     if buf.first().copied() != Some(1) {
         return None;
@@ -297,7 +280,6 @@ pub(super) fn opt_ipv4(v: &[u8]) -> Option<Ipv4Addr> {
     (v.len() == 4).then(|| Ipv4Addr::new(v[0], v[1], v[2], v[3]))
 }
 
-/// Safe to store in the space-separated state files.
 pub fn valid_hostname(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
@@ -306,28 +288,22 @@ pub fn valid_hostname(value: &str) -> bool {
             .all(|character| !character.is_control() && !character.is_whitespace())
 }
 
-/// RFC 1035 caps a DNS label at 63 bytes.
+/// RFC 1035.
 const MAX_LABEL: usize = 63;
 
-/// A name a lease answers to under the local domain, forward and reverse: one DNS label.
 pub fn valid_host_label(value: &str) -> bool {
     value.len() <= MAX_LABEL && !value.contains('.') && valid_hostname(value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-/// The one key a DHCPv4 binding belongs to.
 pub enum ClientIdentity {
-    /// `chaddr`, used when option 61 is absent.
     Hardware([u8; 6]),
-    /// Option 61, kept as received.
     Opaque(std::sync::Arc<[u8]>),
 }
 
 impl ClientIdentity {
-    /// The most heap one identity holds: an option 61 of 255 bytes after the counts of its `Arc`.
     pub(super) const MAX_HEAP: usize = 2 * size_of::<usize>() + 255;
 
-    /// Lossless form shared by the state files, HA and the management API.
     pub fn to_text(&self) -> String {
         let mut text = String::new();
         self.push_text(&mut text);

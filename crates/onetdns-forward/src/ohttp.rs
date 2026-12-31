@@ -1,6 +1,3 @@
-//! Oblivious HTTP (RFC 9458): the encapsulation a gateway and a client share, and the client that
-//! sends DoH queries through a relay to a gateway.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,23 +17,21 @@ use crate::{validate_response, ForwardError};
 const REQUEST_LABEL: &[u8] = b"message/bhttp request";
 const RESPONSE_LABEL: &[u8] = b"message/bhttp response";
 
-/// Key ID, KEM, KDF and AEAD, as the Encapsulated Request starts.
+/// Key ID, KEM, KDF and AEAD.
 const HEADER_LEN: usize = 7;
 
 /// max(N_N, N_K).
 const RESPONSE_NONCE_LEN: usize = 16;
 
-/// The gateway has one key, so its ID tells clients nothing.
+/// One key, so its ID tells clients nothing.
 const KEY_ID: u8 = 0;
 
-/// RFC 8467's block for DNS queries. Padding the whole request to it hides the name's length.
+/// RFC 8467. Padding the whole request hides the name's length.
 const REQUEST_PADDING_BLOCK: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayError {
-    /// Too short for a header, an encapsulated key and a tag.
     Malformed,
-    /// The key ID or the algorithms name no key configuration this gateway publishes.
     UnknownKey,
     Decrypt,
 }
@@ -53,12 +48,10 @@ impl std::fmt::Display for GatewayError {
     }
 }
 
-/// The gateway's private key and the key configuration that publishes its public half.
 pub struct GatewayKey {
     secret: PrivateKey,
     public_key: [u8; N_PK],
     header: [u8; HEADER_LEN],
-    /// The `application/ohttp-keys` body: the key configuration with a 2-byte length.
     keys: Vec<u8>,
 }
 
@@ -119,7 +112,6 @@ impl GatewayKey {
     }
 }
 
-/// A request the gateway decapsulated. Its response must be encapsulated with the same context.
 pub struct OpenedRequest {
     context: ReceiverContext,
     enc: [u8; N_ENC],
@@ -127,7 +119,6 @@ pub struct OpenedRequest {
 }
 
 impl OpenedRequest {
-    /// The Binary HTTP request.
     pub fn request(&self) -> &[u8] {
         &self.request
     }
@@ -152,7 +143,6 @@ impl OpenedRequest {
     }
 }
 
-/// A gateway's public key, from one of the key configurations it publishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyConfig {
     key_id: u8,
@@ -160,10 +150,7 @@ pub struct KeyConfig {
 }
 
 impl KeyConfig {
-    /// The first configuration in an `application/ohttp-keys` body that has this client's KEM,
-    /// KDF and AEAD. `None` when there is none, or when anything in the body is encoded wrongly:
-    /// RFC 9458 has clients discard such a body whole, since recovering parts of it differently
-    /// would let a gateway tell clients apart.
+    /// RFC 9458: a body with anything malformed is discarded whole.
     pub fn from_keys(mut keys: &[u8]) -> Option<Self> {
         let mut found = None;
         while !keys.is_empty() {
@@ -177,9 +164,7 @@ impl KeyConfig {
         found
     }
 
-    /// `None` for a configuration encoded wrongly, `Some(None)` for one with another KEM or
-    /// without this client's KDF and AEAD. Another KEM's key length is unknown, so such a
-    /// configuration is not read further.
+    /// `Some(None)` for another suite; an unknown KEM's key length is unknown too.
     fn from_config(config: &[u8]) -> Option<Option<Self>> {
         let (&key_id, rest) = config.split_first()?;
         let (kem, rest) = rest.split_at_checked(2)?;
@@ -215,14 +200,12 @@ impl KeyConfig {
     }
 }
 
-/// A sent request, whose response is opened with the same context.
 pub struct PendingRequest {
     context: SenderContext,
     enc: [u8; N_ENC],
 }
 
 impl PendingRequest {
-    /// The Binary HTTP response.
     pub fn open_response(&self, response: &[u8]) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
         let (nonce, sealed) = response
             .split_at_checked(RESPONSE_NONCE_LEN)
@@ -247,7 +230,6 @@ fn request_info(header: &[u8; HEADER_LEN]) -> Vec<u8> {
     [REQUEST_LABEL, &[0], header].concat()
 }
 
-/// The response key and nonce, from the secret both ends export, `enc` and the response nonce.
 fn response_key(
     secret: &[u8; RESPONSE_NONCE_LEN],
     enc: &[u8; N_ENC],
@@ -261,9 +243,7 @@ fn response_key(
     Ok((key, aead_nonce))
 }
 
-/// Sends the query as a DoH request for `target` inside an Encapsulated Request, through the relay
-/// resource `path` on this thread's pooled connection. RFC 9458 lets a gateway answer a stale key
-/// with any 4xx, so a 4xx fails the query and the keys are fetched again later in the background.
+/// RFC 9458 lets a gateway answer a stale key with any 4xx.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exchange(
     relay: SocketAddr,

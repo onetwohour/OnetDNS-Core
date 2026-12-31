@@ -17,7 +17,6 @@ hmac.workspace = true
 zeroize.workspace = true
 
 [features]
-# Exposes sign::proof, the denial proof picker for checking a signed zone, to other crates' tests.
 denial-test-proofs = []
 
 [dev-dependencies]

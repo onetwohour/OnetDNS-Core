@@ -1,5 +1,3 @@
-//! Fake resolvers and record builders shared by layer tests.
-
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -9,7 +7,6 @@ use onetdns_proto::{Message, Name, RData, Record, RecordType};
 use crate::native::Resolver;
 use crate::resolver::layers::answer_message;
 
-/// Answers with a fixed rcode; `tag` shows which resolver answered.
 pub(super) struct Mock {
     tag: u8,
     rcode: u16,
@@ -40,7 +37,6 @@ impl Resolver for Mock {
     }
 }
 
-/// Answers with no records, with or without a SOA in authority.
 pub(super) struct EmptyMock {
     with_soa: bool,
     pub(super) calls: AtomicU32,

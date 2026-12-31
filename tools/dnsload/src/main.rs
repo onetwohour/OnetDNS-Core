@@ -1,12 +1,4 @@
-//! DNS load generator that runs on every platform. dnsperf does not exist on Windows, and its
-//! threads sleep until an answer arrives, so a server on the same host spends its own CPU time
-//! waking them. These threads poll their sockets instead, so the server pays only to deliver its
-//! answers, as it would to a network card. The query list and the summary match dnsperf, so
-//! existing harnesses read them.
-//!
-//! It also speaks DoQ and DoH3.
-//!
-//! Built separately, like tls-diff, outside the root workspace.
+//! Polls its sockets: dnsperf sleeps, so a server on the same host pays to wake it.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -20,18 +12,15 @@ mod flow;
 use flow::quic::Quic;
 use flow::{Arrival, Flow, Udp, RECV_BUF};
 
-/// dnsperf's -e advertises this payload size, so the two generators send the same queries.
+/// What dnsperf's -e advertises.
 const EDNS_PAYLOAD: u16 = 4096;
 
-/// A thread tells its queries apart by transaction ID, so it keeps at most this many in flight.
 const ID_SPACE: usize = 1 << 16;
 
-/// Lost queries are looked for this often: far finer than a timeout needs, and rare enough that
-/// the scan costs nothing next to the queries.
+/// Far finer than a timeout needs, and too rare for the scan to cost anything.
 const EXPIRY_SCAN: Duration = Duration::from_millis(10);
 
-/// Latencies below 2^SUB_BITS microseconds get a bucket each; above that, every doubling splits
-/// into 2^SUB_BITS buckets, so a bucket's bounds are within 1/2^SUB_BITS of each other.
+/// Bucket bounds are within 1/2^SUB_BITS of each other.
 const SUB_BITS: u32 = 5;
 const BUCKETS: usize = (64 - SUB_BITS as usize + 1) << SUB_BITS;
 
@@ -45,8 +34,7 @@ const USAGE: &str = "사용법: dnsload -s IP:PORT -d 질의목록 [-m udp|doq|d
                [-Q 초당 질의] [-n 회독] [-t 대기 초] [-e]
        dnsload --serve-echo [포트] [스레드]";
 
-/// Minimal echo server for this host's UDP round-trip floor. It does no DNS work, so no DNS server
-/// can answer faster; comparing against it separates server cost from platform UDP cost.
+/// Measures the platform's UDP round trip, which no DNS server can beat.
 fn serve_echo(port: u16, workers: usize) -> Result<(), String> {
     let sock = onetdns_core::udp::bind(([127, 0, 0, 1], port))
         .map_err(|e| format!("{port} 포트를 열지 못했습니다: {e}"))?;
@@ -92,23 +80,14 @@ impl std::str::FromStr for Transport {
 struct Plan {
     server: SocketAddr,
     transport: Transport,
-    /// One `name type` per line.
     queries: String,
-    /// Sending stops after this long; none leaves the end to `passes`.
     deadline: Option<Duration>,
     threads: usize,
-    /// Each socket is a source port, so a server's SO_REUSEPORT sockets share the load as they
-    /// would among many clients. DoQ and DoH3 have a connection on each.
     sockets: usize,
-    /// Queries after which a new connection takes the place of one; none keeps it to the end.
     per_connection: Option<u64>,
-    /// Unanswered queries allowed per thread: the pressure on the server in a closed loop.
     outstanding: usize,
-    /// Queries a second from all threads together; none sends as fast as answers return.
     rate: Option<f64>,
-    /// Times through the list; zero cycles through it until the deadline.
     passes: u64,
-    /// An unanswered query counts as lost after this long.
     timeout: Duration,
     edns: bool,
 }
@@ -193,7 +172,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
     Ok(plan)
 }
 
-/// Encodes the list up front so a send only copies bytes and stamps a transaction ID.
 fn bake_queries(path: &str, edns: bool) -> Result<Vec<Vec<u8>>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("{path}를 읽지 못했습니다: {e}"))?;
@@ -243,7 +221,6 @@ fn bucket(micros: u64) -> usize {
     (((shift + 1) as usize) << SUB_BITS) + ((micros >> shift) - sub) as usize
 }
 
-/// The microseconds a bucket covers, lower bound included; the last one ends at `u64::MAX`.
 fn bucket_bounds(index: usize) -> (u64, u64) {
     let sub = 1usize << SUB_BITS;
     if index < sub {
@@ -264,7 +241,6 @@ struct Tally {
     min_ns: u64,
     max_ns: u64,
     buckets: Vec<u64>,
-    /// When sending stopped, from the common start.
     stopped: Duration,
 }
 
@@ -316,28 +292,22 @@ struct Slot {
     sent_ns: u64,
     id: u16,
     socket: u16,
-    /// Advances on every reuse, so a late answer to a lost query does not match its successor.
+    /// Advances on every reuse, so a late answer does not match the slot's next query.
     generation: u16,
     busy: bool,
 }
 
-/// One thread's share of the load. Its queries are list positions `first`, `first + step`, ...,
-/// so the threads together send the list in order. Each slot keeps to one socket, and freed slots
-/// are reused oldest first: a closed loop asks again on the socket that just answered, so every
-/// source port keeps its share in flight as separate clients would, and a fixed rate rotates
-/// through all of them.
+/// Freed slots are reused oldest first, so every source port keeps its share.
 struct Driver<'a, F> {
     queries: &'a [Vec<u8>],
     flows: Vec<F>,
     in_flight: Vec<u32>,
     slots: Vec<Slot>,
     free: VecDeque<u32>,
-    /// An ID is `generation * slots + slot`; this many generations fit in its 16 bits.
     generations: u32,
     position: u64,
     step: u64,
     end: u64,
-    /// Queries a second for this thread, or none for a closed loop.
     rate: Option<f64>,
     start: Instant,
     timeout_ns: u64,
@@ -376,7 +346,6 @@ impl<'a, F: Flow> Driver<'a, F> {
         }
     }
 
-    /// Sends the next query; false when no slot is free or the socket refused it.
     fn send(&mut self) -> bool {
         let Some(index) = self.free.pop_front() else {
             return false;
@@ -409,7 +378,6 @@ impl<'a, F: Flow> Driver<'a, F> {
         self.free.push_back(index as u32);
     }
 
-    /// Reads every answer that waits on a flow.
     fn receive(&mut self) {
         for socket in 0..self.flows.len() {
             while F::LISTENS || self.in_flight[socket] > 0 {
@@ -444,7 +412,6 @@ impl<'a, F: Flow> Driver<'a, F> {
         }
     }
 
-    /// Queries this thread may have sent by now.
     fn allowed(&self, now: Duration) -> u64 {
         match self.rate {
             Some(rate) => (now.as_secs_f64() * rate) as u64,
@@ -452,8 +419,6 @@ impl<'a, F: Flow> Driver<'a, F> {
         }
     }
 
-    /// Sends until `deadline` or the end of its positions, then waits for what is in flight to
-    /// be answered or lost.
     fn run(mut self, deadline: Option<Duration>) -> Tally {
         let mut sending = true;
         let mut next_scan = EXPIRY_SCAN;
@@ -493,7 +458,6 @@ fn drive(plan: &Plan, queries: &[Vec<u8>]) -> Result<Tally, String> {
     }
 }
 
-/// Runs the plan on its threads and adds up what they saw.
 fn drive_over<F: Flow + Send>(
     plan: &Plan,
     queries: &[Vec<u8>],
@@ -600,8 +564,6 @@ fn report(tally: &Tally) {
 }
 
 fn main() {
-    // Floor measurement mode needs no query list or deadline, so it branches before the argument
-    // checks.
     let raw: Vec<String> = std::env::args().collect();
     if let Some(at) = raw.iter().position(|a| a == "--serve-echo") {
         let port: u16 = raw

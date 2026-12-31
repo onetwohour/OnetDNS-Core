@@ -1,6 +1,3 @@
-//! dnstap query log: protobuf messages in a Frame Streams file. Each thread encodes frames into
-//! its own slot, and one writer thread takes them to the file.
-
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -24,7 +21,6 @@ pub enum DnstapProtocol {
     Udp,
     Tcp,
     Dot,
-    /// Over HTTP/1.1 or HTTP/2; the handler does not know which.
     Doh,
     Doh3,
     DnscryptUdp,
@@ -33,7 +29,7 @@ pub enum DnstapProtocol {
 }
 
 impl DnstapProtocol {
-    /// Socket protocol number in the dnstap schema.
+    /// Numbers of the dnstap schema.
     fn code(self) -> u64 {
         match self {
             DnstapProtocol::Udp => 1,
@@ -46,29 +42,24 @@ impl DnstapProtocol {
         }
     }
 
-    /// HTTP protocol number in the dnstap schema, where it is known.
+    /// Numbers of the dnstap schema.
     fn http(self) -> Option<u64> {
         (self == DnstapProtocol::Doh3).then_some(3)
     }
 }
 
-/// One Frame Streams file. A second stream on it would end the first in the middle.
+/// A second stream in one file would end the first in the middle.
 struct Stream {
     queue: Arc<Queue>,
     path: PathBuf,
 }
 
-/// The frames waiting for the writer thread, one slot per thread.
 struct Queue {
     slots: Box<[Slot]>,
-    /// Pays for the slots' buffers.
     share: Share,
-    /// Frames lost to a failed write.
     failed: AtomicU64,
-    /// Set while the writer sleeps, so the frame that makes a slot non-empty wakes it.
     idle: AtomicBool,
     writer: OnceLock<Thread>,
-    /// Set once every writer of the stream is gone.
     closed: AtomicBool,
 }
 
@@ -79,14 +70,10 @@ struct Slot(Mutex<Frames>);
 
 #[derive(Default)]
 struct Frames {
-    /// Data frames back to back.
     bytes: Vec<u8>,
     count: u64,
-    /// The buffer the writer emptied last, reused while frames keep coming.
     spare: Vec<u8>,
-    /// What the share pays for this slot, the buffer the writer has out included.
     held: usize,
-    /// Frames dropped for want of memory.
     dropped: u64,
 }
 
@@ -113,7 +100,6 @@ impl Frames {
 }
 
 impl Slot {
-    /// The slot's frames and how many they are, leaving the spare buffer in their place.
     fn take(&self) -> Option<(Vec<u8>, u64)> {
         let mut frames = self.0.lock_recover();
         if frames.bytes.is_empty() {
@@ -125,8 +111,6 @@ impl Slot {
         Some((taken, std::mem::take(&mut frames.count)))
     }
 
-    /// Keeps the emptied buffer as the spare, unless the slot went idle or a burst grew it past
-    /// twice its use.
     fn give_back(&self, mut buffer: Vec<u8>, share: &Share) {
         let mut frames = self.0.lock_recover();
         if frames.bytes.is_empty() {
@@ -152,7 +136,6 @@ impl Slot {
 }
 
 impl Queue {
-    /// Wakes the writer if it sleeps.
     fn wake(&self) {
         if self.idle.swap(false, Ordering::SeqCst) {
             if let Some(writer) = self.writer.get() {
@@ -161,7 +144,6 @@ impl Queue {
         }
     }
 
-    /// Counts frames a write lost, logging at each power of two.
     fn fail(&self, frames: u64, error: &io::Error) {
         let before = self.failed.fetch_add(frames, Ordering::Relaxed);
         if before == 0 || (before + frames).ilog2() != before.ilog2() {
@@ -179,7 +161,6 @@ impl Drop for Stream {
     }
 }
 
-/// Files whose writer thread is still running.
 static OPEN: Mutex<Vec<(PathBuf, Weak<Stream>)>> = Mutex::new(Vec::new());
 
 impl Stream {
@@ -208,7 +189,6 @@ impl Stream {
     }
 }
 
-/// Writes the slots' frames until the stream is gone and they are empty, then stops the stream.
 fn write_frames(mut file: File, queue: &Queue, path: &Path) {
     loop {
         let closed = queue.closed.load(Ordering::SeqCst);
@@ -244,19 +224,16 @@ fn write_frames(mut file: File, queue: &Queue, path: &Path) {
 }
 
 pub struct DnstapWriter {
-    /// Shared by writers that differ only in identity.
     stream: Arc<Stream>,
     identity: Vec<u8>,
     version: Vec<u8>,
 }
 
 impl DnstapWriter {
-    /// Opens the file, readable only by its owner, or joins the stream already writing it.
     pub fn create(path: &Path, identity: &str) -> io::Result<Self> {
         Self::create_with_budget(path, identity, &crate::querylog::writer::waiting())
     }
 
-    /// `create`, with the frames of a new stream paid for by a share of `budget`.
     fn create_with_budget(path: &Path, identity: &str, budget: &Arc<Budget>) -> io::Result<Self> {
         let mut open = OPEN.lock_recover();
         let stream = match open.iter().find(|(open, _)| open == path) {
@@ -276,7 +253,6 @@ impl DnstapWriter {
         })
     }
 
-    /// A writer with another identity on the same stream.
     pub fn with_identity(&self, identity: &str) -> Self {
         DnstapWriter {
             stream: self.stream.clone(),
@@ -289,7 +265,6 @@ impl DnstapWriter {
         &self.stream.path
     }
 
-    /// Frames that did not reach the file.
     pub fn failures(&self) -> u64 {
         let queue = &self.stream.queue;
         queue
@@ -300,7 +275,7 @@ impl DnstapWriter {
             })
     }
 
-    /// Records a response sent now to a query that arrived at `received`. Never waits.
+    /// Never waits.
     pub fn log_client_response(
         &self,
         client: SocketAddr,
@@ -346,14 +321,13 @@ fn write_control_stop<W: Write>(w: &mut W) -> io::Result<()> {
     write_control_frame(w, &CONTROL_STOP.to_be_bytes())
 }
 
-/// A zero length in front tells control frames apart from data frames.
+/// A zero length in front tells control frames from data frames.
 fn write_control_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     w.write_all(&0u32.to_be_bytes())?;
     w.write_all(&(payload.len() as u32).to_be_bytes())?;
     w.write_all(payload)
 }
 
-/// Where encoders put bytes: a buffer, or a count, so a frame can state its lengths first.
 trait Out {
     fn put(&mut self, bytes: &[u8]);
 }
@@ -405,7 +379,6 @@ fn pb_fixed32(out: &mut impl Out, field: u32, v: u32) {
     out.put(&v.to_le_bytes());
 }
 
-/// A time as the schema stores it: seconds since the epoch in `field`, nanoseconds in the next.
 fn pb_time(out: &mut impl Out, field: u32, time: SystemTime) {
     let since = time
         .duration_since(std::time::UNIX_EPOCH)
@@ -414,7 +387,6 @@ fn pb_time(out: &mut impl Out, field: u32, time: SystemTime) {
     pb_fixed32(out, field + 1, since.subsec_nanos());
 }
 
-/// A CLIENT_RESPONSE message.
 struct Message<'a> {
     client: SocketAddr,
     proto: DnstapProtocol,
@@ -450,13 +422,11 @@ impl Message<'_> {
     }
 }
 
-/// A Frame Streams data frame holding one Dnstap of `message`.
 struct Frame<'a> {
     identity: &'a [u8],
     version: &'a [u8],
     message: &'a Message<'a>,
     message_len: usize,
-    /// The Dnstap's length, which the frame states first.
     data_len: usize,
 }
 
@@ -478,7 +448,6 @@ impl<'a> Frame<'a> {
         frame
     }
 
-    /// The Dnstap fields before the message's bytes.
     fn head(&self, out: &mut impl Out) {
         if !self.identity.is_empty() {
             pb_bytes(out, 1, self.identity);
@@ -490,7 +459,6 @@ impl<'a> Frame<'a> {
         pb_varint(out, self.message_len as u64);
     }
 
-    /// The Dnstap fields after the message.
     fn tail(out: &mut impl Out) {
         pb_uint(out, 15, 1);
     }

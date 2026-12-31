@@ -75,8 +75,6 @@ mod udp_reply {
     }
 
     #[test]
-    /// The cut-reply parser bounds the question count by the bytes left itself, without assuming
-    /// the caller filtered first.
     fn cut_reply_bounds_questions_by_the_bytes_left() {
         let claimed = 4097usize;
         let reply = |questions: usize| {
@@ -188,7 +186,6 @@ mod hardening {
     use super::super::*;
 
     #[test]
-    /// Accepting it would exhaust memory on its own.
     fn rejects_count_allocation_bomb() {
         let mut wire = vec![0u8; 12];
         wire[4..12].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
@@ -196,7 +193,6 @@ mod hardening {
     }
 
     #[test]
-    /// Zone transfers fill messages with small compressed records, more than 4096 of them.
     fn a_message_full_of_small_records_parses() {
         let owner = Name::from_str("example").unwrap();
         let mut reply = Message::query(1, owner.clone(), RecordType::NS);
@@ -214,8 +210,7 @@ mod hardening {
     }
 
     #[test]
-    /// Refusing would mean no answer. RFC 8906 requires a NOERROR answer that does not carry the
-    /// bit.
+    /// RFC 8906 requires a NOERROR answer that does not carry the bit.
     fn reserved_header_z_bit_is_ignored_not_rejected() {
         let mut query = Message::query(
             0x1234,
@@ -278,7 +273,6 @@ mod hardening {
     }
 
     #[test]
-    /// With two, which one to trust is ambiguous.
     fn rejects_multiple_or_malformed_opt() {
         let mut multiple = vec![0u8; 12];
         multiple[10..12].copy_from_slice(&2u16.to_be_bytes());
@@ -412,7 +406,6 @@ mod hardening {
     }
 
     #[test]
-    /// Sent out, the peer would read it differently.
     fn strict_encoder_rejects_record_type_and_rdata_mismatch() {
         let mut message = Message::default();
         message.answers.push(Record {

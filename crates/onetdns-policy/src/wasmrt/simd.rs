@@ -1,7 +1,4 @@
-//! 128-bit vector instructions. A vector is a `u128` whose little-endian bytes are its lanes.
-//!
-//! Relaxed instructions take one fixed choice each: the result of their strict counterpart, an
-//! unfused multiply-add, and for the i7 dot products signed lanes with wrapping 16-bit sums.
+//! Relaxed instructions take the strict result, an unfused multiply-add and signed i7 lanes.
 
 use super::num::{
     f32_ceil, f32_floor, f32_max, f32_min, f32_nearest, f32_sqrt, f32_trunc, f64_ceil, f64_floor,
@@ -57,7 +54,6 @@ fn zip<T: Copy, R, const N: usize>(a: [T; N], b: [T; N], f: impl Fn(T, T) -> R) 
     std::array::from_fn(|i| f(a[i], b[i]))
 }
 
-/// All ones or zero, the result of a lane comparison.
 macro_rules! mask {
     ($c:expr) => {
         if $c {
@@ -122,7 +118,6 @@ fn dot_i7(a: u128, b: u128) -> [i16; 8] {
     })
 }
 
-/// Bytes a load reads, by SIMD opcode.
 pub(crate) fn load_size(op: u16) -> usize {
     match op {
         0x00 => 16,
@@ -133,7 +128,6 @@ pub(crate) fn load_size(op: u16) -> usize {
     }
 }
 
-/// The vector a load makes of the bytes it read, `raw` holding them little-endian.
 pub(crate) fn load(op: u16, raw: u128) -> u128 {
     let low = raw as u64;
     match op {
@@ -164,7 +158,6 @@ pub(crate) fn shuffle(lanes: &[u8; 16], s: &mut Vec<Value>) {
     push(s, from_u8s(out));
 }
 
-/// Lane extraction and replacement.
 pub(crate) fn lane(op: u16, lane: u8, s: &mut Vec<Value>) {
     let l = lane as usize;
     match op {
@@ -252,7 +245,6 @@ fn trunc_sat_f32_u(x: f32) -> i32 {
 }
 
 pub(crate) fn exec(op: u16, s: &mut Vec<Value>) {
-    // Splats and shifts take a scalar operand.
     match op {
         0x0f..=0x14 => {
             let x = s.pop().expect("validated operand");
@@ -290,7 +282,6 @@ pub(crate) fn exec(op: u16, s: &mut Vec<Value>) {
         }
         _ => {}
     }
-    // Ternary operations.
     if matches!(op, 0x52 | 0x105..=0x10c | 0x113) {
         let c = pop(s);
         let b = pop(s);
@@ -320,7 +311,6 @@ pub(crate) fn exec(op: u16, s: &mut Vec<Value>) {
         push(s, out);
         return;
     }
-    // Operations reducing a vector to an i32.
     if matches!(
         op,
         0x53 | 0x63 | 0x64 | 0x83 | 0x84 | 0xa3 | 0xa4 | 0xc3 | 0xc4
@@ -688,7 +678,7 @@ fn binary(op: u16, a: u128, b: u128) -> u128 {
     }
 }
 
-/// pmin and pmax return one operand's bits unchanged, NaN payloads included.
+/// One operand's bits come back unchanged, NaN payloads included.
 fn pminmax32(a: u128, b: u128, min: bool) -> [u32; 4] {
     let (x, y) = (f32s(a), f32s(b));
     let (xb, yb) = (u32s(a), u32s(b));

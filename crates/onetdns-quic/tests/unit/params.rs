@@ -11,8 +11,6 @@ fn roundtrip_server_defaults() {
 }
 
 #[test]
-/// A peer's credit only limits what this side sends, so even the largest value it can write is
-/// kept, as one in a MAX_DATA frame is.
 fn accepts_the_largest_flow_control_advertisement() {
     let unlimited = (1u64 << 62) - 1;
     let mut bytes = Vec::new();
@@ -137,8 +135,6 @@ fn transport_parameter_ranges_are_enforced() {
 }
 
 #[test]
-/// RFC 9000 rejects only max_udp_payload_size below 1200 and active_connection_id_limit below
-/// 2; rejecting more would fail handshakes with conforming peers.
 fn large_values_the_rfc_allows_are_accepted() {
     let unlimited = (1u64 << 62) - 1;
     let mut bytes = Vec::new();

@@ -1,6 +1,3 @@
-//! Management API: control tokens, dashboard accounts, and the setup code that lets the first
-//! account be created.
-
 use super::*;
 use crate::config::edit::{
     append_user_block, remove_token_by_id, rewrite_config_string_array, rewrite_user_password_hash,
@@ -8,7 +5,6 @@ use crate::config::edit::{
 };
 
 impl ControlDeps {
-    /// Token values are masked.
     pub(super) fn tokens_list(&self) -> String {
         let c = self.runtime_cfg.load();
         let mut items: Vec<String> = Vec::new();
@@ -87,8 +83,7 @@ impl ControlDeps {
         ))
     }
 
-    /// Account changes do not touch DNS; the unconditional restart path would interrupt resolution
-    /// on every password change.
+    /// A restart would interrupt DNS on every password change.
     pub(super) fn password_change(&self, name: &str, hash: &str) -> Result<String, String> {
         let result = self.edit_config(|text| rewrite_user_password_hash(text, name, hash))?;
         Ok(format!(
@@ -98,7 +93,6 @@ impl ControlDeps {
         ))
     }
 
-    /// Writes the first admin account and removes the setup code file.
     pub(super) fn user_create(&self, name: &str, hash: &str) -> Result<String, String> {
         let result = self.edit_config(|text| append_user_block(text, name, hash))?;
         if let Some(code_file) = setup_code_path(self.config_path.as_deref()) {
@@ -112,13 +106,9 @@ impl ControlDeps {
     }
 }
 
-/// Next to the config file.
 const SETUP_CODE_FILE_NAME: &str = "setup-code.txt";
 
-/// `None` without a config file. Next to the config file rather than the executable: the
-/// executable's folder is often readable or writable by other users, the config folder already
-/// holds secrets such as the control token and only the service account reads it, and instances
-/// of one executable with different configs keep their codes apart.
+/// The executable's folder is often readable by others; the config's holds secrets already.
 fn setup_code_path(config_path: Option<&std::path::Path>) -> Option<PathBuf> {
     let dir = config_path?.parent()?;
     let dir = if dir.as_os_str().is_empty() {
@@ -129,8 +119,7 @@ fn setup_code_path(config_path: Option<&std::path::Path>) -> Option<PathBuf> {
     Some(dir.join(SETUP_CODE_FILE_NAME))
 }
 
-/// Issues the code while there is no account; with accounts, removes a leftover code file. Logs
-/// only the file path, since logs are often more widely readable than the config folder.
+/// Logs only the path, as logs are often more widely readable.
 pub(crate) fn issue_setup_code(
     auth: &onetdns_control::Auth,
     config_path: Option<&std::path::Path>,

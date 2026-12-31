@@ -16,7 +16,6 @@ use crate::testing::{
 use crate::upstream::Upstream;
 use crate::Socks5Proxy;
 
-/// Answers nothing until `count` queries have arrived, then answers them all.
 fn gathering_upstream(count: usize) -> SocketAddr {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
@@ -40,7 +39,6 @@ fn gathering_upstream(count: usize) -> SocketAddr {
     addr
 }
 
-/// Answers with `reply` after `delay`, counting the queries it got.
 fn scripted_upstream(
     delay: Duration,
     reply: fn(&Message) -> Message,
@@ -61,7 +59,6 @@ fn servfail(request: &Message) -> Message {
     reply
 }
 
-/// NOERROR with no records, which is not final either.
 fn empty(request: &Message) -> Message {
     let mut reply = answer_for(request, Ipv4Addr::UNSPECIFIED);
     reply.answers.clear();
@@ -198,7 +195,6 @@ fn identical_queries_ask_upstream_once() {
     }
     assert_eq!(asked.load(Ordering::Relaxed), 1);
 
-    // The first takes the slot of the exchange that ended.
     for (token, name) in [(3, "other.test"), (4, "merge.test")] {
         assert!(
             matches!(
@@ -365,8 +361,6 @@ fn a_silent_upstream_is_asked_again_until_its_time_is_over() {
 }
 
 #[test]
-/// The error from the middle upstream beats the empty answers around it, and both paths name the
-/// upstream that gave it.
 fn every_upstream_failing_gives_the_best_answer_like_the_blocking_path() {
     let upstreams = [empty, servfail, empty]
         .into_iter()
@@ -450,7 +444,6 @@ fn a_datagram_that_does_not_answer_the_query_is_dropped() {
 }
 
 #[test]
-/// Watched for what a socket is always ready for, or after its answer, it would end every wait.
 fn a_tcp_connection_is_watched_only_for_what_its_exchange_waits_for() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -482,7 +475,6 @@ fn a_tcp_connection_is_watched_only_for_what_its_exchange_waits_for() {
     assert_eq!(address, Some(Ipv4Addr::new(10, 0, 0, 9)));
     assert!(waits < 10, "답을 기다리는 동안 {waits}번 깨어났습니다");
 
-    // The server has closed the connection, which is kept for the next query.
     let quiet = Duration::from_millis(100);
     poller.wait(&mut ready, Some(quiet)).unwrap();
     assert!(ready.is_empty(), "답을 받은 뒤에도 연결을 지켜봅니다");

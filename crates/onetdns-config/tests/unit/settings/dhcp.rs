@@ -23,8 +23,6 @@ fn dhcp_lease_lifetime_must_fit_the_wire() {
 }
 
 #[test]
-/// Such values would be stored and then fail at service start, or, for router advertisements,
-/// turn off without a warning.
 fn unsendable_edge_service_values_are_rejected() {
     for text in [
         "dhcp_local_domain = \"bad domain\"\n",
@@ -53,7 +51,6 @@ fn unsendable_edge_service_values_are_rejected() {
 }
 
 #[test]
-/// More would not fit an unfragmented advertisement beside the other options.
 fn ra_dns_holds_what_fits_in_one_advertisement() {
     let servers = |count: usize| {
         let list: Vec<String> = (1..=count).map(|i| format!("\"fd00::{i:x}\"")).collect();

@@ -1,6 +1,3 @@
-//! What DoQ and DoH3 share: QUIC connections, from the Retry that proves a client's address to the
-//! closing period, and the streams that carry queries and their answers.
-
 use std::fmt::Display;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -24,20 +21,15 @@ use onetdns_tls::ServerConfig;
 use super::doh::auth_identity;
 use crate::native::NativeServer;
 
-/// How long a connection that hears nothing is kept.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Length of the connection IDs this server issues; short header packets do not carry it.
+/// Short header packets do not carry it.
 const CID_LEN: usize = size_of::<Route>();
 
-/// DoQ uses the QUIC connection as is; DoH3 adds HTTP/3 on top.
 pub(super) trait ServerConn: 'static {
-    /// What a stream the client opens makes the connection keep at the least.
     const STREAM_BYTES: usize;
-    /// Stream data for one request with the largest DNS message; for DoH3 the message alone, since
-    /// its headers have no bound.
+    /// For DoH3 the message alone, since its headers have no bound.
     const REQUEST_BYTES: usize;
-    /// The unidirectional streams the client may have open.
     const UNI_STREAMS: u64;
 
     fn from_quic(quic: Connection) -> Self;
@@ -109,18 +101,14 @@ impl ServerConn for H3Connection {
     }
 }
 
-/// How a transport carries queries and their answers on the streams of a connection.
 pub(super) trait Protocol: Send + Sync + 'static {
     type Conn: ServerConn;
 
     const TRANSPORT: Transport;
 
-    /// The error that ends the stream of a query left without an answer.
     const UNANSWERED: u64;
 
-    /// The next query that has come in whole. One that breaks the transport's rules is refused
-    /// here, which may close the connection. `ceiling` is what the connection may come to hold,
-    /// which only DoH3 needs: header compression lets a request take more room than its bytes.
+    /// `ceiling` is for DoH3, whose header compression lets a request outgrow its bytes.
     fn next_query(
         &self,
         conn: &mut Self::Conn,
@@ -128,13 +116,11 @@ pub(super) trait Protocol: Send + Sync + 'static {
         ceiling: usize,
     ) -> Option<Query>;
 
-    /// What a query's stream carries back when `wire` answers it.
     fn frame(wire: &[u8]) -> Vec<u8>;
 
-    /// The error code and reason that close a connection.
     fn close(why: Ending) -> (u64, &'static str);
 
-    /// Tells the client that new queries will not be answered. False when there is no way to yet.
+    /// False when there is no way to yet.
     fn go_away(_conn: &mut Self::Conn) -> bool {
         true
     }
@@ -143,7 +129,6 @@ pub(super) trait Protocol: Send + Sync + 'static {
 pub(super) struct Query {
     pub stream: u64,
     pub wire: Vec<u8>,
-    /// The identity of a DoH3 path token a client entry lists.
     pub token: Option<TokenIdentity>,
 }
 
@@ -155,10 +140,8 @@ pub(super) struct QuicService<P> {
     protocol: Arc<P>,
     tls: Arc<SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
-    /// What every connection starts from.
     transport: TransportParams,
     retry: RetryKey,
-    /// One for each socket.
     resets: Vec<ResetKey>,
     /// Where the clock of the connections and the Retry tokens starts.
     epoch: Instant,
@@ -190,8 +173,7 @@ impl<P: Protocol> QuicService<P> {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// Answers an Initial without a token with Retry, so state is made only for a client that has
-    /// proved its address.
+    /// With Retry, so state is made only for a client that has proved its address.
     fn greet_initial(
         &self,
         socket: usize,
@@ -210,13 +192,12 @@ impl<P: Protocol> QuicService<P> {
         let now = self.now_ms();
         if header.token.is_empty() {
             let mut cid = [0; CID_LEN];
-            // It must be unpredictable, as the client that sends it back proves its address by it.
+            // Unpredictable, as the client proves its address by sending it back.
             onetdns_tls::sys::fill_random(&mut cid);
             let retry = &self.retry;
             retry.write_retry(reply, &header, client.ip(), &cid, now);
             return Greeting::Reply;
         }
-        // A token lasts as long as a connection that hears nothing.
         let oldest = now.saturating_sub(self.transport.max_idle_timeout);
         let valid = self
             .retry
@@ -269,8 +250,7 @@ impl<P: Protocol> DatagramService for QuicService<P> {
         };
         let detail = "non-initial packet for unknown connection";
         record::<P>("unknown_connection", client, detail);
-        // A client that sends a short header still has the connection, for example one this server
-        // had before it restarted.
+        // A client that sends a short header still has a connection, perhaps from before a restart.
         let short_header = datagram[0] & 0x80 == 0;
         if short_header && self.resets[socket].reset_for(cid, datagram.len(), reply) {
             return Greeting::Reply;
@@ -278,8 +258,6 @@ impl<P: Protocol> DatagramService for QuicService<P> {
         Greeting::Ignore
     }
 
-    /// Allows at least one stream: until the connection has had a query, a stream is sized for the
-    /// largest DNS messages.
     fn open(
         &self,
         route: Route,
@@ -316,8 +294,7 @@ impl<P: Protocol> DatagramService for QuicService<P> {
     }
 }
 
-/// The capacity of the largest query and answer a connection has had, 0 until it has had one.
-/// Until then, one is taken to hold as much as a DNS message can be.
+/// 0 until it has had one, which then counts as the largest there can be.
 #[derive(Clone, Copy, Default)]
 struct Largest {
     query: usize,
@@ -333,26 +310,19 @@ fn or_most(largest: usize) -> usize {
 }
 
 impl Largest {
-    /// The streams the client may have open at once in `room`, each holding its state, a query and
-    /// an answer as large as these, and the packets that carry the answer.
     fn streams<C: ServerConn>(self, room: usize) -> u64 {
         let answer = or_most(self.answer);
         let messages = or_most(self.query) + answer + Connection::sent_packets_bytes(answer);
         (room / (C::STREAM_BYTES + QUERY_BYTES + messages)) as u64
     }
 
-    /// The stream data the client may have sent that the connection has not taken: a query as large
-    /// as these on each of `streams`, and never less than one request more on top of the
-    /// `unfinished` ones. The room a request holds comes back only once it is whole, so requests
-    /// that each sent part of themselves could otherwise fill the window and none of them finish.
+    /// Room for one request more, or unfinished ones could fill the window for good.
     fn data<C: ServerConn>(self, streams: u64, unfinished: u64) -> u64 {
         streams
             .saturating_mul(or_most(self.query) as u64)
             .max(unfinished.saturating_add(C::REQUEST_BYTES as u64))
     }
 
-    /// An empty `wire` ends the stream without an answer. A client that gave up on the stream needs
-    /// neither.
     fn reply<P: Protocol>(&mut self, conn: &mut P::Conn, stream: u64, wire: &[u8]) {
         let quic = conn.quic_mut();
         if wire.is_empty() {
@@ -366,10 +336,8 @@ impl Largest {
 }
 
 enum State<C> {
-    /// Boxed, so a closed connection holds none of it.
     Open(Box<C>),
-    /// Until the time given, late packets draw the close again. RFC 9000 does not let a server that
-    /// goes on accepting connections cut the period short.
+    /// RFC 9000 does not let a server that goes on accepting cut this period short.
     Closing(ClosePeriod, Instant),
     Over,
 }
@@ -379,22 +347,18 @@ struct QuicSession<P: Protocol> {
     protocol: Arc<P>,
     client: SocketAddr,
     epoch: Instant,
-    /// What the connection may come to hold in buffers.
     ceiling: usize,
     largest: Largest,
-    /// Has yet to find room in the lane.
     waiting: Option<Query>,
 }
 
 impl<P: Protocol> QuicSession<P> {
-    /// What every connection may hold, less what one holds before it keeps any buffer.
     const SPARE: usize = CONNECTION_BYTES - size_of::<Self>() - size_of::<P::Conn>();
 
     fn clock(&self, now: Instant) -> u64 {
         now.saturating_duration_since(self.epoch).as_millis() as u64
     }
 
-    /// What it holds in buffers.
     fn kept(&self) -> usize {
         let waiting = self.waiting.as_ref();
         match &self.state {
@@ -448,8 +412,7 @@ impl<P: Protocol> QuicSession<P> {
         Next::Input
     }
 
-    /// Keeps only the closing period of a connection that has closed. What the client says of the
-    /// round trip cannot make it longer than an idle connection is kept.
+    /// The client's word on the round trip cannot keep it longer than an idle one.
     fn retire(&mut self, now: Instant) {
         let State::Open(conn) = &mut self.state else {
             return;

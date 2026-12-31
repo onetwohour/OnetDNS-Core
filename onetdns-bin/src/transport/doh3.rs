@@ -1,5 +1,3 @@
-//! DoH3: DNS over HTTP/3.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -16,12 +14,10 @@ use crate::native::NativeServer;
 
 pub(super) struct Doh3 {
     pub path: String,
-    /// Knows which path tokens a client entry lists.
     pub handler: Arc<NativeServer>,
 }
 
 impl Doh3 {
-    /// See [`admit`].
     fn admit(
         &self,
         request: &H3DnsRequest,

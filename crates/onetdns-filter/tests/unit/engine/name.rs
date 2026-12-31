@@ -7,8 +7,6 @@ fn key(name: &Name) -> Option<String> {
 }
 
 #[test]
-/// A label holding a dot is one label: joined plainly, a.b+example and a+b+example would be
-/// one name to every rule.
 fn a_dot_inside_a_label_keeps_its_label() {
     let of = |name: &str| key(&Name::from_str(name).unwrap()).unwrap();
     assert_eq!(of("A\\.B.Example."), "a\\.b.example");
@@ -31,8 +29,6 @@ fn a_dot_inside_a_label_keeps_its_label() {
 }
 
 #[test]
-/// The longest names of each kind fit the key: escaped octets take two bytes, and octets that
-/// are not UTF-8 take three.
 fn the_longest_names_fit() {
     let longest = |octet: &str| {
         let label = |len| octet.repeat(len);
@@ -51,8 +47,6 @@ fn the_longest_names_fit() {
 }
 
 #[test]
-/// What is not UTF-8 is replaced as `String::from_utf8_lossy` replaces it, so a rule and a
-/// query for the same name meet on the same key.
 fn bytes_that_are_not_utf8_are_replaced_as_lossy_conversion_does() {
     for wire in [
         &b"\x03a\xffb\x07example\x00"[..],

@@ -4,8 +4,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use crate::zones::testing::master_text;
 
 #[test]
-/// A copy is as old as its last check of that serial, whether the transfer that saved it or a
-/// later check recorded it.
 fn a_saved_copy_is_as_old_as_its_last_check_of_that_serial() {
     let dir = ScratchDir::new();
     let path = dir.join("secondary-cache.zone");
@@ -56,8 +54,6 @@ fn a_saved_copy_is_as_old_as_its_last_check_of_that_serial() {
 }
 
 #[test]
-/// Whatever the text form of a zone, the saved copy holds its records as transferred, and
-/// nothing cut from it or added to it passes as the zone.
 fn a_saved_copy_reads_back_as_the_zone_and_nothing_else() {
     let dir = ScratchDir::new();
     let path = dir.join("secondary-saved.zone");
@@ -110,7 +106,6 @@ fn a_saved_copy_reads_back_as_the_zone_and_nothing_else() {
 }
 
 #[test]
-/// The copy is served as transferred, so a rebuild keeps it instead of reading the file again.
 fn a_rebuild_keeps_the_restored_copy_without_reading_its_file_again() {
     let dir = ScratchDir::new();
     let path = dir.join("secondary-restored.zone");

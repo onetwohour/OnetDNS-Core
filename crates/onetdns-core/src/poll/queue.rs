@@ -5,19 +5,16 @@ use std::time::Duration;
 use super::{handle, AsSocket, Interest, Ready};
 use crate::posix::check;
 
-/// Events one wait takes. Each costs its owner a system call of its own, so the wait adds a
-/// sixty-fourth to those at most. The rest stay queued, ahead of the ones already reported.
+/// The wait adds a sixty-fourth to the calls the events cost anyway.
 const EVENTS: usize = 64;
 
-/// Waits on sockets the OS remembers, through epoll or kqueue, so quiet ones cost a wait nothing.
-/// Each wait reports a socket until it is read or written. Closing a socket takes it out, except on
-/// Linux while a duplicate of it stays open.
+/// On Linux a socket stays watched while a duplicate of it is open.
 pub struct Poller {
     queue: OwnedFd,
 }
 
 impl Poller {
-    /// Fails with `QuotaExceeded` when the host has no room to watch another socket.
+    /// `QuotaExceeded` when the host has no room to watch another socket.
     pub fn add(
         &self,
         socket: &(impl AsSocket + ?Sized),
@@ -75,7 +72,7 @@ impl Poller {
         check(unsafe { libc::epoll_ctl(self.queue.as_raw_fd(), operation, fd, &mut event) })
     }
 
-    /// Replaces `ready` with the sockets that are ready. A signal may end the wait before any is.
+    /// A signal may end the wait before any is ready.
     pub fn wait(&self, ready: &mut Vec<Ready>, timeout: Option<Duration>) -> io::Result<()> {
         ready.clear();
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
@@ -139,7 +136,7 @@ impl Poller {
         })
     }
 
-    /// Replaces `ready` with the sockets that are ready. A signal may end the wait before any is.
+    /// A signal may end the wait before any is ready.
     pub fn wait(&self, ready: &mut Vec<Ready>, timeout: Option<Duration>) -> io::Result<()> {
         ready.clear();
         // SAFETY: all-zero bytes are a valid kevent.
@@ -148,8 +145,7 @@ impl Poller {
             tv_sec: timeout.as_secs() as _,
             tv_nsec: timeout.subsec_nanos() as _,
         });
-        // SAFETY: the call writes at most `EVENTS` entries to `events`, which outlives it, as does
-        // `limit`.
+        // SAFETY: writes at most `EVENTS` entries to `events`, which outlives it, as does `limit`.
         let count = taken(unsafe {
             libc::kevent(
                 self.queue.as_raw_fd(),
@@ -192,13 +188,11 @@ fn taken(count: libc::c_int) -> io::Result<usize> {
     })
 }
 
-/// What a poller watches one owner's socket for, kept so the OS is called only when that changes.
 #[derive(Debug, Default)]
 pub struct Watch(Option<(RawFd, Interest, u32)>);
 
 impl Watch {
-    /// A socket that replaces another must open before that one closes, or it can get the same
-    /// number and pass for it.
+    /// Open the new socket before closing the old, or it can get the same number.
     pub fn follow(
         &mut self,
         poller: &Poller,
@@ -216,7 +210,7 @@ impl Watch {
         Ok(())
     }
 
-    /// Takes out a socket that stays open. The caller passes it to show that it still is.
+    /// The caller passes the socket to show that it is still open.
     pub fn end(&mut self, poller: &Poller, socket: &(impl AsSocket + ?Sized)) -> io::Result<()> {
         match self.0.take() {
             Some((_, interest, _)) => poller.remove(handle(socket), interest),

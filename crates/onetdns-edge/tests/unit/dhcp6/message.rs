@@ -1,7 +1,6 @@
 use super::*;
 use crate::dhcp6::testing::{empty_ia_na, solicit};
 
-/// Repeats a singleton identifier to fill a standard datagram.
 fn singleton_identifier_flood_wire(code: u16, count: usize) -> Vec<u8> {
     let mut wire = solicit(b"singleton-flood", [0, 0, 0, 1]).encode();
     for _ in 0..count {
@@ -35,7 +34,6 @@ fn duplicate_singleton_flood_is_rejected_during_parse() {
 }
 
 #[test]
-/// Enforced on the wire: 2-byte type and 1 to 128 identifier bytes.
 fn duid_wire_length_is_bounded_before_state_changes() {
     let accepted = |len: usize| Request::parse(&solicit(&vec![0; len], [0; 4]).encode()).is_some();
     assert!(!accepted(2));
@@ -57,7 +55,6 @@ fn an_oversized_datagram_is_rejected() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp6_request_parse -- --ignored --nocapture"]
-/// The largest datagrams of options to ignore, and of IAs whose IAIDs must differ.
 fn bench_dhcp6_request_parse() {
     const OPS: usize = 64;
     let mut unknown = solicit(b"unknown-flood", [0, 0, 0, 1]);
@@ -83,7 +80,6 @@ fn bench_dhcp6_request_parse() {
 }
 
 #[test]
-/// However often it comes, and a malformed one is ignored rather than refused.
 fn oro_is_reduced_to_the_dnr_request() {
     let wants_dnr = |oro: &[u8], times: usize| {
         let mut message = solicit(b"oro-client", [0, 0, 0, 1]);
@@ -101,7 +97,6 @@ fn oro_is_reduced_to_the_dnr_request() {
 }
 
 #[test]
-/// Accepting the front part would let a truncated request through.
 fn malformed_option_is_rejected_instead_of_partially_applied() {
     let encoded = solicit(b"client-duid", [9, 9, 9, 9]).encode();
 

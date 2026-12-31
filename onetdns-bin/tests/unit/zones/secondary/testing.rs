@@ -1,6 +1,3 @@
-//! The zone entry, the SOA and AXFR primaries, and the transfer fetch that the tests of several
-//! modules share.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,12 +12,10 @@ pub(super) fn zone_name(origin: &str) -> onetdns_proto::Name {
     onetdns_proto::Name::from_str(origin).unwrap()
 }
 
-/// A configured secondary zone with no cache file or TSIG key, built as the config builds it.
 pub(super) fn zone_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
     configured_entry(origin, primary, XferRole::Zone)
 }
 
-/// A configured catalog with no TSIG key, built as the config builds it.
 pub(super) fn catalog_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
     configured_entry(origin, primary, XferRole::Catalog)
 }
@@ -36,8 +31,6 @@ fn configured_entry(origin: &str, primary: std::net::SocketAddr, role: XferRole)
     XferEntry::from_cfg(&config, role).unwrap()
 }
 
-/// Uses the real nonblocking listener; a test-only receive path would test only itself and
-/// leave the real listener's deadlines and checks untested.
 pub(super) fn admitted_xfr(
     address: std::net::SocketAddr,
     origin: &str,
@@ -79,7 +72,6 @@ pub(super) fn received(mut admission: SecondaryXfrAdmission) -> Result<PreparedX
     }
 }
 
-/// Answers one transfer request with `records` in a single message.
 pub(super) fn xfr_record_server(
     records: Vec<onetdns_proto::Record>,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
@@ -117,13 +109,7 @@ pub(super) fn axfr_fetch(
     Ok(axfr_fetch_prepared(origin, None, io)?.into_records())
 }
 
-/// Never panics on socket errors: deadline tests make the client give up and close first, and
-/// the reset that arrives here is the normal path. Treating it as fatal would make tests fail
-/// only now and then under parallel load, indistinguishable from a real regression.
-///
-/// The zone holds a `version` TXT besides its SOA, so it is an empty catalog too. `complete` sends
-/// the closing SOA; `slow` drips the response a byte at a time. Returns the listen address and the
-/// server thread.
+/// The client giving up first resets this end, so socket errors are not failures.
 pub(super) fn axfr_test_server(
     complete: bool,
     slow: bool,
@@ -187,7 +173,6 @@ pub(super) fn axfr_test_server(
     (address, server)
 }
 
-/// Waits for one SOA query at `primary`; returns it with its sender.
 pub(super) fn soa_query(
     primary: &std::net::UdpSocket,
 ) -> (onetdns_proto::Message, std::net::SocketAddr) {
@@ -199,7 +184,6 @@ pub(super) fn soa_query(
     )
 }
 
-/// Answers `query` with serial 1.
 pub(super) fn answer_soa(
     primary: &std::net::UdpSocket,
     query: onetdns_proto::Message,
@@ -230,8 +214,6 @@ pub(super) fn answer_soa(
         .unwrap();
 }
 
-/// Answers `count` SOA queries with serial 1, each `delay` after it arrives; `observed` hears when
-/// each one arrives.
 pub(super) fn soa_test_server(
     count: usize,
     delay: Duration,

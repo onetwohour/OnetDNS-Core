@@ -4,7 +4,6 @@ use onetdns_core::mac::MacText;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
 
-/// The engine that `config` builds in a directory of its own.
 fn engine_for(config: &Config) -> Result<BlockEngine, String> {
     let dir = ScratchDir::new();
     let store = SourceStore::offline(&dir.join("lists"));
@@ -256,7 +255,6 @@ fn of_downloaded_lists_that_do_not_fit_together_the_largest_is_left_out() {
 }
 
 #[test]
-/// The operator's zone files rank before the zones downloaded from `rpz_urls`.
 fn an_rpz_file_ranks_before_a_downloaded_zone() {
     let dir = ScratchDir::new();
     let file = dir.join("rpz-order.rpz");

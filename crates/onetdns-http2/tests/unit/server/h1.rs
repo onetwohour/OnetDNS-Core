@@ -76,7 +76,6 @@ fn doh_h1_rejects_bad_path() {
 }
 
 #[test]
-/// A client given only the server's host name asks at `/`.
 fn doh_h1_answers_at_the_root() {
     let status = h1_status(
         b"POST / HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns"
@@ -100,8 +99,7 @@ fn h1_status(raw: Vec<u8>) -> String {
 }
 
 #[test]
-/// RFC 9110 requires Allow on a 405; without it the client cannot know which method to retry
-/// with.
+/// RFC 9110 requires Allow on a 405.
 fn method_not_allowed_lists_the_methods_we_take() {
     let put = b"PUT /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns";
     let response = h1_status(put.to_vec());
@@ -113,7 +111,6 @@ fn method_not_allowed_lists_the_methods_we_take() {
 }
 
 #[test]
-/// Accepting one would let a single request be read as two.
 fn doh_h1_rejects_malformed_or_ambiguous_requests() {
     let no_type = b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Length: 3\r\n\r\ndns";
     let status = h1_status(no_type.to_vec());
@@ -145,11 +142,8 @@ fn doh_h1_rejects_malformed_or_ambiguous_requests() {
 }
 
 #[test]
-/// RFC 8484 has DoH clients read status codes like any HTTP client. A 5xx means a server fault:
-/// the client resends to the same server, and server error metrics fill with request errors. An
-/// unreadable body is a request error.
+/// RFC 8484 clients resend to the same server on a 5xx.
 fn doh_body_rejections_are_client_errors_not_server_errors() {
-    /// Sends one request and returns only the status line.
     fn status_for(reply: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -183,7 +177,6 @@ fn doh_body_rejections_are_client_errors_not_server_errors() {
 }
 
 #[test]
-/// A 5xx instead would make the client resend the query; no status line may go out.
 fn withheld_answers_end_the_connection_without_a_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -205,7 +198,7 @@ fn withheld_answers_end_the_connection_without_a_response() {
 }
 
 #[test]
-/// RFC 8484 requires explicit freshness no longer than the minimum TTL of the answer section.
+/// RFC 8484.
 fn doh_responses_declare_their_freshness() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -229,8 +222,6 @@ fn doh_responses_declare_their_freshness() {
     );
 }
 
-/// A peer whose whole request has arrived, handed out `per_read` bytes at a time. What the server
-/// writes is kept, and how many writes it took.
 struct Peer {
     request: Vec<u8>,
     read: usize,
@@ -261,7 +252,6 @@ impl Write for Peer {
     }
 }
 
-/// The server's response to `request` arriving `per_read` bytes at a time.
 fn respond_to(request: &[u8], per_read: usize) -> String {
     String::from_utf8(answered(request, per_read).response).unwrap()
 }
@@ -280,14 +270,12 @@ fn answered(request: &[u8], per_read: usize) -> Peer {
     peer
 }
 
-/// A request answered with a DNS message, and one refused without a body.
 const ANSWERED_AND_REFUSED: [&[u8]; 2] = [
     b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns",
     b"DELETE /dns-query HTTP/1.1\r\nHost: dns.test\r\n\r\n",
 ];
 
 #[test]
-/// A TLS stream seals each write in records of its own.
 fn a_response_is_one_write() {
     for request in ANSWERED_AND_REFUSED {
         let peer = answered(request, usize::MAX);
@@ -334,8 +322,6 @@ fn a_response_is_one_buffer_of_its_size() {
 }
 
 #[test]
-/// Each of these heads is malformed or could be read another way by a front end, so it is refused
-/// rather than guessed at.
 fn heads_that_could_be_read_two_ways_are_refused() {
     let refused: [(&str, &[u8]); 14] = [
         (
@@ -389,9 +375,6 @@ fn heads_that_could_be_read_two_ways_are_refused() {
 }
 
 #[test]
-/// The body is read by Content-Length alone. A POST without one, or longer than any DNS message,
-/// is refused before its body is read, and bytes past the declared length are refused rather than
-/// read as the start of another request.
 fn post_bodies_are_read_by_their_declared_length() {
     let post = |length: &str, body: &str| {
         format!(
@@ -428,8 +411,6 @@ fn post_bodies_are_read_by_their_declared_length() {
 }
 
 #[test]
-/// Only new bytes are searched for the blank line that ends the head, so it must still be found when
-/// reads split it.
 fn a_head_split_across_reads_is_found() {
     let request =
         b"GET /dns-query?dns=AAABAAABAAAAAAAAA2NvbQAAAQAB HTTP/1.1\r\nHost: dns.test\r\n\r\n";
@@ -447,12 +428,10 @@ fn a_head_split_across_reads_is_found() {
     }
 }
 
-/// Answers every request later, while it has `room`.
 struct Later {
     room: bool,
     oblivious: bool,
     asked: usize,
-    /// Every head it reads makes the connection look for a web server.
     read: Cell<bool>,
 }
 
@@ -565,7 +544,6 @@ fn an_errand_is_answered_as_it_comes() {
 }
 
 #[test]
-/// Bytes earn time, so a request that trickles in ends, and a head alone starts the clock.
 fn a_request_must_arrive_at_the_pace_of_a_dns_message() {
     let (mut h1, start) = (H1::default(), Instant::now());
     let mut site = Later::new();

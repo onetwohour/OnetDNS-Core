@@ -1,7 +1,3 @@
-//! Oblivious HTTP (RFC 9458) on the DoH listener. The gateway decapsulates the Binary HTTP requests
-//! a relay forwards, answers those for the DoH path as DoH queries from the relay, and encapsulates
-//! the responses. The relay resources pass clients' requests to the gateway each one names.
-
 use std::net::SocketAddr;
 
 use onetdns_forward::odoh::Relay;
@@ -14,15 +10,12 @@ use super::odoh::{admitted, refused_unless_query, Destination, Forwarder, Target
 use crate::native::RelayAdmission;
 use onetdns_runtime::observe;
 
-/// The relay resources of a DoH listener, each passing requests to its one gateway.
 pub(crate) struct OhttpRelays {
     resources: Vec<(String, Destination)>,
     forwarder: Forwarder,
 }
 
 impl OhttpRelays {
-    /// `resources` are ones config validation accepted. Gateway hostnames are looked up on first
-    /// use.
     pub(crate) fn new(
         resources: &[onetdns_config::OhttpRelay],
         lookup: TargetLookup,
@@ -48,9 +41,6 @@ impl OhttpRelays {
     }
 }
 
-/// Oblivious HTTP on one DoH connection: the gateway, whose peer is a relay, and the relay
-/// resources, whose peer is a client. `resolve` answers a DNS query as the listener answers DoH
-/// from that peer; `admit_relay` is the ACL and rate limit check for relaying.
 pub(crate) struct OhttpConn<'a, R, A> {
     pub(crate) gateway: Option<&'a GatewayKey>,
     pub(crate) relays: Option<&'a OhttpRelays>,
@@ -69,8 +59,7 @@ where
             Ok(opened) => opened,
             Err(error) => {
                 observe::record_error("ohttp", "open_request", Some(self.peer), error);
-                // RFC 9458 leaves the 4xx to the gateway; 422 tells a stale or wrong key apart
-                // from a malformed request.
+                // RFC 9458 leaves the 4xx to the gateway; 422 tells a wrong key from a bad request.
                 return GatewayReply::Status(if error == GatewayError::Malformed {
                     "400"
                 } else {

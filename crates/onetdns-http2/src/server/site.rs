@@ -1,5 +1,3 @@
-//! What an HTTP connection asks of the listener it came to, and what it needs before it goes on.
-
 use onetdns_core::memory::Buffer;
 
 use super::h1::write_app_response;
@@ -12,71 +10,54 @@ use super::web::{extend_body, relayed, serves_dns, web_request, NotRelayed, Web}
 use super::{AppResponse, Media, STATUS_BAD_REQUEST};
 use crate::Fields;
 
-/// What a listener serves. A connection routes each request and frames its answer.
 pub trait Site {
     fn doh_path(&self) -> &str;
 
-    /// The web server that shares the listener.
     fn web(&self) -> Option<&dyn Web>;
 
-    /// Whether it serves Oblivious DoH or Oblivious HTTP.
     fn oblivious(&self) -> bool;
 
-    /// Whether `path`, without its query, is an Oblivious HTTP relay resource.
     fn relays(&self, path: &[u8]) -> bool;
 
-    /// `stream` tells apart the requests of one connection.
     fn ask(&mut self, stream: u32, request: Request<'_>) -> Reply<'_>;
 }
 
 pub enum Request<'a> {
     Dns {
         query: &'a [u8],
-        /// The path segment that names the client.
         token: Option<&'a str>,
     },
     Errand(Errand),
-    /// A whole HTTP/1.1 request for the web server, with Content-Length.
     Web(Buffer),
 }
 
 pub enum Reply<'a> {
     Dns {
         wire: &'a [u8],
-        /// Cache-Control max-age, in seconds.
         max_age: u32,
     },
     Status(&'static str),
-    /// A whole HTTP/1.1 response. An empty one ends the request alone, unanswered.
+    /// Empty ends the request alone, unanswered.
     Http(Vec<u8>),
-    /// A DNS message will answer the request.
     LaterDns,
-    /// A whole HTTP/1.1 response will answer the request.
     LaterHttp,
-    /// Nothing was done with the query. The connection asks again once `Need::Room` is met.
     Full,
-    /// No answer comes, and the connection ends. A 5xx would make the client ask again.
+    /// A 5xx would make the client ask again.
     Silent,
 }
 
-/// What a connection needs before it goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
     Input,
-    /// Room for the request it asked last.
     Room,
-    /// To have its output taken.
     Output,
-    /// The web server's connection to go on with the same input. HTTP/1.1 only.
+    /// HTTP/1.1 only.
     Web,
-    /// Nothing. It carries no more requests.
     End,
 }
 
-/// A request for the Oblivious services, which take long enough to run elsewhere.
 pub struct Errand {
     target: Vec<u8>,
-    /// Of a POST; a GET has none.
     media: Option<Media>,
     body: Vec<u8>,
 }
@@ -97,12 +78,11 @@ impl Errand {
         })
     }
 
-    /// The bytes it holds.
     pub fn held(&self) -> usize {
         self.target.capacity() + self.body.capacity()
     }
 
-    /// The HTTP/1.1 response, empty to end the request alone. None ends the connection.
+    /// Empty ends the request alone; None ends the connection.
     pub fn run(
         &self,
         doh_path: &str,
@@ -127,7 +107,6 @@ impl Errand {
     }
 }
 
-/// Whether a request is for the web server of `site`.
 pub(super) fn is_for_web(
     site: &impl Site,
     method: &[u8],
@@ -138,7 +117,6 @@ pub(super) fn is_for_web(
     site.web().is_some() && !serves_dns(method, target, media, site.doh_path(), relays)
 }
 
-/// What `ask` needs of `target`, which is nothing for a query to the DoH path itself.
 pub(super) fn target_to_keep<'t>(
     site: &impl Site,
     target: &'t [u8],
@@ -152,8 +130,7 @@ pub(super) fn target_to_keep<'t>(
     }
 }
 
-/// Asks `site` for a request whose headers and body passed the checks of its protocol. A POST has
-/// a media type, and a GET none. An empty `target` stands for the DoH path.
+/// An empty `target` stands for the DoH path.
 pub(super) fn ask<'s, S: Site>(
     site: &'s mut S,
     stream: u32,
@@ -186,7 +163,6 @@ pub(super) fn ask<'s, S: Site>(
     site.ask(stream, Request::Dns { query, token })
 }
 
-/// Asks the web server of `site` a request whose body ends with `last`.
 pub(super) fn ask_web<'s, S: Site>(
     site: &'s mut S,
     stream: u32,
@@ -207,7 +183,6 @@ pub(super) fn ask_web<'s, S: Site>(
     }
 }
 
-/// The body of a web request with `more` after it, or the answer to a request that must not go on.
 pub(super) fn extend_web(
     site: &impl Site,
     body: Option<Buffer>,

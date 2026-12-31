@@ -1,5 +1,3 @@
-//! `TlsStream`: a connection and its socket as one `Read + Write`.
-
 use std::io::{self, BufRead, Read, Write};
 
 use super::TlsConnection;
@@ -9,7 +7,6 @@ use crate::TlsError;
 pub struct TlsStream<S> {
     conn: TlsConnection,
     inner: S,
-    /// Read position in `rbuf`.
     rbuf: Vec<u8>,
     rpos: usize,
 }
@@ -54,8 +51,7 @@ impl<S: Read + Write> TlsStream<S> {
         self.rpos = 0;
     }
 
-    /// Splits into the connection, the transport and decrypted bytes not yet read. Records are read
-    /// whole, so no partial ciphertext is left behind.
+    /// Records are read whole, so no partial ciphertext is left behind.
     pub fn into_parts(self) -> (TlsConnection, S, Vec<u8>) {
         let unread = self.rbuf[self.rpos..].to_vec();
         (self.conn, self.inner, unread)
@@ -74,7 +70,7 @@ impl<S: Read + Write> Read for TlsStream<S> {
 }
 
 impl<S: Read + Write> BufRead for TlsStream<S> {
-    /// Nothing once the peer has sent close_notify.
+    /// Empty once the peer has sent close_notify.
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.rpos >= self.rbuf.len() {
             match self.conn.read_app(&mut self.inner) {

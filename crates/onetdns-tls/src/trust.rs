@@ -1,9 +1,4 @@
-//! Trust store and chain validation: the peer's chain is followed up to a root this side trusts,
-//! checking signatures, validity, usage, name constraints, and path length.
-//!
-//! A root the peer sends is never trusted as is. It is matched against the store, and the store's
-//! copy supplies the constraints; otherwise a copy without constraints would escape name
-//! constraints.
+//! A root the peer sends is matched against the store, whose copy sets the constraints.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -15,9 +10,7 @@ use crate::TlsError;
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     roots: Vec<X509>,
-    /// SHA-256 of trusted non-CA certificates; a leaf matching one is trusted without a chain.
     certificate_pins: Vec<[u8; 32]>,
-    /// Ties connection and session caches to this trust policy.
     cache_key: [u8; 32],
 }
 
@@ -36,7 +29,7 @@ impl TrustStore {
         }
     }
 
-    /// Roots are kept in subject order, which `roots_named` searches.
+    /// In subject order, which `roots_named` searches.
     fn from_certificates(certificates: impl IntoIterator<Item = X509>) -> Self {
         let mut store = Self::empty();
         for certificate in certificates {
@@ -75,7 +68,6 @@ impl TrustStore {
         Self::from_certificates(ders.into_iter().filter_map(|der| X509::parse(der).ok()))
     }
 
-    /// Skips entries that cannot be read.
     pub fn from_pem(pem: &[u8]) -> Self {
         Self::from_certificates(
             pem_certs(pem)
@@ -84,8 +76,7 @@ impl TrustStore {
         )
     }
 
-    /// Fails if any entry is broken. For bundles the operator names: skipping silently would start
-    /// without a root meant to be trusted.
+    /// For bundles the operator names: skipping would lose a root meant to be trusted.
     pub fn try_from_pem(pem: &[u8]) -> Result<Self, TlsError> {
         const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
         const END: &[u8] = b"-----END CERTIFICATE-----";
@@ -105,7 +96,6 @@ impl TrustStore {
         Ok(store)
     }
 
-    /// Roots plus certificate pins.
     pub fn len(&self) -> usize {
         self.roots.len() + self.certificate_pins.len()
     }
@@ -118,20 +108,14 @@ impl TrustStore {
         self.cache_key
     }
 
-    /// Read on the first call in the process, so roots added to the OS store take effect after a
-    /// restart. As in OpenSSL, a PEM bundle named by `SSL_CERT_FILE` replaces the OS store.
+    /// As in OpenSSL, `SSL_CERT_FILE` replaces the OS store.
     pub fn system() -> &'static Arc<TrustStore> {
         static SYSTEM: OnceLock<Arc<TrustStore>> = OnceLock::new();
         SYSTEM.get_or_init(|| Arc::new(load_system_store(std::env::var_os("SSL_CERT_FILE"))))
     }
 }
 
-/// Certificates that fail to parse are not trusted and are skipped, with their fingerprint and
-/// reason logged; a server reachable only through such a root fails validation, and this log is
-/// where to look.
-///
-/// Loading none is reported as an error: every encrypted upstream would then fail validation, which
-/// at the connection looks like nothing more than a validation failure.
+/// Skipped ones are logged, as a server only they reach will fail validation.
 fn load_system_store(ssl_cert_file: Option<OsString>) -> TrustStore {
     let bundle = ssl_cert_file.filter(|path| !path.is_empty());
     let ders = match &bundle {
@@ -212,7 +196,7 @@ fn load_system_root_ders() -> Vec<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn load_system_root_ders() -> Vec<Vec<u8>> {
-    /// Root bundle paths differ by distribution; the first one found is used.
+    /// Root bundle paths differ by distribution.
     const PATHS: &[&str] = &[
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
@@ -226,19 +210,13 @@ fn load_system_root_ders() -> Vec<Vec<u8>> {
         .unwrap_or_default()
 }
 
-/// Empty when the file cannot be read or holds no certificate.
 fn read_pem_bundle(path: &Path) -> Vec<Vec<u8>> {
     onetdns_core::fs::read_regular(path)
         .map(|pem| pem_certs(&pem))
         .unwrap_or_default()
 }
 
-/// Returns the validated path: from the leaf to the store's copy of the root. Certificates the peer
-/// sent that are not on the path are left out; a leaf trusted by pin is returned alone.
-///
-/// Without name matching, anyone with a valid certificate could stand in for another name. The
-/// leaf's issuer comes from this path, not from the chain the peer sent: when a root issued the
-/// leaf directly, the second certificate the peer sent was never verified.
+/// A second certificate the peer sent may never have been verified.
 pub fn verify_chain<'c>(
     chain: impl IntoIterator<Item = &'c [u8], IntoIter: Clone>,
     store: &TrustStore,
@@ -248,7 +226,6 @@ pub fn verify_chain<'c>(
     verify_chain_for(chain.into_iter(), store, ChainUsage::Server(hostname), now)
 }
 
-/// No name matching. Returns the client's certificate.
 pub fn verify_client_chain<'c>(
     chain: impl IntoIterator<Item = &'c [u8], IntoIter: Clone>,
     store: &TrustStore,
@@ -258,9 +235,7 @@ pub fn verify_client_chain<'c>(
     Ok(path.swap_remove(0))
 }
 
-/// The name a verified client certificate gives its connection: `mtls:` and the hex SHA-256 of its
-/// SubjectPublicKeyInfo. A prefix of the key would not do: RSA and ML-DSA keys can be made to share
-/// one.
+/// A prefix of the key would not do: RSA and ML-DSA keys can share one.
 pub(crate) fn client_identity(certificate: &X509) -> String {
     let mut out = String::with_capacity(5 + certificate.spki_sha256.len() * 2);
     out.push_str("mtls:");
@@ -269,16 +244,11 @@ pub(crate) fn client_identity(certificate: &X509) -> String {
 }
 
 #[derive(Clone, Copy)]
-/// Each use requires a different key usage.
 enum ChainUsage<'a> {
-    /// The name being connected to.
     Server(&'a str),
     Client,
 }
 
-/// UnknownCa when no certificate in the chain has its issuer in the store; CertificateExpired when
-/// a certificate on the path is outside its validity; BadCert when the path is wrong in any other
-/// way.
 fn verify_chain_for<'c>(
     chain: impl Iterator<Item = &'c [u8]> + Clone,
     store: &TrustStore,
@@ -324,25 +294,14 @@ fn allows_chain_usage(cert: &X509, usage: ChainUsage<'_>) -> bool {
     }
 }
 
-/// Where the chain reaches the store.
 struct Anchor<'s> {
-    /// The chain index of the certificate a trusted root signed; 0 when that is the leaf.
     depth: usize,
-    /// That certificate, unless it is the leaf.
     signed: Option<X509>,
-    /// The store's copy: the peer's could be one with the name constraints stripped.
+    /// The peer's could have its name constraints stripped.
     root: &'s X509,
 }
 
-/// Walks up from the leaf, while each certificate names the next as its issuer, to the first one a
-/// trusted root signed. Peers often send their root as a copy cross-signed by an older root this
-/// side does not know, so the walk stops there instead of going to the top.
-///
-/// UnknownCa when no issuer name on the way matches a trusted root. BadCert when a root with a
-/// matching issuer name exists but the signature does not match or the root cannot sign
-/// certificates; RFC 8446 defines unknown_ca as an issuer that cannot be found and has a bad
-/// signature reported as bad_certificate. CertificateExpired when the matching root is outside its
-/// validity.
+/// Peers often send their root cross-signed by an older one this side does not know.
 fn anchor_for<'c, 's>(
     leaf: &X509,
     mut above: impl Iterator<Item = &'c [u8]>,
@@ -377,8 +336,7 @@ fn anchor_for<'c, 's>(
                 };
                 failure.get_or_insert(tried);
             }
-            // A root whose key did not sign is stale, and the chain then carries its replacement
-            // cross-signed just above; the peer picks these checks, so a second miss ends the walk.
+            // The peer picks these checks, so a second miss ends the walk.
             misses += usize::from(miss);
             if misses == 2 {
                 break;
@@ -396,9 +354,7 @@ fn anchor_for<'c, 's>(
     Err(failure.unwrap_or(TlsError::UnknownCa))
 }
 
-/// Checks the path from the root down and stops at the first certificate that fails: below a
-/// trusted root, the peer can only make this side check certificates a real CA signed. A key seen
-/// twice is a loop of cross-signed CAs, which could otherwise repeat for as long as the message.
+/// From the root down, so the peer gets checks only of what a real CA signed.
 fn descend<'c>(
     anchor: Anchor<'_>,
     chain: impl Iterator<Item = &'c [u8]> + Clone,
@@ -407,7 +363,7 @@ fn descend<'c>(
     now: i64,
 ) -> Result<Vec<X509>, TlsError> {
     let mut path = vec![anchor.root.clone()];
-    // Non-self-issued intermediates still allowed below, as RFC 5280 counts them.
+    // RFC 5280: non-self-issued intermediates still allowed below.
     let mut below = anchor.root.path_len;
     let mut step = |cert: X509, verified: bool, is_leaf: bool| {
         let issuer = path.last().ok_or(TlsError::Internal)?;
@@ -461,8 +417,7 @@ fn descend<'c>(
     Ok(path)
 }
 
-/// Every constraint above in the chain applies, so an intermediate CA that issued a name outside
-/// its own constraints is caught here.
+/// Every constraint above in the chain applies.
 fn name_constraints_ok(
     nc: &NameConstraints,
     dns_sans: &[String],

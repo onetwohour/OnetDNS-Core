@@ -5,7 +5,6 @@ use onetdns_proto::Name;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-/// Serves `origins` from one file each in a directory of their own.
 fn served_files(origins: &[&str]) -> (ScratchDir, Config, ZoneState) {
     let dir = ScratchDir::new();
     let zones = origins
@@ -34,7 +33,6 @@ fn serial(zones: &ZoneState, origin: &str) -> u32 {
     zone.soa().serial
 }
 
-/// The next look of the watch, which calls the reload only for an edited file.
 fn look_again(files: &mut FileWatch, zones: &ZoneState, cfg: &Config) -> bool {
     let reload = {
         let running = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
@@ -53,8 +51,6 @@ fn look_again(files: &mut FileWatch, zones: &ZoneState, cfg: &Config) -> bool {
 }
 
 #[test]
-/// The store was built before the watch first looks, so it starts from the zones served and not
-/// from the files it finds.
 fn only_the_edited_zone_file_is_reloaded() {
     let (dir, cfg, zones) = served_files(&["one.test", "two.test"]);
     let two = dir.join("two.test.zone");

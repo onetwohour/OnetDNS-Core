@@ -15,7 +15,6 @@ use crate::upstream::Upstream;
 const PROTOCOLS: [Protocol; 2] = [Protocol::Doq, Protocol::Doh3];
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 44);
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Well before `TIMEOUT`.
 const EARLY: Duration = Duration::from_secs(10);
 
 fn serve(
@@ -44,7 +43,6 @@ fn server(protocol: Protocol, upstream: &QuicUpstream) -> Server<'static> {
     }
 }
 
-/// Over the connection this thread keeps to `upstream`.
 fn exchange_with(
     protocol: Protocol,
     upstream: &QuicUpstream,
@@ -77,7 +75,6 @@ fn ask(conn: &mut QuicConn, upstream: &QuicUpstream) -> Result<Message, ForwardE
         .map_err(|lost| lost.error)?
 }
 
-/// Sends a query at `now`. `answer_on` takes what this returns.
 fn send(conn: &mut QuicConn, now: Instant) -> (u64, Message) {
     let request = query("asked.test");
     let wire = request.try_encode().unwrap();
@@ -86,7 +83,6 @@ fn send(conn: &mut QuicConn, now: Instant) -> (u64, Message) {
     (stream, request)
 }
 
-/// Waits for the answer to a query, driving the connection by `clock`.
 fn answer_on(
     conn: &mut QuicConn,
     (stream, request): (u64, Message),
@@ -103,7 +99,6 @@ fn answer_on(
     }
 }
 
-/// Sends whatever the connection sends from now on to a socket that never answers.
 fn lose(conn: &QuicConn) -> UdpSocket {
     let elsewhere = udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = elsewhere.local_addr().unwrap();
@@ -115,7 +110,6 @@ fn connections(upstream: &QuicUpstream) -> usize {
     upstream.connections.load(Ordering::Relaxed)
 }
 
-/// The error code and frame type the upstream was told as the client closed a connection.
 fn told(upstream: &QuicUpstream) -> (u64, Option<u64>) {
     let close = upstream
         .closes
@@ -135,7 +129,6 @@ fn queries_to_a_server_go_over_one_connection() {
             let answer = forwarder.resolve(&request).unwrap();
             assert_eq!(answer.header.id, id);
             assert_eq!(answer.answers[0].rdata, RData::A(ADDRESS));
-            // Longer than a server that owes an answer may stay silent.
             thread::sleep(Duration::from_millis(120));
         }
         assert_eq!(connections(&upstream), 1, "{}", protocol.name());
@@ -195,7 +188,6 @@ fn a_kept_connection_whose_server_went_away_gives_way_to_a_new_one() {
     }
 }
 
-/// The server has acknowledged the query, so only a PING it leaves unanswered shows it gone.
 #[test]
 fn a_query_a_new_connection_loses_fails_early_and_is_not_asked_again() {
     for protocol in PROTOCOLS {
@@ -274,7 +266,6 @@ fn an_acknowledgment_read_late_does_not_lengthen_the_round_trip() {
             conn.client.conn_mut().ping();
             conn.flush(Instant::now()).unwrap();
             assert!(poll::readable(conn.socket(), TIMEOUT).unwrap());
-            // As if it had been idle for that long.
             conn.created -= Duration::from_secs(20);
         });
         exchange_with(protocol, &upstream, TIMEOUT).unwrap();
@@ -296,7 +287,6 @@ fn a_slow_revocation_check_does_not_lengthen_the_round_trip() {
         crate::trust::set_revocation_hook(Box::new(|_, _| Ok(())));
         let mut conn = connect(protocol, &upstream);
         crate::trust::clear_revocation_hook();
-        // Driven that far behind until the check, as if the check took that long.
         conn.created -= SPENT;
         let asked = send(&mut conn, Instant::now() - SPENT);
         while conn.checking().is_none() {
@@ -351,7 +341,6 @@ fn a_connection_starts_over_with_its_own_clock_and_pings() {
     let now = Instant::now();
     let mut conn = QuicConn::open_unauthenticated(bind, upstream.addr, config(), now).unwrap();
     ask(&mut conn, &upstream).unwrap();
-    // As if it had been open that long, and its server silent.
     conn.created -= Duration::from_secs(60);
     conn.pings = (2, 1);
     let now = Instant::now();
@@ -433,7 +422,6 @@ fn a_query_that_cannot_go_out_closes_with_an_internal_error() {
         let upstream = serve(protocol, answer_all);
         let mut conn = connect(protocol, &upstream);
         ask(&mut conn, &upstream).unwrap();
-        // Ends the stream the next query would take.
         conn.client.conn_mut().reset_stream(4, cancelled).unwrap();
         let result = ask(&mut conn, &upstream);
         assert!(matches!(result, Err(ForwardError::Io(_))), "{result:?}");
@@ -587,7 +575,6 @@ fn a_goaway_moves_the_next_query_to_a_new_connection() {
 
 #[test]
 fn a_request_the_server_leaves_unprocessed_is_asked_again_at_once() {
-    // The second on a connection kept from the first, then the first on a new one.
     for refused in [2, 1] {
         let upstream = serve(Protocol::Doh3, move |query, arrival| {
             if arrival.queries == refused {
@@ -628,7 +615,6 @@ fn a_stream_the_server_resets_fails_only_its_query() {
 
 #[test]
 fn an_error_page_fails_only_its_query() {
-    // The second is longer than a DNS message.
     for size in [22, 200 * 1024] {
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = asked.clone();

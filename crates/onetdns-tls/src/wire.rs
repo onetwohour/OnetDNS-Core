@@ -1,8 +1,3 @@
-//! Length-prefixed reads and writes; most TLS messages are sequences of values with 1-, 2-, or
-//! 3-byte length prefixes.
-//!
-//! Every read is bounds-checked: this is where untrusted bytes first arrive.
-
 use crate::TlsError;
 
 #[derive(Clone)]
@@ -34,7 +29,6 @@ impl<'a> Reader<'a> {
         Ok(((self.u8()? as u16) << 8) | self.u8()? as u16)
     }
 
-    /// Handshake message lengths use this form.
     pub fn u24(&mut self) -> Result<u32, TlsError> {
         Ok(((self.u8()? as u32) << 16) | ((self.u8()? as u32) << 8) | self.u8()? as u32)
     }
@@ -99,8 +93,6 @@ impl Writer {
         self.buf.extend_from_slice(b);
     }
 
-    /// Leaves the length field empty, fills the body, then goes back to write the length, so nested
-    /// structures need no precomputed lengths.
     pub fn vec8(&mut self, f: impl FnOnce(&mut Writer)) {
         let at = self.buf.len();
         self.buf.push(0);

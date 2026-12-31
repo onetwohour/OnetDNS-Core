@@ -1,10 +1,3 @@
-//! RFC 1035 zone file parser. File, directory, and database sources all hand their text here
-//! instead of interpreting formats themselves, so input validation lives in one place.
-//!
-//! Input is untrusted: zone text can be uploaded through the control plane, and database rows may
-//! not come from this server. It must not panic on any input, and it is one of the panic sweep's
-//! entry points.
-
 use onetdns_core::from_hex;
 use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
@@ -12,8 +5,6 @@ use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
 use crate::budget::Records;
 use crate::{svcb, Zone};
 
-/// Fails when there is no SOA or more than one, or as `parse_records` does. Exactly one SOA: with
-/// two, the zone's serial is undefined and transfers and updates disagree.
 pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
     Zone::build(parse_records(text, default_origin)?)
 }
@@ -23,15 +14,12 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Records, String
     read_records(text, origin, |_| None)
 }
 
-/// `parse_records` for records that join `zone`: one written without a TTL takes that of the RRset
-/// it joins.
 pub fn parse_added_records(text: &str, zone: &Zone) -> Result<Records, String> {
     read_records(text, zone.origin().clone(), |record| {
         zone.rrset_ttl(&record.name, record.rtype)
     })
 }
 
-/// `joined_ttl` gives the TTL of a record written without one, before the default does.
 fn read_records(
     text: &str,
     mut origin: Name,
@@ -98,21 +86,16 @@ fn read_records(
     Ok(records)
 }
 
-/// The data of one record as `parse_records` reads it after the type. `origin` completes relative
-/// names.
 pub fn parse_rdata_text(rtype: &str, text: &str, origin: &Name) -> Result<RData, String> {
     parse_rdata(rtype, &tokenize(text), origin)
 }
 
-/// RFC 8976 allows nothing shorter; a shorter value proves nothing about zone integrity.
+/// RFC 8976 allows nothing shorter.
 const ZONEMD_MIN_DIGEST: usize = 12;
 
-/// The token that starts RDATA written in the RFC 3597 generic form.
+/// RFC 3597.
 const GENERIC: &str = r"\#";
 
-/// Known types are parsed into structure, whichever form they are written in; unknown types are
-/// taken in generic form as uninterpreted bytes. Everything goes through validate at the end: a
-/// value that parses but violates the spec would otherwise surface only when encoding a response.
 fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, String> {
     let f = Fields {
         rtype,
@@ -187,24 +170,20 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
     Ok(rd)
 }
 
-/// One record's RDATA tokens, and what reading them needs.
 struct Fields<'a> {
-    /// The type as written, for messages.
     rtype: &'a str,
     toks: &'a [String],
     origin: &'a Name,
 }
 
 impl<'a> Fields<'a> {
-    /// The first `N` fields and the tokens after them.
     fn split<const N: usize>(&self) -> Result<(&'a [String; N], &'a [String]), String> {
         self.toks
             .split_first_chunk()
             .ok_or_else(|| self.incomplete())
     }
 
-    /// Exactly `N` fields. A token left over is refused: dropped, `x A 192.0.2.1 192.0.2.2` would
-    /// serve one address and report nothing.
+    /// A dropped token would serve half of what was written and report nothing.
     fn exact<const N: usize>(&self) -> Result<&'a [String; N], String> {
         match self.split()? {
             (fields, []) => Ok(fields),
@@ -212,7 +191,6 @@ impl<'a> Fields<'a> {
         }
     }
 
-    /// The first `N` fields and the tokens of a last field written across all that follow.
     fn spanning<const N: usize>(&self) -> Result<(&'a [String; N], &'a [String]), String> {
         match self.split()? {
             (_, []) => Err(self.incomplete()),
@@ -316,8 +294,6 @@ fn uri(f: &Fields) -> Result<RData, String> {
     })
 }
 
-/// SVCB and HTTPS: priority, target, and parameters in any order, kept in the key order the wire
-/// form requires.
 fn service(f: &Fields) -> Result<(u16, Name, Box<[(u16, Box<[u8]>)]>), String> {
     let ([priority, target], written) = f.split()?;
     let priority: u16 = priority.parse().map_err(|_| "Invalid SVCB priority")?;
@@ -335,7 +311,6 @@ fn service(f: &Fields) -> Result<(u16, Name, Box<[(u16, Box<[u8]>)]>), String> {
     Ok((priority, target, params.into_boxed_slice()))
 }
 
-/// DNSKEY, and CDNSKEY, which has the same form.
 fn dnskey(f: &Fields) -> Result<Vec<u8>, String> {
     let rtype = f.rtype;
     let ([flags, protocol, algorithm], key) = f.spanning()?;
@@ -413,7 +388,6 @@ fn nsec3param(f: &Fields) -> Result<Vec<u8>, String> {
     nsec3_head(hash, flags, iterations, salt, "NSEC3PARAM")
 }
 
-/// DS, and CDS, which has the same form.
 fn ds(f: &Fields) -> Result<Vec<u8>, String> {
     let ([key_tag, algorithm, digest_type], digest) = f.spanning()?;
     let key_tag: u16 = key_tag.parse().map_err(|_| "Invalid DS key tag")?;
@@ -449,8 +423,7 @@ fn zonemd(f: &Fields) -> Result<Vec<u8>, String> {
     Ok(wire)
 }
 
-/// RFC 3597 form, `\# <length> <hex>`. Any type may be written this way; one this server knows is
-/// read as that type, as RFC 3597 requires.
+/// RFC 3597: a type this server knows is read as that type in this form too.
 fn generic(f: &Fields) -> Result<RData, String> {
     let Some(rtype) = RecordType::from_name(f.rtype) else {
         return Err(format!(
@@ -473,8 +446,6 @@ fn generic(f: &Fields) -> Result<RData, String> {
     })
 }
 
-/// @ is the origin, a trailing dot means absolute, and anything else gets the origin appended.
-/// Breaking this rule would make one zone file produce different names depending on the origin.
 pub fn parse_name(tok: &str, origin: &Name) -> Result<Name, String> {
     if tok == "@" {
         return Ok(origin.clone());
@@ -482,23 +453,18 @@ pub fn parse_name(tok: &str, origin: &Name) -> Result<Name, String> {
     if ends_at_root(tok) {
         return Name::from_str(tok).map_err(|_| format!("Invalid name: {tok}"));
     }
-    // The origin is appended as labels; joining presentation strings would mix in bytes that need
-    // escaping and move label boundaries when read back.
+    // As labels: joined text could move a label boundary.
     let relative = Name::from_str(tok).map_err(|_| format!("Invalid name: {tok}"))?;
     let mut labels: Vec<Vec<u8>> = relative.labels().map(<[u8]>::to_vec).collect();
     labels.extend(origin.labels().map(<[u8]>::to_vec));
     Name::from_labels(labels).map_err(|_| format!("Invalid name: {tok}"))
 }
 
-/// Whether the last dot of `tok` is a separator. An odd run of backslashes before it escapes it.
 fn ends_at_root(tok: &str) -> bool {
     tok.strip_suffix('.')
         .is_some_and(|rest| (rest.len() - rest.trim_end_matches('\\').len()) % 2 == 0)
 }
 
-/// Accepts plain numbers and suffixed forms such as 1h30m. Sums saturate and are clamped to 32 bits
-/// at the end, so large values stop at the limit instead of overflowing. Errors on no digits or an
-/// unknown suffix.
 fn parse_ttl(s: &str) -> Result<u32, String> {
     if let Ok(n) = s.parse::<u32>() {
         return Ok(n);
@@ -531,8 +497,6 @@ fn parse_ttl(s: &str) -> Result<u32, String> {
     Ok(total.min(u32::MAX as u64) as u32)
 }
 
-/// Spaces inside quotes do not split, and backslash escapes are left for each type's parser. An
-/// empty quoted pair is one token: TXT's empty string.
 fn tokenize(s: &str) -> Vec<String> {
     let mut toks = Vec::new();
     let mut cur = String::new();
@@ -567,7 +531,7 @@ fn tokenize(s: &str) -> Vec<String> {
     toks
 }
 
-/// Only an unquoted `\#` starts the generic form; quoted, it is the character `#`.
+/// Quoted, `\#` is only the character `#`.
 fn token(text: String, quoted: bool) -> String {
     if quoted && text == GENERIC {
         return "#".to_string();
@@ -575,9 +539,7 @@ fn token(text: String, quoted: bool) -> String {
     text
 }
 
-/// RFC 4034 type bitmap for NSEC and NSEC3: windows by the type's high byte, each written only up
-/// to its last used byte. Untrimmed windows make validators read the bitmap differently and break
-/// denial proofs.
+/// RFC 4034.
 fn type_bitmap(toks: &[String]) -> Result<Vec<u8>, String> {
     let mut windows: std::collections::BTreeMap<u8, [u8; 32]> = std::collections::BTreeMap::new();
     for tok in toks {
@@ -602,8 +564,6 @@ fn type_bitmap(toks: &[String]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Shared prefix of NSEC3 and NSEC3PARAM: hash algorithm, flags, iterations, salt. No salt is
-/// written as -.
 fn nsec3_head(
     hash: &str,
     flags: &str,
@@ -635,7 +595,7 @@ fn nsec3_head(
     Ok(wire)
 }
 
-/// The spec allows both YYYYMMDDHHmmSS and plain seconds. Returns seconds since 1970.
+/// YYYYMMDDHHmmSS or plain seconds.
 fn parse_dnssec_time(tok: &str) -> Result<u32, String> {
     if tok.len() != 14 || !tok.bytes().all(|b| b.is_ascii_digit()) {
         return tok
@@ -653,8 +613,7 @@ fn parse_dnssec_time(tok: &str) -> Result<u32, String> {
     {
         return Err(format!("Invalid RRSIG time: {tok}"));
     }
-    // Days since 1970-01-01. Starting the year in March puts the leap day last, so the leap year
-    // correction is one line.
+    // A year that starts in March has its leap day last.
     let shifted_year = if month <= 2 { year - 1 } else { year };
     let era = shifted_year / 400;
     let year_of_era = shifted_year - era * 400;
@@ -666,8 +625,6 @@ fn parse_dnssec_time(tok: &str) -> Result<u32, String> {
     u32::try_from(seconds).map_err(|_| format!("RRSIG time is out of range: {tok}"))
 }
 
-/// For DNSKEY, RRSIG, and ech values. These often span several tokens, so whitespace is skipped.
-/// None on characters outside the alphabet.
 pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u8> {
         match c {
@@ -699,9 +656,7 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A backslash followed by three decimal digits becomes that byte; above 255 or with too few digits
-/// it is not an escape, and the next character is taken literally. Works on bytes, so multibyte
-/// characters do not shift indexes.
+/// `\DDD` is a byte; past 255 or with fewer digits the next character is literal.
 pub(crate) fn unescape_char_string(tok: &str) -> Vec<u8> {
     let b = tok.as_bytes();
     let mut out = Vec::with_capacity(b.len());

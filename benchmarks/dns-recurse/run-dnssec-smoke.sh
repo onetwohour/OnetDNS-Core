@@ -1,5 +1,4 @@
 #!/bin/sh
-# 서명된 3계층에 대해 검증 리졸버가 정답+AD, 오염엔 SERVFAIL을 내는지 확인.
 # usage: unshare -rn sh -c 'ip link set lo up; sh run-dnssec-smoke.sh BENCHDIR BIN'
 set -eu
 D=${1:?dnssec benchdir}
@@ -27,7 +26,6 @@ sed -e "s/^dnssec = .*/dnssec = true/" "$SRC/onetdns-recurse.toml" > "$D/resolve
   echo "dnssec_rfc5011 = true"
   echo "dnssec_strict = true"
 } >> "$D/resolver.toml"
-# A/B 실험용: 추가 설정 줄을 환경으로 주입한다.
 if [ -n "${ONETDNS_EXTRA_CONF:-}" ]; then
   printf '%s\n' "$ONETDNS_EXTRA_CONF" >> "$D/resolver.toml"
 fi
@@ -35,8 +33,7 @@ taskset -c 2 "$BIN" --config "$D/resolver.toml" --no-web --no-supervisor >"$D/r.
 track $!
 sleep 8
 echo "== 서명된 이름 검증(AD 기대) =="
-# 출력만 찍고 끝내면 SERVFAIL이어도 성공 종료라 스모크가 아무것도 보장하지 못한다.
-# NOERROR + AD 비트 + 정답 RDATA를 모두 단정한다(+short는 flags를 버려 AD를 못 본다).
+# +short drops the flags, so AD would not show.
 resp=$(dig +dnssec @127.0.0.1 -p 5300 a00.z0007.test A 2>/dev/null || true)
 printf '%s
 ' "$resp" | grep -E "flags:|status:|192.0.2" || true

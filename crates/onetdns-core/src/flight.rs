@@ -1,5 +1,3 @@
-//! Requests in flight: identical ones wait for the one that went out and share its result.
-
 use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use crate::{Hashed, HashedMap, MutexExt, Sharded};
 
-/// Every flight, found by its key. It has no limit of its own: each flight's leader holds a thread
-/// or a socket until it lands, so the limits on those bound it.
+/// Bounded by the threads and sockets that the leaders hold.
 pub struct FlightTable<K, V> {
     shards: Sharded<HashedMap<K, Arc<Flight<V>>>>,
-    /// What followers get from a leader that ends without a result, as one that panics does.
+    /// For followers of a leader that ends without a result, as one that panics does.
     abandoned: fn() -> V,
 }
 
@@ -22,7 +19,6 @@ struct Flight<V> {
     landed: Condvar,
     /// So a flight no one follows copies no result.
     followers: AtomicUsize,
-    /// The thread that makes the request, if it can come back with the same key.
     leader: Option<ThreadId>,
     started: Instant,
 }
@@ -39,13 +35,10 @@ impl<V> Flight<V> {
     }
 }
 
-/// How a request takes part in the flight for its key.
 pub enum Joined<'a, K: Eq, V> {
-    /// Makes the request and shares the result.
     Leader(FlightLeader<'a, K, V>),
-    /// Waits for the leader's result.
     Follower(Follower<V>),
-    /// Makes the request without sharing: this thread leads the flight and would wait on itself.
+    /// This thread leads the flight and would wait on itself.
     Alone,
 }
 
@@ -72,8 +65,7 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
         Joined::Leader(FlightLeader::of(TableRef::Borrowed(self), key, flight))
     }
 
-    /// Follows the flight for `key`. The first to follow also gets its leader, to hand to another
-    /// thread that makes the request; that thread must not follow the same key.
+    /// The thread that gets the leader must not follow the same key.
     pub fn follow(self: &Arc<Self>, key: K) -> (Follower<V>, Option<FlightLeader<'static, K, V>>)
     where
         K: 'static,
@@ -95,7 +87,6 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
         self.shards.each().map(|flights| flights.len()).sum()
     }
 
-    /// Whether a request follows a flight whose key `matches`.
     pub fn is_followed(&self, matches: impl Fn(&K) -> bool) -> bool {
         self.shards.each().any(|flights| {
             flights.iter().any(|(key, flight)| {
@@ -105,7 +96,6 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
     }
 }
 
-/// How a leader reaches its table: on the thread that joined, or from the thread it was handed to.
 enum TableRef<'a, K, V> {
     Borrowed(&'a FlightTable<K, V>),
     Shared(Arc<FlightTable<K, V>>),
@@ -122,7 +112,6 @@ impl<K, V> Deref for TableRef<'_, K, V> {
     }
 }
 
-/// Dropped without a result, it hands its followers the table's `abandoned` value.
 pub struct FlightLeader<'a, K: Eq, V> {
     table: TableRef<'a, K, V>,
     key: Hashed<K>,
@@ -131,7 +120,6 @@ pub struct FlightLeader<'a, K: Eq, V> {
 }
 
 impl<'a, K: Eq, V> FlightLeader<'a, K, V> {
-    /// The flight is in the table.
     fn of(table: TableRef<'a, K, V>, key: Hashed<K>, flight: Arc<Flight<V>>) -> Self {
         Self {
             table,
@@ -145,8 +133,7 @@ impl<'a, K: Eq, V> FlightLeader<'a, K, V> {
         self.key.key()
     }
 
-    /// Makes the result only for followers. They join through the table, under the shard lock, so
-    /// none can join once the flight has left it.
+    /// None can join once the flight has left the table, as joins take the shard lock.
     fn land(&mut self, result: impl FnOnce() -> V) {
         self.landed = true;
         self.table.shards.lock_for(&self.key).remove(&self.key);
@@ -173,7 +160,6 @@ impl<K: Eq, V> Drop for FlightLeader<'_, K, V> {
     }
 }
 
-/// Counted by its flight until dropped.
 pub struct Follower<V> {
     flight: Arc<Flight<V>>,
 }
@@ -189,7 +175,6 @@ impl<V> Follower<V> {
 }
 
 impl<V: Clone> Follower<V> {
-    /// None past `timeout`.
     pub fn wait(&self, timeout: Duration) -> Option<V> {
         let result = self.flight.result.lock_recover();
         let (result, _) = self
@@ -200,12 +185,11 @@ impl<V: Clone> Follower<V> {
         result.clone()
     }
 
-    /// None once the flight is older than `age`, so all its followers give up together.
+    /// By the flight's age, so all its followers give up together.
     pub fn wait_until_age(&self, age: Duration) -> Option<V> {
         self.wait(age.saturating_sub(self.flight.started.elapsed()))
     }
 
-    /// Waits however long the leader takes.
     pub fn land(self) -> V {
         let mut landed = self.flight.result.lock_recover();
         loop {

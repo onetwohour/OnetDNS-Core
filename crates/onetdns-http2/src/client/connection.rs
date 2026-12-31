@@ -1,8 +1,3 @@
-//! The HTTP/2 client without I/O. Requests and the frames the server sends go in; the frames to
-//! send and each request's response come out. [`H2Client`](super::H2Client) runs one over a
-//! blocking stream, a request at a time; a reactor runs one over a socket it polls, with many
-//! requests in flight.
-
 use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Buffer, Holder, Share};
@@ -16,13 +11,10 @@ use crate::server::{StackStr, MAX_DNS_MESSAGE};
 use crate::wire::{payload_len, strip_headers, strip_padding};
 use crate::{valid_trailer_field, Fields, H2Error, ResponseHead};
 
-/// The media type a POST carries and the one a 200 response must carry back. A GET without a
-/// response media type takes any.
 #[derive(Clone, Copy)]
 pub(super) struct Payload {
     request_type: Option<&'static str>,
     response_type: Option<&'static str>,
-    /// The largest response body its media type allows, if that has a limit.
     max_body: Option<usize>,
 }
 
@@ -44,28 +36,22 @@ pub(super) const OHTTP: Payload = Payload {
     max_body: None,
 };
 
-/// ObliviousDoHConfigs or Oblivious HTTP key configurations, which targets serve with differing
-/// media types.
 pub(super) const KEY_CONFIGS: Payload = Payload {
     request_type: None,
     response_type: None,
     max_body: None,
 };
 
-/// The flow-control window each side starts with. This side never raises its own, so the server
-/// can have no more than this outstanding on the connection.
+/// Never raised, so the server can have no more than this outstanding.
 const INITIAL_WINDOW: u32 = 65_535;
 
 const MAX_WINDOW: i64 = 0x7fff_ffff;
 
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 
-/// Streams open before the server's SETTINGS say how many it allows. RFC 9113 recommends a server
-/// allow at least this many, so opening no more is never refused for it.
+/// RFC 9113 recommends that a server allow at least this many.
 const STREAMS_BEFORE_SETTINGS: u32 = 100;
 
-/// The status of a response whose head is all in; only a 200, whose body is read, must be typed
-/// and fit.
 fn final_status(head: &ResponseHead, payload: Payload) -> Option<u16> {
     let status = head.status()?;
     let within = |max| head.length().is_none_or(|length| length <= max);
@@ -73,7 +59,6 @@ fn final_status(head: &ResponseHead, payload: Payload) -> Option<u16> {
     (status != 200 || fits).then_some(status)
 }
 
-/// A body that differs from the announced length is a protocol error.
 fn complete(body: Vec<u8>, length: Option<usize>, age: u32) -> Result<H2Response, H2Error> {
     if length.is_some_and(|length| length != body.len()) {
         return Err(H2Error::Protocol);
@@ -81,24 +66,19 @@ fn complete(body: Vec<u8>, length: Option<usize>, age: u32) -> Result<H2Response
     Ok(H2Response::Body { body, age })
 }
 
-/// How the server answered one request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum H2Response {
-    /// The body of a 200 response, and the seconds an HTTP cache held it (RFC 9111), 0 when no
-    /// cache did.
-    Body { body: Vec<u8>, age: u32 },
-    /// A final status other than 200. Its body is not read.
+    Body {
+        body: Vec<u8>,
+        age: u32,
+    },
     Status(u16),
-    /// No memory was left to gather the body. The stream is reset.
     NoRoom,
-    /// The server reset the stream.
     Reset,
-    /// The server processed nothing of the request: it refused the stream, or a GOAWAY left the
-    /// stream out. Sending the request again on another connection is safe.
+    /// Sending the request again on another connection is safe.
     Refused,
 }
 
-/// A request whose response has not ended.
 struct Open {
     id: u32,
     payload: Payload,
@@ -106,9 +86,7 @@ struct Open {
 }
 
 enum Phase {
-    /// No final response yet.
     Head,
-    /// The final response came with this content-length and age; the body so far, if any.
     Body {
         length: Option<usize>,
         age: u32,
@@ -116,34 +94,21 @@ enum Phase {
     },
 }
 
-/// One HTTP/2 connection to a server, from the client side.
 pub struct H2Connection {
-    /// Frames for the server, oldest first.
     out: Vec<u8>,
-    /// The streams from this ID on have their frames in `out` still. 0 until `output` first hands
-    /// `out` over, which until then starts with the connection preface.
     unsent_from: u32,
-    /// Has no dynamic table, so a byte of a header block decodes to at most a static entry.
     dec: Decoder,
-    /// Where header fields are decoded one at a time, kept so decoding allocates nothing.
     fields: Fields,
-    /// The ID the next stream opens with. Every odd ID below it was opened.
     next_id: u32,
     peer_settings_seen: bool,
-    /// The server sent GOAWAY, so no stream opens any more.
     going_away: bool,
-    /// How many streams the server lets this side have open.
     max_streams: u32,
-    /// What this side may send in DATA: on the connection, and on a stream it opens.
     send_window: i64,
     stream_window: i64,
-    /// The requests whose responses have not ended, in stream order.
     open: Vec<Open>,
-    /// Connection window the server's DATA took that this side has not returned.
     owed: u32,
-    /// PINGs sent. Each carries its count, so an acknowledgement names the one it answers.
+    /// Each PING carries its count, so an acknowledgement names the one it answers.
     pings: u64,
-    /// The last PING has not been acknowledged.
     awaiting_ping: bool,
     budget: Arc<Budget>,
 }
@@ -155,7 +120,6 @@ impl Default for H2Connection {
 }
 
 impl H2Connection {
-    /// Queues the preface and SETTINGS: no server push and no HPACK dynamic table.
     pub fn new() -> Self {
         let mut settings_payload = [0u8; 12];
         settings_payload[..2].copy_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
@@ -181,9 +145,6 @@ impl H2Connection {
         }
     }
 
-    /// Whether a request with a body of `len` bytes can open a stream now: the server has not sent
-    /// GOAWAY, stream IDs remain, the server's stream limit has room, and the body fits the window
-    /// on the connection and on a new stream.
     pub fn can_send(&self, len: usize) -> bool {
         let len = i64::try_from(len).unwrap_or(i64::MAX);
         !self.going_away
@@ -202,8 +163,7 @@ impl H2Connection {
         self.going_away
     }
 
-    /// POSTs DNS `query` to `path`, with DNS ID 0 as RFC 8484 asks so caches can share answers.
-    /// Returns the stream. `H2Error::Refused` when `can_send` is false.
+    /// RFC 8484: DNS ID 0, so that caches can share answers.
     pub fn query(&mut self, authority: &str, path: &str, query: &[u8]) -> Result<u32, H2Error> {
         let (stream, body_at) = self.open_stream(authority, path, Some(query), DNS)?;
         if let Some(id) = self.out.get_mut(body_at..body_at + 2) {
@@ -212,7 +172,6 @@ impl H2Connection {
         Ok(stream)
     }
 
-    /// POSTs `body`, or GETs without one.
     pub(super) fn request(
         &mut self,
         authority: &str,
@@ -224,8 +183,6 @@ impl H2Connection {
             .map(|(stream, _)| stream)
     }
 
-    /// Queues a request's HEADERS and DATA, after the window owed. Returns the stream and where the
-    /// body starts in the output.
     fn open_stream(
         &mut self,
         authority: &str,
@@ -300,8 +257,6 @@ impl H2Connection {
         Ok((id, body_at))
     }
 
-    /// Sends a PING, whose acknowledgement shows the server is there. Sent ahead of a request, it
-    /// is acknowledged before the server works on the request, however long that takes.
     pub fn ping(&mut self) {
         self.pings = self.pings.wrapping_add(1);
         write_frame(
@@ -314,14 +269,10 @@ impl H2Connection {
         self.awaiting_ping = true;
     }
 
-    /// Whether the last PING `ping` sent waits for its acknowledgement.
     pub fn awaits_ping(&self) -> bool {
         self.awaiting_ping
     }
 
-    /// Stops waiting on `stream`. A request still in the output is taken out, so the server never
-    /// sees it. One sent is reset, so the server stops sending on it, and what the server sent
-    /// before the reset reaches it is dropped.
     pub fn cancel(&mut self, stream: u32) {
         let Ok(at) = self.open.binary_search_by_key(&stream, |open| open.id) else {
             return;
@@ -334,9 +285,7 @@ impl H2Connection {
         }
     }
 
-    /// Takes the frames of `stream`, which `output` has not handed over, out of `out`, and gives
-    /// back the window its body took. Skipping its ID is allowed: a later stream opening closes the
-    /// idle ones below it.
+    /// RFC 9113: opening a later stream closes the idle ones below it.
     fn unqueue(&mut self, stream: u32) {
         let mut at = if self.unsent_from == 0 {
             PREFACE.len()
@@ -356,11 +305,7 @@ impl H2Connection {
         }
     }
 
-    /// The frames to send, oldest first. The caller sends them and clears the buffer; a send that
-    /// fails leaves the connection unusable. A request handed over can then only be reset. The
-    /// window owed for the server's DATA goes with any frame, and at once while a response is
-    /// awaited, which the server may need it to finish. Otherwise it waits for the next request,
-    /// the first thing the server would spend it on.
+    /// The owed window goes at once only while a response is awaited, which may need it.
     pub fn output(&mut self) -> &mut Vec<u8> {
         if !self.open.is_empty() || !self.out.is_empty() {
             self.return_window();
@@ -369,8 +314,6 @@ impl H2Connection {
         &mut self.out
     }
 
-    /// Takes each whole frame at the front of `bytes` as `receive` does, and returns how long they
-    /// are together. The rest is part of a frame still arriving.
     pub fn receive_bytes(
         &mut self,
         bytes: &[u8],
@@ -389,8 +332,6 @@ impl H2Connection {
         Ok(taken)
     }
 
-    /// Takes one frame the server sent, and hands each response it ends to `each` with its stream.
-    /// An error means the server broke the protocol and the connection must go.
     pub fn receive(
         &mut self,
         header: FrameHeader,
@@ -468,8 +409,7 @@ impl H2Connection {
         Ok(())
     }
 
-    /// RFC 9113: the server answers the streams up to the one it names and processed none after
-    /// it. Either way the connection opens no more.
+    /// RFC 9113: nothing after the stream it names was processed.
     fn goaway(
         &mut self,
         header: FrameHeader,
@@ -513,8 +453,7 @@ impl H2Connection {
         Ok(())
     }
 
-    /// Only the connection's window matters to this side: each request sends its whole body when it
-    /// opens its stream.
+    /// Each request sends its whole body when it opens its stream.
     fn window_update(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), H2Error> {
         let Ok(increment) = <[u8; 4]>::try_from(payload) else {
             return Err(H2Error::Protocol);
@@ -544,7 +483,6 @@ impl H2Connection {
         }
         let block = strip_headers(payload, header.flags)?;
         let id = header.stream_id;
-        // Decoded even for a stream no longer awaited, to check the block.
         let Some(at) = self.find(id)? else {
             let decoded = self.dec.decode_each(block, &mut self.fields, |_, _| true);
             return decoded.map(drop).ok_or(H2Error::Protocol);
@@ -577,8 +515,7 @@ impl H2Connection {
                     .filter(|_| valid == Some(true))
                     .ok_or(H2Error::Protocol)?;
                 match status {
-                    // An interim response only delays the final one: it has no body and does not
-                    // end the stream.
+                    // An interim response has no body and does not end the stream.
                     100..=199 if end_stream => return Err(H2Error::Protocol),
                     100..=199 => return Ok(()),
                     200 if end_stream => complete(Vec::new(), head.length(), head.age())?,
@@ -595,7 +532,6 @@ impl H2Connection {
             }
         };
         self.open.remove(at);
-        // The body of an error status is not read. A stream the server ended is closed already.
         if matches!(response, H2Response::Status(_)) && !end_stream {
             self.reset(id);
         }
@@ -609,8 +545,7 @@ impl H2Connection {
         payload: &[u8],
         each: &mut impl FnMut(u32, H2Response),
     ) -> Result<(), H2Error> {
-        // The whole payload takes window, padding too. A server that takes more than this side
-        // gave breaks flow control.
+        // Padding takes window too.
         let used = payload.len() as u32;
         self.owed += used;
         if self.owed > INITIAL_WINDOW {
@@ -642,7 +577,6 @@ impl H2Connection {
                 complete(body.into_parts().0, *length, *age)?
             } else {
                 *held = Some(body);
-                // The stream needs its window back to finish.
                 if used > 0 {
                     write_frame(
                         &mut self.out,
@@ -663,9 +597,7 @@ impl H2Connection {
         Ok(())
     }
 
-    /// Where `stream` is among the open streams. None for a stream this side opened and no longer
-    /// awaits: the server may have sent on it before it learned so, and those frames are dropped.
-    /// A stream this side never opened breaks the protocol.
+    /// The server may have sent before it learned of a reset, so those frames are dropped.
     fn find(&self, stream: u32) -> Result<Option<usize>, H2Error> {
         match self.open.binary_search_by_key(&stream, |open| open.id) {
             Ok(at) => Ok(Some(at)),

@@ -1,12 +1,9 @@
-//! The extensions hellos and tickets carry: the type and length container, and the encoders
-//! and readers for the types this stack interprets.
-
 use super::consts::*;
 use crate::tls12::{EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO};
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
 
-/// Whether `name` fits server_name, where RFC 6066 has a DNS host name: 253 bytes of text at most.
+/// RFC 6066: a DNS host name, 253 bytes of text at most.
 pub(crate) fn is_host_name(name: &[u8]) -> bool {
     !name.is_empty() && name.len() <= 253 && name.is_ascii() && !name.contains(&0)
 }
@@ -27,7 +24,6 @@ impl Extension {
         w.vec16(|w| w.bytes(&self.data));
     }
 
-    /// Rejects duplicates.
     pub fn parse_list(bytes: &[u8]) -> Result<Vec<Extension>, TlsError> {
         let mut r = Reader::new(bytes);
         let mut out = Vec::new();
@@ -237,14 +233,11 @@ impl Extension {
         (!key.is_empty() && r.is_empty()).then_some((group, key))
     }
 
-    /// None when malformed or when no usable host name is present.
     pub fn as_server_name(&self) -> Option<String> {
         self.parse_server_name().ok().flatten()
     }
 
-    /// An error when malformed; None when no entry holds a host name. The list and the host name
-    /// must not be empty, and there must be only one host name entry. Entries of other types are
-    /// read as length-prefixed values too.
+    /// RFC 6066: one host name entry.
     fn parse_server_name(&self) -> Result<Option<String>, TlsError> {
         let mut r = Reader::new(&self.data);
         let list = r.vec16()?;
@@ -285,9 +278,6 @@ impl Extension {
         Some(out)
     }
 
-    /// Returns one protocol from `offered`. UnsupportedExtension when it came without an offer,
-    /// Decode when malformed, IllegalParameter when it is not exactly one or not in the offered
-    /// list.
     pub(crate) fn selected_alpn(&self, offered: &[Vec<u8>]) -> Result<Vec<u8>, TlsError> {
         if offered.is_empty() {
             return Err(TlsError::UnsupportedExtension);
@@ -380,9 +370,7 @@ impl Extension {
         r.is_empty().then_some(max)
     }
 
-    /// None for types this stack does not interpret, which are passed over unread as RFC 8446
-    /// requires. QUIC transport parameters are read by the QUIC layer, so they count as not
-    /// interpreted here.
+    /// RFC 8446: extensions not understood are passed over unread.
     pub fn client_hello_syntax_ok(&self) -> Option<bool> {
         let ok = match self.ext_type {
             EXT_SERVER_NAME => self.parse_server_name().is_ok(),

@@ -1,14 +1,10 @@
-# cargo-deny 정책. CI의 supply-chain 게이트가 이 파일로 검사한다.
-# 목적: RustSec 취약점·철회 크레이트 유입 차단, 라이선스 허용목록 강제, 출처 고정.
-
 [advisories]
 version = 2
-# 취약점·철회(yanked) 크레이트는 예외 없이 CI를 막는다.
 yanked = "deny"
 
 [licenses]
 version = 2
-# GPL-3.0-only는 워크스페이스 크레이트 자신의 라이선스이고, 나머지는 의존성이 쓰는 라이선스다.
+# GPL-3.0-only is the workspace's own license; the others are dependencies'.
 allow = [
     "GPL-3.0-only",
     "MIT",
@@ -20,11 +16,9 @@ allow = [
 confidence-threshold = 0.9
 
 [bans]
-# 같은 크레이트 다중 버전은 경고(빌드는 통과), 와일드카드 버전은 경고.
 multiple-versions = "warn"
 wildcards = "warn"
 
 [sources]
-# crates.io 외 알 수 없는 레지스트리·git 출처는 차단(공급망 고정).
 unknown-registry = "deny"
 unknown-git = "deny"

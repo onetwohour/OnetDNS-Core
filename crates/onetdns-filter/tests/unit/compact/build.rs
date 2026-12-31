@@ -26,8 +26,7 @@ fn abandoning_compaction_restores_every_entry_with_its_source() {
 
 #[test]
 fn build_peak_estimate_survives_narrow_usize_width() {
-    // A sample from a 40,000-entry wide list. With a 32-bit usize this product saturates, and
-    // dividing the saturated value by the sample count gives 131,072, which picks direct.
+    // Of a 40,000-entry wide list; with a 32-bit usize the product saturates.
     const SAMPLE_BYTES: u64 = 5_372_650;
     const ENTRIES: u64 = 40_000;
     const SAMPLE_ENTRIES: u64 = 32 * 1024;
@@ -39,7 +38,6 @@ fn build_peak_estimate_survives_narrow_usize_width() {
         staging_beats_direct(SAMPLE_BYTES, SAMPLE_ENTRIES, ENTRIES, 960_004),
         "넘치는 곱이 포화해 direct로 뒤집히면 안 됩니다"
     );
-    // A list whose suffixes overlap well builds a small automaton and must stay direct.
     assert!(!staging_beats_direct(
         79_768,
         SAMPLE_ENTRIES,
@@ -70,7 +68,7 @@ fn build_peak_strategy_adapts_to_automaton_density() {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         let value = seed;
-        // Truncating by width would make 32-bit and 64-bit builds measure different fixtures.
+        // Truncating by width would give 32-bit and 64-bit builds different fixtures.
         wide.insert_if_absent(
             &format!(
                 "{:016x}.{}",

@@ -20,7 +20,6 @@ fn pss_scheme_requires_matching_hash_mgf_and_salt() {
 }
 
 #[test]
-/// Otherwise schemes get confused.
 fn public_key_algorithm_restricts_signature_schemes() {
     assert!(PublicKeyAlgorithm::Ed25519.allows_signature_scheme(consts::ED25519));
     assert!(!PublicKeyAlgorithm::X25519.allows_signature_scheme(consts::ED25519));
@@ -82,7 +81,6 @@ fn rsa_public_key_der_is_canonical_and_meets_security_floor() {
 }
 
 #[test]
-/// Bytes left unread would let verifiers read one certificate differently.
 fn algorithm_identifiers_leave_nothing_unread() {
     let algid = |oid: &[u8], params: &[u8]| {
         let mut out = vec![der::OID, oid.len() as u8];
@@ -119,7 +117,6 @@ fn algorithm_identifiers_leave_nothing_unread() {
     assert_eq!(scheme(OID_SHA256_RSA, &[]), Ok(consts::RSA_PKCS1_SHA256));
     assert_eq!(scheme(OID_SHA256_RSA, null), Ok(consts::RSA_PKCS1_SHA256));
     assert!(scheme(OID_SHA256_RSA, two_nulls).is_err());
-    // A scheme this side cannot verify still has to be whole DER.
     let unknown = [0x2a, 0x03, 0x04];
     assert_eq!(scheme(&unknown, two_nulls), Ok(0));
     assert!(scheme(&unknown, &[der::NULL]).is_err());

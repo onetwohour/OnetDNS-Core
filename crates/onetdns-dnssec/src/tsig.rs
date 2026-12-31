@@ -1,11 +1,3 @@
-//! TSIG authenticates the DNS transaction with a shared key: where DNSSEC vouches for data, TSIG
-//! binds the two parties exchanging messages. It is used for zone transfers, NOTIFY and dynamic
-//! updates, where the peer must be identified. A response MAC covers the request MAC, so a response
-//! cannot be detached and replayed.
-//!
-//! MAC comparison must be constant time: stopping at the first difference would reveal the correct
-//! MAC byte by byte.
-
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -19,7 +11,6 @@ use onetdns_proto::{DnsClass, Message, Name, ProtoError, RData, Record, RecordTy
 
 pub const TSIG_TYPE: u16 = 250;
 
-/// The only algorithm accepted; weaker ones are refused outright.
 pub const ALG_HMAC_SHA256: &str = "hmac-sha256";
 
 pub const TSIG_ERROR_BADSIG: u16 = 16;
@@ -28,34 +19,27 @@ pub const TSIG_ERROR_BADKEY: u16 = 17;
 
 pub const TSIG_ERROR_BADTIME: u16 = 18;
 
-/// The widest time window a peer's fudge may open, the value RFC 8945 recommends. The peer chooses
-/// fudge, so trusting it would widen the replay window without bound; the MAC still covers the
-/// peer's value.
+/// RFC 8945 recommends 300; the peer chooses its fudge, so a larger one is not trusted.
 const MAX_FUDGE_SECONDS: u16 = 300;
 
 const ALG_HMAC_SHA256_WIRE: &[u8] = b"\x0bhmac-sha256\0";
 
-/// An untruncated HMAC-SHA256.
 const MAX_MAC_LEN: usize = 32;
 
-/// The longest TSIG a request carries: the longest key name; type, class, TTL and RDATA length; then
-/// algorithm, time, fudge, MAC size, MAC, original ID, error, and empty other data, which only
-/// BADTIME responses fill.
+/// Name, fixed fields, then algorithm, time, fudge, MAC size, MAC, original ID, error, other.
 pub const MAX_REQUEST_TSIG_LEN: usize =
     MAX_NAME_LEN + 10 + ALG_HMAC_SHA256_WIRE.len() + 6 + 2 + 2 + MAX_MAC_LEN + 2 + 2 + 2;
 
 #[derive(Clone)]
 pub struct TsigKey {
     pub name: Name,
-    /// Clones share one buffer, wiped by the last owner.
     secret: Arc<Zeroizing<Vec<u8>>>,
 }
 
 impl TsigKey {
-    /// 128 bits, the strength of AES-128; shorter secrets come within reach of brute force.
+    /// 128 bits, the strength of AES-128.
     pub const MIN_SECRET_BYTES: usize = 16;
 
-    /// `None` when the secret is shorter than `MIN_SECRET_BYTES`.
     pub fn new(name: Name, secret: Vec<u8>) -> Option<TsigKey> {
         let secret = Zeroizing::new(secret);
         if secret.len() < Self::MIN_SECRET_BYTES {
@@ -72,7 +56,6 @@ impl TsigKey {
     }
 }
 
-/// The same name and secret; the secrets compare in constant time.
 impl PartialEq for TsigKey {
     fn eq(&self, other: &Self) -> bool {
         self.name.eq_ignore_case(&other.name) && ct_eq(&self.secret, &other.secret)
@@ -89,12 +72,7 @@ pub enum TsigError {
 
     BadSig,
 
-    /// The clocks are further apart than the window. `peer` is the peer's time: when it signed, or
-    /// the time it sent back when it refused ours.
-    BadTime {
-        peer: u64,
-        local: u64,
-    },
+    BadTime { peer: u64, local: u64 },
 
     BadAlg,
 
@@ -131,7 +109,6 @@ impl std::fmt::Display for TsigError {
     }
 }
 
-/// Parsed but not verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsigRecordData {
     key_name: Name,
@@ -141,9 +118,7 @@ pub struct TsigRecordData {
     mac: Vec<u8>,
     /// Keeps the MAC valid when a forwarder changes the ID.
     original_id: u16,
-    /// Nonzero when the peer reports a verification failure.
     error: u16,
-    /// Carries the peer's time on BADTIME.
     other: Vec<u8>,
 }
 
@@ -181,48 +156,37 @@ impl TsigRecordData {
     }
 }
 
-/// A separate type from unverified data: a boolean carried around leaves room for a path that
-/// forgets to check, while a type makes that a compile error.
+/// A type of its own, so a path that forgets to verify does not compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedTsig(TsigRecordData);
 
 impl VerifiedTsig {
-    /// The chain input for signing the response.
     pub fn mac(&self) -> &[u8] {
         self.0.mac()
     }
 
-    /// What every MAC accepted for this signature starts with. A MAC may be truncated to half and
-    /// its size is not signed, so a replay can carry a shorter one.
+    /// RFC 8945 lets a MAC be cut to half unsigned, so a replay can carry a shorter one.
     pub fn replay_key(&self) -> &[u8] {
         &self.0.mac[..MAX_MAC_LEN / 2]
     }
 
-    /// End of the replay window; callers must reject the same `replay_key` until then.
     pub fn valid_until(&self) -> u64 {
         self.0.time_signed.saturating_add(time_window(self.0.fudge))
     }
 }
 
-/// BADTIME still means the MAC matched, so the response can be signed and the peer learns our time
-/// from it to resync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireVerification {
     Valid {
-        /// The wire with the TSIG removed, used from here on.
         stripped: Vec<u8>,
         tsig: VerifiedTsig,
     },
-    /// The MAC matches but the time is outside the window.
     BadTime {
         stripped: Vec<u8>,
-        /// Needed to sign the response.
         tsig: VerifiedTsig,
     },
 }
 
-/// Errors returned unsigned: an unknown key or a wrong MAC means there is no shared secret to sign
-/// with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsignedTsigError {
     BadSig,
@@ -238,7 +202,6 @@ impl UnsignedTsigError {
     }
 }
 
-/// The key name is the record owner, so it is held separately.
 struct TsigData {
     algorithm: Name,
     time_signed: u64,
@@ -249,8 +212,6 @@ struct TsigData {
     other: Vec<u8>,
 }
 
-/// `request_mac` is the request's MAC when signing a response; it forms the chain. Returns this
-/// message's MAC for signing the next message.
 pub fn sign_message(
     msg: &mut Message,
     key: &TsigKey,
@@ -261,8 +222,7 @@ pub fn sign_message(
     sign_message_fields(msg, key, now, 300, 0, &[], request_mac, original_id)
 }
 
-/// Uses the request's original ID: a forwarder may change the ID, but the peer computes the MAC
-/// with the ID it sent.
+/// A forwarder may change the ID, but the peer computes the MAC with the ID it sent.
 pub fn sign_response_message(
     msg: &mut Message,
     key: &TsigKey,
@@ -281,8 +241,7 @@ pub fn sign_response_message(
     )
 }
 
-/// Carries our time in the other data and reuses the request's time signed and fudge: the MAC of
-/// this response verifies only inside the peer's window, and only then can the peer resync.
+/// The peer verifies this only inside its own window, so the request's time goes back.
 pub fn sign_badtime_response(
     msg: &mut Message,
     key: &TsigKey,
@@ -302,9 +261,6 @@ pub fn sign_badtime_response(
     )
 }
 
-/// For an unknown key or a wrong MAC: with no shared secret there is no MAC, so an empty MAC
-/// carries only the reason. Echoing the request's values lets the peer match the answer to its
-/// request.
 pub fn append_unsigned_error(
     msg: &mut Message,
     request: &TsigRecordData,
@@ -322,9 +278,7 @@ pub fn append_unsigned_error(
     ));
 }
 
-/// For the second and later messages of a multi-message transfer the MAC covers only the previous
-/// MAC and the timers. The chain fixes the message order, so messages cannot be dropped or
-/// reordered.
+/// RFC 8945: a later message's MAC covers the previous MAC and the timers.
 pub fn sign_subsequent(
     msg: &mut Message,
     key: &TsigKey,
@@ -338,7 +292,6 @@ pub fn sign_subsequent(
     Ok(mac)
 }
 
-/// Restores the ID to the request's original ID.
 pub fn sign_response_subsequent(
     msg: &mut Message,
     key: &TsigKey,
@@ -354,8 +307,6 @@ pub fn sign_response_subsequent(
     Ok(mac)
 }
 
-/// For paths that do not rebuild the message: re-encoding can change name compression and break the
-/// MAC the peer computes.
 pub fn sign_wire(
     writer: &mut Writer,
     key: &TsigKey,
@@ -372,7 +323,6 @@ pub fn sign_wire(
     Ok(mac)
 }
 
-/// Swaps in the request's ID only for the MAC computation.
 pub fn sign_response_wire(
     writer: &mut Writer,
     key: &TsigKey,
@@ -414,10 +364,7 @@ pub fn sign_response_wire_subsequent(
     Ok(mac)
 }
 
-/// Cuts the bytes before the TSIG as they are instead of parsing and re-encoding, which would
-/// change name compression. After cutting, the ID goes back to the original ID and ARCOUNT drops by
-/// one, so the bytes match what the peer signed. Returns the stripped wire and this message's MAC
-/// for verifying the next one.
+/// Cut as bytes: encoding again could compress names differently and break the MAC.
 pub fn verify_wire_subsequent(
     wire: &[u8],
     key: &TsigKey,
@@ -448,14 +395,10 @@ pub fn verify_wire_subsequent(
     if !mac_matches(&expect, &data.mac) {
         return Err(TsigError::BadSig);
     }
-    // The MAC of a later message leaves out the error and other data, so only the time is read.
     check_time(data.time_signed, data.fudge, now)?;
     Ok((digest_wire, data.mac))
 }
 
-/// Checks class and TTL, key name, algorithm and RDATA consistency, then computes the MAC and
-/// compares it in constant time. The clocks are judged after that, as in `verify_wire`. Returns the
-/// message with the TSIG removed and the ID restored, and the MAC.
 pub fn verify_message(
     msg: &Message,
     key: &TsigKey,
@@ -500,8 +443,6 @@ pub fn verify_message(
     Ok((stripped, data.mac))
 }
 
-/// Succeeds only when both clocks agree: ours with the time signed, and in a response the peer's
-/// with our request.
 pub fn verify_wire(
     wire: &[u8],
     key: &TsigKey,
@@ -515,9 +456,6 @@ pub fn verify_wire(
     Ok((stripped, tsig.0.mac))
 }
 
-/// Reports a matching MAC with a bad time as BADTIME, so a signed BADTIME response can tell the
-/// peer our time. Folding it into an error would leave a peer with a skewed clock unable to
-/// recover.
 pub fn verify_wire_detailed(
     wire: &[u8],
     key: &TsigKey,
@@ -572,13 +510,11 @@ pub fn verify_wire_detailed(
     }
 }
 
-/// Picks the key to verify with; does not verify.
 pub fn peek_key_name(msg: &Message) -> Option<Name> {
     find_tsig(msg).map(|(_, r)| r.name.clone())
 }
 
-/// Also looks where the standard forbids a TSIG: treating a misplaced TSIG as absent would pass a
-/// signed message as unsigned.
+/// Also where the standard forbids it, or a misplaced TSIG would pass as unsigned.
 pub fn contains_tsig(msg: &Message) -> bool {
     msg.answers
         .iter()
@@ -595,7 +531,6 @@ pub fn response_data(msg: &Message) -> Result<TsigRecordData, TsigError> {
     message_tsig_data(msg, true)
 }
 
-/// Rejects a QR bit that does not match `response`, so a request cannot be reflected as a response.
 fn message_tsig_data(msg: &Message, response: bool) -> Result<TsigRecordData, TsigError> {
     if msg.header.response != response {
         return Err(TsigError::InvalidMessage);
@@ -622,9 +557,6 @@ fn record_data(key_name: Name, data: TsigData) -> TsigRecordData {
     }
 }
 
-/// A TSIG in the answer or authority section counts as absent; in the additional section there must
-/// be exactly one, and it must be last. A free position would make the MAC coverage movable and let
-/// an attacker choose which parts are signed.
 fn find_tsig(msg: &Message) -> Option<(usize, &Record)> {
     if msg
         .answers
@@ -646,8 +578,6 @@ fn find_tsig(msg: &Message) -> Option<(usize, &Record)> {
     Some(found)
 }
 
-/// Checks the length of every field and rejects trailing bytes: allowing them would give one TSIG
-/// several byte forms, and the difference lies outside the MAC.
 fn parse_tsig_rdata(rdata: &RData) -> Option<TsigData> {
     let raw = match rdata {
         RData::Unknown(t, raw) if *t == TSIG_TYPE => raw,
@@ -685,7 +615,7 @@ fn parse_tsig_rdata(rdata: &RData) -> Option<TsigData> {
     })
 }
 
-/// Only after the MAC matched: a peer that cannot produce the MAC must not learn our clock.
+/// Only after the MAC matched: others must not learn this clock.
 fn check_time(time_signed: u64, fudge: u16, now: u64) -> Result<(), TsigError> {
     if now.abs_diff(time_signed) > time_window(fudge) {
         return Err(TsigError::BadTime {
@@ -700,7 +630,6 @@ fn time_window(fudge: u16) -> u64 {
     u64::from(fudge.min(MAX_FUDGE_SECONDS))
 }
 
-/// A response carrying BADTIME is the peer refusing our time; its other data holds the peer's.
 fn check_peer_time(error: u16, other: &[u8], now: u64) -> Result<(), TsigError> {
     if error == TSIG_ERROR_BADTIME {
         return Err(TsigError::BadTime {
@@ -711,8 +640,6 @@ fn check_peer_time(error: u16, other: &[u8], now: u64) -> Result<(), TsigError> 
     Ok(())
 }
 
-/// A request cannot carry an error code. A response may carry other data only on BADTIME, and only
-/// the 6-byte time; otherwise this MAC-covered field could smuggle arbitrary bytes.
 fn validate_tsig_data(data: &TsigData, response: bool) -> Result<(), TsigError> {
     if !response && data.error != 0 {
         return Err(TsigError::InvalidMessage);
@@ -729,9 +656,6 @@ fn validate_tsig_data(data: &TsigData, response: bool) -> Result<(), TsigError> 
     Ok(())
 }
 
-/// A MAC may be truncated to half (16 bytes) and cannot exceed 32. Without an upper bound a longer
-/// MAC raises the comparison cost; without a lower bound a short one is easier to guess. Responses
-/// with BADSIG or BADKEY may carry an empty MAC, since there is no secret to sign with.
 fn validate_hmac_sha256_mac(data: &TsigData, response: bool) -> Result<(), TsigError> {
     let len = data.mac.len();
     if response && len == 0 && matches!(data.error, TSIG_ERROR_BADSIG | TSIG_ERROR_BADKEY) {
@@ -743,8 +667,6 @@ fn validate_hmac_sha256_mac(data: &TsigData, response: bool) -> Result<(), TsigE
     Ok(())
 }
 
-/// The MAC is computed over the wire with the ID restored to `original_id`, and the record must
-/// carry the same ID so the peer rebuilds the same bytes.
 #[allow(clippy::too_many_arguments)]
 fn sign_message_fields(
     msg: &mut Message,
@@ -792,8 +714,6 @@ fn tsig_record(
     )
 }
 
-/// Class ANY (255) and TTL 0 are fixed: verifiers check both, and other values would get our
-/// messages rejected.
 #[allow(clippy::too_many_arguments)]
 fn tsig_record_fields(
     key_name: Name,
@@ -824,9 +744,6 @@ fn tsig_record_fields(
     }
 }
 
-/// Measures the needed length up front and checks the limit: rolling back afterwards would leave a
-/// broken message whose ARCOUNT was already raised. The owner name is not compressed because the
-/// MAC input uses the uncompressed form.
 #[allow(clippy::too_many_arguments)]
 fn append_tsig_wire(
     writer: &mut Writer,
@@ -881,7 +798,6 @@ fn append_tsig_wire(
     Ok(())
 }
 
-/// Does not copy when the ID already matches, sparing a full copy per response.
 fn original_id_wire(wire: &[u8], original_id: u16) -> Cow<'_, [u8]> {
     let id = original_id.to_be_bytes();
     if wire.get(0..2) == Some(id.as_slice()) {
@@ -895,10 +811,7 @@ fn original_id_wire(wire: &[u8], original_id: u16) -> Cow<'_, [u8]> {
     }
 }
 
-/// Input order: request MAC, message wire, TSIG variables. The request MAC with its length in front
-/// is the chain that binds the response to the request; without the length the boundary would be
-/// ambiguous and different combinations could produce the same input. The variables never include
-/// the MAC itself.
+/// The length in front of the request MAC keeps two splits of the bytes from being equal.
 fn compute_mac(
     digest_wire: &[u8],
     key: &TsigKey,
@@ -930,8 +843,6 @@ fn compute_mac(
     h.finalize().into_bytes().to_vec()
 }
 
-/// Only the time and fudge go in as variables; key name, class and algorithm were fixed by the
-/// first message.
 fn compute_mac_timers(
     digest_wire: &[u8],
     key: &TsigKey,
@@ -949,7 +860,6 @@ fn compute_mac_timers(
     h.finalize().into_bytes().to_vec()
 }
 
-/// Lowercase and uncompressed: the canonical form for the MAC input.
 fn push_canonical_name(out: &mut Vec<u8>, name: &Name) {
     for label in name.labels() {
         out.push(label.len() as u8);
@@ -958,7 +868,6 @@ fn push_canonical_name(out: &mut Vec<u8>, name: &Name) {
     out.push(0);
 }
 
-/// Avoids the Writer's name writer, which would add the name to the compression table.
 fn push_canonical_name_writer(out: &mut Writer, name: &Name) {
     for label in name.labels() {
         out.push_u8(label.len() as u8);
@@ -969,7 +878,6 @@ fn push_canonical_name_writer(out: &mut Writer, name: &Name) {
     out.push_u8(0);
 }
 
-/// TSIG uses 48-bit time, not 32.
 fn time48(t: u64) -> [u8; 6] {
     [
         (t >> 40) as u8,
@@ -981,15 +889,13 @@ fn time48(t: u64) -> [u8; 6] {
     ]
 }
 
-/// `bytes` is the 6-byte field `time48` writes.
 fn read_time48(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .fold(0, |time, &byte| (time << 8) | u64::from(byte))
 }
 
-/// Do not add an early return: stopping at a different position reveals the correct MAC byte by
-/// byte through timing. The length check is fine; lengths are not secret.
+/// No early return: timing would give the MAC away byte by byte.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1001,16 +907,12 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     d == 0
 }
 
-/// Accepts a truncated MAC but rejects an empty one or one longer than expected; an empty MAC would
-/// let any message through. The minimum length was checked earlier.
 fn mac_matches(expected: &[u8], received: &[u8]) -> bool {
     !received.is_empty()
         && received.len() <= expected.len()
         && ct_eq(&expected[..received.len()], received)
 }
 
-/// A compression pointer fails: RDATA can move within a message, so a pointer inside it would point
-/// somewhere else.
 fn read_uncompressed_name(buf: &[u8], mut i: usize) -> Option<(Name, usize)> {
     let start = i;
     loop {
@@ -1051,11 +953,6 @@ fn parse_name_bytes(b: &[u8]) -> Option<Name> {
     Name::from_str(&s).ok()
 }
 
-/// Skips record boundaries without parsing the whole message: parsing and re-encoding would change
-/// name compression and break the MAC. Fails if an earlier record is a TSIG, since two TSIGs leave
-/// it unclear which one sets the signed range and let unsigned data slip in; RDATA that does not
-/// end exactly at the end of the message is rejected for the same reason. Returns the TSIG offset,
-/// owner name, class, TTL and RDATA.
 fn scan_last_additional(wire: &[u8]) -> Option<(usize, Name, DnsClass, u32, Vec<u8>)> {
     if wire.len() < 12 {
         return None;
@@ -1108,8 +1005,6 @@ fn scan_last_additional(wire: &[u8]) -> Option<(usize, Name, DnsClass, u32, Vec<
     Some((tsig_off, owner, class, ttl, rdata))
 }
 
-/// Follows compression pointers, but only backwards and a limited number of times: both together
-/// stop loops and long chains.
 fn owner_name(wire: &[u8], mut i: usize) -> Option<Name> {
     let mut labels: Vec<String> = Vec::new();
     let mut hops = 0;
@@ -1159,7 +1054,6 @@ fn skip_record(wire: &[u8], i: usize) -> Option<usize> {
     Some(i + 10 + rdlen)
 }
 
-/// Standard alphabet with padding, so values interoperate with other tools.
 pub fn b64_encode(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -1186,8 +1080,6 @@ pub fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Ignores whitespace and stops at padding. `None` on characters outside the alphabet or a single
-/// leftover character, which cannot form an octet.
 pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {

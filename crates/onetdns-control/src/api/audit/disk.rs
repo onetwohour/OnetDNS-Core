@@ -1,6 +1,4 @@
-//! Audit entries kept on disk as JSON Lines, so a restart or an update does not lose them. The
-//! newest are in the file itself and the ones before in `<file>.1`. Each file holds at most the
-//! ring's capacity, so the two together hold what the ring shows and no more.
+//! The newest lines are in the file and the ones before in `<file>.1`.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -15,19 +13,14 @@ use crate::api::auth::Role;
 
 pub(super) struct AuditFile {
     path: PathBuf,
-    /// Opened at the first entry.
     file: Option<File>,
-    /// Lines in `path`; at the ring's capacity the file becomes `<path>.1`.
     lines: usize,
-    /// The file ends inside a line, as a crash during a write leaves it; the next entry starts on a
-    /// line of its own.
+    /// A crash during a write leaves the last line torn; the next entry starts a new one.
     torn: bool,
-    /// A failure was reported and no write has succeeded since.
     failing: bool,
 }
 
 impl AuditFile {
-    /// Also returns the newest `cap` entries kept, oldest first.
     pub(super) fn open(path: &Path, cap: usize) -> (VecDeque<AuditEntry>, Self) {
         let mut kept = VecDeque::with_capacity(cap);
         read(&previous(path), cap, &mut kept);
@@ -89,8 +82,6 @@ fn previous(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Adds the entries in `path` to `kept`, keeping the newest `cap`. Returns how many lines the file
-/// holds and whether its last one is torn.
 fn read(path: &Path, cap: usize, kept: &mut VecDeque<AuditEntry>) -> (usize, bool) {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -136,7 +127,6 @@ fn read(path: &Path, cap: usize, kept: &mut VecDeque<AuditEntry>) -> (usize, boo
     (lines, torn)
 }
 
-/// `None` for a line this version did not write whole.
 fn parse(line: &str) -> Option<AuditEntry> {
     let entry = json::parse(line).ok()?;
     let text = |key: &str| entry.get(key)?.as_str().map(str::to_string);

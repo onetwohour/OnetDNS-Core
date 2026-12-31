@@ -5,8 +5,7 @@ use onetdns_core::test_sockets::woken;
 use std::time::Duration;
 
 impl Disk {
-    /// Holds the thread on a job until the sender returned is used or dropped, or the thread
-    /// stops, so a test that fails while holding it still ends.
+    /// Ends when the sender is used or dropped, so a failing test does not hang.
     pub(crate) fn hold(&self) -> Sender<()> {
         let (release, held) = mpsc::channel::<()>();
         let stopping = self.stopping.clone();
@@ -31,8 +30,6 @@ fn each_job_wakes_the_server_once_done() {
 }
 
 #[test]
-/// Stopping waits for the job under way, then drops the jobs still queued along with what they
-/// hold, such as an upload and its temporary file.
 fn stopping_drops_the_jobs_still_queued() {
     let root = ScratchDir::new();
     let disk = Disk::start("tftp-test", Arc::new(Waker::new().unwrap())).unwrap();

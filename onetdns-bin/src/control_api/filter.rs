@@ -1,5 +1,3 @@
-//! Management API: filter rules, blocked services, safe search, rewrites, backup.
-
 use super::*;
 use crate::cli::ctl::counts;
 use crate::config::edit::{edit_config_keys, set_rewrite, toml_string_array};
@@ -7,8 +5,6 @@ use onetdns_control::{FilterApply, ListCounts};
 use onetdns_core::json::{escape, Json};
 
 impl ControlDeps {
-    /// Edits the filter settings the config file holds and puts the file into effect. `Background`
-    /// leaves the filter build to the rebuild worker.
     pub(super) fn edit_filter(
         &self,
         apply: FilterApply,
@@ -108,7 +104,6 @@ impl ControlDeps {
         format!("{{\"rewrites\":[{}]}}", items.join(","))
     }
 
-    /// Replaces any rule for the same domain.
     pub(super) fn rewrite_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let request = parse_body(body)?;
         let domain = required_text(&request, "domain")?;
@@ -286,7 +281,7 @@ fn required_text<'a>(request: &'a Json, field: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("`{field}` is required"))
 }
 
-/// Writes back only the settings `edit` changed, so the others keep their place and comments.
+/// Writes back only what `edit` changed, so the rest keeps its place and comments.
 fn edit_filter_settings(
     text: &str,
     edit: impl FnOnce(&mut Config) -> Result<(), String>,
@@ -316,7 +311,7 @@ fn edit_filter_settings(
     edit_config_keys(text, &edits)
 }
 
-/// An `@@` rule is an exception whichever list it was sent to, and a rule is removed from both.
+/// An `@@` rule is an exception whichever list it was sent to.
 fn set_user_rule(cfg: &mut Config, rule: &str, allow: bool, add: bool) -> Result<(), String> {
     let rule = rule.trim();
     if !add {
@@ -349,15 +344,14 @@ fn set_refused_domain(cfg: &mut Config, domain: &str, add: bool) -> Result<(), S
     Ok(())
 }
 
-/// A config file may name a service in any case; the catalog's IDs are in lower case.
+/// A config file may name a service in any case; the catalog uses lower case.
 fn is_blocked(services: &[String], id: &str) -> bool {
     services
         .iter()
         .any(|blocked| blocked.eq_ignore_ascii_case(id))
 }
 
-/// Keys this version does not know are skipped, so a backup from a later release restores what
-/// this one holds.
+/// Skips unknown keys, which a later release may have written.
 fn parse_control_backup(
     body: &str,
 ) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool), String> {

@@ -2,7 +2,6 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// A job that keeps running for a while after its stop signal, then marks itself done.
 fn slow_job(stop: Arc<Signal>, done: Arc<AtomicBool>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         assert!(stop.sleep(crate::testing::WAIT), "never told to stop");
@@ -12,8 +11,6 @@ fn slow_job(stop: Arc<Signal>, done: Arc<AtomicBool>) -> JoinHandle<()> {
 }
 
 #[test]
-/// Restart hooks retire the group and keep the new thread by name, so a job never overlaps the
-/// one it replaces, and retiring the group returns only once its jobs have ended.
 fn a_group_stops_and_waits_for_the_jobs_it_keeps() {
     let jobs = JobGroup::default();
     let first = Arc::new(AtomicBool::new(false));

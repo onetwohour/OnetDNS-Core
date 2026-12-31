@@ -23,8 +23,6 @@ fn compiled_filter_cache_streams_atomically_and_loads() {
 }
 
 #[test]
-/// A damaged entry is parsed again and replaced, a changed list gets a new entry, and an entry
-/// no build uses any more is removed.
 fn parsed_lists_are_repaired_and_pruned() {
     let dir = ScratchDir::new();
     let first = dir.join("first.txt");

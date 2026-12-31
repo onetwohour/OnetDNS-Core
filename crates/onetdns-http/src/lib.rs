@@ -1,8 +1,3 @@
-//! HTTP/1.1 client for the requests this server sends itself.
-//! Host names are never resolved through the operating system: this server may be that
-//! machine's DNS, so the caller passes a resolver. Ambiguous response framing is rejected, so
-//! this client and a middlebox cannot split one response differently.
-
 mod response;
 mod url;
 
@@ -19,9 +14,7 @@ use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
 pub use response::{Body, Resp};
 use url::{host_header, parse_url, resolve_redirect, same_origin, Scheme, Url};
 
-/// Resolves host names; the operating system resolver may be this server itself. Gets the time the
-/// request has left, or `Duration::MAX` for a request with no deadline, which only a resolver that
-/// ends its own lookups can serve.
+/// The operating system's resolver may be this server.
 pub type HostResolver =
     Arc<dyn Fn(&str, Duration) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static>;
 
@@ -34,9 +27,7 @@ pub enum HttpError {
     Tls(String),
     Io(String),
     Protocol(String),
-    /// The share that pays for the response was refused more memory.
     NoRoom,
-    /// The signal passed to `Req::stop_on` was raised.
     Stopped,
 }
 
@@ -70,8 +61,6 @@ impl From<io::Error> for HttpError {
     }
 }
 
-/// `timeout` bounds the redirects, the response and reading its body together; `None` waits as
-/// long as the server takes.
 pub fn get(url: &str, timeout: Option<Duration>) -> Req {
     Req::new("GET", url, timeout)
 }
@@ -87,10 +76,8 @@ pub struct Req {
     body: Vec<u8>,
     timeout: Option<Duration>,
     deny_private_targets: bool,
-    /// Without one, only IP-literal and localhost URLs work.
     resolver: Option<HostResolver>,
     stop: Option<Arc<Signal>>,
-    /// `None` trusts the system's roots.
     roots: Option<Arc<TrustStore>>,
     follow_redirects: bool,
     budget: Arc<Budget>,
@@ -118,7 +105,6 @@ impl Req {
         self
     }
 
-    /// Set this for URLs from outside; otherwise they can probe this server's private network.
     pub fn deny_private_targets(mut self) -> Self {
         self.deny_private_targets = true;
         self
@@ -129,25 +115,21 @@ impl Req {
         self
     }
 
-    /// Ends the call, or reading the body, with `HttpError::Stopped` once `stop` is raised.
     pub fn stop_on(mut self, stop: Arc<Signal>) -> Self {
         self.stop = Some(stop);
         self
     }
 
-    /// Verifies HTTPS servers against these roots instead of the system's.
     pub fn roots(mut self, roots: Arc<TrustStore>) -> Self {
         self.roots = Some(roots);
         self
     }
 
-    /// Returns a redirect as the response, for a caller that checked where the URL leads.
     pub fn no_redirects(mut self) -> Self {
         self.follow_redirects = false;
         self
     }
 
-    /// Replaces the budget all requests share.
     pub fn budget(mut self, budget: Arc<Budget>) -> Self {
         self.budget = budget;
         self
@@ -163,8 +145,6 @@ impl Req {
         self
     }
 
-    /// Follows redirects, dropping credentials when one leaves the origin. The deadline ends a
-    /// loop.
     pub fn call(mut self) -> Result<Resp, HttpError> {
         let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         loop {
@@ -286,9 +266,6 @@ fn connect(url: &Url, req: &Req, deadline: Option<Instant>) -> Result<DeadlineTc
     })
 }
 
-/// Connects to the first address that answers. Each attempt gets an even share of the time left,
-/// so an unreachable address leaves the others their turn. The error is the last attempt's, or
-/// `None` when the deadline passed before any attempt.
 fn connect_first(
     addrs: &[SocketAddr],
     deadline: Option<Instant>,
@@ -315,8 +292,7 @@ fn connect_first(
     Err(last)
 }
 
-/// Private, loopback, and special-purpose ranges. IPv4-mapped IPv6 is unwrapped first, or
-/// the same address written another way would pass.
+/// An IPv4-mapped IPv6 address is the same target written another way.
 fn blocked_target(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => {
@@ -348,7 +324,7 @@ fn blocked_target(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A line break in a name would let the caller inject headers into the request.
+/// A line break would let the caller inject headers.
 fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|byte| {

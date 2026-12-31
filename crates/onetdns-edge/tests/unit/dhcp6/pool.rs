@@ -5,7 +5,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
 impl Lease6Pool {
-    /// Addresses held, leased or only offered.
     pub(crate) fn held(&self) -> usize {
         self.bindings.len()
     }
@@ -15,7 +14,6 @@ fn duid_for(index: usize) -> Vec<u8> {
     (index as u64).to_be_bytes().to_vec()
 }
 
-/// As if the IA had been given the address.
 fn bind(pool: &mut Lease6Pool, ia: &Ia, ip: u128, expiry: u64, leased: bool) {
     assert!(pool.free.take(ip));
     let binding = Binding { ip, expiry, leased };
@@ -48,7 +46,6 @@ fn the_ias_of_a_client_end_independently() {
 }
 
 #[test]
-/// A pool full of the largest bindings keeps DHCPv6's half of the DHCP share, and no more.
 fn a_full_pool_keeps_dhcpv6s_half_of_the_share() {
     let half = Holder::DhcpLeases.bytes() / 2;
     let full = Lease6Pool::new(&cfg()).cap * ENTRY_BYTES;
@@ -60,7 +57,6 @@ fn a_full_pool_keeps_dhcpv6s_half_of_the_share() {
 }
 
 #[test]
-/// Leases and offers share one cap, and expired offers free their addresses.
 fn dhcp6_offers_share_the_state_cap_and_expire() {
     const CAP: usize = 32;
     let mut c = cfg();
@@ -154,16 +150,12 @@ fn bindings_end_when_they_expire() {
 }
 
 #[test]
-/// The uptime clock reads finer than seconds, so a lease given within a second lasts its whole
-/// lifetime.
 fn a_lease_given_within_a_second_lasts_its_whole_lifetime() {
     assert_eq!(lease_expiry(Duration::from_millis(100_980), 1), 102);
     assert_eq!(lease_expiry(Duration::from_secs(100), 1), 101);
 }
 
 #[test]
-/// A Reply waits for the lease file write, and the client counts its lifetime from the Reply, so
-/// the leases a Reply gives count from when it goes out. An Advertise leases nothing.
 fn the_leases_a_reply_gives_count_from_when_it_goes_out() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -198,8 +190,6 @@ fn the_leases_a_reply_gives_count_from_when_it_goes_out() {
 }
 
 #[test]
-/// A renewal under a shorter lifetime reaches the client only if its Reply does, so the address
-/// stays held until the lease the client already has would end.
 fn a_shorter_lifetime_holds_the_address_until_the_one_given_before() {
     let mut c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -238,8 +228,6 @@ fn a_narrower_range_drops_the_leases_outside_it() {
 }
 
 #[test]
-/// A reload that fails puts the settings before back. The leases a narrower range left out come
-/// back with them, or their addresses would look free while clients still use them.
 fn going_back_to_a_wider_range_brings_its_dhcp6_leases_back() {
     let mut c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -269,8 +257,6 @@ fn going_back_to_a_wider_range_brings_its_dhcp6_leases_back() {
 }
 
 #[test]
-/// The reconfigure that brings the range back drops offers, so an offer the IA took in the
-/// narrower range stands for no lease.
 fn an_offer_in_the_narrower_range_does_not_replace_the_lease_set_aside() {
     let mut c = cfg();
     let mut pool = Lease6Pool::new(&c);
@@ -297,8 +283,6 @@ fn an_offer_in_the_narrower_range_does_not_replace_the_lease_set_aside() {
 }
 
 #[test]
-/// A pool that serves again after another process served from its lease file must not hand out
-/// what that process leased.
 fn a_dhcp6_pool_that_serves_again_takes_in_the_leases_saved_since() {
     let dir = ScratchDir::new();
     let mut c = cfg();
@@ -330,8 +314,6 @@ fn a_dhcp6_pool_that_serves_again_takes_in_the_leases_saved_since() {
 }
 
 #[test]
-/// Answering from what it held would give out addresses the other process leased, and a save
-/// would write over its leases.
 fn a_dhcp6_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
     let dir = ScratchDir::new();
     let mut c = cfg();
@@ -340,7 +322,7 @@ fn a_dhcp6_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
     let mut before = Lease6Pool::new(&c);
     before.lend_lease_file();
     std::fs::remove_file(&path).unwrap();
-    // Opening a directory as a file fails, and not as a missing file does.
+    // A directory here fails to open, and not as a missing file does.
     std::fs::create_dir(&path).unwrap();
 
     assert!(
@@ -375,8 +357,6 @@ fn a_dhcp6_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
 }
 
 #[test]
-/// The leases the other process saved may be in what is left of it, and a lease file that moves
-/// before it is read would leave them behind.
 fn a_corrupted_dhcp6_lease_file_holds_the_pool_where_it_is() {
     let dir = ScratchDir::new();
     let mut c = cfg();
@@ -401,7 +381,6 @@ fn a_corrupted_dhcp6_lease_file_holds_the_pool_where_it_is() {
 }
 
 #[test]
-/// A declined address goes to no IA for a lease time, then is free again.
 fn a_declined_address_is_held_back_for_a_lease_time() {
     let mut c = cfg();
     c.range_end = c.range_start;
@@ -447,7 +426,6 @@ fn a_new_range_keeps_the_declined_addresses_inside_it() {
 }
 
 #[test]
-/// Mass expiry returns the high-water buckets of the leases and the address index.
 fn dhcp6_expiry_releases_high_water_capacity() {
     let mut c = cfg();
     c.range_start = "2001:db8::10".parse().unwrap();
@@ -475,7 +453,6 @@ fn dhcp6_expiry_releases_high_water_capacity() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp6_new_client_allocation_scaling -- --ignored --nocapture"]
-/// Whether new-client allocation cost grows with the lease count.
 fn bench_dhcp6_new_client_allocation_scaling() {
     const OPS: usize = 256;
     const ROUNDS: usize = 6;
@@ -582,8 +559,6 @@ fn persistence_roundtrip_and_snapshot() {
 }
 
 #[test]
-/// The file holds a lease until a line says it ended, so its address cannot go to another IA
-/// before that line.
 fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
     let dir = ScratchDir::new();
     let path = dir.join("lease6-log.txt");
@@ -598,7 +573,6 @@ fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
     }
     pool.take_save().unwrap().write().unwrap();
     assert!(pool.release(&clients[0], |_| true));
-    // As if the second lease ran out.
     let now = uptime().as_secs();
     pool.bindings.get_mut(clients[1].key()).unwrap().expiry = now;
     pool.next_expiry = now;
@@ -621,7 +595,6 @@ fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
 }
 
 #[test]
-/// As for DHCPv4: the leases in a file the pool could not read may be in use.
 fn a_dhcp6_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
     let dir = ScratchDir::new();
     let mut c = cfg();
@@ -654,7 +627,6 @@ fn a_dhcp6_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
 }
 
 #[test]
-/// Clients name the identifier their leases came under to renew them.
 fn a_pool_keeps_the_identifier_its_leases_came_under() {
     let mut c = cfg();
     let mut pool = Lease6Pool::new(&c);

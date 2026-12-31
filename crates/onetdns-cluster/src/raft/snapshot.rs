@@ -1,10 +1,6 @@
-//! Log compaction: taking a snapshot, sending it in chunks, and installing one.
-
 use super::bytes::encoded_len;
 use super::{LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES};
 
-/// A snapshot arriving in chunks. Remembers the leader and term so chunks from different
-/// snapshots never mix when the leader changes.
 #[derive(Debug, Clone)]
 pub(super) struct IncomingSnapshot {
     pub(super) leader: NodeId,
@@ -16,21 +12,17 @@ pub(super) struct IncomingSnapshot {
 }
 
 impl RaftNode {
-    /// Whether the entries applied since the snapshot are worth a new one.
     pub fn snapshot_due(&self) -> bool {
         let due = self.cfg.snapshot_log_bytes;
         self.log.bytes() > due && encoded_len(self.applied_entries_after_snapshot()) > due
     }
 
-    /// Entries applied since the snapshot; the caller builds the next snapshot from them.
     pub fn applied_entries_after_snapshot(&self) -> &[LogEntry] {
         let count = self.last_applied.saturating_sub(self.snapshot_index());
         let count = usize::try_from(count).unwrap_or(usize::MAX);
         &self.log[..count.min(self.log.len())]
     }
 
-    /// Compacts the log into `data`, the caller's snapshot of the applied state. The snapshot point
-    /// must be applied already: compacting past it would drop entries that were never applied.
     pub fn compact(&mut self, data: Vec<u8>) -> Result<(), String> {
         if data.is_empty() || data.len() > MAX_SNAPSHOT_BYTES {
             return Err(format!(
@@ -64,7 +56,6 @@ impl RaftNode {
         self.persist()
     }
 
-    /// The chunk of `snapshot` that `peer` is at.
     pub(super) fn snapshot_for(&self, peer: &Peer, snapshot: &Snapshot) -> Output {
         let rest = usize::try_from(peer.snapshot_offset)
             .ok()
@@ -89,8 +80,7 @@ impl RaftNode {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Refuses a chunk at any offset but the expected one, and checks the total size: writing at
-    /// any offset would let mixed chunks inject a chosen state.
+    /// Only at the expected offset, or mixed chunks could inject a chosen state.
     pub(super) fn handle_install_snapshot(
         &mut self,
         term: u64,
@@ -190,8 +180,6 @@ impl RaftNode {
         }
     }
 
-    /// Fully received and ahead of what was applied from the log since; the caller installs it and
-    /// then reports back.
     pub fn pending_snapshot(&self) -> Option<Snapshot> {
         self.incoming_snapshot
             .as_ref()
@@ -203,10 +191,7 @@ impl RaftNode {
             })
     }
 
-    /// Discards the log up to `snapshot` and moves the applied index only now: moving them before
-    /// the caller installs the snapshot would leave it unapplied after a crash. What it covers is
-    /// committed, so it counts even when its leader is gone; only a leader still sending it hears
-    /// back.
+    /// Only now: moved earlier, a crash would leave the snapshot unapplied.
     pub fn finish_snapshot_install(
         &mut self,
         snapshot: Snapshot,

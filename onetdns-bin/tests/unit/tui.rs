@@ -11,7 +11,6 @@ fn only_changed_rows_are_drawn_each_over_a_cleared_line() {
 }
 
 #[test]
-/// The console shows the dashboard the start notice names, also when it is HTTPS only.
 fn the_dashboard_row_names_an_https_only_dashboard() {
     let mut cfg = Config::default();
     assert_eq!(dashboard_url(&cfg), None);
@@ -28,7 +27,6 @@ fn the_dashboard_row_names_an_https_only_dashboard() {
 }
 
 #[test]
-/// A generation still loading filters or opening listeners does not answer yet.
 fn the_console_shows_serving_only_once_queries_are_answered() {
     let ready = Arc::new(AtomicBool::new(false));
     let mut feed = Feed {

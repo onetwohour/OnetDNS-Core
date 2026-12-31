@@ -1,7 +1,6 @@
 use super::*;
 
 impl DomainSet {
-    /// `(exact, name, source)`, sorted.
     pub(crate) fn entries(&self) -> Vec<(bool, String, u32)> {
         let mut entries = Vec::new();
         for (exact, table, compact) in [

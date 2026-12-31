@@ -1,5 +1,3 @@
-//! Authoritative answers for the zones this server owns.
-
 pub mod budget;
 mod build;
 mod denial;
@@ -45,8 +43,6 @@ use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
 use layout::{stored_rrset, NameIndex, StoredRecord};
 
-/// Immutable after load. Records live in one arena and the index points at ranges in it, so queries
-/// walk the structure without allocating. A clone shares that storage.
 #[derive(Clone)]
 pub struct Zone {
     origin: Name,
@@ -60,12 +56,10 @@ pub struct Zone {
     nsec: Arc<[u32]>,
     nsec3: Arc<[u32]>,
 
-    /// When false, queries skip the delegation search.
     has_delegations: bool,
     flat: bool,
 
     axfr_wire: Arc<OnceLock<Option<Box<[Box<[u8]>]>>>>,
-    /// Digest of the text this content was read from or last written as.
     digest: Option<source::SourceDigest>,
     home: source::ZoneHome,
     share: Arc<Share>,
@@ -76,8 +70,6 @@ impl Zone {
         self.digest
     }
 
-    /// A writer compares the file's current digest with this before writing; a difference means the
-    /// file changed without this server knowing.
     pub fn with_source_digest(mut self, digest: source::SourceDigest) -> Self {
         self.digest = Some(digest);
         self
@@ -105,8 +97,6 @@ impl Zone {
         Arc::ptr_eq(&self.records, &other.records)
     }
 
-    /// Whether both are clones of one build or were read from the same text against the same
-    /// origin.
     pub fn same_content(&self, other: &Zone) -> bool {
         self.same_build(other)
             || (self.digest.is_some()
@@ -114,7 +104,6 @@ impl Zone {
                 && self.home.origin == other.home.origin)
     }
 
-    /// Whether both hold the same records under the same TTLs, among the types `counted` takes.
     pub fn same_records(&self, other: &Zone, counted: impl Fn(RecordType) -> bool) -> bool {
         fn owners<'a>(
             zone: &'a Zone,
@@ -143,7 +132,6 @@ impl Zone {
         &self.soa
     }
 
-    /// The SOA as a record, with its own TTL.
     pub fn soa_record(&self) -> Record {
         Record::new(
             self.origin.clone(),

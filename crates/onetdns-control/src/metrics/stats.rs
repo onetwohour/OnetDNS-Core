@@ -1,5 +1,3 @@
-//! The read handle: recent queries, search, top lists, subscriptions, and where the log is saved.
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,12 +27,9 @@ use crate::querylog::LogQuery;
 const SEARCH_BUDGET: u64 = 32 << 20;
 
 #[derive(Clone)]
-/// Read-side handle for the dashboard.
 pub struct Stats {
     pub metrics: Arc<Metrics>,
     pub(crate) recent: Arc<Mutex<RecentLog>>,
-    /// Advances when records reach `recent`, and when a dashboard that follows them needs its
-    /// publisher.
     pub(crate) arrived: Arc<EventCount>,
     pub top: Arc<Mutex<TopCounters>>,
 
@@ -42,33 +37,23 @@ pub struct Stats {
 
     pub(super) anonymize: Arc<AnonymizeState>,
 
-    /// Its stats file changes only on the collector, which alone saves it.
     persist: Arc<RwLock<PersistOpts>>,
     pub(super) unread: Arc<Mutex<Option<Unread>>>,
-    /// The mark of the handover that gave this process a stats file its predecessor could not read.
-    /// Every save carries it.
     pub(super) handover: Arc<OnceLock<u64>>,
-    /// Told when `persist` changes, as it schedules the saves.
     collector: mpsc::SyncSender<CollectorEvent>,
 
-    /// Disk writer while the store is open, whose store searches read. Lock after `recent`; clone
-    /// out before blocking calls.
+    /// Lock after `recent`; clone out before blocking calls.
     pub(super) disk: Arc<Mutex<Option<Arc<DiskLog>>>>,
 }
 
-/// A stats file whose counts are not all in memory: all of them, or what it holds beyond `base`.
-/// It is not written until a save reads it.
 pub(super) struct Unread {
     pub(super) path: PathBuf,
     pub(super) base: Option<SavedStats>,
-    /// Handed over unread with this mark and these counts, the last ones when handed over again. A
-    /// file carrying the mark was written by a successor that read it and started from no more
-    /// than these, so what it holds beyond them memory does not have.
+    /// A file carrying the mark was written by a successor that started from these counts.
     pub(super) handed: Option<(u64, SavedStats)>,
 }
 
 impl Unread {
-    /// What `saved`, the counts the file holds now, has that memory does not.
     fn beyond_memory(&self, saved: SavedStats) -> SavedStats {
         let base = match &self.handed {
             Some((handover, handed)) if saved.handover == Some(*handover) => Some(handed),
@@ -81,8 +66,6 @@ impl Unread {
     }
 }
 
-/// A change of where statistics and the query log are saved, of which what could fail is done.
-/// Dropped, it leaves everything as it was.
 #[must_use]
 pub struct PersistChange {
     from: PersistOpts,
@@ -91,15 +74,11 @@ pub struct PersistChange {
 }
 
 enum Reopen {
-    /// The open store stays, under the new limits.
     Keep,
-    /// The open store closes for this one, not written or trimmed yet. For none when there is
-    /// none, or when the optional one named could not be opened.
     To(std::io::Result<Option<Box<Store>>>),
 }
 
 impl Stats {
-    /// Starts from what the stats file and the query log directory saved.
     pub(super) fn open(
         persist: PersistOpts,
         log_cap: usize,
@@ -159,7 +138,6 @@ impl Stats {
         }
     }
 
-    /// Newest first.
     pub fn recent(&self, limit: usize) -> Vec<QueryEvent> {
         let cutoff = self.cutoff_us();
         let copied = {
@@ -172,8 +150,6 @@ impl Stats {
         events
     }
 
-    /// A page of logged queries matching `query`, newest first, as JSON. Searches the query log
-    /// directory while it is open, and the recent log otherwise.
     pub(crate) fn search_json(&self, query: &LogQuery, limit: usize) -> String {
         // Segments are deleted whole, so the directory can still hold records past retention.
         let query = &LogQuery {
@@ -207,7 +183,6 @@ impl Stats {
         out
     }
 
-    /// The store search over the recent log, which `querylog_size` bounds.
     fn search_recent(&self, query: &LogQuery, limit: usize, hits: &mut Hits) -> Scan {
         let before = query.before.unwrap_or(u64::MAX);
         let limit = limit.max(1);
@@ -249,7 +224,6 @@ impl Stats {
             .clone()
     }
 
-    /// How often the stats file is saved, if one is named.
     pub(super) fn save_period(&self) -> Option<Duration> {
         let persist = self
             .persist
@@ -259,8 +233,6 @@ impl Stats {
         persist.stats_file.is_some().then_some(period)
     }
 
-    /// Deletes every logged query, in memory and on disk, and gives the ID they were all numbered
-    /// below.
     pub fn clear_queries(&self) -> std::io::Result<u64> {
         let gone = || std::io::Error::other(COLLECTOR_GONE);
         let (reply, done) = mpsc::sync_channel(1);
@@ -270,8 +242,6 @@ impl Stats {
         done.recv().map_err(|_| gone())?
     }
 
-    /// Counts what is still queued, syncs the query log and writes the stats file. Fails while the
-    /// settings name a store that is not open.
     pub fn flush_persisted(&self) -> std::io::Result<()> {
         let persist = self.persist_opts();
         let open = self.disk.lock_recover().is_some();
@@ -296,9 +266,7 @@ impl Stats {
             .map_err(std::io::Error::other)
     }
 
-    /// Writes the stats file at `path`, with `counted` as what the shards counted. One whose counts
-    /// are not all in memory yet is read and added first; while it still cannot be, it is left as
-    /// it is. Only the collector saves, so the totals and the top lists hold the same queries.
+    /// Only the collector saves, so the totals and the top lists hold the same queries.
     pub(super) fn save_file(&self, path: &Path, counted: Totals) -> std::io::Result<()> {
         let mut unread = self.unread.lock_recover();
         if let Some(pending) = unread.as_ref().filter(|pending| pending.path == path) {
@@ -317,7 +285,6 @@ impl Stats {
         crate::persist::save_stats(path, totals, &self.top.lock_recover(), handover)
     }
 
-    /// Writes the stats file the settings name, if any, as `save_file` does.
     pub(super) fn save_named(
         &self,
         counted: Totals,
@@ -335,16 +302,13 @@ impl Stats {
         }
     }
 
-    /// Moves persistence to `next` as [`Self::prepare_persist`] and [`Self::commit_persist`] do.
     pub fn reconfigure_persist(&self, next: PersistOpts) -> std::io::Result<()> {
         let change = self.prepare_persist(next)?;
         self.commit_persist(change);
         Ok(())
     }
 
-    /// Does what can fail in moving persistence to `next`, and changes nothing yet: opens a store
-    /// it names, and checks that a stats file it newly names can be written. A store marked
-    /// optional, or a stats file that could not be read, does not fail it.
+    /// Changes nothing yet.
     pub fn prepare_persist(&self, next: PersistOpts) -> std::io::Result<PersistChange> {
         let from = self.persist_opts();
         let named = next
@@ -361,7 +325,6 @@ impl Stats {
         Ok(PersistChange { from, next, store })
     }
 
-    /// What becomes of the store in moving persistence from `from` to `next`.
     fn reopen(&self, from: &PersistOpts, next: &PersistOpts) -> std::io::Result<Reopen> {
         let open = self.disk.lock_recover().is_some();
         let same_dir = match (&from.querylog_store, &next.querylog_store) {
@@ -381,8 +344,7 @@ impl Stats {
         }
     }
 
-    /// Puts a prepared change in place. One prepared from settings that changed since is dropped,
-    /// as what it checked may no longer hold. The stats file given up gets the last state.
+    /// Drops a change prepared from settings that have changed since.
     pub fn commit_persist(&self, change: PersistChange) {
         let PersistChange { from, next, store } = change;
         let mut persist = self.persist.write().unwrap_or_else(PoisonError::into_inner);
@@ -418,13 +380,9 @@ impl Stats {
         if from.stats_file != next.stats_file {
             self.move_file(next.stats_file);
         }
-        // A full queue means the collector already has work and reads the new period on its next
-        // loop.
         let _ = self.collector.try_send(CollectorEvent::Ready);
     }
 
-    /// Moves the stats file to `next` on the collector. With the collector gone, nothing saves any
-    /// more, so only the setting changes.
     fn move_file(&self, next: Option<PathBuf>) {
         let (reply, done) = mpsc::sync_channel(1);
         let moved = self
@@ -440,8 +398,6 @@ impl Stats {
         }
     }
 
-    /// Moves the stats file to `next`, with `counted` as what the shards counted: the file given
-    /// up gets the last state, and `next` the same.
     pub(super) fn move_file_at(
         &self,
         counted: Totals,
@@ -475,11 +431,6 @@ impl Stats {
         }
     }
 
-    /// Gives the stats file up to a successor, with `counted` as what the shards counted, and
-    /// returns the totals handed over. The file gets the last state; taking it back adds only what
-    /// it holds beyond what was handed over, which a successor saves with its own. A file this
-    /// process has not read goes over as such, with a mark for the successor's saves that stays the
-    /// same each time it goes over.
     pub(super) fn release_file(
         &self,
         counted: Totals,
@@ -518,7 +469,7 @@ impl Stats {
                     }),
                 )
             }
-            // A successor writes over it, so taking it back adds what it saved.
+            // A successor writes over it, so taking it back adds what that saved.
             None => {
                 *unread = Some(Unread {
                     path,
@@ -530,23 +481,18 @@ impl Stats {
         }
     }
 
-    /// Keeps the query log records trimmed from memory until a store opens, for a successor that
-    /// serves before its predecessor releases the store.
     pub fn hold_for_store(&self) {
         let mut recent = self.recent.lock_recover();
         let from = recent.next_id();
         recent.hold_from(from, &self.metrics, &writer::waiting());
     }
 
-    /// Starts the writer for `store`, which it gives with the ID the store numbers on from.
     fn start_writer(&self, store: Store, flush_secs: u64) -> std::io::Result<(DiskLog, u64)> {
         let base = store.next_id();
         let disk = DiskLog::start(store, flush_secs, self.metrics.clone(), writer::waiting())?;
         Ok((disk, base))
     }
 
-    /// Closes the open store for `started`, a writer and the ID its store numbers on from. What is
-    /// logged meanwhile waits in memory for it.
     fn switch_store(&self, started: Option<(DiskLog, u64)>) {
         if started.is_some() {
             self.hold_for_store();
@@ -554,21 +500,15 @@ impl Stats {
         self.close_store();
         match started {
             Some((disk, base)) => self.take_over(disk, base),
-            // With no store open, nothing will take what was held.
             None => self.recent.lock_recover().drop_hold(),
         }
     }
 
-    /// Makes `disk`, whose store numbers on from `base`, the one records go to and searches read,
-    /// and writes it the records in memory it does not have. When anonymization is on, the store
-    /// masks what it holds that is not masked yet.
     fn take_over(&self, disk: DiskLog, base: u64) {
         let mut recent = self.recent.lock_recover();
         if !continues(&recent, &disk.catalog(), base) {
-            // Another store's numbers: it takes all memory holds, numbered after its own.
             recent.renumber_from(base);
         }
-        // Records in memory are already masked when anonymization is on.
         let masked = self.anonymize.load();
         if let Some(prefixes) = masked {
             disk.mask(prefixes);
@@ -592,14 +532,10 @@ impl Stats {
         }
     }
 
-    /// Replays what was missed after `last` first, or the whole ring without one. If some of that
-    /// is already gone, it says so; skipping silently, the subscriber would not know anything was
-    /// lost.
     pub(crate) fn subscribe_after(&self, last: Option<LastRead>) -> QuerySubscription {
         QuerySubscription::after(self, last)
     }
 
-    /// Logged queries older than this have expired; 0 while they are kept however old.
     pub(super) fn cutoff_us(&self) -> u64 {
         retention_cutoff_us(self.retention_ms.load(Ordering::Acquire))
     }
@@ -609,7 +545,6 @@ impl Stats {
     }
 }
 
-/// Notes in `unread` that the stats file at `path` could not be read, so that saves leave it.
 pub(super) fn mark_unread(unread: &Mutex<Option<Unread>>, path: &Path, error: &std::io::Error) {
     onetdns_core::warn!(
         event = "stats.restore_read_failed",

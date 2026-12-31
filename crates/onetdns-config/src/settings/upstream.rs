@@ -1,5 +1,3 @@
-//! Upstream keys: where queries are forwarded, through which proxy, and how upstream URLs are read.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::choices::BackendKind;
@@ -8,18 +6,13 @@ use super::formats::{valid_dns_name, valid_doh_path};
 use super::load::ConfigError;
 use crate::keys::Config;
 
-/// DNS-over-HTTP/3 servers used when no upstream is configured. Some networks intercept plain
-/// UDP 53 and answer from their own resolver; encrypted transport on 443 cannot be intercepted
-/// and the certificate proves the peer. Addresses are IP literals with a certificate name, so no
-/// bootstrap is needed.
+/// Some networks answer plain UDP 53 themselves. IP literals need no bootstrap.
 pub(crate) const DEFAULT_UPSTREAM_URLS: [&str; 2] = [
     "h3://1.1.1.1/dns-query#cloudflare-dns.com",
     "h3://1.0.0.1/dns-query#cloudflare-dns.com",
 ];
 
-/// Hides the password and keeps the user and address, which diagnostics need. An '@' left over
-/// when no credentials split off, as in `user:pa/ss@host`, may follow a password, so then nothing
-/// is shown.
+/// An `@` left in `user:pa/ss@host` may follow a password, so then nothing is shown.
 pub fn redact_url_credentials(input: &str) -> String {
     let Some((scheme, rest)) = input.split_once("://") else {
         return "<redacted-url>".to_string();
@@ -35,9 +28,6 @@ pub fn redact_url_credentials(input: &str) -> String {
 }
 
 impl Config {
-    /// The profiles that decide where clients' queries go. A client uses the first profile it
-    /// matches, and one without `upstreams` sends it to the server's upstreams, so a profile after
-    /// the last one with upstreams of its own changes no client's route.
     pub fn routing_clients(&self) -> &[ClientConfig] {
         let end = self
             .clients
@@ -47,8 +37,6 @@ impl Config {
         &self.clients[..end]
     }
 
-    /// A forwarding upstream the proxy cannot carry is refused rather than sent around it, since
-    /// the proxy is there to hide where queries go.
     fn check_upstream_proxy(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         let invalid = |message: String| Err(ConfigError::Invalid(message));
         let username = self.upstream_proxy_username.as_deref();
@@ -222,8 +210,7 @@ impl Config {
         Ok(())
     }
 
-    /// Selection goes by round-trip time, so plain upstreams nearly always win and most queries
-    /// leave in plain text.
+    /// Selection goes by round-trip time, so plain upstreams take most queries.
     pub fn mixes_plain_and_encrypted_upstreams(&self) -> bool {
         let (encrypted, plain) = self.upstream_url_counts();
         self.backend != BackendKind::Recurse
@@ -231,7 +218,6 @@ impl Config {
             && (plain > 0 || !self.upstreams.is_empty())
     }
 
-    /// Entries of `upstream_urls` that leave encrypted, then those that leave in plain text.
     pub fn upstream_url_counts(&self) -> (usize, usize) {
         let encrypted = self
             .upstream_urls
@@ -251,8 +237,6 @@ fn upstream_url_is_encrypted(url: &str) -> bool {
     })
 }
 
-/// `socks5://IP[:port]`, port 1080 when left out. Credentials in the URL are refused so they stay in
-/// the keys that are kept secret.
 pub(crate) fn parse_upstream_proxy(raw: &str) -> Option<SocketAddr> {
     let (scheme, authority) = raw.trim().split_once("://")?;
     if !scheme.eq_ignore_ascii_case("socks5") {
@@ -311,17 +295,13 @@ pub(crate) fn valid_upstream_spec(raw: &str, allow_plain_ip: bool) -> bool {
             || parse_oblivious_upstream_path(path).is_some())
 }
 
-/// The proxy or relay path and the target of an `odoh://` or `ohttp://` upstream.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ObliviousUpstreamPath<'a> {
     pub relay_path: &'a str,
-    /// `host[:port]`, as written in `targethost`.
     pub target_host: &'a str,
     pub target_path: &'a str,
 }
 
-/// Reads `/relay-path?targethost=HOST[:PORT]&targetpath=/path`, what follows the authority of an
-/// `odoh://` or `ohttp://` upstream. The values are taken as written, not percent-decoded.
 pub fn parse_oblivious_upstream_path(path: &str) -> Option<ObliviousUpstreamPath<'_>> {
     let (relay_path, query) = path.split_once('?')?;
     let (mut target_host, mut target_path) = (None, None);
@@ -347,7 +327,6 @@ pub fn parse_oblivious_upstream_path(path: &str) -> Option<ObliviousUpstreamPath
     .then_some(parsed)
 }
 
-/// A DNS name or an IP, with an optional port; an IPv6 address in brackets.
 fn valid_odoh_target_host(authority: &str) -> bool {
     if authority.starts_with('[') {
         return valid_authority(authority);
@@ -360,9 +339,7 @@ fn valid_odoh_target_host(authority: &str) -> bool {
         && (host.parse::<Ipv4Addr>().is_ok() || valid_dns_name(host))
 }
 
-/// `host[:port]` or `[ipv6][:port]`, with a nonzero port.
 fn valid_authority(authority: &str) -> bool {
-    // No upstream takes credentials; a userinfo would be read as the host and logged with it.
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
@@ -391,8 +368,6 @@ fn valid_authority(authority: &str) -> bool {
     !authority.chars().any(char::is_whitespace)
 }
 
-/// The upstream's numeric endpoints. An `odoh://` or `ohttp://` upstream has two, the proxy or
-/// relay and the target, and either one pointing here would loop.
 fn numeric_upstream_endpoints(raw: &str) -> impl Iterator<Item = SocketAddr> {
     let target = raw
         .trim()
@@ -408,7 +383,6 @@ fn numeric_upstream_endpoints(raw: &str) -> impl Iterator<Item = SocketAddr> {
     numeric_upstream_endpoint(raw).into_iter().chain(target)
 }
 
-/// `None` for a name.
 fn numeric_upstream_endpoint(raw: &str) -> Option<SocketAddr> {
     let raw = raw.trim();
     if raw.is_empty() {

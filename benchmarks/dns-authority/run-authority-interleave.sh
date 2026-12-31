@@ -1,36 +1,12 @@
 #!/bin/sh
-# 권한 서빙 처리량을 OnetDNS·BIND 9·NSD·Knot 사이에서 인터리브로 측정한다.
-#
-# usage: sh run-authority-interleave.sh WORKDIR ONETDNS_BIN [OWNERS=100000]
-#   AUTHORITY_MIXED=1: exact 50%·NXDOMAIN 35%·wildcard/ENT/DNAME 각 5%
-#   AUTHORITY_RRSET=N: 이름당 A 레코드 N개(1~254). RRset 순회와 응답 인코딩이
-#     지배하는 축을 측정한다. 기본 존은 이름당 하나라 이 비용이 거의 안 잡힌다.
-#   AUTHORITY_AB_BIN=/path/to/baseline: 경쟁 엔진 대신 두 OnetDNS 바이너리를
-#     라운드마다 순서를 뒤집어 직접 교차 측정
-#   AUTHORITY_ROUNDS=N: 라운드 수(기본 2). 엔진마다 레그가 여럿이어야 드리프트를
-#     판정할 수 있다.
-#
-# **netns로 감싸지 말 것.** 전부 높은 포트(15453)를 쓰므로 격리가 필요 없고, 비특권
-# user namespace 안에서는 nsd/named가 권한 강하(setgroups)에 실패해 기동조차 못 한다.
-#
-# 규율은 다른 벤치와 같다 — 경쟁 엔진 사이사이에 OnetDNS 레그를 넣어 호스트 드리프트를
-# 같은 창에서 함께 잡고, 각 레그는 측정 **직전에** dig로 정답을 확인한다. 정답이 틀리면
-# 그 엔진의 수치는 내지 않는다(존을 못 읽은 채 SERVFAIL을 빠르게 뱉는 것이 가장 빠른
-# 오답이기 때문이다).
-#
-# 판정 지표는 셋이다. **해석당 CPU**가 우선이다 — 이 호스트에서 QPS 레그 드리프트는
-# 5~20%라 몇 %의 마진을 가릴 수 없다. **메모리는 프로세스 트리 전체의 Pss**로 측정한다:
-# NSD는 자식을 fork하므로 하네스가 붙잡은 부모 PID의 VmRSS만 보면 80만 레코드 존에서
-# 11 MiB로 나오는데 트리 전체는 88 MiB다(8배 과소).
+# Not in a user namespace: nsd and named fail to drop privileges there.
 set -eu
 W=${1:?workdir}
 BIN=${2:?onetdns binary}
 OWNERS=${3:-100000}
 MIXED=${AUTHORITY_MIXED:-0}
-# 이름당 A 레코드 수. 0이면 기본 존(이름당 하나)을 쓴다.
 RRSET=${AUTHORITY_RRSET:-0}
 AB_BIN=${AUTHORITY_AB_BIN:-}
-# 라운드 수. 2 이상이면 경쟁 엔진도 레그를 여럿 받아 드리프트 게이트에 걸린다.
 ROUNDS=${AUTHORITY_ROUNDS:-2}
 SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$SRC/../lib/procmem.sh"
@@ -38,14 +14,10 @@ PORT=15453
 PIDS=""
 rc=0
 TICKS=$(getconf CLK_TCK)
-# 엔진별 레그 결과. 마지막에 엔진마다 드리프트를 판정한다. 존 생성기가 워크디렉터리를
-# 만들지만 그보다 먼저 여기에 쓰므로 디렉터리를 여기서 보장한다.
 mkdir -p "$W"
 RESULTS="$W/legs.txt"
 : >"$RESULTS"
 
-# 트리의 모든 프로세스를 찍는다. 하나만 찍으면 fork하는 엔진에서 존을 가지고 있는 자식이
-# 전부 빠져 진단이 오히려 틀린 그림을 준다.
 dump_memory_map() {
   nm=$1
   needle=$2
@@ -105,7 +77,6 @@ verify_mixed() {
   printf '%s\n' "$dname" | awk '$2 == 3600 && $4 == "DNAME" { ok=1 } END { exit !ok }' || return 1
 }
 
-# --- 엔진별 설정 ---------------------------------------------------------------
 cat > "$W/onetdns-auth.toml" <<EOF
 mode = "personal"
 backend = "forward"
@@ -144,7 +115,7 @@ server:
   pidfile: "$W/nsd.pid"
   database: ""
   logfile: "$W/nsd.log"
-  # 처리량 비교에서는 반복 부정 응답을 버리는 기본 200 QPS RRL을 끈다.
+  # The default limit of 200 answers a second would drop repeated denials.
   rrl-ratelimit: 0
   rrl-whitelist-ratelimit: 0
 remote-control:
@@ -175,16 +146,13 @@ zone:
     file: "$W/$ZONE_FILE"
 EOF
 
-# /proc/PID/stat의 utime+stime. 프로세스 이름에 공백·괄호가 들어갈 수 있어 마지막
-# ") "까지 잘라낸 뒤에 곳을 센다 — NSD가 실제로 "nsd: main" 꼴이라 자르지 않으면
-# 엉뚱한 위치를 읽는다.
+# The process name may hold spaces and parentheses, so cut up to the last ") ".
 proc_cpu() { # pid
   stat=$(cat "/proc/$1/stat" 2>/dev/null || echo "")
   [ -n "$stat" ] || { echo 0; return; }
   printf '%s' "${stat##*") "}" | awk '{print $12 + $13}'
 }
 
-# 엔진 트리 전체의 CPU 틱. fork하는 엔진은 자식이 일을 하므로 부모만 보면 0이 나온다.
 engine_cpu() { # needle
   total=0
   for p in $(engine_pids "$1"); do
@@ -193,13 +161,11 @@ engine_cpu() { # needle
   echo "$total"
 }
 
-# --- 레그 실행 ------------------------------------------------------------------
 leg() { # label cmdline_needle cmd...
   nm=$1; needle=$2; shift 2
   "$@" >"$W/$nm.log" 2>&1 &
   pid=$!
   PIDS="$PIDS $pid"
-  # 10만 레코드 존 로드는 엔진마다 걸리는 시간이 다르다. 정답이 나올 때까지 기다린다.
   ok=0
   i=0
   while [ "$i" -lt 40 ]; do
@@ -222,8 +188,6 @@ leg() { # label cmdline_needle cmd...
     sleep 1
     return 0
   fi
-  # 메모리는 프로세스 트리 전체의 Pss로 측정한다. 단일 PID VmRSS를 읽으면 fork하는
-  # 엔진에서 8배 가까이 낮게 나온다(procmem.sh 주석 참조).
   mem=$(engine_memory "$needle")
   procs=${mem%% *}
   pss=$(printf '%s' "$mem" | awk '{print $2}')
@@ -236,8 +200,6 @@ leg() { # label cmdline_needle cmd...
   lost=$(printf '%s\n' "$out" | awk 'tolower($0) ~ /queries lost/{print $3}')
   done_n=$(printf '%s\n' "$out" | awk 'tolower($0) ~ /queries completed/{gsub(",", "", $3); print $3}')
   pss2=$(engine_pss_kib "$needle")
-  # 해석당 CPU. QPS는 이 호스트에서 레그 드리프트가 5~20%라 몇 %의 마진을 가릴 수
-  # 없지만 이 값은 창 열화에 둔감하다. 라운드 안의 비율로만 읽을 것.
   cpu_us=$(awk -v b="$cpu_before" -v a="$cpu_after" -v t="$TICKS" -v n="${done_n:-0}" \
     'BEGIN { if (n <= 0 || t <= 0) { print 0; exit } printf "%.4f", (a - b) * 1000000.0 / (t * n) }')
   if [ -z "$q" ] || [ "${lost:-1}" != 0 ]; then
@@ -269,9 +231,6 @@ bind_leg() { ENGINE=bind; leg "$1" named.conf taskset -c 2 named -c "$W/named.co
 nsd_leg()  { ENGINE=nsd;  leg "$1" nsd.conf   taskset -c 2 nsd -c "$W/nsd.conf" -d; }
 knot_leg() { ENGINE=knot; leg "$1" knot.conf  taskset -c 2 knotd -c "$W/knot.conf"; }
 
-# 라운드마다 순서를 뒤집어 순서 편향을 통제하고, **경쟁 엔진에도 레그를 여럿 준다.**
-# 한 엔진에 레그가 하나뿐이면 그 값이 창의 어느 지점을 잡았는지 알 수 없어
-# 배율을 인용할 수 없다.
 round=1
 while [ "$round" -le "$ROUNDS" ]; do
   if [ -n "$AB_BIN" ]; then
@@ -290,9 +249,6 @@ while [ "$round" -le "$ROUNDS" ]; do
   round=$((round + 1))
 done
 
-# 엔진마다 따로 드리프트를 판정한다. 경합은 해석당 CPU를 **올리므로** 잡음이 끼면
-# 경쟁 엔진이 실제보다 나쁘게 보인다 — OnetDNS에 유리한 방향의 오염이라 더더욱
-# 전 엔진에 같은 게이트를 걸어야 한다.
 awk '
   { n[$1]++; q[$1, n[$1]] = $2 + 0; c[$1, n[$1]] = $3 + 0 }
   END {

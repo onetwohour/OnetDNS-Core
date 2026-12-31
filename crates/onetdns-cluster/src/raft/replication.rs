@@ -1,10 +1,6 @@
-//! Log replication: proposals, AppendEntries both ways, the commit index, and handing committed
-//! entries to the state machine.
-
 use super::{follows, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role};
 
 impl RaftNode {
-    /// Heartbeats when there is nothing to send.
     pub(super) fn broadcast_append(&self) -> Vec<Output> {
         self.peers
             .iter()
@@ -12,7 +8,6 @@ impl RaftNode {
             .collect()
     }
 
-    /// Falls back to a snapshot when the follower needs compacted entries.
     pub(super) fn append_for(&self, peer: &Peer) -> Output {
         if let Some(snapshot) = &self.snapshot {
             if peer.next <= snapshot.index {
@@ -34,7 +29,6 @@ impl RaftNode {
         }
     }
 
-    /// Replicates now instead of waiting for the next heartbeat.
     pub fn force_replicate(&mut self) -> Vec<Output> {
         if self.is_leader() {
             self.heartbeat_elapsed = 0;
@@ -44,7 +38,6 @@ impl RaftNode {
         }
     }
 
-    /// Leader only. Returns the assigned index.
     pub fn propose(&mut self, data: Vec<u8>) -> Result<u64, String> {
         if !self.is_leader() {
             return Err(self
@@ -75,9 +68,6 @@ impl RaftNode {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Accepts only when the previous index and term match this log; otherwise the leader steps
-    /// back to find where they agree. Conflicting entries after that point are cut; only
-    /// uncommitted entries can conflict.
     pub(super) fn handle_append(
         &mut self,
         term: u64,
@@ -136,7 +126,6 @@ impl RaftNode {
                 log_changed = true;
             }
             if offset == self.log.len() {
-                // The leader keeps offering what does not fit yet.
                 if !self.log_has_room(&entry) {
                     break;
                 }
@@ -164,9 +153,7 @@ impl RaftNode {
         }
     }
 
-    /// On success moves the follower's progress forward and recomputes the commit index. A follower
-    /// that took nothing new waits for the next heartbeat. One that refuses with fewer entries than
-    /// it acknowledged lost its log with its state file, and its progress starts over.
+    /// Fewer entries than it acknowledged means it lost its log, so its progress starts over.
     pub(super) fn handle_append_resp(
         &mut self,
         from: NodeId,
@@ -201,21 +188,18 @@ impl RaftNode {
         due.then(|| self.append_for(&peer)).into_iter().collect()
     }
 
-    /// Only an entry from the current term commits by count: counting replicas of an older term's
-    /// entry can commit something a later leader overwrites.
+    /// An older term's entry on a majority can still be overwritten by a later leader.
     pub(super) fn advance_commit(&mut self) {
         let mut held: Vec<u64> = self.peers.iter().map(|peer| peer.matched).collect();
         held.push(self.last_index());
         held.sort_unstable();
-        // The last entry a majority holds. Terms never go down along the log, so when this one is
-        // from an earlier term, so is every entry before it.
+        // Terms never go down along the log.
         let index = held[held.len() - self.quorum()];
         if index > self.commit_index && self.term_at(index) == self.current_term {
             self.commit_index = index;
         }
     }
 
-    /// Committed entries that are not applied yet, as many as one message takes.
     pub fn next_committed(&self) -> Vec<LogEntry> {
         self.batch_after(self.last_applied)
             .take_while(|entry| entry.index <= self.commit_index)
@@ -223,7 +207,6 @@ impl RaftNode {
             .collect()
     }
 
-    /// Persists once for the range.
     pub fn mark_applied(&mut self, first: u64, last: u64) -> Result<(), String> {
         if first != self.last_applied.saturating_add(1) || last < first || last > self.commit_index
         {

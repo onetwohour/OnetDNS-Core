@@ -8,7 +8,6 @@ use std::time::Instant;
 use onetdns_authority::{parse_zone, Zone, ZoneStore};
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
-/// Counts live bytes and the peak.
 struct TrackingAllocator;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -42,10 +41,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
         unsafe { System.dealloc(pointer, layout) };
     }
 
-    /// A moved block keeps the old and new buffers alive at once during the copy. Leaving that
-    /// overlap out of the peak hides every peak of data that grows by doubling; counting only the
-    /// growth makes the peak always equal the live size. An in-place resize has no overlap, so only
-    /// the difference counts.
+    /// A moved block keeps both buffers alive during the copy, which counts toward the peak.
     unsafe fn realloc(&self, pointer: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
         let new_pointer = unsafe { System.realloc(pointer, old, new_size) };
         if new_pointer.is_null() {
@@ -98,7 +94,6 @@ fn zone_records(origin: &Name, host_count: usize) -> Vec<Record> {
     records
 }
 
-/// Repeating one name.
 fn measure_query(zone: &Zone, name: &Name, iterations: usize) -> f64 {
     let started = Instant::now();
     for _ in 0..iterations {
@@ -107,7 +102,6 @@ fn measure_query(zone: &Zone, name: &Name, iterations: usize) -> f64 {
     started.elapsed().as_nanos() as f64 / iterations as f64
 }
 
-/// Different names, where caching does not help.
 fn measure_spread(zone: &Zone, names: &[Name], iterations: usize) -> f64 {
     let started = Instant::now();
     let mut cursor = 0usize;
@@ -145,17 +139,12 @@ fn zone_text(host_count: usize) -> String {
     text
 }
 
-/// Measures query cost and the memory one zone takes.
 #[expect(clippy::too_many_lines)]
 fn main() {
     let origin = Name::from_str("bench.test").unwrap();
     let allocation_baseline = CURRENT.load(Ordering::Relaxed);
     PEAK.store(allocation_baseline, Ordering::Relaxed);
-    // Fixture generation stays outside the timer: 100,000 format! calls and Name parses cost more
-    // than building the zone, so timing them together would leave build= measuring nothing clear.
-    // The parse section below works the same way. The live and peak baselines stay before the
-    // fixture; moving them after would undercount by what from_records frees when it drops its
-    // input Vec.
+    // Outside the timer: making the fixture costs more than building the zone.
     let records = zone_records(&origin, 100_000);
     let build_started = Instant::now();
     let zone = Zone::from_records(records).unwrap();
@@ -249,7 +238,6 @@ fn main() {
         elapsed.as_nanos() as f64 / 1_000_000.0
     );
 
-    // Every worker reads the same store at once.
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut per_thread: Vec<f64> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
@@ -284,7 +272,6 @@ fn main() {
         started.elapsed() / 1000
     );
 
-    // A catalog's first transfer adds its members one at a time.
     let started = Instant::now();
     let mut grown = ZoneStore::new();
     for zone in &zones {

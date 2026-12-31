@@ -1,17 +1,11 @@
-//! Domain table used only while loading, to drop duplicates as lists are read. Once loading
-//! finishes it is sorted into the compact automaton and dropped.
-//!
-//! It replaces the std HashMap for layout: keys are appended to one arena, so no entry allocates on
-//! its own. With lists of millions of lines that matters.
+//! Keys share one arena, so none of millions of entries allocates on its own.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::mem::size_of;
 
-/// Empty bucket or end of a chain.
 const NONE: u32 = u32::MAX;
 
-/// Marks a removed entry in its len field; it is skipped, not reused.
 const DEAD: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
@@ -29,7 +23,6 @@ pub(crate) struct DomainTable {
     text: String,
     entries: Vec<Entry>,
     buckets: Vec<u32>,
-    /// Seeded per process.
     hasher: RandomState,
     live: usize,
 
@@ -49,8 +42,7 @@ impl Default for DomainTable {
     }
 }
 
-/// Past 32-bit offsets the insert is refused, not truncated: a truncated offset wraps and points at
-/// the wrong key.
+/// A truncated offset would point at the wrong key.
 fn arena_fits(text_len: usize, key_len: usize, entry_count: usize) -> bool {
     text_len
         .checked_add(key_len)
@@ -77,8 +69,7 @@ impl DomainTable {
         key_in(&self.text, entry)
     }
 
-    /// The first wins: list order is priority, so overwriting would push out an earlier list's
-    /// rule.
+    /// The first wins, as list order is priority.
     pub(crate) fn insert_if_absent(&mut self, key: &str, source: u32) -> bool {
         if self.buckets.is_empty() {
             self.buckets = vec![NONE; 64];
@@ -169,7 +160,6 @@ impl DomainTable {
         self.iter().map(|(key, _)| key)
     }
 
-    /// The automaton builder needs sorted input.
     pub(crate) fn into_sorted(
         mut self,
         order: impl Fn(&str, &str) -> std::cmp::Ordering,
@@ -225,7 +215,6 @@ fn key_in<'a>(text: &'a str, entry: &Entry) -> &'a str {
     &text[start..start + entry.len as usize]
 }
 
-/// Input to the automaton builder.
 pub(crate) struct SortedDomains {
     text: String,
     entries: Vec<Entry>,
@@ -242,7 +231,6 @@ impl SortedDomains {
             .map(|entry| (key_in(&self.text, entry), entry.source))
     }
 
-    /// At least the bytes of every name.
     pub(crate) fn text_len(&self) -> usize {
         self.text.len()
     }
@@ -253,8 +241,6 @@ impl SortedDomains {
         }
     }
 
-    /// Copies the names back to back in sorted order and drops the table. The offsets hold where
-    /// each name starts, followed by the total length.
     pub(crate) fn into_staged(self, total_bytes: usize) -> (String, Vec<u32>) {
         let mut names = String::new();
         names.reserve_exact(total_bytes);
@@ -268,11 +254,8 @@ impl SortedDomains {
     }
 }
 
-/// The names of one set in reversed-byte order, each once, as the automaton builder takes them.
 pub(crate) enum KeyRun {
-    /// Parsed in this build.
     Parsed(SortedDomains),
-    /// Read back from a parsed list; `offsets` is laid out as in [`SortedDomains::into_staged`].
     Stored { names: String, offsets: Vec<u32> },
 }
 
@@ -288,7 +271,6 @@ impl KeyRun {
         self.len() == 0
     }
 
-    /// At least the bytes of every name.
     pub(crate) fn text_len(&self) -> usize {
         match self {
             Self::Parsed(sorted) => sorted.text_len(),

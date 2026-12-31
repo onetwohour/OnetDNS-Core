@@ -1,9 +1,6 @@
-//! Requests the site answers after the frames that brought them, and the time a client has.
-
 use super::*;
 use std::time::Duration;
 
-/// Takes queries while it has `room`, and answers none itself.
 struct Lane {
     room: bool,
     asked: Vec<(u32, Vec<u8>)>,
@@ -106,7 +103,6 @@ impl Client {
         (frames_in(&self.out), on)
     }
 
-    /// How long the client has left.
     fn time_left(&self) -> Option<Duration> {
         self.conn.deadline().map(|by| by - self.now)
     }
@@ -161,7 +157,6 @@ fn an_empty_answer_ends_only_its_stream() {
 }
 
 #[test]
-/// Rapid reset: the work a reset leaves behind still counts against the stream limit.
 fn a_reset_query_holds_its_place_until_it_is_answered() {
     let mut client = Client::greeted();
     let cancel = error_code::CANCEL.to_be_bytes();
@@ -199,8 +194,6 @@ fn a_query_without_room_is_asked_again_before_what_follows_it() {
 }
 
 #[test]
-/// It keeps the query, and the target only where the query is in it. A budget a byte short makes
-/// the client send the request again.
 fn a_query_without_room_is_kept_whole_however_it_came() {
     let path = format!("/dns-query?dns={}", base64url_encode(QUERY));
     let (get, post) = (get_block(&path, &[]), doh_post_header_block());
@@ -283,7 +276,6 @@ fn only_the_acknowledgement_of_the_stop_names_the_last_stream() {
 }
 
 #[test]
-/// Its GOAWAY speaks of streams the server would open, so those it opened itself go on to the end.
 fn a_client_that_leaves_is_still_answered() {
     let leave = |client: &mut Client| client.frame(frame_type::GOAWAY, 0, 0, &[0; 8]).1;
     assert_eq!(leave(&mut Client::greeted()), Need::End);
@@ -304,7 +296,6 @@ fn a_client_that_leaves_is_still_answered() {
 }
 
 #[test]
-/// The GOAWAY tells the client what it may send elsewhere, and an error has none to tell.
 fn an_idle_connection_closes_with_a_goaway() {
     let mut idle = Client::greeted();
     idle.post(1, QUERY);

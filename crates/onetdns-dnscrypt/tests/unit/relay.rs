@@ -33,7 +33,6 @@ fn open_relay() -> Relay {
     Relay::new(|_target| true).unwrap()
 }
 
-/// What comes back through `relay` for `packet`; None once the relay has given up.
 fn exchange(relay: &Relay, target: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let forward = relay.accept(&wrap(target, packet)).unwrap();
@@ -42,7 +41,6 @@ fn exchange(relay: &Relay, target: SocketAddr, packet: &[u8]) -> Option<Vec<u8>>
 }
 
 #[test]
-/// What goes out must be DNSCrypt: a sealed query of plausible size or a certificate lookup.
 fn only_dnscrypt_packets_are_accepted() {
     let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
     let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
@@ -87,7 +85,6 @@ fn only_dnscrypt_packets_are_accepted() {
 }
 
 #[test]
-/// The target policy sees the address as IPv4 when the client wrote it IPv4-mapped.
 fn the_target_policy_decides_and_sees_mapped_addresses_as_ipv4() {
     let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
     let (_, sealed, _) = sealed_query(&provider);
@@ -103,7 +100,6 @@ fn the_target_policy_decides_and_sees_mapped_addresses_as_ipv4() {
         .is_none());
 }
 
-/// A UDP server on loopback that answers each datagram with what `answer` makes of it.
 fn fake_server(answer: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static) -> (SocketAddr, UdpSocket) {
     let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = server.local_addr().unwrap();
@@ -120,8 +116,6 @@ fn fake_server(answer: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static) -> (Sock
 }
 
 #[test]
-/// A sealed answer no larger than the query comes back; one without resolver magic, one too
-/// short to be sealed or one larger than the query does not.
 fn only_a_sealed_answer_no_larger_than_the_query_comes_back() {
     let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
     let (session, sealed, nonce) = sealed_query(&provider);
@@ -149,10 +143,7 @@ fn only_a_sealed_answer_no_larger_than_the_query_comes_back() {
 }
 
 #[test]
-/// What precedes the client nonce depends on the encryption system: an X25519 key, an X-Wing
-/// ciphertext or a resumption ticket. The answer comes back for each.
 fn answers_come_back_whatever_precedes_the_nonce() {
-    // Each query here ends with its nonce, a MAC and 64 bytes of sealed query.
     const SEALED: usize = 16 + 64;
     let nonce_len = crate::CLIENT_NONCE_LEN;
     let (addr, _server) = fake_server(move |packet| {
@@ -186,7 +177,6 @@ fn answers_come_back_whatever_precedes_the_nonce() {
 fn a_certificate_answer_must_echo_the_lookup() {
     let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
     let mut lookup = certificate_query("2.dnscrypt-cert.test");
-    // The relay passes nothing larger than the query, so a lookup through it is padded.
     let padding: u16 = 400;
     lookup[11] = 1;
     lookup.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0]);
@@ -206,7 +196,6 @@ fn a_certificate_answer_must_echo_the_lookup() {
     assert!(answer.windows(4).any(|window| window == b"DNSC"));
 }
 
-/// A target that answers every query with a sealed-looking packet as long as the query.
 fn answering_target() -> (SocketAddr, UdpSocket) {
     fake_server(|packet| {
         let mut answer = RESOLVER_MAGIC.to_vec();
@@ -223,7 +212,6 @@ fn until(failure: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Waits until the relay thread has taken every query handed to it.
 fn taken(relay: &Relay) {
     until(
         "릴레이 스레드가 넘긴 질의를 가져가지 않았습니다",
@@ -231,7 +219,6 @@ fn taken(relay: &Relay) {
     );
 }
 
-/// A query whose target never answers.
 fn unanswered(
     silent: &UdpSocket,
     deadline: Instant,
@@ -251,7 +238,6 @@ fn unanswered(
 }
 
 #[test]
-/// A slot keeps the wake-up its last query left.
 fn a_query_ends_at_its_own_deadline_in_a_slot_used_before() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let relay = open_relay();
@@ -285,7 +271,6 @@ fn unanswered_queries_give_back_what_they_took_at_their_deadline() {
         "답이 없는 질의를 기한이 지나도 놓지 않습니다",
         || Arc::strong_count(&waiting) == 1,
     );
-    // Out of reach while the relay keeps the room eight queries took.
     until(
         "끝난 질의의 메모리를 돌려주지 않습니다",
         || Room::of(&POOL).fits(28),
@@ -297,7 +282,6 @@ fn a_query_that_cannot_be_sent_leaves_its_place_in_the_queue() {
     let relay = open_relay();
     let forward = Forward {
         target: ([127, 0, 0, 1], 9).into(),
-        // Longer than a datagram may be.
         packet: vec![0x11; 1 << 16],
         kind: Kind::Query,
     };
@@ -306,8 +290,6 @@ fn a_query_that_cannot_be_sent_leaves_its_place_in_the_queue() {
 }
 
 #[test]
-/// A flood to silent targets cannot shut the relay: when no more fit, the query that has waited
-/// longest gives way to the new one.
 fn a_full_relay_lets_the_query_waiting_longest_go() {
     static FOR_TWO: Pool = Pool::new(|| 8);
     let relays = [
@@ -339,8 +321,6 @@ fn a_full_relay_lets_the_query_waiting_longest_go() {
 }
 
 #[test]
-/// While the relay thread is held up, no more queries are handed to it than fit, and the next one
-/// is dropped before its socket opens.
 fn a_stalled_relay_thread_is_handed_no_more_than_fit() {
     let (answering, _server) = answering_target();
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -404,7 +384,7 @@ fn the_relay_thread_ends_with_its_relay() {
             || left.get().unwrap().strong_count() == 1,
         );
     });
-    // Drops before the relay's other fields, so only what `Relay::drop` does can end the thread.
+    // Drops before the relay's other fields, so only `Relay::drop` can end the thread.
     let relay = Relay::new(move |_| {
         let _ = &ended;
         true
@@ -420,7 +400,7 @@ fn the_relay_thread_ends_with_its_relay() {
 
 #[test]
 fn a_closed_target_port_ends_the_exchange_at_once() {
-    // No other test here binds this address, so nothing takes the port while this one runs.
+    // No other test here binds this address, so nothing takes the port.
     let closed = onetdns_core::udp::bind(([127, 0, 0, 103], 0)).unwrap();
     let target = closed.local_addr().unwrap();
     drop(closed);

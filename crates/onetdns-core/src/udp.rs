@@ -1,6 +1,3 @@
-//! UDP sockets that behave the same on Windows and Unix. Open every UDP socket with `bind`, and a
-//! listening one with `crate::listen::udp`.
-
 use std::cell::RefCell;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -9,17 +6,14 @@ use std::time::Duration;
 
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
-/// Once its server stops, a query the server already read is answered within this or dropped.
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
-/// Opens a UDP socket. On Windows, ICMP errors no longer fail later receives, and port 0 gets a
-/// random port instead of the next one in sequence.
+/// On Windows std lets ICMP errors fail later receives and gives ports in sequence.
 pub fn bind(addr: impl Into<SocketAddr>) -> io::Result<UdpSocket> {
     open(addr.into(), false)
 }
 
-/// Opens a UDP socket on a random port, connected to `target`. ICMP errors then belong to that
-/// target, so on Windows too they fail the next receive.
+/// ICMP errors belong to the target then, so they fail the next receive.
 #[allow(clippy::disallowed_methods)]
 pub fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
     let any: SocketAddr = match target {
@@ -34,9 +28,7 @@ pub fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-/// Opens a socket for queries to leave from `source`, on a random port. On Unix an unspecified
-/// source is left to the first send, which picks the port as bind would, so the socket costs one
-/// call fewer.
+/// On Unix the first send picks the port as bind would, which saves a call.
 pub(crate) fn outgoing(source: SocketAddr) -> io::Result<UdpSocket> {
     #[cfg(unix)]
     if source.ip().is_unspecified() && source.port() == 0 {
@@ -45,8 +37,7 @@ pub(crate) fn outgoing(source: SocketAddr) -> io::Result<UdpSocket> {
     bind(source)
 }
 
-/// Whether `socket` gave up the port the system picked for it, so that its next datagram leaves
-/// from another. What came to the old one stays queued.
+/// What came to the old port stays queued.
 pub(crate) fn leave_port(socket: &UdpSocket) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -59,7 +50,6 @@ pub(crate) fn leave_port(socket: &UdpSocket) -> bool {
     }
 }
 
-/// Hands `read` the next datagram, in a buffer the thread keeps.
 pub fn receive<T>(socket: &UdpSocket, read: impl FnOnce(&[u8], SocketAddr) -> T) -> io::Result<T> {
     thread_local! {
         static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_DNS_WIRE_LEN]);
@@ -70,13 +60,12 @@ pub fn receive<T>(socket: &UdpSocket, read: impl FnOnce(&[u8], SocketAddr) -> T)
     })
 }
 
-/// Whether a receive failed for a datagram longer than the buffer, which Windows drops whole with
-/// WSAEMSGSIZE where others cut it short. The socket goes on working.
+/// Windows fails with WSAEMSGSIZE where others cut the datagram short.
 pub fn dropped_whole(error: &io::Error) -> bool {
     cfg!(windows) && error.raw_os_error() == Some(10_040)
 }
 
-/// `dual_stack` is for the unspecified IPv6 address only; see `crate::listen`.
+/// `dual_stack` is for the unspecified IPv6 address only.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn open(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> {
     #[cfg(windows)]
@@ -99,10 +88,7 @@ pub(crate) fn open(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> 
     }
 }
 
-/// For sockets whose datagrams can exceed 1500 bytes, such as DNSCrypt's, which run up to 4096. On
-/// Linux, IPv4 then goes out without DF so routers can fragment it, and IPv6 is fragmented here at
-/// the 1280-byte minimum MTU, so a jumbo-frame interface does not lose them at the first 1500-byte
-/// hop. QUIC must keep DF and does not use this.
+/// Not for QUIC, which must keep DF.
 pub fn allow_fragmentation(socket: &UdpSocket) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Err(error) = linux::allow_fragmentation(socket) {
@@ -116,10 +102,7 @@ pub fn allow_fragmentation(socket: &UdpSocket) {
     let _ = socket;
 }
 
-/// The receive timeout for a socket several threads read. A Windows receive that ends on its
-/// timeout drops the datagram arriving at that moment, and with many threads timing out
-/// periodically, queries occasionally vanish. So on Windows those threads wait without a timeout and
-/// are woken with `wake_readers` when they must stop.
+/// A Windows receive that times out drops the datagram arriving then.
 pub fn shared_read_timeout(poll: Duration) -> Option<Duration> {
     if cfg!(windows) {
         None
@@ -128,10 +111,7 @@ pub fn shared_read_timeout(poll: Duration) -> Option<Duration> {
     }
 }
 
-/// Sends one-byte datagrams, which no listener answers, to the socket bound to `addr` until
-/// `running` reports no reader left. Each reader answers what it already received and checks its
-/// stop flag before the next receive; one busy with a slow request gets its wake-up after finishing
-/// it.
+/// One byte, which no listener answers.
 pub fn wake_readers(addr: SocketAddr, running: impl Fn() -> usize) -> io::Result<()> {
     let wake = Wake::new(addr)?;
     loop {
@@ -144,8 +124,6 @@ pub fn wake_readers(addr: SocketAddr, running: impl Fn() -> usize) -> io::Result
     }
 }
 
-/// Sends one such datagram for each of `readers` and returns, so the readers of many sockets are
-/// all woken before any is waited for.
 pub fn ring_readers(addr: SocketAddr, readers: usize) -> io::Result<()> {
     if readers > 0 {
         Wake::new(addr)?.send(readers);
@@ -199,17 +177,13 @@ mod windows {
     const SIO_UDP_NETRESET: u32 = 0x9800_000F;
     const WSAENOBUFS: i32 = 10_055;
 
-    /// The ports Windows picks from unless told otherwise.
     const DYNAMIC_PORTS: usize = 1 << 14;
-    /// Tries at a random port. Even if every other try gives the same port, that one is left as the
-    /// last no more often than any other of the dynamic ports.
+    /// Enough that the last try is left with no port more often than any other.
     const RANDOM_PORT_TRIES: u32 = DYNAMIC_PORTS.ilog2();
 
     /// For IPv4 and IPv6, whose taken ports differ.
     static PICKS: [Picks; 2] = [const { Picks::new() }; 2];
 
-    /// Binds through Winsock to set options that std's `UdpSocket::bind` gives no chance to set
-    /// before `bind`: dual-stack, and on port 0 a random port rather than the next one.
     pub(super) fn bind_raw(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> {
         if addr.port() != 0 {
             return bind_once(addr, dual_stack);
@@ -240,10 +214,7 @@ mod windows {
         Ok(socket)
     }
 
-    /// The random ports Windows picked lately. For a taken port it gives the next free one, so the
-    /// port above a run of taken ones, such as the blocks Hyper-V reserves, comes up for the whole
-    /// run, and whoever knows that port can forge answers to it. It gives itself away by coming up
-    /// again while the port below it does not.
+    /// Windows gives the next free port for a taken one, so one above a run is predictable.
     pub(super) struct Picks {
         count: AtomicUsize,
         /// A bit for each port, in this round of picks and in the one before.
@@ -251,7 +222,7 @@ mod windows {
     }
 
     impl Picks {
-        /// Picks in a round, enough that one in e^4 free ports at most goes unseen through it.
+        /// At most one in e^4 free ports goes unseen through it.
         const ROUND: usize = 4 * DYNAMIC_PORTS;
 
         pub(super) const fn new() -> Self {
@@ -261,7 +232,6 @@ mod windows {
             }
         }
 
-        /// Notes that Windows picked `port`, and tells whether it stands in for taken ones.
         pub(super) fn stands_in(&self, port: u16) -> bool {
             let pick = self.count.fetch_add(1, Relaxed);
             let round = &self.seen[pick / Self::ROUND % 2];
@@ -284,7 +254,7 @@ mod windows {
         }
     }
 
-    /// Stops ICMP port-unreachable and TTL-expired errors from failing the next receive.
+    /// Port-unreachable and TTL-expired.
     pub(super) fn ignore_icmp_errors(socket: &UdpSocket) -> io::Result<()> {
         for code in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
             winsock::ioctl(socket.as_raw_socket() as usize, code, 0)?;
@@ -301,7 +271,6 @@ mod unix {
 
     use crate::posix;
 
-    /// A socket of `family_of`'s family, bound by nothing yet.
     pub(super) fn unbound(family_of: SocketAddr) -> io::Result<UdpSocket> {
         let family = if family_of.is_ipv4() {
             libc::AF_INET
@@ -365,8 +334,7 @@ mod linux {
         Ok(())
     }
 
-    /// To disconnect a socket, connected or not, also takes its port. A sandbox that stands in for
-    /// Linux may report success and leave the port, so the first socket that has one shows which.
+    /// A sandbox may report success and keep the port, so the first socket shows which.
     pub(super) fn leave_port(socket: &UdpSocket) -> bool {
         static LEAVES: OnceLock<bool> = OnceLock::new();
         let has_port = || socket.local_addr().is_ok_and(|addr| addr.port() != 0);
@@ -392,8 +360,7 @@ mod linux {
         unsafe { libc::connect(socket.as_raw_fd(), &nowhere, len) == 0 }
     }
 
-    /// The IPv4 option also covers IPv4-mapped traffic on a dual-stack socket. OMIT, unlike DONT,
-    /// ignores path MTUs learned from ICMP, which anyone can forge; kernels before 3.15 lack it.
+    /// Unlike DONT, OMIT ignores path MTUs from ICMP, which anyone can forge.
     pub(super) fn allow_fragmentation(socket: &UdpSocket) -> io::Result<()> {
         let (level, name) = (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER);
         set(socket, level, name, libc::IP_PMTUDISC_OMIT)
@@ -405,8 +372,7 @@ mod linux {
     }
 }
 
-/// How many ports the system picks from for a socket that asked for none. UDP sockets cannot share
-/// one, so no more than that can wait for answers at once.
+/// UDP sockets cannot share a port, so no more can wait for answers at once.
 pub fn ephemeral_ports() -> usize {
     static PORTS: OnceLock<usize> = OnceLock::new();
     *PORTS.get_or_init(|| {
@@ -419,7 +385,7 @@ pub fn ephemeral_ports() -> usize {
     })
 }
 
-/// The process's soft limit on open descriptors; on Windows, the most handles a process can have.
+/// On Windows, the most handles a process can have.
 pub fn descriptor_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -442,8 +408,6 @@ pub fn descriptor_limit() -> usize {
     })
 }
 
-/// The receive buffer the kernel gives `sock`: how much it holds unread before it drops what
-/// arrives.
 pub fn receive_buffer(sock: &UdpSocket) -> io::Result<usize> {
     #[cfg(unix)]
     {

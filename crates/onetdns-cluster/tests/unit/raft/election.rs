@@ -21,8 +21,6 @@ fn elect(cluster: &mut Cluster) -> NodeId {
 }
 
 #[test]
-/// Without pre-votes the cut-off node raised its term every timeout and unseated the leader
-/// when it came back.
 fn an_isolated_node_rejoins_without_unseating_the_leader() {
     let mut cluster = Cluster::new(3);
     let leader = elect(&mut cluster);
@@ -61,7 +59,6 @@ fn an_isolated_node_rejoins_without_unseating_the_leader() {
 }
 
 #[test]
-/// Its heartbeats would keep the others from electing a leader that can commit.
 fn a_leader_that_no_majority_answers_steps_down() {
     let mut cluster = Cluster::new(3);
     let leader = elect(&mut cluster);
@@ -118,8 +115,6 @@ fn a_follower_that_hears_its_leader_refuses_pre_votes() {
 }
 
 #[test]
-/// The node with the longer log has the lower term. It learns the higher term from the
-/// refusal; otherwise each would refuse the other forever.
 fn a_refused_pre_vote_passes_on_the_higher_term() {
     let mut cluster = Cluster::new(3);
     let entries = |count: u64| {
@@ -149,7 +144,6 @@ fn a_refused_pre_vote_passes_on_the_higher_term() {
 }
 
 #[test]
-/// A grant that arrives after the leader is heard from would start an election against it.
 fn hearing_the_leader_drops_the_pre_vote_under_way() {
     let mut cluster = Cluster::new(3);
     let leader = elect(&mut cluster);
@@ -194,7 +188,6 @@ fn hearing_the_leader_drops_the_pre_vote_under_way() {
 }
 
 #[test]
-/// Otherwise the inherited entry would never commit.
 fn new_leader_noop_commits_inherited_entry_without_client_proposal() {
     let mut candidate = RaftNode::new(1, vec![1, 2, 3], Config::default());
     candidate.current_term = 1;
@@ -244,8 +237,6 @@ fn new_leader_noop_commits_inherited_entry_without_client_proposal() {
 }
 
 #[test]
-/// Otherwise a node that missed committed entries could win the compacted node's vote and lead
-/// without them, while the compacted node, though more up to date, could not win.
 fn compacted_nodes_compare_logs_by_snapshot_term() {
     let mut cluster = Cluster::new(3);
     let mut dropped = HashSet::new();

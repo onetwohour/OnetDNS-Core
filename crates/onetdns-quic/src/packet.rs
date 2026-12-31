@@ -1,9 +1,3 @@
-//! QUIC packet header encoding and parsing. Long headers are used during the handshake, short
-//! headers after it.
-//!
-//! The parser reads unauthenticated bytes: every length and connection ID size is checked, and no
-//! input may panic.
-
 use std::ops::Range;
 
 use onetdns_tls::aead::TAG_LEN;
@@ -22,7 +16,6 @@ pub mod ptype {
     pub const RETRY: u8 = 0x03;
 }
 
-/// A packet opened in the datagram that carried it; the payload is the plaintext there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LongPacket<'a> {
     pub scid: &'a [u8],
@@ -31,11 +24,9 @@ pub struct LongPacket<'a> {
     pub payload: &'a [u8],
     pub reserved_bits: u8,
 
-    /// Bytes this packet took from the datagram; coalesced packets may follow.
     pub consumed: usize,
 }
 
-/// A packet opened in the datagram that carried it; the payload is the plaintext there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortPacket<'a> {
     pub pn: u64,
@@ -43,23 +34,18 @@ pub struct ShortPacket<'a> {
     pub reserved_bits: u8,
 }
 
-/// Why a packet did not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenError {
-    /// Too short or malformed for a key to be tried.
     Malformed,
-    /// The key did not authenticate it. RFC 9001 caps how many of these a connection takes.
     Unauthenticated,
 }
 
-/// The bits of the first byte RFC 9000 reserves under header protection. A sender clears them, and a
-/// packet that sets one is a connection error once it is authenticated.
+/// RFC 9000: a connection error once the packet is authenticated.
 fn reserved_bits(first: u8) -> u8 {
     first & if first & 0x80 != 0 { 0x0c } else { 0x18 }
 }
 
-/// Read before decryption to find the connection. Short headers carry no length, so `short_cid_len`
-/// is the length this side issues.
+/// A short header carries no length for its ID.
 pub fn destination_connection_id(pkt: &[u8], short_cid_len: usize) -> Option<&[u8]> {
     let first = *pkt.first()?;
     if first & 0x40 == 0 {
@@ -88,7 +74,7 @@ pub fn is_initial_packet(pkt: &[u8]) -> bool {
         && pkt.get(1..5).is_some_and(|v| v == VERSION_1.to_be_bytes())
 }
 
-/// Packet numbers arrive truncated; picks the candidate closest to the largest number seen.
+/// RFC 9000: the candidate closest to the largest number seen.
 pub fn decode_pn(largest_pn: u64, truncated: u64, pn_nbits: u32) -> u64 {
     let pn_win = 1u64 << pn_nbits;
     let pn_hwin = pn_win / 2;
@@ -104,18 +90,14 @@ pub fn decode_pn(largest_pn: u64, truncated: u64, pn_nbits: u32) -> u64 {
     }
 }
 
-/// Bytes a long header gives its length field. The payload is written after the header, so the
-/// field is filled in when the packet is sealed; RFC 9000 lets a variable-length integer take more
-/// bytes than its value needs, and two hold lengths up to 16383, past any datagram this side sends.
+/// RFC 9000 allows more bytes than needed; two hold any datagram this side sends.
 const LENGTH_FIELD: usize = 2;
 
-/// The fields of a packet header to write.
 pub(crate) enum Header<'a> {
     Long {
         ptype: u8,
         dcid: &'a [u8],
         scid: &'a [u8],
-        /// Written only in an Initial.
         token: &'a [u8],
     },
     Short {
@@ -125,7 +107,6 @@ pub(crate) enum Header<'a> {
 }
 
 impl Header<'_> {
-    /// The bytes [`begin`] writes for it with a packet number of `pn_len` bytes.
     pub(crate) fn len(&self, pn_len: usize) -> usize {
         match *self {
             Header::Long {
@@ -146,19 +127,15 @@ impl Header<'_> {
     }
 }
 
-/// A packet whose header is written into a buffer and whose payload runs from the header to the
-/// end of the buffer, until [`seal`] protects it.
 pub(crate) struct Unsealed {
     start: usize,
     pn_offset: usize,
     pn_len: usize,
     pn: u64,
-    /// Where a long header's length field is.
     length_at: Option<usize>,
 }
 
 impl Unsealed {
-    /// Where the payload starts in the buffer.
     pub(crate) fn payload_start(&self) -> usize {
         self.pn_offset + self.pn_len
     }
@@ -168,8 +145,6 @@ impl Unsealed {
     }
 }
 
-/// Appends `header` for packet `pn` to `buf`. None, with nothing written, when a field does not fit
-/// its encoding.
 pub(crate) fn begin(
     buf: &mut Vec<u8>,
     header: &Header<'_>,
@@ -225,12 +200,8 @@ pub(crate) fn begin(
     })
 }
 
-/// Protects `packet` in place: pads the payload so header protection has its sample, fills in a
-/// long header's length, encrypts the payload under the header, appends the tag, and masks the
-/// header.
 pub(crate) fn seal(keys: &PacketKeys, buf: &mut Vec<u8>, packet: &Unsealed) {
-    // RFC 9001 samples 16 bytes from 4 past the start of the packet number, so PADDING frames make
-    // the packet number and payload together at least 4 bytes long.
+    // RFC 9001 samples 16 bytes from 4 past the start of the packet number.
     let least = packet.pn_offset + 4;
     if buf.len() < least {
         buf.resize(least, 0);
@@ -252,8 +223,6 @@ pub(crate) fn seal(keys: &PacketKeys, buf: &mut Vec<u8>, packet: &Unsealed) {
         .apply(sealed, pn_offset, packet.pn_len);
 }
 
-/// Opens the packet at the start of `pkt` where it lies, so a packet that does not open is left
-/// changed and good only for dropping.
 pub fn unprotect_long<'a>(
     keys: &PacketKeys,
     pkt: &'a mut [u8],
@@ -278,18 +247,13 @@ pub fn unprotect_long<'a>(
     })
 }
 
-/// Where the parts of a long header packet lie.
 struct LongHeader {
     scid: Range<usize>,
-    /// Empty unless Initial.
     token: Range<usize>,
     pn_offset: usize,
-    /// Coalesced packets may follow.
     end: usize,
 }
 
-/// Reads up to the length field. Refuses Retry, which has no length field, and versions other than
-/// 1, the only one spoken.
 fn parse_long_header(pkt: &[u8]) -> Option<LongHeader> {
     let first = *pkt.first()?;
     let ptype_val = (first & 0x30) >> 4;
@@ -324,7 +288,6 @@ fn parse_long_header(pkt: &[u8]) -> Option<LongHeader> {
     })
 }
 
-/// The connection ID whose length byte is at `pos`, which moves past it.
 fn cid_at(pkt: &[u8], pos: &mut usize) -> Option<Range<usize>> {
     let len = usize::from(*pkt.get(*pos)?);
     let start = *pos + 1;
@@ -335,14 +298,11 @@ fn cid_at(pkt: &[u8], pos: &mut usize) -> Option<Range<usize>> {
     Some(start..*pos)
 }
 
-/// Lets the caller skip a packet it cannot decrypt and go on with the packets coalesced after it,
-/// as RFC 9000 requires; dropping those stalls the handshake. None for a broken header or a Retry.
+/// RFC 9000: the packets after one that does not decrypt are still processed.
 pub fn long_packet_len(pkt: &[u8]) -> Option<usize> {
     parse_long_header(pkt).map(|header| header.end)
 }
 
-/// Opens `pkt` where it lies, as [`unprotect_long`] does. `next` opens a packet whose Key Phase bit
-/// differs from `key_phase`, and the bool returned says it did.
 pub fn unprotect_short<'a>(
     keys: &PacketKeys,
     next: &PacketKey,
@@ -371,8 +331,6 @@ pub fn unprotect_short<'a>(
     Ok((packet, next_phase(first)))
 }
 
-/// Removes header protection from `pkt` and opens it in place with the key `key` picks by the
-/// unmasked first byte. Returns that byte, the packet number, and where the plaintext lies.
 fn open<'k>(
     keys: &PacketKeys,
     pkt: &mut [u8],

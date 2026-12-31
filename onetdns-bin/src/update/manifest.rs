@@ -1,8 +1,4 @@
-//! Signed release manifest. Only the manifest decides a release's version and each target's
-//! executable hash; GitHub API responses and download URLs are not trusted.
-//!
-//! Nothing is parsed before the signatures check out, so the parser only ever sees bytes signed by
-//! trusted keys.
+//! Nothing is parsed before the signatures check out.
 
 use onetdns_core::ml_dsa::{self, MlDsa87};
 
@@ -14,8 +10,7 @@ pub(crate) const MANIFEST_FILE: &str = "OnetDNS-release.toml";
 /// The release workflow verifies signatures with this file too.
 const TRUSTED_KEYS: &str = include_str!("../../release-keys.txt");
 
-/// How a release signs the raw manifest bytes. Each scheme's signature is a release asset of its
-/// own, so a version that does not know a scheme never fetches its signature.
+/// Each signature is an asset of its own, so versions that do not know it never fetch it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scheme {
     /// The only signature older versions read.
@@ -27,7 +22,6 @@ pub(crate) enum Scheme {
 impl Scheme {
     pub(crate) const ALL: [Scheme; 2] = [Scheme::Ed25519, Scheme::MlDsa87];
 
-    /// As the key list and messages write it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Scheme::Ed25519 => "Ed25519",
@@ -35,7 +29,6 @@ impl Scheme {
         }
     }
 
-    /// The release asset holding the signature.
     pub(crate) fn file(self) -> &'static str {
         match self {
             Scheme::Ed25519 => "OnetDNS-release.toml.sig",
@@ -50,7 +43,6 @@ impl Scheme {
         }
     }
 
-    /// The raw public key `hex` spells, if it is one of this scheme.
     fn key(self, hex: &str) -> Option<Box<[u8]>> {
         match self {
             Scheme::Ed25519 => {
@@ -84,19 +76,17 @@ impl Scheme {
     }
 }
 
-/// A key in release-keys.txt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrustedKey {
     scheme: Scheme,
     key: Box<[u8]>,
 }
 
-/// The keys in release-keys.txt. Never empty, so a release always needs some signature.
+/// Never empty, so a release always needs some signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrustedKeys(Vec<TrustedKey>);
 
 impl TrustedKeys {
-    /// What a release must be signed with: every scheme among these keys.
     pub(crate) fn schemes(&self) -> impl Iterator<Item = Scheme> + '_ {
         Scheme::ALL
             .into_iter()
@@ -115,9 +105,7 @@ pub(crate) struct Manifest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Asset {
-    /// The target triple set at build time.
     pub(crate) target: String,
-    /// Follows asset_file_name.
     pub(crate) file: String,
     /// Also the download limit.
     pub(crate) size: u64,
@@ -126,13 +114,10 @@ pub(crate) struct Asset {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ManifestError {
-    /// The release has no signature of a scheme the trusted keys use.
     Unsigned(Scheme),
-    /// No trusted key of the scheme verifies its signature; the contents were not read.
     Signature(Scheme),
-    /// The contract number differs from this binary's; this release needs a manual install.
+    /// The contract number differs, so this release needs a manual install.
     Contract(i64),
-    /// The signatures are good, but the contents break the contract.
     Invalid(String),
 }
 
@@ -159,13 +144,12 @@ impl std::fmt::Display for ManifestError {
 }
 
 impl Manifest {
-    /// None when the release has no executable for this platform.
     pub(crate) fn asset_for(&self, target: &str) -> Option<&Asset> {
         self.assets.iter().find(|asset| asset.target == target)
     }
 }
 
-/// Windows needs .exe to run it. This naming is part of the update contract.
+/// This naming is part of the update contract.
 pub(crate) fn asset_file_name(version: &str, target: &str) -> String {
     let extension = if target.contains("-windows-") {
         ".exe"
@@ -175,12 +159,12 @@ pub(crate) fn asset_file_name(version: &str, target: &str) -> String {
     format!("{PRODUCT_NAME}-{version}-{target}{extension}")
 }
 
-/// Any bad line is an error; skipping it would silently drop a key the owner added.
+/// Skipping a bad line would silently drop a key the owner added.
 pub(crate) fn trusted_keys() -> Result<TrustedKeys, String> {
     parse_keys(TRUSTED_KEYS)
 }
 
-/// One key per line: the scheme name, a space, and the raw public key in lowercase hex.
+/// The scheme name, a space, and the raw public key in lowercase hex.
 pub(super) fn parse_keys(text: &str) -> Result<TrustedKeys, String> {
     let mut keys = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -211,8 +195,6 @@ pub(super) fn parse_keys(text: &str) -> Result<TrustedKeys, String> {
     Ok(TrustedKeys(keys))
 }
 
-/// `signatures` holds the signature assets the release has. The manifest version must equal
-/// `tag_version`, the chosen release tag's.
 pub(crate) fn open(
     bytes: &[u8],
     signatures: &[(Scheme, Vec<u8>)],
@@ -230,7 +212,7 @@ pub(crate) fn open(
     Ok(manifest)
 }
 
-/// Every scheme among the keys must verify, so forging a release takes breaking all of them.
+/// Every scheme must verify, so forging a release takes breaking all of them.
 fn verify(
     bytes: &[u8],
     signatures: &[(Scheme, Vec<u8>)],
@@ -252,8 +234,7 @@ fn verify(
     Ok(())
 }
 
-/// Keys this version does not know are skipped, so a release adds keys older versions may ignore
-/// without a new contract number.
+/// Skips keys it does not know, so a release can add some under the same contract.
 fn parse(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     use onetdns_config::toml::Value;
 

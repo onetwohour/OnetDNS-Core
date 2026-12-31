@@ -1,5 +1,3 @@
-//! How a zone stores its records and names.
-
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -10,8 +8,7 @@ use onetdns_proto::{Name, RData, Record, RecordType};
 
 use super::Zone;
 
-/// An ANY answer is built from every record of its owner, and no answer needs more records than a
-/// response can carry.
+/// An ANY answer holds every record of its owner.
 pub(super) const MAX_OWNER_RECORDS: usize = onetdns_proto::message::MAX_RESPONSE_RECORDS;
 
 pub(super) const WILDCARD_LABEL: [u8; 2] = [1, b'*'];
@@ -33,8 +30,7 @@ pub(super) fn same_owner(left: &Record, right: &Record) -> bool {
     left.name.eq_ignore_case(&right.name)
 }
 
-/// 12 bytes, so several fit in a cache line. The key is not stored here: the tag filters most
-/// mismatches, and only survivors fetch the key from metadata for comparison.
+/// 12 bytes, so several fit in a cache line.
 #[derive(Clone, Copy)]
 struct NameSlot {
     /// Upper hash bits with the low bit set, since 0 marks an empty slot.
@@ -62,7 +58,6 @@ impl NameEntry {
 
 #[derive(Clone)]
 pub(super) struct NameIndex {
-    /// Length is always a power of two, so the modulo is a mask.
     slots: Arc<[NameSlot]>,
     metadata: Arc<[u8]>,
     hash_builder: RandomState,
@@ -157,7 +152,6 @@ fn metadata_at(metadata: &[u8], at: usize) -> Option<(&[u8], u16)> {
     Some((key, u16::from_le_bytes([low, high])))
 }
 
-/// Never returns 0.
 pub(super) fn owner_hash(hash_builder: &RandomState, key: &[u8]) -> u64 {
     let mut hasher = hash_builder.build_hasher();
     hasher.write(key);
@@ -270,17 +264,11 @@ fn find<'a>(
     }
 }
 
-/// Arena form of a record. A and AAAA dominate most zones, so they hold only their value, and other
-/// types point into an arena. The variant stays a few words instead of the largest RData, so the
-/// arena fits in cache far better.
-///
-/// The owner name lives in the index and is attached again when building a response.
+/// A few words instead of the largest RData, so more of a zone fits in cache.
 #[derive(Clone)]
 pub(super) struct StoredRecord {
-    /// Top 2 bits are the kind, the rest the TTL. For Other, the TTL field holds the record type
-    /// instead, and the TTL lives in the full record in the arena.
+    /// Top 2 bits are the kind, the rest the TTL, or the record type for Other.
     tagged: u32,
-    /// The address for A, an AAAA arena index for AAAA, a record arena index otherwise.
     pub(super) payload: u32,
 }
 
@@ -290,8 +278,7 @@ pub(super) const STORED_TAG_AAAA: u32 = 1;
 const STORED_TAG_OTHER: u32 = 2;
 const STORED_VALUE_MASK: u32 = (1 << STORED_TAG_SHIFT) - 1;
 
-/// About 34 years. RFC 2181 treats TTLs with the top bit set as 0, leaving 31 usable bits, and the
-/// kind takes one more. Longer TTLs are clamped at load.
+/// RFC 2181 leaves TTLs 31 bits, and the kind takes one of them.
 const STORED_TTL_MAX: u32 = STORED_VALUE_MASK;
 
 pub(super) fn stored(records: &[Record]) -> Arc<[StoredRecord]> {
@@ -326,12 +313,10 @@ impl StoredRecord {
         self.tagged >> STORED_TAG_SHIFT
     }
 
-    /// Meaningful only for A and AAAA.
     pub(super) fn ttl(&self) -> u32 {
         self.tagged & STORED_VALUE_MASK
     }
 
-    /// Other keeps its type in the TTL field, so this never reads the arena.
     pub(super) fn rtype(&self) -> RecordType {
         match self.tag() {
             STORED_TAG_A => RecordType::A,
@@ -340,7 +325,6 @@ impl StoredRecord {
         }
     }
 
-    /// None for compact variants.
     pub(super) fn full<'a>(&self, others: &'a [Record]) -> Option<&'a Record> {
         (self.tag() == STORED_TAG_OTHER).then(|| others.get(self.payload as usize))?
     }
@@ -366,9 +350,6 @@ impl StoredRecord {
     }
 }
 
-/// Borrows one RRset from an owner's records, which are sorted by type. A single-type owner, the
-/// common case, is returned whole after checking the first and last; only mixed owners binary
-/// search, so large A/AAAA RRsets are not walked twice.
 pub(super) fn stored_rrset(records: &[StoredRecord], rtype: RecordType) -> &[StoredRecord] {
     rrset_by(records, rtype, StoredRecord::rtype)
 }

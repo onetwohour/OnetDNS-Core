@@ -1,6 +1,3 @@
-//! The datagrams a loop takes from a UDP socket at once, and those it sends at the end of a round.
-//! On Linux each batch takes one system call.
-
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::ops::Range;
@@ -12,15 +9,13 @@ use crate::sys::recv_from_now;
 
 #[derive(Default)]
 pub(super) struct Incoming {
-    /// Where in the buffer each datagram is, and who sent it.
     pub taken: Vec<(Range<usize>, SocketAddr)>,
     #[cfg(target_os = "linux")]
     headers: Headers,
 }
 
 impl Incoming {
-    /// Takes what has come without waiting, `longest` bytes of `buffer` for each datagram. An error
-    /// is one that would come again.
+    /// An error is one that would come again.
     #[cfg(target_os = "linux")]
     pub(super) fn receive(
         &mut self,
@@ -54,8 +49,7 @@ impl Incoming {
         Ok(())
     }
 
-    /// Takes what has come without waiting, `longest` bytes of `buffer` for each datagram. An error
-    /// is one that would come again.
+    /// An error is one that would come again.
     #[cfg(not(target_os = "linux"))]
     pub(super) fn receive(
         &mut self,
@@ -81,12 +75,10 @@ impl Incoming {
     }
 }
 
-/// Datagrams of one endpoint, sent when another has some, when they fill a batch, and at the end of
-/// the round.
 #[derive(Default)]
 pub(super) struct Outgoing {
     endpoint: Option<Rc<Endpoint>>,
-    /// The first `count` are yet to be sent. The others lend their buffers.
+    /// The first `count` are yet to be sent; the others lend their buffers.
     datagrams: Vec<(Vec<u8>, SocketAddr)>,
     count: usize,
     #[cfg(target_os = "linux")]
@@ -94,7 +86,6 @@ pub(super) struct Outgoing {
 }
 
 impl Outgoing {
-    /// An empty buffer for a datagram from `endpoint`, which `push` then sends.
     pub(super) fn next(&mut self, endpoint: &Rc<Endpoint>) -> &mut Vec<u8> {
         let same = |of: &Rc<Endpoint>| Rc::ptr_eq(of, endpoint);
         if self.count == endpoint.batch() || !self.endpoint.as_ref().is_some_and(same) {
@@ -115,7 +106,6 @@ impl Outgoing {
         self.count += 1;
     }
 
-    /// Lets go of the endpoint, too.
     pub(super) fn flush(&mut self) {
         let Some(endpoint) = self.endpoint.take() else {
             return;
@@ -145,7 +135,6 @@ impl Outgoing {
     }
 }
 
-/// What the system calls for many datagrams take, kept for the next.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Headers {
@@ -159,7 +148,6 @@ type Described = (*mut u8, usize, (libc::sockaddr_storage, libc::socklen_t));
 
 #[cfg(target_os = "linux")]
 impl Headers {
-    /// A header for each datagram, given its bytes, how many they are and its name.
     fn describe(&mut self, datagrams: impl Iterator<Item = Described>) -> &mut [libc::mmsghdr] {
         self.names.clear();
         self.parts.clear();

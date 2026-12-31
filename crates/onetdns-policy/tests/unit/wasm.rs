@@ -127,7 +127,6 @@ fn representative_policy_fuel_usage_is_bounded() {
 
 #[test]
 #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
-/// End-to-end cost of the representative policy: instance pool, context copy, and interpreter.
 fn bench_representative_policy_evaluation() {
     let wasm = wat::parse_str(POLICY_WAT).unwrap();
     let policy = WasmPolicy::from_wasm(&wasm).unwrap();
@@ -179,7 +178,6 @@ fn wasm_ipv6_client_passed_without_panic() {
 }
 
 #[test]
-/// Without the cap, one query never finishes.
 fn infinite_loop_plugin_is_bounded_by_fuel_and_refused_by_default() {
     const LOOP_WAT: &str = r#"
             (module
@@ -261,7 +259,6 @@ fn wasm_eval_reuses_module_without_state_leak() {
 }
 
 #[test]
-/// Leftover memory would expose another query's data.
 fn pooled_instance_reuse_resets_memory_and_data_segments() {
     const STATEFUL_WAT: &str = r#"
             (module
@@ -348,7 +345,6 @@ fn evaluate_receives_transport_auth_and_client_id() {
 }
 
 #[test]
-/// Finding out at call time is too late.
 fn evaluate_bad_signature_is_rejected_on_load() {
     const BAD_SIGNATURE: &str = r#"
             (module
@@ -439,7 +435,6 @@ fn incomplete_module_is_rejected_on_load() {
 }
 
 #[test]
-/// Initial memory and data ranges that would fail only on the first query are refused at load.
 fn impossible_initial_instance_is_rejected_on_load() {
     const TOO_LARGE: &str = r#"
             (module

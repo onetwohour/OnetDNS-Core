@@ -74,8 +74,6 @@ fn key_schedule_progression_deterministic() {
 }
 
 #[test]
-/// After a HelloRetryRequest RFC 8446 puts the hash of the first hello, as a message_hash message,
-/// where the hello was.
 fn a_retry_replaces_the_first_hello_with_its_hash() {
     let message = |kind, body: &[u8]| HandshakeMsg::new(kind, body.to_vec());
     let first = message(HandshakeType::ClientHello, b"first hello");

@@ -1,7 +1,3 @@
-//! Keeps external crates to the allowlist: the networking and protocol stack uses none besides the
-//! allowed crypto crates and Unix bindings. Checked both ways: an unlisted crate fails, and so does
-//! a listed crate nobody declares.
-
 mod common;
 
 use common::{read, rel, root};
@@ -23,8 +19,7 @@ const RUNTIME_ALLOWED: &[&str] = &[
     "ml-kem",
     "ml-dsa",
     "zeroize",
-    // Raw block ciphers for QUIC header protection and DNSCrypt's crypto_secretbox, which the AEAD
-    // crates do not expose. All three already come in through those crates.
+    // Block ciphers the AEAD crates do not expose but already bring in.
     "aes",
     "chacha20",
     "poly1305",
@@ -32,17 +27,8 @@ const RUNTIME_ALLOWED: &[&str] = &[
     "libc",
 ];
 
-/// Tests and benches only; never in the shipped binary.
-const DEV_ALLOWED: &[&str] = &[
-    // Cross-checks this server's codec output.
-    "hickory-proto",
-    // Generates test certificates.
-    "rcgen",
-    // Turns WASM text into binary.
-    "wat",
-    // Reads the official WebAssembly spec test scripts.
-    "wast",
-];
+/// Never in the shipped binary.
+const DEV_ALLOWED: &[&str] = &["hickory-proto", "rcgen", "wat", "wast"];
 
 fn manifests() -> Vec<PathBuf> {
     let repo = root();
@@ -62,8 +48,7 @@ fn manifests() -> Vec<PathBuf> {
     found
 }
 
-/// (dependency section, dev-only). Array tables like [[bench]] must be recognized too, or their
-/// `name` entries would count as dependencies of the section before.
+/// Array tables like [[bench]] count too, or their `name` would read as a dependency.
 fn dependency_section(name: &str) -> (bool, bool) {
     let tail = name.rsplit('.').next().unwrap_or(name);
     let is_deps = matches!(
@@ -92,7 +77,6 @@ fn entry_name(line: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// Declared external crates, as (runtime, dev).
 fn declared() -> (
     BTreeMap<String, BTreeSet<String>>,
     BTreeMap<String, BTreeSet<String>>,
@@ -123,7 +107,6 @@ fn declared() -> (
                 .insert(where_.clone());
         }
     }
-    // A crate also used at runtime is not dev-only.
     for crate_name in runtime.keys() {
         dev.remove(crate_name);
     }

@@ -1,10 +1,6 @@
-//! Wire answers against the writer's limit, which DNSCrypt sets from its query packet. One that
-//! does not fit goes the structured way, which truncates it and charges the rate limiters there.
-
 use super::*;
 use onetdns_runtime::{Now, WireDisposition};
 
-/// A server answering every name with one A record, with the wire path on and `limiter` counting.
 fn counted_server(block_list: &str, limiter: &Arc<CountingLimiter>) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);
     let (backend, cache) = fixed_answer_cache();
@@ -21,7 +17,6 @@ fn counted_server(block_list: &str, limiter: &Arc<CountingLimiter>) -> NativeSer
     )))
 }
 
-/// What the local wire path makes of `query` within `limit` bytes, and the limiter charge it took.
 fn local_within(
     server: &NativeServer,
     limiter: &CountingLimiter,

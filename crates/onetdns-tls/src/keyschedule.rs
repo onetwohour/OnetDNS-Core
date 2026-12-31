@@ -1,9 +1,3 @@
-//! TLS 1.3 key schedule. One secret advances through the early, handshake, and application stages,
-//! and each stage splits off keys per direction.
-//!
-//! Every derivation mixes in a label and the transcript hash, so the same key exchange gives
-//! different keys when the handshake content differs.
-
 use hmac::Mac;
 use zeroize::Zeroizing;
 
@@ -59,7 +53,6 @@ pub fn hkdf_expand(hash: Hash, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     okm
 }
 
-/// HKDF-Expand with the parts of `info` as one, filling `out`.
 fn expand_into(hash: Hash, prk: &[u8], info: &[&[u8]], out: &mut [u8]) {
     match hash {
         Hash::Sha256 => hkdf::Hkdf::<sha2::Sha256>::from_prk(prk)
@@ -73,8 +66,6 @@ fn expand_into(hash: Hash, prk: &[u8], info: &[&[u8]], out: &mut [u8]) {
     }
 }
 
-/// A fixed prefix on the label makes keys for different uses come out of the same secret
-/// differently.
 pub fn hkdf_expand_label(
     hash: Hash,
     secret: &[u8],
@@ -87,7 +78,6 @@ pub fn hkdf_expand_label(
     okm
 }
 
-/// [`hkdf_expand_label`] filling `out`.
 pub fn hkdf_expand_label_into(
     hash: Hash,
     secret: &[u8],
@@ -133,7 +123,7 @@ pub fn resumption_psk(hash: Hash, res_master: &[u8], nonce: &[u8]) -> Vec<u8> {
     hkdf_expand_label(hash, res_master, "resumption", nonce, hash.len())
 }
 
-/// Used for Finished comparisons; leaking timing would let the right value be guessed byte by byte.
+/// Constant time: a leak would let the value be guessed byte by byte.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -145,8 +135,6 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     d == 0
 }
 
-/// The last check against a forged handshake: if a man in the middle changed any message, this does
-/// not match.
 pub fn finished_verify_data(hash: Hash, finished_key: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
     match hash {
         Hash::Sha256 => {
@@ -162,7 +150,6 @@ pub fn finished_verify_data(hash: Hash, finished_key: &[u8], transcript_hash: &[
     }
 }
 
-/// The running hash of the handshake messages, so none of them is kept.
 #[derive(Clone)]
 pub struct Transcript(Running);
 
@@ -188,7 +175,6 @@ impl Transcript {
         }
     }
 
-    /// Wire bytes as is.
     pub fn update(&mut self, msg_wire: &[u8]) {
         use sha2::Digest as _;
         match &mut self.0 {
@@ -210,8 +196,7 @@ impl Transcript {
         }
     }
 
-    /// Required when the server sends HelloRetryRequest; keeping the original would split the two
-    /// sides' transcripts.
+    /// RFC 8446 requires it after a HelloRetryRequest.
     pub fn replace_with_message_hash(&mut self) {
         let first_hello = self.hash();
         *self = Self::new(self.algorithm());
@@ -233,7 +218,6 @@ impl Drop for KeySchedule {
 }
 
 impl KeySchedule {
-    /// Without a PSK.
     pub fn new(hash: Hash) -> Self {
         let zeros = vec![0u8; hash.len()];
         let early = hkdf_extract(hash, &zeros, &zeros);
@@ -247,7 +231,6 @@ impl KeySchedule {
         self.secret.capacity()
     }
 
-    /// With a PSK, for resumption.
     pub fn new_with_psk(hash: Hash, psk: &[u8]) -> Self {
         let zeros = vec![0u8; hash.len()];
         let early = hkdf_extract(hash, &zeros, psk);
@@ -257,8 +240,6 @@ impl KeySchedule {
         }
     }
 
-    /// Binds the resumption offer to the transcript; the intermediate secret is zeroed before
-    /// returning.
     pub fn psk_binder(&self, truncated_ch_hash: &[u8]) -> Vec<u8> {
         let binder_key = Zeroizing::new(derive_secret(
             self.hash,
@@ -318,7 +299,6 @@ impl KeySchedule {
         derive_secret(self.hash, &self.secret, "s ap traffic", transcript_hash)
     }
 
-    /// Used in derivations between stages.
     fn empty_hash(&self) -> Vec<u8> {
         self.hash.digest(&[])
     }

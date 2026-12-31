@@ -1,5 +1,3 @@
-//! RFC 8020: answers names below an NXDOMAIN name with a synthesized NXDOMAIN.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,23 +14,19 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 #[derive(Clone)]
 struct BelowNxEntry {
     expiry: Uptime,
-    /// Copied as is into synthesized answers.
     proof: Arc<[Record]>,
 }
 
 impl BelowNxEntry {
-    /// Bytes the entry holds in memory, itself and the proof.
     fn footprint(&self) -> usize {
         std::mem::size_of::<Self>() + self.proof.iter().map(Record::footprint).sum::<usize>()
     }
 }
 
-/// When a name does not exist, no name below it can, so one confirmed NXDOMAIN answers every query
-/// below it without asking upstream.
+/// RFC 8020.
 pub struct BelowNxdomainLayer {
     inner: Arc<dyn Resolver>,
-    /// Keyed by `name_class_key`. Read for every ancestor of every query, so reads take no lock;
-    /// an expired entry is skipped there and replaced or evicted by a later write.
+    /// Read for every ancestor of every query, so reads take no lock.
     nx: BoundedReadMostly<BelowNxEntry>,
     neg_min_ttl: u32,
     neg_max_ttl: u32,
@@ -48,7 +42,6 @@ impl BelowNxdomainLayer {
         }
     }
 
-    /// The nearest ancestor below the root with an NXDOMAIN on record.
     fn ancestor_nx(&self, qname: &Name, qclass: DnsClass) -> Option<BelowNxEntry> {
         let mut key = [0u8; 257];
         let key = name_class_key(qname, qclass, &mut key)?;
@@ -68,9 +61,7 @@ impl BelowNxdomainLayer {
         None
     }
 
-    /// A validating client accepts the synthesized answer only when the proof also covers the
-    /// queried name; any other proof makes it reject the answer. The proof keeps the SOA and the
-    /// records that deny the name, each with the signatures over it.
+    /// A validating client rejects a proof that does not cover the queried name.
     fn authenticated_proof(
         response: &Message,
         denied_name: &Name,
@@ -180,8 +171,7 @@ impl Resolver for BelowNxdomainLayer {
             return ResolveOutcome::Response(retarget_message(m, req));
         }
         let outcome = self.inner.resolve_outcome(&with_dnssec_records(req));
-        // An NXDOMAIN that came with a name server rule would answer the names below it without
-        // the rule.
+        // It would answer the names below without the rule.
         if let ResolveOutcome::Response(resp) = &outcome {
             self.remember(req, q.qclass, resp);
         }
@@ -190,7 +180,6 @@ impl Resolver for BelowNxdomainLayer {
 }
 
 impl BelowNxdomainLayer {
-    /// Only AD-validated NXDOMAIN answers are remembered.
     fn remember(&self, req: &Message, qclass: DnsClass, resp: &Message) {
         if resp.header.rcode == ResponseCode::NXDomain.0 && resp.header.authentic_data {
             let signature_ttl =

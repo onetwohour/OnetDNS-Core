@@ -1,5 +1,3 @@
-//! The config's TSIG keys, and finding one by name.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -7,20 +5,17 @@ use onetdns_config::Config;
 use onetdns_dnssec::tsig::TsigKey;
 use onetdns_proto::Name;
 
-/// Keys by canonical name. A request names its key before the signature is checked, so finding it
-/// must not cost a pass over every key.
+/// A map, as a request names its key before its signature is checked.
 #[derive(Clone, Default)]
 pub(crate) struct TsigKeys(HashMap<Vec<u8>, Arc<TsigKey>>);
 
 impl TsigKeys {
-    /// The key called `name`; names compare without case. Shared, so a request or a query in flight
-    /// holds it without copying the secret.
+    /// Shared, so holding it does not copy the secret.
     pub(crate) fn get(&self, name: &Name) -> Option<&Arc<TsigKey>> {
         let mut key = [0u8; 255];
         self.0.get(name.canonical_key_into(&mut key)?)
     }
 
-    /// [`Self::get`] for a name a secondary zone, catalog or NOTIFY target writes in the config.
     pub(crate) fn find(&self, name: Option<&str>) -> Option<&Arc<TsigKey>> {
         self.get(&Name::from_str(name?.trim()).ok()?)
     }

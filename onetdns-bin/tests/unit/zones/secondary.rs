@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// Otherwise NOTIFY would not find the zone.
 fn secondary_scheduler_key_matches_notify_name_canonical_form() {
     let config = onetdns_config::SecondaryZone {
         origin: "MiXeD.Secondary.Test.".to_string(),

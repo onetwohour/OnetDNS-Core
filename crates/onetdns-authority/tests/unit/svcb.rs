@@ -17,7 +17,6 @@ fn record(priority: u16, params: &[(u16, &[u8])]) -> Record {
     )
 }
 
-/// The parameter text of the line `record` is written as, after checking that it reads back.
 fn round_trip(record: &Record) -> String {
     let line = record_to_master_line(record);
     let read = parse_records(&line, "rt.test").unwrap_or_else(|error| panic!("{line}: {error}"));
@@ -27,7 +26,6 @@ fn round_trip(record: &Record) -> String {
 }
 
 #[test]
-/// The list and the character string around it each have their own escape.
 fn an_alpn_identifier_keeps_its_commas_and_bytes() {
     for (wire, text) in [
         (&b"\x02h2\x02h3"[..], "alpn=h2,h3"),
@@ -63,8 +61,6 @@ fn every_registered_name_reads_and_writes() {
 }
 
 #[test]
-/// AliasMode parameters are kept without their values being checked, and a zone file with a line
-/// that does not read back would not load again.
 fn a_value_its_named_form_cannot_hold_is_written_by_number() {
     for (key, wire, text) in [
         (0, &[0, 3, 0, 1][..], r#"key0="\000\003\000\001""#),

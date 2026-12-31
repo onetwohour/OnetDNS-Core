@@ -3,8 +3,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::path::PathBuf;
 
 #[test]
-/// A change that fails puts back the files changed before it, one created among them included,
-/// and leaves the file it failed on as it was.
 fn files_changed_together_are_put_back_when_a_later_one_fails() {
     let dir = ScratchDir::new();
     let files = ["kept", "created", "failed"].map(|name| dir.join(name));
@@ -34,7 +32,6 @@ fn files_changed_together_are_put_back_when_a_later_one_fails() {
     assert_eq!(std::fs::read_to_string(&files[2]).unwrap(), "before");
 }
 
-/// Whether `path` still holds what the changes in these tests write.
 fn holds_after(path: &std::path::Path, _: &()) -> bool {
     std::fs::read(path).is_ok_and(|bytes| bytes == b"after")
 }

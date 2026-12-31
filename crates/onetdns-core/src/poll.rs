@@ -35,7 +35,7 @@ const POLLRDNORM: i16 = 0x0100;
 #[cfg(windows)]
 const POLLWRNORM: i16 = 0x0010;
 
-/// An error state, which ends a wait whatever the socket was watched for; the next call reports it.
+/// An error state ends a wait whatever the socket was watched for.
 #[cfg(unix)]
 const FAILED: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 #[cfg(windows)]
@@ -52,7 +52,7 @@ pub use std::os::fd::{AsFd as AsSocket, RawFd as Handle};
 #[cfg(windows)]
 pub use std::os::windows::io::{AsSocket, RawSocket as Handle};
 
-/// The number the OS knows an open socket by. Another may get it once the socket closes.
+/// Another socket may get it once this one closes.
 #[cfg(unix)]
 pub fn handle(socket: &(impl AsSocket + ?Sized)) -> Handle {
     use std::os::fd::AsRawFd;
@@ -65,18 +65,15 @@ pub fn handle(socket: &(impl AsSocket + ?Sized)) -> Handle {
     socket.as_socket().as_raw_socket()
 }
 
-/// A socket that is ready, or failed, and the tag it is watched with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ready {
     pub socket: Handle,
     pub tag: u32,
 }
 
-/// Set in the tags of whoever waits on a poller, and clear in those of a reactor that shares it.
+/// Set for whoever waits on a poller, clear for a reactor that shares it.
 pub const WAITER: u32 = 1 << (u32::BITS - 1);
 
-/// What a wait watches a socket for. An error state ends the wait either way, and so does the end
-/// of a connect one for room to write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interest {
     Read,
@@ -111,7 +108,6 @@ fn watch(socket: &(impl AsSocket + ?Sized), interest: Interest) -> Entry {
     entry(handle(socket), interest)
 }
 
-/// How many entries became ready in time.
 fn poll(entries: &mut [Entry], timeout: Duration) -> io::Result<usize> {
     if entries.is_empty() {
         std::thread::sleep(timeout);
@@ -138,11 +134,7 @@ fn poll(entries: &mut [Entry], timeout: Duration) -> io::Result<usize> {
     }
 }
 
-/// Returns true when the socket became readable in time. An error state counts as readable; the
-/// call that follows reports it.
-///
-/// Unlike a receive timeout or a non-blocking socket, waiting this way leaves the socket's options
-/// alone. A listening socket handed to another process shares those options with it.
+/// Leaves the socket's options alone, which a process it was handed to shares.
 #[cfg(unix)]
 pub fn readable(socket: &impl std::os::fd::AsRawFd, timeout: Duration) -> io::Result<bool> {
     poll(&mut [entry(socket.as_raw_fd(), Interest::Read)], timeout).map(|ready| ready > 0)
@@ -160,11 +152,8 @@ pub fn readable(
     .map(|ready| ready > 0)
 }
 
-/// Sockets `any_ready` watches at most.
 pub const MAX_WATCHED: usize = 8;
 
-/// Like `readable`, for several sockets at once, each watched for its own interest: true when any
-/// became ready in time.
 pub fn any_ready<'a>(
     sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
     timeout: Duration,
@@ -182,17 +171,13 @@ pub fn any_ready<'a>(
     poll(&mut entries[..count], timeout).map(|ready| ready > 0)
 }
 
-/// Waits on any number of sockets. It keeps its buffer between waits, so a wait allocates nothing
-/// once the set has been as large before.
 #[derive(Default)]
 pub struct PollSet {
     entries: Vec<Entry>,
 }
 
 impl PollSet {
-    /// Waits until one of `sockets` is ready for what it is watched for, or `timeout` passes.
-    /// `ready(i)` then tells whether the `i`th was; an error state counts as ready. An error comes
-    /// after a pause, so a loop may go on at once.
+    /// An error comes after a pause, so a loop may go on at once.
     pub fn wait<'a>(
         &mut self,
         sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
@@ -220,26 +205,19 @@ impl PollSet {
     }
 }
 
-/// Spacing between the waits of a `PacedPoll`, per socket the last one watched: ten times what a
-/// wait costs a socket on the slowest platform, WSAPoll, so waiting takes under a tenth of the
-/// loop's time.
+/// Ten times what WSAPoll costs a socket, so waiting takes under a tenth of the time.
 const PACE_PER_SOCKET: Duration = Duration::from_micros(4);
 
-/// A `PollSet` for a loop that watches every connection it serves. Each byte a peer sends can wake
-/// such a loop, and each wait costs time in proportion to the sockets it watches, so a wait starts
-/// no sooner than `PACE_PER_SOCKET` a socket after the previous one began; what arrives meanwhile
-/// is handled after the next. Every socket counts as ready after a wait the OS refused, so the loop
-/// tries each without blocking.
+/// Each wait costs time by the sockets it watches, and any byte a peer sends ends one.
 #[derive(Default)]
 pub struct PacedPoll {
     set: PollSet,
-    /// When the last wait began, and how many sockets it watched.
     last: Option<(Instant, u32)>,
     failed: bool,
 }
 
 impl PacedPoll {
-    /// Returns the error of a wait the OS refused, for the caller to record.
+    /// After an error every socket counts as ready.
     pub fn wait<'a>(
         &mut self,
         sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
@@ -270,7 +248,6 @@ pub type Pipe = std::os::unix::net::UnixStream;
 #[cfg(windows)]
 pub type Pipe = std::net::TcpStream;
 
-/// The ends of a stream within the process. Each is readable once the other has written or closed.
 #[cfg(unix)]
 pub fn pipe() -> io::Result<(Pipe, Pipe)> {
     Pipe::pair()
@@ -291,7 +268,7 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
     }
 }
 
-/// Rounds up, so a short timeout does not become a zero-length poll that never waits.
+/// Rounds up, so a short timeout does not become a poll that never waits.
 pub fn poll_millis(timeout: Duration) -> i32 {
     i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
 }

@@ -1,6 +1,4 @@
-//! A client that closes its TCP connection before reading the answers must not end the server.
-//! On Unix a write to such a connection raises SIGPIPE, which ends a process that does not ignore
-//! it.
+//! On Unix a write to a connection the client closed raises SIGPIPE.
 #![cfg(unix)]
 
 use onetdns_core::test_scratch::ScratchDir;
@@ -12,7 +10,6 @@ use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Killed on drop, so a failed assertion leaves no process behind. The directory goes after it.
 struct Server {
     process: Child,
     _dir: ScratchDir,
@@ -25,7 +22,6 @@ impl Drop for Server {
     }
 }
 
-/// A length-prefixed A query for a blocked name, so the server answers without an upstream.
 fn framed_query(id: u16) -> Vec<u8> {
     let mut wire = Vec::new();
     wire.extend_from_slice(&id.to_be_bytes());
@@ -85,8 +81,6 @@ fn a_client_that_closes_before_reading_does_not_end_the_server() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // Several queries in one write, then a close: the answers after the first meet a reset
-    // connection.
     for round in 0..20u16 {
         let Ok(mut stream) = TcpStream::connect(addr) else {
             break;

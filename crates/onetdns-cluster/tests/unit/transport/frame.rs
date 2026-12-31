@@ -8,10 +8,8 @@ const SECRET: [u8; 32] = [7; 32];
 
 const MAX_MESSAGE: usize = 1024;
 
-/// The key node 9 moves to in the key change tests.
 const NEXT_SEED: [u8; 32] = [0x99; 32];
 
-/// The keys of node `id` in the cluster of `members`.
 fn keys(id: NodeId, members: &[NodeId]) -> FrameKeys {
     FrameKeys::new(
         id,
@@ -117,7 +115,6 @@ fn a_frame_is_refused_by_other_nodes_and_clusters() {
 }
 
 #[test]
-/// Holding the cluster secret is not enough to pose as a node.
 fn raft_frame_signature_rejects_impersonation() {
     let receiver = keys(10, &[9, 10]);
     let attacker_key = SigningKey::from_bytes(&[1; 32]);
@@ -140,8 +137,6 @@ fn raft_frame_signature_rejects_impersonation() {
 }
 
 #[test]
-/// While node 9 moves to its next key, nodes that still list the current one and nodes that list
-/// the next one both take its frames; once it drops the current key, only the latter do.
 fn a_node_changing_its_key_reaches_nodes_that_list_either() {
     let members = [9, 10];
     let node_9 = |seed: &[u8; 32], next: Option<&[u8; 32]>| {
@@ -256,7 +251,6 @@ fn session_ids_preserve_the_epoch_and_randomize_the_suffix() {
 }
 
 #[test]
-/// Wrapping around would let earlier frames be reused.
 fn frame_seq_exhaustion_is_permanent() {
     let mut sealer = sealer(keys(9, &[9, 10]));
     sealer.sequence = u64::MAX;

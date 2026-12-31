@@ -1,8 +1,4 @@
-//! Handshake message framing. Messages ignore record boundaries: one can span several records, and
-//! one record can hold several.
-//!
-//! Each read names the types it takes, and a message of another type, or one longer than its type
-//! allows, fails on its header; otherwise one length field could hold this side's memory.
+//! The type and length are checked first, or one length field could hold the memory.
 
 use std::sync::Arc;
 
@@ -17,7 +13,6 @@ pub struct HandshakeType(pub u8);
 #[allow(non_upper_case_globals)]
 impl HandshakeType {
     pub const ClientHello: HandshakeType = HandshakeType(1);
-    /// Sets the suite and keys.
     pub const ServerHello: HandshakeType = HandshakeType(2);
     pub const NewSessionTicket: HandshakeType = HandshakeType(4);
     pub const EndOfEarlyData: HandshakeType = HandshakeType(5);
@@ -30,18 +25,14 @@ impl HandshakeType {
 
     /// TLS 1.2 only.
     pub const ServerHelloDone: HandshakeType = HandshakeType(14);
-    /// Proves possession of the private key.
     pub const CertificateVerify: HandshakeType = HandshakeType(15);
 
     /// TLS 1.2 only.
     pub const ClientKeyExchange: HandshakeType = HandshakeType(16);
-    /// Confirms the whole handshake transcript; the last check against a forged handshake.
     pub const Finished: HandshakeType = HandshakeType(20);
     pub const KeyUpdate: HandshakeType = HandshakeType(24);
 
-    /// The longest body of this type, with every field at its longest in RFC 8446, or in RFC 5246
-    /// and RFC 8422 for the TLS 1.2 forms. Zero for ServerHelloDone, which has none, and for a type
-    /// this side never reads.
+    /// From RFC 8446, and from RFC 5246 and RFC 8422 for the TLS 1.2 forms.
     pub(crate) const fn max_len(self) -> usize {
         match self {
             Self::ClientHello => 2 + 32 + (1 + 32) + (2 + 0xfffe) + (1 + 0xff) + (2 + 0xffff),
@@ -50,13 +41,13 @@ impl HandshakeType {
             Self::EncryptedExtensions => 2 + 0xffff,
             // Its fields could hold more than the 24-bit length of a message.
             Self::Certificate => 0xff_ffff,
-            // ECDHE parameters and their signature, the only key exchange of the suites here.
+            // ECDHE parameters and their signature.
             Self::ServerKeyExchange => 3 + (1 + 0xff) + 2 + (2 + 0xffff),
-            // The TLS 1.2 form: types, signature schemes, authorities. The TLS 1.3 form is shorter.
+            // The TLS 1.2 form: types, signature schemes, authorities.
             Self::CertificateRequest => (1 + 0xff) + (2 + 0xffff) + (2 + 0xffff),
             Self::CertificateVerify => 2 + (2 + 0xffff),
             Self::ClientKeyExchange => 1 + 0xff,
-            // The suites here hash with SHA-384 at the longest; TLS 1.2 sends 12 bytes.
+            // TLS 1.2 sends 12 bytes.
             Self::Finished => Hash::Sha384.len(),
             Self::KeyUpdate => 1,
             _ => 0,
@@ -75,7 +66,6 @@ impl HandshakeMsg {
         Self { msg_type, body }
     }
 
-    /// What stands before the body: the type and the length.
     pub(crate) fn header(&self) -> [u8; 4] {
         let [_, a, b, c] = (self.body.len() as u32).to_be_bytes();
         [self.msg_type.0, a, b, c]
@@ -92,8 +82,6 @@ impl HandshakeMsg {
         v
     }
 
-    /// None when the message is incomplete. Decode when the length is past what the type allows,
-    /// which the four header bytes show.
     pub fn parse(buf: &[u8]) -> Result<Option<(HandshakeMsg, usize)>, TlsError> {
         let Some(len) = body_len(buf) else {
             return Ok(None);
@@ -114,8 +102,6 @@ impl HandshakeMsg {
         )))
     }
 
-    /// The comparison is constant time. UnexpectedMessage when another message comes in Finished's
-    /// place, Decode when the length differs, BadSignature when the value differs.
     pub(crate) fn verify_finished(&self, expected: &[u8]) -> Result<(), TlsError> {
         if self.msg_type != HandshakeType::Finished {
             return Err(TlsError::UnexpectedMessage);
@@ -130,20 +116,16 @@ impl HandshakeMsg {
     }
 }
 
-/// The body length the header at the front of `buf` gives, once the header is in.
 fn body_len(buf: &[u8]) -> Option<usize> {
     let header = buf.get(..4)?;
     Some(usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]))
 }
 
-/// What handshake messages still arriving hold together.
 pub fn budget() -> &'static Arc<Budget> {
     Holder::HandshakeMessages.budget()
 }
 
-/// Needed because messages ignore record boundaries. The bytes of messages still arriving draw on
-/// a share of one budget, so a peer holds what the budget gives rather than what a length field
-/// allows; the share goes back once every message that arrived is taken.
+/// Messages ignore record boundaries.
 pub struct HandshakeReader {
     pending: Option<Buffer>,
     budget: Arc<Budget>,
@@ -173,7 +155,6 @@ impl HandshakeReader {
             .map_or(0, |pending| pending.share().held())
     }
 
-    /// Internal when the budget refuses the room.
     pub fn feed(&mut self, fragment: &[u8]) -> Result<(), TlsError> {
         if fragment.is_empty() {
             return Ok(());
@@ -181,7 +162,6 @@ impl HandshakeReader {
         let pending = self
             .pending
             .get_or_insert_with(|| Buffer::new(Share::new(self.budget.clone())));
-        // Once the header is in, the room doubles no further than the message.
         let message = body_len(pending).map_or(0, |len| 4 + len);
         if pending.extend(fragment, message) {
             Ok(())
@@ -196,8 +176,7 @@ impl HandshakeReader {
             .is_some_and(|pending| !pending.is_empty())
     }
 
-    /// The next message once it is whole, when its type is one of `accepts`. Another type fails on
-    /// its first byte, so the reader never buffers toward a message this side would refuse.
+    /// Another type fails on its first byte.
     pub fn next_message(
         &mut self,
         accepts: &[HandshakeType],

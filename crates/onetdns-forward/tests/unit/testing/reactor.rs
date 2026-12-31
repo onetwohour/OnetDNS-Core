@@ -1,5 +1,3 @@
-//! Drives a [`ForwardReactor`] and reads what its queries ended with.
-
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +9,6 @@ use crate::forwarder::{Forwarder, Strategy};
 use crate::reactor::{Completion, ForwardReactor, Token};
 use crate::upstream::Upstream;
 
-/// Drives the reactor on this thread until `want` queries have ended or `limit` has passed.
 pub(crate) fn run(
     poller: &Poller,
     reactor: &mut ForwardReactor,
@@ -32,7 +29,6 @@ pub(crate) fn run(
     }
 }
 
-/// The token, the first A record and the upstream noted for an answer.
 pub(crate) fn answer(completion: &Completion) -> (Token, Option<Ipv4Addr>, usize) {
     match completion {
         Completion::Answer(token, message, upstream) => {

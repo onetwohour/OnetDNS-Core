@@ -2,7 +2,6 @@ use super::*;
 use crate::settings::testing::saved_with_advisory;
 
 #[test]
-/// Synthesizing without validation would spread forged denials.
 fn aggressive_denial_cache_requires_local_dnssec_validation() {
     for harden_below in [false, true] {
         let mut config = Config::default();
@@ -30,8 +29,6 @@ fn aggressive_denial_cache_requires_local_dnssec_validation() {
 }
 
 #[test]
-/// Forwarding is validated here too, so all three backends report validation on. Which chains
-/// get the validation layer is checked by the `resolver_chain` tests.
 fn dnssec_is_not_claimed_active_where_nothing_validates() {
     let forwarding = Config {
         dnssec: true,
@@ -120,7 +117,6 @@ fn anchor_file_supports_static_or_rfc5011_managed_trust() {
         Some(std::path::Path::new("anchors.txt"))
     );
 
-    // Forwarding builds the chain from this anchor too, so the setting has effect.
     let toml = concat!(
         "backend = \"forward\"\n",
         "upstreams = [\"1.1.1.1\"]\n",
@@ -131,7 +127,6 @@ fn anchor_file_supports_static_or_rfc5011_managed_trust() {
         !saved_with_advisory(toml),
         "전달 방식도 이 앵커를 쓰는데 효과가 없다고 알렸습니다"
     );
-    // But only recursion updates it.
     let cfg = Config::from_toml_str(&format!("{toml}dnssec_rfc5011 = true\n")).unwrap();
     assert!(
         cfg.advisories()
@@ -140,7 +135,6 @@ fn anchor_file_supports_static_or_rfc5011_managed_trust() {
         "전달 방식에서는 앵커를 갱신하지 않는데 알리지 않았습니다"
     );
 
-    // Control: turned off, the anchor really is unused, so it is advised.
     let toml = concat!(
         "backend = \"forward\"\n",
         "upstreams = [\"1.1.1.1\"]\n",

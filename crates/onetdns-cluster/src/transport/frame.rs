@@ -1,9 +1,4 @@
-//! Sealed frames: the keys, the layout, and the product version each one carries.
-//!
-//! On the wire a frame is its length, then a header (format number, sender, receiver, nonce,
-//! signature count), the sealed body with its tag, and the sender's signatures, each behind the ID
-//! of its key. The AAD and the signatures cover the cluster context before the frame, so both ends
-//! hold the frame behind the context.
+//! The AAD and the signatures cover the cluster context, which is not sent.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -22,71 +17,50 @@ const CONTEXT_LEN: usize = 32;
 
 const LENGTH_LEN: usize = 4;
 
-/// Holds the session ID and the sequence number.
 pub(super) const NONCE_LEN: usize = 24;
 
 const HEADER_LEN: usize = 1 + 8 + 8 + NONCE_LEN + 1;
 
 const TAG_LEN: usize = 16;
 
-/// The ID only picks the signature to check, so it needs no collision resistance, just enough
-/// bytes that a node's two keys never share one.
+/// Picks a signature to check; a node's two keys must not share one.
 const KEY_ID_LEN: usize = 8;
 
-/// A key ID and the signature that key made.
 const SIGNED_LEN: usize = KEY_ID_LEN + SIGNATURE_LENGTH;
 
-/// A node signs with its key and, while changing it, with the next one too.
 const MAX_SIGNATURES: usize = 2;
 
-/// Where the sealed body starts behind the context and the header.
 const BODY_AT: usize = CONTEXT_LEN + HEADER_LEN;
 
 const MIN_FRAME: usize = HEADER_LEN + TAG_LEN + SIGNED_LEN;
 
-/// Bump when the header or sealed body layout changes. Frames with another number are dropped
-/// before authentication, so nodes on different numbers cannot even see each other's product
-/// version.
+/// Other numbers are dropped unread, so nodes on different ones cannot see each other.
 const RAFT_FRAME_VERSION: u8 = 3;
 
 type KeyId = [u8; KEY_ID_LEN];
 
-/// Names a key in a frame, so a receiver checks only the signature it can and a node can sign
-/// with a second key while the others move to it.
 fn key_id(key: &VerifyingKey) -> KeyId {
     let mut id = [0; KEY_ID_LEN];
     id.copy_from_slice(&Sha256::digest(key.as_bytes())[..KEY_ID_LEN]);
     id
 }
 
-/// Its length is one byte.
 pub(super) const MAX_VERSION_LEN: usize = u8::MAX as usize;
 
-/// Other nodes list this key in `cluster_raft_peers`; the management API shows it so operators need
-/// no external tool.
 pub fn node_public_key(seed: &[u8; 32]) -> [u8; 32] {
     SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
 
-/// What this node seals and opens frames with. Not `Clone`: one copy of the key material serves
-/// every thread.
 pub(super) struct FrameKeys {
     id: NodeId,
     cipher: XChaCha20Poly1305,
-    /// This node's key and, during a key change, the next one. Every frame carries a signature by
-    /// each.
     signing: Box<[(KeyId, SigningKey)]>,
-    /// The one key this node takes each peer's frames by.
     peers: HashMap<NodeId, (KeyId, VerifyingKey)>,
-    /// Binds frames to this cluster so they cannot be replayed into another.
     context: [u8; CONTEXT_LEN],
-    /// The longest message in a frame with the longest product version and every signature.
     max_frame: usize,
 }
 
 impl FrameKeys {
-    /// Refuses a secret shorter than 32 bytes, since a weak one is as good as none, and the same key
-    /// in two places.
     pub(super) fn new(
         id: NodeId,
         secret: &[u8],
@@ -138,7 +112,6 @@ impl FrameKeys {
         })
     }
 
-    /// Reads one frame into `buffer` and opens it.
     pub(super) fn read<'a>(
         &self,
         stream: &mut impl Read,
@@ -161,8 +134,6 @@ impl FrameKeys {
         self.open(buffer)
     }
 
-    /// Checks only the signature by the key this node lists for the sender, so a node changing its
-    /// key reaches nodes that list either.
     fn open<'a>(&self, buffer: &'a mut [u8]) -> Result<Frame<'a>, Unopened> {
         use Unopened::Invalid;
         let header = Header::parse(&buffer[CONTEXT_LEN..BODY_AT]).ok_or(Invalid)?;
@@ -205,18 +176,12 @@ impl FrameKeys {
     }
 }
 
-/// Why `FrameKeys::read` opened no frame.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Unopened {
-    /// The connection failed or the frame is not one a peer sealed for this node.
     Invalid,
-    /// A frame for this node that names a peer as its sender carries no signature by the key
-    /// listed for that peer: the peer has moved to a key this node does not list yet, or the frame
-    /// is not the peer's.
     UnlistedKey(NodeId),
 }
 
-/// The header fields `open` reads before it can check anything.
 struct Header {
     version: u8,
     from: NodeId,
@@ -244,9 +209,7 @@ impl Header {
     }
 }
 
-/// Binds frames to the secret and the members, so nodes exchange frames only while they agree on
-/// who is in the cluster. Keys stay out: a node changing its key would otherwise cut off every node
-/// that does not list the new one yet.
+/// Keys stay out, or a node changing its key would cut off those yet to list it.
 fn cluster_context(
     secret_digest: &[u8; 32],
     members: impl Iterator<Item = NodeId>,
@@ -263,21 +226,17 @@ fn cluster_context(
     hash.finalize().into()
 }
 
-/// A frame that `from` signed and sealed for this node.
 pub(super) struct Frame<'a> {
     pub(super) from: NodeId,
     pub(super) nonce: [u8; NONCE_LEN],
-    /// The sender's product version.
     pub(super) version: &'a str,
     pub(super) message: &'a [u8],
 }
 
-/// Seals the frames this node sends to one peer.
 pub(super) struct FrameSealer {
     keys: Arc<FrameKeys>,
     version: &'static str,
-    /// Starts with a number that never rewinds across restarts, so frames from an earlier session
-    /// cannot pass in a new one.
+    /// Never goes back across restarts, so frames of an earlier session do not pass.
     session: [u8; 16],
     sequence: u64,
 }
@@ -299,11 +258,7 @@ impl FrameSealer {
         })
     }
 
-    /// The product version travels inside the sealed body with a one-byte length: the receiver
-    /// reads it only after decrypting, and in the header it would show the build version to anyone
-    /// watching cluster traffic. The nonce is the session ID plus an increasing sequence number, so
-    /// nonces never repeat within a session. `None` for a message too long to send, and once the
-    /// sequence numbers run out.
+    /// The version is sealed: a header would show the build to anyone watching.
     pub(super) fn seal(&mut self, to: NodeId, message: &[u8]) -> Option<Vec<u8>> {
         let sequence = self.sequence;
         self.sequence = sequence.checked_add(1)?;
@@ -348,9 +303,7 @@ impl FrameSealer {
     }
 }
 
-/// ASCII without spaces or control characters. Received versions go into logs and status responses
-/// as they are. The sender checks the same rule, so it never starts with a version receivers would
-/// refuse.
+/// Received versions go into logs and status responses as they are.
 pub(super) fn product_version_valid(version: &[u8]) -> bool {
     (1..=MAX_VERSION_LEN).contains(&version.len()) && version.iter().all(u8::is_ascii_graphic)
 }

@@ -1,8 +1,3 @@
-//! DNSSEC validation and online signing. The chain of trust runs from the root anchor through
-//! DS, DNSKEY and RRSIG; skipping any check breaks the whole chain. Validation cost is attack
-//! surface: a hostile zone can force many public-key operations per query (KeyTrap), so operations
-//! and hash iterations are capped.
-
 pub mod anchor;
 mod chain;
 mod nsec;
@@ -52,17 +47,14 @@ pub use zonemd::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnssecError {
-    /// An algorithm or digest this server does not implement: undecidable, not bogus.
     Unsupported(u8),
 
     BadKey,
 
-    /// The signature did not verify, or the verification budget ran out; both fail closed.
     BadSignature,
 
     BadDigest,
 
-    /// Malformed input, such as an empty RRset or mismatched owners.
     Invalid,
 }
 

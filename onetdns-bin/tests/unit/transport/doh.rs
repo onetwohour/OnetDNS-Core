@@ -158,7 +158,6 @@ fn read_frame<S: Read>(s: &mut S) -> Option<(FrameHeader, Vec<u8>)> {
     Some((h, p))
 }
 
-/// Returns the response's `:status` and body.
 fn doh_post(
     addr: SocketAddr,
     trust: Arc<TrustStore>,
@@ -276,7 +275,6 @@ fn doh_h2_over_self_tls_resolves() {
 }
 
 #[test]
-/// The certificate names the client even beside a path token, which must still be listed.
 fn a_client_certificate_identifies_the_doh_client() {
     let clients = CertifiedClients::new();
     let (tls, trust) = self_signed();
@@ -350,7 +348,6 @@ fn odoh_target() -> Arc<ObliviousDoh> {
     })
 }
 
-/// One HTTP/1.1 request over TLS; returns the status line with the header fields, and the body.
 fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Vec<u8>) {
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -396,7 +393,7 @@ fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Ve
 }
 
 #[test]
-/// Only close_notify tells the client that the connection did not cut the response (RFC 8446).
+/// RFC 8446: only close_notify tells the response was not cut.
 fn a_doh_connection_ends_with_close_notify() {
     let (tls, trust) = self_signed_alpn(vec![b"http/1.1".to_vec()]);
     let l = serve(tls, native_handler(), None);
@@ -431,8 +428,6 @@ fn a_doh_connection_ends_with_close_notify() {
 }
 
 #[test]
-/// A client fetches the config, seals a query to it, and opens the answer, which went through
-/// the same filtering as DoH.
 fn odoh_queries_resolve_through_the_doh_listener() {
     use onetdns_forward::odoh::PublicConfig;
     use onetdns_tls::hpke::PrivateKey;
@@ -483,9 +478,6 @@ fn odoh_queries_resolve_through_the_doh_listener() {
 }
 
 #[test]
-/// A client fetches the key configuration, encapsulates DoH requests to it, and opens the
-/// answers, which went through the same filtering as DoH. The relay's address stands for every
-/// client behind it, so UPDATE is refused.
 #[expect(clippy::too_many_lines)]
 fn ohttp_requests_resolve_through_the_doh_listener() {
     use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
@@ -619,8 +611,6 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
 }
 
 #[test]
-/// The client reaches the target only through the proxy, which relays to the listed target and
-/// refuses any other.
 #[expect(clippy::too_many_lines)]
 fn odoh_proxy_relays_only_to_listed_targets() {
     use onetdns_forward::odoh::{PublicConfig, Relay};
@@ -710,9 +700,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
         "{head}"
     );
 
-    // OnetDNS's own ODoH upstream, through this proxy to this target. The URL form would name
-    // the target by IP, which this test certificate does not cover, so the TLS name is given
-    // apart from `targethost`.
+    // The certificate does not cover an IP, so the TLS name is given apart.
     let upstream = onetdns_forward::Upstream::odoh(
         proxy.addr(),
         "dns.test",
@@ -746,8 +734,6 @@ fn odoh_proxy_relays_only_to_listed_targets() {
 }
 
 #[test]
-/// The client reaches the gateway only through a relay resource, which passes the request to
-/// its gateway and the gateway's answer back unchanged.
 #[expect(clippy::too_many_lines)]
 fn ohttp_relay_passes_requests_to_its_gateway() {
     use crate::transport::ohttp::OhttpRelays;
@@ -843,9 +829,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         ));
     }
 
-    // OnetDNS's own OHTTP upstream, through this relay to this gateway. The URL form would name
-    // the gateway by IP, which this test certificate does not cover, so the TLS name is given
-    // apart from `targethost`.
+    // The certificate does not cover an IP, so the TLS name is given apart.
     let upstream = onetdns_forward::Upstream::ohttp(
         relay.addr(),
         "dns.test",
@@ -910,9 +894,6 @@ fn doh_h1_over_self_tls_resolves() {
 }
 
 #[test]
-/// A dropped address cannot finish the TLS handshake. If it becomes dropped after connecting,
-/// the handler gives no answer and the connection closes without a status; a 502 instead would
-/// make the client resend.
 fn doh_drops_listed_clients_without_an_http_status() {
     let dropping = || -> Arc<dyn onetdns_core::AccessControl> {
         Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]))
@@ -1053,7 +1034,6 @@ fn a_dashboard_request_that_stalls_on_a_doh_connection_is_told_so() {
     assert!(told.starts_with(b"HTTP/1.1 408 "));
 }
 
-/// The configurations of a server and a client that agree on `alpn`.
 fn agreed(alpn: &[u8]) -> (ServerConfig, ClientConfig) {
     let config = ClientConfig {
         alpn: vec![alpn.to_vec()],
@@ -1062,7 +1042,6 @@ fn agreed(alpn: &[u8]) -> (ServerConfig, ClientConfig) {
     (self_signed_alpn(vec![alpn.to_vec()]).0, config)
 }
 
-/// A session that `lane` answers, and what its client offers.
 fn doh_session(alpn: &[u8], lane: Taking) -> (TestSession, ClientConfig) {
     let (tls, config) = agreed(alpn);
     (session_with(tls, doh, Arc::new(lane)), config)
@@ -1084,7 +1063,6 @@ fn a_connection_fits_its_place_over_either_http() {
     frame::write_frame(&mut h2, frame_type::HEADERS, flags::END_HEADERS, 1, &block);
     frame::write_frame(&mut h2, frame_type::DATA, flags::END_STREAM, 1, &query);
 
-    // HTTP/1.1 rests only ahead of its one query.
     for (alpn, request, answer) in [(&b"http/1.1"[..], vec![], &[][..]), (b"h2", h2, &query)] {
         let (tls, config) = agreed(alpn);
         let service = tls_service(tls, doh, native_handler());

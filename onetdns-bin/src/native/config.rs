@@ -1,6 +1,3 @@
-//! Builds the query handler's policy, access control, rate limits, and fast-path gates from the
-//! config.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -99,7 +96,6 @@ fn build_update_policy(cfg: &Config) -> Result<Vec<native::UpdateRule>, String> 
         .collect()
 }
 
-/// Swappable access control that answers cheaply whether it blocks nothing.
 pub(crate) struct DynamicAccessControl {
     inner: onetdns_core::SnapshotCell<dyn AccessControl>,
     /// Kept apart so answering needs no lock.
@@ -115,7 +111,6 @@ impl DynamicAccessControl {
         }
     }
 
-    /// Also updates the trivial-allow flag.
     pub(crate) fn replace(&self, next: Arc<dyn AccessControl>) {
         let trivially_allow = next.is_trivially_allow();
         if !trivially_allow {
@@ -131,7 +126,6 @@ impl DynamicAccessControl {
 }
 
 impl AccessControl for DynamicAccessControl {
-    /// With no rules every client is allowed, so that answer needs no load.
     fn check(&self, client: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
         if self.is_trivially_allow() {
             return onetdns_core::AclDecision::Allow;
@@ -139,8 +133,7 @@ impl AccessControl for DynamicAccessControl {
         self.inner.load().check(client)
     }
 
-    /// Transports call this per packet and per connection, so with no rules it answers without
-    /// locking.
+    /// Transports call this per packet and per connection.
     fn drops(&self, ip: std::net::IpAddr) -> Option<onetdns_core::DropReason> {
         if self.is_trivially_allow() {
             return None;
@@ -148,39 +141,31 @@ impl AccessControl for DynamicAccessControl {
         self.inner.load().drops(ip)
     }
 
-    /// Fast paths skip the check on its word.
     fn is_trivially_allow(&self) -> bool {
         self.trivially_allow
             .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
-/// Swappable rate limiting.
 pub(crate) struct DynamicRateLimiter {
     inner: onetdns_core::SnapshotCell<Vec<Arc<dyn RateLimiter>>>,
     /// Kept apart so answering needs no lock.
     active: std::sync::atomic::AtomicUsize,
 }
 
-/// Facts the fast-path gates need that the config cannot tell: whether views and policy rules
-/// exist, read from their live values.
 pub(crate) struct LaneFacts {
     pub(crate) views_present: bool,
     pub(crate) policy_present: bool,
 }
 
-/// Whether this config adds the layer that puts answered addresses into a kernel set: it needs both
-/// a set name and target domains, and kernel sets exist only on Linux. Closing a fast path for a
-/// config that adds no such layer only slows things down.
+/// Kernel sets exist only on Linux.
 pub(crate) fn ipset_layer_active(cfg: &Config) -> bool {
     cfg!(target_os = "linux")
         && (cfg.ipset_name_v4.is_some() || cfg.ipset_name_v6.is_some())
         && !cfg.ipset_domains.is_empty()
 }
 
-/// Startup and config swaps both call only this; judging in two places would leave a lane on the
-/// old conditions after a swap, answering as if a feature did not exist. The `config::keys` table
-/// decides which keys close a lane; this checks only each lane's prerequisites.
+/// Startup and config swaps must both call this one, or a lane keeps old conditions.
 pub(crate) fn evaluate_lane_gates(cfg: &Config, facts: &LaneFacts) -> native::LaneGates {
     use keys::{lane_unblocked, Lane};
     let wire = lane_unblocked(Lane::Wire, cfg, facts);
@@ -194,9 +179,7 @@ pub(crate) fn evaluate_lane_gates(cfg: &Config, facts: &LaneFacts) -> native::La
 }
 
 #[derive(Clone)]
-/// Swapped on config reload.
 pub(crate) struct NativeHotState {
-    /// Also carries the fast-path gates and the chain generation.
     pub(crate) features: Arc<native::NativeFeatureSwap>,
     pub(crate) policy: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     pub(crate) views: Arc<native::GatedSwap<native::Views>>,
@@ -264,9 +247,7 @@ pub(crate) fn runtime_access_control(cfg: &Config) -> Arc<dyn AccessControl> {
     )
 }
 
-/// Startup and swaps both call only this: the zone list yields both the storage paths and the
-/// editable zones, so building them separately would let them disagree. Fails on an invalid key or
-/// rule, keeping the previous settings.
+/// One zone list yields both the storage paths and the editable zones.
 pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::AuthoritySettings, String> {
     let tsig_keys = tsig::keys(cfg)?;
     let zone_signers = cfg
@@ -305,8 +286,6 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
     })
 }
 
-/// Whether the server resolves names outside its zones: a recursive backend, or upstreams to
-/// forward to.
 fn recursion_offered_by(cfg: &Config) -> bool {
     cfg.backend != BackendKind::Forward
         || !cfg.upstreams.is_empty()
@@ -423,7 +402,6 @@ pub(crate) fn build_policy_engine(cfg: &Config) -> Result<onetdns_policy::Policy
     ))
 }
 
-/// Dashboard item ID; unaffected by list order.
 pub(crate) fn stable_resource_id(namespace: &str, value: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(namespace.as_bytes());
@@ -433,9 +411,9 @@ pub(crate) fn stable_resource_id(namespace: &str, value: &str) -> String {
     format!("{namespace}-{}", to_hex(&digest[..12]))
 }
 
-/// Tells secret resources apart within the process without logging the plaintext.
+/// Tells secrets apart without logging them.
 pub(crate) fn private_resource_id(namespace: &str, value: &str) -> String {
-    /// Per-process key, so a dictionary attack cannot match weak passwords against the fingerprint.
+    /// Per process, so no dictionary attack matches weak passwords against it.
     static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     let mut digest = Sha256::new();
     digest.update(KEY.get_or_init(onetdns_core::random_array::<32>));
@@ -447,8 +425,6 @@ pub(crate) fn private_resource_id(namespace: &str, value: &str) -> String {
     format!("{namespace}-{}", to_hex(&digest[..12]))
 }
 
-/// Mnemonics, the RFC 3597 TYPE form, and plain numbers. Anything else is filtered out, and
-/// callers usually fall back to A, answering a type other than the one asked.
 pub(crate) fn qtype_numbers(names: &[String]) -> Vec<u16> {
     names
         .iter()
@@ -506,8 +482,6 @@ fn parse_time_window(
     })
 }
 
-/// Whether the dashboard, the console, a saved file, or the query log directory reads what is
-/// collected.
 pub(crate) fn telemetry_consumed(cfg: &Config, config_path: Option<&Path>) -> bool {
     let persist = crate::generation::hot_apply::persist_opts(cfg, config_path);
     cfg.control_listen.is_some()
@@ -517,15 +491,12 @@ pub(crate) fn telemetry_consumed(cfg: &Config, config_path: Option<&Path>) -> bo
         || (cfg.querylog && persist.querylog_store.is_some())
 }
 
-/// Cluster secret the server cookie secret derives from; None means each node uses a random secret.
 fn cookie_root(cfg: &Config) -> Option<&str> {
     (cfg.cluster_raft && cfg.cluster_raft_secret.len() >= 32)
         .then_some(cfg.cluster_raft_secret.as_str())
 }
 
-/// `previous`: the running config and cookie policy. When the inputs that decide the server secret
-/// are unchanged, that secret carries over; a new secret would invalidate every server cookie
-/// clients hold.
+/// A new secret would invalidate every server cookie clients hold.
 fn build_cookie_policy(
     cfg: &Config,
     previous: Option<(&Config, &native::CookiePolicy)>,
@@ -539,9 +510,7 @@ fn build_cookie_policy(
     let keeper = kept.unwrap_or_else(|| {
         Arc::new(match cookie_root(cfg) {
             Some(secret) => {
-                // A context label derives a separate root, so Raft authentication and cookies never
-                // share the raw key. Nodes with the same cluster secret get the same root and epoch
-                // keys.
+                // A label of its own, so Raft and cookies never share the raw key.
                 let mut digest = Sha256::new();
                 digest.update(b"OnetDNS DNS Cookie cluster master v1\0");
                 digest.update(secret.as_bytes());
@@ -559,7 +528,7 @@ fn build_cookie_policy(
     }
 }
 
-/// The last 4 bytes are 0; synthesis fills them with the IPv4 address.
+/// Synthesis fills the last 4 bytes with the IPv4 address.
 fn dns64_prefix(cfg: &Config) -> Option<[u8; 16]> {
     let address = cfg.dns64_prefix.as_ref()?.split('/').next()?;
     let mut octets = address.parse::<std::net::Ipv6Addr>().ok()?.octets();
@@ -567,13 +536,7 @@ fn dns64_prefix(cfg: &Config) -> Option<[u8; 16]> {
     Some(octets)
 }
 
-/// Startup and config swaps both use this alone. It builds from the whole config without looking at
-/// which keys changed: picking fields by the changed keys' groups would miss a key that belongs to
-/// another group but also sets a response feature.
-///
-/// `previous`: the running config and features, None at startup; used only to decide whether the
-/// cookie secret and the dnstap stream carry over. Fast-path state is left empty; the caller sets
-/// the chain generation and the gates.
+/// From the whole config: keys of other groups set features too.
 pub(crate) fn build_native_features(
     cfg: &Config,
     previous: Option<(&Config, &native::NativeFeatures)>,
@@ -638,7 +601,6 @@ pub(crate) fn build_native_features(
     })
 }
 
-/// Matches the DHCP layer the chain adds: the DHCPv4 service is on and the local domain is set.
 fn lease_name_scope(cfg: &Config) -> Option<layers::LeaseNameScope> {
     if !cfg.dhcp_enable || cfg.dhcp_local_domain.is_empty() {
         return None;
@@ -647,7 +609,6 @@ fn lease_name_scope(cfg: &Config) -> Option<layers::LeaseNameScope> {
     layers::LeaseNameScope::new(&cfg.dhcp_local_domain, dhcp.server_ip, dhcp.subnet_mask)
 }
 
-/// Defaults to the product name.
 fn dnstap_identity(cfg: &Config) -> &str {
     if cfg.dnstap_identity.is_empty() {
         PRODUCT_NAME
@@ -656,8 +617,7 @@ fn dnstap_identity(cfg: &Config) -> &str {
     }
 }
 
-/// Fails rather than silently disabling when the file cannot be opened. A file already being
-/// written keeps its stream, and only the identity changes.
+/// A file already being written keeps its stream.
 fn build_dnstap(cfg: &Config) -> Result<Option<Arc<onetdns_control::DnstapWriter>>, String> {
     let Some(path) = cfg.dnstap_file.as_ref() else {
         return Ok(None);

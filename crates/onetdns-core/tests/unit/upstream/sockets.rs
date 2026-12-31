@@ -23,7 +23,6 @@ fn waited(poller: &Poller, timeout: Duration) -> Vec<Ready> {
     ready
 }
 
-/// The server's answer, once it has arrived.
 fn answered(server: &UdpSocket, udp: &Udp, poller: &Poller, tag: u32) {
     server.send_to(b"a", asks(server, udp)).unwrap();
     let socket = handle(&**udp);

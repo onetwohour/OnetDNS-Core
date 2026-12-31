@@ -1,5 +1,3 @@
-//! Raft cluster runtime and config writes routed through the cluster.
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -28,34 +26,24 @@ struct RaftRuntimeIdentity {
     node_id: u64,
     listen: SocketAddr,
     peers: HashMap<u64, Peer>,
-    /// Must differ per node.
     node_seed: [u8; 32],
     next_node_seed: Option<[u8; 32]>,
-    /// Fingerprint of the cluster secret, for spotting config changes.
     secret_digest: [u8; 32],
-    /// Where the consensus state persists.
     state_path: PathBuf,
 }
 
 #[derive(Clone)]
 struct RaftGenerationApply {
-    /// Raised to make the config reload.
     reload: Arc<Signal>,
     hot_apply: HotConfigApply,
 }
 
-/// Applies Raft log entries and keeps the state they build; its generation part is replaced at
-/// each generation.
 struct RaftApplyContext {
     path: Option<PathBuf>,
-    /// For rollback.
     prev: ConfigTextSlot,
-    /// The last config text that applied successfully.
     applied: ConfigTextSlot,
     generation: Mutex<RaftGenerationApply>,
-    /// What the applied entries agreed on; a proposal is checked against it.
     state: Mutex<RaftConfigSnapshot>,
-    /// Raised when this node's Raft stops; see [`Self::stop_waiting`].
     stopping: Signal,
 }
 
@@ -77,29 +65,19 @@ impl RaftApplyContext {
         }
     }
 
-    /// Makes the apply thread give up a wait for the config write lock, and so the entry it was
-    /// applying: whoever stops Raft may hold that lock while it waits for the thread to end.
+    /// Whoever stops Raft may hold the config write lock while it waits for this thread.
     fn stop_waiting(&self) {
         self.stopping.raise();
         config_write_lock().wake();
     }
 
-    /// The config write lock, unless this node's Raft stops while it waits.
     fn write_lock(&self) -> Result<ConfigWriteGuard<'static>, ApplyError> {
         config_write_lock()
             .lock_unless(&self.stopping)
             .ok_or(ApplyError::Stopping)
     }
 
-    /// A new generation checks whether the config file changed while it started, and if so marks a
-    /// reload. The comparison and the swap happen under one config write lock: applying reads the
-    /// generation under the same lock, so releasing it between them would let a change arriving in
-    /// between reach only the old generation and escape the file comparison too.
-    ///
-    /// `expected_text`: the config text this generation read. None means the caller already holds
-    /// the config write lock, as hot apply does: it calls with the lock held and the current file
-    /// contents, so locking again here would deadlock, and comparing against the boot text would
-    /// see the file changed since boot and restart the whole service.
+    /// `expected_text` is None when the caller already holds the config write lock.
     fn install_generation(
         &self,
         expected_text: Option<&str>,
@@ -122,8 +100,6 @@ impl RaftApplyContext {
         Ok(changed_during_start)
     }
 
-    /// `current` with each key that differs between `before` and `after` set back: to the value the
-    /// cluster agreed on, or to its value in `before` where the cluster never set one.
     fn reverted(&self, before: &str, after: &str, current: &str) -> Result<String, String> {
         let agreed = self.state.lock_recover();
         let keys = changed_config_keys(before, after)?;
@@ -139,9 +115,7 @@ impl RaftApplyContext {
         copy_config_keys(&raft_patch_edit(current, &patch)?, before, &own)
     }
 
-    /// Reverts the request [`RequestRecord`] recorded, when the last run stopped before the
-    /// cluster took or refused it. Runs as a generation starts, before it compares the file with
-    /// the text it read, so the change reloads the generation.
+    /// The last run stopped before the cluster took or refused this request.
     fn revert_pending(&self) -> Result<(), String> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
@@ -161,11 +135,7 @@ impl RaftApplyContext {
         std::fs::remove_file(&record).map_err(|error| format!("{}: {error}", record.display()))
     }
 
-    /// Undoes a request the cluster did not take: each key it changed goes back to the value the
-    /// cluster agreed on, or to its value before the request where the cluster never set one.
-    /// `after`: the file as the request left it, when that could be read. `previous_slot`: the
-    /// rollback text from before the request; restoring it too keeps the config rollback API from
-    /// reapplying the change.
+    /// Also restores the rollback text, or the rollback API would reapply the change.
     fn revert_request(
         &self,
         before: &str,
@@ -197,8 +167,6 @@ impl RaftApplyContext {
         }
     }
 
-    /// The file and the state change under one config write lock, so a revert never sees one
-    /// without the other.
     fn apply_command(&self, data: &[u8]) -> Result<(), ApplyError> {
         let patch = decode_raft_command_patch(data)?;
         let _write_guard = self.write_lock()?;
@@ -207,9 +175,7 @@ impl RaftApplyContext {
         Ok(())
     }
 
-    /// Refuses an entry that would not apply here or would leave a state the snapshot cannot hold;
-    /// otherwise the config it would leave this node with. Applying writes values in its own form,
-    /// which can be longer than the form a request wrote, so the leader's own file is checked too.
+    /// Applying writes values in its own form, which can be longer than the request's.
     fn config_after(&self, entry: &[u8]) -> Result<Config, String> {
         let patch = decode_raft_command_patch(entry)?;
         self.state.lock_recover().check_change(&patch)?;
@@ -225,7 +191,6 @@ impl RaftApplyContext {
     }
 }
 
-/// The config keys the cluster agreed on, applied to this node's config file.
 struct ReplicatedConfig {
     context: Arc<RaftApplyContext>,
 }
@@ -265,10 +230,8 @@ impl RaftRuntime {
 
 type RaftSlot = Mutex<Option<RaftRuntime>>;
 
-/// The cluster node this process runs.
 static RAFT: RaftSlot = Mutex::new(None);
 
-/// None when not running.
 pub fn raft_handle() -> Option<RaftHandle> {
     RAFT.lock_recover()
         .as_ref()
@@ -279,8 +242,7 @@ pub(crate) fn stop_raft() {
     stop(&RAFT);
 }
 
-/// Stops the running node when a DNS listener or the dashboard of `next` takes its port, so they
-/// can open before it starts again where `next` puts it.
+/// So a listener of `next` can open the port before the node starts elsewhere.
 pub(crate) fn release_port(next: &Config) {
     release_port_in(&RAFT, next);
 }
@@ -302,7 +264,6 @@ fn stop(slot: &RaftSlot) {
     }
 }
 
-/// Stops the cluster node at process exit.
 pub(crate) struct RaftProcessCleanup;
 
 impl Drop for RaftProcessCleanup {
@@ -311,9 +272,7 @@ impl Drop for RaftProcessCleanup {
     }
 }
 
-/// Starts the cluster node `cfg` asks for, keeps the one running when it is the same node, and
-/// stops it when `cfg` asks for none. A kept leader stays leader, so a new generation does not
-/// cost the cluster an election.
+/// A kept leader stays leader, which saves the cluster an election.
 #[expect(clippy::too_many_lines)]
 fn ensure_raft_runtime(
     slot: &RaftSlot,
@@ -416,7 +375,7 @@ fn ensure_raft_runtime(
         generation.clone(),
         state,
     ));
-    // Hot apply holds the config write lock, and only a stopped process leaves a request pending.
+    // Hot apply holds the lock, and only a stopped process leaves a request pending.
     if expected_text.is_some() {
         if let Err(error) = context.revert_pending() {
             onetdns_core::error!(event = "raft.pending_revert_failed", %error, "Could not revert a management request the last run stopped in before Raft took it; this node keeps it until the key changes again");
@@ -454,9 +413,6 @@ fn ensure_raft_runtime(
     Ok(())
 }
 
-/// Brings the cluster node in line with the config, as [`ensure_raft_runtime`] does. The second
-/// argument is the raw text to check against the agreed config: a generation start passes the text
-/// that opened the generation, and a hot-apply restart has none.
 pub(crate) type RaftRestart =
     Arc<dyn Fn(&Config, Option<&str>) -> Result<(), String> + Send + Sync>;
 
@@ -483,9 +439,7 @@ pub(crate) fn raft_restart(
     )
 }
 
-/// Rejects per-node settings: replicating them would give every node the same secret or overlapping
-/// identities. Anything but the exact name of a shared setting is rejected too, since a key that is
-/// not a setting name can carry text that sets a per-node one.
+/// Replicating per-node settings would give every node the same secret.
 pub(crate) fn validate_raft_patch_scope(value: &onetdns_core::json::Json) -> Result<(), String> {
     let onetdns_core::json::Json::Obj(pairs) = value else {
         return Err("A configuration change sent through Raft must be a JSON object".to_string());
@@ -503,9 +457,6 @@ pub(crate) fn validate_raft_patch_scope(value: &onetdns_core::json::Json) -> Res
     Ok(())
 }
 
-/// Requests that change cluster-shared config. Config edits are judged by the keys in the body, so
-/// an edit touching only per-node settings passes on a follower. A body that does not parse is not
-/// rejected here; request handling answers it with a body error.
 fn cluster_follower_must_reject(path: &str, body: &str) -> bool {
     match path {
         "/v1/block"
@@ -536,7 +487,6 @@ fn cluster_follower_must_reject(path: &str, body: &str) -> bool {
     }
 }
 
-/// Serializes cluster proposals; separate from the config write lock.
 fn cluster_proposal_lock() -> &'static Mutex<()> {
     static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -550,7 +500,6 @@ fn cluster_write_error(status: &'static str, message: String) -> onetdns_control
     )
 }
 
-/// Names the leader when known.
 fn cluster_not_leader_message(leader: Option<u64>) -> String {
     match leader {
         Some(id) => format!(
@@ -560,8 +509,6 @@ fn cluster_not_leader_message(leader: Option<u64>) -> String {
     }
 }
 
-/// Shared settings that differ between the two config texts, with their new values; a removed key's
-/// value is null. Empty when nothing changed.
 fn cluster_config_changes(
     before: &str,
     after: &str,
@@ -585,18 +532,7 @@ fn cluster_config_changes(
         .collect()
 }
 
-/// Routes a state-changing management request through Raft. The leader handles the request first
-/// and, if shared config changed, proposes the new values; when the proposal fails, the keys the
-/// request changed revert and the request fails. Handling first lets every request take one path:
-/// requests edit the config file in different ways, and comparing the file before and after covers
-/// them all.
-///
-/// A follower rejects requests that change shared config before handling them. If one not caught in
-/// advance changed shared config anyway, it is reverted and rejected, since a value changed on a
-/// follower would be overwritten at the next commit and the nodes would diverge.
-///
-/// The proposal waits for the commit without the config write lock, because applying a committed
-/// entry takes that lock; the proposal lock keeps proposals in order.
+/// Handles first and compares the file, which covers every way a request edits it.
 pub(crate) fn cluster_routed_write(
     method: &str,
     path: &str,
@@ -647,9 +583,7 @@ pub(crate) fn cluster_routed_write(
         Ok(_) if !leader => ("409 Conflict", cluster_not_leader_message(handle.leader())),
         Ok(changes) => {
             let command = raft_command(onetdns_core::json::Json::Obj(changes));
-            // Even when the outcome is unknown, this node's change is reverted: if it commits
-            // later, applying writes it to this node again and all nodes agree; if it is dropped,
-            // the reverted state is right.
+            // Reverted even when the outcome is unknown: a late commit writes it here again.
             match handle.propose(command, |entry| {
                 context.config_after(entry).map(drop)
             }) {
@@ -690,9 +624,6 @@ pub(crate) fn cluster_routed_write(
     cluster_write_error(status, message)
 }
 
-/// The config text from before a management request, next to the config file until the cluster
-/// takes or refuses the request: a node that stops in between reverts the request when it starts
-/// again ([`RaftApplyContext::revert_pending`]).
 struct RequestRecord(Option<PathBuf>);
 
 impl RequestRecord {
@@ -702,7 +633,7 @@ impl RequestRecord {
         PathBuf::from(path)
     }
 
-    /// The text holds the config's secrets, so only this account may read it.
+    /// The text holds secrets.
     fn record(config: &std::path::Path, before: &str) -> Result<Self, String> {
         let path = Self::path(config);
         crate::atomic_file::atomic_write_private(&path, before.as_bytes()).map_err(|error| {
@@ -714,7 +645,7 @@ impl RequestRecord {
         Ok(Self(Some(path)))
     }
 
-    /// Leaves the record for the next start: the file may still hold the request.
+    /// For the next start: the file may still hold the request.
     fn keep(mut self) {
         self.0 = None;
     }
@@ -733,20 +664,17 @@ impl Drop for RequestRecord {
 
 const RAFT_CONFIG_SNAPSHOT_MAGIC: &[u8; 12] = b"ONETCFGSNAP1";
 
-/// The agreed config keys. A later release adds values after them instead of changing their
-/// format (`onetdns_cluster::raft::skip_later_values`).
+/// A later release adds values after them (`raft::skip_later_values`).
 #[derive(Default)]
 struct RaftConfigSnapshot {
     values: std::collections::BTreeMap<String, onetdns_core::json::Json>,
 }
 
 impl RaftConfigSnapshot {
-    /// Later entries win.
     fn merge(&mut self, patch: Vec<(String, onetdns_core::json::Json)>) {
         self.values.extend(patch);
     }
 
-    /// Refuses a change after which the state could not be snapshotted.
     fn check_change(&self, patch: &[(String, onetdns_core::json::Json)]) -> Result<(), String> {
         let mut next = Self {
             values: self.values.clone(),
@@ -755,8 +683,6 @@ impl RaftConfigSnapshot {
         next.encode().map(drop)
     }
 
-    /// An empty state encodes too: a log of only new leaders' empty entries still comes due for a
-    /// snapshot.
     fn encode(&self) -> Result<Vec<u8>, String> {
         if self.values.len() > MAX_RAFT_KEYS {
             return Err("Raft configuration snapshot has too many entries".into());
@@ -824,8 +750,7 @@ impl RaftConfigSnapshot {
     }
 }
 
-/// A top-level null is kept, since it records agreement to delete the key. Arrays and tables nest
-/// as in the config file, up to a depth limit.
+/// A top-level null records agreement to delete the key.
 fn encode_raft_snapshot_value(
     value: &onetdns_core::json::Json,
     out: &mut Vec<u8>,
@@ -911,7 +836,7 @@ fn decode_raft_snapshot_value(
                 .map_err(|_| "Raft configuration snapshot string is not UTF-8")?;
             Ok(Json::Str(text.to_string()))
         }
-        // Counts are not checked: every item takes at least a byte of the bounded snapshot.
+        // Not checked: every item takes at least a byte of the bounded snapshot.
         5 => {
             let count = raft_snapshot_take_u32(bytes, pos)? as usize;
             let mut items = Vec::with_capacity(count.min(1_024));
@@ -971,7 +896,6 @@ fn raft_snapshot_take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> 
     ))
 }
 
-/// The patch of a `/v1/cluster/propose` body, whose other fields the router has refused.
 pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::Json, String> {
     let json = onetdns_core::json::parse(body)
         .map_err(|error| format!("Could not parse the JSON request body: {error}"))?;
@@ -984,24 +908,19 @@ pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::J
     Ok(patch.clone())
 }
 
-/// A change names each shared setting at most once: JSON refuses a repeated key and the scope
-/// check any other name. The agreed state merges changes by key, so it holds no more.
+/// JSON refuses a repeated key, so a change names each shared setting once.
 const MAX_RAFT_KEYS: usize = keys::SHARED.count;
 
-/// Room for a change to shared settings that writes at most `MAX_CHANGE_BYTES`, wrapped as the log
-/// entry `raft_command` writes.
 const MAX_RAFT_COMMAND_BYTES: usize =
     crate::config::edit::max_patch_bytes(&keys::SHARED) + r#"{"patch":}"#.len();
 
-/// The entry a patch goes into the log as, in the form `MAX_RAFT_COMMAND_BYTES` counts.
 fn raft_command(patch: onetdns_core::json::Json) -> Vec<u8> {
     onetdns_core::json::Json::Obj(vec![("patch".to_string(), patch)])
         .to_text()
         .into_bytes()
 }
 
-/// Fields next to `patch` that this version does not know are skipped. A command older versions
-/// must not skip goes without `patch`, so they refuse it.
+/// Unknown fields are skipped; a command old versions must not skip omits `patch`.
 fn decode_raft_command_patch(
     data: &[u8],
 ) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
@@ -1015,7 +934,7 @@ fn decode_raft_command_patch(
     let onetdns_core::json::Json::Obj(patch) = patch_value else {
         return Err("The Raft configuration change has no patch object".into());
     };
-    // Counted before the scope check, so a long patch costs no key lookups.
+    // Before the scope check, so a long patch costs no key lookups.
     if patch.is_empty() || patch.len() > MAX_RAFT_KEYS {
         return Err("A Raft configuration change has too many or too few entries".into());
     }
@@ -1033,8 +952,7 @@ fn raft_patch_edit(
         .iter()
         .map(|(key, value)| {
             let literal = match value {
-                // null is agreement to delete the key; writing an empty value would not restore
-                // the default.
+                // Deletes the key; an empty value would not restore the default.
                 onetdns_core::json::Json::Null => None,
                 value => Some(json_to_raft_toml_literal(value, 0)?),
             };
@@ -1044,9 +962,7 @@ fn raft_patch_edit(
     edit_config_keys(text, &edits)
 }
 
-/// Handles `/v1/cluster/propose`. Every node applies a committed entry, and one that fails to
-/// apply stops Raft on each of them, so the patch must apply here before it is proposed. No request
-/// handler has checked these values, so the runtime checks run too.
+/// An entry that fails to apply stops Raft on every node, so it must apply here first.
 pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
     let command = raft_command(parse_cluster_proposal(body)?);
     let (handle, context) = RAFT
@@ -1061,7 +977,6 @@ pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
     })?)
 }
 
-/// With the config write lock already held.
 fn apply_raft_patch_locked(
     context: &RaftApplyContext,
     patch: &[(String, onetdns_core::json::Json)],
@@ -1099,13 +1014,7 @@ fn apply_raft_patch_locked(
     Ok(())
 }
 
-/// Adds this node's Raft identity to the cluster status JSON: the public key the other nodes should
-/// list, the next key's during a key change, and the ready-to-paste entry for their
-/// `cluster_raft_peers`. Shown even before Raft is on as long as a signing key exists, since nodes
-/// must know each other's public keys before turning it on. null without a signing key or with a
-/// malformed one.
-///
-/// Added to the text: parsed, the node numbers in `status` would pass through f64 and round.
+/// Spliced into the text: parsed, node numbers would pass through f64 and round.
 pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
     let public_key = config.raft_node_seeds().ok().map(|(seed, next)| {
         to_hex(&onetdns_cluster::transport::node_public_key(

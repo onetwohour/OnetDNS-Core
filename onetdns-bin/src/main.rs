@@ -1,43 +1,26 @@
 #[macro_use]
-/// Adds context to errors.
 mod error;
 mod atomic_file;
-/// Response cache and coalescing of identical queries.
 mod cache;
 mod cli;
-/// Raft cluster and config writes through it.
 mod cluster;
-/// The config file: edits, the per-key table, checks, and applying changes.
 mod config;
-/// Connects control API callbacks to the running server.
 mod control_api;
-/// DHCP, RA and PXE services, and lease sync.
 mod edge;
-/// Blocklist collection and filter engine setup.
 mod filters;
-/// The serving loop and one generation of the server.
 mod generation;
-/// The query handler every transport feeds.
 mod native;
-/// Operating system services, signals, privileges, and network settings.
 mod os;
-/// The resolver chain: its layers and the forward and recursive backends.
 mod resolver;
 mod supervisor;
 #[cfg(test)]
 #[path = "../tests/unit/testing/mod.rs"]
 mod testing;
-/// Stopping and joining the threads of a generation.
 mod threads;
-/// Reading, checking and swapping TLS certificates.
 mod tls_material;
-/// DNS transports: their listeners, connection admission, and how clients find them.
 mod transport;
-/// Full-screen console for `run` in a terminal.
 mod tui;
-/// Release checks, binary swap, trial run and rollback.
 mod update;
-/// Authoritative zone store, source watching and zone editing.
 mod zones;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -52,19 +35,15 @@ use tls_material::gen_cert;
 
 #[cfg(all(target_os = "linux", target_env = "musl", not(test)))]
 #[global_allocator]
-/// Per-thread caching allocator. The default allocator of static builds contends as threads grow,
-/// and query handling makes many short allocations per thread, so contention becomes latency.
+/// The allocator of static builds contends as threads grow.
 static GLOBAL_ALLOC: onetdns_core::talloc::ThreadCachedSystem =
     onetdns_core::talloc::ThreadCachedSystem;
 
-/// Program name shown to people and peers, and the executable name. Crate names cannot use it:
-/// mixed case trips `non_snake_case` under `-D warnings`.
+/// Crate names cannot use it: mixed case trips `non_snake_case`.
 pub(crate) const PRODUCT_NAME: &str = "OnetDNS";
 
-/// Looked up when started without arguments.
 pub(crate) const CONFIG_FILE_NAME: &str = "OnetDNS.toml";
 
-/// Where the dashboard opens when the config sets no `control_listen`.
 pub(crate) const DEFAULT_CONTROL_LISTEN: SocketAddr =
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8553));
 
@@ -78,8 +57,7 @@ fn main() -> BoxResult<()> {
             std::process::exit(2);
         }
     };
-    // A command whose output goes to a closed pipe ends quietly. The server keeps the Rust
-    // default of ignoring SIGPIPE: a write to a connection already closed must not end it.
+    // The server keeps ignoring SIGPIPE: a write to a closed connection must not end it.
     #[cfg(unix)]
     if !matches!(cmd, Command::Run { .. }) {
         // SAFETY: only sets how this process handles SIGPIPE.
@@ -144,8 +122,7 @@ fn main() -> BoxResult<()> {
     }
 }
 
-/// Service managers often leave the soft limit at 1024, which a busy server passes. Socket budgets
-/// are shares of it, and the processes a supervisor starts inherit it.
+/// Service managers often leave the soft limit at 1024.
 #[cfg(unix)]
 fn raise_descriptor_limit() {
     let mut limit = libc::rlimit {

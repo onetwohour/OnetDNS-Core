@@ -1,5 +1,3 @@
-//! Checks the fields of each table-array entry before it is read.
-
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -20,7 +18,6 @@ type Check = fn(&Entry) -> Result<(), ConfigError>;
 
 const SECONDARY_FIELDS: &[&str] = &["origin", "file", "primary", "primary_port", "tsig_key"];
 
-/// Each table array, the keys its entries may hold, and the check each entry must pass.
 const TABLE_ARRAYS: &[(&str, &[&str], Check)] = &[
     (
         "clients",
@@ -123,7 +120,7 @@ pub(super) fn validate_nested_config(root: &Value) -> Result<(), ConfigError> {
 
 fn check_client(entry: &Entry) -> Result<(), ConfigError> {
     let name = entry.required_str("name")?;
-    // The management API trims the name it is asked for, so " a" would be found as "a".
+    // The management API trims the name it is asked for.
     if name.trim() != name {
         return Err(ConfigError::Invalid(format!(
             "{entry}.name must not begin or end with whitespace"
@@ -352,7 +349,6 @@ fn check_zone(entry: &Entry) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// A secondary zone or a catalog, both transferred from a primary.
 fn check_secondary(entry: &Entry) -> Result<(), ConfigError> {
     entry.required_str("origin")?;
     if entry.required_str("primary")?.parse::<IpAddr>().is_err() {
@@ -465,7 +461,6 @@ fn valid_day(raw: &str) -> bool {
     matches!(raw, "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")
 }
 
-/// One entry of a table array, named `array[index]` in errors.
 struct Entry<'a> {
     array: &'a str,
     index: usize,
@@ -570,7 +565,6 @@ impl<'a> Entry<'a> {
         self.each(field, hint, reject_empty, |raw| raw.parse::<T>().is_ok())
     }
 
-    /// Every item of `field` is a string `valid` accepts.
     fn each(
         &self,
         field: &str,

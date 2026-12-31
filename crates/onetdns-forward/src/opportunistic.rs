@@ -1,7 +1,4 @@
-//! Opportunistic encryption to authoritative servers (RFC 9539). A server is asked over DoT or DoQ
-//! only after a probe got an answer that way; until then, and whenever encryption fails, it is
-//! asked in plaintext. The certificate is not checked, so this hides queries from passive observers
-//! but not from an attacker on the path.
+//! The certificate is not checked, so an attacker on the path still sees the queries.
 
 mod probe;
 pub(crate) mod tickets;
@@ -19,14 +16,13 @@ use crate::idle::server_table_bytes;
 use crate::ForwardError;
 use probe::Probe;
 
-/// How long an answer over encryption keeps a server on the encrypted path (RFC 9539 default).
+/// RFC 9539 default.
 const PERSISTENCE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
-/// How long a failure keeps a server off it (RFC 9539 default).
+/// RFC 9539 default.
 const DAMPING: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The RFC 9539 default. A query's own exchange usually has less; a timeout there only drops a
-/// success, so a probe with this timeout decides.
+/// RFC 9539 default.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,13 +32,10 @@ pub enum Encryption {
 }
 
 impl Encryption {
-    /// Tried in this order. DoQ comes first because a resumed DoQ connection carries the query in
-    /// its first flight, so asking a server that closed the idle connection costs no extra round
-    /// trip.
+    /// DoQ first: resumed, it carries the query in its first flight.
     const ALL: [Encryption; 2] = [Encryption::Doq, Encryption::Dot];
 
-    /// TCP, TLS 1.3, and the query for DoT; the QUIC handshake and the query for DoQ without a
-    /// ticket.
+    /// TCP, TLS 1.3 and the query; or the QUIC handshake and the query.
     pub fn round_trips_on_new_connection(self) -> u32 {
         match self {
             Encryption::Dot => 3,
@@ -50,7 +43,6 @@ impl Encryption {
         }
     }
 
-    /// Also its ALPN.
     pub fn name(self) -> &'static str {
         match self {
             Encryption::Dot => "dot",
@@ -59,15 +51,12 @@ impl Encryption {
     }
 }
 
-/// Where to ask a server over encryption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncryptedRoute {
     pub endpoint: SocketAddr,
     pub encryption: Encryption,
 }
 
-/// What the process remembers about servers is shared by every holder, so it survives a rebuild on
-/// reload; the ports only say where the encrypted endpoints are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpportunisticEncryption {
     dot_port: u16,
@@ -81,7 +70,6 @@ impl Default for OpportunisticEncryption {
 }
 
 impl OpportunisticEncryption {
-    /// Ports other than 853 only for tests.
     pub fn with_ports(dot_port: u16, doq_port: u16) -> Self {
         Self { dot_port, doq_port }
     }
@@ -100,7 +88,6 @@ impl OpportunisticEncryption {
         }
     }
 
-    /// Some while the server's last answer over DoT or DoQ is recent.
     pub fn route(self, server: IpAddr) -> Option<EncryptedRoute> {
         let endpoints = self.endpoints(server, true);
         memory()
@@ -112,16 +99,11 @@ impl OpportunisticEncryption {
             })
     }
 
-    /// Asks a server that answered in plaintext the same request in the background over each
-    /// encryption not known to fail, in order, until one answers, and returns at once. Does nothing
-    /// while a route is known, a probe runs, or both failed within `DAMPING`.
     pub fn probe(self, server: IpAddr, request: &Message) {
         self.probe_endpoints(server, true, request);
     }
 
-    /// `probe` for a server a zone names that has not answered. Anyone's address may be named, so
-    /// only DoT is tried, which starts with a SYN no larger than the query a plaintext server gets.
-    /// The first packet of DoQ is many times that.
+    /// Anyone's address may be named, and DoQ's first packet is many times a query.
     pub fn probe_unanswered(self, server: IpAddr, request: &Message) {
         self.probe_endpoints(server, false, request);
     }
@@ -132,9 +114,7 @@ impl OpportunisticEncryption {
         }
     }
 
-    /// Records that a query over `route` went unanswered past the time the resolver waits for it.
-    /// Like a timeout shorter than a probe's, this drops a success but not a failure: the server
-    /// is asked in plaintext until a probe gets an answer again.
+    /// Drops a success, but is no failure.
     pub fn outlasted(self, route: EncryptedRoute) {
         memory_of(route.endpoint.ip()).record(
             (route.endpoint, route.encryption),
@@ -144,7 +124,6 @@ impl OpportunisticEncryption {
     }
 }
 
-/// Servers whose last answer over encryption is recent, each with the protocol queries to it use.
 pub fn encrypted_servers() -> Vec<(IpAddr, Encryption)> {
     let now = Instant::now();
     let mut servers = Vec::new();
@@ -169,12 +148,9 @@ pub fn encrypted_servers() -> Vec<(IpAddr, Encryption)> {
 
 type Key = (SocketAddr, Encryption);
 
-/// Where a server may be asked over encryption, in the order tried.
 struct Endpoints {
     keys: [Key; 2],
-    /// The server's hash in `memory`.
     hash: u64,
-    /// Whether the server answered in plaintext, so that packets sent to it go to a server.
     answered: bool,
 }
 
@@ -182,19 +158,15 @@ struct Endpoints {
 enum Status {
     Probing,
 
-    /// When it last answered over encryption.
     Answered(Instant),
 
     Failed(Instant),
 }
 
-/// What a status decides now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    /// Answered within `PERSISTENCE`: queries go this way.
     Encrypted,
     Probing,
-    /// Failed within `DAMPING`: not tried again until then.
     Failed,
     Expired,
 }
@@ -217,12 +189,10 @@ enum Outcome {
     Answered,
     Failed,
 
-    /// Timed out sooner than a probe would have; says nothing about the server.
     CutShort,
 }
 
-/// Hashes as its server's IP, so the hash that picks a server's shard also finds both of its
-/// endpoints there.
+/// Hashes as the server's IP, so both of its endpoints share a shard.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ByServer(Key);
 
@@ -232,8 +202,6 @@ impl Hash for ByServer {
     }
 }
 
-/// Per encrypted endpoint, the RFC 9539 state reduced to what changes a decision. It hashes with
-/// the hasher the memory was built with.
 struct Memory {
     status: BoundedMap<ByServer, Status>,
 }
@@ -255,8 +223,6 @@ impl Memory {
         keys.find(|&key| self.state(server, key, now) == Some(State::Encrypted))
     }
 
-    /// The endpoint to probe now, marked as probing. None while one answers, one is being probed,
-    /// or all to be tried failed within `DAMPING`.
     fn claim_probe(&mut self, server: &Endpoints, now: Instant) -> Option<Key> {
         if self.route(server, now).is_some() {
             return None;
@@ -288,7 +254,6 @@ impl Memory {
         }
     }
 
-    /// For a probe that ended without recording anything.
     fn release(&mut self, key: Key) {
         if self.status.peek(&ByServer(key)) == Some(&Status::Probing) {
             self.status.pop(&ByServer(key));
@@ -296,7 +261,6 @@ impl Memory {
     }
 }
 
-/// Split by server, so resolver threads asking different servers rarely take the same lock.
 fn memory() -> &'static Sharded<Memory> {
     static MEMORY: OnceLock<Sharded<Memory>> = OnceLock::new();
     MEMORY.get_or_init(|| {
@@ -305,14 +269,11 @@ fn memory() -> &'static Sharded<Memory> {
     })
 }
 
-/// A server's endpoints share a shard, so a decision about the server takes one lock.
 fn memory_of(server: IpAddr) -> MutexGuard<'static, Memory> {
     memory().lock(&server)
 }
 
-/// Records how an exchange given `timeout` ended, `error` None for an answer. A timeout shorter
-/// than a probe's says nothing about the server, and neither does having no socket to ask it with,
-/// which leaves the record as it is.
+/// A timeout shorter than a probe's says nothing, and neither does having no socket.
 pub(crate) fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) {
     let outcome = match error {
         Some(ForwardError::Busy) => return,

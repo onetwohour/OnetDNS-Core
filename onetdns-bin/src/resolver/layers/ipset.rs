@@ -1,5 +1,3 @@
-//! Adds answered addresses to Linux ipsets, so firewall or routing rules can follow names.
-
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
@@ -12,7 +10,6 @@ use super::{configured_name_key, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
 use onetdns_proto::suffix_map::{SuffixMap, SPREAD};
 
-/// The configured names and every name under them.
 pub(crate) struct TrackedDomains(SuffixMap<()>);
 
 impl TrackedDomains {
@@ -31,21 +28,15 @@ impl TrackedDomains {
             .map_err(|_| "Too many DNS names to track in ipset".to_string())
     }
 
-    /// `qname` is uncompressed wire in any case.
     pub(crate) fn covers(&self, qname: &[u8]) -> bool {
         self.0.any(qname)
     }
 }
 
-/// Slots per address family for the addresses already added.
 const FRESH_SLOTS: usize = 1 << 13;
 const TAG_BITS: u64 = !(u32::MAX as u64);
 
-/// Addresses added recently, each until the answer that added it expires. A slot holds one address:
-/// a tag in the high 32 bits (the IPv4 address itself, or the low half of a keyed hash for IPv6)
-/// and the expiry in seconds since boot in the low 32. An address landing on a taken slot replaces it, which
-/// costs only an extra add later. A check only loads, so an answer repeated on many cores leaves
-/// the cache line shared.
+/// The tag in the high 32 bits, the expiry in seconds since boot in the low 32.
 struct Fresh {
     slots: Box<[AtomicU64]>,
     hasher: RandomState,
@@ -62,7 +53,6 @@ impl Fresh {
         }
     }
 
-    /// The address's slot and its tag, already in place in the high bits.
     fn slot(&self, ip: IpAddr) -> (&AtomicU64, u64) {
         let (hash, tag) = match ip {
             // The tag is the whole address, so a seeded mix only has to spread the slots.
@@ -82,7 +72,6 @@ impl Fresh {
     }
 }
 
-/// One set and the addresses recently added to it.
 struct Target {
     set: String,
     fresh: Fresh,
@@ -97,7 +86,6 @@ impl Target {
     }
 }
 
-/// An address to add, with the slot it claimed if it got one.
 struct Due<'a> {
     set: &'a str,
     ip: IpAddr,
@@ -109,7 +97,6 @@ pub struct IpsetLayer {
     domains: TrackedDomains,
     v4: Option<Target>,
     v6: Option<Target>,
-    /// `add_to_sets`; a test puts in one whose adds it can see.
     add: fn(&[Due<'_>]) -> Vec<Result<(), AddError>>,
 }
 
@@ -129,8 +116,7 @@ impl IpsetLayer {
         })
     }
 
-    /// Answer addresses not added since their last answer expired. Each claims its slot first, so
-    /// an answer on another core meanwhile does not add it again.
+    /// Each claims its slot first, so another core does not add it again.
     fn due(&self, resp: &Message, now: u32) -> Vec<Due<'_>> {
         let mut due = Vec::new();
         for record in &resp.answers {
@@ -173,7 +159,6 @@ impl IpsetLayer {
     }
 }
 
-/// Reports failed adds and frees their slots, so the next answer tries again.
 fn settle(due: &[Due<'_>], results: Vec<Result<(), AddError>>) {
     for (entry, result) in due.iter().zip(results) {
         if let Err(error) = result {
@@ -216,14 +201,13 @@ fn add_to_sets(due: &[Due<'_>]) -> Vec<Result<(), AddError>> {
     vec![Err(AddError::NoReply); due.len()]
 }
 
-/// ipset commands over netfilter netlink, in the form the `ipset` tool sends them.
 #[cfg(target_os = "linux")]
 mod netlink {
     use std::net::IpAddr;
 
     use super::{AddError, Due};
 
-    // Values from linux/netlink.h and linux/netfilter/ipset/ip_set.h.
+    // From linux/netlink.h and linux/netfilter/ipset/ip_set.h.
     const NLM_F_REQUEST: u16 = 1;
     const NLM_F_ACK: u16 = 4;
     const NLMSG_ERROR: u16 = 2;
@@ -266,8 +250,7 @@ mod netlink {
         buf[at..at + 2].copy_from_slice(&len.to_ne_bytes());
     }
 
-    /// Without `NLM_F_EXCL`, so an address already in the set is not an error and gets the set's
-    /// timeout again.
+    /// Without `NLM_F_EXCL`, so an address already in the set gets its timeout again.
     pub(super) fn encode_add(buf: &mut Vec<u8>, seq: u32, set: &str, ip: IpAddr) {
         let start = buf.len();
         buf.extend_from_slice(&[0; 4]);
@@ -303,7 +286,6 @@ mod netlink {
         buf[start..start + 4].copy_from_slice(&len.to_ne_bytes());
     }
 
-    /// Fills `results[seq - 1]` from each acknowledgement in `reply`.
     pub(super) fn read_acks(mut reply: &[u8], results: &mut [Result<(), AddError>]) -> usize {
         let mut answered = 0;
         while reply.len() >= NLMSG_HDRLEN {
@@ -334,11 +316,10 @@ mod netlink {
         answered
     }
 
-    /// Bounds the acknowledgements queued at once to well under a socket's receive buffer.
+    /// Keeps the queued acknowledgements well under a socket's receive buffer.
     const REQUESTS_PER_SEND: usize = 64;
 
-    /// Requests are sent in groups. The kernel handles them inside the send, so their
-    /// acknowledgements are already queued when it returns and reading them never waits.
+    /// The kernel answers inside the send, so reading never waits.
     pub(super) fn add(due: &[Due<'_>]) -> Vec<Result<(), AddError>> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -363,8 +344,7 @@ mod netlink {
         // SAFETY: fd is a descriptor this function just opened and nothing else owns.
         let socket = unsafe { OwnedFd::from_raw_fd(fd) };
         let one: libc::c_int = 1;
-        // SAFETY: optval points to a c_int that lives for the call. Kernels without the option
-        // echo each request in its acknowledgement, which only makes them longer.
+        // SAFETY: optval points to a c_int that lives for the call.
         unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
@@ -437,8 +417,7 @@ impl Resolver for IpsetLayer {
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         let resp = match self.inner.resolve_outcome(req) {
             ResolveOutcome::Response(resp) => resp,
-            // The sets serve every client, and the rule withholds these addresses from the clients
-            // it applies to.
+            // The sets serve every client, but the rule applies only to some.
             outcome @ (ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_)) => return outcome,
         };
         if req

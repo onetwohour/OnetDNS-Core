@@ -9,14 +9,12 @@ use crate::infra::InfraKey;
 use crate::keys::ZoneTrust;
 use crate::testing::{a_answer, base, name_key, ns_addr_key, referral, spawn_server, AMPLE};
 
-/// The IPv4 addresses kept for the name server `name`.
 fn addrs_cached(rec: &Recursor, name: &Name) -> Option<Vec<IpAddr>> {
     let kept = rec.ns_addr_cached(name, RecordType::A);
     kept.map(|(addrs, _)| addrs)
 }
 
 impl Recursor {
-    /// Drops an expired entry on the way out.
     pub(crate) fn deleg_cached(&self, zone: &Name) -> Option<Vec<SocketAddr>> {
         let mut key = [0u8; 255];
         let key = zone.canonical_key_into(&mut key)?;
@@ -119,7 +117,6 @@ fn zero_ttl_ns_state_is_not_cached_and_large_entries_are_bounded() {
 }
 
 #[test]
-/// They are cached by the type asked for.
 fn only_addresses_of_the_type_asked_for_are_taken() {
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     let ns = Name::from_str("ns.example").unwrap();
@@ -238,7 +235,6 @@ fn delegation_cache_deepest_evict_and_expiry() {
     assert_eq!(zone.to_ascii_lower(), "microsoft.com");
     assert_eq!(servers, ms_srv);
 
-    // The DS of a cut is asked of the parent, not of the servers the cut delegates to.
     let (zone, servers) = rec
         .deepest_cached_delegation(&ms, RecordType::DS)
         .expect("cached parent delegation");
@@ -290,7 +286,6 @@ fn server_caches_charge_what_they_keep() {
     );
     assert!(addrs_cached(&rec, &last).is_some());
 
-    // Each entry holds at least its name and the addresses it keeps.
     let name = zone(0).canonical_key().len();
     let held = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>();
     let delegations = held(&mut rec.deleg_cache.each().map(|shard| shard.len()));
@@ -404,9 +399,6 @@ fn recursive_state_caches_enforce_exact_lru_capacity() {
 
 const GLUELESS_TARGET: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 58);
 
-/// The root delegates target.test to ns1.a.test and ns2.b.test without glue, and each name
-/// answers its own address authoritatively: one silent server, one answering. The root logs the
-/// queries it receives by name and type. With `dead_first`, ns1.a.test is the silent one.
 fn spawn_glueless_delegation(
     ips: [Ipv4Addr; 3],
     port: u16,
@@ -474,8 +466,6 @@ fn has_glueless_target(resp: &Message) -> bool {
 }
 
 #[test]
-/// Resolving every name would let one slow server take the remaining time. When the first name
-/// points at an answering server, the second must not be asked.
 fn glueless_nameserver_lookup_stops_at_the_first_usable_address() {
     const PORT: u16 = 5417;
     let (root, seen) = spawn_glueless_delegation(
@@ -505,8 +495,6 @@ fn glueless_nameserver_lookup_stops_at_the_first_usable_address() {
 }
 
 #[test]
-/// Time per server is divided including the names left; spending it all on the one address
-/// would leave no time for the second name.
 fn glueless_nameserver_lookup_resolves_the_next_name_when_the_first_is_dead() {
     const PORT: u16 = 5418;
     let (root, seen) = spawn_glueless_delegation(
@@ -546,8 +534,6 @@ fn glueless_nameserver_lookup_resolves_the_next_name_when_the_first_is_dead() {
 }
 
 #[test]
-/// The names' addresses in one family are asked for before any in the other, IPv6 only with a
-/// route for it.
 fn name_server_addresses_are_asked_in_every_family_in_use() {
     const A: RecordType = RecordType::A;
     const AAAA: RecordType = RecordType::AAAA;
@@ -607,8 +593,6 @@ fn a_name_server_with_only_an_ipv6_address_is_found() {
 }
 
 #[test]
-/// The lookup limit is a depth: the names of one referral are looked up at the same depth, so a
-/// name without an address does not use up the lookup of the next.
 fn the_names_of_one_referral_share_one_lookup_depth() {
     const PORT: u16 = 5442;
     let server = Ipv4Addr::new(127, 0, 0, 171);
@@ -646,9 +630,6 @@ fn the_names_of_one_referral_share_one_lookup_depth() {
 }
 
 #[test]
-/// The address only picks a destination and the answer is validated through the chain, so
-/// validating this lookup would only spend time fetching DNSKEYs. The name asked for lies in a
-/// domain left unvalidated, so a DNSKEY query can only come from the address lookup.
 fn glueless_nameserver_lookup_does_not_validate() {
     const PORT: u16 = 5419;
     let (root, seen) = spawn_glueless_delegation(

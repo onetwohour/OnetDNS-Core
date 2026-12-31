@@ -1,13 +1,10 @@
 #!/bin/sh
-# DNSSEC 검증 처리량 비교(O-U-O 또는 B-C-U-C-B). 서명된 3계층에 대해 검증 리졸버가 매 해석마다
-# 서명 검증을 수행한다. 미스 단일 패스(-n 1)로 검증 CPU를 포함해 측정.
-# 자산: generate-delegation.sh를 DNSSEC 모드로 먼저 생성해야 한다.
-# usage: unshare -rn sh -c 'ip link set lo up; sh run-dnssec-bench.sh DNSSEC_DIR ONETDNS_BIN [BASELINE_BIN]'
+# usage: unshare -rn sh -c 'ip link set lo up; sh run-dnssec-bench.sh DNSSEC_DIR BIN [BASELINE]'
 set -eu
 D=${1:?dnssec benchdir(=generate-delegation DNSSEC 출력)}
 BIN=${2:?onetdns binary}
 BASELINE_BIN=${3:-}
-# 출하 기본값(0=재귀 자동, CPU당 UDP 5)으로 측정한다. 스레드 대등 조건을 보려면 1을 준다.
+# 0 is the default count; 1 gives both engines one thread.
 WORKERS=${4:-0}
 SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 WORK="$D/run-dnssec-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -33,7 +30,6 @@ abort() {
 trap cleanup EXIT
 trap abort HUP INT TERM
 
-# 권한 3계층(서명됨) 시작
 taskset -c 0 "$BIN" --config "$D/authority-root.toml" --no-web --no-supervisor >"$WORK/ar.log" 2>&1 &
 ROOT_PID=$!
 taskset -c 0 "$BIN" --config "$D/authority-tld.toml" --no-web --no-supervisor >"$WORK/at.log" 2>&1 &
@@ -65,7 +61,6 @@ wait_authority 127.0.1.1 . SOA
 wait_authority 127.0.2.1 test. SOA
 wait_authority 127.0.3.1 a00.z0007.test. A 192.0.2.1
 
-# OnetDNS 검증 리졸버 설정
 sed -e "s/^dnssec = .*/dnssec = true/" -e "s/^workers = .*/workers = $WORKERS/" \
   "$SRC/onetdns-recurse.toml" > "$WORK/onetdns-val.toml"
 {
@@ -73,14 +68,11 @@ sed -e "s/^dnssec = .*/dnssec = true/" -e "s/^workers = .*/workers = $WORKERS/" 
   echo "dnssec_rfc5011 = false"
   echo "dnssec_strict = true"
 } >> "$WORK/onetdns-val.toml"
-# A/B 실험용: 추가 설정 줄을 환경으로 주입한다.
 if [ -n "${ONETDNS_EXTRA_CONF:-}" ]; then
   printf '%s\n' "$ONETDNS_EXTRA_CONF" >> "$WORK/onetdns-val.toml"
 fi
 
-# Unbound 검증 설정: 루트 DS를 trust-anchor로. root-ds.txt는 "  . 3600 IN DS ..".
-# validator 모듈 없이는 trust-anchor를 줘도 Unbound가 검증을 아예 하지 않는다
-# (AD 없이 응답) — 검증 대 비검증을 비교하는 무효 측정이 되므로 함께 켠다.
+# Without the validator module Unbound ignores its trust anchor.
 sed -e "s|ROOTHINTS|$WORK/root.hints|g" \
     -e 's|module-config: "iterator"|module-config: "validator iterator"|' \
     -e 's|qname-minimisation: no|qname-minimisation: yes|' \
@@ -102,9 +94,7 @@ run_one() { # name cmd...
     echo "$nm resolver failed during startup; inspect $WORK/$nm.log" >&2
     return 1
   fi
-  # 정답+검증(AD 비트) 확인 — +short는 헤더 flags 줄(AD)을 버려 검증 성공을 못 본다.
-  # dig는 무응답 시 9로 끝난다. set -e에 걸려 스크립트가 죽으면 정작 아래 WARN이
-  # 못 찍히고 뒤 브래킷·정리까지 날아가므로 대입이 항상 성공하게 한다.
+  # +short drops the flags, and dig exits 9 without an answer.
   resp=$(dig +dnssec @127.0.0.1 -p 5300 a00.z0007.test A 2>/dev/null || true)
   ans=$(printf '%s\n' "$resp" | awk 'tolower($1)=="a00.z0007.test." && $4=="A"{print $5; exit}')
   ad=no
@@ -173,7 +163,6 @@ else
   run_one onetdns_val2 taskset -c 2 "$BIN" --config "$WORK/onetdns-val.toml" --no-web --no-supervisor
   check_bracket onetdns "$O1" "$O2"
 fi
-# 검증 전제(정답+AD)가 깨진 회차가 있으면 그 측정값은 무효다 — 종료 코드로 알린다.
 echo "artifacts=$WORK"
 echo done
 exit "$rc"

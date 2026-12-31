@@ -1,6 +1,3 @@
-//! Keeps the service catalog current from the public repository, so service rules change without a
-//! release. A fetched catalog is saved in the blocklist cache and read again at startup.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +24,6 @@ pub(super) fn in_use(cfg: &Config) -> bool {
             .any(|client| !client.blocked_services.is_empty())
 }
 
-/// When the catalog was last fetched; a new generation fetches it once more.
 #[derive(Default)]
 pub(super) struct CatalogRefresh {
     fetched_at: Option<Uptime>,
@@ -43,7 +39,7 @@ impl CatalogRefresh {
         }
     }
 
-    /// True when a newer catalog replaced the current one, so the filter needs a rebuild.
+    /// True when the filter needs a rebuild.
     pub(super) fn run_if_due(
         &mut self,
         resolver: &HostResolver,
@@ -73,7 +69,6 @@ impl CatalogRefresh {
     }
 }
 
-/// Adopts the saved catalog when it is newer than the built-in one.
 pub(crate) fn load_cache(cache_dir: Option<&Path>) {
     let Some(path) = cache_dir.map(|dir| dir.join(CACHE_FILE)) else {
         return;

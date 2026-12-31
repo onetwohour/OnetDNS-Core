@@ -1,5 +1,3 @@
-//! Tells whether a file changed since it was last looked at, without reading it.
-
 use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -7,30 +5,26 @@ use std::time::{Duration, SystemTime};
 /// FAT keeps times to two seconds, the coarsest of any file system in use.
 const COARSEST_TICK: Duration = Duration::from_secs(2);
 
-/// How the file at a path stood when it was looked at, which can be that there was none. Every
-/// write, replacement and restore gives another one, even when the modification time is put back.
 /// Take it before reading the file, so that a write during the read shows too.
 #[derive(Clone, Copy, Debug)]
 pub struct FileStamp {
     /// None for no file.
     mark: Option<Mark>,
-    /// The last change lies further back than a clock tick, so a later one carries another time.
+    /// False within a tick of the last change, as another could carry the same time.
     settled: bool,
 }
 
-/// What the file system says of a file's identity and changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mark {
     volume: u64,
     file: u64,
     len: u64,
     modified: Duration,
-    /// Set by the file system at every change, which programs cannot put back.
+    /// Set by the file system at every change; programs cannot put it back.
     changed: Duration,
 }
 
 impl FileStamp {
-    /// Follows a symbolic link to the file it names.
     pub fn of(path: &Path) -> io::Result<Self> {
         Self::taken_at(path, SystemTime::now())
     }
@@ -50,19 +44,15 @@ impl FileStamp {
         Ok(Self { mark, settled })
     }
 
-    /// Whether there was a file.
     pub fn exists(&self) -> bool {
         self.mark.is_some()
     }
 
-    /// Whether the file is as it was at `earlier`. One that changed within a clock tick before
-    /// `earlier` may have changed again under the same time, so it does not count as unchanged.
     pub fn unchanged_since(&self, earlier: &Self) -> bool {
         earlier.settled && self.mark == earlier.mark
     }
 }
 
-/// How long before 1970 the times of [`Mark`] begin.
 #[cfg(not(windows))]
 const BEFORE_1970: Duration = Duration::ZERO;
 

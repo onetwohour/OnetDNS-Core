@@ -1,11 +1,5 @@
 #!/bin/sh
-# 권한 서버 벤치용 존 파일과 질의 목록을 만든다.
-#
 # usage: sh generate-zone.sh WORKDIR [OWNERS=100000]
-#
-# 존은 A 레코드 위주로 만든다 — 권한 서빙의 핵심 경로(이름 조회 → RRset 반환 →
-# 응답 인코딩)를 재려는 것이지 RDATA 종류별 파싱을 재려는 것이 아니다. 질의 목록은
-# 존 안의 이름만 담아 전부 NOERROR가 나오게 하고, 정답 확인은 첫 이름으로 한다.
 set -eu
 W=${1:?workdir}
 OWNERS=${2:-100000}

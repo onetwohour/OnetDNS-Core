@@ -1,5 +1,3 @@
-//! Management API: blocklist subscriptions.
-
 use std::collections::HashSet;
 
 use super::*;
@@ -73,7 +71,7 @@ fn subscribe(cfg: &mut Config, url: &str, title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A URL the config file lists twice is one list, so every entry of it goes.
+/// A URL the file lists twice is one list, so every entry of it goes.
 fn unsubscribe(cfg: &mut Config, url: &str) -> Result<(), String> {
     ensure_subscribed(cfg, url)?;
     cfg.disabled_blocklist_urls
@@ -121,7 +119,6 @@ pub(super) fn error_response(status: &'static str, message: &str) -> ApiResponse
     )
 }
 
-/// The `error` field of a failed response, or the whole body when it has none.
 fn response_error(response: &ApiResponse) -> String {
     onetdns_core::json::parse(&response.2)
         .ok()
@@ -160,7 +157,6 @@ fn list_json(
 }
 
 impl ControlDeps {
-    /// Subscribed and preset lists with the rule count of each.
     pub(super) fn subscriptions_list(&self) -> String {
         let cfg = self.runtime_cfg.load();
         let mut rules = 0;
@@ -204,9 +200,7 @@ impl ControlDeps {
         )
     }
 
-    /// Downloads the list before subscribing to it, so a list that cannot be downloaded is not
-    /// saved. With `background`, the download and save run as a job and the response carries
-    /// its id.
+    /// Downloads first, so a list that cannot be downloaded is not saved.
     pub(super) fn subscription_add(self: &Arc<Self>, body: &str) -> ApiResponse {
         let request = match NewSubscription::parse(body) {
             Ok(request) => request,
@@ -291,8 +285,7 @@ impl ControlDeps {
         Ok(format!("{{\"removed\":true,{}}}", result.json_fields()))
     }
 
-    /// Enables or disables a subscription. A list without a saved copy is downloaded first, or by a
-    /// job under `Background`, and is enabled also when that fails: the refresh job tries again.
+    /// Enabled also when the download fails: the refresh job tries again.
     pub(super) fn subscription_update(
         self: &Arc<Self>,
         body: &str,
@@ -332,7 +325,6 @@ impl ControlDeps {
         ))
     }
 
-    /// The right to download `url` when it is a subscription without a saved copy.
     fn claim_missing(&self, url: &str) -> Option<Claim> {
         if !is_subscribed(&self.runtime_cfg.load(), url) {
             return None;
@@ -346,7 +338,6 @@ impl ControlDeps {
         lists.claim(&source)
     }
 
-    /// Downloads one list now, or as a job under `Background`.
     pub(super) fn subscription_refresh(
         self: &Arc<Self>,
         body: &str,
@@ -378,7 +369,6 @@ impl ControlDeps {
         }
     }
 
-    /// Starts a job that refreshes every blocklist in use that no other job is fetching.
     pub(super) fn job_refresh(self: &Arc<Self>) -> ApiResponse {
         let mut lists = sources::active(&self.runtime_cfg.load());
         lists.retain(|source| source.kind == Kind::Blocklist);

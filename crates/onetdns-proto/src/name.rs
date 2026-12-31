@@ -1,8 +1,3 @@
-//! DNS names: label storage, parsing, and compressed encoding. A name is stored as its wire-format
-//! label octets, not as a String: labels need not be UTF-8, and a round trip through a string would
-//! corrupt octets like 0xFF and make different names look equal. Case is ignored only when
-//! comparing.
-
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{hash_map::RandomState, HashMap};
@@ -13,26 +8,17 @@ use std::sync::Arc;
 use crate::wire::{Reader, Writer};
 use crate::ProtoError;
 
-/// Including length octets and the root label (RFC 1035).
 pub const MAX_NAME_LEN: usize = 255;
 
 /// Each label below the root takes at least two octets.
 const MAX_LABELS: usize = (MAX_NAME_LEN - 1) / 2;
 
-/// Compression pointers one name may follow. A compressor points where a name it wrote starts, so
-/// each pointer leads to a label or to the root: one per label a name holds, and one more.
+/// A pointer leads to a label or the root: one per label a name holds, and one more.
 const MAX_JUMPS: usize = MAX_LABELS + 1;
 
-/// Entries NameMap::clear keeps for reuse. Compression state is discarded per message; keeping the
-/// capacity left by one pathological message would tie up that memory for the worker's lifetime, so
-/// everything is dropped past this.
+/// Past this one hostile message would hold its table for the worker's lifetime.
 const MAX_RETAINED_NAME_ENTRIES: usize = 64;
 
-/// Walks labels from either end without copying. `front` and `back` are byte offsets into the wire.
-/// Labels are length-prefixed, so stepping back one label means scanning from the front again,
-/// which is why next_back is linear.
-///
-/// `back` excludes the root label's 0 octet.
 #[derive(Debug, Clone, Copy)]
 pub struct Labels<'a> {
     wire: &'a [u8],
@@ -41,8 +27,6 @@ pub struct Labels<'a> {
 }
 
 impl<'a> Labels<'a> {
-    /// The labels of an uncompressed wire name, accepted as [`Name::from_uncompressed_wire`]
-    /// accepts it, without copying it into a name.
     pub fn from_uncompressed_wire(bytes: &'a [u8]) -> Option<Self> {
         if bytes.is_empty() || bytes.len() > MAX_NAME_LEN {
             return None;
@@ -73,7 +57,6 @@ impl<'a> Labels<'a> {
         labels.next()
     }
 
-    /// Counts in O(labels): the storage is a chain of length prefixes.
     pub fn len(&self) -> usize {
         let mut count = 0;
         let mut cursor = self.front;
@@ -146,14 +129,7 @@ impl<'a> DoubleEndedIterator for Labels<'a> {
     }
 }
 
-/// Uncompressed wire form in shared ownership. `Arc<[u8]>` makes a clone a reference count
-/// increment; names are cloned constantly in response assembly and cache keys, so this removes
-/// hot-path allocations.
-///
-/// The derived PartialEq is case-sensitive; use eq_ignore_case for DNS comparison. Hash and Ord see
-/// the same bytes, so as hash map keys, names differing in case are different entries.
-///
-/// `wire` always ends in a 0 octet and is at most MAX_NAME_LEN long.
+/// Equality and hashing are case-sensitive; `eq_ignore_case` compares as DNS does.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Name {
     wire: Arc<[u8]>,
@@ -165,14 +141,12 @@ impl Default for Name {
     }
 }
 
-/// Lets a map keyed by names be searched with a wire form, without building a name.
 impl std::borrow::Borrow<[u8]> for Name {
     fn borrow(&self) -> &[u8] {
         &self.wire
     }
 }
 
-/// Drops the first label of a [`Name::canonical_key_into`] key; None at the root.
 pub fn parent_canonical_key(key: &[u8]) -> Option<&[u8]> {
     let label_len = usize::from(*key.first()?);
     if label_len == 0 {
@@ -182,8 +156,7 @@ pub fn parent_canonical_key(key: &[u8]) -> Option<&[u8]> {
 }
 
 impl Name {
-    /// Allocates instead of sharing one global root: every EDNS message has a root owner, and a
-    /// shared one would have every core write its reference count.
+    /// Not one shared root: every core would write its reference count.
     pub fn root() -> Self {
         Self {
             wire: Arc::from([0u8]),
@@ -194,12 +167,10 @@ impl Name {
         self.wire.len() == 1
     }
 
-    /// Its allocation's size, counted whole even when other names share it.
     pub fn heap_bytes(&self) -> usize {
         crate::heap_block(2 * std::mem::size_of::<usize>() + self.wire.len())
     }
 
-    /// Excludes the trailing root label.
     pub fn labels(&self) -> Labels<'_> {
         Labels {
             wire: &self.wire,
@@ -208,20 +179,10 @@ impl Name {
         }
     }
 
-    /// 0 for the root.
     pub fn num_labels(&self) -> usize {
         self.labels().len()
     }
 
-    /// Parses presentation format, decoding RFC 1035 escapes: a backslash and three decimal digits
-    /// is one octet of that value, and a backslash before any other character removes its special
-    /// meaning. An escaped dot is a byte inside the label, not a separator.
-    ///
-    /// Without decoding them, names in zone files written by other servers change silently: a label
-    /// containing a dot becomes two labels, and a decimal escape stays four characters.
-    ///
-    /// One trailing unescaped dot marks the root. Empty labels, labels over 63 octets, and names
-    /// over 255 octets are refused.
     pub fn from_str(s: &str) -> Result<Self, ProtoError> {
         let bytes = s.as_bytes();
         let mut labels: Vec<Vec<u8>> = Vec::new();
@@ -277,8 +238,6 @@ impl Name {
         Self::from_labels(labels)
     }
 
-    /// Labels need not be UTF-8; each must be 1 to 63 octets, and the total is checked for overflow
-    /// too.
     pub fn from_labels(labels: Vec<Vec<u8>>) -> Result<Self, ProtoError> {
         let mut total = 1usize;
         for label in &labels {
@@ -301,15 +260,12 @@ impl Name {
         Ok(Self { wire: wire.into() })
     }
 
-    /// Lowercased wire form, for cache and map keys. Length prefixes stay: joining with dots would
-    /// make a.b+c and a+b.c the same key. Allocates; hot paths use canonical_key_into.
     pub fn canonical_key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire.len());
         self.push_canonical_key(&mut out);
         out
     }
 
-    /// Appends the canonical key to `out`: the form RFC 4034 signs a name in, never compressed.
     pub fn push_canonical_key(&self, out: &mut Vec<u8>) {
         for label in self.labels() {
             out.push(label.len() as u8);
@@ -318,15 +274,10 @@ impl Name {
         out.push(0);
     }
 
-    /// Writes the canonical key into `out` without allocating; usually a [u8; 255] stack array.
-    /// `None` when `out` is too small.
     pub fn canonical_key_into<'a>(&self, out: &'a mut [u8]) -> Option<&'a [u8]> {
         self.write_canonical_from(0, out)
     }
 
-    /// Canonical key of the rightmost `label_count` labels, without building the suffix name. QNAME
-    /// minimization and zone selection use it to walk several suffixes of one name. A count above
-    /// the actual one gives the whole name.
     pub fn canonical_suffix_key_into<'a>(
         &self,
         label_count: usize,
@@ -341,7 +292,6 @@ impl Name {
         self.write_canonical_from(start, out)
     }
 
-    /// `start` must be a label boundary; anywhere else yields a broken name.
     fn write_canonical_from<'a>(&self, start: usize, out: &'a mut [u8]) -> Option<&'a [u8]> {
         let needed = self.wire.len().checked_sub(start)?;
         if needed > out.len() {
@@ -365,17 +315,12 @@ impl Name {
         Some(&out[..needed])
     }
 
-    /// Lowercase presentation form without the trailing dot; the root is empty. `from_str` reads it
-    /// back as the same name, so names that differ beyond case never share a text.
     pub fn to_ascii_lower(&self) -> String {
         let mut out = String::with_capacity(self.wire.len());
         let _ = write_lower_labels(&mut out, self.labels());
         out
     }
 
-    /// The derived PartialEq and Hash are case-sensitive, so names collected as hash map keys must
-    /// go through this, or one name splits into several. An already lowercase name is borrowed
-    /// without touching even the reference count; aggregation then only bumps a counter.
     pub fn to_ascii_lower_name(&self) -> Cow<'_, Name> {
         if !self.wire.iter().any(|byte| byte.is_ascii_uppercase()) {
             return Cow::Borrowed(self);
@@ -383,7 +328,6 @@ impl Name {
         Cow::Owned(self.with_case(|_| false))
     }
 
-    /// The same name with a capital wherever `upper` says so of a letter's place in the wire form.
     pub fn with_case(&self, upper: impl Fn(usize) -> bool) -> Self {
         let octets = self.wire.iter().enumerate();
         // A length octet is at most 63, below every letter.
@@ -396,7 +340,6 @@ impl Name {
         }
     }
 
-    /// Ancestor made of the rightmost `n` labels; the name itself when it has no more than that.
     pub fn suffix(&self, n: usize) -> Name {
         let mut skip = self.num_labels().saturating_sub(n);
         if skip == 0 {
@@ -412,8 +355,6 @@ impl Name {
         }
     }
 
-    /// The name with its rightmost `n` labels replaced by `with`, the substitution a DNAME makes
-    /// (RFC 6672); an `n` of 0 appends `with`. None when the result would pass 255 octets.
     pub fn replace_suffix(&self, n: usize, with: &Name) -> Option<Name> {
         let mut kept = self.num_labels().saturating_sub(n);
         let mut end = 0;
@@ -433,13 +374,10 @@ impl Name {
         })
     }
 
-    /// DNS name comparison: label octets compared ASCII case-insensitively.
     pub fn eq_ignore_case(&self, other: &Name) -> bool {
         self.wire.eq_ignore_ascii_case(&other.wire)
     }
 
-    /// Whether `suffix` is this name or an ancestor of it. Matches only at label boundaries: x.test
-    /// is under test, attest is not. Bailiwick and zone membership checks rely on this.
     pub fn ends_with_ignore_case(&self, suffix: &Name) -> bool {
         let own_labels = self.num_labels();
         let suffix_labels = suffix.num_labels();
@@ -453,8 +391,7 @@ impl Name {
         self.wire[start..].eq_ignore_ascii_case(&suffix.wire)
     }
 
-    /// RFC 4034 canonical order: labels compared from the TLD end, by octet with case folded, so
-    /// siblings sit next to each other and an NSEC interval holds. A shorter name sorts first.
+    /// RFC 4034 canonical order.
     pub fn canonical_cmp(&self, other: &Name) -> Ordering {
         fn starts(wire: &[u8]) -> ([u8; MAX_LABELS], usize) {
             let (mut starts, mut count, mut at) = ([0; MAX_LABELS], 0, 0);
@@ -482,9 +419,6 @@ impl Name {
             })
     }
 
-    /// Accepts uncompressed wire bytes whose label chain ends in a 0 octet exactly at the slice
-    /// end. Trailing bytes and compression pointers are refused: a name read from storage has no
-    /// message to resolve pointers against.
     pub fn from_uncompressed_wire(bytes: &[u8]) -> Option<Self> {
         Labels::from_uncompressed_wire(bytes)?;
         Some(if bytes.len() == 1 {
@@ -500,15 +434,6 @@ impl Name {
         &self.wire
     }
 
-    /// Follows compression pointers while reading a name. Pointers may only point backward (ptr >=
-    /// pos is refused), the first defense against loops; MAX_JUMPS bounds the chain as the second.
-    /// The expanded result is checked against 255 octets at every label, so a short message cannot
-    /// inflate into a huge name.
-    ///
-    /// The cursor ends after the first pointer, not where the pointers led, so the fields that
-    /// follow are read in place.
-    ///
-    /// Loops, reserved bits, overlong names, and out-of-range pointers are all errors.
     pub fn parse(r: &mut Reader) -> Result<Self, ProtoError> {
         let buf = r.buf;
         let mut wire = [0u8; MAX_NAME_LEN];
@@ -583,8 +508,6 @@ impl Name {
         })
     }
 
-    /// DNSSEC canonical form and some RDATA forbid pointers; a set 0xC0 bit is refused without
-    /// following it.
     pub(crate) fn parse_uncompressed(r: &mut Reader) -> Result<Self, ProtoError> {
         let mut wire = [0u8; MAX_NAME_LEN];
         let mut wire_len = 0usize;
@@ -619,10 +542,7 @@ impl Name {
         }
     }
 
-    /// Replaces a known suffix with a compression pointer, looking up the canonical key of the
-    /// remaining suffix at every label boundary so suffixes differing only in case still compress.
-    /// Pointer offsets have 14 bits, so positions from 0x4000 on are not recorded; an offset that
-    /// cannot be expressed would later produce a wrong pointer.
+    /// Pointers have 14 bits.
     pub fn encode(&self, w: &mut Writer) {
         let mut key_buf = [0u8; MAX_NAME_LEN];
         let Some(key) = self.canonical_key_into(&mut key_buf) else {
@@ -646,20 +566,16 @@ impl Name {
         w.push_u8(0);
     }
 
-    /// For the canonical form under signatures, and for RDATA where compression could break on
-    /// reserialization.
     pub(crate) fn encode_uncompressed(&self, w: &mut Writer) {
         w.push_bytes(&self.wire);
     }
 }
 
-/// Presentation form with the trailing dot, case kept.
 impl std::fmt::Display for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.is_root() {
             return f.write_str(".");
         }
-        // Written once, so a `String` formatted into grows once.
         let mut text = Text {
             bytes: [0; SHOWN_MAX],
             len: 0,
@@ -672,11 +588,9 @@ impl std::fmt::Display for Name {
     }
 }
 
-/// The longest presentation form: a name's label and length octets number at most
-/// `MAX_NAME_LEN - 1`, and each becomes at most four characters, an escape or a label's dot.
+/// Each octet becomes at most four characters, an escape or a label's dot.
 const SHOWN_MAX: usize = 4 * (MAX_NAME_LEN - 1);
 
-/// A name's presentation form on the stack.
 struct Text {
     bytes: [u8; SHOWN_MAX],
     len: usize,
@@ -692,7 +606,6 @@ impl std::fmt::Write for Text {
     }
 }
 
-/// Writes labels as [`Name::to_ascii_lower`] does, nothing for the root.
 pub fn write_lower_labels<'a>(
     out: &mut impl std::fmt::Write,
     labels: impl IntoIterator<Item = &'a [u8]>,
@@ -706,9 +619,6 @@ pub fn write_lower_labels<'a>(
     Ok(())
 }
 
-/// Escapes as RFC 1035 has it: a backslash before bytes with special meaning in master files, a
-/// decimal escape for bytes outside printable ASCII. Unescaped, a label holding a dot reads back as
-/// two labels, and a newline starts a new record line.
 fn write_label(out: &mut impl std::fmt::Write, label: &[u8], lower: bool) -> std::fmt::Result {
     for &byte in label {
         match byte {
@@ -729,11 +639,6 @@ fn write_label(out: &mut impl std::fmt::Write, label: &[u8], lower: bool) -> std
     Ok(())
 }
 
-/// Compression offset table of the message being encoded. Entries pile up in the `entries` arena
-/// and `heads` maps a hash to the head of its chain. `active` is the logical length, so clear
-/// reuses the entry allocations; a new table per message would add an allocation to every response.
-///
-/// Offsets are always below 0x4000, expressible in 14 bits; callers guarantee this.
 #[derive(Default)]
 pub(crate) struct NameMap {
     heads: HashMap<u64, usize, BuildHasherDefault<IdentityHasher>>,
@@ -742,15 +647,13 @@ pub(crate) struct NameMap {
     hash_builder: RandomState,
 }
 
-/// `next` is the next arena index in the hash collision chain.
 struct NameMapEntry {
     key: Vec<u8>,
     offset: u16,
     next: Option<usize>,
 }
 
-/// Passes an already hashed value through. hash_builder, randomly seeded, hashes each key once and
-/// the map uses that u64 without rehashing; the random seed keeps resistance to collision attacks.
+/// The keys are hashes already, with a random seed.
 #[derive(Default)]
 struct IdentityHasher(u64);
 
@@ -779,8 +682,6 @@ impl NameMap {
         hasher.finish()
     }
 
-    /// Compares the whole key even when hashes match: one collision turning into a wrong pointer
-    /// would put the wrong name in the response.
     pub(crate) fn get(&self, key: &[u8]) -> Option<u16> {
         let mut current = self.heads.get(&self.hash(key)).copied();
         while let Some(index) = current {
@@ -793,7 +694,6 @@ impl NameMap {
         None
     }
 
-    /// Reuses the Vec of a used arena slot instead of allocating.
     pub(crate) fn insert(&mut self, key: &[u8], offset: u16) {
         let hash = self.hash(key);
         let next = self.heads.insert(hash, self.active);
@@ -812,8 +712,6 @@ impl NameMap {
         self.active += 1;
     }
 
-    /// Usually only the index is cleared so the arena is reused; a pathologically grown table is
-    /// dropped entirely, so the worker does not hold that memory forever.
     pub(crate) fn clear(&mut self) {
         if self.entries.len() > MAX_RETAINED_NAME_ENTRIES {
             self.entries = Vec::new();

@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// The OPT TTL holds the extended rcode and flags, not a lifetime.
 fn the_age_an_http_cache_gave_comes_off_every_ttl_but_opt() {
     use onetdns_proto::{Edns, Name, RData, Record};
     let name = Name::from_str("www.example").unwrap();

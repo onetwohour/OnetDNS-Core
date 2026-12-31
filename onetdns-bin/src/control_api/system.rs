@@ -1,11 +1,8 @@
-//! Management API: this machine's network settings, boot service, and self-update.
-
 use super::*;
 #[cfg(windows)]
 use crate::os::service;
 
 impl ControlDeps {
-    /// Next to the config file; the original values go here before system DNS settings change.
     fn osnet_backup_dir(&self) -> PathBuf {
         self.config_path
             .as_ref()
@@ -14,7 +11,6 @@ impl ControlDeps {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// Backs up the original values.
     pub(super) fn dns_client_set(&self, body: &str) -> Result<String, String> {
         let backup = self.osnet_backup_dir();
         let j = onetdns_core::json::parse(body)
@@ -49,8 +45,7 @@ impl ControlDeps {
             .get("action")
             .and_then(|v| v.as_str())
             .ok_or("`action` must be install or uninstall")?;
-        // The service must read the same config file; otherwise it boots with the default config
-        // and runs differently from what the dashboard shows.
+        // Otherwise the service boots with the default config.
         let outcome = match action {
             "install" => service::install(self.config_path.clone()),
             "uninstall" => service::uninstall(),
@@ -99,7 +94,7 @@ impl ControlDeps {
         })
     }
 
-    /// Checks the config file now and again after the download, since it can change meanwhile.
+    /// Checked again after the download, since the file can change meanwhile.
     pub(super) fn update_apply(&self, version: &str) -> Result<String, String> {
         self.file_runs()?;
         let running = crate::update::task::begin(crate::update::task::Task::Apply)?;
@@ -207,7 +202,6 @@ pub(super) fn boot_service_status() -> String {
     }
 }
 
-/// Unsupported outside Windows.
 #[cfg(not(windows))]
 pub(super) fn boot_service_status() -> String {
     "{\"supported\":false,\"installed\":false,\"running\":false}".to_string()
@@ -218,13 +212,7 @@ pub(super) fn boot_service_set(_body: &str) -> Result<String, String> {
     Err("Boot-time service registration is available only on Windows".to_string())
 }
 
-/// Runs on its own thread, which generation shutdown does not wait for: DNS is paused during a
-/// generation switch, and downloading a binary can take minutes. The thread holds the update task
-/// slot and releases it before writing the result to the job list, so the dashboard can request the
-/// next job as soon as it sees this one finished.
-///
-/// Returns the started job; if the job cannot be listed, the slot is released at once and this
-/// fails.
+/// Not joined by the generation: DNS pauses during a switch, a download takes minutes.
 fn start_update_job(
     jobs: &Arc<JobRegistry>,
     running: crate::update::task::Running,

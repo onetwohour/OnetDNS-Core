@@ -1,6 +1,3 @@
-//! Watches what the zones were read from, the zone files the config names and the zone sources, and
-//! serves what changed there.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,9 +16,7 @@ use crate::config::config_write_lock;
 
 const WATCH: Duration = Duration::from_secs(10);
 
-/// Zone files and sources are edited outside this server. Unwatched, it would keep answering the
-/// old zone after a serial bump, and secondaries would never get the change. `reload` builds the
-/// store again from the running config.
+/// Zone files and sources are edited outside this server.
 pub(crate) fn spawn_zone_watch(
     zones: ZoneState,
     runtime_cfg: Arc<SnapshotCell<Config>>,
@@ -45,13 +40,12 @@ pub(crate) fn spawn_zone_watch(
         })
 }
 
-/// Whether to log a failure that came after `failures - 1` others in a row: the first one, then
-/// one about every ten minutes.
+/// The first failure in a row, then one about every ten minutes.
 pub(super) fn worth_logging(failures: u64) -> bool {
     failures % 60 == 1
 }
 
-/// The digests of the zone files the config names, each read again only when its file changed.
+/// Each is read again only when its file changed.
 #[derive(Default)]
 struct FileWatch {
     read: HashMap<PathBuf, (FileStamp, SourceDigest)>,
@@ -92,8 +86,7 @@ impl FileWatch {
         }
     }
 
-    /// How many zones are served from another text than the file the config names for them holds
-    /// now. A file that is missing or cannot be read is not counted: an editor may be replacing it.
+    /// A missing file is not counted: an editor may be replacing it.
     fn edited(&mut self, cfg: &Config, served: &ZoneStore) -> usize {
         let mut seen = std::mem::take(&mut self.read);
         let mut edited = 0;
@@ -117,7 +110,6 @@ impl FileWatch {
     }
 }
 
-/// The stamp and the digest of the file at `path`, which stood as `seen` at the last look.
 fn look(path: &Path, seen: Option<(FileStamp, SourceDigest)>) -> Option<(FileStamp, SourceDigest)> {
     let stamp = FileStamp::of(path).ok()?;
     let digest = match seen {

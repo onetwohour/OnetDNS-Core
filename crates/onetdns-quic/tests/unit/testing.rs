@@ -1,5 +1,3 @@
-//! The counting allocator, and packets and frames that the tests of several modules share.
-
 use std::alloc::System;
 
 use onetdns_core::test_alloc::Counting;
@@ -19,12 +17,10 @@ pub(crate) fn hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Every frame of `payload`, or None when one cannot be read.
 pub(crate) fn parse_frames(payload: &[u8]) -> Option<Vec<Frame>> {
     frames(payload).collect()
 }
 
-/// Seals `payload` as one long header packet; empty when a field does not fit its encoding.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn protect_long(
     keys: &PacketKeys,
@@ -45,7 +41,6 @@ pub(crate) fn protect_long(
     protect(keys, &header, pn, pn_len, payload, 0)
 }
 
-/// Seals `payload` as one short header packet; empty when a field does not fit its encoding.
 pub(crate) fn protect_short(
     keys: &PacketKeys,
     dcid: &[u8],
@@ -64,8 +59,6 @@ pub(crate) fn protect_short(
     )
 }
 
-/// Seals `payload` with `bits` also set in the first byte, as a peer that breaks RFC 9000 may;
-/// empty when a field does not fit its encoding.
 pub(crate) fn protect(
     keys: &PacketKeys,
     header: &Header<'_>,

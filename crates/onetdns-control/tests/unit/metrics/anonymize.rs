@@ -28,7 +28,6 @@ fn anonymizing_keeps_the_configured_leading_bits() {
 }
 
 #[test]
-/// Turning anonymization on masks what was recorded before as well as what comes after.
 fn anonymizing_masks_recorded_clients_too() {
     let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     ask(&recorder, "before.example", Action::Resolved, true);
@@ -42,7 +41,6 @@ fn anonymizing_masks_recorded_clients_too() {
         0,
     );
     ask(&recorder, "after.example", Action::Resolved, true);
-    // Answered after the collector has handled everything sent before.
     recorder.export_state(usize::MAX).unwrap();
     let clients: Vec<String> = stats
         .recent
@@ -55,8 +53,6 @@ fn anonymizing_masks_recorded_clients_too() {
 }
 
 #[test]
-/// Started with anonymization on, the recorder masks what it loads from disk and what a
-/// predecessor hands over, and rewrites what is on disk.
 fn an_anonymizing_recorder_masks_loaded_and_carried_clients() {
     let dir = ScratchDir::new();
     let persist = PersistOpts {

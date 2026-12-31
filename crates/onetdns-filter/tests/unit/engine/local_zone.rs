@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// A name whose label holds a dot is not the name of separate labels, nor under their parent.
 fn a_static_name_keeps_its_labels() {
     let mut zone = StaticZone::new("corp.test");
     zone.insert("a.b.corp.test", RewriteTarget::Records(Vec::new()))

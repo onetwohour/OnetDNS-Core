@@ -1,5 +1,3 @@
-//! Fixtures the tests of several modules share.
-
 use std::sync::Arc;
 
 use onetdns_config::Config;
@@ -22,7 +20,6 @@ pub(crate) fn master_text(zone: &onetdns_authority::Zone) -> String {
     String::from_utf8(text).unwrap()
 }
 
-/// `zone` as the config serves it from `file`.
 pub(super) fn kept_in(
     zone: onetdns_authority::Zone,
     file: &std::path::Path,
@@ -35,7 +32,6 @@ pub(super) fn kept_in(
     })
 }
 
-/// Zone state serving `store`, whose NOTIFY queue sends nothing, so a test can read what was queued.
 pub(super) fn serving(
     store: onetdns_authority::ZoneStore,
     catalog_serials: CatalogSerials,
@@ -50,20 +46,17 @@ pub(super) fn serving(
     }
 }
 
-/// Zone state started from `cfg`, whose NOTIFY queue sends nothing.
 pub(super) fn started(cfg: &Config) -> ZoneState {
     let zones = serving(Default::default(), CatalogSerials::beside(None));
     applied(&zones, cfg).unwrap();
     zones
 }
 
-/// Serves `cfg` as a config apply does, reading the sources that do not run yet.
 pub(super) fn applied(zones: &ZoneState, cfg: &Config) -> Result<(), String> {
     let running = zones.ledger.lock_recover().running();
     built_from(zones, cfg, &read_sources(cfg, &running)?)
 }
 
-/// Serves `cfg` with `sources` as they were read.
 pub(super) fn built_from(
     zones: &ZoneState,
     cfg: &Config,
@@ -75,7 +68,6 @@ pub(super) fn built_from(
     zones.rebuild(&mut ledger, cfg, &settings.tsig_keys, signers, sources)
 }
 
-/// The catalog at `origin` as it is served beside the other zones of `store`.
 pub(super) fn catalog_zone(
     store: &onetdns_authority::ZoneStore,
     origin: &onetdns_proto::Name,

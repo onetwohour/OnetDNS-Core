@@ -1,6 +1,3 @@
-//! SOCKS5 client (RFC 1928) with user name and password authentication (RFC 1929), the way DoT and
-//! DoH upstreams reach their server through a proxy such as Tor.
-
 use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -22,17 +19,16 @@ const ATYP_IPV4: u8 = 1;
 const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 
-/// Longest user name, password, or host name the protocol can carry, in bytes.
+/// The protocol gives these one length byte.
 const MAX_FIELD_LEN: usize = 255;
 
-/// A SOCKS5 proxy and the credentials it asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Socks5Proxy {
     addr: SocketAddr,
     credentials: Option<(String, SecretString)>,
 }
 
-/// Leaves the password out; values that compare equal still hash alike.
+/// Without the password; values that compare equal still hash alike.
 impl Hash for Socks5Proxy {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.addr.hash(state);
@@ -54,7 +50,6 @@ impl Socks5Proxy {
         }
     }
 
-    /// Each must be 1 to `MAX_FIELD_LEN` bytes; connecting fails otherwise.
     pub fn with_credentials(mut self, username: impl Into<String>, password: SecretString) -> Self {
         self.credentials = Some((username.into(), password));
         self
@@ -73,7 +68,6 @@ impl Socks5Proxy {
     }
 }
 
-/// `host:port`, with an IPv6 address in brackets.
 pub(crate) fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
@@ -82,9 +76,7 @@ pub(crate) fn host_port(host: &str, port: u16) -> String {
     }
 }
 
-/// Opens a tunnel through `proxy` to `host` and `port`. An IP address goes in the request as an
-/// address and anything else as a name, so the proxy resolves it and this machine never looks it
-/// up.
+/// A name goes to the proxy as it is, and this machine never looks it up.
 pub(crate) fn connect(
     proxy: &Socks5Proxy,
     host: &str,
@@ -119,8 +111,7 @@ fn open(
 }
 
 fn negotiate<S: Read + Write>(stream: &mut S, proxy: &Socks5Proxy) -> Result<(), ForwardError> {
-    // Offering only the configured method keeps a proxy from picking no authentication when
-    // credentials were set.
+    // Offering one method keeps a proxy from picking no authentication.
     let method = match proxy.credentials {
         Some(_) => USERNAME_PASSWORD,
         None => NO_AUTHENTICATION,
@@ -162,14 +153,12 @@ fn authenticate<S: Read + Write>(
     stream.write_all(&request)?;
     let mut status = [0u8; 2];
     read_exact(stream, &mut status, proxy)?;
-    // Only the status decides; the version byte is not checked.
     if status[1] != 0 {
         return Err(proxy.error("rejected the user name or password"));
     }
     Ok(())
 }
 
-/// None when the host name is empty or longer than the protocol can carry.
 fn connect_request(host: &str, port: u16) -> Option<Vec<u8>> {
     let mut request = vec![VERSION, CONNECT, 0];
     match host.parse::<IpAddr>() {
@@ -192,7 +181,7 @@ fn connect_request(host: &str, port: u16) -> Option<Vec<u8>> {
     Some(request)
 }
 
-/// Reads the whole reply, bound address included, so TLS starts on the tunnel's first byte.
+/// Whole, bound address included, so TLS starts on the tunnel's first byte.
 fn read_reply<S: Read>(stream: &mut S, proxy: &Socks5Proxy) -> Result<(), ForwardError> {
     let mut head = [0u8; 4];
     read_exact(stream, &mut head, proxy)?;
@@ -247,7 +236,7 @@ fn read_exact<S: Read>(
     })
 }
 
-/// Logs power-of-two occurrences, since a dead proxy fails every query.
+/// Only powers of two are logged, since a dead proxy fails every query.
 fn note_failure(proxy: &Socks5Proxy, host: &str, port: u16, error: &ForwardError) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;

@@ -1,7 +1,4 @@
 #!/bin/sh
-# DNSSEC 보안 점검: 검증 리졸버가 (1) 정상 서명은 AD로 수용, (2) 서명이
-# 깨진 존은 SERVFAIL(bogus)로 거부하는지 확인. 후자가 통과의 핵심 —
-# 검증이 실제로 위조를 막는지 증명한다.
 # usage: unshare -rn sh -c 'ip link set lo up; sh run-dnssec-bogus.sh DNSSEC_DIR BIN'
 set -eu
 D=${1:?dnssec benchdir}
@@ -20,9 +17,7 @@ trap cleanup EXIT
 trap 'trap - EXIT; cleanup; exit 130' HUP INT TERM
 track() { PIDS="$PIDS $1"; }
 
-# 정상 leaf 존을 복제해 서명 대상 A 레코드의 주소를 서명 후 조작할 수는 없으니,
-# 대신 "서명 없이 dnssec_sign을 끈 leaf"를 만들어 부모(test)엔 DS가 남아 있게 한다.
-# → 자식이 서명을 제시하지 못하므로 검증 리졸버는 bogus로 거부해야 한다.
+# An unsigned leaf under a parent that still has its DS is bogus.
 cp "$D/authority-leaf.toml" "$WORK/leaf-unsigned.toml"
 sed -i 's/, dnssec_sign = true[^}]*}/ }/g' "$WORK/leaf-unsigned.toml"
 
@@ -40,7 +35,6 @@ sed -e "s/^dnssec = .*/dnssec = true/" "$SRC/onetdns-recurse.toml" > "$WORK/val.
   echo "dnssec_rfc5011 = true"
   echo "dnssec_strict = true"
 } >> "$WORK/val.toml"
-# A/B 실험용: 추가 설정 줄을 환경으로 주입한다.
 if [ -n "${ONETDNS_EXTRA_CONF:-}" ]; then
   printf '%s
 ' "$ONETDNS_EXTRA_CONF" >> "$WORK/val.toml"

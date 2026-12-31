@@ -1,8 +1,3 @@
-//! One transfer, driven by the server thread: its own socket, whose port is the transfer ID
-//! (RFC 1350), the file it reads or writes, and the last packet it sent, which goes out again until
-//! the peer answers. File work goes to the transfer's disk thread, except reading a block the page
-//! cache already holds, so the server thread never waits on the disk.
-
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, Write};
@@ -21,9 +16,7 @@ use super::{
     error_packet, Op, RootHandle, TempUpload, BLOCK, MAX_WRITE, OP_ACK, OP_DATA, OP_ERROR,
 };
 
-/// A peer that does not answer gets the last packet this many times in all.
 const SENDS: u8 = 5;
-/// How long a transfer waits for its peer before sending again.
 pub(super) const RETRANSMIT: Duration = Duration::from_secs(2);
 
 static READ_REJECTED: AtomicU64 = AtomicU64::new(0);
@@ -37,50 +30,39 @@ pub(super) struct Transfer<'s> {
     op: Op,
     disk: &'s Disk,
     stage: Stage,
-    /// The last packet sent, `len` bytes of it: a block, or the ACK of the last block received.
     packet: [u8; 4 + BLOCK],
     len: usize,
-    /// Times the last packet went out.
     sends: u8,
-    /// When it goes out again, or the transfer ends; none while the transfer waits on its disk.
     pub(super) due: Option<Instant>,
-    /// Bytes of the file sent or received.
     bytes: u64,
 }
 
 enum Stage {
-    /// Waits on a job on the disk thread and sends nothing meanwhile. It keeps its slot until the
-    /// job is done, even once the peer gives up, so the transfer limit also bounds the jobs queued.
+    /// Keeps its slot until the job is done, so the transfer limit bounds the queued jobs too.
     Waiting {
         job: Receiver<Done>,
         abandoned: bool,
     },
     Sending(File),
     Receiving(TempUpload),
-    /// The upload is in place; a repeated last block gets its ACK again until the peer is quiet.
+    /// A repeated last block gets its ACK again until the peer is quiet.
     Closing,
 }
 
-/// What a disk job did, with what the transfer handed it.
 enum Done {
     Opened(io::Result<File>),
-    /// The next block, as many bytes of it as were read; fewer than `BLOCK` end the file.
     Read {
         file: File,
         block: Box<[u8; BLOCK]>,
         read: io::Result<usize>,
     },
     Created(io::Result<TempUpload>),
-    /// An upload whose block could not be written is dropped on the disk thread, which removes its
-    /// file.
     Wrote(io::Result<TempUpload>),
-    /// The last block, written, and the upload put in place.
     Installed(io::Result<()>),
     Discarded,
 }
 
 impl<'s> Transfer<'s> {
-    /// Opens `name`, then sends it block by block.
     pub(super) fn send_file(
         sock: Socket<UdpSocket>,
         client: SocketAddr,
@@ -93,8 +75,6 @@ impl<'s> Transfer<'s> {
         Self::new(sock, client, name, Op::Read, disk, opened)
     }
 
-    /// Creates the upload, then acknowledges the request as block 0 and takes the blocks that
-    /// follow.
     pub(super) fn receive_file(
         sock: Socket<UdpSocket>,
         client: SocketAddr,
@@ -136,10 +116,8 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    /// Reads a packet if one came, goes on once a disk job is done, then sends again or ends if
-    /// the peer is late; false once over.
     pub(super) fn step(&mut self, ready: bool, buf: &mut [u8], now: Instant) -> bool {
-        // Packets from anywhere else are not for this transfer, and a failed read brings none.
+        // Packets from anywhere else are not for this transfer.
         let received = if ready {
             self.sock.recv_from(buf).ok()
         } else {
@@ -164,11 +142,10 @@ impl<'s> Transfer<'s> {
                 *abandoned |= op == OP_ERROR;
                 true
             }
-            // The peer gave up, and an ERROR is never answered (RFC 1350).
+            // RFC 1350: an ERROR is never answered.
             _ if op == OP_ERROR => self.end(),
             Stage::Sending(_) => {
-                // A repeated ACK gets nothing: answering it would send every later block twice
-                // (RFC 1123).
+                // RFC 1123: answering a repeated ACK would send every later block twice.
                 if op != OP_ACK || number != self.number() || !payload.is_empty() {
                     return true;
                 }
@@ -181,7 +158,6 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    /// The peer has the last block sent: sends the next, or ends after the last one.
     fn acked(&mut self, now: Instant) -> bool {
         if self.len < 4 + BLOCK {
             onetdns_core::debug!(event = "tftp.sent", client = %self.client, file = %self.name, bytes = self.bytes, "Sent TFTP file");
@@ -195,7 +171,6 @@ impl<'s> Transfer<'s> {
         self.send_block(now)
     }
 
-    /// Sends the next block: read in place if the page cache holds it, or else by the disk thread.
     fn send_block(&mut self, now: Instant) -> bool {
         let offset = u64::from(self.number()) * BLOCK as u64;
         let Stage::Sending(file) = &self.stage else {
@@ -217,8 +192,6 @@ impl<'s> Transfer<'s> {
         })
     }
 
-    /// Writes the next block of an upload, then acknowledges it; the last block is put in place
-    /// before its ACK.
     fn take(&mut self, number: u16, payload: &[u8], now: Instant) -> bool {
         // Our ACK was lost, so the peer sent its block again.
         if number != self.next() {
@@ -252,7 +225,6 @@ impl<'s> Transfer<'s> {
         })
     }
 
-    /// Goes on once the disk job is done; false once over.
     fn settle(&mut self, now: Instant) -> bool {
         let Stage::Waiting { job, abandoned } = &self.stage else {
             return true;
@@ -269,7 +241,6 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    /// Goes on from what the disk job did, unless the peer gave up meanwhile; false once over.
     fn resume(&mut self, done: Done, abandoned: bool, now: Instant) -> bool {
         match done {
             Done::Created(Ok(upload)) | Done::Wrote(Ok(upload)) if abandoned => {
@@ -321,7 +292,6 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    /// The peer did not answer in time: sends again, or ends; false once over.
     fn expire(&mut self, now: Instant) -> bool {
         match self.stage {
             Stage::Waiting { .. } => true,
@@ -339,7 +309,6 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    /// Sends the next block, whose `len` bytes are in place in the packet.
     fn data(&mut self, len: usize, now: Instant) -> bool {
         self.bytes += len as u64;
         self.send_new(OP_DATA, self.next(), len, now)
@@ -349,7 +318,6 @@ impl<'s> Transfer<'s> {
         self.send_new(OP_ACK, number, 0, now)
     }
 
-    /// Makes `op` `number` the last packet, with the `len` bytes in place after it, and sends it.
     fn send_new(&mut self, op: u16, number: u16, len: usize, now: Instant) -> bool {
         self.packet[..2].copy_from_slice(&op.to_be_bytes());
         self.packet[2..4].copy_from_slice(&number.to_be_bytes());
@@ -358,7 +326,6 @@ impl<'s> Transfer<'s> {
         self.send(now)
     }
 
-    /// Sends the last packet; false, and the transfer ends, if it could not go out.
     fn send(&mut self, now: Instant) -> bool {
         if let Err(error) = self.sock.send_to(&self.packet[..self.len], self.client) {
             match self.stage {
@@ -377,15 +344,12 @@ impl<'s> Transfer<'s> {
         true
     }
 
-    /// Ends the transfer with an ERROR to the peer.
     fn refuse(&mut self, code: u16, message: &str, error: &dyn Display) -> bool {
         let _ = self.sock.send_to(&error_packet(code, message), self.client);
         self.failed(error);
         self.end()
     }
 
-    /// Ends the transfer; one that still holds an upload ends once the disk thread has removed it,
-    /// and keeps its slot until then.
     fn end(&mut self) -> bool {
         match std::mem::replace(&mut self.stage, Stage::Closing) {
             Stage::Receiving(upload) => self.discard(upload),
@@ -400,7 +364,6 @@ impl<'s> Transfer<'s> {
         })
     }
 
-    /// Hands `work` to the disk thread and waits for what it did.
     fn wait(&mut self, work: impl FnOnce() -> Done + Send + 'static) -> bool {
         let job = self.disk.run(work);
         self.stage = Stage::Waiting {
@@ -426,12 +389,10 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    /// The number of the last packet sent.
     fn number(&self) -> u16 {
         u16::from_be_bytes([self.packet[2], self.packet[3]])
     }
 
-    /// The number of the block after it.
     fn next(&self) -> u16 {
         self.number().wrapping_add(1)
     }
@@ -443,7 +404,6 @@ impl Drop for Transfer<'_> {
     }
 }
 
-/// Fills `buf` from `offset` of a file, short only at its end.
 fn read_full(
     buf: &mut [u8],
     offset: u64,
@@ -461,7 +421,7 @@ fn read_full(
     Ok(filled)
 }
 
-/// Reads only what the page cache holds, and fails rather than wait on the disk.
+/// Fails rather than wait on the disk.
 #[cfg(target_os = "linux")]
 pub(super) fn read_cached(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
@@ -472,8 +432,7 @@ pub(super) fn read_cached(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
     let count: libc::c_long = 1;
     // The offset goes in two halves, and a 64-bit kernel ignores the high one.
     let (low, high) = (offset as libc::c_ulong, (offset >> 32) as libc::c_ulong);
-    // A system call, since the musl that release builds link lacks preadv2.
-    // SAFETY: the one iovec covers `buf`, which outlives the call.
+    // SAFETY: the one iovec covers `buf`. A system call, since musl lacks preadv2.
     let read = unsafe {
         libc::syscall(
             libc::SYS_preadv2,

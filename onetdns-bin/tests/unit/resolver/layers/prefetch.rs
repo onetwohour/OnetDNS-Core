@@ -10,10 +10,8 @@ use std::time::Instant;
 
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
-/// For tests that run the passes themselves.
 const NEVER: Duration = Duration::from_secs(3600);
 
-/// A prefetch layer over a cache that asks `backend`.
 fn prefetching(
     backend: Arc<dyn Resolver>,
     tick: Duration,
@@ -48,7 +46,6 @@ fn whole(layer: &PrefetchLayer) -> MutexGuard<'_, BoundedMap<FlightKey, Prefetch
     layer.tracked.each().next().unwrap()
 }
 
-/// Tracks `name` as asked `hits` times and due at `refresh_at`.
 fn put(tracked: &Tracked, name: &str, refresh_at: Uptime, hits: u32) {
     let key = key(name);
     tracked.lock(key.as_slice()).put(
@@ -62,7 +59,6 @@ fn put(tracked: &Tracked, name: &str, refresh_at: Uptime, hits: u32) {
     );
 }
 
-/// One pass of the worker.
 fn pass(layer: &PrefetchLayer, min_hits: u32) {
     let (inner, cache) = (&*layer.inner, &layer.cache);
     refresh_due(
@@ -75,7 +71,6 @@ fn pass(layer: &PrefetchLayer, min_hits: u32) {
     );
 }
 
-/// Answers with an address and a TTL that the test can change.
 struct Settable {
     ttl: AtomicU32,
     address: AtomicU32,
@@ -139,8 +134,6 @@ fn prefetch_never_tracks_zero_ttl_answers() {
     );
 }
 
-/// Refreshed in the order they are found, the same names could take every pass and the rest would
-/// expire.
 #[test]
 fn a_pass_takes_the_longest_overdue_names_and_no_more() {
     let names = MAX_PREFETCH_REFRESH_BATCH * 2;
@@ -207,8 +200,7 @@ fn prefetch_hot_name_refreshes_before_expiry() {
     let backend = Mock::new(4, ResponseCode::NoError.0);
     let layer = prefetching(backend.clone(), Duration::from_millis(100), 1024, 1, 50);
 
-    // The answer lives 4 s, so it must refresh at 2 s; queries run every 50 ms until 3.5 s,
-    // before it expires.
+    // The answer lives 4 s, so it must refresh at 2 s.
     let request = query("hot.test", RecordType::A);
     let start = Instant::now();
     layer.resolve(&request);
@@ -234,8 +226,7 @@ fn prefetch_reschedules_when_the_cache_holds_a_different_answer() {
     layer.resolve(&request);
     let first = whole(&layer).peek(&key).unwrap().refresh_at;
 
-    // After the flush, the new answer has only 10 s left; refreshing on the first schedule, at
-    // 90 s, would come after it expires.
+    // The first schedule, at 90 s, would come after the new answer expires.
     backend.ttl.store(10, Ordering::SeqCst);
     layer.cache.clear();
     layer.resolve(&request);
@@ -249,10 +240,8 @@ fn prefetch_reschedules_when_the_cache_holds_a_different_answer() {
     assert_eq!(entry.hits, 2);
 }
 
-/// The alias alone would set the refresh long after the cache drops the answer.
 #[test]
 fn a_negative_answer_behind_an_alias_is_refreshed_before_it_expires() {
-    /// An alias good for 120 s to a name without addresses, which the SOA keeps for 5 s.
     struct AliasToNothing;
     impl Resolver for AliasToNothing {
         fn resolve(&self, req: &Message) -> Option<Message> {
@@ -307,7 +296,6 @@ fn prefetch_hot_name_replaces_cold_entry() {
         "꽉 찬 뒤에 묻기 시작한 이름을 받지 않습니다"
     );
 
-    // Each name asked once evicts an old name, not the one asked again meanwhile.
     layer.resolve(&query("cold-3.test", RecordType::A));
     layer.resolve(&query("hot.test", RecordType::A));
     layer.resolve(&query("cold-4.test", RecordType::A));
@@ -322,8 +310,6 @@ fn prefetch_hot_name_replaces_cold_entry() {
     assert_eq!(tracked.len(), 2);
 }
 
-/// With a minimum hit count of 0, names nobody asks keep being prefetched. If those refreshes
-/// bumped the eviction order, a name a client just asked would be evicted instead.
 #[test]
 fn prefetch_refresh_does_not_keep_an_unasked_name() {
     let layer = prefetching(Mock::new(60, ResponseCode::NoError.0), NEVER, 2, 0, 90);
@@ -347,10 +333,8 @@ fn prefetch_refresh_does_not_keep_an_unasked_name() {
     assert!(!tracked.contains_key(&key("unasked.test")));
 }
 
-/// As when the cache is cleared during the refresh and a query asks again.
 #[test]
 fn a_refresh_leaves_a_schedule_set_meanwhile() {
-    /// Sets the name's next refresh while its refresh runs, then fails.
     struct Rescheduled<'a>(&'a Tracked);
     impl Resolver for Rescheduled<'_> {
         fn resolve(&self, req: &Message) -> Option<Message> {
@@ -381,8 +365,6 @@ fn a_refresh_leaves_a_schedule_set_meanwhile() {
     );
 }
 
-/// Otherwise the first query after expiry gets the old answer while the cache below holds the new
-/// one.
 #[test]
 fn a_refresh_reaches_the_stale_answers_too() {
     let backend = Settable::new(2);

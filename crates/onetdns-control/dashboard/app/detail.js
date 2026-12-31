@@ -1,5 +1,3 @@
-// The panel that explains one query.
-
 const REASONS = {
   UPSTREAM_SERVFAIL:'업스트림 DNS 서버 SERVFAIL',RESOLVER_TRANSPORT_EXHAUSTED:'업스트림 DNS 서버 응답 없음',
   RESOLVER_PERMANENT_FAILURE:'해석 실패',EMPTY_NOERROR_RESPONSE:'빈 NOERROR 응답',
@@ -8,7 +6,6 @@ const REASONS = {
 };
 const STAGES = {upstream:'업스트림 DNS 서버',resolver:'해석',response_validation:'응답 검증',policy:'정책',filter:'필터'};
 const PROFILE_BY = {addr:'주소',mtls:'인증서',token:'경로 토큰',mac:'MAC 주소',dhcp:'DHCP 임대','edns-mac':'중계 서버가 알린 MAC 주소'};
-// The response code of a log entry that has none.
 const INFERRED_RCODE = {servfail:'SERVFAIL',refused:'REFUSED',denied:'REFUSED',blocked:'NXDOMAIN',throttled:'DROPPED'};
 
 class Detail extends Part {
@@ -20,12 +17,10 @@ class Detail extends Part {
     return q&&this.panelEl({name:q.name,asked:[q.qtype||'—',q.client],client:q.client,action:q.action,rcode:q.rcode||INFERRED_RCODE[q.action]||'NOERROR',rows:this.loggedRows(q)});
   }
   listName(action,url){ return [this.t(action==='blocked'?'차단한 목록':'규칙이 있는 목록'),this.app.rules.listLabel(url)]; }
-  /** Pairs of a name and a value. Only the words of this page are translated: a rule or a list stays as written. */
   loggedRows(q){
     const language=this.app.language,failed=q.action==='servfail',rewritten=q.action==='rewritten';
     const word=(words,code)=>words[code]?this.t(words[code]):code,by=word(PROFILE_BY,q.profileBy);
     const authenticated=q.flags.includes('authenticated'),flags=DNS_FLAGS.filter(([flag])=>q.flags.includes(flag)).map(([,abbr])=>abbr);
-    // The server ends a long list of answers with how many more there were.
     const answers=q.answers.replace(/ · \+(\d+) more$/,(_,count)=>' · '+this.tr('외 {count}개',{count}));
     return [
       [this.t('시각'),language.fmtMoment(q.tsMs)],
@@ -44,7 +39,6 @@ class Detail extends Part {
       [this.t('응답'),answers||(rewritten?this.t('없음'):'')]
     ].filter(([,value])=>value);
   }
-  /** `asked` goes under the name, `rows` as a list of details, and `extra` below them. */
   panelEl({name,asked,client,action,rcode,rows,extra}){
     const R=React.createElement,mono='var(--font-mono)',act=ACT[action]||{label:action,c:'var(--muted)'},rules=this.app.rules;
     const button=(label,color,onClick)=>R('button',{className:'od-btn',onClick,style:{color}},label);

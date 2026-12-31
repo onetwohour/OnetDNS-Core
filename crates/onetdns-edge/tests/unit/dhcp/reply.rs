@@ -116,7 +116,6 @@ fn release_uses_client_identifier_instead_of_mac() {
 }
 
 #[test]
-/// The lease already holds its address, so selecting it needs no offer; any other address does.
 fn a_selecting_request_for_the_leased_address_needs_no_offer() {
     let c = cfg();
     let mac = [1, 2, 3, 4, 5, 6];
@@ -149,8 +148,6 @@ fn reply_envelope_preserves_ack_address_and_hardens_relay_nak() {
 }
 
 #[test]
-/// An address from another server on this subnet gets no reply; one off the subnet, or a client
-/// with a record here, gets a NAK.
 fn unknown_client_on_same_subnet_outside_pool_gets_no_reply() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
@@ -172,7 +169,6 @@ fn unknown_client_on_same_subnet_outside_pool_gets_no_reply() {
 }
 
 #[test]
-/// Granting it would put two clients on one address.
 fn request_for_ip_leased_to_other_mac_is_nak() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
@@ -358,7 +354,6 @@ fn ack_carries_domain_and_tftp_server_name() {
     );
 }
 
-/// The option 162 fragments of an encoded reply, in order.
 fn dnr_fragments(reply: &DhcpMessage) -> Vec<Vec<u8>> {
     let wire = reply.encode();
     let mut fragments = Vec::new();
@@ -433,8 +428,7 @@ fn dnr_goes_out_only_when_the_parameter_request_list_asks() {
 }
 
 #[test]
-/// RFC 9463 makes option 162 concatenation-requiring, so a value over 255 bytes goes out as
-/// consecutive fragments.
+/// RFC 9463 makes option 162 concatenation-requiring.
 fn dnr_over_255_bytes_is_split_into_fragments() {
     let mut c = cfg();
     c.dnr = vec![vec![0xa1; 200], vec![0xb2; 150]];
@@ -459,8 +453,6 @@ fn dnr_over_255_bytes_is_split_into_fragments() {
 }
 
 #[test]
-/// A client without option 57 takes 576 bytes; instances that do not fit are left out and
-/// smaller ones after them still go in.
 fn dnr_instances_that_do_not_fit_the_message_size_are_left_out() {
     let mut c = cfg();
     c.dnr = vec![vec![1; 200], vec![2; 100], vec![3; 60]];
@@ -489,8 +481,6 @@ fn dnr_instances_that_do_not_fit_the_message_size_are_left_out() {
 }
 
 #[test]
-/// Options 55 and 57 only shape the reply, so neither a long fragmented list nor a size of
-/// the wrong length refuses the request, and repeating them does not grow what is kept.
 fn parameter_list_and_message_size_never_refuse_a_request() {
     let mut wire = discover([1, 2, 3, 4, 5, 6]).encode();
     wire.pop();

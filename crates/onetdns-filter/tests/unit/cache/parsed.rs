@@ -104,7 +104,6 @@ fn names_that_grow_past_the_room_left_for_them_are_rejected() {
 }
 
 #[test]
-/// The automaton builder trusts its input order, so a sealed file must not get past it.
 fn sealed_parsed_list_with_names_out_of_order_is_rejected() {
     let mut list = parsed("||b.example^\n||a.example^\n");
     let (_, set) = &mut list.sets[0];

@@ -1,5 +1,3 @@
-//! The device holding each leased address, so DNS can name a source by the lease it was given.
-
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -9,15 +7,13 @@ use onetdns_core::memory::map_entry_bytes;
 
 use super::Lease;
 
-/// Built whole from the leases and replaced when an address changes hands.
 #[derive(Default)]
 pub struct LeaseHolders {
-    /// None marks an address two leases give different devices, which names neither.
+    /// None when two leases give the address to different devices.
     by_ip: HashMap<u32, Option<MacText>>,
 }
 
 impl LeaseHolders {
-    /// What one lease adds: the slots of the device on its address.
     pub(super) const LEASE_BYTES: usize = map_entry_bytes::<(u32, Option<MacText>)>();
 
     pub(super) fn of<'a>(leases: impl Iterator<Item = &'a Lease>) -> Self {

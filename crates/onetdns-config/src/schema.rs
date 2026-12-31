@@ -1,21 +1,14 @@
-//! The schema the dashboard builds its settings editor from: each key in `KEYS` with its copy
-//! in four languages.
-
 mod copy;
 
 use crate::key::{Key, Kind};
 use crate::KEYS;
 use copy::{enum_labels, field_copy, group_i18n, LANGUAGES};
 
-/// Token lists are replaced through their own screen, never edited as text.
 fn field_editable(key: &Key) -> bool {
     let kind = key.kind();
     kind != Kind::Table && !(key.secret() && kind == Kind::Strings)
 }
 
-/// Unset means no value for these fields, so clearing the input removes the key instead of
-/// saving an empty string; an empty host or path would make the whole config invalid. A string
-/// field with a default is not marked, since an empty string is a value there.
 fn field_nullable(defaults: &onetdns_core::json::Json, key: &str) -> bool {
     matches!(defaults.get(key), Some(onetdns_core::json::Json::Null))
 }
@@ -33,7 +26,6 @@ fn field_unit(key: &Key) -> &'static str {
     }
 }
 
-/// `[["s",1],["m",60],...]`: the suffixes the value can be written with and their sizes.
 fn field_units(key: &Key) -> String {
     let units: Vec<String> = crate::units::units(key.meta)
         .iter()

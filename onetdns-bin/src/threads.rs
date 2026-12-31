@@ -1,6 +1,3 @@
-//! Threads a generation starts: groups of jobs stopped together, and joining them when the
-//! generation ends.
-
 use std::collections::HashMap;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,8 +6,7 @@ use std::thread::JoinHandle;
 use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
-/// A thread started ahead of its job, so that starting the job cannot fail. Dropped without a job,
-/// it ends.
+/// Started ahead, so that starting the job cannot fail.
 pub(crate) struct ReadyThread {
     start: SyncSender<Box<dyn FnOnce() + Send>>,
     thread: JoinHandle<()>,
@@ -36,7 +32,6 @@ impl ReadyThread {
     }
 }
 
-/// Holds every thread a generation started, to stop them together.
 pub(crate) struct ServiceCleanup {
     shutdown: Arc<Signal>,
     threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -58,8 +53,7 @@ impl ServiceCleanup {
         self.threads.clone()
     }
 
-    /// Signals shutdown and waits for every thread; otherwise a listener still holding its port
-    /// meets the next generation binding the same port.
+    /// A listener still holding its port would fail the next generation's bind.
     pub(crate) fn shutdown_and_join(&self) {
         self.shutdown.raise();
         loop {
@@ -87,9 +81,6 @@ pub(crate) fn track_service_thread(
     threads.lock_recover().push(thread);
 }
 
-/// Background jobs stopped together. A job's stop signal is registered under a key, and its thread
-/// is kept under a name and joined when the job retires, so a job never overlaps the one replacing
-/// it.
 #[derive(Default)]
 pub(crate) struct JobGroup {
     signals: Mutex<Vec<(String, Arc<Signal>)>>,
@@ -97,7 +88,6 @@ pub(crate) struct JobGroup {
 }
 
 impl JobGroup {
-    /// Locks the stop signals, so a change made in several steps does not interleave with another.
     pub(crate) fn lock(&self) -> JobGroupLock<'_> {
         JobGroupLock {
             signals: self.signals.lock_recover(),
@@ -105,21 +95,16 @@ impl JobGroup {
         }
     }
 
-    /// Keeps `thread` to join when its job retires. A thread already kept as `name` is joined
-    /// first, so its job must already be stopped.
+    /// The job already kept as `name` must be stopped.
     pub(crate) fn keep(&self, name: &str, thread: JoinHandle<()>) {
         self.threads.keep(name, thread);
     }
 
-    /// Stops every job and waits for every thread kept. Nothing stays registered, so starting the
-    /// group again starts every job.
     pub(crate) fn retire_all(&self) {
         self.lock().stop_where(|_| true);
         self.threads.join_all();
     }
 
-    /// Stops every job without waiting and registers `stop` as the one signal of the jobs that
-    /// replace them; `None` only stops.
     pub(crate) fn replace_all(&self, stop: Option<Arc<Signal>>) {
         let mut jobs = self.lock();
         jobs.stop_where(|_| true);
@@ -128,7 +113,6 @@ impl JobGroup {
         }
     }
 
-    /// Retires every job, then registers and returns the stop signal for the jobs started next.
     pub(crate) fn restart(&self) -> Arc<Signal> {
         self.retire_all();
         let stop = Arc::<Signal>::default();
@@ -137,7 +121,6 @@ impl JobGroup {
     }
 }
 
-/// A [`JobGroup`] with its stop signals locked.
 pub(crate) struct JobGroupLock<'a> {
     signals: MutexGuard<'a, Vec<(String, Arc<Signal>)>>,
     threads: &'a KeptThreads,
@@ -152,7 +135,6 @@ impl JobGroupLock<'_> {
         self.signals.push((key, stop));
     }
 
-    /// Stops the jobs whose key `pick` selects, without waiting, and returns their keys.
     pub(crate) fn stop_where(&mut self, pick: impl Fn(&str) -> bool) -> Vec<String> {
         let mut stopped = Vec::new();
         self.signals.retain(|(key, stop)| {
@@ -166,18 +148,16 @@ impl JobGroupLock<'_> {
         stopped
     }
 
-    /// Waits for the thread kept as `name`; its job must already be stopped.
+    /// Its job must already be stopped.
     pub(crate) fn join(&self, name: &str) {
         self.threads.join(name);
     }
 
-    /// [`JobGroup::keep`] while the lock is held.
     pub(crate) fn keep(&self, name: &str, thread: JoinHandle<()>) {
         self.threads.keep(name, thread);
     }
 }
 
-/// Threads by name; each is joined only after its job is stopped.
 #[derive(Default)]
 struct KeptThreads(Mutex<HashMap<String, JoinHandle<()>>>);
 

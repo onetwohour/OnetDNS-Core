@@ -1,26 +1,20 @@
-//! Which addresses of a pool's range are free, and how often the others are referred to.
-
 use std::collections::{BTreeMap, HashMap};
 
 use onetdns_core::memory::{map_entry_bytes, tree_bytes};
 use onetdns_core::shrink_if_sparse;
 
-/// The free addresses of a range, kept as runs so that finding one does not walk the used ones.
+/// Free addresses as runs, so finding one does not walk the used ones.
 pub(crate) struct FreeAddresses {
     first: u128,
     last: u128,
-    /// The last address of each run by its first. Runs do not touch.
     runs: BTreeMap<u128, u128>,
-    /// Where the next search starts: past the last address found, so that one just given back goes
-    /// out after the others.
+    /// Past the last address found, so one just given back goes out after the others.
     cursor: u128,
 }
 
 impl FreeAddresses {
-    /// What one address in use adds at most: the run it splits off.
     pub(crate) const TAKEN_BYTES: usize = tree_bytes::<u128, u128>().1;
 
-    /// All addresses from `first` to `last`; none when they are the other way round.
     pub(crate) fn new(first: u128, last: u128) -> Self {
         Self {
             first,
@@ -33,13 +27,11 @@ impl FreeAddresses {
         }
     }
 
-    /// The run holding `address`.
     fn run(&self, address: u128) -> Option<(u128, u128)> {
         let (&first, &last) = self.runs.range(..=address).next_back()?;
         (address <= last).then_some((first, last))
     }
 
-    /// A free address, which stays free.
     pub(crate) fn find(&mut self) -> Option<u128> {
         let address = match self.run(self.cursor) {
             Some(_) => self.cursor,
@@ -52,7 +44,6 @@ impl FreeAddresses {
         Some(address)
     }
 
-    /// Whether the address was free; it no longer is.
     pub(crate) fn take(&mut self, address: u128) -> bool {
         let Some((first, last)) = self.run(address) else {
             return false;
@@ -68,7 +59,6 @@ impl FreeAddresses {
         true
     }
 
-    /// Frees the address. Outside the range it does nothing.
     pub(crate) fn give_back(&mut self, address: u128) {
         if !(self.first..=self.last).contains(&address) || self.run(address).is_some() {
             return;
@@ -84,15 +74,12 @@ impl FreeAddresses {
     }
 }
 
-/// References to each address from leases, offers, declines and static assignments. An address
-/// without any is free.
 pub(super) struct AddressUse {
     references: HashMap<u32, u32>,
     free: FreeAddresses,
 }
 
 impl AddressUse {
-    /// What one address in use adds at most: its count of references and the run it splits off.
     pub(super) const ADDRESS_BYTES: usize =
         map_entry_bytes::<(u32, u32)>() + FreeAddresses::TAKEN_BYTES;
 
@@ -107,7 +94,6 @@ impl AddressUse {
         self.references.get(&ip).copied().unwrap_or(0)
     }
 
-    /// Addresses in use.
     pub(super) fn len(&self) -> usize {
         self.references.len()
     }
@@ -132,7 +118,6 @@ impl AddressUse {
         }
     }
 
-    /// A free address, which stays free until it is occupied.
     pub(super) fn find_free(&mut self) -> Option<u32> {
         self.free
             .find()

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Plain double-and-add, the reference for the wNAF path.
+/// The reference for the wNAF path.
 fn scalar_mul(p: &Jac, k_be: &[u8]) -> Jac {
     let mut acc = INF;
     let mut started = false;
@@ -18,7 +18,7 @@ fn scalar_mul(p: &Jac, k_be: &[u8]) -> Jac {
     acc
 }
 
-/// Reference multiplication, independent of the Montgomery path.
+/// The reference for the Montgomery path.
 fn ref_mulmod(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     let mut wide = [0u64; 8];
     for i in 0..4 {
@@ -91,8 +91,6 @@ fn timing() {
     println!("p256fast::verify: {us:.1} us/op");
 }
 
-/// Accepting a tampered signature only here would be a bypass, so both sides must agree on
-/// every case, not just on valid signatures.
 #[test]
 fn verify_differential_against_p256() {
     use p256::ecdsa::signature::hazmat::PrehashSigner;

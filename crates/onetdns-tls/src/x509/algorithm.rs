@@ -1,6 +1,3 @@
-//! Key and signature algorithms: the AlgorithmIdentifiers this side reads, which TLS
-//! signature schemes each key allows, and the checks on RSA keys and RSASSA-PSS parameters.
-
 use onetdns_core::ml_dsa::{self, MlDsa44, MlDsa65, MlDsa87, ParameterSet};
 
 use crate::der::{self, Der};
@@ -8,10 +5,9 @@ use crate::msg::consts;
 use crate::TlsError;
 
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
-/// A key exchange key; it cannot sign.
 const OID_X25519: &[u8] = &[0x2b, 0x65, 0x6e];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
-/// The curve comes separately as a parameter.
+/// The curve comes as a parameter.
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_EC_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_EC_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
@@ -41,7 +37,7 @@ pub enum PublicKeyAlgorithm {
 }
 
 impl PublicKeyAlgorithm {
-    /// Without this check, an RSA key could verify an ECDSA signature and similar confusions.
+    /// Otherwise an RSA key could verify an ECDSA signature.
     pub fn allows_signature_scheme(self, scheme: u16) -> bool {
         match self {
             PublicKeyAlgorithm::Ed25519 => scheme == consts::ED25519,
@@ -119,10 +115,8 @@ pub(super) fn public_key_encoding_valid(algorithm: PublicKeyAlgorithm, key: &[u8
     }
 }
 
-/// Only canonical encodings: allowing forms such as integers with leading zeros would let one key
-/// have several encodings with different fingerprints.
+/// Only canonical forms, or one key could have several fingerprints.
 pub(crate) fn rsa_public_key_components(key: &[u8]) -> Result<(&[u8], &[u8]), TlsError> {
-    /// Strips the sign byte but rejects non-canonical forms.
     fn positive_integer(raw: &[u8]) -> Result<&[u8], TlsError> {
         let (&first, rest) = raw.split_first().ok_or(TlsError::BadCert)?;
         if first == 0 {
@@ -157,9 +151,7 @@ pub(crate) fn rsa_public_key_components(key: &[u8]) -> Result<(&[u8], &[u8]), Tl
     let exponent_value = exponent
         .iter()
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
-    // Exponent 3 is still used by older roots such as Go Daddy Class 2. `onetdns_core::rsa`, which
-    // verifies those signatures, rebuilds the whole EM and compares it, so a small exponent offers
-    // no forgery path.
+    // 3 is still used by older roots such as Go Daddy Class 2.
     if !(3..=(1u64 << 33) - 1).contains(&exponent_value) || exponent_value & 1 == 0 {
         return Err(TlsError::BadCert);
     }
@@ -189,8 +181,7 @@ pub fn scheme_from_sig_algid(algid: &[u8]) -> Result<u16, TlsError> {
             consts::RSA_PKCS1_SHA512
         }
         x if x == OID_RSA_PSS => pss_scheme_from_params(&mut d)?,
-        // The parameters of a scheme that will not be verified are not interpreted, but they must
-        // still be whole DER: a certificate with uninterpreted bytes left over is rejected.
+        // Uninterpreted parameters must still be whole DER.
         _ => {
             while !d.is_empty() {
                 d.next()?;

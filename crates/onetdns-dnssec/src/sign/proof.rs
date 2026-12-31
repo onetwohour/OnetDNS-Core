@@ -1,12 +1,5 @@
-//! Picks from a signed zone's chain the NSEC or NSEC3 records that prove one negative answer, so
-//! tests can check a signed zone the way a validator would. Answers take their proofs from the
-//! zone's denial index in `onetdns_authority`.
-
 use onetdns_proto::{Name, Record, RecordType};
 
-/// NODATA needs the one NSEC matching the name; NXDOMAIN also needs NSECs covering the possible
-/// wildcards, or validators reject the proof. Returns the minimal set, deduplicated by owner, so
-/// the response does not expose the whole chain.
 pub fn pick_denial_nsecs(nsecs: &[Record], qname: &Name, nxdomain: bool) -> Vec<Record> {
     let mut out: Vec<Record> = Vec::new();
     let mut push = |r: &Record| {
@@ -47,8 +40,7 @@ pub fn pick_denial_nsecs(nsecs: &[Record], qname: &Name, nxdomain: bool) -> Vec<
     out
 }
 
-/// NXDOMAIN needs three NSEC3s: one matching the closest encloser, one covering the next closer
-/// name and one covering the wildcard. The hash parameters come from the first NSEC3 in the chain.
+/// NXDOMAIN takes a match for the closest encloser and covers for the next closer and wildcard.
 pub fn pick_denial_nsec3(nsec3s: &[Record], qname: &Name, nxdomain: bool) -> Vec<Record> {
     let mut out: Vec<Record> = Vec::new();
     let mut push = |r: &Record| {

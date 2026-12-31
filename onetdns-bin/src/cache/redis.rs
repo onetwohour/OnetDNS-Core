@@ -1,13 +1,3 @@
-//! Client for the external shared cache, implementing only the commands this server uses.
-//! Connections are pooled and each command borrows one; the lock is held only to check connections
-//! out and in and to read or change the circuit state, while connecting and round trips happen
-//! outside it.
-//!
-//! A slow or dead cache must never stall query handling: a query waits only on a read, and stores
-//! go to one writer thread. Each command has a short deadline, a slow reply counts as a
-//! failure, a command that finds no idle connection and no upstream socket to open is skipped
-//! rather than waiting, and after a failure the cache is skipped for a while.
-
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -21,25 +11,17 @@ use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore, MAX_FRA
 use zeroize::Zeroizing;
 
 const MAX_RESP_LINE: usize = 4 * 1024;
-/// No value this server stores is longer. Each connection may hold this much at once, so this times
-/// the connection count bounds the memory for reply values.
+/// No value this server stores is longer.
 const MAX_BULK_REPLY: usize = crate::resolver::layers::LONGEST_SHARED_VALUE;
-/// Covers connecting, TLS, authentication, and resending on a new connection after an idle one
-/// dropped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
-/// What each step on an established connection may take: writing a TLS record's worth of the
-/// request, or reading one reply. Past it the command fails and the circuit opens. Without it, a
-/// cache that answers slowly would never open the circuit, and every query would wait that long.
-/// The shared cache is only useful if faster than asking upstream again, so this is far shorter
-/// than a connect, which takes several trips.
+/// Far shorter than a connect: the cache only helps if faster than asking upstream.
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_millis(100);
 /// Trying a dead cache on every query is slower than skipping it.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// A store waiting for the writer thread.
 struct Store {
     key: Vec<u8>,
-    /// Unix time the value expires at, so the time it waits does not lengthen its life.
+    /// Unix time, so waiting does not lengthen the value's life.
     expires_at: u64,
     value: Vec<u8>,
 }
@@ -47,7 +29,6 @@ struct Store {
 type Queued = (Arc<RedisClient>, Store);
 
 impl Store {
-    /// What it holds while it waits.
     fn held(&self) -> usize {
         size_of::<Queued>() + self.key.len() + self.value.len()
     }
@@ -69,12 +50,9 @@ impl Store {
     }
 }
 
-/// Writes from every client wait here for one thread, which sends them in the order queued.
 struct WriteQueue {
     sender: mpsc::Sender<Queued>,
-    /// Bytes the writes queued or being sent hold.
     held: Arc<AtomicUsize>,
-    /// Bytes they may hold together.
     share: usize,
 }
 
@@ -93,7 +71,6 @@ impl WriteQueue {
         })
     }
 
-    /// False when the writes waiting already hold the share, or the thread is gone.
     fn push(&self, client: &Arc<RedisClient>, store: Store) -> bool {
         let bytes = store.held();
         let fits = self
@@ -117,7 +94,6 @@ impl WriteQueue {
     }
 }
 
-/// Started on first use; None when its thread could not start.
 fn write_queue() -> Option<&'static WriteQueue> {
     static QUEUE: OnceLock<Option<WriteQueue>> = OnceLock::new();
     QUEUE
@@ -131,7 +107,6 @@ fn write_queue() -> Option<&'static WriteQueue> {
         .as_ref()
 }
 
-/// Takes what is waiting as runs of one client's writes and sends each run on one connection.
 fn send_in_order(waiting: &mpsc::Receiver<Queued>, held: &AtomicUsize) {
     let mut next = waiting.recv().ok();
     while let Some((client, command)) = next.take() {
@@ -156,12 +131,10 @@ fn send_in_order(waiting: &mpsc::Receiver<Queued>, held: &AtomicUsize) {
     }
 }
 
-/// TCP to the cache. It holds an upstream socket place, like the sockets toward DNS servers.
 type CacheTcp = DeadlineTcp<upstream::Socket<TcpStream>>;
 
 enum Connection {
-    /// Reply lines are read a byte at a time, so without buffering every byte would be a socket
-    /// read. TLS buffers decrypted records already.
+    /// Reply lines are read a byte at a time.
     Plain(BufReader<CacheTcp>),
     Tls(Box<TlsStream<CacheTcp>>),
 }
@@ -201,28 +174,23 @@ impl Write for Connection {
 }
 
 pub struct RedisTls {
-    /// The Redis host from the config.
     pub server_name: String,
     pub roots: Arc<TrustStore>,
 }
 
-/// Sent with AUTH after connecting.
 pub struct RedisAuth {
-    /// ACL user; None authenticates as the default user.
     pub username: Option<String>,
     pub password: SecretString,
 }
 
-/// Where the shared cache listens.
 pub struct RedisServer {
-    /// An address, or a name resolved through `bootstrap`.
     host: String,
     port: u16,
     bootstrap: Vec<IpAddr>,
 }
 
 impl RedisServer {
-    /// A name is resolved only through bootstrap servers: asking this server would be circular.
+    /// Through bootstrap servers only: asking this server would be circular.
     pub fn new(host: String, port: u16, bootstrap: Vec<IpAddr>) -> Result<Self, String> {
         let server = RedisServer {
             host,
@@ -265,61 +233,43 @@ impl std::fmt::Display for RedisServer {
 
 pub struct RedisOptions {
     pub server: RedisServer,
-    /// None connects in plain text.
     pub tls: Option<RedisTls>,
-    /// None skips authentication.
     pub auth: Option<RedisAuth>,
 }
 
-/// Opens on failure; after the cooldown, only one command probes, and only its success closes it
-/// again. If every query tried to connect when the cooldown ended, all of them would pay a dead
-/// cache's connect timeout together.
+/// One command probes after the cooldown, or all would pay a dead cache's timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Circuit {
     Closed,
-    /// Skipped until this instant.
     Open(Instant),
-    /// One command is probing; the rest are skipped.
     Probing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Admission {
-    /// Sent while the circuit was closed.
     Normal,
-    /// Decides whether the circuit closes.
     Probe,
 }
 
 enum Exchange {
-    /// No upstream socket was to be had, so nothing was sent; not a cache failure.
     Busy,
     Failed(std::io::Error),
 }
 
 pub struct RedisClient {
     server: RedisServer,
-    /// Where a name in `server` was found. A failure forgets it, so a cache that moved is found
-    /// again without rebuilding the chain.
     found: Mutex<Option<SocketAddr>>,
-    /// Built once and shared by every connection, so the trust store is not cloned or reread per
-    /// connection. None connects in plain text.
     tls: Option<ClientConfig>,
     auth: Option<RedisAuth>,
     idle: Mutex<Vec<Connection>>,
     circuit: Mutex<Circuit>,
-    /// Error replies from the server; logged at powers of two.
     rejected: AtomicU64,
-    /// Writes dropped on a full queue; logged at powers of two.
     dropped_writes: AtomicU64,
     #[cfg(test)]
-    /// Queued writes not yet finished, for tests waiting on them.
     pending_writes: std::sync::atomic::AtomicUsize,
 }
 
-/// Applies one command's result to the circuit. If a probe vanished without a result, the circuit
-/// would stay probing and never use the shared cache again, so an unsettled outcome counts as a
-/// failure.
+/// Unsettled counts as a failure, or a lost probe would leave the circuit probing forever.
 struct Outcome<'a> {
     client: &'a RedisClient,
     admission: Admission,
@@ -327,13 +277,11 @@ struct Outcome<'a> {
 }
 
 impl Outcome<'_> {
-    /// `rejected`: the cache answered some of it with an error.
     fn succeeded(mut self, rejected: bool) {
         self.settled = true;
         self.client.on_success(self.admission, rejected);
     }
 
-    /// No upstream socket was to be had.
     fn skipped(mut self) {
         self.settled = true;
         self.client.on_skip(self.admission);
@@ -357,8 +305,6 @@ impl Drop for Outcome<'_> {
 }
 
 impl RedisClient {
-    /// Connects on first use. A name is resolved then too, by one command alone: the circuit
-    /// starts open, as if a connection had failed.
     pub fn new(options: RedisOptions) -> Self {
         let RedisOptions { server, tls, auth } = options;
         let found = server.address();
@@ -396,7 +342,6 @@ impl RedisClient {
         &self.server
     }
 
-    /// None means do not send.
     fn admit(&self) -> Option<Admission> {
         let mut circuit = self.circuit.lock_recover();
         match *circuit {
@@ -410,8 +355,7 @@ impl RedisClient {
         }
     }
 
-    /// Only a successful probe closes the circuit. A cache that answers but rejects commands is
-    /// reachable without being shared, and the log tells the two apart.
+    /// A cache that rejects commands is reachable without being shared.
     fn on_success(&self, admission: Admission, rejected: bool) {
         if admission != Admission::Probe {
             return;
@@ -424,16 +368,13 @@ impl RedisClient {
         }
     }
 
-    /// A probe that could not be sent leaves probing to the next command.
     fn on_skip(&self, admission: Admission) {
         if admission == Admission::Probe {
             *self.circuit.lock_recover() = Circuit::Open(Instant::now());
         }
     }
 
-    /// Only a command sent while the circuit was closed opens it; a command finishing after it
-    /// opened was sent earlier and does not hold off the probe. Opening also drops idle
-    /// connections, which are already dead by the time the cache returns.
+    /// A command sent before the circuit opened does not hold off the probe.
     fn on_failure(&self, admission: Admission, error: &std::io::Error) {
         let opened = {
             let mut circuit = self.circuit.lock_recover();
@@ -454,8 +395,6 @@ impl RedisClient {
         }
     }
 
-    /// Logged only when the circuit opens. Without it, a completely dead shared cache would go
-    /// unnoticed, since queries keep being answered.
     fn note_unavailable(&self, error: &std::io::Error) {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             onetdns_core::warn!(event = "cachedb.credentials_rejected", addr = %self.server, error = %error, cooldown_secs = FAILURE_COOLDOWN.as_secs(), "Shared cache rejected the configured user name or password; skipping it for now. Queries are still answered but the cache is not shared");
@@ -464,7 +403,6 @@ impl RedisClient {
         }
     }
 
-    /// Includes TLS and authentication. `QuotaExceeded` means no upstream socket was to be had.
     fn connect(&self, deadline: Instant) -> std::io::Result<Connection> {
         let addr = self.locate(deadline)?;
         let any = if addr.is_ipv4() {
@@ -474,8 +412,7 @@ impl RedisClient {
         };
         let stream = upstream::start_connect(addr, (any, 0).into())?;
         let mut tcp = DeadlineTcp::connecting(stream, deadline)?;
-        // A command is one small write followed by a wait for the reply, so Nagle delay would
-        // become query delay.
+        // A command is a small write and then a wait, so Nagle's delay would add to the query.
         let _ = tcp.get_ref().set_nodelay(true);
         let mut connection = match &self.tls {
             None => Connection::Plain(BufReader::new(tcp)),
@@ -495,7 +432,6 @@ impl RedisClient {
         Ok(connection)
     }
 
-    /// Where the cache was last found, or where its name resolves now.
     fn locate(&self, deadline: Instant) -> std::io::Result<SocketAddr> {
         if let Some(addr) = *self.found.lock_recover() {
             return Ok(addr);
@@ -520,8 +456,6 @@ impl RedisClient {
         Ok(addr)
     }
 
-    /// `fresh` skips idle connections and connects anew. Returns the connection and whether it was
-    /// idle.
     fn checkout(&self, deadline: Instant, fresh: bool) -> Result<(Connection, bool), Exchange> {
         if !fresh {
             if let Some(connection) = self.idle.lock_recover().pop() {
@@ -535,13 +469,7 @@ impl RedisClient {
         }
     }
 
-    /// When an idle connection fails, the request is sent once more on a new one: after the cache
-    /// restarts, or when the peer closed it while idle, the idle connection is already dead.
-    /// Reads and stores are both safe to resend, and resending a run of writes in order leaves
-    /// every key as sending it once would.
-    ///
-    /// A failed connection is never returned to the pool: reusing an out-of-step connection would
-    /// read the previous command's reply as the next one's.
+    /// Resent once: the peer may have closed an idle connection. Resending is safe here.
     fn exchange(
         &self,
         request: &[u8],
@@ -566,9 +494,6 @@ impl RedisClient {
         Ok(())
     }
 
-    /// Builds the request only when the cache is not being skipped, sends it, and passes each of
-    /// its `replies` replies to `read`. With no `deadline`, nothing waits on the command, so only
-    /// connecting and each step are timed.
     fn command(
         &self,
         request: impl FnOnce() -> Vec<u8>,
@@ -596,8 +521,7 @@ impl RedisClient {
         }
     }
 
-    /// Logs error replies. Connecting and the round trip succeeded, so the circuit stays closed;
-    /// this is the only place a cache stuck doing nothing, out of memory for example, shows up.
+    /// The only sign of a cache that answers but stores nothing, as when out of memory.
     fn note_reply(&self, command: &str, value: &RespValue) {
         let RespValue::Error(message) = value else {
             return;
@@ -608,7 +532,6 @@ impl RedisClient {
         }
     }
 
-    /// A failure reads as absent.
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         let request = || {
             let mut request = Vec::new();
@@ -628,11 +551,6 @@ impl RedisClient {
         }
     }
 
-    /// Queued; the reply is not awaited and failures are ignored. The value expires `secs` from
-    /// now.
-    ///
-    /// Query answers never depend on a store, so queries have no reason to wait on the round
-    /// trip. Dropped when the writes waiting already hold their memory share.
     pub fn setex(self: &Arc<Self>, key: Vec<u8>, secs: u64, value: Vec<u8>) {
         let Some(queue) = write_queue() else {
             return;
@@ -648,8 +566,6 @@ impl RedisClient {
         }
     }
 
-    /// Sends a run in order on one connection and reads the replies only after writing the last,
-    /// since a write's reply says no more than whether it was stored.
     fn send_writes(&self, stores: Vec<Store>) {
         let count = stores.len();
         let request = || {
@@ -664,8 +580,6 @@ impl RedisClient {
         });
     }
 
-    /// Writes pile up faster than the shared cache takes them; answers still go out but are not
-    /// shared with other servers.
     fn note_write_dropped(&self) {
         let count = self.dropped_writes.fetch_add(1, Ordering::Relaxed) + 1;
         if count.is_power_of_two() {
@@ -674,7 +588,6 @@ impl RedisClient {
     }
 }
 
-/// Fails with PermissionDenied when the server answers with an error.
 fn authenticate(connection: &mut Connection, auth: &RedisAuth) -> std::io::Result<()> {
     let password = auth.password.as_bytes();
     let reply = match &auth.username {
@@ -699,9 +612,6 @@ enum RespValue {
     Error(String),
 }
 
-/// Writes `request`, then reads `replies` replies. Each step, a TLS record's worth of the request
-/// or one reply, gets ROUNDTRIP_TIMEOUT and none runs past `deadline`, so a long run of writes is
-/// timed by its progress.
 fn pipeline(
     connection: &mut Connection,
     request: &[u8],
@@ -725,8 +635,7 @@ fn pipeline(
     Ok(())
 }
 
-/// The request buffer is wiped after writing, since AUTH carries the password. It is sized to the
-/// full length up front: a growing buffer would leave unwiped earlier copies behind.
+/// Sized up front: a growing buffer would leave unwiped copies of the password.
 fn write_and_read<S: Read + Write>(stream: &mut S, args: &[&[u8]]) -> std::io::Result<RespValue> {
     let capacity = 32 + args.iter().map(|a| a.len() + 32).sum::<usize>();
     let mut req = Zeroizing::new(Vec::with_capacity(capacity));
@@ -736,7 +645,6 @@ fn write_and_read<S: Read + Write>(stream: &mut S, args: &[&[u8]]) -> std::io::R
     read_reply(stream)
 }
 
-/// A RESP array of bulk strings, the form the server reads commands in.
 fn encode(request: &mut Vec<u8>, args: &[&[u8]]) {
     let _ = write!(request, "*{}\r\n", args.len());
     for arg in args {
@@ -746,7 +654,6 @@ fn encode(request: &mut Vec<u8>, args: &[&[u8]]) {
     }
 }
 
-/// With a length cap.
 fn read_line<R: Read>(stream: &mut R) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut b = [0u8; 1];
@@ -769,8 +676,7 @@ fn read_line<R: Read>(stream: &mut R) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Array replies must be consumed to the end; stopping midway would leave bytes read as the next
-/// command's reply.
+/// Consumes arrays to the end, or the rest would read as the next reply.
 fn read_reply<R: Read>(stream: &mut R) -> std::io::Result<RespValue> {
     let line = read_line(stream)?;
     if line.is_empty() {

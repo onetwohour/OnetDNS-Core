@@ -3,14 +3,12 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
-/// Serializes config file edits. A waiter can give its wait up: the Raft apply thread waits for
-/// this lock, and a thread holding it may be stopping Raft and so waiting for that thread.
+/// Raft's apply thread waits for it while a holder may be waiting for that thread.
 pub(crate) struct ConfigWriteLock {
     held: Mutex<bool>,
     released: Condvar,
 }
 
-/// Holds the config write lock until dropped.
 pub(crate) struct ConfigWriteGuard<'a>(&'a ConfigWriteLock);
 
 pub(crate) fn config_write_lock() -> &'static ConfigWriteLock {
@@ -38,8 +36,7 @@ impl ConfigWriteLock {
         ConfigWriteGuard(self)
     }
 
-    /// Like [`Self::lock`], but gives the wait up once `stop` is raised; whoever raises it calls
-    /// [`Self::wake`]. A free lock is taken even then.
+    /// Whoever raises `stop` calls [`Self::wake`].
     pub(crate) fn lock_unless(&self, stop: &Signal) -> Option<ConfigWriteGuard<'_>> {
         let mut held = self.held.lock_recover();
         while *held {
@@ -55,7 +52,6 @@ impl ConfigWriteLock {
         Some(ConfigWriteGuard(self))
     }
 
-    /// Makes every waiter look at its `stop` again.
     pub(crate) fn wake(&self) {
         let _held = self.held.lock_recover();
         self.released.notify_all();

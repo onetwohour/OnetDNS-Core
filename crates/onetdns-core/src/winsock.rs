@@ -1,6 +1,3 @@
-//! Winsock calls std does not expose, through the ws2_32 that std already links. Each takes a socket
-//! handle the caller owns.
-
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Once;
@@ -58,12 +55,10 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Opens a socket for `addr`'s family the way std does: overlapped and not inherited by child
-/// processes. The caller owns the handle.
+/// As std opens them: overlapped, and not inherited by child processes.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn open(addr: &SocketAddr, kind: i32, protocol: i32) -> io::Result<usize> {
-    // std starts Winsock when it opens its first socket. A raw call made while another thread is
-    // in the middle of that start fails with WSASYSCALLFAILURE, so every raw call waits for it.
+    // A raw call while std starts Winsock fails with WSASYSCALLFAILURE.
     static STARTED: Once = Once::new();
     STARTED.call_once(|| drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))));
     let family = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
@@ -107,7 +102,6 @@ pub(crate) fn get_option(socket: usize, level: i32, name: i32) -> io::Result<u32
     Ok(value)
 }
 
-/// See `tcp::reset_on_close`.
 pub(crate) fn reset_on_close(socket: usize) -> io::Result<()> {
     // LINGER { l_onoff: 1, l_linger: 0 }
     set(socket, SOL_SOCKET, SO_LINGER, &[1u16, 0])
@@ -139,7 +133,7 @@ pub(crate) fn bind(socket: usize, addr: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
-/// On a non-blocking socket a connect still in progress fails with `WSAEWOULDBLOCK`.
+/// On a non-blocking socket a connect in progress fails with `WSAEWOULDBLOCK`.
 pub(crate) fn connect(socket: usize, addr: SocketAddr) -> io::Result<()> {
     let (raw, len) = sockaddr(addr);
     // SAFETY: as in `bind`.
@@ -181,8 +175,7 @@ pub(crate) fn listen(socket: usize) -> io::Result<()> {
 /// For control codes that take a 4-byte input and return nothing.
 pub(crate) fn ioctl(socket: usize, code: u32, value: u32) -> io::Result<()> {
     let mut returned: u32 = 0;
-    // SAFETY: a live socket, a 4-byte input and a length slot that outlive the call, and no
-    // overlapped I/O.
+    // SAFETY: a live socket, a 4-byte input and a length slot that outlive the call.
     let rc = unsafe {
         WSAIoctl(
             socket,

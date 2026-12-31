@@ -1,10 +1,6 @@
-//! Value, reference and defined types, and the registry that gives equivalent recursion groups
-//! from any module one canonical identity, so subtyping and casts compare ids.
-
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// A canonical defined type. Two modules defining equivalent recursion groups share the ids.
 pub type TypeId = u32;
 
 /// Deeper chains are rejected, as other engines do; casts index the chain by depth.
@@ -53,7 +49,6 @@ pub enum StorageType {
 }
 
 impl StorageType {
-    /// The type a field reads as.
     pub fn unpacked(self) -> ValType {
         match self {
             StorageType::I8 | StorageType::I16 => ValType::I32,
@@ -65,7 +60,6 @@ impl StorageType {
         !matches!(self, StorageType::Val(_))
     }
 
-    /// Bytes an element takes in a GC object, for the heap budget and data copies.
     pub fn size(self) -> usize {
         match self {
             StorageType::I8 => 1,
@@ -99,14 +93,11 @@ pub enum CompType {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SubType {
     pub is_final: bool,
-    /// `Def` or, inside a group being defined, `Rec`.
     pub supertype: Option<HeapType>,
     pub comp: CompType,
 }
 
-/// A registered type. Registered types are never freed: modules loaded again find them by
-/// structure, so the registry stays as large as the distinct groups ever loaded. `chain` runs from the root supertype to this type, so `a <: b` exactly when
-/// `a.chain[b.depth()] == b.id`.
+/// `a <: b` exactly when `a.chain[b.depth()] == b.id`. Types are never freed.
 #[derive(Debug)]
 pub struct TypeInfo {
     pub id: TypeId,
@@ -145,7 +136,6 @@ impl TypeInfo {
     }
 }
 
-/// Finds the definition of a canonical id.
 pub trait Types {
     fn get(&self, id: TypeId) -> &TypeInfo;
 }
@@ -219,7 +209,6 @@ pub fn heap_sub(t: &dyn Types, a: HeapType, b: HeapType) -> bool {
     }
 }
 
-/// The top of the hierarchy `h` belongs to.
 pub fn top(t: &dyn Types, h: HeapType) -> HeapType {
     use HeapType::*;
     match h {
@@ -280,7 +269,6 @@ fn registry() -> &'static Mutex<Registry> {
     })
 }
 
-/// The registry and the group being defined, seen as one id space.
 struct Pending<'a> {
     infos: &'a [&'static TypeInfo],
     new: &'a [TypeInfo],
@@ -341,9 +329,6 @@ fn resolve(sub: &SubType, first: TypeId) -> SubType {
     }
 }
 
-/// Registers a recursion group, or finds the equivalent one already registered. References to
-/// earlier groups are `Def`, references inside this group `Rec`. Checks each declared supertype:
-/// defined before the type, not final, of the same kind and structurally a supertype.
 pub fn define_group(group: Vec<SubType>) -> Result<Vec<&'static TypeInfo>, String> {
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     let key: Box<[SubType]> = group.into_boxed_slice();
@@ -408,13 +393,11 @@ pub fn define_group(group: Vec<SubType>) -> Result<Vec<&'static TypeInfo>, Strin
     Ok(infos)
 }
 
-/// The definition of any registered id, for types reached through another module's objects.
 pub fn lookup(id: TypeId) -> &'static TypeInfo {
     let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.infos[id as usize]
 }
 
-/// Every registered type, for comparing types that come from different modules.
 pub struct Registered;
 
 impl Types for Registered {

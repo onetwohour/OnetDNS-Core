@@ -1,5 +1,3 @@
-//! The refresh task: which checks and transfers run, and how their results are installed.
-
 mod schedule;
 
 use std::collections::{HashMap, VecDeque};
@@ -36,7 +34,6 @@ use crate::zones::{
 };
 use schedule::{Checked, Listed, Schedule};
 
-/// Transfers parsed at once.
 const SECONDARY_REFRESH_MAX_IN_FLIGHT: usize = 4;
 
 const SECONDARY_XFER_STACK_BYTES: usize = 1024 * 1024;
@@ -52,20 +49,16 @@ enum SecondaryXferOutcome {
     UpToDate,
     Zone(Box<Zone>, SecondaryXferKind),
     Catalog {
-        /// As transferred; its serial and timers go with the member list.
         soa: Box<Soa>,
-        /// Lowercase, sorted, without duplicates.
         members: Vec<Name>,
     },
 
-    /// Changes alone cannot get there: the primary does not send them, or they do not fit the
-    /// zone held.
+    /// The primary does not send changes, or they do not fit the zone held.
     NeedsFullTransfer {
         remote_serial: Option<u32>,
         diverged: bool,
     },
 
-    /// Another source serves the zone's name ([`served_elsewhere`]), so nothing was asked.
     ServedElsewhere,
 }
 
@@ -78,15 +71,12 @@ struct ActiveSecondaryXfer {
 
 const PARSER_PANICKED: &str = "The secondary zone transfer task panicked";
 
-/// A job back from the prober, the admission, or a parser, with what it found.
 type Done = (SecondaryRefreshJob, Result<SecondaryXferOutcome, String>);
 
 fn secondary_refresh_parallelism(entries: usize) -> usize {
     entries.clamp(1, SECONDARY_REFRESH_MAX_IN_FLIGHT)
 }
 
-/// How long the zone held for `entry` is served after a good check. A catalog is not held as a
-/// zone.
 fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
     if entry.is_catalog() {
         return None;
@@ -94,16 +84,13 @@ fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
     held(store, entry).map(|zone| served_for(zone.soa()))
 }
 
-/// The zone `entry` holds: the one at its name that its transfers gave. Another source can serve
-/// that name after the entry took it, and that zone is not the entry's.
+/// Another source can serve that name after the entry took it.
 fn held<'s>(store: &'s ZoneStore, entry: &XferEntry) -> Option<&'s Zone> {
     store
         .zone_exact(&entry.name)
         .filter(|zone| zone.source_name() == Some(&*entry.source))
 }
 
-/// Whether another source serves the name of `entry`, a zone it must neither take for the entry's
-/// own nor replace.
 fn served_elsewhere(store: &ZoneStore, entry: &XferEntry) -> bool {
     !entry.is_catalog() && store.zone_exact(&entry.name).is_some() && held(store, entry).is_none()
 }
@@ -164,7 +151,7 @@ fn run_prepared_secondary_transfer(
     ))
 }
 
-/// Whether the primary may hold a newer copy than the job; one whose serial is unknown is asked.
+/// One whose serial is unknown is asked.
 fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: Option<u32>) -> bool {
     remote_serial.is_none_or(|remote| {
         job.current_serial
@@ -172,9 +159,7 @@ fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: Option<u32
     })
 }
 
-/// How a check ends whose transfer brought `serial` while the copy held is at `held`, no older:
-/// the same serial confirms the copy held, and an older one is refused, so a primary that went
-/// back does not take the zone back with it.
+/// An older one is refused, so a primary that went back does not take the zone along.
 fn not_newer(entry: &XferEntry, serial: u32, held: u32) -> Checked {
     if serial == held {
         return Checked::Unchanged;
@@ -183,14 +168,10 @@ fn not_newer(entry: &XferEntry, serial: u32, held: u32) -> Checked {
     Checked::Failed
 }
 
-/// What a stopped refresh task leaves for the one that starts next: its schedule, so a zone both
-/// keep is checked and expires on the times it had; the ZONEMD policy its zones passed; and the
-/// clocks its `.state` files were written against.
+/// So a zone both keep is checked and expires on the times it had.
 #[derive(Default)]
 pub(crate) struct ParkedRefresh(Mutex<Option<(Schedule, ZonemdPolicy, Clocks)>>);
 
-/// Records in the zone's `.state` file, if it has one, the wall-clock second its copy at `serial`
-/// was last known current.
 fn save_refresh_state(entry: &XferEntry, wall: u64, serial: u32) {
     let Some(path) = &entry.file else {
         return;
@@ -209,7 +190,6 @@ fn adopt(
     let mut members = Vec::new();
     let mut dropped = Vec::new();
     let mut moved = Vec::new();
-    // How long each adopted zone is served after a good check, and its serial.
     let mut adopted = HashMap::new();
     {
         let configured: HashMap<&Name, &XferEntry> =
@@ -252,8 +232,7 @@ fn adopt(
     for entry in entries.into_iter().chain(members) {
         let kept = last.timers(&entry, now);
         let held_copy = adopted.get(&entry.name);
-        // A zone restored from its file is as old as its file says; only the wall clock outlives a
-        // restart.
+        // Only the wall clock outlives a restart.
         let refreshed = kept.and_then(|(.., refreshed)| refreshed).or_else(|| {
             let at = last_checked(entry.file.as_deref()?, held_copy?.1)?;
             Some(now as i64 - wall.saturating_sub(at) as i64)
@@ -265,7 +244,7 @@ fn adopt(
                 now.saturating_add(expire.saturating_sub(age))
             }
         });
-        // A zone not held is wanted at once, and so is a catalog, whose member list is not kept.
+        // A zone not held is wanted at once, and so is a catalog, whose members are not kept.
         let due = kept
             .filter(|_| expires.is_some())
             .map_or(now, |(due, ..)| due);
@@ -287,8 +266,6 @@ fn adopt(
     (schedule, dropped, moved)
 }
 
-/// Asks the serial first and transfers only when it is newer. Connect through the closing SOA runs
-/// without threads, so a slow or stalled peer cannot hold a worker.
 struct Refresh {
     store: Arc<SnapshotCell<ZoneStore>>,
     ledger: SharedLedger,
@@ -297,7 +274,6 @@ struct Refresh {
     tsig_keys: Arc<TsigKeys>,
     timeout: Duration,
     schedule: Schedule,
-    /// The clocks the `.state` files were written against.
     state_clocks: Clocks,
     prober: SecondarySoaProber,
     admission: SecondaryXfrAdmission,
@@ -305,17 +281,14 @@ struct Refresh {
     prepared: VecDeque<PreparedSecondaryXfr>,
     active: Vec<ActiveSecondaryXfer>,
     parked: Arc<ParkedRefresh>,
-    /// NOTIFY wakes the task, and so does each parser as it ends.
     waker: Arc<Waker>,
     waiting: PollSet,
     wait_failures: u64,
-    /// Configured zones whose file changed, each with the uptime second of its last good check:
-    /// the copy held is saved to the new file.
+    /// Zones whose file changed, with the uptime second of their last good check.
     relocated: Vec<(Name, i64)>,
 }
 
-/// A refresh task with everything made that can fail, so that it can take the place of the running
-/// one once a config change is certain.
+/// Everything that can fail is done, so it can take over once a change is certain.
 pub(crate) struct StagedRefresh {
     entries: Vec<XferEntry>,
     zonemd: ZonemdPolicy,
@@ -327,7 +300,6 @@ pub(crate) struct StagedRefresh {
 }
 
 impl StagedRefresh {
-    /// For the secondary zones of `cfg` and the catalogs it follows.
     pub(crate) fn new(cfg: &Config, tsig_keys: TsigKeys) -> std::io::Result<Self> {
         Self::for_entries(
             configured_entries(cfg),
@@ -354,7 +326,6 @@ impl StagedRefresh {
         })
     }
 
-    /// Starts after [`Self::take_over`]. None when nothing is left to refresh.
     pub(crate) fn start(
         self,
         zones: &ZoneState,
@@ -365,8 +336,6 @@ impl StagedRefresh {
         (refresh.schedule.len() > 0).then(|| thread.start(move || refresh.run(&kick, &stop)))
     }
 
-    /// Takes over from the task that last stopped on `zones`, and stops serving the transferred
-    /// zones that the entries no longer keep.
     fn take_over(self, zones: &ZoneState) -> (Refresh, ReadyThread) {
         let zonemd = self.zonemd;
         let last = zones.parked_refresh.0.lock_recover().take();
@@ -426,7 +395,6 @@ impl StagedRefresh {
     }
 }
 
-/// The secondary zones of `cfg` and the catalogs it follows.
 fn configured_entries(cfg: &Config) -> Vec<XferEntry> {
     let zones = cfg
         .secondary
@@ -459,7 +427,6 @@ impl Refresh {
         self.park();
     }
 
-    /// Handles what happened since the last round and starts what that made possible.
     fn round(&mut self, kick: &native::NotifyKick) {
         // One time for the round: the kicks since the last, expiry, and due checks.
         let clocks = Clocks::now();
@@ -482,8 +449,7 @@ impl Refresh {
         self.admit_waiting();
     }
 
-    /// Writes each `.state` file again once the wall clock has moved against uptime: a restart takes
-    /// the zone's age from that file and the wall clock it finds.
+    /// A restart takes the zone's age from that file and the wall clock it finds.
     fn follow_wall_clock(&mut self, clocks: Clocks) {
         if !clocks.wall_moved_since(self.state_clocks) {
             return;
@@ -501,8 +467,6 @@ impl Refresh {
         }
     }
 
-    /// Saves the copy held of each zone whose file changed to that file, as current at its last
-    /// good check, so a restart serves it from there.
     fn save_relocated(&mut self) {
         let clocks = Clocks::now();
         let store = self.store.load();
@@ -520,15 +484,11 @@ impl Refresh {
         }
     }
 
-    /// Leaves the schedule, the ZONEMD policy, and the clocks of the `.state` files for the task
-    /// that starts next.
     fn park(self) {
         *self.parked.0.lock_recover() = Some((self.schedule, self.zonemd, self.state_clocks));
     }
 
-    /// Brings the job up to the SOA held now, the zone's or the one of the member list a catalog
-    /// applied: its serial, and its timers once there is one. A job with nothing held goes first.
-    /// Returns the zone held; a catalog is not held as a zone.
+    /// A job with nothing held goes first. A catalog is not held as a zone.
     fn sync<'s>(&self, job: &mut SecondaryRefreshJob, store: &'s ZoneStore) -> Option<&'s Zone> {
         let (held, soa) = if job.entry.is_catalog() {
             let listed = self
@@ -549,7 +509,7 @@ impl Refresh {
         held
     }
 
-    /// Stops answering for held zones past their expiry, whether or not their checks could finish.
+    /// Whether or not their checks could finish.
     fn expire(&mut self, now: u64) {
         let mut expired = Vec::new();
         while let Some(entry) = self.schedule.pop_expired(now) {
@@ -562,8 +522,7 @@ impl Refresh {
         onetdns_core::warn!(event = "authority.secondary_expired", origin = %first.name.to_ascii_lower(), count = expired.len(), "Secondary zones expired without a successful refresh; no longer answering for them");
     }
 
-    /// Stops serving the zones `entries` hold. The check and the removal share the lock every store
-    /// change takes, so a zone another source put at one of their names stays.
+    /// Under the lock every store change takes, so another source's zone there stays.
     fn drop_held(&self, entries: &[Arc<XferEntry>]) {
         let mut ledger = self.ledger.lock_recover();
         let store = self.store.load();
@@ -575,8 +534,7 @@ impl Refresh {
         remove_zones(&self.store, &mut ledger, &self.notify, &names);
     }
 
-    /// A newer serial queues a transfer; any other answer is done. The serial held is read again,
-    /// as the zone may have expired while the query was out.
+    /// Reads the serial held again, as the zone may have expired meanwhile.
     fn collect_probes(&mut self, done: &mut Vec<Done>) {
         let store = self.store.load();
         let answers = self
@@ -619,8 +577,6 @@ impl Refresh {
         }
     }
 
-    /// Hands every due zone to the prober, which asks it once its primary has room. A zone whose
-    /// name another source serves is not asked.
     fn start_due_probes(&mut self, now: u64) {
         let store = self.store.load();
         let mut elsewhere = Vec::new();
@@ -638,8 +594,7 @@ impl Refresh {
         }
     }
 
-    /// Starts connections for waiting transfers. The last one is kept for the priority lane, so
-    /// stalled background transfers cannot hold back a NOTIFY'd zone or one not held yet.
+    /// The last one is for the priority lane, so stalled transfers cannot hold back a NOTIFY.
     fn admit_waiting(&mut self) {
         loop {
             let load = self.admission.len() + self.prepared.len();
@@ -665,7 +620,7 @@ impl Refresh {
         }
     }
 
-    /// Hands received transfers to parser threads, keeping the last one for the priority lane.
+    /// The last one is kept for the priority lane.
     fn start_parsers(&mut self) {
         let max_active = secondary_refresh_parallelism(self.schedule.len());
         let background_limit = if max_active > 1 { max_active - 1 } else { 1 };
@@ -733,8 +688,6 @@ impl Refresh {
         }
     }
 
-    /// Sleeps until an answer, transfer bytes, NOTIFY, or a parser ending wakes it, or until the
-    /// next timer: a zone comes due or expires, or a query or connection runs out of time.
     fn wait(&mut self, shutdown: &Signal) {
         let Ok(stop) = shutdown.socket() else {
             return;
@@ -768,9 +721,7 @@ impl Refresh {
         }
     }
 
-    /// Installs the result and schedules the next check. ZONEMD is checked as for zones read from
-    /// files; otherwise a transferred secondary would be served tampered even with `zonemd_check`
-    /// on.
+    /// Without the ZONEMD check a tampered transfer would be served.
     fn complete(
         &mut self,
         mut job: SecondaryRefreshJob,
@@ -845,17 +796,14 @@ impl Refresh {
         self.schedule.finish(&job, now, checked, delay, expire);
     }
 
-    /// Saves the zone to its cache file, if it has one, then serves it. Failed when it could not be
-    /// saved, or when another source serves its name; the old data stays. A serial no newer than
-    /// the one held is not applied.
+    /// Failed when it could not be saved or another source serves the name.
     fn install(&self, job: &SecondaryRefreshJob, zone: Zone, kind: SecondaryXferKind) -> Checked {
         let entry = &job.entry;
         let serial = zone.soa().serial;
         let zone = zone.with_source_name(entry.source.clone());
         let origin = zone.origin().clone();
         {
-            // Under the lock every store change takes, so a zone another source put at the name
-            // since the check began keeps both the name and the cache file from this transfer.
+            // Under the lock, so another source's zone keeps its name and cache file.
             let mut ledger = self.ledger.lock_recover();
             let store = self.store.load();
             let elsewhere = served_elsewhere(&store, entry);
@@ -912,7 +860,7 @@ impl Refresh {
             return not_newer(&catalog.entry, soa.serial, applied);
         }
         let owner = &catalog.entry.name;
-        // A root member would answer for every name and so take over this server's resolution.
+        // A root member would answer for every name and take over this server's resolution.
         let listed = members.len();
         members.retain(|member| !member.is_root());
         if members.len() < listed {
@@ -933,8 +881,7 @@ impl Refresh {
             onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner.to_ascii_lower(), member = %first.name.to_ascii_lower(), count = gone.len(), "Removed DNS zones that left the catalog");
         }
 
-        // A catalog can add or drop hundreds of thousands of members at once, so each change logs
-        // one line with the count and the first name.
+        // Hundreds of thousands of members can change at once, so each change logs one line.
         let zones = self.store.load();
         let mut clashes = Vec::new();
         let mut added: Option<(Name, usize)> = None;

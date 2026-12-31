@@ -1,5 +1,3 @@
-//! The client's side of the handshake.
-
 use super::{psk_binder, Common, Keys, Level, Output, Secret, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::aead;
 use crate::cert::{
@@ -26,26 +24,21 @@ use crate::TlsError;
 pub(super) struct Client {
     cfg: ClientConfig,
     state: State,
-    /// Empty when the certificate was not verified.
     verified_chain: Vec<X509>,
 }
 
-/// What this side waits for, with what it needs then. From the certificate on, a CertificateRequest
-/// left the signature schemes the server takes.
+/// The signature schemes are the server's, from its CertificateRequest.
 enum State {
     ServerHello(Offer),
-    /// With the types of the extensions the server may answer, and the session it resumes.
     EncryptedExtensions(Keys, Vec<u16>, Option<TlsSession>),
     Certificate(Keys, Option<Vec<u16>>),
-    /// With the server's chain, leaf first.
     CertificateVerify(Keys, Option<Vec<u16>>, Vec<X509>),
     Finished(Keys, Option<Vec<u16>>),
-    /// The handshake is done; a server may send these whenever it likes.
+    /// A server may send these whenever it likes.
     Tickets(ClientResumption),
     Failed,
 }
 
-/// The hello sent last, and what goes on from it once the server answers.
 struct Offer {
     hello: ClientHello,
     shares: Vec<KeyExchange>,
@@ -53,16 +46,14 @@ struct Offer {
     sent: Sent,
 }
 
-/// A session, and the key schedule its PSK starts.
 struct OfferedSession {
     session: TlsSession,
     schedule: KeySchedule,
 }
 
 enum Sent {
-    /// As sent: the transcript starts from it once the server chooses the hash.
+    /// The transcript starts from it once the server chooses the hash.
     First(HandshakeMsg),
-    /// The suite the HelloRetryRequest chose, and the transcript through the second hello.
     Retried(u16, Box<Transcript>),
 }
 
@@ -169,7 +160,6 @@ impl Client {
         Ok(())
     }
 
-    /// `on_message` for a ServerHello already parsed.
     pub(super) fn on_server_hello(
         &mut self,
         message: &HandshakeMsg,
@@ -183,8 +173,7 @@ impl Client {
         Ok(())
     }
 
-    /// `offered` lists the types this side sent, and `session` is the one the server resumes. It
-    /// keeps its application protocol, and early data goes only with the suite of its ticket.
+    /// Early data goes only with the suite of its ticket.
     fn on_extensions(
         &self,
         message: &HandshakeMsg,
@@ -234,9 +223,7 @@ impl Client {
         })
     }
 
-    /// Checks the server's Finished and answers with this side's. A server that asked for a
-    /// certificate this side has none for gets an empty one, as RFC 8446 says, and decides whether
-    /// to go on.
+    /// RFC 8446: a client without a certificate sends an empty one.
     fn on_finished(
         &mut self,
         message: &HandshakeMsg,
@@ -276,7 +263,6 @@ impl Client {
         &self.verified_chain
     }
 
-    /// Some once the handshake is done.
     pub(super) fn resumption(&mut self) -> Option<&mut ClientResumption> {
         match &mut self.state {
             State::Tickets(resumption) => Some(resumption),
@@ -340,9 +326,7 @@ impl Offer {
         Ok(State::EncryptedExtensions(keys, offered, session))
     }
 
-    /// Answers a HelloRetryRequest. One naming a group gets a new key share for it; one with only a
-    /// cookie gets the earlier key shares again. A session whose hash the chosen suite does not
-    /// share is dropped. A second request is refused, or a server could ask forever.
+    /// A second request is refused, or a server could ask forever.
     fn retry(
         mut self,
         message: &HandshakeMsg,
@@ -395,9 +379,7 @@ impl OfferedSession {
     }
 }
 
-/// Everything of the first hello but the PSK offer. QUIC sends its transport parameters and no
-/// session ID; over records a session ID makes middleboxes take the handshake for TLS 1.2, and TLS
-/// 1.2 is offered too unless the policy asks for a hybrid group, which no TLS 1.2 server has.
+/// Over records a session ID makes middleboxes take the handshake for TLS 1.2.
 fn first_hello(
     cfg: &ClientConfig,
     transport_params: Option<Vec<u8>>,
@@ -467,8 +449,7 @@ fn key_share(shares: &[KeyExchange]) -> Extension {
     Extension::key_share_client(&shares)
 }
 
-/// Offers the session in `hello`'s last extension, as RFC 8446 requires, and encodes the hello.
-/// `before` is the transcript up to it, for a second hello.
+/// RFC 8446: the PSK offer is the last extension.
 fn hello_message(
     hello: &mut ClientHello,
     offered: Option<&OfferedSession>,

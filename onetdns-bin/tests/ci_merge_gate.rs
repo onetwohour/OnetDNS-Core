@@ -1,16 +1,9 @@
-//! Every CI job that must block a merge is in merge-gate's needs. The main ruleset requires only
-//! merge-gate, which passes when all its needs succeed, so a job left out can fail without blocking
-//! a merge.
-//!
-//! A job with a job-level if cannot go in needs: a skipped result is not success, so merge-gate
-//! would always fail on runs that skip that job.
+//! The ruleset requires only merge-gate, so a job left out of its needs blocks nothing.
 
 const CI_YML: &str = include_str!("../../.github/workflows/ci.yml");
 
 const GATE: &str = "merge-gate";
 
-/// Each job under jobs, with its lines. Jobs are indented two spaces and job keys four; only this
-/// file's layout is read.
 fn jobs(text: &str) -> Vec<(&str, Vec<&str>)> {
     let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
     let mut inside = false;
@@ -38,7 +31,6 @@ fn jobs(text: &str) -> Vec<(&str, Vec<&str>)> {
     jobs
 }
 
-/// Empty for a block-valued key.
 fn value<'a>(body: &[&'a str], key: &str) -> Option<&'a str> {
     let prefix = format!("    {key}:");
     body.iter()
@@ -46,7 +38,6 @@ fn value<'a>(body: &[&'a str], key: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-/// Reads both block and inline lists.
 fn needs<'a>(body: &[&'a str]) -> Vec<&'a str> {
     match value(body, "needs") {
         None => Vec::new(),
@@ -72,7 +63,6 @@ fn needs<'a>(body: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[test]
-/// A new job left out of needs could fail without blocking a merge.
 fn merge_gate_needs_every_unconditional_job() {
     let jobs = jobs(CI_YML);
     let (_, gate) = jobs
@@ -100,9 +90,6 @@ fn merge_gate_needs_every_unconditional_job() {
 }
 
 #[test]
-/// The ruleset names the required check by job name, so a rename leaves every PR waiting for a
-/// result that never comes. Without if: always(), merge-gate is skipped when an earlier job fails,
-/// and GitHub counts a skipped required check as passed.
 fn merge_gate_keeps_its_name_and_always_runs() {
     let jobs = jobs(CI_YML);
     let (_, gate) = jobs

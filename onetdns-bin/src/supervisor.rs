@@ -1,6 +1,3 @@
-//! Process supervisor. The parent loads no filters or caches, so it survives a child that runs
-//! out of memory or is killed, and restarts it. It gives up when startup keeps failing.
-
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 use std::time::Duration;
 
@@ -30,8 +27,7 @@ struct RestartPolicy {
 
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 impl RestartPolicy {
-    /// Reaching ready clears the failure count, or occasional crashes of a long-running server
-    /// would add up to giving up.
+    /// Or occasional crashes of a long-running server would add up to giving up.
     fn child_exited(&mut self, ready: bool, runtime: Duration) -> RestartDecision {
         if !ready {
             self.startup_failures = self.startup_failures.saturating_add(1);
@@ -54,9 +50,7 @@ impl RestartPolicy {
     }
 }
 
-/// The successor runs beside the current worker until it takes over, so it needs about as much
-/// memory again. `memory` is what the system has available and the worker uses; figures that cannot
-/// be read do not stop it.
+/// Figures that cannot be read do not stop it.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn room_for_successor(memory: Option<(u64, u64)>) -> Result<(), String> {
     match memory {
@@ -69,12 +63,9 @@ fn room_for_successor(memory: Option<(u64, u64)>) -> Result<(), String> {
     }
 }
 
-/// How this process runs under the supervisor that started it.
 #[derive(Default)]
 pub struct Joined {
-    /// Tells the supervisor this process is ready. None without a supervisor.
     pub ready: Option<Box<dyn FnOnce() + Send>>,
-    /// Set for a successor: waits until the process it takes over from lets go of the terminal.
     pub console: Option<crate::tui::Wait>,
 }
 

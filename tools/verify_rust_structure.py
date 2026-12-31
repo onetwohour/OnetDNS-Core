@@ -56,7 +56,7 @@ def scan(path: Path) -> None:
             advance(ch); advance(nxt); i += 2
             continue
 
-        # Raw string: r###"..."###, including byte raw strings br###"..."###.
+        # Raw string: r###"..."###, also br###"..."###.
         raw_start = i
         if text.startswith("br", i):
             raw_start = i + 1
@@ -76,7 +76,6 @@ def scan(path: Path) -> None:
                 i = end + len(terminator)
                 continue
 
-        # Normal/byte string.
         string_start = i + 1 if ch == "b" and nxt == '"' else i
         if text[string_start:string_start + 1] == '"':
             j = string_start + 1
@@ -98,7 +97,7 @@ def scan(path: Path) -> None:
             i = j + 1
             continue
 
-        # Character/byte-character literal. Lifetimes such as 'a are not literals.
+        # Lifetimes such as 'a are not literals.
         char_start = i + 1 if ch == "b" and nxt == "'" else i
         if text[char_start:char_start + 1] == "'":
             j = char_start + 1
@@ -113,7 +112,6 @@ def scan(path: Path) -> None:
                 elif c == "'":
                     found = True
                     break
-                # A lifetime cannot contain punctuation/whitespace before a closing quote.
                 elif j == char_start + 1 and (c.isalpha() or c == "_"):
                     k = j + 1
                     while k < len(text) and (text[k].isalnum() or text[k] == "_"):
@@ -129,9 +127,7 @@ def scan(path: Path) -> None:
                 i = j + 1
                 continue
 
-        # Korean text is valid in comments and string literals, but not in this
-        # codebase's identifiers or syntax. This catches accidental whole-file
-        # copy edits such as `std::collections` being rewritten as prose.
+        # Korean is valid in comments and strings, never in identifiers.
         if "가" <= ch <= "힣":
             fail(f"Korean text outside comments/strings: {path.relative_to(ROOT)}:{line}:{col}")
 

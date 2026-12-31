@@ -1,4 +1,4 @@
-//! DNSCrypt over TCP: one query and its answer per connection, as the protocol requires.
+//! One query and its answer per connection, as the protocol requires.
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -16,7 +16,6 @@ use crate::native::NativeServer;
 
 const TRANSPORT: Transport = Transport::DnsCryptTcp;
 
-/// What the length ahead of a packet can tell.
 const LARGEST_PACKET: usize = u16::MAX as usize;
 
 #[derive(Clone)]
@@ -33,7 +32,7 @@ impl Service for DnscryptTcp {
         TRANSPORT.name()
     }
 
-    /// No second message comes, so a client has no more time to begin than to finish.
+    /// No second message comes, so idling gets no more time than finishing.
     fn idle_timeout(&self) -> Duration {
         MESSAGE_DEADLINE
     }
@@ -57,12 +56,9 @@ struct Exchange {
 }
 
 enum Stage {
-    /// The packet is still to come, whole by then once it has begun.
     Packet(Option<Instant>),
-    /// The query waits for room in the lane.
     Waiting(Box<[u8]>, Envelope),
     Asked(Envelope),
-    /// The answer comes sealed.
     Relayed,
     Over,
 }
@@ -125,8 +121,6 @@ impl Session for Exchange {
 }
 
 impl Exchange {
-    /// Uses `input` only once it holds the whole packet and it is the connection's turn for the key
-    /// exchange that opens it.
     fn read(&mut self, input: &mut [u8], queries: &mut Queries<'_>, out: &mut Vec<u8>) -> Next {
         let Some((len, rest)) = input.split_first_chunk_mut() else {
             return Next::Input;
@@ -219,7 +213,6 @@ fn seal(envelope: &Envelope, wire: &[u8], out: &mut Vec<u8>) -> bool {
     sealed
 }
 
-/// `packet` is no longer than the one it answers, or a certificate.
 fn push(packet: &[u8], out: &mut Vec<u8>) {
     debug_assert!(packet.len() <= LARGEST_PACKET);
     out.reserve(2 + packet.len());

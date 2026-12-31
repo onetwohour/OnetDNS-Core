@@ -1,4 +1,4 @@
-//! RFC 9463 DNR: an encrypted resolver as DHCPv4, DHCPv6 and router advertisements announce it.
+//! RFC 9463.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -6,14 +6,11 @@ pub(crate) const OPTION_V4_DNR: u8 = 162;
 pub(crate) const OPTION_V6_DNR: u16 = 144;
 pub(crate) const RA_ENCRYPTED_DNS: u8 = 144;
 
-/// One encrypted endpoint as DNR announces it on one link.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Instance<A> {
     pub priority: u16,
-    /// Uncompressed wire form.
     pub adn: Box<[u8]>,
     pub addrs: Vec<A>,
-    /// SvcParams wire form.
     pub params: Box<[u8]>,
 }
 
@@ -24,8 +21,6 @@ fn push_len16_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
 }
 
 impl<A> Instance<A> {
-    /// `adn` in uncompressed wire form, `params` in ascending key order. `None` when a parameter
-    /// value outgrows its length field.
     pub fn new(
         priority: u16,
         adn: &[u8],
@@ -47,8 +42,6 @@ impl<A> Instance<A> {
 }
 
 impl Instance<Ipv4Addr> {
-    /// DNR Instance Data, length first; one option 162 holds several. `None` when a field outgrows
-    /// its length.
     pub fn dhcp4(&self) -> Option<Vec<u8>> {
         let adn_len = u8::try_from(self.adn.len()).ok()?;
         let addr_len = u8::try_from(self.addrs.len().checked_mul(4)?).ok()?;
@@ -72,7 +65,6 @@ impl Instance<Ipv6Addr> {
         self.addrs.iter().flat_map(|addr| addr.octets()).collect()
     }
 
-    /// The OPTION_V6_DNR value. `None` when it outgrows the option length.
     pub fn dhcp6(&self) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.priority.to_be_bytes());
@@ -83,8 +75,6 @@ impl Instance<Ipv6Addr> {
         Some(out)
     }
 
-    /// The Encrypted DNS option, zero-padded to whole 8-byte units. `None` when it outgrows the
-    /// length byte.
     pub(crate) fn ra(&self, lifetime: u32) -> Option<Vec<u8>> {
         let mut out = vec![RA_ENCRYPTED_DNS, 0];
         out.extend_from_slice(&self.priority.to_be_bytes());

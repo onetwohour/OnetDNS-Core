@@ -33,7 +33,6 @@ from pathlib import Path
 
 PORT = 15353
 ZONE_PORT = 15853
-# DoT and DoQ share the number, as do DoH and DoH3.
 DOT_PORT = 15854
 DOH_PORT = 15443
 DNSCRYPT_PORT = 15855
@@ -176,8 +175,6 @@ def write_fixtures(work: Path) -> tuple[list[str], list[str]]:
     zone += [f"h{i:06d}.bench IN A 192.0.2.{i % 254 + 1}" for i in range(ZONE_OWNERS)]
     (work / "db.test").write_text("\n".join(zone) + "\n", encoding="utf-8")
 
-    # Same shape as benchmarks/dns-filter/gen-realistic-fixture.sh: varied registered domains
-    # under a small set of repeated tracker labels.
     rng = random.Random(11)
     tlds = "com net org io ru cn info biz top xyz".split()
     subs = ("ads ad track tracker analytics stat stats metrics pixel beacon cdn img static log "
@@ -197,7 +194,6 @@ def write_fixtures(work: Path) -> tuple[list[str], list[str]]:
         else:
             names.add(f"{rng.choice(subs)}.{rng.choice(subs)}.{domain}")
     blocked = sorted(names)
-    # Lists in use mix hosts files, exceptions and a few regular expressions in with these rules.
     hosts = blocked[::5]
     adblock = [name for i, name in enumerate(blocked) if i % 5]
     excepted = [f"allow.{name}" for name in rng.sample(adblock, RULES // 100)]
@@ -320,7 +316,7 @@ def write_root_zone(work: Path, keys: dict[str, bytes]) -> None:
 
 def write_config(path: Path, listen: list[str], extra: str) -> None:
     addresses = ", ".join(f'"{address}"' for address in listen)
-    # Every instance's config is in one directory, and a query log directory takes one process.
+    # One query log directory takes one process.
     path.write_text(
         f"""mode = "personal"
 listen = [{addresses}]
@@ -349,8 +345,7 @@ class Server:
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         argv = [*command, "run", "--config", str(config), "--no-web", "--no-supervisor"]
         if low_ports and sys.platform == "darwin":
-            # macOS lets only root bind a port below 1024 to a specific address. sudo drops the
-            # environment, so the profile path goes on the command line.
+            # macOS lets only root bind a low port to an address, and sudo drops the environment.
             argv = ["sudo", "-n", "env", f"LLVM_PROFILE_FILE={profile}", *argv]
         self.proc = subprocess.Popen(
             argv,
@@ -391,7 +386,7 @@ class Server:
         self.fail(f"{name} did not get {wanted} on {host} port {port} within {READY_SECONDS} s")
 
     def stop(self) -> None:
-        # Only a normal exit writes the profile: Ctrl+Break on Windows, SIGTERM elsewhere.
+        # Only a normal exit writes the profile.
         self.proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
         try:
             code = self.proc.wait(timeout=STOP_SECONDS)
@@ -514,7 +509,6 @@ def drive_tls(names: list[str], seconds: float) -> tuple[int, int, int]:
 
     def context(alpn: str, tls12: bool) -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        # Only the server's work is trained; the client need not check its certificate.
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         if tls12:
@@ -607,8 +601,7 @@ def main() -> None:
 
     profdata = llvm_profdata()
     if os.name == "nt":
-        # Ctrl+Break reaches only processes on the sender's console; a job started without
-        # one gets one here, and an existing console makes this a no-op.
+        # Ctrl+Break reaches only processes on the sender's console.
         import ctypes
 
         ctypes.windll.kernel32.AllocConsole()
@@ -620,7 +613,6 @@ def main() -> None:
         ed25519_names = write_ed25519_zone(work)
         rsa_names = write_rsa_zone(work)
         missing = [f"x{i:06d}.bench.test" for i in range(ZONE_OWNERS)]
-        # Answers from each signing algorithm, and denials proved by NSEC.
         pools = [allowed, ed25519_names, allowed, rsa_names, missing]
         signed_names = [pools[i % 5][i // 5 % len(pools[i % 5])] for i in range(ZONE_OWNERS)]
         signed_probes = [(allowed[0], NOERROR), (ed25519_names[0], NOERROR), (rsa_names[0], NOERROR)]
@@ -715,8 +707,7 @@ def main() -> None:
             recurse_probes = [*signed_probes, (missing[0], NXDOMAIN)]
             train(command, work, "recurse", recurse + no_cache, signed_names, ad=True, probes=recurse_probes)
 
-            # Forwarding validates what a recursive resolver answers. It does not check denial
-            # proofs, so a missing name gets no AD there.
+            # Forwarding does not check denial proofs, so a missing name gets no AD.
             write_config(work / "resolver.toml", [f"127.0.0.1:{RESOLVER_PORT}"], recurse)
             resolver = Server(command, work / "resolver.toml", str(work / "train-resolver-%p.profraw"))
             servers.append(resolver)

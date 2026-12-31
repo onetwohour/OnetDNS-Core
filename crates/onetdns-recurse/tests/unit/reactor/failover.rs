@@ -1,6 +1,3 @@
-//! What follows a reply of no use, a stale delegation, a silent server, or a name server without an
-//! address.
-
 use std::sync::Mutex;
 
 use super::*;
@@ -34,7 +31,6 @@ fn answering(rcode: ResponseCode) -> impl Fn(&Message) -> Message {
     }
 }
 
-/// Two servers that never answer, and a recursor that asks them in this order.
 fn silent_servers() -> ([UdpSocket; 2], Recursor) {
     let servers = [(); 2].map(|()| {
         let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -46,7 +42,6 @@ fn silent_servers() -> ([UdpSocket; 2], Recursor) {
     (servers, recursor)
 }
 
-/// A session for `example` whose time is out at `deadline`.
 fn session(recursor: &Recursor, deadline: Instant) -> Session {
     let budget = QueryBudget::new(&Budgets::default(), deadline);
     let qname = name("example");
@@ -67,7 +62,6 @@ fn finds_target(recursor: &Recursor, qname: &str) -> bool {
         .is_ok_and(|msg| answers_target(&msg))
 }
 
-/// Looks up with the clock standing still, so no step may wait for time to pass.
 fn finds_target_at_once(recursor: &Recursor, qname: &str) -> bool {
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
@@ -86,7 +80,6 @@ fn finds_target_at_once(recursor: &Recursor, qname: &str) -> bool {
 }
 
 #[test]
-/// Dropping such a reply would wait out the server's share of the time and count it as silent.
 fn a_reply_of_no_use_has_the_next_server_asked_at_once() {
     const PORT: u16 = 5446;
     let good = serve(190, PORT, |req| a_answer(req, TARGET));
@@ -131,9 +124,6 @@ fn a_reply_of_no_use_has_the_next_server_asked_at_once() {
 }
 
 #[test]
-/// The flag turns on when the startup check ends, mid-resolution for anything started earlier.
-/// Choosing the transport once per server list would keep asking the remaining servers over the
-/// intercepted UDP.
 fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
     const PORT: u16 = 5422;
     let switch = Arc::new(AtomicBool::new(false));
@@ -185,7 +175,6 @@ fn a_walk_that_fails_from_a_cached_delegation_starts_over_at_the_root() {
 }
 
 #[test]
-/// The server that failed knows the port, and could forge what the root answers there.
 fn a_walk_that_starts_over_leaves_from_another_port() {
     let limit = Some(Duration::from_secs(10));
     let asked_from_one_port = || {
@@ -263,7 +252,6 @@ fn a_server_that_failed_is_not_asked_again_beside_those_found_since() {
 }
 
 #[test]
-/// A socket without SO_BROADCAST cannot send to the only address known.
 fn the_names_left_are_looked_up_when_nothing_can_be_sent() {
     const PORT: u16 = 5445;
     let root = serve(184, PORT, |req| match asked(req).as_str() {
@@ -286,7 +274,6 @@ fn the_names_left_are_looked_up_when_nothing_can_be_sent() {
 }
 
 #[test]
-/// The only root is down, so the first name's lookup cannot start; the second name's zone is known.
 fn a_name_server_lookup_that_cannot_start_moves_on_to_the_next_name() {
     const PORT: u16 = 5451;
     let root = SocketAddr::new(loopback(203).into(), PORT);
@@ -304,7 +291,6 @@ fn a_name_server_lookup_that_cannot_start_moves_on_to_the_next_name() {
 }
 
 #[test]
-/// `other.test` sorts before the name server's own address, so it would be asked first.
 fn only_the_addresses_of_the_name_server_itself_are_asked() {
     const PORT: u16 = 5452;
     let strangers = Arc::new(AtomicUsize::new(0));
@@ -372,7 +358,6 @@ fn a_name_server_behind_endless_aliases_is_passed_over() {
 }
 
 #[test]
-/// The address only picks a destination, so the zone it lies in needs no known keys.
 fn a_name_server_lookup_starts_at_a_cached_delegation_whose_keys_are_unknown() {
     const PORT: u16 = 5453;
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -399,7 +384,6 @@ fn a_name_server_lookup_starts_at_a_cached_delegation_whose_keys_are_unknown() {
 }
 
 #[test]
-/// Each forged reply answers the name with an address of its own.
 fn datagrams_that_do_not_answer_the_query_are_dropped() {
     let forgeries: [fn(&mut Message); 4] = [
         |m| m.header.id ^= 1,
@@ -431,8 +415,6 @@ fn datagrams_that_do_not_answer_the_query_are_dropped() {
 }
 
 #[test]
-/// The lookup of the name server's address shares the queries, and starts at a delegation that is
-/// still good.
 fn a_resolution_out_of_queries_fails_as_such_and_keeps_the_cached_path() {
     const PORT: u16 = 5455;
     let root = serve(214, PORT, |req| {
@@ -470,7 +452,6 @@ fn a_resolution_out_of_queries_fails_as_such_and_keeps_the_cached_path() {
 }
 
 #[test]
-/// The step that met the referral left a timer, which comes up while the address is looked up.
 fn a_resolution_waiting_on_a_lookup_asks_nothing() {
     const PORT: u16 = 5456;
     let asks = Arc::new(AtomicUsize::new(0));
@@ -541,7 +522,6 @@ fn a_silent_server_is_asked_again_as_it_was() {
 }
 
 #[test]
-/// Its answers come later than expected of it, so each query to it would go out twice.
 fn a_server_asked_again_before_it_answered_is_given_longer() {
     let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     server.set_read_timeout(Some(AMPLE)).unwrap();
@@ -567,8 +547,6 @@ fn a_server_asked_again_before_it_answered_is_given_longer() {
 }
 
 #[test]
-/// The query's time ran out before the server had its patience, so its silence tells nothing. A
-/// server given all of the query's time and silent throughout is at fault.
 fn a_silent_server_is_blamed_only_past_its_patience() {
     let silent = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let server = silent.local_addr().unwrap();
@@ -632,7 +610,6 @@ fn the_next_server_is_not_asked_past_the_deadline() {
 }
 
 #[test]
-/// Until that probe's time was over, no other query would ask the server.
 fn a_query_out_of_time_does_not_take_the_probe_of_a_server() {
     let root = SocketAddr::new(loopback(250).into(), 53);
     let recursor = recursor(vec![root], AMPLE);

@@ -21,7 +21,6 @@ impl Table {
         self.shards.len()
     }
 
-    /// Every entry with the bytes it was charged, shard by shard.
     pub(crate) fn charged(&self) -> Vec<Vec<usize>> {
         self.shards
             .iter()
@@ -41,7 +40,6 @@ fn key(index: usize) -> CacheKey {
     CacheKey::from_normalized_bytes(format!("key-{index}").into_bytes().into_boxed_slice())
 }
 
-/// An answer that names its key by its rcode, so a read can tell whose entry it got.
 fn answer(index: usize) -> Arc<StructuredEntry> {
     Arc::new(StructuredEntry {
         answers: vec![rec("table.test", 300)].into_boxed_slice(),
@@ -69,7 +67,7 @@ fn rcode(table: &Table, index: usize) -> Option<u16> {
 }
 
 impl Table {
-    /// The keys and answers the orders hold, read under the shard locks rather than as a read.
+    /// Under the shard locks rather than as a read.
     fn held(&self) -> Vec<(CacheKey, Option<u16>)> {
         self.shards
             .iter()
@@ -105,7 +103,6 @@ fn an_overwrite_replaces_the_entry_a_read_finds() {
 }
 
 #[test]
-/// Evictions empty cells in the middle of runs; the rest of each run must stay reachable.
 fn every_key_the_order_holds_stays_findable_through_evictions() {
     let table = Table::new(16, 1, ENTRY_ALLOWANCE);
     // Miri runs thousands of times slower; once the table is full, most steps still evict.
@@ -145,7 +142,7 @@ fn clear_removes_every_entry() {
 
 #[test]
 fn a_replaced_entry_is_freed_only_after_the_read_holding_it_ends() {
-    // One entry, so any retired entry outweighs a tenth of the budget and is freed by the write.
+    // One entry, so any retired one outweighs a tenth of the budget and is freed.
     let table = Table::new(1, 1, ENTRY_ALLOWANCE);
     let first = answer(1);
     put(&table, 1, first.clone());
@@ -158,7 +155,6 @@ fn a_replaced_entry_is_freed_only_after_the_read_holding_it_ends() {
             assert!(Instant::now() < deadline, "쓰기가 항목을 바꾸지 못했습니다");
             std::thread::yield_now();
         }
-        // The writer has replaced the entry and is waiting for this read, or about to.
         let until = Instant::now() + Duration::from_millis(20);
         while Instant::now() < until {
             assert!(
@@ -177,10 +173,9 @@ fn a_replaced_entry_is_freed_only_after_the_read_holding_it_ends() {
 }
 
 #[test]
-/// A read that got a freed or reused slot would see another key's entry, or crash.
 fn reads_racing_writes_see_only_their_own_keys() {
     const KEYS: usize = 256;
-    // Miri runs thousands of times slower; a few hundred steps still interleave the threads.
+    // Miri runs thousands of times slower; a few hundred steps still interleave.
     let (reads, writes) = if cfg!(miri) {
         (400, 120)
     } else {

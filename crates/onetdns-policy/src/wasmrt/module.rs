@@ -1,5 +1,3 @@
-//! Decodes and validates a module.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -11,7 +9,7 @@ use super::types::{
 use super::validate::{self, Ctx, TypeMap};
 use super::Error;
 
-// Implementation limits; the same as the JS API's, so modules other engines take load here too.
+// The JS API's limits, so modules other engines take load here too.
 const MAX_TYPES: u32 = 1_000_000;
 const MAX_FUNCS: u32 = 1_000_000;
 const MAX_IMPORTS: u32 = 100_000;
@@ -26,7 +24,7 @@ const MAX_PARAMS: u32 = 1_000;
 const MAX_RESULTS: u32 = 1_000;
 const MAX_FIELDS: u32 = 10_000;
 const MAX_BODY_BYTES: usize = 7_654_321;
-/// Translated ops across all bodies; an op takes tens of bytes, so this caps decoding memory.
+/// An op takes tens of bytes, so this caps decoding memory.
 const MAX_OPS: usize = 1 << 21;
 
 pub(crate) const PAGE: u64 = 65_536;
@@ -56,7 +54,6 @@ pub struct GlobalType {
 
 #[derive(Clone, Debug)]
 pub enum ImportKind {
-    /// By type index.
     Func(u32),
     Table(TableType),
     Memory(MemType),
@@ -113,20 +110,16 @@ pub(crate) struct Data {
     pub mode: Mode,
 }
 
-/// A decoded, validated module.
 pub struct Module {
     pub(crate) types: TypeMap,
     pub(crate) imports: Vec<Import>,
-    /// The type index of every function, imports first.
     pub(crate) funcs: Vec<u32>,
-    /// Bodies of the functions the module defines.
     pub(crate) code: Vec<Code>,
     pub(crate) tables: Vec<TableType>,
     pub(crate) table_inits: Vec<Option<Code>>,
     pub(crate) mems: Vec<MemType>,
     pub(crate) globals: Vec<GlobalType>,
     pub(crate) global_inits: Vec<Code>,
-    /// The type index of every tag, imports first.
     pub(crate) tags: Vec<u32>,
     pub(crate) exports: Vec<Export>,
     pub(crate) start: Option<u32>,
@@ -237,7 +230,6 @@ fn limits(r: &mut Reader<'_>) -> Result<(bool, u64, Option<u64>), Error> {
         4 | 5 => true,
         _ => return Err(Error::malformed("malformed limits flags")),
     };
-    // Both address types encode sizes as u64; validation bounds each by its address type.
     let min = r.u64()?;
     let max = if flags & 1 != 0 { Some(r.u64()?) } else { None };
     if max.is_some_and(|max| min > max) {
@@ -339,7 +331,6 @@ fn sub_type(r: &mut Reader<'_>, index: Resolve<'_>) -> Result<SubType, Error> {
     })
 }
 
-/// Marks the functions a constant expression names, for `ref.func` in bodies.
 fn mark_refs(code: &Code, refs: &mut [bool]) {
     for op in code.ops.iter() {
         if let Op::RefFunc(f) = op {
@@ -854,7 +845,6 @@ impl Module {
             .is_some_and(|e| e.kind == ExportKind::Memory)
     }
 
-    /// The parameter and result types of an exported function.
     pub fn func_export_signature(&self, name: &str) -> Option<(&[ValType], &[ValType])> {
         let e = self.export(name).filter(|e| e.kind == ExportKind::Func)?;
         let f = self.types.func(self.funcs[e.index as usize]).ok()?;

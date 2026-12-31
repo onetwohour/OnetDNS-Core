@@ -1,5 +1,4 @@
-//! Release version precedence, by semver rules. Build metadata is rejected: it takes no part in
-//! precedence, so it would allow different versions of equal rank, and release tags never carry it.
+//! Semver precedence. Build metadata is rejected, as it takes no part in precedence.
 
 use std::cmp::Ordering;
 
@@ -29,7 +28,6 @@ impl PartialOrd for Identifier {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Two versions are equal only when parsed from the same string.
 pub(crate) struct Version {
     major: u64,
     minor: u64,
@@ -38,7 +36,6 @@ pub(crate) struct Version {
     pre: Vec<Identifier>,
 }
 
-/// Decimal without leading zeros; 0 itself is allowed.
 fn number(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -50,7 +47,6 @@ fn number(text: &str) -> Option<u64> {
 }
 
 impl Version {
-    /// MAJOR.MINOR.PATCH with an optional -prerelease; nothing else.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let (core, pre) = match text.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
@@ -91,7 +87,6 @@ impl Version {
         })
     }
 
-    /// Tags are `v` followed by the version.
     pub(crate) fn from_tag(tag: &str) -> Option<Self> {
         Self::parse(tag.strip_prefix('v')?)
     }
@@ -100,7 +95,7 @@ impl Version {
         !self.pre.is_empty()
     }
 
-    /// It must be strictly newer, and the stable channel never offers a prerelease.
+    /// The stable channel never offers a prerelease.
     pub(crate) fn accepts(&self, candidate: &Version, channel: UpdateChannel) -> bool {
         candidate > self && (channel == UpdateChannel::Alpha || !candidate.is_prerelease())
     }

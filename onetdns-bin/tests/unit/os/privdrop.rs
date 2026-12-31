@@ -1,8 +1,6 @@
 use super::*;
 
 #[test]
-/// The check fails before dropping, so the test process keeps its privileges. Run as root, it
-/// picks a non-zero user and group, since 0 is rejected before threads are counted.
 fn refuses_to_drop_while_other_threads_run() {
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let other = std::thread::spawn(move || {

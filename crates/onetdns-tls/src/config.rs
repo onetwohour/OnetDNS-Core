@@ -1,5 +1,3 @@
-//! How an endpoint is set up: certificates and keys, trust, ALPN, and resumption.
-
 use std::sync::Arc;
 
 use onetdns_core::ml_dsa::{self, MlDsa44, MlDsa65, MlDsa87, ParameterSet};
@@ -15,15 +13,12 @@ use crate::x509::X509;
 pub struct ServerConfig {
     pub cert_chain: Vec<Vec<u8>>,
     pub sign_scheme: u16,
-    /// Signs without holding the key directly.
     pub sign: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>,
 
     pub alpn: Vec<Vec<u8>>,
 
-    /// Client certificates are required only when set.
     pub client_ca: Option<crate::trust::TrustStore>,
 
-    /// Without it every connection does a full handshake.
     pub resumption: Option<ServerResumption>,
 
     pub key_exchange: KeyExchangePolicy,
@@ -35,14 +30,11 @@ pub struct ServerResumption {
 
     pub lifetime_secs: u32,
 
-    /// 0 refuses early data.
     pub max_early_data: u32,
 }
 
 impl ServerResumption {
-    /// Keep `max_early_data` at 0. This crate has no anti-replay: no single-use tickets, no
-    /// ClientHello recording, no freshness window, and RFC 8446 requires one of them before a
-    /// server accepts 0-RTT. 0-RTT data also lacks forward secrecy.
+    /// RFC 8446 requires anti-replay for 0-RTT, and this crate has none.
     pub fn secure_default() -> Self {
         ServerResumption {
             ticketer: Arc::new(crate::session::Ticketer::new()),
@@ -122,12 +114,10 @@ impl ClientCert {
 
 pub(crate) type Signer = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
-/// Picks the signer from the key type: ECDSA P-256 or ML-DSA.
 pub fn signer_from_pkcs8_der(der: &[u8]) -> Option<(u16, Signer)> {
     signing_key_from_pkcs8_der(der).map(|(scheme, sign, _)| (scheme, sign))
 }
 
-/// The public key of a private key `signer_from_pkcs8_der` accepts, as a certificate carries it.
 pub fn pkcs8_public_key(der: &[u8]) -> Option<Vec<u8>> {
     signing_key_from_pkcs8_der(der).map(|(_, _, public_key)| public_key)
 }
@@ -148,8 +138,6 @@ fn signing_key_from_pkcs8_der(der: &[u8]) -> Option<(u16, Signer, Vec<u8>)> {
     ml_dsa_signing_key(der)
 }
 
-/// The algorithm names the parameter set without parameters; `onetdns_core::ml_dsa` decides which
-/// RFC 9881 forms of the private key load.
 fn ml_dsa_signing_key(der: &[u8]) -> Option<(u16, Signer, Vec<u8>)> {
     use crate::der::{self, Der};
     let mut outer = Der::new(der);
@@ -185,8 +173,7 @@ fn ml_dsa_signer<P: ParameterSet + 'static>(
 }
 
 #[derive(Debug, Clone, Copy)]
-/// Disables certificate verification. Only for tests and settings that accept the risk
-/// explicitly.
+/// Only for tests and settings that accept the risk explicitly.
 pub struct InsecureVerifier(());
 
 impl InsecureVerifier {
@@ -203,7 +190,6 @@ pub struct ClientConfig {
 
     pub roots: Option<Arc<crate::trust::TrustStore>>,
 
-    /// Accepts any certificate when `roots` is None.
     pub insecure_verifier: Option<InsecureVerifier>,
 
     pub alpn: Vec<Vec<u8>>,
@@ -233,7 +219,6 @@ pub(crate) fn alpn_protocols_are_valid(protocols: &[Vec<u8>]) -> bool {
     total <= usize::from(u16::MAX)
 }
 
-/// Checked before the handshake.
 pub(crate) fn client_config_wire_is_valid(cfg: &ClientConfig) -> bool {
     if !is_host_name(cfg.server_name.as_bytes()) || !alpn_protocols_are_valid(&cfg.alpn) {
         return false;
@@ -285,9 +270,7 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    /// RFC 6066 forbids IP addresses in SNI and wants names without the trailing dot. When
-    /// connecting by address no SNI is sent, the certificate is checked by IP SAN, and a
-    /// server_name extension in the reply is refused.
+    /// RFC 6066: no IP addresses, and no trailing dot.
     pub(crate) fn sni(&self) -> Option<&str> {
         match crate::x509::peer_host(&self.server_name) {
             crate::x509::PeerHost::Name(name) if !name.is_empty() => Some(name),

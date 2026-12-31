@@ -1,8 +1,5 @@
 #!/bin/sh
-# 콜드-미스 반복 해석 지연. 질의 파일 1회 통과(-n 1)로 응답 캐시 미스와
-# 질의마다 새로운 최종 leaf 위임 조회를 강제한다.
-# usage: unshare -rn sh -c 'ip link set lo up; sh run-miss-latency.sh BENCHDIR BIN MODE WORKERS CLIENTS ROUNDS'
-# MODE=qm이면 경쟁 엔진도 QNAME 최소화 ON(OnetDNS는 상시 활성이라 동조건).
+# In `unshare -rn` with lo up: sh run-miss-latency.sh DIR BIN MODE WORKERS CLIENTS ROUNDS
 set -eu
 H_ARG=${1:?benchdir}
 BIN=${2:?onetdns binary}
@@ -60,16 +57,11 @@ EOF
 sed "s|ROOTHINTS|$WORK/root.hints|g" "$SRC/pdns-recursor.conf" >"$WORK/recursor.conf"
 sed -e "s|ROOTHINTS|$WORK/root.hints|g" -e "s|BENCHDIR|$WORK|g" "$SRC/named-recurse.conf" >"$WORK/named-recurse.conf"
 sed "s|ROOTHINTS|$WORK/root.hints|g" "$SRC/unbound-recurse.conf" >"$WORK/unbound-recurse.conf"
-# 캐시 용량은 **경쟁 엔진과 대칭이어야 한다.** Unbound는 msg 64m + rrset 64m,
-# PDNS-R은 1,000,000 항목, BIND는 128m으로 이 workload의 고유 이름을 전부 담는데
-# `onetdns-recurse.toml`은 hot-cache 벤치와 공유하느라 20,000 항목이다. 그대로 두면
-# OnetDNS만 계속 퇴거하며 실행되는 셈이고, RSS 비가 엔진 특성이 아니라 설정 차이가 된다
-# (15만 질의 실측: 20,000 항목 19,368 KiB 대 400,000 항목 48,820 KiB).
+# Room for every name, as the other engines have, or only OnetDNS would evict.
 CACHE_SIZE=${MISS_CACHE_SIZE:-$(awk 'END { print int(NR * 1.2) + 1000 }' "$QUERIES")}
 sed -e "s/^workers = .*/workers = $WORKERS/" \
     -e "s/^cache_size = .*/cache_size = $CACHE_SIZE/" \
     "$SRC/onetdns-recurse.toml" >"$WORK/onetdns-recurse.toml"
-# A/B 실험용: 추가 설정 줄을 환경으로 주입한다.
 if [ -n "${ONETDNS_EXTRA_CONF:-}" ]; then
   printf '%s\n' "$ONETDNS_EXTRA_CONF" >>"$WORK/onetdns-recurse.toml"
 fi
@@ -155,9 +147,7 @@ process_snapshot() {
   ' "/proc/$1/status"
 }
 
-# /proc/PID/stat의 utime+stime. 프로세스 이름에는 공백과 괄호가 들어갈 수 있으므로
-# (NSD가 실제로 "nsd: main" 꼴이다) 마지막 ") "까지 잘라낸 뒤에 곳을 센다. 자르지
-# 않으면 comm에 공백이 있는 엔진에서 엉뚱한 필드를 CPU로 읽는다.
+# The process name may hold spaces and parentheses, so cut up to the last ") ".
 process_ticks() {
   stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
   [ -n "$stat" ] || return 1
@@ -183,8 +173,7 @@ missrun() {
   nm=$1 round=$2; shift 2
   RETRYABLE=0
   tag="$nm-r$round-a${ATTEMPT:-1}"
-  # 먼저 실제 정답을 확인한다. 이 질의가 재귀 캐시를 데우므로 검증 프로세스는
-  # 반드시 종료하고, 측정은 새 프로세스로 시작한다.
+  # This query warms the cache, so the measured process is a new one.
   "$@" >"$WORK/$tag-preflight.log" 2>&1 &
   RESOLVER_PID=$!
   sleep 3
@@ -289,8 +278,6 @@ missrun() {
     echo "$tag authority CPU is saturated: $auth_cpu_pct%" >&2
     return 1
   fi
-  # 해석당 CPU. QPS는 이 하네스에서 드리프트가 커 경쟁 엔진이 게이트를 자주 넘지만,
-  # 이 값은 창 열화에 훨씬 둔감해 같은 라운드 안의 비교를 가능하게 한다.
   resolver_ticks_delta=$((resolver_ticks_end-resolver_ticks_start))
   cpu_us_per_resolution=$(awk -v ticks="$resolver_ticks_delta" -v hz="$CLK_TCK" \
     -v done_count="$completed" \
@@ -319,10 +306,7 @@ run_with_timing_retry() {
   done
 }
 
-# 엔진 하나가 회차를 망쳐도 나머지 엔진은 계속 측정한다. 예전에는 실패가 스크립트를 전부
-# 끝내서, 이미 깨끗하게 끝난 다른 엔진의 자료까지 함께 버려졌다 — 4엔진 15만 질의 실행이
-# 10분 넘게 걸리므로 그 비용이 크다. 실패한 엔진은 기록해 두었다가 요약에서 무효로 찍고
-# 종료 코드로 알린다.
+# A failed engine is reported in the summary; the others' results still count.
 attempt_engine() { # name round cmd...
   if run_with_timing_retry "$@"; then
     return 0
@@ -352,8 +336,6 @@ done
 
 rc=0
 for engine in OnetDNS Unbound PDNS-R BIND9; do
-  # 유효 회차가 하나도 없는 엔진이 있을 수 있다(전 회차 무효). awk가 실패로 끝나므로
-  # 대입에서 set -e에 걸리지 않게 받아 낸다.
   summary=$(awk -v engine="$engine" '
     $1 == engine {
       value[++n]=$3

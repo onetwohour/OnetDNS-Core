@@ -77,12 +77,11 @@ fn screen(status: &Status, log: &Log, cols: usize, rows: usize) -> Vec<String> {
     draw(status, log, &mut View::default(), cols, rows)
 }
 
-/// The log rows of a 100 by 20 screen: `status()` takes the rows above 7, the footer row 19.
+/// The log rows of a 100 by 20 screen: `status()` takes those above 7, the footer row 19.
 fn pane(log: &Log, view: &mut View) -> Vec<String> {
     draw(&status(), log, view, 100, 20)[7..19].to_vec()
 }
 
-/// Presses `key` and draws a frame. Returns the entry at the paused bottom and the last log row.
 fn press(view: &mut View, log: &Log, key: Key) -> (Option<u64>, String) {
     view.key(key, Level::Info, Instant::now());
     let rows = pane(log, view);
@@ -155,7 +154,6 @@ fn the_status_reads_top_down() {
 }
 
 #[test]
-/// Usage is the first thing the title drops, so a narrow screen still shows the state.
 fn the_title_shows_process_usage_when_it_fits() {
     let mut status = status();
     status.usage = Usage {
@@ -186,7 +184,6 @@ fn the_title_shows_process_usage_when_it_fits() {
 }
 
 #[test]
-/// A mode cut short reads as the other, and a version cut short as an older one.
 fn the_title_shows_each_word_whole_or_not_at_all() {
     for mode in ["personal", "public"] {
         let mut status = status();
@@ -207,8 +204,6 @@ fn the_title_shows_each_word_whole_or_not_at_all() {
 }
 
 #[test]
-/// The uptime is as wide from one second to the next, so what fits beside it stays; the state
-/// stays longest.
 fn the_title_keeps_its_parts_as_time_passes() {
     let shown = |seconds: u64, cols: usize| {
         let mut status = status();
@@ -244,7 +239,6 @@ fn narrow_screens_put_the_metrics_on_one_line() {
 }
 
 #[test]
-/// With room for one status row the metrics take one line, so their figures stay on screen.
 fn a_screen_seven_rows_high_shows_the_metrics_on_one_line() {
     let text = screen(&status(), &log_with(5), 100, 7);
     assert!(
@@ -257,7 +251,6 @@ fn a_screen_seven_rows_high_shows_the_metrics_on_one_line() {
 }
 
 #[test]
-/// A figure cut short reads as a smaller one, so the line ends before a metric that does not fit.
 fn one_line_metrics_never_cut_a_figure() {
     let traffic = status().traffic.unwrap();
     let full = visible(&metric_rows(&traffic, 200, 1)[0])
@@ -277,7 +270,6 @@ fn one_line_metrics_never_cut_a_figure() {
 }
 
 #[test]
-/// A total wider than its tile would push the next figure off its label.
 fn a_total_too_wide_for_its_tile_is_shortened() {
     let mut traffic = status().traffic.unwrap();
     traffic.total = 123_456_789_012;
@@ -303,7 +295,6 @@ fn long_totals_shorten_to_four_figures() {
 }
 
 #[test]
-/// A share's bar starts after the widest share, so a larger share never draws a shorter bar.
 fn a_share_bar_starts_in_one_place() {
     let bar = |blocked| {
         let mut traffic = status().traffic.unwrap();
@@ -320,7 +311,6 @@ fn a_share_bar_starts_in_one_place() {
 }
 
 #[test]
-/// A dash is a figure not measured yet; 0.0% is a measured share that rounds to 0.
 fn figures_without_a_measurement_show_a_dash() {
     let mut status = status();
     status.traffic = Some(Traffic {
@@ -347,7 +337,6 @@ fn a_short_screen_keeps_log_rows() {
 }
 
 #[test]
-/// A panel cut short by the screen's height says on its last row how many it left out.
 fn short_panels_say_how_many_rows_they_left_out() {
     let mut status = status();
     status.upstreams = (1..=3)
@@ -374,7 +363,6 @@ fn short_panels_say_how_many_rows_they_left_out() {
 }
 
 #[test]
-/// A count cut short reads as a smaller one, so it goes whole, shorter, or as an ellipsis.
 fn a_count_of_rows_left_out_is_never_cut() {
     let upstreams: Vec<UpstreamStatReport> = (0..15)
         .map(|n| UpstreamStatReport {
@@ -537,7 +525,6 @@ fn long_upstream_names_are_cut() {
 }
 
 #[test]
-/// The figures give way before the name, so every row still says which server it is.
 fn narrow_screens_keep_upstream_names_before_figures() {
     let upstream = UpstreamStatReport {
         label: "https://dns.example/dns-query".to_string(),
@@ -607,8 +594,6 @@ fn many_listeners_say_how_many_did_not_fit() {
 }
 
 #[test]
-/// The count of listeners left out is never cut, and an address too long for its row ends in a
-/// mark rather than in a shorter port.
 fn listener_rows_mark_what_they_leave_out() {
     let items: Vec<(&'static str, String)> = (1..=5)
         .map(|i| ("doh", format!("10.0.0.{i}:443")))
@@ -691,7 +676,6 @@ fn scrolling_stops_following_and_end_resumes() {
 }
 
 #[test]
-/// A page moves by the rows the pane shows, so an entry taller than the pane is read in full.
 fn pages_move_by_screen_rows_through_wrapped_entries() {
     let mut log = Log::new();
     for index in 0..8 {
@@ -735,7 +719,6 @@ fn pages_move_by_screen_rows_through_wrapped_entries() {
 }
 
 #[test]
-/// Lines that arrive after a frame do not move the place a key starts from.
 fn keys_move_from_what_the_screen_showed() {
     let mut log = log_with(30);
     let mut view = View::default();
@@ -749,7 +732,6 @@ fn keys_move_from_what_the_screen_showed() {
 }
 
 #[test]
-/// Keys wait for the next frame, so they move by the height it has.
 fn home_shows_the_first_line_after_the_screen_shrinks() {
     let log = log_with(50);
     let mut view = View::default();
@@ -775,8 +757,6 @@ fn a_paused_view_stays_put_while_lines_arrive() {
 }
 
 #[test]
-/// The ring drops the oldest lines while the view is paused; the view then shows the oldest it
-/// still holds and says why.
 fn a_paused_view_says_when_its_lines_left_the_ring() {
     let mut log = log_with(20);
     let mut view = View::default();
@@ -798,7 +778,6 @@ fn a_paused_view_says_when_its_lines_left_the_ring() {
 }
 
 #[test]
-/// A narrow bar cuts its title, not the state, so a pause that lost its lines still says so.
 fn a_narrow_log_bar_keeps_its_state_whole() {
     let view = View {
         bottom: Some(Spot { seq: 0, row: 0 }),
@@ -812,8 +791,6 @@ fn a_narrow_log_bar_keeps_its_state_whole() {
 }
 
 #[test]
-/// Keys pressed between two frames go on from each other, so going down past the newest row
-/// follows, as it does a frame at a time.
 fn keys_between_frames_go_on_from_each_other() {
     let log = log_with(50);
     let mut view = View::default();

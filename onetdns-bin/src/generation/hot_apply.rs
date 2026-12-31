@@ -1,5 +1,3 @@
-//! Applies a config change to the running generation without building a new one.
-
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,8 +33,7 @@ use crate::zones::{check_zone_files, read_sources, Basis, SourceRead, ZoneBuild,
 use crate::{cache, native, os::mac, resolver};
 use onetdns_edge::{dhcp, dhcp6};
 
-/// Steps that undo effects already applied. Register a step before causing its effect: one
-/// that fails midway may have half-applied it.
+/// Register a step before causing its effect, as one that fails may have half-applied it.
 #[derive(Default)]
 struct Undo<'a>(Vec<Box<dyn FnOnce() -> Result<(), String> + 'a>>);
 
@@ -45,7 +42,6 @@ impl<'a> Undo<'a> {
         self.0.push(Box::new(step));
     }
 
-    /// On failure runs every step in reverse and adds the steps that failed to the error.
     fn check<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
         result.map_err(|error| {
             let failed: Vec<String> = std::mem::take(&mut self.0)
@@ -73,7 +69,6 @@ pub(crate) fn anonymize_prefixes(cfg: &Config) -> Option<onetdns_control::Anonym
         })
 }
 
-/// An empty path turns that storage off.
 pub(crate) fn persist_opts(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
@@ -88,8 +83,7 @@ pub(crate) fn persist_opts(
     }
 }
 
-/// Unset: `querylog` beside the config file, skipped with a warning if it cannot be opened.
-/// Open with the query log off too: the writer still deletes what passes the retention period.
+/// Open with the query log off too: the writer still deletes what the retention lets go.
 fn querylog_store(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
@@ -107,12 +101,10 @@ fn querylog_store(
     })
 }
 
-/// The handles of this generation that a hot apply swaps.
 pub(crate) struct HotApplyDeps {
     pub(crate) restarts: RestartHooks,
     pub(crate) zones: ZoneState,
     pub(crate) filters: FilterState,
-    /// `None` without a dashboard listener.
     pub(crate) console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
     pub(crate) control_proxy: Arc<SnapshotCell<onetdns_control::ProxyPolicy>>,
     pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
@@ -120,34 +112,24 @@ pub(crate) struct HotApplyDeps {
     pub(crate) rate_state: Arc<DynamicRateLimiter>,
     pub(crate) recorder: onetdns_control::Recorder,
     pub(crate) forward_slot: native::ForwardSlot,
-    /// `None` while not forwarding.
     pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
-    /// `None` until the query handler is built.
     pub(crate) native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     pub(crate) stats: onetdns_control::Stats,
     pub(crate) edge_services: Arc<JobGroup>,
-    /// `None` while DHCPv4 is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
-    /// `None` while DHCPv6 is off.
     pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
-    /// `None` without an encrypted listener.
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    /// Where the `tls_self_signed_host` certificate is kept; `None` without a config file.
     pub(crate) self_signed_tls: Option<std::path::PathBuf>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     pub(crate) mac_cache: Arc<mac::MacCache>,
-    /// Resolves the host names in the server's own HTTP requests.
     pub(crate) blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
-    /// Resolves the OCSP and CRL hosts of upstream certificates.
     pub(crate) revocation_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     pub(crate) cache_slot: Arc<cache::CacheSlot>,
     pub(crate) config_path: Option<std::path::PathBuf>,
 }
 
-/// What `prepare` built, not yet in the running state. The steps are separate functions so
-/// their locals do not pile up in one frame; dashboard connection threads have small stacks.
+/// Built by separate functions: dashboard connection threads have small stacks.
 struct Prepared {
-    /// `None` when no group changes it.
     native_state: Option<NativeHotState>,
     reopen: Reopen,
     chain: Option<ChainRebuild>,
@@ -160,33 +142,26 @@ struct Prepared {
     native: PreparedNative,
     users: Option<Vec<onetdns_control::UserCred>>,
     persist: Option<onetdns_control::PersistChange>,
-    /// Taken by `run_effects`.
     authority: Option<PreparedAuthority>,
     notify_targets: Option<NotifyTargets>,
-    /// Zone transfers and the ZSK rollover under the new config.
     zone_jobs: Vec<Start>,
 }
 
-/// The restarts of what listens on ports or talks to peers; `None` where the change leaves it.
 struct Reopen {
     listeners: Option<RestartHook>,
     raft: Option<RestartHook>,
     lease_sync: Option<RestartHook>,
-    /// Also `None` when neither the dashboard address nor its sharing with DoH changes.
     rebind: Option<RestartHook>,
 }
 
 impl Reopen {
-    /// Reopens listening addresses, the cluster and lease sync under `next`.
     fn run<'a>(
         &'a self,
         previous: &'a Config,
         next: &Config,
         undo: &mut Undo<'a>,
     ) -> Result<(), String> {
-        // Nothing binds a port another still holds, and any two may trade ports: the dashboard
-        // and Raft first let go of the ports the others take, and the dashboard opens its new
-        // ones last.
+        // Two services may trade ports, so both let go of theirs before either opens one.
         let dashboard = self
             .rebind
             .as_ref()
@@ -240,8 +215,6 @@ impl Reopen {
     }
 }
 
-/// `previous` without the dashboard addresses DNS listeners or Raft take in `next`, or None when
-/// they take none.
 fn dashboard_released(previous: &Config, next: &Config) -> Option<Config> {
     let (mut claims, _) = next.dns_listen_addrs();
     claims.extend(next.raft_addr().map(|addr| (addr, "cluster_raft_listen")));
@@ -266,8 +239,6 @@ fn dashboard_released(previous: &Config, next: &Config) -> Option<Config> {
     })
 }
 
-/// `previous` with Raft off when a DNS listener or the dashboard takes its port in `next`, or None
-/// when none does.
 fn raft_released(previous: &Config, next: &Config) -> Option<Config> {
     let held = previous.raft_addr()?;
     next.takes_tcp_port(held).then(|| Config {
@@ -276,9 +247,7 @@ fn raft_released(previous: &Config, next: &Config) -> Option<Config> {
     })
 }
 
-/// The query handler state that `publish_native` swaps in.
 struct PreparedNative {
-    /// `None` until the query handler exists.
     features: Option<native::NativeFeatures>,
     policy: Option<Arc<onetdns_policy::PolicyEngine>>,
     views: Option<native::Views>,
@@ -293,14 +262,11 @@ struct PreparedAuthority {
 
 struct Effects {
     chain: Option<PreparedChain>,
-    /// Zones the new store added or gave a new serial, notified once the apply stands.
     notices: Vec<(onetdns_proto::Name, u32)>,
-    /// Lets the router advertisements of the new edge services go out once the apply stands.
     announce: Arc<Signal>,
 }
 
-/// Lookups made while preparing a config leave from its `query_source`, as they do at startup.
-/// Only this thread's do: the others keep the running source until the config commits.
+/// Only this thread's lookups leave from the new source until the config commits.
 struct QuerySourceTrial(Option<onetdns_forward::TrialSource>);
 
 impl QuerySourceTrial {
@@ -318,8 +284,7 @@ impl QuerySourceTrial {
     }
 }
 
-/// Groups that need the query handler state. Cluster is one because the DNS Cookie server
-/// secret derives from the cluster secret.
+/// Cluster is one, as the DNS Cookie server secret derives from its secret.
 fn needs_native_state(groups: &[ApplyGroup]) -> bool {
     groups.iter().any(|group| {
         matches!(
@@ -336,8 +301,6 @@ fn needs_native_state(groups: &[ApplyGroup]) -> bool {
     })
 }
 
-/// The hook in `slot`, `Some(None)` when `group` did not change, and `None` when it changed before
-/// the hook was set up.
 fn changed_hook<T: Clone>(
     groups: &[ApplyGroup],
     group: ApplyGroup,
@@ -349,7 +312,7 @@ fn changed_hook<T: Clone>(
     slot.lock_recover().clone().map(Some)
 }
 
-/// Features are rebuilt from all of `next` whatever changed, since keys of other groups set them too.
+/// From all of `next`, since keys of other groups set features too.
 fn prepare_native(
     previous: &Config,
     next: &Config,
@@ -380,13 +343,10 @@ fn prepare_native(
     })
 }
 
-/// One hot apply for each way a change can reach the filter.
 pub(crate) struct HotAppliers {
     pub(crate) wait: HotConfigApply,
     pub(crate) background: HotConfigApply,
-    /// The generation holds this for as long as it runs. The appliers reach it only through a weak
-    /// reference: the dashboard and Raft keep them past the generation, and the restart hooks in
-    /// `restarts` keep the dashboard, so a strong one would keep every generation alive.
+    /// The appliers hold a weak reference: a strong one would keep every generation alive.
     pub(crate) handles: Arc<HotApplyDeps>,
 }
 
@@ -409,7 +369,6 @@ pub(crate) fn build(deps: HotApplyDeps) -> HotAppliers {
 }
 
 impl HotApplyDeps {
-    /// Returns false when the change needs a restart.
     fn apply(
         &self,
         next: &Config,
@@ -418,8 +377,7 @@ impl HotApplyDeps {
         let _runtime_update_guard = runtime_config_update_lock().lock_recover();
         let previous_cfg = self.runtime_cfg.load();
 
-        // Defaults filled in at startup are not in the file; comparing with the file alone would
-        // read them as removed and close the untouched dashboard listener.
+        // The file leaves out defaults filled in at startup, which must not read as removed.
         let next = &normalize_config_for_comparison(&previous_cfg, next);
 
         let changed = config_changed_keys(&previous_cfg, next);
@@ -433,7 +391,7 @@ impl HotApplyDeps {
 
         let groups = hot_reload_groups(&previous_cfg, next, &changed);
 
-        // Only a build can tell whether a list file is usable, so those changes wait for one.
+        // Only a build can tell whether a list file is usable.
         let defer_filter = filter_apply == FilterApply::Background
             && groups.contains(&ApplyGroup::Filter)
             && !changed
@@ -456,13 +414,12 @@ impl HotApplyDeps {
             turn.installed();
         }
         source.keep(next);
-        // Each waits for the job it takes over from, which may be in the middle of a transfer.
+        // Each waits for the job it takes over from, which may be in a transfer.
         for start in zone_jobs {
             start();
         }
 
-        // A dashboard address or storage file can appear or vanish here, and without a new
-        // generation the startup decision would otherwise stay.
+        // What reads the statistics may have come or gone with this change.
         self.recorder
             .set_collecting(telemetry_consumed(next, self.config_path.as_deref()));
         onetdns_core::info!(
@@ -471,13 +428,10 @@ impl HotApplyDeps {
             keys = ?changed,
             "Updated the running configuration"
         );
-        // A generation logs every advisory when it starts; a change logs the ones it brought.
         super::warn_advisories(next.advisories_since(&previous_cfg));
         Ok((true, changed))
     }
 
-    /// Builds everything from `next` without touching running state. `None` asks for a restart
-    /// because a restart hook is not set up yet.
     fn prepare(
         &self,
         previous: &Config,
@@ -531,9 +485,7 @@ impl HotApplyDeps {
             None
         };
 
-        // No slot means no listener uses the certificate yet; opening one later builds it from the
-        // config of that time. A config that stops serving TLS may drop the certificate too, and
-        // leaves the slots unused.
+        // Without a slot no listener uses the certificate yet.
         let slots = self.tls_slots.lock_recover().clone();
         let serves_tls = next.tls_enabled() || next.control_listen_https.is_some();
         let tls = match slots {
@@ -582,7 +534,6 @@ impl HotApplyDeps {
         })))
     }
 
-    /// `None` when the rules did not change or wait for the deferred build.
     fn prepare_filter(
         &self,
         next: &Config,
@@ -599,8 +550,6 @@ impl HotApplyDeps {
         build_filter(next, &self.filters.sources, &|| false).map(Some)
     }
 
-    /// A new forward backend when forwarding starts or its settings change; it keeps counting from
-    /// the running one.
     fn prepare_forward(
         &self,
         previous: &Config,
@@ -622,7 +571,6 @@ impl HotApplyDeps {
         build_forward_backend(next, previous.as_ref()).map(Some)
     }
 
-    /// The zone store and NOTIFY targets of a changed authority config.
     fn prepare_authority(
         &self,
         next: &Config,
@@ -657,7 +605,6 @@ impl HotApplyDeps {
         )))
     }
 
-    /// Makes the jobs that go by the authority config ready to start under `next`.
     fn stage_zone_jobs(&self, next: &Config, groups: &[ApplyGroup]) -> Result<Vec<Start>, String> {
         if !groups.contains(&ApplyGroup::Authority) {
             return Ok(Vec::new());
@@ -669,8 +616,7 @@ impl HotApplyDeps {
             .collect()
     }
 
-    /// Restarts work under `next` and undoes what already restarted if any of it fails. The zones
-    /// come last: a secondary may take them as soon as they are served, so they are not withdrawn.
+    /// The zones last: a secondary may take them as soon as they are served.
     fn run_effects(
         &self,
         previous: &Config,
@@ -713,7 +659,7 @@ impl HotApplyDeps {
                 "Restarted DHCP services without stopping DNS"
             );
         }
-        // The chain reads the DHCP lease pool, so it is built after DHCP is reconciled.
+        // The chain reads the DHCP lease pool.
         let chain = match &prepared.chain {
             Some(chain) => Some(undo.check(chain.chain.prepare(&resolver::ChainPlan::new(next)))?),
             None => None,
@@ -730,7 +676,6 @@ impl HotApplyDeps {
         })
     }
 
-    /// Returns the zones the new store added or gave a new serial. Nothing changes when it fails.
     fn swap_zones(
         &self,
         next: &Config,
@@ -758,8 +703,7 @@ impl HotApplyDeps {
             )?
         };
         let saved = build.save()?;
-        // The settings and the zones change under one lock, so a dynamic update never signs a zone
-        // with the keys of another config.
+        // Under one lock, so an update never signs a zone with another config's keys.
         let signers = Arc::new(settings.zone_signers.clone());
         if let Some(native) = native {
             native.authority.store(Arc::new(settings));
@@ -767,7 +711,7 @@ impl HotApplyDeps {
         Ok(zones.install(&mut ledger, saved, signers))
     }
 
-    /// Only puts prepared parts into their slots, so it cannot fail.
+    /// Cannot fail.
     fn commit(
         &self,
         next: &Config,
@@ -899,7 +843,6 @@ impl HotApplyDeps {
         }
     }
 
-    /// How the server reaches upstreams and list hosts, and what it trusts from them.
     fn swap_upstreams(
         &self,
         next: &Config,
@@ -931,7 +874,6 @@ impl HotApplyDeps {
         }
     }
 
-    /// Returns whether the rules wait for the deferred build.
     fn swap_filter(
         &self,
         next: &Config,
@@ -950,10 +892,7 @@ impl HotApplyDeps {
         deferred
     }
 
-    /// Publishes the feature set once, after every other state that changes answers. Showing the
-    /// chain generation first would cache answers made under old conditions; bumping the wire
-    /// generation first would tag entries built from old state as new. The gates are rechecked
-    /// whatever changed, since the keys that close a path span several groups.
+    /// After every other state that changes answers, or old answers get the new tag.
     fn publish_native(
         &self,
         next: &Config,
@@ -996,7 +935,6 @@ impl HotApplyDeps {
         }
         let current = state.features.load();
         let mut features = rebuilt.unwrap_or_else(|| (*current).clone());
-        // The forward slot was swapped above, so the lane takes the forwarder the chain now asks.
         let forwarder = self.forward_slot.forwarder();
         match chain_generation {
             Some((cache, recursion)) => features.adopt_chain(
@@ -1047,8 +985,7 @@ impl HotApplyDeps {
                 "Reopened and closed fast paths for the changed configuration"
             );
         }
-        // Flush after publishing; flushing first lets a lane still on the old conditions refill
-        // the cache.
+        // After publishing, or a lane on the old conditions refills the cache.
         if local_only_changed {
             let flushed = self.cache_slot.clear();
             onetdns_core::info!(
@@ -1060,7 +997,6 @@ impl HotApplyDeps {
     }
 }
 
-/// Asks whichever resolver is in `slot` at the time of the lookup.
 pub(crate) fn slot_host_resolver(
     slot: &Arc<Mutex<onetdns_http::HostResolver>>,
 ) -> onetdns_http::HostResolver {

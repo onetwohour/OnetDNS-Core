@@ -1,25 +1,16 @@
-//! Listening sockets. The unspecified IPv6 address takes IPv4 as well on every platform, as the
-//! listen address conflict check in onetdns-config assumes. std leaves `IPV6_V6ONLY` at the OS
-//! default, which is on in Windows and in Linux with `net.ipv6.bindv6only=1`.
+//! std leaves `IPV6_V6ONLY` at the OS default, which differs.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
-/// The accept queue std's `TcpListener::bind` asks for; listeners opened here ask for the same.
+/// What std's `TcpListener::bind` asks for.
 pub const LISTEN_BACKLOG: i32 = 128;
 
-/// How long an accept loop pauses after an accept fails for want of descriptors or buffers. The
-/// failure lasts until something is freed while the listener stays readable, so the loop would
-/// spin. The wait is the longest part of a failed round: a loop that watches many connections
-/// already spaces its waits with `PacedPoll`, and one that watches a few waits about a
-/// microsecond, so a lasting failure takes under a tenth of a core.
+/// The listener stays readable while descriptors are out, so the loop would spin.
 pub const ACCEPT_RETRY: Duration = Duration::from_millis(2);
 
-/// Whether an accept loop may take the next connection at once after `error`: a signal came, or
-/// the failure was the connection's own. The peer reset or abandoned it in the queue, or, on Linux,
-/// accept reported a network error the connection carried. Other failures, such as running out of
-/// descriptors, last until something is freed.
+/// Running out of descriptors lasts; an error of the connection's own does not.
 pub fn accept_may_continue(error: &io::Error) -> bool {
     use io::ErrorKind::{
         ConnectionAborted, ConnectionReset, HostUnreachable, Interrupted, NetworkDown,
@@ -47,7 +38,6 @@ pub fn accept_may_continue(error: &io::Error) -> bool {
     false
 }
 
-/// Whether a listener on `addr` also takes IPv4.
 pub fn is_dual_stack(addr: SocketAddr) -> bool {
     matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified())
 }
@@ -60,20 +50,16 @@ pub fn tcp(addr: SocketAddr) -> io::Result<TcpListener> {
     }
 }
 
-/// Makes [`accept`] on `listener` return at once, with connections that neither block nor hold back
-/// small writes.
 pub fn prepare(listener: &TcpListener) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     // Set on every connection, it would cost a call each.
     sys::set_nodelay(listener)
 }
 
-/// The next connection of a prepared listener. WouldBlock when none waits.
 pub fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
     sys::accept(listener)
 }
 
-/// Opened like `crate::udp::bind`.
 pub fn udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     crate::udp::open(addr, is_dual_stack(addr))
 }
@@ -94,8 +80,7 @@ mod sys {
     use crate::posix::address;
     use crate::posix::{bind, check, set_option as set};
 
-    /// A socket bound to `addr`, in the SO_REUSEPORT group there if `shared`. Closes on exec like
-    /// std's sockets, or the executable an update starts would inherit the listener.
+    /// Closes on exec, or the executable an update starts would inherit it.
     fn bound(addr: SocketAddr, kind: libc::c_int, shared: bool) -> io::Result<OwnedFd> {
         let family = match addr {
             SocketAddr::V4(_) => libc::AF_INET,
@@ -142,13 +127,11 @@ mod sys {
         Ok(bound(addr, libc::SOCK_DGRAM, false)?.into())
     }
 
-    /// One of several listeners on `addr`, which the kernel deals the connections to.
     #[cfg(target_os = "linux")]
     pub fn shared_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
         listening(addr, true)
     }
 
-    /// One of several sockets on `addr`. The kernel hands a client's datagrams to the same one.
     #[cfg(target_os = "linux")]
     pub fn shared_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
         Ok(bound(addr, libc::SOCK_DGRAM, true)?.into())

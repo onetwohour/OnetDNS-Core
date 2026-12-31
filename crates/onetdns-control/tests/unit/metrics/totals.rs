@@ -1,7 +1,6 @@
 use super::*;
 
 impl Tally {
-    /// An untimed query that asked no cache.
     pub(crate) fn bare(transport: Transport, action: Action) -> Self {
         Self {
             transport,
@@ -19,7 +18,6 @@ impl Metrics {
 }
 
 #[test]
-/// A file or a predecessor holds days of queries; they were not counted in this minute.
 fn carried_totals_show_in_no_graph() {
     let metrics = Metrics::default();
     let ask = || {

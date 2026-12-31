@@ -1,7 +1,3 @@
-//! Raft RPC transport. Every frame is encrypted under the cluster secret and signed by the node
-//! that sent it, so whoever holds only the secret can read cluster traffic but cannot pose as a
-//! node. Leader and candidate fields in a message are checked against that sender.
-
 mod apply;
 mod codec;
 mod contact;
@@ -36,31 +32,23 @@ use proposal::{Proposals, PROPOSAL_TIMEOUT};
 use sender::Outbox;
 use threads::{Progress, Threads};
 
-/// Another node of the cluster.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Peer {
     pub address: SocketAddr,
     pub public_key: [u8; 32],
 }
 
-/// What the replicated log changes.
 pub trait StateMachine: Send + 'static {
     fn apply(&mut self, entry: &[u8]) -> Result<(), ApplyError>;
 
-    /// Stands in for every entry applied so far. An error stops Raft on this node.
     fn snapshot(&self) -> Result<Vec<u8>, String>;
 
-    /// Replaces the state with a snapshot another node took.
     fn install(&mut self, snapshot: &[u8]) -> Result<(), ApplyError>;
 }
 
-/// Why a state machine did not take an entry or a snapshot.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ApplyError {
-    /// Its owner is stopping this node. The node stops too, and what it did not take applies when
-    /// it starts again.
     Stopping,
-    /// Raft stops on this node until it starts again.
     Failed(String),
 }
 
@@ -70,29 +58,20 @@ impl From<String> for ApplyError {
     }
 }
 
-/// A node that has not started.
 pub struct RaftServer<'a> {
-    /// The product version. Only nodes on the same version exchange messages, since the replicated
-    /// config keys and their meaning, the log and snapshot formats and the RPC messages may all
-    /// change between versions.
+    /// Keys, formats and messages may all differ between versions, so only equal ones talk.
     pub version: &'static str,
-    /// Already bound: binding again after announcing a port-0 address would let another socket take
-    /// the port in between.
+    /// Bound already: a port-0 address announced first could be taken before it is bound.
     pub listener: TcpListener,
     pub peers: HashMap<NodeId, Peer>,
     pub node: RaftNode,
     pub tick: Duration,
-    /// The same on every node. A weak secret is as good as none, so a short one is refused.
     pub secret: &'a [u8],
-    /// Of this node's own signing key.
     pub seed: &'a [u8; 32],
-    /// Of the key this node is moving to. Its frames carry a signature by each key, so the other
-    /// nodes can switch to the new one in any order.
     pub next_seed: Option<&'a [u8; 32]>,
 }
 
 impl RaftServer<'_> {
-    /// Starts the listener, tick, apply and per-node sender threads, or none of them.
     pub fn spawn(self, machine: impl StateMachine) -> Result<RaftHandle, String> {
         let Self {
             version,
@@ -161,25 +140,21 @@ impl RaftServer<'_> {
     }
 }
 
-/// The data plane proposes config changes and checks leadership through this.
 #[derive(Clone)]
 pub struct RaftHandle {
     shared: Arc<Shared>,
 }
 
 impl RaftHandle {
-    /// Only the leader accepts config changes.
     pub fn is_leader(&self) -> bool {
         self.shared.node.lock_recover().is_leader()
     }
 
-    /// `None` during an election.
     pub fn leader(&self) -> Option<NodeId> {
         self.shared.node.lock_recover().leader()
     }
 
-    /// Stops new proposals first, finishes those in flight, then stops the threads; in another
-    /// order a waiting proposal would never get an answer.
+    /// Stopping the threads first would leave a waiting proposal without its answer.
     pub fn shutdown(&self) {
         self.shared.proposals.close();
         self.shared.drain();
@@ -187,14 +162,11 @@ impl RaftHandle {
     }
 }
 
-/// What the threads of a running node share.
 struct Shared {
     version: &'static str,
     node: Mutex<RaftNode>,
     peers: HashMap<NodeId, Peer>,
     contacts: Contacts,
-    /// A frame within this time means the peer is alive. Equal to the longest wait before a
-    /// follower starts an election.
     contact_window: Duration,
     outboxes: HashMap<NodeId, Outbox>,
     proposals: Proposals,
@@ -235,7 +207,6 @@ impl Shared {
         }
     }
 
-    /// Moves the node, sends what it asks to send, and wakes whoever waits for it to move.
     fn drive(&self, step: impl FnOnce(&mut RaftNode) -> Vec<Output>) {
         let mut node = self.node.lock_recover();
         self.send(step(&mut node));
@@ -243,7 +214,6 @@ impl Shared {
         self.progress.signal();
     }
 
-    /// Waits until every proposal has its answer and the log is applied, or the node stops.
     fn drain(&self) {
         let deadline = Instant::now() + PROPOSAL_TIMEOUT;
         loop {
@@ -273,8 +243,7 @@ impl Shared {
         }
     }
 
-    /// Tells every thread to stop, without waiting for them. Raised under the node lock, so a
-    /// proposal either enters the log before the stop or sees it.
+    /// Under the node's lock, so a proposal enters the log before the stop or sees it.
     fn halt(&self) {
         let node = self.node.lock_recover();
         self.stopped.raise();

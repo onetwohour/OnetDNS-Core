@@ -1,5 +1,3 @@
-//! A count of events that threads wait on.
-
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -19,7 +17,6 @@ impl EventCount {
         self.advanced.notify_all();
     }
 
-    /// Waits for the count to leave `seen`, which then follows it, or until `by`.
     pub(crate) fn wait(&self, seen: &mut u64, by: Instant) {
         let mut count = self.count.lock_recover();
         while *count == *seen {

@@ -1,5 +1,3 @@
-//! The streams of a connection: those open, and those this side reset lately.
-
 use onetdns_core::memory::queue_room;
 
 use super::requests::Arriving;
@@ -11,35 +9,28 @@ pub(super) const MAX_H2_STREAMS: usize = 100;
 
 pub(super) const INITIAL_WINDOW: i32 = 65_535;
 
-/// The open streams in the order of their IDs, which is the order clients open them in.
+/// In the order of their IDs, which is the order clients open them in.
 #[derive(Default)]
 pub(super) struct Streams {
     open: Vec<(Stream, Stage)>,
-    /// How many of them wait for the site.
     asked: usize,
-    /// Requests the site has yet to answer although their streams have closed. They count, or a
-    /// client that opens and resets streams could make the site work on any number at once.
+    /// Counted, or opening and resetting streams could give the site any number at once.
     abandoned: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Stream {
     pub id: u32,
-    /// How much more of a response the client takes.
     pub send_window: i32,
-    /// How much DATA came since the last WINDOW_UPDATE for it.
     pub received: u32,
 }
 
 pub(super) enum Stage {
     Receiving(Arriving),
-    /// The site answers later.
     Asked(Awaited),
-    /// The windows have not let all of the response through.
     Sending(Outgoing),
 }
 
-/// The form an answer comes in.
 #[derive(Clone, Copy)]
 pub(super) enum Awaited {
     Dns,
@@ -48,22 +39,18 @@ pub(super) enum Awaited {
 
 pub(super) struct Outgoing {
     pub body: Vec<u8>,
-    /// Bytes of `body` already sent.
     pub offset: usize,
-    /// The request is still arriving, though the response does not need the rest: its DATA is
-    /// dropped, and RST_STREAM NO_ERROR after the response stops it (RFC 9113).
+    /// RFC 9113: RST_STREAM NO_ERROR after the response stops the request.
     pub request_open: bool,
 }
 
 impl Stream {
-    /// How much DATA may go out on it now, on a connection whose window is `conn_window`.
     pub(super) fn sendable(&self, conn_window: i32) -> usize {
         usize::try_from(self.send_window.min(conn_window)).unwrap_or(0)
     }
 }
 
 impl Stage {
-    /// What the connection's share pays for.
     pub(super) fn held(&self) -> usize {
         match self {
             Stage::Receiving(request) => request.held(),
@@ -74,7 +61,6 @@ impl Stage {
 }
 
 impl Streams {
-    /// How many streams count towards `MAX_H2_STREAMS`.
     pub(super) fn concurrent(&self) -> usize {
         self.open.len() + self.abandoned
     }
@@ -83,12 +69,10 @@ impl Streams {
         self.open.is_empty()
     }
 
-    /// Whether the client is still to send a request or to take a response.
     pub(super) fn wait_for_client(&self) -> bool {
         self.open.len() > self.asked
     }
 
-    /// The memory of the table alone.
     pub(super) fn held(&self) -> usize {
         self.open.capacity() * size_of::<(Stream, Stage)>()
     }
@@ -118,7 +102,6 @@ impl Streams {
             .map(|(stream, _)| &mut stream.send_window)
     }
 
-    /// Takes stream `id` out now that the site has answered it. None if it had closed.
     pub(super) fn take_asked(&mut self, id: u32) -> Option<(Stream, Awaited)> {
         let Some(&mut (stream, Stage::Asked(awaited))) = self.get_mut(id) else {
             self.abandoned = self.abandoned.saturating_sub(1);
@@ -129,7 +112,6 @@ impl Streams {
         Some((stream, awaited))
     }
 
-    /// Closes stream `id` and returns what it leaves.
     pub(super) fn close(&mut self, id: u32) -> Option<Stage> {
         let stage = self.remove(id)?;
         if matches!(stage, Stage::Asked(_)) {
@@ -152,7 +134,6 @@ impl Streams {
         }
     }
 
-    /// Goes through the responses that wait and closes the streams `waits` returns false for.
     pub(super) fn retain_sending(
         &mut self,
         mut waits: impl FnMut(&mut Stream, &mut Outgoing) -> bool,
@@ -165,17 +146,14 @@ impl Streams {
     }
 }
 
-/// Streams this side reset lately, whose late frames RFC 9113 has ignored. The client counts them
-/// as open, so `MAX_H2_STREAMS` bounds them.
+/// RFC 9113: their late frames are ignored.
 #[derive(Default)]
 pub(super) struct ResetStreams {
     ids: Vec<u32>,
-    /// The entry the next reset replaces once `ids` is full.
     oldest: usize,
 }
 
 impl ResetStreams {
-    /// Resets a stream; the connection stays up.
     pub(super) fn send(&mut self, out: &mut Vec<u8>, id: u32, code: u32) {
         let len = self.ids.len();
         if len < MAX_H2_STREAMS {
@@ -192,7 +170,6 @@ impl ResetStreams {
         self.ids.contains(&id)
     }
 
-    /// The memory of the list alone.
     pub(super) fn held(&self) -> usize {
         self.ids.capacity() * size_of::<u32>()
     }

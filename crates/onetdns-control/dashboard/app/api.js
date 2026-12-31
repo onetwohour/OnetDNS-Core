@@ -1,5 +1,3 @@
-// Requests to the management API, and the writes that show before the server answers.
-
 class Api extends Part {
   _sessionGeneration = 0;
   _requestControllers = new Set();
@@ -10,19 +8,15 @@ class Api extends Part {
     this.abortRequests();
     this._mutationRequests={};this._writes={};this._filterWatch=false;this._filterItems=[];this._filterFailure=null;this.releaseFilterWaiters();
   }
-  /** Says later whether the session of now is still open. */
   sameSession(){ const generation=this._sessionGeneration; return ()=>generation===this._sessionGeneration; }
-  // Runs `load` and returns what it could not read, by the view that shows it. A role without
-  // access (403) or a feature this build lacks (404) is expected and stays quiet, and an
-  // unreachable server already shows in the connection state.
+  // 403 is a role without access, 404 a feature this build lacks: both are expected.
   async failuresOf(load){
     const failed=this._loadFailures=new Map();
     await load();
     if(this._loadFailures===failed)this._loadFailures=null;
     return failed;
   }
-  // 제어 토큰은 API 전용이다. 브라우저는 HttpOnly 세션 쿠키만 쓰므로 여기서 토큰을
-  // 보관하거나 담아 보내지 않는다. 저장소에 남은 이전 값은 시작할 때 지운다.
+  // The browser has only the HttpOnly session cookie; the control token never comes here.
   apiHdr(extra){
     const h=Object.assign({'X-OnetDNS-CSRF':'1'},extra||{});
     return h;
@@ -36,8 +30,6 @@ class Api extends Part {
     if(raw){
       const translated=this.t(raw);
       if(this.state.lang==='en'||translated!==raw)return translated;
-      // 2xx는 요청 자체가 성공한 것이다. 본문이 실패를 알릴 뿐이므로, 요청이 실패했다고
-      // 말하는 상태 문구를 앞에 붙이면 거짓이 된다.
       if(r.status>=200&&r.status<300)return raw;
     }
     const statusMessage={
@@ -46,8 +38,6 @@ class Api extends Part {
       429:'요청이 너무 많습니다. 잠시 후 다시 시도하세요'
     }[r.status]||(r.status>=500?'서버에서 요청을 처리하지 못했습니다':'요청을 처리하지 못했습니다');
     const generic=this.t(statusMessage)+' (HTTP '+r.status+')';
-    // 번역이 없는 서버 설명이라도 버리지 않는다. 일반 문구만 남기면 무엇이 잘못됐는지
-    // 알 수 없다 -- 어느 항목이 어떤 형식이어야 하는지는 서버만 안다.
     return raw?generic+' — '+raw:generic;
   }
   abortRequests(){
@@ -84,7 +74,7 @@ class Api extends Part {
       return {ok:false,status:aborted?408:0,body:aborted?'요청 시간이 초과되었습니다':String(e&&e.message||e),aborted};
     }finally{clearTimeout(timeout);this._requestControllers.delete(controller);}
   }
-  // 화면이 스스로 다시 읽는 요청은 background 로 보낸다. 서버는 이 요청으로 세션의 비활성 시간을 늘리지 않는다.
+  // The server does not extend the session's idle time for a background request.
   apiGet(path,background){ return this.request(path,{headers:this.apiHdr(background?{'X-OnetDNS-Background':'1'}:null)}); }
   noteLoadFailure(method,path,response){
     const failed=this._loadFailures;
@@ -100,8 +90,6 @@ class Api extends Part {
       return Promise.resolve(r);
     }
     const isStr=typeof body==='string';
-    // dedup 키에 본문을 포함한다. 같은 경로라도 본문이 다르면(예: 서로 다른 설정 patch)
-    // 별개 요청으로 전송되어야 하며, 본문이 동일한 중복만 합쳐진다.
     const bodyKey=body==null?'':(isStr?body:JSON.stringify(body));
     const key=method+' '+path+'\n'+bodyKey;
     this._mutationRequests=this._mutationRequests||{};
@@ -116,10 +104,8 @@ class Api extends Part {
     this._mutationRequests[key]=promise;
     return promise;
   }
-  // Writes to one resource go out in the order they were made, so the last action wins.
   writeQueue(resource){this._writes=this._writes||{};return this._writes[resource]||(this._writes[resource]={tail:Promise.resolve(),count:0,epoch:0,reads:0,shown:0});}
-  // Taken before a read, asked when its answer is about to reach the screen. An answer that
-  // overlapped a write to its resource, or that a later read overtook, is out of date.
+  // An answer that overlapped a write, or that a later read overtook, is out of date.
   writeGuard(resource){
     const q=this.writeQueue(resource),epoch=q.epoch,read=++q.reads;
     return ()=>{
@@ -139,7 +125,6 @@ class Api extends Part {
     if(!keys.length)return;
     this.setState(state=>{const next={...state.pendingItems};for(const key of keys){if(next[key]>1)next[key]-=1;else delete next[key];}return {pendingItems:next};});
   }
-  // Changes the screen first, then sends. A rejected write is undone and its reason shown.
   async optimistic(resource,{item,background,apply,revert,send,reload,failure}){
     const key=item==null?null:resource+':'+item,live=this.sameSession();
     this.setState(state=>{const patch=apply?apply(state):null;return key==null?patch:{...patch,pendingItems:{...state.pendingItems,[key]:(state.pendingItems[key]||0)+1}};});
@@ -152,7 +137,6 @@ class Api extends Part {
     if(reload&&this.writeQueue(resource).count===0)reload();
     return r.ok;
   }
-  // Follows a saved change until the running filter has it. One poller serves every change.
   watchFilterApply(){
     this._filterWatchDirty=true;
     if(this._filterWatch)return;
@@ -178,8 +162,7 @@ class Api extends Part {
       this.clearPendingItems(items);
       this.setState({filterApplying:false});
       this.releaseFilterWaiters();
-      // A failed build may end before the first look at it, and stays in the status until another
-      // one succeeds. Each is reported once.
+      // A failed build stays in the status until another one succeeds.
       if(status&&status.error&&status.failed_ms!==this._filterFailure){
         this._filterFailure=status.failed_ms;
         this.toastMsg(this.t('필터를 적용하지 못했습니다')+': '+this.t(String(status.error)),true);
@@ -189,10 +172,7 @@ class Api extends Part {
   }
   filterSettled(){return this._filterWatch?new Promise(resolve=>{(this._filterWaiters=this._filterWaiters||[]).push(resolve);}):Promise.resolve();}
   releaseFilterWaiters(){const waiters=this._filterWaiters||[];this._filterWaiters=[];waiters.forEach(resolve=>resolve());}
-  /**
-   * How job `id` ended: `done`, the text of its `failure`, or `unknown` when the server no longer
-   * lists it. `abandoned` when the session ended first. `away` runs while the server is silent.
-   */
+  // Resolves to `done`, the text of the failure, `unknown` or `abandoned`.
   async waitForJob(id,away){
     const live=this.sameSession();
     for(;;){

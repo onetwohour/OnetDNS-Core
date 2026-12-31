@@ -32,7 +32,6 @@ fn lease_sync_accepts_batch_and_single() {
 }
 
 #[test]
-/// Leases taken in before the lent file is read would give way to it once it is.
 fn leases_sent_while_the_lent_file_cannot_be_read_are_refused() {
     let dir = ScratchDir::new();
     let path = dir.join("leases");
@@ -54,7 +53,6 @@ fn leases_sent_while_the_lent_file_cannot_be_read_are_refused() {
 }
 
 #[test]
-/// Peers hold copies of what a server sends even when it takes in nothing from them.
 fn a_server_that_sends_bindings_records_the_leases_that_end_early() {
     let pool = lease_sync_pool();
     let jobs = Arc::new(JobGroup::default());
@@ -85,7 +83,6 @@ fn a_server_that_sends_bindings_records_the_leases_that_end_early() {
 }
 
 #[test]
-/// A binding crosses with its change, and a lease given back crosses as given back.
 fn bindings_reach_a_peer_whole() {
     let (here, peer) = (lease_sync_pool(), lease_sync_pool());
     let identity = |text| dhcp::ClientIdentity::from_text(text).unwrap();
@@ -106,7 +103,7 @@ fn bindings_reach_a_peer_whole() {
     let body = format!("[{}]", sent.join(","));
     assert_eq!(apply_lease_sync(&peer, &body).unwrap(), "{\"synced\":2}");
 
-    // Expiries cross on the wall clock and may move by a second each way.
+    // Expiries cross on the wall clock and may move by a second.
     let held = |pool: &Arc<Mutex<dhcp::LeasePool>>| {
         let mut bindings: Vec<_> = pool
             .lock_recover()
@@ -144,7 +141,6 @@ fn lease_sync_preserves_infinite_expiry_exactly() {
 }
 
 #[test]
-/// A half-applied batch would leave the lease records inconsistent.
 fn lease_sync_rejects_whole_batch_on_any_bad_item() {
     let pool = lease_sync_pool();
     let expiry = onetdns_core::unix_now() + 3_600;
@@ -214,7 +210,6 @@ fn lease_sync_rejects_duplicate_ip_batch_atomically() {
 }
 
 #[test]
-/// The request budget bounds a batch, and the state budget what it leaves; no count does.
 fn a_batch_larger_than_any_round_count_is_taken() {
     let dc = dhcp::DhcpConfig {
         server_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
@@ -279,7 +274,6 @@ fn a_request_too_large_for_the_peer_goes_in_halves() {
 }
 
 #[test]
-/// A peer that refused the bindings must not read as one that took them.
 fn only_a_2xx_answer_counts_as_taken() {
     let answer = |status: u16, body: &str| {
         let raw = format!("HTTP/1.1 {status} X\r\n\r\n{body}");

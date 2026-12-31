@@ -117,7 +117,6 @@ fn rules_with_the_same_text_are_told_apart() {
 }
 
 #[test]
-/// A `$dnsrewrite` rule that an exception lifts did not answer the query.
 fn a_lifted_dnsrewrite_rule_is_not_counted() {
     let eng = crate::build_from_str(
         "||code.example^$dnsrewrite=REFUSED\n",
@@ -135,7 +134,6 @@ fn a_lifted_dnsrewrite_rule_is_not_counted() {
 }
 
 #[test]
-/// A regex or rewrite rule that answers counts for itself and for its list, like a name rule.
 fn regex_and_rewrite_rules_count_for_themselves_and_their_list() {
     let list = "/^ads[0-9]+\\./\n\
                 ||router.lan^$dnsrewrite=192.0.2.1\n\
@@ -183,7 +181,6 @@ fn regex_and_rewrite_rules_count_for_themselves_and_their_list() {
 }
 
 #[test]
-/// Turning it on costs memory and time.
 fn hit_tracking_off_by_default() {
     let mut parts = EngineParts::default();
     parts.block.add_suffix("ads.example.com");

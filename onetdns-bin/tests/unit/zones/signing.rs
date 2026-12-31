@@ -2,7 +2,6 @@ use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
 impl ZoneSigningCtx {
-    /// NSEC denial with a generated key.
     pub(crate) fn nsec(signer: onetdns_dnssec::sign::ZoneSigner) -> Self {
         Self {
             signer: Arc::new(signer),
@@ -12,7 +11,6 @@ impl ZoneSigningCtx {
 }
 
 #[test]
-/// A zone a rebuild keeps must be what these keys would sign now.
 fn signing_alike_needs_the_same_keys_in_the_same_roles_and_the_same_denial() {
     use onetdns_dnssec::sign::{DenialMode, ZoneSigner};
 
@@ -42,8 +40,6 @@ fn signing_alike_needs_the_same_keys_in_the_same_roles_and_the_same_denial() {
 }
 
 #[test]
-/// A new serial has every secondary transfer the zone, so one goes out only when signatures are
-/// due. It is saved to the zone's own file: in memory only, a restart would go back.
 fn resigning_renews_and_saves_only_a_zone_with_signatures_due() {
     let dir = ScratchDir::new();
     let signed = |origin: &str, seconds_ago: u64| {
@@ -90,8 +86,6 @@ fn resigning_renews_and_saves_only_a_zone_with_signatures_due() {
 }
 
 #[test]
-/// The keys are those of the zone the config names, and a config apply may have replaced it
-/// with one from a source.
 fn resigning_leaves_a_zone_the_keys_are_not_for() {
     let origin = onetdns_proto::Name::from_str("taken.test").unwrap();
     let zones = crate::zones::testing::serving(
@@ -115,7 +109,6 @@ fn resigning_leaves_a_zone_the_keys_are_not_for() {
 }
 
 #[test]
-/// The parent rejects a DS whose algorithm is not the key's, and the zone then fails validation.
 fn the_logged_ds_names_the_algorithm_of_the_key() {
     let origin = onetdns_proto::Name::from_str("example.test").unwrap();
     for algorithm in [
@@ -150,7 +143,6 @@ fn the_logged_ds_names_the_algorithm_of_the_key() {
 }
 
 #[test]
-/// A new key would change every signature.
 fn unreadable_dnssec_key_is_not_silently_replaced() {
     let dir = ScratchDir::new();
     let path = dir.join("binary-key");
@@ -160,7 +152,6 @@ fn unreadable_dnssec_key_is_not_silently_replaced() {
     assert_eq!(std::fs::read(&path).unwrap(), [0xff; 64]);
 }
 
-/// A signed zone in `dir`, with the path of its active ZSK.
 fn rolled_zone(dir: &ScratchDir) -> (onetdns_config::ZoneConfig, std::path::PathBuf) {
     let file = dir.join("roll.test.zone");
     let zsk = dir.join("roll.test.zone.key");
@@ -197,7 +188,6 @@ fn a_promotion_stopped_between_its_moves_resumes_with_the_key_it_had() {
     let (config, zsk) = rolled_zone(&dir);
     let algorithm = key_algorithm(&config).unwrap();
     let active = key_pem(1, algorithm);
-    // The active key moved aside, the next one not yet moved in.
     std::fs::write(rollover::prev_path(&zsk), &active).unwrap();
     std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
     save_phase(&zsk, rollover::Phase::Publish);
@@ -210,8 +200,6 @@ fn a_promotion_stopped_between_its_moves_resumes_with_the_key_it_had() {
 }
 
 #[test]
-/// A finished promotion leaves the old key in `.prev` too; putting it back for a lost active
-/// key would sign with it again and use up the copy the operator restores from.
 fn a_lost_active_zsk_is_refused_unless_a_promotion_stopped_between_its_moves() {
     let cases = [
         (false, Some(rollover::Phase::Activate)),

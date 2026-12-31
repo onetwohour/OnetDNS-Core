@@ -49,7 +49,6 @@ fn invalid_prefetch_ttl_percentage_is_rejected_instead_of_ignored() {
 }
 
 #[test]
-/// Without a cache there is nothing to prefetch.
 fn prefetch_requires_an_enabled_nonzero_response_cache() {
     let mut disabled = Config {
         prefetch: true,

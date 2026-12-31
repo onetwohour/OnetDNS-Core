@@ -11,7 +11,6 @@ onetdns-tls.workspace = true
 p256.workspace = true
 
 [features]
-# Exposes tls::self_signed_client_material to other crates' tests of mutual TLS.
 test-certs = []
 
 [lints]

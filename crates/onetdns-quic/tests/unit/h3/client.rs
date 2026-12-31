@@ -9,8 +9,6 @@ use crate::params::TransportParams;
 use crate::varint;
 
 impl H3Client {
-    /// Sends `message` as it is as a request on a new stream, for tests of the requests a server
-    /// refuses, which `send_request` does not make.
     pub(crate) fn send_raw_request(&mut self, message: &[u8]) -> Result<u64, QuicError> {
         let id = self.next_bidi << 2;
         self.conn.send_stream(id, message, true)?;
@@ -19,17 +17,14 @@ impl H3Client {
         Ok(id)
     }
 
-    /// Every result [`H3Client::next_response`] would give.
     pub(crate) fn take_responses(&mut self) -> Vec<(u64, H3Response)> {
         std::iter::from_fn(|| self.next_response()).collect()
     }
 
-    /// The next datagram in a buffer of its own.
     pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
         self.conn.take_datagram()
     }
 
-    /// Takes a copy of `dg` in, so the caller keeps it as it was.
     pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
         self.recv_datagram(&mut dg.to_vec())
     }
@@ -49,7 +44,6 @@ fn a_request_goes_out_with_transaction_id_0() {
 }
 
 #[test]
-/// The queue of results gives back the room a burst took once they are taken.
 fn ready_responses_give_back_their_room_after_a_peak() {
     const REQUESTS: usize = 64;
     let (mut client, mut server) = h3_pair();
@@ -72,7 +66,6 @@ fn ready_responses_give_back_their_room_after_a_peak() {
 }
 
 #[test]
-/// A 404 only means that request failed; closing the connection would lose its other requests.
 fn answer_without_a_dns_message_keeps_the_connection() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -191,8 +184,6 @@ fn a_response_without_room_fails_only_that_request() {
 }
 
 #[test]
-/// Waiting for the deadline would hold the request that long. Frame layout errors and message
-/// content errors get different codes.
 fn malformed_response_is_reported_without_waiting_for_timeout() {
     let (mut client, _) = h3_pair();
     client.in_flight.extend([0, 4]);
@@ -217,8 +208,6 @@ fn malformed_response_is_reported_without_waiting_for_timeout() {
 }
 
 #[test]
-/// Answers come only to requests this side sent, so however many arrive before the caller takes
-/// them, their number does not close the connection.
 fn many_answers_arriving_at_once_keep_the_connection() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -248,8 +237,6 @@ fn many_answers_arriving_at_once_keep_the_connection() {
 }
 
 #[test]
-/// A reset fails only its own request. Only H3_REQUEST_REJECTED says the server did not act on
-/// the request, so only that one may go again.
 fn a_reset_request_says_whether_the_server_processed_it() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -283,8 +270,6 @@ fn a_reset_request_says_whether_the_server_processed_it() {
 }
 
 #[test]
-/// The server learns it need not answer, and a response already on its way is dropped. Nothing is
-/// kept for the request meanwhile: a server that never ends its streams would grow it per query.
 fn a_cancelled_request_asks_the_server_to_stop_and_gives_no_result() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -313,7 +298,6 @@ fn a_cancelled_request_asks_the_server_to_stop_and_gives_no_result() {
 }
 
 #[test]
-/// A request cancelled before it went out never reaches the server.
 fn a_request_cancelled_before_it_is_sent_never_reaches_the_server() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -325,7 +309,6 @@ fn a_request_cancelled_before_it_is_sent_never_reaches_the_server() {
     assert!(!client.conn().is_closed() && !server.conn().is_closed());
 }
 
-/// Announces any ID; `go_away` always names the first request stream not seen.
 fn send_goaway(server: &mut H3Connection, first_unprocessed: u64) {
     let control = server.control.stream().expect("서버 제어 스트림");
     let mut payload = Vec::new();
@@ -339,8 +322,6 @@ fn send_goaway(server: &mut H3Connection, first_unprocessed: u64) {
 }
 
 #[test]
-/// Requests at or above the announced ID are reported at once so they can be retried elsewhere;
-/// earlier ones still get their answers.
 fn goaway_refuses_new_and_unprocessed_requests() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -378,8 +359,6 @@ fn goaway_refuses_new_and_unprocessed_requests() {
 }
 
 #[test]
-/// GOAWAY speaks only for the requests at or above its ID: one above it is unprocessed even when
-/// its reset comes with the GOAWAY, and one below it that the server resets may have been acted on.
 fn a_reset_under_a_goaway_keeps_its_own_verdict() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -411,8 +390,7 @@ fn a_reset_under_a_goaway_keeps_its_own_verdict() {
 }
 
 #[test]
-/// This side opens no QPACK stream, but a peer may, and RFC 9204 makes resetting one a connection
-/// error.
+/// RFC 9204 makes resetting a QPACK stream a connection error.
 fn reset_qpack_stream_closes_with_closed_critical_stream() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -445,7 +423,6 @@ fn reset_qpack_stream_closes_with_closed_critical_stream() {
 }
 
 #[test]
-/// Without it the upstream would hold the connection until its idle deadline.
 fn http3_client_connection_error_reaches_the_server() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -528,8 +505,6 @@ fn a_response_holds_its_share_until_its_request_ends() {
 }
 
 #[test]
-/// A server that allows no unidirectional stream holds SETTINGS in the send queue. Requests still
-/// go out, and no second control stream is opened for them.
 fn stream_limit_queues_settings_behind_requests() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_uni = 0;
@@ -567,7 +542,6 @@ fn one_byte_initial_stream_window_progresses_large_h3_request() {
 }
 
 #[test]
-/// The request waits for 1-RTT keys rather than failing.
 fn request_before_the_handshake_waits_for_its_keys() {
     let (mut client, mut server) = h3_pair();
     let dns = b"\x00\x00 early query";

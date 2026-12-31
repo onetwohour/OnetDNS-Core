@@ -1,16 +1,11 @@
-//! The replay window of each sender.
-
 use std::collections::HashMap;
 
 use super::frame::NONCE_LEN;
 use crate::raft::NodeId;
 
-/// Frames reordered within this many sequence numbers are still accepted; without a window, network
-/// reordering alone would drop good frames.
+/// A network may reorder frames.
 const REPLAY_WINDOW_BITS: u64 = 128;
 
-/// A new session (the peer restarted) opens a fresh window; within a session the sequence number
-/// and bitmap filter out frames already seen.
 #[derive(Debug, Clone, Copy)]
 struct PeerReplayWindow {
     session: [u8; 16],
@@ -24,8 +19,6 @@ pub(super) struct ReplayCache {
 }
 
 impl ReplayCache {
-    /// Allowing a replay would let an old AppendEntries be pushed again and roll back committed
-    /// entries, so anything older than the window or already seen is rejected.
     pub(super) fn accept(&mut self, sender: NodeId, nonce: [u8; NONCE_LEN]) -> bool {
         let mut session = [0u8; 16];
         session.copy_from_slice(&nonce[..16]);

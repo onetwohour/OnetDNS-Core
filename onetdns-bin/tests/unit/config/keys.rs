@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// The control API lists keys in table order.
 fn table_covers_every_known_key_once() {
     let table: Vec<&str> = KEYS.iter().map(|spec| spec.key).collect();
     let mut unique = table.clone();
@@ -20,8 +19,6 @@ fn blockers(lane: Lane) -> Vec<&'static str> {
 }
 
 #[test]
-/// A key whose condition goes missing answers as if its feature did not exist; dropping one
-/// needs proof that its value leaves responses determined by the request alone.
 fn lane_blockers_are_pinned() {
     assert_eq!(
         blockers(Lane::Wire),
@@ -104,8 +101,6 @@ fn only_privilege_drop_needs_a_new_generation() {
 }
 
 #[test]
-/// The listen certificate group only rebuilds the server configs; there, the value would be
-/// saved but upstream connections still made under the old policy.
 fn upstream_tls_keys_reinstall_the_upstream_policy() {
     for key in [
         "tls_revocation",
@@ -163,8 +158,6 @@ fn cluster_local_keys_cover_identity_secrets_and_paths_only() {
 }
 
 #[test]
-/// Left out of the group, changing such a key at runtime would keep resolving list and
-/// revocation names through the old servers.
 fn blocklist_resolver_inputs_rebuild_the_resolver_when_changed() {
     for key in [
         "backend",

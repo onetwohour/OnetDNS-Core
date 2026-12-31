@@ -1,7 +1,3 @@
-//! DNSCrypt v2: certificates and query encryption. A client fetches the signed certificate over TXT
-//! to learn the resolver key, then seals queries with XChaCha20-Poly1305 under an X25519 shared
-//! key. The signing key is the long-term trust anchor, and the resolver key is derived from it.
-
 pub mod client;
 pub mod relay;
 pub mod server;
@@ -22,7 +18,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const CERT_MAGIC: [u8; 4] = *b"DNSC";
 
-/// The only es-version this implementation supports.
 pub const ES_VERSION_XCHACHA: u16 = 0x0002;
 
 pub const RESOLVER_MAGIC: [u8; 8] = [0x72, 0x36, 0x66, 0x6e, 0x76, 0x57, 0x6a, 0x38];
@@ -30,21 +25,16 @@ pub const RESOLVER_MAGIC: [u8; 8] = [0x72, 0x36, 0x66, 0x6e, 0x76, 0x57, 0x6a, 0
 /// Taken from the start of the resolver public key.
 pub const CLIENT_MAGIC_LEN: usize = 8;
 
-/// The client's half of the 24-byte nonce.
 pub const CLIENT_NONCE_LEN: usize = 12;
 
 pub const PUBKEY_LEN: usize = 32;
 
-/// Clients whose shared key is kept: as many as fit the DNSCrypt keys' share of memory. A client
-/// seals every query to the same key pair, and the key exchange costs far more than decrypting the
-/// query.
+/// The key exchange costs far more than decrypting the query.
 fn shared_key_capacity() -> usize {
     onetdns_core::memory::Holder::DnscryptKeys.bytes()
         / BoundedMap::<[u8; 32], Zeroizing<[u8; 32]>>::ENTRY_BYTES
 }
 
-/// The keys never change. Clones share the certificate, which reissuing replaces, and the shared
-/// keys of recent clients.
 #[derive(Clone)]
 pub struct Provider {
     signing: SigningKey,
@@ -61,8 +51,6 @@ pub struct Provider {
     shared_keys: Arc<Sharded<BoundedMap<[u8; 32], Zeroizing<[u8; 32]>>>>,
 }
 
-/// Signs the resolver public key, client magic, serial and validity window, so only the holder of
-/// the signing key can substitute a resolver key.
 fn build_cert(
     signing: &SigningKey,
     resolver_pk: &[u8; 32],
@@ -99,9 +87,7 @@ impl Provider {
         Self::with_signing_seed(&seed, provider_name, valid_secs)
     }
 
-    /// Restores a provider from a stored signing seed, so clients keep trusting it across restarts.
-    /// The resolver key is derived from the seed: some clients keep using the certificate they
-    /// fetched and never fetch it again when queries go unanswered.
+    /// Some clients never fetch a certificate again, so the resolver key comes from the seed.
     pub fn with_signing_seed(seed: &[u8; 32], provider_name: &str, valid_secs: u32) -> Self {
         let mut rsk = Zeroizing::new([0u8; 32]);
         hkdf::Hkdf::<sha2::Sha256>::new(None, seed)
@@ -115,7 +101,6 @@ impl Provider {
         )
     }
 
-    /// This provider answering with the resolver key `resolver_secret`, under a new certificate.
     pub fn with_resolver_secret(&self, resolver_secret: &[u8; 32], valid_secs: u32) -> Self {
         Self::from_keys(
             self.signing.clone(),
@@ -149,19 +134,14 @@ impl Provider {
         }
     }
 
-    /// The long-term private key: whoever holds it can forge a certificate for any resolver key.
-    /// Use it only to persist the provider across restarts.
     pub fn signing_seed(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(self.signing.to_bytes())
     }
 
-    /// Clients seal their queries to the resolver key in the certificate they hold, so a process
-    /// taking over this provider's addresses must answer with this one.
     pub fn resolver_secret(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(self.resolver_sk.to_bytes())
     }
 
-    /// Re-signs with a new validity window; the keys stay the same.
     pub fn reissue_cert(&self, valid_secs: u32) {
         let fresh = build_cert(
             &self.signing,
@@ -176,14 +156,11 @@ impl Provider {
         self.cert.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Clients must know this key in advance to verify the certificate.
     pub fn provider_public_key(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
     }
 
-    /// X25519 followed by HChaCha20, which is how DNSCrypt es-version 2 defines the key exchange
-    /// (libsodium's crypto_box_beforenm). Without that step no standard client derives the same
-    /// key.
+    /// X25519, then HChaCha20: libsodium's crypto_box_beforenm.
     pub fn shared_key(&self, client_pk: &[u8; 32]) -> Zeroizing<[u8; 32]> {
         let hash = self.shared_keys.hash(client_pk);
         let cached = self
@@ -206,9 +183,6 @@ impl Provider {
         key
     }
 
-    /// Compares the query name with the provider name as raw octets: converting to a string would
-    /// map distinct non-UTF-8 names to the same text. Returns `None` for anything but this server's
-    /// certificate query, which then takes the normal DNS path.
     pub fn cert_txt_response(&self, packet: &[u8]) -> Option<Vec<u8>> {
         if packet.len() < 12 {
             return None;
@@ -249,8 +223,6 @@ impl Provider {
     }
 }
 
-/// Does not follow compression pointers: the first name in the question section cannot be
-/// compressed.
 fn read_qname(buf: &[u8], mut i: usize) -> Option<(Vec<u8>, usize)> {
     let mut name = Vec::new();
     loop {
@@ -289,9 +261,7 @@ fn configured_qname_key(name: &str) -> Option<Vec<u8>> {
     Some(key)
 }
 
-/// The client fills only the first 12 nonce bytes and the rest are zero; in the query direction the
-/// client nonce alone is unique. Returns `None` on an authentication or padding failure, without
-/// telling which.
+/// The client fills the first 12 nonce bytes; the rest are zero.
 pub fn decrypt_query<'a>(
     key: &[u8; 32],
     client_nonce: &[u8; 12],
@@ -313,21 +283,13 @@ fn box_beforenm(raw_shared: &[u8; 32]) -> [u8; 32] {
     .into()
 }
 
-/// Poly1305 key and keystream of crypto_secretbox_xchacha20poly1305. The first 16 nonce bytes
-/// derive the subkey and the last 8 are the ChaCha20 nonce. The first 32 bytes of block 0 are the
-/// Poly1305 key, the first 32 message bytes use the rest of block 0, and the remainder starts at
-/// block 1. Unlike the AEAD construction there is no length block and no AAD.
-///
-/// Starting the message at block 1 still round-trips between our own seal and open but fails
-/// against libsodium and dnscrypt-proxy, so the tests check known answers from an external
-/// implementation.
+/// crypto_secretbox: block 0 starts with the Poly1305 key, and the message uses its rest.
 struct SecretboxStream {
     head: Zeroizing<[u8; 32]>,
     cipher: ChaCha20Legacy,
 }
 
 impl SecretboxStream {
-    /// Sealing and opening are the same XOR.
     fn apply(mut self, data: &mut [u8]) {
         let split = data.len().min(self.head.len());
         let (front, rest) = data.split_at_mut(split);
@@ -353,8 +315,6 @@ fn secretbox_parts(key: &[u8; 32], nonce: &[u8; 24]) -> (Poly1305, SecretboxStre
     (mac, SecretboxStream { head, cipher })
 }
 
-/// The 16-byte MAC comes before the ciphertext.
-/// `boxed` is the plaintext behind room for the MAC.
 fn seal_in_place(key: &[u8; 32], nonce: &[u8; 24], boxed: &mut [u8]) {
     let (tag, body) = boxed.split_at_mut(16);
     let (mac, stream) = secretbox_parts(key, nonce);
@@ -362,7 +322,6 @@ fn seal_in_place(key: &[u8; 32], nonce: &[u8; 24], boxed: &mut [u8]) {
     tag.copy_from_slice(&mac.compute_unpadded(body));
 }
 
-/// Decrypts `boxed` where it lies.
 fn secretbox_open<'a>(
     key: &[u8; 32],
     nonce: &[u8; 24],
@@ -380,7 +339,7 @@ fn secretbox_open<'a>(
     Some(body)
 }
 
-/// Constant time: an early exit would let an attacker guess the MAC byte by byte.
+/// Constant time: an early exit would give the MAC away byte by byte.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -392,9 +351,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// The server fills the last 12 nonce bytes at random, so several responses to one query nonce
-/// never reuse a nonce. Appends the full nonce, which the response carries, and the ciphertext to
-/// `out`.
 pub fn encrypt_response(
     key: &[u8; 32],
     client_nonce: &[u8; 12],
@@ -418,13 +374,11 @@ pub fn encrypt_response(
 
 const PAD_BLOCK: usize = 64;
 
-/// ISO/IEC 7816-4 padding: 0x80, then zeros up to a multiple of the block.
+/// ISO/IEC 7816-4: 0x80, then zeros.
 fn padded_len(message: usize) -> usize {
     (message + 1).next_multiple_of(PAD_BLOCK)
 }
 
-/// Returns `None` when no 0x80 precedes the zeros or everything is zero; accepting bad padding
-/// would let a tampered plaintext length through.
 fn unpadded_len(padded: &[u8]) -> Option<usize> {
     let end = padded.iter().rposition(|byte| *byte != 0)?;
     (padded[end] == 0x80).then_some(end)

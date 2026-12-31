@@ -15,7 +15,7 @@ fn fields(lines: &[(&str, &str)]) -> Fields {
         .collect()
 }
 
-// RFC 9292 figure 8: a known-length request.
+// RFC 9292 figure 8.
 const KNOWN_LENGTH_REQUEST: &str = "
         00034745 54056874 74707300 0a2f6865 6c6c6f2e 74787440 6c0a7573 65722d61
         67656e74 34637572 6c2f372e 31362e33 206c6962 6375726c 2f372e31 362e3320
@@ -23,7 +23,7 @@ const KNOWN_LENGTH_REQUEST: &str = "
         77772e65 78616d70 6c652e63 6f6d0f61 63636570 742d6c61 6e677561 67650665
         6e2c206d 690000";
 
-// RFC 9292 figure 9: the same request, indeterminate-length with 10 bytes of padding.
+// RFC 9292 figure 9.
 const INDETERMINATE_REQUEST: &str = "
         02034745 54056874 74707300 0a2f6865 6c6c6f2e 7478740a 75736572 2d616765
         6e743463 75726c2f 372e3136 2e33206c 69626375 726c2f37 2e31362e 33204f70
@@ -31,7 +31,7 @@ const INDETERMINATE_REQUEST: &str = "
         2e657861 6d706c65 2e636f6d 0f616363 6570742d 6c616e67 75616765 06656e2c
         206d6900 00000000 00000000 00000000";
 
-// RFC 9292 figure 11: an indeterminate-length response with two informational responses.
+// RFC 9292 figure 11.
 const INFORMATIONAL_RESPONSE: &str = "
         03406607 72756e6e 696e670a 22736c65 65702031 35220040 67046c69 6e6b233c
         2f737479 6c652e63 73733e3b 2072656c 3d707265 6c6f6164 3b206173 3d737479
@@ -46,7 +46,7 @@ const INFORMATIONAL_RESPONSE: &str = "
         20576f72 6c642120 4d792063 6f6e7465 6e742069 6e636c75 64657320 61207472
         61696c69 6e672043 524c462e 0d0a0000";
 
-// RFC 9292 figure 13: a known-length response with a trailer.
+// RFC 9292 figure 13.
 const TRAILER_RESPONSE: &str = "
         0140c800 1d546869 7320636f 6e74656e 7420636f 6e746169 6e732043 524c462e
         0d0a0d07 74726169 6c657204 74657874";
@@ -371,7 +371,6 @@ fn doh_responses_are_padded_binary_http() {
 }
 
 #[test]
-/// Whatever lengths its varints take, a response is one buffer of its padded length.
 fn a_doh_response_is_one_buffer_of_its_padded_length() {
     let answer = |body| Ok(DohAnswer { body, max_age: 60 });
     for len in [0, 6, 64, 1000, 20_000] {

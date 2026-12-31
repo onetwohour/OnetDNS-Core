@@ -2,7 +2,6 @@ use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
-/// A collision would restore another adapter's settings.
 fn backup_names_do_not_collide_after_sanitizing_adapter_names() {
     let dir = Path::new("backup");
     assert_ne!(

@@ -1,6 +1,5 @@
 use super::*;
 
-/// The messages found in `parts`, and what is left of one still arriving.
 fn found<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> (Vec<Vec<u8>>, Vec<u8>) {
     let (mut rest, mut found) = (Vec::new(), Vec::new());
     for part in parts {

@@ -1,5 +1,3 @@
-//! Clients, servers and frames that the tests of several modules share.
-
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -52,14 +50,12 @@ pub(super) fn h2_connect(addr: std::net::SocketAddr) -> TcpStream {
     h2_connect_with(addr, &[])
 }
 
-/// A SETTINGS payload that sets the client's initial stream window.
 pub(super) fn initial_window(value: u32) -> Vec<u8> {
     let mut payload = settings::INITIAL_WINDOW_SIZE.to_be_bytes().to_vec();
     payload.extend_from_slice(&value.to_be_bytes());
     payload
 }
 
-/// `peer_settings` is the payload of the client's first SETTINGS.
 pub(super) fn h2_connect_with(addr: std::net::SocketAddr, peer_settings: &[u8]) -> TcpStream {
     let mut client = deadline_connect(addr);
     client.write_all(frame::PREFACE).unwrap();
@@ -120,8 +116,6 @@ pub(super) fn open_stream(client: &mut TcpStream, sid: u32, block: &[u8]) {
     send_frame(client, frame_type::HEADERS, flags::END_HEADERS, sid, block).unwrap();
 }
 
-/// Sends a PING and returns what the server sent before answering it, which is everything it
-/// sent for the frames before the PING.
 pub(super) fn barrier(client: &mut TcpStream) -> Vec<(frame::FrameHeader, Vec<u8>)> {
     const PAYLOAD: &[u8; 8] = b"barrier!";
     send_frame(client, frame_type::PING, 0, 0, PAYLOAD).unwrap();
@@ -138,7 +132,6 @@ pub(super) fn barrier(client: &mut TcpStream) -> Vec<(frame::FrameHeader, Vec<u8
     }
 }
 
-/// The streams the server reset and its error codes, in order.
 pub(super) fn resets(frames: &[(frame::FrameHeader, Vec<u8>)]) -> Vec<(u32, u32)> {
     frames
         .iter()
@@ -165,7 +158,6 @@ pub(super) struct FixedWeb {
     pub(super) requests: Arc<Budget>,
 }
 
-// What `FixedWeb` answers when told to refuse a request.
 const TOO_LARGE: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 5\r\n\r\nlarge";
 const OVERLOADED: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 4\r\n\r\nbusy";
@@ -196,7 +188,6 @@ pub(super) fn fixed_web(response: Vec<u8>) -> Arc<FixedWeb> {
     fixed_web_holding(response, 1 << 20)
 }
 
-/// Its requests may hold `request_bytes` together.
 pub(super) fn fixed_web_holding(response: Vec<u8>, request_bytes: usize) -> Arc<FixedWeb> {
     Arc::new(FixedWeb {
         seen: std::sync::Mutex::new(Vec::new()),
@@ -229,7 +220,6 @@ pub(super) fn get_block(path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
     request_block("GET", path, extra)
 }
 
-/// The header block of a request, with `extra` behind its pseudo-headers.
 pub(super) fn request_block(method: &str, path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
     let mut fields = vec![
         (":method", method),
@@ -241,7 +231,6 @@ pub(super) fn request_block(method: &str, path: &str, extra: &[(&str, &str)]) ->
     hpack::encode_response(&fields)
 }
 
-/// The decoded response headers of `sid`.
 pub(super) fn response_headers(frames: &[(frame::FrameHeader, Vec<u8>)], sid: u32) -> Fields {
     let mut dec = Decoder::new(4096);
     let mut found = Fields::default();

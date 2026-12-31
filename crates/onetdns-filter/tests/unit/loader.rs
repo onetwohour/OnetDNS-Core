@@ -4,7 +4,6 @@ use onetdns_core::{ClientInfo, FilterEngine, Transport};
 use onetdns_proto::{Name, RecordType};
 
 #[test]
-/// Needed to show which list blocked a name.
 fn per_list_source_tracking() {
     let eng = build_from_named(
         &[
@@ -48,8 +47,6 @@ fn per_list_source_tracking() {
 }
 
 #[test]
-/// Extra rules outside any list have no source. Otherwise the query log would name the wrong
-/// list.
 fn subscription_rules_keep_their_list_as_source() {
     let dir = ScratchDir::new();
     let first = dir.join("first.list");

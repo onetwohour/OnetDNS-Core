@@ -1,5 +1,3 @@
-//! Control keys: the dashboard and API listeners, tokens, users, and the query log.
-
 use std::net::{IpAddr, SocketAddr};
 
 use onetdns_core::{HttpsOrigin, IpNet};
@@ -8,7 +6,6 @@ use super::load::ConfigError;
 use crate::keys::Config;
 
 impl Config {
-    /// Entries the query log keeps in memory; at least one, as live views read new records there.
     pub fn querylog_capacity(&self) -> usize {
         self.querylog_size.max(1)
     }
@@ -118,16 +115,12 @@ impl Config {
         Ok(())
     }
 
-    /// `control_listen_https` when it is also a `listen_doh` address.
     pub fn shared_dashboard_addr(&self) -> Option<SocketAddr> {
         self.control_listen_https
             .filter(|addr| self.listen_doh.contains(addr))
     }
 }
 
-/// The two keys go together; either alone does nothing. The control server listens only on
-/// loopback, so the proxy connects from loopback too.
-/// `https` is whether `control_listen_https` is set; it answers only at a public origin.
 fn validate_control_proxy(
     proxies: &[IpNet],
     origins: &[HttpsOrigin],

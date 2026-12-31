@@ -38,7 +38,6 @@ fn saving(dir: &Path, cap: usize) -> AuditLog {
     log
 }
 
-/// Each authenticated file, older first, as its lines run.
 fn saved(dir: &Path) -> [Vec<String>; 2] {
     let path = dir.join("audit.jsonl");
     [previous(&path), path].map(|path| {
@@ -66,7 +65,6 @@ fn a_reopened_log_shows_the_entries_it_kept() {
 }
 
 #[test]
-/// Two files of `cap` lines each hold the last `cap` entries whenever there were that many.
 fn the_files_hold_what_the_ring_shows_and_no_more() {
     let dir = ScratchDir::new();
     let log = saving(&dir, 2);
@@ -85,7 +83,6 @@ fn the_files_hold_what_the_ring_shows_and_no_more() {
 }
 
 #[test]
-/// A crash during a write leaves part of a line; the entries around it still load.
 fn a_torn_line_loses_only_itself() {
     let dir = ScratchDir::new();
     let log = saving(&dir, 10);
@@ -105,8 +102,6 @@ fn a_torn_line_loses_only_itself() {
 }
 
 #[test]
-/// A handoff that fails after the new process rotated the file. Each process reads the files
-/// when it starts saving, so neither appends to a file the other moved away.
 fn whoever_starts_saving_goes_on_from_what_the_other_saved() {
     let dir = ScratchDir::new();
     let old = saving(&dir, 3);

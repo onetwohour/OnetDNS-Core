@@ -1,6 +1,3 @@
-//! The TLS 1.3 handshake without I/O, the same over QUIC and over records. Messages go in; what to
-//! send and the secrets that protect what follows come out, in the order they apply.
-
 mod client;
 mod server;
 #[cfg(test)]
@@ -27,7 +24,7 @@ use server::Server;
 pub const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-/// Which keys protect the handshake data. Over records, `Initial` is plaintext.
+/// Over records, `Initial` is plaintext.
 pub enum Level {
     Initial,
     Handshake,
@@ -40,7 +37,7 @@ pub struct Secret {
     pub secret: Vec<u8>,
 }
 
-/// Leaves the secret out, so a log line or panic message cannot carry it.
+/// Leaves the secret out, so no log line or panic message carries it.
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Secret")
@@ -77,11 +74,9 @@ impl SecretPair {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     Send(Level, Vec<u8>),
-    /// Protects what this side sends next, and what it receives once the receive level is theirs.
     Secrets(SecretPair),
 }
 
-/// One side of a TLS 1.3 handshake.
 pub struct Handshake {
     side: Side,
     common: Common,
@@ -95,7 +90,6 @@ enum Side {
     Server(Box<Server>),
 }
 
-/// What both sides keep for the connection.
 struct Common {
     receive_level: Level,
     output: Vec<Output>,
@@ -142,7 +136,6 @@ impl Common {
     }
 }
 
-/// The key schedule and the transcript it derives from, from the ServerHello on.
 struct Keys {
     suite: u16,
     schedule: KeySchedule,
@@ -151,7 +144,6 @@ struct Keys {
 }
 
 impl Keys {
-    /// `transcript` ends at the ServerHello, and `exchanged` is what the key exchange agreed.
     fn new(
         suite: u16,
         mut schedule: KeySchedule,
@@ -182,14 +174,12 @@ impl Keys {
         self.transcript.add(message);
     }
 
-    /// What the Finished of the side with this handshake secret holds after the transcript so far.
     fn verify_data(&self, secret: &Secret) -> Vec<u8> {
         let hash = self.schedule.hash();
         let key = Zeroizing::new(finished_key(hash, &secret.secret));
         finished_verify_data(hash, &key, &self.transcript.hash())
     }
 
-    /// The transcript ends at the server's Finished.
     fn application_secrets(&mut self) -> SecretPair {
         self.schedule.enter_master();
         let hash = self.transcript.hash();
@@ -208,7 +198,6 @@ impl Keys {
     }
 }
 
-/// What a connection over records keeps of its handshake.
 #[derive(Default)]
 pub(crate) struct Outcome {
     pub(crate) alpn: Option<Vec<u8>>,
@@ -219,9 +208,7 @@ pub(crate) struct Outcome {
 }
 
 impl Handshake {
-    /// The first hello waits in the output. `transport_params` are QUIC's; without them the
-    /// handshake is over records and also offers TLS 1.2. Internal when the configuration does not
-    /// fit the wire.
+    /// `transport_params` are QUIC's; without them the handshake is over records.
     pub fn client(cfg: ClientConfig, transport_params: Option<Vec<u8>>) -> Result<Self, TlsError> {
         if !client_config_wire_is_valid(&cfg) || !fits_an_extension(transport_params.as_deref()) {
             return Err(TlsError::Internal);
@@ -231,7 +218,6 @@ impl Handshake {
         Ok(Self::new(Side::Client(Box::new(client)), common))
     }
 
-    /// `transport_params` are QUIC's. Internal when the configuration does not fit the wire.
     pub fn server(
         cfg: Arc<ServerConfig>,
         transport_params: Option<Vec<u8>>,
@@ -252,11 +238,7 @@ impl Handshake {
         }
     }
 
-    /// Takes handshake data that arrived at `level`. Bytes behind a message that ends its flight
-    /// stay unread, which RFC 9001 makes a PROTOCOL_VIOLATION and RFC 8446 unexpected_message: the
-    /// caller checks `has_unconsumed_input` and closes.
-    ///
-    /// UnexpectedMessage for data not at the receive level, and for any after unread bytes.
+    /// RFC 9001 makes unread bytes here a PROTOCOL_VIOLATION, RFC 8446 unexpected_message.
     pub fn provide(&mut self, level: Level, data: &[u8]) -> Result<(), TlsError> {
         if self.stranded_input || level != self.receive_level() {
             return Err(TlsError::UnexpectedMessage);
@@ -283,7 +265,6 @@ impl Handshake {
         matches!(self.side, Side::Client(_))
     }
 
-    /// The types the next message may have.
     pub(crate) fn accepts(&self) -> &'static [HandshakeType] {
         match &self.side {
             Side::Client(client) => client.accepts(),
@@ -291,7 +272,6 @@ impl Handshake {
         }
     }
 
-    /// `provide` for the first ClientHello, already parsed.
     pub(crate) fn on_client_hello(
         &mut self,
         message: &HandshakeMsg,
@@ -303,7 +283,6 @@ impl Handshake {
         }
     }
 
-    /// `provide` for the first ServerHello, already parsed.
     pub(crate) fn on_server_hello(
         &mut self,
         message: &HandshakeMsg,
@@ -315,7 +294,6 @@ impl Handshake {
         }
     }
 
-    /// The configuration and the first hello, parsed and as sent, for a server without TLS 1.3.
     pub(crate) fn into_client_offer(
         self,
     ) -> Result<(ClientConfig, ClientHello, HandshakeMsg), TlsError> {
@@ -325,7 +303,6 @@ impl Handshake {
         }
     }
 
-    /// The configuration, for a client without TLS 1.3.
     pub(crate) fn into_server_config(self) -> Result<Arc<ServerConfig>, TlsError> {
         match self.side {
             Side::Server(server) => Ok(server.into_config()),
@@ -363,12 +340,10 @@ impl Handshake {
         self.common.receive_level == Level::Application
     }
 
-    /// Since the last call, in the order to act on.
     pub fn take_output(&mut self) -> Vec<Output> {
         std::mem::take(&mut self.common.output)
     }
 
-    /// The client's early traffic secret, when it offered early data or this server takes it.
     pub fn take_early_secret(&mut self) -> Option<Secret> {
         self.common.early_secret.take()
     }
@@ -389,7 +364,6 @@ impl Handshake {
         self.common.peer_transport_params.as_deref()
     }
 
-    /// Some only once the handshake is done and the client proved a certificate from the client CA.
     pub fn client_auth_identity(&self) -> Option<&str> {
         match &self.side {
             Side::Client(_) => None,
@@ -397,9 +371,7 @@ impl Handshake {
         }
     }
 
-    /// The server's, from the leaf to this side's stored root. Empty for resumed connections and
-    /// when the certificate was not verified. Take the leaf's issuer from this path, not from the
-    /// chain the server sent.
+    /// Take the leaf's issuer from here, not from the chain the server sent.
     pub fn verified_chain(&self) -> &[X509] {
         match &self.side {
             Side::Client(client) => client.verified_chain(),
@@ -407,7 +379,6 @@ impl Handshake {
         }
     }
 
-    /// The session from the newest ticket the server sent since the last call.
     pub fn take_session(&mut self) -> Option<TlsSession> {
         let Side::Client(client) = &mut self.side else {
             return None;
@@ -421,9 +392,6 @@ impl Handshake {
         )
     }
 
-    /// What a server holds on the heap for this handshake, for the budget all the connections peers
-    /// open share; the configuration is shared and not counted. Zero for a client, which this side
-    /// opens itself.
     pub fn retained_payload_bytes(&self) -> usize {
         match &self.side {
             Side::Client(_) => 0,
@@ -441,9 +409,7 @@ fn fits_an_extension(data: Option<&[u8]>) -> bool {
     data.is_none_or(|data| data.len() <= usize::from(u16::MAX))
 }
 
-/// The binder a ClientHello carries for the PSK `schedule` starts from. It covers `transcript`, the
-/// messages before the hello, and the hello but for its list of binders, the last `binders_len`
-/// bytes.
+/// Covers the hello but for its list of binders, the last `binders_len` bytes.
 fn psk_binder(
     schedule: &KeySchedule,
     mut transcript: Transcript,

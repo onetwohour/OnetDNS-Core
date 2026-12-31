@@ -1,4 +1,4 @@
-// English screen text, keyed by the Korean source text.
+// Keyed by the Korean source text.
 I18N.en = {
   "개요": "Overview",
   "대시보드": "Dashboard",

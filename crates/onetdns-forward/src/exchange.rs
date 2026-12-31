@@ -1,7 +1,3 @@
-//! One query over a connection no other uses meanwhile: over TCP to any server, or over DoT and DoQ
-//! to an authoritative one, whose certificate is not checked. Nothing here blocks but `run`, so one
-//! thread can drive many.
-
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -21,12 +17,10 @@ use crate::quic::QuicConn;
 use crate::stream::Stream;
 use crate::{validate_response, with_query_wire, ForwardError};
 
-/// Where a query goes and how. Kept connections are found by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Path {
     bind: SocketAddr,
     server: SocketAddr,
-    /// None for plain TCP.
     encryption: Option<Encryption>,
 }
 
@@ -39,7 +33,6 @@ impl Path {
         }
     }
 
-    /// Records what `error`, or an answer, says about a server asked over encryption.
     fn settle(&self, timeout: Duration, error: Option<&ForwardError>) {
         if let Some(encryption) = self.encryption {
             opportunistic::settle((self.server, encryption), timeout, error);
@@ -47,8 +40,7 @@ impl Path {
     }
 }
 
-/// How many plain exchanges one that opens an encrypted connection weighs: its handshake holds key
-/// shares and more.
+/// In plain exchanges: a handshake holds key shares and more.
 const HANDSHAKE_WEIGHT: usize = 4;
 
 static HANDSHAKES: Handshakes = Handshakes {
@@ -56,14 +48,12 @@ static HANDSHAKES: Handshakes = Handshakes {
     room: Room::new(),
 };
 
-/// The exchanges that opened an encrypted connection, and the memory they take.
 struct Handshakes {
     under_way: Places,
     room: Room,
 }
 
 impl Handshakes {
-    /// None when there is no memory for one more.
     fn start(&'static self) -> Option<Handshake> {
         let handshake = Handshake {
             of: self,
@@ -74,7 +64,6 @@ impl Handshakes {
     }
 }
 
-/// Holds the memory of one of `Handshakes`.
 struct Handshake {
     of: &'static Handshakes,
     _place: Place<'static>,
@@ -100,7 +89,6 @@ enum Conn {
     Stream(Stream),
     Doq {
         conn: Box<QuicConn>,
-        /// Whether a ticket it brought was kept.
         resumable: bool,
     },
 }
@@ -122,7 +110,6 @@ impl Conn {
         }
     }
 
-    /// Ends the connection and opens another to the same server in its place.
     fn reopen(&mut self, path: &Path, now: Instant) -> Result<(), ForwardError> {
         let &Path { bind, server, .. } = path;
         let config = |encryption| tickets::client_config(server, encryption);
@@ -149,8 +136,6 @@ impl Conn {
         }
     }
 
-    /// Readies the connection to wait for its next query. False when what came last was cut short,
-    /// so it cannot serve one.
     fn rest(&mut self, server: SocketAddr) -> bool {
         match self {
             Conn::Stream(stream) => {
@@ -192,40 +177,26 @@ pub(crate) fn close_idle() -> bool {
     pool().close_one()
 }
 
-/// One query over a connection of its own. `advance` does what the socket allows and leaves the
-/// rest to the poller; call it again once its socket is ready or `wake_by` comes.
-///
-/// A connection kept from an earlier query is asked first, as a new one costs round trips. It may
-/// have died, and some servers acknowledge a second query on a connection but never answer it, so
-/// it is given up once the server stays silent past the silence limit, and any failure on it asks
-/// again on a new one.
+/// Some servers acknowledge a second query on a connection and never answer it.
 pub struct ConnectionExchange {
     path: Path,
-    /// The query behind its length.
     query: Vec<u8>,
     id: u16,
     deadline: Instant,
-    /// The exchange's whole time, which decides what a timeout says about the server.
+    /// Decides what a timeout says about the server.
     timeout: Duration,
     conn: Conn,
-    /// Whether `conn` was kept from an earlier query.
     kept: bool,
-    /// For an encrypted `conn` that was not.
     handshake: Option<Handshake>,
-    /// When the try on `conn` ends.
     until: Instant,
-    /// The stream the query went out on, 0 where the connection has none. None until `conn` takes
-    /// the query.
+    /// 0 where the connection has no streams.
     asked: Option<u64>,
-    /// What came of the answer so far, and anything past it.
     came: Vec<u8>,
-    /// Whether `conn`, having answered, can take another query.
     reusable: bool,
     watch: Watch,
 }
 
 impl ConnectionExchange {
-    /// Asks `server` over plain TCP. The request goes out with its own ID.
     pub fn tcp(
         server: SocketAddr,
         request: &Message,
@@ -234,7 +205,6 @@ impl ConnectionExchange {
         Self::request(Path::to(server, None), request, timeout)
     }
 
-    /// Asks an authoritative server over encryption, and records whether it answers that way.
     pub fn encrypted(
         route: EncryptedRoute,
         request: &Message,
@@ -250,7 +220,6 @@ impl ConnectionExchange {
         })?
     }
 
-    /// `wire` is the query as it goes out, with the ID `id`.
     pub(crate) fn start(
         path: Path,
         wire: &[u8],
@@ -304,7 +273,6 @@ impl ConnectionExchange {
         handle(self.conn.polled().0) == socket
     }
 
-    /// When `advance` next has something to do even if the socket stays quiet.
     pub fn wake_by(&self) -> Instant {
         let timer = match &self.conn {
             Conn::Stream(_) => None,
@@ -313,13 +281,10 @@ impl ConnectionExchange {
         timer.map_or(self.until, |at| at.min(self.until))
     }
 
-    /// The round trip a TCP connection took to open. An encrypted one measures none.
     pub fn rtt(&self) -> Option<Duration> {
         self.path.encryption.is_none().then(|| self.conn.rtt())
     }
 
-    /// Some once the exchange is over; `close` it then. Until then `poller` watches its socket with
-    /// `tag`.
     pub fn advance(
         &mut self,
         request: &Message,
@@ -330,15 +295,11 @@ impl ConnectionExchange {
             .or_else(|| self.follow(poller, tag).err().map(Err))
     }
 
-    /// Has `poller` watch what the exchange waits for.
     pub(crate) fn follow(&mut self, poller: &Poller, tag: u32) -> Result<(), ForwardError> {
         let (socket, interest) = self.conn.polled();
         Ok(self.watch.follow(poller, socket, interest, tag)?)
     }
 
-    /// Keeps the connection for the next query once it has answered, and records what `result` says
-    /// about a server asked over encryption. An exchange dropped instead says nothing about the
-    /// server, which may still have answered.
     pub fn close(mut self, poller: &Poller, result: &Result<Message, ForwardError>) {
         let (socket, _) = self.conn.polled();
         // One the poller would not let go of would wake it for whoever uses it next.
@@ -347,7 +308,7 @@ impl ConnectionExchange {
         self.finish(result);
     }
 
-    /// The connection goes first: a query sent this way because of the record then finds it.
+    /// The connection goes first: a query sent because of the record then finds it.
     fn finish(self, result: &Result<Message, ForwardError>) {
         if self.reusable {
             pool().put(self.path, self.conn);
@@ -355,7 +316,6 @@ impl ConnectionExchange {
         self.path.settle(self.timeout, result.as_ref().err());
     }
 
-    /// Waits out the exchange on this thread.
     pub fn run(mut self, request: &Message) -> Result<Message, ForwardError> {
         let result = loop {
             if let Some(result) = self.go_on(request) {
@@ -370,7 +330,6 @@ impl ConnectionExchange {
         result
     }
 
-    /// Does what the socket allows without waiting. Its socket may be another one after.
     fn go_on(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
         let now = Instant::now();
         let gone_on = match self.hear(request, now) {
@@ -383,7 +342,6 @@ impl ConnectionExchange {
         self.recover(error, now).err().map(Err)
     }
 
-    /// The answer, once it has come whole.
     fn hear(&mut self, request: &Message, now: Instant) -> Result<Option<Message>, ForwardError> {
         let heard = match (&mut self.conn, self.asked) {
             (Conn::Stream(stream), _) => hear_on(stream, &mut self.came, request, self.id)?,
@@ -401,7 +359,6 @@ impl ConnectionExchange {
         Ok(Some(answer))
     }
 
-    /// Sends the query once the connection takes it, and what else waits to go out.
     fn ask(&mut self, now: Instant) -> Result<(), ForwardError> {
         match &mut self.conn {
             Conn::Stream(stream) if self.asked.is_none() && stream.is_up() => {
@@ -419,9 +376,7 @@ impl ConnectionExchange {
         Ok(())
     }
 
-    /// Goes on from `error` on a new connection if the failed one was kept from before: the server
-    /// may have closed it, which is no failure of the server. A server that kept it open but did
-    /// not answer has none kept again.
+    /// The server may have closed a kept one, which is no failure of the server.
     fn recover(&mut self, error: ForwardError, now: Instant) -> Result<(), ForwardError> {
         if !self.kept {
             return Err(error);
@@ -448,8 +403,6 @@ impl ConnectionExchange {
     }
 }
 
-/// The answer once `stream` has brought it whole, and whether the connection outlasted it. What
-/// follows the answer stays in `came`, as the server had nothing more to say.
 fn hear_on(
     stream: &mut Stream,
     came: &mut Vec<u8>,
@@ -478,7 +431,6 @@ fn read(message: &[u8], request: &Message, id: u16) -> Result<Message, ForwardEr
     Ok(answer)
 }
 
-/// Asks `server` over TCP and waits for the answer.
 pub(crate) fn over_tcp(
     server: SocketAddr,
     wire: &[u8],

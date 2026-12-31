@@ -15,7 +15,6 @@ impl DawgBuilder {
 
 #[test]
 #[ignore = "빌더 계량 프로브: cargo test -p onetdns-filter --release -- --ignored --nocapture"]
-/// Growth here grows load memory.
 fn probe_dawg_builder_shape() {
     const N: u32 = 200_000;
 

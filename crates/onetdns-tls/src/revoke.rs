@@ -1,9 +1,4 @@
-//! Certificate revocation checks over OCSP responses and CRLs. Either must be signed by the issuer,
-//! and this side verifies that signature itself.
-//!
-//! A revoked status counts whatever its times say. A good status counts only from its this update
-//! time to its next update time, so a replayed stale one cannot make a revoked certificate look
-//! alive.
+//! A revoked status counts whatever its times; a good one only while it is current.
 
 use crate::der::{self, bit_string_bytes, Der, Tlv};
 use crate::x509::{extensions, parse_time, scheme_from_sig_algid, Extension, X509};
@@ -18,8 +13,7 @@ const OID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
 const OID_DELTA_CRL_INDICATOR: &[u8] = &[0x55, 0x1d, 0x1b];
 /// Sets which of the issuer's certificates a CRL covers.
 const OID_ISSUING_DISTRIBUTION_POINT: &[u8] = &[0x55, 0x1d, 0x1c];
-/// Response and list times are whole seconds, so two clocks that agree within a second can still
-/// read a second apart.
+/// Times are whole seconds, so clocks that agree can still read a second apart.
 const CLOCK_TOLERANCE_SECS: i64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +56,6 @@ fn seq(content: &[u8]) -> Vec<u8> {
     tlv(der::SEQUENCE, content)
 }
 
-/// Rejects trailing bytes.
 fn explicit_extensions(explicit: &[u8]) -> Result<Vec<Extension<'_>>, TlsError> {
     let mut outer = Der::new(explicit);
     let list = outer.expect(der::SEQUENCE)?;
@@ -72,7 +65,6 @@ fn explicit_extensions(explicit: &[u8]) -> Result<Vec<Extension<'_>>, TlsError> 
     extensions(list)
 }
 
-/// The issuer name hash and key hash identify the certificate.
 pub fn build_ocsp_request(leaf: &X509, issuer: &X509) -> Vec<u8> {
     let name_hash = sha1(&issuer.subject_raw);
     let key_hash = sha1(&issuer.public_key);
@@ -93,8 +85,7 @@ pub fn build_ocsp_request(leaf: &X509, issuer: &X509) -> Vec<u8> {
     seq(&tbs_request)
 }
 
-/// The signer must be the issuer or a certificate the issuer authorized for OCSP signing; otherwise
-/// anyone could make up a revocation status.
+/// Signed by the issuer or by a certificate it authorized for OCSP.
 pub fn check_ocsp_response(
     der_bytes: &[u8],
     issuer: &X509,
@@ -195,9 +186,7 @@ fn parse_basic_ocsp(
         responder_id_matches(&responder_id, signer) && signer.allows_digital_signature()
     };
     let signed_by = |signer: &X509| signer.verify_signature(scheme, tbs_raw, &signature).is_ok();
-    // The issuer certifies its responder directly (RFC 6960), so one certificate is enough, and
-    // only the first that could be it costs signature checks: trying each would let a response
-    // carry thousands for this side to verify.
+    // RFC 6960: one certificate is enough, so a response cannot make this side try many.
     let delegated_signed = || {
         responder_certs
             .iter()
@@ -218,8 +207,7 @@ fn parse_basic_ocsp(
     Ok(status)
 }
 
-/// No response extension is interpreted, so a response with a critical one is not used: critical
-/// means a party that does not know the extension must not trust the response.
+/// None is interpreted, so a critical one makes the response unusable.
 fn parse_response_data(
     tbs: &[u8],
     issuer: &X509,
@@ -298,8 +286,6 @@ fn responder_id_matches(id: &ResponderId, certificate: &X509) -> bool {
     }
 }
 
-/// Also checks that a good status is current. A critical extension on the single response for this
-/// certificate makes the response unused, since single extensions are not interpreted either.
 fn parse_single_response(
     single: &[u8],
     issuer: &X509,
@@ -380,8 +366,7 @@ fn parse_single_response(
     if status != RevocationStatus::Good {
         return Ok(Some(status));
     }
-    // Without a next update time the responder says newer information is always available
-    // (RFC 6960), so nothing says how long the status holds.
+    // RFC 6960: without it, nothing says how long the status holds.
     let current = next.is_some_and(|next| this <= next && now <= next + CLOCK_TOLERANCE_SECS)
         && this.max(produced_at) <= now + CLOCK_TOLERANCE_SECS
         && this <= produced_at + CLOCK_TOLERANCE_SECS;
@@ -402,7 +387,6 @@ fn ocsp_hash_algorithm_is_sha1(algid: &[u8]) -> Result<bool, TlsError> {
     Ok(true)
 }
 
-/// Strips leading zeros for serial comparison.
 fn normalize_positive_integer(value: &[u8]) -> &[u8] {
     let mut offset = 0;
     while offset + 1 < value.len() && value[offset] == 0 {
@@ -411,9 +395,7 @@ fn normalize_positive_integer(value: &[u8]) -> &[u8] {
     &value[offset..]
 }
 
-/// A CRL whose signature has been verified.
 pub struct Crl<'a> {
-    /// The entries, which `parse` has checked.
     revoked: &'a [u8],
     pub this_update: i64,
     pub next_update: Option<i64>,
@@ -421,20 +403,15 @@ pub struct Crl<'a> {
 }
 
 #[derive(Default)]
-/// The scope set by the issuing distribution point extension; without it, every certificate of the
-/// issuer. An issuer can split its CRL into shards, each stating its own scope with this extension.
+/// An issuer can split its CRL into shards, each stating its scope.
 struct CrlScope {
-    /// This shard's URIs. When present, one of the distribution point addresses in the certificate
-    /// must be among them.
     distribution_point: Option<Vec<String>>,
     only_user_certs: bool,
     only_ca_certs: bool,
 }
 
 impl CrlScope {
-    /// Distribution points given as a relative name, reason-only lists, indirect lists carrying
-    /// another issuer's certificates, and attribute certificate lists are not interpreted, so they
-    /// are rejected.
+    /// What is not interpreted is rejected.
     fn parse(value: &[u8]) -> Result<CrlScope, TlsError> {
         let mut outer = Der::new(value);
         let body = outer.expect(der::SEQUENCE)?;
@@ -464,7 +441,6 @@ impl CrlScope {
         Ok(scope)
     }
 
-    /// Rejects distribution points given as a relative name.
     fn full_name_uris(explicit: &[u8]) -> Result<Vec<String>, TlsError> {
         let mut name = Der::new(explicit);
         let full_name = name.expect(der::context(0))?;
@@ -494,7 +470,6 @@ impl CrlScope {
 }
 
 impl<'a> Crl<'a> {
-    /// Verifies the issuer's signature.
     pub fn parse(der_bytes: &'a [u8], issuer: &X509) -> Result<Self, TlsError> {
         let mut top = Der::new(der_bytes);
         let body = top.expect(der::SEQUENCE)?;
@@ -520,7 +495,6 @@ impl<'a> Crl<'a> {
         Self::parse_tbs(tbs_tlv.value, sig_alg, issuer)
     }
 
-    /// The outer and inner algorithms must match.
     fn parse_tbs(tbs: &'a [u8], outer_sig_alg: &[u8], issuer: &X509) -> Result<Self, TlsError> {
         let mut d = Der::new(tbs);
         let mut cur = d.next()?;
@@ -573,10 +547,7 @@ impl<'a> Crl<'a> {
         })
     }
 
-    /// A critical extension that cannot be interpreted makes the CRL unused. The delta CRL
-    /// indicator and the issuing distribution point are handled whether critical or not: reading a
-    /// delta CRL as a full one misses revocations listed only in the base CRL, and ignoring the
-    /// distribution point treats certificates outside its scope as good.
+    /// A delta CRL read as full would miss revocations listed only in the base.
     fn read_extensions(explicit: &[u8]) -> Result<CrlScope, TlsError> {
         let mut scope = CrlScope::default();
         for ext in explicit_extensions(explicit)? {
@@ -591,9 +562,7 @@ impl<'a> Crl<'a> {
         Ok(scope)
     }
 
-    /// A critical entry extension that cannot be interpreted makes the whole CRL unused. Other
-    /// extensions, such as reason codes and invalidity dates, do not change whether a certificate
-    /// is revoked, so they are skipped.
+    /// Other extensions do not change whether a certificate is revoked.
     fn check_revoked(seq_of: &[u8]) -> Result<(), TlsError> {
         let mut entries = Der::new(seq_of);
         while !entries.is_empty() {
@@ -612,14 +581,11 @@ impl<'a> Crl<'a> {
         Ok(())
     }
 
-    /// Another shard from the same issuer has a valid signature too. Without the scope check, a
-    /// shard that does not list the certificate could be presented to hide its revocation.
+    /// Another shard has a valid signature too, and could hide a revocation.
     pub fn covers(&self, cert: &X509) -> bool {
         self.scope.covers(cert)
     }
 
-    /// Unknown when the CRL does not cover the certificate, or does not list it and is not current.
-    /// Serials are compared with leading zeros stripped, as in OCSP.
     pub fn status(&self, cert: &X509, now: i64) -> RevocationStatus {
         if !self.covers(cert) {
             return RevocationStatus::Unknown;

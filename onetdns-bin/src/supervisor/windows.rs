@@ -1,6 +1,4 @@
-//! Windows workers start from the install path: a running process cannot change its image, so the
-//! supervisor stays the version it started as while it speaks the workers' handoff protocol.
-//! Workers sit in a job object that ends them with the supervisor, so no orphan keeps the ports.
+//! Workers sit in a job that ends them with the supervisor, so none keeps the ports.
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
@@ -20,9 +18,8 @@ use crate::generation::handoff::wire::{self, Frame, Reader, Stream, Writer};
 use crate::generation::handoff::LinkError;
 use crate::tui::ChildConsole;
 
-/// Names the event the supervisor sets to ask a worker to shut down.
 const STOP_ENV: &str = "ONETDNS_SUPERVISOR_STOP";
-/// The exit code of a worker the supervisor ends, as the standard library's `Child::kill` uses.
+/// As std's `Child::kill` uses.
 const KILLED: u32 = 1;
 
 #[allow(non_snake_case, clippy::upper_case_acronyms)]
@@ -257,7 +254,6 @@ fn last_error<T>() -> io::Result<T> {
 pub(super) struct Process {
     handle: OwnedHandle,
     id: u32,
-    /// Set to ask the worker to shut down.
     stop_event: OwnedHandle,
 }
 
@@ -274,7 +270,6 @@ impl Process {
         wait(&self.handle)
     }
 
-    /// Asks it to shut down.
     pub(super) fn stop(&self) {
         // SAFETY: Sets an event this value owns.
         if unsafe { win32::SetEvent(raw(&self.stop_event)) } == 0 {
@@ -318,20 +313,17 @@ fn wait_for(process: &OwnedHandle, milliseconds: u32) -> io::Result<Option<ExitS
     }
 }
 
-/// Every worker runs the installed executable.
 pub(super) fn worker_image() -> BoxResult<PathBuf> {
     crate::update::install::current()
         .map(|install| install.path().to_path_buf())
         .map_err(|reason| crate::anyhow!(reason))
 }
 
-/// The worker inherits its end of the channel, its stop event, and copies of the standard handles.
 pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
     let (channel, worker_end) =
         wire::pair().with_context(|| "Could not create the channel to the DNS service process")?;
     let started = (|| -> io::Result<(Process, Stream)> {
-        // SAFETY: Changes a flag of a handle `worker_end` owns; that copy closes once the worker
-        // started.
+        // SAFETY: changes a flag of a handle `worker_end` owns.
         if unsafe {
             win32::SetHandleInformation(
                 raw(&worker_end),
@@ -366,7 +358,6 @@ pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
     started.with_context(|| "Could not create the supervised DNS child process")
 }
 
-/// Copies of this process's standard handles for a child, None for each it lacks.
 fn standard_handles() -> [Option<OwnedHandle>; 3] {
     [
         win32::STD_INPUT_HANDLE,
@@ -376,9 +367,6 @@ fn standard_handles() -> [Option<OwnedHandle>; 3] {
     .map(inheritable_copy_of_standard)
 }
 
-/// Starts `image` with this process's environment and `env`. It inherits `standard` as its
-/// standard handles, `inherited`, and no other handle: the list in its attributes limits
-/// inheritance to these. It runs once it is in the job, so nothing it starts escapes the job.
 fn start(
     image: &Path,
     program: &Path,
@@ -389,7 +377,7 @@ fn start(
 ) -> io::Result<(OwnedHandle, u32)> {
     let mut handles = inherited.to_vec();
     handles.extend(standard.iter().flatten().map(raw));
-    // Windows rejects an empty list, so a child with nothing to inherit starts without inheritance.
+    // Windows rejects an empty list.
     let inherit = !handles.is_empty();
     let environment = environment_block(env);
     let mut line = Vec::new();
@@ -417,8 +405,7 @@ fn start(
         .map_or(std::ptr::null_mut(), HandleList::list);
     // SAFETY: All-zero bits are a valid PROCESS_INFORMATION for the call to fill.
     let mut information: win32::PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: The strings are NUL-terminated, the environment block ends in two NULs, and the
-    // attribute list and the handles it names outlive the call.
+    // SAFETY: NUL-terminated strings, a double-NUL environment, and all outlive the call.
     if unsafe {
         win32::CreateProcessW(
             image.as_ptr(),
@@ -461,8 +448,7 @@ fn start(
     Ok((process, information.dwProcessId))
 }
 
-/// A supervisor with no console, such as the service, starts workers without a console window;
-/// otherwise Windows opens one for each.
+/// Without a console Windows would open one for each worker.
 fn console_flags() -> u32 {
     let mut process = 0u32;
     // SAFETY: The buffer holds the one entry it is declared to.
@@ -488,7 +474,6 @@ fn inheritable_event() -> io::Result<OwnedHandle> {
     Ok(unsafe { owned(event as win32::HANDLE) })
 }
 
-/// None when this process has no such handle, as a service does not.
 fn inheritable_copy_of_standard(which: u32) -> Option<OwnedHandle> {
     // SAFETY: Takes no pointers.
     let handle = unsafe { win32::GetStdHandle(which) };
@@ -512,7 +497,7 @@ fn inheritable_copy_of_standard(which: u32) -> Option<OwnedHandle> {
     (duplicated != 0).then(|| unsafe { owned(copy) })
 }
 
-/// PROC_THREAD_ATTRIBUTE_HANDLE_LIST naming `handles`, which must outlive it.
+/// PROC_THREAD_ATTRIBUTE_HANDLE_LIST; `handles` must outlive it.
 struct HandleList<'a> {
     /// Eight-byte units, so the list is aligned for the pointers in it.
     storage: Vec<u64>,
@@ -573,8 +558,6 @@ impl Drop for HandleList<'_> {
     }
 }
 
-/// The job every worker runs in. Closing its last handle, which happens when the supervisor ends,
-/// ends the workers.
 fn job() -> io::Result<win32::HANDLE> {
     static JOB: OnceLock<OwnedHandle> = OnceLock::new();
     if let Some(job) = JOB.get() {
@@ -604,7 +587,7 @@ fn job() -> io::Result<win32::HANDLE> {
     Ok(raw(JOB.get_or_init(|| job)))
 }
 
-/// This process's environment with `extra` set, sorted by name as Windows keeps it.
+/// Sorted by name, as Windows keeps it.
 fn environment_block(extra: &[(&str, OsString)]) -> Vec<u16> {
     let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(name, _)| !extra.iter().any(|(set, _)| name.eq_ignore_ascii_case(set)))
@@ -629,7 +612,7 @@ fn environment_block(extra: &[(&str, OsString)]) -> Vec<u16> {
     block
 }
 
-/// Appends `arg` so the C runtime's command line parsing gives it back unchanged.
+/// As the C runtime's command line parsing reads it back.
 fn push_quoted(line: &mut Vec<u16>, arg: &OsStr) {
     let quote = u16::from(b'"');
     let backslash = u16::from(b'\\');
@@ -648,30 +631,26 @@ fn push_quoted(line: &mut Vec<u16>, arg: &OsStr) {
             backslashes += 1;
         } else {
             if unit == quote {
-                // Doubles the backslashes before it and escapes the quote itself.
                 line.extend(std::iter::repeat_n(backslash, backslashes + 1));
             }
             backslashes = 0;
         }
         line.push(unit);
     }
-    // Backslashes before the closing quote are doubled so they do not escape it.
+    // Doubled so they do not escape the closing quote.
     line.extend(std::iter::repeat_n(backslash, backslashes));
     line.push(quote);
 }
 
-/// Bytes the system has available and the current worker uses.
 pub(super) fn memory(current: &Process) -> Option<(u64, u64)> {
     memory_of(raw(&current.handle))
 }
 
-/// Bytes the system has available and this process uses.
 pub(crate) fn own_memory() -> Option<(u64, u64)> {
     // SAFETY: Takes no arguments; the pseudo handle needs no closing.
     memory_of(unsafe { win32::GetCurrentProcess() })
 }
 
-/// CPU time this process has used, in user and kernel mode together.
 pub(crate) fn own_cpu_time() -> Option<std::time::Duration> {
     let mut times: [win32::FILETIME; 4] = Default::default();
     let [creation, exit, kernel, user] = &mut times;
@@ -688,7 +667,6 @@ pub(crate) fn own_cpu_time() -> Option<std::time::Duration> {
     Some(std::time::Duration::from_nanos(total.saturating_mul(100)))
 }
 
-/// `process` must be open.
 fn memory_of(process: win32::HANDLE) -> Option<(u64, u64)> {
     let mut status = win32::MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<win32::MEMORYSTATUSEX>() as u32,
@@ -709,7 +687,7 @@ fn memory_of(process: win32::HANDLE) -> Option<(u64, u64)> {
     Some((status.ullAvailPhys, counters.WorkingSetSize as u64))
 }
 
-/// Error codes of a crash are NTSTATUS values, read best in hexadecimal.
+/// Codes of a crash are NTSTATUS values, best read in hexadecimal.
 pub(super) fn status_text(status: ExitStatus) -> String {
     let code = status.code().unwrap_or_default() as u32;
     if code >= 0xC000_0000 {
@@ -719,8 +697,6 @@ pub(super) fn status_text(status: ExitStatus) -> String {
     }
 }
 
-/// A frame of `kind` carrying one end of a link, duplicated into `to`. The payload names the handle
-/// there and the process at the other end, which sockets are passed to.
 pub(super) fn with_stream(
     kind: u8,
     stream: Stream,
@@ -765,23 +741,19 @@ pub(super) fn take_stream(frame: Frame) -> Result<Stream, LinkError> {
     Ok(pipe)
 }
 
-/// Takes a pipe handle the supervisor put in this process, and keeps the processes this one starts
-/// from inheriting it.
 fn owned_pipe(handle: win32::HANDLE) -> Option<Stream> {
     // SAFETY: GetFileType only reads; a value that is not a handle fails.
     if handle <= 0 || unsafe { win32::GetFileType(handle) } != win32::FILE_TYPE_PIPE {
         return None;
     }
-    // SAFETY: The supervisor named this pipe handle for this process alone, so nothing else here
-    // owns it.
+    // SAFETY: the supervisor named this pipe handle for this process alone.
     let handle = unsafe { owned(handle) };
     // SAFETY: Changes a flag of the handle just taken.
     unsafe { win32::SetHandleInformation(raw(&handle), win32::HANDLE_FLAG_INHERIT, 0) };
     Some(Stream::from_handle(handle))
 }
 
-/// The handle came through the environment, so it is checked to be a pipe before this process owns
-/// it.
+/// The handle came through the environment, so it is checked first.
 pub(super) fn adopt(named: &str) -> BoxResult<Stream> {
     named
         .parse::<u32>()
@@ -790,7 +762,6 @@ pub(super) fn adopt(named: &str) -> BoxResult<Stream> {
         .ok_or_else(|| crate::anyhow!(format!("{named} does not name a supervisor channel handle")))
 }
 
-/// Shuts this worker down when the supervisor sets its stop event, as a signal does on Unix.
 pub(super) fn prepare_worker() -> BoxResult<()> {
     let Some(named) = std::env::var_os(STOP_ENV) else {
         return Ok(());
@@ -803,8 +774,7 @@ pub(super) fn prepare_worker() -> BoxResult<()> {
         .ok_or_else(|| {
             crate::anyhow!("The supervisor named a stop event this version cannot use")
         })?;
-    // SAFETY: The supervisor made this event inheritable for this process alone and named it
-    // here, so nothing else in this process owns it.
+    // SAFETY: the supervisor named this event for this process alone.
     let event = unsafe { owned(handle as win32::HANDLE) };
     // SAFETY: Changes a flag of the handle just taken.
     unsafe { win32::SetHandleInformation(raw(&event), win32::HANDLE_FLAG_INHERIT, 0) };
@@ -822,7 +792,6 @@ pub(super) fn prepare_worker() -> BoxResult<()> {
     Ok(())
 }
 
-/// Waits until the predecessor closes `link`, which it does after leaving the console.
 pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     let link = link
         .try_clone()
@@ -838,16 +807,11 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     }))
 }
 
-/// Workers start from the install path anyway; this supervisor stays the version it started as
-/// while it speaks their handoff protocol.
 pub(super) fn follow_install() -> Result<(), String> {
     Ok(())
 }
 
-/// Windows has no exec, so the installed version runs in this process's place as its child: with
-/// its arguments, console and standard handles, and in the job so it ends with this process. This
-/// process then exits with its exit code. Returns only when the installed version could not run,
-/// with the reason.
+/// Windows has no exec, so this process waits and exits with its child's code.
 pub(super) fn supersede() -> String {
     let install = match crate::update::install::current() {
         Ok(install) => install,
@@ -878,7 +842,6 @@ pub(super) fn supersede() -> String {
     }
 }
 
-/// Nothing is handed down: this supervisor never replaces itself.
 pub(super) fn adopted() -> BoxResult<Option<(Process, Stream)>> {
     Ok(None)
 }

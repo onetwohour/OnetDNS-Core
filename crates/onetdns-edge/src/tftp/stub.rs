@@ -1,5 +1,3 @@
-//! TFTP for platforms without safe file access relative to a directory handle.
-
 use std::net::SocketAddr;
 use std::path::Path;
 

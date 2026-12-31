@@ -1,5 +1,3 @@
-//! Test fixtures: fake authoritative servers, signed zone hierarchies, and their records.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -13,7 +11,6 @@ use crate::Recursor;
 pub(crate) const AMPLE: Duration = Duration::from_secs(30);
 
 thread_local! {
-    /// The bogus answers of this thread, which tests running beside it leave alone.
     pub(crate) static BOGUS_ANSWERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -21,21 +18,18 @@ pub(crate) fn name_key(name: &str) -> Vec<u8> {
     Name::from_str(name).unwrap().canonical_key()
 }
 
-/// What the IPv4 addresses of the name server `name` are cached by.
 pub(crate) fn ns_addr_key(name: &str) -> Vec<u8> {
     let mut key = name_key(name);
     key.extend_from_slice(&RecordType::A.0.to_be_bytes());
     key
 }
 
-/// The servers of `zone` in the order a query asks them, without those it does not ask.
 pub(crate) fn asking_order(r: &Recursor, servers: &[SocketAddr], zone: &Name) -> Vec<SocketAddr> {
     let mut rungs = Vec::new();
     let _ = r.rungs(servers, zone, Instant::now(), &mut rungs);
     rungs.iter().rev().map(|rung| rung.endpoint).collect()
 }
 
-/// The step of a chain at `zone`, without evidence.
 pub(crate) fn bare_step(zone: &Name) -> ZoneStep {
     ZoneStep {
         zone: zone.clone(),
@@ -109,8 +103,6 @@ pub(crate) fn spawn_tcp_server(
     addr
 }
 
-/// Answers as real authorities do: an answer larger than the UDP size the query advertises goes
-/// out over UDP empty with TC set, and whole over TCP.
 pub(crate) fn spawn_authority(
     bind_ip: &str,
     port: u16,
@@ -230,10 +222,6 @@ pub(crate) fn rrsig_rec(
 
 pub(crate) const COHOSTED_TARGET: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 50);
 
-/// The root delegates to parent.test. The zone server answers the child's NS authoritatively,
-/// answers the empty non-terminal myaddr.l.parent.test with NXDOMAIN, and answers DS queries
-/// with the parent's DS in the answer section, counting them. Returns the root address and the
-/// DS query count.
 pub(crate) fn spawn_cohosted_zones(
     root_ip: Ipv4Addr,
     zone_ip: Ipv4Addr,
@@ -318,19 +306,15 @@ pub(crate) fn spawn_cohosted_zones(
     (SocketAddr::new(IpAddr::V4(root_ip), port), ds_queries)
 }
 
-/// A signed root that delegates `test`, and the signed zone `test` below it.
 pub(crate) struct SignedZones {
     root: Vec<Record>,
     test: Vec<Record>,
     ns: Record,
     glue: Record,
-    /// The root's DS.
     pub(crate) anchor: onetdns_dnssec::Ds,
 }
 
 impl SignedZones {
-    /// `test` lies at `test_ip`, is signed with `algorithm` and holds `records` besides its SOA and
-    /// NS. `stripped` records are served without signatures, as an attacker who strips them would.
     pub(crate) fn new(
         test_ip: &str,
         algorithm: onetdns_dnssec::sign::SignAlgorithm,
@@ -402,7 +386,6 @@ impl SignedZones {
     }
 }
 
-/// Serves the `SignedZones` of these arguments. Returns the root's address and its DS.
 pub(crate) fn spawn_signed_test_zone(
     port: u16,
     [root_ip, test_ip]: [&str; 2],
@@ -430,9 +413,6 @@ fn rrset_at(zone: &[Record], owner: &Name, rtype: RecordType) -> Vec<Record> {
         .collect()
 }
 
-/// What the authoritative server of the signed `zone` answers: an alias inside the zone is
-/// followed, a wildcard expands with the proof that the name it stands for does not exist, and a
-/// denial carries the apex SOA and its NSEC proof.
 fn answer_from_zone(
     zone: &[Record],
     apex: &Name,

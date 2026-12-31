@@ -1,10 +1,7 @@
-//! Names whose queries are left out of the query log and the statistics.
-
 use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::Name;
 
-/// The query log ignore list, matched in one walk over the name however long the list is. An
-/// empty entry matches only the root; any other entry matches that name and every name under it.
+/// An empty entry matches only the root; any other matches the name and all under it.
 pub(super) struct IgnoredNames {
     root: bool,
     /// None when the list was too large to index; nothing is ignored then.
@@ -39,7 +36,6 @@ impl IgnoredNames {
         Self { root, names }
     }
 
-    /// `wire` is an uncompressed name in any case.
     pub(super) fn matches(&self, wire: &[u8]) -> bool {
         if wire == [0] {
             return self.root;

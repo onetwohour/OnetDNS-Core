@@ -41,8 +41,7 @@ linked only into the executables of some platforms.
 
 class License(NamedTuple):
     title: str
-    # The first words of the terms. The lines of a license file before them are its notices,
-    # apart from the title.
+    # The first words of the terms; the lines before them are notices.
     start: str
     titles: tuple[str, ...]
 
@@ -59,7 +58,7 @@ class Entry(NamedTuple):
     name: str
     license: str
     notices: list[str]
-    # The license terms as the entry's own file wraps them, or empty to use another entry's.
+    # The terms as the entry's own file wraps them, or empty to use another entry's.
     terms: str = ""
 
 
@@ -138,7 +137,6 @@ def copyright_file(crate: str, directory: Path) -> list[str]:
 def crate_entries(targets: list[str]) -> list[Entry]:
     metadata = json.loads(cargo("metadata", "--format-version", "1"))
     packages = metadata["packages"]
-    # The workspace members are OnetDNS itself.
     members = {p["name"] for p in packages if p["id"] in metadata["workspace_members"]}
     directories = {(p["name"], p["version"]): Path(p["manifest_path"]).parent for p in packages}
     entries = []
@@ -188,9 +186,6 @@ def version_key(entry: Entry) -> tuple[str, list[int], str]:
 
 
 def render(entries: list[Entry]) -> str:
-    # One section per distinct text, compared without line breaks. The sections of a license come
-    # together, licenses in the order of first use and a license's texts in theirs.
-    # A license used with two different texts gets a numbered section for each.
     sections: dict[str, dict[str, str]] = {}
     for entry in entries:
         texts = sections.setdefault(entry.license, {})

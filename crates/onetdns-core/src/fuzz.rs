@@ -1,6 +1,3 @@
-//! Deterministic RNG and mutator for tests that sweep parsers or draw random cases. The same seed
-//! gives the same sequence, so the seed alone reproduces a failure.
-
 /// SplitMix64.
 pub struct Rng(u64);
 
@@ -17,7 +14,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// 0 when n is 0, so an empty buffer does not divide by zero.
+    /// 0 when n is 0.
     pub fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
@@ -30,16 +27,12 @@ impl Rng {
         (self.next_u64() & 0xff) as u8
     }
 
-    /// Fewer than `max` random bytes.
     pub fn rand_bytes(&mut self, max: usize) -> Vec<u8> {
         let count = self.below(max);
         (0..count).map(|_| self.byte()).collect()
     }
 }
 
-/// Mixes substitution, bit flips, insertion, deletion, truncation, and appending. Truncation
-/// produces inputs whose length fields disagree with their real length, which actually exercises
-/// the bounds checks.
 pub fn havoc(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
     let mut bytes = seed.to_vec();
     for _ in 0..1 + rng.below(10) {

@@ -57,7 +57,6 @@ fn the_elevation_of_this_process_can_be_read() {
 }
 
 #[test]
-/// The recovery action starts only a service that stopped with a code.
 fn a_service_superseded_by_the_installed_version_stops_with_the_update_code() {
     assert_eq!(stop_code(&Ok(Ended::Stopped)), None);
     assert_eq!(stop_code(&Ok(Ended::Superseded)), Some(75));

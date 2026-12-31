@@ -1,8 +1,6 @@
-// Query log filters. A range is milliseconds back from now.
 const QL_RANGES = [['1h','최근 1시간',3600e3],['24h','최근 24시간',86400e3],['7d','최근 7일',7*86400e3]];
 const QL_RCODES = ['NOERROR','NXDOMAIN','SERVFAIL','REFUSED','FORMERR','NOTIMP','DROPPED'];
 const QL_QTYPES = ['A','AAAA','HTTPS','SVCB','CNAME','MX','TXT','PTR','SRV','NS','SOA','CAA','DS','DNSKEY','NAPTR','ANY'];
-// A narrower window lists cards instead of a table.
 const QL_TABLE_WIDTH = 700;
 const QL_COLUMNS = '84px minmax(0,1fr) 150px 64px 70px 64px 86px 44px';
 
@@ -32,7 +30,6 @@ class QueryLogView extends View {
     this.picker('qlRange',this.t('기간'),f.qlRange,[['all','모든 기간'],...QL_RANGES,['custom','직접 지정']],pick('qlRange'))
   ]; }
   setQlAction=(a)=>()=>this.setState(s=>({forms:{...s.forms,qlAction:a}}));
-  /** The search parameters of the filters that are set. */
   qlFilter(f){
     const p={},text=(k,v)=>{if(v)p[k]=v;},pick=(k,v)=>{if(v!=='all')p[k]=v;};
     const time=(k,v)=>{const ms=Date.parse(v);if(Number.isFinite(ms))p[k]=String(Math.max(0,ms));};
@@ -44,10 +41,10 @@ class QueryLogView extends View {
     if(f.qlRange==='custom'){time('since',f.qlSince);time('until',f.qlUntil);}else pick('range',f.qlRange);
     return p;
   }
-  // A recent range stays a name until a search starts, so the search key does not move with the clock.
+  // Named until a search starts, so the search key does not move with the clock.
   qlPinned({range,...p},at){ const r=QL_RANGES.find(x=>x[0]===range); if(r)p.since=String(at-r[2]); return p; }
   qlSearchKey(f){ return new URLSearchParams(this.qlFilter(f)).toString(); }
-  // Matches a row the way the server matches these search parameters.
+  // Must match as the server does for the same parameters.
   qlRowFilter(p){
     const since=Number(p.since||0),until=p.until==null?Infinity:Number(p.until),fold=s=>s.toLowerCase(),q=fold(p.q||''),has=s=>fold(s).includes(q);
     return r=>(!p.action||r.action===p.action)&&(!p.transport||r.transport===p.transport)
@@ -55,20 +52,14 @@ class QueryLogView extends View {
       &&(!p.flags||r.flags.includes(p.flags))&&!(p.not_flags&&r.flags.includes(p.not_flags))
       &&r.tsMs>=since&&r.tsMs<until&&(!q||has(r.name)||has(r.client)||has(r.profile)||has(r.answers)||has(r.rule));
   }
-  /**
-   * Looks for what the filters select in everything the server keeps, after `wait` milliseconds.
-   * Until the answer comes, the list has what matches of the queries the page received.
-   */
   scheduleQlSearch(wait){
     const key=this._qlAsked=this.qlSearchKey(this.state.forms);
     clearTimeout(this._qlTimer);this._qlRun=(this._qlRun||0)+1;
     if(!key){if(this.state.qlSearch)this.setState({qlSearch:null});return;}
     const at=Date.now(),fresh={key,at,filter:this.qlPinned(this.qlFilter(this.state.forms),at),rows:null,next:null,unreadable:0};
-    // The same search again leaves its results up until the new ones come.
     this.setState(s=>({qlSearch:{...(s.qlSearch&&s.qlSearch.key===key?s.qlSearch:fresh),status:'searching'}}));
     this._qlTimer=setTimeout(()=>this.readQlPage(fresh),wait);
   }
-  /** Reads the page that follows what `search` has. */
   async readQlPage(search){
     const run=this._qlRun=(this._qlRun||0)+1,later=search.next!=null;
     const params=new URLSearchParams({limit:'100',...search.filter,...(later?{before:String(search.next)}:{})});
@@ -91,7 +82,6 @@ class QueryLogView extends View {
     this.setState({qlSearch:{...search,status:'more'}});
     return this.readQlPage(search);
   };
-  /** The last page takes the button for more away. The focus it had goes to the first row added. */
   focusAdded(){
     const {qlSearch}=this.state,last=this._qlLast;
     if(last==null||qlSearch&&qlSearch.status==='more')return;
@@ -110,21 +100,19 @@ class QueryLogView extends View {
     this.scheduleQlSearch(0);
     this.toastMsg('질의 로그를 모두 삭제했습니다');
   };
-  /** The rows to list, and how many more the page has. `null` is for a search that has more on the server. */
   qlShown(){
     const {qlSearch,log,qlWindow}=this.state;
     if(qlSearch&&qlSearch.rows)return {rows:qlSearch.rows,more:qlSearch.next==null?0:null};
     if(qlSearch)return {rows:log.filter(this.qlRowFilter(qlSearch.filter)).slice(0,qlWindow),more:0};
     return {rows:log.slice(0,qlWindow),more:Math.max(0,log.length-qlWindow)};
   }
-  /** Why the list is empty. */
   qlEmptyText(){
     const search=this.state.qlSearch;
     if(!search)return this.t(this.state.security.querylog?'아직 기록된 질의가 없습니다.':'질의 로그가 꺼져 있습니다.');
     if(!search.rows)return this.t('받은 질의에는 일치하는 질의가 없습니다.');
     return this.t(search.next!=null||search.unreadable?'읽은 기록에는 일치하는 질의가 없습니다.':'필터와 일치하는 질의가 없습니다.');
   }
-  /** What the status line says of the list. It holds still while queries come in: a screen reader reads each change. */
+  // Holds still while queries come in: a screen reader reads each change.
   qlStatusText(){
     const {qlSearch:search,log,qlWindow}=this.state,fmt=n=>this.app.language.fmt(n);
     if(!search)return qlWindow<=100?'':log.length>qlWindow?this.tr('최근 질의 {count}개 표시',{count:fmt(qlWindow)}):this.t('받은 질의를 모두 표시함');
@@ -136,7 +124,6 @@ class QueryLogView extends View {
     if(search.unreadable)parts.push(this.tr('읽지 못한 로그 블록 {count}개',{count:fmt(search.unreadable)}));
     return parts.join(' · ');
   }
-  /** The time a search covered, as the clock of this browser shows it. */
   qlPeriodText(){
     const search=this.state.qlSearch;
     if(!search||!search.rows)return '';
@@ -154,7 +141,7 @@ class QueryLogView extends View {
   qlRowsEl(rows,cards){
     const R=React.createElement,out=[];
     if(!rows.length)return R('div',{style:{padding:'34px 18px',textAlign:'center',color:'var(--muted)',fontSize:12.5}},this.qlEmptyText());
-    // The list gives the time of day, so each other day, or other offset from UTC, has its date above.
+    // Rows give only the time of day.
     const language=this.app.language,here=new Date().getTimezoneOffset(),clock=ms=>{const at=new Date(ms);return at.toDateString()+' '+at.getTimezoneOffset();};
     let day=clock(Date.now());
     for(const r of rows){
@@ -188,7 +175,6 @@ class QueryLogView extends View {
       R('span',{style:{textAlign:'right'}},result),
       R('span',{style:{display:'flex',justifyContent:'flex-end'}},toggle));
   }
-  /** Blocks the name of a row or lifts that. A query without a name, or for the root, has none to block. */
   qlRuleButtonEl(r,size){
     if(!r.name||r.name==='.')return null;
     const R=React.createElement,action=this.app.rules.domainAction(r.name,r.action);

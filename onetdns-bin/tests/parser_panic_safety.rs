@@ -1,18 +1,12 @@
-//! Parsers of external input must not panic on any bytes. Seeds are mutated and fed in repeatedly;
-//! pure random input fails the first check and never reaches deeper code.
-//!
-//! A panic prints the input that caused it, so it can be reproduced. An environment variable sets
-//! the iteration count.
+//! Mutated seeds, as pure random input fails the first check and goes no deeper.
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 
 use onetdns_core::fuzz::{havoc, Rng};
 
-/// The input being fed, printed if it panics.
 static CAP: Mutex<String> = Mutex::new(String::new());
 
-/// Mostly short, sometimes as long as an Ethernet payload.
 fn random_bytes(rng: &mut Rng) -> Vec<u8> {
     let max = match rng.below(10) {
         0..=5 => 64,
@@ -66,7 +60,6 @@ fn dns_response_seed() -> Vec<u8> {
     ]
 }
 
-/// Valid shape, wrong values.
 fn dns_structured(rng: &mut Rng) -> Vec<u8> {
     let mut b = rng.next_u64().to_be_bytes()[..4].to_vec();
     for _ in 0..4 {
@@ -83,7 +76,6 @@ fn dns_structured(rng: &mut Rng) -> Vec<u8> {
     b
 }
 
-/// Valid shape, wrong values.
 fn tls_record(rng: &mut Rng) -> Vec<u8> {
     let mut b = vec![if rng.below(4) == 0 {
         rng.byte()
@@ -103,7 +95,6 @@ fn tls_record(rng: &mut Rng) -> Vec<u8> {
     b
 }
 
-/// Valid shape, wrong values.
 fn tls_handshake(rng: &mut Rng) -> Vec<u8> {
     let mut b = vec![if rng.below(4) == 0 {
         rng.byte()
@@ -122,7 +113,6 @@ fn tls_handshake(rng: &mut Rng) -> Vec<u8> {
     b
 }
 
-/// Valid shape, wrong values.
 fn http2_frame(rng: &mut Rng) -> Vec<u8> {
     let l = if rng.below(3) == 0 {
         rng.below(0xff_ffff)
@@ -143,7 +133,6 @@ fn http2_frame(rng: &mut Rng) -> Vec<u8> {
     b
 }
 
-/// Valid shape, wrong values.
 fn quic_frame(rng: &mut Rng) -> Vec<u8> {
     let mut b = vec![if rng.below(4) == 0 {
         rng.byte()
@@ -182,7 +171,6 @@ const PROXY_V2_SIG: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
-/// Valid shape, wrong values.
 fn proxy_prologue(rng: &mut Rng) -> Vec<u8> {
     match rng.below(5) {
         0 => havoc(rng, PROXY_V1_SEED),
@@ -220,7 +208,7 @@ const WASM_SEED: &[u8] = &[
     0x72, 0x79, 0x02, 0x00, 0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2A, 0x0B,
 ];
 
-/// Every WebAssembly 3.0 feature group a policy module can use, so mutations reach their decoders.
+/// Every WebAssembly 3.0 feature group a policy module can use.
 const WASM3_SEED: &str = r#"(module
   (type $pt (struct (field (mut i32)) (field i64)))
   (type $arr (array (mut i8)))
@@ -276,8 +264,6 @@ const WASM3_SEED: &str = r#"(module
     (i32.trunc_sat_f64_s (local.get 1))
     (f64.add (f64.sqrt (local.get 1)) (f64.convert_i32_s (local.get 0)))))"#;
 
-/// Calls every export of a module that still validates after mutation: the interpreter must not
-/// panic on valid code either.
 fn run_wasm_exports(bytes: &[u8]) {
     use onetdns_policy::wasmrt::{Extern, Limits, Module, Store, ValType, Value};
     let Ok(module) = Module::parse(bytes) else {
@@ -537,7 +523,7 @@ fn parsers_never_panic_on_malformed_input() {
             0 => random_bytes(&mut rng),
             1 => havoc(&mut rng, WASM_SEED),
             _ if rng.below(2) == 0 => havoc(&mut rng, &wasm3_seed),
-            // One byte changed in place keeps every length intact, so more mutants validate and run.
+            // In place, so every length stays intact and more mutants validate and run.
             _ => {
                 let mut b = wasm3_seed.clone();
                 let at = rng.below(b.len());

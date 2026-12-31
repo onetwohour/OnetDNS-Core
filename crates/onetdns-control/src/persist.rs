@@ -1,10 +1,4 @@
-//! Saves statistics so they survive a restart, and encodes the statistics a process hands to its
-//! successor.
-//!
-//! Every value is named. A reader skips names it does not know and reads a missing one as zero or
-//! empty, so a release adds counters, transports, top lists and history columns without changing
-//! the format. Files read back are untrusted: a known value that is malformed discards the whole
-//! file, because half-applied statistics are worse than none.
+//! Readers skip names they do not know and read missing ones as zero.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
@@ -19,7 +13,6 @@ use crate::metrics::{AnonymizePrefixes, ClientNet, MetricBucket, Metrics, TopCou
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{Frame, RecordView};
 
-/// Every counter of the statistics line besides `by_transport`, by its name.
 const COUNTERS: [(&str, fn(&mut Totals) -> &mut u64); 17] = [
     ("total", |t| &mut t.total),
     ("resolved", |t| &mut t.resolved),
@@ -40,7 +33,6 @@ const COUNTERS: [(&str, fn(&mut Totals) -> &mut u64); 17] = [
     ("persist_failures", |t| &mut t.persist_failures),
 ];
 
-/// The columns of the graph history, each a list with a value per interval.
 const INTERVAL_COLUMNS: [(&str, fn(&mut MetricBucket) -> &mut u64); 7] = [
     ("end", |b| &mut b.end_sec),
     ("queries", |b| &mut b.queries),
@@ -53,11 +45,9 @@ const INTERVAL_COLUMNS: [(&str, fn(&mut MetricBucket) -> &mut u64); 7] = [
 
 const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
 
-/// The statistics line's mark of the handover whose successor wrote it.
 const HANDOVER: &str = "handover";
 
-/// The longest line `stats_json` writes, so that whatever was saved reads back. Query names make
-/// it long: a name prints each wire byte as at most `\DDD`, and JSON escapes the backslash again.
+/// A name prints each wire byte as at most `\DDD`, and JSON escapes the backslash again.
 const MAX_STATS_LINE: usize = {
     let entry = r#"["",""],"#.len() + U64_DIGITS;
     let name = entry + 5 * onetdns_proto::name::MAX_NAME_LEN;
@@ -79,8 +69,7 @@ const MAX_STATS_LINE: usize = {
     bytes + count + HANDOVER.len()
 };
 
-/// Only the owner can read the result, since the query log holds client addresses. Creates the
-/// directory first, also private.
+/// Private, since the query log holds client addresses.
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_dir_private(dir)?;
@@ -112,7 +101,6 @@ pub(crate) fn save_stats(
     atomic_write(path, stats_json(totals, top, handover).as_bytes())
 }
 
-/// Whether `save_stats` could write `path`, leaving a file already there as it is.
 pub(crate) fn check_writable(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_dir_private(dir)?;
@@ -120,8 +108,6 @@ pub(crate) fn check_writable(path: &Path) -> std::io::Result<()> {
     onetdns_core::fs::check_replaceable(path)
 }
 
-/// One line in the statistics file format, marked with `handover` when a successor writes a file
-/// handed to it unread ([`UnreadStats`]).
 pub(crate) fn stats_json(mut totals: Totals, top: &TopCounters, handover: Option<u64>) -> String {
     let mut s = String::with_capacity(4096);
     s.push_str("{\"metrics\":{");
@@ -152,7 +138,7 @@ pub(crate) fn stats_json(mut totals: Totals, top: &TopCounters, handover: Option
     s
 }
 
-/// A count is a decimal string: a JSON number cannot hold every u64 exactly.
+/// As a string: a JSON number cannot hold every u64 exactly.
 fn write_count(s: &mut String, name: &str, count: u64) {
     let _ = write!(s, "{}:\"{count}\"", json::escape(name));
 }
@@ -173,8 +159,7 @@ fn write_pairs<K: std::fmt::Display>(s: &mut String, key: &str, map: &HashMap<K,
     s.push(']');
 }
 
-/// Reads saved statistics and applies them, the clients masked by `masked`. Nothing is applied
-/// until the whole file parses. Fails as `read_stats` does.
+/// Applies nothing until the whole file parses.
 pub(crate) fn load_stats(
     path: &Path,
     m: &Metrics,
@@ -187,9 +172,7 @@ pub(crate) fn load_stats(
     Ok(())
 }
 
-/// The saved statistics, if the whole file parses. Top lists come back whole; adding them to the
-/// live ones trims them to the cap. Fails, without saying so, when the file is there but cannot be
-/// read, so that what it holds is not written over.
+/// Fails when the file is there but cannot be read, so that it is not written over.
 pub(crate) fn read_stats(path: &Path) -> std::io::Result<Option<SavedStats>> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -248,19 +231,15 @@ pub(crate) fn read_stats(path: &Path) -> std::io::Result<Option<SavedStats>> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-/// Statistics as a file holds them. Those read from one are fully validated; only this form is
-/// applied.
 pub(crate) struct SavedStats {
     pub(crate) totals: Totals,
     pub(crate) domains: HashMap<Name, u64>,
     pub(crate) blocked: HashMap<Name, u64>,
     pub(crate) clients: HashMap<ClientNet, u64>,
-    /// The handover whose successor wrote the file, when it was handed over unread.
     pub(crate) handover: Option<u64>,
 }
 
 impl SavedStats {
-    /// What `save_stats` writes of `totals` and `top`.
     pub(crate) fn of(totals: Totals, top: &TopCounters) -> Self {
         SavedStats {
             totals,
@@ -271,7 +250,6 @@ impl SavedStats {
         }
     }
 
-    /// What these hold beyond `base`. A count below the one in `base` adds nothing.
     pub(crate) fn since(self, base: &SavedStats) -> SavedStats {
         SavedStats {
             totals: self.totals.since(base.totals),
@@ -282,7 +260,6 @@ impl SavedStats {
         }
     }
 
-    /// Adds these to the live counts, the clients masked by `masked`.
     pub(crate) fn add_to(
         self,
         m: &Metrics,
@@ -307,32 +284,21 @@ fn gained<K: Eq + std::hash::Hash>(
         .collect()
 }
 
-/// What a running process hands to the one replacing it: totals and top lists, the query log no
-/// store holds, and the graph history.
 pub(crate) struct CarriedStats {
     pub(crate) saved: SavedStats,
-    /// Its next ID is the one the next logged query gets.
     pub(crate) recent: RecentLog,
     pub(crate) seconds: Vec<MetricBucket>,
     pub(crate) minutes: Vec<MetricBucket>,
     pub(crate) unread: Option<UnreadStats>,
 }
 
-/// A stats file the process handing over could not read, so `saved` may not hold its counts. The
-/// successor reads it before writing it, and marks each save with `handover`: the process taking
-/// the file back after a cancelled handoff then knows the file holds what it handed over.
+/// The successor marks each save, so a process taking the file back knows what it holds.
 pub(crate) struct UnreadStats {
     pub(crate) path: PathBuf,
     pub(crate) handover: u64,
-    /// An earlier process read the file, so whoever wrote it since started from what `saved`
-    /// holds, as did a cancelled successor that saved under the mark. Otherwise a file without
-    /// the mark is the one no process read.
     pub(crate) read: bool,
 }
 
-/// A header line with the next query log ID, the graph history and the stats file left unread, a
-/// line in the statistics file format, then each record of `recent` as its ID and its bytes. When
-/// the records do not fit in `max_bytes`, the oldest are left out.
 pub(crate) fn encode_carried(
     stats_line: &str,
     unread: Option<&UnreadStats>,
@@ -371,7 +337,6 @@ pub(crate) fn encode_carried(
 
 const ID_BYTES: usize = size_of::<u64>();
 
-/// The newest records that fit in `room` bytes, oldest first.
 fn write_records(out: &mut Vec<u8>, recent: &RecentLog, room: usize) {
     let size = |record: RecordView<'_>| ID_BYTES + record.bytes().len();
     let mut left: usize = recent.iter().map(|(_, record)| size(record)).sum();
@@ -389,8 +354,7 @@ fn write_records(out: &mut Vec<u8>, recent: &RecentLog, room: usize) {
     }
 }
 
-/// Reads `write_records`: IDs ascend and stay below `next_id`, and every record has its length. A
-/// record this version cannot show is left out.
+/// A record this version cannot show is left out.
 fn read_records(mut bytes: &[u8], next_id: u64) -> Result<RecentLog, String> {
     let mut recent = RecentLog::default();
     let mut lowest = 0;
@@ -413,7 +377,6 @@ fn read_records(mut bytes: &[u8], next_id: u64) -> Result<RecentLog, String> {
     Ok(recent)
 }
 
-/// Each column lists its value for every interval, oldest first.
 fn write_intervals(s: &mut String, intervals: &VecDeque<MetricBucket>) {
     s.push('{');
     for (index, (name, field)) in INTERVAL_COLUMNS.into_iter().enumerate() {
@@ -432,7 +395,6 @@ fn write_intervals(s: &mut String, intervals: &VecDeque<MetricBucket>) {
     s.push('}');
 }
 
-/// Reads what `encode_carried` wrote, by the rules of the statistics file.
 pub(crate) fn decode_carried(bytes: &[u8]) -> Result<CarriedStats, String> {
     let mut parts = bytes.splitn(3, |byte| *byte == b'\n');
     let (Some(header), Some(stats), Some(records)) = (parts.next(), parts.next(), parts.next())
@@ -442,7 +404,6 @@ pub(crate) fn decode_carried(bytes: &[u8]) -> Result<CarriedStats, String> {
         );
     };
     let text = |line| std::str::from_utf8(line).map_err(|_| "The state is not valid text");
-    // The graph history it holds is far shorter than the statistics line.
     let header = json::parse_with_limit(text(header)?, MAX_STATS_LINE)
         .map_err(|error| format!("header: {error}"))?;
     if !matches!(header, Json::Obj(_)) {
@@ -489,9 +450,7 @@ fn parse_unread(header: &Json) -> Result<Option<UnreadStats>, String> {
     }))
 }
 
-/// Reads `write_intervals`: every column as long as the others and ends ascending. Of a history
-/// longer than `most` intervals, which a release keeping a longer range hands over, the newest
-/// `most` remain.
+/// Keeps the newest, as a release with a longer range may hand over more.
 fn parse_intervals(header: &Json, key: &str, most: usize) -> Result<Vec<MetricBucket>, String> {
     let Some(columns) = object(header, key)? else {
         return Ok(Vec::new());
@@ -545,8 +504,7 @@ fn parse_stats(root: &Json) -> Result<SavedStats, String> {
         }
     }
     if let Some(top) = object(root, "top")? {
-        // Use the live aggregation's key rule, or names differing only in case stay split and are
-        // rewritten on every flush.
+        // The live lists' key rule, or names differing only in case would stay split.
         let name = |n: &str| {
             Name::from_str(n)
                 .ok()
@@ -564,7 +522,6 @@ fn parse_stats(root: &Json) -> Result<SavedStats, String> {
     Ok(out)
 }
 
-/// The object under `key`, `None` when there is none.
 fn object<'a>(parent: &'a Json, key: &str) -> Result<Option<&'a Json>, String> {
     match parent.get(key) {
         None => Ok(None),
@@ -573,12 +530,10 @@ fn object<'a>(parent: &'a Json, key: &str) -> Result<Option<&'a Json>, String> {
     }
 }
 
-/// The count under `key`, zero when there is none.
 fn count(object: &Json, key: &str) -> Result<u64, String> {
     object.get(key).map_or(Ok(0), exact_u64)
 }
 
-/// Reads a JSON number as an exact u64. Counters can exceed what a float holds exactly.
 pub(crate) fn exact_u64(value: &Json) -> Result<u64, String> {
     if let Some(text) = value.as_str() {
         if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {

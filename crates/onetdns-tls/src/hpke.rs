@@ -1,6 +1,4 @@
-//! HPKE (RFC 9180) base mode with one suite: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and
-//! AES-128-GCM, the suite Oblivious DoH requires. Oblivious DoH and Oblivious HTTP also seal their
-//! responses with the suite's KDF and AEAD directly, so those are exported as well.
+//! RFC 9180 base mode, with the one suite Oblivious DoH requires.
 
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -12,30 +10,22 @@ pub const KEM_ID: u16 = 0x0020;
 pub const KDF_ID: u16 = 0x0001;
 pub const AEAD_ID: u16 = 0x0001;
 
-/// Encapsulated key length.
 pub const N_ENC: usize = 32;
 pub const N_PK: usize = 32;
 pub const N_SK: usize = 32;
-/// AEAD key length.
 pub const N_K: usize = 16;
-/// AEAD nonce length.
 pub const N_N: usize = 12;
-/// KDF output length.
 pub const N_H: usize = 32;
-/// AEAD tag length.
 pub const N_T: usize = 16;
 
 const MODE_BASE: u8 = 0x00;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HpkeError {
-    /// A public key of the wrong length, or one that gives the all-zero shared secret.
     InvalidKey,
-    /// Authentication failed.
     Open,
-    /// The next sequence number would repeat a nonce.
     MessageLimit,
-    /// More than the KDF can expand: 255 * N_H bytes, or 65535 with a label.
+    /// 255 * N_H bytes, or 65535 with a label.
     TooLong,
 }
 
@@ -52,20 +42,17 @@ impl std::fmt::Display for HpkeError {
 
 impl std::error::Error for HpkeError {}
 
-/// An X25519 private key. Wiped on drop.
 pub struct PrivateKey {
     secret: x25519_dalek::StaticSecret,
 }
 
 impl PrivateKey {
-    /// Panics when the OS cannot supply randomness.
     pub fn generate() -> Self {
         let mut bytes = Zeroizing::new([0u8; N_SK]);
         onetdns_core::rng::fill_random(&mut *bytes);
         Self::from_bytes(&bytes)
     }
 
-    /// DeriveKeyPair: the same input keying material always gives the same key.
     pub fn derive(ikm: &[u8]) -> Self {
         let prk = labeled_extract(&kem_suite_id(), b"", b"dkp_prk", ikm);
         let mut sk = Zeroizing::new([0u8; N_SK]);
@@ -88,7 +75,7 @@ impl PrivateKey {
         x25519_dalek::PublicKey::from(&self.secret).to_bytes()
     }
 
-    /// Rejects a low-order point, which would fix the shared secret whatever this key is.
+    /// A low-order point would fix the shared secret.
     fn dh(&self, peer: &[u8]) -> Result<Zeroizing<[u8; 32]>, HpkeError> {
         let peer: [u8; N_PK] = peer.try_into().map_err(|_| HpkeError::InvalidKey)?;
         let shared = self
@@ -101,8 +88,6 @@ impl PrivateKey {
     }
 }
 
-/// Encapsulates to `pk_r` with a fresh ephemeral key. Returns `enc`, which the receiver needs, and
-/// the context that seals to it.
 pub fn setup_sender(pk_r: &[u8], info: &[u8]) -> Result<([u8; N_ENC], SenderContext), HpkeError> {
     setup_sender_with(pk_r, info, &PrivateKey::generate())
 }
@@ -128,9 +113,7 @@ pub fn setup_receiver(
     Ok(ReceiverContext(KeySchedule::new(&shared, info)))
 }
 
-/// Seals messages in order. Separate from `ReceiverContext` so one context never both seals and
-/// opens: the two directions share a key, and sealing on the receiving side would reuse the
-/// sender's nonces.
+/// Apart from `ReceiverContext`: one that did both would reuse the sender's nonces.
 pub struct SenderContext(KeySchedule);
 
 impl SenderContext {
@@ -147,7 +130,7 @@ impl SenderContext {
     }
 }
 
-/// Opens messages in the order they were sealed. A failed open does not advance the sequence.
+/// A failed open does not advance the sequence.
 pub struct ReceiverContext(KeySchedule);
 
 impl ReceiverContext {
@@ -219,7 +202,6 @@ impl KeySchedule {
     }
 }
 
-/// The suite's KDF Extract, unlabeled.
 pub fn extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; N_H]> {
     let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
     let mut out = Zeroizing::new([0u8; N_H]);
@@ -227,7 +209,6 @@ pub fn extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; N_H]> {
     out
 }
 
-/// The suite's KDF Expand, unlabeled.
 pub fn expand(prk: &[u8; N_H], info: &[u8], out: &mut [u8]) -> Result<(), HpkeError> {
     Hkdf::<Sha256>::from_prk(prk)
         .expect("N_H is the SHA-256 PRK length")
@@ -235,8 +216,7 @@ pub fn expand(prk: &[u8; N_H], info: &[u8], out: &mut [u8]) -> Result<(), HpkeEr
         .map_err(|_| HpkeError::TooLong)
 }
 
-/// The suite's AEAD with a caller-supplied key and nonce. The caller must never reuse a nonce with
-/// the same key.
+/// `nonce` must never repeat under one key.
 pub fn seal(key: &[u8; N_K], nonce: &[u8; N_N], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     aead_seal(Aead::Aes128Gcm, key, nonce, aad, plaintext)
 }
@@ -250,7 +230,6 @@ pub fn open(
     aead_open(Aead::Aes128Gcm, key, nonce, aad, ciphertext).map_err(|_| HpkeError::Open)
 }
 
-/// DHKEM's ExtractAndExpand: binds the shared secret to both public keys.
 fn extract_and_expand(dh: &[u8; 32], enc: &[u8], pk_r: &[u8]) -> Zeroizing<[u8; 32]> {
     let suite = kem_suite_id();
     let prk = labeled_extract(&suite, b"", b"eae_prk", dh);

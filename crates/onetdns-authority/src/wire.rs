@@ -1,5 +1,3 @@
-//! The allocation-free UDP path for A and AAAA, written straight to the wire.
-
 use onetdns_proto::{DnsClass, RData, Record, RecordType, Writer};
 
 use super::layout::{stored_rrset, StoredRecord, STORED_TAG_A, STORED_TAG_AAAA};
@@ -37,9 +35,7 @@ impl ZoneStore {
         }
     }
 
-    /// RFC 6891 requires an OPT in the response when the request had one. Queries on this path
-    /// carry no options and DO is off, so only the UDP size goes in, and it is this server's value,
-    /// not the request's. The caller must have set ARCOUNT to 1, or parsers reject the message.
+    /// RFC 6891: a query with OPT gets one back. The caller has counted it in ARCOUNT.
     fn push_empty_opt(out: &mut Writer, udp_payload: u16) {
         out.push_u8(0);
         out.push_u16(RecordType::OPT.0);
@@ -48,8 +44,7 @@ impl ZoneStore {
         out.push_u16(0);
     }
 
-    /// Echoes the question name as received, not normalized: changing case makes clients using 0x20
-    /// encoding drop the answer.
+    /// Clients that mix case (0x20) drop an answer that changes it.
     fn write_question_prologue(
         out: &mut Writer,
         request: &SimpleRequest<'_>,
@@ -72,9 +67,7 @@ impl ZoneStore {
         prologue[qname_end + 2..qname_end + 4].copy_from_slice(&DnsClass::IN.0.to_be_bytes());
     }
 
-    /// Writes an A or AAAA answer to the wire. The owner is one compression pointer to the
-    /// question, which always sits at offset 12. On failure it clears the buffer and returns false;
-    /// a half-written answer must not remain.
+    /// The question's name is always at offset 12.
     fn write_address_response(
         zone: &Zone,
         records: &[StoredRecord],
@@ -93,9 +86,7 @@ impl ZoneStore {
         let flags = 0x8000 | 0x0400 | (request.request_flags & 0x0190);
         Self::write_question_prologue(out, request, flags, answer_count, 0);
 
-        // Every answer in one RRset has the same length, owner, type, class, and rdlength.
-        // Reserving once and writing fixed-size records removes a small memcpy call per record;
-        // matching on qtype makes the length a compile-time constant.
+        // A constant length turns each record into fixed-size writes.
         let written = match qtype {
             RecordType::A => Self::fill_address_block::<{ 12 + 4 }>(
                 out,
@@ -136,13 +127,7 @@ impl ZoneStore {
         true
     }
 
-    /// Writes equal-size answer records into reserved space. Only TTL and rdata vary per record, so
-    /// the rest of the header is built once outside the loop. `LEN` is one record's wire length and
-    /// must be a constant so the writes unroll; `fill` writes each rdata and returns false when a
-    /// record cannot be written. Returns true when all were written; on false the caller must clear
-    /// the buffer.
-    ///
-    /// LEN must equal 12 plus rdata_len; otherwise rdlength silently disagrees with the rdata.
+    /// `LEN` is 12 bytes of header and the rdata.
     fn fill_address_block<const LEN: usize>(
         out: &mut Writer,
         records: &[StoredRecord],
@@ -178,8 +163,6 @@ impl ZoneStore {
         offset == block
     }
 
-    /// Writes NXDOMAIN or NODATA with the SOA in the authority section. Names are written
-    /// uncompressed; this path builds no compression table.
     fn write_negative_response(
         zone: &Zone,
         request: &SimpleRequest<'_>,
@@ -211,13 +194,7 @@ impl ZoneStore {
         true
     }
 
-    /// Writes a DNAME answer whose target lies outside the zone. The synthesized CNAME target is
-    /// the query name's leading labels plus the DNAME target; the leading part is already in the
-    /// question, so a compression pointer covers it and only the rest is written.
-    ///
-    /// Not used when the target is in the zone, which needs further chasing on the structured path,
-    /// or when the query name's case differs, since the pointed-to bytes are the original name and
-    /// would change the result.
+    /// Only when the case matches: the pointer reuses the name as the query wrote it.
     #[allow(clippy::too_many_arguments)]
     fn write_external_dname_response(
         zone: &Zone,
@@ -294,16 +271,11 @@ impl ZoneStore {
     }
 }
 
-/// Request values the fast path needs to build a response. The five always travel together; as
-/// separate arguments, dropping one would still compile and silently send an answer that does not
-/// match the query.
 pub struct SimpleRequest<'a> {
-    /// As received, to echo its case.
     pub original_qname: &'a [u8],
     pub qtype: RecordType,
     pub id: u16,
     pub request_flags: u16,
-    /// UDP size for the response OPT; None means no OPT.
     pub edns: Option<u16>,
 }
 

@@ -8,8 +8,7 @@ use std::time::Duration;
 use onetdns_core::signal::{wait_any, Signal, RESUME_LAG};
 use onetdns_core::Uptime;
 
-/// Anyone on the link can trigger solicited advertisements, so failures can be just as
-/// frequent; only powers of two are logged, so logging adds no load.
+/// Anyone on the link can cause these, so only powers of two are logged.
 static SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 const AF_INET6: c_int = 10;
@@ -50,7 +49,6 @@ struct Cmsghdr {
 
 #[repr(C)]
 struct Ipv6Mreq {
-    /// 0 lets the kernel choose.
     multiaddr: [u8; 16],
     interface: u32,
 }
@@ -90,7 +88,6 @@ fn cmsg_align(length: usize) -> usize {
     (length + align - 1) & !(align - 1)
 }
 
-/// ff02::1 on this interface; advertisements go here.
 fn all_nodes(ifindex: u32) -> [u8; 28] {
     let mut b = [0u8; 28];
     b[0..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
@@ -103,9 +100,7 @@ fn all_nodes(ifindex: u32) -> [u8; 28] {
     b
 }
 
-/// Receives one router solicitation and decides whether to answer it. Truncated messages or
-/// control data are dropped: trusting them would pass the checks with the hop limit or
-/// destination missing.
+/// A truncated message could hide a missing hop limit or destination.
 fn recv_rs(fd: c_int, cfg: &RaConfig, buf: &mut [u8]) -> bool {
     let mut source = SockaddrIn6::default();
     let mut control = [0u8; 128];
@@ -122,7 +117,7 @@ fn recv_rs(fd: c_int, cfg: &RaConfig, buf: &mut [u8]) -> bool {
         msg_controllen: control.len(),
         msg_flags: 0,
     };
-    // Never blocks, so a wakeup with nothing to read cannot hold off the next advertisement.
+    // Never blocks, so a stray wakeup cannot hold off the next advertisement.
     let n = unsafe { recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
     if n <= 0
         || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
@@ -183,8 +178,6 @@ fn recv_rs(fd: c_int, cfg: &RaConfig, buf: &mut [u8]) -> bool {
     )
 }
 
-/// The raw ICMPv6 socket, and whether it answers solicitations: without every option that
-/// needs, it only advertises periodically.
 pub(super) struct Socket {
     fd: OwnedFd,
     solicited: bool,
@@ -213,11 +206,10 @@ impl Socket {
     }
 }
 
-/// Whether every option needed to answer solicitations is set.
 fn set_options(fd: c_int, interface_index: u32) -> bool {
     let hops: c_int = 255;
     let on: c_int = 1;
-    // Router solicitations go to ff02::2, which hosts with forwarding off do not join.
+    // Hosts with forwarding off do not join ff02::2.
     let all_routers = Ipv6Mreq {
         multiaddr: [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02],
         interface: interface_index,
@@ -238,7 +230,6 @@ fn set_option<T>(fd: c_int, level: c_int, name: c_int, value: &T) -> bool {
     unsafe { setsockopt(fd, level, name, (value as *const T).cast(), len) == 0 }
 }
 
-/// Sends one advertisement to every node on the link.
 pub(super) fn send(socket: &Socket, pkt: &[u8], interface_index: u32) {
     let dst = all_nodes(interface_index);
     // SAFETY: both buffers are live for the length of the call.
@@ -261,7 +252,6 @@ pub(super) fn send(socket: &Socket, pkt: &[u8], interface_index: u32) {
     }
 }
 
-/// Once `announce` is raised, advertises every interval and answers solicitations in between.
 pub(super) fn run(
     socket: &Socket,
     cfg: &RaConfig,
@@ -271,7 +261,7 @@ pub(super) fn run(
 ) {
     wait_any(&[shutdown, announce]);
     let mut buf = [0u8; 1500];
-    // Hosts age the advertised lifetimes in real time, so time spent suspended counts.
+    // Hosts age the lifetimes in real time, so time spent suspended counts.
     let mut due = Uptime::now();
     while !shutdown.is_raised() {
         let left = due.saturating_duration_since(Uptime::now());

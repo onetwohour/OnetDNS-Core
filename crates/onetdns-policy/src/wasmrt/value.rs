@@ -1,5 +1,3 @@
-//! Runtime values.
-
 use super::types::ValType;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,20 +11,16 @@ pub enum Value {
     Ref(Ref),
 }
 
-/// A reference. Store objects are addressed by index into the store's tables of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ref {
     Null,
     Func(u32),
-    /// A host value as `externref`.
     Extern(u32),
-    /// A host value as `anyref`, after `any.convert_extern`.
     Host(u32),
     I31(u32),
     Struct(u32),
     Array(u32),
     Exn(u32),
-    /// An `i31`, struct or array as `externref`, after `extern.convert_any`.
     ExternI31(u32),
     ExternStruct(u32),
     ExternArray(u32),
@@ -112,7 +106,6 @@ impl Value {
         }
     }
 
-    /// An address operand of a 32- or 64-bit memory or table, as an unsigned offset.
     pub(crate) fn address(self) -> u64 {
         match self {
             Value::I32(v) => u64::from(v as u32),

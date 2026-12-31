@@ -9,10 +9,6 @@ use crate::testing::{
 };
 
 #[test]
-/// Delegations with several name servers but glue for only some are common. Resolving the
-/// remaining names first would turn each into a resolution from the root and exhaust the
-/// budget. The glueless name servers point at a silent address, so resolving them first fails
-/// this test.
 fn a_referral_with_partial_glue_uses_what_it_has() {
     const PORT: u16 = 5406;
     /// Nothing listens here; a delegation to it spends the whole timeout.
@@ -81,8 +77,6 @@ fn a_referral_with_partial_glue_uses_what_it_has() {
 }
 
 #[test]
-/// Minimization gets an empty answer without delegation at an empty non-terminal; treating it
-/// as a path failure would make such names SERVFAIL wherever hardening is on.
 fn harden_referral_path_allows_empty_non_terminals() {
     const PORT: u16 = 5408;
 
@@ -136,8 +130,6 @@ fn harden_referral_path_allows_empty_non_terminals() {
 }
 
 #[test]
-/// The turn cap adds the label count for minimization, so without counting delegations
-/// separately a limit of 1 would still resolve a name delegated twice.
 fn recursion_limit_bounds_followed_delegations() {
     const PORT: u16 = 5407;
     let root_server = spawn_server("127.0.0.80", PORT, |req| {
@@ -169,11 +161,6 @@ fn recursion_limit_bounds_followed_delegations() {
 }
 
 #[test]
-/// The server answers from the child zone, so NS for a minimized query comes as an
-/// authoritative answer, not a delegation. Missing the cut would take the current zone for the
-/// parent, discard the negative answer carrying the child's SOA as irrelevant and return
-/// SERVFAIL. Following it accepts the NXDOMAIN for the empty non-terminal and asks again with
-/// the full name.
 fn an_authoritative_ns_answer_is_followed_as_a_zone_cut() {
     const PORT: u16 = 5413;
     let (root, ds_queries) = spawn_cohosted_zones(
@@ -206,10 +193,6 @@ fn an_authoritative_ns_answer_is_followed_as_a_zone_cut() {
 }
 
 #[test]
-/// The shared server answers NODATA for the child's apex with the child's SOA. That SOA is
-/// below the current zone; refusing the answer failed every server and ended in SERVFAIL. The
-/// cut it shows is followed, the name asked again from the child, and the answer keeps the
-/// child's SOA, which gives the negative TTL.
 fn nodata_at_a_hidden_child_apex_is_accepted_with_its_soa() {
     const PORT: u16 = 5428;
     let (root, _) = spawn_cohosted_zones(

@@ -1,11 +1,4 @@
-//! State and resolution backends of the query handler every transport feeds into. `NativeServer`
-//! holds the config, the feature swap, and the backend choice; the `query` module applies access
-//! control, rate limits, cookies, policy, blocking, safe search, and client subnet before passing a
-//! query down the chain.
-//!
-//! Blocking happens up here, so caches below cannot skip per-client policy. Fast paths answer
-//! queries the cache has without parsing and simple queries for this server's zones without
-//! assembly; any feature that changes the response turns them off.
+//! Blocking happens above the caches, so none can skip a per-client policy.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -22,7 +15,6 @@ use onetdns_recurse::{Recursor, Resolved};
 use onetdns_security::CookieKeeper;
 
 mod authority;
-/// Builds query handler parts from config.
 pub(crate) mod config;
 mod handler;
 mod lane;
@@ -41,8 +33,7 @@ pub use views::{NativeView, Views};
 
 const OPT_COOKIE: u16 = 10;
 
-/// The UDP receive size this server advertises, from `edns_buffer_size`. Until the config arrives,
-/// the size a response fits in without fragmenting.
+/// Until the config arrives, the size a response fits in without fragmenting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdnsBuffer(pub u16);
 
@@ -59,13 +50,12 @@ const OPT_NSID: u16 = 3;
 /// Lowercase.
 const DDR_OWNER_WIRE: &[u8] = b"\x04_dns\x08resolver\x04arpa\x00";
 
-/// Compares case-insensitively, without allocating.
 fn ddr_owner(name: &ApName) -> bool {
     name.as_uncompressed_wire()
         .eq_ignore_ascii_case(DDR_OWNER_WIRE)
 }
 
-/// The longest query this server makes use of; anything longer carries bytes no answer depends on.
+/// Anything longer carries bytes no answer depends on.
 pub(crate) const MAX_LARGE_QUERY_BYTES: usize = {
     use onetdns_proto::name::MAX_NAME_LEN as NAME;
     // Type, class, TTL and RDATA length of a record; code and length of an EDNS option.
@@ -73,10 +63,9 @@ pub(crate) const MAX_LARGE_QUERY_BYTES: usize = {
     const OPTION: usize = 4;
     let header = 12;
     let question = NAME + 4;
-    // An IXFR request carries the client's SOA record, whose data is two names and five 32-bit fields.
+    // An IXFR request carries the client's SOA: two names and five 32-bit fields.
     let ixfr_soa = NAME + RR + 2 * NAME + 5 * 4;
-    // NSID and TCP keepalive are empty in a query, client subnet holds at most an IPv6 address, and
-    // padding fills to the next 128-octet block, as RFC 8467 asks of clients.
+    // RFC 8467 has clients pad to the next 128 octets.
     let options = OPTION
         + (OPTION + onetdns_security::cookie::MAX_COOKIE_LEN)
         + OPTION
@@ -92,24 +81,18 @@ pub(crate) const MAX_LARGE_QUERY_BYTES: usize = {
 
 #[derive(Clone, Default)]
 pub struct CookiePolicy {
-    /// Without a keeper, cookies are off.
     pub keeper: Option<Arc<CookieKeeper>>,
-    /// Rejects queries with a missing or wrong cookie.
     pub strict: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct SchedWindow {
-    /// Bitmask.
     pub days: u8,
-    /// Minutes since midnight.
     pub start_min: u32,
-    /// Minutes since midnight.
     pub end_min: u32,
 }
 
 #[derive(Debug, Default)]
-/// Windows when service blocking pauses.
 pub struct Schedule {
     pub windows: Vec<SchedWindow>,
 }
@@ -135,13 +118,9 @@ impl Schedule {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Set by `evaluate_lane_gates` from the config and facts outside it.
 pub(crate) struct LaneGates {
-    /// Cache-hit UDP queries.
     pub(crate) wire: bool,
-    /// Simple queries for this server's zones.
     pub(crate) authority: bool,
-    /// Recursive cold misses, without holding a thread while waiting.
     pub(crate) reactor: bool,
 }
 
@@ -160,8 +139,6 @@ impl LaneGates {
 }
 
 impl Default for LaneGates {
-    /// Opens all three; used by handlers not yet configured. A running server sets the result of
-    /// `evaluate_lane_gates` at start and on every config swap.
     fn default() -> Self {
         LaneGates {
             wire: true,
@@ -172,24 +149,13 @@ impl Default for LaneGates {
 }
 
 #[derive(Clone, Default)]
-/// Response features decided by one config, swapped together on reload. State that carries over
-/// between generations, such as the in-flight count, the recorder, and the safe search switch,
-/// lives in `NativeServer` instead; kept here, it would have to be carried over on every config
-/// change, and one missed would reset.
-///
-/// Fast paths read their gates, the chain generation, and the wire generation from this one value.
-/// If a new chain generation were visible with the old gates, the new chain's cache would store
-/// answers built under the old conditions and serve them for their whole TTL.
+/// One value: a new cache seen with old gates would keep answers of old conditions.
 pub struct NativeFeatures {
     pub block_aaaa: bool,
-    /// Synthesizes IPv6 answers from IPv4 ones.
     pub dns64_prefix: Option<[u8; 16]>,
-    /// Synthesizes even when an IPv6 answer exists.
     pub dns64_synthall: bool,
-    /// Blocks outside names that point to private addresses.
     pub rebind_protection: bool,
     pub rebind_allow: Vec<ApName>,
-    /// Answers with these addresses become NXDOMAIN.
     pub bogus_nxdomain: Vec<IpNet>,
     pub recurse_deny_answers: Vec<IpNet>,
     pub recurse_allow_answers: Vec<IpNet>,
@@ -199,7 +165,6 @@ pub struct NativeFeatures {
 
     pub inflight_max: usize,
 
-    /// dnstap output.
     pub dnstap: Option<Arc<onetdns_control::DnstapWriter>>,
 
     pub edns_buffer: EdnsBuffer,
@@ -215,39 +180,28 @@ pub struct NativeFeatures {
     pub minimal_responses: bool,
     /// So the size does not reveal the content.
     pub padding_block: usize,
-    /// How long DNS over TCP and DoT connections stay idle, advertised in EDNS TCP Keepalive. None
-    /// advertises nothing and leaves each transport its own idle limit.
     pub tcp_keepalive_100ms: Option<u16>,
-    /// ECS is in use, so responses echo the client's option.
     pub ecs_in_use: bool,
     pub harden_large_queries: bool,
-    /// The server resolves names outside its zones; answers say so with RA.
     pub(crate) recursion_offered: bool,
 
-    /// When on, `_dns.resolver.arpa` skips the fast paths so the DDR layer answers it.
     pub ddr_enabled: bool,
-    /// Questions the DHCP lease layer answers skip the fast paths; None without that layer.
     pub(crate) lease_names: Option<crate::resolver::layers::LeaseNameScope>,
-    /// Names whose answers fill ipsets skip the fast paths; None without that layer.
     pub(crate) ipset_names: Option<Arc<crate::resolver::layers::TrackedDomains>>,
 
-    /// Cache and recursive resolver of the current chain generation.
     pub(crate) lane_runtime: Option<Arc<LaneRuntime>>,
     pub(crate) lanes: LaneGates,
-    /// Bumped whenever a setting that changes responses changes, so entries from an earlier
-    /// generation carry another tag and do not go out again.
+    /// Bumped by every setting that changes responses, so older entries do not go out.
     pub(crate) wire_epoch: u32,
 }
 
 impl NativeFeatures {
-    /// RA for a response with this opcode. Only QUERY carries it: UPDATE reserves the bit (RFC
-    /// 2136), and NOTIFY has nothing to recurse.
+    /// UPDATE reserves the bit (RFC 2136), and NOTIFY has nothing to recurse.
     pub(crate) fn recursion_available(&self, opcode: u8) -> bool {
         self.recursion_offered && opcode == 0
     }
 
-    /// Questions a layer must see even when a fast path has an answer: a stored answer would hide a
-    /// lease that came later, or skip filling an ipset. `qname` is uncompressed wire in any case.
+    /// A stored answer would hide a later lease, or skip filling an ipset.
     pub(crate) fn chain_only(&self, qname: &[u8], qtype: u16) -> bool {
         self.lease_names
             .as_ref()
@@ -258,15 +212,11 @@ impl NativeFeatures {
                 .is_some_and(|names| names.covers(qname))
     }
 
-    /// RFC 8482 lists only three ways to avoid answering ANY in full, and refusal is not one of
-    /// them; otherwise the standard algorithm applies. A querier with DO gets the conventional
-    /// answer instead: a signed zone needs RRSIGs, and a synthesized record has none to attach. The
-    /// conventional answer is the standard algorithm.
+    /// Refusal is not among the ways of RFC 8482. DO needs signatures, which HINFO lacks.
     pub(crate) fn minimal_any(&self, request: &Message) -> bool {
         !self.allow_any && request.questions[0].qtype == ApRt::ANY && !request.dnssec_ok()
     }
 
-    /// The reactor lane is open and this generation has a resolver it can drive.
     pub(crate) fn reactor_resolves(&self) -> bool {
         self.lanes.reactor
             && self
@@ -275,12 +225,10 @@ impl NativeFeatures {
                 .is_some_and(|runtime| runtime.resolver.is_some())
     }
 
-    /// Equal only when both the block engine and the config generation match.
     pub(crate) fn wire_tag(&self, filter: &onetdns_filter::BlockEngine) -> u64 {
         (filter.id() << 32) | u64::from(self.wire_epoch)
     }
 
-    /// Moves the fast paths to the new chain generation's cache and resolver.
     pub(crate) fn adopt_chain(
         &mut self,
         factory: crate::cache::wire::WireEntryFactory,
@@ -299,7 +247,6 @@ pub struct NativeFeatureSwap {
     swap: SnapshotCell<NativeFeatures>,
     /// `lanes` of the stored set, so a closed fast path costs no load.
     lanes: AtomicU8,
-    /// So tests can pin the number of snapshots per query.
     #[cfg(test)]
     test_loads: AtomicUsize,
 }
@@ -326,18 +273,15 @@ impl NativeFeatureSwap {
         self.lanes.store(lanes, Ordering::Relaxed);
     }
 
-    /// A hint: while a store is in flight it may disagree with the set. A stale open costs a load
-    /// and the set's own gate; a stale closed sends the query to `handle()`, which serves anything.
+    /// A hint: it may disagree with the set while a store is in flight.
     pub(crate) fn lanes_hint(&self) -> LaneGates {
         LaneGates::from_bits(self.lanes.load(Ordering::Relaxed))
     }
 }
 
-/// Counts a query against `max_inflight` until dropped; without that limit it counts nothing.
 struct InflightGuard<'a>(Option<&'a AtomicUsize>);
 
 impl<'a> InflightGuard<'a> {
-    /// None when `max` queries are in flight already.
     fn take(count: &'a AtomicUsize, max: usize) -> Option<Self> {
         if max == 0 {
             return Some(Self(None));
@@ -386,9 +330,6 @@ pub(crate) fn normalized_text_name(name: &ApName) -> Option<String> {
     Some(out)
 }
 
-/// Reads a name under in-addr.arpa from the first octet, stopping at the first label that is not an
-/// octet. None outside in-addr.arpa; otherwise the octets read and whether every label below was
-/// one.
 fn reverse_v4_octets(name: &ApName) -> Option<(Vec<u8>, bool)> {
     let mut labels = name.labels().rev();
     if !labels.next()?.eq_ignore_ascii_case(b"arpa")
@@ -409,7 +350,6 @@ fn reverse_v4_octets(name: &ApName) -> Option<(Vec<u8>, bool)> {
     Some((octets, true))
 }
 
-/// False when octets are missing.
 fn is_private_v4(octets: &[u8]) -> bool {
     matches!(
         octets,
@@ -447,12 +387,9 @@ pub(crate) fn is_private_reverse(name: &ApName) -> bool {
     false
 }
 
-/// Names that must not be asked upstream.
 pub(crate) fn is_empty_zone(name: &ApName) -> bool {
     if let Some((octets, _)) = reverse_v4_octets(name) {
-        // The zone is set by its top octets, and labels below them are inside it even when they are
-        // not octets: DNS-SD asks names like lb._dns-sd._udp.0.1.168.192.in-addr.arpa per subnet.
-        // 100.64.0.0/10 is the carrier-grade NAT shared space, which RFC 7793 splits into 64 zones.
+        // RFC 7793 splits 100.64.0.0/10 into 64 zones. DNS-SD asks names below these octets.
         if is_private_v4(&octets)
             || matches!(octets.as_slice(), [100, b, ..] if (64u8..=127).contains(b))
         {
@@ -485,23 +422,17 @@ pub(crate) fn is_empty_zone(name: &ApName) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Decides whether a fallback path is tried: only a transport failure is worth asking again, and
-/// anything else would get the same result.
+/// Only a transport failure is worth asking a fallback.
 pub enum ResolveFailure {
-    /// Worth asking another way.
     TransportExhausted,
 
-    /// Asking again gives the same; carries the reason code for the client.
     Permanent(Option<u16>),
 
-    /// No socket or memory was free to ask upstream. Another way would need it too, and the name
-    /// may resolve once it is free.
+    /// Another way would need a socket or memory too.
     Busy,
 }
 
 impl ResolveFailure {
-    /// Whether the failure is about the question, so the same question may be failed again for a
-    /// while without asking.
     pub(crate) fn is_remembered(self) -> bool {
         self != Self::Busy
     }
@@ -510,8 +441,7 @@ impl ResolveFailure {
 #[derive(Clone)]
 pub enum ResolveOutcome {
     Response(Message),
-    /// An answer whose resolution met a name server an RPZ rule names, with that rule. Only the
-    /// response policy, which knows the client, may hand the answer out without applying the rule.
+    /// Only the response policy, which knows the client, may hand it out.
     NsRule(Message, FilterVerdict),
     Failure(ResolveFailure),
 }
@@ -533,7 +463,6 @@ impl ResolveOutcome {
         }
     }
 
-    /// Changes the answer, keeping the rule that came with it.
     pub fn map_answer(mut self, change: impl FnOnce(&mut Message)) -> Self {
         if let Some((answer, _)) = self.answer_mut() {
             change(answer);
@@ -542,12 +471,9 @@ impl ResolveOutcome {
     }
 }
 
-/// One slot in the resolution chain.
 pub trait Resolver: Send + Sync {
-    /// None when it cannot answer.
     fn resolve(&self, request: &Message) -> Option<Message>;
 
-    /// By default, no answer counts as a permanent failure.
     fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
         match self.resolve(request) {
             Some(response) => ResolveOutcome::Response(response),
@@ -555,18 +481,14 @@ pub trait Resolver: Send + Sync {
         }
     }
 
-    /// Resolves whatever is stored, to replace an answer before it expires. A layer that stores
-    /// answers passes this on and keeps what comes back; the others resolve as usual.
+    /// A layer that stores answers passes this on and keeps what comes back.
     fn refresh(&self, request: &Message) -> ResolveOutcome {
         self.resolve_outcome(request)
     }
 }
 
 #[derive(Clone)]
-/// The forward backend, swapped on reload without rebuilding the chain. The chain and the reactor
-/// lane both take the forwarder from here. Empty while the backend does not forward, so switching
-/// it to forward or split fills the slot without a restart. Queries already holding a forwarder
-/// finish on it.
+/// Queries already holding a forwarder finish on it.
 pub struct ForwardSlot {
     inner: Arc<SnapshotCell<Option<Arc<Forwarder>>>>,
 }
@@ -588,7 +510,6 @@ impl ForwardSlot {
         (*self.inner.load()).clone()
     }
 
-    /// The next query uses the new one.
     pub fn replace(&self, forwarder: Arc<Forwarder>) {
         self.inner.store(Arc::new(Some(forwarder)));
     }
@@ -608,8 +529,7 @@ impl Resolver for ForwardSlot {
 }
 
 #[derive(Clone)]
-/// Swaps one resolver on reload without rebuilding the chain. Queries already holding the slot
-/// finish on the previous one.
+/// Queries already holding the slot finish on the previous one.
 pub struct ResolverSlot {
     inner: Arc<SnapshotCell<dyn Resolver>>,
 }
@@ -625,7 +545,6 @@ impl ResolverSlot {
         self.inner.load()
     }
 
-    /// The next query uses the new one.
     pub fn replace(&self, resolver: Arc<dyn Resolver>) {
         self.inner.store(resolver);
     }
@@ -642,15 +561,10 @@ impl Resolver for ResolverSlot {
 }
 
 #[derive(Clone)]
-/// Where a client profile sends its clients' queries. Its own upstreams are wrapped in the same
-/// safety and cache layers; otherwise matching a client alone would skip policy and this server's
-/// zones.
 pub struct ClientUpstream {
     pub nets: Vec<IpNet>,
     pub ids: Vec<String>,
-    /// None uses the server's upstreams.
     pub resolver: Option<Arc<dyn Resolver>>,
-    /// Separates this route's answers in the shared cache.
     upstreams: Vec<String>,
 }
 
@@ -669,8 +583,7 @@ impl ClientUpstream {
         }
     }
 
-    /// A profile without upstreams of its own. It still takes the clients it matches, or a later
-    /// profile's upstreams would reach them.
+    /// Still takes the clients it matches, or a later profile would.
     pub fn server_upstreams(nets: Vec<IpNet>, ids: Vec<String>) -> Self {
         ClientUpstream {
             nets,
@@ -680,9 +593,7 @@ impl ClientUpstream {
         }
     }
 
-    /// The name separating this route's answers in the shared cache. The upstreams decide the
-    /// answers, not the clients: keyed by client, servers with different upstreams for the same
-    /// range would mix answers.
+    /// By upstreams, not clients: they decide the answers.
     pub fn namespace_key(&self) -> String {
         let mut upstreams = self.upstreams.clone();
         upstreams.sort_unstable();
@@ -691,8 +602,6 @@ impl ClientUpstream {
     }
 }
 
-/// Client upstream routes. Of the routes a client matches, the first in the list takes it, as the
-/// first matching profile gives its policy.
 #[derive(Default)]
 pub struct ClientRoutes {
     list: Vec<ClientUpstream>,
@@ -705,13 +614,11 @@ impl ClientRoutes {
         Self { list, index }
     }
 
-    /// None when the client's profile, if any, uses the server's upstreams.
     pub fn find(&self, client: &ClientInfo) -> Option<&Arc<dyn Resolver>> {
         self.list.get(self.index.first(client)?)?.resolver.as_ref()
     }
 }
 
-/// Exported as a metric.
 pub static DNSSEC_BOGUS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 fn recurse_failure(error: &onetdns_recurse::RecurseError) -> ResolveFailure {
@@ -728,7 +635,6 @@ fn recurse_failure(error: &onetdns_recurse::RecurseError) -> ResolveFailure {
     }
 }
 
-/// Reason code and text reported to the client.
 pub(crate) fn failure_diagnosis(
     failure: &ResolveFailure,
 ) -> (&'static str, &'static str, Option<u16>) {
@@ -758,7 +664,6 @@ pub(crate) fn note_dnssec_bogus(qname: &onetdns_proto::Name) {
     }
 }
 
-/// What a chain ends in. The reactor lane resolves with it too, asking the same servers.
 #[derive(Clone)]
 pub enum NativeBackend {
     Forward(Arc<Forwarder>),
@@ -770,8 +675,6 @@ impl NativeBackend {
         NativeBackend::Forward(Arc::new(forwarder))
     }
 
-    /// The end of a `backend` chain, if the lane can drive it: split resolution picks per name,
-    /// which the lane does not, and the lane forwards only where `Forwarder::reactor_can_ask` says.
     pub(crate) fn for_lane(
         backend: onetdns_config::BackendKind,
         recursion: Option<Arc<Recursion>>,
@@ -811,7 +714,6 @@ impl Resolver for NativeBackend {
 
 pub struct Recursion {
     pub(crate) recursor: Recursor,
-    /// Holds the rules on name servers. None where they do not apply.
     pub(crate) ns_rpz: Option<Arc<SharedFilter>>,
     pub(crate) block_ttl: Arc<AtomicU32>,
     pub(crate) local_ttl: Arc<AtomicU32>,
@@ -835,8 +737,6 @@ impl Recursion {
         }
     }
 
-    /// The recursive `answer` to `request`, as the chain passes it on, from the blocking path and
-    /// the reactor lane alike. `found` is what it came from.
     pub(crate) fn outcome(
         &self,
         request: &Message,
@@ -858,8 +758,7 @@ impl Recursion {
         let Some(rule) = rule.filter(|rule| !matches!(rule, FilterVerdict::Allow)) else {
             return ResolveOutcome::Response(answer);
         };
-        // The rule holds for the filter of this moment, so the answer lives no longer than the
-        // response the rule makes.
+        // The rule holds for the filter of this moment, so the answer lives no longer.
         let ttl = match rule {
             FilterVerdict::Rewrite(_) => &self.local_ttl,
             _ => &self.block_ttl,
@@ -876,10 +775,7 @@ fn forward(forwarder: &Forwarder, request: &Message) -> ResolveOutcome {
     }
 }
 
-/// A forwarder's answer as the chain passes it on, from the blocking path and the reactor lane
-/// alike. Clears AD: this server must not pass on as validated what it did not validate. Clears AA
-/// too, since the upstream is the authority, not this server; the authority layer above sets it
-/// for this server's zones.
+/// This server validated nothing here and is no authority, so AD and AA go.
 pub(crate) fn forwarded_answer(mut response: Message) -> Message {
     response.header.authentic_data = false;
     response.header.authoritative = false;
@@ -887,8 +783,6 @@ pub(crate) fn forwarded_answer(mut response: Message) -> Message {
     response
 }
 
-/// The recursor's answer as a response to `request`, without the DNSSEC records it did not ask for,
-/// its TTLs normalized.
 pub(crate) fn recursed_answer(request: &Message, mut response: Message) -> Message {
     response.header.id = request.header.id;
     response.questions.clone_from(&request.questions);
@@ -906,9 +800,7 @@ pub(crate) fn forward_failure(error: &onetdns_forward::ForwardError) -> ResolveF
     }
 }
 
-/// Normalizes TTLs per RFC 2181 before the response splits into the cache, the wire fast path, and
-/// the client, so all of them use the same values. Doing it on output would miss the path that
-/// sends prebuilt wire bytes.
+/// RFC 2181. Before the response splits, as wire bytes skip the output path.
 fn normalize_response_ttls(response: &mut Message) {
     onetdns_proto::normalize_ttls(&mut response.answers);
     onetdns_proto::normalize_ttls(&mut response.authorities);
@@ -917,16 +809,12 @@ fn normalize_response_ttls(response: &mut Message) {
 
 const NSEC3PARAM: ApRt = ApRt(51);
 
-/// DNSKEY and DS are not listed: clients ask for them directly, and stripping them would drop the
-/// very answer asked for.
+/// Without DNSKEY and DS, which clients ask for directly.
 fn is_dnssec_only_type(rtype: ApRt) -> bool {
     matches!(rtype, ApRt::RRSIG | ApRt::NSEC | ApRt::NSEC3 | NSEC3PARAM)
 }
 
-/// The recursive resolver always asks upstream with DO set, so it holds signatures for clients that
-/// want them; clients that did not ask get none, since they would only grow the response toward
-/// truncation. Answers of the type a client asked for are what it asked for, so they stay
-/// (RFC 4035).
+/// RFC 4035: only what the client did not ask for.
 pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Message) {
     let carries_dnssec = |section: &[ApRecord]| {
         section
@@ -951,7 +839,6 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
     response.additionals.retain(keep);
 }
 
-/// Whether the value does anything.
 pub trait GatePresence {
     fn gate_present(&self) -> bool;
 }
@@ -962,8 +849,7 @@ impl GatePresence for onetdns_policy::PolicyEngine {
     }
 }
 
-/// Swappable, and answers whether it is empty without cloning: checking the contents per query
-/// would cost a clone, so emptiness is a separate atomic.
+/// Loading to check for emptiness would cost a clone per query.
 pub struct GatedSwap<T> {
     swap: SnapshotCell<T>,
     present: AtomicBool,
@@ -978,7 +864,6 @@ impl<T: GatePresence> GatedSwap<T> {
         }
     }
 
-    /// From a value already shared.
     pub fn new(value: Arc<T>) -> Self {
         let present = value.gate_present();
         GatedSwap {
@@ -991,7 +876,6 @@ impl<T: GatePresence> GatedSwap<T> {
         self.swap.load()
     }
 
-    /// None while empty, without a load.
     pub fn load_present(&self) -> Option<onetdns_core::Snapshot<T>> {
         self.present().then(|| self.swap.load())
     }
@@ -1000,7 +884,6 @@ impl<T: GatePresence> GatedSwap<T> {
         self.present.load(Ordering::Acquire)
     }
 
-    /// Updates the emptiness flag together.
     pub fn store(&self, value: Arc<T>) {
         let present = value.gate_present();
         if present {
@@ -1013,19 +896,14 @@ impl<T: GatePresence> GatedSwap<T> {
     }
 }
 
-/// Fast-path resources that must belong to the same chain generation.
 pub(crate) struct LaneRuntime {
-    /// Lifetime policy; None when wire entries cannot be made.
     factory: Option<crate::cache::wire::WireEntryFactory>,
-    /// Shared by the wire path and the reactor lane.
     cache: crate::cache::CacheHandle,
-    /// None when the reactor lane cannot resolve for this generation.
     resolver: Option<NativeBackend>,
 }
 
 impl LaneRuntime {
-    /// The same cache and wire entries, resolved by `resolver` from now on. Kept as is while the
-    /// resolver stays, so the lanes on it keep their exchanges.
+    /// Kept as is while the resolver stays, so its lanes keep their exchanges.
     pub(crate) fn resolved_by(self: &Arc<Self>, resolver: Option<NativeBackend>) -> Arc<Self> {
         let unchanged = match (&self.resolver, &resolver) {
             (Some(now), Some(next)) => now.is(next),
@@ -1049,11 +927,6 @@ impl LaneRuntime {
         }
     }
 
-    /// Stores a sent response for the fast path to reuse, when it can be stored. `logged` is its
-    /// answer section when the query log is to show it for later hits.
-    ///
-    /// `epoch` is the cache generation taken before the resolution that built this response
-    /// started.
     pub(crate) fn store_wire_response(
         &self,
         epoch: crate::cache::CacheEpoch,
@@ -1094,7 +967,6 @@ impl LaneRuntime {
     }
 }
 
-/// Handles one query from start to finish.
 pub struct NativeServer {
     pub filter: Arc<SharedFilter>,
     pub acl: Arc<dyn AccessControl>,
@@ -1110,39 +982,30 @@ pub struct NativeServer {
     recorder: Option<Recorder>,
     mac_cache: Arc<crate::os::mac::MacCache>,
     safe_search: Arc<AtomicBool>,
-    /// Round-robin position.
     inflight: AtomicUsize,
     rotor: AtomicUsize,
 
     pub policy: Arc<GatedSwap<onetdns_policy::PolicyEngine>>,
 
-    /// None disables zone transfers.
     pub xfr_store: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
 
-    /// Transfer, dynamic update, and signing settings, swapped together.
     pub authority: Arc<SnapshotCell<AuthoritySettings>>,
 
     seen_signatures: std::sync::Mutex<authority::SeenSignatures>,
 
-    /// Called when a zone changes.
     pub update_notify: Option<Arc<dyn Fn(&ApName, u32) + Send + Sync>>,
 
-    /// Zones the primary announced.
     pub notify_kick: Arc<NotifyKick>,
 
-    /// Recent changes per zone, and the lock for changing one.
     pub ledger: crate::zones::SharedLedger,
 
-    /// Per-client answer views.
     pub views: Arc<GatedSwap<Views>>,
 
-    /// Zones the authority fast path answers from; None disables it.
     authority_wire_path: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
 }
 
 #[derive(Clone, Default)]
-/// Authority settings swapped as one set: when the zone list changes, transfer ranges and signing
-/// keys change together, and swapping them one by one would serve requests from a mismatched mix.
+/// One by one, a request could meet the ranges of one config and the keys of another.
 pub struct AuthoritySettings {
     pub xfr_allow: onetdns_core::NetIndex,
     pub tsig_keys: crate::zones::tsig::TsigKeys,
@@ -1191,8 +1054,6 @@ impl NativeServer {
         }
     }
 
-    /// Attaches the slot even to a generation the lane cannot resolve for, so the lane can be
-    /// enabled later.
     pub(crate) fn with_reactor_lane_runtime(
         self,
         resolver: Option<NativeBackend>,
@@ -1287,14 +1148,12 @@ impl NativeServer {
         self
     }
 
-    /// Shared by the schedule task and config swaps.
     pub fn with_safe_search(mut self, safe_search: Arc<AtomicBool>) -> Self {
         self.safe_search = safe_search;
         self
     }
 
-    /// None when nobody is watching, even with a recorder: building the name and reading the clock
-    /// costs every query, so nothing is built to be thrown away.
+    /// None when nobody watches, as building a record costs every query.
     pub fn events(&self) -> Option<&Recorder> {
         self.recorder.as_ref().filter(|r| r.collecting())
     }
@@ -1304,8 +1163,7 @@ impl NativeServer {
         self
     }
 
-    /// The management API's simulation and explanation read the same slot; holding a copy would
-    /// answer with the old policy after a config change.
+    /// The simulation must read this slot, not a copy.
     pub fn with_policy(mut self, policy: Arc<GatedSwap<onetdns_policy::PolicyEngine>>) -> Self {
         self.policy = policy;
         self
@@ -1347,7 +1205,6 @@ impl NativeServer {
         crate::resolver::layers::outcome_to_option(self.resolve_for(request, client))
     }
 
-    /// Recorded in the query log.
     fn resolver_mode(&self, client: &ClientInfo) -> &'static str {
         if self.client_upstreams.find(client).is_some() {
             "client_route"

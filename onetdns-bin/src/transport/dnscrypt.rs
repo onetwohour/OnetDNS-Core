@@ -1,6 +1,4 @@
-//! DNSCrypt listeners, on UDP and TCP at the same address, and the provider key that signs their
-//! certificates. Clients retry over TCP after a failure or a truncated response, so UDP alone
-//! would break them.
+//! Clients retry over TCP after a truncated answer, so UDP alone would break them.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -35,8 +33,6 @@ use tcp::{DnscryptTcp, Server};
 
 const CERT_VALID_SECS: u32 = 24 * 60 * 60;
 
-/// The provider name and public key DNSCrypt clients must trust; `None` while no DNSCrypt listener
-/// is open.
 #[derive(Clone)]
 pub(crate) struct DnscryptIdentity {
     pub(crate) provider_name: String,
@@ -45,9 +41,6 @@ pub(crate) struct DnscryptIdentity {
 
 pub(crate) type DnscryptIdentitySlot = Arc<Mutex<Option<DnscryptIdentity>>>;
 
-/// Keyed by address, provider name, thread counts and relay settings; a listener whose key is
-/// unchanged is left alone. Fails when the provider key cannot be read or an address cannot be
-/// opened.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn reconcile_dnscrypt(
     cfg: &Config,
@@ -58,7 +51,7 @@ pub(crate) fn reconcile_dnscrypt(
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     identity: &DnscryptIdentitySlot,
 ) -> Result<(), String> {
-    // The relay refuses this server's own listeners, so they are part of its settings.
+    // The relay refuses this server's own listeners.
     let relay_settings = if cfg.dnscrypt_relay {
         format!(
             "relay {:?} {:?} {:?}",
@@ -88,7 +81,6 @@ pub(crate) fn reconcile_dnscrypt(
     let need_new = wanted
         .iter()
         .any(|(key, _)| !live.iter().any(|listener| listener.key == *key));
-    // Closes the listeners the config no longer names, with their entries.
     let retire_unwanted = |live: &mut Vec<Listener>| {
         live.retain(|listener| {
             let keep = wanted.iter().any(|(want, _)| *want == listener.key);
@@ -133,8 +125,7 @@ pub(crate) fn reconcile_dnscrypt(
         if live.iter().any(|listener| listener.key == *key) {
             continue;
         }
-        // The address is unchanged but its config changed, so the old listener closes first;
-        // reopening while it holds the address would fail as in use.
+        // Its config changed, so the old listener closes first to free the address.
         let prefix = format!("dnscrypt|{addr}|");
         let mut index = 0;
         while index < live.len() {
@@ -145,7 +136,7 @@ pub(crate) fn reconcile_dnscrypt(
                 index += 1;
             }
         }
-        // Clients that fetched the handed-over listener's certificate seal to its resolver key.
+        // Clients that fetched the old certificate seal to its resolver key.
         let provider = match set.take_dnscrypt_key(*addr) {
             Some(secret) => provider.with_resolver_secret(&secret, CERT_VALID_SECS),
             None => provider.clone(),
@@ -164,8 +155,6 @@ pub(crate) fn reconcile_dnscrypt(
             .map(|value| value.to_string())
             .unwrap_or_else(|_| addr.to_string());
         let stop = Arc::<Signal>::default();
-        // The spec sends certificate lookups and truncated-response retries over TCP, and UDP alone
-        // would break them, so the same address listens on both.
         let server = Server {
             provider: provider.clone(),
             handler: handler.clone(),
@@ -217,8 +206,7 @@ pub(crate) fn reconcile_dnscrypt(
             tcp,
             provider,
         };
-        // Started last: only a listener stops it, so a listener that failed to open would leave it
-        // asleep for the generation's end to wait on.
+        // Last, as only a listener stops it.
         let renewal = std::thread::Builder::new()
             .name("dnscrypt-cert-refresh".into())
             .spawn(move || loop {
@@ -240,7 +228,7 @@ pub(crate) fn reconcile_dnscrypt(
     }
     retire_unwanted(&mut live);
     live.extend(fresh);
-    // Listed once every address opened: a failure drops the listeners opened before it.
+    // After every address opened, as a failure drops those opened before it.
     for (addr, bound) in opened {
         onetdns_core::info!(event = "dnscrypt.started", %addr, "Accepting DNSCrypt queries (UDP and TCP)");
         registry.lock_recover().push(("dnscrypt", addr, bound));
@@ -248,16 +236,12 @@ pub(crate) fn reconcile_dnscrypt(
     Ok(())
 }
 
-/// UDP is served by a thread of its own, TCP by the stream loops.
 pub(super) struct Listener {
     key: String,
-    /// Ends the UDP thread and the certificate renewal.
     stop: Arc<Signal>,
     udp_thread: Option<JoinHandle<()>>,
-    /// Kept so `export` can hand it on; closed when the listener stops reading.
     udp: Option<UdpSocket>,
     tcp: StreamListener,
-    /// Kept so `export` can hand its resolver key on.
     provider: Provider,
 }
 
@@ -289,7 +273,6 @@ impl Listener {
         self.tcp.drain();
     }
 
-    /// Puts both sockets and the resolver key in `pool`; fails once it has stopped reading.
     pub(super) fn export(&self, pool: &mut SocketPool) -> io::Result<()> {
         let udp = match &self.udp {
             Some(udp) => udp.try_clone()?,
@@ -343,7 +326,6 @@ fn load_or_create_provider(
     ))
 }
 
-/// The pipeline as a UDP listener sees it.
 struct Pipeline(Arc<NativeServer>);
 
 fn udp_ctx(src: SocketAddr, raw: Option<&[u8]>) -> RequestCtx<'_> {
@@ -372,8 +354,7 @@ impl Handler for Pipeline {
         }
     }
 
-    /// The wire path goes first, so what it resolves lands in the wire cache and the reader answers
-    /// it next time.
+    /// The wire path first, so what it resolves lands in the wire cache.
     fn resolve(&self, query: &[u8], src: SocketAddr, budget: usize) -> Option<Vec<u8>> {
         if !is_query(query) {
             return None;
@@ -405,8 +386,7 @@ impl Handler for Pipeline {
     }
 }
 
-/// None when relaying is off. A relayed query goes only to an allowed port, and only to a public
-/// address that is not one of this server's listeners unless an allowed network names it.
+/// Only a public address, unless an allowed network names it.
 fn relay(cfg: &Config) -> Option<Arc<Relay>> {
     if !cfg.dnscrypt_relay {
         return None;
@@ -429,9 +409,6 @@ fn relay(cfg: &Config) -> Option<Arc<Relay>> {
     }
 }
 
-/// Serves DNSCrypt over UDP through the shared pipeline. A response larger than the query packet
-/// allows is truncated with TC set, as Do53 does, and the client retries over TCP or with more
-/// padding.
 fn serve(
     handler: Arc<NativeServer>,
     socket: UdpSocket,

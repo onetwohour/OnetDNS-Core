@@ -1,10 +1,4 @@
-//! Forwarding to upstreams over plain and encrypted transports. Each transport has its own module
-//! (doh, dot, quic for DoQ and DoH3); forwarder picks upstreams and fails over, reactor does the
-//! same for many queries on one thread, and exchange asks one server over a connection, for the
-//! recursive resolver too.
-//!
-//! Never pass an upstream's AD bit through: that would vouch to clients for DNSSEC authenticity
-//! this server did not check.
+//! Never pass an upstream's AD bit on: this server has not checked what it claims.
 
 mod bootstrap;
 mod classify;
@@ -59,18 +53,15 @@ use onetdns_proto::{RecordType, Writer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardError {
-    /// No upstream left to try.
     NoUpstream,
 
     Timeout,
 
     Io(String),
 
-    /// The response does not match the query, which may also mean spoofing.
     BadResponse,
 
-    /// No socket or thread was free to ask with, or no memory to take the answer in. Says nothing
-    /// about the upstream.
+    /// Says nothing about the upstream.
     Busy,
 }
 
@@ -97,7 +88,7 @@ impl std::fmt::Display for ForwardError {
 impl std::error::Error for ForwardError {}
 
 impl From<std::io::Error> for ForwardError {
-    /// `QuotaExceeded` means `onetdns_core::upstream` had no socket to give, so nothing was sent.
+    /// `QuotaExceeded` means there was no socket to give, so nothing was sent.
     fn from(error: std::io::Error) -> Self {
         match error.kind() {
             ErrorKind::WouldBlock | ErrorKind::TimedOut => ForwardError::Timeout,
@@ -107,10 +98,8 @@ impl From<std::io::Error> for ForwardError {
     }
 }
 
-/// A request whose connection failed, or whose server left it unprocessed.
 pub(crate) struct Lost {
     pub(crate) error: ForwardError,
-    /// The server left the request unprocessed, so a new connection may still answer it.
     unprocessed: bool,
 }
 
@@ -122,9 +111,7 @@ impl Lost {
         }
     }
 
-    /// Whether to ask the request again on a new connection: the lost connection was `kept` from
-    /// before and may have died while idle, or the server left the request unprocessed. A
-    /// connection opened for the request that loses it shows the server failing.
+    /// A connection opened for the request that loses it shows the server failing.
     pub(crate) fn asks_again(&self, kept: bool) -> bool {
         kept || self.unprocessed
     }
@@ -146,7 +133,6 @@ pub(crate) fn question_matches(req: &Message, resp: &Message) -> bool {
         })
 }
 
-/// Both ID and question must match; otherwise anyone's response would enter this server's cache.
 pub fn validate_response(
     request: &Message,
     response: &Message,
@@ -162,8 +148,7 @@ pub fn validate_response(
     Ok(())
 }
 
-/// Takes `age`, the seconds an HTTP cache held a DoH answer, off its TTLs, as RFC 8484 has a DoH
-/// client do, so the answer expires when it would have at the server.
+/// RFC 8484: the answer expires when it would have at the server.
 pub(crate) fn age_answer(answer: &mut Message, age: u32) {
     let records = answer
         .answers
@@ -175,10 +160,7 @@ pub(crate) fn age_answer(answer: &mut Message, age: u32) {
     }
 }
 
-/// Logs why an encrypted upstream connection failed. The reason is folded into TransportExhausted
-/// on the way up, and only here is it known whether the certificate expired, the CA is unknown, or
-/// the server is unreachable, which covers most encrypted upstream failures. Logs only power-of-two
-/// occurrences per transport, since a dead upstream fails every query.
+/// Only here is the reason known, and a dead upstream fails every query.
 pub(crate) fn note_upstream_connect_failure(
     transport: &'static str,
     addr: impl std::fmt::Display,
@@ -186,7 +168,7 @@ pub(crate) fn note_upstream_connect_failure(
     error: &impl std::fmt::Display,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    /// Per transport: dot, doh, doq, doh3, dnscrypt.
+    /// dot, doh, doq, doh3, dnscrypt.
     static COUNTS: [AtomicU64; 5] = [
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -207,20 +189,16 @@ pub(crate) fn note_upstream_connect_failure(
     }
 }
 
-/// Must be secure random: a sequential or predictable ID makes spoofed answers easy to match and
-/// lowers the bar for cache poisoning.
+/// A predictable ID makes spoofed answers easy to match.
 fn next_id() -> u16 {
     u16::from_be_bytes(onetdns_core::ephemeral_random_array())
 }
 
 thread_local! {
-    /// Keeps its buffer and compression table, so encoding a query allocates nothing once they
-    /// have grown.
     static QUERY_WRITER: RefCell<Writer> = RefCell::new(Writer::new());
 }
 
-/// Lends `query` encoded to `use_wire`, from a buffer this thread keeps. `use_wire` must not
-/// encode another query this way.
+/// `use_wire` must not encode another query this way.
 pub fn with_query_wire<R>(
     query: &Message,
     use_wire: impl FnOnce(&[u8]) -> R,

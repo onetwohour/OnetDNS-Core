@@ -21,22 +21,17 @@ pub(crate) enum Finish {
     Drop,
 }
 
-/// Queries by ID, with when each was received.
 pub(crate) type Seen = Mutex<Vec<(u16, Instant)>>;
 
-/// Answers `hit.example` at once, panics on `panic.example`, and has its lane do with the rest what
-/// the test tells it to.
 pub(crate) struct Script {
     pub(crate) active: AtomicBool,
     pub(crate) room: AtomicUsize,
     pub(crate) crash: AtomicBool,
     pub(crate) finish: Mutex<Finish>,
-    /// Lanes watch it, and answer what they hold once it is written to.
     pub(crate) side: Option<UdpSocket>,
     pub(crate) opened: AtomicUsize,
     pub(crate) closed: AtomicUsize,
     pub(crate) rounds: AtomicUsize,
-    /// Events that belong to no socket of the lane.
     pub(crate) strays: AtomicUsize,
     pub(crate) full: Seen,
     pub(crate) taken: Seen,

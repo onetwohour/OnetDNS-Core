@@ -1,5 +1,3 @@
-//! Memory limits of the cgroups that hold this process.
-
 use std::path::Path;
 
 pub(super) fn limit() -> Option<u64> {
@@ -7,9 +5,7 @@ pub(super) fn limit() -> Option<u64> {
     lowest(&groups, Path::new("/sys/fs/cgroup"))
 }
 
-/// The lowest limit on the process's cgroups and those above them, which hold it too. `groups`
-/// lists one `id:controllers:path` a line, as /proc/self/cgroup does; version 2 names no
-/// controllers. `mounts` is where the hierarchies are mounted.
+/// `groups` is /proc/self/cgroup: `id:controllers:path`, no controllers in version 2.
 fn lowest(groups: &str, mounts: &Path) -> Option<u64> {
     groups
         .lines()

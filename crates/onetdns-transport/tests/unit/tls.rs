@@ -23,8 +23,6 @@ fn integers_are_encoded_at_minimum_length() {
 }
 
 #[test]
-/// Generates several certificates so both top-bit cases occur. This side's parser and GnuTLS
-/// accept redundant padding, so only this test catches it.
 fn every_generated_serial_is_minimal_der() {
     let mut saw_high_bit = false;
     let mut saw_low_bit = false;
@@ -49,7 +47,7 @@ fn every_generated_serial_is_minimal_der() {
     assert!(saw_high_bit && saw_low_bit, "난수가 한쪽으로만 나왔습니다");
 }
 
-/// The serial's content bytes. Only short-form lengths occur here.
+/// Only short-form lengths occur here.
 fn first_serial_content(der: &[u8]) -> Vec<u8> {
     let mut i = 0usize;
     // Certificate, then TBSCertificate.

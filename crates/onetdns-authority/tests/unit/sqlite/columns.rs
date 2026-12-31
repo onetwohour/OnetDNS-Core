@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// A column counted twice or left out would give the zone text of another column, or none.
 fn each_stored_column_counts_once() {
     for (sql, want) in [
         (

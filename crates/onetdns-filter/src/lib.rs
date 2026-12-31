@@ -1,10 +1,3 @@
-//! Ad and tracker blocking engine. Lists are compiled into domain sets, and each query is judged
-//! against them in a fixed priority order. Engines are swapped atomically, so the query path takes
-//! no locks.
-//!
-//! Loading may be slow but verdicts must be fast, so loading freezes the sets into their compact
-//! form.
-
 mod cache;
 mod compact;
 mod table;

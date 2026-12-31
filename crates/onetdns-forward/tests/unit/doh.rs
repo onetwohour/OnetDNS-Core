@@ -19,8 +19,6 @@ fn doh_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
     (upstream.addr, upstream.trust)
 }
 
-/// Answers each query with an A record of `ip`; a `one_shot` server hangs after the first
-/// answer on a connection.
 fn doh_server_ex(ip: Ipv4Addr, one_shot: bool) -> TlsUpstream {
     doh_upstream(move |query| {
         let answer = answer_for(query, ip);
@@ -59,8 +57,6 @@ fn doh_forward_verified_and_reuses_connection() {
 }
 
 #[test]
-/// Closing TCP without an alert leaves the server unable to tell a rejection from a connection
-/// cut on the way.
 fn doh_revocation_rejection_is_reported_to_the_server() {
     let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"h2");
     crate::trust::set_revocation_hook(Box::new(|_, host| {
@@ -151,8 +147,6 @@ fn doh_reused_zombie_fails_fast_then_reconnects() {
 }
 
 #[test]
-/// A connection opened for the query that loses it shows the server failing: asking again
-/// would only cost the server another connection and handshake.
 fn doh_query_lost_on_a_new_connection_is_not_asked_again() {
     let TlsUpstream {
         addr,
@@ -177,7 +171,6 @@ fn doh_query_lost_on_a_new_connection_is_not_asked_again() {
 }
 
 #[test]
-/// The server processed nothing of the query, so a new connection may still answer it.
 fn doh_query_left_unprocessed_on_a_new_connection_is_asked_again() {
     let refused = AtomicBool::new(false);
     let TlsUpstream {
@@ -202,8 +195,6 @@ fn doh_query_left_unprocessed_on_a_new_connection_is_asked_again() {
 }
 
 #[test]
-/// The PING ahead of the query is acknowledged before the server works on the query, so an
-/// answer that takes longer than a dead connection is given still comes on the connection.
 fn doh_slow_answer_arrives_on_the_same_connection() {
     let ip = Ipv4Addr::new(8, 8, 4, 4);
     let TlsUpstream {
@@ -259,7 +250,6 @@ fn doh_rejects_untrusted_cert() {
 }
 
 #[test]
-/// A stricter trust policy must not reuse connections or sessions from before.
 fn doh_cache_is_scoped_to_trust_policy() {
     let (addr, trust) = doh_server(Ipv4Addr::new(5, 5, 5, 6));
     let trusted = Forwarder::with_upstreams(
@@ -290,8 +280,6 @@ fn doh_bad_path_is_error() {
 }
 
 #[test]
-/// An error status is the server's answer to this query; dropping the connection and resending
-/// would repeat the handshake to get the same answer.
 fn doh_error_status_fails_only_that_query() {
     let TlsUpstream {
         addr,
@@ -330,7 +318,6 @@ fn doh_error_status_fails_only_that_query() {
 }
 
 #[test]
-/// Nothing on this machine can resolve dns.test, so an answer means the proxy did.
 fn doh_through_socks5_lets_the_proxy_resolve_the_name() {
     let TlsUpstream {
         addr,

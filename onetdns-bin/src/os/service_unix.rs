@@ -1,5 +1,3 @@
-//! Registers OnetDNS with systemd or launchd so it starts at boot.
-
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -26,7 +24,7 @@ const START_COMMAND: &str =
 
 pub(crate) fn install(config: Option<PathBuf>) -> BoxResult<String> {
     require_root("Installing")?;
-    // A system service has no user home, so the default config path would not be this user's.
+    // A system service has no user home, so the default path would not be this user's.
     let config =
         config.ok_or("Pass --config with the configuration file the service should use")?;
     let config = std::fs::canonicalize(&config)
@@ -73,7 +71,6 @@ fn utf8(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("The path is not valid UTF-8: {}", path.display()))
 }
 
-/// Removes the definition an install failed with, and returns the error to report.
 fn remove_after(error: String, path: &Path) -> String {
     match std::fs::remove_file(path) {
         Ok(()) => error,
@@ -192,7 +189,7 @@ fn systemd_quote(value: &str) -> Result<String, String> {
     Ok(format!("\"{escaped}\""))
 }
 
-/// The supervisor stays the main process across updates, so the default service type fits.
+/// The supervisor stays the main process across updates, so the default type fits.
 #[cfg(any(target_os = "linux", test))]
 fn systemd_unit(executable: &str, config: &str) -> Result<String, String> {
     let executable = systemd_quote(executable)?;

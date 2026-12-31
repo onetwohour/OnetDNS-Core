@@ -1,5 +1,3 @@
-//! The plain DNS listener of one address.
-
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,7 +10,6 @@ use super::ListenerSet;
 use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native::NativeServer;
 
-/// Dropping it stops the reading; its connections go on until idle, for at most DRAIN_LIMIT.
 pub(super) struct PlainListener {
     udp: Option<UdpServer>,
     tcp: Option<StreamListener>,

@@ -38,7 +38,6 @@ fn measure(label: &str, eng: &BlockEngine, names: &[Name], cl: &ClientInfo) {
     });
 }
 
-/// Repeats `run_once`, which asks `per_run` queries, and prints the cost of one query.
 fn time(label: &str, per_run: usize, run_once: impl Fn()) {
     for _ in 0..(12_000 / per_run).max(1) {
         run_once();
@@ -61,8 +60,6 @@ fn time(label: &str, per_run: usize, run_once: impl Fn()) {
     println!("{label}: {total} 판정 / {elapsed:?} → {per_ns:.1} ns/query (~{mqps:.1} Mqps)");
 }
 
-/// One name asked repeatedly, then 20,000 different names in turn, for hits, misses, and names
-/// under a listed one. `list` holds `||domain^` rules; `misses` holds names it does not block.
 fn measure_list(list: &str, misses: &str, cl: &ClientInfo) {
     let text = std::fs::read_to_string(list).expect("list");
     let started = Instant::now();
@@ -101,7 +98,6 @@ fn measure_list(list: &str, misses: &str, cl: &ClientInfo) {
     }
 }
 
-/// Verdict cost by rule count and kind. With `LIST MISSES` arguments, measures that list instead.
 #[expect(clippy::too_many_lines)]
 fn main() {
     let cl = client();
@@ -155,7 +151,6 @@ fn main() {
         );
     }
 
-    // The nameservers of one referral, one under a listed name and one not, and the answer.
     let asked = Name::from_str("www.site.example.").unwrap();
     let servers = [
         Name::from_str("a.ns7.bad.example.").unwrap(),
@@ -180,8 +175,6 @@ fn main() {
         });
     }
 
-    // RPZ QNAME triggers on owners and on `*.` owners, asked by an owner, a name under a `*.`
-    // owner, and a name no trigger covers.
     let n = 100_000;
     let zone: String = (0..n)
         .map(|i| format!("d{i}.rpz.test CNAME .\n*.w{i}.rpz.test CNAME .\n"))
@@ -198,7 +191,6 @@ fn main() {
         measure(&format!("verdict(RPZ {n}, {case})"), &engine, &name, &cl);
     }
 
-    // One client policy per address; the client asking holds the last one's.
     for n in [1_000u32, 100_000] {
         let address = |i: u32| std::net::Ipv4Addr::from(0x0a00_0000 + i);
         let policies = (0..n)
@@ -221,8 +213,7 @@ fn main() {
         );
     }
 
-    // Synthetic `||dNNNNNN.block.test^` lists, one name asked repeatedly per case. The names
-    // share one suffix, so the automaton is far smaller than for a real list.
+    // The names share one suffix, so the automaton is far smaller than for a real list.
     for n in [100_000usize, 500_000, 1_000_000] {
         let text: String = (0..n).map(|i| format!("||d{i:06}.block.test^\n")).collect();
         let started = Instant::now();

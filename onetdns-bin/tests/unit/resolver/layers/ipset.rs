@@ -104,7 +104,6 @@ fn a_failed_add_leaves_the_address_due() {
     assert_eq!(layer.due(&answer, 161).len(), 2);
 }
 
-/// Takes every add, so the test sees which addresses the layer added.
 fn watched(layer: IpsetLayer) -> IpsetLayer {
     IpsetLayer {
         add: |due| vec![Ok(()); due.len()],
@@ -138,8 +137,6 @@ fn untracked_answers_pass_through_untouched() {
 }
 
 #[test]
-/// The sets serve every client, and the rule withholds these addresses from the clients it
-/// applies to.
 fn addresses_that_came_with_a_nameserver_rule_are_not_added() {
     struct Ruled;
     impl Resolver for Ruled {
@@ -219,7 +216,6 @@ fn netlink_acks_fill_results_by_sequence() {
     );
 }
 
-/// Needs CAP_NET_ADMIN and a hash:ip set named `onetdns-test4`, e.g. in `unshare -rn`.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore]

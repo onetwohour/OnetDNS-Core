@@ -48,8 +48,6 @@ fn a_frame_is_read_once_all_of_it_has_arrived() {
 }
 
 #[test]
-/// A frame is refused by its first two bytes where they are enough, so none of an oversized one is
-/// waited for.
 fn frames_no_dashboard_sends_are_refused() {
     let headers: [(&str, [u8; 2]); 6] = [
         ("마스크가 없는 프레임", [0x81, 1]),

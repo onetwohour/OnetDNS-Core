@@ -13,7 +13,6 @@ fn newest(body: &str, current: &str, channel: UpdateChannel) -> Option<Option<Ve
     newest_candidate(listing, &v(current), channel).ok()
 }
 
-/// With other fields, like a GitHub response.
 fn listing(tags: &[&str]) -> String {
     let items: Vec<String> = tags
         .iter()
@@ -27,7 +26,6 @@ fn listing(tags: &[&str]) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// Unrelated to the release key.
 fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])
 }
@@ -122,8 +120,6 @@ fn signed_release_with_this_target_is_available() {
 }
 
 #[test]
-/// Releases without a manifest or signature, with another contract number, or without an
-/// executable for this target.
 fn releases_this_build_cannot_install_need_a_manual_install() {
     let keys = keys();
     let sign = |text: &str| signed(&signing_key(), text);

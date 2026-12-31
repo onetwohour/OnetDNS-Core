@@ -4,7 +4,6 @@ fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
-/// What a limiter that lets in one more connection with this socket still lacks.
 fn lack(limiter: &Arc<ConnectionLimiter>, socket: Socket) -> Option<Lack> {
     limiter.try_acquire(socket).err()
 }

@@ -1,5 +1,3 @@
-//! The DHCPv6 socket: reading requests and sending the replies.
-
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -11,10 +9,9 @@ use super::reply::handle;
 use super::Dhcp6Config;
 use crate::dhcp::{recv_queued, LEASE_FILE_RETRY, MAX_REQUEST_BATCH};
 
-/// Link-local group where directly attached clients find relays and servers.
+/// All_DHCP_Relay_Agents_and_Servers.
 const DHCP6_CLIENT_MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
 
-/// Joins the direct-client group on the chosen link.
 fn join_dhcp6_multicast_with<F>(interface_index: u32, mut join: F) -> std::io::Result<()>
 where
     F: FnMut(&Ipv6Addr, u32) -> std::io::Result<()>,
@@ -22,7 +19,7 @@ where
     join(&DHCP6_CLIENT_MULTICAST, interface_index)
 }
 
-/// Replies to direct clients go to UDP 546 whatever the source port.
+/// UDP 546, whatever the source port.
 fn direct_client_destination(mut peer: SocketAddr) -> SocketAddr {
     peer.set_port(546);
     peer
@@ -90,7 +87,6 @@ pub fn spawn_dhcp6(
         })
 }
 
-/// [`dhcp::socket::sendable`](crate::dhcp::socket::sendable) for a DHCPv6 reply.
 fn sendable(reply: &[u8], saved: bool) -> bool {
     saved || leases_in(reply).is_none_or(|(_, mut leases)| leases.next().is_none())
 }

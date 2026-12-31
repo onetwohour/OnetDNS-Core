@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// Ignoring it would drop the constraint.
 fn nameconstraints_unsupported_form_rejected() {
     let data = [0x30, 0x05, 0x81, 0x03, b'a', b'b', b'c'];
     let (mut dns, mut ips) = (Vec::new(), Vec::new());
@@ -51,7 +50,6 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `critical` is the BOOLEAN content byte.
 fn one_extension(oid: &[u8], critical: Option<&[u8]>, value: &[u8]) -> Vec<u8> {
     let mut ext = tlv(der::OID, oid);
     if let Some(critical) = critical {
@@ -66,7 +64,6 @@ fn basic_constraints(fields: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-/// Accepting certificates other verifiers reject would split verdicts between verifiers.
 fn extension_structure_is_strict_der() {
     let empty_seq = tlv(der::SEQUENCE, &[]);
     let with_critical =
@@ -109,7 +106,6 @@ fn extension_structure_is_strict_der() {
 }
 
 #[test]
-/// It may limit what the certificate allows, and skipping it would drop that limit.
 fn unknown_critical_extension_rejected() {
     let unknown = [0x2a, 0x03, 0x04];
     let empty_seq = tlv(der::SEQUENCE, &[]);
@@ -188,7 +184,6 @@ fn eku_and_san_reject_foreign_values() {
 }
 
 #[test]
-/// A URI in the CRL issuer field names who signs the list, not where to fetch it.
 fn crl_urls_come_from_full_names_only() {
     let uri = |text: &str| tlv(0x86, text.as_bytes());
     let name = |choice: u8, text: &str| tlv(der::context(0), &tlv(choice, &uri(text)));

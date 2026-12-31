@@ -1,13 +1,4 @@
-//! Drops to the configured user and group before any other thread starts, keeping only the
-//! capabilities for low ports and network administration.
-//!
-//! Capabilities and no_new_privs are per thread: libc applies setgid and setuid to every thread,
-//! but keepcaps, capset, and no_new_privs only to the caller. A thread started earlier would lose
-//! every capability without being locked; only threads started afterwards inherit the caller's
-//! state.
-//!
-//! Order matters: supplementary groups, group, then user. Changing the user first removes the right
-//! to change groups, and the group stays.
+//! keepcaps, capset and no_new_privs apply only to the calling thread.
 
 use std::ffi::CString;
 use std::sync::OnceLock;
@@ -33,15 +24,13 @@ const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
-/// Later generations only check that they run as the same user and group: every thread started
-/// after the drop inherits its state, and the kernel cannot tell which threads predate it.
 static DROPPED_TO: OnceLock<(libc::uid_t, libc::gid_t)> = OnceLock::new();
 
 fn last_err() -> String {
     std::io::Error::last_os_error().to_string()
 }
 
-/// Fails when unreadable; dropping without knowing the process is single-threaded is not safe.
+/// Fails when unreadable, as dropping is only safe while single-threaded.
 fn running_threads() -> Result<usize, String> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|error| format!("Could not read /proc/self/status to count threads: {error}"))?;
@@ -137,11 +126,7 @@ fn set_caps(caps: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
-/// Drops on the first call; later calls only check for the same user and group and fail otherwise.
-///
-/// The first call fails without dropping while other threads run, since dropping would leave them
-/// without capabilities or the lock. Adding or changing run_as_user therefore needs a service
-/// restart.
+/// Fails while other threads run: they would keep running without the lock.
 pub fn drop_privileges(user: &str, group: Option<&str>) -> Result<(), String> {
     let uid = resolve_uid(user)?;
     if uid == 0 {
@@ -197,12 +182,7 @@ pub fn drop_privileges(user: &str, group: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Drops a single-threaded process to the user and group and locks it. Already running as them, it
-/// only sets the kept capabilities and the lock; running as another ordinary user, it fails for
-/// lack of permission.
-///
-/// After the drop it checks that going back is impossible; otherwise a drop that did not take would
-/// go unnoticed.
+/// Groups before the user, which loses the right to change them.
 fn switch_identity(uid: libc::uid_t, gid: libc::gid_t) -> Result<(), String> {
     let current_uid = unsafe { libc::geteuid() };
     let current_gid = unsafe { libc::getegid() };
@@ -291,11 +271,7 @@ fn switch_identity(uid: libc::uid_t, gid: libc::gid_t) -> Result<(), String> {
     Ok(())
 }
 
-/// The supervisor re-executes its own binary when a child dies. A root-only executable or a noexec
-/// mount stops the dropped user from running it.
-///
-/// Returns the OS error when it cannot run. Unchecked, this would surface only when the first child
-/// dies, with nothing left to restart it.
+/// The supervisor re-executes its own binary when a child dies.
 pub fn executable_still_runnable(path: &std::path::Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
 

@@ -1,5 +1,3 @@
-//! Sends names under configured suffixes to their own upstreams.
-
 use std::sync::Arc;
 
 use onetdns_proto::{Message, Name};
@@ -14,7 +12,6 @@ pub struct StubLayer {
 }
 
 impl StubLayer {
-    /// Fails on an invalid or duplicate suffix.
     pub fn new(
         inner: Arc<dyn Resolver>,
         stubs: Vec<(String, Arc<dyn Resolver>)>,

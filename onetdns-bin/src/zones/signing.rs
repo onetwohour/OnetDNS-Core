@@ -1,6 +1,3 @@
-//! Loads or creates signing keys for authoritative zones, rolls ZSKs and renews signatures.
-
-/// Signing key rollover.
 mod rollover;
 
 pub(crate) use rollover::rollover_restart;
@@ -24,7 +21,6 @@ pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBu
     })
 }
 
-/// KSK and ZSK as separate keys.
 pub(crate) fn zone_is_split_key(zc: &onetdns_config::ZoneConfig) -> bool {
     if zc.dnssec_ksk.is_some() {
         return true;
@@ -33,7 +29,7 @@ pub(crate) fn zone_is_split_key(zc: &onetdns_config::ZoneConfig) -> bool {
     std::path::PathBuf::from(format!("{}.ksk", base.display())).exists()
 }
 
-/// The algorithm of the zone's new keys; an existing key file carries its own.
+/// An existing key file carries its own.
 fn key_algorithm(zc: &onetdns_config::ZoneConfig) -> Result<SignAlgorithm, String> {
     if zc.dnssec_algorithm.is_empty() {
         return Ok(SignAlgorithm::default());
@@ -46,7 +42,6 @@ fn key_algorithm(zc: &onetdns_config::ZoneConfig) -> Result<SignAlgorithm, Strin
     })
 }
 
-/// Renews the signatures due in the signed zones once a day, before they expire.
 pub(crate) fn spawn_resign_timer(
     zones: ZoneState,
     shutdown: Arc<Signal>,
@@ -60,8 +55,7 @@ pub(crate) fn spawn_resign_timer(
         })
 }
 
-/// Signs each signed zone that has signatures due again, under a new serial and reusing the others,
-/// and saves it. A zone with none due stays under the serial its secondaries hold.
+/// A zone with no signature due stays under the serial its secondaries hold.
 fn resign_zones(zones: &ZoneState) {
     let origins: Vec<onetdns_proto::Name> = zones
         .signers
@@ -70,9 +64,7 @@ fn resign_zones(zones: &ZoneState) {
         .map(|(origin, _)| origin.clone())
         .collect();
     for origin in origins {
-        // The zone and its keys are read under one lock. Read before it, the old content signed
-        // again would overwrite a dynamic update, and old keys could sign a zone a config apply
-        // replaced.
+        // Read before the lock, old content or keys could overwrite a change made meanwhile.
         let mut ledger = zones.ledger.lock_recover();
         let store = zones.store.load();
         let Some(zone) = store.zone_exact(&origin) else {
@@ -95,7 +87,7 @@ fn resign_zones(zones: &ZoneState) {
     }
 }
 
-/// Signed zones and their keys. Key rolls and config changes swap this one handle.
+/// Key rolls and config changes swap this one handle.
 pub(crate) type SharedZoneSigners =
     Arc<onetdns_core::SnapshotCell<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>>;
 
@@ -108,13 +100,10 @@ pub(crate) struct ZoneSigningCtx {
 }
 
 impl ZoneSigningCtx {
-    /// Whether `other` signs as this does: the same keys published, the same one in use and the
-    /// same denial.
     pub(crate) fn signs_like(&self, other: &Self) -> bool {
         self.mode == other.mode && self.signer.dnskeys() == other.signer.dnskeys()
     }
 
-    /// Logs the DS the parent zone needs for a zone these keys sign.
     pub(crate) fn log_signed(&self) {
         let Some(ds) = self.signer.ds() else {
             return;
@@ -134,8 +123,7 @@ impl ZoneSigningCtx {
         );
     }
 
-    /// Reuses signatures from `previous`, which must be records this server signed; signatures from
-    /// elsewhere would go out unverified.
+    /// `previous` must be signed by this server: other signatures would go out unverified.
     pub(crate) fn sign_reusing(
         &self,
         records: &[onetdns_proto::Record],
@@ -157,7 +145,6 @@ fn random_seed() -> [u8; 32] {
     s
 }
 
-/// The private key file of a new key.
 fn new_key_pem(algorithm: SignAlgorithm) -> Result<Zeroizing<String>, String> {
     // The file names no owner.
     let owner = onetdns_proto::Name::root();
@@ -193,10 +180,7 @@ fn load_or_create_key_pem(
     Ok(pem)
 }
 
-/// The active ZSK at `path`, a new one only for a zone that has no ZSK yet. A promotion stopped
-/// between its moves is put back first ([`rollover::recover_promotion`]); any other missing active
-/// key beside a rollover key is refused: a new key would sign with what no validator has seen, and
-/// the old one would hide that the active key was lost.
+/// A new key only when no rollover key is there, as validators have not seen it.
 fn load_active_zsk(
     path: &std::path::Path,
     algorithm: SignAlgorithm,
@@ -219,8 +203,7 @@ fn load_active_zsk(
     load_or_create_key_pem(path, "ZSK", algorithm)
 }
 
-/// Whether `key` is not yet in the DNSKEY set of `active` and `published`. Different keys can share
-/// a key tag, so only the same key is already there.
+/// Different keys can share a key tag, so only the same key is already there.
 fn is_new_key(
     key: &onetdns_dnssec::Dnskey,
     active: &onetdns_dnssec::Dnskey,
@@ -326,7 +309,6 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
     })
 }
 
-/// The DS as a zone file line, as the parent zone takes it.
 pub(super) fn ds_record_text(zone: &str, ds: &onetdns_dnssec::Ds) -> String {
     format!(
         "{zone} IN DS {} {} {} {}",

@@ -1,5 +1,3 @@
-//! The copy of a secondary zone saved by its last transfer, and when it was last known current.
-
 use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
@@ -15,13 +13,10 @@ use onetdns_proto::{Reader, Record, Writer};
 use crate::atomic_file::{atomic_write, atomic_write_with};
 use crate::zones::{zonemd_ok, ZonemdPolicy};
 
-/// What a saved copy starts with, before its serial and when it was last known current. A file
-/// that does not is not read, and the zone waits for its transfer.
+/// A file without it is not read, and the zone waits for its transfer.
 const MAGIC: &[u8] = b"OnetDNS secondary zone 2\n";
 
-/// Reads the copy saved by the last transfer, served as transferred, so the zone is served before
-/// the first transfer succeeds. None when the copy is older than it may be served, belongs to
-/// another origin, or fails ZONEMD.
+/// None when it is too old to serve, belongs to another origin, or fails ZONEMD.
 pub(crate) fn load_secondary_cache(
     config: &onetdns_config::SecondaryZone,
     global: &Config,
@@ -39,9 +34,7 @@ pub(crate) fn load_secondary_cache(
     Some(zone.with_source_name(Arc::from(super::SECONDARY_SOURCE)))
 }
 
-/// Saves `zone` for `load_secondary_cache`, as current at the wall-clock second `checked`: each
-/// record in wire form after its length, and a zero length at the end. A record is encoded alone,
-/// so a compressed name points only into its own record.
+/// Each record is encoded alone, so a compressed name points only into its own record.
 pub(super) fn save_secondary_cache(path: &Path, zone: &Zone, checked: u64) -> std::io::Result<()> {
     atomic_write_with(path, false, |file| {
         let mut out = BufWriter::new(file);
@@ -101,7 +94,7 @@ fn read_saved(path: &Path) -> std::io::Result<Zone> {
     Ok(zone)
 }
 
-/// The serial of a saved copy and the wall-clock second it was known current.
+/// The serial and the wall-clock second it was known current.
 fn read_head(file: &mut impl Read) -> std::io::Result<(u32, u64)> {
     let (mut magic, mut serial, mut checked) = ([0; MAGIC.len()], [0; 4], [0; 8]);
     file.read_exact(&mut magic)?;
@@ -122,9 +115,7 @@ fn secondary_refresh_state_path(path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(value)
 }
 
-/// The last wall-clock second the copy at `serial` was known current: the later of the one saved
-/// with the copy at `path` and the one its `.state` file records, each only for that serial. A
-/// second still to come is not believed.
+/// A second still to come is not believed.
 pub(super) fn last_checked(path: &Path, serial: u32) -> Option<u64> {
     let saved = File::open(path)
         .and_then(|mut file| read_head(&mut file))
@@ -139,7 +130,6 @@ pub(super) fn last_checked(path: &Path, serial: u32) -> Option<u64> {
         .max()
 }
 
-/// When the copy at `serial` was last known current, by the `.state` file beside `path`.
 fn state_checked(path: &Path, serial: u32) -> Option<u64> {
     let text = read_text_limited(&secondary_refresh_state_path(path), 64).ok()?;
     let (at, of) = text.trim().split_once(' ')?;
@@ -149,7 +139,6 @@ fn state_checked(path: &Path, serial: u32) -> Option<u64> {
     at.parse().ok()
 }
 
-/// Records that the copy at `serial` was known current at the wall-clock second `timestamp`.
 pub(super) fn mark_secondary_refresh(
     path: &Path,
     timestamp: u64,

@@ -103,8 +103,6 @@ fn utf8_bom_prefixed_document_parses() {
 }
 
 #[test]
-/// With a BOM, spans still index the original text; an offset would make a partial rewrite
-/// overwrite the wrong place.
 fn top_entries_spans_stay_original_relative_with_bom() {
     let body = "a = \"x\"\n[server]\nport = 53\n";
     let src = format!("\u{feff}{body}");
@@ -193,7 +191,6 @@ fn top_entries_spans_cover_exact_source_slices() {
 }
 
 #[test]
-/// Both paths must reject the same input, or one could be used to get around the other.
 fn top_entries_rejects_what_parse_rejects() {
     for bad in [
         "do_udp = true\ndo_udp = false\n",

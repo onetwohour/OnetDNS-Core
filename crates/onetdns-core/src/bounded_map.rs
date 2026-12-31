@@ -1,8 +1,4 @@
-//! Bounded map with S3-FIFO eviction, the storage behind the response cache, rate-limit counters,
-//! and the other caches sized by entry count, and by memory where values vary in size. A hit only
-//! counts a use in its node; queues change only on insert and eviction. Nodes live in an arena (Vec)
-//! linked by 32-bit indexes instead of pointers, which halves the per-node link cost that dominates
-//! resident memory once a cache holds millions of entries.
+//! S3-FIFO. Links are 32-bit indexes, half the size of pointers.
 
 use std::borrow::Borrow;
 use std::collections::{hash_map::RandomState, HashMap};
@@ -10,37 +6,27 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 
 type NodeIndex = u32;
 
-/// Empty link. new keeps the capacity below this, so it never collides with an index.
+/// Above every index that `MAX_CAPACITY` allows.
 const NIL: NodeIndex = NodeIndex::MAX;
 
-/// The most entries one map holds.
 pub const MAX_CAPACITY: usize = NIL as usize - 1;
 
 type Digest = u32;
 
-/// Uses counted per entry, each worth one more round in the main queue.
 const MAX_USES: u8 = 3;
 
-/// Entries one eviction may keep before it evicts regardless, so an insert does bounded work however
-/// many entries are in use.
+/// So an insert does bounded work however many entries are in use.
 const MAX_KEPT_PER_EVICTION: u32 = 16;
 
-/// Weights count memory in units of this many bytes, so the heaviest entry a 65,535-byte answer can
-/// build fits the sixteen bits a node keeps, which hold at most 4,194,240 bytes.
+/// In these units the largest answer's entry fits a node's sixteen bits.
 const UNIT: usize = 64;
 
 pub(crate) use identity::IdentityHasher;
 
-/// Private so nothing outside the crate can name it and hash keys it does not seed.
 mod identity {
     use std::hash::Hasher;
 
-    /// Passes an already computed hash through: the seeded hasher hashes each key once, and the index
-    /// map uses the result as is.
-    ///
-    /// write_u32 multiplies by the golden-ratio constant. A raw 32-bit digest leaves the top bits zero,
-    /// so the top 7 bits std's map keeps as its control byte would all be equal and collisions would
-    /// pile up.
+    /// The multiply fills the top 7 bits, which std's map uses as its control byte.
     #[derive(Default)]
     pub struct IdentityHasher(u64);
 
@@ -67,33 +53,27 @@ mod identity {
     }
 }
 
-/// Digest to the head of its collision chain.
 type HashIndex = HashMap<Digest, NodeIndex, BuildHasherDefault<IdentityHasher>>;
 
-/// prev/next link the node's queue from newer to older; hash_next links nodes with the same digest.
-/// Both chains run through the node, so collisions need no separate storage.
+/// Both chains run through the node, so collisions need no storage of their own.
 struct Node<K, V> {
     key: K,
     val: V,
     prev: NodeIndex,
     next: NodeIndex,
     hash_next: NodeIndex,
-    /// In units, at least 1. Sixteen bits fill the padding after the links, so weighing costs no
-    /// memory.
+    /// In units, at least 1. Fills the padding after the links.
     weight: u16,
     uses: u8,
     main: bool,
 }
 
-/// A place in the arena. Free places link into a list through themselves, so freeing takes no
-/// memory beyond the arena.
+/// Free places link through themselves.
 enum Slot<K, V> {
     Node(Node<K, V>),
-    /// The next free place, or NIL.
     Free(NodeIndex),
 }
 
-/// head is the newest node and tail the oldest; both are NIL or active nodes.
 #[derive(Clone, Copy)]
 struct Queue {
     head: NodeIndex,
@@ -112,64 +92,41 @@ impl Queue {
     };
 }
 
-/// New keys enter the small queue. When it evicts, a key used since it entered moves to the main
-/// queue, and any other leaves its digest in the ghost; a key that returns while the ghost still
-/// holds its digest enters the main queue directly. The main queue keeps an entry one more round
-/// per use. Keys seen once therefore churn the small queue without pushing out the keys in use.
-///
-/// Digests are 32 bits, so collisions do happen; lookups walk the chain comparing full keys.
-/// Trusting the digest alone would let two names share one cache entry.
-///
-/// The arena never holds more than `cap` places, and every place the free list reaches is
-/// `Slot::Free`.
+/// Digests collide, so lookups compare whole keys.
 pub struct BoundedMap<K, V> {
     cap: usize,
-    /// What the entries may weigh together, in units.
     budget: usize,
-    /// The small queue's share of the count: a tenth, but at least one entry.
+    /// A tenth, but at least one entry.
     small_cap: usize,
-    /// Its share of the budget, in units: a tenth, but never less than the budget divided by the
-    /// count, rounded down, just as `small_cap` is at least one entry. It is also the most one
-    /// entry may weigh, though a node holds no more than 65,535 units: room for a heavier one would
-    /// come out of the main queue, from entries in use.
+    /// Also the most one entry may weigh, or a heavy one would push out entries in use.
     small_budget: usize,
     map: HashIndex,
     hash_builder: RandomState,
     nodes: Vec<Slot<K, V>>,
-    /// The first free place, or NIL.
     free: NodeIndex,
     small: Queue,
     main: Queue,
-    /// Digests of keys recently evicted from the small queue, one per slot; empty until the first
-    /// such eviction. An empty slot reads as digest 0, so a key with that digest skips the small
-    /// queue.
+    /// One digest per slot; an empty slot reads as digest 0.
     ghost: Box<[Digest]>,
 }
 
 impl<K, V> BoundedMap<K, V> {
-    /// The most one entry takes in the map's own arrays: its place in the arena, the index's slots
-    /// for it, and its ghost slot. Memory its key or value points to is extra.
     pub const ENTRY_BYTES: usize = size_of::<Slot<K, V>>()
         + crate::memory::map_entry_bytes::<(Digest, NodeIndex)>()
         + size_of::<Digest>();
 }
 
 impl<K: Hash + Eq, V> BoundedMap<K, V> {
-    /// `cap` 0 becomes 1. Panics above [`MAX_CAPACITY`]: silently truncating a bad setting would
-    /// make link indexes collide with NIL and corrupt the queues.
+    /// Panics above `MAX_CAPACITY`: a truncated index would collide with NIL.
     pub fn new(cap: usize) -> Self {
         Self::with_hasher(cap, RandomState::new())
     }
 
-    /// Maps built from clones of one hasher hash a key alike, so a caller that picks among them by
-    /// `hasher.hash_one(key)` can pass that hash on to the `_hashed` lookups.
+    /// Maps from clones of one hasher hash a key alike, as the `_hashed` lookups need.
     pub fn with_hasher(cap: usize, hasher: RandomState) -> Self {
         Self::weighted(cap, cap.saturating_mul(UNIT), hasher)
     }
 
-    /// `with_hasher` for values of varying size: the entries also hold at most `budget` bytes
-    /// together, each charged what `put_weighted` gave it. Nothing is allocated until entries
-    /// arrive, so a map sized for a busy server costs an idle one nothing.
     pub fn weighted(cap: usize, budget: usize, hasher: RandomState) -> Self {
         let cap = cap.max(1);
         assert!(
@@ -197,12 +154,10 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.small.len + self.main.len
     }
 
-    /// Past this, `put` evicts.
     pub fn cap(&self) -> usize {
         self.cap
     }
 
-    /// Of the entries together, in units.
     fn units(&self) -> usize {
         self.small.weight + self.main.weight
     }
@@ -219,8 +174,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.find_index(key).is_some()
     }
 
-    /// Does not count as a use, for stats and diagnostics where reading must not change what is
-    /// evicted.
+    /// Does not count as a use, so reading for stats changes nothing.
     pub fn peek<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -230,8 +184,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(&self.node(idx).val)
     }
 
-    /// Does not count as a use. Background tasks use it to edit entries; counting would keep entries
-    /// nobody asks for from being evicted.
+    /// Does not count as a use, or background work would keep entries nobody asks for.
     pub fn peek_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -241,7 +194,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(&mut self.node_mut(idx).val)
     }
 
-    /// In no particular order, and without counting as a use.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.nodes.iter().filter_map(|slot| match slot {
             Slot::Node(node) => Some((&node.key, &node.val)),
@@ -249,7 +201,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         })
     }
 
-    /// Keeps the arena and ghost allocations so a reload does not allocate again.
     pub fn clear(&mut self) {
         self.map.clear();
         self.nodes.clear();
@@ -259,8 +210,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.ghost.fill(0);
     }
 
-    /// Seeded, so inputs cannot be chosen to collide. Truncates the 64-bit hash to 32 bits; the
-    /// chain walk and full key comparison handle collisions.
     #[inline]
     fn key_hash<Q: Hash + ?Sized>(&self, key: &Q) -> Digest {
         self.hash_builder.hash_one(key) as Digest
@@ -275,9 +224,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.find_index_with_hash(hash, key)
     }
 
-    /// Takes a digest already computed, so insert and remove do not hash twice. Compares the full
-    /// key even when digests match; skipping that lets two colliding names read each other's cache
-    /// entries.
+    /// Compares whole keys, or colliding names could read each other's entries.
     fn find_index_with_hash<Q>(&self, hash: Digest, key: &Q) -> Option<NodeIndex>
     where
         K: Borrow<Q>,
@@ -294,8 +241,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         None
     }
 
-    /// Panics on an inactive index: indexes are made only internally, so an inactive one means the
-    /// structure is already corrupt.
     #[inline]
     fn node(&self, idx: NodeIndex) -> &Node<K, V> {
         let Slot::Node(node) = &self.nodes[idx as usize] else {
@@ -320,7 +265,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         }
     }
 
-    /// Also moves its queue's head or tail when the node is at an end.
     fn unlink(&mut self, idx: NodeIndex) {
         let (prev, next, main, weight) = {
             let n = self.node(idx);
@@ -341,7 +285,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         queue.weight -= usize::from(weight);
     }
 
-    /// The node must already be unlinked.
     fn push_head(&mut self, idx: NodeIndex, main: bool) {
         let old_head = self.queue_mut(main).head;
         let node = self.node_mut(idx);
@@ -361,8 +304,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         queue.weight += weight;
     }
 
-    /// Writes the node only while the count can still grow, so repeated hits on a hot key leave
-    /// its cache line shared between cores.
+    /// Writes only while the count can grow, so a hot key's cache line stays shared.
     fn use_node(&mut self, idx: NodeIndex) -> &mut Node<K, V> {
         let node = self.node_mut(idx);
         if node.uses < MAX_USES {
@@ -371,7 +313,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         node
     }
 
-    /// Counts a use.
     pub fn get<Q>(&mut self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -381,7 +322,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(&self.use_node(idx).val)
     }
 
-    /// Counts a use.
     pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -391,8 +331,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(&mut self.use_node(idx).val)
     }
 
-    /// `get` with `hash_one(key)` from this map's hasher already computed. Any other value only
-    /// makes the lookup miss: it still compares the full key.
+    /// Any other value only makes the lookup miss.
     pub fn get_hashed<Q>(&mut self, hash: u64, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -402,7 +341,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(&self.use_node(idx).val)
     }
 
-    /// `get_mut` with the hash already computed, as for `get_hashed`.
     pub fn get_mut_hashed<Q>(&mut self, hash: u64, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -412,28 +350,16 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(&mut self.use_node(idx).val)
     }
 
-    /// `put_weighted` charging one unit, the least an entry is charged, so a map from `with_hasher`
-    /// is bounded by its count alone.
     pub fn put(&mut self, key: K, val: V) {
         self.put_weighted(key, val, UNIT);
     }
 
-    /// Inserts, or overwrites and counts a use, charging the value `bytes` of memory. It evicts
-    /// until the entry fits the count and the budget; if growing the arena or the index then fails
-    /// to allocate, it evicts once more to make room. With still no room it returns without
-    /// inserting: a missed cache insert is not a correctness problem, but panicking under memory
-    /// pressure kills the server. A value whose bytes, rounded up to whole 64-byte units, outweigh
-    /// the small queue's share or the 4,194,240 bytes a node holds is not stored, and the key's old
-    /// value is removed with it.
+    /// Without memory nothing is inserted: a panic here would kill the server.
     pub fn put_weighted(&mut self, key: K, val: V, bytes: usize) {
         self.put_weighted_with(key, val, bytes, |_, _| false, |_, _| {});
     }
 
-    /// `put_weighted` for a caller that also keeps the entries elsewhere, such as for reads that
-    /// skip its lock. `used` counts the uses that caller sees, as in `evict_with`, and `gone`
-    /// receives every entry that leaves the map, and the new one when it is not stored. Overwriting
-    /// stores the new key as well, so the entry it replaces leaves with its own key: a key may hold
-    /// what readers of the entry need.
+    /// `gone` receives every entry that leaves the map, and the new one if it is not stored.
     pub fn put_weighted_with(
         &mut self,
         key: K,
@@ -502,14 +428,12 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.push_head(idx, main);
     }
 
-    /// The weight of `bytes` of memory, or None for a value too heavy to store.
     fn charge(&self, bytes: usize) -> Option<u16> {
         let units = u16::try_from(bytes.div_ceil(UNIT).max(1)).ok()?;
         (usize::from(units) <= self.small_budget).then_some(units)
     }
 
-    /// Evicts others while the new weight puts the entries over budget, which may evict this entry
-    /// too.
+    /// May evict this entry too.
     fn overwrite(
         &mut self,
         idx: NodeIndex,
@@ -545,14 +469,11 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(self.remove_index(idx, hash).val)
     }
 
-    /// Removes the entry `put` would evict next and returns it.
     pub fn evict(&mut self) -> Option<(K, V)> {
         self.evict_with(|_, _| false)
     }
 
-    /// `evict` for a caller that sees uses the map does not, such as reads that skip its lock.
-    /// `used` runs on candidates with no use counted, and true counts one, under the same bound on
-    /// entries kept per eviction.
+    /// `used` tells of uses the map does not see, such as reads that skip its lock.
     pub fn evict_with(&mut self, mut used: impl FnMut(&K, &V) -> bool) -> Option<(K, V)> {
         let mut kept = 0;
         loop {
@@ -591,8 +512,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         }
     }
 
-    /// Removes every entry for which `keep` returns false, without changing the order or use counts
-    /// of the rest. `keep` runs once per entry, in no particular order.
     pub fn retain<F>(&mut self, mut keep: F)
     where
         F: FnMut(&K, &mut V) -> bool,
@@ -611,9 +530,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         }
     }
 
-    /// Unlinks the node from both chains, frees its slot, and returns the node. A node left in the
-    /// collision chain would leave a link to a freed slot for the next lookup to read; a broken
-    /// chain cannot be repaired, so this panics.
+    /// Panics if the chain is broken: the next lookup would read a freed slot.
     fn remove_index(&mut self, index: NodeIndex, hash: Digest) -> Node<K, V> {
         let hash_next = self.node(index).hash_next;
         let head = self
@@ -649,13 +566,11 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         node
     }
 
-    /// Multiply-shift maps the seeded digest onto the slots without a division.
+    /// Multiply-shift, without a division.
     fn ghost_slot(&self, digest: Digest) -> usize {
         ((u64::from(digest) * self.ghost.len() as u64) >> 32) as usize
     }
 
-    /// Allocates the ghost on first use, so a map that never fills pays nothing for it; if that
-    /// allocation fails the key is just not remembered.
     fn remember(&mut self, digest: Digest) {
         if self.ghost.is_empty() {
             let len = (self.cap - (self.cap / 10).max(1)).max(1);
@@ -682,16 +597,12 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         remembered
     }
 
-    /// Whether one more entry fits without allocating. The index needs room even for a digest it
-    /// holds already, since its insert reserves room first.
+    /// The index's insert reserves room even for a digest it holds.
     fn has_room(&self) -> bool {
         (self.free != NIL || self.nodes.len() < self.nodes.capacity())
             && self.map.len() < self.map.capacity()
     }
 
-    /// Makes room for one more entry; a no-op while there is room. The arena doubles, but never
-    /// past `cap`. Grows with try_reserve, so running out of memory is an Err, which the caller
-    /// answers by evicting.
     fn try_grow_one(&mut self) -> Result<(), ()> {
         if self.free == NIL && self.nodes.len() == self.nodes.capacity() {
             let len = self.nodes.len();

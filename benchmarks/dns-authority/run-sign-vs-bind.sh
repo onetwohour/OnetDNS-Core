@@ -1,5 +1,4 @@
 #!/bin/bash
-# BIND 9의 서명 비용을 재고, 파싱+쓰기 몫을 named-compilezone으로 분리한다.
 set -e
 D="$HOME/cmp-bind"
 W="$HOME/signcmp"

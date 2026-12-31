@@ -2,7 +2,6 @@ use super::*;
 use crate::resolver::layers::testing::{query, Mock};
 
 #[test]
-/// ANY takes every address the name holds; only a type it lacks is denied.
 fn any_answers_every_fixed_address() {
     let table = LocalAddressTable::new(
         &[("router.lan".into(), Ipv4Addr::new(192, 168, 0, 1))],

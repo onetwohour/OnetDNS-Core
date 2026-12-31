@@ -1,11 +1,8 @@
-//! Verdict preview and explanation for the management API.
-
 use onetdns_config::{BackendKind, Config};
 
 use crate::native::config::qtype_numbers;
 use crate::{native, os::localtime};
 
-/// Without sending a query.
 pub(crate) fn simulate_policy(
     policy: &onetdns_policy::PolicyEngine,
     filter: &onetdns_filter::SharedFilter,
@@ -110,10 +107,6 @@ pub(crate) fn backend_label(kind: BackendKind) -> &'static str {
     }
 }
 
-/// The backend and upstreams come from the config at call time; values captured at boot would
-/// explain the old path after a config change.
-///
-/// `cfg` and `zones` are the ones in effect now.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn explain_query(
     policy: &onetdns_policy::PolicyEngine,
@@ -196,7 +189,6 @@ pub(crate) fn explain_query(
     let safe_search = filter_client.safe_search();
 
     let decided = if cfg.block_aaaa && qtype == onetdns_proto::RecordType::AAAA.0 {
-        // The query path answers these with no records before the policy and the filter run.
         Decided {
             decision: "block".to_string(),
             rcode: "NOERROR".to_string(),
@@ -219,7 +211,7 @@ pub(crate) fn explain_query(
         .then(|| zones.zone_answering(&name, onetdns_proto::RecordType(qtype)))
         .flatten()
         .map(|zone| zone.origin().to_ascii_lower());
-    // The stub layer wraps the server's chain and every client route; the longest suffix wins.
+    // The stub layer wraps the server's chain and every client route.
     let stub = cfg
         .stub_zones
         .iter()
@@ -232,7 +224,7 @@ pub(crate) fn explain_query(
         .filter(|(suffix, _)| name.ends_with_ignore_case(suffix))
         .max_by_key(|(suffix, _)| suffix.num_labels())
         .map(|(_, zone)| zone);
-    // Picked as `ClientRoutes` picks them: the first profile the client matches, if it has any.
+    // As `ClientRoutes` picks them.
     let routing = cfg.routing_clients();
     let profile_upstreams = onetdns_core::ClientIndex::new(
         routing
@@ -242,8 +234,7 @@ pub(crate) fn explain_query(
     .first(&ci)
     .map(|at| &routing[at].upstreams)
     .filter(|upstreams| !upstreams.is_empty());
-    // The dynamic record layer wraps the authority and stub layers; which addresses it answers
-    // depends on health checks, so the preview does not name them.
+    // Which addresses it answers depends on health checks.
     let qname_key = name.canonical_key();
     let qtype_text = onetdns_proto::RecordType(qtype).text();
     let dynamic = cfg.dynamic_records.iter().any(|record| {
@@ -327,7 +318,6 @@ pub(crate) fn explain_query(
     )
 }
 
-/// What the query path does with a question, and the steps that decided it.
 struct Decided {
     decision: String,
     rcode: String,
@@ -336,7 +326,6 @@ struct Decided {
 }
 
 impl Decided {
-    /// The policy decides first; the filter decides what the policy passes on.
     fn by(
         pol: &str,
         exp: &onetdns_core::FilterExplanation<'_>,
@@ -352,15 +341,12 @@ impl Decided {
             (pol, _) => pol,
         }
         .to_string();
-        // A policy action skips the filter, so a dropped query only comes from one the policy
-        // passed on.
+        // A policy action skips the filter, so a drop only follows a query it passed on.
         let dropped = pol == "continue" && matches!(exp.verdict, FilterVerdict::Drop);
         let rcode = match (&exp.verdict, decision.as_str()) {
             (_, "refuse") => "REFUSED".to_string(),
             _ if dropped => "DROPPED".to_string(),
             (verdict, "block") => {
-                // A policy block answers with the configured `block_response`, as the query path
-                // does.
                 let response = match verdict {
                     FilterVerdict::Block(response) if pol == "continue" => *response,
                     _ => default_block,
@@ -391,8 +377,7 @@ impl Decided {
     }
 }
 
-/// Falling back to A for an unknown name would explain a different type without an error, so it is
-/// a format error, like a bad qname. None when unreadable.
+/// Falling back to A would explain a type nobody asked about.
 fn requested_qtype(text: &str) -> Option<u16> {
     qtype_numbers(&[text.to_string()]).first().copied()
 }

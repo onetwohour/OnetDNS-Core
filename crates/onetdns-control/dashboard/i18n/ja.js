@@ -1,4 +1,4 @@
-// Japanese text, keyed by the Korean screen text or by the English text of a server message.
+// Keyed by the Korean screen text or the English text of a server message.
 I18N.ja = {
   "개요": "概要",
   "대시보드": "ダッシュボード",

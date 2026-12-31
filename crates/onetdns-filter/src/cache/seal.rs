@@ -1,6 +1,3 @@
-//! The header around every file: its format, the input it was built from, and the payload's length
-//! and hash, all checked before any of the payload is decoded.
-
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha256};
@@ -30,8 +27,6 @@ pub(super) fn seal(
     header
 }
 
-/// Checks the header against what the caller expects and the payload against its hash, and returns
-/// the payload.
 pub(super) fn unseal<'a>(
     encoded: &'a [u8],
     magic: &[u8; 8],
@@ -49,8 +44,6 @@ pub(super) fn unseal<'a>(
     Ok(payload)
 }
 
-/// Checks a header against what the caller expects and against the file's length, and returns the
-/// payload hash it declares.
 fn check_header(
     header: &[u8],
     total_len: usize,
@@ -96,8 +89,7 @@ fn check_header(
 
 const READ_FAILED: &str = "Could not read the compiled filter cache";
 
-/// Checks the header, hashes the payload in a first pass over `file`, and returns to the payload's
-/// start, so the payload is decoded only once it is known to be intact.
+/// Hashed in a pass of its own, so nothing is decoded before it is known to be intact.
 pub(super) fn open_sealed<'f, R: Read + Seek>(
     file: &'f mut R,
     magic: &[u8; 8],
@@ -140,8 +132,6 @@ pub(super) fn open_sealed<'f, R: Read + Seek>(
     })
 }
 
-/// A payload read as it is decoded. Small fields pass through one reused buffer; large arrays are
-/// read straight into their own.
 pub(super) struct FileInput<R> {
     reader: R,
     buffer: Vec<u8>,
@@ -188,7 +178,7 @@ impl<R: Read> DecodeInput for FileInput<R> {
     }
 }
 
-/// Magic, layout tag, fingerprint, length, and hash.
+/// Magic, layout tag, fingerprint, length and hash.
 pub(super) const HEADER_BYTES: usize = 8 + 4 + 32 + 8 + 32;
 
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
@@ -231,7 +221,6 @@ impl<'a, W: Write> PayloadStream<'a, W> {
         }
     }
 
-    /// Large chunks skip the buffer.
     fn write_direct(&mut self, bytes: &[u8]) {
         if self.error.is_some() {
             return;

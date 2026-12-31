@@ -138,7 +138,6 @@ fn an_entry_count_the_message_cannot_hold_is_refused() {
 }
 
 #[test]
-/// The frame limit is derived from it.
 fn a_full_append_is_the_longest_message() {
     let cfg = Config::default();
     let entry = LogEntry {

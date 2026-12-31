@@ -1,5 +1,3 @@
-//! DNSSEC validation of answers and denials, and the SERVFAIL a bogus answer turns into.
-
 use std::rc::Rc;
 
 use onetdns_proto::{ede_code, Edns, Message, Name, Record, RecordType, ResponseCode};
@@ -10,20 +8,16 @@ use crate::walk::ZoneStep;
 use crate::Recursor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Insecure and Bogus must stay apart: an insecure zone is answered, a bogus one gets SERVFAIL.
+/// An insecure zone is answered; a bogus one gets SERVFAIL.
 pub(crate) enum SecurityStatus {
     Secure,
 
     Insecure,
 
-    /// Carries the EDE code for the client. Covers a signature that does not verify and also
-    /// missing keys that leave the zone neither validated nor proven unsigned; both block the
-    /// answer, for different reasons.
     Bogus(u16),
 }
 
 impl SecurityStatus {
-    /// The worse status wins: one broken RRset makes the whole answer untrustworthy.
     pub(crate) fn combine(self, other: Self) -> Self {
         match (self, other) {
             (Self::Bogus(code), _) => Self::Bogus(code),
@@ -34,8 +28,7 @@ impl SecurityStatus {
     }
 }
 
-/// The records a secure status vouches for, with their signatures: the only ones the response may
-/// then keep. Empty with any other status.
+/// Empty unless the status is secure.
 #[derive(Debug, Default)]
 pub(crate) struct Validated {
     pub(crate) answers: Vec<Record>,
@@ -43,8 +36,6 @@ pub(crate) struct Validated {
 }
 
 impl Recursor {
-    /// Validates how `msg` ends for `qname`, with the keys cached and those `fetched` for it. The
-    /// error is a step of `chain` whose keys are neither.
     pub(crate) fn validate_terminal<'a>(
         &self,
         qname: &Name,
@@ -68,8 +59,6 @@ impl Recursor {
         Ok((status, Validated::default()))
     }
 
-    /// A name configured insecure, signatures asked for themselves, which are not signed, and a
-    /// DNAME overflow, which carries nothing to check.
     fn status_without_keys(
         &self,
         qname: &Name,
@@ -84,7 +73,6 @@ impl Recursor {
         (unsigned || self.is_domain_insecure(qname)).then_some(SecurityStatus::Insecure)
     }
 
-    /// Accepts only the leaf zone as signer.
     fn validate_with_keys(
         &self,
         qname: &Name,
@@ -174,9 +162,7 @@ impl Recursor {
         }
     }
 
-    /// Down to the first step without keys, whose DS evidence decides the chain. A start whose keys
-    /// are already trusted needs none. The DS of a zone comes from the step below, where the
-    /// parent's referral recorded it.
+    /// The DS of a zone comes from the step below, where the parent's referral recorded it.
     pub(crate) fn build_chain_links<'a>(
         &self,
         chain: &'a [ZoneStep],
@@ -207,7 +193,6 @@ impl Recursor {
         Ok(links)
     }
 
-    /// Such a chain is not validated.
     pub(crate) fn chain_has_excessive_nsec3(&self, links: &[onetdns_dnssec::ChainLink]) -> bool {
         links.iter().any(|link| {
             onetdns_dnssec::nsec3_max_iterations(&link.ds_nsec3_records) > self.nsec3_max_iterations
@@ -215,7 +200,6 @@ impl Recursor {
     }
 }
 
-/// Answers blocked as bogus, exported as a metric.
 pub static VALIDATION_BOGUS_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -229,8 +213,6 @@ fn record_validation_bogus() {
     crate::testing::BOGUS_ANSWERS.with(|total| total.set(total.get() + 1));
 }
 
-/// Each code gets its own text so operators know what to fix: a broken signature and a refused
-/// computation need different responses.
 fn ede_text_for(code: u16) -> &'static str {
     match code {
         ede_code::UNSUPPORTED_NSEC3_ITERATIONS => "NSEC3 iterations above local limit",
@@ -239,10 +221,8 @@ fn ede_text_for(code: u16) -> &'static str {
     }
 }
 
-/// Keeps only the question; any record left from a broken answer could be used by the client.
 pub(crate) fn bogus_servfail(template: &Message, ede: u16) -> Message {
-    // A missing key means the authorities were unreachable, not that validation failed. Counting it
-    // as a validation failure would make a network outage look like a signature problem.
+    // Out of reach is not a failed validation, or an outage would look like broken signatures.
     if ede != ede_code::NO_REACHABLE_AUTHORITY {
         record_validation_bogus();
     }

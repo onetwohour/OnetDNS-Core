@@ -1,5 +1,3 @@
-//! For tests: sessions without a socket, whose clock and turns the test sets.
-
 use std::io::{self, Read, Write};
 
 use onetdns_core::workers::Pool;
@@ -10,9 +8,7 @@ use crate::stream::inbox::Inbox;
 use crate::stream::Service;
 use crate::Handler;
 
-/// What one session asks, answered by a lane of its own.
 pub struct TestQueries {
-    /// Whether it is its turn for the work of a handshake.
     pub turn: bool,
     used: Use,
     start: Instant,
@@ -60,12 +56,10 @@ impl TestQueries {
         self.now.instant += time;
     }
 
-    /// No thread takes a job from now on.
     pub fn lose_threads(&self) {
         self.fallbacks.close(None);
     }
 
-    /// Whether it was used at all, and since when it is idle.
     pub fn idle(&self) -> (bool, Instant) {
         (self.used.fresh, self.used.last)
     }
@@ -95,14 +89,12 @@ impl TestQueries {
 pub struct TestSession {
     pub session: Box<dyn Session>,
     pub queries: TestQueries,
-    /// What the session needed last.
     pub next: Next,
     pub out: Vec<u8>,
     unread: Vec<u8>,
 }
 
 impl TestSession {
-    /// None when the service refuses the client, which comes from loopback.
     pub fn open(service: &impl Service, handler: Arc<dyn Handler>) -> Option<Self> {
         Some(Self {
             session: service.open(([127, 0, 0, 1], 1).into())?,

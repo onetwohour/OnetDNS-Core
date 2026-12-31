@@ -1,12 +1,8 @@
-// What opens over the page: the menu of a narrow window, the help and account popups, the list of a
-// picker, and the confirmation dialog.
-
 const FOCUSABLE = 'button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-// A picker's list scrolls past this height.
 const PICKER_HEIGHT = 260;
 
 class Overlays extends Part {
-  // From the front to the back. The front one that is open gets Tab, Escape and the arrow keys.
+  // Front to back: the first open one gets Tab, Escape and the arrow keys.
   layers=[
     {id:'confirm-dialog',open:s=>!!s.confirm,close:()=>this.answer(false)},
     {id:'primary-navigation',open:s=>s.navOpen,close:()=>this.closeNav()},
@@ -21,7 +17,6 @@ class Overlays extends Part {
   start(){ document.addEventListener('keydown',this.onKeyDown,true); this.syncInert(); }
   stop(){ document.removeEventListener('keydown',this.onKeyDown,true); }
   reset(){ this.leaveView(); }
-  /** Opens a layer from the control that got `event`, or else from the one with the focus. */
   open(id,patch,event){
     this._origins[id]=event&&event.currentTarget||document.activeElement;
     this.setState(patch);
@@ -32,7 +27,6 @@ class Overlays extends Part {
     if(origin)(origin.isConnected?origin:document.getElementById('view-title')).focus();
     this.setState(patch);
   }
-  /** Closes what belongs to the view being left. Its controls go away too, so none gets the focus back. */
   leaveView(){
     this._origins={};
     this.settle(false);
@@ -44,7 +38,7 @@ class Overlays extends Part {
   closeHelp=()=>this.close('help-dialog',{helpOpen:false});
   toggleAccount=(event)=>this.state.accountOpen?this.closeAccount():this.open('account-menu',{accountOpen:true},event);
   closeAccount=()=>this.close('account-menu',{accountOpen:false});
-  /** Asks in the page: a browser dialog would stop all of its scripts. A new question answers an open one with no. */
+  // Asks in the page: a browser dialog would stop all of its scripts.
   ask(message,detail){
     this.settle(false);
     return new Promise(resolve=>{
@@ -54,10 +48,6 @@ class Overlays extends Part {
   }
   settle(yes){ const settle=this._settle; this._settle=null; if(settle)settle(yes); }
   answer(yes){ this.close('confirm-dialog',{confirm:null}); this.settle(yes); }
-  /**
-   * A button that lists `pairs` of [value, text] and passes the picked value to `onPick`. `name` says
-   * what is picked.
-   */
   picker(id,name,value,pairs,onPick){
     const current=pairs.find(([v])=>v===value)||pairs[0]||['',''],label=this.t(current[1]),open=this.state.picker===id;
     if(open)this._nextList={name,options:pairs.map(pair=>({label:this.t(pair[1]),check:pair===current,tab:pair===current?0:-1,
@@ -69,7 +59,6 @@ class Overlays extends Part {
   }
   closePicker=()=>this.close('picker-list',{picker:null});
   boxOf(el){ const r=el.getBoundingClientRect(); return {left:r.left,top:r.top,bottom:r.bottom,width:r.width}; }
-  /** Keeps the list at its button and closes it once the button is gone. */
   followPicker(){
     if(!this.state.picker)return;
     const button=this._origins['picker-list'];
@@ -77,7 +66,6 @@ class Overlays extends Part {
     const at=this.boxOf(button),was=this.state.pickerAt;
     if(Object.keys(at).some(key=>at[key]!==was[key]))this.setState({pickerAt:at});
   }
-  /** Opens the list below the button, or above when it does not fit below and there is more room above, and keeps it inside the window, even once the button left it. */
   pickerStyle(){
     const {pickerAt:at,vw,vh}=this.state,gap=6,edge=8;
     const below=vh-at.bottom-gap-edge,above=at.top-gap-edge,up=below<PICKER_HEIGHT&&above>below;
@@ -92,7 +80,7 @@ class Overlays extends Part {
     if(e.key==='Tab'){
       // As from a native list, the focus moves on from the button that opened it.
       if(layer.id==='picker-list')return layer.close();
-      // Toasts show over every layer but the confirmation, so their buttons take turns with the layer's.
+      // Toasts show over every layer but the confirmation.
       const toasts=layer.id==='confirm-dialog'?null:document.getElementById('toasts');
       const items=[...this.focusable(root),...(toasts?this.focusable(toasts):[])],at=items.indexOf(document.activeElement),n=items.length;
       e.preventDefault();
@@ -110,8 +98,7 @@ class Overlays extends Part {
     const root=document.getElementById(id);
     if(root)(root.querySelector('[data-first-focus],[aria-current="page"],[aria-selected="true"]')||this.focusable(root)[0]||root).focus();
   }
-  // The login screen only covers the page, and a closed menu is only moved aside. `inert` takes what
-  // is behind out of the tab order and the accessibility tree.
+  // `inert` takes what is behind out of the tab order and the accessibility tree.
   syncInert(){
     const locked=!this.state.loggedIn;
     for(const [id,away] of [['app-content',locked],['primary-navigation',locked||this.mobile&&!this.state.navOpen]]){

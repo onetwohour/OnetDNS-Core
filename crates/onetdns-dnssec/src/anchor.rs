@@ -1,17 +1,7 @@
-//! Automated trust anchor updates (RFC 5011). An anchor is the starting point of validation and
-//! must not change without evidence: a new key has to be seen in a DNSKEY RRset signed by an
-//! already trusted key and stay through the hold-down period before it is trusted. A revocation
-//! counts only when signed by the revoked key itself.
-//!
-//! Loosening these checks lets an attacker plant their own key as an anchor. Refusing a valid
-//! update stops service; accepting a wrong one breaks everything.
-
 use onetdns_proto::{Name, Record, RecordType};
 
 use crate::{validate_rrset_in_zone, Dnskey, Ds, Rrsig};
 
-/// The start of all validation: a wrong value makes every answer bogus or, worse, lets forgeries
-/// through.
 pub fn root_trust_anchors() -> Vec<Ds> {
     const KSK_2017_DIGEST: [u8; 32] = [
         0xe0, 0x6d, 0x44, 0xb8, 0x0b, 0x8f, 0x1d, 0x39, 0xa9, 0x5c, 0x0b, 0x0d, 0x7c, 0x65, 0xd0,
@@ -53,16 +43,14 @@ fn rrset_ttl(dnskeys: &[Record]) -> u64 {
         .unwrap_or(MIN_REFRESH_SECS)
 }
 
-/// The longest two observations of `dnskeys` may lie apart and still count as continuous: twice
-/// their TTL, and at least two refreshes at the shortest interval RFC 5011 allows.
+/// Twice their TTL, and at least two refreshes at RFC 5011's shortest interval.
 fn observation_gap(dnskeys: &[Record]) -> u64 {
     rrset_ttl(dnskeys)
         .saturating_mul(2)
         .max(2 * MIN_REFRESH_SECS)
 }
 
-/// When to look at the trust point again after seeing `dnskeys` signed by `rrsigs` (RFC 5011):
-/// after half their TTL or half the time the signatures have left, at most 15 days.
+/// RFC 5011: half the TTL or half the time the signatures have left, at most 15 days.
 pub fn refresh_secs(dnskeys: &[Record], rrsigs: &[Rrsig], now: u64) -> u64 {
     let signed = rrsigs
         .iter()
@@ -72,8 +60,7 @@ pub fn refresh_secs(dnskeys: &[Record], rrsigs: &[Rrsig], now: u64) -> u64 {
     (rrset_ttl(dnskeys).min(signed) / 2).clamp(MIN_REFRESH_SECS, 15 * 86_400)
 }
 
-/// When to try again after a failed look, given the last `dnskeys` seen (RFC 5011): after a
-/// tenth of their TTL, at most a day.
+/// RFC 5011: a tenth of the TTL, at most a day.
 pub fn retry_secs(dnskeys: &[Record]) -> u64 {
     (rrset_ttl(dnskeys) / 10).clamp(MIN_REFRESH_SECS, 86_400)
 }
@@ -82,13 +69,10 @@ const STATE_HEADER: &str = "ONETDNS-ANCHOR";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyState {
-    /// Trusted; only these keys go into `active_ds`.
     Valid,
 
-    /// Seen but still in hold-down; `since` restarts when observation breaks.
     AddPend { since: u64 },
 
-    /// Revoked by its own signature; never returns to `Valid`.
     Revoked,
 }
 
@@ -96,23 +80,17 @@ pub enum KeyState {
 pub struct ManagedKey {
     pub key: Dnskey,
     pub state: KeyState,
-    /// Detects gaps in observation.
     pub last_seen: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct AnchorManager {
-    /// Usually the root.
     pub zone: Name,
-    /// Keys that are not `Valid` stay for state tracking.
     pub keys: Vec<ManagedKey>,
-    /// Shortened only in tests.
     pub hold_down_secs: u64,
 }
 
 impl AnchorManager {
-    /// Initial keys skip hold-down because the operator verified them out of band. Only keys added
-    /// later go through observation and waiting.
     pub fn bootstrap(zone: Name, initial: Vec<Dnskey>, now: u64) -> AnchorManager {
         let keys = initial
             .into_iter()
@@ -129,7 +107,6 @@ impl AnchorManager {
         }
     }
 
-    /// The only basis for verifying updates.
     fn valid_keys(&self) -> Vec<Dnskey> {
         self.keys
             .iter()
@@ -138,7 +115,6 @@ impl AnchorManager {
             .collect()
     }
 
-    /// Only `Valid` keys: `AddPend` is not trusted yet and `Revoked` is gone.
     pub fn active_ds(&self) -> Vec<Ds> {
         self.keys
             .iter()
@@ -147,17 +123,7 @@ impl AnchorManager {
             .collect()
     }
 
-    /// The order is the safety. First the RRset signature is verified with the current `Valid`
-    /// keys; on failure nothing changes. Then revoked keys are processed, accepting only a
-    /// revocation signed by that key itself: allowing another key's signature would let one
-    /// compromised key remove all the others. Last, new keys enter `AddPend` and those that
-    /// completed hold-down become `Valid`.
-    ///
-    /// A gap longer than `observation_gap` restarts hold-down: observation was not continuous,
-    /// so a key an attacker showed briefly cannot be promoted by time alone. With no `Valid` key
-    /// nothing can be verified, so the update is refused. Returns false when refused, leaving the
-    /// state as it was. Otherwise the state changed, if only in when each key was last seen, and
-    /// needs saving: losing those times on a restart breaks the observation.
+    /// Only a revocation signed by the revoked key itself counts, or one key could remove the rest.
     pub fn update(&mut self, dnskeys: &[Record], rrsigs: &[Rrsig], now: u64) -> bool {
         let valid = self.valid_keys();
         if valid.is_empty() {
@@ -235,9 +201,7 @@ impl AnchorManager {
         true
     }
 
-    /// Hold-down progress must survive restarts; losing it restarts the wait and misses the
-    /// rollover. The root zone is written as a single dot rather than an empty string, which would
-    /// leave its line without a value.
+    /// The root is a single dot; an empty name would leave its line without a value.
     pub fn serialize(&self) -> String {
         let zone = if self.zone.is_root() {
             ".".to_string()
@@ -266,18 +230,11 @@ impl AnchorManager {
         out
     }
 
-    /// Whether `text` claims the format `serialize` writes, sound or not.
     pub fn is_state(text: &str) -> bool {
         text.lines().next() == Some(STATE_HEADER)
     }
 
-    /// Lines this version does not know, and the options after a line's values, are skipped, so a
-    /// release adds values without changing the header. Strict about the rest: a known value that
-    /// does not read, a state name or `since` that does not fit, or a repeated `zone`, `hold_down`
-    /// or key rejects the whole file, since there would be no telling which state is real. The
-    /// file sits on disk and is not trusted input: reading half and defaulting the rest would let
-    /// a tampered file make any key `Valid`. On `None` the caller falls back to the configured
-    /// initial anchors.
+    /// Unknown lines are skipped, so a release may add some; a known one that does not fit fails.
     pub fn deserialize(text: &str) -> Option<AnchorManager> {
         let mut lines = text.lines();
         if lines.next()? != STATE_HEADER {
@@ -319,8 +276,6 @@ impl AnchorManager {
     }
 }
 
-/// The values of a `key` line: state, `since`, flags, algorithm, last seen, and the public key in
-/// base64.
 fn read_key<'a>(values: &mut impl Iterator<Item = &'a str>) -> Option<ManagedKey> {
     let state = values.next()?;
     let since = values.next()?.parse::<u64>().ok()?;
@@ -349,8 +304,6 @@ fn read_key<'a>(values: &mut impl Iterator<Item = &'a str>) -> Option<ManagedKey
     })
 }
 
-/// Checks both the owner name and `type_covered`: signatures over another name or type would make
-/// the update decide on the wrong data.
 pub fn extract_dnskey_rrset(records: &[Record], zone: &Name) -> (Vec<Record>, Vec<Rrsig>) {
     let keys: Vec<Record> = records
         .iter()

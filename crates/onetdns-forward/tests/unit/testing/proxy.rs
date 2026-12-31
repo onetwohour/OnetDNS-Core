@@ -1,5 +1,3 @@
-//! SOCKS5 proxy for tests: relays to a loopback address and resolves the names it is given.
-
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -10,11 +8,9 @@ use std::thread;
 pub(crate) enum Mode {
     Open,
     Password(&'static str, &'static str),
-    /// Answers every CONNECT with this reply code.
     Refuse(u8),
 }
 
-/// A CONNECT as the client sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
     pub(crate) atyp: u8,

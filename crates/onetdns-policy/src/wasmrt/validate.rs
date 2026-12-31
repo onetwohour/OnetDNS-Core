@@ -1,8 +1,4 @@
-//! Validates function bodies and constant expressions and translates them into `Op`s.
-//!
-//! The checks follow the algorithm in the specification's appendix: an operand stack whose
-//! entries may be unknown in unreachable code, a stack of control frames, and per-local
-//! initialization for locals that have no default.
+//! The algorithm in the appendix of the specification.
 
 mod gc;
 mod simd;
@@ -21,7 +17,6 @@ const MAX_BR_TABLE: u32 = 1_000_000;
 
 use ValType::{F32, F64, I32, I64};
 
-/// A module's types, by type index and by canonical id.
 pub(crate) struct TypeMap {
     pub by_index: Vec<&'static TypeInfo>,
     by_id: HashMap<TypeId, &'static TypeInfo>,
@@ -71,10 +66,8 @@ impl Types for TypeMap {
     }
 }
 
-/// What a body or expression may refer to.
 pub(crate) struct Ctx<'a> {
     pub types: &'a TypeMap,
-    /// The type index of each function, imports first.
     pub funcs: &'a [u32],
     pub tables: &'a [TableType],
     pub mems: &'a [MemType],
@@ -82,7 +75,6 @@ pub(crate) struct Ctx<'a> {
     pub tags: &'a [u32],
     pub elems: &'a [RefType],
     pub data_count: Option<u32>,
-    /// Functions a `ref.func` in a body may name: those the module mentions outside bodies.
     pub refs: &'a [bool],
 }
 
@@ -157,11 +149,9 @@ struct Frame {
     init_height: usize,
     start_pc: u32,
     fixups: Vec<Fixup>,
-    /// The `If` op of an `if` frame, or the region of a `try_table`.
     marker: usize,
 }
 
-/// In a constant expression: how many globals are visible. Those must be immutable.
 struct ConstRules {
     globals: usize,
 }
@@ -179,7 +169,6 @@ struct Compiler<'c, 'r, 'd> {
     max_height: usize,
     constant: Option<ConstRules>,
     results: Box<[ValType]>,
-    /// How many ops the body may translate to.
     budget: usize,
 }
 
@@ -195,8 +184,6 @@ fn ref_of(nullable: bool, heap: HeapType) -> ValType {
     ValType::Ref(RefType { nullable, heap })
 }
 
-/// Validates the body of a function of type `ty`.
-/// Validates the body of a function of type `ty`, translating it into at most `budget` ops.
 pub(crate) fn function(ctx: &Ctx<'_>, ty: u32, body: &[u8], budget: usize) -> Result<Code, Error> {
     let func = ctx.types.func(ty)?.clone();
     let mut r = Reader::new(body);
@@ -251,8 +238,6 @@ pub(crate) fn function(ctx: &Ctx<'_>, ty: u32, body: &[u8], budget: usize) -> Re
     })
 }
 
-/// Validates a constant expression of type `expected` that ends the reader's current item. Only
-/// the first `globals` globals are visible.
 pub(crate) fn constant(
     ctx: &Ctx<'_>,
     r: &mut Reader<'_>,
@@ -335,7 +320,6 @@ impl<'c> Compiler<'c, '_, '_> {
         Ok(actual)
     }
 
-    /// A reference of any type; `None` in unreachable code.
     fn pop_ref(&mut self) -> Result<Option<RefType>, Error> {
         match self.pop()? {
             None => Ok(None),
@@ -416,7 +400,6 @@ impl<'c> Compiler<'c, '_, '_> {
         self.locals.len() as u32
     }
 
-    /// A branch to label `depth`; a forward target is patched when the label's block ends.
     fn target(&mut self, depth: u32, fixup: Fixup) -> Result<Target, Error> {
         let keep = self.label_types(depth)?.len() as u32;
         let nlocals = self.nlocals();
@@ -487,7 +470,6 @@ impl<'c> Compiler<'c, '_, '_> {
         Ok(if self.ctx.table(t)?.is64 { I64 } else { I32 })
     }
 
-    /// Reads a memory argument whose access is `2^max_align` bytes wide.
     fn memarg(&mut self, max_align: u32) -> Result<(u32, u64, ValType), Error> {
         let flags = self.r.u32()?;
         let mem = if flags & 0x40 != 0 { self.r.u32()? } else { 0 };
@@ -596,7 +578,6 @@ impl<'c> Compiler<'c, '_, '_> {
         Ok(())
     }
 
-    /// Control instructions other than calls.
     #[expect(clippy::too_many_lines, reason = "one arm per control opcode")]
     fn control(&mut self, op: u8) -> Result<(), Error> {
         match op {
@@ -762,7 +743,6 @@ impl<'c> Compiler<'c, '_, '_> {
         Ok(())
     }
 
-    /// `drop` and `select`.
     fn parametric(&mut self, op: u8) -> Result<(), Error> {
         match op {
             0x1a => {
@@ -802,7 +782,6 @@ impl<'c> Compiler<'c, '_, '_> {
         Ok(())
     }
 
-    /// Locals, globals, and `table.get` and `table.set`.
     fn variable(&mut self, op: u8) -> Result<(), Error> {
         match op {
             0x20 => {
@@ -1213,7 +1192,6 @@ impl<'c> Compiler<'c, '_, '_> {
     }
 }
 
-/// Operand and result types of the numeric instructions, by opcode.
 fn num_sig(op: u16) -> Option<(&'static [ValType], ValType)> {
     const I: &[ValType] = &[I32];
     const II: &[ValType] = &[I32, I32];

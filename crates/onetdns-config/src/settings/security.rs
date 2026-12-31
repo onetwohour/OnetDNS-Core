@@ -1,6 +1,3 @@
-//! Security keys: access lists, rate limits, cookies, rebinding protection, identity answers, and
-//! the account the server runs as.
-
 use onetdns_core::canonical_client_id;
 use onetdns_core::mac::parse_mac;
 use onetdns_core::token::is_token_identity;
@@ -102,8 +99,6 @@ impl Config {
         Ok(())
     }
 
-    /// A token identity that `acl_allow_ids` or a view lists and no client entry does, so the rule
-    /// never applies.
     fn tokens_no_client_lists(&self) -> Option<(&'static str, String)> {
         let listed: Vec<String> = self
             .clients
@@ -126,13 +121,10 @@ impl Config {
         self.acl_allow.is_empty() && self.acl_allow_ids.is_empty()
     }
 
-    /// `None` when there is no allow list and every client is accepted; `acl_unlisted` has no
-    /// effect then.
     pub fn acl_unlisted_effect(&self) -> Option<AclUnlisted> {
         (!self.acl_default_allow()).then_some(self.acl_unlisted)
     }
 
-    /// Amplification and reflection need a listener other hosts can reach.
     pub fn reachable_from_other_hosts(&self) -> bool {
         [
             &self.listen,
@@ -147,9 +139,7 @@ impl Config {
         .any(|addr| !addr.ip().is_loopback())
     }
 
-    /// Judged by actual exposure, not the mode name: reachable from other hosts with an empty allow
-    /// list is an open resolver even in Personal mode. Rate limits are the operator's choice, so
-    /// this does not refuse to start; the warnings are logged at every start.
+    /// Judged by exposure, not by mode: reachable and with no allow list is an open resolver.
     pub fn open_resolver_warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.reachable_from_other_hosts() && self.acl_default_allow() {

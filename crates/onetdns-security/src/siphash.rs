@@ -1,9 +1,4 @@
-//! SipHash, used for the server part of DNS Cookies. The standard library hasher neither takes our
-//! key nor promises stable output, and cookies must hash the same across restarts and nodes.
-//!
-//! It is a keyed PRF, not a cryptographic hash: enough for cookies, not for signatures or
-//! integrity. Variants with other round counts give other values; RFC 9018 fixes 2-4 for server
-//! cookies, so using 1-3 there breaks interoperability.
+//! The standard hasher neither takes a key nor promises the same output across versions.
 
 #[inline]
 fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
@@ -23,8 +18,6 @@ fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     *v2 = v2.rotate_left(32);
 }
 
-/// `C` rounds per block and `D` rounds at finalization. Only the low `ntail` bytes of `tail` are
-/// valid; a full 8 bytes is compressed and cleared.
 pub struct SipHasher<const C: usize, const D: usize> {
     v0: u64,
     v1: u64,
@@ -35,10 +28,9 @@ pub struct SipHasher<const C: usize, const D: usize> {
     length: usize,
 }
 
-/// Default variant for internal use.
 pub type SipHasher13 = SipHasher<1, 3>;
 
-/// The variant RFC 9018 fixes for server cookies.
+/// RFC 9018 fixes this one for server cookies.
 pub type SipHasher24 = SipHasher<2, 4>;
 
 impl<const C: usize, const D: usize> SipHasher<C, D> {
@@ -62,7 +54,6 @@ impl<const C: usize, const D: usize> SipHasher<C, D> {
         self.v0 ^= m;
     }
 
-    /// Splitting the input across calls gives the same result.
     pub fn write(&mut self, msg: &[u8]) {
         let len = msg.len();
         self.length += len;
@@ -103,7 +94,6 @@ impl<const C: usize, const D: usize> SipHasher<C, D> {
         self.ntail = leftover.len();
     }
 
-    /// Leaves the state usable. The last block carries the low 8 bits of the total length.
     pub fn finish(&self) -> u64 {
         let (mut v0, mut v1, mut v2, mut v3) = (self.v0, self.v1, self.v2, self.v3);
         let b = ((self.length as u64 & 0xff) << 56) | self.tail;

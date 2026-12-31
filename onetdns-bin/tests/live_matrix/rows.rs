@@ -1,6 +1,3 @@
-//! The rows a run goes through: each key's values, the config a row renders to, and the rows
-//! planned from them.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,7 +11,6 @@ use super::values::{Domain, DOMAINS, EXCLUDED, UNIX_ONLY, UNSET};
 use super::PROGRAM;
 use super::{pairwise, random};
 
-/// A key and the values the run gives it.
 pub struct Param {
     pub key: &'static str,
     pub values: Vec<&'static str>,
@@ -50,7 +46,6 @@ fn unix_only(key: &str, value: &str) -> bool {
     UNIX_ONLY.iter().any(|&(k, v, _)| k == key && v == value)
 }
 
-/// Keys in `reason` as whole words.
 pub fn named_keys(params: &[Param], reason: &str) -> Vec<usize> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     params
@@ -67,7 +62,7 @@ pub fn named_keys(params: &[Param], reason: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Fills `{...}` placeholders; an inline table's `{ ` is left alone.
+/// An inline table's `{ ` is left alone.
 fn fill(text: &str, var: &mut dyn FnMut(&str) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -104,7 +99,6 @@ fn render(params: &[Param], row: &[u8], var: &mut dyn FnMut(&str) -> String) -> 
     out
 }
 
-/// What a row's placeholders stand for.
 pub struct Env<'a> {
     pub upstream: &'a UpstreamServer,
     pub secrets: &'a Secrets,
@@ -134,7 +128,6 @@ impl Env<'_> {
     }
 }
 
-/// A placeholder that names no server, so planning and running fill it alike.
 fn serverless_var(name: &str, dir: &Path, secrets: &Secrets) -> String {
     match name {
         "dir" => toml_path(dir),
@@ -151,7 +144,6 @@ fn serverless_var(name: &str, dir: &Path, secrets: &Secrets) -> String {
     }
 }
 
-/// A rendered row: its text and typed config.
 pub struct RowConfig {
     pub text: String,
     pub cfg: Config,
@@ -238,7 +230,7 @@ fn validate_row(
         .map_err(|error| error.to_string())
 }
 
-/// The server's own check: what validation allows but startup would refuse.
+/// What validation allows but startup would refuse.
 fn server_check(
     params: &[Param],
     row: &[u8],
@@ -260,7 +252,6 @@ fn server_check(
     if output.status.success() {
         Ok(())
     } else {
-        // The last line is the error the command returns.
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(stderr.trim().lines().last().unwrap_or("").to_string())
     }

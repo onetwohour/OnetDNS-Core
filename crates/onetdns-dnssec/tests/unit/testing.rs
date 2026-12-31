@@ -1,5 +1,3 @@
-//! Keys, signatures and records that the tests of several modules share.
-
 use std::net::Ipv4Addr;
 
 use ed25519_dalek::SigningKey;
@@ -50,8 +48,6 @@ pub(crate) fn dnskey_rec(zone: &str, key: &Dnskey) -> Record {
     )
 }
 
-/// Builds the signed data with `signed_data`, so the test exercises signing rather than a
-/// canonical-form mismatch.
 pub(crate) fn sign(
     sk: &p256::ecdsa::SigningKey,
     key: &Dnskey,

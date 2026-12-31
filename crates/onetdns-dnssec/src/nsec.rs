@@ -1,5 +1,3 @@
-//! Denial of existence with NSEC: covering ranges, type bitmaps, and wildcard proofs.
-
 use std::cmp::Ordering;
 
 use onetdns_proto::{Name, RData, Reader, Record, RecordType};
@@ -11,8 +9,6 @@ pub struct Nsec {
 }
 
 impl Nsec {
-    /// `next` is never compressed, so the offset is safe. The rest is the type bitmap; a malformed
-    /// one yields `None`.
     pub fn parse(raw: &[u8]) -> Option<Nsec> {
         let mut r = Reader::new(raw);
         let next = Name::parse(&mut r).ok()?;
@@ -32,8 +28,7 @@ impl Nsec {
     }
 }
 
-/// Exclusive at both ends. The last NSEC wraps to the apex (next <= owner), and then either bound
-/// alone covers; a plain range check would leave names past the end unproven.
+/// The last NSEC wraps to the apex, and then either bound alone covers.
 pub fn nsec_covers(owner: &Name, next: &Name, qname: &Name) -> bool {
     let owner_lt_q = owner.canonical_cmp(qname) == Ordering::Less;
     let q_lt_next = qname.canonical_cmp(next) == Ordering::Less;
@@ -44,14 +39,10 @@ pub fn nsec_covers(owner: &Name, next: &Name, qname: &Name) -> bool {
     }
 }
 
-/// Either the NSEC at the name lacks the type, the name is an empty non-terminal, or the name does
-/// not exist and the wildcard of its closest encloser lacks the type. Without the wildcard, an
-/// answer `*.example` gives could be denied as NODATA.
 pub fn prove_nodata(nsec_records: &[Record], qname: &Name, qtype: u16) -> bool {
     nsec_nodata_proof(nsec_records, qname, qtype).is_some()
 }
 
-/// Returns only the records the proof used, so a response built from it exposes nothing else.
 pub fn nsec_nodata_proof(nsec_records: &[Record], qname: &Name, qtype: u16) -> Option<Vec<Record>> {
     if let Some((record, nsec)) = nsec_at(nsec_records, qname) {
         return lacks_type(|rtype| nsec.has_type(rtype), qname, qtype)
@@ -60,7 +51,6 @@ pub fn nsec_nodata_proof(nsec_records: &[Record], qname: &Name, qtype: u16) -> O
     let (cover, nsec) = covering(nsec_records, qname)?;
     let encloser = encloser_labels(qname, &cover.name, &nsec.next);
     if encloser == qname.num_labels() {
-        // Names below it exist, so it is an empty non-terminal and holds no type at all.
         return Some(vec![cover.clone()]);
     }
     let wildcard = wildcard_name(&qname.suffix(encloser))?;
@@ -69,13 +59,10 @@ pub fn nsec_nodata_proof(nsec_records: &[Record], qname: &Name, qtype: u16) -> O
         .then(|| unique_records([cover, wildcard_record]))
 }
 
-/// Both the name and the wildcard of its closest encloser must be covered; without the wildcard
-/// proof a name the wildcard answers could be forged into NXDOMAIN.
 pub fn prove_name_nonexistent(nsec_records: &[Record], qname: &Name) -> bool {
     nsec_name_nonexistent_proof(nsec_records, qname).is_some()
 }
 
-/// Returns the deduplicated records the proof used.
 pub fn nsec_name_nonexistent_proof(nsec_records: &[Record], qname: &Name) -> Option<Vec<Record>> {
     let (cover, nsec) = covering(nsec_records, qname)?;
     let encloser = encloser_labels(qname, &cover.name, &nsec.next);
@@ -86,9 +73,6 @@ pub fn nsec_name_nonexistent_proof(nsec_records: &[Record], qname: &Name) -> Opt
     Some(unique_records([cover, wildcard_cover]))
 }
 
-/// A wildcard answer must come with an NSEC showing the name absent, whose closest encloser is the
-/// one the RRSIG labels field names; otherwise a more specific name, or an empty non-terminal the
-/// wildcard does not reach, could hide behind it.
 pub fn prove_wildcard_expansion(
     nsec_records: &[Record],
     qname: &Name,
@@ -97,8 +81,6 @@ pub fn prove_wildcard_expansion(
     nsec_wildcard_expansion_proof(nsec_records, qname, closest_encloser_labels).is_some()
 }
 
-/// Selecting before signature validation keeps unrelated NSEC and RRSIG records from forcing
-/// public-key operations. The selection is untrusted until the caller validates it.
 pub fn nsec_wildcard_expansion_proof(
     nsec_records: &[Record],
     qname: &Name,
@@ -128,7 +110,6 @@ pub(crate) fn nsec_covering_record<'a>(
     covering(nsec_records, name).map(|(record, _)| record)
 }
 
-/// An NSEC at an ancestor that cuts off the names below it does not cover them.
 fn covering<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, Nsec)> {
     nsec_records.iter().find_map(|record| {
         if record.rtype != RecordType::NSEC {
@@ -143,8 +124,6 @@ fn covering<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, 
     })
 }
 
-/// The closest encloser a covering NSEC implies: the longest ancestor of `qname` it shares with the
-/// owner or the next name. All of `qname` when the next name lies below it.
 fn encloser_labels(qname: &Name, owner: &Name, next: &Name) -> usize {
     let shared = |other: &Name| {
         qname
@@ -157,9 +136,7 @@ fn encloser_labels(qname: &Name, owner: &Name, next: &Name) -> usize {
     shared(owner).max(shared(next))
 }
 
-/// Whether the NSEC or NSEC3 at `owner`, whose type bitmap `has` reads, shows that `owner` has no
-/// `qtype`. CNAME counts as well, since a query for any type follows a CNAME. At a zone cut the
-/// parent's record speaks only for DS, and a zone's apex record never does (RFC 4035, RFC 6840).
+/// RFC 6840: at a cut the parent's record speaks only for DS, and an apex record never does.
 pub(crate) fn lacks_type(has: impl Fn(u16) -> bool, owner: &Name, qtype: u16) -> bool {
     if has(qtype) || has(RecordType::CNAME.0) {
         return false;
@@ -172,14 +149,11 @@ pub(crate) fn lacks_type(has: impl Fn(u16) -> bool, owner: &Name, qtype: u16) ->
     }
 }
 
-/// A zone cut (NS without SOA) or a DNAME: the names below belong to another zone or are rewritten,
-/// so a denial record there proves nothing about them (RFC 6840).
+/// RFC 6840: a cut or a DNAME proves nothing about the names below it.
 pub(crate) fn cuts_off_below(has: impl Fn(u16) -> bool) -> bool {
     has(RecordType::DNAME.0) || has(RecordType::NS.0) && !has(RecordType::SOA.0)
 }
 
-/// One NSEC can serve as closest encloser, next closer and wildcard, so duplicates go. TTL is not
-/// compared.
 pub(crate) fn unique_records<const N: usize>(records: [&Record; N]) -> Vec<Record> {
     let mut unique = Vec::with_capacity(N);
     for record in records {
@@ -195,8 +169,6 @@ pub(crate) fn unique_records<const N: usize>(records: [&Record; N]) -> Vec<Recor
     unique
 }
 
-/// Copies label octets as is; a string round trip would damage non-ASCII labels. `None` past 255
-/// octets.
 pub(crate) fn wildcard_name(encloser: &Name) -> Option<Name> {
     let mut labels = Vec::with_capacity(encloser.labels().len() + 1);
     labels.push(b"*".to_vec());
@@ -204,9 +176,7 @@ pub(crate) fn wildcard_name(encloser: &Name) -> Option<Name> {
     Name::from_labels(labels).ok()
 }
 
-/// Enforces canonical form: strictly increasing windows, block lengths 1..=32, no trailing zero
-/// octet. Otherwise one type set would have several encodings, and the bitmap the signature
-/// covered could differ from the one read here.
+/// Another form of one type set would differ from the bytes the signature covers.
 pub(crate) fn parse_type_bitmaps(bitmap: &[u8]) -> Option<Vec<u16>> {
     let mut types = Vec::new();
     let mut i = 0usize;
@@ -235,7 +205,6 @@ pub(crate) fn parse_type_bitmaps(bitmap: &[u8]) -> Option<Vec<u16>> {
     Some(types)
 }
 
-/// Checks canonical form without allocating.
 pub(crate) fn type_bitmaps_valid(bitmap: &[u8]) -> bool {
     let mut i = 0usize;
     let mut previous_window = None;

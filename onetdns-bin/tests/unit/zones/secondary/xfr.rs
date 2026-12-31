@@ -42,8 +42,6 @@ fn a_later_message_may_repeat_the_question_or_leave_it_out() {
     assert!(exchange([&empty, &asked]).is_err(), "질문을 뺀 첫 메시지");
 }
 
-/// Frames wait for the closing SOA before they are verified; an hour-long transfer must not
-/// fail its first frame's time check.
 #[test]
 fn a_frame_is_judged_by_when_it_arrived() {
     use onetdns_dnssec::tsig;

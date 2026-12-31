@@ -1,6 +1,4 @@
-//! TCP connections that read and write only within an absolute deadline. A socket timeout gives a
-//! peer that moves one byte at a time a fresh timeout for each, and holds the connection forever.
-//! `start_connect` opens a connection without holding the thread for the handshake.
+//! A socket timeout alone would give a peer that sends single bytes a fresh one for each.
 
 use std::borrow::Borrow;
 use std::io::{self, Read, Write};
@@ -11,14 +9,11 @@ use std::time::{Duration, Instant};
 use crate::poll::{any_ready, AsSocket, Interest};
 use crate::signal::Signal;
 
-/// Once its server stops, a connection still answers the requests it receives, and closes after
-/// this long without one. A client connecting just before the stop sends its query within it.
+/// A client connecting just before the stop sends its query within it.
 pub const DRAIN_IDLE: Duration = Duration::from_secs(1);
 
-/// Connections still open this long after their server stopped are closed without waiting further.
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
-/// TimedOut once the deadline has passed.
 pub fn time_left(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
@@ -26,14 +21,11 @@ pub fn time_left(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
 }
 
-/// Starts connecting to `addr` and returns at once with a non-blocking socket that child processes
-/// do not inherit. The socket turns writable when the connect ends; `connect_done` then tells how.
-/// `source` picks the source address, unless it is unspecified.
+/// The socket turns writable when the connect ends.
 pub fn start_connect(addr: SocketAddr, source: SocketAddr) -> io::Result<TcpStream> {
     sys::start_connect(addr, source)
 }
 
-/// True once the connect `start_connect` began has succeeded, false while it is in progress.
 pub fn connect_done(stream: &TcpStream) -> io::Result<bool> {
     if let Some(error) = stream.take_error()? {
         return Err(error);
@@ -45,8 +37,7 @@ pub fn connect_done(stream: &TcpStream) -> io::Result<bool> {
     }
 }
 
-/// Makes closing `stream` send a reset instead of a FIN, so this end keeps no TIME_WAIT. Data not
-/// yet sent when it closes is dropped.
+/// Keeps no TIME_WAIT; unsent data is dropped.
 pub fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
     sys::reset_on_close(stream)
 }
@@ -138,11 +129,8 @@ mod sys {
     }
 }
 
-/// The deadline covers all work on the connection, not one read, until `set_deadline` moves it.
-/// Past it reads and writes fail with TimedOut, and once the stop signal is raised with
-/// ConnectionAborted, which `read_exact` and `write_all` do not retry.
+/// ConnectionAborted once stopped, which `read_exact` and `write_all` do not retry.
 pub struct DeadlineTcp<S = TcpStream> {
-    /// Does not block.
     stream: S,
     /// Without one, waits as long as the peer takes.
     deadline: Option<Instant>,
@@ -169,7 +157,6 @@ impl DeadlineTcp {
 }
 
 impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
-    /// Over a connected stream.
     pub fn new(stream: S, deadline: impl Into<Option<Instant>>) -> io::Result<Self> {
         stream.borrow().set_nonblocking(true)?;
         Ok(Self {
@@ -179,7 +166,6 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         })
     }
 
-    /// Over a stream `start_connect` opened. Returns once it has connected.
     pub fn connecting(stream: S, deadline: impl Into<Option<Instant>>) -> io::Result<Self> {
         let connecting = Self {
             stream,
@@ -198,13 +184,11 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         }
     }
 
-    /// Ends reads and writes once `stop` is raised.
     pub fn stop_on(mut self, stop: Arc<Signal>) -> Self {
         self.stop = Some(stop);
         self
     }
 
-    /// For the next exchange after finishing one.
     pub fn set_deadline(&mut self, deadline: impl Into<Option<Instant>>) {
         self.deadline = deadline.into();
     }
@@ -222,7 +206,6 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         &self.stream
     }
 
-    /// The time left, or why there is none.
     fn left(&self) -> io::Result<Duration> {
         if self.stop.as_ref().is_some_and(|stop| stop.is_raised()) {
             return Err(io::ErrorKind::ConnectionAborted.into());

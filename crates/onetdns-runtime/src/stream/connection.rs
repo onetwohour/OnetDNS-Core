@@ -1,5 +1,3 @@
-//! One connection: what it holds unfinished, and what closes it.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,12 +41,10 @@ pub(super) struct Context<'a> {
     pub out: Vec<u8>,
     pub outgoing: Outgoing,
     pub now: Now,
-    /// What the handler sets for every listener.
     pub idle: Option<Duration>,
 }
 
-/// Dropped in field order, so a socket of its own closes before its place is free. Its methods
-/// return false for it to close.
+/// Dropped in field order, so its socket closes before its place is free.
 pub(super) struct Connection {
     link: Link,
     common: Common,
@@ -59,15 +55,13 @@ enum Link {
     Udp(Udp),
 }
 
-/// What every connection has, whatever carries it.
 struct Common {
     tag: Tag,
     next: Next,
     in_flight: InFlight,
-    /// What it takes of its share besides what its queries do.
     paid: usize,
     received: Instant,
-    /// By a query or an answer. What asks nothing keeps nothing open.
+    /// What asks nothing keeps nothing open.
     used: Use,
     place: ConnectionGuard,
     listener: Arc<Listener>,
@@ -107,7 +101,6 @@ impl Common {
         }
     }
 
-    /// False when there is no memory for the bytes it has come to hold.
     fn pay(&mut self, held: usize, cx: &Context<'_>) -> bool {
         let paid = self.in_flight.resize(cx.connections, self.paid, held);
         if paid {
@@ -116,7 +109,6 @@ impl Common {
         paid
     }
 
-    /// How many bytes more it could pay for once it has paid for `held`.
     fn room_for(&self, held: usize) -> usize {
         let share = self.in_flight.share.as_ref();
         share.map_or(0, |share| share.room_with(self.paid, held))
@@ -178,12 +170,10 @@ impl Connection {
         matches!(&self.link, Link::Udp(udp) if udp.client == client)
     }
 
-    /// Whether it was used since this was last asked.
     pub(super) fn take_use(&mut self) -> bool {
         std::mem::take(&mut self.common.used.fresh)
     }
 
-    /// Tells that it closes for a new connection.
     pub(super) fn record_replaced(&self, network: &Network) {
         let Network { address, count, .. } = network;
         self.common.listener.record(
@@ -193,7 +183,6 @@ impl Connection {
         );
     }
 
-    /// Whether all it waits for is `next`.
     pub(super) fn waits_for(&self, next: Next) -> bool {
         self.common.next == next
             && match &self.link {
@@ -247,7 +236,6 @@ impl Connection {
         }
     }
 
-    /// Sends what answers have left. Over UDP `settle` does.
     pub(super) fn send(
         &mut self,
         _: &mut [u8],
@@ -269,7 +257,6 @@ impl Connection {
         }
     }
 
-    /// The listener has stopped.
     pub(super) fn stop(&mut self, now: Instant) {
         match &mut self.link {
             Link::Tcp(tcp) => tcp.stop(&self.common, now),
@@ -295,7 +282,6 @@ impl Connection {
         }
     }
 
-    /// Until when it takes input from the client, once its listener has stopped.
     fn drained_by(&self) -> Option<Instant> {
         let answers = matches!(self.link, Link::Tcp(_))
             && matches!(self.common.next, Next::Output | Next::End);
@@ -303,7 +289,6 @@ impl Connection {
         by.filter(|_| !answers)
     }
 
-    /// The place it returns is free once dropped.
     pub(super) fn close(self, cx: &mut Context<'_>) -> ConnectionGuard {
         let common = self.common;
         match self.link {
@@ -353,7 +338,6 @@ impl Connection {
         }
     }
 
-    /// When to call `on_due`.
     pub(super) fn due(&self, idle: Option<Duration>) -> Option<Instant> {
         let at = match &self.link {
             Link::Tcp(tcp) => tcp.due(&self.common, idle),

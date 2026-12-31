@@ -1,7 +1,3 @@
-//! Frames between processes, with listening sockets passed alongside, and the handoff messages in
-//! them. Both ends run different versions during an update, so the layout here is a contract
-//! between versions.
-
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, Instant};
@@ -28,13 +24,7 @@ use windows as sys;
 pub(crate) use sys::pair;
 pub(crate) use sys::{Passed, Stream};
 
-/// The handoff protocol: the frames on the supervisor channel and on the link between two workers,
-/// and the messages in them. Each process states its number in its first frame, and both must use
-/// the same; it is separate from the update contract so a change here does not cut off
-/// self-updates. A release may add values at the end of a message, which older readers skip
-/// (`Reader::skip_later`), and sockets in new roles, which older readers close; the number changes
-/// only for what a reader must not skip. A carried state is not part of it: its reader drops a
-/// format it does not know.
+/// Changes only for what a reader must not skip; values may be added at a message's end.
 pub(crate) const PROTOCOL: u32 = 1;
 
 /// Kind, payload length, and socket count.
@@ -72,7 +62,6 @@ impl Frame {
     }
 }
 
-/// Lengths go in 32 bits.
 fn max_frame() -> usize {
     memory::configured().min(u32::MAX as usize)
 }
@@ -98,7 +87,6 @@ pub(crate) fn send(stream: &Stream, frame: &Frame) -> io::Result<()> {
     sys::write_frame(stream, &bytes, &frame.fds)
 }
 
-/// The next frame, waiting until `deadline` or until `abort` returns true.
 pub(crate) fn recv(
     stream: &Stream,
     deadline: Instant,
@@ -120,21 +108,16 @@ pub(crate) fn recv(
     }
 }
 
-/// Puts a frame together from what has arrived, across calls.
 #[derive(Default)]
 pub(crate) struct FrameReader {
     header: [u8; HEADER],
-    /// Allocated once the header is complete.
     payload: Option<Zeroizing<Vec<u8>>>,
-    /// What follows the payload about each passed socket; allocated once the payload is complete.
     attached: Option<Vec<u8>>,
     filled: usize,
     fds: Vec<Passed>,
 }
 
 impl FrameReader {
-    /// Reads until the socket has nothing more, by its timeout or because it does not block. Some
-    /// once a whole frame has arrived.
     pub(crate) fn read(&mut self, stream: &Stream) -> Result<Option<Frame>, LinkError> {
         loop {
             if self.payload.is_none() && self.filled == HEADER {
@@ -196,13 +179,11 @@ impl FrameReader {
         }
     }
 
-    /// The u32 in the header at `at`: the payload length at 1, the descriptor count at 5.
     fn declared(&self, at: usize) -> u32 {
         u32::from_be_bytes(self.header[at..at + 4].try_into().expect("four bytes"))
     }
 }
 
-/// A handoff message as a frame.
 pub(crate) trait Message: Sized {
     fn encode(self) -> Frame;
     fn decode(frame: Frame) -> Result<Self, LinkError>;
@@ -220,7 +201,6 @@ impl<Out: Message, In: Message> Link<Out, In> {
         send(&self.stream, &message.encode()).map_err(|_| LinkError::Gone)
     }
 
-    /// The next message, waiting until `deadline` or until `abort` returns true.
     pub(crate) fn recv(
         &self,
         deadline: Instant,
@@ -230,8 +210,7 @@ impl<Out: Message, In: Message> Link<Out, In> {
     }
 }
 
-/// Tells the successor the protocol and the credential key, which it needs before it builds
-/// anything that makes digests. The predecessor's first message on the link.
+/// The first message: the successor needs the key before it makes any digest.
 pub(crate) fn introduce(stream: &Stream, credential_key: &[u8; 32]) -> Result<(), LinkError> {
     let mut frame = Frame::new(HELLO);
     let mut out = Writer(&mut frame.payload);
@@ -240,7 +219,6 @@ pub(crate) fn introduce(stream: &Stream, credential_key: &[u8; 32]) -> Result<()
     send(stream, &frame).map_err(|_| LinkError::Gone)
 }
 
-/// The predecessor's credential key, once it has shown it speaks this protocol.
 pub(crate) fn introduced(
     stream: &Stream,
     deadline: Instant,
@@ -365,7 +343,6 @@ fn decode_sockets(frame: Frame) -> Result<SocketPool, LinkError> {
     Ok(pool)
 }
 
-/// Bytes a release frame holding `carried` has left.
 pub(super) fn room(carried: &Carried) -> usize {
     max_frame().saturating_sub(encode_released(carried).payload.len())
 }
@@ -381,9 +358,7 @@ fn encode_released(carried: &Carried) -> Frame {
     frame
 }
 
-/// One optional byte string per carried state, in a fixed order, and a release adds states at the
-/// end. A reader takes the states its sender did not write as absent and skips those it does not
-/// know, so an update between two releases carries what both know.
+/// A release adds states at the end; readers skip those they do not know.
 fn decode_released(payload: &[u8]) -> Result<Carried, LinkError> {
     let mut input = Reader(payload);
     let carried = Carried {
@@ -424,7 +399,6 @@ impl SocketRole {
     }
 }
 
-/// Big-endian numbers; byte strings carry a u32 length.
 pub(crate) struct Writer<'a>(pub(crate) &'a mut Vec<u8>);
 
 impl Writer<'_> {
@@ -465,7 +439,7 @@ impl Writer<'_> {
         }
     }
 
-    /// The scope and flow label of IPv6 addresses are kept: listeners match addresses exactly.
+    /// Keeps the IPv6 scope and flow label, as listeners match addresses exactly.
     fn addr(&mut self, addr: SocketAddr) {
         match addr {
             SocketAddr::V4(addr) => {
@@ -484,7 +458,6 @@ impl Writer<'_> {
     }
 }
 
-/// Fails on anything short, unknown, or left over.
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -542,7 +515,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A carried state, absent once the input has ended.
     fn carried(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         if self.0.is_empty() {
             return Ok(None);
@@ -582,8 +554,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads past the values a later release adds at the end of a message, each an optional byte
-    /// string.
     pub(crate) fn skip_later(mut self) -> Result<(), LinkError> {
         while !self.0.is_empty() {
             if self.present()? {

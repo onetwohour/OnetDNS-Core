@@ -24,8 +24,6 @@ fn response(client: &mut TcpStream) -> String {
 }
 
 #[test]
-/// A thread answers a request, and a connection waits for one without: each of these is answered
-/// in the order they complete, not the order they came.
 fn requests_are_answered_as_they_complete() {
     let served = serve(&test_state("adm", "ro"));
     let (start, rest) = HEALTH.split_at(1);
@@ -49,8 +47,6 @@ fn requests_are_answered_as_they_complete() {
 }
 
 #[test]
-/// The next handle on the socket cannot take a connection this listener already accepted, so
-/// a request that arrives on it after the stop is still answered here.
 fn a_request_after_the_stop_is_answered() {
     let mut served = serve(&test_state("adm", "ro"));
     let mut client = deadline_connect(served.listener.addr());
@@ -62,8 +58,6 @@ fn a_request_after_the_stop_is_answered() {
 }
 
 #[test]
-/// A reload that moves the management address runs on a connection of the listener it stops. Its
-/// answer is written even when the apply outlasts the drain.
 fn a_request_that_stops_its_listener_is_answered_however_long_it_works() {
     let mut st = test_state("adm", "ro");
     let listening = Arc::new(Mutex::new(None::<StreamListener>));
@@ -120,7 +114,6 @@ fn a_request_whose_handling_panics_is_answered() {
     assert_eq!(st.requests.used(), 0);
 }
 
-/// A server for https://admin.example.com, shared with DoH.
 fn shared() -> Arc<ControlServer> {
     let state = test_state("adm", "ro");
     state.proxy.store(Arc::new(ProxyPolicy {
@@ -132,8 +125,6 @@ fn shared() -> Arc<ControlServer> {
 }
 
 #[test]
-/// HTTP/2 requests get the HTTPS listener's checks: public origin and control_allow. Their
-/// memory goes back once they are answered.
 fn a_relayed_request_gets_the_https_listeners_answer() {
     let web = shared();
     let ask = |host: &str, peer: &str| {
@@ -157,8 +148,6 @@ fn a_relayed_request_gets_the_https_listeners_answer() {
 }
 
 #[test]
-/// An HTTP/2 request DoH could not hold is answered and recorded as an HTTP/1.1 request turned
-/// away for the same reason.
 fn a_relayed_refusal_is_recorded_as_on_the_https_listener() {
     let web = shared();
     let peer: SocketAddr = "127.0.0.9:50000".parse().unwrap();
@@ -181,8 +170,6 @@ fn a_relayed_refusal_is_recorded_as_on_the_https_listener() {
 }
 
 #[test]
-/// The HTTPS listener answers only at a public origin, from any peer, and counts sign-in
-/// failures per client network without reading X-Forwarded-For.
 fn the_https_listener_answers_only_at_a_public_origin() {
     let policy = proxied_policy();
     let remote: SocketAddr = "203.0.113.9:50000".parse().unwrap();

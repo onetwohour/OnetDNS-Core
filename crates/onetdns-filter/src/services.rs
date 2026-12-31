@@ -1,8 +1,4 @@
-//! Blocking rules per service. Choosing one service blocks every domain it uses. The catalog built
-//! into the binary is services.json; a newer revision fetched at run time replaces it.
-//!
-//! Every installed version reads the published file, so its format only grows: a field may be
-//! added and is ignored by older versions, but no field changes meaning.
+//! Every released version reads the published file, so no field may change its meaning.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -10,11 +6,9 @@ use onetdns_core::json::{self, Json};
 use onetdns_core::MutexExt;
 
 pub struct Service {
-    /// The name written in config.
     pub id: String,
     pub name: String,
     pub group: String,
-    /// Each one blocks the domain and its subdomains.
     pub domains: Vec<String>,
 }
 
@@ -25,10 +19,8 @@ impl Service {
 }
 
 pub struct Catalog {
-    /// Raised on every change, so a newer copy replaces an older one.
     pub revision: u64,
     services: Vec<Service>,
-    /// Positions in `services` in id order, for lookups.
     by_id: Vec<usize>,
 }
 
@@ -72,12 +64,10 @@ impl Catalog {
         })
     }
 
-    /// In catalog order.
     pub fn services(&self) -> &[Service] {
         &self.services
     }
 
-    /// Ids are lower case; config may write them in any case.
     pub fn get(&self, id: &str) -> Option<&Service> {
         let id = id.bytes().map(|byte| byte.to_ascii_lowercase());
         self.by_id
@@ -86,8 +76,7 @@ impl Catalog {
             .map(|found| &self.services[self.by_id[found]])
     }
 
-    /// Whether `self` should replace `current`. Config may name any service, so a newer revision
-    /// that drops one is an error rather than a replacement.
+    /// Config may name any service, so dropping one is an error.
     pub fn replaces(&self, current: &Catalog) -> Result<bool, String> {
         if self.revision <= current.revision {
             return Ok(false);
@@ -148,7 +137,7 @@ fn parse_service(entry: &Json) -> Result<Service, String> {
     })
 }
 
-/// Lowercase, with at least two labels, so a catalog cannot block a whole top-level domain.
+/// At least two labels, so a catalog cannot block a whole top-level domain.
 fn is_blockable_domain(domain: &str) -> bool {
     domain.len() <= 253
         && domain.split('.').count() >= 2
@@ -181,7 +170,6 @@ pub fn current() -> Arc<Catalog> {
     ADOPTED.lock_recover().clone().unwrap_or_else(builtin)
 }
 
-/// Makes `next` current when it replaces the current catalog. Ok(false) means it was not newer.
 pub fn adopt(next: Catalog) -> Result<bool, String> {
     let mut adopted = ADOPTED.lock_recover();
     let now = adopted.clone().unwrap_or_else(builtin);

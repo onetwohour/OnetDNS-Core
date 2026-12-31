@@ -1,5 +1,3 @@
-//! Certificate and CertificateVerify messages, and signature checks.
-
 use onetdns_core::ml_dsa;
 
 use crate::config::ClientConfig;
@@ -10,7 +8,6 @@ use crate::wire::{Reader, Writer};
 use crate::x509::X509;
 use crate::TlsError;
 
-/// Rejects empty entries and a chain that does not fit one Certificate message.
 pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>], allow_empty: bool) -> bool {
     if chain.is_empty() {
         return allow_empty;
@@ -27,16 +24,13 @@ pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>], allow_empty: bool) -
 }
 
 #[derive(Debug, Clone, Copy)]
-/// The certificates of a received Certificate message, leaf first, read where they lie.
 pub struct CertificateList<'a> {
     list: &'a [u8],
-    /// TLS 1.3 entries carry extensions after each certificate.
     extensions: bool,
 }
 
 impl<'a> CertificateList<'a> {
-    /// IllegalParameter on a request context: the server's is empty, and so is the one this side
-    /// puts in a CertificateRequest.
+    /// RFC 8446: the server's request context is empty.
     pub fn tls13(body: &'a [u8]) -> Result<Self, TlsError> {
         let mut r = Reader::new(body);
         if !r.vec8()?.is_empty() {
@@ -49,7 +43,7 @@ impl<'a> CertificateList<'a> {
         Self::read(Reader::new(body), false)
     }
 
-    /// Decode on a malformed list or an empty certificate.
+    /// An empty certificate is malformed.
     fn read(mut r: Reader<'a>, extensions: bool) -> Result<Self, TlsError> {
         let certificates = CertificateList {
             list: r.vec24()?,
@@ -90,8 +84,6 @@ impl<'a> CertificateList<'a> {
     }
 }
 
-/// The server's chain, leaf first: verified to a root in this side's store, or the leaf alone
-/// without a store, which only the insecure verifier allows.
 pub(crate) fn server_certificate(
     cfg: &ClientConfig,
     certificates: CertificateList<'_>,
@@ -115,9 +107,7 @@ pub struct CertificateRequestMsg {
     pub extensions: Vec<crate::msg::Extension>,
 }
 
-/// Signature schemes the TLS 1.3 CertificateRequest offers; the client's CertificateVerify must
-/// pick one. RSA PKCS#1 is listed for certificate signatures only: RFC 8446 forbids it in
-/// CertificateVerify.
+/// RFC 8446 allows RSA PKCS#1 for certificate signatures only.
 pub(crate) const REQUESTED_SIGNATURE_SCHEMES: [u16; 8] = [
     consts::ED25519,
     consts::MLDSA44,
@@ -130,7 +120,6 @@ pub(crate) const REQUESTED_SIGNATURE_SCHEMES: [u16; 8] = [
 ];
 
 impl CertificateRequestMsg {
-    /// Requests the signature schemes this side supports.
     pub fn standard() -> Self {
         CertificateRequestMsg {
             context: Vec::new(),
@@ -153,9 +142,7 @@ impl CertificateRequestMsg {
         })
     }
 
-    /// Checks a CertificateRequest received during the handshake and returns the schemes this
-    /// side's CertificateVerify must pick from. RFC 8446 requires an empty context there
-    /// (`IllegalParameter`) and the signature_algorithms extension (`MissingExtension`).
+    /// RFC 8446: an empty context and signature_algorithms are required.
     pub(crate) fn handshake_signature_algorithms(&self) -> Result<Vec<u16>, TlsError> {
         if !self.context.is_empty() {
             return Err(TlsError::IllegalParameter);
@@ -178,8 +165,7 @@ impl CertificateRequestMsg {
     }
 }
 
-/// RFC 8446 allows only the schemes the receiver advertised in `requested`, and RSA only as PSS;
-/// RSA PKCS#1 signs certificates only.
+/// RFC 8446: only what was offered, and RSA only as PSS.
 pub(crate) fn tls13_signature_scheme_allowed(scheme: u16, requested: &[u16]) -> bool {
     !matches!(
         scheme,
@@ -207,8 +193,6 @@ impl CertificateVerify {
         })
     }
 
-    /// `content` comes from `certificate_verify_content`. Fails with `IllegalParameter` when the
-    /// scheme is not in `requested` or is RSA PKCS#1.
     pub(crate) fn verify_tls13(
         &self,
         peer: &crate::x509::X509,
@@ -221,7 +205,6 @@ impl CertificateVerify {
         peer.verify_tls_signature(self.algorithm, content, &self.signature)
     }
 
-    /// The same format in TLS 1.2 and 1.3.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u16(self.algorithm);
@@ -230,8 +213,7 @@ impl CertificateVerify {
     }
 }
 
-/// 64 spaces, a direction string, a zero separator and the transcript hash. The direction string
-/// keeps a client signature from being replayed as a server signature.
+/// The direction keeps a client's signature from standing in for a server's.
 pub fn certificate_verify_content(transcript_hash: &[u8], server: bool) -> Vec<u8> {
     let context: &[u8] = if server {
         b"TLS 1.3, server CertificateVerify"
@@ -245,14 +227,12 @@ pub fn certificate_verify_content(transcript_hash: &[u8], server: bool) -> Vec<u
     c
 }
 
-/// The CertificateRequest a TLS 1.3 server sends during the handshake.
 pub(crate) fn certificate_request_message() -> HandshakeMsg {
     let request = CertificateRequestMsg::standard();
     HandshakeMsg::new(HandshakeType::CertificateRequest, request.encode())
 }
 
-/// A TLS 1.3 Certificate presenting `chain`, leaf first. An empty chain answers a
-/// CertificateRequest without a certificate.
+/// An empty chain answers a CertificateRequest without a certificate.
 pub(crate) fn certificate_message(chain: &[Vec<u8>]) -> HandshakeMsg {
     let mut w = Writer::new();
     w.vec8(|_| {});
@@ -265,8 +245,6 @@ pub(crate) fn certificate_message(chain: &[Vec<u8>]) -> HandshakeMsg {
     HandshakeMsg::new(HandshakeType::Certificate, w.buf)
 }
 
-/// A TLS 1.3 CertificateVerify that signs, with `sign` under `scheme`, the transcript through the
-/// Certificate message.
 pub(crate) fn certificate_verify_message(
     transcript_hash: &[u8],
     server: bool,
@@ -280,7 +258,6 @@ pub(crate) fn certificate_verify_message(
     HandshakeMsg::new(HandshakeType::CertificateVerify, verify.encode())
 }
 
-/// Rejects an unknown scheme.
 pub fn verify_signature(
     scheme: u16,
     public_key: &[u8],
@@ -312,7 +289,7 @@ fn verify_ed25519(pk: &[u8], content: &[u8], sig: &[u8]) -> Result<(), TlsError>
         .map_err(|_| TlsError::BadSignature)
 }
 
-/// Pure ML-DSA with an empty context, as both X.509 (RFC 9881) and TLS use it.
+/// RFC 9881: pure, with an empty context.
 fn verify_ml_dsa<P: ml_dsa::ParameterSet>(
     pk: &[u8],
     content: &[u8],

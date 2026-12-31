@@ -1,5 +1,3 @@
-//! Edits the config file's TOML text, keeping the user's comments and order.
-
 mod tables;
 
 pub(crate) use tables::{
@@ -23,18 +21,15 @@ pub(crate) fn rewrite_config_string_array<T: AsRef<str>>(
 
 type TomlEntry = onetdns_config::toml::TopEntry;
 
-/// The span one top-level item occupies in the config text, from the start of its header's line.
 struct TomlBlock {
-    /// The top-level key: the whole header name, dots and all, as the reader takes it.
+    /// The whole header name, dots and all.
     root: String,
     is_array: bool,
-    /// Index of the header in the entries.
     header_idx: usize,
     start: usize,
     end: usize,
 }
 
-/// The tables `entries` read from `text`.
 fn toml_blocks(text: &str, entries: &[TomlEntry]) -> Vec<TomlBlock> {
     let mut blocks: Vec<TomlBlock> = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
@@ -68,8 +63,7 @@ fn toml_blocks(text: &str, entries: &[TomlEntry]) -> Vec<TomlBlock> {
     blocks
 }
 
-/// The start of the line `at` is on, when only spaces and tabs come before it there, so that a line
-/// removed or added there takes its own indentation and leaves the next line's. A BOM stays first.
+/// Takes the indentation along. A BOM stays first.
 fn line_start(text: &str, at: usize) -> usize {
     let before = text[..at].trim_end_matches([' ', '\t']);
     if before.is_empty() || before.ends_with('\n') || before == "\u{feff}" {
@@ -79,7 +73,6 @@ fn line_start(text: &str, at: usize) -> usize {
     }
 }
 
-/// Ranges are byte offsets into the original `text`.
 fn splice_config_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     edits.sort_by_key(|(start, end, _)| (*start, *end));
     let mut out = String::with_capacity(text.len());
@@ -95,19 +88,11 @@ fn splice_config_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> St
     out
 }
 
-/// Removing a key differs from emptying it: removal restores the default, or turns an optional item
-/// off. Without this, an optional item once set could not be undone.
-///
-/// Only top-level keys; a key of the same name inside a table is left alone. Returns the text
-/// unchanged when the key was absent.
 pub(crate) fn remove_config_key(text: &str, key: &str) -> Result<String, String> {
     edit_config_keys(text, &[(key, None)])
 }
 
-/// Sets (`Some`, the TOML text of the value) or removes (`None`) top-level keys, reading the text
-/// once however many there are. A set replaces the key's first value, or adds it before the first
-/// table header, since a key after a header would belong to that table. Both drop the key's
-/// `[key]` and `[[key]]` tables; left in place, the table would win. A later edit of a key wins.
+/// Before the first table header: a key after one would belong to that table.
 pub(crate) fn edit_config_keys(
     text: &str,
     edits: &[(&str, Option<String>)],
@@ -115,7 +100,7 @@ pub(crate) fn edit_config_keys(
     let mut wanted = HashMap::with_capacity(edits.len());
     let mut order = Vec::with_capacity(edits.len());
     for (key, value) in edits {
-        // Only a bare key is written: other text could end the line and set another key.
+        // Only a bare key: other text could end the line and set another key.
         if value.is_some() && !bare_key(key) {
             return Err(format!("{key:?} is not a setting name"));
         }
@@ -171,7 +156,6 @@ pub(crate) fn edit_config_keys(
     Ok(out)
 }
 
-/// Whether TOML reads `key` unquoted as exactly this key.
 fn bare_key(key: &str) -> bool {
     !key.is_empty()
         && key
@@ -179,7 +163,6 @@ fn bare_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-/// `key` as TOML reads it back.
 fn toml_key(key: &str) -> String {
     if bare_key(key) {
         key.to_string()
@@ -191,8 +174,6 @@ fn toml_key(key: &str) -> String {
 const NO_FLOATS: &str =
     "The configuration contains a floating-point number, which no setting takes";
 
-/// `value` as TOML text that reads back the same, tables written inline. Refuses floats, which no
-/// setting takes.
 fn toml_literal(value: &onetdns_config::toml::Value) -> Result<String, String> {
     use onetdns_config::toml::Value;
     Ok(match value {
@@ -216,12 +197,10 @@ fn toml_literal(value: &onetdns_config::toml::Value) -> Result<String, String> {
     })
 }
 
-/// Sets one top-level key; see `edit_config_keys`.
 pub(crate) fn rewrite_config_kv(text: &str, key: &str, rhs: &str) -> Result<String, String> {
     edit_config_keys(text, &[(key, Some(rhs.to_string()))])
 }
 
-/// Keys the snippet does not touch, and comments, stay as they are.
 pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<String, String> {
     let snip_entries = onetdns_config::toml::top_entries(snippet)?;
     if snip_entries.is_empty() {
@@ -253,7 +232,7 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
     let mut first_header = None;
     for block in toml_blocks(current, &cur_entries) {
         let root = block.root.as_str();
-        // A value replaces the key's tables too: left in place, the table would win.
+        // Left in place, the table would win over the value.
         if valued.contains(root) || tabled.contains(root) {
             edits.push((block.start, block.end, String::new()));
         }
@@ -272,7 +251,7 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
         } = entry
         {
             let key = key.as_str();
-            // Tables replace the key's value too: left in place, the reader adds them to it.
+            // Left in place, the reader would add the tables to the value.
             if tabled.contains(key) && !valued.contains(key) {
                 edits.push((line_start(current, *start), *end, String::new()));
             } else {
@@ -302,8 +281,6 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
     Ok(out)
 }
 
-/// Gives each of `keys` in `text` what `source` holds for it, a value or tables, or removes it when
-/// `source` has neither. Other keys and comments stay as they are.
 pub(crate) fn copy_config_keys(text: &str, source: &str, keys: &[&str]) -> Result<String, String> {
     let wanted: HashSet<&str> = keys.iter().copied().collect();
     let entries = onetdns_config::toml::top_entries(source)?;
@@ -329,7 +306,6 @@ pub(crate) fn copy_config_keys(text: &str, source: &str, keys: &[&str]) -> Resul
         .filter(|block| wanted.contains(block.root.as_str()))
         .map(|block| fragment(source, block.start, block.end))
         .collect();
-    // A value takes the old one's line; tables, or nothing, need that line gone.
     let gone: Vec<(&str, Option<String>)> = keys
         .iter()
         .filter(|key| !valued.contains(**key))
@@ -338,7 +314,6 @@ pub(crate) fn copy_config_keys(text: &str, source: &str, keys: &[&str]) -> Resul
     merge_config_snippet(&edit_config_keys(text, &gone)?, &(values + &tables))
 }
 
-/// `source[start..end]`, ending its line.
 fn fragment(source: &str, start: usize, end: usize) -> String {
     let mut piece = source[start..end].to_string();
     if !piece.ends_with('\n') {
@@ -380,9 +355,7 @@ pub(crate) fn token_id(tok: &str) -> String {
     stable_resource_id("token", tok)
 }
 
-/// Removes the control tokens whose fingerprint matches, returning the new text and the count.
-/// Fails when none matches; returning the text unchanged would make the caller rewrite the file and
-/// restart the service.
+/// Fails when none matches, or the caller would restart the service for nothing.
 pub(crate) fn remove_token_by_id(text: &str, id: &str) -> Result<(String, usize), String> {
     let cur = onetdns_config::Config::from_toml_str(text).map_err(|e| e.to_string())?;
     let before = cur.control_admin_tokens.len() + cur.control_readonly_tokens.len();
@@ -419,8 +392,7 @@ pub(crate) fn token_mask(tok: &str) -> String {
     }
 }
 
-/// Whole numbers become integers. Past `MAX_SAFE_INTEGER` the number read may not be the one sent,
-/// so it is refused rather than written rounded.
+/// Past `MAX_SAFE_INTEGER` the number read may not be the one sent.
 fn toml_num(n: f64) -> Result<String, String> {
     use onetdns_core::json::MAX_SAFE_INTEGER;
     if n.fract() != 0.0 {
@@ -434,7 +406,6 @@ fn toml_num(n: f64) -> Result<String, String> {
     Ok(format!("{}", n as i64))
 }
 
-/// A mode change without `acl_allow` also writes that mode's default ACL.
 pub(crate) fn materialize_mode_acl_patch(
     pairs: &mut Vec<(String, onetdns_core::json::Json)>,
 ) -> Result<(), String> {
@@ -464,14 +435,13 @@ pub(crate) fn materialize_mode_acl_patch(
     Ok(())
 }
 
-/// Rejects a key that is not a setting, even one only being removed, and a redacted value sent back
-/// as is; saving it would overwrite the real secret with the mask.
+/// A redacted value sent back would overwrite the real secret with the mask.
 pub(crate) fn validate_config_patch_values(
     pairs: &[(String, onetdns_core::json::Json)],
 ) -> Result<(), String> {
     use onetdns_core::json::Json;
     const TOKEN_ARRAYS: &[&str] = &["control_admin_tokens", "control_readonly_tokens"];
-    /// Accepted on write, never read back.
+    /// Never read back.
     const WRITE_ONLY_STRINGS: &[&str] = &[
         "control_token",
         "cluster_raft_secret",
@@ -482,14 +452,13 @@ pub(crate) fn validate_config_patch_values(
         "cachedb_redis_password",
         "upstream_proxy_password",
     ];
-    /// Shown redacted because they embed passwords.
+    /// They embed passwords.
     const REDACTED_URLS: &[&str] = &["zones_postgres", "zones_mysql"];
 
     for (key, value) in pairs {
         if !onetdns_config::KEYS.iter().any(|known| known.name == key) {
             return Err(format!("Unknown configuration key: {key}"));
         }
-        // null deletes the key; values are checked only when set.
         if matches!(value, Json::Null) {
             continue;
         }
@@ -556,19 +525,14 @@ pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<Strin
 /// The config lines one change through the cluster is sized to carry.
 pub(crate) const MAX_CHANGE_BYTES: usize = 1024 * 1024;
 
-/// Long enough for every compact JSON patch over `keys` that writes at most `MAX_CHANGE_BYTES`.
-/// Applying writes each value as a `key = value` line, never shorter than the `"key":value,` the
-/// patch carries; only deleted keys add `"key":null,` beyond it.
+/// A `key = value` line is never shorter than the `"key":value,` of the patch.
 pub(crate) const fn max_patch_bytes(keys: &KeyTotals) -> usize {
     MAX_CHANGE_BYTES + "{}".len() + keys.name_bytes + keys.count * r#""":null,"#.len()
 }
 
-/// No config value nests deeper.
 pub(crate) const MAX_RAFT_VALUE_DEPTH: usize = 8;
 
-/// For the Raft log, which carries JSON. Rejects integers a JSON number does not hold exactly,
-/// since a different number would replicate to every node, and floats, which no setting takes and
-/// JSON does not tell from integers: `2.0` would come back `2`.
+/// JSON does not tell `2.0` from `2`, nor hold every integer exactly.
 pub(crate) fn toml_value_to_json(
     value: &onetdns_config::toml::Value,
 ) -> Result<onetdns_core::json::Json, String> {
@@ -601,12 +565,7 @@ pub(crate) fn toml_value_to_json(
     })
 }
 
-/// Unlike `json_to_toml_literal`, accepts tables and nested arrays, since the cluster must share
-/// table arrays such as `clients` and `local_zones`. Tables become inline tables: the file looks
-/// different but parses to the same value.
-///
-/// Fails on a null inside the value or nesting too deep. A top-level null means deleting the key,
-/// and the caller handles it.
+/// Tables become inline tables. A top-level null is the caller's to handle.
 pub(crate) fn json_to_raft_toml_literal(
     value: &onetdns_core::json::Json,
     depth: usize,
@@ -642,7 +601,6 @@ pub(crate) fn json_to_raft_toml_literal(
     })
 }
 
-/// Which config key this upstream entry belongs to.
 pub(crate) fn upstream_key(entry: &str) -> &'static str {
     if entry.contains("://") {
         "upstream_urls"

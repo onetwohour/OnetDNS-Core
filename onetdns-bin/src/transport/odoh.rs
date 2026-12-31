@@ -1,8 +1,3 @@
-//! Oblivious DoH on the DoH listener. As a target it opens queries a proxy relays, resolves them as
-//! DoH queries from the proxy, and seals the answers. As a proxy it relays sealed messages to the
-//! targets the config allows, and to no others; the OHTTP relay sends through the same
-//! `Forwarder`.
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,11 +14,9 @@ use crate::native::RelayAdmission;
 use crate::resolver::upstream::{parse_upstream_url, split_authority};
 use onetdns_runtime::observe;
 
-/// A target address is kept at least this long, whatever its TTL, and a failed lookup keeps the
-/// old address this long before trying again.
+/// A failed lookup keeps the old address this long before trying again.
 const MIN_TARGET_ADDR_LIFETIME: Duration = Duration::from_secs(60);
 
-/// What a DoH listener serves of Oblivious DoH and Oblivious HTTP.
 pub(crate) struct ObliviousDoh {
     pub(crate) target: Option<Arc<OdohTarget>>,
     pub(crate) proxy: Option<OdohProxy>,
@@ -48,14 +41,12 @@ impl OdohTarget {
     }
 }
 
-/// The targets an ODoH proxy relays to.
 pub(crate) struct OdohProxy {
     targets: Vec<Destination>,
     forwarder: Forwarder,
 }
 
 impl OdohProxy {
-    /// `targets` are URLs config validation accepted. Hostnames are looked up on first use.
     pub(crate) fn new(targets: &[String], lookup: TargetLookup, relay: Relay) -> Self {
         Self {
             targets: targets
@@ -85,19 +76,17 @@ impl OdohProxy {
     }
 }
 
-/// An ODoH target or OHTTP gateway the config lists.
 pub(crate) struct Destination {
     /// Lowercase; an IPv6 address without brackets.
     host: String,
     port: u16,
     path: String,
     server_name: String,
-    /// With when it expires; an IP literal never does.
+    /// An IP literal never expires.
     addr: Mutex<Option<(SocketAddr, Option<Uptime>)>>,
 }
 
 impl Destination {
-    /// `url` is one config validation accepted.
     pub(crate) fn new(url: &str) -> Option<Self> {
         let parsed = parse_upstream_url(url)?;
         let port = parsed.port.unwrap_or(443);
@@ -116,17 +105,13 @@ impl Destination {
     }
 }
 
-/// How a relay finds a target or gateway given by hostname: through `bootstrap`, or while that is
-/// empty, the way this server resolves names itself.
 #[derive(Clone)]
 pub(crate) struct TargetLookup {
-    /// The running config, read at each relay, so a reload changing `bootstrap` or
-    /// `query_timeout_secs` alone needs no new listener.
+    /// Read at each relay, so a changed `bootstrap` needs no new listener.
     pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
     pub(crate) resolver: onetdns_http::HostResolver,
 }
 
-/// Sends what an ODoH proxy or OHTTP relay passes on. Connections are shared by every client.
 pub(crate) struct Forwarder {
     pub(crate) lookup: TargetLookup,
     pub(crate) relay: Relay,
@@ -215,7 +200,6 @@ impl Forwarder {
     }
 }
 
-/// What a relay answers once the ACL and rate limit decided; `relay` passes the request on.
 pub(crate) fn admitted(
     admission: RelayAdmission,
     relay: impl FnOnce() -> ObliviousReply,
@@ -235,9 +219,6 @@ fn denied() -> ObliviousReply {
     }
 }
 
-/// Oblivious DoH on one DoH connection, whose peer is a proxy when this server is the target, and
-/// a client when it is the proxy. `resolve` answers a DNS query as the listener answers DoH from
-/// that peer; `admit_relay` is the ACL and rate limit check for a relay.
 pub(crate) struct ObliviousConn<'a, R, A> {
     pub(crate) service: &'a ObliviousDoh,
     pub(crate) peer: SocketAddr,
@@ -269,7 +250,7 @@ where
             Ok(opened) => opened,
             Err(error) => {
                 observe::record_error("odoh", "open_query", Some(self.peer), error);
-                // A client holding an old config learns from 401 to fetch the current one.
+                // 401 tells a client holding an old config to fetch the current one.
                 return ObliviousReply::Status(if error == OdohError::UnknownKey {
                     "401"
                 } else {
@@ -304,9 +285,7 @@ where
     }
 }
 
-/// An ODoH proxy's or OHTTP relay's address stands for every client behind it, so a request
-/// authorized by source address, such as UPDATE, NOTIFY or a zone transfer, is refused rather than
-/// granted to all of them.
+/// The proxy's address stands for every client, so it must authorize none of them.
 pub(crate) fn refused_unless_query(dns: &[u8]) -> Option<Vec<u8>> {
     const IXFR: u16 = 251;
     const AXFR: u16 = 252;

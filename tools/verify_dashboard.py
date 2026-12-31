@@ -20,12 +20,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD = ROOT / "crates/onetdns-control/dashboard"
 LANGUAGES = ("en", "ja", "ko", "zh")
-# One `"key": "value",` per line, so a key written twice is seen instead of silently overriding.
+# One entry per line, so a key written twice shows instead of overriding.
 ENTRY = re.compile(r'  ("(?:[^"\\]|\\.)*"): "(?:[^"\\]|\\.)*",')
 KOREAN = re.compile(r"[가-힣]")
-# "업스트림" is deliberately absent. The config key is `upstream_urls`, so a reader
-# who sees "상류" or "상위 서버" cannot connect the screen to the setting they wrote.
-# This list only holds terms that have a Korean word the reader already knows.
+# The upstream word is allowed: the config key is `upstream_urls`.
 BANNED_KO = re.compile(
     r"세" r"대 교체|재로드|롤백|리빌드|폴백|프리페치|스테일|핫리로드|"
     r"리스너|업스트림 리졸버|포워딩 대상|zone CRUD|dry explain",
@@ -152,8 +150,7 @@ def check_chart_curve_stays_in_band(logic: str) -> None:
     curve in range. This runs the real function on a deliberately spiky series.
     """
     lo, hi = 1.5, 98.5
-    # 봉우리와 골이 번갈아만 하면 접선이 0이 되어 부풀지 않는다. 실제로 부푸는 모양은
-    # 계단 뒤에 평평한 구간이 오는 것이다 -- 트래픽이 뛰어올라 그 수준을 유지할 때다.
+    # Only a step before a flat run overshoots; alternating peaks have flat tangents.
     spiky = [[i * 15.0, lo if (i // 2) % 2 else hi] for i in range(40)]
 
     span = run_logic(
@@ -856,16 +853,13 @@ def main() -> None:
     )
     if unknown_homes:
         fail(f"DEDICATED_HOME points at screens that do not exist: {unknown_homes}")
-    # 전용 편집기를 붙이거나 떼면 여기가 걸린다. 검색이 조용히 반쪽이 되는 것을 막는 고의적 핀이다.
+    # Pinned on purpose: a setting left out here disappears from the search.
     if len(dedicated_home) != 57:
         fail(
             f"DEDICATED_HOME has {len(dedicated_home)} keys, pinned at 57; "
             "update the map and this pin together"
         )
 
-    # Screen copy is keyed by its Korean source text. The server answers in English, so
-    # the server messages the dashboard knows are keyed by their English text and need
-    # every language except English.
     en = dictionaries.get("en", {})
     ja = dictionaries.get("ja", {})
     zh = dictionaries.get("zh", {})
@@ -932,7 +926,6 @@ def main() -> None:
     if direct_style_strings:
         fail("React elements must receive style objects, not CSS strings")
 
-    # The language menu names each language in that language.
     endonyms = {"한국어"}
     dynamic_missing: list[str] = []
     dynamic_awkward: list[str] = []
@@ -965,7 +958,7 @@ def main() -> None:
         "this.apiGet('/v1/stats',true)",
         "this.apiGet('/v1/top',true)",
         "this.apiGet('/v1/stats/history/'+range,true)",
-        # 스스로 보내는 요청이 활동으로 세지면 열어 둔 화면이 세션을 하루 동안 살려 둔다.
+        # Counted as activity, the page's own requests would keep a session open all day.
         "'X-OnetDNS-Background':'1'",
         "'/v1/backup'",
         "'/v1/cache/flush'",
@@ -986,15 +979,12 @@ def main() -> None:
     forbidden_snippets = [
         "z.일련번호",
         "setTimeout(()=>this.flushCfgQueue",
-        # 제어 토큰은 API 전용이다. 브라우저가 토큰을 보관하거나 담아 보내면 안 된다.
         "localStorage.setItem('onetdns_token'",
         "h.Authorization='Bearer '+token",
         'id="login-token"',
-        # 빈 아이콘을 걸면 브라우저가 /favicon.ico로 되물어 감사 기록이 401로 더러워진다.
+        # With an empty icon the browser asks for /favicon.ico and fills the audit log with 401s.
         '<link rel="icon" href="data:,">',
-        # 첫 실행에서 CLI로 내보내지 않는다. 그 명령은 붙여 넣을 곳도 알려 주지 못한다.
         "onetdns --cli passwd --password-stdin",
-        # 읽기 전용 잠금이 템플릿 컨트롤만 고르면 React로 만든 버튼이 그대로 눌린다.
         "button[data-dc-tpl],input[data-dc-tpl]",
     ]
     present_forbidden = [snippet for snippet in forbidden_snippets if snippet in dashboard]
@@ -1010,8 +1000,7 @@ def main() -> None:
     if ':focus-visible' not in page or 'aria-live="{{ tt.live }}"' not in page:
         fail("keyboard focus or live-region accessibility support is missing")
 
-    # 확인 대화상자는 답을 기다려야 한다. await 를 빠뜨리면 Promise 가 늘 참이라
-    # 대화상자가 뜨는 것과 동시에 지우는 동작이 실행된다 -- 실제로 그렇게 나갔었다.
+    # Without await the Promise is always true, so the action runs unasked.
     if "window.confirm" in dashboard or "window.alert" in dashboard:
         fail("browser native dialogs are back; use the in-app confirm instead")
     asker = re.compile(r"(?<![\w.])this(?:\.\w+)*\.(?:confirmServiceRestart|askConfirm|ask)\(")

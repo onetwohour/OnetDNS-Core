@@ -1,6 +1,3 @@
-//! Builds and post-processes responses: EDNS and EDE options, DNS64 synthesis, private address
-//! removal, and block responses.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 
@@ -19,8 +16,7 @@ use crate::native::query::{base_edns, RuleMatch};
 use crate::native::{EdnsBuffer, NativeFeatures, NativeServer};
 
 impl NativeServer {
-    /// Logs a rewritten answer, with the rule's target as the detail: a query of another type gets
-    /// no records, and the log would not show what the rule answers with.
+    /// The target is the detail: a query of another type gets no records to show it.
     pub(crate) fn rec_rewrite_response<'r>(
         &self,
         client: &FilterClient,
@@ -63,9 +59,7 @@ impl NativeServer {
         }
     }
 
-    /// Checks the CNAME chain for blocked names; checking only the end lets a name slip through
-    /// behind an alias. A block on a hidden name applies to the original query as is. A drop rule
-    /// drops the original query too, or one alias would get an answer for a name meant to get none.
+    /// Checking only the end would let a name slip through behind an alias.
     pub(crate) fn cname_uncloak(
         client: &FilterClient,
         answers: &[ApRecord],
@@ -82,8 +76,7 @@ impl NativeServer {
         None
     }
 
-    /// A fast path checks without counting, since it may still hand the query on; when it answers
-    /// by itself, it counts here the rule it applied.
+    /// A fast path counts the rule only once it answers by itself.
     pub(crate) fn count_fast_answer<'n>(
         client: &FilterClient,
         qname: impl Into<Labels<'n>>,
@@ -102,9 +95,7 @@ impl NativeServer {
         client.rpz_ip_verdict(qname, answer_ips(answers)).cloned()
     }
 
-    /// An alias target the filter answers itself, such as another name of the same static zone, is
-    /// answered as a query for it would be; any other is resolved. A loop ends in SERVFAIL once the
-    /// chain is longer than any answer may hold.
+    /// A loop ends in SERVFAIL once the chain is longer than any answer may hold.
     pub(crate) fn rewrite_resp(
         &self,
         request: &Message,
@@ -157,8 +148,7 @@ impl NativeServer {
         error_resp(request, ResponseCode::ServFail)
     }
 
-    /// Resolves the name local aliases end at. A denial of it stands, after the aliases (RFC 6604);
-    /// only a failure fails the answer.
+    /// RFC 6604: a denial of the last name stands.
     fn resolve_alias(
         &self,
         request: &Message,
@@ -192,7 +182,6 @@ impl NativeServer {
     }
 }
 
-/// The aliases followed, then the denial of the name they end at.
 fn alias_denied(
     request: &Message,
     end: &ApName,
@@ -205,18 +194,12 @@ fn alias_denied(
     response
 }
 
-/// How a block on a name hidden behind an alias applies to the original query.
 pub(crate) enum CloakedBlock {
     Respond(BlockResponse),
     Drop,
 }
 
-/// The client's ECS option, shaped to echo back. RFC 7871 requires FAMILY, SOURCE PREFIX-LENGTH,
-/// and ADDRESS to match the query. SCOPE is 0: this server asks upstream with a fixed configured
-/// subnet, so every client gets the same answer, and a nonzero scope would make downstream caches
-/// store it as specific to that subnet.
-///
-/// None when the first 4 bytes are missing or ADDRESS is not the length SOURCE PREFIX-LENGTH gives.
+/// RFC 7871. SCOPE is 0, since every client gets the same answer.
 fn echoed_client_subnet(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() < 4 {
         return None;
@@ -230,8 +213,7 @@ fn echoed_client_subnet(raw: &[u8]) -> Option<Vec<u8>> {
     Some(echo)
 }
 
-/// The NSEC or NSEC3 records that prove a wildcard answer, with their signatures. They are there
-/// only for a client that set DO, which needs them to validate the answer.
+/// A client that set DO needs these to validate.
 fn is_denial_proof(record: &ApRecord) -> bool {
     let proves = |rtype: ApRt| matches!(rtype, ApRt::NSEC | ApRt::NSEC3);
     proves(record.rtype)
@@ -240,9 +222,7 @@ fn is_denial_proof(record: &ApRecord) -> bool {
                 if raw.len() >= 2 && proves(ApRt(u16::from_be_bytes([raw[0], raw[1]]))))
 }
 
-/// Sets RA and what the server adds to every response, or puts SERVFAIL in its place when EDNS
-/// cannot hold that. A signed response is left as it is: the MAC covers the whole message and the
-/// TSIG must stay last, so whoever signs one sets RA first.
+/// Not on a signed response: the MAC covers it all, so its signer sets RA first.
 pub(crate) fn postprocess(f: &NativeFeatures, msg: &mut Message, request: &Message) {
     if let Err(error) = extend(f, msg, request) {
         onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
@@ -260,8 +240,7 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
         return Ok(());
     }
     msg.header.recursion_available = f.recursion_available(msg.header.opcode);
-    // Only a whole answer is cut down: an alias that ends in no data or a referral leaves the SOA
-    // or NS the client needs.
+    // An alias ending in no data or a referral leaves the SOA or NS the client needs.
     if f.minimal_responses
         && msg.header.rcode == ResponseCode::NoError.0
         && onetdns_proto::alias::answers_question(request, &msg.answers)
@@ -271,8 +250,7 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
             .retain(|r| r.rtype == onetdns_proto::RecordType::OPT);
     }
 
-    // RFC 7871: while ECS is in use, a response carries the option back exactly when the query had
-    // one.
+    // RFC 7871: the option goes back exactly when the query had one.
     if f.ecs_in_use {
         if let Some(echo) = request
             .opt()
@@ -291,9 +269,7 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
 }
 
 pub(crate) fn finalize(mut msg: Message, edns: Option<Edns>) -> Message {
-    // RFC 6891: no OPT in the request means none in the response. An OPT passed through from
-    // upstream or recursion would send the client a buffer size this server never advertised and
-    // someone else's DO bit.
+    // RFC 6891. An OPT passed through would carry someone else's size and DO bit.
     msg.additionals
         .retain(|r| r.rtype != onetdns_proto::RecordType::OPT);
     if let Some(e) = edns {
@@ -305,8 +281,7 @@ pub(crate) fn finalize(mut msg: Message, edns: Option<Edns>) -> Message {
     msg
 }
 
-/// `finalize` for an answer from upstream, whose own OPT may carry reason codes. They go on to the
-/// client, unless one is so long that the options would pass what an OPT record holds.
+/// Reason codes of the upstream go on unless one overflows the OPT.
 pub(crate) fn finalize_answer(answer: Message, mut edns: Option<Edns>) -> Message {
     if let (Some(edns), Some(opt)) = (&mut edns, answer.opt()) {
         let size = |data: &[u8]| 4 + data.len();
@@ -365,7 +340,6 @@ pub(crate) fn rdata_in_nets(rd: &ApRData, nets: &[IpNet]) -> bool {
     rdata_ip(rd).is_some_and(|ip| nets.iter().any(|n| n.contains(&ip)))
 }
 
-/// TTL cap for synthesized answers, from the SOA in the authority section.
 pub(crate) fn dns64_negative_ttl(response: &Message) -> Option<u32> {
     response.authorities.iter().find_map(|record| {
         if let ApRData::Soa(soa) = &record.rdata {
@@ -376,8 +350,7 @@ pub(crate) fn dns64_negative_ttl(response: &Message) -> Option<u32> {
     })
 }
 
-/// RFC 2181 gives an RRset one TTL, and synthesized AAAA records may join the ones the upstream
-/// sent, so all take the lowest. The AAAA records of one answer share their owner.
+/// RFC 2181: an RRset has one TTL.
 pub(crate) fn share_aaaa_ttl(answers: &mut [ApRecord]) {
     let aaaa = |record: &&mut ApRecord| matches!(record.rdata, ApRData::Aaaa(_));
     let Some(lowest) = answers
@@ -393,7 +366,6 @@ pub(crate) fn share_aaaa_ttl(answers: &mut [ApRecord]) {
     }
 }
 
-/// Synthesizes IPv6 addresses from IPv4 ones, so IPv6-only networks can reach IPv4-only hosts.
 pub(crate) fn synthesize_dns64(
     answers: &[ApRecord],
     prefix: &[u8; 16],
@@ -445,8 +417,7 @@ fn is_private_rdata(rd: &ApRData) -> bool {
     }
 }
 
-/// Rebinding protection: an outside name pointing at an internal address would let a browser reach
-/// the internal network with that name's origin. Returns whether anything was removed.
+/// An internal address would let a browser reach the network behind it.
 pub(crate) fn strip_private_records(message: &mut Message) -> bool {
     let before = message.answers.len() + message.authorities.len() + message.additionals.len();
     message
@@ -461,7 +432,6 @@ pub(crate) fn strip_private_records(message: &mut Message) -> bool {
     before != message.answers.len() + message.authorities.len() + message.additionals.len()
 }
 
-/// Not reachable on the public internet.
 fn is_private_v4(ip: Ipv4Addr) -> bool {
     let value = u32::from(ip);
     let in_net = |network: [u8; 4], prefix: u8| {
@@ -485,7 +455,6 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
         || in_net([240, 0, 0, 0], 4)
 }
 
-/// Not reachable on the public internet.
 fn is_private_v6(ip: Ipv6Addr) -> bool {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_private_v4(mapped);
@@ -580,9 +549,7 @@ pub(crate) fn error_resp(request: &Message, code: ResponseCode) -> Message {
     m
 }
 
-/// Carries OPT back when the request had one. RFC 6891 requires that; without it the peer takes
-/// this server as EDNS-unaware and drops to 512 bytes, so one format error shrinks the buffer for
-/// every later query.
+/// RFC 6891. Without it the peer drops to 512 bytes for every later query.
 pub(crate) fn edns_error_resp(
     request: &Message,
     code: ResponseCode,
@@ -599,14 +566,12 @@ pub(crate) fn records_resp(request: &Message, answers: Vec<ApRecord>) -> Message
     m
 }
 
-/// For a name that must not be asked outside, when nothing local answered. Same shape as a policy
-/// block.
 pub(crate) fn local_only_negative_response(request: &Message, qname: &ApName, ttl: u32) -> Message {
     policy_negative_resp(request, qname, ResponseCode::NXDomain, ttl)
 }
 
 thread_local! {
-    // Every blocked answer carries these: built once per thread, each with its own refcount.
+    // Once per thread, as a shared refcount would bounce between cores.
     static POLICY_SOA_NAMES: (ApName, ApName) = (
         ApName::from_str("blocked.invalid").unwrap_or_else(|_| ApName::root()),
         ApName::from_str("hostmaster.blocked.invalid").unwrap_or_else(|_| ApName::root()),
@@ -627,8 +592,7 @@ pub(crate) fn policy_negative_resp(
     response
 }
 
-/// The SOA of a negative answer this server makes up. A client reads only its TTL and `minimum`
-/// (RFC 2308), so every timer is `ttl`.
+/// RFC 2308: a client reads only its TTL and `minimum`.
 pub(crate) fn negative_soa(owner: ApName, mname: ApName, rname: ApName, ttl: u32) -> ApRecord {
     ApRecord::new(
         owner,
@@ -705,10 +669,7 @@ pub(crate) fn block_resp(
     }
 }
 
-/// `block_resp` for a query the wire lane scanned, written straight from its bytes, with the OPT
-/// `admit` builds and the EDE `reply` adds. The lane admits only queries whose response nothing
-/// before the filter changes. `wire_lane_block_answers_match_the_normal_path` holds the two
-/// paths to the same message.
+/// `wire_lane_block_answers_match_the_normal_path` holds the two to the same message.
 pub(crate) fn write_block_wire(
     query: &ScannedQuery<'_>,
     recursion_desired: bool,

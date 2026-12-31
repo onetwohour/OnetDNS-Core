@@ -1,12 +1,10 @@
-//! Device vendors by hardware address. IEEE assigns blocks of 24 (MA-L), 28 (MA-M) and 36 (MA-S)
-//! leading bits, and a block inside a wider one belongs to its own vendor.
+//! IEEE assigns blocks of 24 (MA-L), 28 (MA-M) and 36 (MA-S) leading bits.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use onetdns_core::fs::read_regular_text;
 
-/// Common vendors are known without a file.
 const BUILTIN_OUI: &[(u32, &str)] = &[
     (0x00_0C_29, "VMware"),
     (0x00_50_56, "VMware"),
@@ -40,9 +38,8 @@ const BUILTIN_OUI: &[(u32, &str)] = &[
 ];
 
 pub struct VendorDb {
-    /// Keyed by `Block::key`.
     blocks: HashMap<u64, Box<str>>,
-    /// The block lengths present, longest first, so a lookup finds the narrowest block.
+    /// Longest first, so a lookup finds the narrowest block.
     lengths: Vec<u32>,
 }
 
@@ -58,7 +55,6 @@ impl VendorDb {
         db
     }
 
-    /// Built-in entries plus the file's; built-in only when the file cannot be read.
     pub fn load(path: Option<&str>) -> Self {
         let mut db = Self::builtin();
         let Some(p) = path else { return db };
@@ -74,7 +70,6 @@ impl VendorDb {
         db
     }
 
-    /// Adds the blocks the text names and returns how many.
     fn read(&mut self, text: &str) -> usize {
         let mut n = 0;
         for (block, name) in Blocks::new(text) {
@@ -92,8 +87,7 @@ impl VendorDb {
         self.blocks.insert(block.key(), name.into());
     }
 
-    /// Whether `mac` is one a phone or computer made up for privacy: locally administered, and in
-    /// no block this database names, as a virtual machine's may be.
+    /// Locally administered and in no named block, as a virtual machine's may be.
     pub fn is_random(&self, mac: [u8; 6]) -> bool {
         onetdns_core::mac::locally_administered(mac) && self.lookup(mac).is_none()
     }
@@ -115,7 +109,6 @@ impl VendorDb {
     }
 }
 
-/// The leading `bits` of a 48-bit hardware address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Block {
     prefix: u64,
@@ -135,18 +128,15 @@ impl Block {
         }
     }
 
-    /// The length sits above the 48 address bits, so blocks of every length share one map.
+    /// The length sits above the 48 address bits, so every length shares one map.
     fn key(self) -> u64 {
         (u64::from(self.bits) << 48) | self.prefix
     }
 }
 
-/// The blocks a vendor file names, in order: from IEEE's registry text (`oui.txt`, `mam.txt`,
-/// `oui36.txt`), Wireshark's `manuf`, or lines of a prefix and a name.
 struct Blocks<'a> {
     lines: std::str::Lines<'a>,
-    /// The OUI of an IEEE `(hex)` line, until its `(base 16)` line tells whether the vendor has
-    /// all of it or a range inside it.
+    /// Its `(base 16)` line tells whether the vendor has all of it or a range inside.
     parent: Option<(u64, &'a str)>,
 }
 
@@ -172,7 +162,6 @@ impl<'a> Iterator for Blocks<'a> {
             let rest = rest.trim();
             let found = if let Some(name) = rest.strip_prefix("(hex)") {
                 let Some(parent) = oui(token) else { continue };
-                // A parent that no `(base 16)` line narrowed is all the vendor's.
                 self.parent
                     .replace((parent, name.trim()))
                     .map(|(oui, name)| (Block::oui(oui), name))
@@ -192,8 +181,7 @@ impl<'a> Iterator for Blocks<'a> {
     }
 }
 
-/// An IEEE `(base 16)` line: the whole OUI, or a range under the parent whose fixed leading
-/// digits extend it.
+/// Either the whole OUI, or a range whose fixed leading digits extend the parent.
 fn narrow(parent: Option<(u64, &str)>, token: &str) -> Option<Block> {
     let Some((low, high)) = token.split_once('-') else {
         return oui(token).map(Block::oui);
@@ -210,8 +198,7 @@ fn narrow(parent: Option<(u64, &str)>, token: &str) -> Option<Block> {
     )
 }
 
-/// A Wireshark `manuf` line, `00:1B:C5:00:00:00/36<TAB>Converg<TAB>Converging Systems Inc.`, or
-/// a prefix and a name.
+/// `00:1B:C5:00:00:00/36<TAB>Converg<TAB>Converging Systems Inc.`, or prefix and name.
 fn listed<'a>(token: &str, rest: &'a str) -> Option<(Block, &'a str)> {
     let (digits, bits) = match token.split_once('/') {
         Some((digits, bits)) => (digits, Some(bits.parse().ok()?)),
@@ -232,7 +219,6 @@ fn oui(token: &str) -> Option<u64> {
     }
 }
 
-/// Hex digits with any colons, hyphens or dots between them: the value and how many digits.
 fn hex(token: &str) -> Option<(u64, u32)> {
     let (mut value, mut count) = (0u64, 0);
     for c in token.chars() {

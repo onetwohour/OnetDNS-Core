@@ -1,12 +1,9 @@
-//! Request headers: the rules every HTTP/2 request follows, and what a DoH request may carry.
-
 use super::{
     Media, STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED,
     STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use crate::{is_connection_specific_field, valid_header_field, Fields};
 
-/// Header checks shared by DoH and web requests.
 pub(super) struct RequestHead<'a> {
     pub(super) method: &'a [u8],
     pub(super) path: &'a [u8],
@@ -15,9 +12,7 @@ pub(super) struct RequestHead<'a> {
     pub(super) media: Option<Media>,
 }
 
-/// Pseudo-headers come before regular ones, once each. Loosening the order or duplicate rules is a
-/// request smuggling path: a front end and this server would read the same bytes as different
-/// requests.
+/// RFC 9113: before the regular fields, once each. Leniency here smuggles requests.
 pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static str> {
     let mut method = None;
     let mut scheme = None;
@@ -65,9 +60,7 @@ pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static
                 return Err(STATUS_BAD_REQUEST);
             }
         } else if name == b"content-type" {
-            // A different type and a duplicated header mean different things. A duplicate is a
-            // request smuggling path and stays 400; a different type is 415, so the client can fix
-            // it.
+            // A second one could smuggle a request, so that is 400; another type is 415.
             if media.replace(Media::of(value)).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
@@ -99,13 +92,9 @@ pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static
     })
 }
 
-/// What a DoH request carries, by its headers. Its errors are statuses to answer it with, the same
-/// in every HTTP.
 #[derive(Clone, Copy)]
 pub(crate) struct Content {
-    /// A POST has one, and a GET none.
     pub media: Option<Media>,
-    /// The length it declares, or else the most its type allows.
     length: usize,
     declared: bool,
 }
@@ -140,12 +129,10 @@ impl Content {
         self.declared.then_some(self.length)
     }
 
-    /// The most it may grow to.
     pub fn limit(self) -> usize {
         self.length
     }
 
-    /// Whether it may be `len` bytes long so far, or in all once it `ended`.
     pub fn check(self, len: usize, ended: bool) -> Result<(), &'static str> {
         let short = ended && self.declared && len < self.length;
         if len <= self.length && !short {
@@ -158,8 +145,6 @@ impl Content {
     }
 }
 
-/// The request target of a whole DoH request and the media type of its body, which a GET does not
-/// have, or the status to answer it with.
 pub fn valid_doh_request_headers(
     headers: &Fields,
     body_len: usize,

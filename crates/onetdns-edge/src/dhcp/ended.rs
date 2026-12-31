@@ -1,5 +1,4 @@
-//! Leases that ended before their time, kept until they would have ended: a peer may still hold a
-//! copy, and the record outranks it so the copy does not bring the lease back.
+//! A peer may still hold a copy of the lease, which this record outranks.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -12,30 +11,23 @@ use super::Lease;
 use crate::lease_log::LeaseLog;
 use crate::ordered_file::StagedWrite;
 
-/// The end of a lease that ended early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct End {
-    /// Unix millisecond of the end, on the scale of a lease's `changed`.
+    /// Unix millisecond.
     pub(super) changed: u64,
-    /// Uptime second the lease would have ended; no copy of it outlives that.
+    /// Uptime second the lease would have ended; no copy outlives it.
     pub(super) until: u64,
 }
 
-/// Records share the budget of remote input with live state, which takes their room first; the one
-/// that lapses soonest goes first. They are saved beside the lease file, so a restart keeps them.
 #[derive(Default)]
 pub(super) struct Ended {
     by_identity: HashMap<ClientIdentity, End>,
-    /// (until, identity), soonest first.
     order: BTreeSet<(u64, ClientIdentity)>,
-    /// Takes no line for a lapsed record: the reader drops those itself.
     log: Option<LeaseLog>,
 }
 
 impl Ended {
-    /// Reads the records saved at `path`. A file it cannot read loses them, and the first save
-    /// writes it over: records only keep copies on peers from bringing leases back, and the lease
-    /// file still says which addresses are out.
+    /// An unreadable file only loses records: the lease file says which addresses are out.
     pub(super) fn load(path: Option<PathBuf>) -> Self {
         let mut ended = Self::default();
         if let Some(path) = path {
@@ -45,7 +37,6 @@ impl Ended {
         ended
     }
 
-    /// Replaces the records with what `path` holds, unless it is missing or cannot be read.
     fn read(&mut self, path: &std::path::Path) {
         match read_ended(path) {
             Ok(Some(records)) => {
@@ -62,20 +53,16 @@ impl Ended {
         }
     }
 
-    /// Moves the file to `path`, which the next save writes whole.
     pub(super) fn move_to(&mut self, path: Option<PathBuf>) {
         self.log = path.map(LeaseLog::new);
     }
 
-    /// Leaves the file to another process, as [`LeaseLog::lend`].
     pub(super) fn lend(&mut self) {
         if let Some(log) = &mut self.log {
             log.lend();
         }
     }
 
-    /// Reads the lent file again in place of the records in memory, which stay when it is missing
-    /// or cannot be read; either way the next save writes it whole.
     pub(super) fn take_back(&mut self) {
         let Some(log) = self.log.as_mut().filter(|log| log.lent()) else {
             return;
@@ -85,7 +72,6 @@ impl Ended {
         self.read(&path);
     }
 
-    /// The write for the records changed since the last call, as [`LeaseLog::stage`].
     pub(super) fn stage(&mut self) -> Option<StagedWrite> {
         let records = &self.by_identity;
         self.log
@@ -93,10 +79,7 @@ impl Ended {
             .stage(records.len(), |clocks| ended_file_text(clocks, records))
     }
 
-    /// Settles a lease and a record of one client read from their two files, as a stop between
-    /// the two writes of a save leaves both: the record ends a lease saved with an earlier change,
-    /// and goes otherwise. A lease saved without a change stays, since the record may be older: a
-    /// release that kept no records may have given it. Returns the clients whose lease ends.
+    /// A stop between the two writes of a save leaves a lease beside the record of its end.
     pub(super) fn settle(
         &mut self,
         leases: &HashMap<ClientIdentity, Lease>,
@@ -130,7 +113,6 @@ impl Ended {
         self.link(identity, end);
     }
 
-    /// Forgets `identity`, which holds a lease again.
     pub(super) fn forget(&mut self, identity: &ClientIdentity) {
         if self.unlink(identity).is_some() {
             self.log_removal(identity);
@@ -154,7 +136,6 @@ impl Ended {
         }
     }
 
-    /// Drops the records that lapsed by `now`.
     pub(super) fn lapse(&mut self, now: u64) {
         while self.order.first().is_some_and(|(until, _)| *until <= now) {
             if let Some((_, identity)) = self.order.pop_first() {
@@ -163,12 +144,10 @@ impl Ended {
         }
     }
 
-    /// The uptime second the next record lapses.
     pub(super) fn next_lapse(&self) -> u64 {
         self.order.first().map_or(u64::MAX, |(until, _)| *until)
     }
 
-    /// Gives up the records that lapse soonest until at most `room` are left.
     pub(super) fn fit(&mut self, room: usize) {
         while self.by_identity.len() > room {
             let Some((_, identity)) = self.order.pop_first() else {

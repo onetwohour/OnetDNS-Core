@@ -1,24 +1,15 @@
-//! Signatures from a zone's previous signing that an unchanged RRset keeps.
-
 use onetdns_proto::{RData, Record};
 
 use super::signer::{ZoneSigner, VALIDITY};
 use crate::Dnskey;
 
-/// A signature is reused only when the signer, algorithm, key, remaining lifetime, original TTL
-/// and RRset contents all match.
 pub(super) struct ReusableSignatures<'a> {
-    /// Keyed by flat `Name::canonical_key` bytes: per-label vectors would make building this table
-    /// cost more than the signing.
+    /// One flat key per owner: a vector per label would cost more than signing.
     entries: std::collections::HashMap<(Vec<u8>, u16), (&'a Record, Vec<&'a Record>)>,
 }
 
-/// Never hands on a signature close to expiry.
 pub(super) const REUSE_MIN_REMAINING: u64 = VALIDITY / 4;
 
-/// Reads only what the reuse check needs, without copying the signature or signer name. Returns
-/// (covered type, algorithm, inception, expiration, key tag), or `None` when malformed or signed by
-/// a name other than `apex_wire`.
 fn rrsig_reuse_header(record: &Record, apex_wire: &[u8]) -> Option<(u16, u8, u32, u32, u16)> {
     let RData::Unknown(46, raw) = &record.rdata else {
         return None;
@@ -46,9 +37,7 @@ fn rrsig_reuse_header(record: &Record, apex_wire: &[u8]) -> Option<(u16, u8, u32
 impl<'a> ReusableSignatures<'a> {
     pub(super) fn new(previous: &'a [Record], signer: &ZoneSigner, now: u64) -> Self {
         let mut entries = std::collections::HashMap::new();
-        // An RRSIG names its key only by tag and algorithm. It counts as a key's only when the
-        // previous DNSKEY set held that key and no other with its tag; else a retired key's
-        // signature would stay under a new key sharing its tag.
+        // A tag two keys share would keep a retired key's signature under the new one.
         let published: Vec<Dnskey> = previous
             .iter()
             .filter(|record| record.rtype.0 == 48 && record.name.eq_ignore_case(&signer.owner))
@@ -67,7 +56,6 @@ impl<'a> ReusableSignatures<'a> {
         let expected_algorithm = signer.algorithm().number();
         let apex_wire = signer.owner.canonical_key();
 
-        // Reuse needs the old RRset, so collect those first.
         let mut rrsets: std::collections::HashMap<(Vec<u8>, u16), Vec<&'a Record>> =
             std::collections::HashMap::new();
         for record in previous.iter().filter(|record| record.rtype.0 != 46) {
@@ -111,18 +99,15 @@ impl<'a> ReusableSignatures<'a> {
     }
 }
 
-/// TTL is part of the signed data, so it is compared; order is not, since canonical form sorts.
 fn rrsets_identical(left: &[Record], right: &[&Record]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    // Order-insensitive; the small side makes a quadratic scan enough.
     let same = |a: &Record, b: &Record| {
         a.ttl == b.ttl && a.class == b.class && a.rtype == b.rtype && a.rdata == b.rdata
     };
     let mut used = [false; 8];
     if left.len() > used.len() {
-        // Large RRsets are rare; only then compare sorted keys.
         let key = |record: &Record| (record.ttl, record.class.0, record.rdata.canonical());
         let mut a: Vec<_> = left.iter().map(key).collect();
         let mut b: Vec<_> = right.iter().map(|record| key(record)).collect();

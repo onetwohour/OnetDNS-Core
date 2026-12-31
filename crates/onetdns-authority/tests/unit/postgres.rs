@@ -27,7 +27,6 @@ fn url_parsing() {
     assert_eq!(q.host, "db");
 }
 
-/// -1 must read as NULL.
 #[test]
 fn data_row_parse() {
     let mut body = Vec::new();
@@ -89,7 +88,7 @@ fn a_row_value_that_is_not_utf8_is_refused() {
     assert!(error.contains("UTF-8"), "{error}");
 }
 
-/// The RFC 7677 vector, both the proof and the server signature.
+/// The RFC 7677 vector.
 #[test]
 fn pbkdf2_rfc7677_vector() {
     let salt = b64_decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
@@ -125,7 +124,6 @@ fn server_first_parse() {
     assert_eq!(i, 4096);
 }
 
-/// Answers the startup message with `reply`, then returns what the client sent after it.
 fn startup_server(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -182,7 +180,6 @@ fn with_a_password_the_server_must_prove_it_knows_it() {
 }
 
 #[test]
-/// Refused ones carry only their header: the length alone must refuse them.
 fn authentication_messages_are_held_to_the_lengths_libpq_accepts() {
     let header = |tag: u8, len: usize| {
         let mut out = vec![tag];
@@ -264,7 +261,6 @@ fn a_failed_query_leaves_the_connection_ready_for_the_next() {
     server.join().unwrap();
 }
 
-/// Panic sweep for the wire parsers, which the integration sweep cannot reach.
 mod fuzz {
     use super::super::*;
     use onetdns_core::fuzz::{havoc, Rng};

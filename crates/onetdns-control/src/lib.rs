@@ -1,5 +1,3 @@
-//! Control plane: REST API, dashboard, and metrics. Never blocks the data path.
-
 pub mod api;
 pub mod dnstap;
 pub mod metrics;

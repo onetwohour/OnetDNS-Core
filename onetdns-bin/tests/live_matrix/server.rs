@@ -1,6 +1,3 @@
-//! The servers a run starts: the binary under test, the loopback upstream behind it, and a SOCKS
-//! proxy.
-
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -19,7 +16,7 @@ use super::fixtures::{toml_path, zone, Fixtures};
 use super::net::{free_port, loopback, route_source, PUBLIC_V4, PUBLIC_V6};
 use super::{PROGRAM, READY_TIMEOUT, UPSTREAM_NAME};
 
-/// A DNSCrypt stamp: protocol 1, no properties, then address, provider key and name.
+/// Protocol 1, no properties, then address, provider key and name.
 pub fn dnscrypt_stamp(addr: SocketAddr, public_key: &[u8; 32], provider: &str) -> String {
     let mut raw = vec![0x01];
     raw.extend_from_slice(&0u64.to_le_bytes());
@@ -42,7 +39,6 @@ pub fn dnscrypt_stamp(addr: SocketAddr, public_key: &[u8; 32], provider: &str) -
     out
 }
 
-/// A running server, its log, and its events.
 pub struct Server {
     pub child: Child,
     events: Receiver<Option<(String, String)>>,
@@ -91,7 +87,6 @@ impl Server {
         Self { child, events, log }
     }
 
-    /// The line of the first `name` event from now.
     pub fn wait_for(&self, name: &str) -> Result<String, String> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
@@ -117,16 +112,12 @@ impl Server {
         self.log.lock().unwrap().len()
     }
 
-    /// The last `count` lines logged after the first `start`.
     pub fn log_after(&self, start: usize, count: usize) -> String {
         let log = self.log.lock().unwrap();
         let after = log.get(start..).unwrap_or_default();
         after[after.len().saturating_sub(count)..].join("\n")
     }
 
-    /// Waits until nothing new has been logged for a second, for at most five, so a failure's
-    /// report has what the server wrote just before it, such as a panic or the supervisor
-    /// restarting the service.
     pub fn settle_log(&self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut seen = self.log_lines();
@@ -140,8 +131,7 @@ impl Server {
         }
     }
 
-    /// `server.ready` is an INFO event, so under a quieter `log_level` the listeners are asked
-    /// instead.
+    /// `server.ready` is an INFO event, so a quieter `log_level` hides it.
     pub fn wait_ready(&mut self, cfg: &Config) -> Result<(), String> {
         if !matches!(cfg.log_level.as_deref(), Some("warn" | "error")) {
             return self.wait_for("server.ready").map(|_| ());
@@ -173,7 +163,7 @@ impl Server {
                         .unwrap(),
                 )
             });
-            // TFTP has no opcode 9: a listening server answers with an error and starts no transfer.
+            // TFTP has no opcode 9: a server answers with an error and starts no transfer.
             let tftp_up = tftp.is_none_or(|addr| udp_bound(addr, &[0, 9]));
             if tcp_up && udp_up && tftp_up {
                 return Ok(());
@@ -190,7 +180,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // A worker shuts down slowly after its supervisor is killed, and would overlap the next row.
+        // A worker shuts down slowly after its supervisor is killed and would overlap the next.
         #[cfg(unix)]
         if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
             // SAFETY: kill takes no pointers. `start` made this process group for the server alone.
@@ -201,8 +191,7 @@ impl Drop for Server {
     }
 }
 
-/// A SOCKS5 proxy (RFC 1928) with optional username and password (RFC 1929) that connects
-/// anywhere.
+/// RFC 1928, with the username and password of RFC 1929.
 pub fn serve_socks(stop: Arc<AtomicBool>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -289,7 +278,6 @@ fn socks_session(mut client: TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The loopback server the rows forward to, relay through and transfer zones from.
 pub struct UpstreamServer {
     pub ports: HashMap<&'static str, u16>,
     pub stamp: String,
@@ -318,7 +306,6 @@ impl UpstreamServer {
         )
         .unwrap();
         let fixture = |name: &str| toml_path(&fixtures.dir.join(name));
-        // A row with `query_source` set reaches it from this host's own address.
         let own: String = [PUBLIC_V4, PUBLIC_V6]
             .into_iter()
             .filter_map(route_source)
@@ -407,7 +394,7 @@ pub fn provider_public_key(dir: &Path) -> Option<[u8; 32]> {
     )
 }
 
-/// Errors the server logs that only mean a peer the matrix leaves down is down.
+/// Leaves out errors that only mean a peer the matrix leaves down is down.
 pub fn unexpected_lines(log: &str) -> Vec<String> {
     log.lines()
         .filter(|line| {

@@ -1,6 +1,3 @@
-//! Host name lookups for the server's own HTTP requests, made apart from the resolver that answers
-//! clients and without its filters.
-
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -13,10 +10,6 @@ use super::recursion::{new_recursor, recursor_roots};
 use super::upstream;
 use crate::native;
 
-/// Resolves the host names in the server's own HTTP requests (blocklists, update checks, ACME,
-/// cluster peers, relay targets while `bootstrap` is empty) the way the server resolves
-/// queries, without its filters: through the upstreams when forwarding, from the root when
-/// recursing, by name when split.
 pub(crate) fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let source = match cfg.backend {
         BackendKind::Forward => "The upstream DNS servers",
@@ -32,9 +25,7 @@ pub(crate) fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolve
     })
 }
 
-/// Resolves the OCSP and CRL hosts in upstream certificates. The check is part of connecting
-/// to an upstream, so these names go to `bootstrap`, else the plain `upstreams`, else recursion;
-/// asking the upstream under check would connect to it again.
+/// Asking the upstream under check would connect to it again.
 pub(crate) fn revocation_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let servers = revocation_dns_servers(cfg);
     let recursion = recursive_backend(cfg);
@@ -51,7 +42,6 @@ pub(crate) fn revocation_host_resolver(cfg: &Config) -> onetdns_http::HostResolv
     })
 }
 
-/// Resolves through `bootstrap` alone, for a server the operator named there to reach.
 pub(crate) fn bootstrap_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let servers = cfg.bootstrap.clone();
     cached_host_resolver(cfg.max_ttl, move |host, timeout| {
@@ -84,7 +74,6 @@ fn revocation_dns_servers(cfg: &Config) -> Vec<IpAddr> {
     addresses
 }
 
-/// The configured backend, built apart from the one answering queries.
 fn configured_backend(cfg: &Config) -> Result<Arc<dyn native::Resolver>, String> {
     let forward = || {
         super::upstream::build_forward_backend(cfg, None).map(|(forwarder, _stats)| {
@@ -123,12 +112,9 @@ fn recursive_backend(cfg: &Config) -> Arc<dyn native::Resolver> {
     Arc::new(native::NativeBackend::Recurse(Arc::new(recursion)))
 }
 
-/// How long addresses of one family wait for the other's: RFC 8305's Resolution Delay. Waiting the
-/// whole timeout would leave the request no time to connect to the addresses at hand.
+/// RFC 8305's Resolution Delay.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
-/// Asks for A and AAAA at once and stops at `timeout`, which can be shorter than the backend's
-/// own. A lookup still running then ends at the backend's timeout and its answer is dropped.
 fn resolve_host_addresses(
     resolver: &Arc<dyn native::Resolver>,
     host: &str,
@@ -137,7 +123,7 @@ fn resolve_host_addresses(
 ) -> Result<(Vec<IpAddr>, u32), String> {
     let name = onetdns_proto::Name::from_str(host)
         .map_err(|_| format!("Invalid host name in the URL: {host}"))?;
-    // `Duration::MAX` overflows to no deadline: the backend's own timeout ends each lookup.
+    // `Duration::MAX` overflows to no deadline: the backend's timeout ends each lookup.
     let mut wait_until = std::time::Instant::now().checked_add(timeout);
     let qtypes = [
         onetdns_proto::RecordType::A,
@@ -177,7 +163,7 @@ fn resolve_host_addresses(
         let Some(response) = response else {
             continue;
         };
-        // The aliases leading to the addresses count too: a changed alias leads elsewhere.
+        // The aliases count too: a changed alias leads elsewhere.
         for answer in response.answers {
             ttl = Some(ttl.map_or(answer.ttl, |current| current.min(answer.ttl)));
             let address = match answer.rdata {
@@ -199,17 +185,13 @@ fn resolve_host_addresses(
     Ok((addresses, ttl.unwrap_or(0)))
 }
 
-/// When it was stored, how long it holds, and the lookup's result.
 type HostEntry = (onetdns_core::Uptime, Duration, Result<Vec<IpAddr>, String>);
 
-/// Only the server's own requests name hosts, so dropping what expired keeps the cache to the hosts
-/// those requests named while their answers hold.
 fn remember(cache: &mut HashMap<String, HostEntry>, host: String, entry: HostEntry) {
     cache.retain(|_, (stored_at, ttl, _)| stored_at.elapsed() < *ttl);
     cache.insert(host, entry);
 }
 
-/// Keeps an answer for its TTL, capped by `max_ttl`, and a failure as the response cache does.
 fn cached_host_resolver(
     max_ttl: u32,
     lookup: impl Fn(&str, Duration) -> Result<(Vec<IpAddr>, u32), String> + Send + Sync + 'static,

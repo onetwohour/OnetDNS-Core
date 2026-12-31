@@ -1,5 +1,3 @@
-//! Response policy zone rules on query names, addresses, and nameservers.
-
 mod qname;
 
 pub use qname::RpzQnames;
@@ -21,9 +19,7 @@ use super::BlockEngine;
 pub struct RpzIpRule {
     pub net: IpNet,
     pub verdict: FilterVerdict,
-    /// Shown to identify the rule.
     pub display: Box<str>,
-    /// The number of its zone; see `EngineParts::rpz_zones`.
     pub(crate) zone: u32,
 }
 
@@ -40,13 +36,11 @@ impl RpzIpRule {
 }
 
 #[derive(Debug, Clone)]
-/// rpz-nsdname rule. It matches the nameserver `name` itself, or with `subdomains` (a `*.` owner)
-/// only the names under it.
+/// With `subdomains`, only the names under `name`.
 pub struct RpzNameRule {
     pub(crate) name: Name,
     pub(crate) subdomains: bool,
     pub verdict: FilterVerdict,
-    /// The number of its zone; see `EngineParts::rpz_zones`.
     pub(crate) zone: u32,
 }
 
@@ -62,12 +56,10 @@ impl RpzNameRule {
     }
 }
 
-/// rpz-nsdname rule positions by lowercase name, so a nameserver looks up only its own name and
-/// its parents. Of two rules on one owner, the first zone's stays, and in one zone the later one.
+/// On one owner the first zone's rule stays, and within one zone the later one.
 #[derive(Debug, Default)]
 pub(super) struct NsdnameIndex {
     exact: HashMap<Name, usize>,
-    /// By the name after `*.`.
     wildcard: HashMap<Name, usize>,
 }
 
@@ -94,8 +86,7 @@ impl NsdnameIndex {
         index
     }
 
-    /// Drops the rules that a `*.` owner of an earlier zone covers entirely: the owners below it
-    /// and the `*.` owners below it. RPZ never takes them, since it takes the first zone's rule.
+    /// RPZ takes the first zone's rule, so these can never apply.
     fn drop_covered(&mut self, rules: &[RpzNameRule]) {
         let covered = |name: &Name, at: usize| {
             let mut buf = [0; MAX_NAME_LEN];
@@ -124,7 +115,6 @@ impl NsdnameIndex {
         }
     }
 
-    /// The rule `ns` triggers: an exact owner first, then the nearest `*.` owner above it.
     fn triggered(&self, ns: &Name) -> Option<usize> {
         if self.exact.is_empty() && self.wildcard.is_empty() {
             return None;
@@ -140,7 +130,6 @@ impl NsdnameIndex {
 }
 
 impl<'e> FilterClient<'e, '_> {
-    /// The rule the answer addresses `ips` trigger for this client's query for `name`.
     pub fn rpz_ip_verdict(
         &self,
         name: &Name,
@@ -150,8 +139,6 @@ impl<'e> FilterClient<'e, '_> {
         (!self.answer_rules_outranked(name)).then_some(rule)
     }
 
-    /// `rule`, which the name servers met while resolving `name` triggered, if it applies to this
-    /// client.
     pub fn rpz_nameserver_verdict<'v>(
         &self,
         name: &Name,
@@ -160,8 +147,7 @@ impl<'e> FilterClient<'e, '_> {
         (!self.answer_rules_outranked(name)).then_some(rule)
     }
 
-    /// RPZ ranks a trigger on the client's address or on the query name above the rules on the
-    /// answer and its name servers, and none applies to a client whose filtering is off.
+    /// RPZ ranks triggers on the client's address and the query name above the others.
     fn answer_rules_outranked(&self, name: &Name) -> bool {
         let engine = self.engine;
         self.policy().is_some_and(|policy| policy.disable_filtering)
@@ -179,7 +165,6 @@ impl BlockEngine {
         !self.parts.rpz_nsdname.is_empty() || !self.parts.rpz_nsip.is_empty()
     }
 
-    /// The rule each of the answer addresses `ips` triggers. `rpz_ip_verdict` picks one of them.
     pub fn rpz_ip_rules(
         &self,
         ips: impl IntoIterator<Item = IpAddr>,
@@ -188,8 +173,6 @@ impl BlockEngine {
             .filter_map(|ip| Some(&self.parts.rpz_ip[self.rpz_ip_nets.longest(&ip)?.1].verdict))
     }
 
-    /// The rule the nameservers met while resolving `name` trigger. RPZ ranks a trigger on the
-    /// query name or on an answer address in `answer_ips` above it.
     pub fn rpz_ns_verdict<'n>(
         &self,
         name: &Name,
@@ -209,9 +192,7 @@ impl BlockEngine {
         address_trigger(&self.rpz_ip_nets, &self.parts.rpz_ip, ips).map(|rule| &rule.verdict)
     }
 
-    /// RPZ precedence: a name rule beats an address rule. Of the nameservers whose names trigger a
-    /// rule, the one whose rule comes from the first zone decides, then the one last in DNSSEC
-    /// canonical order.
+    /// First zone, then the last name in DNSSEC canonical order.
     fn nameserver_rule<'n>(
         &self,
         ns_names: impl IntoIterator<Item = &'n Name>,
@@ -243,9 +224,7 @@ impl BlockEngine {
     }
 }
 
-/// Indexes the rules a lookup can take. A rule inside a network of an earlier zone is left out,
-/// since RPZ takes the first zone's rule; the longest network holding an address is then the one
-/// RPZ takes for it.
+/// RPZ takes the first zone's rule, so one inside an earlier zone's network is left out.
 pub(super) fn net_index(rules: &[RpzIpRule]) -> NetIndex {
     let first_zone = rules.first().map(|rule| rule.zone);
     if rules.iter().all(|rule| Some(rule.zone) == first_zone) {
@@ -275,9 +254,7 @@ pub(super) fn net_index(rules: &[RpzIpRule]) -> NetIndex {
     )
 }
 
-/// The rule in `rules`, indexed by `nets`, that the addresses `ips` trigger. RPZ precedence: the
-/// first zone, then the longest prefix, an IPv4 one counted inside IPv4-mapped IPv6, then the rule
-/// that matches the smallest address.
+/// First zone, then longest prefix, then smallest address.
 fn address_trigger<'r>(
     nets: &NetIndex,
     rules: &'r [RpzIpRule],

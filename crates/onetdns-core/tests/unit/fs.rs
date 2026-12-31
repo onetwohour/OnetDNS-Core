@@ -43,8 +43,6 @@ fn a_failed_replace_reports_failure_and_leaves_no_temporary() {
 }
 
 #[test]
-/// The check leaves the file as it was and no temporary behind, and a folder fails it, as
-/// replacing one does.
 fn checking_a_replacement_writes_nothing() {
     let dir = ScratchDir::new();
     let path = dir.join("kept");
@@ -235,7 +233,7 @@ fn a_private_acl_from_before_accounts_were_named_gains_the_running_account() {
 #[cfg(windows)]
 #[test]
 fn a_replacement_copies_an_acl_that_does_not_inherit_automatically() {
-    // SetFileSecurityW leaves out the auto-inherited flag, as on some CI runners' temp folders.
+    // SetFileSecurityW leaves out the auto-inherited flag, as some CI runners' folders do.
     let folder = ScratchDir::new();
     windows::Descriptor::from_sddl("D:(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")
         .unwrap()
@@ -374,8 +372,6 @@ fn a_file_longer_than_the_system_says_is_read_whole() {
 
 #[cfg(unix)]
 #[test]
-/// A writer comes two seconds late, so an open that waits for one ends instead of hanging, and
-/// shows in the time taken.
 fn operator_files_refuse_fifos_and_devices_without_waiting() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;

@@ -1,7 +1,6 @@
 use super::*;
 
 impl TargetLookup {
-    /// `cfg` as the running config, with no resolution of its own.
     pub(crate) fn fixed(cfg: Config) -> Self {
         Self {
             runtime_cfg: Arc::new(SnapshotCell::from_pointee(cfg)),
@@ -106,8 +105,6 @@ fn proxy_targets_match_by_host_port_and_exact_path() {
 }
 
 #[test]
-/// An address literal needs no lookup. Without `bootstrap`, a hostname goes to this server's
-/// own resolution, and one it cannot resolve has no address.
 fn proxy_target_addresses_come_from_the_url_or_a_lookup() {
     let proxy = proxy(&["https://192.0.2.1:8443/q", "https://odoh.example/q"]);
     let literal = proxy.find("192.0.2.1:8443", "/q").unwrap();

@@ -1,8 +1,3 @@
-//! DoQ (RFC 9250) and DoH3 (RFC 9114) to a server: a connection that gives each query a stream of
-//! its own, driven by the datagrams its socket receives and by its timers. The reactor, the
-//! blocking path and opportunistic encryption all ask over it. The blocking path is `exchange`,
-//! which keeps one connection to each server per thread.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -25,15 +20,13 @@ use crate::reply::Reply;
 use crate::trust::{tls_cache_scope, Clearance, TlsCacheScope};
 use crate::{note_upstream_connect_failure, ForwardError, Lost};
 
-/// Reads from a non-blocking socket per call, so a flood cannot hold the caller; poll reports the
-/// socket again while more waits.
+/// A flood cannot hold the caller; poll reports the socket again while more waits.
 const READS_PER_PUMP: usize = 64;
 
 thread_local! {
     static POOL: RefCell<SourcedPool<Key, QuicConn>> = RefCell::default();
 }
 
-/// Shared by the threads.
 static SESSIONS: LazyLock<Mutex<HashMap<Key, TlsSession>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,7 +43,6 @@ impl Protocol {
         }
     }
 
-    /// The transport as logs name it.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Protocol::Doq => "doq",
@@ -65,7 +57,6 @@ impl Protocol {
         }
     }
 
-    /// The unidirectional streams the protocol lets the server open.
     fn server_uni_streams(self) -> u64 {
         match self {
             Protocol::Doq => doq::PEER_UNI_STREAMS,
@@ -74,9 +65,7 @@ impl Protocol {
     }
 }
 
-/// What kept connections and tickets are found by: where a connection goes and the policy it is
-/// made under. A resumed connection presents no certificate, so a ticket from one made under
-/// another policy would skip that policy's checks.
+/// A resumed connection skips the certificate, so a ticket belongs to its policy.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
     pub(crate) addr: SocketAddr,
@@ -85,12 +74,10 @@ pub(crate) struct Key {
     pub(crate) scope: TlsCacheScope,
 }
 
-/// A server as the blocking path asks it.
 #[derive(Clone, Copy)]
 pub(crate) struct Server<'a> {
     addr: SocketAddr,
     name: &'a str,
-    /// Where DoH3 requests go; empty for DoQ.
     path: &'a str,
     protocol: Protocol,
 }
@@ -115,9 +102,7 @@ impl<'a> Server<'a> {
     }
 }
 
-/// Asks `server` and waits for the answer. A connection that loses the query is not kept, and the
-/// query is asked once more on a new one if [`Lost::asks_again`]. A query that fails alone, on an
-/// error status for one, is not: 429 and 503 also ask clients not to retry at once.
+/// 429 and 503 ask clients not to retry at once.
 pub(crate) fn exchange(
     server: Server<'_>,
     wire: &[u8],
@@ -170,14 +155,10 @@ pub(crate) fn exchange(
     }
 }
 
-/// Why this side closes a connection.
 #[derive(Clone, Copy)]
 enum Close {
-    /// No query needs it any more.
     NoError,
-    /// The server broke the protocol.
     Protocol,
-    /// A query could not be queued on it.
     Internal,
 }
 
@@ -221,7 +202,6 @@ impl Client {
         }
     }
 
-    /// Whether the server asked for no new queries here, with an HTTP/3 GOAWAY.
     fn going_away(&self) -> bool {
         matches!(self, Client::Doh3(h3) if h3.is_going_away())
     }
@@ -233,7 +213,6 @@ impl Client {
         }
     }
 
-    /// Hands each reply that came since the last call to `each`.
     fn replies(&mut self, mut each: impl FnMut(u64, Reply)) {
         match self {
             Client::Doq(doq) => {
@@ -260,7 +239,6 @@ impl Client {
         }
     }
 
-    /// A connection already closed keeps its first reason.
     fn close(&mut self, why: Close) {
         match self {
             Client::Doq(doq) => {
@@ -303,19 +281,14 @@ impl Client {
 
 pub(crate) struct QuicConn {
     sock: upstream::Socket<UdpSocket>,
-    /// Each datagram sent is built here.
     out: Vec<u8>,
     client: Client,
-    /// The zero of the connection's clock.
     created: Instant,
-    /// PINGs that checked on the server since it was last heard from, and when the latest was
-    /// queued, on that clock. Read through `unanswered_pings`, which knows of what came since.
+    /// Read through `unanswered_pings`, which knows of what came since.
     pings: (u32, u64),
-    /// None where whoever answers will do.
     identity: Option<Identity>,
 }
 
-/// Who the server must be.
 struct Identity {
     key: Key,
     clearance: Clearance,
@@ -328,8 +301,6 @@ impl Drop for QuicConn {
 }
 
 impl QuicConn {
-    /// To the server `key` names, whose certificate must verify under `trust` and pass the
-    /// revocation check in force, if any. Resumes when there is a ticket.
     pub(crate) fn open(
         key: Key,
         trust: &Arc<TrustStore>,
@@ -343,8 +314,6 @@ impl QuicConn {
         Self::start(bind, addr, protocol, cfg, Some(identity), now)
     }
 
-    /// To whatever DoQ server answers at `addr`, under a `cfg` that verifies no certificate. Its
-    /// tickets are left to `take_session`.
     pub(crate) fn open_unauthenticated(
         bind: SocketAddr,
         addr: SocketAddr,
@@ -354,8 +323,6 @@ impl QuicConn {
         Self::start(bind, addr, Protocol::Doq, cfg, None, now)
     }
 
-    /// Ends the connection and starts another as `open_unauthenticated` does, in the place of its
-    /// socket.
     pub(crate) fn reconnect(
         &mut self,
         bind: SocketAddr,
@@ -392,9 +359,7 @@ impl QuicConn {
         })
     }
 
-    /// Tells the server the connection is going away; one closed before sends the close frame it
-    /// queued then. Without the notice, the server holds the connection until its own idle
-    /// deadline. Its socket closes too, so nothing waits out the closing period.
+    /// Without the notice the server holds the connection until its idle deadline.
     fn end(&mut self) {
         self.client.close(Close::NoError);
         let _ = self.transmit(Instant::now());
@@ -408,13 +373,11 @@ impl QuicConn {
         !self.client.conn().is_handshake_complete()
     }
 
-    /// The end of the running revocation check. Until then the connection stands still, its socket
-    /// unread: the next packet out would carry the queries.
+    /// The socket stays unread meanwhile: the next packet out would carry the queries.
     pub(crate) fn checking(&self) -> Option<&poll::Pipe> {
         self.identity.as_ref()?.clearance.checking()
     }
 
-    /// Whether the server is verified and queries go out.
     pub(crate) fn is_up(&self) -> bool {
         let identity = self.identity.as_ref();
         !self.handshaking() && identity.is_none_or(|identity| identity.clearance.is_given())
@@ -428,7 +391,6 @@ impl QuicConn {
         Duration::from_millis(self.client.conn().srtt_ms())
     }
 
-    /// The ticket that came since the last call.
     pub(crate) fn take_session(&mut self) -> Option<TlsSession> {
         self.client.conn_mut().take_new_session()
     }
@@ -437,9 +399,6 @@ impl QuicConn {
         now.saturating_duration_since(self.created).as_millis() as u64
     }
 
-    /// Queues `query` on a new stream and returns the stream. `name` and `path` are where a DoH3
-    /// request goes; DoQ takes neither. Unless the connection sends early data, the query waits for
-    /// the handshake to verify the server. A connection that cannot queue it closes.
     pub(crate) fn send(
         &mut self,
         query: &[u8],
@@ -453,17 +412,14 @@ impl QuicConn {
         })
     }
 
-    /// Asks the server to stop on `stream`.
     pub(crate) fn cancel(&mut self, stream: u64) {
         self.client.cancel(stream);
     }
 
-    /// Closes the connection over a protocol the server broke.
     pub(crate) fn reject(&mut self) {
         self.client.close(Close::Protocol);
     }
 
-    /// Sends what the connection has queued, unless it waits on the revocation check.
     pub(crate) fn flush(&mut self, now: Instant) -> Result<(), ForwardError> {
         if self.checking().is_some() {
             return Ok(());
@@ -471,7 +427,7 @@ impl QuicConn {
         self.transmit(now)
     }
 
-    /// A full send buffer drops the datagram, as the network might; loss recovery sends it again.
+    /// A full send buffer drops the datagram, and loss recovery sends it again.
     fn transmit(&mut self, now: Instant) -> Result<(), ForwardError> {
         let clock = self.clock(now);
         let conn = self.client.conn_mut();
@@ -485,20 +441,15 @@ impl QuicConn {
         Ok(())
     }
 
-    /// Whether the connection, unwatched since its last query, still takes one. What its socket
-    /// held meanwhile is read before the clock moves on, or a late acknowledgment would count the
-    /// time spent idle as a round trip.
+    /// What waits is read first, or a late ACK would count the idle time as a round trip.
     pub(crate) fn still_open(&mut self, now: Instant) -> bool {
         self.read_datagrams().is_ok() && self.drive(now, |_, _| {}).is_ok() && self.takes_queries()
     }
 
-    /// Gives back the buffer datagrams are built in.
     pub(crate) fn rest(&mut self) {
         self.out = Vec::new();
     }
 
-    /// Reads what arrived, runs the timers that are due, checks on the server while a query waits,
-    /// and sends what is queued. Hands each reply to `arrived`.
     pub(crate) fn drive(
         &mut self,
         now: Instant,
@@ -522,7 +473,6 @@ impl QuicConn {
         Ok(())
     }
 
-    /// Reads what arrived and runs the timers that are due.
     fn take_datagrams(&mut self, clock: u64) -> Result<(), ForwardError> {
         self.client.conn_mut().set_now(clock);
         self.read_datagrams()?;
@@ -533,7 +483,6 @@ impl QuicConn {
         Ok(())
     }
 
-    /// Takes in what the socket holds, as arriving when the connection's clock was last set.
     fn read_datagrams(&mut self) -> Result<(), ForwardError> {
         let mut buf = [0u8; MAX_RECV_UDP_PAYLOAD as usize];
         for _ in 0..READS_PER_PUMP {
@@ -556,7 +505,6 @@ impl QuicConn {
         Ok(())
     }
 
-    /// Whether the server, its handshake over, passed the revocation check, if there is one.
     fn cleared(&mut self) -> Result<bool, ForwardError> {
         let Some(Identity { key, clearance }) = &mut self.identity else {
             return Ok(true);
@@ -567,8 +515,6 @@ impl QuicConn {
             .inspect_err(|_| conn.reject_peer_certificate("Certificate revocation check failed"))
     }
 
-    /// Why the connection can carry no more queries, if it cannot: closed, or its server gone while
-    /// a query waits.
     fn down(&mut self, clock: u64) -> Option<ForwardError> {
         let name = self.client.protocol().name();
         let why = match self.client.conn().close_detail() {
@@ -580,11 +526,7 @@ impl QuicConn {
         Some(ForwardError::Io(why))
     }
 
-    /// While a query waits, tells a server slow to answer from one that is gone. A server silent
-    /// for a PTO is sent a PING, which it must acknowledge, and another after the next; after a
-    /// third it is gone. RFC 9000 lets no idle timeout be shorter, so that several probes can be
-    /// lost first. Each PTO counts from the PING before, so a server gets both chances however late
-    /// this side wakes.
+    /// Gone after three PTOs, the least RFC 9000 allows for an idle timeout.
     fn server_gone(&mut self, clock: u64) -> bool {
         if self.check_due().is_none_or(|due| clock < due) {
             return false;
@@ -598,7 +540,6 @@ impl QuicConn {
         false
     }
 
-    /// When `server_gone` next has something to do, on the connection's clock.
     fn check_due(&self) -> Option<u64> {
         if !(self.is_up() && self.client.awaits_answer()) {
             return None;
@@ -612,7 +553,7 @@ impl QuicConn {
     fn unanswered_pings(&self) -> u32 {
         let (count, pinged) = self.pings;
         let conn = self.client.conn();
-        // Nothing in flight means an acknowledgment came in the very millisecond a PING went out.
+        // Nothing in flight means an ACK came in the very millisecond a PING went out.
         if conn.last_activity_ms() > pinged || conn.bytes_in_flight() == 0 {
             0
         } else {
@@ -631,8 +572,6 @@ impl QuicConn {
         }
     }
 
-    /// When the connection has something to do though no datagram arrives: its timers, which close
-    /// an idle one at its idle deadline, and the check on the server while a query waits.
     pub(crate) fn wake_by(&self) -> Option<Instant> {
         if self.checking().is_some() {
             return None;
@@ -642,7 +581,6 @@ impl QuicConn {
         self.created.checked_add(Duration::from_millis(due))
     }
 
-    /// Waits until the connection has something to do, or until `until`.
     pub(crate) fn wait(&self, until: Instant) -> Result<(), ForwardError> {
         let by = self.wake_by().map_or(until, |at| at.min(until));
         let left = by.saturating_duration_since(Instant::now());
@@ -653,8 +591,6 @@ impl QuicConn {
         Ok(())
     }
 
-    /// Drives the connection. Some once the query on `stream` is over: an outer Err means the
-    /// connection lost it, an inner one that it alone failed.
     pub(crate) fn poll_answer(
         &mut self,
         stream: u64,
@@ -677,8 +613,6 @@ impl QuicConn {
         Some(answer)
     }
 
-    /// Asks `request`, encoded in `wire`, and waits for its answer. The results are those of
-    /// `poll_answer`.
     fn ask(
         &mut self,
         server: Server<'_>,
@@ -706,13 +640,7 @@ fn aim(sock: &UdpSocket, addr: SocketAddr) -> std::io::Result<()> {
     sock.set_nonblocking(true)
 }
 
-/// Resumes when a session ticket exists, only with PSK-DHE, so forward secrecy holds.
-///
-/// 0-RTT stays off. With it on, DoQ and DoH3 queries would go out as early data without forward
-/// secrecy: an on-path attacker could record and replay them, and a ticket key leaked later would
-/// reveal which names were asked. DoH3 uses POST, the form RFC 8470 warns about. Opportunistic
-/// encryption sends early data over DoQ under its own config; for configured upstreams this value
-/// is what keeps it off.
+/// 0-RTT stays off: an on-path attacker could replay it, and it has no forward secrecy.
 fn client_tls_config(key: &Key, trust: &Arc<TrustStore>) -> ClientConfig {
     ClientConfig {
         server_name: key.name.clone(),
@@ -733,7 +661,6 @@ fn cached_session(key: &Key) -> Option<TlsSession> {
     session.is_fresh(now_ms).then(|| session.clone())
 }
 
-/// Drops expired tickets, so those of upstreams a reload removed do not stay.
 fn cache_session(
     sessions: &mut HashMap<Key, TlsSession>,
     key: Key,

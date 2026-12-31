@@ -1,5 +1,3 @@
-//! Refusing or dropping a client before any answer, cached or authoritative.
-
 use super::*;
 
 #[test]
@@ -45,8 +43,6 @@ fn acl_deny_refuses() {
 }
 
 #[test]
-/// The record names the refused query, so a name left out of the statistics stays out of the
-/// counts as it does of the latencies.
 fn a_refused_query_is_recorded_by_its_name() {
     let (recorder, stats) = onetdns_control::channel(
         64,
@@ -83,15 +79,11 @@ fn a_refused_query_is_recorded_by_its_name() {
     );
 }
 
-/// Drops 127.0.0.1, the test context's source.
 fn dropping_loopback() -> Arc<IpAcl> {
     Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()]))
 }
 
 #[test]
-/// Drop wins even over the allow list. UPDATE is admitted elsewhere than ordinary queries, and an
-/// IPv4-mapped IPv6 address must become IPv4 before the query's check and the transport's earlier
-/// one, so all are covered.
 fn acl_drop_answers_nothing_even_to_allowed_clients() {
     let mut s = server("");
     s.acl = Arc::new(
@@ -130,8 +122,6 @@ fn acl_drop_answers_nothing_even_to_allowed_clients() {
 }
 
 #[test]
-/// The path sending stored answers checks access control again; filtering only refusals would leak
-/// drop as allow.
 fn acl_drop_withholds_cached_wire_answers() {
     use onetdns_runtime::WireDisposition;
 
@@ -256,9 +246,6 @@ fn acl_drop_withholds_zone_transfers() {
 }
 
 #[test]
-/// Clients on the deny list were chosen for refusal by the operator and keep getting REFUSED.
-/// UPDATE and the FORMERR for unparsable queries go out elsewhere than ordinary queries, so both
-/// are covered.
 fn acl_unlisted_drop_answers_nothing_outside_the_allow_list() {
     let acl = |allow: &str, deny: &str, drop_unlisted: bool| {
         Arc::new(
@@ -294,7 +281,6 @@ fn acl_unlisted_drop_answers_nothing_outside_the_allow_list() {
         s.handle(&update, &ctx()).is_none(),
         "규칙에 없는 클라이언트의 UPDATE 에 답했습니다"
     );
-    // The header claims two questions but holds one, so the parser rejects it.
     let mut packet = vec![0u8; 12];
     packet[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
     packet[4..6].copy_from_slice(&2u16.to_be_bytes());
@@ -319,9 +305,6 @@ fn acl_unlisted_drop_answers_nothing_outside_the_allow_list() {
 }
 
 #[test]
-/// With ID rules, the address alone cannot decide a drop, since dropping before the handshake would
-/// also cut off clients with allowed IDs; the gate after the query is read drops by ID. TSIG errors
-/// go out before admission, so they are covered too.
 fn acl_unlisted_drop_with_client_ids_checks_the_id_before_any_answer() {
     use onetdns_dnssec::tsig;
 
@@ -432,8 +415,6 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
 }
 
 #[test]
-/// Anyone can put a MAC address in a query, so it names the device only in a query a trusted relay
-/// forwards; elsewhere the source's own counts. It is no proof of identity either way.
 fn a_trusted_relay_names_the_device_it_forwards_for() {
     let mut cfg = onetdns_config::Config::default();
     cfg.acl_deny_ids = vec!["aa:bb:cc:dd:ee:0f".into()];

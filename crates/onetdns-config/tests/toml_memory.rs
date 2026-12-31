@@ -1,5 +1,3 @@
-//! The heap `toml::parse` and `toml::top_entries` hold, measured against `toml::memory_bound`.
-
 use std::alloc::System;
 
 use onetdns_config::toml;
@@ -8,11 +6,9 @@ use onetdns_core::test_alloc::{self, Counting};
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
 
-/// One past a power of two: a list with this many items has just doubled its slots, and held the
-/// old ones too while it moved them.
+/// One past a power of two, so a list has just doubled its slots.
 const ITEMS: usize = (1 << 14) + 1;
 
-/// The deepest nesting the parser takes.
 const DEPTH: usize = 64;
 
 fn lines(count: usize, line: impl Fn(usize) -> String) -> String {
@@ -27,13 +23,12 @@ fn nested(open: &str, inner: &str, close: &str, depth: usize) -> String {
     format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
 }
 
-/// One past a power of two long, so its buffer has just doubled.
+/// One past a power of two, so its buffer has just doubled.
 fn long(i: usize) -> String {
     format!("{i:05}{}", "x".repeat(1020))
 }
 
-/// Keys in the order that leaves std's `BTreeMap` least full: each full leaf splits at its middle,
-/// and the half left with five entries is never written again.
+/// A full `BTreeMap` leaf splits at its middle, so this order leaves them least full.
 fn worst_order(count: usize) -> Vec<String> {
     let top = 10 * count;
     let mut keys = vec![top - 10, top - 8, top - 6, top - 4, top - 2, top - 1];
@@ -68,8 +63,6 @@ fn keys(i: usize) -> String {
     format!("k{i} = {i}\n")
 }
 
-/// Lists of one slot after another, tables and lists with one item, nesting, and many keys and
-/// headers in the order that fills tables least.
 fn structures() -> Vec<(&'static str, String)> {
     let worst = worst_order(ITEMS);
     vec![
@@ -101,14 +94,12 @@ fn structures() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Strings of every kind, as values, keys and header names.
 fn texts() -> Vec<(&'static str, String)> {
     vec![
         ("짧은 문자열", list("\"a\"", ITEMS)),
         ("리터럴 문자열", list("'a\\b'", ITEMS)),
         ("긴 문자열", format!("a = \"{}\"\n", "x".repeat(100_000))),
-        // Long runs make the string about as long as its text, and the escapes between them make it
-        // grow a push at a time: the last run finds it full and doubles it.
+        // The last run finds the string full and doubles it.
         (
             "구간 사이의 이스케이프",
             format!(
@@ -135,7 +126,6 @@ fn texts() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Texts refused after the parser holds the most it can, and errors that quote the longest tokens.
 fn errors() -> Vec<(&'static str, String)> {
     vec![
         (
@@ -167,7 +157,6 @@ fn errors() -> Vec<(&'static str, String)> {
 }
 
 #[test]
-/// The texts that make the parser hold the most per byte, accepted or refused.
 fn parsing_holds_no_more_than_its_memory_bound() {
     let accepted = structures()
         .into_iter()

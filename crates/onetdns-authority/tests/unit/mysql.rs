@@ -36,7 +36,6 @@ fn lenenc_variants() {
     );
 }
 
-/// Mixing them would turn the origin into the root.
 #[test]
 fn text_row_parse_with_null() {
     let mut b = vec![6];
@@ -166,7 +165,6 @@ fn a_row_the_caller_refuses_leaves_the_connection_ready_for_the_next_query() {
     server.join().unwrap();
 }
 
-/// An empty password must give an empty response.
 #[test]
 fn native_scramble_known_vector() {
     let scramble: Vec<u8> = (0u8..20).collect();
@@ -215,7 +213,6 @@ fn handshake_v10_parse() {
     assert_eq!(&scramble[..8], &[10, 11, 12, 13, 14, 15, 16, 17]);
 }
 
-/// These parsers are crate-private, out of reach of the integration sweep, so they are fuzzed here.
 mod fuzz {
     use super::super::*;
     use onetdns_core::fuzz::{havoc, Rng};

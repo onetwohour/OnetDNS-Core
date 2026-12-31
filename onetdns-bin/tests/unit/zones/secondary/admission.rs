@@ -17,7 +17,6 @@ fn axfr_slow_drip_cannot_extend_transfer_deadline() {
 }
 
 #[test]
-/// Exactly the time earned by the bytes read at the minimum throughput.
 fn xfr_progress_deadline_credits_only_received_bytes() {
     let started = std::time::Instant::now();
     let mut deadline = XfrProgressDeadline::new(started, Duration::from_millis(120));
@@ -135,9 +134,6 @@ fn a_connection_is_watched_for_its_next_step_until_its_deadline() {
 }
 
 #[test]
-/// Header-only messages pass every check made before the closing SOA, so only the budget stops a
-/// peer that keeps sending them. Their slots count as well, or such a peer would hold more than the
-/// budget.
 fn each_frame_is_charged_its_slot_as_well_as_its_message() {
     use std::io::{Read, Write};
     const FRAMES: usize = 64;

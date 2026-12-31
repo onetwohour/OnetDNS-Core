@@ -1,10 +1,3 @@
-//! Reads zones from an LMDB file by parsing the file format directly, without linking liblmdb.
-//! It takes no slot in the lock file, so the writer never waits for it; `read_snapshot` checks
-//! that a load did not see pages the writer reused.
-//!
-//! The file is not written by this server: every offset is bounds-checked, and trees whose page
-//! numbers form a cycle must not trap the reader.
-
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -16,16 +9,14 @@ use crate::budget::{no_room, pay, share};
 use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
-/// A read that overlapped commits is tried this often; after that the old zones stay.
+/// A read that overlaps commits fails; past this the old zones stay.
 const ATTEMPTS: usize = 3;
 /// The page header and `MDB_meta`, which ends with the transaction ID.
 const META_END: usize = 152;
 /// LMDB's own CURSOR_STACK: LMDB cannot read a tree with more levels.
 const MAX_TREE_LEVELS: u32 = 32;
-/// The page sizes LMDB uses, the most common first, which lowers the chance of mistaking another
-/// page for the second meta page.
+/// The most common first, so another page is less likely taken for the second meta page.
 const PAGE_SIZES: [usize; 8] = [4096, 8192, 16384, 32768, 512, 1024, 2048, 65536];
-/// Both meta pages at any of them.
 const HEAD: u64 = (65_536 + META_END) as u64;
 
 const META_MAGIC: u32 = 0xBEEF_C0DE;
@@ -33,13 +24,10 @@ const P_BRANCH: u16 = 0x01;
 const P_LEAF: u16 = 0x02;
 const P_OVERFLOW: u16 = 0x04;
 const P_META: u16 = 0x08;
-/// The node's value is on overflow pages.
 const F_BIGDATA: u16 = 0x01;
 
-/// Keys are origins, values zone text.
 pub struct LmdbZoneSource {
     path: PathBuf,
-    /// The file and its meta pages as they stood before the last read that succeeded.
     seen: Option<(FileStamp, Metas)>,
     held: HeldZones<String>,
 }
@@ -53,8 +41,7 @@ impl LmdbZoneSource {
         }
     }
 
-    /// Either can tell of a change alone: a writer that maps the file may leave its times as they
-    /// were, and a restored copy may have the same meta pages.
+    /// A writer that maps the file may leave its times; a restored copy may repeat its meta pages.
     fn unchanged(&self, stamp: &FileStamp, metas: &Metas) -> bool {
         self.seen
             .as_ref()
@@ -106,7 +93,6 @@ fn read_snapshot<R: Read + Seek, T: Default>(
     Err("The database changed during every read".into())
 }
 
-/// Both meta pages, which commits write in turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Metas {
     page_size: usize,
@@ -116,14 +102,11 @@ struct Metas {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Meta {
     txnid: u64,
-    /// u64::MAX is an empty tree.
     root: u64,
 }
 
 impl Metas {
-    /// The file does not record its page size, so the second meta page is looked for at each one
-    /// LMDB uses. An environment always has both; with one of them unread, the other could pass for
-    /// the newest.
+    /// The file does not record its page size, so the second meta page is looked for at each.
     fn read<R: Read + Seek>(src: &mut R) -> Result<Self, String> {
         let mut head = Vec::new();
         src.seek(SeekFrom::Start(0))
@@ -140,7 +123,6 @@ impl Metas {
         })
     }
 
-    /// The slot with the larger transaction ID.
     fn newest(&self) -> usize {
         usize::from(self.slots[1].txnid > self.slots[0].txnid)
     }
@@ -171,8 +153,7 @@ struct Reader<'a, R> {
 }
 
 impl<'a, R: Read + Seek> Reader<'a, R> {
-    /// Made once the meta pages are read: a commit writes its pages before its meta page, so the
-    /// file is by then long enough for the tree they lead to.
+    /// A commit writes its pages before its meta page, so the file covers the tree by now.
     fn new(src: &'a mut R, psize: usize) -> Result<Self, String> {
         let len = src.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         let pages = len / psize as u64;
@@ -202,8 +183,6 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
         self.walk(root, each, 0)
     }
 
-    /// Recursive. A crafted file can point a page at itself to recurse forever, which claiming
-    /// each page stops.
     fn walk(&mut self, pgno: u64, each: &mut Each<'_>, depth: u32) -> Result<(), String> {
         if depth >= MAX_TREE_LEVELS {
             return Err("The LMDB B+tree is deeper than LMDB itself reads".into());

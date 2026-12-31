@@ -87,7 +87,7 @@ fn a_stream_takes_the_response_a_datagram_has_no_room_for() {
 fn an_answer_a_dnscrypt_packet_has_no_room_for_is_cut() {
     let request = Message::query(6, Name::from_str("large.example").unwrap(), RecordType::TXT);
     let empty = response_to(&request).try_encode().unwrap().len();
-    // A record of the root name: its type, class, TTL and length take 11 bytes with the name.
+    // A record of the root name takes 11 bytes besides its data.
     let answer = |len: usize| {
         let mut response = response_to(&request);
         let data = RData::Unknown(65_280, vec![0; len - empty - 11]);
@@ -105,7 +105,6 @@ fn an_answer_a_dnscrypt_packet_has_no_room_for_is_cut() {
 }
 
 #[test]
-/// The SERVFAIL keeps the RA the handler set, since it says what the server offers.
 fn an_unencodable_response_goes_out_as_servfail() {
     let name = Name::from_str("invalid.example").unwrap();
     let request = Message::query(11, name, RecordType::A);

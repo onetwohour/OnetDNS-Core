@@ -1,5 +1,3 @@
-//! A DoQ or DoH3 upstream on loopback, for the tests of whatever asks over QUIC.
-
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,53 +15,35 @@ use onetdns_tls::{signer_from_pkcs8_der, ServerConfig, ServerResumption, TrustSt
 
 use crate::quic::random_cid;
 
-/// The first four bits of a QUIC v1 Initial packet, which starts a connection.
+/// The first four bits of a QUIC v1 Initial packet.
 const INITIAL: u8 = 0b1100;
-/// The first unidirectional stream this server implementation opens: the HTTP/3 control stream.
+/// The HTTP/3 control stream, the first unidirectional stream this server opens.
 const SERVER_CONTROL_STREAM: u64 = 3;
 const GOAWAY_FRAME: u64 = 0x07;
 
-/// What the upstream does with a query.
 pub(crate) enum Act {
     Answer(Message),
-    /// Answers, then ignores whatever the client sends, as a server that went away would.
     AnswerAndVanish(Message),
-    /// DoH3 only: answers after a GOAWAY saying no later stream will be processed.
     AnswerAndGoAway(Message),
-    /// Ignores whatever the client sends from now on. The datagram that brought the query is still
-    /// acknowledged.
     Vanish,
-    /// Sends nothing for now. The query is offered again with each datagram that arrives.
     Hold,
-    /// Resets the query's stream.
     Reset,
-    /// DoH3 only: a GOAWAY saying the query's stream will not be processed.
     Refuse,
-    /// DoH3 only: a response with this status and a body that is no DNS message.
     Page(&'static [u8], Vec<u8>),
 }
 
-/// Where the upstream stands when it is offered a query.
 pub(crate) struct Arrival {
-    /// The connection the query came on, counted from 1.
     pub(crate) connection: usize,
-    /// Whether that connection took early data.
     pub(crate) early: bool,
-    /// The queries that have arrived on any connection so far.
     pub(crate) queries: usize,
 }
 
 pub(crate) struct QuicUpstream {
     pub(crate) addr: SocketAddr,
-    /// Whatever it sends comes from the upstream.
     pub(crate) sock: UdpSocket,
-    /// Trusts the upstream's certificate and no other.
     pub(crate) trust: Arc<TrustStore>,
-    /// Connections the upstream has accepted.
     pub(crate) connections: Arc<AtomicUsize>,
-    /// Answers the client had stopped waiting for.
     pub(crate) unwanted: Arc<AtomicUsize>,
-    /// How the client closed each connection.
     pub(crate) closes: Receiver<PeerClose>,
 }
 
@@ -114,7 +94,6 @@ impl Server {
         }
     }
 
-    /// False when the client stopped waiting for the answer.
     fn answer(&mut self, stream: u64, answer: &Message) -> bool {
         let wire = answer.try_encode().unwrap();
         match self {
@@ -131,8 +110,7 @@ impl Server {
         self.conn_mut().reset_stream(stream, code).unwrap();
     }
 
-    /// The server implementation names only streams it has not seen yet, so the frame is written
-    /// to the control stream directly.
+    /// The server implementation names only streams it has not seen yet, so this writes it.
     fn go_away(&mut self, first_unprocessed: u64) {
         let mut payload = Vec::new();
         varint::write(&mut payload, first_unprocessed);
@@ -156,8 +134,6 @@ impl Server {
     }
 
     fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) {
-        // Like a server with room to spare: a peer may always have as many streams open and as
-        // much data not yet taken as it was first allowed.
         let first = TransportParams::server_defaults();
         let conn = self.conn_mut();
         conn.allow_peer_streams(first.initial_max_streams_bidi);
@@ -169,8 +145,6 @@ impl Server {
     }
 }
 
-/// A server config offering `alpn` with a self-signed certificate for `name`, and a trust store
-/// that trusts only that certificate. Sessions resume and take early data.
 fn server_config(alpn: &[u8], name: &str) -> (Arc<ServerConfig>, Arc<TrustStore>) {
     let generated = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
     let cert_der = generated.cert.der().to_vec();
@@ -192,8 +166,6 @@ fn server_config(alpn: &[u8], name: &str) -> (Arc<ServerConfig>, Arc<TrustStore>
     (config, trust)
 }
 
-/// A DoQ upstream for `alpn` b"doq", a DoH3 one for b"h3", with a certificate for `name`. `act`
-/// decides what happens to each query. The upstream runs no timers, so it never retransmits.
 pub(crate) fn quic_upstream(
     alpn: &'static [u8],
     name: &str,
@@ -221,8 +193,6 @@ pub(crate) fn quic_upstream(
             let Ok((n, peer)) = sock.recv_from(&mut buf) else {
                 continue;
             };
-            // Nothing else starts a connection, so a client the upstream vanished from hears no
-            // more, and a new one on that port does.
             if buf[0] >> 4 == INITIAL {
                 servers.entry(peer).or_insert_with(|| {
                     let number = accepted.fetch_add(1, Ordering::Relaxed) + 1;
@@ -290,8 +260,6 @@ pub(crate) fn quic_upstream(
     upstream
 }
 
-/// An upstream for `alpn` that acknowledges each query at once, and answers with `address` the
-/// first time the client sends anything after longer than any silence limit has passed.
 pub(crate) fn slow_upstream(alpn: &'static [u8], address: Ipv4Addr) -> QuicUpstream {
     const SLOW: Duration = Duration::from_millis(1600);
     let mut first = None;

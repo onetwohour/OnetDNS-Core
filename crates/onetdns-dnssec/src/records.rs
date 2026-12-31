@@ -1,5 +1,3 @@
-//! DNSKEY, DS and RRSIG: parsing their RDATA, key tags, and the DS digest of a key.
-
 use onetdns_proto::{Name, RData, Reader, Record};
 
 use crate::DnssecError;
@@ -34,7 +32,6 @@ impl Dnskey {
         }
     }
 
-    /// Bytes the key holds in memory, itself and its allocation.
     pub fn footprint(&self) -> usize {
         std::mem::size_of::<Self>() + onetdns_proto::heap_block(self.public_key.capacity())
     }
@@ -48,10 +45,7 @@ impl Dnskey {
         v
     }
 
-    /// The RFC 4034 key tag, a hint and not an identifier: different keys can share it, and a
-    /// hostile zone can make them all equal (KeyTrap). A matching tag still needs a real
-    /// verification, and attempts need a cap. Allocation-free, since it runs in the N x M candidate
-    /// loop.
+    /// RFC 4034. Different keys can share a tag, and a hostile zone can make all of them equal.
     pub fn key_tag(&self) -> u16 {
         let flags = self.flags.to_be_bytes();
         let mut ac: u32 = (u32::from(flags[0]) << 8) + u32::from(flags[1]);
@@ -68,17 +62,14 @@ impl Dnskey {
         (ac & 0xFFFF) as u16
     }
 
-    /// Keys without this bit never validate an RRset.
     pub fn is_zone_key(&self) -> bool {
         self.flags & 0x0100 != 0
     }
 
-    /// Marks a KSK by convention; validation does not depend on it.
     pub fn is_sep(&self) -> bool {
         self.flags & 0x0001 != 0
     }
 
-    /// RFC 5011. A revoked key validates nothing.
     pub fn is_revoked(&self) -> bool {
         self.flags & 0x0080 != 0
     }
@@ -86,10 +77,8 @@ impl Dnskey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ds {
-    /// A hint, not an identifier.
     pub key_tag: u16,
     pub algorithm: u8,
-    /// Only SHA-256 (2) and SHA-384 (4) are accepted.
     pub digest_type: u8,
     pub digest: Vec<u8>,
 }
@@ -108,7 +97,6 @@ impl Ds {
         })
     }
 
-    /// CDS has the same format.
     pub fn from_record(rec: &Record) -> Option<Ds> {
         match &rec.rdata {
             RData::Unknown(_, raw) => Ds::parse(raw),
@@ -116,7 +104,6 @@ impl Ds {
         }
     }
 
-    /// The digest covers the canonical owner name too, so a key cannot be moved to another zone.
     pub fn from_dnskey(key: &Dnskey, owner: &Name, digest_type: u8) -> Option<Ds> {
         Some(Ds {
             key_tag: key.key_tag(),
@@ -140,21 +127,18 @@ impl Ds {
 pub struct Rrsig {
     pub type_covered: u16,
     pub algorithm: u8,
-    /// Fewer labels than the owner name means wildcard expansion.
     pub labels: u8,
-    /// The TTL in the signed data; the received TTL shrinks in caches and would break validation.
+    /// The TTL in the signed data; the received one shrinks in caches.
     pub original_ttl: u32,
-    /// Compared in RFC 1982 serial arithmetic.
+    /// Compared as RFC 1982 serials.
     pub expiration: u32,
     pub inception: u32,
     pub key_tag: u16,
-    /// Must be the zone apex; enforcing it excludes signatures by other zones' keys.
     pub signer: Name,
     pub signature: Vec<u8>,
 }
 
 impl Rrsig {
-    /// The signer name is never compressed.
     pub fn parse(raw: &[u8]) -> Option<Rrsig> {
         let mut r = Reader::new(raw);
         let type_covered = r.u16().ok()?;
@@ -185,22 +169,19 @@ impl Rrsig {
         }
     }
 
-    /// Bytes the signature holds in memory, itself and its allocations.
     pub fn footprint(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.signer.heap_bytes()
             + onetdns_proto::heap_block(self.signature.capacity())
     }
 
-    /// How long what this signature covers may be cached at `now`: RFC 4035 bounds it by the
-    /// Original TTL and the time left before expiry.
+    /// RFC 4035: at most the original TTL and the time left before expiry.
     pub fn lifetime(&self, now: u32) -> u32 {
         let left = self.expiration.wrapping_sub(now);
         self.original_ttl
             .min(if left < 0x8000_0000 { left } else { 0 })
     }
 
-    /// The signed data uses the RDATA without the signature.
     pub fn rdata_bytes(&self) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&self.type_covered.to_be_bytes());
@@ -216,7 +197,6 @@ impl Rrsig {
     }
 }
 
-/// Built once, without an intermediate DNSKEY RDATA allocation.
 pub(crate) fn ds_digest_input(key: &Dnskey, owner: &Name) -> Vec<u8> {
     let mut input = Vec::with_capacity(4 + key.public_key.len() + 32);
     owner.push_canonical_key(&mut input);
@@ -227,7 +207,6 @@ pub(crate) fn ds_digest_input(key: &Dnskey, owner: &Name) -> Vec<u8> {
     input
 }
 
-/// SHA-1 is not supported.
 pub(crate) fn digest(digest_type: u8, input: &[u8]) -> Result<Vec<u8>, DnssecError> {
     #[cfg(test)]
     crate::testing::DS_DIGEST_CALLS.with(|calls| calls.set(calls.get() + 1));

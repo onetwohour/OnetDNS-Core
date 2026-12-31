@@ -21,7 +21,6 @@ fn plain(message: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-/// The client has handshake keys after the ServerHello, so its alert is protected with them.
 fn wrong_hostname_rejected() {
     let (client, server) = converse(
         Party::client(insecure_test_client("evil.example")),
@@ -70,8 +69,6 @@ fn handshake_verifies_chain_to_trust_store() {
 }
 
 #[test]
-/// A leaf issued by the root, followed by a fake root with the same name, still yields a verified
-/// path ending at the stored root, in 1.3 and 1.2. Without verification there is no such path.
 fn verified_chain_ends_at_the_stored_root_not_a_presented_impostor() {
     let (ca, leaf, key) = issued_certificate("dns.example");
     let (impostor, _, _) = issued_certificate("dns.example");
@@ -147,7 +144,6 @@ fn mtls_takes_only_a_certificate_the_client_ca_issued() {
         let (client, server) = both(client_cert);
         let (client, server) = converse(client, server);
         assert_eq!(server.error(), Some(error), "{case}");
-        // The client was done by then, so the alert reaches it as part of the connection.
         let mut alert = client.unread(&server);
         assert_eq!(
             client.connection().read_app(&mut alert),
@@ -161,8 +157,6 @@ fn mtls_takes_only_a_certificate_the_client_ca_issued() {
 }
 
 #[test]
-/// RFC 8446 has the handshake look like TLS 1.2 to middleboxes: a ChangeCipherSpec follows the
-/// first message of a server whose client sent a session ID, and leads the client's second flight.
 fn one_change_cipher_spec_goes_each_way_for_middleboxes() {
     const HELLO: ContentType = ContentType::Handshake;
     const CCS: ContentType = ContentType::ChangeCipherSpec;
@@ -194,7 +188,6 @@ fn one_change_cipher_spec_goes_each_way_for_middleboxes() {
 }
 
 #[test]
-/// Early data goes over QUIC alone: a server here offers none, and a client takes none up.
 fn a_ticket_resumes_the_next_handshake_without_early_data() {
     for key_exchange in [PreferHybrid, RequireHybrid] {
         let server = self_signed_server("localhost")
@@ -361,7 +354,6 @@ fn a_client_requiring_a_hybrid_offers_and_takes_nothing_else() {
 }
 
 #[test]
-/// TLS 1.2 has no hybrid group, and this side asks for no certificate in it.
 fn a_server_that_needs_tls13_takes_no_tls12() {
     let (_, mut hello, _) = valid_tls12_hellos();
     let groups = Extension::supported_groups(&[X25519]);
@@ -384,8 +376,6 @@ fn a_server_that_needs_tls13_takes_no_tls12() {
 }
 
 #[test]
-/// RFC 8446 has a server that could have chosen TLS 1.3 say so at the end of its random, so a
-/// stripped offer shows. The random of a HelloRetryRequest stands for one whatever else it holds.
 fn a_client_refuses_tls12_from_a_server_with_tls13() {
     let (_, _, reply) = valid_tls12_hellos();
     let refused = Some(TlsError::IllegalParameter);
@@ -407,8 +397,6 @@ fn a_client_refuses_tls12_from_a_server_with_tls13() {
 }
 
 #[test]
-/// Before the ServerHello neither side has handshake keys. RFC 9001 has QUIC transport parameters
-/// refused outside QUIC.
 fn rejected_client_hello_is_answered_with_a_plaintext_alert() {
     let cfg = self_signed_server("localhost").with_alpn(vec![b"dot".to_vec()]);
     let hello = first_hello(&Party::client(insecure_test_client("localhost")));
@@ -445,9 +433,6 @@ fn rejected_client_hello_is_answered_with_a_plaintext_alert() {
 }
 
 #[test]
-/// A ChangeCipherSpec before the first ClientHello and an empty handshake record are
-/// unexpected_message, plaintext over 2^14 bytes is record_overflow, and leftover bytes after
-/// the ClientHello are unexpected_message because keys change there.
 fn server_reads_plaintext_handshake_records_within_rfc_8446_limits() {
     let hello = first_hello(&Party::client(insecure_test_client("localhost")));
     let hello = hello.to_handshake().encode();
@@ -488,7 +473,6 @@ fn server_reads_plaintext_handshake_records_within_rfc_8446_limits() {
 }
 
 #[test]
-/// The peer could go on without end in the body of a message this side does not take.
 fn a_refused_header_ends_the_read_before_the_next_record() {
     for (header, expected) in [
         (
@@ -504,7 +488,6 @@ fn a_refused_header_ends_the_read_before_the_next_record() {
 }
 
 #[test]
-/// I/O failures and peer alerts get no reply.
 fn handshake_failure_alert_follows_the_write_protection() {
     let mut handshake = TlsHandshake::server(Arc::new(self_signed_server("localhost"))).unwrap();
     let mut plaintext = Vec::new();

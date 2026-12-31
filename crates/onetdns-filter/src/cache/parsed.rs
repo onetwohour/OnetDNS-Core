@@ -1,6 +1,3 @@
-//! A parsed list's file: its domain sets by slot, each run of names stored against the previous
-//! name's suffix, and its other lines and report.
-
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use onetdns_core::memory;
@@ -16,13 +13,11 @@ use crate::compact::DecodeInput;
 use crate::loader::{Kind, ListSet, ParsedList, Slot};
 use crate::table::KeyRun;
 
-/// A parsed list file: one list's domain entries and the rest of its rules as text.
 const LIST_MAGIC: &[u8; 8] = b"ONETLST\0";
 
-/// Plays the part of [`LAYOUT`](super::compiled::LAYOUT) for parsed list files.
+/// Edit along with the layout, like `LAYOUT` of the compiled file.
 const LIST_LAYOUT: &str = "report|other_lines|sets:slot(plain:kind|typed:type|typed_except:types|typed_allow:type|typed_allow_except:types),exact,suffix|names:count,bytes,(shared_suffix,head_len,head)*";
 
-/// Streams one parsed list under `key`, which must name the rules it was parsed from.
 pub fn write_parsed_list(
     list: &ParsedList,
     key: [u8; 32],
@@ -42,9 +37,7 @@ pub fn write_parsed_list(
     Ok(())
 }
 
-/// Read like [`read_engine_cache`](super::read_engine_cache). The names must also come in the
-/// order the automaton is built in, each once, so a sealed file with bad content is still rejected
-/// rather than built.
+/// A sealed file can still hold names out of order or twice.
 pub fn read_parsed_list(
     file: &mut (impl Read + Seek),
     key: [u8; 32],

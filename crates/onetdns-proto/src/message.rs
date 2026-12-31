@@ -1,8 +1,3 @@
-//! DNS messages: header, sections, and EDNS(0) OPT. Parsing is deliberately strict and refuses
-//! duplicate OPT, trailing bytes, and impossible section counts. Leniency would let this server and
-//! an upstream resolver read the same bytes differently, a path to cache poisoning and filter
-//! bypass.
-
 use crate::name::Name;
 use crate::rdata::{DnsClass, Record, RecordType};
 use crate::wire::{Reader, Writer, MAX_DNS_WIRE_LEN};
@@ -14,39 +9,25 @@ const MIN_QUESTION_LEN: usize = 5;
 /// The root owner, type, class, TTL, and the length of an empty RDATA.
 const MIN_RECORD_LEN: usize = 11;
 
-/// The most records a response can carry, after its header and the smallest question.
 pub const MAX_RESPONSE_RECORDS: usize =
     (MAX_DNS_WIRE_LEN - HEADER_LEN - MIN_QUESTION_LEN) / MIN_RECORD_LEN;
 
-/// 12 bits, to hold extended rcodes: the low 4 go in the header, the high 8 in the OPT TTL field. A
-/// newtype rather than an enum, so unknown codes pass through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResponseCode(pub u16);
 
 #[allow(non_upper_case_globals)]
 impl ResponseCode {
-    /// Also NODATA, with no records.
     pub const NoError: ResponseCode = ResponseCode(0);
-    /// Returned for input the parser refused.
     pub const FormErr: ResponseCode = ResponseCode(1);
-    /// DNSSEC bogus also maps here.
     pub const ServFail: ResponseCode = ResponseCode(2);
     pub const NXDomain: ResponseCode = ResponseCode(3);
-    /// Unimplemented opcodes and refused XFR.
     pub const NotImp: ResponseCode = ResponseCode(4);
-    /// ACL blocks go out with this code.
     pub const Refused: ResponseCode = ResponseCode(5);
-    /// UPDATE prerequisite failed: a name that should not exist does.
     pub const YXDomain: ResponseCode = ResponseCode(6);
-    /// Extended rcode, so it needs an OPT to be sent.
     pub const BadVers: ResponseCode = ResponseCode(16);
-    /// Makes the client retry with the right cookie.
     pub const BadCookie: ResponseCode = ResponseCode(23);
 }
 
-/// The 12-byte header, unpacked. `rcode` is 12 bits and includes the extended rcode merged from
-/// OPT; when high bits are set and there is no OPT, the codec adds one, or the high 8 bits would
-/// vanish.
 #[derive(Debug, Clone, Default)]
 pub struct Header {
     pub id: u16,
@@ -62,8 +43,6 @@ pub struct Header {
 }
 
 impl Header {
-    /// The Z bit is always 0: the header does not store it, so a query that set it does not get it
-    /// back, as RFC 1035 requires.
     fn flags(&self) -> u16 {
         let mut f = 0u16;
         if self.response {
@@ -92,7 +71,6 @@ impl Header {
         f
     }
 
-    /// `rcode` gets only the low 4 bits.
     fn from_flags(id: u16, f: u16) -> Self {
         Self {
             id,
@@ -116,8 +94,6 @@ pub struct Question {
     pub qclass: DnsClass,
 }
 
-/// Every transport converges on this. OPT stays a record in `additionals`; only the extended rcode
-/// is merged into `header.rcode` at parse time, so callers do not look in two places.
 #[derive(Debug, Clone, Default)]
 pub struct Message {
     pub header: Header,
@@ -128,16 +104,6 @@ pub struct Message {
 }
 
 impl Message {
-    /// The front line of the trust boundary. Refuses more than one OPT, an OPT outside Additional
-    /// or with a non-root owner, and trailing bytes. Section counts are checked against the bytes
-    /// left (5 per question, 11 per record), so a header cannot make the parser preallocate what it
-    /// declares.
-    ///
-    /// The reserved Z bit is dropped, not refused: the header does not store it, so it cannot be
-    /// echoed either. Refusing would mean no answer, and RFC 8906 requires a NOERROR answer to such
-    /// a query.
-    ///
-    /// Any violation is an error; a partial parse is never returned.
     pub fn parse(buf: &[u8]) -> Result<Message, ProtoError> {
         if buf.len() > MAX_DNS_WIRE_LEN {
             return Err(ProtoError::Message(
@@ -230,15 +196,7 @@ impl Message {
         })
     }
 
-    /// Parses a reply received over UDP, reading one that runs out of bytes as truncated. Some ISP
-    /// proxies that intercept UDP 53 cut replies over 512 bytes at 512 without setting TC. Such a
-    /// reply breaks mid-record, parse refuses it, and waiting brings no complete reply, so the
-    /// query stalls until its deadline. If the header says response and the question section is
-    /// whole, it becomes an empty reply with TC set, and the caller retries over TCP as for any TC.
-    /// Format violations other than running out of bytes are not truncation and are dropped.
-    ///
-    /// A truncated result carries no records after the question; the cut remainder must not be used
-    /// as an answer. Callers still check its ID and question like any reply.
+    /// Some ISP proxies cut replies at 512 bytes without setting TC.
     pub fn parse_udp_reply(buf: &[u8]) -> Option<Message> {
         match Message::parse(buf) {
             Ok(message) => Some(message),
@@ -247,7 +205,6 @@ impl Message {
         }
     }
 
-    /// An empty TC reply built from the header and question of a cut reply.
     fn cut_reply(buf: &[u8]) -> Option<Message> {
         let mut r = Reader::new(buf);
         let id = r.u16().ok()?;
@@ -279,16 +236,12 @@ impl Message {
         })
     }
 
-    /// A message that cannot be represented is an error; a truncated result is never returned as
-    /// success.
     pub fn try_encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut w = Writer::new();
         self.encode_checked_into(&mut w)?;
         w.finish()
     }
 
-    /// Encodes into a reused buffer, so the response path does not allocate. `w` must be empty and
-    /// not failed: leftover compression offsets would make the new message point into the old one.
     pub fn try_encode_into(&self, w: &mut Writer) -> Result<(), ProtoError> {
         if !w.buf.is_empty() || !w.names.is_empty() || w.is_failed() {
             return Err(ProtoError::Message(
@@ -298,12 +251,6 @@ impl Message {
         self.encode_checked_into(w)
     }
 
-    /// Checks structure before writing: what the parser refuses, the encoder never produces.
-    /// Checked are OPT duplicates and placement, TYPE and RDATA mismatches, and section counts;
-    /// allowing a mismatch would produce responses this server's own parser cannot read back.
-    ///
-    /// An extended rcode without an OPT gets one synthesized here, or its high 8 bits would vanish
-    /// on the wire and the client would see the wrong code.
     #[expect(clippy::too_many_lines)]
     fn encode_checked_into(&self, w: &mut Writer) -> Result<(), ProtoError> {
         if self.header.opcode > 0x0f {
@@ -416,8 +363,6 @@ impl Message {
         Ok(())
     }
 
-    /// A failed writer drops every later write, so checking after each item keeps a truncated
-    /// result from passing as success.
     fn stop_on_writer_error(w: &Writer) -> Result<(), ProtoError> {
         match w.error() {
             Some(error) => Err(error.clone()),
@@ -425,7 +370,6 @@ impl Message {
         }
     }
 
-    /// An IN-class query with RD set.
     pub fn query(id: u16, name: Name, qtype: RecordType) -> Message {
         Message {
             header: Header {
@@ -442,18 +386,14 @@ impl Message {
         }
     }
 
-    /// At most one; the parser refuses duplicates.
     pub fn opt(&self) -> Option<&Record> {
         self.additionals.iter().find(|r| r.rtype == RecordType::OPT)
     }
 
-    /// The DO bit of the OPT record (RFC 3225), read without parsing the options.
     pub fn dnssec_ok(&self) -> bool {
         self.opt().is_some_and(|opt| opt.ttl & 0x0000_8000 != 0)
     }
 
-    /// Bytes the message holds in memory, itself and its allocations, each record counted as
-    /// `Record::footprint` counts it.
     pub fn footprint(&self) -> usize {
         let questions = self
             .questions
@@ -473,9 +413,6 @@ impl Message {
             .unwrap_or(false)
     }
 
-    /// Pads the wire size to a multiple of `block`. Existing padding is removed first and the size
-    /// measured without it, to get the right padding length; the 4 is the padding option's own
-    /// header (code 2, length 2). Does nothing when `block` is 0 or there is no OPT.
     pub fn pad_to(&mut self, block: usize) -> Result<(), ProtoError> {
         if block == 0 {
             return Ok(());
@@ -499,8 +436,6 @@ impl Message {
         Ok(())
     }
 
-    /// Adds an OPT if there is none. `option` holds FAMILY, SOURCE PREFIX-LENGTH, SCOPE
-    /// PREFIX-LENGTH, and ADDRESS, raw.
     pub fn set_client_subnet(&mut self, option: Vec<u8>) -> Result<(), ProtoError> {
         match self
             .additionals
@@ -522,25 +457,17 @@ impl Message {
     }
 }
 
-/// Extended DNS Error option (RFC 8914).
 pub const EDE_OPTION: u16 = 15;
 
-/// RFC 7828.
 pub const EDNS_TCP_KEEPALIVE: u16 = 11;
 
-/// RFC 7871.
 pub const EDNS_CLIENT_SUBNET: u16 = 8;
 
-/// RFC 7830.
 pub const EDNS_PADDING: u16 = 12;
 
-/// The 6-byte hardware address of the device a forwarder relays for, as dnsmasq `--add-mac` adds
-/// it, under a code RFC 6891 leaves for local use.
+/// What dnsmasq `--add-mac` sends, under a code RFC 6891 leaves for local use.
 pub const EDNS_CLIENT_MAC: u16 = 65001;
 
-/// The options in OPT RDATA as (code, data), borrowed from it. A cut option header or a length past
-/// the remaining bytes ends them with an error, so validating, copying and reading share one parser
-/// and cannot disagree on strictness.
 struct EdnsOptions<'a> {
     raw: &'a [u8],
 }
@@ -569,54 +496,40 @@ impl<'a> Iterator for EdnsOptions<'a> {
     }
 }
 
-/// Extended DNS Error info codes this server sends; only those in use. An rcode alone does not say
-/// why, so clients could not tell a block from an outage.
 pub mod ede_code {
 
-    /// Unclassified; the text explains.
     pub const OTHER: u16 = 0;
 
-    /// Served a stale cache entry (RFC 8767).
     pub const STALE_ANSWER: u16 = 3;
 
     pub const DNSSEC_BOGUS: u16 = 6;
 
-    /// Split out because it is a common cause of bogus.
     pub const SIGNATURE_EXPIRED: u16 = 7;
 
-    /// This server's blocklist verdict.
     pub const BLOCKED: u16 = 15;
 
     pub const CENSORED: u16 = 16;
 
-    /// Filtering the client asked for.
     pub const FILTERED: u16 = 17;
 
-    /// ACL refusal.
     pub const PROHIBITED: u16 = 18;
 
     pub const NO_REACHABLE_AUTHORITY: u16 = 22;
 
     pub const NETWORK_ERROR: u16 = 23;
-    /// RFC 9276.
     pub const UNSUPPORTED_NSEC3_ITERATIONS: u16 = 27;
 }
 
-/// EDNS(0) state unpacked from an OPT record. OPT hides fields in odd places: CLASS is the UDP
-/// payload size and TTL holds extended rcode, version, and DO. This type keeps that conversion in
-/// one place.
 #[derive(Debug, Clone)]
 pub struct Edns {
     pub udp_payload: u16,
-    /// High 8 bits of the rcode.
     pub extended_rcode: u8,
     pub version: u8,
     pub dnssec_ok: bool,
     pub options: Vec<(u16, Vec<u8>)>,
 }
 
-/// The largest UDP payload that crosses any IPv6 path unfragmented: the IPv6 minimum MTU less the
-/// IPv6 and UDP headers. Fragments are often lost, so a larger answer goes over TCP instead.
+/// No IPv6 path fragments the minimum MTU, less the IPv6 and UDP headers.
 pub const UNFRAGMENTED_UDP_PAYLOAD: u16 = 1280 - 40 - 8;
 
 impl Default for Edns {
@@ -632,8 +545,6 @@ impl Default for Edns {
 }
 
 impl Edns {
-    /// TTL and raw option bytes of an OPT record. Errors when it is not OPT, the owner is not the
-    /// root, or the RDATA is not raw.
     fn record_parts(rec: &Record) -> Result<(u32, &[u8]), ProtoError> {
         if rec.rtype != RecordType::OPT {
             return Err(ProtoError::Message("Not an OPT record".into()));
@@ -647,8 +558,6 @@ impl Edns {
         }
     }
 
-    /// Validates without copying options and returns the extended rcode's high 8 bits, which
-    /// combine with the header rcode into 12.
     fn validate_record(rec: &Record) -> Result<u8, ProtoError> {
         let (ttl, raw) = Self::record_parts(rec)?;
         for option in (EdnsOptions { raw }) {
@@ -657,15 +566,11 @@ impl Edns {
         Ok(((ttl >> 24) & 0xff) as u8)
     }
 
-    /// The options of an OPT record as (code, data), without copying them. Parsing refuses an OPT
-    /// record with a malformed option, so those of a parsed message come out whole; a record built
-    /// otherwise ends at its first malformed one.
     pub fn options_in(rec: &Record) -> impl Iterator<Item = (u16, &[u8])> + '_ {
         let raw = Self::record_parts(rec).map_or(&[][..], |(_, raw)| raw);
         EdnsOptions { raw }.map_while(Result::ok)
     }
 
-    /// Copies the options too.
     pub fn try_from_record(rec: &Record) -> Result<Edns, ProtoError> {
         let (ttl, raw) = Self::record_parts(rec)?;
         let options = EdnsOptions { raw }
@@ -684,8 +589,6 @@ impl Edns {
         Self::try_from_record(rec).ok()
     }
 
-    /// `info_code` is one of `ede_code`. `extra_text` is human-readable and length-delimited on the
-    /// wire, so it has no terminating NUL.
     pub fn push_ede(&mut self, info_code: u16, extra_text: &str) {
         let mut data = info_code.to_be_bytes().to_vec();
         data.extend_from_slice(extra_text.as_bytes());
@@ -696,15 +599,12 @@ impl Edns {
         self.options.iter().any(|(c, _)| *c == code)
     }
 
-    /// Replaces any existing value. `timeout_100ms` is the idle timeout in units of 100 ms (RFC
-    /// 7828).
     pub fn set_tcp_keepalive(&mut self, timeout_100ms: u16) {
         self.options.retain(|(c, _)| *c != EDNS_TCP_KEEPALIVE);
         self.options
             .push((EDNS_TCP_KEEPALIVE, timeout_100ms.to_be_bytes().to_vec()));
     }
 
-    /// Replaces any existing value.
     pub fn set_client_subnet(&mut self, option: Vec<u8>) {
         self.options.retain(|(c, _)| *c != EDNS_CLIENT_SUBNET);
         self.options.push((EDNS_CLIENT_SUBNET, option));
@@ -717,8 +617,6 @@ impl Edns {
             .map(|(_, data)| data.as_slice())
     }
 
-    /// Code and text of the first EDE option. Data shorter than 2 bytes becomes code 0: it is only
-    /// diagnostics, not worth dropping the whole response over.
     pub fn ede(&self) -> Option<(u16, String)> {
         self.options
             .iter()
@@ -734,7 +632,6 @@ impl Edns {
             })
     }
 
-    /// Errors when one option or the total exceeds a 16-bit length, instead of truncating.
     pub fn try_to_record(&self) -> Result<Record, ProtoError> {
         let mut raw = Vec::new();
         for (code, data) in &self.options {

@@ -1,15 +1,4 @@
-//! Every Korean string the dashboard shows must have en, ja, and zh translations. Template text is
-//! translated at run time by localizeDom, and React code calls this.t or this.tr; both look up the
-//! Korean source as the key and return the key itself when it is missing, so a gap shows Korean on
-//! an English screen with no error. localizeDom only covers elements under data-dc-tpl, which React
-//! elements lack, so a Korean string passed to React shows as is even when the dictionary has it.
-//!
-//! Server strings are checked too: the management API answers in English, so error bodies must be
-//! keys in the ko, ja, and zh dictionaries, or errorText shows a fallback followed by the English
-//! original. Those strings live in Rust, not in the dashboard.
-//!
-//! Not caught: removing t from a variable at the render site, since the source alone does not show
-//! what the variable holds.
+//! A missing key falls back to the Korean source with no error, so nothing else tells.
 
 mod common;
 
@@ -19,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const DASHBOARD: &str = "crates/onetdns-control/dashboard";
 
-/// Render data keys whose values are shown as is.
 const RENDER_DATA_KEYS: &[&str] = &[
     "label",
     "val",
@@ -31,9 +19,7 @@ const RENDER_DATA_KEYS: &[&str] = &[
     "placeholder",
 ];
 
-/// Data translated at the render site, pinned on purpose. ACT and TRANSPORT are class fields built
-/// before this.state exists, so translating them there would freeze the language they were built
-/// in. Add an entry only after checking that it goes through t.
+/// Built before `this.state` exists, so they are translated at the render site instead.
 const RENDER_DATA_LITERALS: &[(&str, &str)] = &[
     ("label", "정상 응답"),
     ("label", "차단"),
@@ -65,7 +51,6 @@ fn unescape(value: &str) -> String {
         .replace("\\\"", "\"")
 }
 
-/// Start and end of each quoted string's contents within a line.
 fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -91,8 +76,7 @@ fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// The key of a `"key": "value",` line, the one form tools/verify_dashboard.py allows in a
-/// dictionary file.
+/// The one form tools/verify_dashboard.py allows in a dictionary file.
 fn entry_key(line: &str) -> Option<String> {
     let entry = line.strip_prefix("  ")?.strip_suffix(',')?;
     match parse(&format!("{{{entry}}}")) {
@@ -175,7 +159,7 @@ fn within(position: usize, spans: &[(usize, usize)]) -> bool {
         .any(|(start, end)| *start < position && position < *end)
 }
 
-/// Keys of one language: Korean source for screen copy, English for server copy.
+/// Keyed by the Korean source for screen copy, by English for server copy.
 fn dictionary(lang: &str) -> BTreeSet<String> {
     read(&root().join(format!("{DASHBOARD}/i18n/{lang}.js")))
         .lines()
@@ -183,7 +167,6 @@ fn dictionary(lang: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Exactly, or by the prefix match t uses.
 fn resolvable(key: &str, keys: &BTreeSet<String>) -> bool {
     keys.contains(key)
         || keys
@@ -209,7 +192,6 @@ fn server_error_strings() -> BTreeMap<String, String> {
     found
 }
 
-/// Error bodies inside Rust string literals, with their start positions.
 fn escaped_error_bodies(body: &str) -> Vec<(String, usize)> {
     let bytes = body.as_bytes();
     let head = "\\\"error\\\"";
@@ -386,8 +368,7 @@ fn raw_render_data(script: &str, translating: &[(usize, usize)]) -> BTreeSet<(St
 
 #[test]
 fn every_korean_string_the_dashboard_shows_has_a_translation() {
-    // Template attributes can span lines, and dictionary keys hold LF; a CRLF checkout would make
-    // equal strings differ.
+    // Dictionary keys hold LF; a CRLF checkout would make equal strings differ.
     let page = read(&root().join(format!("{DASHBOARD}/index.html"))).replace("\r\n", "\n");
     let script = dashboard_logic().replace("\r\n", "\n");
     let script = script.as_str();
@@ -451,7 +432,6 @@ fn every_korean_string_the_dashboard_shows_has_a_translation() {
         !server_errors.is_empty(),
         "관리 API 오류 본문을 하나도 읽지 못했습니다"
     );
-    // Formatted by Display, so the scan of string literals does not see them.
     for error in [
         onetdns_control::PasswordError::TooShort,
         onetdns_control::PasswordError::Busy,
@@ -508,17 +488,14 @@ fn the_scanning_helpers_behave() {
         ]
     );
 
-    // An R ending a name is not a render call.
     assert!(rendering_spans("myR('가')").is_empty());
 
-    // Dictionary lines, including a key that starts with a quote.
     assert_eq!(
         entry_key(r#"  "\" DNS 복원": "\" DNS restored","#).as_deref(),
         Some("\" DNS 복원")
     );
     assert_eq!(entry_key("I18N.en = {"), None);
 
-    // Prefix matches.
     let keys: BTreeSet<String> = ["삭제 실패: ".to_string(), "개 항목".to_string()]
         .into_iter()
         .collect();

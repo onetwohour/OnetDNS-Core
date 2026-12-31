@@ -1,23 +1,17 @@
-//! How a response becomes the message a client gets, the same whichever path answers it.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use onetdns_proto::{Edns, Message, Writer};
 
 use crate::{Transmit, Transport};
 
-/// Largest UDP response this server sends, whatever size the client offers.
 pub const SERVER_UDP_MAX: usize = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD as usize;
 
-/// RFC 1035 limit for queries without EDNS. A larger answer must be truncated with TC set; a path
-/// that ignores this sends answers the client cannot receive.
+/// RFC 1035's limit without EDNS.
 pub const NON_EDNS_UDP_MAX: usize = 512;
 
-/// The longest answer a DNSCrypt packet over TCP carries: 48 bytes of its two-byte length go to the
-/// envelope, and padding of at least one byte fills the rest up to a multiple of 64.
+/// 48 bytes of its length go to the envelope, and padding fills up a multiple of 64.
 pub const DNSCRYPT_TCP_MAX: usize = (u16::MAX as usize - 48) / 64 * 64 - 1;
 
-/// Encodes `response` for `transport`: cut to what the client can take, or whole.
 pub fn encode_for<'w>(
     transport: Transport,
     request: &Message,
@@ -26,7 +20,7 @@ pub fn encode_for<'w>(
 ) -> &'w [u8] {
     match transport {
         Transport::Do53Udp => encode_limited(request, response, writer),
-        // The query packet limits the answer, and so `writer`; EDNS does not.
+        // The query packet limits the answer; EDNS does not.
         Transport::DnsCryptUdp => {
             let limit = writer.limit();
             encode_within(request, response, writer, limit)
@@ -42,7 +36,6 @@ pub fn encode_for<'w>(
     }
 }
 
-/// A response that goes out as one datagram, cut to fit its limit.
 pub struct Datagram<'a> {
     request: &'a Message,
     writer: &'a mut Writer,
@@ -50,12 +43,11 @@ pub struct Datagram<'a> {
 }
 
 impl<'a> Datagram<'a> {
-    /// Within the size the request negotiated.
     pub fn new(request: &'a Message, writer: &'a mut Writer) -> Self {
         Self::within(request, writer, max_udp(request))
     }
 
-    /// Within `limit`: DNSCrypt limits by the query packet length, not the negotiated EDNS size.
+    /// DNSCrypt limits by the query packet, not by EDNS.
     pub fn within(request: &'a Message, writer: &'a mut Writer, limit: usize) -> Self {
         Datagram {
             request,
@@ -76,8 +68,6 @@ impl Transmit for Datagram<'_> {
     }
 }
 
-/// The first that fits of the whole response, one cut with TC, that without the additional
-/// section, that without the question, and a minimal SERVFAIL.
 pub fn encode_limited<'w>(
     request: &Message,
     response: &Message,
@@ -122,8 +112,7 @@ fn encode(response: &Message, writer: &mut Writer) -> bool {
     response.try_encode_into(writer).is_ok()
 }
 
-/// 512 without EDNS. Capped at the server limit: large responses fragment and get lost on the
-/// path, and raise the amplification factor.
+/// Capped, as large answers fragment, get lost and amplify.
 pub fn max_udp(req: &Message) -> usize {
     req.opt()
         .and_then(Edns::from_record)
@@ -131,8 +120,7 @@ pub fn max_udp(req: &Message) -> usize {
         .unwrap_or(NON_EDNS_UDP_MAX)
 }
 
-/// Keeps the flags and rcode: truncation is about size, so the retry over TCP must not see
-/// another verdict.
+/// Keeps the flags and rcode, so the retry over TCP sees no other verdict.
 fn truncated(req: &Message, original: &Message) -> Message {
     let mut m = Message::default();
     m.header.id = req.header.id;
@@ -152,8 +140,7 @@ fn truncated(req: &Message, original: &Message) -> Message {
     m
 }
 
-/// Staying silent would leave the client waiting for its timeout. Without a question it always
-/// encodes, and it keeps the handler's RA, which says what the server offers.
+/// Without a question it always encodes. Silence would leave the client to its timeout.
 fn encoding_failure_response(request: &Message, unencodable: &Message) -> Message {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;

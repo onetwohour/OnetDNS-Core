@@ -44,7 +44,6 @@ fn error_packets_end_with_nul() {
     assert_eq!(e.last(), Some(&0u8));
 }
 
-/// A server on a loopback port, stopped and joined on drop.
 struct Running {
     addr: SocketAddr,
     server: Arc<Server>,
@@ -106,7 +105,6 @@ fn packet(op: u16, number: u16, payload: &[u8]) -> Vec<u8> {
     [&op.to_be_bytes(), &number.to_be_bytes(), payload].concat()
 }
 
-/// The opcode, number and rest of the next packet, and where it came from.
 fn receive(sock: &UdpSocket) -> Option<(u16, u16, Vec<u8>, SocketAddr)> {
     let mut buf = [0u8; 1024];
     let (len, from) = sock.recv_from(&mut buf).ok()?;
@@ -120,8 +118,6 @@ fn header(sock: &UdpSocket) -> Option<(u16, u16)> {
 }
 
 #[test]
-/// Each block waits for the ACK of the one before, a short block ends the file, and an empty
-/// one ends a file whose size is a multiple of the block.
 fn a_file_goes_out_block_by_block_from_its_own_port() {
     let root = ScratchDir::new();
     let odd: Vec<u8> = (0..1200u32).map(|i| i as u8).collect();
@@ -148,8 +144,6 @@ fn a_file_goes_out_block_by_block_from_its_own_port() {
 }
 
 #[test]
-/// A late ACK brings the block again, without waiting on the disk; a repeated ACK does not, or
-/// every later block would go out twice.
 fn a_late_ack_brings_the_block_again_and_a_repeated_one_does_not() {
     let root = ScratchDir::new();
     std::fs::write(root.join("boot.bin"), vec![1u8; 3 * BLOCK]).unwrap();
@@ -177,8 +171,7 @@ fn a_late_ack_brings_the_block_again_and_a_repeated_one_does_not() {
     assert_eq!(header(&client), None, "되풀이한 ACK 에 블록을 또 보냈다");
 }
 
-/// Whether the kernel reads `file` from the page cache without waiting on the disk. glibc
-/// answers apart from the code under test; elsewhere the code under test answers.
+/// Where glibc can answer, the code under test does not.
 fn reads_without_waiting(file: &File) -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -196,8 +189,6 @@ fn reads_without_waiting(file: &File) -> bool {
 }
 
 #[test]
-/// A block the page cache holds goes out while the disk thread is busy, where the kernel can
-/// read without waiting on the disk; elsewhere it waits for the disk thread.
 fn a_cached_block_goes_out_while_the_disk_is_busy() {
     let root = ScratchDir::new();
     let path = root.join("boot.bin");
@@ -234,7 +225,6 @@ fn a_cached_block_goes_out_while_the_disk_is_busy() {
 }
 
 #[test]
-/// The upload takes its name only once complete, and a repeated block gets its ACK again.
 fn an_upload_lands_whole_under_its_name() {
     let root = ScratchDir::new();
     let server = serve(&root, writable);
@@ -264,8 +254,6 @@ fn an_upload_lands_whole_under_its_name() {
 }
 
 #[test]
-/// A request there is no room for is refused, and the transfers under way all move on the one
-/// thread.
 fn transfers_share_the_server_thread_while_they_fit() {
     let root = ScratchDir::new();
     std::fs::write(root.join("boot.bin"), vec![9u8; BLOCK + 100]).unwrap();
@@ -294,7 +282,6 @@ fn transfers_share_the_server_thread_while_they_fit() {
 }
 
 #[test]
-/// Stopping the server ends its transfers, and an unfinished upload leaves nothing behind.
 fn stopping_leaves_no_partial_upload() {
     let root = ScratchDir::new();
     let server = serve(&root, writable);
@@ -313,8 +300,6 @@ fn stopping_leaves_no_partial_upload() {
 }
 
 #[test]
-/// An install that takes long holds up no other transfer, and the last ACK goes out only once
-/// the upload is in place.
 fn a_slow_install_holds_up_no_other_transfer() {
     let root = ScratchDir::new();
     std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
@@ -345,9 +330,6 @@ fn a_slow_install_holds_up_no_other_transfer() {
 }
 
 #[test]
-/// A transfer keeps its slot while its disk job is held up, even once the peer gives up, so no
-/// more jobs queue than transfers fit. Once the job is done it sends nothing more, and an upload it
-/// held leaves no file behind.
 fn a_transfer_holds_its_slot_until_its_disk_job_is_done() {
     let root = ScratchDir::new();
     let server = serve(&root, |server| {
@@ -427,7 +409,6 @@ fn held_up_uploads_take_no_room_of_boots() {
 }
 
 #[test]
-/// A FIFO under the name asked for is refused at once, so it holds up no boot after it.
 fn a_fifo_holds_up_no_boot() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -445,7 +426,7 @@ fn a_fifo_holds_up_no_boot() {
         .send_to(&request(OP_RRQ, "pipe"), server.addr)
         .unwrap();
     let answer = header(&client);
-    // A writer frees a disk thread held in open, so a failure here ends instead of hanging.
+    // A writer frees a disk thread held in open, so a failure ends instead of hanging.
     let _writer = OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK)

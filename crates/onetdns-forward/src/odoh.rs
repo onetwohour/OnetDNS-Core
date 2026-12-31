@@ -1,7 +1,3 @@
-//! Oblivious DoH (RFC 9230). The messages serve both ends: the target opens queries sealed to its
-//! key and seals the response to the same HPKE context, and the client (`exchange`) does the
-//! reverse. The relay carries them for a proxy.
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,21 +25,17 @@ const QUERY_INFO: &[u8] = b"odoh query";
 /// max(N_N, N_K).
 const RESPONSE_NONCE_LEN: usize = 16;
 
-/// Padding block sizes RFC 8467 recommends for queries and responses.
+/// RFC 8467.
 const QUERY_PADDING_BLOCK: usize = 128;
 const RESPONSE_PADDING_BLOCK: usize = 468;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OdohError {
-    /// Not a well-formed message, config, or plaintext, or the wrong message type.
     Malformed,
-    /// The key ID names no key this target has; RFC 9230 answers it with 401.
+    /// RFC 9230 answers it with 401.
     UnknownKey,
-    /// Authentication failed, or the padding was not all zeros.
     Decrypt,
-    /// No config in the list uses version 1 with this suite.
     NoSupportedConfig,
-    /// A DNS message too long for the 16-bit length field.
     TooLong,
 }
 
@@ -74,7 +66,6 @@ impl From<HpkeError> for OdohError {
     }
 }
 
-/// A target's private key and the config that publishes its public half.
 pub struct TargetKey {
     secret: PrivateKey,
     config: PublicConfig,
@@ -86,7 +77,6 @@ impl TargetKey {
         Self { secret, config }
     }
 
-    /// ObliviousDoHConfigs listing this key alone.
     pub fn configs(&self) -> Vec<u8> {
         let contents = &self.config.contents;
         let mut config = Vec::with_capacity(4 + contents.len());
@@ -121,7 +111,6 @@ impl TargetKey {
     }
 }
 
-/// A query the target opened. Its response must be sealed with the same context.
 pub struct OpenedQuery {
     context: ReceiverContext,
     plaintext: Zeroizing<Vec<u8>>,
@@ -144,7 +133,6 @@ impl OpenedQuery {
     }
 }
 
-/// The part of a target's config a client encrypts to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicConfig {
     public_key: [u8; N_PK],
@@ -169,8 +157,7 @@ impl PublicConfig {
         }
     }
 
-    /// Takes the first config in the list with version 1 and this suite, skipping others as RFC
-    /// 9230 requires; the list is in the target's order of preference.
+    /// RFC 9230: skip what is not supported; the list is in the target's order of preference.
     pub fn from_configs(configs: &[u8]) -> Result<Self, OdohError> {
         let mut reader = Reader(configs);
         let mut list = Reader(reader.u16_prefixed()?);
@@ -208,7 +195,6 @@ impl PublicConfig {
     }
 }
 
-/// A query the client sent; holds what opening its response needs.
 pub struct PendingQuery {
     context: SenderContext,
     plaintext: Zeroizing<Vec<u8>>,
@@ -231,8 +217,7 @@ impl PendingQuery {
     }
 }
 
-/// derive_secrets: the response key and nonce, bound to the query plaintext and the target's fresh
-/// response nonce.
+/// derive_secrets of RFC 9230.
 fn response_keys(
     secret: &[u8; N_K],
     query_plaintext: &[u8],
@@ -261,9 +246,6 @@ fn response_aad(nonce: &[u8]) -> Vec<u8> {
     aad
 }
 
-/// ObliviousDoHMessagePlaintext with zero padding up to a multiple of `block`. `overhead` is what
-/// encryption adds; the padding stops short where the encrypted field would outgrow its 16-bit
-/// length.
 fn padded_plaintext(dns: &[u8], block: usize, overhead: usize) -> Result<Vec<u8>, OdohError> {
     if dns.is_empty() {
         return Err(OdohError::Malformed);
@@ -279,8 +261,6 @@ fn padded_plaintext(dns: &[u8], block: usize, overhead: usize) -> Result<Vec<u8>
     Ok(out)
 }
 
-/// The DNS message length of a plaintext whose padding is all zeros and which ends where the
-/// padding does.
 fn plaintext_dns_len(plaintext: &[u8]) -> Result<usize, OdohError> {
     let mut reader = Reader(plaintext);
     let dns = reader.u16_prefixed()?;
@@ -303,7 +283,6 @@ fn encode_message(message_type: u8, key_id: &[u8], encrypted: &[u8]) -> Vec<u8> 
     out
 }
 
-/// Key ID and encrypted message of an ObliviousDoHMessage of the expected type.
 fn parse_message(message: &[u8], expected_type: u8) -> Result<(&[u8], &[u8]), OdohError> {
     let mut reader = Reader(message);
     if reader.u8()? != expected_type {
@@ -318,7 +297,6 @@ fn parse_message(message: &[u8], expected_type: u8) -> Result<(&[u8], &[u8]), Od
     Ok((key_id, encrypted))
 }
 
-/// Callers only pass fields whose length was checked to fit 16 bits.
 fn put_u16_len(out: &mut Vec<u8>, field: &[u8]) {
     let len = u16::try_from(field.len()).expect("Field length fits the 16-bit prefix");
     out.extend_from_slice(&len.to_be_bytes());
@@ -394,16 +372,13 @@ pub struct Relay {
     trust: Arc<TrustStore>,
 }
 
-/// What the target answered.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Relayed {
-    /// A 200 with this body.
     Message(Vec<u8>),
-    /// Any other final status.
     Status(u16),
 }
 
-/// Why the target gave no answer, named as Proxy-Status error types (RFC 9209).
+/// Named as the error types of RFC 9209.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayError {
     ConnectionRefused,
@@ -448,10 +423,7 @@ impl Relay {
         Self { trust }
     }
 
-    /// POSTs `message` to the target at `https://server_name/path` on `addr`, without redirects
-    /// and without any header from the client. A pooled connection that turns out dead is replaced
-    /// once. An Encapsulated Request is sent again only when the gateway certainly did not see it,
-    /// since RFC 9458 forbids retrying one it may have processed.
+    /// RFC 9458 forbids retrying a request the gateway may have seen.
     pub fn send(
         &self,
         addr: SocketAddr,
@@ -466,7 +438,7 @@ impl Relay {
         let key = (addr, server_name.to_string(), scope);
         let mut retried = false;
         loop {
-            // The retry connects anew: the other idle connections sat as long and may be as dead.
+            // The other idle connections sat as long and may be as dead.
             let pooled = (!retried).then(|| pool().take(&key)).flatten();
             let reused = pooled.is_some();
             let mut conn = match pooled {
@@ -531,7 +503,6 @@ fn relay_connect_error(error: ConnectError) -> RelayError {
     }
 }
 
-/// The key document a target publishes: an ODoH target's configs or an OHTTP gateway's keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KeySource {
     Odoh,
@@ -574,16 +545,13 @@ pub(crate) enum TargetKeys {
     Ohttp(crate::ohttp::KeyConfig),
 }
 
-/// A cached config is fetched again at a random point between half and nine tenths of this.
+/// Fetched again at a random point between half and nine tenths of this.
 const CONFIG_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// After a 401 the new config is fetched at a random point in this window, never at once: the fetch
-/// comes from this server's address, and a fetch followed by the same question through the proxy
-/// would let the target tie the two together.
+/// Never at once: a fetch and then the question would tie the two together for the target.
 pub(crate) const REFETCH_AFTER_UNKNOWN_KEY: (Duration, Duration) =
     (Duration::from_secs(30), Duration::from_secs(300));
 
-/// How long to wait before trying a failed background fetch again.
 const RETRY_FAILED_FETCH: (Duration, Duration) =
     (Duration::from_secs(60), Duration::from_secs(600));
 
@@ -592,15 +560,11 @@ type ConfigKey = (KeySource, String, SocketAddr, crate::trust::TlsCacheScope);
 struct CachedConfig {
     keys: TargetKeys,
     trust: Arc<TrustStore>,
-    /// How long a query using these keys may take, and so a refresh of them.
     timeout: Duration,
     refresh_at: Uptime,
     used_at: Uptime,
 }
 
-/// Shared by every thread, so a target's keys are fetched once rather than once per thread. Only
-/// configured upstreams and those an administrator tests add targets, and unused ones leave after
-/// a lifetime.
 fn config_cache() -> &'static Mutex<HashMap<ConfigKey, CachedConfig>> {
     static CONFIGS: OnceLock<Mutex<HashMap<ConfigKey, CachedConfig>>> = OnceLock::new();
     CONFIGS.get_or_init(Mutex::default)
@@ -616,8 +580,7 @@ fn next_refresh(now: Uptime) -> Uptime {
     now + random_between((CONFIG_LIFETIME / 2, CONFIG_LIFETIME / 10 * 9))
 }
 
-/// Starts the thread that refreshes configs in the background, so no fetch is timed by a query,
-/// or wakes it for a refresh due sooner than it sleeps.
+/// In the background, so no query times a fetch.
 fn wake_refresher() {
     static REFRESHER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     let refresher = REFRESHER.get_or_init(|| {
@@ -644,9 +607,6 @@ fn wake_refresher() {
     }
 }
 
-/// Fetches the keys due by `now`, forgets the ones no query has used for a lifetime, and returns
-/// when the next refresh is due. `target` limits this to one target's address, so a test
-/// refreshes only its own.
 pub(crate) fn refresh_due(now: Uptime, target: Option<SocketAddr>) -> Option<Uptime> {
     let mut due = Vec::new();
     config_cache().lock_recover().retain(|key, cached| {
@@ -683,8 +643,7 @@ pub(crate) fn refresh_due(now: Uptime, target: Option<SocketAddr>) -> Option<Upt
     cache.values().map(|cached| cached.refresh_at).min()
 }
 
-/// The proxy request path: `proxy_path` with the target in `targethost` and `targetpath`, encoded
-/// as RFC 9230's URI template `{?targethost,targetpath}` expands them.
+/// RFC 9230's template `{?targethost,targetpath}`.
 pub fn proxy_request_path(proxy_path: &str, target_host: &str, target_path: &str) -> String {
     fn encode(value: &str) -> String {
         value
@@ -704,9 +663,6 @@ pub fn proxy_request_path(proxy_path: &str, target_host: &str, target_path: &str
     )
 }
 
-/// Seals the query to the target's key and sends it through the proxy on this thread's pooled
-/// connection. A 401 means the target changed its key: the query fails, and the new config is
-/// fetched later in the background.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exchange(
     proxy: SocketAddr,
@@ -760,8 +716,6 @@ pub(crate) fn exchange(
     }
 }
 
-/// POSTs an ObliviousDoHMessage or an Encapsulated Request to the proxy or relay on this thread's
-/// pooled connection. The inner `Err` is the status of a reply other than 200.
 pub(crate) fn post(
     proxy: SocketAddr,
     server_name: &str,
@@ -796,8 +750,6 @@ pub(crate) fn post(
     )?
 }
 
-/// Only the first query to a target fetches its keys itself, by `deadline`, the end of a query
-/// given `timeout`.
 pub(crate) fn target_keys(
     source: KeySource,
     (name, addr): (&str, SocketAddr),
@@ -831,8 +783,7 @@ pub(crate) fn target_keys(
     Ok(keys)
 }
 
-/// The first 401 picks the time. Taking the earliest of every 401's pick would pull it toward the
-/// start of the window.
+/// The earliest of every 401's pick would drift to the start of the window.
 pub(crate) fn refetch_later(
     source: KeySource,
     (name, addr): (&str, SocketAddr),

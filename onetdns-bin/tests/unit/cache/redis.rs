@@ -39,13 +39,6 @@ fn connection_failure_opens_fast_fail_circuit() {
 }
 
 #[test]
-/// Sharing one connection under a lock would make each command wait for the previous round
-/// trip, and since that is not a failure, the circuit would not open and every query would pay
-/// the delay. Commands prefer idle connections, so had they waited for each other, the fake
-/// would accept only one connection.
-///
-/// Not judged by elapsed time or circuit state: a brief stall of the test machine could push
-/// concurrent commands past the round-trip deadline, open the circuit, and stretch the time.
 fn slow_cache_does_not_serialize_concurrent_commands() {
     let fake = FakeRedis::start(Behavior {
         delay: ROUNDTRIP_TIMEOUT / 4,
@@ -76,7 +69,6 @@ fn a_command_without_a_socket_is_skipped() {
 
 #[cfg(unix)]
 #[test]
-/// Skips without waiting and does not count it as a failure. Runs only in the child process.
 fn skips_without_a_socket() {
     if !crate::testing::in_child() {
         return;
@@ -129,8 +121,6 @@ fn closed_idle_connection_is_replaced_without_opening_the_circuit() {
 }
 
 #[test]
-/// Slowness within the command deadline alone would not count as failure, so the circuit would
-/// not open and every query would wait that long.
 fn slow_replies_open_the_circuit() {
     let fake = FakeRedis::start(Behavior {
         delay: ROUNDTRIP_TIMEOUT * 5,
@@ -152,8 +142,6 @@ fn slow_replies_open_the_circuit() {
 }
 
 #[test]
-/// The fake holds replies until the test releases them; a write waiting on the reply would hit
-/// its deadline first, fail, and store nothing.
 fn writes_do_not_wait_for_the_reply() {
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fake = FakeRedis::start(Behavior {
@@ -171,7 +159,6 @@ fn writes_do_not_wait_for_the_reply() {
 }
 
 #[test]
-/// Held replies keep the writer busy with the first write while the rest wait in the queue.
 fn writes_to_a_key_land_in_the_order_queued() {
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fake = FakeRedis::start(Behavior {
@@ -192,7 +179,6 @@ fn writes_to_a_key_land_in_the_order_queued() {
 }
 
 #[test]
-/// The time a store waits in the queue counts against the life it was given.
 fn a_queued_store_keeps_its_expiry() {
     let store = Store {
         key: b"k".to_vec(),
@@ -208,8 +194,6 @@ fn a_queued_store_keeps_its_expiry() {
 }
 
 #[test]
-/// The fake replies only once three commands have arrived, so a writer waiting for each reply
-/// before sending the next command would time out on the first.
 fn a_run_of_writes_goes_out_before_any_reply_is_read() {
     let fake = FakeRedis::start(Behavior {
         replies_after: 3,
@@ -227,8 +211,6 @@ fn a_run_of_writes_goes_out_before_any_reply_is_read() {
 }
 
 #[test]
-/// Writes waiting to be sent are held in memory, so past the share a write is refused until
-/// the thread has sent the ones before it.
 fn the_write_queue_holds_no_more_than_its_share() {
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fake = FakeRedis::start(Behavior {
@@ -259,8 +241,6 @@ fn the_write_queue_holds_no_more_than_its_share() {
 }
 
 #[test]
-/// A probe vanishing without a result opens the circuit as a failure; otherwise it would stay
-/// probing and never use the shared cache again.
 fn only_one_command_probes_and_only_it_closes_the_circuit() {
     let client = plain_client(SocketAddr::from(([127, 0, 0, 1], 1)));
     *client.circuit.lock_recover() = Circuit::Open(Instant::now());
@@ -300,7 +280,6 @@ fn late_failure_of_an_earlier_command_leaves_the_open_circuit_alone() {
 }
 
 #[test]
-/// Without a username, it authenticates as the default user.
 fn every_new_connection_authenticates() {
     for username in [Some("dns".to_string()), None] {
         let fake = FakeRedis::start(Behavior {
@@ -373,8 +352,6 @@ fn tls_connection_checks_the_certificate_name() {
 }
 
 #[test]
-/// A large value is read partly from the buffer and the rest straight from the socket; losing
-/// or rereading bytes at that boundary would make the next command read the previous reply.
 fn large_reply_keeps_the_pooled_connection_in_step() {
     let fake = FakeRedis::start(Behavior::default());
     let client = plain_client(fake.addr);
@@ -434,8 +411,6 @@ fn named_client(bootstrap: Vec<IpAddr>) -> Result<RedisClient, String> {
 }
 
 #[test]
-/// A name that does not resolve yet is a cache not reachable yet, not a broken config: the
-/// server starts without it, and one command alone resolves it later.
 fn a_named_cache_is_resolved_by_one_command() {
     assert!(named_client(Vec::new()).is_err());
     let client = named_client(vec![IpAddr::from([192, 0, 2, 1])]).unwrap();
@@ -449,7 +424,6 @@ fn a_named_cache_is_resolved_by_one_command() {
 }
 
 #[test]
-/// A failure forgets where a name was found, so a cache that moved is found again.
 fn a_failure_forgets_where_a_name_was_found() {
     let client = named_client(vec![IpAddr::from([192, 0, 2, 1])]).unwrap();
     let moved = SocketAddr::from(([127, 0, 0, 1], 1));

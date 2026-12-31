@@ -1,7 +1,3 @@
-//! The channel between the supervisor and a worker process it started: one link per worker. The
-//! worker finds its end through `CHANNEL_ENV`, speaks first with its protocol and version, and
-//! starts the way the supervisor answers: on its own, or taking over from the worker it succeeds.
-
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,33 +9,25 @@ use crate::generation::handoff::wire::{self, Frame, Reader, Stream, Writer, PROT
 use crate::generation::handoff::LinkError;
 use crate::update::VERSION;
 
-/// Names the worker's end: a descriptor on Unix, a handle on Windows.
+/// A descriptor on Unix, a handle on Windows.
 pub(super) const CHANNEL_ENV: &str = "ONETDNS_SUPERVISOR_CHANNEL";
 
-/// Worker to supervisor. Its fixed fields stay the same in every protocol, so a supervisor can
-/// tell a worker that speaks another one.
+/// Its fixed fields are the same in every protocol.
 pub(super) const HELLO: u8 = 0x10;
 pub(super) const READY: u8 = 0x11;
-/// Asks for a successor to take over, after an update was swapped in.
 pub(super) const SUCCESSOR: u8 = 0x12;
 
-/// Supervisor to worker: start on your own.
 pub(super) const RUN: u8 = 0x20;
-/// Start as a successor; carries the link to the predecessor.
 pub(super) const TAKE_OVER: u8 = 0x21;
-/// Answers SUCCESSOR; carries the link to the successor.
 pub(super) const LINK: u8 = 0x22;
-/// Answers SUCCESSOR: no successor will come, so restart the way a process without one does. Carries
-/// the reason.
 pub(super) const NO_SUCCESSOR: u8 = 0x23;
-/// The successor is ready and its version committed; the predecessor ends.
 pub(super) const END: u8 = 0x24;
-/// The successor failed and ended; the predecessor serves on. Answers SUCCESSOR, or follows LINK.
+/// Answers SUCCESSOR, or follows LINK.
 pub(super) const CANCEL: u8 = 0x25;
 
-/// The supervisor answers within one poll, so this only bounds a supervisor that stopped working.
+/// The supervisor answers within one poll, so this only bounds one that stopped working.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
-/// Starting the successor and putting it on trial comes before the answer to SUCCESSOR.
+/// The successor is started and put on trial before the answer.
 const SUCCESSOR_WAIT: Duration = Duration::from_secs(120);
 
 pub(super) struct Hello {
@@ -56,8 +44,7 @@ impl Hello {
         frame
     }
 
-    /// Reads only the fixed fields: what follows them is in the worker's protocol, which may not be
-    /// this one.
+    /// Fixed fields only: what follows them may be of another protocol.
     pub(super) fn read(frame: &Frame) -> Result<Self, LinkError> {
         if frame.kind != HELLO || !frame.fds.is_empty() {
             return Err(LinkError::Unreadable);
@@ -70,8 +57,6 @@ impl Hello {
     }
 }
 
-/// True for a frame of `kind` that holds nothing this version reads: no descriptor, and at most
-/// values a later release adds.
 pub(super) fn is_bare(frame: &Frame, kind: u8) -> bool {
     frame.kind == kind && frame.fds.is_empty() && Reader(&frame.payload).skip_later().is_ok()
 }
@@ -89,18 +74,14 @@ fn read_reason(frame: &Frame) -> Result<String, LinkError> {
     Ok(reason)
 }
 
-/// This worker's end, kept for the life of the process. A request holds the lock until its answer
-/// arrives.
+/// A request holds the lock until its answer arrives.
 static CHANNEL: OnceLock<Mutex<Stream>> = OnceLock::new();
 
 pub(super) enum Start {
     Fresh,
-    /// The link to the worker this one takes over from.
     Successor(Stream),
 }
 
-/// Introduces this process to the supervisor that started it and waits for its answer. None when
-/// no supervisor started it.
 pub(super) fn join() -> BoxResult<Option<Start>> {
     let Ok(named) = std::env::var(CHANNEL_ENV) else {
         return Ok(None);
@@ -140,21 +121,16 @@ pub(super) fn watch_supervisor() -> BoxResult<()> {
     sys::watch_supervisor(&channel()?.lock_recover())
 }
 
-/// Tells the supervisor this process is ready.
 pub(super) fn ready() -> std::io::Result<()> {
     wire::send(&channel()?.lock_recover(), &Frame::new(READY))
 }
 
 pub(super) enum Reply {
-    /// The link to the successor, which waits for this process to introduce itself.
     Link(Stream),
-    /// Restart the way a process without a successor does.
     Fallback(String),
-    /// The successor failed and the update was put back.
     Cancelled,
 }
 
-/// Asks the supervisor for a successor and waits for its answer.
 pub(super) fn request_successor() -> Result<Reply, String> {
     let channel = channel().map_err(|error| error.to_string())?;
     let channel = channel.lock_recover();
@@ -175,8 +151,7 @@ pub(super) fn request_successor() -> Result<Reply, String> {
     }
 }
 
-/// After handing over, whether this process ends: END says so, CANCEL says it serves on. Without
-/// an answer it goes by `handed`, whether the successor said it runs everything.
+/// Without an answer it goes by `handed`.
 pub(super) fn settle(handed: bool, abort: &dyn Fn() -> bool) -> bool {
     let Ok(channel) = channel() else {
         return handed;

@@ -7,7 +7,6 @@ use crate::api::controls::FilterApply;
 use crate::api::testing::{hash_eventually, login_eventually};
 
 impl Auth {
-    /// Wrong passwords in a row against the account's current password.
     pub(crate) fn wrong_passwords(&self, name: &str) -> u8 {
         let users = self.users.lock_recover();
         let user = users
@@ -135,8 +134,6 @@ fn session_checkpoint_restores_sessions_after_failed_auth_rebuild() {
 }
 
 #[test]
-/// The successor accepts the predecessor's session tokens, except those its own accounts no
-/// longer allow.
 fn exported_sessions_sign_in_on_the_successor_while_their_credential_stands() {
     let alice = UserCred {
         name: "alice".into(),
@@ -154,7 +151,7 @@ fn exported_sessions_sign_in_on_the_successor_while_their_credential_stands() {
         auth.sessions.0.lock_recover()[&credential_digest("session", &[&session])]
             .absolute_expires_ms
     };
-    // Each side reads its two clocks one after the other; a minute covers any delay between.
+    // Each side reads its two clocks one after the other, so a minute apart is fine.
     assert!(
         expires(&successor).abs_diff(expires(&running)) < 60_000,
         "넘겨받은 세션의 만료 시각이 넘긴 쪽과 다릅니다"
@@ -180,7 +177,6 @@ fn the_credential_key_in_use_cannot_be_replaced() {
 }
 
 #[test]
-/// The expiries go as the time left, which each side counts on its own uptime.
 fn handed_over_sessions_keep_their_time_left() {
     let session = |idle_expires_ms, absolute_expires_ms| Session {
         role: Role::Admin,
@@ -289,7 +285,6 @@ fn shared_session_store_drops_changed_user_credentials() {
 }
 
 #[test]
-/// A host usually holds a whole /64, so counting by address would let one act as many networks.
 fn proxied_ipv6_clients_are_one_network_per_64() {
     let proxy: SocketAddr = "127.0.0.1:40000".parse().unwrap();
     let caller = |client: &str| Caller {
@@ -343,7 +338,6 @@ fn wrong_passwords_stay_counted_across_a_config_apply() {
 }
 
 #[test]
-/// A new password is how a locked account signs in again.
 fn a_new_password_starts_the_count_over() {
     let auth = Auth::default().with_users(alice());
     assert_eq!(
@@ -360,8 +354,7 @@ fn a_new_password_starts_the_count_over() {
 }
 
 #[test]
-/// On Linux any address in 127.0.0.0/8 connects, so counting by address would let one program
-/// act as many networks.
+/// On Linux any address in 127.0.0.0/8 connects.
 fn direct_loopback_callers_are_one_network() {
     let first = Caller::direct(Some("127.0.0.2:40000".parse().unwrap()));
     let second = Caller::direct(Some("127.0.0.3:40001".parse().unwrap()));

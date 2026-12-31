@@ -13,7 +13,6 @@ impl TtlLifetime {
         (millis > 0).then(|| std::time::Duration::from_millis(millis))
     }
 
-    /// For tests of the expiry path.
     pub(crate) fn expired() -> Self {
         Self {
             expires_at_millis: 0,

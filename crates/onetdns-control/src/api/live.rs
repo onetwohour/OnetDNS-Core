@@ -1,6 +1,3 @@
-//! The dashboards that follow the statistics and the query log over a WebSocket. One thread makes
-//! what they show and sends it, however many there are.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -24,25 +21,21 @@ use super::websocket::{
 use super::AppState;
 use crate::metrics::{CopiedRecords, EventCount, GraphRange, LastRead, QuerySubscription};
 
-/// A graph with wider bins is sent this often, as its last bin fills.
+/// How often a graph with wider bins is sent, as its last bin fills.
 const HISTORY_SECS: u64 = 5;
 
-/// A dashboard whose handshake was accepted.
 pub(super) struct Subscriber {
     switching: Vec<u8>,
     credentials: Credentials,
     subscription: QuerySubscription,
 }
 
-/// What it signed in with, checked again before every message.
 struct Credentials {
     token: String,
     session: String,
-    /// For the head of the request, where they come from.
     _paid: Share,
 }
 
-/// Answers the WebSocket handshake of a dashboard. `paid` is what the request's head takes.
 pub(super) fn subscribe(
     auth: &str,
     session: &str,
@@ -106,13 +99,10 @@ pub(super) fn subscribe(
     })
 }
 
-/// A dashboard's connection, closed once the last handle goes.
 pub(super) struct Viewer {
     promise: Promise,
     credentials: Credentials,
-    /// Its last message has left, so the next may go.
     ready: AtomicBool,
-    /// The graph it asked for since its publisher last looked.
     asked: Mutex<Option<Option<GraphRange>>>,
     publisher: Arc<EventCount>,
 }
@@ -135,13 +125,10 @@ impl Viewer {
     }
 }
 
-/// The dashboards the publisher is yet to take up. None while no publisher runs.
 #[derive(Default)]
 pub(super) struct Dashboards(Mutex<Option<Vec<Follower>>>);
 
 impl Dashboards {
-    /// Switches protocols on the connection that waits on `promise`, which `tell` hands its viewer
-    /// to first, and follows the statistics for it from then on.
     pub(super) fn join(
         server: &Arc<ControlServer>,
         subscriber: Subscriber,
@@ -184,7 +171,6 @@ impl Dashboards {
         events.advance();
     }
 
-    /// False, with none running from then on, when `followers` are none and no more came.
     fn take_up(&self, followers: &mut Vec<Follower>) -> bool {
         let mut new = self.0.lock_recover();
         if let Some(new) = new.as_mut() {
@@ -197,7 +183,6 @@ impl Dashboards {
     }
 }
 
-/// Runs until the last dashboard has gone.
 fn publish(server: &ControlServer) {
     let mut publisher = Publisher::default();
     let mut seen = 0;
@@ -272,12 +257,10 @@ impl Publisher {
     }
 }
 
-/// What every dashboard shows the same, made once in each period of the wall clock.
 struct Topic {
     name: &'static str,
     secs: u64,
     make: fn(&AppState) -> String,
-    /// The period it was made in.
     period: Option<u64>,
     frame: Vec<u8>,
 }
@@ -307,12 +290,10 @@ impl Topic {
     }
 }
 
-/// What the publisher keeps for a dashboard.
 struct Follower {
     viewer: Weak<Viewer>,
     subscription: QuerySubscription,
     greeted: bool,
-    /// The periods the topics it was sent were made in.
     shown: [Option<u64>; 3],
     graph: Graph,
 }
@@ -324,8 +305,6 @@ impl Follower {
         }
     }
 
-    /// Writes what it has not been sent, the queries it missed before all else. Fails with the code
-    /// to close it with.
     fn write(
         &mut self,
         out: &mut Vec<u8>,
@@ -379,16 +358,13 @@ impl Follower {
     }
 }
 
-/// The graph a dashboard shows, if any.
 #[derive(Default)]
 struct Graph {
     range: Option<GraphRange>,
-    /// Which period of the wall clock its history was last sent in.
     period: Option<u64>,
 }
 
 impl Graph {
-    /// The history goes out at once, then in every period.
     fn show(&mut self, range: Option<GraphRange>) {
         *self = Self {
             range,
@@ -396,8 +372,7 @@ impl Graph {
         };
     }
 
-    /// The graph whose history is due. Periods start with the bins, so that every bin goes out
-    /// once it is whole.
+    /// Periods start with the bins, so every bin goes out once it is whole.
     fn due(&mut self, now_sec: u64) -> Option<GraphRange> {
         let range = self.range?;
         let period = Some(now_sec / range.bin_secs.min(HISTORY_SECS));
@@ -405,7 +380,6 @@ impl Graph {
     }
 }
 
-/// The graph a `history` request asks for. One without a range the dashboard offers asks for none.
 pub(super) fn requested_graph(message: &[u8]) -> Option<Option<GraphRange>> {
     let request = json::parse(std::str::from_utf8(message).ok()?).ok()?;
     let history = request.get("type")?.as_str()? == "history";

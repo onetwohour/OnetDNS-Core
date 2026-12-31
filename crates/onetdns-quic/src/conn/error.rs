@@ -1,5 +1,3 @@
-//! Transport error codes, the errors a connection returns, and the diagnostics it reports.
-
 use onetdns_tls::TlsError;
 
 use super::Connection;
@@ -15,18 +13,13 @@ pub(super) const CONNECTION_ID_LIMIT_ERROR: u64 = 0x9;
 pub(super) const PROTOCOL_VIOLATION: u64 = 0xa;
 pub(super) const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd;
 const AEAD_LIMIT_REACHED: u64 = 0xf;
-/// Replaces an application close carried in Initial or Handshake packets. Those can travel before
-/// the peer is authenticated, so RFC 9000 has the application code and reason replaced by this code
-/// and an empty reason.
+/// RFC 9000: in place of an application close before the handshake is confirmed.
 pub(super) const APPLICATION_ERROR: u64 = 0xc;
-/// TLS alerts are sent as this plus the alert code, as RFC 9001 specifies.
+/// RFC 9001: plus the alert code.
 pub(super) const CRYPTO_ERROR: u64 = 0x100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Only StreamClosed is limited to one stream; the connection stays usable. Each connection error
-/// the peer causes has its own RFC 9000 transport error code.
 pub enum QuicError {
-    /// The error decides the TLS alert sent to the peer.
     Tls(TlsError),
     Frame,
     FrameEncoding,
@@ -36,25 +29,14 @@ pub enum QuicError {
     FlowControl,
     StreamLimit,
     ConnectionIdLimit,
-    /// More received packets failed authentication than the AEAD allows.
     AeadLimit,
-    /// A layer above QUIC found a violation of its own protocol and closed the connection; the
-    /// close frame carried this code and reason as an application close.
-    Application {
-        code: u64,
-        reason: &'static str,
-    },
+    Application { code: u64, reason: &'static str },
     Closed,
-    /// The peer refused the reply with STOP_SENDING, or this side already sent the end of the
-    /// stream.
     StreamClosed,
-    /// The peer announced shutdown, as after an HTTP/3 server's GOAWAY. The connection is still
-    /// open, and replies to earlier requests can still arrive.
     GoingAway,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Why a connection failed; for logs only.
 pub enum QuicDiagnostic {
     LongPacketProtection,
     TransportParameters,
@@ -81,9 +63,6 @@ impl std::fmt::Display for QuicDiagnostic {
 }
 
 impl QuicError {
-    /// TLS errors are sent as CRYPTO_ERROR plus the alert code, as RFC 9001 specifies. TLS errors
-    /// without an alert, and Application, Closed, StreamClosed and GoingAway, which the receive
-    /// path never produces, are sent as internal errors.
     pub(super) fn transport_code(&self) -> u64 {
         match self {
             QuicError::Tls(error) => error
@@ -107,7 +86,7 @@ impl QuicError {
 }
 
 impl std::fmt::Display for QuicError {
-    /// This text goes to the peer as the CONNECTION_CLOSE reason.
+    /// The peer reads this as the CONNECTION_CLOSE reason.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let reason = match self {
             QuicError::Tls(error) => return write!(f, "TLS handshake failed: {error}"),
@@ -132,7 +111,6 @@ impl std::fmt::Display for QuicError {
 }
 
 impl Connection {
-    /// Keeps only the first; later ones are usually its fallout.
     pub(super) fn note_diagnostic(&mut self, diagnostic: QuicDiagnostic) {
         if self.diagnostic.is_none() {
             self.diagnostic = Some(diagnostic);

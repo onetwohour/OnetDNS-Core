@@ -1,5 +1,3 @@
-//! The nodes the tests of several modules run.
-
 use std::net::SocketAddr;
 
 use super::{node_public_key, Peer};
@@ -11,7 +9,6 @@ pub(super) fn seed(id: NodeId) -> [u8; 32] {
     [u8::try_from(id).unwrap(); 32]
 }
 
-/// Node `id` as the other nodes list it.
 pub(super) fn peer(id: NodeId, address: SocketAddr) -> Peer {
     Peer {
         address,

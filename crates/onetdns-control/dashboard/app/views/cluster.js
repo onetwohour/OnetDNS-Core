@@ -1,7 +1,7 @@
 class ClusterView extends View {
   icon='cluster';
   reads=['/v1/cluster'];
-  // Cluster status does not come over the stream, so the open view reads it again.
+  // Cluster status does not come over the stream.
   refreshMs=5000;
   title(){ return this.t('클러스터'); }
   subtitle(){ return this.t('노드 상태'); }
@@ -24,7 +24,7 @@ class ClusterView extends View {
     const clusterSelfDetail=[typeof cself.version==='string'?this.tr('버전 {value}',{value:cself.version}):null,cself.term!=null?this.tr('현재 임기 {value}',{value:cself.term}):null,cself.leader?this.tr('리더 {value}',{value:cself.leader}):null,cself.listeners!=null?this.tr('일반 DNS 수신 주소 {count}개',{count:this.app.language.fmt(cself.listeners)}):null,typeof cself.fatal==='string'?cself.fatal:null].filter(Boolean).join(' · ')||this.t('클러스터 정보가 없습니다');
     const clusterCanPropose=s.authRole==='admin'&&cself.role==='leader';
     const roleNames={leader:this.t('리더'),member:this.t('멤버'),follower:this.t('팔로워'),candidate:this.t('후보'),standalone:this.t('단독 실행'),unknown:this.t('알 수 없음')};
-    // 버전이 다른 노드는 응답하더라도 서로의 클러스터 메시지를 버리므로, 응답 여부보다 먼저 알린다.
+    // Nodes of other versions drop each other's cluster messages.
     const peers=cluster.peers.map(p=>{
       const otherVersion=typeof p.version==='string'&&typeof cself.version==='string'&&p.version!==cself.version;
       return {...p,role:roleNames[p.role]||p.role,

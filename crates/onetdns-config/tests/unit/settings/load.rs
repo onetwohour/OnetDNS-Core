@@ -28,7 +28,6 @@ fn removed_open_resolver_switch_is_unknown() {
 }
 
 #[test]
-/// Ignoring them would leave the operator believing they are on.
 fn removed_recursive_auto_switch_keys_are_rejected() {
     for removed in [
         "recursive_auto_fallback = true\n",
@@ -80,7 +79,6 @@ fn removed_response_cache_size_is_rejected() {
 }
 
 #[test]
-/// Truncating would apply a value other than the one written.
 fn strict_rejects_narrow_integer_overflow() {
     assert!(Config::from_toml_str("recursion_limit = 256\n").is_err());
     assert!(Config::from_toml_str("cachedb_redis_port = 70000\n").is_err());
@@ -115,8 +113,6 @@ fn strict_rejects_invalid_array_elements() {
 }
 
 #[test]
-/// The operator writes the config, and a zone with thousands of signed children takes
-/// megabytes.
 fn a_config_of_any_size_reads() {
     let rules: Vec<_> = (0..100_000)
         .map(|n| format!("\"blocked{n}.example\""))
@@ -148,8 +144,6 @@ fn config_diff_top_level_keys() {
 }
 
 #[test]
-/// Values that do not fit together still read back; anything that would not read back is
-/// refused.
 fn unvalidated_reading_skips_only_validation() {
     let looping = "listen = [\"127.0.0.1:53\"]\nupstreams = [\"127.0.0.1\"]\n";
     assert!(Config::from_toml_str(looping).is_err());

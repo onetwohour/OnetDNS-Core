@@ -1,6 +1,3 @@
-//! Rollback when a file, or one of several, fails to change, over the atomic writes in
-//! `onetdns_core::fs`.
-
 pub(crate) use onetdns_core::fs::{
     atomic_write, atomic_write_private, atomic_write_with, replace_file,
 };
@@ -12,9 +9,8 @@ use zeroize::Zeroizing;
 pub(crate) use onetdns_core::fs::restrict_to_owner as harden_windows_secret_acl;
 
 #[derive(Clone)]
-/// A file as it was before a change, to put back if the change fails.
 pub(crate) struct FileBackup {
-    /// `None` when the file did not exist. Cleared on drop, since it may hold a private key.
+    /// Cleared on drop, since it may hold a private key.
     data: Option<Zeroizing<Vec<u8>>>,
     secret: bool,
 }
@@ -39,7 +35,6 @@ impl FileBackup {
     }
 }
 
-/// Makes `path` hold `previous` again, or no file when it is `None`.
 fn put_back(path: &std::path::Path, previous: Option<&[u8]>) -> std::io::Result<()> {
     match previous {
         Some(previous) => atomic_write(path, previous),
@@ -76,7 +71,7 @@ pub(crate) struct CertKeyBackup {
     key: FileBackup,
 }
 
-/// Restores both files. Serving stops if only one of them is left changed.
+/// Serving stops if only one of the two is left changed.
 pub(crate) fn rollback_cert_key(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
@@ -95,7 +90,6 @@ pub(crate) fn rollback_cert_key(
     }
 }
 
-/// Replaces the certificate and key together, restoring both if either write fails.
 pub(crate) fn commit_cert_key(
     cert_path: &std::path::Path,
     cert_data: &[u8],
@@ -133,10 +127,7 @@ pub(crate) fn commit_cert_key(
     Ok(backup)
 }
 
-/// Changes the files of `changes` together: `change` runs on each in turn and leaves its file as it
-/// was when it fails, and the files changed before it are then put back as they were. A file is put
-/// back only while `kept` finds in it what its change wrote, so an edit made since stays and the
-/// error names its file. Returns what each change returned.
+/// A file edited since its change is not put back; the error names it.
 pub(crate) fn change_together<C, T>(
     changes: &[C],
     path: impl Fn(&C) -> &std::path::Path,

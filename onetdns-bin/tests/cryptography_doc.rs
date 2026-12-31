@@ -1,5 +1,3 @@
-//! `docs/cryptography.md` must list exactly the algorithms the code offers.
-
 use onetdns_tls::negotiate::{CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES};
 use onetdns_tls::tls12;
 
@@ -11,7 +9,6 @@ fn doc() -> String {
     .expect("read docs/cryptography.md")
 }
 
-/// The second cell of the table row whose first cell is `label`.
 fn row(doc: &str, label: &str) -> String {
     let prefix = format!("| {label} |");
     let line = doc

@@ -8,7 +8,6 @@ use crate::zones::testing::{kept_in, master_text, tiny_zone, tiny_zone_text};
 
 type Keys = [(onetdns_proto::Name, ZoneSigningCtx)];
 
-/// Builds `config`, signing with `signers`, while `store`, signed with `signed_with`, is served.
 fn build_over(
     config: &Config,
     signers: &Keys,
@@ -37,7 +36,6 @@ fn build_over(
     )
 }
 
-/// The build of a start, when nothing is served yet.
 fn start(config: &Config, signers: &Keys) -> ZoneBuild {
     build_over(config, signers, &ZoneStore::default(), &[]).unwrap()
 }
@@ -66,7 +64,6 @@ fn configured_authority_zone_cannot_disappear_silently() {
 }
 
 #[test]
-/// The check runs on a config nobody may ever start, so it leaves no keys behind and signs nothing.
 fn a_zone_file_check_finds_what_would_stop_a_start_and_writes_nothing() {
     let dir = ScratchDir::new();
     let file = dir.join("checked.test.zone");
@@ -133,8 +130,6 @@ fn missing_secondary_cache_never_blocks_service_startup_on_network() {
 }
 
 #[test]
-/// What transfers gave is the refresh task's, so a rebuild keeps it: a secondary's copy in the
-/// place of the one its file saved, the rest where the config serves nothing.
 fn a_store_build_keeps_what_transfers_gave() {
     let dir = ScratchDir::new();
     for origin in ["kept.test", "taken.test", "reread.test"] {
@@ -165,7 +160,6 @@ fn a_store_build_keeps_what_transfers_gave() {
         transferred("taken.test", 9, "member of catalog.test"),
     ]);
     assert!(running.zones().all(is_transferred));
-    // Served from the directory, not transferred, so it is read again.
     let running = running.with_changes(&[], vec![tiny_zone("reread.test", 9)]);
     let build = build_over(&config, &[], &running, &[]).unwrap();
     let serial = |origin: &str| {
@@ -197,8 +191,6 @@ fn a_store_build_keeps_what_transfers_gave() {
 }
 
 #[test]
-/// Any setting applied rebuilds the store, and nothing else holds a zone the management API made
-/// without a zone directory. A name the config now uses goes to the config.
 fn a_store_build_keeps_the_zones_held_in_memory() {
     let running = onetdns_authority::ZoneStore::from_iter([
         tiny_zone("kept.test", 4),
@@ -224,8 +216,6 @@ fn a_store_build_keeps_the_zones_held_in_memory() {
 }
 
 #[test]
-/// A file listed for the wrong zone would otherwise serve its own zone and leave the configured
-/// one missing.
 fn a_configured_zone_file_holds_the_zone_it_is_configured_for() {
     let dir = ScratchDir::new();
     let file = dir.join("other.test.zone");
@@ -239,8 +229,6 @@ fn a_configured_zone_file_holds_the_zone_it_is_configured_for() {
 }
 
 #[test]
-/// Signing and removing the signing both change what the digest covers, and the next start
-/// checks the saved file.
 fn a_zone_this_server_signs_passes_the_zonemd_check_at_each_start() {
     let dir = ScratchDir::new();
     let file = dir.join("digest.test.zone");
@@ -280,7 +268,6 @@ fn a_zone_this_server_signs_passes_the_zonemd_check_at_each_start() {
     }
 }
 
-/// A signed zone the config serves from `file`.
 fn signed_zone(origin: &str, file: &std::path::Path) -> onetdns_config::ZoneConfig {
     onetdns_config::ZoneConfig {
         origin: origin.to_string(),
@@ -290,7 +277,6 @@ fn signed_zone(origin: &str, file: &std::path::Path) -> onetdns_config::ZoneConf
     }
 }
 
-/// Keys for `origin`; a different `seed` gives different keys.
 fn keys(origin: &str, seed: u8) -> Vec<(onetdns_proto::Name, ZoneSigningCtx)> {
     let origin = onetdns_proto::Name::from_str(origin).unwrap();
     let signer = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [seed; 32]);
@@ -298,8 +284,6 @@ fn keys(origin: &str, seed: u8) -> Vec<(onetdns_proto::Name, ZoneSigningCtx)> {
 }
 
 #[test]
-/// Signing a zone again for every rebuild costs time with its size, and gives secondaries new
-/// signatures under a serial they already hold.
 fn a_store_build_serves_a_zone_whose_file_and_keys_did_not_change_as_it_is() {
     let dir = ScratchDir::new();
     let file = dir.join("kept.test.zone");
@@ -316,7 +300,7 @@ fn a_store_build_serves_a_zone_whose_file_and_keys_did_not_change_as_it_is() {
         }],
         ..Config::default()
     };
-    // Building from the file again would not give the marker, so seeing it shows the zone kept.
+    // Building from the file again would not give the marker.
     let served = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
         &format!("{text}marker IN TXT \"served\"\n"),
         "kept.test",
@@ -366,8 +350,6 @@ fn a_store_build_serves_a_zone_whose_file_and_keys_did_not_change_as_it_is() {
 }
 
 #[test]
-/// A ZSK rollover step changes the DNSKEY set and the signatures. Secondaries fetch the zone
-/// only for a new serial, and a restart must not go back to the serial the file had.
 fn a_store_build_signs_a_zone_whose_keys_changed_under_a_new_serial_it_saves() {
     let dir = ScratchDir::new();
     let file = dir.join("rolled.test.zone");
@@ -414,9 +396,6 @@ fn a_store_build_signs_a_zone_whose_keys_changed_under_a_new_serial_it_saves() {
 }
 
 #[test]
-/// The serial of a signed zone is what secondaries compare, so an edit moves it past the one
-/// served unless the file already did. Either way the file gets the zone as served: from what the
-/// editor wrote the next start would sign it again, under yet another serial.
 fn an_edit_to_a_signed_zone_file_moves_the_serial_only_when_the_file_did_not() {
     let dir = ScratchDir::new();
     let file = dir.join("edited.test.zone");
@@ -458,8 +437,6 @@ fn an_edit_to_a_signed_zone_file_moves_the_serial_only_when_the_file_did_not() {
 }
 
 #[test]
-/// Signing the whole zone again for one changed name costs time with its size, and makes the
-/// IXFR difference as large as the zone.
 fn an_edit_to_a_signed_zone_file_keeps_the_signatures_of_what_it_did_not_change() {
     let dir = ScratchDir::new();
     let file = dir.join("reused.test.zone");
@@ -518,7 +495,6 @@ fn an_edit_to_a_signed_zone_file_keeps_the_signatures_of_what_it_did_not_change(
 }
 
 #[test]
-/// Saving over an edit this server has not read would lose that edit.
 fn a_zone_signed_again_is_not_saved_over_a_file_changed_after_the_build() {
     let dir = ScratchDir::new();
     let file = dir.join("raced.test.zone");
@@ -537,7 +513,6 @@ fn a_zone_signed_again_is_not_saved_over_a_file_changed_after_the_build() {
 }
 
 #[test]
-/// The store that is not served is the one the earlier files would match.
 fn zones_signed_again_are_saved_all_or_none() {
     let dir = ScratchDir::new();
     let origins = ["first.test", "second.test"];
@@ -574,7 +549,6 @@ fn zones_signed_again_are_saved_all_or_none() {
     assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), edited);
 }
 
-/// The records of `text`, signed `seconds_ago` with the key in `signers`.
 fn signed_records(text: &str, signers: &Keys, seconds_ago: u64) -> Vec<onetdns_proto::Record> {
     let (origin, ctx) = &signers[0];
     let zone = onetdns_authority::parse_zone(text, &origin.to_ascii_lower()).unwrap();
@@ -588,7 +562,6 @@ fn signed_records(text: &str, signers: &Keys, seconds_ago: u64) -> Vec<onetdns_p
     .records
 }
 
-/// Saves `records` to `file` as this server saves a zone it signed.
 fn save_signed(
     file: &std::path::Path,
     records: Vec<onetdns_proto::Record>,
@@ -625,8 +598,6 @@ fn signed_only_with(zone: &onetdns_authority::Zone, signers: &Keys) -> bool {
 }
 
 #[test]
-/// Signing the whole zone at each start costs time with its size, and gives secondaries other
-/// signatures under a serial they already hold.
 fn a_start_serves_a_signed_zone_this_server_saved_as_it_is() {
     let dir = ScratchDir::new();
     let file = dir.join("saved.test.zone");
@@ -660,8 +631,6 @@ fn a_start_serves_a_signed_zone_this_server_saved_as_it_is() {
 }
 
 #[test]
-/// Keys replaced while the server was down change the DNSKEY set and every signature, and
-/// secondaries fetch those only under a new serial.
 fn a_start_with_other_keys_signs_a_saved_zone_again_under_a_new_serial() {
     let dir = ScratchDir::new();
     let file = dir.join("rekeyed.test.zone");
@@ -687,8 +656,6 @@ fn a_start_with_other_keys_signs_a_saved_zone_again_under_a_new_serial() {
 }
 
 #[test]
-/// A server restarted more often than it re-signs would serve the saved signatures until they
-/// expire, and so would its secondaries. The others are kept, as a re-signing keeps them.
 fn a_start_renews_saved_signatures_near_expiry_under_a_new_serial() {
     let dir = ScratchDir::new();
     let file = dir.join("aged.test.zone");
@@ -700,8 +667,7 @@ fn a_start_renews_saved_signatures_near_expiry_under_a_new_serial() {
             && matches!(&record.rdata, onetdns_proto::RData::Unknown(46, raw)
                 if raw[..2] == onetdns_proto::RecordType::NS.0.to_be_bytes())
     };
-    // The NS RRset was signed 13 days ago: a day is left of the 14 a signature is valid, less
-    // than the quarter reuse needs. The rest was signed a minute ago.
+    // 13 of its 14 days are gone, less than the quarter reuse needs.
     let mut records: Vec<_> = signed_records(&text, &signers, 60)
         .into_iter()
         .filter(|record| !covers_apex_ns(record))
@@ -744,8 +710,6 @@ fn a_start_renews_saved_signatures_near_expiry_under_a_new_serial() {
 }
 
 #[test]
-/// An operator who changes a record and leaves its RRSIG would get that RRSIG served
-/// unverified, so a file changed since this server saved it is signed again whole.
 fn a_start_signs_a_saved_zone_changed_since_again_whole() {
     let dir = ScratchDir::new();
     let file = dir.join("touched.test.zone");
@@ -774,8 +738,6 @@ fn a_start_signs_a_saved_zone_changed_since_again_whole() {
 }
 
 #[test]
-/// Nothing tells what secondaries hold under the serial of a file this server never saved, so
-/// what it signs goes out under a new serial, which the next start keeps.
 fn a_start_signs_a_zone_file_this_server_never_saved_under_a_new_serial_it_saves() {
     let dir = ScratchDir::new();
     let file = dir.join("fresh.test.zone");
@@ -800,14 +762,11 @@ fn a_start_signs_a_zone_file_this_server_never_saved_under_a_new_serial_it_saves
 }
 
 #[test]
-/// The file is served as it is only when signing it again gives the file. Otherwise what
-/// signing drops stays served under the serial secondaries hold.
 fn a_start_saves_a_signed_zone_without_what_signing_drops() {
     let dir = ScratchDir::new();
     let file = dir.join("dropped.test.zone");
     let signers = keys("dropped.test", 1);
     let mut records = signed_records(&tiny_zone_text("dropped.test", 7), &signers, 60);
-    // Signing gives no signature for a name the zone does not have.
     let gone = onetdns_proto::Name::from_str("gone.dropped.test").unwrap();
     let mut stray = records
         .iter()
@@ -835,7 +794,6 @@ fn a_start_saves_a_signed_zone_without_what_signing_drops() {
         .any(|record| record.name.eq_ignore_case(&gone)));
 }
 
-/// `origin` served unsigned from `file`.
 fn unsigned_zone(origin: &str, file: &std::path::Path) -> Config {
     Config {
         zones: vec![onetdns_config::ZoneConfig {
@@ -847,8 +805,6 @@ fn unsigned_zone(origin: &str, file: &std::path::Path) -> Config {
 }
 
 #[test]
-/// Left in the file, what signing added would go out as plain records, under the serial
-/// secondaries hold with the signed zone.
 fn turning_signing_off_removes_what_signing_added_under_a_new_serial() {
     let dir = ScratchDir::new();
     let file = dir.join("unsigned.test.zone");
@@ -894,7 +850,6 @@ fn turning_signing_off_removes_what_signing_added_under_a_new_serial() {
 }
 
 #[test]
-/// Secondaries hold the serial served now, which may be past the file's.
 fn turning_signing_off_moves_past_the_served_serial() {
     let dir = ScratchDir::new();
     let file = dir.join("served.test.zone");
@@ -919,8 +874,6 @@ fn turning_signing_off_moves_past_the_served_serial() {
 }
 
 #[test]
-/// The DNSSEC records of a file other than as this server saved it may be the operator's: a
-/// zone signed elsewhere, or one edited since. Those go out as written.
 fn a_zone_file_not_as_this_server_signed_it_keeps_its_dnssec_records() {
     let dir = ScratchDir::new();
     let signers = keys("presigned.test", 1);

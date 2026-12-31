@@ -8,8 +8,6 @@ use onetdns_core::SecretString;
 use crate::config::{config_status_json, file_runs, saved_config, saved_config_etag};
 
 #[test]
-/// A request that reads the config without editing it waits while another holds the text, so
-/// the configs they build from it are not held at once.
 fn requests_reading_the_config_take_turns() {
     let dir = ScratchDir::new();
     let path = dir.join(crate::CONFIG_FILE_NAME);
@@ -72,8 +70,6 @@ fn requests_reading_the_config_take_turns() {
 }
 
 #[test]
-/// The dashboard sends time and size settings as written, such as "90d"; the file keeps them
-/// that way and reads them back in base units.
 fn a_value_with_a_unit_is_saved_as_written() {
     let pairs =
         super::config_patch(r#"{"querylog_retention_secs":"90d","querylog_max_bytes":"512MiB"}"#)

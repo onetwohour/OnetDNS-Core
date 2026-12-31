@@ -29,7 +29,6 @@ fn counted(stage: &str) -> u64 {
     error_count("dot", stage)
 }
 
-/// Resting for 300 ms closes a connection.
 fn impatient() -> Arc<NativeServer> {
     let handler = handler();
     let mut features = (*handler.features.load()).clone();
@@ -38,7 +37,6 @@ fn impatient() -> Arc<NativeServer> {
     handler
 }
 
-/// A session past its handshake, its client, and the lane that answers it.
 fn met() -> (TestSession, TlsConnection, Arc<Taking>) {
     let lane = Arc::new(Taking::default());
     let mut session = session_with(certificate(), Dot, lane.clone());
@@ -53,7 +51,6 @@ fn sealed(client: &mut TlsConnection, data: &[u8]) -> Vec<u8> {
     records
 }
 
-/// The ids of the answers in the session's output.
 fn answered(session: &mut TestSession, client: &mut TlsConnection) -> Vec<u8> {
     let mut data = Vec::new();
     while !session.out.is_empty() {
@@ -154,7 +151,6 @@ fn a_session_that_has_ended_waits_for_nothing() {
     assert_eq!(session.session.deadline(), None);
 }
 
-/// Repeats each piece of input, and reads no more until it is answered.
 struct Echo;
 
 impl Session for Echo {
@@ -346,7 +342,6 @@ fn stopping_closes_open_connections_with_close_notify() {
     assert_eq!(counted("connection"), before);
 }
 
-/// Whether the handshake finished, and how many bytes the server sent.
 fn handshake_under(acl: IpAcl) -> (bool, usize) {
     let listener = listen(Dot, handler_with(acl, upstream_answering(ANSWER)));
     let mut stream = Tally(connect(listener.addr()), 0);
@@ -374,7 +369,6 @@ impl Write for Tally {
     }
 }
 
-/// A single ServerHello or alert would reveal a server at that address.
 #[test]
 fn listed_clients_are_dropped_before_the_handshake() {
     let (finished, received) = handshake_under(IpAcl::allow_all());

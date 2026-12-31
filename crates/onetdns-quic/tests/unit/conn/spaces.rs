@@ -51,7 +51,6 @@ fn ack_build_encodes_disjoint_received_ranges() {
 }
 
 #[test]
-/// An ACK that does not fit the room left stays owed for the next packet rather than being lost.
 fn an_ack_that_does_not_fit_stays_owed() {
     let mut space = SpaceState::default();
     assert!(space.accept_packet_number(7));

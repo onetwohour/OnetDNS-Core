@@ -1,6 +1,4 @@
-//! Structured logging. Every line carries an `event=` code: messages change, but the code is a
-//! stable contract that alerts and collectors match on. A line without one gets a code built
-//! from the module path.
+//! The `event=` codes are a contract that alerts match on; messages may change.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -31,16 +29,13 @@ impl Level {
     }
 }
 
-/// Separates fields from the message, so a field value with spaces (a path, say) does not run
-/// into it. Never printed.
+/// Never printed.
 pub const MESSAGE_SEPARATOR: char = '\u{1}';
 
-/// Ends each field, so a value with spaces stays one value. Never printed.
+/// Never printed.
 pub const FIELD_SEPARATOR: char = '\u{2}';
 
-/// Writes text with control characters escaped. Field values and messages carry outside input
-/// such as query names: a raw newline would forge a log line, a raw separator would move fields
-/// into the message, and an escape sequence would reach the operator's terminal.
+/// Names from outside could otherwise forge lines or reach the terminal.
 #[doc(hidden)]
 pub struct Escaped<'a>(pub &'a mut String);
 
@@ -57,16 +52,13 @@ impl std::fmt::Write for Escaped<'_> {
     }
 }
 
-/// Highest level printed. Read lock-free on the hot path.
 static THRESHOLD: AtomicU8 = AtomicU8::new(Level::Info as u8);
 
-/// The level `ONETDNS_LOG` gave at startup, which a config without `log_level` goes back to.
 static DEFAULT: AtomicU8 = AtomicU8::new(Level::Info as u8);
 
 /// 0 for one human-readable line, 1 for JSON Lines.
 static FORMAT: AtomicU8 = AtomicU8::new(0);
 
-/// A line handed to a sink in place of stderr. `fields` are `key=value` pairs separated by spaces.
 pub struct Record<'a> {
     pub level: Level,
     pub timestamp: &'a str,
@@ -79,7 +71,7 @@ pub type Sink = Box<dyn Fn(&Record<'_>) + Send + Sync>;
 
 static SINK: RwLock<Option<Sink>> = RwLock::new(None);
 
-/// Lines go to `sink` instead of stderr until it is cleared with `None`. The sink must not log.
+/// The sink must not log.
 pub fn set_sink(sink: Option<Sink>) {
     *SINK.write().unwrap_or_else(PoisonError::into_inner) = sink;
 }
@@ -88,12 +80,9 @@ pub fn json_format() -> bool {
     FORMAT.load(Ordering::Relaxed) == 1
 }
 
-/// Where lines go when stderr goes nowhere.
 static SYSTEM: OnceLock<SystemLog> = OnceLock::new();
 
-/// `ONETDNS_LOG` sets the level and `ONETDNS_LOG_FORMAT=json` (or `jsonl`) the format of stderr
-/// lines. Unknown values fall back to the defaults so a typo does not stop startup. When stderr
-/// goes nowhere, as under a Windows service or launchd, lines go to the system log instead.
+/// Unknown values fall back to the defaults, so a typo does not stop startup.
 pub fn init() {
     let v = std::env::var("ONETDNS_LOG")
         .unwrap_or_default()
@@ -125,8 +114,7 @@ pub fn to_system_log() -> bool {
     SYSTEM.get().is_some()
 }
 
-/// Ignores an unknown level: resetting it would drop the logs someone is reading while
-/// diagnosing.
+/// Ignores an unknown level: someone may be reading the log meanwhile.
 pub fn set_level_str(s: &str) {
     let lvl = match s.trim().to_ascii_lowercase().as_str() {
         "error" => Level::Error,
@@ -143,7 +131,6 @@ pub fn set_level(level: Level) {
     THRESHOLD.store(level as u8, Ordering::Relaxed);
 }
 
-/// A config's `log_level`, or without one the level startup took from `ONETDNS_LOG`.
 pub fn set_level_or_default(level: Option<&str>) {
     match level {
         Some(level) => set_level_str(level),
@@ -161,22 +148,18 @@ pub fn level() -> Level {
     }
 }
 
-/// Checked before any argument is formatted, so a disabled level costs nothing.
 #[inline]
 pub fn enabled(level: Level) -> bool {
     (level as u8) <= THRESHOLD.load(Ordering::Relaxed)
 }
 
-/// Counts an occurrence and returns the count when it is the 1st, 2nd, 4th, ... one. Warnings
-/// that outside requests can trigger go through this, so a flood of requests cannot flood the log.
+/// At powers of two, so a flood of requests cannot flood the log.
 pub fn sampled(counter: &AtomicU64) -> Option<u64> {
     let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
     count.is_power_of_two().then_some(count)
 }
 
-/// Writes each line with one write: stderr is unbuffered, so a formatted write would reach a pipe
-/// shared with the supervisor and other workers in pieces that interleave with theirs. `target`
-/// builds the fallback event code.
+/// One write a line, or lines of processes that share the pipe would interleave.
 pub fn emit_with_context(level: Level, target: &str, file: &str, line: u32, body: &str) {
     let (raw_fields, message) = split_body(body);
     let fallback_event;
@@ -223,7 +206,6 @@ pub fn emit_with_context(level: Level, target: &str, file: &str, line: u32, body
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
-/// Splits at the separator the macro wrote; without one the whole body is the message.
 fn split_body(body: &str) -> (&str, &str) {
     match body.find(MESSAGE_SEPARATOR) {
         Some(at) => (
@@ -234,7 +216,6 @@ fn split_body(body: &str) -> (&str, &str) {
     }
 }
 
-/// An empty value counts as none.
 fn event_code(raw_fields: &str) -> Option<&str> {
     raw_fields
         .split(FIELD_SEPARATOR)
@@ -242,7 +223,6 @@ fn event_code(raw_fields: &str) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-/// The fields as the macro wrote them, without the event code, which goes at the front.
 fn fields(raw_fields: &str) -> impl Iterator<Item = (&str, &str)> {
     raw_fields
         .split(FIELD_SEPARATOR)
@@ -263,8 +243,7 @@ fn field_text(raw_fields: &str) -> String {
     text
 }
 
-/// Event, message, then fields: a message after the fields is cut off at the right edge of the
-/// screen.
+/// A message after the fields is cut off at the right edge of the screen.
 fn push_summary(out: &mut String, event: &str, message: &str, fields: &str) {
     out.push_str(event);
     for part in [message, fields] {
@@ -275,7 +254,6 @@ fn push_summary(out: &mut String, event: &str, message: &str, fields: &str) {
     }
 }
 
-/// Time and level before the summary. Target, pid, source and thread go to JSON only.
 fn human_line(timestamp: &str, level: Level, event: &str, message: &str, fields: &str) -> String {
     use std::fmt::Write as _;
     let mut out =
@@ -285,7 +263,6 @@ fn human_line(timestamp: &str, level: Level, event: &str, message: &str, fields:
     out
 }
 
-/// Fields go under `fields`, where no field name can collide with the keys around them.
 fn json_line(
     timestamp: &str,
     level: Level,
@@ -339,18 +316,15 @@ fn fallback_event_code(target: &str, level: Level) -> String {
     event
 }
 
-/// ISO 8601 UTC with milliseconds.
 fn utc_timestamp() -> String {
     let now = crate::unix_now_ms();
     format!("{}.{:03}Z", DateTime(now / 1000), now % 1000)
 }
 
-/// `unix` seconds as ISO 8601 UTC, for a time read from a peer.
 pub fn format_utc(unix: u64) -> String {
     format!("{}Z", DateTime(unix))
 }
 
-/// Unix seconds as a UTC date and time, without the zone.
 struct DateTime(u64);
 
 impl std::fmt::Display for DateTime {
@@ -365,8 +339,7 @@ impl std::fmt::Display for DateTime {
     }
 }
 
-/// Days since the Unix epoch to (year, month, day). Starting the year in March puts the leap
-/// day last, so no branch is needed.
+/// The year starts in March, so the leap day is last.
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
@@ -381,8 +354,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
-/// Every log macro goes through this. The threshold check comes first, so a disabled level
-/// does not even evaluate its arguments.
+/// The threshold comes first, so a disabled level does not evaluate its arguments.
 #[macro_export]
 macro_rules! log_at {
     ($lvl:expr, $($rest:tt)+) => {{
@@ -400,8 +372,7 @@ macro_rules! log_at {
     }};
 }
 
-/// `key = %value` uses Display, `key = ?value` Debug, and a bare name becomes its own key. The
-/// last argument is the message.
+/// `key = %value` is Display, `key = ?value` Debug. The message goes last.
 #[macro_export]
 macro_rules! log_fields {
     ($m:ident, $k:ident = %$v:expr, $($rest:tt)+) => {{

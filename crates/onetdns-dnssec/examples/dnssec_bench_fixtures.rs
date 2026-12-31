@@ -7,7 +7,6 @@ fn signer_for(zsk_pem: &str, ksk_pem: &str, owner: &str) -> ZoneSigner {
     ZoneSigner::from_pkcs8_pems(zsk_pem, Some(ksk_pem), owner).expect("PEM 키 로드")
 }
 
-/// Builds signed zones for the signing benchmarks.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: dnssec_bench_fixtures <ds|anchor> <zsk.pem> <ksk.pem> <owner>...";

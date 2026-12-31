@@ -55,8 +55,6 @@ fn engine_cache_roundtrip_preserves_domain_and_typed_verdicts() {
 }
 
 #[test]
-/// If they were dropped or read into another set, a restarted server would answer names it was
-/// told not to answer.
 fn engine_cache_roundtrip_keeps_noresponse_rules() {
     let mut parts = EngineParts::default();
     parts.no_response.add_suffix_src("quiet.example", 0);
@@ -90,8 +88,6 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
 }
 
 #[test]
-/// Without each rule's zone a restarted server would let a later zone's rule win over an earlier
-/// one, and a zone read after the cache would rank with the cached ones.
 fn engine_cache_roundtrip_keeps_rpz_zones() {
     let mut parts = EngineParts::default();
     crate::parse_rpz_text(
@@ -119,8 +115,6 @@ fn engine_cache_roundtrip_keeps_rpz_zones() {
 }
 
 #[test]
-/// If owners, `*.` owners, and the `*` owner were read back into one set, or an action into another
-/// trigger, a restarted server would judge RPZ names differently from the one that wrote the cache.
 fn engine_cache_roundtrip_keeps_rpz_qname_triggers() {
     let mut parts = EngineParts::default();
     crate::parse_rpz_text(
@@ -163,7 +157,6 @@ garden.test CNAME *.walled.example.
 }
 
 #[test]
-/// Moving one would misread files written earlier.
 fn encoded_header_fields_sit_at_pinned_offsets() {
     let mut parts = EngineParts::default();
     parts.block.add_suffix("blocked.example");
@@ -180,8 +173,6 @@ fn encoded_header_fields_sit_at_pinned_offsets() {
 }
 
 #[test]
-/// With a different layout the same bytes would be read as different arrays, so the cache is
-/// rejected and rebuilt instead.
 fn cache_written_with_another_layout_is_rejected() {
     let fingerprint = [0x5a; 32];
     let encoded = encode_engine_cache(&mut EngineParts::default(), fingerprint).unwrap();
@@ -195,7 +186,6 @@ fn cache_written_with_another_layout_is_rejected() {
 }
 
 #[test]
-/// Otherwise the hash would not match.
 fn streaming_cache_is_byte_identical_to_the_in_memory_encoder() {
     fn parts() -> EngineParts {
         let mut parts = EngineParts::default();
@@ -236,7 +226,6 @@ fn streaming_cache_is_byte_identical_to_the_in_memory_encoder() {
 }
 
 #[test]
-/// Swallowing it would leave a broken file.
 fn streaming_cache_propagates_output_failure() {
     struct FailingWriter {
         inner: std::io::Cursor<Vec<u8>>,
@@ -297,8 +286,6 @@ fn engine_cache_rejects_wrong_input_truncation_and_every_single_byte_corruption(
 }
 
 #[test]
-/// The server reads the cache file as it goes, so that reader must accept and reject exactly what
-/// the in-memory one does.
 fn engine_cache_file_reader_restores_and_rejects_like_the_slice_decoder() {
     let read = |bytes: &[u8], fingerprint| {
         read_engine_cache(&mut std::io::Cursor::new(bytes), fingerprint)
@@ -457,7 +444,7 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
         "`*.` 소유자 표시가 캐시를 거쳐도 남아야 합니다"
     );
     assert_eq!(restored.report.unsupported_modifier.get("foo"), Some(&2));
-    // Static zones are a hash map, so Debug order varies; compare sorted by name.
+    // Static zones are a hash map, so Debug order varies.
     let canonical = |set: &LocalZoneSet| {
         let mut out: Vec<_> = set
             .iter()
@@ -496,9 +483,6 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
 }
 
 #[test]
-/// The header hash would stop a plain mutation before the payload parser, so each mutation is
-/// resealed to reach the real parser. The acceptance rate is also checked to be nonzero, so
-/// mutations that are too strict cannot silently disarm the test.
 #[expect(clippy::too_many_lines)]
 fn cache_decoder_never_panics_on_resealed_mutations() {
     let mut parts = EngineParts::default();
@@ -559,7 +543,7 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
         out
     };
 
-    // Never below the default: a few mutations may all be rejected and fail the acceptance check.
+    // Never below the default: a few mutations may all be rejected.
     let iters = std::env::var("ONETDNS_SWEEP_ITERS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())

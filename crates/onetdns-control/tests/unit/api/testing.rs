@@ -1,5 +1,3 @@
-//! Shared test fixtures: a state with fake controls, and helpers that send requests to it.
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,7 +20,6 @@ use crate::api::serve::{control_streams, ControlServer, PlainControl};
 use crate::api::AppState;
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
-/// The path token the fake issues to `kid`, and its identity.
 pub(super) const ISSUED_TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
 pub(super) const ISSUED_ID: &str =
     "token:be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991";
@@ -40,7 +37,6 @@ pub(super) struct Served {
     pub(super) listener: StreamListener,
 }
 
-/// Serves `st` on a port of its own.
 pub(super) fn serve(st: &AppState) -> Served {
     static STREAMS: OnceLock<Streams> = OnceLock::new();
     let streams = STREAMS.get_or_init(|| control_streams().unwrap());
@@ -52,8 +48,7 @@ pub(super) fn serve(st: &AppState) -> Served {
     Served { server, listener }
 }
 
-/// The memory one test's requests may hold together. The server's comes from the machine, and every
-/// test would share it.
+/// The server's comes from the machine, which every test would share.
 pub(super) const TEST_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[expect(clippy::too_many_lines)]
@@ -443,7 +438,6 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         firewall_set: Box::new(|_| Ok("{\"ok\":true}".to_string())),
         dns_client_set: Box::new(|_| Ok("{\"ok\":true}".to_string())),
         dns_client_restore: Box::new(|_| Ok("{\"ok\":true}".to_string())),
-        // Mimics an unsupported OS, the same answer as the default callback.
         resolve_probe: Box::new(|_| Err("DNS 수신 주소가 없습니다".to_string())),
         boot_service_status: Box::new(|| {
             "{\"supported\":false,\"installed\":false,\"running\":false}".to_string()
@@ -497,7 +491,6 @@ pub(super) fn call(st: &AppState, m: &str, p: &str, tok: &str, body: &str) -> (u
     )
 }
 
-/// A frame as a browser sends it.
 pub(super) fn masked_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mask = [1, 2, 3, 4];
     let mut frame = vec![0x80 | opcode, 0x80 | u8::try_from(payload.len()).unwrap()];
@@ -507,7 +500,6 @@ pub(super) fn masked_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Trusts 127.0.0.1 as the proxy and serves https://admin.example.com.
 pub(super) fn proxied_policy() -> ProxyPolicy {
     ProxyPolicy {
         trusted: vec!["127.0.0.1/32".parse().unwrap()],
@@ -516,12 +508,10 @@ pub(super) fn proxied_policy() -> ProxyPolicy {
     }
 }
 
-/// Over a real connection from 127.0.0.1.
 pub(super) fn exchange(st: &AppState, request: &str) -> String {
     String::from_utf8(exchange_bytes(st, request.as_bytes())).expect("텍스트 응답")
 }
 
-/// Returns once the connection has let go of all it held.
 pub(super) fn exchange_bytes(st: &AppState, request: &[u8]) -> Vec<u8> {
     let mut served = serve(st);
     let mut client = deadline_connect(served.listener.addr());
@@ -533,8 +523,7 @@ pub(super) fn exchange_bytes(st: &AppState, request: &[u8]) -> Vec<u8> {
     response
 }
 
-/// KDF slots are process-wide and shared with other tests that check passwords during the same
-/// run, so a single attempt would measure contention, not the code under test.
+/// KDF slots are process-wide, so another test may hold them.
 pub(super) fn eventually<T>(mut attempt: impl FnMut() -> Result<T, Refusal>) -> Result<T, Refusal> {
     loop {
         match attempt() {
@@ -544,7 +533,6 @@ pub(super) fn eventually<T>(mut attempt: impl FnMut() -> Result<T, Refusal>) -> 
     }
 }
 
-/// From loopback, as the dashboard on this computer signs in.
 pub(super) fn login_eventually(
     auth: &Auth,
     name: &str,
@@ -573,7 +561,6 @@ pub(super) fn exchange_eventually(st: &AppState, request: &str) -> String {
     }
 }
 
-/// Every file of the api module, with LF line ends.
 pub(super) fn production_source() -> String {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files: Vec<_> = std::fs::read_dir(src.join("api"))

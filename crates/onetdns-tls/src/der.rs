@@ -1,8 +1,4 @@
-//! DER parser, the format certificates use. Lengths come in a short and a long form; the long form
-//! gives the length of the length first.
-//!
-//! Nonminimal length encodings are rejected: if one value could be written several ways, the bytes
-//! that were signed and the value read here could differ.
+//! Only minimal lengths: otherwise the signed bytes and the value read could differ.
 
 use crate::TlsError;
 
@@ -16,7 +12,6 @@ pub const OID: u8 = 0x06;
 pub const SEQUENCE: u8 = 0x30;
 pub const SET: u8 = 0x31;
 
-/// Context-specific tag, for optional fields whose meaning depends on position.
 pub const fn context(n: u8) -> u8 {
     0xA0 | n
 }
@@ -53,8 +48,6 @@ impl<'a> Der<'a> {
         Ok(b)
     }
 
-    /// Rejects nonminimal lengths. Accepting them lets implementations read the same certificate
-    /// differently, and that difference is a bypass.
     pub fn next(&mut self) -> Result<Tlv<'a>, TlsError> {
         let tag = self.byte()?;
         let first = self.byte()?;
@@ -95,15 +88,13 @@ impl<'a> Der<'a> {
         Ok(tlv.value)
     }
 
-    /// Also returns the raw bytes, which are what signatures cover.
     pub fn next_raw(&mut self) -> Result<(&'a [u8], Tlv<'a>), TlsError> {
         let start = self.pos;
         let tlv = self.next()?;
         Ok((&self.buf[start..self.pos], tlv))
     }
 
-    /// The rest is empty or one NULL: AlgorithmIdentifier parameters that some algorithms leave
-    /// out and others write as NULL.
+    /// Some algorithms leave the parameters out and others write NULL.
     pub fn end_with_optional_null(&mut self) -> Result<(), TlsError> {
         if !self.is_empty() {
             let null = self.next()?;
@@ -115,8 +106,7 @@ impl<'a> Der<'a> {
     }
 }
 
-/// DER writes true only as the single byte 0xFF and false only as 0x00. Accepting another length or
-/// value would read the same certificate differently from other verifiers.
+/// DER writes true as 0xFF only.
 pub fn boolean_value(value: &[u8]) -> Result<bool, TlsError> {
     match value {
         [0xFF] => Ok(true),
@@ -125,8 +115,7 @@ pub fn boolean_value(value: &[u8]) -> Result<bool, TlsError> {
     }
 }
 
-/// Rejects empty values, negatives (top bit set), and needless leading 0x00 bytes; read as
-/// unsigned, -1 would become a large limit like 255. Values past u32 are rejected too.
+/// Negatives are refused: read as unsigned, -1 would become a large limit.
 pub fn uint_value(value: &[u8]) -> Result<u32, TlsError> {
     match value {
         [] => return Err(TlsError::BadCert),
@@ -144,7 +133,6 @@ pub fn uint_value(value: &[u8]) -> Result<u32, TlsError> {
     Ok(n)
 }
 
-/// Rejects nonzero unused bits.
 pub fn bit_string_bytes(value: &[u8]) -> Result<&[u8], TlsError> {
     let (&unused, rest) = value.split_first().ok_or(TlsError::BadCert)?;
 

@@ -18,11 +18,8 @@ use crate::native::testing::*;
 use crate::native::{CookiePolicy, Resolver, OPT_COOKIE, OPT_NSID};
 use crate::testing::answer_for;
 
-/// Nothing answers there.
 const SILENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5399);
 
-/// A server whose lane recurses from `authority`, and the cache behind it. The synchronous path
-/// answers 1.2.3.4 to every name.
 fn lane_server(authority: SocketAddr, filter: BlockEngine) -> (NativeServer, CacheHandle) {
     let (backend, cache) = fixed_answer_cache();
     let filter = shared_filter(SnapshotCell::from_pointee(filter));
@@ -54,7 +51,6 @@ fn policy_zone(zone: &str) -> BlockEngine {
     BlockEngine::new(parts, BlockResponse::NxDomain)
 }
 
-/// How many of the queries in flight started a resolution. The others joined one.
 fn resolutions(lane: &TestLane) -> usize {
     let generations = lane.lane.generations.iter();
     generations
@@ -80,7 +76,6 @@ fn addresses(answer: &Message) -> Vec<IpAddr> {
     answer.answers.iter().filter_map(address).collect()
 }
 
-/// Whether the wire path answers `request` without the lane.
 fn on_wire(server: &NativeServer, request: &Message) -> bool {
     let packet = request.try_encode().unwrap();
     let mut out = Writer::with_limit(SERVER_UDP_MAX);
@@ -88,9 +83,6 @@ fn on_wire(server: &NativeServer, request: &Message) -> bool {
 }
 
 #[test]
-/// The lane keeps on one thread only exchanges it can drive: recursion, and forwarding straight to
-/// upstreams in plain DNS, over TLS or over QUIC. Split resolution picks its resolver by name,
-/// which the lane does not.
 fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
     use onetdns_config::BackendKind;
     use onetdns_forward::Upstream;
@@ -155,8 +147,6 @@ fn a_lane_leaves_dropped_clients_to_the_sync_path() {
 }
 
 #[test]
-/// Otherwise answers would go out as if the feature did not exist. Which settings close the gate is
-/// checked by the config key table tests.
 fn a_lane_leaves_every_query_under_a_closed_gate_or_safe_search() {
     let poller = Poller::new().unwrap();
     let submit = |server| TestLane::new(server, &poller).submit(&q("ok.example"));
@@ -267,7 +257,6 @@ fn a_lane_leaves_what_a_layer_above_the_cache_answers() {
 }
 
 #[test]
-/// The server answers these options itself. Any other changes what upstreams answer.
 fn a_lane_takes_a_query_whose_options_end_at_this_server() {
     let (server, _) = lane_server(SILENT, no_rules());
     let poller = Poller::new().unwrap();
@@ -311,7 +300,6 @@ fn a_lane_takes_a_query_whose_options_end_at_this_server() {
 }
 
 #[test]
-/// The root has no keys to match the anchor, so nothing it answers validates.
 fn a_client_that_validates_for_itself_is_answered_unvalidated() {
     let authority = spawn_parity_authority();
     let anchor = onetdns_dnssec::Ds {
@@ -377,7 +365,6 @@ fn a_query_that_joins_a_resolution_gets_its_own_question_back() {
 }
 
 #[test]
-/// Neither means anything in a query, and split by them the cache would ask upstream again.
 fn a_query_with_ra_or_an_rcode_shares_the_answer_of_a_plain_one() {
     let (server, _) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
@@ -423,7 +410,6 @@ fn a_query_costs_one_token_whichever_path_answers_it() {
     );
     assert_eq!(held(), 1);
 
-    // Without an upstream the engine turns the query away, after the lane has charged for it.
     let nowhere = Forwarder::new(vec![], Duration::from_secs(1));
     let runtime = LaneRuntime {
         factory: None,
@@ -473,7 +459,6 @@ fn a_full_lane_keeps_nothing_of_the_query_and_has_room_once_one_ends() {
 #[test]
 fn a_lane_gives_back_the_room_its_queries_took() {
     static POOL: Pool = Pool::new(|| 64);
-    // Out of reach while the lane keeps the room nine queries took.
     let left = || Room::of(&POOL).fits(28);
     let (server, _) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
@@ -502,7 +487,6 @@ fn parity_server(authority: SocketAddr, parity: Parity, with_lane: bool) -> Nati
     server
 }
 
-/// What the client gets for `request`, which the lane must take.
 fn lane_answer(server: &NativeServer, request: &Message) -> Message {
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(server, &poller);
@@ -520,7 +504,6 @@ fn lane_answer(server: &NativeServer, request: &Message) -> Message {
     lane.out.sent.remove(0)
 }
 
-/// `answer` in full, but for its server cookie, which holds the time it was made.
 fn shown(server: &NativeServer, mut answer: Message) -> String {
     let features = server.features.load();
     let keeper = features.cookies.keeper.as_ref().unwrap();
@@ -541,7 +524,6 @@ fn shown(server: &NativeServer, mut answer: Message) -> String {
 }
 
 #[test]
-/// Otherwise answers would depend on which path took the query.
 fn lane_answers_match_the_sync_path() {
     let authority = spawn_parity_authority();
     for parity in [Parity::Recurse, Parity::Forward] {
@@ -685,7 +667,6 @@ fn a_lane_records_query_events_like_the_sync_path() {
 }
 
 #[test]
-/// The authority is at 127.0.0.1, and the addresses it gives are private ones of 192.0.2.0/24.
 fn a_lane_filters_an_answer_by_its_addresses_and_name_servers() {
     let cases: [(&str, fn(&mut NativeFeatures)); 5] = [
         ("32.1.2.0.192.rpz-ip CNAME .", |_| {}),
@@ -706,7 +687,6 @@ fn a_lane_filters_an_answer_by_its_addresses_and_name_servers() {
         let request = q("ok.");
         assert_eq!(lane.submit(&request), LaneDisposition::Submitted, "{at}");
         lane.finish();
-        // The answer is kept as it was resolved, and filtered again on its way out.
         assert_eq!(lane.submit(&request), LaneDisposition::Respond, "{at}");
         let rcodes = lane.out.sent.iter().map(|answer| answer.header.rcode);
         let rcodes: Vec<_> = rcodes.collect();
@@ -716,8 +696,6 @@ fn a_lane_filters_an_answer_by_its_addresses_and_name_servers() {
 }
 
 #[test]
-/// Only the synchronous path can resolve that name. It checks, counts and records the query as any
-/// other and finds the answer kept: the one it would resolve itself, 1.2.3.4, meets no rule.
 fn a_query_a_rule_gives_another_name_is_handed_over_as_it_came() {
     for trigger in ["32.1.2.0.192.rpz-ip", "32.1.0.0.127.rpz-nsip"] {
         let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
@@ -768,7 +746,6 @@ fn a_query_a_rule_gives_another_name_is_handed_over_as_it_came() {
             LaneDisposition::Fallback,
             "캐시에 있는 답도 그 이름은 동기 경로만 찾습니다"
         );
-        // Events arrive in order, so with this one here the ones before it are too.
         server.handle(&q("last."), &ctx()).unwrap();
         wait_for_event(&stats, "last.");
         assert_eq!(stats.recent(8).len(), 2, "넘긴 질의를 두 번 기록했습니다");
@@ -776,9 +753,6 @@ fn a_query_a_rule_gives_another_name_is_handed_over_as_it_came() {
 }
 
 #[test]
-/// The lane builds the answer under the config at submit and stores it separately afterward;
-/// storing into a cache cleared in between would bring back an answer from the old config, and so
-/// would a query that joins the resolution after the clear.
 fn a_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
     let (server, cache) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
@@ -812,8 +786,6 @@ fn a_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
 }
 
 #[test]
-/// Tagged with the conditions at completion, an answer chosen under the old ones would go out as a
-/// hit under the new.
 fn a_lane_answer_carries_the_conditions_it_was_submitted_under() {
     let (server, _) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
@@ -859,7 +831,6 @@ fn a_lane_leaves_a_query_scanned_under_conditions_since_replaced() {
 }
 
 #[test]
-/// The wire path asks the filter only for a query it can scan, and only about every client.
 fn a_lane_leaves_a_blocked_name_the_wire_path_did_not_check() {
     let poller = Poller::new().unwrap();
     for (rule, options) in [
@@ -889,7 +860,6 @@ fn a_lane_leaves_a_hit_over_the_rate_limit_to_the_sync_path() {
 }
 
 #[test]
-/// The rule blocks the name for everyone but the client that asks.
 fn a_lane_keeps_an_answer_for_one_client_off_the_wire_path() {
     let filter = onetdns_filter::build_from_str(
         "||ok.example^$client=~127.0.0.1",
@@ -933,7 +903,6 @@ fn a_resolution_out_of_time_is_remembered() {
 }
 
 #[test]
-/// A filter reload keeps the answers but not their wire entries, which passed the old filter.
 fn a_lane_hit_puts_the_answer_back_on_the_wire_path_after_a_filter_reload() {
     let (server, _) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
@@ -1011,7 +980,6 @@ fn a_replaced_generation_answers_its_clients_and_goes() {
 }
 
 #[test]
-/// The engine may have lost track of the exchanges it was driving, and their timers with them.
 fn a_panic_in_the_engine_hands_its_clients_to_the_sync_path() {
     let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
     let (mut server, _) = lane_server(spawn_parity_authority(), no_rules());
@@ -1127,7 +1095,6 @@ fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
     );
 }
 
-/// Every name but the tracker's is an alias of it.
 fn spawn_cloaking_authority() -> SocketAddr {
     let tracker = ApName::from_str("tracker.evil.example").unwrap();
     udp_server(([127, 0, 0, 1], 0), move |request| {
@@ -1157,7 +1124,6 @@ fn a_lane_blocks_an_answer_whose_alias_is_blocked() {
         "질의 이름 자체는 허용이라 레인이 맡아야 합니다"
     );
     lane.finish();
-    // The blocked answer is cached, so the second one is a hit.
     assert_eq!(lane.submit(&request), LaneDisposition::Respond);
     assert_eq!(lane.out.sent.len(), 2);
     for answer in &lane.out.sent {

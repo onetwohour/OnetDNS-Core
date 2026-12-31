@@ -1,10 +1,9 @@
-// How often the lists can be fetched again, in seconds; 0 leaves it to the buttons.
+// Seconds; 0 leaves it to the buttons.
 const LIST_REFRESH_PERIODS = [0,3600,6*3600,12*3600,24*3600];
 const LIST_COLORS = ['var(--accent)','var(--block)','var(--ok)','var(--violet)','var(--warn)'];
-// Why the filter left rules out, by the server's word for it.
 const SKIP_REASONS = {unsupported_modifier:'지원하지 않는 수식어',invalid_regex:'잘못된 정규식',invalid_pattern:'잘못된 패턴',not_applicable:'DNS와 관계없는 규칙'};
 
-/** Rewrites with the same key are one rule, of which the server applies the last. */
+// Rewrites with the same key are one rule, of which the server applies the last.
 function rewriteKey(domain){ return String(domain).trim().replace(/\.+$/,'').toLowerCase(); }
 
 class ListsView extends View {
@@ -13,10 +12,6 @@ class ListsView extends View {
   title(){ return this.t('필터 목록'); }
   subtitle(){ return this.t('차단 및 허용 규칙'); }
   help(){ return this.t('차단 및 허용 규칙'); }
-  /**
-   * `pendingSubs` are the lists being added and `refreshing` the URLs of the ones being updated.
-   * `rewrites` and `filterSources` are null until they were read.
-   */
   initial(){
     return {
       pendingSubs:[],refreshing:[],listsUpdating:false,rewrites:null,filterPlugins:[],filterReport:null,filterSources:null,
@@ -83,7 +78,6 @@ class ListsView extends View {
   };
 
   setRefreshing(url,on){ this.setState(s=>({refreshing:[...s.refreshing.filter(x=>x!==url),...(on?[url]:[])]})); }
-  /** Shows the list at `url` as being updated until job `id`, which fetches it, has ended. */
   async followDownload(url,id){
     this.setRefreshing(url,true);
     const job=await this.app.api.waitForJob(id);
@@ -152,7 +146,6 @@ class ListsView extends View {
   };
 
   count(n){ return this.app.language.fmt(Number(n)||0); }
-  /** How often `source` matched, after the other figures of its row. */
   hits(source){ return source&&this.state.filterSources.hits_enabled===true?' · '+this.tr('{hits} 적중',{hits:this.count(source.hits)}):''; }
   listRows(sources){
     const s=this.state,language=this.app.language,bySource=new Map(sources.map(x=>[x.source,x]));
@@ -173,7 +166,7 @@ class ListsView extends View {
         updateIcon:this.refreshIcon(updating),iconColor:LIST_COLORS[i%LIST_COLORS.length]};
     });
   }
-  /** Names for the rows' controls, distinct as read aloud: a shared name gains its URL, then its place. */
+  // Distinct as read aloud: a shared name gains its URL, then its place.
   rowNames(rows){
     const key=name=>name.replace(/[ \t\n\r\f]+/g,' ').trim(),names=rows.map(b=>b.name);
     let mark=i=>`${rows[i].name} (${rows[i].url})`;
@@ -217,7 +210,6 @@ class ListsView extends View {
     const periods=LIST_REFRESH_PERIODS.includes(secs)?LIST_REFRESH_PERIODS:[...LIST_REFRESH_PERIODS,secs];
     return this.picker('listRefresh',this.t('자동 갱신 주기'),String(secs),periods.map(n=>[String(n),label(n)]),n=>this.app.config.stageConfig({list_refresh_secs:Number(n)}));
   }
-  /** How many rules the filter left out, and why. */
   skipped(){
     const report=this.state.filterReport||{},total=n=>n&&typeof n==='object'?Object.values(n).reduce((sum,x)=>sum+(Number(x)||0),0):Number(n)||0;
     if(!(Number(report.rules_skipped)>0))return '';

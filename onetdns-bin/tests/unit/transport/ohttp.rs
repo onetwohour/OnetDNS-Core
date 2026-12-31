@@ -3,8 +3,6 @@ use onetdns_forward::ohttp::KeyConfig;
 use onetdns_tls::hpke::PrivateKey;
 
 #[test]
-/// A query the resolver leaves unanswered resets the stream; a status it gives, or a request
-/// it never sees, still travels encapsulated.
 fn the_gateway_keeps_the_resolvers_decisions() {
     use onetdns_http2::bhttp::{Control, Message as Bhttp};
 

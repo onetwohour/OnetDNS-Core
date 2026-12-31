@@ -1,14 +1,9 @@
-//! Rows that put every value of every key together with every value of every other key at least
-//! once, except pairs no valid config can hold. Greedy, in the manner of AETG: each row starts from
-//! a pair not yet covered and takes, key by key, the value that covers the most new pairs while
-//! the config stays valid.
+//! Greedy, in the manner of AETG.
 
 use std::collections::HashSet;
 
-/// Value indexes, one per key.
 pub type Row = Vec<u8>;
 
-/// A pair no valid config holds, with what validation said.
 pub struct Infeasible {
     pub first: (usize, u8),
     pub second: (usize, u8),
@@ -30,11 +25,7 @@ fn pair(i: usize, a: u8, j: usize, b: u8) -> Pair {
     }
 }
 
-/// `sizes` is how many values each key has; the row of all zeros must be valid. `check` says why a
-/// row is invalid, naming the keys at fault when it can. `confirm` is a slower check run once per
-/// finished row, for what only starting the server would show. `order` is the key order rows are
-/// filled in, which decides which of several equally good rows is taken. `named` finds the keys a
-/// validation message names.
+/// The row of all zeros must be valid.
 pub fn plan(
     sizes: &[u8],
     order: &[usize],
@@ -100,7 +91,6 @@ pub fn plan(
             };
             let mut candidates: Vec<(usize, u8)> =
                 (0..sizes[k]).map(|value| (gain(value), value)).collect();
-            // Most new pairs first; among equals, the current value, then the lowest.
             candidates
                 .sort_by_key(|&(count, value)| (std::cmp::Reverse(count), value != row[k], value));
             for (count, value) in candidates {
@@ -143,9 +133,6 @@ pub fn plan(
     Plan { rows, infeasible }
 }
 
-/// A row `confirm` accepts, still holding the seed pair: first another value for a key the reason
-/// names, following the reason while each step moves it, then base values back, one more key each
-/// try.
 fn repaired(
     row: &Row,
     seed: (usize, usize),
@@ -198,9 +185,6 @@ fn repaired(
     None
 }
 
-/// The base with the pair set, if some valid row holds it. While the row is invalid, the keys the
-/// validation message names take another value, as long as each step fixes the row or moves the
-/// complaint elsewhere.
 fn seeded(
     base: &Row,
     first: (usize, u8),

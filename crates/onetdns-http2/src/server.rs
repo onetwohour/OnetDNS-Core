@@ -1,6 +1,3 @@
-//! DoH (RFC 8484) over HTTP/2 and HTTP/1.1. The same listener also serves Oblivious DoH, Oblivious
-//! HTTP and, when shared, a web server.
-
 mod h1;
 mod h2;
 mod headers;
@@ -35,20 +32,13 @@ use onetdns_core::memory::Holder;
 
 enum AppResponse<'a> {
     Status(&'static str),
-    Dns {
-        wire: &'a [u8],
-        max_age: u32,
-    },
+    Dns { wire: &'a [u8], max_age: u32 },
     Http(HttpReply),
-    /// No answer for this request alone: HTTP/2 resets its stream and keeps the connection.
     Reset,
 }
 
-/// A header field's name and value.
 type Field = (Cow<'static, str>, Cow<'static, str>);
 
-/// A response that is not a DNS answer: status, fields after it, and body. The replies this server
-/// makes borrow their status and fields; only what it relays is copied.
 struct HttpReply {
     status: Cow<'static, str>,
     fields: Cow<'static, [Field]>,
@@ -64,7 +54,7 @@ impl HttpReply {
         }
     }
 
-    /// RFC 9230: ODoH requests and responses must not be cached.
+    /// RFC 9230: ODoH messages must not be cached.
     fn oblivious_message(body: Vec<u8>) -> Self {
         const FIELDS: &[Field] = &[
             (
@@ -87,7 +77,7 @@ impl HttpReply {
         Self::ok(FIELDS, body)
     }
 
-    /// A status the proxy sends for the target, with an RFC 9209 Proxy-Status naming this proxy.
+    /// RFC 9209.
     fn proxy_status(status: Cow<'static, str>, parameter: std::fmt::Arguments<'_>) -> Self {
         Self {
             status,
@@ -129,7 +119,6 @@ fn field_pairs(fields: &[Field]) -> impl Iterator<Item = (&str, &str)> + Clone {
         .map(|(name, value)| (name.as_ref(), value.as_ref()))
 }
 
-/// What a DoH request body carries, by its content-type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     Dns,
@@ -151,8 +140,6 @@ impl Media {
         }
     }
 
-    /// The largest body of this type; one without a limit of its own is bound by the memory for
-    /// requests.
     pub(crate) fn max_body(self) -> usize {
         match self {
             Media::Dns => MAX_DNS_MESSAGE,
@@ -162,20 +149,16 @@ impl Media {
     }
 }
 
-/// A DNS answer over HTTP. RFC 8484 caps `max_age` at the minimum TTL of the answer section, which
-/// this layer does not parse.
+/// RFC 8484: `max_age` is at most the lowest TTL of the answer.
 pub struct DohAnswer {
     pub body: Vec<u8>,
-    /// Cache-Control max-age, in seconds.
     pub max_age: u32,
 }
 
-/// The Cache-Control of a DoH answer with this max-age. Private, because what this server answers
-/// depends on who asks.
+/// Private, because the answer depends on who asks.
 pub struct DohCacheControl(pub u32);
 
 impl DohCacheControl {
-    /// The prefix and the ten digits of the largest u32.
     const MAX_LEN: usize = "private, max-age=".len() + 10;
 
     pub fn value(self) -> StackStr<{ Self::MAX_LEN }> {
@@ -189,15 +172,13 @@ impl std::fmt::Display for DohCacheControl {
     }
 }
 
-/// A header value of at most `N` bytes, formatted on the stack: answers go out at query rate, and a
-/// string each would be an allocation per answer.
+/// On the stack: answers go out at query rate.
 pub struct StackStr<const N: usize> {
     bytes: [u8; N],
     len: usize,
 }
 
 impl<const N: usize> StackStr<N> {
-    /// Panics when `value` is longer than `N` bytes; callers size `N` for what they format.
     pub fn new(value: impl std::fmt::Display) -> Self {
         let mut s = Self {
             bytes: [0; N],
@@ -213,7 +194,6 @@ impl<const N: usize> StackStr<N> {
 }
 
 impl<const N: usize> std::fmt::Write for StackStr<N> {
-    /// Refuses a string that does not fit whole, so the bytes stay UTF-8.
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let end = self.len + s.len();
         let slot = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
@@ -223,18 +203,17 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
     }
 }
 
-/// The largest DNS message.
 pub const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 pub const STATUS_BAD_REQUEST: &str = "400";
 
-/// An answer exists but cannot be sent as is: a server problem, not a bad request.
+/// An answer exists but cannot be sent.
 pub(crate) const STATUS_BAD_GATEWAY: &str = "502";
 pub const STATUS_METHOD_NOT_ALLOWED: &str = "405";
 pub const STATUS_CONTENT_TOO_LARGE: &str = "413";
-/// RFC 8484 names this code for a body type the server does not handle.
+/// RFC 8484.
 pub const STATUS_UNSUPPORTED_MEDIA_TYPE: &str = "415";
-/// Sent in the Allow header of a 405.
+/// RFC 9110: a 405 lists the accepted methods.
 pub const ALLOWED_METHODS: &str = "GET, POST";
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {

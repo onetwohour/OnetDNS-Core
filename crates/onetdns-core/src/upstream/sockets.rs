@@ -1,5 +1,3 @@
-//! UDP sockets for the exchanges of one thread, each on a port of its own.
-
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
@@ -9,7 +7,6 @@ use super::{left, Socket};
 use crate::memory::queue_room;
 use crate::poll::{handle, Handle, Interest, Poller, Watch};
 
-/// A UDP socket on a random port, watched by a poller. Its reads do not block.
 pub struct Udp {
     watch: Watch,
     socket: Socket<UdpSocket>,
@@ -17,7 +14,6 @@ pub struct Udp {
 }
 
 impl Udp {
-    /// Whether nothing is left of what came to the port it had before.
     fn is_drained(&self) -> bool {
         let read = self.recv(&mut []);
         read.is_err_and(|error| error.kind() == ErrorKind::WouldBlock)
@@ -32,11 +28,10 @@ impl Deref for Udp {
     }
 }
 
-/// Opens the sockets of its owner's exchanges. Where a socket can change its port, those done with
-/// stay open for the next exchange, which spares it the calls that open and watch one.
+/// Spares save the calls that open and watch a socket.
 pub struct UdpSockets<'a> {
     pub poller: &'a Poller,
-    /// For IPv4 and IPv6, the one used last at the back. Each keeps the tag it had.
+    /// For IPv4 and IPv6, the one used last at the back.
     spares: [VecDeque<Udp>; 2],
 }
 
@@ -48,7 +43,6 @@ impl<'a> UdpSockets<'a> {
         }
     }
 
-    /// A socket that leaves from `source` and is watched with `tag`. Fails as `udp` does.
     pub fn open(&mut self, source: SocketAddr, tag: u32) -> io::Result<Udp> {
         let spares = &mut self.spares[usize::from(source.is_ipv6())];
         let mut taken = std::iter::from_fn(|| spares.pop_back());
@@ -69,8 +63,7 @@ impl<'a> UdpSockets<'a> {
         Ok(udp)
     }
 
-    /// Ends the exchange on `udp`, and gives up its port: whoever saw that could forge the answer
-    /// to a later query from it.
+    /// Gives up its port: whoever saw it could forge the answer to a later query.
     pub fn close(&mut self, udp: Udp) {
         if crate::udp::leave_port(&udp) {
             self.spares[usize::from(udp.source.is_ipv6())].push_back(udp);
@@ -78,8 +71,7 @@ impl<'a> UdpSockets<'a> {
         }
     }
 
-    /// For a socket found ready that no exchange waits on. What a spare holds came to its last
-    /// port, so the spare is closed.
+    /// What a spare holds came to its last port.
     pub fn close_spare(&mut self, socket: Handle) {
         for spares in &mut self.spares {
             let at = spares.iter().rposition(|udp| handle(&**udp) == socket);
@@ -89,13 +81,12 @@ impl<'a> UdpSockets<'a> {
         }
     }
 
-    /// Closes the spares too many for an owner with `in_use` sockets, by the rule queues shrink by.
     pub fn fit(&mut self, in_use: usize) {
         let held = in_use + self.spares.iter().map(VecDeque::len).sum::<usize>();
         self.keep(queue_room(in_use, held).map_or(usize::MAX, |room| room - in_use));
     }
 
-    /// Closes the oldest spares past `most`. Nor may they outnumber the places left.
+    /// Nor may they outnumber the places left.
     fn keep(&mut self, most: usize) {
         let [v4, v6] = &mut self.spares;
         for _ in most.min(left())..v4.len() + v6.len() {

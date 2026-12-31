@@ -7,8 +7,6 @@ impl Table {
 }
 
 #[test]
-/// Entries of every size churn through the table and past the end of its buffer, and it keeps
-/// matching a list of separate entries.
 fn the_table_matches_a_list_of_separate_entries() {
     let limit = 256;
     let mut table = Table::new(limit as u16);

@@ -1,5 +1,3 @@
-//! RFC 8767 serve-stale: answers with expired responses when the backend fails.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,42 +11,33 @@ use super::{cap_message_ttls, outcome_to_option, retarget_message};
 use crate::cache::{retarget, CacheEpoch, CacheHandle, FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
-/// Cloned out of the store per query, so the response is shared rather than copied under the lock.
 #[derive(Clone)]
 struct StaleEntry {
     response: Arc<Message>,
     inserted: Uptime,
-    /// Served as a normal fresh answer until then.
     fresh_until: Uptime,
-    /// Until then, served only when the upstream fails.
     stale_until: Uptime,
     original_ttl: Duration,
-    /// The response cache's generation when the resolution that brought it started.
     epoch: CacheEpoch,
 }
 
 impl StaleEntry {
-    /// Bytes the entry holds in memory, itself and the response.
     fn footprint(&self) -> usize {
         std::mem::size_of::<Self>() + self.response.footprint()
     }
 }
 
-/// Keyed like the response cache below it.
 type StaleKey = FlightKey;
 type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
 
-/// How long answers are kept, and the TTL bounds they are stored with.
 #[derive(Clone, Copy)]
 struct Keep {
-    /// How long past expiry an answer may still be served.
     max_stale: Duration,
     min_ttl: u32,
     max_ttl: u32,
 }
 
-/// The stale answer goes out unrefreshed until a later query finds a thread free. Runs per query,
-/// so only powers of two are logged.
+/// Per query, so only powers of two are logged.
 fn stale_refresh_not_submitted() {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -57,8 +46,7 @@ fn stale_refresh_not_submitted() {
     }
 }
 
-/// Reduces TTLs by the time passed and drops expired records; OPT is left alone, since its TTL
-/// field is not a TTL.
+/// OPT is left alone, since its TTL field is not a TTL.
 fn age_fresh_records(records: &mut Vec<Record>, elapsed_secs: u64) {
     records.retain_mut(|record| {
         if record.rtype == RecordType::OPT {
@@ -74,37 +62,23 @@ fn age_fresh_records(records: &mut Vec<Record>, elapsed_secs: u64) {
     });
 }
 
-/// Serves an expired answer when the upstream cannot answer, on the view that a slightly old answer
-/// beats none. The grace period and the retry timing come from the config.
 pub struct ServeStaleLayer {
     inner: Arc<dyn Resolver>,
     store: StaleStore,
-    /// The response cache below. An entry is served only under the generation it was stored in, so
-    /// clearing the cache clears this store too.
+    /// Clearing the cache below clears this store too.
     cache: CacheHandle,
     keep: Keep,
-    /// TTL put on stale answers.
     reply_ttl: u32,
-    /// Serving a stale answer restarts its window.
     ttl_reset: bool,
-    /// Once the refresh has taken this long, the stale answer goes out first; None waits to the
-    /// end.
     client_timeout: Option<Duration>,
-    /// Serve the expired answer without waiting and refresh in the background.
     stale_first: bool,
-    /// The refreshes under way. Each holds a refresh thread, so those bound them.
     refreshing: Arc<FlightTable<StaleKey, ResolveOutcome>>,
-    /// Raised once this layer is being dropped.
     stop: Arc<Signal>,
-    /// Raised once the generation ends.
     shutdown: Arc<Signal>,
-    /// A refresh resolves what the query that started it would have, so its thread comes out of
-    /// the budget the query's would.
     refreshes: Arc<Pool<Closures>>,
 }
 
 impl ServeStaleLayer {
-    /// `cache` is the response cache `inner` answers from.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         inner: Arc<dyn Resolver>,
@@ -128,14 +102,11 @@ impl ServeStaleLayer {
                 min_ttl,
                 max_ttl,
             },
-            // RFC 8767 requires stale records to carry a TTL above 0. With 0, the receiver could
-            // not cache it and would ask again at once, flooding queries while the upstream is
-            // down, the very situation this feature exists to prevent.
+            // RFC 8767 requires a TTL above 0; with 0 clients would ask again at once.
             reply_ttl: reply_ttl.max(1),
             ttl_reset,
             client_timeout: client_timeout.filter(|d| !d.is_zero()),
             stale_first,
-            // A refresh ends without an outcome when it stops with the layer or panics.
             refreshing: Arc::new(FlightTable::new(|| {
                 ResolveOutcome::Failure(ResolveFailure::Permanent(None))
             })),
@@ -145,20 +116,16 @@ impl ServeStaleLayer {
         }
     }
 
-    /// False when no thread is free for the refresh; the job is dropped then.
     fn submit_refresh(&self, job: impl FnOnce() + Send + 'static) -> bool {
         self.refreshes.submit(Box::new(job)).is_ok()
     }
 
-    /// So refreshes do not hold up shutdown.
     pub fn with_shutdown(mut self, shutdown: Arc<Signal>) -> Self {
         self.shutdown = shutdown;
         self
     }
 
-    /// Puts what a successful response, NOERROR or NXDOMAIN, brings in place of what was stored
-    /// (RFC 8767). One that cannot be served stale, such as a denial, removes the old answer: the
-    /// old answer no longer stands. `epoch` is taken before the resolution that brought it started.
+    /// RFC 8767: one that cannot be served stale still ends the old answer.
     fn store_answer_shared(
         store: &StaleStore,
         keep: Keep,
@@ -184,8 +151,6 @@ impl ServeStaleLayer {
         }
     }
 
-    /// None for a response lacking the asked answer: once stored, it would be served when the
-    /// upstream is down.
     fn stale_entry(
         keep: Keep,
         epoch: CacheEpoch,
@@ -248,8 +213,7 @@ impl ServeStaleLayer {
         })
     }
 
-    /// Keeps what a resolution started under `epoch` brought. An answer with a name server rule
-    /// removes the entry: a stale answer served in its place would skip the rule.
+    /// A stale answer in its place would skip a name server rule.
     fn settle_shared(
         store: &StaleStore,
         keep: Keep,
@@ -279,8 +243,6 @@ impl ServeStaleLayer {
         Self::settle_shared(&self.store, self.keep, epoch, request, key, outcome);
     }
 
-    /// Removes the entry once its stale window has passed too, or once the cache below was cleared
-    /// after the resolution that brought it started.
     fn cached(&self, key: &[u8]) -> Option<StaleEntry> {
         let now = Uptime::now();
         let epoch = self.cache.epoch();
@@ -294,8 +256,6 @@ impl ServeStaleLayer {
         Some(entry.clone())
     }
 
-    /// With TTLs reduced by the time passed until `now`, when the entry was found fresh; by a later
-    /// time its answer records may have run out.
     fn build_fresh(&self, request: &Message, entry: &StaleEntry, now: Uptime) -> Message {
         let elapsed = now.saturating_duration_since(entry.inserted).as_secs();
         let mut response = retarget_message(Message::clone(&entry.response), request);
@@ -305,9 +265,6 @@ impl ServeStaleLayer {
         response
     }
 
-    /// Puts the configured short TTL on it; with the original TTL, clients would hold the old
-    /// answer longer. Records are judged at `now`, when the entry was found servable: an answer
-    /// record lasts at least as long as its entry, so none drops out of an answer still served.
     fn build_stale(&self, request: &Message, entry: &StaleEntry, now: Uptime) -> Message {
         let mut response = retarget_message(Message::clone(&entry.response), request);
 
@@ -359,8 +316,6 @@ impl ServeStaleLayer {
         }
     }
 
-    /// Joins the refresh of `key` under way, or starts one on a refresh thread. None while the
-    /// layer stops, and when no thread is free.
     fn spawn_refresh(&self, request: &Message, key: &StaleKey) -> Option<Follower<ResolveOutcome>> {
         if self.stop.is_raised() || self.shutdown.is_raised() {
             return None;
@@ -395,10 +350,7 @@ impl ServeStaleLayer {
         Some(refresh)
     }
 
-    /// Waits for the refresh until it has taken `timeout`, then the stale answer goes out first;
-    /// queries that come later do not wait again for a refresh that has already been too slow. Once
-    /// the stale window has closed, the query waits for the inner layers as one with nothing stored
-    /// does. None when no refresh started and the window has closed.
+    /// Later queries do not wait again for a refresh already too slow.
     fn resolve_with_timeout(
         &self,
         request: &Message,
@@ -419,7 +371,6 @@ impl ServeStaleLayer {
         Some(outcome.map_answer(|answer| retarget(answer, request)))
     }
 
-    /// The stale answer, while its window is still open.
     fn stale_now(
         &self,
         request: &Message,
@@ -437,9 +388,7 @@ impl ServeStaleLayer {
     }
 }
 
-/// Whether the inner layers failed to answer. The response cache answers SERVFAIL while it
-/// remembers a recent failure. An answer with a name server rule never counts: a stale answer in
-/// its place would skip the rule.
+/// The response cache answers SERVFAIL while it remembers a failure.
 fn failed(outcome: &ResolveOutcome) -> bool {
     match outcome {
         ResolveOutcome::Response(answer) => answer.header.rcode == ResponseCode::ServFail.0,
@@ -449,8 +398,7 @@ fn failed(outcome: &ResolveOutcome) -> bool {
 }
 
 impl Drop for ServeStaleLayer {
-    /// Waits for running refreshes; otherwise a refresh would touch what is already gone. The
-    /// refresh threads leave with the layer, so their places come back at once.
+    /// Otherwise a refresh would touch what is already gone.
     fn drop(&mut self) {
         self.stop.raise();
         self.refreshes.close(None);
@@ -472,7 +420,7 @@ impl Resolver for ServeStaleLayer {
         if let Some(entry) = cached.as_ref().filter(|entry| entry.fresh_until > now) {
             return ResolveOutcome::Response(self.build_fresh(request, entry, now));
         }
-        // Past a fresh hit, the answer is stored or a refresh started, and either keeps the key.
+        // Past a fresh hit the key is kept either way.
         let key = key.into_owned();
 
         if let Some(entry) = cached.as_ref().filter(|_| self.stale_first) {

@@ -1,5 +1,3 @@
-//! Field sections (RFC 9110) as HPACK and QPACK decode them.
-
 use std::cell::Cell;
 use std::fmt;
 
@@ -7,18 +5,13 @@ use crate::huffman;
 use crate::server::MAX_DNS_MESSAGE;
 use crate::table::ENTRY_OVERHEAD;
 
-/// Field lines in order. Names and values sit back to back in one buffer, so decoding into a
-/// cleared list that kept its capacity allocates nothing, where a vector per name and value would
-/// allocate twice per line.
+/// One buffer, where a vector per name and value would allocate twice a line.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Fields {
     bytes: Vec<u8>,
-    /// Where each name and each value ends in `bytes`. A name starts where the value before it
-    /// ends.
     ends: Vec<(usize, usize)>,
 }
 
-/// A string as HPACK and QPACK carry it.
 #[derive(Clone, Copy, Debug)]
 pub enum Coded<'a> {
     Plain(&'a [u8]),
@@ -45,8 +38,6 @@ impl Fields {
         }
     }
 
-    /// Lends the list this thread decodes into, so that connections keep none. The thread keeps it
-    /// while it is no larger than a DNS message.
     pub fn lend<T>(with: impl FnOnce(&mut Self) -> T) -> T {
         thread_local! {
             static LIST: Cell<Fields> = const { Cell::new(Fields::new()) };
@@ -59,7 +50,6 @@ impl Fields {
         result
     }
 
-    /// Empties the list and keeps its capacity.
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.ends.clear();
@@ -72,8 +62,6 @@ impl Fields {
         self.ends.push((name_end, self.bytes.len()));
     }
 
-    /// `push` for strings as they came. `None` when a Huffman string does not decode; the list is
-    /// then as it was.
     pub fn push_coded(&mut self, name: Coded<'_>, value: Coded<'_>) -> Option<()> {
         let start = self.bytes.len();
         if name.append_to(&mut self.bytes).is_some() {
@@ -110,21 +98,19 @@ impl Fields {
         self.ends.len().checked_sub(1).map(|index| self.line(index))
     }
 
-    /// The value of the first line named `name`.
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
         self.iter()
             .find(|&(n, _)| n == name)
             .map(|(_, value)| value)
     }
 
-    /// The size HTTP/2 and HTTP/3 limit: every name and value, and 32 bytes per line.
+    /// HTTP/2 and HTTP/3 count 32 bytes a line beside name and value.
     pub fn list_size(&self) -> usize {
         self.bytes
             .len()
             .saturating_add(self.ends.len().saturating_mul(ENTRY_OVERHEAD))
     }
 
-    /// The memory the list holds, spare capacity included.
     pub fn retained_bytes(&self) -> usize {
         self.ends
             .capacity()

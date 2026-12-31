@@ -1,5 +1,3 @@
-//! Records, and direct reads and writes of the store, that the tests of several modules share.
-
 use std::net::Ipv4Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +8,6 @@ use super::key::{FlightKey, NormalizedRequestKey};
 use super::store::NativeCache;
 
 thread_local! {
-    /// How often this thread scanned a packet.
     pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -61,7 +58,6 @@ pub(super) fn soa(name: &str, ttl: u32, minimum: u32) -> Record {
     )
 }
 
-/// Reads and writes as a test names them: by request, under the current generation.
 impl NativeCache {
     pub(super) fn get(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;

@@ -1,6 +1,3 @@
-//! Fake upstreams over UDP, TCP, TLS and QUIC, and the queries the tests of several modules send
-//! them.
-
 use std::alloc::System;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -20,10 +17,6 @@ pub(crate) mod tls;
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
 
-/// TLS-over-TCP upstream that reports its first read after the handshake, to see how the client
-/// ended the connection: PeerAlert when it sent a fatal alert, another error when it closed without
-/// one. Returns the server address, a trust store that trusts only the dns.test certificate, and a
-/// receiver of each connection's first read.
 pub(crate) fn tls_first_read_recorder(
     alpn: &[u8],
 ) -> (
@@ -52,8 +45,6 @@ pub(crate) fn tls_first_read_recorder(
     (addr, trust, received)
 }
 
-/// TCP upstream that reports the supported groups of each connection's ClientHello, then closes the
-/// connection. The report comes first, so a client that sees the close finds it already sent.
 pub(crate) fn client_hello_groups_recorder() -> (SocketAddr, std::sync::mpsc::Receiver<Vec<u16>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -107,12 +98,9 @@ pub(crate) fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> boo
 pub(crate) enum AfterAnswer {
     AnswerAgain,
     Close,
-    /// Keeps the connection open and reads later queries without answering them.
     Ignore,
 }
 
-/// TCP server answering queries with an empty response. Returns the address and the number of
-/// connections accepted.
 pub(crate) fn spawn_tcp_answerer(after: AfterAnswer) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -169,7 +157,6 @@ pub(crate) fn mock_udp(ip: Ipv4Addr) -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), move |req| answer_for(req, ip))
 }
 
-/// Answers one query; the handle gives the address it came from.
 pub(crate) fn answer_once(ip: Ipv4Addr) -> (SocketAddr, std::thread::JoinHandle<SocketAddr>) {
     let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
@@ -195,8 +182,6 @@ pub(crate) fn query(name: &str) -> Message {
     Message::query(0xBEEF, Name::from_str(name).unwrap(), RecordType::A)
 }
 
-/// Fake upstream answering over UDP and TCP on one port. `udp_reply` builds the UDP answer; TCP
-/// always gives a full answer with 9.9.9.9 and sets TC, which over TCP must not be asked again.
 pub(crate) fn spawn_udp_tcp_upstream(udp_reply: fn(&Message) -> Vec<u8>) -> SocketAddr {
     let (tcp, udp, addr) = onetdns_core::test_sockets::tcp_udp_pair();
     std::thread::spawn(move || {

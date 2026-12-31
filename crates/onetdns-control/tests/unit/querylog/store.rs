@@ -41,7 +41,6 @@ fn client(id: u64) -> IpAddr {
     IpAddr::from([10, (id >> 16) as u8, (id >> 8) as u8, id as u8])
 }
 
-/// Record `id` asks for `host{id % 50}.example`; every tenth is blocked.
 fn batch(from: u64, count: u64, ts_us: u64) -> Vec<u8> {
     let diag = EventDiag {
         rcode: Rcode::Code(0),
@@ -136,7 +135,6 @@ fn a_torn_tail_is_cut_off_and_writing_goes_on() {
     let data = dir.files(".qlog").remove(0);
     let good_len = fs::metadata(&data).unwrap().len();
     let mut file = OpenOptions::new().append(true).open(&data).unwrap();
-    // A chunk header that promises more than was written.
     file.write_all(&[0xFF, 0x00, 0x00, 0x00, 1, 0, 0, 0, 100, 0])
         .unwrap();
     drop(file);
@@ -175,7 +173,6 @@ fn a_damaged_chunk_ends_the_segment_there() {
     );
 }
 
-/// Every record the catalog counts, shown or not.
 fn kept(store: &Store) -> u32 {
     let catalog = store.catalog.load();
     let blocks = catalog
@@ -244,14 +241,12 @@ fn an_index_that_does_not_fit_is_rebuilt_from_the_data() {
         ..Default::default()
     };
 
-    // Cut inside the last entry.
     fs::write(&index, &whole[..whole.len() - 10]).unwrap();
     let store = open(&dir, unlimited());
     assert_eq!(find(&store, &LogQuery::default()), newest_first(0..3000));
     assert_eq!(find(&store, &by_client), vec![1024]);
     drop(store);
 
-    // The header of another file.
     let mut foreign = whole.clone();
     foreign[48] ^= 0xFF;
     fs::write(&index, &foreign).unwrap();
@@ -296,7 +291,7 @@ fn blocks_stay_within_the_target_however_records_arrive() {
 
 #[test]
 fn filters_match_and_unmatched_blocks_are_not_read() {
-    // Many blocks, so the few a filter lets through by chance stay far from half the data.
+    // Many blocks, so those a filter lets through by chance stay far from half the data.
     const RECORDS: u64 = 20_000;
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -452,7 +447,6 @@ fn a_small_limit_keeps_most_of_what_it_allows() {
 }
 
 #[test]
-/// A limit lowered below the open segment closes it, so that it goes like the closed ones.
 fn a_lowered_limit_takes_the_open_segment_too() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -510,7 +504,6 @@ fn records_past_retention_are_deleted() {
 }
 
 #[test]
-/// Ids go on after a restart too, from the store's next or a later one the clear names.
 fn clearing_deletes_every_segment_and_ids_go_on() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -569,7 +562,6 @@ fn masking_rewrites_every_client_on_disk() {
 const WIDE: AnonymizePrefixes = AnonymizePrefixes { v4: 16, v6: 48 };
 const NARROW: AnonymizePrefixes = AnonymizePrefixes { v4: 24, v6: 56 };
 
-/// Appends records said to be masked to `masked`; they are not, so that a rewrite shows.
 fn append_masked(store: &mut Store, count: u64, masked: Option<AnonymizePrefixes>, now_us: u64) {
     let from = store.next_id();
     let records = batch(from, count, now_us);
@@ -586,7 +578,6 @@ fn host(id: u64) -> LogQuery {
 }
 
 #[test]
-/// The marker skips redundant rewrites and follows what appended records are masked to.
 fn the_mask_marker_tracks_appended_records() {
     let dir = Dir::new();
     let (wide, narrow, host) = (WIDE, NARROW, host(5));
@@ -625,9 +616,6 @@ fn the_mask_marker_tracks_appended_records() {
 }
 
 #[test]
-/// One that cannot be read is left as it is until a limit, a mask or a clear removes it. Ids go on
-/// after the newest, so the store does not open while that one cannot be read: where its ids end
-/// is not known.
 fn a_segment_that_cannot_be_read_is_left_as_it_is() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -662,8 +650,6 @@ fn a_segment_that_cannot_be_read_is_left_as_it_is() {
 }
 
 #[test]
-/// A newest segment deleted for holding no record still names where the ids go on, past one that
-/// cannot be read.
 fn ids_go_on_past_a_segment_that_cannot_be_read() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -684,8 +670,6 @@ fn ids_go_on_past_a_segment_that_cannot_be_read() {
     );
 }
 
-/// A store holding records 100 to 102 from `ts_us`, opened under the marker `masked`, after a
-/// segment of 200 bytes that cannot be read, whose file last changed at T0.
 fn beside_unreadable(
     dir: &Dir,
     limits: Limits,
@@ -710,9 +694,6 @@ fn beside_unreadable(
 }
 
 #[test]
-/// One that cannot be read counts against the size limit, oldest first, and goes past retention
-/// by its file's age. A mask it is not under deletes it: it cannot be rewritten, and the marker
-/// speaks for every record on disk.
 fn a_segment_that_cannot_be_read_goes_by_the_limits_and_the_mask() {
     let dir = Dir::new();
     let (mut store, older) = beside_unreadable(&dir, unlimited(), T0, None);
@@ -756,7 +737,6 @@ fn a_segment_that_cannot_be_read_goes_by_the_limits_and_the_mask() {
 }
 
 #[test]
-/// Over the size limit the oldest segment goes first, whether it can be read or not.
 fn the_oldest_goes_first_whether_it_can_be_read_or_not() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -782,7 +762,6 @@ fn the_oldest_goes_first_whether_it_can_be_read_or_not() {
 }
 
 #[test]
-/// A mask reaches a segment that cannot be read even when the store holds nothing else.
 fn a_mask_reaches_a_segment_that_cannot_be_read_alone() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -830,7 +809,7 @@ fn leftovers_of_interrupted_work_are_removed() {
         fs::write(path, b"x").unwrap();
     }
     fs::write(&empty, b"").unwrap();
-    // A header that never reached the disk reads as zeros; it holds no record either.
+    // A header that never reached the disk reads as zeros.
     let zeroed = dir.0.join("0000000000000200.qlog");
     fs::write(&zeroed, [0u8; FILE_HEADER as usize]).unwrap();
     let store = open(&dir, unlimited());
@@ -870,7 +849,6 @@ fn ids_that_go_back_are_refused() {
     assert_eq!(find(&store, &LogQuery::default()), newest_first(0..10));
 }
 
-/// Makes the files of the open segment refuse writes, the data file or the index.
 fn refuse_writes(store: &mut Store, data: bool) {
     let files = store.current.as_mut().expect("열린 세그먼트가 없다");
     if data {
@@ -881,8 +859,6 @@ fn refuse_writes(store: &mut Store, data: bool) {
 }
 
 #[test]
-/// A first write that fails leaves an empty segment, which neither stops ones expired after it from
-/// going nor stays at a restart. The records it did not take are told.
 fn an_empty_segment_does_not_keep_expired_ones() {
     let dir = Dir::new();
     let limits = Limits {
@@ -907,7 +883,6 @@ fn an_empty_segment_does_not_keep_expired_ones() {
     );
     assert_eq!(dir.files(".qlog").len(), 1);
 
-    // One an earlier run left goes at the restart.
     let (data, index) = segment_paths(&dir.0, 5, "");
     drop(SegmentFiles::create(data.clone(), index, 5, T0, None).unwrap());
     drop(store);
@@ -917,8 +892,6 @@ fn an_empty_segment_does_not_keep_expired_ones() {
 }
 
 #[test]
-/// A chunk in the data file whose index entry could not be written is read again from the data, so
-/// it is not told as lost.
 fn a_chunk_whose_index_failed_is_kept() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -936,7 +909,6 @@ fn a_chunk_whose_index_failed_is_kept() {
 }
 
 #[test]
-/// A segment that could not be closed is synced by every sync, which fails until it is.
 fn a_segment_that_failed_to_close_is_synced_again() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -956,7 +928,6 @@ fn a_segment_that_failed_to_close_is_synced_again() {
 }
 
 #[test]
-/// A mask that failed goes on from where it stopped, and leaves what was logged after it.
 fn a_mask_that_failed_is_finished_later() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
@@ -972,11 +943,9 @@ fn a_mask_that_failed_is_finished_later() {
     assert_eq!(find(&store, &host(15)), vec![15]);
     assert_eq!(store.masked, None);
 
-    // Unmasked again: what is logged now is not the mask's.
     append_at(&mut store, 1, T0 + 2 * DAY_US);
     store.rotate().unwrap();
     fs::remove_dir(blocker(10)).unwrap();
-    // A rewrite of the segment already masked would fail now.
     fs::create_dir(blocker(0)).unwrap();
     store.finish_mask().unwrap();
     assert!(

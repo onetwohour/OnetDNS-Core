@@ -5,7 +5,6 @@ use crate::generation::StartFailure;
 use crate::CONFIG_FILE_NAME;
 use onetdns_core::test_scratch::ScratchDir;
 
-/// A file in its own directory, removed with it.
 struct ConfigFile {
     _dir: ScratchDir,
     path: std::path::PathBuf,
@@ -24,7 +23,6 @@ impl ConfigFile {
     }
 }
 
-/// The status a first look finds, with nothing found before.
 fn status_of(
     path: Option<&std::path::Path>,
     runtime: &Config,
@@ -35,9 +33,6 @@ fn status_of(
 }
 
 #[test]
-/// The dashboard asks every few seconds. While the file and the running config stay as they
-/// were, the answer found for them stands: asking again reads and hashes the file, but builds
-/// no config from it.
 fn an_unchanged_file_is_not_read_into_a_config_again() {
     let rules: Vec<String> = (0..1000)
         .map(|rule| format!("\"ads{rule}.test\""))
@@ -128,7 +123,6 @@ fn web_dashboard_default_listener_does_not_create_false_config_drift() {
 }
 
 #[test]
-/// A restart opens the default dashboard for a config without an address; applied, so does it.
 fn removing_a_custom_dashboard_address_moves_it_to_the_default() {
     let desired = Config::from_toml_str("cache_size = 4096\n").unwrap();
     let mut runtime = desired.clone();
@@ -187,7 +181,6 @@ fn config_status_detects_disk_runtime_divergence() {
 }
 
 #[test]
-/// The dashboard compares it with the `ETag` header of the settings it read.
 fn config_status_carries_the_tag_of_the_file() {
     let file = ConfigFile::new("");
     let runtime = Config::from_toml_str("").unwrap();
@@ -206,7 +199,6 @@ fn config_status_carries_the_tag_of_the_file() {
 }
 
 #[test]
-/// The error belongs to the text that failed; once the file changes, it no longer says why.
 fn config_status_gives_the_start_error_of_the_file_as_it_is() {
     let failed = "cache_size = 8192\n";
     let file = ConfigFile::new(failed);

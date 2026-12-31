@@ -1,17 +1,12 @@
-//! What a refresh task takes over when it starts: the transferred zones it owns, and the times the
-//! task that stopped before it kept for them.
-
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
 const TIMERS: [u32; 3] = [3_600, 600, 86_400];
 
-/// `origin` as the task installs it for `entry`; a catalog's entry gives its members.
 fn transferred(entry: &XferEntry, origin: &str) -> Zone {
     soa_zone(origin, 1, TIMERS).with_source_name(entry.source.clone())
 }
 
-/// A refresh task for `entries` on `zones`, taking over from the one that last stopped there.
 fn start(entries: Vec<XferEntry>, zones: &ZoneState, zonemd: ZonemdPolicy) -> Refresh {
     StagedRefresh::for_entries(entries, zonemd, Default::default(), Duration::from_secs(1))
         .unwrap()
@@ -46,7 +41,6 @@ fn a_new_task_keeps_the_transferred_zones_it_owns_and_drops_the_rest() {
         transferred(&catalog, "member.test"),
         transferred(&catalog_entry("gone.test", primary), "orphan.test"),
         transferred(&zone_entry("stale.test", primary), "stale.test"),
-        // A catalog is followed, not served.
         transferred(&zone_entry("catalog.test", primary), "catalog.test"),
         soa_zone("configured.test", 1, TIMERS),
     ]);
@@ -106,7 +100,6 @@ fn a_new_task_adopts_what_the_stopped_one_installed_by_the_entry_that_transferre
     let (members, _) = paid(&stopped);
     stopped.park();
 
-    // The secondary left the config; the catalog stayed.
     let next = start(vec![catalog_entry("catalog.test", primary)], &zones, policy);
     assert!(
         members > 0 && paid(&next) == (members, false),
@@ -139,7 +132,6 @@ fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
         ]
     };
     let mut stopped = start(entries(), &zones, policy);
-    // Checked just now, so each is due again long after the next task starts.
     let checked = uptime().as_secs();
     for origin in ["kept.test", "member.test"] {
         let job = take(&mut stopped, origin);
@@ -172,7 +164,6 @@ fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
     );
     next.park();
 
-    // The member is a secondary of its own now.
     let before = uptime().as_secs();
     let moved = start(vec![zone_entry("member.test", primary)], &zones, policy);
     let now = uptime().as_secs();
@@ -211,8 +202,6 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
     let policy = ZonemdPolicy::of(&Config::default());
     mark_secondary_refresh(&path, unix_now() - 100, 1).unwrap();
     let mut stopped = start(vec![kept()], &zones, policy);
-    // A failed check keeps the last good one and puts the next an hour off, so the round below
-    // sends nothing.
     let job = take(&mut stopped, "kept.test");
     stopped.schedule.finish(
         &job,
@@ -221,7 +210,6 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
         3_600,
         Some(86_400),
     );
-    // It wrote the file before the wall clock went an hour ahead.
     let clocks = Clocks::now();
     stopped.state_clocks = Clocks {
         wall: clocks.wall - 3_600,
@@ -242,7 +230,6 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
 }
 
 #[test]
-/// Its new file gets the copy held, so a restart serves that copy and not one the file held before.
 fn a_zone_whose_file_changed_saves_the_copy_held_there() {
     let dir = ScratchDir::new();
     let primary: std::net::SocketAddr = PRIMARY.parse().unwrap();

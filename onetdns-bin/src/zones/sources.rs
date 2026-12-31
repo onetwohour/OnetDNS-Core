@@ -1,6 +1,3 @@
-//! Zone sources besides the config's zone files, such as a zone directory or a database: which ones
-//! the config names, and what each of them gives.
-
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
@@ -26,11 +23,9 @@ use crate::resolver::host::bootstrap_host_resolver;
 
 type Opened = Result<Box<dyn ZoneSource>, String>;
 
-/// A source the config names.
 struct SourceSpec<'c> {
-    /// The setting that names it, for errors.
     setting: &'static str,
-    /// Where it reads from, without credentials. Its zones carry this name.
+    /// Without credentials. Its zones carry this name.
     name: Arc<str>,
     /// Differs when the name, how the source is reached, or what it may give does.
     key: String,
@@ -64,12 +59,11 @@ impl<'c> SourceSpec<'c> {
     }
 }
 
-/// The name of the source that reads the zone files in `dir`.
 pub(super) fn dir_source_name(dir: &Path) -> String {
     format!("dir:{}", dir.display())
 }
 
-/// In the order that decides which zone of a name is served: the one of the last source.
+/// Of zones of one name, the one of the last source is served.
 fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
     let mut specs = Vec::new();
     if let Some(dir) = &cfg.zones_dir {
@@ -155,8 +149,7 @@ fn etcd_source(cfg: &Config, endpoint: &str) -> Opened {
             "The server name '{host}' can be resolved only with a bootstrap setting"
         ));
     }
-    // Resolved at each read, so a name that does not resolve fails that read, which keeps the zones
-    // etcd gave before and is retried.
+    // Resolved at each read, so a failure keeps the zones given before and is retried.
     source = source.with_resolver(bootstrap_host_resolver(cfg));
     if let Some(ca) = &cfg.zones_etcd_ca {
         let roots = read_regular(ca)
@@ -173,12 +166,11 @@ fn etcd_source(cfg: &Config, endpoint: &str) -> Opened {
     Ok(Box::new(source))
 }
 
-/// One key per source. A change to what a source gives or how it is reached alters its key.
 pub(crate) fn source_keys(cfg: &Config) -> Vec<String> {
     source_specs(cfg).into_iter().map(|spec| spec.key).collect()
 }
 
-/// Whether the settings of every source allow reading it, told without reaching it.
+/// Told without reaching them.
 pub(crate) fn check_sources(cfg: &Config) -> Result<(), String> {
     for spec in source_specs(cfg) {
         spec.open()?
@@ -188,7 +180,6 @@ pub(crate) fn check_sources(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// An open source, which the zone watch reads again and again.
 pub(crate) struct RunningSource {
     name: Arc<str>,
     key: String,
@@ -201,7 +192,6 @@ struct SourceWatch {
     failures: u64,
 }
 
-/// What a source gives a store being built.
 pub(crate) struct SourceRead {
     running: Arc<RunningSource>,
     given: Given,
@@ -219,9 +209,7 @@ enum Given {
     },
 }
 
-/// Opens and reads the sources of `cfg` that are not among `running`. That can take as long as a
-/// server may take to answer, so the zone change lock must not be held. Fails when a source cannot
-/// be opened; the zone watch goes on trying one that cannot be read.
+/// Can take as long as a server's timeout, so do not hold the zone change lock.
 pub(crate) fn read_sources(
     cfg: &Config,
     running: &[Arc<RunningSource>],
@@ -295,9 +283,7 @@ impl SourceRead {
         &self.running
     }
 
-    /// The zones the source gives a store built over `store`. A copy held there from a source of
-    /// its name stands where this one could not be read, gave a zone that failed ZONEMD, or read
-    /// the file before this server last wrote it.
+    /// A copy in `store` stands in where this read failed or is older.
     pub(super) fn zones(&self, ledger: &ZoneLedger, store: &ZoneStore) -> Vec<Zone> {
         let held = ledger
             .place_named(&self.running.name)
@@ -319,7 +305,7 @@ impl SourceRead {
     }
 }
 
-/// Whether `zone` is what its file holds now, so a read that gave something else is older.
+/// A read that gave something else is older.
 fn file_holds(zone: &Zone) -> bool {
     zone.home()
         .file
@@ -332,7 +318,6 @@ impl RunningSource {
         &self.name
     }
 
-    /// Reads the source again and serves what changed.
     pub(super) fn refresh(self: &Arc<Self>, zones: &ZoneState) {
         let mut watch = self.watch.lock_recover();
         match watch.source.poll() {
@@ -363,10 +348,7 @@ impl RunningSource {
 }
 
 impl ZoneState {
-    /// Serves what `source` has now, the zones in `read`, in one store change. Zones it gave
-    /// unchanged stay as they are, and so do those that fail ZONEMD. Returns the names it no longer
-    /// has, and how many zones are new, changed or gone. A source the config meanwhile dropped
-    /// changes nothing.
+    /// A source the config meanwhile dropped changes nothing.
     fn take_read(&self, source: &Arc<RunningSource>, read: &ZoneStore) -> (Vec<Name>, usize) {
         let mut ledger = self.ledger.lock_recover();
         let store = self.store.load();

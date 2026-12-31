@@ -92,7 +92,6 @@ fn listening_sockets_close_on_exec() {
 }
 
 #[test]
-/// A thread pinned outside the set never runs at all.
 fn worker_affinity_uses_only_the_inherited_cpu_set() {
     let allowed = [0b1010u64, 0b10];
     assert_eq!(allowed_cpu(&allowed, 0), Some(1));
@@ -104,7 +103,6 @@ fn worker_affinity_uses_only_the_inherited_cpu_set() {
 
 #[cfg(windows)]
 #[test]
-/// A silently failing call is the same as no optimisation.
 fn windows_worker_ideal_processor_is_actually_applied() {
     let previous = windows::pin_to_core(0);
     assert_ne!(

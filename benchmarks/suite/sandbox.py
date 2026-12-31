@@ -16,13 +16,10 @@ import time
 from pathlib import Path
 
 MARKER = "ONETDNS_SUITE_SANDBOX"
-# RFC 2544's network for benchmarks. Loopback addresses would not do: every namespace routes them
-# to its own loopback, never over the pair.
+# RFC 2544's network: loopback addresses would never cross the pair.
 PREFIX = 15
 NETWORK = f"198.18.0.0/{PREFIX}"
 ENGINES = "198.18.0.1"
-# The world's servers: the delegation hierarchy's root, TLD, and leaf
-# (dns-recurse/generate-delegation.sh), and the forwarding engines' upstream.
 ROOT, TLD, LEAF, UPSTREAM = "198.18.1.1", "198.18.2.1", "198.18.3.1", "198.18.4.1"
 
 

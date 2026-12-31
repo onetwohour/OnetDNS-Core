@@ -1,8 +1,3 @@
-//! Measures online signing cost. Signing covers the whole zone when it loads or when DDNS edits it,
-//! not each query, so this number is the start and reload delay of a signed zone, during which the
-//! zone answers with its old content. Each denial method (NSEC, NSEC3) is measured separately;
-//! NSEC3 hashes every name, so its cost differs.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::net::Ipv4Addr;
@@ -12,7 +7,6 @@ use std::time::Instant;
 use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, SignAlgorithm, ZoneSigner};
 use onetdns_proto::{Name, RData, Record, Soa};
 
-/// Tracks live bytes and the peak.
 struct TrackingAllocator;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -68,7 +62,6 @@ unsafe impl GlobalAlloc for TrackingAllocator {
 #[global_allocator]
 static ALLOCATOR: TrackingAllocator = TrackingAllocator;
 
-/// One A record per name.
 fn zone_records(origin: &Name, host_count: usize) -> Vec<Record> {
     let origin_text = origin.to_ascii_lower();
     let ns = Name::from_str(&format!("ns.{origin_text}")).unwrap();
@@ -107,7 +100,6 @@ fn peak_mib(baseline: usize) -> f64 {
     PEAK.load(Ordering::Relaxed).saturating_sub(baseline) as f64 / (1024.0 * 1024.0)
 }
 
-/// Time and extra peak memory to sign the zone once with `mode`.
 fn measure(records: &[Record], signer: &ZoneSigner, mode: &DenialMode) -> (f64, f64, usize) {
     let baseline = CURRENT.load(Ordering::Relaxed);
     reset_peak();
@@ -121,9 +113,6 @@ fn measure(records: &[Record], signer: &ZoneSigner, mode: &DenialMode) -> (f64, 
     (elapsed, peak, count)
 }
 
-/// Splits the cost of one signature into the curve operation and everything before it, to tell
-/// where a gap to the comparison engine can be closed: if the curve dominates it is the crypto
-/// library's choice, if the front dominates this server can fix it.
 fn breakdown(signer: &ZoneSigner) {
     let origin = Name::from_str("bench.test").unwrap();
     let rrset = vec![Record::new(
@@ -139,24 +128,18 @@ fn breakdown(signer: &ZoneSigner) {
     }
     let full = started.elapsed().as_secs_f64() * 1e6 / iterations as f64;
 
-    // Signs a fixed digest with the same key, leaving out canonical serialisation, SHA-256 and
-    // record assembly.
+    // Leaves out canonical form, SHA-256 and record assembly.
     let curve = signer.bench_raw_sign_us(iterations);
     let _ = &origin;
     println!("sign_rrset_us,{full:.2}");
     println!("raw_ecdsa_us,{curve:.2}");
     println!("prep_us,{:.2}", full - curve);
-    // The gap that switching to algorithm 15 would close. The crate is already in the tree, so no
-    // new dependency.
     println!(
         "raw_ed25519_us,{:.2}",
         ZoneSigner::bench_ed25519_sign_us(iterations)
     );
 }
 
-/// Re-signing after editing one record, which is what DDNS updates and control plane edits do.
-/// Re-signing everything makes this grow with the zone, and the zone answers with its old content
-/// meanwhile.
 fn incremental(origin: &Name, signer: &ZoneSigner) {
     let owners: usize = std::env::var("ONETDNS_SIGN_OWNERS")
         .ok()
@@ -169,8 +152,6 @@ fn incremental(origin: &Name, signer: &ZoneSigner) {
     let signed = sign_zone_with(&records, signer, 1_700_000_000, &mode);
     println!("first_sign_secs,{:.3}", started.elapsed().as_secs_f64());
 
-    // Only one name's address changes; the NSEC chain stays, so only that RRset needs a new
-    // signature.
     let mut changed = records.clone();
     let target =
         Name::from_str(&format!("host{}.{}", owners / 2, origin.to_ascii_lower())).unwrap();
@@ -220,7 +201,6 @@ fn main() {
         return;
     }
 
-    // Next to the comparison engine, run one size only so the CPU time belongs to that size.
     let sizes: Vec<usize> = match std::env::var("ONETDNS_SIGN_OWNERS") {
         Ok(raw) => raw
             .split(',')
@@ -233,7 +213,6 @@ fn main() {
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(3);
 
-    // Against the comparison engine, the algorithm decides the result.
     let algorithm = std::env::var("ONETDNS_SIGN_ALGORITHM")
         .ok()
         .and_then(|name| SignAlgorithm::from_str(&name))

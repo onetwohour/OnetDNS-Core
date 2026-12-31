@@ -1,5 +1,3 @@
-//! NOTIFY from a primary, which schedules a refresh of the zone.
-
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
@@ -16,7 +14,6 @@ use crate::native::query::base_edns;
 use crate::native::response::{base_response, edns_error_resp, finalize};
 use crate::native::NativeServer;
 
-/// Zones a primary reported changed, waiting for a refresh.
 #[derive(Default)]
 pub struct NotifyKick(std::sync::Mutex<Kicks>);
 
@@ -24,8 +21,6 @@ pub struct NotifyKick(std::sync::Mutex<Kicks>);
 struct Kicks {
     /// Lowercase, as the refresh schedule keys zones.
     pending: HashSet<Name>,
-    /// The refresh task's, set each time it takes the zones; whoever pushes one next takes and
-    /// wakes it.
     waker: Option<Arc<Waker>>,
 }
 
@@ -46,7 +41,6 @@ impl NotifyKick {
         }
     }
 
-    /// Takes every pending zone; the next push wakes `waker`.
     pub fn take(&self, waker: &Arc<Waker>) -> HashSet<Name> {
         let mut kicks = self.0.lock_recover();
         kicks.waker = Some(waker.clone());
@@ -54,16 +48,11 @@ impl NotifyKick {
     }
 }
 
-/// Who may send NOTIFY, and the TSIG keys each may sign with. Anyone can send NOTIFY from a forged
-/// address, so checking one costs a lookup, not a pass over the configured zones.
+/// Anyone can forge the source, so a check must not walk the configured zones.
 #[derive(Clone, Default)]
 pub struct NotifySources {
-    /// Secondary and catalog zones by canonical name, with their primary and key.
     zones: HashMap<Vec<u8>, (IpAddr, Option<Name>)>,
-    /// Catalog members come and go at run time, so a catalog primary may report any zone, and the
-    /// refresh task drops zones it does not know. Only that task knows a member's catalog, so a
-    /// primary of several catalogs may sign with the key of any of them, and with none if one of
-    /// them has no key.
+    /// Any zone, as only the refresh task knows a catalog's members.
     catalog_primaries: HashMap<IpAddr, Box<[Name]>>,
 }
 
@@ -97,8 +86,7 @@ impl NotifySources {
         }
     }
 
-    /// The TSIG keys a NOTIFY for `zone` from `source` must be signed with one of, empty when it
-    /// needs no key, or None when `source` may not send it.
+    /// Empty when it needs no key; None when `source` may not send it.
     pub fn keys(&self, zone: &Name, source: IpAddr) -> Option<&[Name]> {
         let mut key = [0u8; 255];
         zone.canonical_key_into(&mut key)
@@ -110,7 +98,6 @@ impl NotifySources {
 }
 
 impl NativeServer {
-    /// Accepts NOTIFY only from a configured primary.
     pub(crate) fn handle_notify(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
         let authority = self.authority.load();
         if request.header.response {
@@ -120,7 +107,7 @@ impl NativeServer {
         m.header.opcode = 4;
         m.header.authoritative = true;
         m.additionals.clear();
-        // RFC 6891 applies here too; the OPT goes before the TSIG so the signature covers it.
+        // RFC 6891 applies here too; before the TSIG, so the signature covers it.
         if request.opt().is_some() {
             m = finalize(
                 m,

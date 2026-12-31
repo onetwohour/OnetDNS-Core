@@ -14,7 +14,6 @@ use onetdns_security::IpAcl;
 use crate::native::{NativeFeatures, NativeServer, Resolver};
 
 #[test]
-/// An OPT speaks for the server that sent it, except for the reason it gives for the answer.
 fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
     use onetdns_proto::EDE_OPTION;
 
@@ -52,7 +51,6 @@ fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
         sent(vec![cookie, reason.clone()]),
         [ours.options[0].clone(), reason.clone()]
     );
-    // The most an OPT holds next to this server's own option.
     let long = |spare: usize| (EDE_OPTION, vec![0; usize::from(u16::MAX) - 5 - 4 - spare]);
     assert_eq!(sent(vec![long(0)]).len(), 2);
     assert_eq!(
@@ -521,8 +519,6 @@ fn postprocess_minimal_responses_and_padding() {
 }
 
 #[test]
-/// Minimal responses cut only what a whole answer does not need: an alias that ends in no data
-/// keeps its SOA, and a wildcard answer keeps the proof a validating client checks it with.
 fn minimal_responses_keep_what_the_answer_needs() {
     let f = NativeFeatures {
         minimal_responses: true,
@@ -598,7 +594,6 @@ fn dns64_synthesis_caps_ttl_with_negative_soa() {
 fn wire_store_does_not_leak_client_specific_cname_block() {
     use onetdns_runtime::WireDisposition;
 
-    /// Hides a blocked name behind an alias.
     struct CloakedAnswer;
     impl Resolver for CloakedAnswer {
         fn resolve(&self, request: &Message) -> Option<Message> {

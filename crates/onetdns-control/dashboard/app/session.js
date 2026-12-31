@@ -1,5 +1,3 @@
-// Login, logout and the first load after login.
-
 class Session extends Part {
   initial(){
     return {
@@ -20,14 +18,11 @@ class Session extends Part {
     try{localStorage.removeItem('onetdns_token');}catch(e){}
     if(typeof document!=='undefined')document.querySelectorAll('input[type="file"]').forEach(input=>{try{input.value='';}catch(e){}});
     const state=reason==='auth-expired'?'auth-expired':'offline';
-    // 왜 로그인 화면으로 돌아왔는지는 이유마다 다르다. 비밀번호를 스스로 바꾼 것을
-    // 만료라고 하면 바뀌었는지조차 알 수 없다.
     const notice=reason==='auth-expired'?'로그인이 만료되었습니다. 다시 로그인하세요'
       :reason==='password-changed'?'비밀번호를 변경했습니다. 새 비밀번호로 로그인하세요':'';
     this.setState(this.sessionResetPatch(state,notice));
   }
-  // 업데이트로 다시 시작하면 메모리에 있던 세션이 사라진다. 그때의 401은 만료가 아니라
-  // 다시 시작했다는 뜻이므로, 새 버전의 화면을 받도록 페이지를 다시 읽는다.
+  // Sessions are in memory, so a 401 after an update means the server started over.
   authExpired(){if(this.app.updates._updateWatch&&this.app.updates._updateWatch.kind!=='check')return this.reloadAfterRestart();this.clearSession('auth-expired');}
   reloadAfterRestart(){this.app.updates._updateWatch=null;try{sessionStorage.setItem('onetdns_notice','update-restart');}catch(e){}window.location.reload();}
   reloadAfterHandoff(version){this.app.updates._updateWatch=null;try{sessionStorage.setItem('onetdns_notice','update-handoff:'+version);}catch(e){}window.location.reload();}
@@ -73,8 +68,7 @@ class Session extends Part {
     if(r.ok){
       this._booted=false;
       this.setState(s=>({authPending:false,forms:{...s.forms,loginPassword:''}}));
-      // checkAuth의 setState 완료를 기다리지 않고 state를 읽으면 이전 false를 볼 수 있어
-      // 성공 로그인에 실패 토스트가 뜬다. 반환값으로 판단한다.
+      // setState has not finished yet, so the state may still say logged out.
       const logged=await this.checkAuth();
       if(logged)this.toastMsg('로그인되었습니다');else this.toastMsg('인증 정보를 확인하세요',true);
     }else{
@@ -83,10 +77,7 @@ class Session extends Part {
     }
   };
   setupKeyDown=(e)=>{if(e.key==='Enter')this.createAccount();};
-  /**
-   * 첫 관리자 계정을 만들고 그대로 로그인한다. 계정이 하나라도 있으면 서버가 409로
-   * 막으므로 화면 조건만으로 막지 않는다.
-   */
+  // The server answers 409 once any account exists, so this page need not be trusted.
   createAccount=async()=>{
     if(this.state.authPending)return;
     const f=this.state.forms;

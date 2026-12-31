@@ -36,9 +36,6 @@ fn defaults_validate() {
 }
 
 #[test]
-/// A bad `rebind_allow` name is filtered at runtime and the exception vanishes; a bad
-/// `domain_insecure` name fails resolver setup. The server name goes in one TXT string, so over
-/// 255 bytes no answer can be built.
 fn values_dropped_or_fatal_at_runtime_are_rejected() {
     for text in [
         "rebind_allow = [\"bad name\"]\n",
@@ -106,7 +103,6 @@ fn effective_json_is_valid_and_masks_secrets() {
     );
 }
 
-/// The dashboard sends shown values back, and the schema's defaults are shown values.
 #[test]
 fn enum_values_are_shown_as_the_file_writes_them() {
     for key in KEYS {

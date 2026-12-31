@@ -17,16 +17,15 @@ from pathlib import Path
 from sandbox import LEAF, NETWORK, ROOT, TLD, UPSTREAM
 
 ZONE = "bench.test"
-# Names the realistic mix draws from: far more than a default cache holds, so its tail misses.
+# Far more than a default cache holds, so the mix's tail misses.
 UNIVERSE = 1_000_000
-# Absent names, the source of the mix's NXDOMAIN share.
+# The source of the mix's NXDOMAIN share.
 ABSENT = 100_000
-# The most popular names, which the hit scenarios ask: few enough for every default cache.
+# Few enough for every default cache.
 HOT = 10_000
-# Names a miss scenario asks once each: 20 seconds at 100k queries a second.
+# 20 seconds at 100k queries a second.
 UNIQUE = 2_000_000
-# Zones in each delegation hierarchy and names in each: 200,000 names keep a recursion leg cold,
-# and one name in ten is the first of its zone.
+# 200,000 names keep a recursion leg cold, and one in ten is the first of its zone.
 ZONES = 20_000
 NAMES_PER_ZONE = 10
 SEED = 20261209
@@ -36,11 +35,10 @@ SEED = 20261209
 class Mix:
     """A realistic query stream; README.md gives the source of each share."""
 
-    # Name popularity follows Zipf with this exponent.
     zipf: float = 0.91
     blocked: float = 0.15
     absent: float = 0.135
-    # Of the queries for present names: A, AAAA, and HTTPS.
+    # A, AAAA and HTTPS.
     types: tuple[float, float, float] = (0.53, 0.26, 0.21)
 
     @property
@@ -124,7 +122,6 @@ class Fixtures:
         self.source = source
         self.onetdns = onetdns
         self.dnssec_tool = dnssec_tool
-        # Each world server runs this many, one for each CPU the world has.
         self.workers = workers
         root.mkdir(parents=True, exist_ok=True)
 

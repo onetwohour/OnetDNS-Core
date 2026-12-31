@@ -16,7 +16,6 @@ fn queries(history: &MetricHistory, range: GraphRange, now_sec: u64) -> Vec<u64>
 }
 
 #[test]
-/// The sampler wakes as a second begins; the dashboard asks in the middle of one.
 fn what_a_second_counted_stays_in_that_second() {
     let mut history = MetricHistory::default();
     history.sample(asked(0), 1_000);
@@ -38,11 +37,9 @@ fn what_a_second_counted_stays_in_that_second() {
 }
 
 #[test]
-/// The bins of every range meet the moment it starts, with one more before them, and no two
-/// carry the same time.
 fn a_graph_covers_its_range() {
     let mut history = MetricHistory::default();
-    // Not on a minute, so that the last bin of the longer ranges is still filling.
+    // Not on a minute, so the last bin of the longer ranges is still filling.
     let start = 1_700_000_017;
     let now = start + WEEK.reach_secs() + 3_600;
     for now_sec in start..=now {
@@ -99,8 +96,6 @@ fn history_points_keep_requested_long_range() {
 }
 
 #[test]
-/// A minute whose newest second is recent enough stays, and a graph as long as the retention
-/// is whole.
 fn retention_drops_only_what_is_wholly_too_old() {
     let recorded = |retention_secs, seconds: u64| {
         let mut history = MetricHistory {
@@ -134,16 +129,13 @@ fn retention_drops_only_what_is_wholly_too_old() {
 }
 
 #[test]
-/// The next process reads the history in one line, with the statistics line's limit, and keeps
-/// every interval of it.
 fn the_fullest_history_reads_back() {
     let mut history = MetricHistory {
         retention_secs: 30 * 24 * 60 * 60,
         ..MetricHistory::default()
     };
     let start = 1_000_000_000;
-    // Ends past a minute, so that both ends of the per-minute range are partial. The second
-    // sample of the last second starts the next one.
+    // Ends past a minute, so both ends of the per-minute range are partial.
     let end = start + WEEK.reach_secs() + 100;
     for now in (start..=end).chain([end]) {
         history.sample(Totals::default(), now);
@@ -210,8 +202,6 @@ fn a_clock_moved_back_keeps_history_in_order() {
 }
 
 #[test]
-/// What the dropped seconds counted leaves their minute too, whether the clock stays in the
-/// minute or goes back into it from the next.
 fn a_clock_moved_back_counts_alike_in_seconds_and_minutes() {
     for went_to in [40, 75] {
         let mut history = MetricHistory::default();
@@ -244,8 +234,6 @@ fn a_clock_moved_back_counts_alike_in_seconds_and_minutes() {
 }
 
 #[test]
-/// A predecessor that sampled twice in its last second hands over an interval ending a second
-/// ahead, which a sample here in that same second must keep.
 fn a_merged_interval_of_this_second_is_kept() {
     let mut theirs = MetricHistory::default();
     theirs.sample(asked(3), 1_000);

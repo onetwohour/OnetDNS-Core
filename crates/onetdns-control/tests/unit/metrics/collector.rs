@@ -21,8 +21,6 @@ fn history_queries(recorder: &Recorder) -> u64 {
 }
 
 #[test]
-/// The successor's totals, top lists, graph and query log go on from the predecessor's: nothing
-/// counted twice, nothing lost, the predecessor's log IDs kept and its own numbered after them.
 fn a_successor_goes_on_counting_from_the_predecessor_state() {
     let (old, _) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     ask(&old, "a1.example", Action::Resolved, true);
@@ -30,7 +28,6 @@ fn a_successor_goes_on_counting_from_the_predecessor_state() {
     ask(&old, "a3.example", Action::Resolved, true);
     ask(&old, "s1.example", Action::Resolved, false);
     ask(&old, "s2.example", Action::Resolved, false);
-    // Exported at once: what is still queued is counted first.
     let state = old.export_state(usize::MAX).unwrap();
 
     let (new, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
@@ -90,7 +87,6 @@ fn a_successor_goes_on_counting_from_the_predecessor_state() {
 }
 
 #[test]
-/// A successor that masks clients masks the ones it takes over too.
 fn a_successor_masks_what_it_takes_over() {
     let (old, _) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     ask(&old, "a1.example", Action::Resolved, true);
@@ -113,8 +109,6 @@ fn a_successor_masks_what_it_takes_over() {
 }
 
 #[test]
-/// Records the successor trimmed before the merge leave a gap after the predecessor's; a new
-/// subscription reads across it.
 fn a_subscription_reads_across_the_gap_a_merge_leaves() {
     let (old, _) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     ask(&old, "a1.example", Action::Resolved, true);
@@ -140,8 +134,6 @@ fn a_subscription_reads_across_the_gap_a_merge_leaves() {
 }
 
 #[test]
-/// A predecessor that ended without handing over its state still saved it; the successor adds
-/// what the stats file and the store hold instead, and numbers its own records after the store's.
 fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
     let dir = ScratchDir::new();
     let saved = PersistOpts {
@@ -151,7 +143,6 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
     let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), saved.clone());
     ask(&old, "a1.example", Action::Resolved, true);
     ask(&old, "a2.example", Action::Blocked, true);
-    // Turning persistence off saves the last state, as a predecessor does when it lets go.
     old.export_state(usize::MAX).unwrap();
     old_stats
         .reconfigure_persist(PersistOpts::default())
@@ -180,8 +171,6 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
 }
 
 #[test]
-/// With a store open, the predecessor hands over no query log; the successor reads the newest
-/// records from the store it closed, so a large ring cannot outgrow the handoff.
 fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
     let dir = ScratchDir::new();
     let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
@@ -219,12 +208,10 @@ fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_record_path -- --ignored --nocapture"]
-/// What one record call costs a worker while the collector keeps up, alone and with others on
-/// their own shards, and what the collector spends on each record it takes.
 #[expect(clippy::too_many_lines)]
 fn bench_record_path() {
     const ROUNDS: usize = 200;
-    // Well inside the shards' share, so the rounds measure the push and not the drop.
+    // Within the shards' share, so the rounds measure the push and not the drop.
     const PER_ROUND: usize = 2_000;
     let name = Name::from_str("bench.example.com").unwrap();
     let answers: Vec<onetdns_proto::Record> = (1..=2)
@@ -279,7 +266,6 @@ fn bench_record_path() {
                             }
                             busy_ns
                                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            // Untimed: the collector empties the shard before the next round.
                             while shard.holds_records() {
                                 std::thread::yield_now();
                             }
@@ -298,7 +284,6 @@ fn bench_record_path() {
         }
     }
 
-    // `live` adds a subscriber reading every record on its own thread.
     for (querylog, live) in [(false, false), (true, false), (true, true)] {
         let opts = RecorderOpts {
             anonymize: Some(AnonymizePrefixes { v4: 24, v6: 56 }),
@@ -309,7 +294,6 @@ fn bench_record_path() {
         let mut collector =
             Collector::new(stats.clone(), Arc::new(AtomicUsize::new(2 * PER_ROUND)));
         let mut subscriber = stats.subscribe_after(None);
-        // The next ID the subscriber reads; 0 once it fell behind.
         let read_to = AtomicU64::new(1);
         let stop = AtomicBool::new(false);
         let mut encoded = Vec::new();
@@ -358,7 +342,6 @@ fn bench_record_path() {
                 let started = Instant::now();
                 assert!(collector.drain());
                 spent += started.elapsed();
-                // Untimed: the subscriber reads the round before the next one comes.
                 let next = (PER_ROUND * (round + 1) + 1) as u64;
                 while live && (1..next).contains(&read_to.load(Ordering::Acquire)) {
                     std::thread::yield_now();
@@ -408,8 +391,7 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
     drop(recorder);
     assert!(runtime.upgrade().is_some());
 
-    // Dropped on another thread, so a collector that never stops fails the test instead of
-    // hanging it.
+    // On another thread, so a collector that never stops fails the test, not hangs it.
     let (dropped, done) = mpsc::channel();
     std::thread::spawn(move || {
         drop(clone);
@@ -429,8 +411,6 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
 }
 
 #[test]
-/// Idle, the collector sleeps until a record or a request wakes it, or until the stats file is due.
-/// A change to the stats file settings moves that time, so it wakes the collector too.
 fn an_idle_collector_sleeps_until_woken_or_a_save_is_due() {
     let dir = ScratchDir::new();
     let persist = PersistOpts {
@@ -477,8 +457,6 @@ fn an_idle_collector_sleeps_until_woken_or_a_save_is_due() {
 }
 
 #[test]
-/// The last save to a stats file given up counts what the shards still hold, in the totals and the
-/// top lists alike.
 fn a_stats_file_given_up_last_saves_what_is_queued() {
     let dir = ScratchDir::new();
     let path = dir.join("stats.json");
@@ -502,7 +480,6 @@ fn a_stats_file_given_up_last_saves_what_is_queued() {
     );
 }
 
-/// Turns the stats file off, answering as the collector the request that moves it.
 fn give_up_stats_file(
     stats: &Stats,
     collector: &mut Collector,
@@ -520,7 +497,6 @@ fn give_up_stats_file(
 }
 
 #[test]
-/// What is still queued when the process stops reaches the disk without waiting for the period.
 fn save_now_writes_what_is_still_queued() {
     let dir = ScratchDir::new();
     let persist = PersistOpts {
@@ -546,12 +522,10 @@ fn save_now_writes_what_is_still_queued() {
         saved.contains("counted.example"),
         "슬롯에 남은 통계 이벤트가 상위 목록에 저장되지 않았다: {saved}"
     );
-    // The last recorder saves once more as it stops, recreating the directory.
     drop((recorder, stats));
 }
 
 #[test]
-/// A gap would make subscribers think they missed something.
 fn non_log_events_do_not_gap_log_ids() {
     let (rec, stats) = channel(32, 100, 0, RecorderOpts::default(), PersistOpts::default());
     rec.record(
@@ -608,8 +582,6 @@ fn non_log_events_do_not_gap_log_ids() {
 }
 
 #[test]
-/// The collector takes the shards before deleting, so a query logged before the deletion goes too
-/// and memory and the store keep the same records.
 fn clearing_takes_what_the_shards_still_hold() {
     let dir = ScratchDir::new();
     let (events, requests) = mpsc::sync_channel(1);
@@ -641,8 +613,6 @@ fn clearing_takes_what_the_shards_still_hold() {
 }
 
 #[test]
-/// Records are numbered in the order the collector takes them, not by their time, so an older one
-/// can stay behind a newer one past its retention. Every read skips it.
 fn reads_skip_logged_queries_past_the_retention() {
     let (events, _requests) = mpsc::sync_channel(1);
     let stats = Stats::open(
@@ -684,7 +654,6 @@ fn reads_skip_logged_queries_past_the_retention() {
 }
 
 #[test]
-/// With no queries coming, the collector still wakes when the first logged one expires.
 fn an_idle_collector_drops_logged_queries_as_they_expire() {
     let (events, _requests) = mpsc::sync_channel(1);
     let stats = Stats::open(

@@ -1,5 +1,3 @@
-//! The client side of DoH3: DNS queries out, one result per request in.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -12,22 +10,17 @@ use super::message::{encode_message, extract_dns_response, Extracted, H3Response
 use super::{close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED};
 use crate::conn::{Connection, QuicError, Role};
 
-/// Holds a response per request in flight until the caller takes it, each paid for by a share.
 pub struct H3Client {
     conn: Connection,
 
     next_bidi: u64,
-    /// Responses that have not ended yet.
     resp: HashMap<u64, Buffer>,
 
-    /// A DNS answer keeps its share until it is taken.
     ready: VecDeque<(u64, H3Response, Option<Share>)>,
     control: Control,
-    /// Response heads are read a field at a time through it.
     fields: Fields,
 
-    /// Sent but unanswered. Requests at or above the server's GOAWAY ID are not processed; picking
-    /// them from here lets the caller retry them on another connection.
+    /// What the server's GOAWAY leaves out can be asked again on another connection.
     in_flight: HashSet<u64>,
     budget: Arc<Budget>,
 }
@@ -47,13 +40,10 @@ impl H3Client {
         }
     }
 
-    /// The connection stays open and earlier requests can still be answered, but new requests must
-    /// go to another connection.
     pub fn is_going_away(&self) -> bool {
         self.control.peer.goaway.is_some()
     }
 
-    /// Sends SETTINGS as soon as data can go out, with the first request when that is earlier.
     fn maybe_send_setup(&mut self) -> Result<(), QuicError> {
         let ready = (self.conn.is_handshake_complete() && self.conn.can_send_app())
             || self.conn.can_send_early();
@@ -63,9 +53,7 @@ impl H3Client {
         self.control.send_setup(&mut self.conn)
     }
 
-    /// Sends the DNS message `query` as a POST to `path` on a new stream, with transaction ID 0 as
-    /// RFC 8484 recommends: the stream pairs query and answer. GoingAway after the server's GOAWAY;
-    /// RFC 9114 forbids new requests then. Returns the stream.
+    /// RFC 8484: transaction ID 0. RFC 9114: no new requests after GOAWAY.
     pub fn send_request(
         &mut self,
         authority: &str,
@@ -87,7 +75,6 @@ impl H3Client {
             (b"content-length", len_s.as_str().as_bytes()),
         ];
         let mut message = encode_message(&headers, query);
-        // The DATA frame ends the message and carries the query as it is.
         let id_at = message.len() - query.len();
         if let Some(header_id) = message.get_mut(id_at..id_at + 2) {
             header_id.fill(0);
@@ -99,15 +86,12 @@ impl H3Client {
         Ok(id)
     }
 
-    /// Room in the flow control window for a DNS message to each request in flight, beyond what was
-    /// taken. Responses are taken as they arrive, so the window holds back only data out of order.
     fn keep_room_for_responses(&mut self) {
         let responses = self.in_flight.len() as u64 * MAX_DNS_MESSAGE as u64;
         self.conn.allow_peer_data(responses);
     }
 
-    /// One malformed response closes the connection: the next response from that upstream on it
-    /// cannot be trusted either.
+    /// After one malformed response the next on that connection cannot be trusted.
     fn try_extract(&mut self, id: u64, response: Buffer) -> Result<(), QuicError> {
         let (message, share) = response.into_parts();
         match extract_dns_response(&mut self.fields, message) {
@@ -124,16 +108,12 @@ impl H3Client {
         }
     }
 
-    /// Ends only request `id`: closing the connection would lose its other requests.
     fn refuse_response(&mut self, id: u64) {
         self.in_flight.remove(&id);
         self.ready.push_back((id, H3Response::NoRoom, None));
         self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
     }
 
-    /// An HTTP/3 connection error is sent to the peer, the connection is closed, and the error is
-    /// returned; the QUIC layer has already reported its own errors. A datagram for a closed
-    /// connection goes to the QUIC layer only.
     pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         self.conn.recv_datagram(dg)?;
         if self.conn.is_closed() {
@@ -172,11 +152,8 @@ impl H3Client {
         Ok(())
     }
 
-    /// Response data on request stream `id` as it arrives. The connection reports a stream's end
-    /// once, with its last data.
     fn on_response(&mut self, id: u64, data: Vec<u8>, fin: bool) -> Result<(), QuicError> {
-        // A request left out by GOAWAY ends unanswered, and one whose result is out or that was
-        // cancelled keeps no state: what the server sent before seeing STOP_SENDING still arrives.
+        // What the server sent before it saw STOP_SENDING still arrives.
         if self.left_out(id) || !self.in_flight.contains(&id) {
             return Ok(());
         }
@@ -196,13 +173,10 @@ impl H3Client {
         }
     }
 
-    /// Whether the server's GOAWAY leaves request `id` out.
     fn left_out(&self, id: u64) -> bool {
         self.control.peer.goaway.is_some_and(|first| id >= first)
     }
 
-    /// Each request yields one result; for one that already has a result, only its leftover stream
-    /// state goes.
     fn end_unanswered(&mut self, id: u64, unprocessed: bool) {
         self.resp.remove(&id);
         if self.in_flight.remove(&id) {
@@ -215,8 +189,6 @@ impl H3Client {
         }
     }
 
-    /// The next result: one for each request sent with send_request and not cancelled before it
-    /// ended.
     pub fn next_response(&mut self) -> Option<(u64, H3Response)> {
         let (id, response, _) = self.ready.pop_front()?;
         if let Some(room) = queue_room(self.ready.len(), self.ready.capacity()) {
@@ -225,9 +197,6 @@ impl H3Client {
         Some((id, response))
     }
 
-    /// Stops waiting for the response to request `id`. STOP_SENDING with H3_REQUEST_CANCELLED asks
-    /// the server to stop, a request not yet sent never goes, and what still arrives on the stream
-    /// is dropped.
     pub fn cancel(&mut self, id: u64) {
         if self.in_flight.remove(&id) {
             self.resp.remove(&id);
@@ -235,12 +204,10 @@ impl H3Client {
         }
     }
 
-    /// Whether a request still waits for its response.
     pub fn awaits_answer(&self) -> bool {
         !self.in_flight.is_empty()
     }
 
-    /// An already closed connection keeps its first reason.
     pub fn close(&mut self, error: H3Error) {
         self.conn.close(error.code(), error.reason());
     }

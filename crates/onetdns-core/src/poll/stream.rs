@@ -2,8 +2,7 @@ use std::io::{self, Read, Write};
 
 use super::{pipe, AsSocket, Pipe};
 
-/// Ends the wait of a thread that watches its socket. No wake is lost: a stream delivers it, and
-/// one too full to take it has others to deliver.
+/// A stream too full to take a wake has others to deliver.
 pub struct Waker {
     reader: Pipe,
     writer: Pipe,
@@ -17,7 +16,6 @@ impl Waker {
         Ok(Self { reader, writer })
     }
 
-    /// Readable once woken, until `clear`.
     pub fn socket(&self) -> &impl AsSocket {
         &self.reader
     }

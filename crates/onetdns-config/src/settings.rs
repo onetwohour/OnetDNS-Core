@@ -47,21 +47,17 @@ use crate::key::Shown;
 use crate::keys::{Config, KEYS};
 
 impl Config {
-    /// Checks relations between values; formats were checked while parsing. Fails closed: not
-    /// starting beats running with a dangerous config.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.check(&mut Vec::new())
     }
 
-    /// Settings that will not work under current conditions, and risky choices. Not refused: the
-    /// operator decides. Logged when a generation starts and printed by `check`.
+    /// Settings that will not work now and risky choices: the operator decides.
     pub fn advisories(&self) -> Vec<String> {
         let mut out = Vec::new();
         let _ = self.check(&mut out);
         out
     }
 
-    /// The advisories this config has and `previous` did not: what a change brought.
     pub fn advisories_since(&self, previous: &Config) -> Vec<String> {
         let before: HashSet<String> = previous.advisories().into_iter().collect();
         let mut out = self.advisories();
@@ -69,8 +65,6 @@ impl Config {
         out
     }
 
-    /// Refuses only values that are wrong in themselves; settings that will not work under current
-    /// conditions go to `soft`.
     fn check(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         self.check_listen(soft)?;
         self.check_upstream(soft)?;
@@ -89,7 +83,6 @@ impl Config {
         Ok(())
     }
 
-    /// Secrets are masked.
     pub fn effective_json(&self) -> String {
         let mut out = Shown::default();
         for key in KEYS {

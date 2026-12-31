@@ -2,7 +2,6 @@ use super::*;
 
 use onetdns_filter::SharedFilter;
 
-/// Blocks `blocked.test` and has no upstream, so every answer comes from the handler itself.
 fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
     let engine = onetdns_filter::build_from_str(
         "||blocked.test^\n",
@@ -26,7 +25,6 @@ fn probe_field(body: &str, key: &str) -> Option<String> {
 }
 
 #[test]
-/// Nothing listens on the listen address, so only an answer that stays in the process passes.
 fn resolve_probe_answers_without_a_network_round_trip() {
     let idle = onetdns_core::udp::bind(([127, 0, 0, 1], 0))
         .unwrap()
@@ -50,7 +48,6 @@ fn resolve_probe_answers_without_a_network_round_trip() {
 }
 
 #[test]
-/// Encrypted-only servers have no plain listener; the query is then asked as from loopback.
 fn resolve_probe_answers_without_a_plain_listener() {
     let handler = probe_handler(onetdns_security::IpAcl::allow_all());
     let body = resolve_probe(&handler, &[], r#"{"qname":"blocked.test"}"#)

@@ -1,5 +1,3 @@
-//! Builds the minimal acyclic automaton from names in reversed order.
-
 use std::mem::size_of;
 
 use super::NONE;
@@ -8,7 +6,6 @@ const TERMINAL_BIT: u32 = 1 << 31;
 const EDGE_COUNT_MASK: u32 = !TERMINAL_BIT;
 
 #[derive(Debug, Clone, Copy)]
-/// Edge start, edge count, and terminal flag in one word.
 pub(super) struct PackedState {
     pub(super) first_edge: u32,
     edge_count_and_terminal: u32,
@@ -35,7 +32,6 @@ impl PackedState {
 }
 
 #[derive(Debug)]
-/// Reuses slots through a free list.
 struct EdgeArena {
     label: Vec<u8>,
     target: Vec<u32>,
@@ -85,17 +81,15 @@ impl EdgeArena {
     }
 }
 
-/// `head` is the first edge cell, [`HEAD_NONE`] for none, with the terminal flag in the top bit.
-/// Cells stay below that bit: [`blocks_fit`] keeps the edges under it.
+/// The terminal flag is `head`'s top bit; `blocks_fit` keeps the edges under it.
 #[derive(Debug, Clone, Copy)]
 struct BuildState {
     head: u32,
-    /// Next state of the same shape in the register, [`FREED`] once merged away. While packing,
-    /// the state's breadth-first number.
+    /// `FREED` once merged away; while packing, the breadth-first number.
     register_next: u32,
 }
 
-/// Pins the build state size; it scales load memory.
+/// The build state scales load memory.
 const _: () = assert!(size_of::<BuildState>() == 8);
 
 const HEAD_NONE: u32 = !TERMINAL_BIT;
@@ -130,8 +124,6 @@ impl BuildState {
     }
 }
 
-/// The automaton in breadth-first order: state `i` owns edges `first_edge..first_edge + count` of
-/// `labels` and `targets`, and reaches `counts[i]` names.
 pub(super) struct Packed {
     pub(super) states: Vec<PackedState>,
     pub(super) labels: Vec<u8>,
@@ -139,9 +131,7 @@ pub(super) struct Packed {
     pub(super) counts: Vec<u32>,
 }
 
-/// Builds a minimal acyclic automaton. Sorted input is inserted in order and the settled tail is
-/// minimized right away; minimizing after inserting everything would need far more memory in
-/// between.
+/// Minimized as names come: doing it at the end needs far more memory.
 pub(super) struct DawgBuilder {
     states: Vec<BuildState>,
     free: Vec<u32>,
@@ -150,7 +140,6 @@ pub(super) struct DawgBuilder {
     buckets: Vec<u32>,
     registered: usize,
     path: Vec<u32>,
-    /// The shared prefix with it is reused.
     previous: Vec<u8>,
 }
 
@@ -167,7 +156,6 @@ impl DawgBuilder {
         }
     }
 
-    /// The input must be sorted.
     pub(super) fn insert_reversed(&mut self, domain: &[u8]) {
         let common = self
             .previous
@@ -192,7 +180,6 @@ impl DawgBuilder {
         self.previous.extend(domain.iter().rev().copied());
     }
 
-    /// Minimizes what is left and makes the read-only graph used to check the input.
     pub(super) fn complete(&mut self) {
         self.minimize(0);
         self.buckets = Vec::new();
@@ -221,13 +208,11 @@ impl DawgBuilder {
         self.state(state_id).terminal()
     }
 
-    /// Bytes the builder holds, counting reusable slots.
     pub(super) fn footprint(&self) -> usize {
         self.states.len() * size_of::<BuildState>()
             + self.edges.label.len() * (size_of::<u8>() + 2 * size_of::<u32>())
     }
 
-    /// Settles the states past the common prefix and merges equal ones.
     fn minimize(&mut self, prefix_len: usize) {
         while self.path.len() > prefix_len + 1 {
             let child = self.path.pop().unwrap_or(0);
@@ -242,7 +227,6 @@ impl DawgBuilder {
         }
     }
 
-    /// Reuses an equal state if one exists; otherwise registers this one.
     fn register_state(&mut self, state_id: u32) -> u32 {
         let hash = self.state_hash(state_id);
         let mut candidate = self.buckets[(hash & self.bucket_mask()) as usize];
@@ -319,7 +303,6 @@ impl DawgBuilder {
         state
     }
 
-    /// Same language: compares edges and the terminal flag.
     fn states_equal(&self, left: u32, right: u32) -> bool {
         if self.state(left).terminal() != self.state(right).terminal() {
             return false;
@@ -357,8 +340,7 @@ impl DawgBuilder {
         hash
     }
 
-    /// Numbers the states breadth-first, then lets the builder's states go before copying the edges
-    /// into that order, so the copy never overlaps the whole builder.
+    /// The builder's states go before the edges are copied, so the two never overlap.
     #[cold]
     #[inline(never)]
     pub(super) fn pack(self) -> Packed {
@@ -391,7 +373,7 @@ impl DawgBuilder {
         let live_states = states.len() - free.len();
         drop(free);
 
-        // Until a state is visited, its slot holds the builder id, so the queue needs no array.
+        // Until a state is visited its slot holds the builder id, so the queue needs no array.
         let mut packed = Vec::with_capacity(live_states);
         packed.push(PackedState::new(0, 0, false));
         states[0].register_next = 0;
@@ -448,8 +430,6 @@ impl DawgBuilder {
     }
 }
 
-/// Counts the words reachable from each state. Summing the counts of the branches passed over
-/// during a walk gives the position in sorted order.
 fn term_counts(states: &[PackedState], edge_targets: &[u32]) -> Vec<u32> {
     let mut counts = vec![NONE; states.len()];
     if states.is_empty() {

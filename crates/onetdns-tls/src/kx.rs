@@ -1,6 +1,3 @@
-//! TLS key exchange over X25519 and P-256, and the hybrids of RFC 10024, which join a curve with
-//! ML-KEM.
-
 use ml_kem::{ml_kem_1024, ml_kem_768, Decapsulate, Key, KeyExport, B32};
 use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::sec1::ToSec1Point;
@@ -12,7 +9,7 @@ use crate::msg::consts::{
 
 const ML_KEM_SEED_LEN: usize = 64;
 const ML_KEM_RANDOMNESS_LEN: usize = 32;
-/// Seed length that covers every group: an ML-KEM seed and a P-384 scalar.
+/// An ML-KEM seed and a P-384 scalar.
 pub const SEED_LEN: usize = ML_KEM_SEED_LEN + Curve::P384.scalar_len();
 
 #[derive(Clone, Copy)]
@@ -31,8 +28,7 @@ impl Curve {
         }
     }
 
-    /// A NIST curve point is uncompressed: RFC 8446 defines no other form, and it is the only point
-    /// format this side advertises in TLS 1.2.
+    /// RFC 8446 defines only the uncompressed form.
     const fn public_len(self) -> usize {
         match self {
             Self::X25519 => 32,
@@ -48,9 +44,7 @@ enum Ecdh {
 }
 
 impl Ecdh {
-    /// A NIST curve scalar is the seed reduced to a nonzero value. Refusing a seed above the group
-    /// order would fail one P-256 handshake in 2^32, and the bias of the reduction is as small and
-    /// harmless for an ephemeral key.
+    /// Reduced: refusing a seed above the order would fail one P-256 handshake in 2^32.
     fn from_seed(curve: Curve, seed: &[u8]) -> Option<Self> {
         let seed = seed.get(..curve.scalar_len())?;
         Some(match curve {
@@ -79,8 +73,7 @@ impl Ecdh {
         }
     }
 
-    /// Rejects a low-order X25519 point, which would fix the shared secret, and a NIST curve point
-    /// that is not uncompressed or not on the curve.
+    /// A low-order X25519 point would fix the shared secret.
     fn agree(&self, peer: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let uncompressed = |curve: Curve| {
             (peer.len() == curve.public_len() && peer.first() == Some(&0x04)).then_some(peer)
@@ -130,8 +123,7 @@ impl MlKem {
         })
     }
 
-    /// The ciphertext and the shared secret for the peer's encapsulation key, which
-    /// `EncapsulationKey::new` checks is fully reduced, as FIPS 203 requires.
+    /// FIPS 203: `EncapsulationKey::new` checks that the key is fully reduced.
     fn encapsulate(
         self,
         encapsulation_key: &[u8],
@@ -205,8 +197,7 @@ impl Group {
         Some(Self { id, curve, kem })
     }
 
-    /// RFC 10024 puts the ML-KEM half first only in X25519MLKEM768, in each share and in the
-    /// secret.
+    /// RFC 10024 puts the ML-KEM half first only in X25519MLKEM768.
     fn kem_first(self) -> bool {
         self.id == X25519MLKEM768
     }
@@ -219,8 +210,7 @@ impl Group {
         }
     }
 
-    /// The curve half and the ML-KEM half of a hybrid share. Only the curve half has a fixed
-    /// length here; ml-kem checks the other's.
+    /// ml-kem checks the length of its half.
     fn split(self, share: &[u8]) -> Option<(&[u8], &[u8])> {
         let curve_len = self.curve.public_len();
         if self.kem_first() {
@@ -239,8 +229,7 @@ pub struct KeyExchange {
 }
 
 impl KeyExchange {
-    /// Returns `None` for an unknown group or a seed shorter than the group needs. A hybrid's seed
-    /// is the ML-KEM seed followed by the curve's.
+    /// A hybrid's seed is the ML-KEM seed, then the curve's.
     pub fn from_seed(group: u16, seed: &[u8]) -> Option<KeyExchange> {
         let group = Group::of(group)?;
         let (kem, curve_seed) = match group.kem {
@@ -254,9 +243,7 @@ impl KeyExchange {
         Some(KeyExchange { group, ecdh, kem })
     }
 
-    /// The server's key share and the shared secret for the client's share. A key encapsulation
-    /// has no key pair on this side, so this replaces `from_seed` followed by `shared_secret`. A
-    /// hybrid's seed is the encapsulation's randomness followed by the curve's seed.
+    /// A hybrid's seed is the encapsulation's randomness, then the curve's.
     pub fn respond(group: u16, peer: &[u8], seed: &[u8]) -> Option<(Vec<u8>, Zeroizing<Vec<u8>>)> {
         let group = Group::of(group)?;
         let Some(kem) = group.kem else {

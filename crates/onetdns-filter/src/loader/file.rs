@@ -1,5 +1,3 @@
-//! Reading a list file.
-
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek};
 use std::path::Path;
@@ -9,7 +7,7 @@ use onetdns_core::memory;
 
 use super::rule::is_rule_line;
 
-/// Half: a one-line list doubles its buffer, and an RPZ zone sits beside its rules.
+/// A one-line list doubles its buffer, and an RPZ zone sits beside its rules.
 pub fn max_list_bytes() -> u64 {
     memory::configured() as u64 / 2
 }
@@ -44,8 +42,6 @@ pub(super) fn too_large(max: u64) -> io::Error {
     )
 }
 
-/// Reads the whole file once before any rule of it is applied, so a file that fails partway
-/// applies none. With `digest`, also feeds it every line on the way.
 pub(super) fn open_validated_list_file(
     path: &Path,
     mut digest: Option<&mut RulesDigest>,
@@ -60,9 +56,7 @@ pub(super) fn open_validated_list_file(
     Ok(file)
 }
 
-/// Identifies what parsing a list depends on: its trimmed rule lines in order, and whether they
-/// are read as allow rules. Comments are left out, so a list that changed only its header keeps
-/// its parsed form.
+/// Comments are left out, so a list that changed only its header keeps its parsed form.
 pub(super) struct RulesDigest(sha2::Sha256);
 
 impl RulesDigest {

@@ -18,8 +18,6 @@ impl NsecZoneEntry {
 }
 
 #[test]
-/// When the immediate predecessor does not cover the name, it does not fall back to an older,
-/// wider proof.
 fn aggressive_denial_covering_never_skips_a_closer_owner() {
     let expiry = Uptime::now() + Duration::from_secs(60);
 
@@ -67,7 +65,6 @@ fn aggressive_denial_covering_never_skips_a_closer_owner() {
 }
 
 #[test]
-/// NSEC3 candidate lookup shares the total SHA budget across depth and iterations.
 fn aggressive_nsec3_candidate_lookup_has_a_total_hash_budget() {
     let qname = Name::from_labels((0..127).map(|_| vec![b'a']).collect()).unwrap();
     let root = Name::from_labels(Vec::new()).unwrap();

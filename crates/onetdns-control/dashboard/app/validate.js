@@ -1,5 +1,3 @@
-// Checks on what the user typed.
-
 function validIpv6(value){
   const v=String(value||'').trim();
   if(!/^[0-9a-fA-F:.]+$/.test(v))return false;
@@ -11,7 +9,6 @@ function validIp(value){
   return ipv4||validIpv6(v);
 }
 function validPort(p){return /^\d+$/.test(String(p))&&Number(p)>=1&&Number(p)<=65535;}
-/** One host name label of up to 63 letters, digits and inner hyphens. */
 function validHostLabel(label){return /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label);}
 function validDomain(value,allowWildcard=false){
   let v=String(value||'').trim().replace(/\.$/,'');
@@ -19,16 +16,15 @@ function validDomain(value,allowWildcard=false){
   if(!v||v.length>253||v.includes('..'))return false;
   return v.split('.').every(label=>validHostLabel(label));
 }
-/** Any name the server takes, such as an alias target; host names allow no underscore. */
+// Host names allow no underscore, but other names do.
 function validDnsName(value){
   const v=String(value||'').trim().replace(/\.$/,'');
   return v.length<=253&&v.split('.').every(label=>/^[a-zA-Z0-9_-]{1,63}$/.test(label));
 }
-// One byte as zone files escape it: a backslash and the character, or a backslash and its number.
+// A byte as zone files escape it: a backslash and the character, or its number.
 const ESCAPE=String.raw`\\(?:[ -/:-~]|[01]\d\d|2[0-4]\d|25[0-5])`,ESCAPES=new RegExp(ESCAPE,'g');
 // Labels of 1 to 63 bytes.
 const ZONE_FILE_NAME=new RegExp(String.raw`^(?:(?:[!#-'*-\-/-:<-\[\]-~]|${ESCAPE}){1,63}(?:\.|$))+$`);
-/** A name in a zone file, which may be `@` or a wildcard. */
 function validRecordName(value){
   return ZONE_FILE_NAME.test(value)&&value.replace(ESCAPES,'x').replace(/\.$/,'').length<=253;
 }
@@ -39,14 +35,13 @@ function validSocketAddress(value){
 }
 function validMx(value){
   const [,preference,exchange]=value.match(/^(\d{1,5})\s+(\S+)$/)||[];
-  // `0 .` says that the name takes no mail.
+  // RFC 7505: `0 .` says that the name takes no mail.
   return Number(preference)<=65535&&(validRecordName(exchange)||exchange==='.'&&Number(preference)===0);
 }
-// The most bytes a string of a TXT record holds.
+// The length of a TXT string is one byte.
 const TXT_STRING=255;
 const QUOTED=new RegExp(String.raw`"(?:[^"\\]|${ESCAPE})*"`,'g');
 const utf8=new TextEncoder();
-/** Plain text as the strings it takes, or the strings as they are when `value` is already in quotes. */
 function txtData(value){
   if(value.startsWith('"')){
     const bytes=string=>utf8.encode(string.slice(1,-1).replace(ESCAPES,'x')).length;
@@ -61,7 +56,6 @@ function txtData(value){
   const escaped=byte=>byte<32||byte>126?'\\'+String(byte).padStart(3,'0'):(byte===34||byte===92?'\\':'')+String.fromCharCode(byte);
   return strings.map(string=>'"'+string.map(escaped).join('')+'"').join(' ');
 }
-/** The data of a `type` record as a zone file has it, or null when `value` does not fit the type. */
 function recordData(type,value){
   const v=value.trim();
   if(!v)return null;
@@ -69,7 +63,6 @@ function recordData(type,value){
   const valid={A:v=>!v.includes(':')&&validIp(v),AAAA:validIpv6,CNAME:validRecordName,NS:validRecordName,MX:validMx}[type];
   return valid(v)?v:null;
 }
-// The URL schemes `upstream_urls` takes.
 const UPSTREAM_SCHEMES=['udp:','tcp:','tls:','https:','quic:','h3:','odoh:','ohttp:'];
 function validUpstream(value){
   const v=String(value||'').trim();
@@ -82,12 +75,10 @@ function validUpstream(value){
   if(/^sdns:\/\/[A-Za-z0-9_-]+(?:#sdns:\/\/[A-Za-z0-9_-]+)?$/.test(v)) return true;
   try{const u=new URL(v);if(!UPSTREAM_SCHEMES.includes(u.protocol)||!u.hostname||u.username||u.password)return false;if(u.port&&!validPort(u.port))return false;return validDomain(u.hostname)||validIp(u.hostname.replace(/^\[|\]$/g,''));}catch(e){return false;}
 }
-/** An upstream as the server stores it: a plain address with a port is a udp:// URL. */
 function upstreamEntry(value){
   const v=String(value||'').trim(),m=v.match(/^\[([0-9a-fA-F:]+)\](?::(\d+))?$/)||v.match(/^((?:\d{1,3}\.){3}\d{1,3}):(\d+)$/);
   return !m?v:m[2]===undefined?m[1]:'udp://'+v;
 }
-// 주소와 포트를 갈라 담는다. IPv6는 대괄호를 벗겨 두고 다시 씌운다.
 function splitSocketAddress(value){
   const raw=String(value||'').trim();
   const at=raw.lastIndexOf(':');

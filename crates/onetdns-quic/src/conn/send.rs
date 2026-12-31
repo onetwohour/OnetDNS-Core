@@ -1,5 +1,3 @@
-//! Outgoing packets: ACKs, packet building and sealing, and coalescing packets into datagrams.
-
 use onetdns_tls::aead::TAG_LEN;
 
 use super::close::Cause;
@@ -14,13 +12,12 @@ use crate::packet::{self, ptype, Header, Unsealed};
 use crate::varint;
 
 impl Connection {
-    /// Goes in every Initial; empty unless the server sent a Retry.
+    /// Empty unless the server sent a Retry.
     pub(super) fn retry_token(&self) -> &[u8] {
         let opening = self.opening.as_ref();
         opening.map_or(&[], |opening| &opening.retry_token)
     }
 
-    /// The header of the next long header packet of type `kind`; only an Initial writes the token.
     pub(super) fn long_header(&self, kind: u8) -> Header<'_> {
         Header::Long {
             ptype: kind,
@@ -37,8 +34,6 @@ impl Connection {
         }
     }
 
-    /// Writes an Initial or Handshake packet into `dg`, saying whether it did. A packet past the
-    /// congestion window uses one of the probes.
     fn build_long_packet(&mut self, space: usize, dg: &mut Datagram) -> bool {
         let window_open = self.can_send_new();
         let Some(state) = self.spaces.get(space) else {
@@ -79,8 +74,7 @@ impl Connection {
             return dg.abandon(start);
         }
         state.seal(dg.buf, &packet);
-        // RFC 9000 has a client pad every datagram carrying an Initial, and a server only those
-        // carrying an ack-eliciting one.
+        // RFC 9000: a client pads every Initial, a server only ack-eliciting ones.
         dg.padded |= space == INITIAL && (ack_eliciting || self.role == Role::Client);
         if ack_eliciting && !window_open {
             self.probes = self.probes.saturating_sub(1);
@@ -90,8 +84,6 @@ impl Connection {
         true
     }
 
-    /// Writes a 1-RTT packet into `dg`, saying whether it did; probes work as in
-    /// build_long_packet.
     fn build_short_packet(&mut self, dg: &mut Datagram) -> bool {
         let window_open = self.can_send_new();
         let stream_turn = self.has_stream_turn();
@@ -106,7 +98,7 @@ impl Connection {
             return false;
         }
         if !self.one_rtt_key_ready() {
-            // RFC 9001 has a connection stop once its key may seal no more packets.
+            // RFC 9001: the connection stops once its key may seal no more.
             self.enter_draining(Cause::Local);
             return false;
         }
@@ -205,8 +197,6 @@ impl Connection {
         true
     }
 
-    /// A closed connection sends nothing but the close datagram; kept, these would only hold the
-    /// listener's memory budget through the closing period.
     pub(super) fn discard_unsent_frames(&mut self) {
         self.out_frames_app.clear();
         self.out_limits.clear();
@@ -220,8 +210,6 @@ impl Connection {
         self.bytes_in_flight = 0;
     }
 
-    /// Ack-eliciting data that waits only for the congestion window or the burst credit, as far as
-    /// the queues tell without building a packet.
     pub(super) fn has_unsent(&mut self) -> bool {
         let stream_turn = self.has_stream_turn();
         let opening = self.opening.as_ref();
@@ -234,9 +222,6 @@ impl Connection {
             || stream_turn
     }
 
-    /// Writes the next datagram into `out`, replacing what it held, and says whether there was one.
-    /// Packets are built here from everything pending, so the frames that calls queue between two
-    /// datagrams share a packet.
     pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
         out.clear();
         if let Some(closed) = &mut self.closed {
@@ -253,14 +238,12 @@ impl Connection {
         while self.build_zero_rtt_packet(&mut dg) {}
         let start = dg.buf.len();
         while self.build_long_packet(HANDSHAKE, &mut dg) {}
-        // Under RFC 9001 a client drops Initial when it first sends a Handshake packet. Initial
-        // packets already built still go out.
+        // RFC 9001: a client drops Initial with its first Handshake packet.
         let sent_handshake = dg.buf.len() > start;
         if sent_handshake && self.role == Role::Client {
             self.discard_space(INITIAL);
         }
         while self.build_short_packet(&mut dg) {}
-        // Building stops the connection when its key may seal no more packets.
         if self.closed.is_some() || dg.buf.is_empty() {
             dg.buf.clear();
             // A PTO's probes go with the datagrams that follow it.
@@ -268,23 +251,20 @@ impl Connection {
             self.rest();
             return false;
         }
-        // Padding goes only after long header packets; receivers drop those bytes, whose fixed bit
-        // is 0, as not a packet.
+        // Receivers drop the padding: its fixed bit is 0, so it is not a packet.
         if dg.padded && dg.buf.len() < MIN_INITIAL_DATAGRAM {
             dg.buf.resize(MIN_INITIAL_DATAGRAM, 0);
         }
         true
     }
 
-    /// Queues a PING, which the peer must acknowledge, for the next 1-RTT packet.
     pub fn ping(&mut self) {
         if !self.is_closed() {
             self.out_frames_app.push(Frame::Ping);
         }
     }
 
-    /// Replaces the queued frame the new one makes stale. While a peer withholds acknowledgments
-    /// the queue does not drain, and appending would grow it with every frame the peer sends.
+    /// Appending would grow the queue with every frame of a peer that sends no ACKs.
     pub(super) fn queue_superseding(&mut self, frame: Frame) {
         self.out_limits.supersede(frame);
     }
@@ -301,22 +281,18 @@ impl Connection {
     }
 }
 
-/// Where the frames of any packet end, so the tag that seals them stays in the datagram.
+/// The tag that seals the frames stays in the datagram.
 const FRAMES_END: usize = MAX_DATAGRAM - TAG_LEN;
 
-/// A datagram being filled with packets. Its buffer holds a whole datagram, so frames are written
-/// and sealed in place.
 struct Datagram<'a> {
     buf: &'a mut Vec<u8>,
-    /// Padded to MIN_INITIAL_DATAGRAM once done, so no short header packet may join it.
+    /// No short header packet may join it.
     padded: bool,
-    /// Nothing more may join: a short header packet has no length and reads to the datagram's
-    /// end, padding included, or a packet did not fit.
+    /// A short header packet has no length and reads to the datagram's end.
     ended: bool,
 }
 
 impl Datagram<'_> {
-    /// Writes the header of packet `pn` when the room left holds it and a frame.
     fn begin(&mut self, header: &Header<'_>, pn: u64) -> Option<Unsealed> {
         if self.ended || self.buf.len() + header.len(PN_LEN) + TAG_LEN >= MAX_DATAGRAM {
             return None;
@@ -325,8 +301,7 @@ impl Datagram<'_> {
         packet::begin(self.buf, header, pn, PN_LEN)
     }
 
-    /// Drops the packet started at `start`, which got no frame. When packets came before it, the
-    /// datagram ends there, so a later space never goes ahead of what did not fit.
+    /// A later space never goes ahead of what did not fit.
     fn abandon(&mut self, start: usize) -> bool {
         self.buf.truncate(start);
         self.ended |= start > 0;
@@ -334,10 +309,7 @@ impl Datagram<'_> {
     }
 }
 
-/// Takes frames from the front while they fit before `limit`. Stream and crypto data that does not
-/// fit is cut there and the rest stays in front, so a lost frame fits the packet it is resent in
-/// however that packet's header differs. A range of stream data whose stream was stopped since has
-/// no data left and is dropped here, rather than searched out when STOP_SENDING arrives.
+/// Cut to fit any packet's header, so a lost frame fits wherever it is resent.
 fn append_queued_frames(
     queue: &mut FrameQueue,
     buf: &mut Vec<u8>,

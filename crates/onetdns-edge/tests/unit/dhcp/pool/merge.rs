@@ -1,5 +1,3 @@
-//! Bindings exchanged with peer servers.
-
 use super::*;
 use crate::dhcp::ended::End;
 use crate::dhcp::Binding;
@@ -9,7 +7,6 @@ fn ip(last: u8) -> u32 {
     u32::from(Ipv4Addr::new(192, 168, 1, last))
 }
 
-/// Client `index`'s lease on `.last`, changed at `changed` and ending in an hour.
 fn lease_of(index: usize, last: u8, changed: u64) -> Binding {
     let mut binding = peer_lease(
         identity_for(index),
@@ -293,8 +290,6 @@ fn a_change_here_outranks_what_it_replaces() {
 }
 
 #[test]
-/// Records only hint at what peers may still hold, so live state takes their place first, and
-/// the hints of departed devices give way before them.
 fn records_take_only_the_room_live_state_leaves() {
     let c = cfg();
     let mut pool = capped(&c);
@@ -344,7 +339,6 @@ fn a_lease_this_server_would_not_give_fails_the_batch() {
         "거부한 묶음이 임대를 남겼습니다"
     );
 
-    // A static assignment leaves another client's lease on its address until it is reclaimed.
     let mut pool = LeasePool::new(&cfg());
     assert_eq!(pool.merge(vec![lease_of(3, 102, 1)]), Ok(1));
     pool.add_reservation(identity_for(4), ip(102), None)

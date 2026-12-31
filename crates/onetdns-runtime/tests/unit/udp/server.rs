@@ -68,7 +68,6 @@ fn udp_roundtrip() {
 }
 
 #[test]
-/// Answering would make this server a reflection platform.
 fn udp_silently_drops_unsolicited_dns_responses() {
     let handler = Arc::new(EchoA::default());
     let (_server, client, addr) = server(handler.clone(), 1, false);
@@ -150,7 +149,6 @@ fn concurrent_load() {
 }
 
 #[test]
-/// A port left bound would prevent restarting.
 fn a_dropped_server_frees_its_port() {
     let (server, _, addr) = server(Arc::new(EchoA::default()), 1, false);
     drop(server);
@@ -158,8 +156,7 @@ fn a_dropped_server_frees_its_port() {
 }
 
 #[test]
-/// Windows workers wait without a timeout and must be woken over loopback at shutdown; a wrong
-/// wake-up address would never finish the join.
+/// Windows workers wait without a timeout and must be woken over loopback at shutdown.
 fn unspecified_udp_listener_with_many_workers_stops() {
     let any = onetdns_core::udp::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let handler = Arc::new(EchoA::default());

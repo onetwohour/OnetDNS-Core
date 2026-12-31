@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// A snapshot past the entry keeps no term for it, so which entry applied is unknown.
 fn an_entry_a_snapshot_replaced_is_undetermined() {
     assert_eq!(outcome(5, 2, 2), Ok(5));
     assert_eq!(outcome(5, 2, 3), Err(ProposalError::Discarded));

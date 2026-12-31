@@ -1,17 +1,13 @@
-//! DHCP keys, with router advertisements and TFTP.
-
 use super::formats::valid_dns_name;
 use super::invalid;
 use super::load::ConfigError;
 use crate::keys::Config;
 
-/// Neighbor discovery is never fragmented (RFC 6980): the IPv6 minimum MTU less the IPv6 and RA
-/// headers, the link-layer address, MTU and prefix options and the RDNSS header, at 16 bytes each.
+/// RFC 6980 forbids fragments: the minimum MTU less the headers and the other options.
 const MAX_RA_DNS: usize = (1280 - 40 - 16 - 8 - 8 - 32 - 8) / 16;
 
 impl Config {
-    /// Checked even with the service off, so turning it on cannot keep the server from starting.
-    /// Subnet and range checks that combine values are left to service startup.
+    /// Checked with the service off too, so turning it on cannot stop the server.
     pub(super) fn check_dhcp(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if !(1..=u64::from(u32::MAX)).contains(&self.dhcp_lease_secs) {
             return Err(ConfigError::Invalid(

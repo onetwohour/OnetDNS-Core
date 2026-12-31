@@ -1,6 +1,3 @@
-//! DNS over TLS upstream (RFC 7858). Connections are kept in a thread-local pool; a handshake per
-//! query would make DoT far slower than plain DNS.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,10 +17,8 @@ pub(crate) struct DotConn {
     tcp: UpstreamTcp,
     tls: TlsConnection,
 
-    /// Lives with the connection, so it is not reallocated per query.
     buf: Vec<u8>,
 
-    /// How long TCP took to connect: about one round trip.
     rtt: Duration,
 }
 
@@ -37,7 +32,6 @@ impl DotConn {
         }
     }
 
-    /// The end of a try sent now, the connection being kept from before.
     pub(crate) fn kept_try_until(&self, deadline: Instant) -> Instant {
         kept_try_until(self.rtt, deadline)
     }
@@ -46,23 +40,15 @@ impl DotConn {
 thread_local! {
     static POOL: RefCell<crate::connect::SourcedPool<TlsKey, DotConn>> =
         RefCell::new(crate::connect::SourcedPool::default());
-    /// Recent sessions for resuming dropped connections with PSK-DHE.
     static SESSIONS: RefCell<HashMap<TlsKey, TlsSession>> = RefCell::new(HashMap::new());
 }
 
-/// Keeps the newest session `tls` received, for this thread's next connection to `key`.
 pub(crate) fn keep_session(key: &TlsKey, tls: &mut TlsConnection) {
     if let Some(session) = tls.take_session() {
         SESSIONS.with(|sessions| sessions.borrow_mut().insert(key.clone(), session));
     }
 }
 
-/// Tries a kept connection first, giving it up once the server stays silent past the silence limit,
-/// so a dead one does not use up the budget before moving to a new connection. A failed connection
-/// leaves the pool. The query is asked once more on a new one if the failed one was kept from
-/// before, as [`Lost::asks_again`] has it; a DoT server cannot leave a query unprocessed.
-///
-/// [`Lost::asks_again`]: crate::Lost::asks_again
 pub(crate) fn exchange(
     endpoint: &Endpoint,
     server_name: &str,
@@ -118,7 +104,6 @@ pub(crate) fn exchange(
     })
 }
 
-/// For a connection to the DoT server `key` names, resuming the session this thread kept for it.
 pub(crate) fn client_config(key: &TlsKey, trust: &Arc<TrustStore>) -> ClientConfig {
     let (_, server_name, scope) = key;
     ClientConfig {
@@ -132,7 +117,6 @@ pub(crate) fn client_config(key: &TlsKey, trust: &Arc<TrustStore>) -> ClientConf
     }
 }
 
-/// Connects to the DoT server `key` names as [`connect_tls`] does.
 fn connect(
     key: &TlsKey,
     trust: &Arc<TrustStore>,
@@ -148,7 +132,6 @@ fn connect(
     })
 }
 
-/// 2-byte length framing.
 pub(crate) fn roundtrip(
     conn: &mut DotConn,
     wire: &[u8],
@@ -182,8 +165,7 @@ fn read_n(conn: &mut DotConn, n: usize, deadline: Instant) -> Result<Vec<u8>, Fo
     Ok(out)
 }
 
-/// Keeps the detailed reason inside: if which check failed showed in the response, a peer could use
-/// it as an oracle.
+/// Which check failed would be an oracle for the peer.
 fn tls_io(_e: onetdns_tls::TlsError) -> ForwardError {
     ForwardError::Io("I/O error on the DoT TLS connection".into())
 }

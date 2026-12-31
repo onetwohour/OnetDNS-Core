@@ -9,8 +9,6 @@ fn peer() -> SocketAddr {
     "192.0.2.1:50000".parse().unwrap()
 }
 
-/// Gives `arriving` the bytes and returns whether the request is whole, or None once it is turned
-/// away.
 fn give(arriving: &mut Arriving, bytes: &[u8]) -> Option<bool> {
     let limit = arriving.received.share().room() + arriving.received.share().held();
     let taken = arriving.take(bytes, limit, Instant::now(), peer());
@@ -18,8 +16,6 @@ fn give(arriving: &mut Arriving, bytes: &[u8]) -> Option<bool> {
 }
 
 #[test]
-/// It is whole once its head and Content-Length say so, however it is cut, and keeps nothing of
-/// what follows it.
 fn a_request_is_whole_once_its_head_and_length_say_so() {
     let request = b"POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{}{}";
     for piece in [1, 7, request.len()] {
@@ -47,10 +43,7 @@ fn a_request_is_whole_once_its_head_and_length_say_so() {
 }
 
 #[test]
-/// A request keeps its part of the memory for requests however full that is, and is turned
-/// away once it would need more with no room left.
 fn a_request_keeps_its_part_of_a_full_budget() {
-    // Two shares make a part of 32 bytes, and the other share holds all 64.
     let budget = Arc::new(Budget::new(64));
     let other = Share::new(budget.clone());
     assert!(other.resize(0, 64));
@@ -78,7 +71,6 @@ fn a_request_keeps_its_part_of_a_full_budget() {
 }
 
 #[test]
-/// One that grew into room left gives it up once others need their parts.
 fn an_overspent_budget_turns_away_the_request_past_its_part() {
     let budget = Arc::new(Budget::new(64));
     let now = Instant::now();
@@ -99,7 +91,6 @@ fn an_overspent_budget_turns_away_the_request_past_its_part() {
 }
 
 #[test]
-/// Bytes that trickle in earn little time, so a slow request ends however long its head may get.
 fn a_request_must_keep_coming() {
     let budget = Arc::new(Budget::new(TEST_REQUEST_BYTES));
     let mut arriving = Arriving::new(&budget);
@@ -141,8 +132,6 @@ fn malformed_framing_is_left_to_the_parser() {
 }
 
 #[test]
-/// Only new bytes are searched for the end of the head, so it must still be found when reads
-/// split it; from then on the head gives the request's length.
 fn a_request_head_split_across_reads_is_found() {
     let request =
         b"POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{}{}";

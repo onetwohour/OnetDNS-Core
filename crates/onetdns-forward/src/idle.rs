@@ -1,5 +1,3 @@
-//! Connections kept between queries, and the servers whose connections are not.
-
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use std::hash::Hash;
@@ -9,7 +7,6 @@ use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::memory::Holder;
 use onetdns_core::{upstream, BoundedMap, Hashed, HashedMap, Sharded};
 
-/// Five tables share it: encryption, tickets, connections, no reuse, and relay targets.
 pub(crate) fn server_table_bytes() -> usize {
     Holder::AuthorityServers.bytes() / 5
 }
@@ -18,21 +15,17 @@ pub(crate) fn close_one() -> bool {
     crate::exchange::close_idle() || crate::odoh::close_idle()
 }
 
-/// What a kept connection takes: a part here and as much in the kernel.
+/// A part here and as much in the kernel.
 const IDLE_BYTES: usize = 2 * CONNECTION_BYTES;
 
-/// A connection a [`SharedIdle`] keeps under a `K`.
 pub(crate) trait Idle<K> {
-    /// Whether it still takes a query. Never blocks.
     fn still_open(&mut self, key: &K) -> bool;
 }
 
-/// Connections between queries. Shared by the process, so a thread can use a connection another one
-/// opened, and split by key, so threads asking different servers rarely take the same lock.
-/// Connections close outside it, as that takes system calls.
+/// Shards by key, so threads asking different servers rarely meet at a lock.
 pub(crate) struct SharedIdle<K, C> {
     shards: Sharded<IdlePool<K, C>>,
-    /// How many are kept, so that `close_one` takes no lock when none is.
+    /// So that `close_one` takes no lock when none is kept.
     kept: AtomicUsize,
 }
 
@@ -52,8 +45,7 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> SharedIdle<K, C> {
         }
     }
 
-    /// The connection kept last. One the server closes after the check here fails its query at
-    /// once, and the caller asks again on a new one.
+    /// The server may close it after the check; the caller then asks again on a new one.
     pub(crate) fn take(&self, key: &K) -> Option<C> {
         let key = self.shards.hashed(key.clone());
         loop {
@@ -72,14 +64,12 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> SharedIdle<K, C> {
         self.closed(closing);
     }
 
-    /// For a server that left a query on a kept connection unanswered.
     pub(crate) fn stop_reusing(&self, key: &K) {
         let key = self.shards.hashed(key.clone());
         let closing = self.shards.lock_for(&key).stop_reusing(&key);
         self.closed(closing);
     }
 
-    /// Closes the connection unused longest in one of the shards. False when none is kept.
     pub(crate) fn close_one(&self) -> bool {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return false;
@@ -95,20 +85,13 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> SharedIdle<K, C> {
     }
 }
 
-/// One shard of a [`SharedIdle`], found by the key hash that picked the shard. Hands back the
-/// connections it lets go, for the caller to close after unlocking.
 struct IdlePool<K, C> {
-    /// By the number of the put that brought them, so the one unused longest is first.
     conns: BTreeMap<u64, (Hashed<K>, C)>,
-    /// The numbers of each server's, the last put at the end.
     servers: HashedMap<K, Vec<u64>>,
     puts: u64,
-    /// The number of the connection `sweep` checked last.
     checked: u64,
     cap: usize,
-    /// Servers whose connections are not kept: some acknowledge a second query on a connection and
-    /// never answer it, which would make each query wait out the silence limit. Built with the
-    /// shards' hasher.
+    /// Some servers acknowledge a second query on a connection and never answer it.
     no_reuse: BoundedMap<K, ()>,
 }
 
@@ -124,7 +107,6 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> IdlePool<K, C> {
         }
     }
 
-    /// Returns the server's kept connections.
     fn stop_reusing(&mut self, key: &Hashed<K>) -> Vec<C> {
         self.no_reuse.put(key.key().clone(), ());
         let numbers = self.servers.remove(key).unwrap_or_default();
@@ -134,7 +116,6 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> IdlePool<K, C> {
         conns.map(|(_, conn)| conn).collect()
     }
 
-    /// The server's connection put last, unchecked.
     fn take(&mut self, key: &Hashed<K>) -> Option<C> {
         let &last = self.servers.get(key)?.last()?;
         self.remove(last)
@@ -156,9 +137,7 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> IdlePool<K, C> {
         Some(conn)
     }
 
-    /// With no room left, which `crowded` says of the process, `conn` takes the place of the one
-    /// unused longest, unless its server has another here: a server asked many queries at once must
-    /// not push out the only connection to each of the others.
+    /// One server must not push out the only connection to each of the others.
     fn put(&mut self, key: Hashed<K>, conn: C, crowded: bool) -> Vec<C> {
         let hash = key.hash_value();
         if self.no_reuse.get_hashed(hash, key.key()).is_some() {
@@ -182,9 +161,7 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> IdlePool<K, C> {
         closing
     }
 
-    /// Takes out connections their servers closed, or they would hold sockets until their servers
-    /// are asked again. Each call checks on from where the last ended and stops at the first still
-    /// open, so all get their turn and a call makes at most one check that finds nothing.
+    /// Stops at the first still open, so a call makes one check that finds nothing.
     fn sweep(&mut self) -> Vec<C> {
         let mut closed = Vec::new();
         while let Some((&number, (key, conn))) = self.conns.range_mut(self.checked + 1..).next() {

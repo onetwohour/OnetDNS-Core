@@ -31,7 +31,6 @@ fn axfr_query() -> Message {
     }
 }
 
-/// Both paths must produce the same MAC.
 #[test]
 fn sign_verify_roundtrip_message_and_wire() {
     let k = key();
@@ -101,7 +100,6 @@ fn bad_time_shows_the_peer_clock_and_how_far_it_is() {
     );
 }
 
-/// The peer signs its refusal with our request's time, so only the TSIG error tells it apart.
 #[test]
 fn a_signed_badtime_response_reports_the_peer_clock() {
     let key = key();
@@ -238,7 +236,6 @@ fn a_truncated_mac_keeps_its_replay_key() {
     }
 }
 
-/// A fudge past the ceiling opens no wider a window, but a peer whose clock agrees still passes.
 #[test]
 fn a_fudge_above_the_ceiling_is_capped_rather_than_refused() {
     let key = key();

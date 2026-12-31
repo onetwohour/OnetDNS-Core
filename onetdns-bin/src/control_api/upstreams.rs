@@ -1,5 +1,3 @@
-//! Management API: upstream servers.
-
 use super::*;
 use crate::config::edit::{rewrite_config_string_array, upstream_key, upstream_values};
 use crate::native::config::stable_resource_id;
@@ -70,7 +68,6 @@ impl ControlDeps {
         }
     }
 
-    /// With per-server stats.
     pub(super) fn upstreams_list(&self) -> String {
         let snapshot = self.runtime_cfg.load();
         let mut ups: Vec<String> = snapshot.upstreams.iter().map(|u| u.to_string()).collect();
@@ -172,8 +169,7 @@ impl ControlDeps {
     }
 }
 
-/// `raw` as the config reads it back. Addresses are written canonically, so a server has one ID
-/// however it is typed.
+/// Written canonically, so a server has one ID however it is typed.
 fn upstream_entry(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if upstream_key(raw) == "upstream_urls" {
@@ -184,9 +180,7 @@ fn upstream_entry(raw: &str) -> Result<String, String> {
         .map_err(|_| format!("Not an IP address or an upstream URL: {raw}"))
 }
 
-/// Adds `entry` to the list it belongs in. Writing `upstreams` alone drops the default
-/// `upstream_urls`, so a default list in use is written out too; a list the file holds stays as
-/// written, comments and all.
+/// `upstreams` alone drops the default `upstream_urls`, so those in use are written out.
 fn add_upstream(text: &str, entry: &str) -> Result<String, String> {
     let key = upstream_key(entry);
     let cfg = onetdns_config::Config::from_toml_str(text).map_err(|e| e.to_string())?;

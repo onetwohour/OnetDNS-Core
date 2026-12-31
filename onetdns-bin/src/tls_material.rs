@@ -1,8 +1,4 @@
-//! TLS certificates and keys: loading, checks, server config, and replacement through the
-//! management API.
-
 pub(crate) mod acme;
-/// Revocation checks for upstream certificates.
 pub(crate) mod revoke;
 
 use std::path::{Path, PathBuf};
@@ -25,12 +21,7 @@ use crate::generation::ConfigTextSlot;
 use crate::transport::client_setup::Signer;
 use crate::transport::TlsSlots;
 
-/// One certificate and key for every encrypted transport. Per-transport self-signed certificates
-/// would differ, and a client that pinned one could not connect over another; DDR announcing
-/// several encrypted endpoints makes this visible.
-///
-/// `self_signed_file` is where the `tls_self_signed_host` certificate is kept; `None` without a
-/// config file, and then the certificate changes at every start.
+/// One for all transports: a client that pinned one could not connect over another.
 pub(crate) fn native_tls_material(
     cfg: &Config,
     self_signed_file: Option<&Path>,
@@ -46,7 +37,6 @@ pub(crate) fn native_tls_material(
     }
 }
 
-/// Where the encrypted transports take their certificate from. A self-signed host wins over files.
 pub(crate) enum TlsSource<'a> {
     SelfSigned(&'a str),
     Files(&'a Path, &'a Path),
@@ -71,22 +61,19 @@ impl<'a> TlsSource<'a> {
     }
 }
 
-/// Next to the config file. Stamps and Apple profiles pin this certificate, so it must outlive a
-/// restart.
+/// Stamps and Apple profiles pin this certificate, so it must outlive a restart.
 pub(crate) fn self_signed_file(config_path: Option<&Path>) -> Option<PathBuf> {
     Some(config_path?.parent()?.join("tls-self-signed.pem"))
 }
 
-/// A new certificate is made only when the kept one is missing, does not load, is for another
-/// host, or has less than this left.
+/// A kept certificate with less left is replaced.
 const SELF_SIGNED_RENEW_SECS: i64 = 30 * 86400;
 
 fn self_signed_material(
     host: &str,
     file: Option<&Path>,
 ) -> Result<(Vec<Vec<u8>>, Vec<u8>), String> {
-    // Listener setup and a hot apply can both get here; one must not overwrite what the other
-    // just started serving.
+    // Listener setup and a hot apply can both get here.
     static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = CREATE.lock_recover();
     if let Some(material) = file.and_then(|file| kept_self_signed(file, host)) {
@@ -130,7 +117,6 @@ fn kept_self_signed(file: &Path, host: &str) -> Option<(Vec<Vec<u8>>, Vec<u8>)> 
     usable.then_some((certs, key))
 }
 
-/// Whether `leaf` is the certificate kept in `file`, so it is served again after a restart.
 pub(crate) fn self_signed_is_kept(file: Option<&Path>, leaf: &[u8]) -> bool {
     let Some(text) = file.and_then(|file| read_regular_text(file).ok()) else {
         return false;
@@ -141,7 +127,6 @@ pub(crate) fn self_signed_is_kept(file: Option<&Path>, leaf: &[u8]) -> bool {
         .is_some_and(|kept| kept.as_slice() == leaf)
 }
 
-/// Seals session tickets with `ticket_key` when given, so tickets sealed with it elsewhere resume.
 pub(crate) fn native_tls_config(
     cfg: &Config,
     alpn: Vec<Vec<u8>>,
@@ -165,8 +150,7 @@ pub(crate) fn native_tls_config(
     Ok(Arc::new(sc))
 }
 
-/// For the HTTPS management listener. `tls_client_ca` does not apply: browsers present no client
-/// certificate, and sign-in authenticates the user.
+/// Without `tls_client_ca`: browsers present no client certificate.
 pub(crate) fn control_tls_config(
     cfg: &Config,
     material: &(Vec<Vec<u8>>, Vec<u8>),
@@ -179,7 +163,6 @@ pub(crate) fn control_tls_config(
     ))
 }
 
-/// Revocation checks and key exchange for TLS to upstreams.
 pub(crate) fn install_upstream_tls_policy(cfg: &Config, resolver: onetdns_http::HostResolver) {
     revoke::install_revocation_policy(cfg, resolver);
     onetdns_forward::set_key_exchange_policy(key_exchange_policy(cfg.upstream_tls_key_exchange));
@@ -216,7 +199,6 @@ pub(crate) fn load_client_ca(path: &std::path::Path) -> Result<onetdns_tls::Trus
     })
 }
 
-/// Trust store for the Redis TLS connection; the system store when no CA file is given.
 pub(crate) fn cachedb_redis_roots(
     ca: Option<&std::path::Path>,
 ) -> Result<Arc<onetdns_tls::TrustStore>, String> {
@@ -281,7 +263,6 @@ pub(crate) fn inspect_tls_material(
     inspect_chain(certs)
 }
 
-/// The chain the listeners present, and whether the key they sign with is its leaf's.
 pub(crate) fn inspect_served(
     certs: &[Vec<u8>],
     signer: &Signer,
@@ -295,7 +276,6 @@ pub(crate) fn inspect_served(
     Ok((material, key_matches))
 }
 
-/// What a chain shows without its key: validity times, links, and the uses each certificate allows.
 fn inspect_chain(certs: &[Vec<u8>]) -> Result<TlsMaterialInfo, String> {
     let parsed: Vec<onetdns_tls::X509> = certs
         .iter()
@@ -332,7 +312,7 @@ fn inspect_chain(certs: &[Vec<u8>]) -> Result<TlsMaterialInfo, String> {
     })
 }
 
-/// Replacing with material that cannot be served would fail every new connection.
+/// Material that cannot be served would fail every new connection.
 fn require_servable_tls_material(certs: &[Vec<u8>], key: &[u8]) -> Result<(), String> {
     let info = inspect_tls_material(certs, key)?;
     if !info.all_times_valid {
@@ -448,17 +428,16 @@ pub(crate) fn tls_configure(
     ))
 }
 
-/// Sets `tls_cert` and `tls_key` and drops `tls_self_signed_host`, which takes precedence.
+/// `tls_self_signed_host` takes precedence, so it goes.
 fn serve_tls_files(text: &str, cert: &Path, key: &Path) -> Result<String, String> {
     let out = rewrite_config_kv(text, "tls_cert", &toml_quote(&cert.display().to_string()))?;
     let out = rewrite_config_kv(&out, "tls_key", &toml_quote(&key.display().to_string()))?;
     remove_config_key(&out, "tls_self_signed_host")
 }
 
-/// Let's Encrypt, used when neither the request nor the config names an ACME directory.
+/// Let's Encrypt.
 pub(crate) const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
-/// One ACME issuance.
 pub(crate) struct AcmeRequest {
     directory: String,
     domains: Vec<String>,
@@ -468,7 +447,6 @@ pub(crate) struct AcmeRequest {
 }
 
 impl AcmeRequest {
-    /// Fields the body leaves out come from the config.
     pub(crate) fn parse(body: &str, cfg: &Config) -> Result<Self, String> {
         let j = onetdns_core::json::parse(body)
             .map_err(|e| format!("Could not parse the JSON request body: {e}"))?;
@@ -502,7 +480,6 @@ impl AcmeRequest {
         Ok(request)
     }
 
-    /// `None` until a certificate was requested.
     fn renewal(cfg: &Config) -> Option<Self> {
         if cfg.acme_domains.is_empty() {
             return None;
@@ -523,8 +500,7 @@ impl AcmeRequest {
             && (self.contact.is_none() || cfg.acme_contact_email == self.contact)
     }
 
-    /// Recorded before issuing: renewal reads the config, and DNS-01 is answered only while
-    /// `acme_directory_url` is set.
+    /// Before issuing: DNS-01 is answered only while `acme_directory_url` is set.
     pub(crate) fn record(&self, text: &str) -> Result<String, String> {
         let mut out = rewrite_config_kv(text, "acme_directory_url", &toml_quote(&self.directory))?;
         out = rewrite_config_kv(&out, "acme_challenge", &toml_quote(&self.challenge))?;
@@ -538,7 +514,6 @@ impl AcmeRequest {
     }
 }
 
-/// Where issuance keeps the account key, the certificate, and its key.
 pub(crate) struct AcmeFiles {
     account_key: Option<PathBuf>,
     pub(crate) cert: PathBuf,
@@ -546,7 +521,6 @@ pub(crate) struct AcmeFiles {
 }
 
 impl AcmeFiles {
-    /// `acme_*_file`, else `tls_cert`/`tls_key`, else next to the config file.
     pub(crate) fn of(cfg: &Config, config_path: Option<&Path>) -> Option<Self> {
         let beside = |name: &str| config_path.and_then(Path::parent).map(|dir| dir.join(name));
         let (cert, key) = match (
@@ -571,7 +545,6 @@ impl AcmeFiles {
         })
     }
 
-    /// False when the listeners already serve these files or `tls_cert` names other files.
     pub(crate) fn needs_serving(&self, cfg: &Config) -> bool {
         match (&cfg.tls_cert, &cfg.tls_key) {
             (Some(cert), Some(key)) if *cert == self.cert && *key == self.key => {
@@ -587,7 +560,6 @@ impl AcmeFiles {
     }
 }
 
-/// Returns the account URL and whether a certificate was issued.
 pub(crate) fn acme_issue(
     request: &AcmeRequest,
     files: &AcmeFiles,
@@ -633,8 +605,7 @@ pub(crate) fn acme_issue(
     commit_cert_key(&files.cert, cert.as_bytes(), &files.key, key.as_bytes())
         .map_err(|e| format!("Could not save the certificate and private key: {e}"))?;
     onetdns_core::info!(event = "acme.certificate_issued", account = %res.account_url, domains = %request.domains.join(","), cert = %files.cert.display(), "Issued a new certificate through ACME");
-    // Issuance only writes the files; without this, listeners keep presenting the old
-    // certificate until restart.
+    // Issuance only writes the files.
     if let Some(slots) = &tls_slots {
         match slots.refresh_certificate_files(cfg) {
             Ok(swapped) if !swapped.is_empty() => onetdns_core::info!(
@@ -672,7 +643,6 @@ pub(crate) struct AcmeRenewal {
 }
 
 impl AcmeRenewal {
-    /// Generations share one schedule.
     pub(crate) fn spawn(self, stop: Arc<Signal>) -> std::io::Result<std::thread::JoinHandle<()>> {
         static NEXT_CHECK: std::sync::Mutex<Option<onetdns_core::Uptime>> =
             std::sync::Mutex::new(None);

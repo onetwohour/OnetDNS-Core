@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// A profile after the last one with upstreams of its own sends no client anywhere new.
 fn the_list_marks_the_entries_that_route_queries() {
     let cfg = onetdns_config::Config::from_toml_str(
         "[[clients]]\nname = \"a\"\nids = [\"10.0.0.1/32\"]\n\

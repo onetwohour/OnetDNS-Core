@@ -1,5 +1,4 @@
 #!/bin/bash
-# BIND의 단일 스레드 서명 CPU를 측정한다. onetdns 순차판과 직접 비교할 수 있는 축이다.
 set -e
 D="$HOME/cmp-bind"
 W="$HOME/signcmp"

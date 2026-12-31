@@ -3,7 +3,6 @@ use crate::conn::testing::{client_cfg, server_cfg};
 use crate::params::TransportParams;
 
 #[test]
-/// Closing would give a probing signal.
 fn reports_long_packet_protection_drop_without_closing_connection() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),

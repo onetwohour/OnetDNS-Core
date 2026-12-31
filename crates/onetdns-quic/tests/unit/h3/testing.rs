@@ -1,5 +1,3 @@
-//! Client and server pairs and header sections that the tests of several modules share.
-
 use crate::conn::Connection;
 use crate::h3::control::UNI_CONTROL;
 use crate::h3::{
@@ -9,7 +7,6 @@ use crate::h3::{
 use crate::params::TransportParams;
 use crate::{qpack, varint};
 
-/// A DNS answer no HTTP cache held.
 pub(super) fn fresh(body: &[u8]) -> crate::h3::H3Response {
     crate::h3::H3Response::Dns {
         body: body.to_vec(),
@@ -23,7 +20,6 @@ pub(super) fn encoded_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     section
 }
 
-/// What either side of an HTTP/3 connection allows.
 pub(super) fn h3_params() -> TransportParams {
     TransportParams {
         initial_max_streams_uni: PEER_UNI_STREAMS,
@@ -85,7 +81,6 @@ pub(super) fn h3_pair() -> (H3Client, H3Connection) {
     h3_pair_with(None, None)
 }
 
-/// Relays datagrams until neither side sends one, and returns the requests the server took.
 pub(super) fn pump_h3(client: &mut H3Client, server: &mut H3Connection) -> Vec<(u64, Vec<u8>)> {
     let mut requests = Vec::new();
     for _ in 0..30 {

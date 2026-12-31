@@ -1,5 +1,3 @@
-//! Saves upstream stats to a file and loads them on restart.
-
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::fs::read_regular_text;
@@ -16,13 +14,12 @@ pub(crate) fn upstream_stats_path(
     Some(config_path?.parent()?.join(UPSTREAM_STATS_FILE))
 }
 
-/// So a restart does not forget which upstreams did well.
 pub(crate) fn save_upstream_stats(
     path: &std::path::Path,
     reports: &[onetdns_forward::UpstreamStatReport],
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    /// Consecutive save failures; warned at powers of two.
+    /// Warned at powers of two.
     static CONSECUTIVE_FAILURES: AtomicU64 = AtomicU64::new(0);
 
     match atomic_write(path, upstream_stats_json(reports).as_bytes()) {
@@ -53,8 +50,7 @@ pub(crate) fn save_upstream_stats(
     }
 }
 
-/// The file format. A reader skips names it does not know and reads a missing one as zero or
-/// empty, so a release adds fields without changing the format.
+/// Readers skip names they do not know and read missing ones as zero.
 pub(crate) fn upstream_stats_json(reports: &[onetdns_forward::UpstreamStatReport]) -> String {
     let items: Vec<String> = reports
         .iter()
@@ -75,7 +71,6 @@ pub(crate) fn upstream_stats_json(reports: &[onetdns_forward::UpstreamStatReport
 
 pub(crate) enum UpstreamStatsError {
     Json(String),
-    /// Names the malformed value.
     Malformed(String),
 }
 
@@ -88,7 +83,6 @@ impl std::fmt::Display for UpstreamStatsError {
     }
 }
 
-/// Rejects the whole text when a value it knows is malformed.
 pub(crate) fn parse_upstream_stats(
     text: &str,
 ) -> Result<Vec<onetdns_forward::UpstreamStatReport>, UpstreamStatsError> {
@@ -141,8 +135,6 @@ pub(crate) fn parse_upstream_stats(
         .collect()
 }
 
-/// What `now` counted beyond `since`: what a predecessor observed after this process read the saved
-/// statistics.
 pub(crate) fn observed_since(
     now: Vec<onetdns_forward::UpstreamStatReport>,
     since: &[onetdns_forward::UpstreamStatReport],
@@ -198,9 +190,7 @@ pub(crate) fn load_upstream_stats(
     }
 }
 
-/// Spawned even without a forwarding path: a later hot apply may build a forwarding resolver whose
-/// stats land in this slot. Waits `persist_flush_secs` of the live config, so a changed value
-/// applies from the next wait. Writes once more on shutdown.
+/// Spawned without forwarding too, as a hot apply may turn it on.
 pub(crate) fn spawn_flush(
     path: std::path::PathBuf,
     stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,

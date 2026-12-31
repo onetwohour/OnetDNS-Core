@@ -1,5 +1,3 @@
-//! UDP exchanges with an upstream, each from a socket of its own on a random port.
-
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -12,13 +10,9 @@ use crate::deadline::{deadline_after, Resend};
 use crate::exchange::over_tcp;
 use crate::{validate_response, ForwardError};
 
-/// The EDNS UDP size advertised to upstream and authoritative servers. OPT is hop by hop (RFC
-/// 6891), so a client's larger size is not passed on: answers that large would arrive fragmented,
-/// and fragments are often lost. A larger answer comes back truncated and is fetched over TCP.
+/// OPT is hop by hop (RFC 6891). Larger answers would arrive in fragments, often lost.
 pub const UPSTREAM_UDP_PAYLOAD: u16 = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD;
 
-/// Answers whose ID or question does not match the query are dropped. A truncated answer is asked
-/// again over TCP.
 pub(crate) fn udp_exchange(
     upstream: SocketAddr,
     wire: &[u8],
@@ -26,8 +20,7 @@ pub(crate) fn udp_exchange(
     request: &Message,
     timeout: Duration,
 ) -> Result<Message, ForwardError> {
-    // Opening a socket counts against the timeout; it can take long enough to leave the next
-    // upstream no time.
+    // Opening a socket counts too, as it can take long.
     let deadline = deadline_after(timeout);
     let resp = udp_roundtrip(upstream, wire, deadline, |bytes| {
         let resp = Message::parse_udp_reply(bytes)?;
@@ -44,9 +37,7 @@ pub(crate) fn udp_exchange(
     over_tcp(upstream, wire, wire_id, request, remaining)
 }
 
-/// Sends `packet` to `dest`, again each time `Resend` says so, and returns the first datagram from
-/// `dest` that `accept` takes. The rest are dropped, so a spoofed answer cannot take the real one's
-/// place, and the loop never runs past the deadline, so a flood of them cannot extend the budget.
+/// Strays are dropped and the deadline stands, so a flood cannot extend the budget.
 pub(crate) fn udp_roundtrip<T>(
     dest: SocketAddr,
     packet: &[u8],
@@ -66,15 +57,13 @@ pub(crate) fn udp_roundtrip<T>(
         }
         let wait = resend.at().min(deadline).saturating_duration_since(now);
         socket.set_read_timeout(Some(wait))?;
-        // Datagrams from elsewhere are dropped before paying for `accept`.
         let received = onetdns_core::udp::receive(&socket, |bytes, from| {
             (from == dest).then(|| accept(bytes)).flatten()
         });
         match received {
             Ok(Some(value)) => return Ok(value),
             Ok(None) => {}
-            // A socket timeout can end slightly early; the loop's start ends the exchange once the
-            // deadline has passed.
+            // A socket timeout can end slightly early; the loop's start checks the deadline.
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => return Err(ForwardError::from(e)),
         }

@@ -64,7 +64,6 @@ fn handed_over_jobs_with_a_malformed_value_are_rejected_whole() {
 }
 
 #[test]
-/// What a later version adds: keys, and statuses this version cannot show.
 fn handed_over_jobs_skip_what_this_version_does_not_know() {
     let read = |state: &str| {
         let (next, jobs) = decode_jobs(state).unwrap();

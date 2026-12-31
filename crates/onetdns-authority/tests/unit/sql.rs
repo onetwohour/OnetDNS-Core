@@ -12,11 +12,9 @@ const DIALECT: Dialect = Dialect {
 
 type TableRows = Vec<(String, String)>;
 
-/// A table in memory that answers the three queries a poll sends.
 struct Table {
     rows: TableRows,
     hashes: bool,
-    /// What the rows become once the next query is answered.
     next: Option<TableRows>,
     sent: Vec<String>,
 }
@@ -150,7 +148,6 @@ fn only_changed_rows_are_fetched_and_parsed() {
 fn a_row_the_named_read_misses_falls_back_to_the_whole_table() {
     let text = zone_text("a.test", 1);
     let mut table = Table::new(&[("a.test", &text)]);
-    // The named read matches nothing, as when an origin does not survive the literal.
     let broken = Dialect {
         literal: |sql, _| sql.push_str("<>"),
         ..DIALECT
@@ -164,7 +161,6 @@ fn a_row_the_named_read_misses_falls_back_to_the_whole_table() {
 }
 
 #[test]
-/// The second query reads the table as it is by then, which is not what the hashes told of.
 fn a_row_put_back_after_it_changed_between_the_queries_is_read_again() {
     let (old, new) = (zone_text("a.test", 1), zone_text("a.test", 2));
     let mut table = Table::new(&[("a.test", &old)]);

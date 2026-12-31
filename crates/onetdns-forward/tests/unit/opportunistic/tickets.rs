@@ -2,7 +2,6 @@ use super::*;
 
 const SERVER: ([u8; 4], u16) = ([192, 0, 2, 1], 853);
 
-/// A ticket of `len` bytes, all of them `byte`, given now.
 fn ticket(byte: u8, len: usize) -> TlsSession {
     TlsSession {
         server_name: String::new(),

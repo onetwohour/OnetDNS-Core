@@ -52,7 +52,6 @@ fn malformed_versions_are_rejected() {
 }
 
 #[test]
-/// Manifests and tags are compared as strings, which relies on this.
 fn display_round_trips() {
     for text in ["0.1.0-alpha.5", "1.2.3", "1.0.0-rc.1.x-y", "0.0.0"] {
         assert_eq!(v(text).to_string(), text);

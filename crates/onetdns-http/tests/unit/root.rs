@@ -255,7 +255,6 @@ fn post_with_body_and_header() {
     assert_eq!(*resp.into_text().unwrap(), "ok");
 }
 
-/// A response ends where its framing says, while the server still holds the connection open.
 #[test]
 fn a_complete_response_does_not_wait_for_the_close() {
     for response in [

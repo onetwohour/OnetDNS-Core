@@ -1,6 +1,3 @@
-//! Progress of the management API's long-running jobs, kept across generations and handed over to
-//! a successor process.
-
 use std::sync::Arc;
 
 use onetdns_control::ApiResponse;
@@ -11,7 +8,6 @@ use super::ControlDeps;
 use crate::threads::track_service_thread;
 
 impl ControlDeps {
-    /// Runs `work` on its own thread; the response carries the job id.
     pub(super) fn start_job(
         self: &Arc<Self>,
         kind: &'static str,
@@ -54,7 +50,6 @@ impl ControlDeps {
     }
 }
 
-/// Progress of long-running jobs.
 pub(crate) struct JobRegistry {
     jobs: std::sync::Mutex<std::collections::HashMap<u64, Job>>,
     next: std::sync::atomic::AtomicU64,
@@ -65,20 +60,16 @@ pub(crate) struct JobRegistry {
 struct Job {
     id: u64,
     kind: String,
-    /// One of `STATUSES`.
     status: &'static str,
     created: u64,
-    /// `None` while running.
     finished: Option<u64>,
     result: String,
 }
 
-/// Jobs kept; the oldest finished one goes first when full.
 const JOB_HISTORY: usize = 64;
 
 const STATUSES: [&str; 3] = ["running", "done", "failed"];
 
-/// Result of a job that was running when its process handed over to a successor.
 const JOB_INTERRUPTED: &str = "Stopped when the service moved to a new process";
 
 impl Default for JobRegistry {
@@ -96,7 +87,6 @@ impl JobRegistry {
         }
     }
 
-    /// `None` when one is already running.
     pub(crate) fn create(&self, kind: &str) -> Option<u64> {
         use std::sync::atomic::Ordering;
         let mut g = self.jobs.lock_recover();
@@ -165,7 +155,6 @@ impl JobRegistry {
         self.jobs.lock_recover().get(&id).map(Self::job_json)
     }
 
-    /// The jobs and the next ID, for a successor process.
     pub(crate) fn export(&self) -> String {
         use std::sync::atomic::Ordering;
         let g = self.jobs.lock_recover();
@@ -182,7 +171,6 @@ impl JobRegistry {
         )
     }
 
-    /// Takes over a predecessor's jobs. The ones it was running stopped with it.
     pub(crate) fn adopt(&self, state: &str) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         let (next, jobs) = decode_jobs(state)?;
@@ -207,8 +195,7 @@ impl JobRegistry {
     }
 }
 
-/// `JobRegistry::export`'s format. Keys this version does not know are skipped, and so is a job in
-/// a status it does not know; a malformed value it knows rejects the whole state.
+/// Skips unknown keys and statuses, which a later release may have written.
 fn decode_jobs(state: &str) -> Result<(u64, Vec<Job>), String> {
     use onetdns_core::json::{self, Json};
     let top = json::parse(state)?;

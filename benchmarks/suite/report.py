@@ -13,17 +13,12 @@ from pathlib import Path
 
 from scenarios import SCENARIOS
 
-# A difference is called only with this many rounds on each side: four against four separate by
-# chance in 2 of 70 orderings.
+# Four against four separate by chance in 2 of 70 orderings.
 ROUNDS = 4
-# A closed-loop leg whose server used less of its cores than this was held back by a wait, its
-# own or the load generator's, not by its CPU; one whose upstream servers used this much of theirs
-# may have been held back by them.
+# Below this share of its cores, a wait held the server back, not its CPU.
 BUSY = 0.9
-# Answers outside the expected rcodes, and lost queries, are noted above this share.
 NOTED = 0.001
-# /proc counts CPU time in 10 ms ticks, so less than this is not precise to 2% and its CPU time a
-# query is left out.
+# /proc counts CPU time in 10 ms ticks, so less than this is not precise to 2%.
 PRECISE_CPU_SECONDS = 0.5
 KEY = ("round", "scenario", "engine", "transport", "cores", "rate")
 TRANSPORTS = ("udp", "tcp", "dot", "doh", "doq", "doh3")
@@ -49,7 +44,7 @@ COLUMNS = {
     "rest": [("each", "바이트/연결", WHOLE)],
 }
 KINDS = (("max", "최대 부하"), ("rate", "고정 부하"), ("idle", "부하 없음"), ("rest", "쉬는 연결"))
-# The figure a leg of each kind is about, and whether more of it is better.
+# Whether more is better.
 MAIN = {"max": ("qps", True), "rate": ("p99", False), "idle": ("rss", False),
         "rest": ("each", False)}
 LEGEND = ("- †: 엔진의 CPU가 남았다. CPU가 아닌 기다림(엔진의 upstream 대기나 부하 발생기의 한계)이 "
@@ -136,7 +131,7 @@ def notes(records: list[dict], median: dict | None) -> list[str]:
     cold = sum(1 for record in records if record.get("warm_whole") is False)
     if cold:
         noted.append(f"예열이 목록을 다 보내지 못함 {cold}/{len(records)}")
-    # netem's own losses are counted with these, so only a lossless network tells them apart.
+    # netem's own losses are counted with these, so only a lossless network tells.
     overflowed = sum(record.get("netem_dropped", 0) for record in records if not record["loss"])
     if overflowed:
         noted.append(f"netem 큐 넘침 {overflowed:,}개")

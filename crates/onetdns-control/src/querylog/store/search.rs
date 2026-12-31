@@ -1,5 +1,3 @@
-//! Searching the store, newest first, skipping blocks by their summaries and bloom filters.
-
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -8,7 +6,6 @@ use super::{bloom_has, walk_chunks, BlockMeta, Catalog};
 use crate::querylog::record::RecordView;
 use crate::querylog::LogQuery;
 
-/// Matching records, newest first, in one buffer.
 #[derive(Debug, Default)]
 pub(crate) struct Hits {
     ids: Vec<u64>,
@@ -38,18 +35,14 @@ impl Hits {
     }
 }
 
-/// Where a search stopped.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Scan {
-    /// Ids below this were not searched yet; None when nothing older is left.
     pub(crate) next_before: Option<u64>,
     pub(crate) bytes_read: u64,
-    /// Blocks that could not be read or did not check out, whose matches are missing.
     pub(crate) unreadable: u32,
 }
 
-/// Reads newest first, adding each match to `hits` until it holds `limit` or until `budget` bytes
-/// were read. The first block is read whatever the budget, so every call makes progress.
+/// Reads the first block whatever the budget, so every call makes progress.
 pub(crate) fn search(
     catalog: &Catalog,
     query: &LogQuery,

@@ -35,7 +35,6 @@ fn lease(pool: &mut LeasePool, mac: [u8; 6], last: u8, name: &str) {
     assert!(pool.commit(&identity, mac, address(last), Some(name.to_string())));
 }
 
-/// `PHONE` leaves the network as "phone", which the returning device asks for under `now`.
 fn rotated(now: [u8; 6], name: &str) -> LeasePool {
     let mut pool = pool();
     lease(&mut pool, PHONE, 101, "phone");
@@ -122,7 +121,6 @@ fn a_name_alone_proposes_nothing_without_a_random_unlisted_address_holding_it() 
 }
 
 #[test]
-/// A device can lease under two client identities, and giving up one does not make it leave.
 fn an_address_another_identity_still_leases_has_not_left() {
     let mut pool = pool();
     lease(&mut pool, PHONE, 101, "phone");
@@ -138,8 +136,6 @@ fn an_address_another_identity_still_leases_has_not_left() {
 }
 
 #[test]
-/// A static assignment can give a second lease the same name, and then the name points at no one
-/// device, whether that lease comes before or after the device's own.
 fn a_name_two_leases_hold_proposes_nothing() {
     let random_after = ([0x06, 0xa1, 0x19, 0, 0, 3], 150);
     let vendor_before = ([0x00, 0x11, 0x22, 0, 0, 4], 100);

@@ -1,9 +1,3 @@
-//! Block verdict engine. Each query walks several sets in a fixed priority order, from client
-//! policy to per-type rules.
-//!
-//! The order is the meaning: important rules beat plain allow rules, and allow rules beat plain
-//! block rules. Reordering changes what the operator's rules mean.
-
 mod client;
 mod domain_set;
 mod hits;
@@ -45,10 +39,8 @@ use rewrite::RewriteExceptions;
 use rpz::NsdnameIndex;
 
 #[derive(Debug)]
-/// Immutable once built. Replacing lists builds a new engine and swaps it whole, which is why the
-/// query path takes no locks.
 pub struct BlockEngine {
-    /// Unique among the engines this process builds; an address can be reused, this cannot.
+    /// An address can be reused; this cannot.
     id: u64,
 
     parts: EngineParts,
@@ -72,7 +64,6 @@ pub struct BlockEngine {
 
     rewrite_exceptions: RewriteExceptions,
 
-    /// Precompiled per client rule.
     client_rule_regex: Vec<Option<Regex>>,
     client_rule_index: ClientRuleIndex,
 
@@ -88,7 +79,6 @@ pub struct BlockEngine {
 }
 
 impl BlockEngine {
-    /// Freezes the sets and compiles the regexes.
     pub fn new(mut parts: EngineParts, default_block: BlockResponse) -> Self {
         parts.finalize_domain_sets();
         let has_verdict_rules = parts.domain_sets().iter().any(|set| !set.is_empty())
@@ -187,8 +177,6 @@ impl BlockEngine {
         self.track_hits
     }
 
-    /// Tells this engine apart from every other one the process builds, for caches that keep what
-    /// it decided.
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -197,19 +185,17 @@ impl BlockEngine {
         Self::new(EngineParts::default(), default_block)
     }
 
-    /// The configured `block_response`, for blocks that do not come from a rule.
     pub fn default_block(&self) -> BlockResponse {
         self.default_block
     }
 
-    /// Without any, the fast path opens.
     pub fn has_client_specific_rules(&self) -> bool {
         !self.parts.client_rules.is_empty()
             || !self.parts.rpz_client_ip.is_empty()
             || self.clients.affects_verdict()
     }
 
-    /// The wire fast path trusts this and skips the filter; a wrong true bypasses every block.
+    /// A wrong true lets the wire path skip every block.
     pub fn is_trivially_allow(&self) -> bool {
         !self.has_verdict_rules && self.clients.is_empty()
     }

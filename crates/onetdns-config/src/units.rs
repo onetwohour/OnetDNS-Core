@@ -1,12 +1,8 @@
-//! Durations and sizes written with a unit, such as `"90d"` or `"1GiB"`. A bare integer is still
-//! read in the key's base unit.
-
 use std::borrow::Cow;
 
 use crate::settings::ConfigError;
 use crate::toml::Value;
 
-/// Suffixes a value can be written with, smallest first, and how many base units each one holds.
 pub type Units = &'static [(&'static str, u64)];
 
 const SECONDS: Units = &[("s", 1), ("m", 60), ("h", 3_600), ("d", 86_400)];
@@ -18,7 +14,6 @@ const SIZE: Units = &[
     ("GiB", 1 << 30),
 ];
 
-/// The units a field with this schema meta takes; empty when it takes a bare number only.
 pub fn units(meta: &str) -> Units {
     match meta {
         "seconds" => SECONDS,
@@ -28,8 +23,6 @@ pub fn units(meta: &str) -> Units {
     }
 }
 
-/// Replaces each value written with a unit by the integer it stands for, so the checks and the
-/// decoding after this see what a bare number would give.
 pub(crate) fn resolve(root: &Value) -> Result<Cow<'_, Value>, ConfigError> {
     let Some(table) = root.as_table() else {
         return Ok(Cow::Borrowed(root));

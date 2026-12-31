@@ -1,10 +1,3 @@
-//! Reads zones from MySQL or MariaDB by speaking the wire protocol directly, without linking a
-//! client library. Only connect, authenticate, and simple queries are needed, so the protocol is
-//! not implemented in full.
-//!
-//! Bytes from the server are untrusted: the handshake parser, reached before authentication, and
-//! the row parser must not panic on any input.
-
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -25,7 +18,7 @@ const URL: UrlForm = UrlForm {
     database: "",
 };
 
-/// The most one packet carries; a payload this long continues in the next packet.
+/// A payload this long continues in the next packet.
 const MAX_PACKET_PAYLOAD: usize = 0xFF_FFFF;
 
 const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
@@ -35,7 +28,6 @@ const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
 const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
 
 pub struct MysqlZoneSource {
-    /// Loopback only.
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -45,9 +37,7 @@ pub struct MysqlZoneSource {
     rows: RowCache,
 }
 
-/// `X'..'` is a binary string: nothing in an origin can end it, and it matches bytes whatever the
-/// collation or `NO_BACKSLASH_ESCAPES`. The connection reads rows in utf8mb4 whatever the column is
-/// stored in, so the hash is of that form too.
+/// `X'..'` compares as bytes whatever the collation or `NO_BACKSLASH_ESCAPES`.
 const DIALECT: Dialect = Dialect {
     digest: "SHA2(CONVERT(zone USING utf8mb4), 256)",
     literal: |sql, text| {
@@ -77,7 +67,6 @@ impl MysqlZoneSource {
         })
     }
 
-    /// Opens a new connection every time.
     fn connect(&self) -> Result<MyConn, String> {
         let mut conn = MyConn::connect(&self.host, self.port, Duration::from_secs(10))?;
         conn.handshake(&self.user, &self.password, &self.database)?;
@@ -97,23 +86,20 @@ impl ZoneSource for MysqlZoneSource {
         self.rows.poll(&source, &mut conn, &DIALECT, &self.table)
     }
 
-    /// Leaves out the password.
     fn describe(&self) -> String {
         format!("mysql({}:{}/{})", self.host, self.port, self.database)
     }
 }
 
-/// The packet sequence number travels with the connection, or the protocol falls out of step.
 struct MyConn {
     stream: DeadlineTcp,
-    /// Reset to 0 for each command.
+    /// Starts at 0 with each command.
     seq: u8,
     payload: Vec<u8>,
     share: Share,
 }
 
 impl MyConn {
-    /// Loopback addresses only: a remote database would receive credentials in the clear.
     fn connect(host: &str, port: u16, timeout: Duration) -> Result<MyConn, String> {
         let deadline = Instant::now() + timeout;
         let addr = crate::endpoint::loopback_socket_addr(host, port, "MySQL")?;
@@ -155,7 +141,6 @@ impl MyConn {
         }
     }
 
-    /// Commands sent here are short and never need a continuation packet.
     fn write_packet(&mut self, body: &[u8]) -> Result<(), String> {
         if body.len() >= MAX_PACKET_PAYLOAD {
             return Err("Outgoing MySQL packet is too long for one packet".into());
@@ -265,9 +250,6 @@ impl sql::Query for MyConn {
     }
 }
 
-/// Extracts the scramble and auth plugin name from the server's first handshake. The scramble comes
-/// in two separate pieces that must be joined. Every offset is checked for overflow; these bytes
-/// are not yet authenticated.
 fn parse_handshake(p: &[u8]) -> Result<(Vec<u8>, String), String> {
     if p.first() != Some(&0x0a) {
         return Err("Not a MySQL protocol v10 handshake".into());
@@ -350,7 +332,6 @@ fn parse_handshake(p: &[u8]) -> Result<(Vec<u8>, String), String> {
     ))
 }
 
-/// Scramble pieces come padded with zeros.
 fn trim_nul(b: &[u8]) -> Vec<u8> {
     let mut e = b.len();
     while e > 0 && b[e - 1] == 0 {
@@ -359,7 +340,7 @@ fn trim_nul(b: &[u8]) -> Vec<u8> {
     b[..e].to_vec()
 }
 
-/// An empty password gets an empty response; hashing it makes the server reject authentication.
+/// The server refuses the hash of an empty password.
 fn compute_auth(plugin: &str, password: &[u8], scramble: &[u8]) -> Vec<u8> {
     if password.is_empty() {
         return Vec::new();
@@ -370,8 +351,7 @@ fn compute_auth(plugin: &str, password: &[u8], scramble: &[u8]) -> Vec<u8> {
     }
 }
 
-/// mysql_native_password: SHA1(password) XOR SHA1(scramble ‖ SHA1(SHA1(password))). The server
-/// stores only SHA1(SHA1(password)), so the password itself never crosses the wire.
+/// SHA1(password) XOR SHA1(scramble || SHA1(SHA1(password))).
 fn scramble_native(password: &[u8], scramble: &[u8]) -> Vec<u8> {
     let h1 = sha1(password);
     let h2 = sha1(&h1);
@@ -381,8 +361,7 @@ fn scramble_native(password: &[u8], scramble: &[u8]) -> Vec<u8> {
     h1.iter().zip(h3.iter()).map(|(a, b)| a ^ b).collect()
 }
 
-/// caching_sha2_password fast path; the concatenation order is the reverse of native. An empty
-/// server cache falls back to full authentication, which this server refuses.
+/// The two hashes join in the reverse order of the native method.
 fn scramble_sha256(password: &[u8], scramble: &[u8]) -> Vec<u8> {
     let h1 = sha256(password);
     let h2 = sha256(&h1);
@@ -392,8 +371,6 @@ fn scramble_sha256(password: &[u8], scramble: &[u8]) -> Vec<u8> {
     h1.iter().zip(h3.iter()).map(|(a, b)| a ^ b).collect()
 }
 
-/// Requests only the features this server uses; enabling compression or multi-statements would mean
-/// handling their response formats too.
 fn build_handshake_response(user: &str, auth: &[u8], database: &str, plugin: &str) -> Vec<u8> {
     let mut caps =
         CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_LONG_PASSWORD;
@@ -418,7 +395,6 @@ fn build_handshake_response(user: &str, auth: &[u8], database: &str, plugin: &st
     b
 }
 
-/// Skips the SQL state when present.
 fn err_packet(p: &[u8]) -> String {
     if p.len() < 3 {
         return "MySQL server returned an error".into();
@@ -433,8 +409,7 @@ fn err_packet(p: &[u8]) -> String {
     )
 }
 
-/// The first byte selects the form: 0xfb is the NULL marker, read as 0, and the others take the 2,
-/// 3, or 8 bytes that follow. Returns the value and next position; None when bytes run out.
+/// 0xfb marks NULL.
 fn lenenc_int(b: &[u8], pos: usize) -> Option<(u64, usize)> {
     let first = *b.get(pos)?;
     match first {
@@ -460,9 +435,6 @@ fn lenenc_int(b: &[u8], pos: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// Length arithmetic is overflow-checked: a crafted length that wraps the position would reread
-/// bytes or run out of bounds. NULL is None. The server sends a column of raw bytes as it is
-/// stored, and a value that is not UTF-8 is refused instead of changed.
 fn parse_text_row(b: &[u8]) -> Result<[Option<&str>; 2], String> {
     let mut pos: usize = 0;
     let mut column = || -> Result<Option<&str>, String> {
@@ -484,7 +456,7 @@ fn parse_text_row(b: &[u8]) -> Result<[Option<&str>; 2], String> {
     Ok([column()?, column()?])
 }
 
-/// Fixed by the auth method.
+/// mysql_native_password is defined over SHA-1.
 fn sha1(d: &[u8]) -> [u8; 20] {
     let mut h = Sha1::new();
     h.update(d);

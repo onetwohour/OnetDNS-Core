@@ -45,9 +45,6 @@ fn a_push_wakes_the_task_that_took_the_zones_once() {
 }
 
 #[test]
-/// Member zones are learned from the catalog, so the configuration does not name them, and the
-/// name comes from the request in whatever case it has. NOTIFY from other addresses is still
-/// ignored.
 fn notify_from_catalog_primary_wakes_member_refresh() {
     let kick = Arc::new(NotifyKick::default());
     let srv = server("").with_notify_secondaries(Vec::new(), kick.clone());

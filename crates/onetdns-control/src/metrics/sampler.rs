@@ -1,6 +1,3 @@
-//! The sampler thread: a graph history sample every second, and a log line of the last minute's
-//! activity every minute.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
@@ -10,7 +7,6 @@ use onetdns_core::{unix_now, unix_now_ms};
 
 use super::totals::{Metrics, Totals};
 
-/// Starts the thread. It ends when `stop` is set or the metrics are dropped.
 pub(super) fn spawn(metrics: Weak<Metrics>, stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
     let spawned = std::thread::Builder::new()
         .name("onetdns-metrics-sampler".into())
@@ -48,7 +44,6 @@ fn run(metrics: &Weak<Metrics>, stop: &AtomicBool) {
     }
 }
 
-/// Logs what a minute counted, unless it had no queries and lost nothing.
 fn log_minute(counted: &Totals, total: u64) {
     let losses = [
         counted.dropped_log_events,

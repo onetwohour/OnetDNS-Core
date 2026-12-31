@@ -1,18 +1,14 @@
-//! An exclusive lock on a file, for state that only one process may write.
-
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-/// Held until dropped. The OS releases it when the process ends, however it ends.
+/// The OS releases it when the process ends, however it ends.
 pub struct FileLock {
     _file: File,
 }
 
 impl FileLock {
-    /// Creates the file if it is missing and takes the lock without waiting. None while another
-    /// holder has it, this process included; other handles to the file do not count. On Windows no
-    /// other handle can read or write the file while it is held.
+    /// On Windows no other handle can read or write the file meanwhile.
     pub fn try_new(path: &Path) -> io::Result<Option<Self>> {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -24,8 +20,7 @@ impl FileLock {
 }
 
 impl Drop for FileLock {
-    /// Unlocks first: closing alone may release the lock only later. The result is ignored, as
-    /// closing releases it in the end.
+    /// Closing alone may release the lock only later.
     fn drop(&mut self) {
         unlock(&self._file);
     }
@@ -49,8 +44,7 @@ fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
-/// A child another thread spawns meanwhile holds a copy of the descriptor until it execs, and
-/// flock holds until every copy closes.
+/// A child spawned meanwhile holds a copy of the descriptor until it execs.
 #[cfg(unix)]
 fn unlock(file: &File) {
     use std::os::unix::io::AsRawFd;

@@ -13,7 +13,6 @@ fn ecdh_roundtrip(group: u16, sa: &[u8], sb: &[u8]) {
     assert_eq!(a.group(), group);
 }
 
-/// The ML-KEM half's place in a share or secret of `len` bytes.
 fn kem_half(group: u16, len: usize, kem_len: usize) -> Range<usize> {
     if group == X25519MLKEM768 {
         0..kem_len
@@ -22,8 +21,6 @@ fn kem_half(group: u16, len: usize, kem_len: usize) -> Range<usize> {
     }
 }
 
-/// The encapsulation key, ciphertext and secret ml-kem makes from the seeds the hybrid tests
-/// use, without `KeyExchange`.
 fn ml_kem_halves(group: u16) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let seed = ml_kem::Seed::from([0x11; ML_KEM_SEED_LEN]);
     let m = B32::from([0x22; ML_KEM_RANDOMNESS_LEN]);
@@ -79,7 +76,6 @@ fn p256_ecdh() {
 }
 
 #[test]
-/// A seed above the group order is reduced, not refused, so no handshake fails on it.
 fn nist_curve_seeds_above_the_order_make_keys() {
     let seed = [0xff; SEED_LEN];
     for group in [SECP256R1, SECP256R1MLKEM768, SECP384R1MLKEM1024] {
@@ -98,8 +94,7 @@ fn nist_curve_seeds_above_the_order_make_keys() {
 }
 
 #[test]
-/// Share and secret lengths follow RFC 10024, and the ML-KEM half sits where it puts it: first
-/// in X25519MLKEM768, last in the others.
+/// RFC 10024 puts the ML-KEM half first in X25519MLKEM768, last in the others.
 fn hybrids_agree_and_order_their_halves() {
     for (group, client_len, server_len, secret_len) in [
         (X25519MLKEM768, 1216, 1120, 64),

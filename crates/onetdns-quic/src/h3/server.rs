@@ -1,5 +1,3 @@
-//! The server side of DoH3: requests in, DNS answers and status codes out.
-
 use onetdns_core::memory::CountedMap;
 use onetdns_http2::server::{
     ALLOWED_METHODS, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
@@ -15,21 +13,15 @@ use crate::varint;
 
 pub struct H3Connection {
     pub(super) conn: Connection,
-    /// The ID our GOAWAY announced; requests on it or later streams are not processed.
     goaway: Option<u64>,
-    /// Requests whose streams have not ended yet.
     requests: CountedMap<u64, Vec<u8>>,
-    /// The bytes of `requests`: taken from their streams, but not handed on, so they still count
-    /// against the peer's flow control window.
+    /// Not handed on yet, so they still count against the peer's flow control window.
     buffered: usize,
-    /// What `requests` holds in data, by capacity.
     held: usize,
     pub(super) control: Control,
 }
 
 impl H3Connection {
-    /// What a request stream makes the connection keep at the least: the QUIC stream's state and
-    /// the request's entry while it arrives.
     pub const PEER_STREAM_BYTES: usize =
         Connection::PEER_STREAM_BYTES + CountedMap::<u64, Vec<u8>>::LEAST_ENTRY_BYTES;
 
@@ -45,8 +37,7 @@ impl H3Connection {
         }
     }
 
-    /// Sent once 1-RTT keys exist, even before the handshake completes, so the client has the
-    /// settings with the first answers.
+    /// Before the handshake completes, so the settings come with the first answers.
     fn maybe_send_control(&mut self) -> Result<(), QuicError> {
         if !self.conn.can_send_app() {
             return Ok(());
@@ -54,10 +45,6 @@ impl H3Connection {
         self.control.send_setup(&mut self.conn)
     }
 
-    /// Sends GOAWAY naming the first request stream the client has not opened. Requests on it or
-    /// later streams are then rejected unprocessed; requests already started are still taken. Fails
-    /// when the control stream cannot be opened, as before the handshake has keys for application
-    /// data.
     pub fn go_away(&mut self) -> Result<(), QuicError> {
         if self.goaway.is_some() {
             return Ok(());
@@ -76,8 +63,6 @@ impl H3Connection {
         Ok(())
     }
 
-    /// Mutable payload bytes held by HTTP/3 and the QUIC connection under it. The DoH3 listener's
-    /// global memory budget uses it so per-connection caps cannot multiply.
     pub fn retained_payload_bytes(&self) -> usize {
         self.requests
             .held()
@@ -86,11 +71,6 @@ impl H3Connection {
             .saturating_add(self.control.retained_payload_bytes())
     }
 
-    /// The next request that has come whole, read from what the QUIC connection has received.
-    /// `ceiling` is what this connection may come to hold; a request whose header list does not fit
-    /// under it is rejected unprocessed. An HTTP/3 connection error is sent to the peer, the
-    /// connection is closed, and the error is returned. A closed connection has no request: closing
-    /// ends every stream, so none could be answered.
     pub fn next_request(&mut self, ceiling: usize) -> Result<Option<H3DnsRequest>, QuicError> {
         if self.conn.is_closed() {
             return Ok(None);
@@ -123,8 +103,6 @@ impl H3Connection {
         Ok(None)
     }
 
-    /// Data of request stream `id` as it arrives. The connection reports a stream's end once, with
-    /// its last data.
     fn on_request(
         &mut self,
         id: u64,
@@ -133,8 +111,7 @@ impl H3Connection {
         ceiling: usize,
     ) -> Result<Option<H3DnsRequest>, QuicError> {
         if self.goaway.is_some_and(|refused| id >= refused) {
-            // RFC 9114 has the server cancel the requests its GOAWAY refused, freeing their
-            // streams.
+            // RFC 9114: the server cancels what its GOAWAY refused.
             if self.conn.reset_stream(id, H3_REQUEST_REJECTED).is_ok() {
                 self.conn.stop_sending(id, H3_REQUEST_REJECTED);
             }
@@ -163,9 +140,6 @@ impl H3Connection {
         Some(request)
     }
 
-    /// Takes request `id`, whole in `buf`, and rejects it unprocessed when what its header list
-    /// takes beyond the largest one the thread keeps does not fit in `ceiling` with what the
-    /// connection holds.
     fn extract(
         &mut self,
         id: u64,
@@ -181,21 +155,19 @@ impl H3Connection {
             Extracted::Bad => self.send_status(id, STATUS_BAD_REQUEST.as_bytes()),
             Extracted::Refused(status) => self.send_status(id, status),
         };
-        // The peer already refused this stream's reply, so there is just nowhere to send it.
-        // Returning the error would close the whole connection.
+        // The peer refused this reply; an error would close the whole connection.
         match sent {
             Ok(()) | Err(QuicError::StreamClosed) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// See [`answer`] for `max_age`.
     pub fn send_response(&mut self, id: u64, dns: &[u8], max_age: u32) -> Result<(), QuicError> {
         self.conn.send_stream_owned(id, answer(dns, max_age), true)
     }
 
     pub fn send_status(&mut self, id: u64, status: &[u8]) -> Result<(), QuicError> {
-        // A 405 must list the accepted methods, or the client cannot tell what to retry with.
+        // RFC 9110: a 405 lists the accepted methods.
         let headers: [(&[u8], &[u8]); 2] =
             [(b":status", status), (b"allow", ALLOWED_METHODS.as_bytes())];
         let lines = if status == STATUS_METHOD_NOT_ALLOWED.as_bytes() {
@@ -215,13 +187,10 @@ impl H3Connection {
         &mut self.conn
     }
 
-    /// Request bytes not yet taken as requests, whether the QUIC connection or HTTP/3 holds them.
     pub fn untaken_stream_bytes(&self) -> u64 {
         self.conn.untaken_stream_bytes() + self.buffered as u64
     }
 
-    /// See [`Connection::allow_peer_data`]. HTTP/3 reads requests from their streams as they
-    /// arrive, so the request bytes it holds come out of `window` too.
     pub fn allow_peer_data(&mut self, window: u64) {
         self.conn
             .allow_peer_data(window.saturating_sub(self.buffered as u64));

@@ -1,7 +1,7 @@
 use super::*;
 use crate::supervisor::channel::LINK;
 
-/// The standard library does not reap a child it drops, so this value does.
+/// The standard library does not reap a child it drops.
 impl From<std::process::Child> for Process {
     fn from(child: std::process::Child) -> Self {
         Process {
@@ -21,7 +21,6 @@ fn memory_figures_are_read_in_kib() {
 }
 
 #[test]
-/// A link rides as the frame's one descriptor, with nothing in the payload.
 fn a_link_is_the_one_descriptor_of_its_frame() {
     let us = Process {
         pid: std::process::id() as libc::pid_t,

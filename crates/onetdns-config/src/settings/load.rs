@@ -1,5 +1,3 @@
-//! Reading a config from a file or TOML text, and the errors that stop it.
-
 use onetdns_core::SecretString;
 
 use super::nested::validate_nested_config;
@@ -9,23 +7,17 @@ use crate::mode::Mode;
 use crate::toml::Value;
 
 impl Config {
-    /// Refuses unknown keys.
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let cfg = Self::from_toml_str_unvalidated(s)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// `from_toml_str` without `validate`: the TOML and the type of every key, which is all a
-    /// config needs to be stored and read back. For a caller that keeps a config whose values do
-    /// not fit together.
     pub fn from_toml_str_unvalidated(s: &str) -> Result<Self, ConfigError> {
         let value = crate::toml::parse(s).map_err(ConfigError::Parse)?;
         decode_config(&value)
     }
 
-    /// Per-key differences between two config texts, shown by the dashboard before applying. Judges
-    /// no value: a caller that needs a valid config parses it.
     pub fn diff_toml(
         current: &str,
         proposed: &str,
@@ -68,7 +60,6 @@ impl Config {
         }
     }
 
-    /// Read whatever its size, since the operator writes it.
     pub fn read_text(path: &std::path::Path) -> Result<String, ConfigError> {
         let bytes = onetdns_core::fs::read_regular(path)
             .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
@@ -96,7 +87,6 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Refuses negative values in unsigned slots.
 fn reject_negative_ints(v: &Value, path: &str) -> Result<(), ConfigError> {
     match v {
         Value::Int(i) if *i < 0 => Err(ConfigError::Invalid(format!(
@@ -124,8 +114,6 @@ fn reject_negative_ints(v: &Value, path: &str) -> Result<(), ConfigError> {
     }
 }
 
-/// Reads a parsed config file. Keys not in `KEYS` are refused, removed ones included, so an old
-/// config shows at once what is gone.
 pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
     let resolved = crate::units::resolve(root)?;
     let root: &Value = &resolved;
@@ -144,21 +132,17 @@ pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
             .ok_or_else(|| ConfigError::Invalid(format!("Unknown configuration key: {name}")))?;
         key.read(value, &mut config)?;
     }
-    // The upstream default is the encrypted servers in `upstream_urls`. Keeping them for someone
-    // who wrote only plain `upstreams` would send queries to servers never chosen and warn about
-    // mixing. An unwritten list is not a choice, so writing one list drops the other's default.
+    // Writing one list drops the other's default: its servers were never chosen.
     if table.contains_key("upstreams") && !table.contains_key("upstream_urls") {
         config.upstream_urls.clear();
     }
-    // A public resolver serves everyone; only an allow list written down limits it.
+    // A public resolver serves everyone unless an allow list is written down.
     if config.mode == Mode::Public && !table.contains_key("acl_allow") {
         config.acl_allow.clear();
     }
     Ok(config)
 }
 
-/// An item of a table array. `validate_nested_config` has checked its fields already, so the
-/// readers below only take them.
 pub(super) fn table(value: &Value) -> Result<&Value, Problem> {
     match value {
         Value::Table(_) => Ok(value),

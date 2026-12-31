@@ -1,9 +1,3 @@
-//! Handshake message encoding and parsing: client and server hellos and their extensions.
-//!
-//! Non-canonical encodings are rejected. If one meaning could be written several ways,
-//! implementations would read it differently, and that difference becomes a way to steer
-//! negotiation.
-
 use crate::handshake::{HandshakeMsg, HandshakeType};
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
@@ -47,15 +41,12 @@ pub mod consts {
     /// Must be the last extension.
     pub const EXT_PRE_SHARED_KEY: u16 = 41;
     pub const EXT_EARLY_DATA: u16 = 42;
-    /// TLS 1.3 is negotiated through this.
     pub const EXT_SUPPORTED_VERSIONS: u16 = 43;
     pub const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
-    /// Public values sent ahead to save a round trip.
     pub const EXT_KEY_SHARE: u16 = 51;
 
-    /// Resumption with a key exchange too, keeping forward secrecy.
+    /// Keeps forward secrecy.
     pub const PSK_DHE_KE: u8 = 1;
-    /// Carried in HelloRetryRequest.
     pub const EXT_COOKIE: u16 = 44;
 
     pub const TLS13: u16 = 0x0304;
@@ -64,8 +55,7 @@ pub mod consts {
     pub const SSL30: u16 = 0x0300;
 }
 
-/// A ServerHello with this random is a HelloRetryRequest; not telling them apart breaks the
-/// handshake.
+/// Marks a ServerHello as a HelloRetryRequest.
 pub const HRR_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
@@ -134,10 +124,7 @@ pub struct ClientHello {
 }
 
 impl ClientHello {
-    /// Follows RFC 8446: with supported_versions, only that list counts and legacy_version is
-    /// ignored; without it, a legacy_version of 1.2 or higher offers 1.2. A legacy_version of
-    /// 0x0304 without the extension still gets a 1.2 answer. ProtocolVersion when legacy_version is
-    /// SSL 3.0 or lower; Decode when supported_versions is malformed.
+    /// RFC 8446: with supported_versions, legacy_version is ignored.
     pub(crate) fn offers_version(&self, version: u16) -> Result<bool, TlsError> {
         if self.legacy_version <= SSL30 {
             return Err(TlsError::ProtocolVersion);
@@ -151,13 +138,7 @@ impl ClientHello {
         }
     }
 
-    /// Also checks the extensions RFC 8446 requires of a TLS 1.3 hello: with a PSK offer,
-    /// psk_key_exchange_modes; without one, signature_algorithms and supported_groups.
-    /// supported_groups and key_share come together or not at all. legacy_version plays no part in
-    /// version negotiation, so only SSL 3.0 or lower is rejected.
-    ///
-    /// The PSK extension must be last: the binder covers the bytes before it, so anything after it
-    /// would go unauthenticated.
+    /// The binder covers what stands before the PSK extension, so it must be last.
     pub(crate) fn validate_tls13(&self) -> Result<(), TlsError> {
         if !self.offers_version(TLS13)? {
             return Err(TlsError::ProtocolVersion);
@@ -186,9 +167,7 @@ impl ClientHello {
         Ok(())
     }
 
-    /// Picks in this side's preference order. An empty `supported` means ALPN is not used, and
-    /// nothing is picked when the client sent no extension. When both sides use ALPN with no
-    /// overlap, the handshake ends with NoApplicationProtocol, as RFC 7301 requires.
+    /// RFC 7301: no overlap ends the handshake.
     pub(crate) fn select_alpn(&self, supported: &[Vec<u8>]) -> Result<Option<Vec<u8>>, TlsError> {
         if supported.is_empty() {
             return Ok(None);
@@ -205,7 +184,6 @@ impl ClientHello {
             .ok_or(TlsError::NoApplicationProtocol)
     }
 
-    /// Empty when the extension is absent.
     pub(crate) fn signature_algorithms(&self) -> Vec<u16> {
         self.ext(EXT_SIGNATURE_ALGORITHMS)
             .and_then(Extension::as_signature_algorithms)
@@ -216,9 +194,7 @@ impl ClientHello {
         self.signature_algorithms().contains(&scheme)
     }
 
-    /// Rejects the whole hello when an extension this stack interprets is malformed. Treating it as
-    /// absent would answer hellos other implementations reject, and would even send a
-    /// HelloRetryRequest for a hello with a broken key share.
+    /// Read as absent, a malformed extension would get an answer other servers refuse.
     pub fn parse(body: &[u8]) -> Result<ClientHello, TlsError> {
         let mut r = Reader::new(body);
         let legacy_version = r.u16()?;
@@ -300,18 +276,13 @@ impl ClientHello {
 pub struct ServerHello {
     pub legacy_version: u16,
     pub random: [u8; 32],
-    /// The client's session ID, echoed back.
     pub session_id_echo: Vec<u8>,
     pub cipher_suite: u16,
     pub extensions: Vec<Extension>,
 }
 
 impl ServerHello {
-    /// `hrr` says whether this is a HelloRetryRequest. The session ID is compared with the
-    /// client's; a difference means a man in the middle changed it. An extension that cannot appear
-    /// in this message is IllegalParameter when this side offered that type, since it is in the
-    /// wrong place, and UnsupportedExtension when it did not. supported_versions sets the version,
-    /// so legacy_version is rejected only at SSL 3.0 or lower.
+    /// A session ID that differs means a man in the middle changed it.
     pub(crate) fn validate_tls13(&self, hello: &ClientHello, hrr: bool) -> Result<(), TlsError> {
         if self.legacy_version <= SSL30 {
             return Err(TlsError::ProtocolVersion);
@@ -343,11 +314,7 @@ impl ServerHello {
         Ok(())
     }
 
-    /// RFC 8446 requires the chosen group to be among the first hello's supported groups with no
-    /// key share sent for it, and the request to change something in the hello. A request with only
-    /// a cookie is answered by keeping the first hello's key shares and adding the cookie. Returns
-    /// the group to send a key share for in the second hello, or None for a cookie-only request.
-    /// IllegalParameter when the request breaks the spec.
+    /// RFC 8446: the request must change something in the hello.
     pub(crate) fn validate_retry_request(
         &self,
         hello: &ClientHello,
@@ -378,10 +345,7 @@ impl ServerHello {
         }
     }
 
-    /// `sent` is the groups this side sent a key share for in its last hello.
-    /// MissingExtension when there is no key share: this stack never offers resumption without one,
-    /// so the server must send it. IllegalParameter when the server picked a group this side sent
-    /// no key share for.
+    /// Resumption without a key share is never offered, so the server must send one.
     pub(crate) fn key_share(&self, sent: &[u16]) -> Result<(u16, Vec<u8>), TlsError> {
         let (group, key) = self
             .ext(EXT_KEY_SHARE)

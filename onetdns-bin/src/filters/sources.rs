@@ -1,6 +1,3 @@
-//! Downloaded lists, the subscribed blocklists and the RPZ feeds: the copy of each on disk, which
-//! one job at a time may replace, and when it is fetched again.
-
 mod copy;
 
 use std::collections::{HashMap, HashSet};
@@ -66,7 +63,6 @@ impl Source {
     }
 }
 
-/// The lists that a switch turns on, with the name of that setting.
 pub(crate) fn presets(cfg: &Config) -> Vec<(&'static str, &'static str)> {
     let mut lists = Vec::new();
     if cfg.safe_browsing {
@@ -82,7 +78,6 @@ pub(crate) fn presets(cfg: &Config) -> Vec<(&'static str, &'static str)> {
     lists
 }
 
-/// Every list whose rules apply, once each: enabled subscriptions, presets, then RPZ feeds.
 pub(crate) fn active(cfg: &Config) -> Vec<Source> {
     let disabled: HashSet<&str> = cfg
         .disabled_blocklist_urls
@@ -109,8 +104,7 @@ pub(crate) fn active(cfg: &Config) -> Vec<Source> {
         .collect()
 }
 
-/// Every list whose copy is kept: also the ones turned off, so that turning one on again does not
-/// wait for a download.
+/// Also the lists turned off, so turning one on again needs no download.
 fn configured(cfg: &Config) -> HashSet<(Kind, &str)> {
     let blocklists = cfg
         .blocklist_urls
@@ -125,7 +119,6 @@ fn configured(cfg: &Config) -> HashSet<(Kind, &str)> {
         .collect()
 }
 
-/// Something that failed every time since it last worked.
 #[derive(Debug, Clone)]
 pub(super) struct Failure {
     error: String,
@@ -143,8 +136,7 @@ impl Failure {
         }
     }
 
-    /// Whether it is tried again at `now`. It waits as long as it has been failing, which doubles
-    /// each wait, and never longer than `period`.
+    /// Waits as long as it has been failing, which doubles each wait.
     pub(super) fn retry_due(&self, now: Uptime, period: Option<Duration>) -> bool {
         let waited = now.saturating_duration_since(self.last);
         waited >= self.last.saturating_duration_since(self.first)
@@ -152,22 +144,17 @@ impl Failure {
     }
 }
 
-/// What the copy on disk holds.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Saved {
-    /// Empty when the list names none.
     pub(crate) title: String,
     pub(crate) rules: usize,
     pub(crate) updated_unix: u64,
 }
 
-/// A list as the management API shows it.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Status {
-    /// `None` without a usable copy; the list's rules do not apply then.
     pub(crate) saved: Option<Saved>,
     pub(crate) left_out: Option<String>,
-    /// Why the last download failed.
     pub(crate) error: Option<String>,
 }
 
@@ -194,7 +181,7 @@ impl Entry {
         }
     }
 
-    /// A fetch time from a clock that was ahead counts as outdated too.
+    /// A fetch time ahead of the clock counts as outdated too.
     fn outdated(&self, period: Duration) -> bool {
         self.failure.is_none()
             && self
@@ -204,21 +191,18 @@ impl Entry {
     }
 }
 
-/// A list with a usable copy, for a build to read.
 pub(super) struct ListCopy {
     pub(super) source: Source,
     pub(super) path: PathBuf,
 }
 
 impl ListCopy {
-    /// The list without its header.
     pub(super) fn open(&self) -> std::io::Result<BufReader<File>> {
         copy::open(&self.path, &self.source.url_line()).map(|(_, list)| list)
     }
 }
 
 pub(crate) struct SourceStore {
-    /// `None` without a config file, which is the only place lists come from.
     dir: Option<PathBuf>,
     resolver: onetdns_http::HostResolver,
     room: usize,
@@ -247,8 +231,6 @@ impl SourceStore {
         &self.resolver
     }
 
-    /// Looks at the copies of lists not seen before. A list without a usable one is fetched at the
-    /// next look for due lists.
     pub(crate) fn adopt(&self, sources: &[Source]) {
         let mut entries = self.entries.lock_recover();
         for source in sources {
@@ -290,8 +272,6 @@ impl SourceStore {
         }
     }
 
-    /// The copies of `sources` a build reads, without the lists that have none. A copy that is gone
-    /// since it was looked at is fetched again.
     pub(super) fn copies(&self, sources: Vec<Source>) -> Vec<ListCopy> {
         self.adopt(&sources);
         let Some(dir) = &self.dir else {
@@ -350,7 +330,6 @@ impl SourceStore {
             })
     }
 
-    /// The right to fetch `source`; `None` while another job has it.
     pub(crate) fn claim(self: &Arc<Self>, source: &Source) -> Option<Claim> {
         let mut entries = self.entries.lock_recover();
         let entry = entries.entry(source.clone()).or_default();
@@ -360,8 +339,7 @@ impl SourceStore {
         })
     }
 
-    /// The lists of `sources` to fetch now. Once one copy is as old as `period` all of them are, so
-    /// that one build takes the changes of a period.
+    /// Once one copy is due all are, so that one build takes them.
     pub(super) fn due(&self, sources: &[Source], period: Option<Duration>) -> Vec<Source> {
         let entries = self.entries.lock_recover();
         let all = period.is_some_and(|period| {
@@ -377,8 +355,7 @@ impl SourceStore {
             .collect()
     }
 
-    /// Deletes the copies of the lists that left the config. A claimed list stays: one being added
-    /// has its copy before the config names it.
+    /// A claimed list stays: one being added has its copy before the config names it.
     pub(super) fn drop_unconfigured(&self, builds: &FilterBuilds, cfg: &SnapshotCell<Config>) {
         let _turn = builds.idle_turn();
         let cfg = cfg.load();
@@ -394,7 +371,6 @@ impl SourceStore {
     }
 }
 
-/// A downloaded list that is not saved yet.
 enum Download {
     /// On disk, since a list may be larger than memory.
     New {
@@ -402,21 +378,18 @@ enum Download {
         summary: Summary,
         validators: Validators,
     },
-    /// The copy that `sent` came from is still current.
     Unchanged {
         sent: Validators,
         validators: Validators,
     },
 }
 
-/// The right to fetch one list, which one job has at a time.
 pub(crate) struct Claim {
     store: Arc<SourceStore>,
     source: Source,
 }
 
 impl Claim {
-    /// Downloads the list without saving it, or learns that its copy is still current.
     fn fetch(&self, stop: &Arc<Signal>) -> Result<Download, String> {
         let sent = self.validators();
         let response = sent
@@ -429,7 +402,6 @@ impl Claim {
         self.receive(sent, response)
     }
 
-    /// Takes the answer to a request that sent the validators `sent`.
     fn receive(&self, sent: Validators, response: onetdns_http::Resp) -> Result<Download, String> {
         // Only a request that described a copy can be told that nothing changed.
         if response.status == 304 && !sent.is_empty() {
@@ -466,7 +438,7 @@ impl Claim {
             .ok_or_else(|| "Lists cannot be saved without a configuration file path".to_string())
     }
 
-    /// Those of the copy. Without a usable copy a 304 would leave nothing to use, so none are sent.
+    /// Without a usable copy a 304 would leave nothing to use.
     fn validators(&self) -> Validators {
         let usable = self.store.status(&self.source).saved.is_some();
         self.store
@@ -478,8 +450,7 @@ impl Claim {
             .unwrap_or_default()
     }
 
-    /// Saves `download`, while no build reads the copy it replaces. True when the rules may have
-    /// changed.
+    /// True when the rules may have changed.
     fn commit(&self, _turn: &BuildTurn<'_>, download: Download) -> Result<bool, String> {
         let failed = |error: std::io::Error| format!("Could not save the list: {error}");
         let path = self.dir()?.join(self.source.file_name());
@@ -528,8 +499,7 @@ impl Claim {
         Ok(changed)
     }
 
-    /// Downloads and saves the list, or records why that failed. True when the rules may have
-    /// changed.
+    /// True when the rules may have changed.
     pub(crate) fn refresh(
         &self,
         builds: &FilterBuilds,

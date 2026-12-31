@@ -140,7 +140,6 @@ fn a_timeout_past_what_the_clock_holds_still_waits_for_the_answer() {
     assert!(matches!(resp.answers[0].rdata, RData::A(ip) if ip == Ipv4Addr::new(5, 6, 7, 8)));
 }
 
-/// Checks the full TCP answer comes back and returns the time taken.
 fn resolve_through_tcp_fallback(addr: SocketAddr) -> Duration {
     let fwd = Forwarder::new(vec![addr], Duration::from_secs(20));
     let started = Instant::now();
@@ -168,8 +167,6 @@ fn tcp_fallback_on_truncation() {
 }
 
 #[test]
-/// A proxy intercepting UDP 53 cuts answers this way at 512 bytes; dropping and waiting would
-/// spend the whole query timeout and fail.
 fn tcp_fallback_on_reply_cut_without_tc() {
     let addr = spawn_udp_tcp_upstream(|req| {
         let full = answer_for(req, Ipv4Addr::new(9, 9, 9, 9))
@@ -259,8 +256,6 @@ fn query_statistics_penalizes_parseable_servfail() {
     assert_eq!(healthy_stat.failures.load(Ordering::Relaxed), 0);
     assert!(!healthy_stat.unmeasured());
 
-    // Changing only how upstreams are asked keeps what was learned about them, and a query still
-    // finishing on the replaced forwarder counts.
     let rebuilt = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
         .with_strategy(Strategy::Parallel)
         .with_stats_of(&forwarder.stats_handle());
@@ -286,8 +281,6 @@ fn query_statistics_penalizes_parseable_servfail() {
 }
 
 #[test]
-/// Not asking for want of a socket says nothing about the upstream, so it must not sink in the
-/// ranking.
 fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
     let forwarder = Forwarder::new(
         vec!["192.0.2.1:53".parse().unwrap()],
@@ -313,7 +306,6 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
 }
 
 #[test]
-/// The upstreams that were asked failing proves nothing about the name while one went unasked.
 fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
     let forwarder = Forwarder::new(
         vec![
@@ -445,8 +437,6 @@ fn every_strategy_notes_the_upstream_that_answered() {
 }
 
 #[test]
-/// With no final answer, the upstream noted is the one whose answer goes out: the error, not the
-/// empty answers asked before and after it.
 fn every_strategy_notes_the_upstream_of_the_best_answer() {
     let empty = || mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
@@ -496,7 +486,6 @@ fn parallel_picks_fastest() {
 }
 
 #[test]
-/// A reload drops the forwarder it replaced, and its parallel threads must not outlive it idle.
 fn a_dropped_forwarder_closes_its_parallel_threads() {
     let fwd = Forwarder::new(
         vec![mock_udp(Ipv4Addr::new(1, 1, 1, 1))],
@@ -515,7 +504,6 @@ fn a_dropped_forwarder_closes_its_parallel_threads() {
 }
 
 #[test]
-/// Looking only at speed, the error would win.
 fn parallel_prefers_final_over_fast_servfail() {
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let healthy = mock_udp_slow(Ipv4Addr::new(3, 3, 3, 3), Duration::from_millis(80));
@@ -531,7 +519,6 @@ fn parallel_prefers_final_over_fast_servfail() {
 }
 
 #[test]
-/// The walk ends at the first final answer, but an exchange that ends after it still counts.
 fn parallel_counts_every_exchange_that_ended() {
     let fast = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
     let slow = mock_udp_slow(Ipv4Addr::new(2, 2, 2, 2), Duration::from_millis(50));
@@ -647,8 +634,6 @@ fn e2e_runtime_plus_forwarder() {
 }
 
 #[test]
-/// The caller may spend the deadline on the upstreams the pool refused, while a worker's answer
-/// already waits.
 fn an_answer_sent_before_the_deadline_passed_is_taken() {
     let blackholes = vec![SocketAddr::from(([192, 0, 2, 1], 53)); 2];
     let forwarder = Forwarder::new(blackholes, Duration::from_secs(1));

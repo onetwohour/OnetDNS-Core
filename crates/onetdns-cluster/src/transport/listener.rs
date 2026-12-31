@@ -1,5 +1,3 @@
-//! Connections from peers: who may connect and what one connection may send.
-
 use std::collections::HashMap;
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,18 +14,15 @@ use super::replay::ReplayCache;
 use super::Shared;
 use crate::raft::NodeId;
 
-/// A peer keeps one connection. When it opens the next one, this end may not have seen the last one
-/// close yet.
+/// A peer may open the next connection before this end saw the last one close.
 const CONNECTIONS_PER_PEER: usize = 2;
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What the connections from peers share.
 pub(super) struct Inbound {
     shared: Arc<Shared>,
     keys: Arc<FrameKeys>,
     replay: Mutex<ReplayCache>,
-    /// How many more connections each peer address may open.
     room: Mutex<HashMap<IpAddr, usize>>,
 }
 
@@ -61,7 +56,6 @@ impl Inbound {
 
     fn admit(self: &Arc<Self>, stream: TcpStream, ip: IpAddr) {
         match Slot::take(self, ip) {
-            // Without a thread the connection closes and its slot is free again.
             Ok(slot) => {
                 let _ = self
                     .shared
@@ -73,7 +67,6 @@ impl Inbound {
     }
 }
 
-/// Counts a connection while it is open.
 struct Slot {
     inbound: Arc<Inbound>,
     ip: IpAddr,
@@ -94,9 +87,7 @@ impl Slot {
         }
     }
 
-    /// Hands each frame's message to the state machine until the connection fails or sends a frame
-    /// no peer sealed for this node. A frame from a peer on another product version is dropped but
-    /// the connection stays, or the sender would reconnect for every message.
+    /// A frame of another version keeps the connection, or the sender would reconnect for each.
     fn serve(self, stream: TcpStream) {
         let Inbound {
             shared,
@@ -141,15 +132,11 @@ impl Drop for Slot {
     }
 }
 
-/// Counts a refusal that can keep coming and returns the count when it is a power of two, the only
-/// counts logged.
 fn thinned(count: &AtomicUsize) -> Option<usize> {
     let count = count.fetch_add(1, Ordering::Relaxed) + 1;
     count.is_power_of_two().then_some(count)
 }
 
-/// Connections from non-nodes are a misconfiguration or a port scan; either way the operator should
-/// know.
 fn log_rejection(ip: IpAddr, reason: &str) {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     if let Some(count) = thinned(&COUNT) {
@@ -169,7 +156,6 @@ fn log_replay(peer: NodeId) {
     }
 }
 
-/// A node that moved to its next key before this one listed it.
 fn log_unlisted_key(peer: NodeId) {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     if let Some(count) = thinned(&COUNT) {

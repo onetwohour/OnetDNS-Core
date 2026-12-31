@@ -1,5 +1,3 @@
-//! Dynamic updates: prerequisites, update records, serials, zone files, and the IXFR after them.
-
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
@@ -105,7 +103,6 @@ fn ddns_finds_the_zone_without_case() {
 }
 
 #[test]
-/// A malformed one getting through would break the zone.
 fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
     let (store, srv, _file) = ddns_server(
         "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nmulti IN A 10.0.0.2\nmulti IN A 10.0.0.3\n",
@@ -196,8 +193,6 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
 }
 
 #[test]
-/// An update arriving before the watcher noticed a file change would write the old in-memory zone
-/// plus the update, losing the outside edit, and the watcher would later read the overwritten file.
 fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
     let dir = ScratchDir::new();
     let path = dir.join("example.com.zone");
@@ -259,8 +254,6 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
 }
 
 #[test]
-/// A config apply moves the zone to a copy of its file while an update waits for the change lock.
-/// The copy matches the old file, so only the zone read under the lock sends the update to it.
 fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
     let text = "$ORIGIN moved.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n";
     let (store, srv, old) = ddns_server(text, "moved.test");
@@ -289,7 +282,6 @@ fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
         })
     };
     std::thread::sleep(std::time::Duration::from_secs(1));
-    // What the apply does under the lock: it serves the zone read from the copy.
     store.store(Arc::new(onetdns_authority::ZoneStore::from_iter([
         onetdns_authority::source::load_zone_file(&copy, "moved.test").unwrap(),
     ])));
@@ -306,14 +298,12 @@ fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
         .contains("added.moved.test"));
 }
 
-/// Deletes the file on drop.
 struct UpdateZoneFile {
     _dir: ScratchDir,
     path: std::path::PathBuf,
 }
 
 impl UpdateZoneFile {
-    /// Writes the zone text to a temporary file and returns the zone read back from it.
     fn new(text: &str, origin: &str) -> (Self, onetdns_authority::Zone) {
         let dir = ScratchDir::new();
         let path = dir.join(format!("{origin}.zone"));
@@ -324,8 +314,6 @@ impl UpdateZoneFile {
 }
 
 #[test]
-/// An update that leaves every RRset as the zone serves it, names without case and the set's TTL,
-/// changes nothing: the serial stays.
 fn an_update_that_leaves_the_served_records_alone_keeps_the_serial() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -380,7 +368,6 @@ fn ddns_server(
 }
 
 #[test]
-/// A zone saved with a digest that no longer matches is refused by the next load.
 fn ddns_keeps_the_zone_digest_the_next_load_checks() {
     let mut records = onetdns_authority::parse_records(
         &format!(
@@ -486,12 +473,7 @@ fn ddns_count(
 }
 
 #[test]
-/// RFC 2136 says an add that would make a CNAME coexist with other data, or a delete of the apex's
-/// last NS, skips only that RR, processes the rest, and answers NOERROR; failing the whole message
-/// would drop the valid updates with it.
-///
-/// The last NS of a delegation must be deletable; applying the apex rule would make a delegation
-/// impossible to remove.
+/// RFC 2136 skips only that RR, processes the rest, and answers NOERROR.
 #[expect(clippy::too_many_lines)]
 fn ddns_skips_only_the_conflicting_record() {
     let tcp = RequestCtx {
@@ -669,8 +651,6 @@ fn ddns_skips_only_the_conflicting_record() {
 }
 
 #[test]
-/// Each RFC 2136 prerequisite fails with its own rcode, and a malformed one is a format error.
-/// Either way the zone stays as it was.
 fn ddns_prerequisites_fail_with_their_own_rcode() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -769,8 +749,6 @@ fn ddns_prerequisites_fail_with_their_own_rcode() {
 }
 
 #[test]
-/// RFC 2136 deletes leave the apex SOA and NS in place, since a zone without them cannot be served.
-/// Elsewhere a delete removes the whole name, one RRset, or one RR.
 fn ddns_deletes_keep_the_apex_soa_and_ns() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -848,8 +826,6 @@ fn ddns_deletes_keep_the_apex_soa_and_ns() {
 }
 
 #[test]
-/// With a policy, every update RR needs a rule that grants it, the SOA included: a key allowed to
-/// change some names must not rewrite the zone's serial and timers.
 fn ddns_policy_covers_every_update_record() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -973,10 +949,7 @@ fn ddns_refuses_a_replayed_signed_update() {
 }
 
 #[test]
-/// RFC 2136 treats only the zone count and ZTYPE as format errors, and answers NOTAUTH when ZCLASS
-/// differs from the zone this server serves; FORMERR would make the requester think its message was
-/// broken when it picked the wrong server. Prerequisites check TTL before zone scope, per the RFC
-/// 2136 pseudocode.
+/// RFC 2136 answers NOTAUTH, not FORMERR, for another ZCLASS.
 fn ddns_reports_a_foreign_zone_class_as_notauth() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -1027,7 +1000,6 @@ fn ddns_reports_a_foreign_zone_class_as_notauth() {
 }
 
 #[test]
-/// A zone from a directory, a database or a transfer would be put back by its source's next read.
 fn ddns_refuses_a_zone_it_has_no_file_for() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -1069,8 +1041,6 @@ fn ddns_refuses_a_zone_it_has_no_file_for() {
 }
 
 #[test]
-/// RFC 2136 ignores only an SOA replacement that goes backward, and when an update sets the serial
-/// itself, the server must not bump it again. Comparison uses RFC 1982 serial arithmetic.
 fn ddns_keeps_an_explicit_soa_serial() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -1149,8 +1119,6 @@ fn ddns_keeps_an_explicit_soa_serial() {
 }
 
 #[test]
-/// RFC 2136 compares names without case, those in RDATA too: an added MX that differs only in case
-/// replaces the one there instead of joining it, and a delete finds it in any case.
 fn ddns_compares_records_in_canonical_form() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),

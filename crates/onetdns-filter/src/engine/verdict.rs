@@ -1,5 +1,3 @@
-//! The priority ladder one query walks, and the verdict it ends on.
-
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
@@ -33,7 +31,6 @@ impl FilterEngine for BlockEngine {
     }
 }
 
-/// Allow by default, for a name with nothing to match.
 fn allowed<'a>() -> FilterExplanation<'a> {
     FilterExplanation {
         verdict: FilterVerdict::Allow,
@@ -43,16 +40,13 @@ fn allowed<'a>() -> FilterExplanation<'a> {
     }
 }
 
-/// The rule behind a verdict and the list it came from.
 #[derive(Clone, Copy)]
 struct Matched<'a> {
     rule: &'a str,
-    /// NO_SOURCE for a rule from no list.
     source: u32,
 }
 
 impl<'a> Matched<'a> {
-    /// A rule whose list is not kept, such as a local zone or an RPZ trigger.
     fn unlisted(rule: &'a str) -> Self {
         Self {
             rule,
@@ -61,7 +55,6 @@ impl<'a> Matched<'a> {
     }
 }
 
-/// The regex rule that applied to the query; the hit counts when the query counts.
 fn applied<'a>(rule: &'a CompiledRegex, q: &Query) -> Matched<'a> {
     if q.count {
         rule.hits.record();
@@ -72,22 +65,18 @@ fn applied<'a>(rule: &'a CompiledRegex, q: &Query) -> Matched<'a> {
     }
 }
 
-/// The rule in `regexes` that matches the query, counted as in `applied`.
 fn regex<'a>(regexes: &'a RegexMatcher, q: &Query) -> Option<Matched<'a>> {
     regexes.find(q.key).map(|rule| applied(rule, q))
 }
 
-/// A verdict, the stage that gave it, and the rule behind it.
 type Classified<'a> = (FilterVerdict, MatchStage, Option<Matched<'a>>);
 
-/// A name on its way down the ladder.
 struct Query<'a, 'c> {
     key: &'a str,
     qtype: RecordType,
     client: &'c ClientInfo<'c>,
     policy: Option<&'a ClientPolicy>,
     count: bool,
-    /// Looked up when a stage first needs it.
     local_zone: OnceCell<Option<(&'a str, &'a LocalZoneAction)>>,
 }
 
@@ -96,8 +85,6 @@ impl<'e> FilterClient<'e, '_> {
         self.verdict_counting(name.into(), qtype, self.engine.track_hits)
     }
 
-    /// `verdict` without counting a rule hit, for a check after which the query may still go to
-    /// the path that applies the verdict and counts it.
     pub fn verdict_uncounted<'n>(
         &self,
         name: impl Into<Labels<'n>>,
@@ -119,8 +106,6 @@ impl<'e> FilterClient<'e, '_> {
             .0
     }
 
-    /// `verdict` with the stage, rule, and list behind it from the same lookup. A rule matched by
-    /// name is the part of the name, normalized into `key`, that it matched.
     pub fn verdict_with_rule<'k, 'n>(
         &self,
         name: impl Into<Labels<'n>>,
@@ -133,7 +118,6 @@ impl<'e> FilterClient<'e, '_> {
         self.explain_counting(name.into(), qtype, key, self.engine.track_hits)
     }
 
-    /// `verdict_with_rule` without counting the hit, like `verdict_uncounted`.
     pub fn verdict_with_rule_uncounted<'k, 'n>(
         &self,
         name: impl Into<Labels<'n>>,
@@ -172,8 +156,6 @@ impl<'e> FilterClient<'e, '_> {
         }
     }
 
-    /// For diagnostics: walks the ladder even when there are no verdict rules, so a client policy
-    /// still shows. Counts no hit, and keeps a copy of the rule.
     pub fn explain<'n>(
         &self,
         name: impl Into<Labels<'n>>,
@@ -202,19 +184,7 @@ impl BlockEngine {
         self.parts.sources.get(source as usize).map(String::as_str)
     }
 
-    /// Walks the priority ladder; the core of the engine.
-    ///
-    /// No response comes before every block: if a block won, one rule in another list would make
-    /// the server answer a name it was meant to hide, and the block rule's intent is kept without
-    /// answering.
-    ///
-    /// Only the most specific local zone is looked up, and its action is used at the refuse,
-    /// rewrite, or block stage that fits. A transparent zone leaves no local zone action.
-    ///
-    /// RPZ gives a name one QNAME trigger, also looked up once; its action is used in the stage
-    /// that gives the same answer.
-    ///
-    /// This order is what the rules mean; changing it changes what the operator expects.
+    /// No response comes before a block, or a block would make the server answer the name.
     fn classify<'a>(
         &'a self,
         key: &'a str,
@@ -570,14 +540,12 @@ impl BlockEngine {
         *q.local_zone.get_or_init(|| zones.lookup(q.key))
     }
 
-    /// Counts the hit on a local zone whose action was used.
     fn local_zone_hit(&self, q: &Query, zone: &str) {
         if q.count {
             self.parts.local_zones.record_hit(zone);
         }
     }
 
-    /// The answer of the name's RPZ trigger if its action belongs to `stage`.
     fn rpz_at<'a>(
         &self,
         q: &Query,
@@ -588,8 +556,7 @@ impl BlockEngine {
         Some(self.rpz_answer(trigger, q.count))
     }
 
-    /// The answer of an RPZ trigger at the stage that takes its action. Cold, so that the checks
-    /// for a trigger do not slow the stages after them.
+    /// Cold, so the stages after it do not slow down.
     #[cold]
     fn rpz_answer<'a>(&self, trigger: &RpzTrigger<'a>, count: bool) -> Classified<'a> {
         if count {
@@ -606,8 +573,6 @@ impl BlockEngine {
         )
     }
 
-    /// What the name matches in `set`, a set of `$dnsrewrite` rules answering `code`, unless an
-    /// exception lifts them. The hit counts only when the match applies.
     fn coded<'a>(
         &'a self,
         set: &'a DomainSet,
@@ -624,7 +589,6 @@ impl BlockEngine {
         Some(Matched { rule, source })
     }
 
-    /// The same for the regexes of such rules.
     fn coded_regex<'a>(
         &'a self,
         regexes: &'a RegexMatcher,
@@ -638,7 +602,6 @@ impl BlockEngine {
         Some(applied(rule, q))
     }
 
-    /// What the name matches in `set`; the hit counts when the query counts.
     #[inline]
     fn lookup<'a>(&'a self, set: &'a DomainSet, q: &Query<'a, '_>) -> Option<Matched<'a>> {
         let (rule, source) = set.find(q.key, q.count)?;

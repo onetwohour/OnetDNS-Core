@@ -1,10 +1,7 @@
-//! QUIC transport parameters. The peer's values are untrusted: values that would cost this side are
-//! capped, and a repeated parameter or a non-canonical encoding is rejected.
-
 use crate::cid::Cid;
 use crate::varint;
 
-/// Parameter IDs from RFC 9000.
+/// RFC 9000.
 pub mod id {
     pub const ORIGINAL_DESTINATION_CONNECTION_ID: u64 = 0x00;
     pub const MAX_IDLE_TIMEOUT: u64 = 0x01;
@@ -29,14 +26,12 @@ pub mod id {
 pub(crate) const MAX_STREAMS_LIMIT: u64 = 1 << 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// This side never moves to the preferred address. Its connection ID is still the server's sequence
-/// number 1, so it counts toward the peer's connection ID limit and sequence collisions.
+/// Never used, but its ID is the server's sequence number 1 and counts.
 pub struct PreferredAddress {
     /// All zeros when unused.
     pub ipv4: std::net::SocketAddrV4,
     /// All zeros when unused.
     pub ipv6: std::net::SocketAddrV6,
-    /// Never empty.
     pub cid: Cid,
     pub reset_token: [u8; 16],
 }
@@ -54,8 +49,7 @@ impl PreferredAddress {
         out
     }
 
-    /// None on a wrong length or a connection ID that is empty, which RFC 9000 makes a
-    /// TRANSPORT_PARAMETER_ERROR, or too long.
+    /// RFC 9000: an empty connection ID is a TRANSPORT_PARAMETER_ERROR.
     fn decode(value: &[u8]) -> Option<Self> {
         let ipv4: [u8; 4] = value.get(..4)?.try_into().ok()?;
         let port4 = u16::from_be_bytes(value.get(4..6)?.try_into().ok()?);
@@ -90,17 +84,16 @@ pub struct TransportParams {
     pub max_ack_delay: u64,
     pub active_connection_id_limit: u64,
     pub disable_active_migration: bool,
-    /// Only a server may send it.
     pub preferred_address: Option<PreferredAddress>,
 }
 
-/// RFC 9000's `ack_delay_exponent` for a peer that does not send one.
+/// RFC 9000.
 pub(crate) const DEFAULT_ACK_DELAY_EXPONENT: u64 = 3;
-/// RFC 9000's `max_ack_delay` for a peer that does not send one.
+/// RFC 9000.
 pub(crate) const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
 
 impl Default for TransportParams {
-    /// RFC 9000 defaults, used for parameters the peer omits.
+    /// RFC 9000, for what the peer omits.
     fn default() -> Self {
         Self {
             original_destination_connection_id: None,
@@ -137,8 +130,6 @@ fn put_bytes(out: &mut Vec<u8>, pid: u64, value: &[u8]) {
 }
 
 impl TransportParams {
-    /// The peer may open no unidirectional streams; HTTP/3 allows its own
-    /// ([`crate::h3::PEER_UNI_STREAMS`]).
     pub fn server_defaults() -> Self {
         Self {
             max_idle_timeout: 30_000,
@@ -154,10 +145,7 @@ impl TransportParams {
         }
     }
 
-    /// The server's defaults, but the server may open no bidirectional streams: DoQ and DoH3
-    /// servers answer on the client's streams, and HTTP/3 makes one opened by a server an error.
-    /// The first window holds one DoQ answer, as the first query can go out in early data; the
-    /// clients widen it to a whole answer for each query in flight.
+    /// The first window holds one DoQ answer, as the first query may be early data.
     pub fn client_defaults() -> Self {
         Self {
             initial_max_streams_bidi: 0,
@@ -229,11 +217,7 @@ impl TransportParams {
         out
     }
 
-    /// A repeated parameter this side reads is rejected: which value applies is undefined, and
-    /// implementations that pick differently can be played against each other. Non-canonical
-    /// integers are rejected for the same reason.
-    ///
-    /// None on malformed input or an out-of-range value.
+    /// RFC 9000 forbids repeats, whose reading could differ between implementations.
     pub fn decode(buf: &[u8]) -> Option<TransportParams> {
         let mut tp = TransportParams::default();
         let mut pos = 0usize;
@@ -241,7 +225,6 @@ impl TransportParams {
         while pos < buf.len() {
             let (pid, n) = varint::read(buf.get(pos..)?)?;
             pos = pos.checked_add(n)?;
-            // Only an ID this side does not read has no bit.
             let bit = 1u32
                 .checked_shl(u32::try_from(pid).unwrap_or(u32::MAX))
                 .unwrap_or(0);
@@ -275,8 +258,7 @@ impl TransportParams {
                 }
                 id::MAX_IDLE_TIMEOUT => tp.max_idle_timeout = as_int()?,
                 id::MAX_UDP_PAYLOAD_SIZE => {
-                    // RFC 9000 rejects only values below 1200; larger ones are clamped to the UDP
-                    // maximum, 65527.
+                    // RFC 9000 rejects only values below 1200.
                     let v = as_int()?;
                     if v < 1200 {
                         return None;
@@ -321,8 +303,7 @@ impl TransportParams {
                     tp.max_ack_delay = v;
                 }
                 id::ACTIVE_CONNECTION_ID_LIMIT => {
-                    // RFC 9000 rejects only values below 2. This side issues just the handshake
-                    // connection ID, so a large limit costs nothing.
+                    // RFC 9000 rejects only values below 2.
                     let v = as_int()?;
                     if v < 2 {
                         return None;

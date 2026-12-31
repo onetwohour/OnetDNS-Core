@@ -90,11 +90,9 @@ fn removing_a_key_leaves_the_rest_alone() {
     assert!(out.contains("querylog = true"));
     assert!(out.contains("[[users]]"), "테이블이 함께 지워졌습니다");
 
-    // Removing an absent key is not a failure.
     let same = remove_config_key(&out, "control_listen").unwrap();
     assert_eq!(same, out);
 
-    // The same name inside a table is left alone.
     let nested = "[[zones]]
     name = \"a\"
     ";
@@ -102,8 +100,6 @@ fn removing_a_key_leaves_the_rest_alone() {
 }
 
 #[test]
-/// A line added or removed takes its own indentation along, so the lines around it keep theirs;
-/// a replaced line keeps its place.
 fn edits_leave_the_indentation_of_other_lines() {
     let text = "a = 1\n  b = 2\n  [x]\n  c = 3\n";
     let removed = remove_config_key(text, "b").unwrap();
@@ -244,7 +240,6 @@ fn merge_config_snippet_replaces_table_blocks_by_root() {
 }
 
 #[test]
-/// Tables replace the key's inline value too, and a header names one key, dots and all.
 fn snippet_tables_replace_their_key_and_only_it() {
     let inline =
         "clients = [{ name = \"old\", ids = [\"10.0.0.1\"], upstreams = [\"9.9.9.9\"] }]\n";
@@ -278,8 +273,6 @@ fn a_snippet_merges_as_its_keys_set_one_at_a_time() {
 }
 
 #[test]
-/// A key goes back to the form it had, a value in its old line or tables, and the keys
-/// around it keep what they hold now.
 fn copied_keys_come_back_as_they_were() {
     let source = "cache_size = 1024\n# 주석\nmin_ttl = 5\n[[clients]]\nname = \"old\"\nids = [\"10.0.0.1\"]\nupstreams = [\"9.9.9.9\"]\n";
     let text = "cache_size = 2048\nmin_ttl = 7\nclients = []\n";
@@ -327,8 +320,6 @@ fn upstream_key_classifies() {
 }
 
 #[test]
-/// The dashboard edits table keys only through snippets; without this, the last NOTIFY target
-/// or secondary zone could not be removed.
 fn empty_array_replaces_the_last_table_entry() {
     let current = "listen = [\"127.0.0.1:5300\"]\n\n[[notify]]\naddress = \"192.0.2.9:53\"\n";
     let merged = merge_config_snippet(current, "notify = []\n").unwrap();
@@ -350,7 +341,6 @@ fn empty_array_replaces_the_last_table_entry() {
 }
 
 #[test]
-/// An integer that JSON rounds is refused, not saved rounded.
 fn json_numbers_are_written_only_when_exact() {
     let literal = |text: &str| json_to_toml_literal(&onetdns_core::json::parse(text).unwrap());
     assert!(

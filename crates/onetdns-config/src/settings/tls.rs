@@ -1,5 +1,3 @@
-//! TLS keys: certificates from files or ACME, and client certificates.
-
 use std::net::IpAddr;
 
 use super::formats::valid_dns_name;
@@ -63,9 +61,7 @@ impl Config {
     }
 }
 
-/// Shared by config validation and ACME requests through the control API. RFC 8555 fetches the
-/// directory over HTTPS, so http is allowed only for a test CA on this machine. Wildcard names
-/// can be proven only with DNS-01.
+/// RFC 8555 needs HTTPS, so http is for a test CA on this machine. Wildcards need DNS-01.
 pub fn validate_acme_request(
     directory_url: Option<&str>,
     domains: &[String],

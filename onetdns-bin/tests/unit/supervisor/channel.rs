@@ -1,8 +1,6 @@
 use super::*;
 
 #[test]
-/// A change to these bytes is a change to the handoff protocol; every supervisor reads the
-/// hello first.
 fn the_messages_read_and_write_fixed_bytes() {
     let own = Hello::own();
     let mut expected = PROTOCOL.to_be_bytes().to_vec();

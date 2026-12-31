@@ -1,5 +1,3 @@
-//! First-run setup, sign-in, sign-out, and the auth status endpoint.
-
 use onetdns_core::{json, MutexExt};
 
 use super::audit::{audit_identity, bearer_actor, login_actor};
@@ -25,7 +23,6 @@ fn refuse_second_account() -> Response {
     )
 }
 
-/// Why no account may have this name.
 fn unusable_name(name: &str) -> Option<&'static str> {
     if name.is_empty() || name.chars().count() > 64 {
         return Some("Username must be 1 to 64 characters");
@@ -36,10 +33,6 @@ fn unusable_name(name: &str) -> Option<&'static str> {
         .then_some("Username cannot contain quotes or control characters")
 }
 
-/// Creates the first admin account; open only while there is none, and closed for good after.
-/// Signs the new account in so the first screen does not ask again. Two requests interleaving
-/// between check and add would create two admins: the control-plane mutation lock guards the
-/// config write and `add_first_user` the in-memory add.
 pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Response {
     let peer_s = caller.label();
     if st.auth.has_users() {
@@ -60,7 +53,7 @@ pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Respon
     let name = field("user").trim().to_string();
     let password = field("password");
 
-    // Hashing is expensive, so check the code first.
+    // Hashing is expensive, so the code goes first.
     if !st.auth.setup_code_matches(&field("code")) {
         st.audit
             .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 403);
@@ -84,8 +77,7 @@ pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Respon
             return refuse(status, &error.to_string());
         }
     };
-    // Lock only the config write; holding it through the slow sign-in KDF would stall every other
-    // control-plane change.
+    // Not held through the slow sign-in KDF, or every other change would stall.
     {
         let _guard = control_mutation_lock().lock_recover();
         if st.auth.has_users() {
@@ -96,8 +88,7 @@ pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Respon
                 .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 500);
             return refuse("500 Internal Server Error", &error);
         }
-        // The config write may already have added the account through hot apply, so a false here is
-        // not a failure; opening the session below checks the account exists.
+        // False also when hot apply already added the account, so it is not checked.
         st.auth.add_first_user(name.clone(), hash);
         st.auth.clear_setup_code();
     }
@@ -134,7 +125,6 @@ pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Respon
     }
 }
 
-/// Auth status, which decides what the sign-in screen shows.
 pub(super) fn handle_auth(auth: &str, session: &str, caller: &Caller, st: &AppState) -> Response {
     let peer_s = caller.label();
     let bearer = auth
@@ -159,9 +149,7 @@ pub(super) fn handle_auth(auth: &str, session: &str, caller: &Caller, st: &AppSt
         return respond("200 OK", "", body);
     }
 
-    // Control tokens are for the API: a valid token learns its role but gets no session cookie.
-    // A cookie would turn a value no one memorizes into a browser credential, and one leaked token
-    // would open the whole console.
+    // A session cookie here would turn one leaked token into the whole console.
     if let Some(role) = st.auth.role_for(bearer) {
         let actor = bearer_actor(bearer);
         st.audit
@@ -170,13 +158,12 @@ pub(super) fn handle_auth(auth: &str, session: &str, caller: &Caller, st: &AppSt
         return respond("200 OK", "", body);
     }
 
-    // Unauthenticated status checks are not audited; anyone can send them, and they would push
-    // real entries out of the fixed-size audit log.
+    // Anyone can send these, and they would push real entries out of the audit log.
     let body = auth_status_body(st, caller, false, "none", "");
     respond("200 OK", "", body)
 }
 
-/// The full path can contain an account name, so a public origin gets only the file name.
+/// The path can contain an account name, so a public origin gets only the file name.
 fn setup_code_location(st: &AppState, caller: &Caller) -> Option<String> {
     let file = st.auth.setup_code_file()?;
     if !caller.public() {
@@ -187,7 +174,6 @@ fn setup_code_location(st: &AppState, caller: &Caller) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
-/// Shared by `handle_auth` and direct `route()` calls so the two cannot drift.
 pub(super) fn auth_status_body(
     st: &AppState,
     caller: &Caller,
@@ -211,8 +197,7 @@ pub(super) fn auth_status_body(
     )
 }
 
-/// Failure reasons stay vague; telling a missing user from a wrong password would let callers
-/// enumerate account names.
+/// Failure reasons stay vague, or callers could enumerate account names.
 pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Response {
     let peer_s = caller.label();
     let j = json::parse(body).ok();
@@ -264,8 +249,6 @@ pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Respon
     respond("200 OK", &cookie, resp)
 }
 
-/// Status, seconds to wait and body for a password that was not checked, the same for sign-in and
-/// password change. `None` for a wrong password, which each answers its own way.
 pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, Option<u64>, String)> {
     match refusal {
         Refusal::Wrong => None,

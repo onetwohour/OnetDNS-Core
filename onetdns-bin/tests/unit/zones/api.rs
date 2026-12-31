@@ -21,7 +21,6 @@ fn running(toml: &str) -> SnapshotCell<Config> {
     SnapshotCell::from_pointee(Config::from_toml_str(toml).unwrap())
 }
 
-/// The zone `text` is, read from `file` as the config names it.
 fn from_file(file: &Path, origin: &str, text: &str) -> Zone {
     std::fs::write(file, text).unwrap();
     onetdns_authority::source::load_zone_file(file, origin).unwrap()
@@ -36,7 +35,6 @@ fn serial(zones: &ZoneState, origin: &str) -> Option<u32> {
 }
 
 #[test]
-/// Escaping would let a zone name overwrite any file.
 fn safe_zone_key_rejects_path_traversal() {
     assert_eq!(safe_zone_key("Example.COM.").unwrap(), "example.com");
     assert_eq!(
@@ -65,7 +63,6 @@ fn safe_zone_key_rejects_path_traversal() {
     }
 }
 
-/// The error of each way to edit the zone at `origin`.
 fn edit_errors(
     zones: &ZoneState,
     cfg: &SnapshotCell<Config>,
@@ -82,8 +79,6 @@ fn edit_errors(
 }
 
 #[test]
-/// The next transfer or read would undo the edit, and saving it in a file of the same name would
-/// change a zone that is not served.
 fn a_zone_kept_elsewhere_is_not_edited_through_the_api() {
     let dir = ScratchDir::new();
     let zones = served_from([
@@ -139,8 +134,6 @@ fn a_zone_this_server_does_not_serve_has_nothing_to_edit() {
 }
 
 #[test]
-/// The publisher rebuilds the catalog from the zones the store holds, so an edit would be
-/// overwritten, and a deleted catalog is one the publisher no longer keeps current.
 fn the_published_catalog_is_not_edited_through_the_api() {
     let origin = Name::from_str("cat.test").unwrap();
     let catalog = crate::zones::testing::catalog_zone(
@@ -165,7 +158,6 @@ fn the_published_catalog_is_not_edited_through_the_api() {
 }
 
 #[test]
-/// Its file is read at every load, so deleting it would stop the next one.
 fn a_zone_listed_in_the_configuration_is_not_deleted_through_the_api() {
     let dir = ScratchDir::new();
     let file = dir.join("listed.zone");
@@ -191,8 +183,6 @@ fn a_zone_listed_in_the_configuration_is_not_deleted_through_the_api() {
 }
 
 #[test]
-/// A file is named for its zone only by habit, so an edit goes to the file the zone was read from,
-/// and the watcher then finds the zone it saved.
 fn a_directory_zone_is_saved_to_the_file_it_was_read_from() {
     let dir = ScratchDir::new();
     std::fs::write(dir.join("named.zone"), tiny_zone_text("d.test", 1)).unwrap();
@@ -233,8 +223,6 @@ fn a_directory_zone_is_saved_to_the_file_it_was_read_from() {
 }
 
 #[test]
-/// A config apply swaps the zones before the config they came from is the running one, so an edit
-/// reading the config in between would be saved where the old one says.
 fn an_edit_waits_out_a_config_apply() {
     let (old, new) = (ScratchDir::new(), ScratchDir::new());
     let in_dir = |dir: &ScratchDir| Config {
@@ -262,7 +250,6 @@ fn an_edit_waits_out_a_config_apply() {
     );
 }
 
-/// Keys for `origin`.
 fn keys(origin: &str) -> (Name, ZoneSigningCtx) {
     let name = Name::from_str(origin).unwrap();
     let signer = ZoneSigner::generate(name.clone(), [5; 32]);
@@ -270,7 +257,6 @@ fn keys(origin: &str) -> (Name, ZoneSigningCtx) {
 }
 
 #[test]
-/// A tool that repeats its request would otherwise sign the zone and wake every secondary again.
 fn an_edit_that_changes_nothing_leaves_the_zone_as_it_is() {
     for signed in [false, true] {
         let dir = ScratchDir::new();
@@ -281,7 +267,6 @@ fn an_edit_that_changes_nothing_leaves_the_zone_as_it_is() {
             zones.signers.store(Arc::new(vec![keys("same.test")]));
         }
         let cfg = running("");
-        // The first edit signs the zone, whose file is not signed yet.
         zones
             .add_records(&cfg, "same.test", "www IN TXT \"a\"")
             .unwrap();
@@ -388,7 +373,6 @@ fn a_record_is_deleted_by_its_data_however_it_is_written() {
 }
 
 #[test]
-/// Signing drops these records and makes its own, so a deletion would be counted and undone.
 fn what_signing_makes_is_not_edited_in_a_zone_this_server_signs() {
     let dir = ScratchDir::new();
     let zones = served_from(["here.test", "plain.test"].map(|origin| {
@@ -466,8 +450,6 @@ fn a_create_replaces_no_zone_and_takes_no_name_the_config_uses() {
 }
 
 #[test]
-/// The next start checks the saved file, so an edit brings the digest up to date and never leaves
-/// the zone without the one the config requires.
 fn an_edited_zone_passes_the_zonemd_check_of_the_next_load() {
     let dir = ScratchDir::new();
     let file = dir.join("digest.test.zone");
@@ -509,7 +491,6 @@ fn an_edited_zone_passes_the_zonemd_check_of_the_next_load() {
 }
 
 #[test]
-/// The dashboard sends a listed name back as is in delete requests.
 fn listed_zone_record_name_resolves_to_the_same_owner() {
     let origin = Name::from_str("d.test").unwrap();
     for owner in ["api.d.test", "d.test"] {
@@ -532,8 +513,6 @@ fn listed_zone_record_name_resolves_to_the_same_owner() {
 }
 
 #[test]
-/// The listed type goes back in delete requests too, so a type without a mnemonic keeps its
-/// number.
 fn a_listed_type_without_a_mnemonic_reads_back_as_itself() {
     let record = Record {
         name: Name::from_str("x.d.test").unwrap(),

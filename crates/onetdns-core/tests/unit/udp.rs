@@ -23,7 +23,6 @@ fn large_datagrams_may_be_fragmented() {
         value
     };
     let v4 = bind(([127, 0, 0, 1], 0)).unwrap();
-    // A dual-stack socket, which also carries IPv4-mapped traffic.
     let v6 = crate::listen::udp(SocketAddr::from(([0u16; 8], 0))).unwrap();
     for socket in [&v4, &v6] {
         linux::allow_fragmentation(socket).unwrap();
@@ -34,7 +33,7 @@ fn large_datagrams_may_be_fragmented() {
     }
 }
 
-/// A system that does not randomize counts up, past the ports other sockets take meanwhile.
+/// A system that does not randomize counts up, past the ports other sockets take.
 fn assert_unpredictable(ports: &[u16]) {
     let near = ports
         .windows(2)
@@ -167,7 +166,6 @@ fn datagram_after_icmp_unreachable_is_received() {
     assert_eq!(from, client.local_addr().unwrap());
 }
 
-/// Callers of `connect` take what arrives as the target's answer without checking the sender.
 #[test]
 fn a_connected_socket_hears_only_its_target() {
     let target = bind(([127, 0, 0, 1], 0)).expect("bind");

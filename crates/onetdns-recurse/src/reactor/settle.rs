@@ -1,6 +1,3 @@
-//! What the end of a session leads to: a root waits for keys, follows an alias or answers, and a
-//! child hands on what it found.
-
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -28,7 +25,6 @@ impl Root {
         (followed >= limit).then_some(error)
     }
 
-    /// Puts the aliases in front of the end they led to.
     fn complete(&mut self, end: &mut Message) {
         end.answers.splice(..0, std::mem::take(&mut self.answers));
         end.authorities
@@ -71,7 +67,6 @@ impl Reactor<'_> {
         Some(*slot)
     }
 
-    /// `reply` is an alias to follow or the answer. Either is validated first.
     pub(super) fn answer_root(
         &mut self,
         r: &Recursor,
@@ -145,7 +140,6 @@ impl Reactor<'_> {
         }
     }
 
-    /// `proofs` are of the wildcard the alias in `reply` came from.
     fn follow_alias(
         &mut self,
         r: &Recursor,

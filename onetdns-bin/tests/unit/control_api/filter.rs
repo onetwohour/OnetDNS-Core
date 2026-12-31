@@ -22,7 +22,6 @@ fn a_rule_names_the_client_it_is_for() {
 }
 
 #[test]
-/// The dashboard shows only files as lists that are edited elsewhere.
 fn a_source_tells_a_file_from_a_subscription_and_the_rules_of_no_list() {
     for (source, expected) in [
         (Some("https://lists.example/ads.txt"), "url"),

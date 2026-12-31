@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// A meta type the update stored would fail the zone's next load instead of the request.
 fn updates_refuse_query_and_meta_types() {
     for meta in [0, 41, 128, 250, 252, 0xFFFF] {
         assert!(prohibited_update_type(ApRt(meta)), "{meta}");
@@ -43,7 +42,6 @@ fn update_policy_grant_deny_matching() {
 }
 
 #[test]
-/// A removed alias left accepted would pass a rule with a different meaning.
 fn update_policy_rejects_removed_subtree_alias() {
     assert!(UpdateRule::new(true, "*", ".dyn.example", vec![1]).is_none());
 }

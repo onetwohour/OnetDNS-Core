@@ -1,8 +1,4 @@
-//! Integer and floating-point instructions.
-//!
-//! Floats travel as bits. Where the host's float operations may return a signaling NaN unchanged
-//! or pick a NaN by its own rules, the result is set explicitly: any NaN result here is quiet, as
-//! the specification requires.
+//! Floats travel as bits: host operations may change a NaN, and results must be quiet.
 
 use super::value::Value;
 use super::Error;
@@ -89,8 +85,6 @@ macro_rules! min_max {
 min_max!(f32_min, f32_max, f32);
 min_max!(f64_min, f64_max, f64);
 
-/// Truncates toward zero when the result fits; `lo` and `hi` are the exclusive bounds of the
-/// representable range, compared exactly in f64.
 fn trunc(x: f64, lo: f64, hi: f64) -> Result<f64, Error> {
     if x.is_nan() {
         return Err(invalid_conversion());

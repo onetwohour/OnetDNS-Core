@@ -92,7 +92,6 @@ fn a_list_is_read_for_its_title_and_rules() {
 }
 
 #[test]
-/// Saving one of these would leave a copy that every later build fails on.
 fn what_a_build_could_not_use_is_refused() {
     for (list, reason) in [
         (

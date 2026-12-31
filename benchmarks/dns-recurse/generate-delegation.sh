@@ -1,13 +1,5 @@
 #!/bin/sh
-# 가짜 루트 위임 계층과 질의 파일을 생성한다.
-# 인자: 출력 디렉터리 [존 수=2000] [존당 이름 수=10] [KEYDIR] [FIXTURES_BIN]
-# 환경 변수 ROOT_ADDR·TLD_ADDR·LEAF_ADDR로 각 계층의 주소를 바꾼다(기본 127.0.1.1·127.0.2.1·127.0.3.1).
-# 환경 변수 WORKERS는 계층마다의 워커 수(기본 1), ALLOW_NET은 질의를 받을 대역이다(기본은 personal
-# 모드의 사설·루프백 대역).
-# KEYDIR·FIXTURES_BIN을 주면 DNSSEC 모드: 전 계층 서명(dnssec_sign) + 부모
-# 존에 자식 DS 주입 + 루트 앵커 파일(onetdns-root-anchor.txt) 생성.
-# KEYDIR에는 root-zsk/root-ksk/sub-zsk/sub-ksk .pem(P-256 PKCS#8)이 필요하다.
-# 없으면 openssl로 만든다. FIXTURES_BIN은 examples/dnssec_bench_fixtures 빌드다.
+# usage: sh generate-delegation.sh OUT [ZONES=2000] [NAMES=10] [KEYDIR] [FIXTURES_BIN]
 set -eu
 OUT=${1:?usage: generate-delegation.sh OUTDIR [ZONES] [NAMES_PER_ZONE] [KEYDIR] [FIXTURES_BIN]}
 ZONES=${2:-2000}
@@ -45,7 +37,6 @@ if ! [ "$NAMES_PER_ZONE" -ge 1 ] 2>/dev/null || [ "$NAMES_PER_ZONE" -gt 254 ]; t
 fi
 mkdir -p "$OUT/zones"
 
-# 루트: test. 위임 + 글루 (+DNSSEC 모드: test. DS)
 cat >"$OUT/zones/root.zone" <<EOF
 \$TTL 3600
 . IN SOA ns.root. host.root. 1 3600 900 604800 3600
@@ -60,7 +51,6 @@ if [ "$DNSSEC" = 1 ]; then
   "$FIXTURES" ds "$KEYDIR/root-zsk.pem" "$KEYDIR/root-ksk.pem" . >"$OUT/root-ds.txt"
 fi
 
-# TLD: 존 위임 + 공용 리프 NS 글루
 {
   printf '$TTL 3600\n'
   printf 'test. IN SOA ns.test. host.test. 1 3600 900 604800 3600\n'
@@ -77,9 +67,7 @@ fi
   fi
 } >"$OUT/zones/test.zone"
 
-# 위임 추적을 실제로 강제하려면 각 계층이 자기 존만 아는 별도 프로세스여야 한다.
-# 한 서버가 모든 존을 가지면 root 주소로 깊은 이름을 물어도 위임 없이 즉답한다.
-# 세 계층이 설정 디렉터리 하나를 함께 쓰므로 질의 로그 저장소(querylog_dir)를 열지 않는다.
+# One process per tier: a server with every zone would answer without a referral.
 COMMON="mode = \"personal\"\nbackend = \"forward\"\nworkers = $WORKERS\ndo_udp = true\ndo_tcp = false\ncache_enabled = false\nquerylog = false\nquerylog_dir = \"\"\nlog_level = \"warn\"\n"
 if [ -n "$ALLOW_NET" ]; then
   COMMON="${COMMON}acl_allow = [\"$ALLOW_NET\"]\n"
@@ -91,22 +79,18 @@ if [ "$DNSSEC" = 1 ]; then
   SIGNSUB=", dnssec_sign = true, dnssec_key = \"$KEYDIR/sub-zsk.pem\", dnssec_ksk = \"$KEYDIR/sub-ksk.pem\""
 fi
 
-# root 계층: root.zone만 서빙(test. 위임)
 {
   printf '%b' "$COMMON"
   printf 'listen = ["%s:53"]\n' "$ROOT_ADDR"
   printf 'zones = [ { origin = ".", file = "%s/zones/root.zone"%s } ]\n' "$OUT" "$SIGNROOT"
 } >"$OUT/authority-root.toml"
 
-# TLD 계층: test.zone만 서빙(zNNNN.test. 위임)
 {
   printf '%b' "$COMMON"
   printf 'listen = ["%s:53"]\n' "$TLD_ADDR"
   printf 'zones = [ { origin = "test", file = "%s/zones/test.zone"%s } ]\n' "$OUT" "$SIGNSUB"
 } >"$OUT/authority-tld.toml"
 
-# leaf 계층: DNSSEC은 자식 존별 서명 파일, 순수 콜드 측정은 하나의 test.
-# 권한 존에서 실제 A 응답을 제공한다. TLD의 자식 위임은 어느 쪽도 동일하다.
 LEAF="$OUT/authority-leaf.toml"
 {
   printf '%b' "$COMMON"

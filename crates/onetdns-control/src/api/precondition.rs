@@ -1,25 +1,18 @@
-//! Conditional changes: a change that carries `If-Match` runs only while the saved config file still
-//! has a tag it names (RFC 9110).
-
 use super::auth::credential_fingerprint;
 
-/// The `ETag` of the config file text. It is keyed, so it gives away nothing of the secrets in the
-/// file, and the key carries over to the process taking over, so the tag does too.
+/// Keyed, so it gives away nothing of the secrets in the file.
 pub fn config_etag(text: &str) -> String {
     credential_fingerprint("config", &[text])
 }
 
-/// An `If-Match` field.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum IfMatch {
-    /// `*`: any saved file.
     Any,
-    /// The strong tags listed. A weak tag never matches in this comparison, so it is left out.
+    /// RFC 9110 compares strongly here, so weak tags are left out.
     Tags(Vec<String>),
 }
 
 impl IfMatch {
-    /// `None` when the field is malformed.
     pub(super) fn parse(field: &str) -> Option<Self> {
         let separators = [' ', '\t', ','];
         if field.trim_matches(separators) == "*" {
@@ -44,7 +37,6 @@ impl IfMatch {
         Some(Self::Tags(tags))
     }
 
-    /// Whether the saved file, tagged `current`, meets the condition. `None` is no readable file.
     pub(super) fn holds(&self, current: Option<&str>) -> bool {
         match (self, current) {
             (_, None) => false,

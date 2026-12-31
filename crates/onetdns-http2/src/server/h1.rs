@@ -1,6 +1,3 @@
-//! HTTP/1.1 connections: the fallback for clients without h2, and the first request on a shared
-//! listener. Each connection takes one request.
-
 use std::time::Instant;
 
 use onetdns_core::memory::Holder;
@@ -17,22 +14,17 @@ use super::{
 #[derive(Default)]
 pub struct H1 {
     pace: Pace,
-    /// How much input has been counted, and how much of it cannot hold the end of the head.
     seen: usize,
     searched: usize,
-    /// How long the request is, once its head has been read.
     whole: usize,
-    /// Whether the answer still to come is a DNS message.
     dns: bool,
 }
 
 impl H1 {
-    /// When the request that has begun to arrive must be whole.
     pub fn deadline(&self) -> Option<Instant> {
         self.pace.by()
     }
 
-    /// Uses none of `input` until it ends, so each call has all there is.
     pub fn receive(
         &mut self,
         input: &[u8],
@@ -59,7 +51,6 @@ impl H1 {
         }
     }
 
-    /// The answer to the request, which the site said would come later.
     pub fn answer(&mut self, wire: &[u8], max_age: fn(&[u8]) -> u32, out: &mut Vec<u8>) {
         if self.dns {
             write_dns(out, wire, max_age(wire));
@@ -68,8 +59,7 @@ impl H1 {
         }
     }
 
-    /// Only Content-Length bodies are accepted, not chunked. An encoding the front end reads
-    /// differently is a request smuggling path, so unsupported encodings are refused.
+    /// No chunked bodies: an encoding a front end reads otherwise smuggles requests.
     fn read(
         &mut self,
         input: &[u8],
@@ -126,7 +116,6 @@ impl H1 {
     }
 }
 
-/// What serving needs from a request head that passed the checks every request must pass.
 struct H1Head<'a> {
     method: &'a [u8],
     target: &'a [u8],
@@ -135,8 +124,7 @@ struct H1Head<'a> {
 }
 
 impl<'a> H1Head<'a> {
-    /// `head` stops before its blank line. None for a head that is malformed or that a front end
-    /// could read another way, which is answered with 400.
+    /// None for a head a front end could read another way.
     fn parse(head: &'a [u8]) -> Option<Self> {
         let bare_lf = head
             .iter()
@@ -212,7 +200,6 @@ fn write_dns(out: &mut Vec<u8>, wire: &[u8], max_age: u32) {
     write_response(out, "200", fields.into_iter(), wire);
 }
 
-/// Every HTTP/1.1 response here closes the connection, so `Reset` leaves nothing to write.
 pub(super) fn write_app_response(out: &mut Vec<u8>, response: AppResponse<'_>) {
     match response {
         AppResponse::Status(status) => write_status(out, status),
@@ -225,7 +212,7 @@ pub(super) fn write_app_response(out: &mut Vec<u8>, response: AppResponse<'_>) {
 }
 
 fn write_status(out: &mut Vec<u8>, status: &str) {
-    // A 405 must list the accepted methods, or the client cannot know what to retry with.
+    // RFC 9110: a 405 lists the accepted methods.
     let allow = (status == STATUS_METHOD_NOT_ALLOWED).then_some(("Allow", ALLOWED_METHODS));
     write_response(out, status, allow.into_iter(), &[]);
 }
@@ -263,7 +250,7 @@ fn write_response<'f>(
     out.extend_from_slice(body);
 }
 
-/// The reason phrase after a status code. Clients read only the code.
+/// Clients read only the code.
 fn reason(status: &str) -> &'static str {
     match status {
         "200" => "OK",
@@ -289,7 +276,6 @@ fn trim_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// A field value without the spaces and tabs around it.
 fn trim_ows(mut value: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', rest @ ..] = value {
         value = rest;

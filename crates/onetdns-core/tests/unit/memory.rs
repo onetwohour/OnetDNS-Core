@@ -4,8 +4,6 @@ use std::sync::Arc;
 use super::{extend_within, queue_room, Budget, Buffer, Share};
 
 #[test]
-/// Bytes appended one at a time grow a buffer by doubling, never past the end it is meant for
-/// while they fit there, and by doubling again past it.
 fn appended_buffers_stop_at_their_end() {
     for end in [1, 100, 65_537] {
         let mut buf = Vec::new();
@@ -31,8 +29,6 @@ fn appended_buffers_stop_at_their_end() {
 }
 
 #[test]
-/// However high the peak a queue drains from, it keeps four slots per entry, or eight with
-/// fewer than two, and one that empties after every push never reallocates.
 fn drained_queues_keep_no_more_than_counted() {
     let shrink = |queue: &mut VecDeque<u64>| {
         if let Some(room) = queue_room(queue.len(), queue.capacity()) {
@@ -66,9 +62,6 @@ fn drained_queues_keep_no_more_than_counted() {
 }
 
 #[test]
-/// Bytes arriving one at a time move the buffer a logarithmic number of times, not once each.
-/// The buffer stops doubling at its limit, the share pays for what it holds, and the payment
-/// goes back with the share.
 fn a_buffer_doubles_up_to_its_limit() {
     const LIMIT: usize = 100_000;
     let budget = Arc::new(Budget::new(LIMIT));
@@ -96,7 +89,6 @@ fn a_buffer_doubles_up_to_its_limit() {
 }
 
 #[test]
-/// A buffer whose share may not grow keeps what it had.
 fn a_refused_buffer_appends_nothing() {
     let budget = Arc::new(Budget::new(100));
     let other = Share::new(budget.clone());
@@ -129,7 +121,6 @@ fn an_adopted_buffer_pays_for_its_capacity() {
 }
 
 #[test]
-/// Room the share pays for but the allocator refuses is given back to the budget.
 fn room_the_allocator_refuses_is_not_paid_for() {
     let budget = Arc::new(Budget::new(usize::MAX));
     let share = Share::new(budget.clone());
@@ -191,8 +182,6 @@ fn a_share_past_the_room_left_grows_only_within_its_part() {
 }
 
 #[test]
-/// The room is the budget's while it has some, then what is left of the share's part, and none
-/// for a share above its part of a spent budget.
 fn a_share_grows_by_its_room_and_no_more() {
     let budget = Arc::new(Budget::new(1000));
     let first = Share::new(budget.clone());
@@ -212,8 +201,6 @@ fn a_share_grows_by_its_room_and_no_more() {
 }
 
 #[test]
-/// The room a share would have once part of what it keeps changed is the room it has after,
-/// also when it shrinks while the budget is overspent and it keeps more than its part.
 fn a_share_knows_its_room_before_it_resizes() {
     let budget = Arc::new(Budget::new(1000));
     let first = Share::new(budget.clone());
@@ -237,8 +224,6 @@ fn a_share_knows_its_room_before_it_resizes() {
 }
 
 #[test]
-/// A sweep over every share is what the QUIC listener timer and the encrypted TCP accept loop
-/// do.
 fn a_share_within_its_part_stays_and_one_sweep_ends_an_overspend() {
     const LIMIT: usize = 1 << 16;
     let budget = Arc::new(Budget::new(LIMIT));
@@ -281,8 +266,6 @@ fn a_share_within_its_part_stays_and_one_sweep_ends_an_overspend() {
 }
 
 #[test]
-/// Shares joining one after another while the budget is overspent would each add their part to
-/// what the others still hold above theirs, by the harmonic series.
 fn a_share_holding_nothing_waits_out_an_overspend() {
     const LIMIT: usize = 1000;
     let budget = Arc::new(Budget::new(LIMIT));

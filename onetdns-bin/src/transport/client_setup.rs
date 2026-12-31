@@ -1,6 +1,3 @@
-//! What a client needs to reach this server, encoded as DNS stamps and as an Apple configuration
-//! profile. Both encoders read one `Endpoints` value built from the running listeners.
-
 mod cms;
 
 use std::net::{IpAddr, SocketAddr};
@@ -23,7 +20,6 @@ const NO_HOSTNAME: &str = "The served certificate names no host to connect to";
 pub(crate) enum Transport {
     Plain,
     Dnscrypt,
-    /// A DNSCrypt listener with `dnscrypt_relay` on.
     DnscryptRelay,
     Doh,
     Dot,
@@ -77,7 +73,6 @@ impl Transport {
         }
     }
 
-    /// The port a stamp implies when it names none.
     fn stamp_default_port(self) -> u16 {
         match self {
             Transport::Plain => 53,
@@ -86,24 +81,17 @@ impl Transport {
     }
 }
 
-/// Signs with the key of the served leaf and returns a DER signature; `scheme` is the TLS signature
-/// scheme.
 #[derive(Clone)]
 pub(crate) struct Signer {
     pub(crate) scheme: u16,
     pub(crate) sign: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>,
 }
 
-/// Read from the running server.
 pub(crate) struct Served {
-    /// Listener registry entries: kind, configured address, bound address.
+    /// Kind, configured address, bound address.
     pub(crate) listeners: Vec<(&'static str, String, String)>,
-    /// What the encrypted listeners present, leaf first; empty without one.
     pub(crate) chain: Vec<Vec<u8>>,
-    /// Holds the key of `chain[0]`.
     pub(crate) signer: Option<Signer>,
-    /// A `tls_self_signed_host` certificate that is not kept in a file, so the next start replaces
-    /// it.
     pub(crate) chain_changes_on_restart: bool,
     pub(crate) dnscrypt: Option<DnscryptIdentity>,
 }
@@ -111,22 +99,16 @@ pub(crate) struct Served {
 struct ServedCertificate {
     der: Vec<Vec<u8>>,
     parsed: Vec<X509>,
-    /// Whether this machine's trust store accepts the chain for the chosen hostname.
     trusted: bool,
-    /// Replaced at the next start; see `Served::chain_changes_on_restart`.
     ephemeral: bool,
     signer: Option<Signer>,
 }
 
 pub(crate) struct Endpoints {
-    /// Where clients reach the listeners; see `client_address`. Plain DNS and DNSCrypt stamps need
-    /// an address, and a listener bound to every address has none of its own. Without one, TLS
-    /// stamps leave the client to resolve the hostname.
+    /// Plain DNS and DNSCrypt stamps need one.
     address: Option<IpAddr>,
-    /// A name the certificate covers; TLS transports need one.
     hostname: Option<String>,
-    /// One per transport, port, and bound address, sorted. The address is `None` for a listener
-    /// bound to every address.
+    /// None for a listener bound to every address.
     listeners: Vec<(Transport, u16, Option<IpAddr>)>,
     doh_path: String,
     dnssec: bool,
@@ -135,9 +117,6 @@ pub(crate) struct Endpoints {
 }
 
 impl Endpoints {
-    /// The `requested` hostname must be covered by the certificate; without it, `ddr_name` is used
-    /// when the certificate covers it, and otherwise the first non-wildcard name in the
-    /// certificate. Without a certificate there is no hostname.
     pub(crate) fn new(
         cfg: &Config,
         served: Served,
@@ -231,14 +210,12 @@ impl Endpoints {
         self.hostname.as_deref()
     }
 
-    /// Whether the certificate is trusted here, and whether it changes at every start.
     pub(crate) fn certificate_status(&self) -> Option<(bool, bool)> {
         self.certificate
             .as_ref()
             .map(|cert| (cert.trusted, cert.ephemeral))
     }
 
-    /// The URL DoH clients are given for the listener on `port`.
     pub(crate) fn doh_url(&self, port: u16) -> Option<String> {
         let hostname = self.hostname.as_deref()?;
         Some(format!(
@@ -248,7 +225,6 @@ impl Endpoints {
         ))
     }
 
-    /// The endpoints that name a client by its path token: only DoH carries one, after its path.
     pub(crate) fn with_token(mut self, token: &str) -> Self {
         self.doh_path = format!("{}/{token}", self.doh_path);
         self.listeners
@@ -256,9 +232,7 @@ impl Endpoints {
         self
     }
 
-    /// The address clients use for a listener bound to `bound`, which is `None` for every address.
-    /// A listener on a loopback address is reached only there. Any other takes the requested
-    /// address, which may be a NAT front for it.
+    /// The requested address may be a NAT front for the listener.
     fn client_address(&self, bound: Option<IpAddr>) -> Option<IpAddr> {
         match bound {
             Some(ip) if ip.is_loopback() => Some(ip),
@@ -266,9 +240,6 @@ impl Endpoints {
         }
     }
 
-    /// One stamp per open listener, port, and client address. A listener is left out when the
-    /// stamp would lack a required part: an address for plain DNS, DNSCrypt and the relay, a
-    /// hostname for the TLS transports.
     pub(crate) fn stamps(&self) -> Result<Vec<(Transport, u16, Option<IpAddr>, String)>, String> {
         let mut targets: Vec<(Transport, u16, Option<IpAddr>)> = self
             .listeners
@@ -337,8 +308,7 @@ impl Endpoints {
         )))
     }
 
-    /// A client that cannot validate the chain can pin the topmost certificate, which is the
-    /// self-signed one when the chain carries its root.
+    /// Pins the topmost certificate, for clients that cannot validate the chain.
     fn pinned_hashes(&self) -> Vec<[u8; 32]> {
         match &self.certificate {
             Some(cert) if !cert.trusted => cert
@@ -351,9 +321,6 @@ impl Endpoints {
         }
     }
 
-    /// A `.mobileconfig` that sets the system DNS on Apple devices to DoH or DoT. It carries the
-    /// root certificate when this machine does not trust the chain. With `ssids`, the setting
-    /// applies only on those Wi-Fi networks.
     #[expect(clippy::too_many_lines)]
     pub(crate) fn apple_profile(
         &self,
@@ -479,9 +446,7 @@ impl Endpoints {
         ))
     }
 
-    /// `profile` signed with the served certificate, which Apple devices show as verified. None
-    /// when this machine does not trust the certificate for the hostname, since a device would not
-    /// trust the signature either, or when the key is not ECDSA P-256, the only one CMS signs with.
+    /// A device would not trust a signature from a certificate that is not trusted.
     pub(crate) fn sign_profile(&self, profile: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let Some(cert) = self.certificate.as_ref().filter(|cert| cert.trusted) else {
             return Ok(None);
@@ -497,7 +462,6 @@ impl Endpoints {
     }
 }
 
-/// The address clients connect to. A port is refused: each stamp takes its listener's port.
 pub(crate) fn parse_address(text: &str) -> Result<IpAddr, String> {
     if text.parse::<SocketAddr>().is_ok() {
         return Err(format!("Enter the IP address without a port: {text}"));
@@ -534,7 +498,7 @@ fn push_lp(out: &mut Vec<u8>, value: &[u8], what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Every length but the last has its top bit set; an empty set is a single zero.
+/// Every length but the last has its top bit set; an empty set is one zero.
 fn push_vlp(out: &mut Vec<u8>, hashes: &[[u8; 32]]) {
     if hashes.is_empty() {
         out.push(0);
@@ -566,7 +530,7 @@ fn plist_entries(entries: &[(&str, &str)]) -> String {
         .collect()
 }
 
-/// A reinstalled profile replaces the one with the same identifier; the UUID is new each time.
+/// A reinstalled profile replaces the one with the same identifier.
 fn payload_header(display_name: &str, identifier: &str, payload_type: &str) -> String {
     format!(
         "{}<key>PayloadVersion</key>\n<integer>1</integer>\n",

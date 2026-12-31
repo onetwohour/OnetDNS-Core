@@ -51,7 +51,6 @@ fn oversized_and_overaligned_pass_through() {
 }
 
 #[test]
-/// Leftover contents would leak another request's data.
 fn alloc_zeroed_after_dirty_reuse_is_zero() {
     let layout = Layout::from_size_align(64, 8).unwrap();
     unsafe {
@@ -88,7 +87,6 @@ fn realloc_within_class_is_in_place_and_across_class_copies() {
 }
 
 #[test]
-/// Sending it back to the allocating thread would be contention.
 fn cross_thread_free_lands_in_freeing_threads_cache() {
     let layout = Layout::from_size_align(256, 8).unwrap();
     let ptr = unsafe { A.alloc(layout) } as usize;

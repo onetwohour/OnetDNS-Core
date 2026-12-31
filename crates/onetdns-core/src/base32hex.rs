@@ -1,9 +1,7 @@
-//! Base32 with the extended hex alphabet (RFC 4648), as NSEC3 writes hashed owner names. Unpadded,
-//! since `=` cannot appear in a DNS name; output is always lowercase.
+//! RFC 4648, unpadded: `=` cannot appear in a DNS name.
 
 const DIGITS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
 
-/// The lowercase base32hex of `bytes`.
 pub fn to_base32hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() / 5 * 8 + 8);
     let mut acc = 0u16;
@@ -23,23 +21,19 @@ pub fn to_base32hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes digits of either case. Every byte has one spelling: a length that leaves five or more
-/// bits over, or leftover bits that are not zero, is refused, so two spellings of one hash cannot
-/// compare as different owners.
+/// Every byte has one spelling, or two of one hash could compare as different owners.
 pub fn from_base32hex(text: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0; text.len() / 8 * 5 + text.len() % 8 * 5 / 8];
     decode(text, &mut out)?;
     Some(out)
 }
 
-/// [`from_base32hex`] of exactly `N` bytes.
 pub fn from_base32hex_array<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
     let mut out = [0; N];
     decode(text, &mut out)?;
     Some(out)
 }
 
-/// Fills `out` exactly, or fails.
 fn decode(text: &[u8], out: &mut [u8]) -> Option<()> {
     let mut bytes = out.iter_mut();
     let mut acc = 0u16;

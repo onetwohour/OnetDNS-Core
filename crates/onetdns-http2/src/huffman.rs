@@ -1,7 +1,4 @@
-//! HPACK Huffman code (RFC 7541).
-
-/// (code, bit length) per symbol, indexed by symbol. Entry 256 is EOS, which never appears in data;
-/// decoding refuses it.
+/// Code and bit length by symbol (RFC 7541). Entry 256 is EOS.
 pub const CODES: [(u32, u8); 257] = [
     (0x1ff8, 13),
     (0x7fffd8, 23),
@@ -266,14 +263,11 @@ const SHORTEST: usize = 5;
 /// EOS's length.
 const LONGEST: usize = 30;
 
-/// Canonical-code tables: left-aligned in 32 bits, a code of a length lies below its `limit`,
-/// and its distance from that length's `first` code finds the symbol.
+/// Left-aligned in 32 bits, so a code of a length lies below that length's `limit`.
 struct Canonical {
     first: [u32; LONGEST + 1],
-    /// Where the symbols of each length start in `symbols`.
     offset: [u16; LONGEST + 1],
     limit: [u64; LONGEST + 1],
-    /// Symbols in code order.
     symbols: [u16; 257],
 }
 
@@ -321,11 +315,8 @@ static CANONICAL: Canonical = {
     }
 };
 
-/// Appends the decoded `input` to `out`. Rejects an EOS symbol in the data, and padding that is not
-/// all ones or is longer than 7 bits; `out` may then hold part of the string.
 pub fn decode(out: &mut Vec<u8>, input: &[u8]) -> Option<()> {
     let table = &CANONICAL;
-    // Input bits not yet decoded, from the top, and zeros below them.
     let (mut acc, mut bits) = (0u64, 0u32);
     let mut bytes = input.iter();
     loop {
@@ -344,7 +335,7 @@ pub fn decode(out: &mut Vec<u8>, input: &[u8]) -> Option<()> {
             .find(|&len| window < table.limit[len])
             .unwrap_or(LONGEST);
         if len > bits as usize {
-            // No code ends in the bits left, so they are padding: at most 7 bits, all ones.
+            // RFC 7541: padding is at most 7 bits, all ones.
             return (bits <= 7 && acc >> (64 - bits) == (1 << bits) - 1).then_some(());
         }
         let rank = (window >> (32 - len)) as usize - table.first[len] as usize;
@@ -358,7 +349,6 @@ pub fn decode(out: &mut Vec<u8>, input: &[u8]) -> Option<()> {
     }
 }
 
-/// The bytes `encode` appends for `input`.
 pub fn encoded_len(input: &[u8]) -> usize {
     let bits: usize = input
         .iter()
@@ -367,7 +357,7 @@ pub fn encoded_len(input: &[u8]) -> usize {
     bits.div_ceil(8)
 }
 
-/// Appends the code of `input` to `out`, padding the last byte with 1 bits.
+/// Padded with 1 bits.
 pub fn encode(out: &mut Vec<u8>, input: &[u8]) {
     let mut acc: u64 = 0;
     let mut nbits: u32 = 0;

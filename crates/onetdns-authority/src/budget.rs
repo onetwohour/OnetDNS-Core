@@ -1,5 +1,3 @@
-//! The memory zones take, paid for before it is allocated.
-
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 

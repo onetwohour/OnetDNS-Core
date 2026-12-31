@@ -1,5 +1,3 @@
-//! The DHCPv4 socket: reading requests and sending each reply where RFC 2131 says.
-
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
@@ -14,18 +12,13 @@ use super::pool::{save_unlocked, LeasePool};
 use super::reply::handle;
 use super::DhcpConfig;
 
-/// Whether a reply can go through the IP stack or needs a direct link-layer send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplyTarget {
     Udp(std::net::SocketAddr),
-    /// A client with no address yet: its `yiaddr` and Ethernet destination.
-    InitialUnicast {
-        ip: Ipv4Addr,
-        mac: [u8; 6],
-    },
+    InitialUnicast { ip: Ipv4Addr, mac: [u8; 6] },
 }
 
-/// Picks the RFC 2131 IP and link-layer destination from the request and the reply.
+/// RFC 2131.
 fn reply_target(req: &DhcpMessage, reply: &DhcpMessage) -> ReplyTarget {
     if req.giaddr != Ipv4Addr::UNSPECIFIED {
         ReplyTarget::Udp(std::net::SocketAddr::from((req.giaddr, 67)))
@@ -45,7 +38,7 @@ fn reply_target(req: &DhcpMessage, reply: &DhcpMessage) -> ReplyTarget {
     }
 }
 
-/// When the link-layer unicast fails, sends once more by broadcast, as RFC 2131 allows.
+/// RFC 2131 allows a broadcast in place of the unicast.
 fn send_initial_with_fallback<U, B>(unicast: U, broadcast: B) -> std::io::Result<bool>
 where
     U: FnOnce() -> std::io::Result<()>,
@@ -59,8 +52,7 @@ where
     }
 }
 
-/// Relayed requests come to the server address directly, whatever the interface. Accepts the
-/// request when either interface is unknown.
+/// Relayed requests come to the server address, whatever the interface.
 fn from_served_link(giaddr: Ipv4Addr, arrival: Option<u32>, served: Option<u32>) -> bool {
     if giaddr != Ipv4Addr::UNSPECIFIED {
         return true;
@@ -87,8 +79,7 @@ pub fn spawn_dhcp(
             let n = standard_dhcp4_datagram_len(packet.len())?;
             let req = parse_client_request(&packet[..n])?;
             if !from_served_link(req.giaddr, arrival, served) {
-                // Interface indexes change when an interface is recreated, so look it up
-                // once more first.
+                // An interface that is recreated gets a new index.
                 served = super::l2::served_interface(cfg.server_ip);
                 if !from_served_link(req.giaddr, arrival, served) {
                     return None;
@@ -118,7 +109,7 @@ pub fn spawn_dhcp(
                     }
                 }
             }
-            // Also writes changes made elsewhere, such as HA sync, if their caller has not.
+            // Also writes changes made elsewhere, such as by HA sync.
             saved = save_unlocked(&pool);
             for (req, reply) in replies.drain(..) {
                 if !sendable(&reply, saved) {
@@ -133,8 +124,7 @@ pub fn spawn_dhcp(
     })
 }
 
-/// Whether `reply` goes out after a lease file write that `saved` tells of: a lease the file does
-/// not hold would go to another device after a restart. A client not answered asks again.
+/// After a restart, a lease the file does not hold would go to another device.
 fn sendable(reply: &DhcpMessage, saved: bool) -> bool {
     saved || !gives_lease(reply)
 }
@@ -143,15 +133,11 @@ fn gives_lease(reply: &DhcpMessage) -> bool {
     reply.msg_type() == Some(ACK) && reply.yiaddr != Ipv4Addr::UNSPECIFIED
 }
 
-/// Replies wait for the lease file write; a larger batch delays the first reply only by handling,
-/// which takes microseconds per request.
+/// Replies wait for one lease file write; handling a request takes microseconds.
 pub(crate) const MAX_REQUEST_BATCH: usize = 256;
 
-/// How soon a lease file that could not be read or written is tried again.
 pub(crate) const LEASE_FILE_RETRY: Duration = Duration::from_millis(500);
 
-/// Fails with `WouldBlock` when no datagram has arrived. The socket itself blocks, so a send waits
-/// for room.
 pub(crate) fn recv_queued(
     socket: &UdpSocket,
     buf: &mut [u8],

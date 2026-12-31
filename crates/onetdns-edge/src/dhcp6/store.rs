@@ -1,5 +1,3 @@
-//! The lease file: its format, and reading and writing it.
-
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
@@ -10,8 +8,7 @@ use super::pool::{split_key, Binding, Ia};
 use crate::lease_log::{corrupted, read_complete, LeaseLog};
 use crate::ordered_file::StagedWrite;
 
-/// A file with another first line is not read. It changes only for a change a reader must not
-/// skip; options come and go under the same header.
+/// Changes only for a change that a reader must not skip.
 const LEASE_HEADER: &str = "ONETDNS-DHCP6-LEASES-V2\n";
 
 pub(super) fn write_leases(save: &StagedWrite) -> bool {
@@ -22,7 +19,6 @@ pub(super) fn write_leases(save: &StagedWrite) -> bool {
     result.is_ok()
 }
 
-/// Of the live leases among `bindings`, which are by the key of their IA.
 pub(super) fn lease_file_text(clocks: Clocks, bindings: &HashMap<Box<[u8]>, Binding>) -> String {
     let mut text = String::with_capacity(LEASE_HEADER.len() + bindings.len() * 80);
     text.push_str(LEASE_HEADER);
@@ -33,7 +29,7 @@ pub(super) fn lease_file_text(clocks: Clocks, bindings: &HashMap<Box<[u8]>, Bind
     text
 }
 
-/// The expiry goes out in wall-clock seconds, the clock that outlives a restart.
+/// Wall-clock seconds, the clock that outlives a restart.
 pub(super) fn push_lease_line(text: &mut String, clocks: Clocks, key: &[u8], binding: &Binding) {
     use std::fmt::Write;
     push_key(text, key);
@@ -41,7 +37,6 @@ pub(super) fn push_lease_line(text: &mut String, clocks: Clocks, key: &[u8], bin
     let _ = writeln!(text, " {} {expiry}", Ipv6Addr::from(binding.ip));
 }
 
-/// The key alone: the IA holds no lease.
 pub(super) fn push_removal_line(text: &mut String, key: &[u8]) {
     push_key(text, key);
     text.push('\n');
@@ -54,9 +49,6 @@ fn push_key(text: &mut String, key: &[u8]) {
     push_hex(text, &iaid);
 }
 
-/// [`read_leases6`] and the log that writes them; like
-/// [`dhcp::store::load_leases`](crate::dhcp::store::load_leases), it answers no client until the
-/// file can be read.
 pub(super) fn load_leases6(path: PathBuf) -> (HashMap<Box<[u8]>, Binding>, LeaseLog) {
     match read_leases6(&path) {
         Ok(bindings) => (bindings.unwrap_or_default(), LeaseLog::new(path)),
@@ -67,10 +59,7 @@ pub(super) fn load_leases6(path: PathBuf) -> (HashMap<Box<[u8]>, Binding>, Lease
     }
 }
 
-/// Replays the file: each line says what one IA holds now, a lease or, with its key alone, nothing.
-/// Fails on a malformed line, or on one giving an address another IA holds: reading half would
-/// lose track of which addresses are out and give one address to two clients. `None` when the file
-/// is missing.
+/// A partial read would give one address to two clients.
 pub(super) fn read_leases6(
     path: &std::path::Path,
 ) -> std::io::Result<Option<HashMap<Box<[u8]>, Binding>>> {

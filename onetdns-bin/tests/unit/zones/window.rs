@@ -156,7 +156,7 @@ fn the_timeout_follows_rfc_6298() {
     );
     window.departed();
     window.landed(Some(Duration::from_millis(300)));
-    // RTTVAR 3/4 x 250 + 1/4 x |500 - 300| = 237.5ms, SRTT 7/8 x 500 + 1/8 x 300 = 475ms.
+    // RTTVAR 3/4 x 250 + 1/4 x |500 - 300| = 237.5 ms, SRTT 7/8 x 500 + 1/8 x 300 = 475 ms.
     assert_eq!(window.timeout(initial), Duration::from_micros(1_425_000));
     window.departed();
     window.landed(None);
@@ -166,7 +166,7 @@ fn the_timeout_follows_rfc_6298() {
         Duration::from_micros(2_850_000),
         "답 없이 끝난 요청은 백오프를 되돌리지 않습니다"
     );
-    // 1.425s doubled six times would be 91.2s.
+    // 1.425 s doubled six times would be 91.2 s.
     for _ in 0..5 {
         window.expired(Duration::MAX, initial);
     }
@@ -278,8 +278,6 @@ fn a_loss_halves_the_window_once_for_each_congestion() {
     );
 }
 
-/// A peer `round_trip` away that answers one request at a time, `service` apart, and keeps at
-/// most `buffer` waiting: a request that arrives to a full buffer is lost.
 struct Peer {
     service: Duration,
     round_trip: Duration,
@@ -288,23 +286,18 @@ struct Peer {
 
 #[derive(Debug, Default)]
 struct Burst {
-    /// First sends the peer dropped.
     lost: usize,
     finished: Duration,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
-    /// A request reaches the peer, and whether it is a first send.
     Arrive(usize, bool),
     Served,
     Answer(usize),
     Due(usize),
 }
 
-/// Sends `requests` to `peer` as NOTIFY does: let in as the window has room to send them all
-/// within the timeout, resent on the timeout up to five times, and out of the window once
-/// resent.
 fn send_burst(peer: &Peer, requests: usize) -> Burst {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, VecDeque};
@@ -404,8 +397,7 @@ fn send_burst(peer: &Peer, requests: usize) -> Burst {
 
 #[test]
 fn a_peer_slower_than_the_burst_is_kept_busy_without_losing_a_request() {
-    // Answers 10,000 a second and keeps 250 waiting, as a default Linux receive buffer holds
-    // small datagrams; 50,000 within a second's timeout is five times what it answers.
+    // Keeps 250 waiting, as a default Linux receive buffer holds small datagrams.
     let peer = Peer {
         service: Duration::from_micros(100),
         round_trip: Duration::from_millis(1),

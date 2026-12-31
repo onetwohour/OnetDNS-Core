@@ -1,18 +1,13 @@
-//! Regex rules compiled in bundles.
-
 use super::domain_set::NO_SOURCE;
 use super::hits::HitCount;
 use crate::regex::{Regex, RegexSet};
 
-/// A regex rule and the list it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegexRule {
     pub pattern: String,
-    /// NO_SOURCE for a rule from no list.
     pub source: u32,
 }
 
-/// A rule from no list.
 impl From<&str> for RegexRule {
     fn from(pattern: &str) -> Self {
         Self {
@@ -22,7 +17,6 @@ impl From<&str> for RegexRule {
     }
 }
 
-/// A regex rule ready to match.
 #[derive(Debug)]
 pub(super) struct CompiledRegex {
     pub(super) pattern: String,
@@ -32,7 +26,6 @@ pub(super) struct CompiledRegex {
 }
 
 impl CompiledRegex {
-    /// None for a rule that does not compile.
     fn new(rule: &RegexRule) -> Option<Self> {
         Some(Self {
             pattern: rule.pattern.clone(),
@@ -44,10 +37,8 @@ impl CompiledRegex {
 }
 
 #[derive(Debug, Default)]
-/// Regex bundles; patterns are split across several so no one bundle grows too large.
 pub(super) struct RegexMatcher {
     chunks: Vec<(RegexSet, Vec<CompiledRegex>)>,
-    /// Rules from bundles that exceeded the size limit, checked one by one.
     individual: Vec<CompiledRegex>,
 }
 
@@ -71,7 +62,6 @@ impl RegexMatcher {
     }
 }
 
-/// A failure does not affect the others.
 pub(super) fn compile_isolated(pattern: &str) -> Option<Regex> {
     match Regex::new(pattern) {
         Ok(re) => Some(re),
@@ -101,8 +91,6 @@ pub(super) fn build_regexes(rules: &[RegexRule]) -> RegexMatcher {
     matcher
 }
 
-/// Compiles rules kept with something else, such as the record types they cover or what they
-/// rewrite to.
 pub(super) fn compile_with<T: Clone>(rules: &[(T, RegexRule)]) -> Vec<(T, CompiledRegex)> {
     rules
         .iter()

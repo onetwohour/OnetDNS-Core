@@ -1,7 +1,3 @@
-//! The worker that drives a lane. It waits on the listener and on the lane's own sockets together,
-//! so one thread keeps every uncached query of its socket in flight, and none of them delays what
-//! the cache answers.
-
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -20,15 +16,12 @@ use crate::{
     Asker, Handler, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag, SERVER_UDP_MAX,
 };
 
-/// What driving the lane of a socket takes, opened before the worker's thread starts so that a
-/// failure is the server's.
+/// Opened before the worker's thread starts, so a failure is the server's.
 pub(super) struct Post {
     poller: Poller,
     listener: Watch,
-    /// Bytes of queries that may wait for room in the lane: the memory the kernel would have spent
-    /// on them had they stayed unread.
+    /// What the kernel would have spent had they stayed unread.
     capacity: usize,
-    /// How long the worker may go without looking whether the server or the lane should stop.
     poll: Duration,
 }
 
@@ -46,8 +39,6 @@ impl Post {
     }
 }
 
-/// Drives a lane while the handler resolves through the reactor, and reads synchronously while it
-/// does not, until the server stops.
 pub(super) fn worker<H: Handler>(reader: &Reader<'_, H>, mut post: Post) {
     while reader.read(|| reader.handler.reactor_active()) {
         Driver::new(reader, &mut post).run();
@@ -65,7 +56,6 @@ struct Driver<'a, H> {
     batch: Batch,
     writer: Writer,
     ready: Vec<Ready>,
-    /// When the last wait ended.
     now: Instant,
 }
 
@@ -91,7 +81,6 @@ impl<'a, H: Handler> Driver<'a, H> {
         }
     }
 
-    /// Until the handler has turned the reactor off and the lane has finished, or the server stops.
     fn run(mut self) {
         let spares = self.reader.fallbacks.work();
         while spares.read_with(self.reader.shutdown, |sock| self.drive(sock)) {
@@ -105,7 +94,6 @@ impl<'a, H: Handler> Driver<'a, H> {
         }
     }
 
-    /// Until the lane has finished, the server stops, or the worker holds a query for itself.
     fn drive(&mut self, sock: &UdpSocket) {
         let spares = self.reader.fallbacks.work();
         self.now = Instant::now();
@@ -114,8 +102,7 @@ impl<'a, H: Handler> Driver<'a, H> {
         }
     }
 
-    /// Finishes what the lane has taken, until the drain deadline. The listener is left alone: at a
-    /// handover another process reads it now.
+    /// The listener is left alone: at a handover another process reads it now.
     fn drain(&mut self, sock: &UdpSocket) {
         let _ = self.listener.end(self.poller, sock);
         self.now = Instant::now();
@@ -131,10 +118,7 @@ impl<'a, H: Handler> Driver<'a, H> {
         !self.intake.busy() && !self.reader.handler.reactor_active()
     }
 
-    /// Waits until the listener, a socket of the lane or one of its timers has something to do, but
-    /// not past `until`, and does it. New queries go first: they are what the lane then sends.
-    ///
-    /// A turn takes one batch of each kind, or the exchanges in flight would wait behind a backlog.
+    /// One batch of each kind, or the exchanges in flight would wait behind a backlog.
     fn turn(&mut self, sock: &UdpSocket, until: Instant) {
         let until = if self.intake.has_next() {
             self.now
@@ -185,12 +169,10 @@ impl<'a, H: Handler> Driver<'a, H> {
     }
 }
 
-/// A lane, and the queries that wait for room in it.
 struct Intake<'a> {
     lane: Box<dyn Lane + 'a>,
     fallbacks: &'a Arc<Fallbacks>,
     waiting: VecDeque<Held>,
-    /// What `waiting` holds, and may hold.
     bytes: usize,
     capacity: usize,
 }
@@ -200,7 +182,6 @@ impl Intake<'_> {
         self.lane.busy() || !self.waiting.is_empty()
     }
 
-    /// True when `writer` holds a response to send.
     fn submit(
         &mut self,
         packet: &[u8],
@@ -240,8 +221,7 @@ impl Intake<'_> {
             .submit(packet, ctx, datagram, received, now, writer)
     }
 
-    /// Keeps a query until the lane has room. In a full queue the oldest gives way, since its
-    /// client gives up first.
+    /// In a full queue the oldest gives way, since its client gives up first.
     fn keep(&mut self, query: Held) {
         self.bytes += Held::bytes(query.packet.len());
         self.waiting.push_back(query);
@@ -254,7 +234,7 @@ impl Intake<'_> {
         !self.waiting.is_empty() && self.lane.has_room()
     }
 
-    /// The newest query that waits, once the lane has room.
+    /// The newest first, since its client waits longest from here.
     fn next(&mut self) -> Option<Held> {
         if self.has_next() {
             self.leave(VecDeque::pop_back)
@@ -273,8 +253,6 @@ impl Intake<'_> {
     }
 }
 
-/// Sends what a lane has finished through the listener, and holds what it could not finish for a
-/// spare.
 struct Sink<'a> {
     sock: &'a UdpSocket,
     fallbacks: &'a Arc<Fallbacks>,

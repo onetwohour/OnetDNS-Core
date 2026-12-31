@@ -2,8 +2,7 @@ use super::*;
 use crate::Name;
 
 #[test]
-/// RFC 3597 lists the obsolete types whose names a signer lowercases. NSAP-PTR is not among
-/// them, and bytes that do not follow the type's layout are taken as they are.
+/// RFC 3597's list; NSAP-PTR is not in it.
 fn obsolete_types_lowercase_the_names_rfc_3597_lists() {
     let rp = [1, b'M', 0, 2, b'T', b'x', 0];
     assert_eq!(
@@ -26,8 +25,7 @@ fn obsolete_types_lowercase_the_names_rfc_3597_lists() {
 }
 
 #[test]
-/// The owner and the names RFC 4034 lists compare without case, the TTL not at all; a name
-/// in a type outside that list, such as the SVCB target, keeps its case.
+/// RFC 4034's list; the SVCB target is not in it, so it keeps its case.
 fn records_are_the_same_exactly_when_their_canonical_keys_are() {
     let name = |text: &str| Name::from_str(text).unwrap();
     let mx = |owner: &str, ttl: u32, exchange: &str| {

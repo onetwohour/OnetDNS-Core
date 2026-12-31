@@ -1,5 +1,3 @@
-//! Records that choose their answer by mode and health, and the thread that probes their health.
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,11 +12,9 @@ use onetdns_proto::{Message, Name, RData, Record, RecordType};
 use super::{answer_message, configured_name_key, outcome_to_option};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
-/// How old the last round of probes may get before the next query starts another.
 const PROBE_AFTER: Duration = Duration::from_secs(5);
-/// RFC 6298 resends a lost SYN after 1 s and again 2 s later; waiting 3 s survives one loss.
+/// RFC 6298 resends a lost SYN after 1 s, so this survives one loss.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Set in a probe result when the address was up.
 const UP: u64 = 1 << 63;
 
 struct DynRec {
@@ -30,16 +26,13 @@ struct DynRec {
 
 enum Pick {
     Random,
-    /// The sum of the weights.
     Weighted(u64),
     RoundRobin(AtomicUsize),
-    /// Failover without probing.
     Every,
     Failover(Arc<Probes>),
 }
 
 impl DynRec {
-    /// None fails the query.
     fn answer(&self, name: &Name) -> Option<Vec<Record>> {
         let count = self.values.len();
         let index = match &self.pick {
@@ -83,25 +76,21 @@ impl DynRec {
     }
 }
 
-/// What failover knows about its addresses, in atomics so that queries never wait on each other or
-/// on the probe thread.
+/// Atomics, so queries never wait on each other or on the probes.
 struct Probes {
     name: String,
     when_down: WhenDown,
-    /// When the last round of probes started; 0 before the first.
     round: AtomicU64,
     addresses: Box<[Arc<Probe>]>,
 }
 
-/// What the probes found at each target, for every chain of the generation: a chain built again
-/// for an unrelated change does not count an address found down as up.
+/// Outlives chain builds, or an address found down would count as up again.
 #[derive(Default)]
 pub struct HealthChecks {
     targets: Mutex<HashMap<SocketAddr, Weak<Probe>>>,
 }
 
 impl HealthChecks {
-    /// Only chain builds take the lock.
     fn probes(&self, targets: impl Iterator<Item = SocketAddr>) -> Box<[Arc<Probe>]> {
         let mut known = self.targets.lock_recover();
         known.retain(|_, probe| probe.strong_count() > 0);
@@ -120,13 +109,10 @@ impl HealthChecks {
     }
 }
 
-/// Times are when the round started, in nanoseconds of uptime, so the addresses one round found up
-/// share one `up_at`.
+/// Nanoseconds of uptime, taken when the round started.
 struct Probe {
     target: SocketAddr,
-    /// The last round's result, with `UP` set if the address was up; 0 before the first.
     last: AtomicU64,
-    /// The last round that found the address up; 0 before one has.
     up_at: AtomicU64,
 }
 
@@ -141,8 +127,7 @@ impl Probe {
 }
 
 impl Probes {
-    /// Answers from what the last rounds found, counting an address not probed yet as up, and
-    /// starts the next round once the last is old enough; queries never wait for a probe.
+    /// Queries never wait for a probe.
     fn answer(self: &Arc<Self>, rec: &DynRec, name: &Name) -> Option<Vec<Record>> {
         let up = rec.records(name, |index| {
             let last = self.addresses[index].last.load(Ordering::Relaxed);
@@ -164,7 +149,6 @@ impl Probes {
         }
     }
 
-    /// The addresses found up by the latest round that found any up.
     fn up_last(&self, rec: &DynRec, name: &Name) -> Vec<Record> {
         let up_at = |index: usize| self.addresses[index].up_at.load(Ordering::Relaxed);
         match (0..self.addresses.len()).map(up_at).max() {
@@ -198,8 +182,7 @@ impl Probes {
         }
     }
 
-    /// Stores what the round started at `round` found, unless a later round's result is in, and
-    /// returns the result it replaced.
+    /// Keeps a later round's result.
     fn record(&self, index: usize, up: bool, round: u64) -> Option<u64> {
         let probe = &self.addresses[index];
         if up {
@@ -237,15 +220,12 @@ impl Probes {
     }
 }
 
-/// A round of probes a query started, one for each address of a record. A record starts one at
-/// most every `PROBE_AFTER`, so the configuration bounds how many wait.
+/// At most one a record in `PROBE_AFTER`, so the configuration bounds how many wait.
 struct Round {
     probes: Arc<Probes>,
-    /// When it started, as `Probes::round` holds it.
     at: u64,
 }
 
-/// A probe whose connect is in flight.
 struct Connecting {
     probes: Arc<Probes>,
     index: usize,
@@ -255,7 +235,6 @@ struct Connecting {
 }
 
 impl Connecting {
-    /// Up once the connect succeeds, down once it fails or runs out of time; None meanwhile.
     fn result(&self, ready: bool, now: Instant) -> Option<bool> {
         if ready {
             match onetdns_core::tcp::connect_done(&self.socket) {
@@ -268,7 +247,6 @@ impl Connecting {
     }
 }
 
-/// Started on first use; None when its thread could not start.
 fn prober() -> Option<&'static mpsc::Sender<Round>> {
     static ROUNDS: OnceLock<Option<mpsc::Sender<Round>>> = OnceLock::new();
     ROUNDS
@@ -288,8 +266,6 @@ fn prober() -> Option<&'static mpsc::Sender<Round>> {
         .as_ref()
 }
 
-/// Waits on every connect in flight at once, so probing takes one thread however many addresses
-/// the records list.
 fn probe(rounds: &mpsc::Receiver<Round>) {
     let mut connecting = Vec::new();
     let mut poll = PacedPoll::default();
@@ -306,7 +282,6 @@ fn probe(rounds: &mpsc::Receiver<Round>) {
         let Some(until) = connecting.iter().map(|connect| connect.until).min() else {
             continue;
         };
-        // A round arriving during the wait starts when it ends, at most PROBE_TIMEOUT later.
         let sockets = connecting
             .iter()
             .map(|connect| (&connect.socket as &dyn AsSocket, Interest::Write));
@@ -327,8 +302,7 @@ fn probe(rounds: &mpsc::Receiver<Round>) {
     }
 }
 
-/// The records set how many probes run at once, so their sockets take no upstream socket place. An
-/// address the host had no socket for keeps its last result.
+/// These take no upstream place, as the configuration bounds them.
 fn start(round: Round, connecting: &mut Vec<Connecting>) {
     let until = Instant::now() + PROBE_TIMEOUT;
     let mut skipped = 0usize;
@@ -457,7 +431,6 @@ fn dyn_rec(
     })
 }
 
-/// `address` or `address|weight`.
 fn dyn_value(
     index: usize,
     item: usize,

@@ -1,5 +1,4 @@
-//! Forwarding with every upstream socket taken. That leaves none for anything else in the process,
-//! so this binary holds only these tests and runs them one at a time.
+//! A binary of its own, as these tests take every upstream socket in the process.
 #![cfg(unix)]
 
 use std::io::{Read, Write};
@@ -33,8 +32,6 @@ fn cut_short(query: &[u8]) -> Vec<u8> {
     answer.try_encode().unwrap()
 }
 
-/// An upstream over UDP that the test answers for, and over TCP one that answers one query and
-/// keeps the connection.
 fn upstream() -> (UdpSocket, SocketAddr) {
     let (listener, server, address) = tcp_udp_pair();
     server.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -118,7 +115,6 @@ fn a_kept_connection_gives_up_its_place() {
     );
 }
 
-/// Elsewhere a socket cannot change its port, and closes with its query.
 #[test]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn idle_sockets_give_up_their_places() {

@@ -4,7 +4,6 @@ use onetdns_core::{ClientInfo, FilterEngine, FilterVerdict};
 use crate::engine::testing::{client, name};
 
 #[test]
-/// If wrong, the wire fast path skips the filter.
 fn is_trivially_allow_is_sound_and_conservative() {
     use crate::build_from_str;
 
@@ -52,7 +51,6 @@ fn is_trivially_allow_is_sound_and_conservative() {
 }
 
 #[test]
-/// If wrong, the wire cache serves one client's answer to a client whose policy filters it.
 fn client_specific_rules_include_policies_that_change_a_verdict() {
     let engine = |block: &[String], allow: &[String], disable_filtering, safe_search| {
         let net = "10.0.0.0/8".parse().unwrap();

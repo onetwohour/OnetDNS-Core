@@ -1,5 +1,3 @@
-//! Closing: CONNECTION_CLOSE in each space with keys, then the closing or draining period.
-
 use onetdns_tls::aead::TAG_LEN;
 use onetdns_tls::TlsError;
 
@@ -17,15 +15,9 @@ pub struct PeerClose {
     pub reason: Vec<u8>,
 }
 
-/// The closing or draining period of RFC 9000, before the state is dropped. Closing when this side
-/// closed: the close frame may have been lost, so late packets get the same close datagram again.
-/// Draining when the peer closed: nothing is sent. Either way the connection stays for the period
-/// so late packets cannot start a new connection or draw a wrong reply. Keys and buffers are not
-/// needed meanwhile, so only this state need stay.
+/// RFC 9000: closing resends the close, draining sends nothing.
 pub struct ClosePeriod {
-    /// The close datagram to resend while closing; None while draining.
     datagram: Option<Vec<u8>>,
-    /// The close datagram waits to go out.
     owed: bool,
     until_ms: u64,
     received: u64,
@@ -34,12 +26,7 @@ pub struct ClosePeriod {
 }
 
 impl ClosePeriod {
-    /// Resends the close datagram only when the received count is a power of two, as RFC 9000
-    /// suggests, so replies thin out. Packets are answered without decryption, so resent bytes are
-    /// capped at three times the bytes received in the period, the limit RFC 9000 sets for a
-    /// closing state without keys; otherwise a spoofed source could use it as an amplifier.
-    ///
-    /// `len` is the received datagram's size.
+    /// RFC 9000: at powers of two, and at most three times the bytes received.
     pub fn answer(&mut self, len: usize) {
         let Some(datagram) = &self.datagram else {
             return;
@@ -53,7 +40,6 @@ impl ClosePeriod {
         }
     }
 
-    /// Like [`Connection::next_datagram`].
     pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
         out.clear();
         let owed = std::mem::take(&mut self.owed);
@@ -63,7 +49,6 @@ impl ClosePeriod {
         owed
     }
 
-    /// When it ends, on the clock of [`Connection::set_now`].
     pub fn until_ms(&self) -> u64 {
         self.until_ms
     }
@@ -75,25 +60,21 @@ impl ClosePeriod {
 
 #[derive(Default)]
 pub(super) enum Cause {
-    /// This side closed.
     #[default]
     Local,
     Peer(PeerClose),
-    /// The peer sent a stateless reset.
     Reset,
     Idle,
 }
 
-/// How a connection closed.
 #[derive(Default)]
 pub(super) struct Closed {
     cause: Cause,
-    /// None means the connection can be dropped at once.
     period: Option<ClosePeriod>,
 }
 
 impl Closed {
-    /// Closed by the idle timeout, after which RFC 9000 has the state dropped without a close.
+    /// RFC 9000 drops the state without a close.
     pub(super) fn idle() -> Self {
         Self {
             cause: Cause::Idle,
@@ -109,7 +90,6 @@ impl Closed {
         self.period.as_mut()
     }
 
-    /// Ends the period once `now_ms` is past it.
     pub(super) fn on_timeout(&mut self, now_ms: u64) {
         self.period = (self.period.take()).filter(|period| now_ms < period.until_ms);
     }
@@ -124,12 +104,7 @@ impl Closed {
 }
 
 impl Connection {
-    /// Before the handshake is confirmed, the closing side does not know which keys this side has
-    /// and puts the same close in every space. RFC 9000 hides the application code and reason in
-    /// the Initial and Handshake copies, so the real reason is only in the 1-RTT copy. The
-    /// connection is already closed, so the packet's other frames are ignored.
-    ///
-    /// `rest` is the bytes after the packet that carried the close.
+    /// RFC 9000 hides the code and reason in the other copies.
     pub(super) fn take_one_rtt_close(&mut self, rest: &mut [u8]) {
         let mut pos = 0;
         loop {
@@ -173,29 +148,16 @@ impl Connection {
         self.closed.is_some()
     }
 
-    /// Even after closing, the connection must receive late packets during the closing or draining
-    /// period, which on_timeout ends. A caller closing the socket as well may drop it without
-    /// waiting, as RFC 9000 allows, since late packets then have nowhere to arrive.
     pub fn is_terminated(&self) -> bool {
         let closed = self.closed.as_ref();
         closed.is_some_and(|closed| closed.period.is_none())
     }
 
-    /// Detaches only what the closing or draining period needs: the close to send and resend to
-    /// late packets, and the end time, which need no keys or buffers. Lets a holder of many
-    /// connections drop a closed one and keep only this during the period.
-    ///
-    /// None for an open connection or when the period has ended or was taken.
     pub fn take_close_period(&mut self) -> Option<ClosePeriod> {
         self.closed.as_mut()?.period.take()
     }
 
-    /// Closes first and tells the peer why; dropping state without a word would leave the peer
-    /// waiting until its idle deadline. Sent as an application close with no frame type, so the
-    /// application defines `error_code`; DoQ uses RFC 9250 values. `reason` may be empty.
-    ///
-    /// The code and reason go only in 1-RTT packets. Before the handshake is confirmed, the copies
-    /// in Initial and Handshake packets carry APPLICATION_ERROR and an empty reason.
+    /// In 1-RTT packets only; earlier ones carry APPLICATION_ERROR and no reason.
     pub fn close(&mut self, error_code: u64, reason: &str) {
         let application = Frame::ConnectionClose {
             error_code,
@@ -210,15 +172,13 @@ impl Connection {
         self.send_close(application, concealed);
     }
 
-    /// For policy outside TLS validation, such as revocation checks. Closes like a TLS rejection:
-    /// the certificate_unknown alert as CRYPTO_ERROR.
+    /// Closes as a TLS rejection does, with certificate_unknown.
     pub fn reject_peer_certificate(&mut self, reason: &str) {
         let error = QuicError::Tls(TlsError::CertificateUnknown);
         self.close_on_error(error.transport_code(), reason);
     }
 
-    /// The offending frame type is not tracked, so it sends 0, as RFC 9000 allows when it is
-    /// unknown.
+    /// Frame type 0, as RFC 9000 allows when it is unknown.
     pub(super) fn close_on_error(&mut self, error_code: u64, reason: impl std::fmt::Display) {
         let close = Frame::ConnectionClose {
             error_code,
@@ -228,8 +188,6 @@ impl Connection {
         self.send_close(close.clone(), close);
     }
 
-    /// Cut to what each close frame may carry beside this side's token, never inside a UTF-8
-    /// character.
     fn close_reason(&self, reason: &str) -> Vec<u8> {
         let mut end = reason
             .len()
@@ -240,11 +198,7 @@ impl Connection {
         reason.as_bytes()[..end].to_vec()
     }
 
-    /// The close datagram is the next one out; output not yet sent is dropped, since an immediate
-    /// close under RFC 9000 ends every stream. With no send keys at all there is no way to tell the
-    /// peer, so the period starts with nothing to resend.
-    ///
-    /// `in_app` goes in 1-RTT packets, `in_handshake` in Initial and Handshake packets.
+    /// RFC 9000: an immediate close ends every stream, so unsent output goes.
     fn send_close(&mut self, in_app: Frame, in_handshake: Frame) {
         if self.is_closed() {
             return;
@@ -253,8 +207,7 @@ impl Connection {
         self.enter_close_period(Cause::Local, (!datagram.is_empty()).then_some(datagram));
     }
 
-    /// After the peer closed or a stateless reset. RFC 9000 forbids sending anything in this
-    /// period, so queued output is dropped.
+    /// RFC 9000 forbids sending in this period.
     pub(super) fn enter_draining(&mut self, cause: Cause) {
         self.enter_close_period(cause, None);
     }
@@ -275,18 +228,13 @@ impl Connection {
         }));
     }
 
-    /// Three PTOs, as RFC 9000 suggests, measured without the exponential backoff: with it, a
-    /// connection that failed repeatedly would hold a listener slot for minutes after closing.
+    /// Three PTOs (RFC 9000), without the backoff, which could hold a slot for minutes.
     fn close_period_end(&self) -> u64 {
         self.now_ms
             .saturating_add(self.base_pto_ms().saturating_mul(3))
     }
 
-    /// Before confirmation this side cannot know which keys the peer has, so one close goes in each
-    /// space with send keys; after it, RFC 9000 has it only in 1-RTT. The same bytes are resent
-    /// during the closing period, so no ACK frame goes in. A client must pad a datagram carrying an
-    /// Initial, but a trailing 1-RTT packet reads to the datagram's end, so the padding goes inside
-    /// the Initial packet.
+    /// Padding goes inside the Initial: a 1-RTT packet reads to the datagram's end.
     fn build_close_datagram(&mut self, in_app: &Frame, in_handshake: &Frame) -> Vec<u8> {
         let spaces: &[usize] = if self.handshake_confirmed {
             &[APP]
@@ -315,8 +263,6 @@ impl Connection {
         datagram
     }
 
-    /// None without send keys, or with a 1-RTT key that may seal no more packets. `pad_to` pads the
-    /// packet with PADDING frames to that size.
     fn build_close_packet(
         &mut self,
         space: usize,
@@ -355,17 +301,11 @@ impl Connection {
         }
     }
 
-    /// Whether the peer ended the connection with a stateless reset.
     pub fn reset_received(&self) -> bool {
         let closed = self.closed.as_ref();
         closed.is_some_and(|closed| matches!(closed.cause, Cause::Reset))
     }
 
-    /// A closed state comes not only from the peer's CONNECTION_CLOSE but also from a stateless
-    /// reset, the idle deadline, or rejected peer transport parameters; without telling them apart,
-    /// diagnostics would always blame the peer.
-    ///
-    /// None while open.
     pub fn close_detail(&self) -> Option<String> {
         Some(match &self.closed.as_ref()?.cause {
             Cause::Peer(close) => format!(

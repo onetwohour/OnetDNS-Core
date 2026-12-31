@@ -1,15 +1,7 @@
-//! User-facing text must stay readable, and the dashboard must cope with untranslated server text.
-//! Management API and CLI errors are read by operators, not developers; implementation terms or a
-//! lone word do not say what to fix. The server answers in English, so a non-English dashboard
-//! showing unknown server text as is has the same problem.
-//!
-//! Strings inside test modules are not shown to users and are skipped.
-
 mod common;
 
 use common::{production_files, read, rel, root};
 
-/// Too short to say what went wrong.
 const FORBIDDEN_EXACT: &[&str] = &[
     "invalid content-length",
     "invalid last-event-id",
@@ -29,7 +21,6 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "empty patch",
 ];
 
-/// Implementation terms showing through.
 const FORBIDDEN_FRAGMENTS: &[&str] = &[
     "  mode={:?}  backend={:?}",
     "  listen={:?}",
@@ -40,7 +31,6 @@ const FORBIDDEN_FRAGMENTS: &[&str] = &[
     "delta serial",
 ];
 
-/// What the config check command must show in readable form.
 const REQUIRED_CLI_COPY: &[&str] = &[
     "The configuration file is valid.",
     "Mode: {mode_label}",
@@ -52,9 +42,7 @@ const REQUIRED_CLI_COPY: &[&str] = &[
 
 const DASHBOARD: &str = "crates/onetdns-control/dashboard";
 
-/// How the dashboard handles server errors per language: English shows the server text as is; other
-/// languages translate it from the dictionary, or show a translated fallback followed by the
-/// original. Each text is in the dashboard file named next to it.
+/// English shows server text as is; other languages translate it or add the original.
 const REQUIRED_DASHBOARD: &[(&str, &str)] = &[
     (
         "app/api.js",
@@ -107,7 +95,6 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
                 index += 1;
                 while index < bytes.len() && bytes[index] != b'"' {
                     if bytes[index] == b'\\' && index + 1 < bytes.len() {
-                        // A newline escape counts as one space.
                         if bytes[index + 1] == b'n' {
                             value.push(' ');
                         } else {
@@ -133,8 +120,6 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// Every binary source and each listed module with its submodules, so code that moves to another
-/// file stays covered.
 fn public_sources() -> Vec<(String, String)> {
     production_files(&[
         "onetdns-bin/src",
@@ -229,7 +214,6 @@ fn the_dashboard_localizes_unmatched_server_errors() {
     );
 }
 
-/// People paste the TOML editor's example as is, so it and its translations must load.
 #[test]
 fn the_dashboard_toml_example_is_a_valid_config() {
     let page = dashboard_file("index.html");

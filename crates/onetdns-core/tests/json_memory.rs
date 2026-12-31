@@ -1,5 +1,3 @@
-//! The heap `json::parse` holds, measured against `json::memory_bound`.
-
 use std::alloc::System;
 
 use onetdns_core::json::{self, Json};
@@ -12,8 +10,7 @@ fn nested(open: &str, inner: &str, close: &str, depth: usize) -> String {
     format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
 }
 
-/// One past a power of two: a container that grew a slot at a time would have just doubled its
-/// slots at this many items, and held the old ones too while it moved them.
+/// One past a power of two, where a container that doubles has just doubled its slots.
 const ITEMS: usize = (1 << 14) + 1;
 
 fn items(item: &str) -> String {
@@ -27,15 +24,12 @@ fn keys() -> String {
         .join(",")
 }
 
-/// The deepest nesting the parser takes.
 fn deepest() -> usize {
     (1..)
         .find(|&depth| json::parse(&nested("[", "0", "]", depth + 1)).is_err())
         .unwrap_or(0)
 }
 
-/// Containers of one slot after another, of one item each, nested as deep as the parser takes,
-/// and wide.
 fn containers() -> Vec<(&'static str, String)> {
     let inner = deepest() - 1;
     vec![
@@ -70,15 +64,12 @@ fn containers() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Strings of every kind, and brackets the scan must not take for containers.
 fn strings() -> Vec<(&'static str, String)> {
     vec![
         ("짧은 문자열", items("\"a\"")),
         ("문자열 속 괄호", items("\"[{,\\\"]}\"")),
         ("긴 문자열", format!("\"{}\"", "x".repeat(100_000))),
-        // A string that grew as it was read would be about as long as its text after the long
-        // runs, and the escapes between them would make it grow a push at a time: the last run
-        // would find it full and double it.
+        // In a string that grows as it is read, the last run would find it full and double it.
         (
             "구간 사이의 이스케이프",
             format!("\"{}\"", format!("{}\\n", "x".repeat(1023)).repeat(64)),
@@ -91,7 +82,6 @@ fn strings() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Texts refused after the parse holds the most it can.
 fn errors() -> Vec<(&'static str, String)> {
     vec![
         ("끝나지 않은 배열", format!("[{}", "0,".repeat(ITEMS))),
@@ -113,7 +103,6 @@ fn errors() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Whether every container in `value` holds exactly its items.
 fn full(value: &Json) -> bool {
     match value {
         Json::Arr(items) => items.capacity() == items.len() && items.iter().all(full),
@@ -125,10 +114,6 @@ fn full(value: &Json) -> bool {
 }
 
 #[test]
-/// The parse allocates every container and string at its final size: for valid text each
-/// container holds exactly its items, and the bound is what the parse held plus the room the
-/// bound of empty text leaves for an error message. For refused text the parse holds at most the
-/// bound.
 fn parse_holds_what_its_memory_bound_counts() {
     let error = json::memory_bound("");
     let accepted = containers()

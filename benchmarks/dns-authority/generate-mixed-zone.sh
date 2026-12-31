@@ -1,5 +1,4 @@
 #!/bin/sh
-# 권위 exact·NXDOMAIN·wildcard·ENT·DNAME 혼합 workload를 만든다.
 # usage: sh generate-mixed-zone.sh WORKDIR [OWNERS=100000]
 set -eu
 W=${1:?workdir}

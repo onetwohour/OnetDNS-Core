@@ -1,5 +1,3 @@
-//! Configured local zones and the answers of static ones.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,28 +6,19 @@ use onetdns_core::RewriteTarget;
 use super::name::{covers, normalize_str, suffixes};
 
 #[derive(Debug, Clone)]
-/// What a configured local zone does to names under it.
 pub enum LocalZoneAction {
-    /// Block response; a plain allow rule wins over it.
     Deny,
     Refuse,
-    /// Answers the zone and every name under it with the given records or the zero address.
     Rewrite(RewriteTarget),
-    /// Only the listed names have answers; other names in the zone do not exist.
     Static(StaticZone),
-    /// Lifts the enclosing local zone's action below here and resolves normally.
     Transparent,
 }
 
 #[derive(Debug, Clone, Default)]
-/// Answers listed per name in a static zone. Names between a listed name and the zone exist without
-/// data and get NODATA; with NXDOMAIN some resolvers would cache everything below as nonexistent,
-/// and the listed names under them would vanish.
+/// Names above a listed one get NODATA: NXDOMAIN would hide the listed name in caches.
 pub struct StaticZone {
-    /// Normalized; the root zone is the empty string.
     zone: Box<str>,
     names: HashMap<Box<str>, RewriteTarget>,
-    /// Names between the listed names and the zone name.
     interior: HashSet<Box<str>>,
 }
 
@@ -47,7 +36,6 @@ impl StaticZone {
         }
     }
 
-    /// Fails when the name is outside the zone or already has an answer.
     pub fn insert(&mut self, name: &str, target: RewriteTarget) -> Result<(), String> {
         let name = normalize_str(name);
         let zone: &str = &self.zone;
@@ -64,7 +52,6 @@ impl StaticZone {
         Ok(())
     }
 
-    /// The zone name itself exists even without an answer.
     pub fn answer(&self, normalized: &str) -> StaticAnswer<'_> {
         if let Some(target) = self.names.get(normalized) {
             StaticAnswer::Data(target)
@@ -85,20 +72,16 @@ impl StaticZone {
 #[derive(Debug)]
 struct LocalZoneEntry {
     action: LocalZoneAction,
-    /// Counted only with hit tracking on.
     hits: AtomicU64,
 }
 
 #[derive(Debug, Default)]
-/// Every configured local zone, kept apart from block, refuse, and rewrite rules. When zones
-/// overlap on a name only the most specific applies; mixed in with the rest, a transparent zone
-/// could not lift just the enclosing zone and would also open subscribed blocklists.
+/// Apart from list rules, or a transparent zone would open subscribed blocklists too.
 pub struct LocalZoneSet {
     zones: HashMap<Box<str>, LocalZoneEntry>,
 }
 
 impl LocalZoneSet {
-    /// Rejects a zone that already exists.
     pub fn insert(&mut self, zone: &str, action: LocalZoneAction) -> Result<(), String> {
         let key = normalize_str(zone).into_boxed_str();
         if self.zones.contains_key(&key) {
@@ -128,8 +111,7 @@ impl LocalZoneSet {
             .map(|(zone, entry)| (zone.as_ref(), &entry.action))
     }
 
-    /// Strips one label at a time starting from the name itself, so the first zone found is the
-    /// most specific. The root zone is stored under the empty key and checked last.
+    /// The root zone has the empty key and comes last.
     pub(super) fn lookup(&self, normalized: &str) -> Option<(&str, &LocalZoneAction)> {
         suffixes(normalized)
             .chain((!normalized.is_empty()).then_some(""))
@@ -137,7 +119,6 @@ impl LocalZoneSet {
             .map(|(zone, entry)| (zone.as_ref(), &entry.action))
     }
 
-    /// Only for the zone whose action was applied.
     pub(super) fn record_hit(&self, zone: &str) {
         if let Some(entry) = self.zones.get(zone) {
             entry.hits.fetch_add(1, Ordering::Relaxed);
@@ -150,7 +131,6 @@ impl LocalZoneSet {
             .map(|(zone, entry)| (zone.as_ref(), entry.hits.load(Ordering::Relaxed)))
     }
 
-    /// The hits of each zone that acts on names; a transparent one only lifts another.
     pub(super) fn rule_hits(&self) -> impl Iterator<Item = u64> + '_ {
         self.zones
             .values()

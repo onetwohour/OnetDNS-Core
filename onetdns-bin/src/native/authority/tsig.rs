@@ -1,5 +1,3 @@
-//! TSIG checks on authoritative requests and the error responses for failed ones.
-
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -16,31 +14,26 @@ use onetdns_proto::{Message, ResponseCode};
 use crate::native::response::edns_error_resp;
 use crate::native::NativeServer;
 
-/// The key a request was verified with; the response must be signed with the same key.
 pub(super) type TsigContext = (std::sync::Arc<TsigKey>, VerifiedTsig);
 
 #[derive(Debug, PartialEq, Eq)]
 enum SignatureUse {
-    /// Not seen before; it is remembered until it expires.
     First,
     Replayed,
-    /// Not seen before, and there is no room to remember it.
     NoRoom,
 }
 
-/// Signatures of replay-protected requests, each kept until it expires so none is accepted twice.
-/// Full, it turns new signatures away rather than forget one that is still valid.
+/// Full, it refuses new signatures rather than forget one that is still valid.
 pub(crate) struct SeenSignatures {
-    /// Seeded digests of replay keys. Two signatures sharing one only turn the second away.
+    /// Two signatures sharing a digest only turn the second away.
     digests: HashSet<u64>,
-    /// (expiry, digest), the soonest first.
     expiries: BinaryHeap<Reverse<(u64, u64)>>,
     hasher: RandomState,
     cap: usize,
 }
 
 impl SeenSignatures {
-    /// What one signature holds: its slots in the set, and in the heap, which doubles as it grows.
+    /// Its slots in the set, and in the heap, which doubles as it grows.
     const ENTRY_BYTES: usize = map_entry_bytes::<u64>() + 2 * size_of::<Reverse<(u64, u64)>>();
 
     pub(crate) fn new() -> Self {
@@ -56,7 +49,6 @@ impl SeenSignatures {
         }
     }
 
-    /// `signature` is a [`VerifiedTsig::replay_key`], valid until `expiry`.
     fn note(&mut self, signature: &[u8], expiry: u64, now: u64) -> SignatureUse {
         while let Some(&Reverse((soonest, digest))) = self.expiries.peek() {
             if soonest >= now {
@@ -82,7 +74,6 @@ impl SeenSignatures {
 }
 
 impl NativeServer {
-    /// With `replay_protected`, each signature is accepted only once.
     pub(crate) fn check_tsig(
         &self,
         request: &Message,
@@ -94,8 +85,7 @@ impl NativeServer {
         if !signed && !required {
             return Ok(None);
         }
-        // Error responses echo the request's OPT and get RA before any signature, which covers
-        // both.
+        // Before any signature, which covers both.
         let features = self.features.load();
         let error = |code| {
             let mut response = edns_error_resp(request, code, features.edns_buffer);
@@ -148,9 +138,6 @@ impl NativeServer {
         }
     }
 
-    /// Remembers the signature of a replay-protected request until it expires, or says how to
-    /// refuse the request: NOTAUTH for a signature already used, SERVFAIL when there is no room to
-    /// remember it.
     fn reuse_refusal(&self, key: &TsigKey, tsig: &VerifiedTsig, now: u64) -> Option<ResponseCode> {
         let noted =
             self.seen_signatures

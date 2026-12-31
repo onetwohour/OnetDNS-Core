@@ -48,7 +48,7 @@ fn lengths_are_checked_before_verifying() {
     );
 }
 
-/// The seed and the expanded key, as OpenSSL writes them by default.
+/// As OpenSSL writes them by default.
 fn both(seed: &[u8; 32], expanded: &[u8]) -> Vec<u8> {
     [
         &der_header(0x30, 2 + 32 + 4 + expanded.len())[..],

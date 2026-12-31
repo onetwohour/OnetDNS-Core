@@ -48,8 +48,7 @@ fn placement_differs_per_process_and_resists_chosen_keys() {
         "샤드 배치가 프로세스마다 달라야 합니다: {moved}"
     );
 
-    // Equal under a multiply-xor mix whatever its key: each flips the top bit of an even
-    // number of eight-byte words.
+    // Each flips the top bit of an even number of words, equal under a multiply-xor mix.
     let used: std::collections::HashSet<usize> = (0..64u32)
         .map(|bits| {
             let mut key = [b'a'; 64];

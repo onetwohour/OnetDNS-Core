@@ -68,7 +68,6 @@ fn unknown_option_flood_is_ignored_without_storage_amplification() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp4_unknown_option_flood_parse -- --ignored --nocapture"]
-/// Measures validating a 64 KiB unknown-option flood without keeping it.
 fn bench_dhcp4_unknown_option_flood_parse() {
     const OPS: usize = 64;
     const ROUNDS: usize = 12;
@@ -187,7 +186,6 @@ fn request_header_and_end_marker_are_required() {
 }
 
 #[test]
-/// Accepting the part before the bad option would let a truncated request through.
 fn malformed_option_is_rejected_instead_of_partially_applied() {
     let mut truncated = discover([1, 2, 3, 4, 5, 6]).encode();
     truncated.truncate(truncated.len() - 2);

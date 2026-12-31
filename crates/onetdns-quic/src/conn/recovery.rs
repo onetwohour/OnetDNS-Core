@@ -1,5 +1,3 @@
-//! Loss recovery and congestion control: acknowledgments, RTT, lost packets, and timers.
-
 use super::close::{ClosePeriod, Closed};
 use super::error::QuicError;
 use super::limits::MAX_DATAGRAM;
@@ -8,24 +6,19 @@ use super::spaces::{APP, HANDSHAKE, INITIAL};
 use super::Connection;
 use crate::frame::Frame;
 
-/// Packets a PTO may send beyond the congestion window, the two RFC 9002 allows: one lost datagram
-/// need not wait for the next PTO, and the overshoot stays bounded.
+/// RFC 9002 allows two.
 const PROBE_PACKETS: u8 = 2;
 
-/// RFC 9002's initial window for 1200-byte datagrams. Also the most this side sends back to back:
-/// RFC 9002 has a sender pace or limit its bursts, and this limit is the one it recommends.
+/// RFC 9002's initial window, and the burst limit it recommends.
 pub(super) const INITIAL_WINDOW: u64 = 10 * MAX_DATAGRAM as u64;
 
-/// RFC 9002's floor for the window.
+/// RFC 9002.
 const MINIMUM_WINDOW: u64 = 2 * MAX_DATAGRAM as u64;
 
-/// RFC 9002: losing every packet sent over this many PTOs means the path is congested, and the
-/// window falls to its floor.
+/// RFC 9002.
 const PERSISTENT_CONGESTION_PTOS: u64 = 3;
 
 impl Connection {
-    /// Lists the packet with the frames kept while it was built. A frame kept to resend makes its
-    /// packet ack-eliciting, so a packet that is not has none.
     pub(super) fn track_sent(&mut self, space: usize, pn: u64, ack_eliciting: bool, size: u64) {
         let Some(state) = self.spaces.get_mut(space) else {
             return;
@@ -37,15 +30,13 @@ impl Connection {
         state.last_ack_eliciting_ms = self.now_ms;
         state.sent.push(pn, self.now_ms, size);
         self.bytes_in_flight += size;
-        // Credit runs out only with bytes in flight, like a full window, and `leave_flight` returns
-        // it wherever the window reopens.
+        // Credit runs out only with bytes in flight; `leave_flight` returns it.
         self.burst_credit = self.burst_credit.saturating_sub(size);
         if !std::mem::replace(&mut self.sent_since_receive, true) {
             self.last_activity_ms = self.now_ms;
         }
     }
 
-    /// Bytes no longer in the network, acknowledged, lost or abandoned, may go out again at once.
     pub(super) fn leave_flight(&mut self, bytes: u64) {
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(bytes);
         self.burst_credit = (self.burst_credit + bytes).min(INITIAL_WINDOW);
@@ -99,10 +90,7 @@ impl Connection {
                 .largest_acked
                 .map_or(largest, |prev| prev.max(largest)),
         );
-        // ACK-only packets are not tracked, so new packets can be acknowledged with no acknowledged
-        // bytes; an advanced largest acknowledged number shows it. Skipping loss detection then
-        // would leave packets lost before it to the PTO, whose interval doubles each time, even
-        // while the peer keeps acknowledging.
+        // ACKs of untracked packets advance the largest number and still show losses.
         if acked_bytes == 0 && !largest_advanced {
             return Ok(());
         }
@@ -127,9 +115,7 @@ impl Connection {
         Ok(())
     }
 
-    /// A packet is lost when it is far enough behind the largest acknowledged number, or was sent
-    /// before it more than 9/8 RTT ago. For one not yet past the time threshold, that time goes
-    /// into loss_time_ms so on_timeout decides then without a new ACK.
+    /// RFC 9002: by number, or by 9/8 of the RTT.
     fn detect_lost(&mut self, space: usize) {
         const PACKET_THRESHOLD: u64 = 3;
         let persistent_span = self
@@ -147,9 +133,7 @@ impl Connection {
         let rtx = &mut state.rtx;
         let mut lost_bytes = 0u64;
         let mut newest_lost_time: Option<u64> = None;
-        // The last lost packet number of the current run and when the run's first packet went
-        // out. A number missing between two lost packets ends the run: it was acknowledged, or it
-        // is a packet this side does not track, which may have been.
+        // A number missing between two lost packets may have been acknowledged, so it ends the run.
         let mut run: Option<(u64, u64)> = None;
         let mut persistent = false;
         state.sent.remove_lost(
@@ -162,7 +146,7 @@ impl Connection {
                 lost_bytes += packet.size;
                 newest_lost_time =
                     Some(newest_lost_time.map_or(packet.time_ms, |t| t.max(packet.time_ms)));
-                // Only packets sent after an RTT sample count, as RFC 9002 has it.
+                // RFC 9002: only packets sent after an RTT sample count.
                 if first_sample.is_some_and(|sample| packet.time_ms > sample) {
                     let start = match run {
                         Some((pn, start)) if pn + 1 == packet.pn => start,
@@ -181,9 +165,7 @@ impl Connection {
             .up_to(largest_acked)
             .map(|packet| packet.time_ms.saturating_add(loss_delay))
             .min();
-        // Packets without frames still count in flight: PING-only ones, or those whose frames a PTO
-        // already moved. Filtering by frames would never subtract their size, and the congestion
-        // window would stay shut.
+        // Packets without frames count in flight too.
         if lost_bytes == 0 {
             return;
         }
@@ -201,9 +183,7 @@ impl Connection {
         }
     }
 
-    /// Needs packets awaiting acknowledgment. The application space arms only after the handshake
-    /// is confirmed; before that the peer may lack keys for those packets, or this side for the
-    /// acknowledgments.
+    /// RFC 9002: before confirmation the peer may lack keys for these packets.
     fn pto_armed(&self, space: usize) -> bool {
         let state = self.spaces.get(space);
         (space != APP || self.handshake_confirmed)
@@ -222,13 +202,7 @@ impl Connection {
             .min()
     }
 
-    /// Queues this space's unacknowledged frames, oldest first, as many as the probes carry.
-    /// Resending only the oldest packet would rotate through several unacknowledged packets one per
-    /// PTO with the interval doubling each time, and data whose copies keep getting lost would
-    /// never arrive; moving everything would resend the whole window on one lost tail. Loss
-    /// detection handles the rest once a probe is acknowledged. The original packets stay for
-    /// acknowledgment and RTT; only their frames move, less the stream data of streams stopped
-    /// since. With nothing to resend, a PING goes out.
+    /// As many as the probes carry: only the oldest packet would rotate one per PTO.
     fn queue_probe(&mut self, space: usize) {
         let streams = &self.send_streams;
         let Some(state) = self.spaces.get_mut(space) else {
@@ -257,10 +231,6 @@ impl Connection {
         }
     }
 
-    /// Runs loss detection and the PTO, and closes after the idle deadline. A closed connection
-    /// only checks whether its closing or draining period has ended.
-    ///
-    /// False when closed or when no deadline is pending.
     pub fn on_timeout(&mut self, now_ms: u64) -> bool {
         self.now_ms = now_ms;
         if let Some(closed) = &mut self.closed {
@@ -291,22 +261,18 @@ impl Connection {
         if now_ms < deadline {
             return true;
         }
-        // RFC 9002 suggests probing every space awaiting acknowledgment, not just the one whose PTO
-        // fired. With Initial and Handshake both pending during the handshake, one space's PTO then
-        // cannot double the other's deadline.
+        // RFC 9002: every space that awaits acknowledgment.
         for space in [INITIAL, HANDSHAKE, APP] {
             if self.pto_armed(space) {
                 self.queue_probe(space);
             }
         }
-        // The idle timeout, which probes do not restart, ends probing a peer that is gone.
+        // The idle timeout ends probing a peer that is gone.
         self.pto_count = self.pto_count.saturating_add(1);
         self.probes = PROBE_PACKETS;
         true
     }
 
-    /// When `on_timeout` next has work: a loss timer, the PTO, the idle deadline, or the end of the
-    /// closing or draining period. None when nothing is pending.
     pub fn next_timeout_ms(&self) -> Option<u64> {
         if let Some(closed) = &self.closed {
             return closed.period().map(ClosePeriod::until_ms);
@@ -326,14 +292,13 @@ impl Connection {
         if self.idle_timeout_ms == 0 {
             return None;
         }
-        // A shorter timeout would close a connection that is still probing a lost packet.
+        // A shorter timeout would close a connection that is still probing.
         let idle_timeout = self
             .idle_timeout_ms
             .max(self.base_pto_ms().saturating_mul(3));
         Some(self.last_activity_ms.saturating_add(idle_timeout))
     }
 
-    /// This state machine never reads a clock.
     pub fn set_now(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -346,15 +311,10 @@ impl Connection {
         self.bytes_in_flight
     }
 
-    /// What the packets that carry `len` bytes of a stream's data keep until acknowledged at the
-    /// least, as [`Connection::retained_payload_bytes`] counts them: one packet for each datagram's
-    /// worth of the data, carrying nothing else.
     pub const fn sent_packets_bytes(len: usize) -> usize {
         len.div_ceil(MAX_DATAGRAM) * SentPackets::ONE_RANGE_BYTES
     }
 
-    /// Whether everything queued went out and the peer acknowledged every packet it must, so
-    /// closing now loses nothing the peer is owed. Only ack-eliciting packets are kept as sent.
     pub fn is_delivered(&self) -> bool {
         !self.send_streams.has_unsent()
             && self.out_frames_app.is_empty()
@@ -364,19 +324,15 @@ impl Connection {
             })
     }
 
-    /// When the idle timer last restarted: the last packet received, or the first ack-eliciting
-    /// packet sent after it.
     pub fn last_activity_ms(&self) -> u64 {
         self.last_activity_ms
     }
 
-    /// The Application Data PTO without the exponential backoff.
     pub fn base_pto_ms(&self) -> u64 {
         self.space_pto_ms(APP)
     }
 
-    /// The peer may hold an acknowledgment of Application Data for its `max_ack_delay`, and
-    /// acknowledges Initial and Handshake packets at once.
+    /// RFC 9002: `max_ack_delay` applies to Application Data only.
     fn space_pto_ms(&self, space: usize) -> u64 {
         let pto = self.srtt_ms + (4 * self.rttvar_ms).max(1);
         if space == APP {
@@ -386,7 +342,6 @@ impl Connection {
         }
     }
 
-    /// The peer's reported ACK delay is subtracted.
     fn update_rtt(&mut self, sample_ms: u64, ack_delay_ms: u64) {
         let sample = sample_ms.max(1);
         self.latest_rtt_ms = sample;
@@ -407,9 +362,7 @@ impl Connection {
         }
     }
 
-    /// RFC 9002: an underused window does not grow. `can_send_new` sends until the bytes in flight
-    /// reach the window, so fewer before this acknowledgment means sending was not window-limited,
-    /// unless the burst limit held it back.
+    /// RFC 9002: an underused window does not grow.
     fn on_cc_ack(&mut self, acked: u64, prior_in_flight: u64, burst_limited: bool) {
         if prior_in_flight < self.cwnd && !burst_limited {
             return;
@@ -427,12 +380,11 @@ impl Connection {
         self.cwnd = self.ssthresh;
     }
 
-    /// Time adds to the burst credit at RFC 9002's pacing rate, 5/4 of the window per RTT.
+    /// RFC 9002's pacing rate: 5/4 of the window per RTT.
     pub(super) fn refill_burst_credit(&mut self) {
         let elapsed = self.now_ms.saturating_sub(self.credit_refilled_ms);
         let earned = (self.cwnd * 5 / 4).saturating_mul(elapsed) / self.srtt_ms.max(1);
-        // Under a byte, the time stays banked: flushes a millisecond apart on a long path would
-        // otherwise each round it away.
+        // Under a byte the time stays banked, or flushes close together would round it away.
         if earned > 0 {
             self.credit_refilled_ms = self.now_ms;
             self.burst_credit = self.burst_credit.saturating_add(earned).min(INITIAL_WINDOW);
@@ -444,7 +396,7 @@ impl Connection {
     }
 }
 
-/// PADDING, ACK and CONNECTION_CLOSE are not, per RFC 9002.
+/// RFC 9002.
 pub(super) fn is_ack_eliciting(f: &OutFrame) -> bool {
     !matches!(
         f,
@@ -452,7 +404,6 @@ pub(super) fn is_ack_eliciting(f: &OutFrame) -> bool {
     )
 }
 
-/// ACK and PADDING are never resent.
 pub(super) fn is_retransmittable(f: &OutFrame) -> bool {
     let OutFrame::Frame(f) = f else {
         return true;
@@ -470,8 +421,6 @@ pub(super) fn is_retransmittable(f: &OutFrame) -> bool {
     )
 }
 
-/// The packet number ranges an ACK frame acknowledges, largest first; None when one would go below
-/// 0, which is found before any range is given out.
 pub(super) fn ack_ranges(
     largest: u64,
     first_range: u64,

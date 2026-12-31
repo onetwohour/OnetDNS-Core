@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
-/// A larger fixed cost means fewer entries fit in the same memory.
 fn wire_entry_fixed_overhead_stays_small() {
     assert_eq!(
         std::mem::size_of::<WireEntry>(),
@@ -25,8 +24,6 @@ fn wire_entry_fixed_overhead_stays_small() {
 }
 
 #[test]
-/// An age keeps the TTL boundaries, never runs backwards, and past the clock's end counts as
-/// expired.
 fn entry_age_keeps_ttl_boundaries_and_fails_closed() {
     let request = Message::query(7, Name::from_str("age.example").unwrap(), RecordType::A);
     let inserted = Uptime::now();
@@ -134,7 +131,6 @@ fn scan_inline_key_boundary_falls_back_without_rejecting_dns() {
 }
 
 #[test]
-/// Accepting them would give one query another's answer.
 fn scan_rejects_semantic_edns_and_multi_question() {
     let mut message = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
     let mut edns = Edns::default();
@@ -157,8 +153,6 @@ fn scan_rejects_semantic_edns_and_multi_question() {
 }
 
 #[test]
-/// Accepting them would let this path serve a stored answer to a query the normal path resolves
-/// without the cache.
 fn scan_rejects_ra_and_extended_rcode() {
     let mut message = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
     message
@@ -174,8 +168,7 @@ fn scan_rejects_ra_and_extended_rcode() {
     with_ra[3] |= 0x80;
     assert!(scan_query(&with_ra).is_none(), "RA 를 켠 질의를 받았습니다");
 
-    // OPT is the query's last record. Its TTL follows the root name (1), type (2), and UDP size
-    // (2), and the TTL's first byte is the upper 8 bits of RCODE.
+    // OPT is last; its TTL's first byte is the upper 8 bits of RCODE.
     let ttl = packet.len() - (4 + 2);
     assert_eq!(
         &packet[ttl - 4..ttl - 2],
@@ -228,7 +221,6 @@ fn store_and_emit_patch_id_case_and_ttl() {
 }
 
 #[test]
-/// One allocation is freed exactly once however threads share it.
 fn wire_entry_clone_drop_keeps_single_allocation_alive_across_threads() {
     let request = Message::query(7, Name::from_str("clone.example").unwrap(), RecordType::A);
     let wire = response_wire(&request, 300);
@@ -288,7 +280,6 @@ fn wire_entry_caps_ttl_visible_to_clients() {
 }
 
 #[test]
-/// Otherwise the two paths would give different answers.
 fn structured_cache_lifetime_caps_shared_wire_entry() {
     let request = Message::query(7, Name::from_str("signed.example").unwrap(), RecordType::A);
     let request_wire = request.try_encode().unwrap();
@@ -429,7 +420,6 @@ fn bench_wire_fast_path_hit() {
     }
     let scan_get = t.elapsed().as_nanos() as f64 / iters as f64;
 
-    // What a round of requests pays to read both clocks.
     let t = Instant::now();
     for _ in 0..iters {
         let read = black_box(onetdns_runtime::Now::read());

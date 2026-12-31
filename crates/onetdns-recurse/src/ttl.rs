@@ -1,7 +1,4 @@
-//! How long cached state lives: the TTL it came with, capped by the configured maximum.
-
 #[derive(Clone, Copy)]
-/// In [`cache_now_millis`] milliseconds.
 pub(crate) struct TtlLifetime {
     expires_at_millis: u64,
 }
@@ -14,7 +11,7 @@ impl TtlLifetime {
         }
     }
 
-    /// Rounds up, so an answer never goes out with TTL 0.
+    /// Rounded up, so an answer never goes out with TTL 0.
     pub(crate) fn remaining_secs(self, now_millis: u64) -> Option<u32> {
         let millis = self.expires_at_millis.checked_sub(now_millis)?;
         (millis > 0).then(|| millis.div_ceil(1_000).min(u64::from(u32::MAX)) as u32)
@@ -25,7 +22,7 @@ impl TtlLifetime {
     }
 }
 
-/// Since boot, so setting the system clock does not move expiry and a sleep counts toward it.
+/// Since boot, so setting the clock does not move expiry and a sleep counts.
 pub(crate) fn cache_now_millis() -> u64 {
     onetdns_core::uptime().as_millis() as u64
 }

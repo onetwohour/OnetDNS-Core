@@ -1,5 +1,3 @@
-//! Config, clients and messages that the tests of several modules share.
-
 use std::net::Ipv4Addr;
 
 use crate::dhcp::message::{
@@ -34,7 +32,7 @@ pub(super) fn identity_for(index: usize) -> ClientIdentity {
     ClientIdentity::Hardware(mac_for(index))
 }
 
-/// A lease as a peer sends it, from before leases had changes: it orders by its expiry.
+/// From before leases had changes, so it orders by its expiry.
 pub(super) fn peer_lease(identity: ClientIdentity, mac: [u8; 6], ip: u32, expiry: u64) -> Binding {
     Binding {
         identity,

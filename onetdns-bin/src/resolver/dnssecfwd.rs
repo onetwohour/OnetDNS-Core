@@ -1,14 +1,4 @@
-//! Validates forwarded responses itself. Recursion collects DNSKEY and DS on its way down the
-//! delegations; forwarding has no such path, so this layer asks the upstream for DNSKEY and DS to
-//! build the chain of trust. The upstream's AD bit is not trusted, since this server cannot check
-//! what the upstream did.
-//!
-//! Upstream queries always set CD: otherwise the upstream answers SERVFAIL first for a name with a
-//! broken signature, and this server cannot see what went wrong.
-//!
-//! A response is read the way its question is: through each alias to the answer or the denial at
-//! the end. Every RRset on the way must validate for AD, and a response sent with AD keeps only
-//! those RRsets and their proofs.
+//! Asks with CD set, or the upstream hides a broken signature behind SERVFAIL.
 
 use crate::cache::BoundedReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
@@ -19,26 +9,16 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Chains the forward chains' share of memory holds, each charged as the response cache charges an
-/// answer.
 fn chain_cache_entries() -> usize {
     onetdns_core::memory::Holder::ForwardChains.bytes() / crate::cache::ENTRY_ALLOWANCE
 }
 
-/// DS and DNSKEY queries validating one response may make: as many as recursion may send for one
-/// client query, so validating a forwarded answer costs upstream no more than resolving it.
+/// What recursion may send for one client query.
 const MAX_CHAIN_QUERIES: usize = onetdns_recurse::MAX_TOTAL_QUERIES;
 
-/// An unsigned delegation leaves nothing to validate below it. Telling that apart from a validation
-/// failure keeps unsigned zones from being answered SERVFAIL.
 #[derive(Clone)]
 enum ChainVerdict {
-    Secure {
-        keys: Arc<[Dnskey]>,
-        /// The deepest zone apex containing the name.
-        apex: Name,
-    },
-    /// The delegation is unsigned; nothing to validate.
+    Secure { keys: Arc<[Dnskey]>, apex: Name },
     Insecure,
 }
 
@@ -46,13 +26,10 @@ struct CachedChain {
     verdict: ChainVerdict,
     /// Unix seconds.
     expires: u32,
-    /// Fingerprint of the anchors this verdict used; the entry is discarded when they change.
     anchor_tag: u64,
 }
 
 impl CachedChain {
-    /// Bytes the entry holds in memory. The names of one zone share its key set, and each is
-    /// charged for all of it.
     fn footprint(&self) -> usize {
         let verdict = match &self.verdict {
             ChainVerdict::Secure { keys, apex } => {
@@ -64,60 +41,39 @@ impl CachedChain {
     }
 }
 
-/// Layers above it, the caches, see only validated responses; everything below it, fallback
-/// upstreams included, goes through it.
 pub struct ForwardValidateLayer {
     inner: Arc<dyn Resolver>,
-    /// Root trust anchors; replaced by hot reload.
     anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
-    /// Keyed by `canonical_key`. Read for every ancestor of every name validated, so reads take
-    /// no lock; a stale entry is skipped there and replaced or evicted by a later write.
+    /// Read for every ancestor of every name validated, so reads take no lock.
     chains: BoundedReadMostly<CachedChain>,
     next_id: AtomicU16,
     policy: ForwardValidationPolicy,
-    /// `MAX_CHAIN_QUERIES` except in tests.
     max_queries: usize,
 }
 
-/// Uses the recursive resolver's config keys. Forwarding is the default, so keys that reached only
-/// the recursive resolver would do nothing on most installations.
 pub struct ForwardValidationPolicy {
-    /// Require a signed proof for a missing DS.
     pub strict: bool,
-    /// Send a failed answer without AD instead of SERVFAIL.
     pub permissive: bool,
-    /// Validate even when the client sets CD.
     pub ignore_cd: bool,
-    /// Not validated, subdomains included.
     pub insecure_domains: Vec<Name>,
-    /// Answer RFC 8509 root key sentinel queries by the anchor state.
     pub root_key_sentinel: bool,
-    /// NSEC3 proofs with more iterations are not examined.
     pub nsec3_max_iterations: u16,
-    /// How long validating one response may keep asking upstream; recursion gives one query as long.
     pub time_limit: Duration,
-    /// Longest a chain stays cached, as for an answer.
     pub max_ttl: u32,
 }
 
-/// What the walk through a response found.
 enum Verdict {
-    /// Every RRset on the way validated. `answers` and `authorities` hold only those, their
-    /// signatures and their proofs.
     Secure {
         answers: Vec<Record>,
         authorities: Vec<Record>,
     },
-    /// Something on the way lies below an unsigned delegation, or cannot carry a signature.
     Insecure,
-    /// The EDE code for the failure.
     Bogus(u16),
 }
 
 impl Verdict {
     const BOGUS: Verdict = Verdict::Bogus(ede_code::DNSSEC_BOGUS);
 
-    /// Bogus anywhere is bogus, and otherwise insecure anywhere is insecure.
     fn and(self, next: Verdict) -> Verdict {
         match (self, next) {
             (Verdict::Bogus(code), _) | (_, Verdict::Bogus(code)) => Verdict::Bogus(code),
@@ -143,21 +99,16 @@ impl Verdict {
     }
 }
 
-/// What validating one response may spend. Every step of its alias chain draws on the same, so a
-/// chain cannot spend a full budget at each step.
+/// Shared by every step of the alias chain, or each could spend a full budget.
 struct Budget {
     verification: VerificationBudget,
-    /// DS and DNSKEY queries left.
     queries: usize,
-    /// No DS or DNSKEY query starts after this.
     deadline: Instant,
 }
 
-/// The deepest zone a chain walk has entered.
 struct Reached {
     apex: Name,
     keys: Arc<[Dnskey]>,
-    /// Unix seconds; no later than any zone above.
     expires: u32,
 }
 
@@ -170,39 +121,27 @@ impl Reached {
     }
 }
 
-/// Where a name lies, judged with the keys of the zone the walk has reached.
 enum Placement {
-    /// Inside the reached zone, which may now start at the name.
     Inside,
-    /// At or below an unsigned delegation.
     Insecure,
-    /// The name does not exist, so no cut lies below it.
     Nonexistent,
 }
 
-/// Which zone a DS answer came from, by the signers and SOA owners it names above the asked name.
 enum Source {
-    /// The zone the walk has reached, whose keys judge the answer.
     Reached,
-    /// A zone below the deepest name placed, which must be placed first.
     Below(Name),
-    /// A name the walk has placed inside the reached zone.
     NotAZone(Name),
-    /// None below the reached zone, as when the answer is an alias.
     Unknown,
 }
 
-/// The upstream's answer to a DS query: the DS and its signatures, or the records denying it.
 struct DsAnswer {
     ds: Vec<Record>,
     ds_rrsigs: Vec<onetdns_dnssec::Rrsig>,
     nsec: Vec<Record>,
     nsec3: Vec<Record>,
-    /// The RRSIG records of the authority section, matched to the denial records by owner.
     rrsigs: Vec<Record>,
-    /// Label count of the deepest signer or SOA owner above the asked name; only a claim.
+    /// Only a claim.
     zone_labels: Option<usize>,
-    /// How long the DS or the denial, whichever the answer holds, may be trusted.
     lifetime: Option<u32>,
 }
 
@@ -245,8 +184,6 @@ impl DsAnswer {
         }
     }
 
-    /// Where the answer for `name` came from, given the reached zone and the label count of the
-    /// deepest name placed.
     fn source(&self, name: &Name, reached: &Name, placed: usize) -> Source {
         match self.zone_labels {
             Some(labels) if labels > placed => Source::Below(name.suffix(labels)),
@@ -266,7 +203,6 @@ impl DsAnswer {
 }
 
 impl ForwardValidateLayer {
-    /// `inner` must include the fallback upstreams.
     pub fn new(
         inner: Arc<dyn Resolver>,
         anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
@@ -290,9 +226,7 @@ impl ForwardValidateLayer {
         }
     }
 
-    /// For a root key sentinel query, whether its validated answer must become SERVFAIL. Queriers
-    /// learn which root key this server trusts from the difference between the is-ta and not-ta
-    /// answers. Applies only to validated A and AAAA answers; None for any other query.
+    /// RFC 8509. None for a query that is not a root key sentinel.
     fn sentinel(&self, request: &Message) -> Option<bool> {
         let question = request.questions.first()?;
         if !self.policy.root_key_sentinel
@@ -308,8 +242,6 @@ impl ForwardValidateLayer {
         self.next_id.fetch_add(1, Ordering::Relaxed) | 1
     }
 
-    /// DO to get signatures, CD to keep the upstream from judging. None when unreachable, or when
-    /// the response has used up its queries.
     fn ask(&self, name: &Name, qtype: RecordType, budget: &mut Budget) -> Option<Message> {
         let Some(left) = budget.queries.checked_sub(1) else {
             onetdns_core::debug!(
@@ -344,7 +276,6 @@ impl ForwardValidateLayer {
         Some(response)
     }
 
-    /// So cached verdicts stop counting once the anchors change.
     fn anchor_tag(anchors: &[onetdns_dnssec::Ds]) -> u64 {
         let mut tag: u64 = 0xcbf2_9ce4_8422_2325;
         for ds in anchors {
@@ -363,8 +294,7 @@ impl ForwardValidateLayer {
         tag
     }
 
-    /// The deepest walked name at or above `name`, as (its label count, verdict, expiry). Entries
-    /// that expired or came from other anchors are skipped.
+    /// (label count, verdict, expiry).
     fn deepest_cached(
         &self,
         name: &Name,
@@ -407,8 +337,6 @@ impl ForwardValidateLayer {
         now.saturating_add(lifetime.min(self.policy.max_ttl))
     }
 
-    /// The zone's DNSKEY set checked against the DS above it, and how long the set may be trusted.
-    /// None when the set cannot be fetched or does not match.
     fn zone_keys(
         &self,
         zone: &Name,
@@ -438,17 +366,7 @@ impl ForwardValidateLayer {
         }
     }
 
-    /// Builds the chain of trust from the root, or from the deepest cached name above `name`, to
-    /// the zone containing `name`, judging each DS answer with the keys of the zone it came from.
-    /// Below a zone apex the next label is asked, since cuts are usually there; below an ordinary
-    /// name, the name sought is asked directly. When that answer comes from a deeper zone, the
-    /// zone is placed first from the zone above, so a false one costs a query instead of passing.
-    /// An answer naming no zone, as an alias does, is walked toward one label at a time. Each name
-    /// is asked at most once, and an honest chain costs about one DS per cut. Every name placed is
-    /// cached with its verdict, which expires no later than the keys and answers it rests on.
-    ///
-    /// `name` is a signer, the apex an SOA names, or the name whose records came unsigned. None
-    /// when the chain cannot be built, which counts as a validation failure.
+    /// Each name is asked at most once, so an honest chain costs about one DS per cut.
     fn chain_to(&self, name: &Name, now: u32, budget: &mut Budget) -> Option<ChainVerdict> {
         let anchors = self.anchors.load();
         if anchors.is_empty() {
@@ -482,7 +400,7 @@ impl ForwardValidateLayer {
             }
         };
 
-        // Each goal lies below the one pushed after it, and keeps its DS answer once asked.
+        // Each goal lies below the one pushed after it.
         let mut goals: Vec<(Name, Option<DsAnswer>)> = Vec::new();
         if placed < name.num_labels() {
             goals.push((name.clone(), None));
@@ -540,11 +458,7 @@ impl ForwardValidateLayer {
         Some(reached.verdict())
     }
 
-    /// Places `name` by its DS answer with the reached zone's keys; a valid DS enters the zone at
-    /// `name`. Without a DS, the parent-signed proof tells an unsigned delegation from an ordinary
-    /// name. Taking every missing DS for a delegation would read the denial for an ordinary name in
-    /// a signed zone as proof of an unsigned delegation: a stripped answer would then go out
-    /// unvalidated, and a forged signature naming the name itself as signer would pass.
+    /// Taking every missing DS for a delegation would let a stripped answer pass.
     fn place(
         &self,
         reached: &mut Reached,
@@ -608,8 +522,6 @@ impl ForwardValidateLayer {
         }
     }
 
-    /// The DNSKEY set, its signatures and their lifetime; None unless the set and its signatures
-    /// are present.
     fn dnskey_rrset(
         &self,
         zone: &Name,
@@ -640,9 +552,7 @@ impl ForwardValidateLayer {
         Some(DsAnswer::read(&response, name, now))
     }
 
-    /// Follows the aliases from the question to the answer or the denial at the end. NXDOMAIN is
-    /// taken only for the name the aliases end at, so data riding along with it is never secure.
-    /// Every step draws on the response's one budget.
+    /// NXDOMAIN counts only for the name the aliases end at.
     fn verdict_for(&self, response: &Message, now: u32) -> Verdict {
         let Some(question) = response.questions.first() else {
             return Verdict::BOGUS;
@@ -667,7 +577,7 @@ impl ForwardValidateLayer {
                 );
                 return Verdict::BOGUS;
             };
-            // ANY takes a CNAME at the name as part of its answer; only a DNAME above leads on.
+            // ANY takes a CNAME at the name as part of its answer.
             let alias = alias.filter(|alias| {
                 question.qtype != RecordType::ANY || matches!(alias, Alias::Dname { .. })
             });
@@ -683,7 +593,7 @@ impl ForwardValidateLayer {
                 Alias::Cname(_) => {
                     self.check_answer(response, &current, RecordType::CNAME, now, budget)
                 }
-                // The CNAME synthesized from a DNAME is unsigned; next_alias matched it to the DNAME.
+                // The CNAME a DNAME makes is unsigned; next_alias matched it to the DNAME.
                 Alias::Dname { record, .. } => self
                     .check_answer(response, &record.name, RecordType::DNAME, now, budget)
                     .and(Verdict::Secure {
@@ -699,9 +609,7 @@ impl ForwardValidateLayer {
         Verdict::BOGUS
     }
 
-    /// The `rtype` RRset at `owner`, or for ANY the first one there, checked with the keys of the
-    /// deepest signer that can hold it. A signer elsewhere is ignored: naming any unsigned zone
-    /// would otherwise pass it as insecure.
+    /// Ignores a signer elsewhere, or naming any unsigned zone would pass as insecure.
     fn check_answer(
         &self,
         response: &Message,
@@ -748,7 +656,6 @@ impl ForwardValidateLayer {
         })
     }
 
-    /// That `name` does not exist, or has no `qtype` records, proven by the zone its SOA names.
     fn check_denial(
         &self,
         response: &Message,
@@ -810,7 +717,7 @@ impl ForwardValidateLayer {
         })
     }
 
-    /// Nothing signed where `rtype` at `owner` would be: right only below an unsigned delegation.
+    /// Right only below an unsigned delegation.
     fn unsigned(&self, owner: &Name, rtype: RecordType, now: u32, budget: &mut Budget) -> Verdict {
         let holder = onetdns_dnssec::holding_name(owner, rtype);
         if let Some(ChainVerdict::Insecure) = self.chain_to(&holder, now, budget) {
@@ -825,9 +732,7 @@ impl ForwardValidateLayer {
         Verdict::BOGUS
     }
 
-    /// Runs `check` with the keys of the zone at `apex`, or gives the verdict when there are none
-    /// to check with. Keys cached at the apex are lent in place: cloning their shared Arc for every
-    /// response would bounce its count between cores.
+    /// Lent in place: cloning the shared Arc would bounce its count between cores.
     fn with_keys_at(
         &self,
         apex: &Name,
@@ -886,10 +791,7 @@ impl ForwardValidateLayer {
             .any(|domain| name.ends_with_ignore_case(domain))
     }
 
-    /// The upstream answer to `request` once validated, or why it may not be sent. DNSSEC-only
-    /// records are stripped per the original query: inner layers see the query with DO set by this
-    /// server and do not strip them, so a querier without DO or without EDNS would otherwise get
-    /// RRSIGs.
+    /// Strips by the original query, as the inner layers see one with DO set.
     fn validated(
         &self,
         request: &Message,
@@ -953,9 +855,7 @@ impl Resolver for ForwardValidateLayer {
         super::layers::outcome_to_option(self.resolve_outcome(request))
     }
 
-    /// Validates the upstream answer and sets AD. A client CD skips validation, as CD means. A
-    /// failed answer is not sent, and its reason is reported as a non-retryable failure, since
-    /// another upstream would send the same signatures.
+    /// Not retryable: another upstream would send the same signatures.
     fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
         let honor_cd = request.header.checking_disabled && !self.policy.ignore_cd;
         if honor_cd || request.questions.len() != 1 {
@@ -978,8 +878,7 @@ impl Resolver for ForwardValidateLayer {
     }
 }
 
-/// RFC 6840: set AD only for a querier that set DO or AD; one that set neither may not understand
-/// it.
+/// RFC 6840.
 fn asks_for_ad(request: &Message) -> bool {
     request.header.authentic_data
         || request
@@ -990,7 +889,6 @@ fn asks_for_ad(request: &Message) -> bool {
             .any(|edns| edns.dnssec_ok)
 }
 
-/// Creates the OPT when missing.
 pub(crate) fn set_dnssec_ok(request: &mut Message) {
     if let Some(existing) = request
         .additionals
@@ -1032,14 +930,12 @@ fn has_rrset(section: &[Record], name: &Name, rtype: RecordType) -> bool {
         .any(|record| is_rrset_member(record, name, rtype))
 }
 
-/// ANY takes any record at the name.
 fn is_rrset_member(record: &Record, name: &Name, rtype: RecordType) -> bool {
     record.class == DnsClass::IN
         && (rtype == RecordType::ANY || record.rtype == rtype)
         && record.name.eq_ignore_case(name)
 }
 
-/// The name is ignored.
 fn records_of_type(section: &[Record], qtype: RecordType) -> Vec<Record> {
     section
         .iter()
@@ -1048,7 +944,6 @@ fn records_of_type(section: &[Record], qtype: RecordType) -> Vec<Record> {
         .collect()
 }
 
-/// The name is ignored.
 fn rrsigs_covering_type(section: &[Record], qtype: RecordType) -> Vec<onetdns_dnssec::Rrsig> {
     section
         .iter()

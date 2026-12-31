@@ -1,12 +1,5 @@
 #!/bin/sh
-# 10만 규칙 차단 판정 처리량을 OnetDNS와 AdGuard Home 사이에서 인터리브로 측정한다.
-#
-# **업스트림(권한 서버)을 일부러 시작하지 않는다.** 규칙이 실제로 로드되지 않았다면
-# 질의가 업스트림으로 나가 SERVFAIL/타임아웃이 되므로, run-dnsperf.sh의 정답 확인이 곧
-# 실차단 증명이 된다. 반대로 규칙이 로드됐으면 로컬에서 즉답한다. NXDOMAIN만으로
-# 판정하면 업스트림의 정당한 NXDOMAIN과 구분되지 않는다는 함정을 이 구성이 없앤다.
-#
-# usage: sh run-filter-interleave.sh WORKDIR ONETDNS_BIN AGH_BIN AGH_YAML
+# No upstream runs, so an answer proves that the rules were loaded.
 set -eu
 W=${1:?workdir}
 BIN=${2:?onetdns binary}
@@ -32,7 +25,6 @@ leg() { # label port expect_rcode expect_answer cmd...
   "$@" >"$W/filter-$lbl.log" 2>&1 &
   P=$!
   sleep 5
-  # 10만 규칙을 실제로 물고 있는 상태의 RSS. 규칙 미로드면 아래 정답 확인에 걸린다.
   loaded=$(ps -o rss= -p "$P" 2>/dev/null | tr -d ' ')
   printf '%s: rules_loaded_rss_kib=%s ' "$lbl" "${loaded:-?}"
   if ! EXPECT_RCODE="$erc" EXPECT_ANSWER="$ean" DNSPERF_CPU=1 \
@@ -41,8 +33,7 @@ leg() { # label port expect_rcode expect_answer cmd...
   fi
   after=$(ps -o rss= -p "$P" 2>/dev/null | tr -d ' ')
   printf '  %s: after_load_rss_kib=%s\n' "$lbl" "${after:-?}"
-  # 회수하고 나서 다음 레그로 간다. kill은 비동기라 내려가는 엔진이 다음 레그와
-  # 같은 코어에서 겹치면 그 수치가 오염된다.
+  # kill does not wait: an engine still going down would share the next leg's core.
   kill "$P" 2>/dev/null || true
   wait "$P" 2>/dev/null || true
   sleep 1
@@ -54,7 +45,7 @@ onetdns() {
 }
 
 onetdns O1
-# AGH의 기본 차단 응답은 0.0.0.0이라 NOERROR + 답 레코드다.
+# AdGuard Home answers a blocked name with 0.0.0.0 by default.
 leg adguard 15355 NOERROR 1 env GOMAXPROCS=1 taskset -c 2 "$AGH" -c "$AGYAML" \
   -w "$W/agwork" --no-check-update
 onetdns O2

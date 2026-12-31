@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Uses a forward base; a recursive base would send probes to the roots.
+/// A forward base, as a recursive one would send probes to the roots.
 fn default_chain() -> DefaultChain {
     let block_ttl = Arc::new(AtomicU32::new(10));
     let local_ttl = Arc::new(AtomicU32::new(10));
@@ -44,9 +44,6 @@ fn forward_config() -> Config {
 }
 
 #[test]
-/// A config swap builds the chain first with the other preparations and installs only after all
-/// succeed. If building changed the cache slot or stopped the old tasks, a failed swap would
-/// leave the fast path reading an unused cache and anchor updates stopped.
 fn preparing_a_chain_leaves_the_running_one_alone() {
     let chain = default_chain();
     let cfg = forward_config();
@@ -56,7 +53,6 @@ fn preparing_a_chain_leaves_the_running_one_alone() {
     let mut broken = cfg.clone();
     broken.fallback_upstreams = vec!["127.0.0.1:5399".to_string()];
     assert!(chain.prepare(&ChainPlan::new(&broken)).is_err());
-    // Applied, it would drop the fallback the running chain has.
     broken.fallback_upstreams = vec!["tls://dns.example".to_string()];
     broken.bootstrap.clear();
     assert!(
@@ -86,8 +82,6 @@ fn shared_context(cfg: &Config, kind: &ChainBase) -> String {
 }
 
 #[test]
-/// Under `UserOrder` the first upstream answers, so another order picks other answers, and the
-/// proxy decides which addresses the upstream names reach.
 fn the_shared_scope_follows_upstream_order_and_proxy() {
     let mut cfg = forward_config();
     cfg.cachedb_redis_host = Some("127.0.0.1".to_string());
@@ -119,7 +113,6 @@ fn the_shared_scope_follows_upstream_order_and_proxy() {
 }
 
 #[test]
-/// Servers sharing a Redis use each other's answers as is when their contexts match.
 #[expect(clippy::too_many_lines)]
 fn external_cache_context_follows_the_resolution_context() {
     let mut base = forward_config();
@@ -258,7 +251,6 @@ fn external_cache_context_follows_the_resolution_context() {
     }
 }
 
-/// Records the CD bit of each query and answers SERVFAIL.
 struct CdRecorder(Mutex<Vec<bool>>);
 
 impl native::Resolver for CdRecorder {
@@ -272,9 +264,6 @@ impl native::Resolver for CdRecorder {
 }
 
 #[test]
-/// The validation layer asks upstream with CD set. Client routes forward upstream even under
-/// recursion, so without this layer unvalidated answers would reach clients with dnssec on. A
-/// recursive base validates itself, so it is not stacked twice.
 fn validation_wraps_every_forwarding_base() {
     let route = || ChainBase::Route {
         upstreams: "192.0.2.9".to_string(),
@@ -324,8 +313,6 @@ fn validation_wraps_every_forwarding_base() {
 }
 
 #[test]
-/// A config change brings a new response cache; marking another would leave the wire path
-/// building local answers again on every query.
 fn split_local_answers_mark_the_cache_of_their_own_chain() {
     let mut cfg = forward_config();
     cfg.local_a = vec![("router.lan".to_string(), "192.168.1.1".parse().unwrap())];
@@ -360,9 +347,6 @@ fn split_local_answers_mark_the_cache_of_their_own_chain() {
 }
 
 #[test]
-/// A client per chain would mean a pool per chain, multiplying the generation's connection cap
-/// by the number of routes. When two chains ask in turn, the second reuses the connection the
-/// first returned.
 fn routes_share_the_default_chain_shared_cache_client() {
     let fake = crate::cache::redis::testing::FakeRedis::start(Default::default());
     let mut cfg = forward_config();

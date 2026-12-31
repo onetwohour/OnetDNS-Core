@@ -1,5 +1,3 @@
-//! Descriptors passed as ancillary data beside the bytes of a frame, over a Unix stream socket.
-
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -11,19 +9,16 @@ use crate::generation::handoff::LinkError;
 pub(crate) type Stream = UnixStream;
 pub(crate) type Passed = OwnedFd;
 
-/// Descriptors ride as ancillary data, so nothing about them follows the payload.
 pub(super) const ATTACHED: usize = 0;
 /// Linux refuses more than SCM_MAX_FD (253) descriptors in one message.
 const FDS_PER_SEND: usize = 250;
-/// macOS has no MSG_NOSIGNAL. The Rust runtime ignores SIGPIPE, so a closed peer is an EPIPE error
-/// there too.
+/// macOS has no MSG_NOSIGNAL; the Rust runtime ignores SIGPIPE.
 #[cfg(target_os = "linux")]
 const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 #[cfg(not(target_os = "linux"))]
 const SEND_FLAGS: libc::c_int = 0;
 
-/// macOS refuses every socket option with EINVAL once the peer has closed. A read then returns
-/// what is still buffered and does not block, so it needs no timeout.
+/// macOS refuses socket options with EINVAL once the peer has closed.
 pub(super) fn set_read_timeout(stream: &Stream, timeout: Duration) -> io::Result<()> {
     match stream.set_read_timeout(Some(timeout)) {
         Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {
@@ -34,8 +29,7 @@ pub(super) fn set_read_timeout(stream: &Stream, timeout: Duration) -> io::Result
 }
 
 pub(super) fn write_frame(stream: &Stream, bytes: &[u8], passed: &[Passed]) -> io::Result<()> {
-    // Each batch of descriptors rides on one byte and the last on the rest, so all of them arrive
-    // before the frame ends.
+    // The last batch rides on the rest, so all arrive before the frame ends.
     let batches: Vec<&[OwnedFd]> = passed.chunks(FDS_PER_SEND).collect();
     if batches.len() > bytes.len() {
         return Err(io::Error::new(
@@ -72,8 +66,7 @@ fn send_with_fds(stream: &UnixStream, bytes: &[u8], fds: &[OwnedFd]) -> io::Resu
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = space as _;
-    // SAFETY: `control` was sized with CMSG_SPACE for these descriptors, so the header and its
-    // data fit.
+    // SAFETY: `control` was sized with CMSG_SPACE for these descriptors.
     unsafe {
         let header = libc::CMSG_FIRSTHDR(&raw const message);
         (*header).cmsg_level = libc::SOL_SOCKET;
@@ -100,7 +93,6 @@ fn send_with_fds(stream: &UnixStream, bytes: &[u8], fds: &[OwnedFd]) -> io::Resu
     }
 }
 
-/// Takes ownership of every descriptor that arrives, closed on exec.
 pub(super) fn read_some(
     stream: &Stream,
     buf: &mut [u8],
@@ -128,8 +120,7 @@ pub(super) fn read_some(
     // SAFETY: The buffer and control data `message` points to live for the whole call.
     let received = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut message, flags) };
     let received = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
-    // SAFETY: Kernel-filled control data is walked only with the CMSG macros, within
-    // msg_controllen; each SCM_RIGHTS descriptor is new to this process and owned from here on.
+    // SAFETY: walks only with the CMSG macros; each SCM_RIGHTS descriptor is new and owned here.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&raw const message);
         while !header.is_null() {
@@ -138,8 +129,7 @@ pub(super) fn read_some(
                 let bytes = (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                 for index in 0..bytes / std::mem::size_of::<libc::c_int>() {
                     let fd = std::ptr::read_unaligned(data.cast::<libc::c_int>().add(index));
-                    // Without MSG_CMSG_CLOEXEC, a process another thread starts before this line
-                    // inherits the descriptor.
+                    // Without MSG_CMSG_CLOEXEC, a process started before this line inherits it.
                     #[cfg(not(target_os = "linux"))]
                     libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                     fds.push(OwnedFd::from_raw_fd(fd));
@@ -157,7 +147,6 @@ pub(super) fn read_some(
     Ok(received)
 }
 
-/// Nothing follows the payload here.
 pub(super) fn attach(bytes: &[u8]) -> Result<Vec<Passed>, LinkError> {
     if bytes.is_empty() {
         Ok(Vec::new())
@@ -189,7 +178,6 @@ pub(super) fn socket_type(fd: &Passed) -> Result<SocketType, LinkError> {
     })
 }
 
-/// Both ends of a new stream.
 pub(crate) fn pair() -> io::Result<(Stream, Stream)> {
     UnixStream::pair()
 }

@@ -1,10 +1,6 @@
-//! Validated code, translated so the interpreter needs no control stack: every branch carries its
-//! target and the stack height it cuts back to, and exception handlers are static code ranges.
-
 use super::types::{HeapType, ValType};
 
-/// Where a branch goes. The values on top, `keep` of them, survive; below them the stack is cut to
-/// `height` slots above the frame base, locals included.
+/// `keep` values on top survive; the stack below is cut to `height` above the frame base.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Target {
     pub pc: u32,
@@ -18,7 +14,6 @@ pub(crate) struct Cast {
     pub heap: HeapType,
 }
 
-/// How a packed field or element widens to i32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Extend {
     None,
@@ -31,13 +26,11 @@ pub(crate) enum Op {
     Unreachable,
     Br(Target),
     BrIf(Target),
-    /// The last target is the default.
     BrTable(Box<[Target]>),
     BrOnNull(Target),
     BrOnNonNull(Target),
     BrOnCast(Target, Cast),
     BrOnCastFail(Target, Cast),
-    /// Jumps to the pc when the condition is zero.
     If(u32),
     Jump(u32),
     Return,
@@ -112,9 +105,8 @@ pub(crate) enum Op {
     },
     MemoryFill(u32),
     Const(ConstValue),
-    /// A numeric instruction: its opcode, or 0xfc00 plus the saturating conversion's.
+    /// The opcode, or 0xfc00 plus the saturating conversion's.
     Num(u16),
-    /// A SIMD instruction without immediates, by opcode.
     Simd(u16),
     SimdLane(u16, u8),
     Shuffle(Box<[u8; 16]>),
@@ -186,8 +178,7 @@ pub(crate) struct Catch {
     pub target: Target,
 }
 
-/// The ops in `start..end` are inside a `try_table`. Regions are listed in the order their
-/// `try_table` begins, so the innermost one around a pc is the last one that contains it.
+/// In the order they begin, so the last that contains a pc is the innermost.
 #[derive(Clone, Debug)]
 pub(crate) struct TryRegion {
     pub start: u32,
@@ -195,13 +186,10 @@ pub(crate) struct TryRegion {
     pub catches: Box<[Catch]>,
 }
 
-/// A validated function body or constant expression.
 #[derive(Debug)]
 pub(crate) struct Code {
-    /// Locals after the parameters.
     pub locals: Box<[ValType]>,
     pub ops: Box<[Op]>,
     pub regions: Box<[TryRegion]>,
-    /// The most operand slots the body uses at once, so a call checks the stack limit once.
     pub max_height: u32,
 }

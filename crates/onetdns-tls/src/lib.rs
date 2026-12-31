@@ -1,9 +1,3 @@
-//! TLS 1.3 for QUIC and TCP, and 1.2 for TCP peers without it. `engine` runs the 1.3 handshake
-//! without I/O; `conn` puts it in records and adds 1.2.
-//!
-//! This code decides who the peer is. If certificate validation, signature checks, or name matching
-//! is loose anywhere, the connection is encrypted without checking whom it talks to.
-
 pub mod aead;
 pub mod cert;
 pub mod config;
@@ -52,8 +46,6 @@ pub use wire::{Reader, Writer};
 pub use x509::X509;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Each reason maps to exactly one fatal alert, chosen by `alert`. The rejecting site does not pick
-/// an alert, so the same rejection never goes out as different alerts depending on the path.
 pub enum TlsError {
     Decode,
 
@@ -63,22 +55,17 @@ pub enum TlsError {
 
     BadCert,
 
-    /// The chain reaches none of this side's trusted roots.
     UnknownCa,
 
     /// Also when a certificate is not yet valid.
     CertificateExpired,
 
-    /// A certificate that passed validation is refused for another reason, such as the revocation
-    /// check after the handshake. That policy does not tell a confirmed revocation from an
-    /// unchecked one, so certificate_revoked is not used.
+    /// Not certificate_revoked, as an unchecked status ends here too.
     CertificateUnknown,
 
-    /// RFC 7301 requires this of servers, and RFC 9001 has QUIC clients close with this alert when
-    /// negotiation fails too.
+    /// RFC 7301; RFC 9001 has QUIC clients close with it too.
     NoApplicationProtocol,
 
-    /// A signature, Finished, or PSK binder does not match.
     BadSignature,
 
     UnsupportedSig(u16),
@@ -87,7 +74,6 @@ pub enum TlsError {
 
     UnexpectedMessage,
 
-    /// Well-formed, but the value breaks the spec or what was negotiated.
     IllegalParameter,
 
     HandshakeFailure,
@@ -102,14 +88,11 @@ pub enum TlsError {
 
     CertificateRequired,
 
-    /// A local failure unrelated to the peer.
     Internal,
 
     CloseNotify,
 
-    /// The peer closed at a record boundary without close_notify, as distinct from a cut in the
-    /// middle of a record. A protocol above that states its own lengths can treat this as a normal
-    /// close at its own message boundary.
+    /// At a record boundary, so a protocol that states its lengths may take it as normal.
     Eof,
 
     PeerAlert {
@@ -122,9 +105,7 @@ pub enum TlsError {
 }
 
 impl TlsError {
-    /// None for failures the peer is not told about: I/O failures and the peer's own close, and an
-    /// alert from the peer is not answered with an alert. A spent sequence number leaves no nonce
-    /// to send an alert with.
+    /// None for I/O, the peer's own close or alert, and a spent sequence number.
     pub fn alert(&self) -> Option<u8> {
         match self {
             TlsError::UnexpectedMessage => Some(10),

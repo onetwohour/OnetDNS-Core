@@ -25,8 +25,6 @@ impl Drop for TestServer {
     }
 }
 
-/// Answers A queries with `answers` addresses, truncating what does not fit the budget, and
-/// counts certificate lookups.
 struct Answers {
     answers: usize,
     lookups: Arc<AtomicUsize>,
@@ -67,8 +65,6 @@ impl Handler for Answers {
     }
 }
 
-/// A DNSCrypt server on one loopback port, UDP and TCP, answering A queries with `answers`
-/// addresses and truncating what does not fit the UDP budget.
 fn spawn_server(answers: usize) -> TestServer {
     let provider = Provider::generate(PROVIDER, 3_600);
     let (tcp, udp, addr) = onetdns_core::test_sockets::tcp_udp_pair();
@@ -207,7 +203,6 @@ fn a_certificate_not_signed_by_the_stamp_key_is_refused() {
     );
 }
 
-/// A listener that answers nothing of its own and relays for anyone.
 struct RelayOnly;
 
 impl Handler for RelayOnly {
@@ -229,7 +224,6 @@ impl Handler for RelayOnly {
 }
 
 #[test]
-/// The relay counts what it passes on; the certificate lookup and the query must both be there.
 fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
     let server = spawn_server(1);
     let relay_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -278,8 +272,6 @@ fn a_truncated_answer_is_asked_again_over_tcp_and_grows_the_udp_query() {
 }
 
 #[test]
-/// A refresh that fails keeps the certificate in hand while it is valid, and is not tried
-/// again on the very next query.
 fn a_certificate_due_for_refresh_is_fetched_again_and_kept_when_that_fails() {
     let server = spawn_server(1);
     let upstream = upstream(&server);

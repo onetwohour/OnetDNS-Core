@@ -7,8 +7,6 @@ use onetdns_proto::{Edns, Message, ResponseCode};
 use onetdns_runtime::Handler;
 
 #[test]
-/// RFC 6891: with an OPT in the request the response carries one too. Dropping it makes the
-/// peer assume no EDNS and fall back to 512 bytes for every later query.
 fn protocol_error_responses_echo_the_request_opt() {
     let server = shaped_server(true);
 
@@ -50,8 +48,6 @@ fn protocol_error_responses_echo_the_request_opt() {
         "요청에 OPT가 없으면 응답에도 넣지 않습니다"
     );
 
-    // TSIG errors follow the same rule, and the OPT must precede the TSIG for the signature to
-    // cover it.
     let key =
         onetdns_dnssec::tsig::TsigKey::new(ApName::from_str("probe-key").unwrap(), vec![7u8; 32])
             .expect("테스트용 TSIG 키");

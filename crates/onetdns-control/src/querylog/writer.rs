@@ -1,5 +1,3 @@
-//! Background thread that writes query log records to the store.
-
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
@@ -12,15 +10,11 @@ use onetdns_core::{unix_now_us, MutexExt, Snapshot, SnapshotCell};
 use super::store::{Catalog, Limits, Store};
 use crate::metrics::{AnonymizePrefixes, Metrics};
 
-/// What query log records and dnstap frames waiting to be written may hold together. Queries add
-/// them as fast as they arrive and only a disk or a collector takes them, so what does not fit is
-/// dropped and counted. Each queue holds a share, so one whose output stalls leaves the others
-/// their part.
+/// Queries add these as fast as they arrive, and only a disk takes them.
 pub(crate) fn waiting() -> Arc<Budget> {
     Holder::QueryLogWrites.budget().clone()
 }
 
-/// Handle to the writer thread. Closing or dropping it flushes the queue and syncs.
 pub(crate) struct DiskLog {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -30,22 +24,19 @@ pub(crate) struct DiskLog {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
-    /// Pays for the records queued and for those being written.
     budget: Arc<Budget>,
-    /// Read at each sync, both at once: one old and one new could delete what neither would.
+    /// Read both at once: one old and one new could delete what neither would.
     limits: Mutex<Limits>,
     flush_secs: AtomicU64,
     metrics: Arc<Metrics>,
 }
 
 impl Shared {
-    /// The time between syncs, read at each wake: a shorter one set while the writer waits counts
-    /// at once.
+    /// Read at each wake, so a shorter period counts at once.
     fn period(&self) -> Duration {
         Duration::from_secs(self.flush_secs.load(Ordering::Relaxed).max(1))
     }
 
-    /// Waits until items are queued, the log closes, or a sync is due.
     fn wait(&self, last_sync: Instant) -> MutexGuard<'_, Queue> {
         let mut queue = self.queue.lock_recover();
         while queue.items.is_empty() && !queue.closing {
@@ -66,12 +57,10 @@ struct Queue {
     bytes: Buffer,
     items: Vec<Item>,
     closing: bool,
-    /// Takes no more records; other items still go through.
     sealed: bool,
 }
 
 enum Item {
-    /// Records `first_id..first_id + count`, ending at byte `end`.
     Records {
         first_id: u64,
         count: u32,
@@ -79,15 +68,11 @@ enum Item {
         masked: Option<AnonymizePrefixes>,
     },
     Mask(AnonymizePrefixes),
-    /// Deletes every record; ids go on from the one given or later.
     Clear(u64, mpsc::SyncSender<io::Result<()>>),
-    /// Replies after all earlier items are written and synced.
     Sync(mpsc::SyncSender<io::Result<()>>),
 }
 
 impl DiskLog {
-    /// Keeps the store within the limits it was opened with, until `set_limits`. Records wait in a
-    /// share of `budget`.
     pub(crate) fn start(
         store: Store,
         flush_secs: u64,
@@ -121,13 +106,10 @@ impl DiskLog {
         })
     }
 
-    /// What the store holds, for searches.
     pub(crate) fn catalog(&self) -> Snapshot<Catalog> {
         self.catalog.load()
     }
 
-    /// Queues `count` records starting at `first_id`, with clients masked to `masked`. Records the
-    /// queue's share cannot pay for are dropped and counted.
     pub(crate) fn push(
         &self,
         first_id: u64,
@@ -174,24 +156,20 @@ impl DiskLog {
         }
     }
 
-    /// Takes no more records, for a process whose successor numbers them from here on.
     pub(crate) fn seal(&self) {
         self.shared.queue.lock_recover().sealed = true;
     }
 
-    /// Masks the clients already on disk, trying again each sync period until it is done.
     pub(crate) fn mask(&self, prefixes: AnonymizePrefixes) {
         let _ = self.send(Item::Mask(prefixes));
     }
 
-    /// Deletes every record on disk. Ids go on from `next_id`, after a restart too.
     pub(crate) fn clear(&self, next_id: u64) -> io::Result<()> {
         let (reply, done) = mpsc::sync_channel(1);
         self.send(Item::Clear(next_id, reply))?;
         done.recv().unwrap_or_else(|_| Err(gone()))
     }
 
-    /// Waits until earlier items are written and synced.
     pub(crate) fn sync(&self) -> io::Result<()> {
         let (reply, done) = mpsc::sync_channel(1);
         self.send(Item::Sync(reply))?;
@@ -207,14 +185,12 @@ impl DiskLog {
         self.shared.wake.notify_one();
     }
 
-    /// Writes what is queued, syncs, and stops the thread.
     pub(crate) fn close(&self) -> io::Result<()> {
         let synced = self.sync();
         self.stop();
         synced
     }
 
-    /// Fails once closing; items queued before that are still processed.
     fn send(&self, item: Item) -> io::Result<()> {
         let mut queue = self.shared.queue.lock_recover();
         if queue.closing {
@@ -242,8 +218,7 @@ impl Drop for DiskLog {
     }
 }
 
-/// Counts records that could not be saved in time, warning at powers of two so a stalled disk
-/// does not flood the log.
+/// Warns at powers of two, so a stalled disk does not flood the log.
 pub(crate) fn count_dropped(metrics: &Metrics, count: u64) {
     let before = metrics
         .dropped_store_events
@@ -303,7 +278,6 @@ fn run(shared: &Shared, mut store: Store) {
                     start = end;
                     let appended = store.append(first_id, records, count, masked, unix_now_us());
                     if let Err(unsaved) = appended {
-                        // Lost like those the queue could not hold, though for another reason.
                         let dropped = &metrics.dropped_store_events;
                         dropped.fetch_add(unsaved.records, Ordering::Relaxed);
                         report(Err(unsaved.error), "append");
@@ -318,7 +292,7 @@ fn run(shared: &Shared, mut store: Store) {
                 }
             }
         }
-        // The records give their memory back before a sync, which can take long.
+        // Before a sync, which can take long.
         drop(bytes);
         if closing || last_sync.elapsed() >= shared.period() {
             store.set_limits(*shared.limits.lock_recover());

@@ -1,6 +1,3 @@
-//! Recursive resolution driven by socket events, many resolutions on one thread. A walk that needs
-//! a name server's address or a zone's keys waits for a slot of its own to find them.
-
 mod budget;
 mod children;
 mod session;
@@ -23,7 +20,6 @@ use crate::{RecurseError, Recursor};
 use budget::{Budgets, QueryBudget};
 use session::{AddressWait, Place, Session, SessionEnd};
 
-/// Identifies a submitted query. The caller picks it and gets it back in the completion.
 pub type Token = u64;
 
 pub struct Completion {
@@ -33,64 +29,47 @@ pub struct Completion {
 }
 
 pub enum SubmitOutcome {
-    /// Taken; it may be over already.
     Accepted,
-    /// Joined a resolution of the same question.
     Merged,
     Full,
 }
 
-/// A client query and the aliases followed for it.
 struct Root {
     leader: Token,
     merged: Vec<Token>,
-    /// The name asked for. The session's is where its aliases led.
     qname: Name,
-    /// The aliases, and the wildcard proofs of those that validated.
     answers: Vec<Record>,
     proofs: Vec<Record>,
     cnames: usize,
     dnames: usize,
-    /// Of the aliases so far.
     status: SecurityStatus,
-    /// How `qname` was found, once its alias leads elsewhere.
     chain: Option<Vec<ZoneStep>>,
-    /// The slot of the key fetch that runs ahead of the answer.
     ahead: Option<usize>,
 }
 
 enum SlotKind {
     Root(Root),
-    /// Looks up an address of a name server for the slot `parent`.
     NsAddr {
         parent: usize,
-        /// The name server. The session's name is where its aliases led.
         name: Name,
         aliases: usize,
-        /// The least TTL of those aliases.
         ttl: u32,
     },
     Dnskey {
-        /// The root it was started for, which may be gone.
         root: usize,
-        /// The roots that waited for it, also those that left when their time ran out.
         waiters: Vec<usize>,
-        /// How many still wait.
         waiting: usize,
     },
 }
 
-/// What a slot waits for meanwhile, its session holding no socket.
 enum Wait {
     Address(AddressWait),
     Keys(KeyWait),
 }
 
-/// A reply that cannot be validated yet.
 struct KeyWait {
     reply: Message,
     fetched: Vec<Rc<FetchedKeys>>,
-    /// The slot fetching the next zone's keys.
     fetch: usize,
 }
 
@@ -98,7 +77,6 @@ struct Slot {
     session: Session,
     kind: SlotKind,
     wait: Option<Wait>,
-    /// Levels of name server address lookups that may still nest below this slot.
     ns_budget: usize,
 }
 
@@ -110,23 +88,17 @@ enum Call {
 }
 
 pub struct Reactor<'a> {
-    /// How many sockets it may hold now, which leaves as many for others.
     left: fn() -> usize,
     udp: UdpSockets<'a>,
     slots: Vec<Option<Box<Slot>>>,
     free: Vec<usize>,
     timers: Timers,
-    /// The roots by `query_key`.
     inflight: HashMap<Vec<u8>, usize>,
-    /// The DNSKEY fetches by zone, so a zone is asked once at a time.
     key_fetches: HashMap<Vec<u8>, usize>,
-    /// Sockets beyond the one each root counts for, held by it or by the slot it waits for: those
-    /// after a session's first, and one for each key fetch no root waits for.
+    /// Those past the one each root counts for, whoever holds it.
     extra: usize,
     budgets: Budgets,
-    /// Sessions that ended, not acted on yet.
     ended: Vec<(usize, SessionEnd)>,
-    /// Queries that ended, for the caller to take.
     pub done: Vec<Completion>,
 }
 
@@ -147,8 +119,7 @@ impl<'a> Reactor<'a> {
         }
     }
 
-    /// Whether a socket is left once every resolution in flight has one, so none waits for another
-    /// to end. Even with none left it resolves one query at a time.
+    /// Every resolution in flight keeps a socket, so none waits for another to end.
     pub fn has_capacity(&self) -> bool {
         self.in_use() < (self.left)().max(1)
     }
@@ -157,7 +128,6 @@ impl<'a> Reactor<'a> {
         self.inflight.len() + self.extra
     }
 
-    /// `validate` is what `Recursor::validates` says of the query.
     pub fn submit(
         &mut self,
         r: &Recursor,
@@ -206,8 +176,7 @@ impl<'a> Reactor<'a> {
         SubmitOutcome::Accepted
     }
 
-    /// `ready` is what the poller found. An event may be stale, its slot in other hands by now;
-    /// reads never block and are checked, so it costs one empty read.
+    /// An event may be stale; reads never block, so that costs one empty read.
     pub fn advance(&mut self, r: &Recursor, ready: &[Ready], now: Instant) {
         for event in ready {
             let idx = event.tag as usize;
@@ -231,14 +200,12 @@ impl<'a> Reactor<'a> {
         };
         match &slot.wait {
             None => self.run(r, idx, Call::Timer, now),
-            // The lookup has the same deadline.
             Some(Wait::Address(_)) => {}
             Some(Wait::Keys(_)) => self.end_key_wait(r, idx, now),
         }
     }
 
-    /// When to call `advance` again though the poller finds nothing ready. What a submit left to do
-    /// is not counted: the caller advances after its submits, before it waits.
+    /// What a submit left to do is not counted: the caller advances before it waits.
     pub fn next_wake(&self) -> Option<Instant> {
         self.timers.next_due()
     }

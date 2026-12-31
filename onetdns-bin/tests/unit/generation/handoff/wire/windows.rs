@@ -1,8 +1,6 @@
 use super::*;
 
 #[test]
-/// The supervisor polls its channel without waiting, and a successor watches its link for the
-/// predecessor letting go.
 fn a_nonblocking_read_does_not_wait_and_a_closed_peer_is_seen() {
     let (ours, theirs) = pair().unwrap();
     ours.set_nonblocking(true).unwrap();
@@ -21,8 +19,7 @@ fn a_nonblocking_read_does_not_wait_and_a_closed_peer_is_seen() {
 }
 
 #[test]
-/// A deadline less than a millisecond away waits zero milliseconds, which Windows reports as
-/// an operation still running rather than as a timeout.
+/// Windows reports a zero wait as an operation still running, not as a timeout.
 fn a_wait_shorter_than_a_millisecond_times_out() {
     let (ours, _theirs) = pair().unwrap();
     ours.set_read_timeout(Some(Duration::from_micros(500)))

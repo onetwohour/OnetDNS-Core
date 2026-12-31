@@ -3,8 +3,6 @@ use crate::settings::entries::LocalAnswer;
 use crate::settings::testing::saved_with_advisory;
 
 #[test]
-/// A zone listed twice has no single action, and records outside static and redirect zones are
-/// used nowhere.
 fn ambiguous_or_unused_local_zone_values_are_rejected() {
     for text in [
         "local_zones = [{ name = \"corp.example\", kind = \"deny\" }, { name = \"Corp.Example.\", kind = \"transparent\" }]\n",
@@ -24,8 +22,6 @@ fn ambiguous_or_unused_local_zone_values_are_rejected() {
 }
 
 #[test]
-/// Each kind a config names reads as that kind, and a name no kind has is refused rather than
-/// read as refuse.
 fn local_zone_kinds_read_as_named() {
     for (name, kind, records) in [
         ("refuse", LocalZoneKind::Refuse, ""),
@@ -56,8 +52,6 @@ fn local_zone_kinds_read_as_named() {
 }
 
 #[test]
-/// A bare value in static, or a name outside the zone, has no name to answer for. A name on a
-/// redirect value suggests per-name answers, but the whole zone gets the same one.
 fn static_and_redirect_records_follow_their_kind() {
     for text in [
         "local_zones = [{ name = \"corp.example\", kind = \"static\", records = [\"192.0.2.1\"] }]
@@ -109,8 +103,6 @@ fn static_and_redirect_records_follow_their_kind() {
 }
 
 #[test]
-/// Unreachable URLs, port 0 and rewrite answers that are not names would show up only as
-/// failure logs or broken answers after start.
 fn unusable_urls_ports_and_rewrite_answers_are_rejected() {
     for text in [
         "blocklist_urls = [\"ftp://x/y\"]
@@ -186,8 +178,6 @@ fn custom_block_requires_ip() {
 }
 
 #[test]
-/// The chain matches names without case or a trailing dot, so a config with the same name
-/// twice would pass here and fail when the chain is built.
 fn a_name_answered_twice_is_refused() {
     let dynamic = |second: &str| {
         Config::from_toml_str(&format!(

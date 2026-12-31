@@ -4,7 +4,7 @@ use std::time::Duration;
 use onetdns_core::poll::readable;
 
 thread_local! {
-    /// One policy a thread, so that one a test installs does not reach the tests running beside it.
+    /// One a thread, so that one a test installs does not reach the tests beside it.
     pub(super) static POLICY: onetdns_core::SnapshotCell<Policy> =
         onetdns_core::SnapshotCell::from_pointee(UNSET);
 }

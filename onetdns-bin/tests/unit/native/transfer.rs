@@ -1,5 +1,3 @@
-//! Zone transfer answers and the EDNS of the requests they answer.
-
 use super::*;
 use onetdns_dnssec::tsig;
 
@@ -19,15 +17,12 @@ fn over(transport: RtTransport, raw: Option<&[u8]>) -> RequestCtx<'_> {
     }
 }
 
-/// Whether only the first of several messages carries an OPT.
 fn opt_in_first_only(messages: &[Message]) -> bool {
     let carried: Vec<bool> = messages.iter().map(|m| m.opt().is_some()).collect();
     carried.len() > 1 && carried[0] && !carried[1..].contains(&true)
 }
 
 #[test]
-/// RFC 5936: the first message of a transfer answers the request's OPT, whichever path builds it,
-/// and TSIG signs it with the OPT in place.
 fn the_first_message_of_a_transfer_answers_the_request_opt() {
     let key = tsig::TsigKey::new(
         ApName::from_str("xfr-key.test").unwrap(),
@@ -97,8 +92,6 @@ fn the_first_message_of_a_transfer_answers_the_request_opt() {
 }
 
 #[test]
-/// RFC 6891: a transfer asked with an EDNS version this server does not speak gets BADVERS, not the
-/// zone.
 fn a_transfer_with_an_unknown_edns_version_gets_badvers() {
     let srv = server("").with_xfr(big_zone_store(10), vec!["127.0.0.0/8".parse().unwrap()]);
     let request = with_edns(

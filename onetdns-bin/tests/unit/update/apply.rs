@@ -1,8 +1,6 @@
 #[cfg(target_os = "linux")]
 #[test]
-/// The child that another thread forked, holding the write handle until it execs, is simulated
-/// by this process holding a handle and closing it shortly after. The kernel refuses execution
-/// while any process has the file open for writing.
+/// The kernel refuses execution while any process has the file open for writing.
 fn spawn_retries_while_the_file_is_open_for_writing() {
     use super::*;
     use std::io::Write;

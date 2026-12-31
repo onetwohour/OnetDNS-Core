@@ -1,5 +1,3 @@
-//! Round-trip times and failures per server, which decide the order servers are asked in.
-
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -8,11 +6,9 @@ use onetdns_proto::Name;
 use crate::Recursor;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-/// One address answers differently per zone, so both form the key. They share one buffer, so a
-/// lookup builds the key on the stack.
 pub(crate) struct InfraKey(Box<[u8]>);
 
-/// A family tag, an IPv6 address, and the longest zone key.
+/// A family tag, an IPv6 address and the longest zone key.
 pub(crate) const INFRA_KEY_MAX: usize = 1 + 16 + 255;
 
 impl InfraKey {
@@ -44,18 +40,13 @@ impl std::borrow::Borrow<[u8]> for InfraKey {
 
 #[derive(Default)]
 pub(crate) struct InfraStat {
-    /// For backing off briefly.
     last_fail: Option<Instant>,
 
-    /// Transport failures since the last answer; a usable answer clears the whole record. Failures
-    /// arriving while the server is down are not counted, so queries sent just before it went down
-    /// do not push the back-off straight to the maximum.
+    /// Failures while the server is down do not count: they were sent before it went down.
     consecutive_failures: u8,
 
-    /// An answer came but could not be used.
     last_protocol_error: Option<Instant>,
 
-    /// Until then one query probes the server after its back-off, and others still skip it.
     probing_until: Option<Instant>,
 }
 
@@ -64,8 +55,6 @@ impl InfraStat {
         self.failed_within(INFRA_FAIL_COOLDOWN, now)
     }
 
-    /// After `SERVER_DOWN_AFTER_FAILURES` failures in a row the server is skipped for
-    /// `SERVER_DOWN_BASE`. A failed retry afterwards doubles the period, up to `SERVER_DOWN_MAX`.
     fn down(&self, now: Instant) -> bool {
         let Some(extra) = self
             .consecutive_failures
@@ -80,8 +69,6 @@ impl InfraStat {
         self.failed_within(period, now)
     }
 
-    /// False while the server is down or another query probes it. The first caller after the
-    /// back-off claims the probe for `window`; the probe's result ends the claim sooner.
     fn claim(&mut self, now: Instant, window: Duration) -> bool {
         if self.down(now) {
             return false;
@@ -102,33 +89,24 @@ impl InfraStat {
     }
 }
 
-/// So a new server is not pushed to the back.
+/// Low enough that a new server is asked.
 const DEFAULT_RTT_MS: u32 = 50;
 
-/// Afterwards the server returns to its normal rank.
 const INFRA_FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// One failure may be a lost packet and only lowers the rank. Several in a row mean the server is
-/// unreachable on this path, like one refusing TCP; asking it would spend the full timeout on each
-/// query and keep the bin from reaching `fallback_upstreams`.
+/// One failure may be a lost packet; several mean this path does not reach the server.
 const SERVER_DOWN_AFTER_FAILURES: u8 = 3;
 
-/// The least time RFC 9520 lets a resolver remember a failure, as the bin does for a failed answer.
+/// RFC 9520.
 const SERVER_DOWN_BASE: Duration = Duration::from_secs(1);
 
-/// RFC 9520 has resolution failures remembered with exponential back-off, but no longer than five
-/// minutes; longer would notice a recovered server late.
+/// RFC 9520.
 const SERVER_DOWN_MAX: Duration = Duration::from_secs(300);
 
-/// Lowers the rank a lot without excluding the server.
 const INFRA_FAIL_PENALTY_MS: u64 = 100_000;
-/// Lighter than a timeout.
 const INFRA_PROTOCOL_PENALTY_MS: u64 = 10_000;
 
 impl Recursor {
-    /// Where a server of `zone` comes in the order they are asked in, the lowest first: by
-    /// preferred family, then by score. None for one not to ask: refused by policy, or down after
-    /// repeated failures. Once its back-off ends, the one query that claims its probe asks it.
     pub(crate) fn rank(&self, ip: IpAddr, zone: &Name, now: Instant) -> Option<(u8, u64)> {
         if !self.server_eligible(ip) {
             return None;
@@ -148,14 +126,12 @@ impl Recursor {
         Some((self.family_rank(ip), score))
     }
 
-    /// `None` for an address not measured yet.
     pub(crate) fn srtt(&self, ip: IpAddr) -> Option<u32> {
         let hash = self.rtt.hash(&ip);
         self.rtt.lock_hashed(hash).get_hashed(hash, &ip).copied()
     }
 
-    /// Exponential smoothing: a new sample counts one eighth, so one slow answer does not flip the
-    /// order.
+    /// One slow answer does not flip the order.
     pub(crate) fn record_rtt(&self, ip: IpAddr, sample: Duration) {
         let ms = sample.as_millis().min(u128::from(u32::MAX)) as u32;
         let hash = self.rtt.hash(&ip);
@@ -166,8 +142,7 @@ impl Recursor {
         }
     }
 
-    /// Its RTT is at least the time waited; without this the server stays unmeasured and is asked
-    /// first again next time. A wait shorter than its RTT is taken for says nothing.
+    /// Or the server would stay unmeasured and be asked first again.
     pub(crate) fn record_rtt_at_least(&self, ip: IpAddr, waited: Duration) {
         let taken_for = self.srtt(ip).unwrap_or(DEFAULT_RTT_MS);
         if u128::from(taken_for) < waited.as_millis() {
@@ -175,7 +150,6 @@ impl Recursor {
         }
     }
 
-    /// Updates the RTT and clears the zone's failure record.
     pub(crate) fn infra_success(&self, ip: IpAddr, zone: &Name, rtt: Duration) {
         self.record_rtt(ip, rtt);
         self.infra_answered(ip, zone);
@@ -187,7 +161,6 @@ impl Recursor {
         self.infra.lock(key).pop(key);
     }
 
-    /// An answer came, so it counts differently from a transport failure.
     pub(crate) fn infra_protocol_error(&self, ip: IpAddr, zone: &Name) {
         let now = Instant::now();
         self.edit_infra(ip, zone, |state| {
@@ -196,7 +169,6 @@ impl Recursor {
         });
     }
 
-    /// Lowers the rank; repeated failures stop queries to it for a while.
     pub(crate) fn infra_fail(&self, ip: IpAddr, zone: &Name) {
         let now = Instant::now();
         self.edit_infra(ip, zone, |state| {
@@ -208,9 +180,7 @@ impl Recursor {
         });
     }
 
-    /// No answer came in `waited`. A server given less than its patience, since the query ran out
-    /// of time, is not held at fault: whoever spent that time on slow servers first could take any
-    /// server down.
+    /// One given less than its patience is not at fault, or slow servers could be used on it.
     pub(crate) fn infra_timeout(
         &self,
         ip: IpAddr,
@@ -225,7 +195,6 @@ impl Recursor {
         }
     }
 
-    /// Creates the record first when there is none.
     fn edit_infra(&self, ip: IpAddr, zone: &Name, edit: impl FnOnce(&mut InfraStat)) {
         let mut key = [0; INFRA_KEY_MAX];
         let key = InfraKey::write(ip, zone, &mut key);
@@ -241,8 +210,6 @@ impl Recursor {
     }
 }
 
-/// Lower is tried first: RTT plus a failure penalty. The penalty is large enough to push failed
-/// servers back without excluding them, so they return after `INFRA_FAIL_COOLDOWN`.
 fn infra_score(state: Option<&InfraStat>, srtt_ms: Option<u32>, now: Instant) -> u64 {
     let base = u64::from(srtt_ms.unwrap_or(DEFAULT_RTT_MS));
     let Some(state) = state else {

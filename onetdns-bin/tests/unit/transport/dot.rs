@@ -37,7 +37,6 @@ fn a_client_certificate_identifies_the_dot_client() {
     });
 }
 
-/// The error counts against the DNS stage, not TLS.
 #[test]
 fn dot_dns_framing_error_closes_with_close_notify() {
     let _alone = counting();
@@ -58,7 +57,6 @@ fn dot_dns_framing_error_closes_with_close_notify() {
     }
 }
 
-/// A server without zone transfers does not answer AXFR.
 #[test]
 fn dot_declined_query_closes_without_an_error() {
     let _alone = counting();

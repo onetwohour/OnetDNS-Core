@@ -1,5 +1,3 @@
-//! The query log: one record per query in a compact binary form, kept on disk and searched there.
-
 pub(crate) mod recent;
 pub mod record;
 pub(crate) mod store;
@@ -23,7 +21,6 @@ pub use record::{
 use record::{RecordView, Tag, FLAG_NAMES};
 use store::Summary;
 
-/// Results in a search page when `limit` is not given.
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1_000;
 const PARAMS: [&str; 17] = [
@@ -46,29 +43,21 @@ const PARAMS: [&str; 17] = [
     "not_flags",
 ];
 
-/// What a search keeps. Every condition set must hold.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LogQuery {
-    /// Only ids below this, for the next page.
     pub(crate) before: Option<u64>,
     pub(crate) since_us: Option<u64>,
-    /// Exclusive.
     pub(crate) until_us: Option<u64>,
     pub(crate) client: Option<IpNet>,
-    /// The name or a name below it, as lower-case uncompressed wire.
+    /// Lower-case uncompressed wire; matches the names below it too.
     pub(crate) domain: Option<Vec<u8>>,
-    /// Lower case; found in the name, the client, the answers or the rule, ignoring ASCII case.
     pub(crate) contains: Option<String>,
-    /// Bit per action index; 0 for any.
     pub(crate) actions: u8,
-    /// Bit per transport index; 0 for any.
     pub(crate) transports: u8,
     pub(crate) rcode: Option<Rcode>,
     pub(crate) qtype: Option<RecordType>,
-    /// Lower case; found in the upstream, ignoring ASCII case.
     pub(crate) upstream: Option<String>,
     pub(crate) client_id: Option<String>,
-    /// The client entry's name, as written.
     pub(crate) profile: Option<String>,
     pub(crate) profile_by: Option<ClientSource>,
     pub(crate) flags_set: u16,
@@ -76,8 +65,6 @@ pub(crate) struct LogQuery {
 }
 
 impl LogQuery {
-    /// The conditions and page size in a search request's query string. An empty value is the
-    /// same as leaving the parameter out.
     pub(crate) fn from_params(params: &str) -> Result<(Self, usize), String> {
         let mut query = LogQuery::default();
         let mut limit = DEFAULT_LIMIT;
@@ -149,7 +136,6 @@ impl LogQuery {
         Ok((query, limit))
     }
 
-    /// Whether a block with this summary can hold a match.
     pub(crate) fn may_match(&self, summary: &Summary) -> bool {
         let tag = |tag: Tag| summary.tags & (1 << tag as u8) != 0;
         self.since_us.is_none_or(|since| summary.ts_max >= since)
@@ -163,7 +149,6 @@ impl LogQuery {
             && (self.profile_by.is_none() || tag(Tag::ProfileBy))
     }
 
-    /// Hashes every match must have in its block's bloom filter.
     pub(crate) fn bloom_items(&self, key: [u64; 2]) -> Vec<u64> {
         let mut items = Vec::new();
         if let Some(net) = self.client.as_ref().filter(|net| is_single_host(net)) {
@@ -176,7 +161,6 @@ impl LogQuery {
         items
     }
 
-    /// `scratch` is reused between calls.
     pub(crate) fn matches(&self, record: &RecordView<'_>, scratch: &mut Vec<u8>) -> bool {
         let ts = record.ts_us();
         if self.since_us.is_some_and(|since| ts < since)
@@ -235,7 +219,6 @@ impl LogQuery {
     }
 }
 
-/// The bits of a comma-separated list of names; None if one is unknown.
 fn bits<T: Copy + std::ops::BitOr<Output = T> + Default>(
     list: &str,
     names: &[(&str, T)],
@@ -250,7 +233,6 @@ fn ms_to_us(value: &str) -> Option<u64> {
     value.parse::<u64>().ok()?.checked_mul(1_000)
 }
 
-/// Percent-decodes one query-string component; `+` is a space.
 fn decode(raw: &str) -> Result<String, String> {
     let mut out = Vec::with_capacity(raw.len());
     let mut bytes = raw.bytes();
@@ -274,7 +256,6 @@ fn is_single_host(net: &IpNet) -> bool {
     net.prefix_len() == if net.network().is_ipv4() { 32 } else { 128 }
 }
 
-/// Whether `haystack` holds `needle`, which is lower case, ignoring ASCII case.
 fn contains_folded(haystack: &[u8], needle: &str) -> bool {
     let needle = needle.as_bytes();
     needle.is_empty()
@@ -286,7 +267,6 @@ fn contains_folded(haystack: &[u8], needle: &str) -> bool {
         })
 }
 
-/// Whether the wire name `name` is `domain` or below it; `domain` is lower case.
 fn is_below(name: &[u8], domain: &[u8]) -> bool {
     let mut at = 0;
     while name.len() - at > domain.len() {

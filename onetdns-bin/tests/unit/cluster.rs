@@ -8,7 +8,6 @@ use crate::config::edit::{json_to_raft_toml_literal, rewrite_config_kv, MAX_RAFT
 use crate::config::HotConfigApply;
 
 #[test]
-/// Replicating them would give every node the same key.
 fn raft_config_patch_rejects_secret_material() {
     for key in [
         "cluster_raft_secret",
@@ -112,7 +111,6 @@ fn raft_entries_and_snapshots_skip_what_a_later_release_adds() {
     assert!(refused.contains("later release"), "{refused}");
 }
 
-/// Applies nothing: a check or an empty state must not reach the config file.
 fn context_holding(state: RaftConfigSnapshot) -> RaftApplyContext {
     RaftApplyContext::new(
         None,
@@ -127,8 +125,6 @@ fn context_holding(state: RaftConfigSnapshot) -> RaftApplyContext {
 }
 
 #[test]
-/// A log of only new leaders' empty entries still comes due for a snapshot, and a node that
-/// stopped there could not start again.
 fn an_empty_state_still_snapshots() {
     let empty = RaftConfigSnapshot::default().encode().unwrap();
     let mut machine = ReplicatedConfig {
@@ -139,8 +135,6 @@ fn an_empty_state_still_snapshots() {
 }
 
 #[test]
-/// Once committed, a state the snapshot cannot hold would stop every node at its next snapshot.
-/// Each entry here is small, but the state they build together is not.
 fn an_entry_whose_state_the_snapshot_cannot_hold_is_refused() {
     use onetdns_core::json::Json;
     let rules = Json::Arr(vec![Json::Str("x".repeat(1000)); 240]);
@@ -165,7 +159,6 @@ fn an_entry_whose_state_the_snapshot_cannot_hold_is_refused() {
 }
 
 #[test]
-/// One that writes `MAX_CHANGE_BYTES` and deletes every other shared key.
 fn the_largest_change_fits_in_an_entry() {
     let dir = ScratchDir::new();
     use onetdns_core::json::Json;
@@ -200,12 +193,9 @@ fn the_largest_change_fits_in_an_entry() {
     );
 }
 
-/// Mixes table arrays and per-node settings; shared by the replication tests.
 const CLUSTER_FIXTURE: &str = "listen = [\"127.0.0.1:53\"]\ncontrol_listen = \"127.0.0.1:8080\"\nblock_rules = [\"ads.example\"]\ncache_size = 4096\nsafe_browsing = true\n\n[[clients]]\nname = \"kid \\\"room\\\"\"\nids = [\"192.0.2.0/24\"]\nblock = [\"games.example\"]\nsafe_search = true\n\n[[local_zones]]\nname = \"lan\"\nkind = \"static\"\nrecords = [\"nas.lan 192.0.2.10\", \"lan 192.0.2.1\"]\n\n[[rewrites]]\ndomain = \"rw.example\"\nanswer = \"192.0.2.53\"\n";
 
 #[test]
-/// Table arrays are written as inline tables, so the file looks different but must parse to the
-/// same value. Per-node settings are not carried; the receiving node keeps its own.
 fn cluster_changes_replay_to_identical_values_on_another_node() {
     let changes = cluster_config_changes("", CLUSTER_FIXTURE).unwrap();
     let keys: Vec<&str> = changes.iter().map(|(key, _)| key.as_str()).collect();
@@ -261,7 +251,6 @@ fn cluster_changes_replay_to_identical_values_on_another_node() {
 }
 
 #[test]
-/// JSON does not tell `2.0` from `2`, so a float would come back an integer on every node.
 fn raft_values_refuse_floats() {
     use onetdns_config::toml::Value;
     assert!(toml_value_to_json(&Value::Float(2.0)).is_err());
@@ -308,7 +297,6 @@ fn raft_snapshot_rejects_nested_null_and_excessive_depth() {
 }
 
 #[test]
-/// An entry carries a value of any number of items that fits its bytes.
 fn a_long_array_of_short_values_replicates() {
     use onetdns_core::json::Json;
     let rules = vec![Json::Str("a".to_string()); 150_000];
@@ -324,8 +312,6 @@ fn a_long_array_of_short_values_replicates() {
 }
 
 #[test]
-/// A key that is not a setting name could end its line in the config file and set a per-node
-/// setting on every node.
 fn only_shared_setting_names_replicate() {
     let dir = ScratchDir::new();
     use onetdns_core::json::Json;
@@ -505,13 +491,10 @@ fn raft_config_patch_uses_hot_apply_without_restart() {
 }
 
 #[test]
-/// Refusing a committed entry would stop Raft on this node, and every restart would stop at the
-/// same entry.
 fn a_committed_change_this_node_cannot_run_is_saved() {
     let dir = ScratchDir::new();
     let name = format!("{}-{}", std::process::id(), onetdns_core::unix_now());
     let file_path = dir.join(format!("raft-unrunnable-{name}.toml"));
-    // This node's own anchor file is gone, which fails the runtime check for any change.
     let anchor = dir.join(format!("raft-no-anchor-{name}.txt"));
     let original = format!("dnssec_anchor_file = '{}'\n", anchor.display());
     std::fs::write(&file_path, &original).unwrap();
@@ -553,12 +536,9 @@ fn a_committed_change_this_node_cannot_run_is_saved() {
 }
 
 #[test]
-/// The leader judged the agreed values with its own settings; this node's settings can make them
-/// invalid here, which must not refuse them either.
 fn a_committed_change_that_does_not_fit_this_node_is_saved() {
     let dir = ScratchDir::new();
     let file_path = dir.join("raft-misfit.toml");
-    // The agreed upstream below is this node's own listener.
     std::fs::write(&file_path, "listen = [\"127.0.0.1:53\"]\n").unwrap();
     let applied = Arc::new(Mutex::new(None));
     let context = RaftApplyContext::new(
@@ -594,8 +574,6 @@ fn a_committed_change_that_does_not_fit_this_node_is_saved() {
 }
 
 #[test]
-/// The file still goes back to what the cluster agreed on, and the client hears that the change it
-/// asked for keeps serving here.
 fn a_revert_this_node_cannot_run_is_saved_and_reported() {
     let dir = ScratchDir::new();
     let file_path = dir.join("raft-revert-unrunnable.toml");
@@ -619,8 +597,6 @@ fn a_revert_this_node_cannot_run_is_saved_and_reported() {
 }
 
 #[test]
-/// The leader saves a request before it proposes it, so a node that stopped in between would keep
-/// a change the cluster never took.
 fn a_request_the_last_run_left_pending_is_reverted() {
     use onetdns_core::json::Json;
     let dir = ScratchDir::new();
@@ -775,14 +751,10 @@ fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
 }
 
 #[test]
-/// A request the cluster did not take reverts only what it changed. What the cluster committed
-/// meanwhile stays, and a key both touched goes back to the cluster's value, or this node's file
-/// would no longer hold what the cluster agreed on.
 fn a_revert_undoes_only_the_request() {
     let dir = ScratchDir::new();
     const BEFORE: &str = "workers = 2\ncache_size = 4096\nblocked_response_ttl = 10\nmin_ttl = 5\n";
     const AFTER: &str = "workers = 4\ncache_size = 4096\nblocked_response_ttl = 20\nmin_ttl = 6\nlist_refresh_secs = 7200\n";
-    // Written by another writer once the request was done; only `after` tells it from the request.
     const OTHER: &str = "max_ttl = 100\n";
     let file_path = dir.join("raft-revert.toml");
     let hot_apply: HotConfigApply = Arc::new(|_, changed| Ok((true, changed.to_vec())));
@@ -834,9 +806,6 @@ fn a_revert_undoes_only_the_request() {
 }
 
 #[test]
-/// A hot apply that changes cluster keys stops Raft while it holds the config write lock, and waits
-/// for the apply thread to end. An entry or a snapshot waiting for that lock must give up, or
-/// neither would ever go on.
 fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
     let dir = ScratchDir::new();
     const INITIAL: &str = "cache_size = 4096\n";
@@ -856,7 +825,6 @@ fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
         };
         std::thread::spawn(move || machine.install(&snapshot))
     };
-    // Lets both reach the wait, so the stop has to wake them.
     std::thread::sleep(Duration::from_millis(100));
     context.stop_waiting();
     let gave_up = within(|| entry.is_finished() && install.is_finished());
@@ -870,8 +838,6 @@ fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
 }
 
 #[test]
-/// The same on a running node: stopping it while holding the config write lock, with a committed
-/// entry waiting for that lock, must end.
 fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
     let dir = ScratchDir::new();
     use onetdns_core::json::Json;
@@ -932,11 +898,9 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
                 .and_then(Json::as_u64)
                 .unwrap()
         };
-        // The first entry is the leader's own.
         index("commit_index") == 2 && index("last_applied") == 1
     };
     assert!(within(committed), "항목이 커밋되지 않았습니다");
-    // Lets the apply thread reach the wait, so the stop has to wake it.
     std::thread::sleep(Duration::from_millis(100));
     let stop = std::thread::spawn(move || runtime.stop());
     let stopped = within(|| stop.is_finished());
@@ -952,10 +916,7 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
 }
 
 #[test]
-/// A generation that asks for the node already running keeps it, so its leader stays leader. A
-/// changed identity replaces the node, and a config without Raft stops it.
 fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
-    // The node keeps its state and log beside the config file.
     let dir = ScratchDir::new();
     let file_path = dir.join("onetdns.toml");
     let config = |raft: bool, secret: &str| {
@@ -1037,8 +998,6 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
 }
 
 #[test]
-/// A generation whose dashboard takes the port of the running node stops the node first, so the
-/// dashboard can open there; one that leaves the port keeps the node.
 fn a_generation_taking_the_raft_port_stops_the_node_first() {
     let dir = ScratchDir::new();
     let port = onetdns_core::test_sockets::free_addr();
@@ -1079,7 +1038,6 @@ fn a_generation_taking_the_raft_port_stops_the_node_first() {
     std::net::TcpListener::bind(port).expect("멈춘 노드가 포트를 놓지 않았습니다");
 }
 
-/// A config file holding `text`, and a context that applies entries to it.
 fn applying_to_file(dir: &std::path::Path, text: &str) -> (PathBuf, Arc<RaftApplyContext>) {
     let file_path = dir.join("OnetDNS.toml");
     std::fs::write(&file_path, text).unwrap();
@@ -1108,7 +1066,6 @@ fn a_peer_answering_ok_is_healthy() {
     );
 }
 
-/// Whether `done` comes true within ten seconds, far longer than any of these waits takes.
 fn within(done: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !done() {

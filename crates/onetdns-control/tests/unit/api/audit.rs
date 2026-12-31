@@ -30,7 +30,6 @@ fn a_failed_login_keeps_only_the_fingerprint_of_a_name_that_is_not_an_account() 
 }
 
 #[test]
-/// Values can hold secrets.
 fn audit_detail_lists_request_keys_without_secret_values() {
     let detail = audit_request_detail(
         "POST",
@@ -47,8 +46,6 @@ fn audit_detail_lists_request_keys_without_secret_values() {
 }
 
 #[test]
-/// A field sent is not a setting changed: a value sent as it was changes nothing, and a
-/// connection test or a preview changes nothing whatever its answer lists.
 fn audit_detail_tells_the_fields_sent_from_the_settings_changed() {
     let body = r#"{"addr":"1.1.1.1"}"#;
     let changed = br#"{"added":"1.1.1.1","mode":"hot_reload","changed":["upstreams"]}"#;
@@ -79,7 +76,6 @@ fn audit_detail_reports_non_json_body_size() {
 }
 
 #[test]
-/// An answer that carries a new token names it by an `id` beside it.
 fn audit_detail_names_what_a_change_created_by_its_id_and_never_by_its_secret() {
     let st = test_state("adm", "ro");
     call(
@@ -154,8 +150,6 @@ fn audit_records_denials() {
 }
 
 #[test]
-/// Anyone can fail to authenticate as often as they like; the record of who changed what
-/// must outlast them.
 fn failed_authentication_does_not_push_out_who_changed_what() {
     let log = AuditLog::new(2);
     let record = |role, path: &str, status| {

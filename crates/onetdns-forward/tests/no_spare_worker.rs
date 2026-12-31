@@ -1,5 +1,4 @@
-//! The Parallel strategy with every extra worker place taken. Taking them all leaves none for
-//! anything else in the process, so this binary holds only this test.
+//! A binary of its own, as this test takes every extra worker place in the process.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -8,7 +7,6 @@ use onetdns_core::workers::Extra;
 use onetdns_forward::{Forwarder, Strategy};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-/// Answers every query with an A record.
 fn spawn_upstream() -> SocketAddr {
     let sock = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = sock.local_addr().unwrap();

@@ -1,6 +1,3 @@
-//! Each list parsed on its own, so the store can keep it, and the parsed lists combined into one
-//! set of engine parts.
-
 use std::collections::{BinaryHeap, HashSet};
 use std::io::{self, BufReader};
 use std::path::Path;
@@ -15,11 +12,8 @@ use crate::compact::{reverse_cmp, CompactDomainMap, SourceTable, SourceTableBuil
 use crate::engine::{DomainSet, EngineParts};
 use crate::table::{DomainTable, KeyRun};
 
-/// One list parsed on its own. Domain entries are kept sorted for the automaton. Every other rule
-/// is kept as its line and parsed again when lists are combined, because `$badfilter` and rewrites
-/// act across lists.
+/// Other rules stay text, since `$badfilter` and rewrites act across lists.
 pub struct ParsedList {
-    /// In first-use order, which decides the order of typed sets.
     pub(crate) sets: Vec<(Slot, ListSet)>,
     pub(crate) other_lines: Vec<String>,
     pub(crate) report: crate::engine::FilterLoadReport,
@@ -138,9 +132,6 @@ pub(super) fn load_list(
     Ok(list)
 }
 
-/// Puts parsed lists together in order. A name in several lists keeps the earliest as its source,
-/// user rules come after every list, and `$badfilter` rules act across all of them, as if
-/// everything had been parsed in one pass.
 pub(super) fn combine(
     lists: Vec<(String, bool, ParsedList)>,
     extra_block: &[&str],
@@ -195,7 +186,7 @@ pub(super) fn combine(
     let mut parts = acc.parts;
     tail(&mut parts)?;
 
-    // The sets still in `parts` hold the user rules and the tail, which rank after every list.
+    // The sets still in `parts` rank after every list.
     for kind in Kind::ALL {
         checkpoint(stop)?;
         let slot = Slot::Plain(kind);
@@ -236,13 +227,10 @@ pub(super) fn combine(
         Slot::TypedAllowExcept,
         &cancelled,
     );
-    // The tail's own sets, which no list fills.
     parts.finalize_domain_sets();
     Ok(parts)
 }
 
-/// Builds one family of per-type sets: those the lists use, in first-use order, then those only
-/// user rules and the tail use.
 fn build_typed<K: Clone + PartialEq>(
     family: &mut Vec<(K, DomainSet)>,
     runs: Vec<(K, Vec<(u32, ListSet)>)>,
@@ -264,8 +252,6 @@ fn build_typed<K: Clone + PartialEq>(
     }
 }
 
-/// Replaces `set`, which holds the rules ranked after every list, with the frozen merge of the
-/// lists' entries and its own. `cancelled` removes entries from the lists only.
 fn build_set(
     set: &mut DomainSet,
     lists: Vec<(u32, ListSet)>,
@@ -330,7 +316,7 @@ fn merge_runs(
             Box::new(run.names().map(move |name| (name, source))) as Box<dyn Iterator<Item = _>>
         })
         .collect();
-    // `$badfilter` was already applied to the user rules and the tail, the last input.
+    // `$badfilter` was already applied to the last input.
     let own_input = inputs.len();
     if let Some(own) = &own {
         inputs.push(Box::new(own.iter()));
@@ -400,7 +386,6 @@ fn merge_runs(
     CompactDomainMap::try_from_staged(names, offsets, sources.finish())
 }
 
-/// Orders the heap so the smallest name pops first, and among equal names the earliest input.
 struct MergeHead<'a> {
     name: &'a str,
     input: usize,

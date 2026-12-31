@@ -6,13 +6,11 @@ use onetdns_proto::{RData, Record};
 use crate::testing::asking_order;
 
 impl Recursor {
-    /// Stands in for the host's IPv6 route, which decides whether IPv6 name servers are used.
     pub(crate) fn with_test_ipv6_route(mut self, route: bool) -> Self {
         self.ipv6_route = Some(route);
         self
     }
 
-    /// Allows loopback upstreams; test only, never enabled in production.
     pub(crate) fn with_test_loopback(mut self) -> Self {
         self.allow_servers.push("127.0.0.0/8".parse().unwrap());
         self.allow_servers.push("::1/128".parse().unwrap());

@@ -1,15 +1,6 @@
-//! OS DNS settings and firewall rules, so the dashboard can point this machine's DNS at this server
-//! and back. Each platform has its own implementation.
-//!
-//! The original values are backed up first, together with the adapter they belong to; restoring
-//! another adapter's backup would cut the network. External commands run with a fixed path and
-//! environment, or a fake executable planted in PATH would run with this server's privileges.
-
 use std::path::Path;
 
-// Only Windows and Linux are implemented; elsewhere every call returns an unsupported error.
-// Imports used only by the implementations share their cfg, plus test, since tests call the backup
-// helpers.
+// Tests call the backup helpers on every platform.
 #[cfg(any(test, windows, target_os = "linux"))]
 use sha2::{Digest, Sha256};
 #[cfg(any(test, windows, target_os = "linux"))]
@@ -33,8 +24,7 @@ pub fn platform() -> &'static str {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-/// Searches fixed system directories only; following PATH would let a fake executable placed
-/// earlier run with this server's privileges.
+/// Not through PATH, or a planted executable would run with this server's privileges.
 pub(crate) fn resolve_tool(name: &str) -> Option<std::ffi::OsString> {
     #[cfg(target_os = "linux")]
     {
@@ -60,8 +50,7 @@ pub(crate) fn resolve_tool(name: &str) -> Option<std::ffi::OsString> {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-/// Clears preload variables and library paths, which would otherwise load foreign code into the
-/// system tools this server runs.
+/// Preload variables would load foreign code into the system's tools.
 pub(crate) fn harden_child_env(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
@@ -124,7 +113,6 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        /// No console window when running as a service.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
@@ -159,8 +147,7 @@ fn have(cmd: &str) -> bool {
 }
 
 #[cfg(any(test, windows, target_os = "linux"))]
-/// Replacing unusable characters can map different adapters to one name, so a hash of the original
-/// name is appended.
+/// Replacing characters can map two adapters to one name, so a hash is added.
 fn backup_file(dir: &Path, adapter: &str) -> PathBuf {
     let mut safe: String = adapter
         .chars()
@@ -187,8 +174,7 @@ fn backup_blob(adapter: &str, data: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(any(test, windows, target_os = "linux"))]
-/// The adapter recorded inside must match the requested one; restoring another adapter's settings
-/// would cut the network. Options after the adapter, which a later release may add, are skipped.
+/// Restoring another adapter's settings would cut the network.
 fn read_backup(path: &Path, adapter: &str) -> Result<String, String> {
     let text = onetdns_core::fs::read_regular_text(path)
         .map_err(|error| format!("Could not read the DNS backup file to restore: {error}"))?;
@@ -209,7 +195,6 @@ fn read_backup(path: &Path, adapter: &str) -> Result<String, String> {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-/// Replaced atomically, so an interruption leaves no partial file.
 fn write_backup_atomic(path: &Path, adapter: &str, data: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
@@ -220,7 +205,7 @@ fn write_backup_atomic(path: &Path, adapter: &str, data: &[u8]) -> Result<(), St
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-/// Only when none exists, so the original values are never overwritten.
+/// Never overwritten, so the original values stay.
 fn ensure_backup(path: &Path, adapter: &str, data: &[u8]) -> Result<(), String> {
     if path.exists() {
         return Ok(());
@@ -233,8 +218,7 @@ fn valid_ip(s: &str) -> bool {
     s.parse::<std::net::IpAddr>().is_ok()
 }
 
-/// PowerShell writes the list to a UTF-8 temporary file: its console output uses the system code page,
-/// which garbles adapter names outside ASCII.
+/// Through a file: console output uses the system code page.
 #[cfg(windows)]
 #[allow(clippy::disallowed_methods)]
 pub fn list_adapters() -> Result<Vec<Adapter>, String> {
@@ -260,8 +244,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
 }
 
 #[cfg(windows)]
-/// Re-decodes text that arrived as Latin-1 but was UTF-8; tool output sometimes comes in the wrong
-/// encoding.
+/// Some tools' UTF-8 arrives decoded as Latin-1.
 fn fix_mojibake(s: &str) -> String {
     if s.is_empty() || s.chars().any(|c| (c as u32) > 0xFF) {
         return s.to_string();
@@ -314,7 +297,7 @@ fn windows_current_dns(adapter: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-/// Only existing adapters are accepted; an unchecked name could smuggle extra command arguments.
+/// An unchecked name could smuggle extra command arguments.
 fn validate_windows_adapter(adapter: &str) -> Result<(), String> {
     if adapter.is_empty() || adapter.chars().count() > 256 || adapter.chars().any(char::is_control)
     {
@@ -362,7 +345,7 @@ fn windows_apply_dns(adapter: &str, servers: &[String]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-/// Backs up the original first; nothing changes without a backup to restore from.
+/// Nothing changes without a backup to restore from.
 pub fn set_dns(adapter: &str, servers: &[String], backup_dir: &Path) -> Result<(), String> {
     validate_windows_adapter(adapter)?;
     if servers.is_empty() || servers.iter().any(|server| !valid_ip(server)) {
@@ -517,8 +500,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
 }
 
 #[cfg(target_os = "linux")]
-/// Uses the system's DNS management tool when present, and edits the resolver config file
-/// otherwise. The backup records which, so the restore uses the same method.
+/// The backup records the method, so the restore uses the same one.
 pub fn set_dns(adapter: &str, servers: &[String], backup_dir: &Path) -> Result<(), String> {
     if servers.iter().any(|s| !valid_ip(s)) {
         return Err("Invalid DNS server address".to_string());

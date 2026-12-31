@@ -16,7 +16,6 @@ fn a_self_signed_host_takes_precedence_over_certificate_files() {
 }
 
 #[test]
-/// The served chain is checked without its key, which only the listeners hold.
 fn the_served_key_is_checked_against_the_served_leaf() {
     let material = |host| {
         let (cert, key) = onetdns_transport::generate_self_signed_pem(host).unwrap();
@@ -172,8 +171,6 @@ fn an_uploaded_certificate_without_tls_cert_goes_next_to_the_config() {
 }
 
 #[test]
-/// Clients pin a self-signed certificate; if transports differed, a certificate taken from one
-/// would not work on another, which shows when DDR advertises several encrypted addresses.
 fn every_encrypted_transport_presents_the_same_self_signed_certificate() {
     let cfg = Config {
         tls_self_signed_host: Some("localhost".to_string()),

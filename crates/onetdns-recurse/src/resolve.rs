@@ -1,5 +1,3 @@
-//! Resolving on the caller's thread.
-
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
@@ -10,9 +8,7 @@ use crate::reactor::Reactor;
 use crate::walk::ZoneStep;
 use crate::{RecurseError, Recursor};
 
-/// Total outgoing queries one client query may cause: an absolute counter against delegation
-/// chasing and NS address resolution feeding each other (NXNSAttack), like BIND's
-/// max-recursion-queries. The normal worst case is about half of it.
+/// Against NXNSAttack, about twice the normal worst case.
 pub const MAX_TOTAL_QUERIES: usize = 256;
 
 pub struct Resolved {
@@ -21,7 +17,6 @@ pub struct Resolved {
     pub answered_by: Option<SocketAddr>,
 }
 
-/// The name servers of the zones the name asked for was found through.
 pub struct NameServers(pub(crate) Vec<ZoneStep>);
 
 impl NameServers {
@@ -67,7 +62,6 @@ impl Recursor {
         Ok(resolved.message)
     }
 
-    /// For a client, `cd` being the CD bit of its query.
     pub fn resolve_query(
         &self,
         qname: &Name,
@@ -77,7 +71,6 @@ impl Recursor {
         self.run(qname, qtype, self.validates(cd))
     }
 
-    /// The DNSKEY RRset of `zone` and its signatures, for anchor updates, which check them.
     pub fn fetch_zone_dnskey(&self, zone: &Name) -> Result<Vec<Record>, RecurseError> {
         let resolved = self.run(zone, RecordType::DNSKEY, false)?;
         Ok(resolved.message.answers)

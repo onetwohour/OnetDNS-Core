@@ -9,19 +9,16 @@ use crate::params::TransportParams;
 use crate::qpack;
 
 impl H3Connection {
-    /// Every request [`H3Connection::next_request`] would give, as (stream, DNS query).
     pub(crate) fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
         std::iter::from_fn(|| self.next_request(usize::MAX).unwrap())
             .map(|r| (r.stream_id, r.into_wire()))
             .collect()
     }
 
-    /// The next datagram in a buffer of its own.
     pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
         self.conn.take_datagram()
     }
 
-    /// Takes a copy of `dg` in, so the caller keeps it as it was.
     pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
         self.conn.recv_copy(dg)
     }
@@ -47,8 +44,6 @@ fn settings_go_out_with_the_first_flight() {
 }
 
 #[test]
-/// This side allows no QPACK table, so a request that refers to one cannot be decoded, which RFC
-/// 9204 makes a connection error.
 fn a_request_that_refers_to_the_table_closes_the_connection() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -67,8 +62,6 @@ fn a_request_that_refers_to_the_table_closes_the_connection() {
 }
 
 #[test]
-/// HTTP/3 reads request data from its stream as it arrives, but what it keeps of requests that have
-/// not ended still counts against the window, as unread stream data does.
 fn unfinished_requests_count_against_the_window() {
     let window = 3000;
     let tp = TransportParams {
@@ -98,7 +91,6 @@ fn unfinished_requests_count_against_the_window() {
 }
 
 #[test]
-/// The room holds what the list takes beyond a DNS message, and the request it came in too.
 fn a_request_whose_header_list_outgrows_the_room_is_rejected_unprocessed() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -142,8 +134,6 @@ fn a_request_whose_header_list_outgrows_the_room_is_rejected_unprocessed() {
 }
 
 #[test]
-/// A request counts by the capacity of its buffer while it arrives, and stops counting once it is
-/// whole or its stream is reset.
 fn retained_memory_counts_an_unfinished_request() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -182,8 +172,6 @@ fn retained_memory_counts_an_unfinished_request() {
 }
 
 #[test]
-/// What each request stream makes HTTP/3 keep, beyond what its QUIC stream does, is at least what
-/// [`H3Connection::PEER_STREAM_BYTES`] adds to [`Connection::PEER_STREAM_BYTES`].
 fn a_request_stream_keeps_at_least_its_stream_bytes() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -233,7 +221,6 @@ fn a_stream_of_an_unknown_type_is_counted() {
 }
 
 #[test]
-/// RFC 9114 makes bad frame order an H3_FRAME_UNEXPECTED connection error, not a 400.
 fn request_frame_order_violation_closes_the_connection() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -273,8 +260,6 @@ fn malformed_request_receives_immediate_bad_request_response() {
 }
 
 #[test]
-/// A late reply to a stopped stream must be a stream error; as a connection error, the server
-/// would drop the other queries on the connection.
 fn stopped_request_stream_fails_alone() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -308,8 +293,6 @@ fn stopped_request_stream_fails_alone() {
 }
 
 #[test]
-/// A request the client sent before it learned of the GOAWAY is not processed and is reported
-/// to the client as such; the request the server had already taken is still answered.
 fn go_away_names_the_first_request_not_seen() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -341,7 +324,6 @@ fn go_away_names_the_first_request_not_seen() {
 }
 
 #[test]
-/// RFC 9114 has the server cancel the requests its GOAWAY refused, freeing their streams.
 fn requests_refused_by_go_away_are_rejected() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -363,8 +345,6 @@ fn requests_refused_by_go_away_are_rejected() {
 }
 
 #[test]
-/// A malformed request gets 400 on the spot. If the peer stopped that stream there is just
-/// nowhere to send it, and an error would close the connection.
 fn immediate_status_to_a_stopped_stream_keeps_the_connection() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -392,8 +372,7 @@ fn stopped_control_stream_is_a_connection_error() {
 
     let control = server.control.stream().expect("서버 제어 스트림");
     client.conn_mut().stop_sending(control, 0);
-    // The server's RESET_STREAM would end a critical stream for the client too, so only the
-    // client's datagrams are relayed, to see the server's verdict alone.
+    // Only the client's datagrams are relayed, as the server's reset ends the stream too.
     while let Some(dg) = client.take_datagram() {
         server.recv_copy(&dg).unwrap();
     }
@@ -412,7 +391,6 @@ fn stopped_control_stream_is_a_connection_error() {
 }
 
 #[test]
-/// What this server answers depends on who asks, so a shared cache must not keep a DoH3 answer.
 fn doh3_answers_keep_out_of_shared_caches() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -445,8 +423,6 @@ fn doh3_answers_keep_out_of_shared_caches() {
 }
 
 #[test]
-/// There is one control stream per connection, so a second one is H3_STREAM_CREATION_ERROR.
-/// Dropping it silently would leave the peer waiting until its idle deadline.
 fn http3_connection_error_reaches_the_peer() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -475,9 +451,6 @@ fn http3_connection_error_reaches_the_peer() {
 }
 
 #[test]
-/// When the peer's close arrives in the same packet as a request, the QUIC layer keeps the
-/// request and closes. Closing ends every stream, so the request cannot be answered, and taking
-/// it would waste a worker. A packet during the closing period gets only the close frame again.
 fn closed_connection_leaves_pending_requests_alone() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);

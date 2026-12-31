@@ -1,5 +1,3 @@
-//! Incoming datagrams: removing protection, rejecting replays, and handling each frame.
-
 use super::cid::PeerCid;
 use super::close::{Cause, PeerClose};
 use super::error::{QuicDiagnostic, QuicError};
@@ -18,7 +16,7 @@ pub(super) enum PacketKind {
 }
 
 impl PacketKind {
-    /// Whether RFC 9000 lets a packet of this kind carry `frame`.
+    /// RFC 9000.
     fn may_carry(self, frame: &Frame) -> bool {
         match frame {
             Frame::Padding(_) | Frame::Ping => true,
@@ -36,12 +34,7 @@ impl PacketKind {
 }
 
 impl Connection {
-    /// When a connection error is returned, the connection is closed and its close is the next
-    /// datagram out: RFC 9000 has connection errors reported with CONNECTION_CLOSE, so the caller
-    /// still sends what next_datagram writes. A closed connection does not decrypt packets;
-    /// during the closing period it only decides whether to resend the close datagram.
-    ///
-    /// Packets are decrypted where they lie, so `dg` is left changed.
+    /// RFC 9000: on an error the caller still sends what `next_datagram` writes.
     pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         if let Some(closed) = &mut self.closed {
             if let Some(period) = closed.period_mut() {
@@ -56,12 +49,7 @@ impl Connection {
         received
     }
 
-    /// A datagram can carry several coalesced packets; each is processed by its consumed length.
-    /// Once an earlier packet closes the connection, later packets' frames are not processed, since
-    /// closing ends every stream; a later 1-RTT packet is read only for the close reason.
-    ///
-    /// The bytes are unauthenticated: lengths and IDs are all checked, and a packet that fails to
-    /// decrypt is dropped silently, since an error would be a probing signal.
+    /// A packet that does not decrypt is dropped in silence: an error would be a signal.
     #[expect(clippy::too_many_lines)]
     fn recv_packets(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         let len = dg.len();
@@ -79,11 +67,7 @@ impl Connection {
                 if first & 0x40 == 0 {
                     break;
                 }
-                // A server does not process 1-RTT packets before its handshake completes, as RFC
-                // 9001 requires. Acknowledging one would let the client consider the handshake
-                // confirmed and drop its Handshake keys; if the client's Finished were then lost,
-                // it would never be resent, and the server would stall without completing and with
-                // no PTO on its responses. The client resends dropped packets after confirmation.
+                // RFC 9001. An ACK here would let the client drop its Handshake keys too early.
                 if self.role == Role::Server && !self.handshake_complete {
                     break;
                 }
@@ -107,9 +91,7 @@ impl Connection {
                     self.handle_retry(rest);
                     break;
                 }
-                // An undecryptable packet is skipped by its length and the coalesced packets after
-                // it are processed. A Handshake packet after one from the discarded Initial space
-                // is common.
+                // A Handshake packet often follows one from the discarded Initial space.
                 let Some(packet_len) = packet::long_packet_len(rest) else {
                     break;
                 };
@@ -155,14 +137,11 @@ impl Connection {
                 pos += lp.consumed;
 
                 if space == INITIAL {
-                    // RFC 9000 has a client discard a server Initial that carries a token.
+                    // RFC 9000: a client discards a server Initial with a token.
                     if self.role == Role::Client && !lp.token.is_empty() {
                         continue;
                     }
-                    // RFC 9000 sets the destination from the peer's first Initial only and drops
-                    // later Initials with another source ID. Anyone who knows the destination ID
-                    // can derive Initial keys, so switching on every Initial would let one forged
-                    // packet redirect this side's traffic.
+                    // Only the first sets the destination: whoever knows the ID can forge one.
                     let scid = Cid::new(lp.scid);
                     if let (Some(opening), Some(scid)) = (&mut self.opening, scid) {
                         match opening.peer_scid {
@@ -194,8 +173,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Frames are handled as they are read, so a packet that turns out malformed has had the frames
-    /// before the bad one handled when the connection closes over it.
     pub(super) fn process_packet_kind(
         &mut self,
         space: usize,
@@ -217,9 +194,6 @@ impl Connection {
             if !kind.may_carry(&frame) {
                 return Err(QuicError::Frame);
             }
-            // Everything except ACK, PADDING and CONNECTION_CLOSE elicits an acknowledgment.
-            // Ignoring a packet with only HANDSHAKE_DONE would leave the server's packet
-            // unacknowledged forever and its PTO growing.
             ack_eliciting |= !matches!(
                 frame,
                 Frame::Padding(_) | Frame::Ack { .. } | Frame::ConnectionClose { .. }
@@ -282,11 +256,7 @@ impl Connection {
                     self.on_new_connection_id(issued, retire_prior_to)?;
                 }
                 Frame::RetireConnectionId(_) => {
-                    // This side issues only the handshake connection ID, and the peer sends every
-                    // packet to it. Retiring sequence 0 names the destination of the packet
-                    // carrying the request, a larger sequence was never issued, and a side that
-                    // issued a zero-length ID cannot receive this frame. RFC 9000 allows
-                    // PROTOCOL_VIOLATION for the first case and requires it for the other two.
+                    // RFC 9000: the ID a packet came to cannot be retired, and no other was issued.
                     return Err(QuicError::Frame);
                 }
                 Frame::Other(_) => {}
@@ -301,7 +271,7 @@ impl Connection {
     }
 }
 
-/// Constant time, for reset tokens; a timing leak would reveal a token byte by byte.
+/// A timing leak would give a reset token away byte by byte.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

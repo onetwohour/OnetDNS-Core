@@ -1,10 +1,6 @@
-//! Counters that answer "certainly absent" for a key without the lock or map in front of it.
-
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Fast and keyed, but chosen keys can share a result under every key: a top-bit difference in one
-/// word passes through the multiply unchanged and cancels against one in the next. Fit only where a
-/// collision costs a lookup and nothing more.
+/// Chosen keys can collide under every key, so only where that costs a mere lookup.
 #[inline]
 fn counter_hash(key: &[u8], keys: [u64; 2]) -> u64 {
     const M: u64 = 0x9ddf_ea08_eb38_2d69;
@@ -29,16 +25,13 @@ fn counter_hash(key: &[u8], keys: [u64; 2]) -> u64 {
     hash ^ (hash >> 32)
 }
 
-/// How many stored keys hash to each counter. A key whose counter is zero is certainly absent, so a
-/// lookup skips the lock or map behind it. The counters are written only as keys come and go. Most
-/// lookups end here, so they use `counter_hash` rather than SipHash.
+/// A key whose counter is zero is certainly absent.
 pub struct KeyCounts {
     counters: Box<[AtomicU32]>,
     hash_keys: [u64; 2],
 }
 
 impl KeyCounts {
-    /// `len` is rounded up to a power of two.
     pub fn new(len: usize) -> Self {
         Self {
             counters: (0..len.max(1).next_power_of_two())
@@ -62,19 +55,18 @@ impl KeyCounts {
         self.counter(key).load(Ordering::Relaxed) != 0
     }
 
-    /// Before the key can be found, so a reader that sees zero never misses a key stored earlier.
+    /// Call before the key can be found, or a reader could miss it.
     #[inline]
     pub fn add(&self, key: &[u8]) {
         self.counter(key).fetch_add(1, Ordering::Relaxed);
     }
 
-    /// After the key is gone.
+    /// Call after the key is gone.
     #[inline]
     pub fn remove(&self, key: &[u8]) {
         self.counter(key).fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Keys counted, summed over every counter.
     pub fn total(&self) -> u32 {
         self.counters
             .iter()

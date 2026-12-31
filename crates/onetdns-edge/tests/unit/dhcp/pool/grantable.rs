@@ -1,9 +1,6 @@
-//! What a pool offers is what a request for it gets.
-
 use super::*;
 
 #[test]
-/// Off its static lease, a client gets a NAK for an address outside the range.
 fn an_address_kept_from_a_removed_reservation_is_not_offered_again() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
@@ -39,7 +36,6 @@ fn an_address_kept_from_a_removed_reservation_is_not_offered_again() {
 }
 
 #[test]
-/// The new offer takes the place of the one held, so the client needs no room of its own.
 fn a_full_table_replaces_an_offer_a_request_would_not_get() {
     let c = cfg();
     let mut pool = capped(&c);
@@ -65,8 +61,6 @@ fn a_full_table_replaces_an_offer_a_request_would_not_get() {
 }
 
 #[test]
-/// An offer keeps its address for its whole time, also past a lease that ends sooner; a lease that
-/// outlasts the offer keeps the address with no entry of its own.
 fn an_offer_outlasts_a_lease_that_ends_sooner() {
     let server = Some(cfg().server_ip.octets());
     for reserved in [false, true] {
@@ -110,7 +104,6 @@ fn an_offer_outlasts_a_lease_that_ends_sooner() {
 }
 
 #[test]
-/// The client found its static address in use, so it would only find it in use again.
 fn a_declined_static_address_goes_to_no_one() {
     let c = cfg();
     for reserved in [

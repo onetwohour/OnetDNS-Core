@@ -43,8 +43,6 @@ fn this_process() -> Process {
 }
 
 #[test]
-/// The duplicated handle and the peer's PID ride in the payload; the receiver passes sockets
-/// to that PID.
 fn a_link_arrives_as_a_handle_in_the_receiving_process() {
     let us = this_process();
     let (ours, theirs) = wire::pair().unwrap();
@@ -65,8 +63,6 @@ fn a_link_arrives_as_a_handle_in_the_receiving_process() {
 }
 
 #[test]
-/// The installed version runs in a supervisor's place this way, also where there is no standard
-/// handle to pass on.
 fn a_child_runs_in_the_job_with_or_without_handles_to_inherit() {
     let image = std::env::current_exe().unwrap();
     let args = ["--list", "--quiet", "--exact", "no test has this name"].map(OsString::from);
@@ -84,7 +80,6 @@ fn a_child_runs_in_the_job_with_or_without_handles_to_inherit() {
 }
 
 #[test]
-/// The C runtime splits the line back into the same arguments.
 fn arguments_survive_the_command_line() {
     let quoted = |arg: &str| {
         let mut line = Vec::new();

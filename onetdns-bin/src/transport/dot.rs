@@ -1,5 +1,3 @@
-//! DNS over TLS: the messages of DNS over TCP in TLS records.
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 

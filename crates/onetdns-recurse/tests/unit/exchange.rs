@@ -85,7 +85,6 @@ fn lowercase_outgoing_normalizes_name() {
 }
 
 #[test]
-/// The forged reply over UDP has all right but the case of one letter.
 fn a_reply_that_does_not_echo_the_case_is_asked_for_over_tcp() {
     const FORGED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 66);
     const REAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
@@ -107,7 +106,6 @@ fn a_reply_that_does_not_echo_the_case_is_asked_for_over_tcp() {
 }
 
 #[test]
-/// Without it a delegation too large for a datagram could not be followed.
 fn a_reply_cut_short_is_asked_for_over_tcp() {
     const PORT: u16 = 5405;
     const REAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 36);
@@ -148,7 +146,6 @@ fn a_reply_cut_short_is_asked_for_over_tcp() {
 }
 
 #[test]
-/// The truncated reply gives a round-trip time but no answer, so it clears no failure.
 fn a_server_that_truncates_and_refuses_tcp_is_taken_out_of_rotation() {
     let server = spawn_server("127.0.0.1", 0, |req| {
         let mut m = base(req);
@@ -214,8 +211,6 @@ fn authority_tcp_switch_bypasses_intercepted_udp() {
 }
 
 #[test]
-/// The first two servers are silent. Without the cap the third would be asked as soon as its
-/// turn comes; with it, only after one of the first exchanges times out.
 fn a_query_waits_on_at_most_two_exchanges_at_once() {
     const PORT: u16 = 5423;
     let silent = |ip: [u8; 4]| {
@@ -240,7 +235,6 @@ fn a_query_waits_on_at_most_two_exchanges_at_once() {
         }
     });
 
-    // Each server gets longer than the first two take to be asked.
     let timeout = Duration::from_secs(3);
     let per_server = timeout / 3;
     let rec = Recursor::new(vec![first, second, third], timeout).with_test_loopback();
@@ -259,9 +253,6 @@ fn a_query_waits_on_at_most_two_exchanges_at_once() {
 }
 
 #[test]
-/// The first server is new, so after `UNKNOWN_SERVER_PATIENCE` the second is asked too. Waiting
-/// for the first delays by its lag; abandoning it loses an answer about to arrive. The late
-/// server gets an RTT of at least the time waited and goes last next time.
 fn a_slow_server_is_raced_by_the_next_one() {
     const PORT: u16 = 5420;
     /// Must be shorter than the per-server timeout.
@@ -313,7 +304,6 @@ mod opportunistic_encryption {
         a_answer(req, ANSWER)
     }
 
-    /// Counts the queries it answers.
     fn plain_server(ip: Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = asked.clone();
@@ -324,12 +314,10 @@ mod opportunistic_encryption {
         (server, asked)
     }
 
-    /// What a DoT server does with a query.
     #[derive(Clone, Copy)]
     enum Reply {
         Answer,
         Refuse,
-        /// The connection stays open.
         Silence,
         HangUp,
     }
@@ -341,7 +329,6 @@ mod opportunistic_encryption {
     }
 
     impl DotServer {
-        /// It answers every query. Its certificate names nothing the client knows.
         fn start(ip: Ipv4Addr) -> Self {
             let ck =
                 rcgen::generate_simple_self_signed(vec!["unrelated.test".to_string()]).unwrap();
@@ -423,8 +410,7 @@ mod opportunistic_encryption {
         }
     }
 
-    /// A closed UDP port reports nothing on Windows, so a probe reaches DoT only once DoQ has
-    /// timed out.
+    /// A closed UDP port reports nothing on Windows, so DoT is tried only after DoQ times out.
     const PROBED: Duration = Duration::from_secs(10);
 
     fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -444,8 +430,6 @@ mod opportunistic_encryption {
             .with_opportunistic_encryption(Some(encryption))
     }
 
-    /// The first answer comes in plaintext and starts a probe, which moves on to DoT since DoQ is
-    /// closed.
     fn learn_route(rec: &Recursor, encryption: OpportunisticEncryption, server: SocketAddr) {
         ask(rec, "host").unwrap();
         assert!(wait_until(PROBED, || encryption
@@ -493,7 +477,6 @@ mod opportunistic_encryption {
     }
 
     #[test]
-    /// The other server answers, so the one whose DoT broke is not asked in plaintext.
     fn a_dot_connection_that_breaks_is_not_held_against_the_server() {
         let ip = Ipv4Addr::new(127, 0, 0, 241);
         let (server, _) = plain_server(ip);
@@ -512,8 +495,6 @@ mod opportunistic_encryption {
     }
 
     #[test]
-    /// DoT resets and DoQ is closed: every query is answered in plaintext, and neither is
-    /// tried again within the damping period.
     fn a_server_without_encryption_is_answered_in_plaintext_and_not_probed_again() {
         let ip = Ipv4Addr::new(127, 0, 0, 151);
         let (server, plain_asked) = plain_server(ip);
@@ -546,9 +527,6 @@ mod opportunistic_encryption {
     }
 
     #[test]
-    /// When DoT stops answering, the plaintext query goes out after the encrypted patience
-    /// rather than after the encrypted exchange times out, and the query makes no more than
-    /// those two exchanges.
     fn a_silent_encrypted_server_is_raced_in_plaintext_within_the_budget() {
         let ip = Ipv4Addr::new(127, 0, 0, 152);
         let (server, plain_asked) = plain_server(ip);
@@ -568,7 +546,6 @@ mod opportunistic_encryption {
         assert_eq!(address(&response), ANSWER);
         assert!(elapsed >= patience, "{elapsed:?} < {patience:?}");
         assert_eq!(plain_asked.load(Ordering::SeqCst), plain_before + 1);
-        // The plaintext answer starts another probe, which may have asked already.
         assert!(dot.asked() > dot_before);
         assert_eq!(
             encryption.route(server.ip()),
@@ -578,8 +555,6 @@ mod opportunistic_encryption {
     }
 
     #[test]
-    /// A zone may name anyone's address, and the first DoQ packet is many times what made it go
-    /// out.
     fn a_server_that_has_not_answered_gets_no_doq_packet() {
         let named = Ipv4Addr::new(127, 0, 0, 155);
         let (answering, _) = plain_server(Ipv4Addr::new(127, 0, 0, 156));
@@ -599,8 +574,6 @@ mod opportunistic_encryption {
     }
 
     #[test]
-    /// Of a zone's two servers only the second offers DoT. The plaintext answer from the first
-    /// starts probes of both, and from then on the zone is asked over DoT and not in plaintext.
     fn a_zone_is_asked_over_the_server_that_offers_encryption() {
         let plain_ip = Ipv4Addr::new(127, 0, 0, 153);
         let dot_ip = Ipv4Addr::new(127, 0, 0, 154);

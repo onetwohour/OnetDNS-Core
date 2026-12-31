@@ -1,18 +1,15 @@
-//! DHCPv6 messages (RFC 9915), their options, and the DUIDs they carry.
-
 use std::net::Ipv6Addr;
 
-/// 2-byte DUID type plus at least a 1-byte identifier.
+/// A 2-byte type and at least 1 byte of identifier.
 const MIN_DUID_LEN: usize = 3;
-/// 2-byte DUID type plus at most a 128-byte identifier.
+/// RFC 9915: a 2-byte type and at most 128 bytes of identifier.
 pub const MAX_DUID_LEN: usize = 130;
-/// Without extension headers.
 pub(super) const MAX_STANDARD_IPV6_UDP_PAYLOAD: usize = u16::MAX as usize - 8;
-/// One byte past the largest standard payload, to tell an oversized datagram apart.
+/// One byte over the limit, so an oversized datagram shows as such.
 pub(super) const DHCP6_RECV_CAPACITY: usize = MAX_STANDARD_IPV6_UDP_PAYLOAD + 1;
-/// An IA_NA holding one address, outer TLV included.
+/// An IA_NA with one address, its own header included.
 const ADDRESS_IA_LEN: usize = 4 + 12 + 4 + 24;
-/// Holds DUIDs of the usual kinds, two DNS servers and an address without growing.
+/// Usual DUIDs, two DNS servers and an address.
 const USUAL_REPLY_LEN: usize = 128;
 
 pub(super) const SOLICIT: u8 = 1;
@@ -41,12 +38,10 @@ pub(super) const STATUS_NO_ADDRS_AVAIL: u16 = 2;
 pub(super) const STATUS_NO_BINDING: u16 = 3;
 pub(super) const STATUS_NOT_ON_LINK: u16 = 4;
 
-/// Type plus identifier length within the RFC 9915 range.
 pub fn valid_duid(duid: &[u8]) -> bool {
     (MIN_DUID_LEN..=MAX_DUID_LEN).contains(&duid.len())
 }
 
-/// Seeded from the hardware address.
 pub fn make_server_duid(seed: &[u8; 6]) -> Vec<u8> {
     let mut d = Vec::with_capacity(10);
     d.extend_from_slice(&3u16.to_be_bytes());
@@ -55,7 +50,6 @@ pub fn make_server_duid(seed: &[u8; 6]) -> Vec<u8> {
     d
 }
 
-/// Options in order. One that is cut short comes as `None` and is the last.
 pub(super) struct Options<'a>(pub(super) &'a [u8]);
 
 impl<'a> Iterator for Options<'a> {
@@ -73,7 +67,6 @@ impl<'a> Iterator for Options<'a> {
     }
 }
 
-/// The first option and the bytes after it.
 fn split_option(bytes: &[u8]) -> Option<((u16, &[u8]), &[u8])> {
     let (&[code, code_low, len, len_low], rest) = bytes.split_first_chunk()?;
     let len = u16::from_be_bytes([len, len_low]);
@@ -81,7 +74,7 @@ fn split_option(bytes: &[u8]) -> Option<((u16, &[u8]), &[u8])> {
     Some(((u16::from_be_bytes([code, code_low]), data), rest))
 }
 
-/// A malformed ORO asks for nothing. It only shapes the reply, so the message is still answered.
+/// A malformed ORO asks for nothing; it only shapes the reply.
 fn oro_lists(oro: &[u8], code: u16) -> bool {
     oro.len() % 2 == 0
         && oro
@@ -89,7 +82,6 @@ fn oro_lists(oro: &[u8], code: u16) -> bool {
             .any(|pair| u16::from_be_bytes([pair[0], pair[1]]) == code)
 }
 
-/// The messages this server answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Solicit,
@@ -118,24 +110,18 @@ impl Kind {
     }
 }
 
-/// A client message, read in place.
 pub(super) struct Request<'a> {
     pub(super) kind: Kind,
     pub(super) txid: [u8; 3],
     pub(super) client_id: Option<&'a [u8]>,
     pub(super) server_id: Option<&'a [u8]>,
-    /// How many IA_NAs it carries. No two have the same IAID.
     pub(super) ia_count: usize,
-    /// Whether it carries an IA_TA or an IA_PD.
     pub(super) has_other_ias: bool,
-    /// Whether its ORO asks for DNR options.
     pub(super) wants_dnr: bool,
     options: &'a [u8],
 }
 
 impl<'a> Request<'a> {
-    /// An option longer than the remaining bytes rejects the whole message; accepting up to there
-    /// would treat a truncated request as complete.
     pub(super) fn parse(datagram: &'a [u8]) -> Option<Self> {
         if datagram.len() > MAX_STANDARD_IPV6_UDP_PAYLOAD {
             return None;
@@ -185,12 +171,10 @@ impl<'a> Request<'a> {
     }
 }
 
-/// `None` for an invalid DUID, or one after another.
 fn read_once<'a>(id: &mut Option<&'a [u8]>, duid: &'a [u8]) -> Option<()> {
     (valid_duid(duid) && id.replace(duid).is_none()).then_some(())
 }
 
-/// An IA_NA whose options are complete.
 pub(super) struct IaNa<'a> {
     pub(super) iaid: [u8; 4],
     options: &'a [u8],
@@ -203,7 +187,7 @@ impl<'a> IaNa<'a> {
         let options = rest.get(8..)?;
         for option in Options(options) {
             let (code, data) = option?;
-            // The address and its two lifetimes come before the options of an IA Address.
+            // The address and its two lifetimes come first.
             if code == OPT_IA_ADDR && Options(data.get(24..)?).any(|nested| nested.is_none()) {
                 return None;
             }
@@ -220,7 +204,6 @@ impl<'a> IaNa<'a> {
     }
 }
 
-/// The client's DUID in a Reply, with the IAID and address of each lease the Reply gives.
 pub(super) fn leases_in(
     reply: &[u8],
 ) -> Option<(&[u8], impl Iterator<Item = ([u8; 4], u128)> + '_)> {
@@ -242,7 +225,6 @@ pub(super) fn leases_in(
     Some((duid, leases))
 }
 
-/// A reply as far as it is written.
 pub(super) struct Reply(Vec<u8>);
 
 impl Reply {
@@ -258,14 +240,12 @@ impl Reply {
         self.0.extend_from_slice(&len.to_be_bytes());
     }
 
-    /// `None` when the data is too long for an option.
     pub(super) fn option(&mut self, code: u16, data: &[u8]) -> Option<()> {
         self.header(code, u16::try_from(data.len()).ok()?);
         self.0.extend_from_slice(data);
         Some(())
     }
 
-    /// `None` when they are too many for an option.
     pub(super) fn dns_servers(&mut self, servers: &[Ipv6Addr]) -> Option<()> {
         self.header(OPT_DNS_SERVERS, u16::try_from(16 * servers.len()).ok()?);
         for server in servers {
@@ -274,7 +254,6 @@ impl Reply {
         Some(())
     }
 
-    /// Makes room for IAs with an address each. `None` when a UDP payload cannot hold them.
     pub(super) fn reserve_ias(&mut self, count: usize) -> Option<()> {
         let room = MAX_STANDARD_IPV6_UDP_PAYLOAD.checked_sub(self.0.len())?;
         if room / ADDRESS_IA_LEN < count {
@@ -295,7 +274,6 @@ impl Reply {
         self.0.extend_from_slice(&lease.to_be_bytes());
     }
 
-    /// Instead of an address.
     pub(super) fn ia_status(&mut self, iaid: [u8; 4], status: u16) {
         self.header(OPT_IA_NA, 12 + 4 + 2);
         self.0.extend_from_slice(&iaid);

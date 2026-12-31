@@ -19,12 +19,10 @@ from pathlib import Path
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PERCENTILES = (0.5, 0.99, 0.999)
 RCODES = ("NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED")
-# Source ports the load comes from, as many clients would: with 64, the chance that one of four
-# SO_REUSEPORT sockets gets none is 4 * (3/4)^64, below one in ten million.
+# One of four SO_REUSEPORT sockets stays unused with a chance of 4 * (3/4)^64.
 FLOWS = 64
-# dnsperf opens no more than this many connections from a thread.
+# dnsperf opens no more connections than this from a thread.
 DNSPERF_FLOWS = 256
-# Connections that are to rest open over this many seconds.
 OPENING_SECONDS = 2
 
 
@@ -121,11 +119,8 @@ class Load:
     transport: str
     rate: int | None
     seconds: float
-    # Queries in flight at most. A closed loop keeps this many; a fixed rate stalls at it.
     outstanding: int
-    # One pass over `queries`, ending early if they run out, so no name repeats.
     once: bool = False
-    # A new connection for every query over anything but UDP.
     per_connection: bool = False
     flows: int = FLOWS
 
@@ -135,13 +130,11 @@ class Result:
     sent: int = 0
     completed: int = 0
     lost: int = 0
-    # Answers that matched no query in flight: a wrong ID, or one after its query was given up.
     unmatched: int = 0
     qps: float = 0.0
     rcodes: dict[str, int] = field(default_factory=dict)
     mean_ms: float = 0.0
     percentiles_ms: dict[str, float] = field(default_factory=dict)
-    # Sending time, without the generator's start and the wait for the last answers.
     run_seconds: float = 0.0
     wall_seconds: float = 0.0
     cpu_seconds: float = 0.0

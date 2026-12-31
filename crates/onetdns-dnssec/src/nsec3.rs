@@ -1,6 +1,3 @@
-//! Denial of existence with NSEC3: hashed owner names, capped hash iterations, and
-//! closest-encloser proofs.
-
 use onetdns_proto::{Name, RData, Reader, Record, RecordType};
 
 use crate::nsec::{
@@ -8,15 +5,13 @@ use crate::nsec::{
     unique_records, wildcard_name,
 };
 
-/// Hard cap on an external zone's NSEC3 iterations.
+/// What BIND, Unbound, PowerDNS and Knot allow.
 pub const MAX_NSEC3_ITERATIONS: u16 = 150;
 
-/// SHA-1 calls one denial proof may spend. A name hash costs iterations + 1 calls, and the
-/// closest-encloser search over a deep QNAME multiplies that, so the product is capped too.
+/// SHA-1 calls one proof may spend: a deep name multiplies the iterations.
 const MAX_NSEC3_HASH_ROUNDS: usize = 8_192;
 
 #[derive(Default)]
-/// SHA-1 rounds shared by one NSEC3 proof or cache candidate search.
 pub struct Nsec3HashBudget {
     used: usize,
 }
@@ -33,10 +28,7 @@ impl Nsec3HashBudget {
     }
 }
 
-/// RFC 5155: SHA1(canonical name || salt), then SHA1(previous || salt) `iterations` more times.
-/// The zone, not the querier, picks the count, so code calling this directly owns the cap; the
-/// public denial API enforces 150 iterations and 8192 rounds per proof. SHA-1 is the only
-/// algorithm RFC 5155 defines, and the goal is hiding names, not collision resistance.
+/// RFC 5155: SHA1(name || salt), then SHA1(previous || salt) `iterations` more times.
 pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Vec<u8> {
     #[cfg(test)]
     tests::HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -58,10 +50,8 @@ pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Vec<u8> {
     hash.to_vec()
 }
 
-/// Hides names behind hashes against zone walking; the parameters must match across the proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nsec3 {
-    /// RFC 5155 defines only SHA-1 (1).
     pub hash_alg: u8,
     /// The low bit is opt-out; the rest are reserved.
     pub flags: u8,
@@ -106,7 +96,6 @@ impl Nsec3 {
     }
 }
 
-/// Borrows the variable fields from the RDATA, for the allocation-free proof path.
 #[derive(Clone, Copy)]
 pub(crate) struct Nsec3Ref<'a> {
     hash_alg: u8,
@@ -151,13 +140,11 @@ impl<'a> Nsec3Ref<'a> {
     }
 }
 
-/// The first label decoded from base32hex; the rest is the zone name.
 pub(crate) fn nsec3_owner_hash(rec: &Record) -> Option<[u8; 20]> {
     onetdns_core::from_base32hex_array(rec.name.labels().first()?)
 }
 
-/// Exclusive at both ends; the last NSEC3 wraps (next <= owner), and then either bound alone
-/// covers.
+/// The last NSEC3 wraps, and then either bound alone covers.
 pub fn hash_covers(owner: &[u8], next: &[u8], q: &[u8]) -> bool {
     if owner < next {
         owner < q && q < next
@@ -166,8 +153,6 @@ pub fn hash_covers(owner: &[u8], next: &[u8], q: &[u8]) -> bool {
     }
 }
 
-/// Callers compare this against the cap before validating: the zone picks the count, and it sets
-/// this server's CPU cost per query.
 pub fn nsec3_max_iterations(nsec3_records: &[Record]) -> u16 {
     nsec3_records
         .iter()
@@ -189,7 +174,6 @@ struct ValidatedNsec3Record<'a> {
     owner: [u8; 20],
 }
 
-/// NSEC3 records of one proof with validated, shared parameters.
 pub(crate) struct ValidatedNsec3Set<'a> {
     records: Vec<ValidatedNsec3Record<'a>>,
 }
@@ -214,7 +198,6 @@ impl Nsec3NodataSelection<'_> {
 }
 
 impl<'a> ValidatedNsec3Set<'a> {
-    /// Parses each RDATA exactly once and checks that the records form one hash space.
     pub(crate) fn new(records: &'a [Record], qname: &Name) -> Option<Self> {
         let mut prepared = Vec::with_capacity(records.len());
         let mut expected: Option<(u16, &'a [u8], Name)> = None;
@@ -299,7 +282,6 @@ impl<'a> ValidatedNsec3Set<'a> {
             .find(|record| record.owner == query_hash.as_slice())
     }
 
-    /// The NSEC3 at `name` as a closest encloser, unless it cuts off the names below.
     fn encloser(&self, name: &Name, budget: &mut Nsec3HashBudget) -> Option<&'a Record> {
         self.matching(name, budget)
             .filter(|record| !cuts_off_below(|rtype| record.parsed.has_type(rtype)))
@@ -398,8 +380,6 @@ impl<'a> ValidatedNsec3Set<'a> {
     }
 }
 
-/// Checks parameter consistency and the hard iteration cap first: records with mixed parameters
-/// come from different hash spaces and prove nothing.
 pub fn prove_nodata_nsec3(nsec3_records: &[Record], qname: &Name, qtype: u16) -> bool {
     let Some(prepared) = ValidatedNsec3Set::new(nsec3_records, qname) else {
         return false;
@@ -408,7 +388,6 @@ pub fn prove_nodata_nsec3(nsec3_records: &[Record], qname: &Name, qtype: u16) ->
     nsec3_nodata_selection(&prepared, qname, qtype, &mut budget).is_some()
 }
 
-/// Returns the deduplicated records the proof used.
 pub fn nsec3_nodata_proof(
     nsec3_records: &[Record],
     qname: &Name,
@@ -441,13 +420,11 @@ fn nsec3_nodata_selection<'a>(
     ]))
 }
 
-/// Tries a plain NODATA proof, then opt-out: an opt-out interval may hold unsigned delegations, so
-/// it proves the DS absent without a matching NSEC3. This relaxation is for DS only.
+/// An opt-out interval may hold unsigned delegations, so it proves a DS absent.
 pub fn prove_ds_absence_nsec3(nsec3_records: &[Record], child_zone: &Name) -> bool {
     nsec3_ds_absence_proof(nsec3_records, child_zone).is_some()
 }
 
-/// The records are only a syntactic proof; validate each RRset's signatures before trusting them.
 pub fn nsec3_ds_absence_proof(nsec3_records: &[Record], child_zone: &Name) -> Option<Vec<Record>> {
     let prepared = ValidatedNsec3Set::new(nsec3_records, child_zone)?;
     let mut budget = Nsec3HashBudget::default();
@@ -462,8 +439,6 @@ pub fn nsec3_ds_absence_proof(nsec3_records: &[Record], child_zone: &Name) -> Op
     Some(unique_records([ce_record, next_record]))
 }
 
-/// For the wildcard, requires no matching NSEC3 besides coverage: a match means the wildcard
-/// exists.
 pub fn prove_name_nonexistent_nsec3(nsec3_records: &[Record], qname: &Name) -> bool {
     let Some(prepared) = ValidatedNsec3Set::new(nsec3_records, qname) else {
         return false;
@@ -472,7 +447,6 @@ pub fn prove_name_nonexistent_nsec3(nsec3_records: &[Record], qname: &Name) -> b
     nsec3_name_nonexistent_selection(&prepared, qname, &mut budget).is_some()
 }
 
-/// Returns the deduplicated records the proof used.
 pub fn nsec3_name_nonexistent_proof(nsec3_records: &[Record], qname: &Name) -> Option<Vec<Record>> {
     let prepared = ValidatedNsec3Set::new(nsec3_records, qname)?;
     let mut budget = Nsec3HashBudget::default();
@@ -510,8 +484,6 @@ fn nsec3_name_nonexistent_selection<'a>(
     })
 }
 
-/// Requires an NSEC3 matching the closest encloser, unlike NSEC, since coverage alone cannot show
-/// an ancestor exists in hash space.
 pub fn prove_wildcard_expansion_nsec3(
     nsec3_records: &[Record],
     qname: &Name,
@@ -528,7 +500,6 @@ pub fn prove_wildcard_expansion_nsec3(
         .is_some()
 }
 
-/// The iteration and per-proof round caps apply before hashing.
 pub fn nsec3_wildcard_expansion_proof(
     nsec3_records: &[Record],
     qname: &Name,
@@ -560,8 +531,7 @@ fn nsec3_wildcard_expansion_selection<'a>(
     Some([closest_record, next_record])
 }
 
-/// An opt-out proof says only that the name, if present, is unsigned; callers must downgrade the
-/// result to Insecure.
+/// An opt-out proof says only that the name, if present, is unsigned.
 pub fn nsec3_denial_relies_on_opt_out(nsec3_records: &[Record], qname: &Name) -> bool {
     let Some(prepared) = ValidatedNsec3Set::new(nsec3_records, qname) else {
         return false;

@@ -4,9 +4,6 @@ use onetdns_core::{
     AccessControl, AclDecision, ClientIds, ClientInfo, DropReason, IpNet, NetIndex,
 };
 
-/// Drop beats deny and deny beats allow, whatever order the rules were added in. Without this,
-/// adding a rule could open or weaken an existing block. Dropping unlisted requests only touches
-/// requests no rule matched, so it leaves that order alone.
 pub struct IpAcl {
     allow: NetIndex,
     deny: NetIndex,
@@ -15,13 +12,10 @@ pub struct IpAcl {
     allow_ids: ClientIds,
     deny_ids: ClientIds,
     default_allow: bool,
-    /// Drop rather than refuse requests no rule matched. Has no effect when `default_allow` is set.
     drop_unlisted: bool,
 }
 
 impl IpAcl {
-    /// `default_allow` decides whether requests that match no list are accepted; when they are not,
-    /// `with_unlisted_drop` decides between refusing and dropping them.
     pub fn new(allow: Vec<IpNet>, deny: Vec<IpNet>, default_allow: bool) -> Self {
         Self {
             allow: NetIndex::new(&allow),
@@ -40,21 +34,16 @@ impl IpAcl {
         self
     }
 
-    /// Decided by address only: a client ID is known only after the handshake, too late for a
-    /// decision that must come before it.
     pub fn with_drop(mut self, drop: Vec<IpNet>) -> Self {
         self.drop = NetIndex::new(&drop);
         self
     }
 
-    /// Addresses and IDs on the deny list are still refused, since that is the response the
-    /// operator chose for them. Has no effect when the default is allow.
     pub fn with_unlisted_drop(mut self, on: bool) -> Self {
         self.drop_unlisted = on;
         self
     }
 
-    /// The default in Public mode.
     pub fn allow_all() -> Self {
         Self::new(vec![], vec![], true)
     }
@@ -63,9 +52,7 @@ impl IpAcl {
         nets.contains(&ip)
     }
 
-    /// With any client ID rule, clients from one address may be allowed or refused depending on
-    /// their ID, so nothing can be dropped before the ID is known; dropping before the handshake
-    /// would shut out clients with an allowed ID.
+    /// A client ID is known only after the handshake, so its rules rule out dropping before.
     fn drops_unlisted(&self, ip: IpAddr) -> bool {
         self.drop_unlisted
             && !self.default_allow
@@ -77,8 +64,6 @@ impl IpAcl {
 }
 
 impl AccessControl for IpAcl {
-    /// Order: drop, deny, allow, default. Every deny check finishes before any allow check, or a
-    /// broad allow rule would hide a narrow deny rule.
     fn check(&self, client: &ClientInfo) -> AclDecision {
         let ip = client.source_ip;
 
@@ -88,8 +73,7 @@ impl AccessControl for IpAcl {
         if Self::contained(&self.deny, ip) || self.deny_ids.matches(client) {
             return AclDecision::Deny;
         }
-        // Any ID can refuse, but only one the transport verified can allow: anyone on the network
-        // can forge a MAC address.
+        // Anyone on the network can forge a MAC address.
         let verified = client.client_id.is_some_and(|id| id.is_verified());
         if Self::contained(&self.allow, ip) || (verified && self.allow_ids.matches(client)) {
             return AclDecision::Allow;
@@ -113,9 +97,6 @@ impl AccessControl for IpAcl {
         }
     }
 
-    /// Allow lists do not matter: with a default of allow, unmatched requests pass anyway. The only
-    /// condition is that every blocking list is empty. Getting this wrong lets the wire fast path
-    /// skip the ACL and bypass blocks.
     fn is_trivially_allow(&self) -> bool {
         self.default_allow
             && self.deny.is_empty()

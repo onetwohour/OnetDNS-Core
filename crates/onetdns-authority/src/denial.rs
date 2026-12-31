@@ -1,6 +1,3 @@
-//! NSEC and NSEC3 records in canonical order, for the denial proofs the DNSSEC layer
-//! attaches.
-
 use onetdns_proto::{Name, Record, RecordType};
 
 use super::Zone;
@@ -22,12 +19,10 @@ impl Zone {
         denials.binary_search_by(|&at| self.denial(at).name.canonical_cmp(name))
     }
 
-    /// Tells NSEC zones from NSEC3 zones.
     pub fn has_denial_records(&self, rtype: RecordType) -> bool {
         !self.denials(rtype).is_empty()
     }
 
-    /// For wrapping around the chain.
     pub fn first_denial_record(&self, rtype: RecordType) -> Option<&Record> {
         self.denials(rtype).first().map(|&at| self.denial(at))
     }
@@ -38,8 +33,7 @@ impl Zone {
         Some(self.denial(denials[index]))
     }
 
-    /// Wraps to the last record when the name sorts before the first: the chain is circular, so the
-    /// zone's last record covers that gap.
+    /// The chain is circular: the last record covers names before the first.
     pub fn preceding_denial_record(&self, rtype: RecordType, name: &Name) -> Option<&Record> {
         let denials = self.denials(rtype);
         let (Ok(index) | Err(index)) = self.search(denials, name);

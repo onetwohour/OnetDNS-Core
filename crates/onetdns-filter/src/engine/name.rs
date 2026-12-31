@@ -1,16 +1,11 @@
-//! Normalized names, and suffix matches at label boundaries.
-//!
-//! A normalized name is its labels lowercased and joined by dots, with a dot or backslash inside a
-//! label escaped by a backslash: names of different labels never share one.
+//! A dot or backslash inside a label is escaped, so names of other labels never share a key.
 
 use onetdns_proto::name::MAX_NAME_LEN;
 use onetdns_proto::{Labels, Name};
 
-/// A normalized name on the stack, so normalizing never allocates.
 pub struct NameKey([u8; KEY_MAX]);
 
-/// A name has at most `MAX_NAME_LEN - 1` label and length octets, and each becomes at most three
-/// bytes: an escaped octet, a replacement character for one that is not UTF-8, or a label's dot.
+/// Each octet of a name takes at most three bytes, as a replacement character does.
 const KEY_MAX: usize = 3 * (MAX_NAME_LEN - 1);
 
 impl Default for NameKey {
@@ -20,8 +15,6 @@ impl Default for NameKey {
 }
 
 impl NameKey {
-    /// Normalizes `labels` into this key. Bytes that are not UTF-8 become replacement characters,
-    /// as `String::from_utf8_lossy` has them.
     pub(super) fn normalize(&mut self, labels: Labels<'_>) -> Option<&str> {
         let mut len = 0;
         for label in labels {
@@ -47,8 +40,6 @@ impl NameKey {
         Some(())
     }
 
-    /// Replaces what is not UTF-8 in the first `len` bytes; before that, each octet takes at most
-    /// two of them.
     #[cold]
     fn replace_invalid(&mut self, len: usize) -> Option<usize> {
         let mut raw = [0; 2 * (MAX_NAME_LEN - 1)];
@@ -71,8 +62,6 @@ impl NameKey {
     }
 }
 
-/// Lowercases and drops the trailing dot. A name written with escapes takes the key a query for it
-/// gets.
 pub fn normalize_str(domain: &str) -> String {
     let mut s = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if s.starts_with("*.") {
@@ -90,13 +79,11 @@ pub fn normalize_str(domain: &str) -> String {
     s
 }
 
-/// Whether the dot at `at` ends a label rather than standing escaped inside one.
 pub(crate) fn separates(key: &[u8], at: usize) -> bool {
     key.get(at) == Some(&b'.')
         && key[..at].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0
 }
 
-/// Where the first label of the normalized `key` ends.
 fn first_separator(key: &str) -> Option<usize> {
     let bytes = key.as_bytes();
     let mut at = 0;
@@ -110,7 +97,6 @@ fn first_separator(key: &str) -> Option<usize> {
     None
 }
 
-/// The normalized `key`, then each parent of it, nearest first.
 pub(super) fn suffixes(key: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(key);
     std::iter::from_fn(move || {
@@ -120,7 +106,6 @@ pub(super) fn suffixes(key: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether the normalized `name` is `key` or a parent of it.
 pub(super) fn covers(name: &str, key: &str) -> bool {
     key.strip_suffix(name).is_some_and(|head| {
         head.is_empty() || (head.ends_with('.') && separates(head.as_bytes(), head.len() - 1))

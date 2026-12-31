@@ -1,13 +1,9 @@
-//! A secondary zone whose name another source serves.
-
 use super::*;
 
-/// What the zones directory serves at `origin`, at a serial newer than its primary's.
 fn elsewhere(origin: &str) -> Zone {
     soa_zone(origin, 9, [300, 60, 600]).with_source_name(Arc::from("zones_dir"))
 }
 
-/// The expiry and the last good check of `origin`.
 fn tracked(refresh: &Refresh, origin: &str) -> (Option<u64>, Option<i64>) {
     let zone = &refresh.schedule.zones[&zone_name(origin)];
     (zone.expires, zone.refreshed)

@@ -1,5 +1,3 @@
-//! DoQ: DNS over QUIC, one query on each stream.
-
 use std::net::SocketAddr;
 
 use onetdns_proto::{RecordType, EDNS_TCP_KEEPALIVE};
@@ -40,7 +38,6 @@ impl Protocol for Doq {
     }
 
     fn frame(wire: &[u8]) -> Vec<u8> {
-        // The writer that made it makes none that is longer than its length can say.
         doq::message(wire).unwrap_or_default()
     }
 
@@ -52,8 +49,7 @@ impl Protocol for Doq {
     }
 }
 
-/// What RFC 9250 forbids in a query, as the stream already pairs it with its answer and QUIC keeps
-/// the connection.
+/// RFC 9250.
 fn violation(query: &[u8]) -> Option<(&'static str, &'static str)> {
     let detail = if query[..2] != [0, 0] {
         "DNS message ID over QUIC must be zero"

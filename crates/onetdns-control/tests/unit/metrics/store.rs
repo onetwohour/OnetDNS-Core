@@ -10,7 +10,6 @@ fn names_from(first_id: u64, list: &[&str]) -> Vec<(u64, String)> {
 }
 
 #[test]
-/// Logged queries go to disk; a restart reloads the newest and continues the IDs.
 fn logged_queries_are_kept_on_disk_across_restarts() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(64, 2, 0, RecorderOpts::default(), with_store(&dir));
@@ -41,8 +40,6 @@ fn logged_queries_are_kept_on_disk_across_restarts() {
 }
 
 #[test]
-/// A handoff writes the store without ID gaps or duplicates, also when the successor logs more
-/// before it opens the store than its ring keeps, or the predecessor logs after exporting.
 fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
     let dir = ScratchDir::new();
     let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
@@ -55,7 +52,6 @@ fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
     }
 
     let carried = old.export_state(usize::MAX).unwrap();
-    // Numbered like the successor's first record, so the store must not take it.
     ask(&old, "late.example", Action::Resolved, true);
     old.save_now().unwrap();
     old_stats
@@ -84,7 +80,6 @@ fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
 }
 
 #[test]
-/// An unusable store is an error only when its directory was set explicitly.
 fn an_unusable_store_fails_only_when_required() {
     let dir = ScratchDir::new();
     std::fs::write(dir.join("querylog"), b"not a directory").unwrap();

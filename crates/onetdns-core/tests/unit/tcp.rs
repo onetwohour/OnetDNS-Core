@@ -115,7 +115,6 @@ fn connect_to_a_closed_port_fails_without_waiting_out_the_timeout() {
 
 #[cfg(unix)]
 #[test]
-/// Otherwise a restarted server's child holds the connection and its port.
 fn a_connected_socket_is_not_inherited_by_children() {
     use std::os::fd::AsRawFd;
 
@@ -133,7 +132,6 @@ fn a_connected_socket_is_not_inherited_by_children() {
 
 #[cfg(windows)]
 #[test]
-/// Otherwise a restarted server's child holds the connection and its port.
 fn a_connected_socket_is_not_inherited_by_children() {
     use std::os::windows::io::AsRawSocket;
 
@@ -156,7 +154,6 @@ fn a_connected_socket_is_not_inherited_by_children() {
     );
 }
 
-/// Accepts, then sends ten bytes, one every 30 ms.
 fn slow_drip_peer() -> (SocketAddr, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -191,8 +188,7 @@ fn slow_drip_cannot_extend_the_deadline() {
 
 #[cfg(unix)]
 #[test]
-/// The peer reads 256 KiB every 25 ms, so no wait for room runs long and only a deadline on the
-/// whole write ends it in time. Windows loopback takes the whole write at once.
+/// Windows loopback takes the whole write at once.
 fn a_slow_reader_cannot_stretch_a_write_past_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -238,7 +234,6 @@ fn stop_ends_a_blocked_read_before_the_deadline() {
 }
 
 #[test]
-/// A response to a peer that stopped reading ends soon after the stop, not at its deadline.
 fn stop_ends_a_blocked_write_before_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -264,7 +259,6 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
 }
 
 #[test]
-/// The stop error must not be one that read_exact and write_all retry.
 fn a_stop_is_terminal_for_connects_reads_and_writes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

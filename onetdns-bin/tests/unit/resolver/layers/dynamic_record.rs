@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use onetdns_proto::{Message, Name, RecordType};
 
-/// A layer that shares what its probes find with no other.
 fn layer(
     inner: Arc<dyn Resolver>,
     records: &[onetdns_config::DynamicRecord],
@@ -25,7 +24,6 @@ fn dynrec(mode: &str, values: &[&str]) -> onetdns_config::DynamicRecord {
     }
 }
 
-/// Probes 192.0.2.0/24 on the discard port, which nothing in these tests answers.
 fn failover(count: u8, when_down: WhenDown) -> (DynamicRecordLayer, Arc<Mock>) {
     let values = (1..=count)
         .map(|last| format!("192.0.2.{last}"))
@@ -48,8 +46,6 @@ fn probes(layer: &DynamicRecordLayer) -> &Arc<Probes> {
     }
 }
 
-/// Records a round as the probe thread does. A round started now or later keeps queries from
-/// starting another.
 fn probed(layer: &DynamicRecordLayer, round: u64, results: &[bool]) {
     let probes = probes(layer);
     probes.round.store(round, Ordering::Relaxed);
@@ -121,7 +117,6 @@ fn failover_without_probing_answers_every_value() {
     assert_eq!(resp.answers.len(), 3, "탐침이 없으면 모든 값을 답해야 한다");
 }
 
-/// A failover record with one address, probed at `target`.
 fn probing(target: SocketAddr) -> DynamicRecordLayer {
     let record = onetdns_config::DynamicRecord {
         probe_port: target.port(),
@@ -131,7 +126,6 @@ fn probing(target: SocketAddr) -> DynamicRecordLayer {
     layer(Mock::new(7, 0), &[record]).unwrap()
 }
 
-/// What the round a query starts finds.
 fn first_result(layer: &DynamicRecordLayer) -> u64 {
     answered(layer);
     let last = || probes(layer).addresses[0].last.load(Ordering::Relaxed);
@@ -149,8 +143,7 @@ fn a_query_does_not_wait_for_its_probes() {
 }
 
 #[test]
-/// A closed loopback port refuses once the connect has started; Linux refuses a TCP connect to a
-/// multicast address as it starts.
+/// Linux refuses a TCP connect to a multicast address as it starts.
 fn a_probe_finds_a_listening_port_up_and_the_rest_down() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let open = listener.local_addr().unwrap();
@@ -184,7 +177,6 @@ fn a_probe_without_a_socket_is_skipped() {
 
 #[cfg(unix)]
 #[test]
-/// Runs only in the child process.
 fn skips_without_a_socket() {
     if !crate::testing::in_child() {
         return;
@@ -361,7 +353,6 @@ fn dynamic_passthrough_for_other_names() {
 }
 
 #[test]
-/// Otherwise different names could share a key and get the same answer.
 fn dynamic_record_key_preserves_raw_name_octets() {
     let mock = Mock::new(7, 0);
     let mut record = dynrec("random", &["10.0.0.1"]);
@@ -388,7 +379,6 @@ fn dynamic_record_key_preserves_raw_name_octets() {
 }
 
 #[test]
-/// Ignored, the operator would believe it applies.
 fn invalid_dynamic_record_cannot_disappear_silently() {
     let mut record = dynrec("random", &["10.0.0.1"]);
     record.name = "bad..name".to_string();

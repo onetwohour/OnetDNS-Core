@@ -1,12 +1,8 @@
-//! Every example config in the repository must parse and validate, so an operator copying one does
-//! not fail to start.
-
 use std::path::{Path, PathBuf};
 
 use onetdns_config::Config;
 
 const EXAMPLE_DIRS: &[&str] = &["benchmarks", "examples", "docs"];
-/// TOML files that are not server configs; the scan reads every TOML it finds as one.
 /// architecture.toml is the document manifest.
 const SKIP_FILE_NAMES: &[&str] = &["Cargo.toml", "deny.toml", "architecture.toml"];
 

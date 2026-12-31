@@ -1,5 +1,3 @@
-//! What waits for each peer, and the thread that sends it.
-
 use std::collections::VecDeque;
 use std::io::Write;
 use std::mem::discriminant;
@@ -16,8 +14,6 @@ use super::frame::FrameSealer;
 use super::Shared;
 use crate::raft::{Msg, NodeId, Output};
 
-/// The newest message of each kind for one peer. An older one would say nothing more, and a peer
-/// that is slow or gone does not pile them up.
 #[derive(Default)]
 pub(super) struct Outbox {
     waiting: Mutex<VecDeque<Msg>>,
@@ -36,7 +32,6 @@ impl Outbox {
         self.filled.notify_one();
     }
 
-    /// Waits for a message. `None` once `stopped`.
     fn take(&self, stopped: &Signal) -> Option<Msg> {
         let mut waiting = self
             .filled
@@ -50,7 +45,6 @@ impl Outbox {
         waiting.pop_front()
     }
 
-    /// Lets the thread see that it is stopped.
     pub(super) fn wake(&self) {
         drop(self.waiting.lock_recover());
         self.filled.notify_one();
@@ -58,7 +52,6 @@ impl Outbox {
 }
 
 impl Shared {
-    /// Called with the node locked, so that messages are handed over in the order it made them.
     pub(super) fn send(&self, outputs: Vec<Output>) {
         for Output { to, msg } in outputs {
             if let Some(outbox) = self.outboxes.get(&to) {
@@ -105,12 +98,10 @@ pub(super) fn run(shared: &Shared, peer: NodeId, mut sealer: FrameSealer) {
     }
 }
 
-/// A connection to a peer.
 struct Link {
     stream: DeadlineTcp,
     opened: Instant,
-    /// How long connecting or a write may take: the longest election timeout. By then the peer has
-    /// lost touch anyway.
+    /// The longest election timeout: by then the peer has lost touch anyway.
     window: Duration,
 }
 

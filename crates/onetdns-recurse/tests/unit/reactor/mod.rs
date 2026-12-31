@@ -38,7 +38,6 @@ fn nodata(req: &Message) -> Message {
     m
 }
 
-/// A referral to `zone` naming its servers without an address.
 fn glueless(req: &Message, zone: &str, servers: &[impl AsRef<str>]) -> Message {
     let mut m = base(req);
     m.authorities.extend(
@@ -84,7 +83,6 @@ fn start(reactor: &mut Reactor, r: &Recursor, qname: &str) {
     ));
 }
 
-/// Runs `reactor` until `over` says so, and returns the queries that ended.
 fn drive_until(
     reactor: &mut Reactor,
     r: &Recursor,
@@ -126,7 +124,6 @@ fn assert_idle(reactor: &Reactor) {
 }
 
 #[test]
-/// The name is an alias, so the resolution ends at another name than the one it was asked for.
 fn queries_for_one_question_share_a_resolution() {
     let root = spawn_server("127.0.0.1", 0, |req| match asked(req).as_str() {
         "alias" => {
@@ -224,7 +221,6 @@ fn as_many_resolutions_start_as_sockets_are_left_for_them() {
     let silent = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let recursor = recursor(vec![silent.local_addr().unwrap()], AMPLE);
     let poller = Poller::new().unwrap();
-    // A share of none still resolves one query at a time.
     for (sockets, taken) in [(0, 1), (1, 1), (3, 3)] {
         let mut reactor = Reactor::new(&poller);
         reactor.set_sockets(sockets);
@@ -247,8 +243,6 @@ fn as_many_resolutions_start_as_sockets_are_left_for_them() {
 }
 
 #[test]
-/// Over TCP each exchange takes a socket of its own; over UDP both leave from one. The first server
-/// says nothing.
 fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
     const PORT: u16 = 5462;
     let slow = SocketAddr::from(([127, 0, 0, 229], PORT));
@@ -261,7 +255,6 @@ fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
     for (tcp, sockets, beside) in [(true, 1, false), (true, 2, true), (false, 1, true)] {
         let recursor =
             recursor(servers.clone(), timeout).with_authority_tcp(Arc::new(AtomicBool::new(tcp)));
-        // Asked first, and not waited for long.
         recursor.record_rtt(slow.ip(), Duration::from_millis(1));
         let poller = Poller::new().unwrap();
         let mut reactor = Reactor::new(&poller);
@@ -283,7 +276,6 @@ fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
 }
 
 #[test]
-/// `drive_until` checks the sockets held after every step.
 fn a_validated_answer_is_found_within_any_share_of_sockets() {
     const PORT: u16 = 5457;
     let zones = SignedZones::new(
@@ -325,7 +317,6 @@ fn a_validated_answer_is_found_within_any_share_of_sockets() {
 }
 
 #[test]
-/// The name asked, the server its referral names, and the server of that one's zone.
 fn nested_name_server_lookups_need_one_socket() {
     const PORT: u16 = 5450;
     let root = spawn_server("127.0.0.201", PORT, |req| match asked(req).as_str() {
@@ -376,13 +367,10 @@ fn name_server_lookups_nest_no_deeper_than_the_limit() {
             ..
         }]
     ));
-    // The table grows by a slot only when all are taken.
     assert_eq!(reactor.slots.len(), 1 + DEPTH);
 }
 
 #[test]
-/// Every referral names eight servers in a new zone without glue, and finding any one's address
-/// meets another such referral, so the lookups multiply as in NXNSAttack.
 fn lookups_that_multiply_share_the_queries_of_one_resolution() {
     let count = Arc::new(AtomicUsize::new(0));
     let asks = count.clone();
@@ -402,8 +390,6 @@ fn lookups_that_multiply_share_the_queries_of_one_resolution() {
 }
 
 #[test]
-/// A key fetch can outlive the query that started it, so a budget is reused only once the last
-/// session holding it has ended.
 fn a_query_budget_is_not_reused_while_a_session_holds_it() {
     let budgets = Budgets::default();
     let deadline = Instant::now();
@@ -422,8 +408,6 @@ fn a_query_budget_is_not_reused_while_a_session_holds_it() {
 }
 
 #[test]
-/// The servers found by nested lookups are silent, and each lookup would wait out a time of its
-/// own.
 fn nested_lookups_end_with_the_query() {
     const TIMEOUT: Duration = Duration::from_millis(900);
     let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -458,7 +442,6 @@ fn nested_lookups_end_with_the_query() {
 }
 
 #[test]
-/// Here only the last one has an address.
 fn name_servers_are_looked_up_until_one_has_an_address() {
     let servers: Vec<_> = (0..13).map(|at| format!("ns{at}.other")).collect();
     let root = spawn_server("127.0.0.1", 0, move |req| {
@@ -480,8 +463,6 @@ fn name_servers_are_looked_up_until_one_has_an_address() {
 }
 
 #[test]
-/// Each link takes three quarters of the time, so the second ends the query unless each got a time
-/// of its own.
 fn aliases_share_the_time_of_the_query() {
     const TIMEOUT: Duration = Duration::from_secs(10);
     let root = spawn_server("127.0.0.1", 0, |req| {
@@ -550,8 +531,6 @@ fn waiting_for_keys(reactor: &Reactor) -> usize {
         .count()
 }
 
-/// Serves `respond`, None being silence, but hands over the queries for keys, to be answered from
-/// the socket. One that is sent again is handed over once.
 fn serve_holding_keys(
     server: SocketAddr,
     respond: impl Fn(&Message) -> Option<Message> + Send + 'static,
@@ -578,7 +557,6 @@ fn serve_holding_keys(
 }
 
 #[test]
-/// The host's trouble, not the zone's.
 fn a_shortage_met_while_fetching_keys_is_what_the_query_ends_with() {
     let anchor = SignedZones::new("127.0.0.1", SignAlgorithm::default(), &[], &[]).anchor;
     let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -605,7 +583,6 @@ fn a_shortage_met_while_fetching_keys_is_what_the_query_ends_with() {
 }
 
 #[test]
-/// One server has the zones `a`, `b.a` and `c.b.a` under a root of its own, each with a DS.
 fn the_keys_of_the_zones_entered_are_fetched_one_zone_at_a_time() {
     let server: SocketAddr = "127.0.0.231:5463".parse().unwrap();
     let anchor = SignedZones::new("127.0.0.231", SignAlgorithm::default(), &[], &[]).anchor;
@@ -644,7 +621,6 @@ fn the_keys_of_the_zones_entered_are_fetched_one_zone_at_a_time() {
 }
 
 #[test]
-/// The server of `test` holds its keys back until the time of the first query is over.
 fn a_key_fetch_serves_the_queries_that_still_have_time() {
     const PORT: u16 = 5458;
     const TIMEOUT: Duration = Duration::from_secs(4);

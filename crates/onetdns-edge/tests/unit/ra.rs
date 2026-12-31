@@ -18,7 +18,6 @@ fn cfg() -> RaConfig {
     }
 }
 
-/// The option of `kind` after the 16-byte RA header.
 fn option(m: &[u8], kind: u8) -> Option<&[u8]> {
     let mut rest = &m[16..];
     while rest.len() >= 2 {
@@ -32,14 +31,12 @@ fn option(m: &[u8], kind: u8) -> Option<&[u8]> {
     None
 }
 
-/// DoH at the default `doh_path`, and DoT, as `ddr_name = "dns.example"` announces them.
 const DOH: (u16, &[u8]) = (
     1,
     b"\x00\x01\x00\x03\x02h2\x00\x03\x00\x02\x01\xbb\x00\x07\x00\x10/dns-query{?dns}",
 );
 const DOT: (u16, &[u8]) = (3, b"\x00\x01\x00\x04\x03dot\x00\x03\x00\x02\x03\x55");
 
-/// One instance per transport, each listening at every `dns` address.
 fn dnr(transports: &[(u16, &[u8])], dns: &[Ipv6Addr]) -> Vec<crate::dnr::Instance<Ipv6Addr>> {
     transports
         .iter()
@@ -76,7 +73,6 @@ fn encrypted_dns_goes_out_at_the_rdnss_servers_for_three_intervals() {
 }
 
 #[test]
-/// Options that do not fit the IPv6 minimum MTU are left out; the highest priority goes first.
 fn encrypted_dns_stays_within_the_minimum_mtu() {
     let mut c = cfg();
     c.dns = (1..=32)
@@ -98,7 +94,6 @@ fn encrypted_dns_stays_within_the_minimum_mtu() {
 }
 
 #[test]
-/// The 73 addresses `ra_dns` allows assume these options; another always-sent one fails here.
 fn the_most_dns_servers_the_config_allows_fill_an_advertisement() {
     let mut c = cfg();
     c.dns = (1..=73)
@@ -108,7 +103,6 @@ fn the_most_dns_servers_the_config_allows_fill_an_advertisement() {
 }
 
 #[test]
-/// Without it, hosts that do not use DHCPv6 learn no DNS server from this router.
 fn rdnss_carries_the_servers_for_three_intervals() {
     assert!(option(&build_ra(&cfg()), 25).is_none());
 
@@ -199,7 +193,7 @@ fn link_layer_address_parses_sysfs_form() {
 
 #[test]
 fn link_layer_address_rejects_unusable_forms() {
-    // Devices without a link-layer address read as all zeros; advertising that would be wrong.
+    // Devices without a link-layer address read as all zeros.
     assert_eq!(parse_link_layer_address("00:00:00:00:00:00"), None);
     // Tunnels have 4 bytes and InfiniBand 20, which the option cannot hold.
     assert_eq!(parse_link_layer_address("00:00:00:00"), None);
@@ -221,8 +215,6 @@ fn interface_mac_needs_an_explicit_index() {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// Finds an Ethernet device on this host, reads its index and address, and checks that the
-/// lookup by that index matches. Skipped where there is no such device.
 fn interface_mac_reads_a_real_device() {
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
         return;

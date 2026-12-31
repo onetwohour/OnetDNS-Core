@@ -111,7 +111,6 @@ fn medium_sources_use_two_byte_entries() {
 }
 
 #[test]
-/// Narrowing would turn the value into the none marker.
 fn source_value_that_conflicts_with_the_u16_sentinel_remains_dense() {
     let map = compact(&[("one.example", 65_535), ("two.example", u32::MAX)]);
     assert!(matches!(map.sources, SourceTable::Dense(_)));

@@ -1,5 +1,3 @@
-//! Wrong passwords per account, limited as NIST SP 800-63B-4 requires of a password.
-
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
@@ -9,41 +7,34 @@ use onetdns_core::{from_lower_hex_array, push_hex, MutexExt};
 
 /// NIST SP 800-63B-4's limit on wrong attempts in a row with one authenticator.
 const MAX_FAILURES: u8 = 100;
-/// Names that are not accounts are counted like accounts, so the answers do not tell which names
-/// exist. Evicting one takes trying as many other names as an account allows wrong passwords.
+/// Unknown names are counted like accounts, so the answers do not tell which exist.
 const MAX_STRANGERS: usize = MAX_FAILURES as usize;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Turn {
-    /// The attempt may check the password, and counts as wrong until `PasswordGuesses::succeeded`.
     Go,
-    /// This network may make no more attempts against the password.
     Locked,
 }
 
 #[derive(Clone, Default)]
-/// Survives config generations, as sessions do.
+/// Outlives generations, as sessions do.
 pub struct PasswordGuesses(Arc<Mutex<Tables>>);
 
 #[derive(Default)]
 struct Tables {
-    /// By name digest, with the digest of the password the failures were counted against.
+    /// By name digest, with the digest of the password the failures were against.
     accounts: HashMap<[u8; 32], ([u8; 32], Tally)>,
     strangers: HashMap<[u8; 32], Tally>,
 }
 
 #[derive(Default)]
 struct Tally {
-    /// Wrong passwords in a row, from any network.
     failures: u8,
-    /// Networks the account signed in from, least recent first.
     known: Vec<[u8; 32]>,
 }
 
 impl PasswordGuesses {
-    /// `password` is the digest of the account's stored password, `None` for a name that is not an
-    /// account. Counting the attempt before the check keeps attempts made at once within the
-    /// limit.
+    /// Counts the attempt before the check, so attempts made at once stay within the limit.
     pub(super) fn claim(
         &self,
         name: &[u8; 32],
@@ -78,9 +69,6 @@ impl PasswordGuesses {
             .retain(|name, _| names.contains(name));
     }
 
-    /// For a successor process: `{"accounts":[{"name","password",tally}],"strangers":[{"name",
-    /// tally}]}`, a tally being `"failures"` and `"networks":[{"network"}]`. A reader ignores keys
-    /// it does not know, so a later release can add some.
     pub(super) fn export(&self) -> Vec<u8> {
         let tables = self.0.lock_recover();
         let mut out = String::from("{\"accounts\":[");
@@ -103,8 +91,6 @@ impl PasswordGuesses {
         out.into_bytes()
     }
 
-    /// Takes the tallies a predecessor exported for the names this process has not counted. A
-    /// malformed value rejects the whole state.
     pub(super) fn adopt(&self, state: &[u8]) -> Result<(), String> {
         let handed = Tables::decode(state)?;
         let mut tables = self.0.lock_recover();
@@ -122,7 +108,6 @@ impl PasswordGuesses {
 }
 
 impl Tables {
-    /// A replaced password starts over.
     fn account(&mut self, name: &[u8; 32], password: &[u8; 32]) -> &mut Tally {
         let (counted, tally) = self
             .accounts
@@ -135,7 +120,7 @@ impl Tables {
         tally
     }
 
-    /// When full, the name with the fewest failures goes, so one pushed toward the limit stays.
+    /// The name with the fewest failures goes, so one pushed toward the limit stays.
     fn stranger(&mut self, name: &[u8; 32]) -> &mut Tally {
         if !self.strangers.contains_key(name) && self.strangers.len() >= MAX_STRANGERS {
             let weakest = self
@@ -180,7 +165,6 @@ impl Tables {
     }
 }
 
-/// `"key":"<64 lowercase hex digits>"`
 fn push_digest(out: &mut String, key: &str, digest: &[u8; 32]) {
     let _ = write!(out, "\"{key}\":\"");
     push_hex(out, digest);
@@ -218,7 +202,6 @@ impl Tally {
         self.known.push(*network);
     }
 
-    /// The tally's keys, then the end of the object they are in.
     fn push_json(&self, out: &mut String) {
         let _ = write!(out, "\"failures\":{},\"networks\":[", self.failures);
         for (index, network) in self.known.iter().enumerate() {

@@ -1,5 +1,3 @@
-//! The external run's second client: kdig asks each listener what the probes asked.
-
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,17 +7,13 @@ use onetdns_config::Config;
 use super::net::probe_source;
 use super::{PUBLIC_NAME, SERVER_NAME};
 
-/// What kdig must get from one listener.
 #[derive(Clone, Copy)]
 enum Kdig {
     Address,
     Refused,
-    /// Turned away before an answer, or answered without one.
     NoAddress,
 }
 
-/// The rules `Probe::run` applies, for a client that sends no client certificate and no PROXY
-/// header. `answers` is whether the public name resolves at all.
 fn kdig_expect(cfg: &Config, addr: &SocketAddr, udp: bool, tls: bool, answers: bool) -> Kdig {
     use onetdns_config::AclUnlisted;
     if tls && cfg.tls_client_ca.is_some() {
@@ -34,8 +28,7 @@ fn kdig_expect(cfg: &Config, addr: &SocketAddr, udp: bool, tls: bool, answers: b
         Some(_) => return Kdig::NoAddress,
         None => {}
     }
-    // Strict cookies send a cookieless UDP query to TCP, which on these ports needs a PROXY header
-    // or is not served.
+    // Strict cookies send this to TCP, which here needs a PROXY header or is not served.
     if udp
         && cfg.cookies == onetdns_config::CookieMode::Strict
         && (cfg.proxy_protocol_ports.contains(&addr.port()) || !cfg.do_tcp)
@@ -49,7 +42,6 @@ fn kdig_expect(cfg: &Config, addr: &SocketAddr, udp: bool, tls: bool, answers: b
     }
 }
 
-/// The status of the last reply kdig printed, and the A addresses it printed.
 fn kdig_reply(text: &str) -> (Option<&str>, Vec<Ipv4Addr>) {
     let status = text
         .lines()
@@ -69,7 +61,6 @@ fn kdig_reply(text: &str) -> (Option<&str>, Vec<Ipv4Addr>) {
     (status, addresses)
 }
 
-/// Asks the row's plain, DoT, DoH and DoQ listeners with kdig, a client this project did not write.
 pub fn kdig_probes(
     cfg: &Config,
     dir: &Path,

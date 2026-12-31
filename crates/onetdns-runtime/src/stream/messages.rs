@@ -1,5 +1,3 @@
-//! DNS messages behind their length, over TCP and over TLS.
-
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -8,7 +6,6 @@ use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use super::{Asked, Next, Queries, Received, Session, MESSAGE_DEADLINE};
 use crate::{observe, RequestCtx, Transport};
 
-/// Why `packet` is no query: the stage to count it under, and what to say of it.
 pub fn refusal(packet: &[u8]) -> Option<(&'static str, &'static str)> {
     if packet.len() < 12 {
         return Some(("dns_short_message", "DNS message shorter than its header"));
@@ -22,12 +19,10 @@ pub struct Messages {
     pub(super) client: SocketAddr,
     transport: Transport,
     identity: Option<Box<str>>,
-    /// Set by the first byte of a message.
     by: Option<Instant>,
 }
 
 impl Messages {
-    /// `identity` is what the transport verified of the client.
     pub fn new(client: SocketAddr, transport: Transport, identity: Option<Box<str>>) -> Self {
         Self {
             client,
@@ -37,7 +32,6 @@ impl Messages {
         }
     }
 
-    /// What comes ahead of the first message shares its deadline.
     pub(super) fn begin(&mut self, now: Instant) {
         self.by.get_or_insert_with(|| now + MESSAGE_DEADLINE);
     }
@@ -46,7 +40,6 @@ impl Messages {
         observe::record_error(self.transport.name(), stage, Some(self.client), detail);
     }
 
-    /// Returns how much of `input` it used, or what it needs first.
     fn ask(
         &mut self,
         input: &[u8],
@@ -112,7 +105,7 @@ impl Session for Messages {
     }
 }
 
-/// `wire` comes from a `Writer`, whose limit is the longest message a length can tell.
+/// `wire` comes from a `Writer`, which keeps it within 16 bits.
 fn push_message(out: &mut Vec<u8>, wire: &[u8]) {
     debug_assert!(wire.len() <= MAX_DNS_WIRE_LEN);
     out.reserve(2 + wire.len());

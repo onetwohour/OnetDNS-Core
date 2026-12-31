@@ -76,7 +76,6 @@ fn socket_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
 }
 
-/// Copies an IP Helper count-plus-rows table into an owned vector, with bounds checks.
 fn table_rows<Row: Copy>(
     mut read: impl FnMut(*mut std::ffi::c_void, *mut u32) -> u32,
 ) -> io::Result<Vec<Row>> {
@@ -234,8 +233,7 @@ struct InterfaceGuard {
 impl Drop for InterfaceGuard {
     fn drop(&mut self) {
         let previous = self.previous.to_be();
-        // SAFETY: The raw socket does not outlive the UdpSocket, and the option is a 4-byte
-        // DWORD.
+        // SAFETY: the raw socket does not outlive the UdpSocket, and the option is a DWORD.
         if unsafe {
             setsockopt(
                 self.socket,

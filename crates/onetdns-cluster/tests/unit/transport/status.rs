@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// A silent peer with no reason to send is not dead and must stay unknown.
 fn peer_health_follows_authenticated_contact() {
     let window = Duration::from_millis(400);
     let recent = Some(Duration::from_millis(50));

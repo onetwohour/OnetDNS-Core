@@ -1,4 +1,4 @@
-// Chinese text, keyed by the Korean screen text or by the English text of a server message.
+// Keyed by the Korean screen text or the English text of a server message.
 I18N.zh = {
   "개요": "概览",
   "대시보드": "仪表板",

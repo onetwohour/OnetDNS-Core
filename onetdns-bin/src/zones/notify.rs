@@ -1,5 +1,3 @@
-//! Sends NOTIFY to secondaries when a zone changes, and resends until answered.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,7 +17,6 @@ struct NotifyRuntimeTarget {
 
 #[derive(Clone, Copy)]
 struct NotifyRetryPolicy {
-    /// The resend timeout until an answer has timed the target's round trip.
     initial: Duration,
     retransmissions: u8,
 }
@@ -34,8 +31,7 @@ impl Default for NotifyRetryPolicy {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-/// By address rather than list position: a reload replaces the list while notifications are
-/// still outstanding, and config validation keeps addresses unique.
+/// By address: a reload replaces the list while notifications are still outstanding.
 struct NotifyJobKey {
     origin: Vec<u8>,
     target: std::net::SocketAddr,
@@ -51,14 +47,13 @@ struct NotifyJob {
 #[derive(Default)]
 struct NotifyQueue {
     jobs: HashMap<NotifyJobKey, NotifyJob>,
-    /// The worker's, set each time it takes the jobs; whoever queues a job next takes and wakes it.
+    /// Set by the worker each time it takes the jobs; whoever queues next wakes it.
     waker: Option<Arc<Waker>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct NotifySender {
     queue: Arc<Mutex<NotifyQueue>>,
-    /// Swapped on config change.
     targets: Arc<onetdns_core::SnapshotCell<Vec<NotifyRuntimeTarget>>>,
 }
 
@@ -67,8 +62,6 @@ impl NotifySender {
         self.targets.store(Arc::new(targets.0));
     }
 
-    /// Notifications for one zone and target are merged. With no target, nothing is queued and the
-    /// worker sleeps on.
     pub(crate) fn enqueue(&self, origin: &onetdns_proto::Name, serial: u32) {
         let targets = self.targets.load();
         if targets.is_empty() {
@@ -99,10 +92,9 @@ impl NotifySender {
     }
 }
 
-/// A NOTIFY as it goes out. Resent as is, so the answer to any copy matches its MAC.
+/// Resent as is, so the answer to any copy matches its MAC.
 struct NotifyRequest {
     wire: Vec<u8>,
-    /// The key it is signed with and its MAC, for checking the answer.
     signed: Option<(Arc<onetdns_dnssec::tsig::TsigKey>, Vec<u8>)>,
 }
 
@@ -113,12 +105,9 @@ struct OutstandingNotify {
     /// None until it is first tried.
     request: Option<NotifyRequest>,
     transmissions: u8,
-    /// When it last went out; None until it has, and nothing answers it before.
     sent: Option<Instant>,
     next_send: Instant,
-    /// Holds a place in its target's window until it went out and waited its timeout unanswered:
-    /// it is likely lost then, and letting it go keeps it from holding back the notifications
-    /// behind it for more than one resend timeout.
+    /// Given up once unanswered for its timeout, so a lost one does not hold back the rest.
     windowed: bool,
 }
 
@@ -136,8 +125,7 @@ impl OutstandingNotify {
         }
     }
 
-    /// What to send `target`. A target whose key changed takes no copy signed with the old one, so
-    /// the message is signed again and its resends start over.
+    /// Signed again when the target's key changed, and its resends start over.
     fn request(&mut self, target: &NotifyRuntimeTarget) -> Result<&[u8], String> {
         let request = match self.request.take() {
             Some(request)
@@ -194,20 +182,16 @@ fn find_target(
     targets.iter().find(|target| target.address == address)
 }
 
-/// How a target answered a notification.
 #[derive(Debug, PartialEq)]
 enum NotifyAnswer {
     Acknowledged,
-    /// The target does not implement NOTIFY, which ends the notification (RFC 1996).
+    /// RFC 1996: this ends the notification.
     NotImplemented,
-    /// The clocks are further apart than TSIG allows, which resending cannot fix.
+    /// Resending cannot fix it.
     ClocksApart(onetdns_dnssec::tsig::TsigError),
 }
 
-/// Unchecked, any packet would count as an answer and stop the resends. None when `wire` does not
-/// answer `outstanding`. Source and header ID come first, so a packet forged from a target's
-/// address costs one verification, not one for each notification outstanding there. A signed
-/// notification takes only an answer signed with the key it went out under.
+/// Source and ID come first, so a forged packet costs at most one verification.
 fn notify_ack(
     wire: &[u8],
     source: std::net::SocketAddr,
@@ -252,44 +236,34 @@ fn notify_ack(
         .then_some(NotifyAnswer::Acknowledged)
 }
 
-/// Index of an address family: IPv4 first.
 fn family(address: std::net::SocketAddr) -> usize {
     usize::from(address.is_ipv6())
 }
 
-/// One target's window, and the notifications waiting for room in it, oldest first.
 #[derive(Default)]
 struct Lane {
     window: Window,
-    /// The most notifications it held at once since it last fell idle: the burst its window paces.
+    /// The burst its window paces.
     burst: usize,
-    /// Notifications out to it, in its window or resent; its window times their resends.
     outstanding: usize,
     order: VecDeque<Vec<u8>>,
     /// By origin, each once in `order`.
     waiting: HashMap<Vec<u8>, NotifyJob>,
 }
 
-/// Every notification the worker holds: waiting for room in its target's window, or in flight until
-/// answered or given up. Answers and resends find theirs through an index, not a scan: one target's
-/// window can hold thousands.
 #[derive(Default)]
 struct Outbox {
     jobs: HashMap<NotifyJobKey, OutstandingNotify>,
-    /// Each job once, by when it is next due.
     due: std::collections::BTreeSet<(Instant, NotifyJobKey)>,
-    /// By target and message ID, for matching answers.
     by_reply: HashMap<(std::net::SocketAddr, u16), Vec<NotifyJobKey>>,
-    /// Jobs per address family, for opening and closing the sockets.
+    /// IPv4 first, then IPv6.
     families: [usize; 2],
     /// Dropped once empty, so a target's window starts over after it falls idle.
     lanes: HashMap<std::net::SocketAddr, Lane>,
 }
 
 impl Outbox {
-    /// Takes a change to report: merged into a notification of the same zone and target that is
-    /// still waiting or not yet sent, else queued behind the target's waiting ones. One already
-    /// sent may have reached the target before the change, so the change goes out anew.
+    /// One already sent may have reached the target before the change, so it goes out anew.
     fn queue(&mut self, key: NotifyJobKey, job: NotifyJob) {
         if let Some(outstanding) = self.jobs.get_mut(&key) {
             if outstanding.sent.is_none() {
@@ -310,10 +284,6 @@ impl Outbox {
         }
     }
 
-    /// Lets waiting notifications into their targets' windows as far as each has room, sized to
-    /// send each target's burst within one resend timeout, and drops those waiting for a target a
-    /// reload removed. Each goes out `NOTIFY_COALESCE_DELAY` after the first change it reports, or
-    /// at once if it waited that long.
     fn admit(&mut self, targets: &[NotifyRuntimeTarget], initial: Duration) {
         let mut admitted = Vec::new();
         for (&address, lane) in &mut self.lanes {
@@ -346,8 +316,6 @@ impl Outbox {
             .retain(|_, lane| lane.outstanding > 0 || !lane.order.is_empty());
     }
 
-    /// Puts a notification in flight, holding a place in its target's window. Replaces any
-    /// notification `key` had.
     fn insert(&mut self, key: NotifyJobKey, mut job: OutstandingNotify) {
         self.remove(&key);
         let lane = self.lanes.entry(key.target).or_default();
@@ -363,13 +331,11 @@ impl Outbox {
         self.jobs.insert(key, job);
     }
 
-    /// Takes the notification out of flight unanswered.
     fn remove(&mut self, key: &NotifyJobKey) -> Option<OutstandingNotify> {
         self.take(key, None)
     }
 
-    /// Takes the notification out of flight, answered at `at`. Only one sent once times its
-    /// target's round trip: an answer to one resent could be to any of its copies (Karn's rule).
+    /// Only one sent once times the round trip (Karn's rule).
     fn answer(&mut self, key: &NotifyJobKey, at: Instant) -> Option<OutstandingNotify> {
         self.take(key, Some(at))
     }
@@ -403,10 +369,6 @@ impl Outbox {
         self.due.first().map(|(at, _)| *at)
     }
 
-    /// Hands each notification due by `now` to `send`, with how long to wait for its answer, and
-    /// gives up those `send` returns None for. One that went out and comes due went unanswered that
-    /// long, which can back off its target's timeout, and it gives up its place in the window;
-    /// `initial` is the timeout until an answer.
     fn send_due(
         &mut self,
         now: Instant,
@@ -443,8 +405,6 @@ impl Outbox {
         self.due.extend(later);
     }
 
-    /// The notification `wire` from `source` answers, and whether the answer holds. Nothing
-    /// answers a notification not yet sent.
     fn answered(
         &self,
         wire: &[u8],
@@ -458,8 +418,7 @@ impl Outbox {
     }
 }
 
-/// Reads at most one datagram for each notification in flight, the most one round can use, so a
-/// flood of them cannot keep the worker from sending.
+/// At most one datagram per notification in flight, so a flood cannot hold up sending.
 fn receive_notify_acks(socket: &std::net::UdpSocket, outbox: &mut Outbox, now: Instant) {
     let mut wire = [0u8; 65_535];
     for _ in 0..outbox.jobs.len() {
@@ -492,9 +451,7 @@ fn receive_notify_acks(socket: &std::net::UdpSocket, outbox: &mut Outbox, now: I
     }
 }
 
-/// One socket per address family, open only while a notification of that family is in flight. One
-/// socket talks to several targets, so it is opened with `onetdns_core::udp::bind`, which keeps an
-/// ICMP error from one closed target from blocking the others' answers.
+/// Opened with `udp::bind`, so an ICMP error from one target does not block the others.
 #[derive(Default)]
 struct NotifySockets([Option<std::net::UdpSocket>; 2]);
 
@@ -503,7 +460,6 @@ impl NotifySockets {
         self.0.iter().flatten()
     }
 
-    /// The socket for `address`'s family, opened if it is not.
     fn for_target(
         &mut self,
         address: std::net::SocketAddr,
@@ -525,7 +481,6 @@ impl NotifySockets {
         Ok(&*slot.insert(socket))
     }
 
-    /// Closes the sockets of the families with nothing in flight.
     fn close_idle(&mut self, outbox: &Outbox) {
         for (slot, &jobs) in self.0.iter_mut().zip(&outbox.families) {
             if jobs == 0 {
@@ -535,9 +490,7 @@ impl NotifySockets {
     }
 }
 
-/// Sends `outstanding` if it may go again, and returns when it is next due, `timeout` later once
-/// tried, or None to give it up. A try that fails counts as one: a notification never waits
-/// without a time it comes due.
+/// A try that fails counts as one, so none waits without a time it comes due.
 fn send_notification(
     sockets: &mut NotifySockets,
     targets: &[NotifyRuntimeTarget],
@@ -575,13 +528,7 @@ fn send_notification(
     })
 }
 
-/// Collects answers that already arrived before anything is resent, so a worker that wakes late,
-/// past a resend time, does not resend a notification already answered. Resends and give-ups free
-/// their places before waiting notifications are let in, and those let in that are due go out in
-/// the same round; those are new, so none is given up after the waiting ones are let in. Each
-/// target's window is sized to send its burst within the target's resend timeout, the delay one
-/// lost notification already costs. A target a reload removed is dropped when its notification
-/// next comes due.
+/// Answers first, so a worker that wakes late does not resend what was answered.
 fn notify_round(
     outbox: &mut Outbox,
     sockets: &mut NotifySockets,
@@ -607,7 +554,6 @@ fn notify_round(
     sockets.close_idle(outbox);
 }
 
-/// The worker waits on its waker, the stop and its sockets until the next notification is due.
 fn spawn_notify_worker(
     targets: Vec<NotifyRuntimeTarget>,
     policy: NotifyRetryPolicy,
@@ -634,8 +580,7 @@ fn spawn_notify_worker(
                     std::mem::take(&mut queue.jobs)
                 };
                 notify_round(&mut outbox, &mut sockets, jobs, &targets.load(), policy);
-                // Room opens only on an answer, a resend, a give-up or a new change, each of which
-                // ends the wait.
+                // Whatever opens room also ends this wait.
                 let timeout = outbox.next_due().map_or(Duration::MAX, |due| {
                     due.saturating_duration_since(Instant::now())
                 });
@@ -672,12 +617,10 @@ pub(crate) fn start_notify_dispatcher(
     spawn_notify_worker(targets, NotifyRetryPolicy::default(), shutdown)
 }
 
-/// Targets from the config, with each TSIG key already resolved.
 pub(crate) struct NotifyTargets(Vec<NotifyRuntimeTarget>);
 
 impl NotifyTargets {
-    /// Fails when a target's TSIG key is not in the config; going ahead without it would send that
-    /// target unsigned notifications.
+    /// Fails on an unknown TSIG key, or that target would get unsigned notifications.
     pub(crate) fn from_config(
         configured: &[onetdns_config::NotifyTarget],
         tsig_keys: &TsigKeys,

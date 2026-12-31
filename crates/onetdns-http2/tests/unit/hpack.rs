@@ -1,7 +1,6 @@
 use super::*;
 
 impl Decoder {
-    /// `decode` into a new list of any size.
     pub(crate) fn decoded(&mut self, block: &[u8]) -> Option<Fields> {
         let mut fields = Fields::default();
         self.decode(block, &mut fields, |_| true)?;
@@ -13,7 +12,6 @@ fn s(v: &[u8]) -> String {
     String::from_utf8(v.to_vec()).unwrap()
 }
 
-/// The header list in `block`, as text.
 fn decoded(d: &mut Decoder, block: &[u8]) -> Option<Vec<(String, String)>> {
     let fields = d.decoded(block)?;
     Some(fields.iter().map(|(n, v)| (s(n), s(v))).collect())
@@ -102,8 +100,7 @@ fn rfc_c31_request_with_huffman_and_indexing() {
 }
 
 #[test]
-/// RFC 7541 C.4: three requests sharing one dynamic table, which later blocks index by name
-/// and by whole entry.
+/// RFC 7541 C.4.
 fn rfc_c4_requests_share_the_dynamic_table() {
     let mut d = Decoder::new(4096);
     let first = [
@@ -142,7 +139,7 @@ fn rfc_c4_requests_share_the_dynamic_table() {
 }
 
 #[test]
-/// RFC 7541 C.5: responses in a 256-byte table, where inserts evict one entry or several.
+/// RFC 7541 C.5.
 fn rfc_c5_responses_evict_the_oldest_entries() {
     let mut d = Decoder::new(256);
     let first = b"\x48\x03302\x58\x07private\x61\x1dMon, 21 Oct 2013 20:13:21 GMT\
@@ -183,8 +180,6 @@ fn rfc_c5_responses_evict_the_oldest_entries() {
 }
 
 #[test]
-/// Entries of every size churn through the table and through size updates, and indexes keep
-/// matching a list of separate entries evicted the way RFC 7541 describes.
 fn the_table_matches_a_list_of_separate_entries() {
     use std::collections::VecDeque;
 
@@ -256,7 +251,6 @@ fn literal_with_incremental_indexing_roundtrips_dynamic() {
 }
 
 #[test]
-/// Allowing them mid-block desyncs the two tables.
 fn table_size_updates_are_limited_to_the_start_of_a_header_block() {
     let mut after_header = vec![0x82];
     encode_int(&mut after_header, 0, 5, 0x20);

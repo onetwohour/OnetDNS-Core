@@ -28,8 +28,6 @@ impl<'a, H> TestServer<'a, H>
 where
     H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
 {
-    /// `handler` gives a query's answer or the status to refuse it with; None ends the connection
-    /// without a word.
     pub fn new(path: &'a str, handler: H) -> Self {
         static NEVER: AtomicBool = AtomicBool::new(false);
         Self {
@@ -58,7 +56,6 @@ where
         self
     }
 
-    /// The graceful shutdown starts once it is set.
     pub fn stopping_at(mut self, stopping: &'a AtomicBool) -> Self {
         self.stopping = stopping;
         self
@@ -96,7 +93,6 @@ where
         }
     }
 
-    /// Returns the bytes of a request meant for the web server.
     pub fn h1(mut self, stream: &mut (impl Read + Write)) -> Result<Option<Vec<u8>>, H2Error> {
         let mut connection = H1::default();
         let (mut input, mut out) = (Vec::new(), Vec::new());
@@ -112,7 +108,7 @@ where
     }
 }
 
-/// All a client sends before the server may answer in place, so that no answer waits for another.
+/// All a client sends before the server may answer, so that no answer waits for another.
 fn first_frame(input: &[u8]) -> &[u8] {
     if input.starts_with(PREFACE) {
         return &input[..PREFACE.len()];
@@ -121,7 +117,6 @@ fn first_frame(input: &[u8]) -> &[u8] {
     whole.and_then(|whole| input.get(..whole)).unwrap_or(input)
 }
 
-/// False at the end of the input.
 fn read(stream: &mut impl Read, input: &mut Vec<u8>) -> Result<bool, H2Error> {
     let start = input.len();
     input.resize(start + 16 * 1024, 0);

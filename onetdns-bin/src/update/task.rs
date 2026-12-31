@@ -1,8 +1,4 @@
-//! Update check, apply, and rollback tasks and their state. The management API, the CLI, and the
-//! periodic check all call these functions. One task runs at a time per process, and the install
-//! directory lock serializes processes. Tasks and check results belong to the process, not to a
-//! server generation; the last check result lives only in memory and is empty after a restart until
-//! the next check.
+//! Belongs to the process, not to a generation.
 
 use std::path::Path;
 use std::sync::{Mutex, Once};
@@ -22,8 +18,7 @@ use super::version::Version;
 use super::{RELEASE_TARGET, VERSION};
 use crate::cli::UpdateAction;
 
-/// Delay from server readiness to the first periodic check, so a process stuck in a crash loop does
-/// not call the GitHub API on every start.
+/// So a process in a crash loop does not call the GitHub API on every start.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(10 * 60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const SCHEDULE_TICK: Duration = Duration::from_secs(30);
@@ -47,7 +42,7 @@ impl Task {
 
 static RUNNING: Mutex<Option<Task>> = Mutex::new(None);
 
-/// Held while a task runs; dropping it lets the next one start.
+/// Dropping it lets the next task start.
 pub(crate) struct Running(Task);
 
 impl Running {
@@ -62,7 +57,6 @@ impl Drop for Running {
     }
 }
 
-/// Fails while another update task runs.
 pub(crate) fn begin(task: Task) -> Result<Running, String> {
     let mut running = RUNNING.lock_recover();
     if let Some(other) = *running {
@@ -80,13 +74,11 @@ struct Checked {
     at: u64,
     /// A result checked on another channel counts as no result.
     channel: UpdateChannel,
-    /// Err holds why the check failed.
     outcome: Result<Finding, String>,
 }
 
 static LAST: Mutex<Option<Checked>> = Mutex::new(None);
 
-/// The asset key and trusted signing keys, or why this binary takes no part in updates.
 pub(crate) fn participation() -> Result<(&'static str, TrustedKeys), String> {
     let target = RELEASE_TARGET.ok_or_else(|| {
         "This is not an official release build, so it does not check for or install updates"
@@ -97,7 +89,6 @@ pub(crate) fn participation() -> Result<(&'static str, TrustedKeys), String> {
     Ok((target, keys))
 }
 
-/// Neither records nor logs the result.
 fn find(resolver: &HostResolver, channel: UpdateChannel) -> Result<Finding, String> {
     let (target, keys) = participation()?;
     let current = Version::parse(VERSION)
@@ -105,7 +96,6 @@ fn find(resolver: &HostResolver, channel: UpdateChannel) -> Result<Finding, Stri
     release::check(&current, channel, target, &keys, resolver)
 }
 
-/// Records the result for the status response and logs it.
 pub(crate) fn check(
     _running: &Running,
     resolver: &HostResolver,
@@ -143,8 +133,7 @@ pub(crate) fn check(
     outcome
 }
 
-/// `version` is the one the operator saw. A different result from the last check is refused, so a
-/// result that changed between checks never installs a version the operator did not see.
+/// Never installs a version the operator did not see.
 pub(crate) fn confirmed(version: &str, channel: UpdateChannel) -> Result<Release, String> {
     match LAST
         .lock_recover()
@@ -163,8 +152,7 @@ pub(crate) fn confirmed(version: &str, channel: UpdateChannel) -> Result<Release
     }
 }
 
-/// The caller starts the new version. The new binary must accept `config`, the server's config
-/// file, before the swap, and `file_runs` must find that the file holds the settings that run.
+/// `file_runs` must find that the config file holds the settings that run.
 pub(crate) fn install_release(
     _running: &Running,
     release: &Release,
@@ -188,7 +176,6 @@ pub(crate) fn install_release(
         })
 }
 
-/// The caller starts the restored version.
 pub(crate) fn rollback(_running: &Running, config: Option<&Path>) -> Result<Swapped, String> {
     apply::rollback(config).inspect_err(|error| {
         onetdns_core::warn!(
@@ -199,7 +186,6 @@ pub(crate) fn rollback(_running: &Running, config: Option<&Path>) -> Result<Swap
     })
 }
 
-/// Called by management API tasks after the swap. Returns the text for the task result.
 pub(crate) fn activate(swapped: &Swapped) -> String {
     if launch::request_restart() {
         format!(
@@ -214,7 +200,6 @@ pub(crate) fn activate(swapped: &Swapped) -> String {
     }
 }
 
-/// One line, for the task list and the CLI.
 pub(crate) fn describe(finding: &Finding) -> String {
     match finding {
         Finding::UpToDate => format!("OnetDNS {VERSION} is the newest release"),
@@ -234,8 +219,7 @@ fn json_text(value: Option<&str>) -> String {
     value.map_or_else(|| "null".to_string(), onetdns_core::json::escape)
 }
 
-/// For the running config `cfg`. Executable hashes are not computed, since the dashboard asks
-/// often; applying and rolling back check them.
+/// Leaves executable hashes out, since the dashboard asks often.
 pub(crate) fn status_json(cfg: &Config) -> String {
     let channel = cfg.update_channel;
     // A node on another version is kept out of its Raft cluster until the others match it.
@@ -299,20 +283,15 @@ pub(crate) fn status_json(cfg: &Config) -> String {
     )
 }
 
-/// What the periodic check reads from the current generation.
 struct Feed {
-    /// Reads that generation's running config; None while periodic checks are off.
+    /// None while periodic checks are off.
     channel: Box<dyn Fn() -> Option<UpdateChannel> + Send>,
     resolver: HostResolver,
 }
 
-/// From the most recently ready generation.
 static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
-/// Called when a generation is ready. The first call starts the periodic thread, which outlives
-/// generations and runs until the process exits: DNS is paused during a generation switch, and the
-/// switch must not wait for a check that can take tens of seconds. A binary that takes no part in
-/// updates starts no thread.
+/// The thread outlives generations: a switch must not wait for a check.
 pub(crate) fn schedule(
     channel: impl Fn() -> Option<UpdateChannel> + Send + 'static,
     resolver: HostResolver,
@@ -340,8 +319,7 @@ pub(crate) fn schedule(
     });
 }
 
-/// Checks when due. When checks are off or another update task runs, it looks again next tick. The
-/// next due time is set only after a check finishes.
+/// The next due time is set only after a check finishes.
 fn run_schedule(mut due: Uptime) {
     loop {
         std::thread::sleep(SCHEDULE_TICK);
@@ -363,8 +341,7 @@ fn run_schedule(mut due: Uptime) {
     }
 }
 
-/// The CLI update command. It runs no server, so it only swaps and leaves the restart to the
-/// operator. Name resolution and the new version's config check use the given config file.
+/// Runs no server, so it leaves the restart to the operator.
 pub(crate) fn run_cli(action: UpdateAction, config: Option<&Path>) -> Result<(), String> {
     let cfg = onetdns_config::Config::load_or_default(config)
         .map_err(|error| format!("Could not read the configuration: {error}"))?;

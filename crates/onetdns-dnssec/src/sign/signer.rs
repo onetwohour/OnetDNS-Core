@@ -1,6 +1,3 @@
-//! A zone's signing keys, the DNSKEY, CDS and CDNSKEY records that publish them, and the RRSIGs
-//! they make.
-
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::SigningKey;
@@ -15,8 +12,7 @@ pub(super) const INCEPTION_SKEW: u64 = 3_600;
 /// Shorter means more re-signing; longer means a revoked key stays usable longer.
 pub(super) const VALIDITY: u64 = 14 * 86_400;
 
-/// Algorithm 15 signs more cheaply, but validators that lack it treat the zone as insecure, so the
-/// default stays 13.
+/// Validators without algorithm 15 treat its zones as insecure, so 13 is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SignAlgorithm {
     #[default]
@@ -35,7 +31,6 @@ impl SignAlgorithm {
         }
     }
 
-    /// `None` for an unknown name.
     pub fn from_str(raw: &str) -> Option<Self> {
         match raw {
             "ecdsap256" => Some(SignAlgorithm::EcdsaP256),
@@ -46,7 +41,6 @@ impl SignAlgorithm {
     }
 }
 
-/// The single source of the algorithm number: signatures, DNSKEYs and PEM all branch here.
 enum SignKey {
     EcdsaP256(SigningKey),
     Ed25519(Box<ed25519_dalek::SigningKey>),
@@ -62,7 +56,6 @@ impl SignKey {
         }
     }
 
-    /// Rehashes a seed that is not a valid key.
     fn from_seed(algorithm: SignAlgorithm, seed: [u8; 32]) -> Self {
         match algorithm {
             SignAlgorithm::EcdsaP256 => SignKey::EcdsaP256(key_from_seed(seed)),
@@ -95,7 +88,6 @@ impl SignKey {
         }
     }
 
-    /// x||y for P-256, the 32-byte key for Ed25519, the encoded key for ML-DSA-44.
     fn public_key(&self) -> Vec<u8> {
         match self {
             SignKey::EcdsaP256(key) => {
@@ -126,7 +118,6 @@ impl SignKey {
         }
     }
 
-    /// The PEM says which algorithm it holds.
     fn from_pkcs8_pem(pem: &str) -> Option<Self> {
         if let Ok(key) = SigningKey::from_pkcs8_pem(pem) {
             return Some(SignKey::EcdsaP256(key));
@@ -138,23 +129,16 @@ impl SignKey {
     }
 }
 
-/// Without a KSK the one key also serves as the SEP. With one, the KSK signs the DNSKEY RRset
-/// and the ZSK signs the rest.
 pub struct ZoneSigner {
-    /// Signs everything when there is no KSK.
     key: SignKey,
-    /// Signs only the DNSKEY RRset.
     ksk: Option<SignKey>,
 
-    /// The zone apex: signer name and DNSKEY owner.
     pub owner: Name,
 
-    /// Published in the DNSKEY RRset for a rollover but not used to sign.
     published_extra: Vec<Dnskey>,
 }
 
 impl ZoneSigner {
-    /// One ZSK that also serves as the SEP.
     pub fn generate(owner: Name, seed: [u8; 32]) -> ZoneSigner {
         Self::generate_with(owner, seed, SignAlgorithm::default())
     }
@@ -172,7 +156,6 @@ impl ZoneSigner {
         self.key.algorithm()
     }
 
-    /// Only the KSK goes to the parent as a DS, so the ZSK can roll freely.
     pub fn generate_split(owner: Name, zsk_seed: [u8; 32], ksk_seed: [u8; 32]) -> ZoneSigner {
         Self::generate_split_with(owner, zsk_seed, ksk_seed, SignAlgorithm::default())
     }
@@ -191,7 +174,6 @@ impl ZoneSigner {
         }
     }
 
-    /// Restarting with the same key keeps cached signatures valid.
     pub fn from_pkcs8_pem(pem: &str, owner: Name) -> Option<ZoneSigner> {
         let key = SignKey::from_pkcs8_pem(pem)?;
         Some(ZoneSigner {
@@ -202,8 +184,6 @@ impl ZoneSigner {
         })
     }
 
-    /// `None` when either fails to parse: reading one and generating the other would publish a
-    /// DNSKEY that does not match the signing key.
     pub fn from_pkcs8_pems(
         zsk_pem: &str,
         ksk_pem: Option<&str>,
@@ -222,19 +202,16 @@ impl ZoneSigner {
         })
     }
 
-    /// A rollover publishes the new key first and moves signing only after validators have seen it;
-    /// switching at once fails validation in between.
+    /// RFC 6781: a key signs only after validators have seen it published.
     pub fn with_published_keys(mut self, extra: Vec<Dnskey>) -> Self {
         self.published_extra = extra;
         self
     }
 
-    /// Keeps the key across restarts.
     pub fn to_pkcs8_pem(&self) -> Option<Zeroizing<String>> {
         self.key.to_pkcs8_pem()
     }
 
-    /// `None` when the keys are not split.
     pub fn ksk_pem(&self) -> Option<Zeroizing<String>> {
         self.ksk.as_ref()?.to_pkcs8_pem()
     }
@@ -243,7 +220,6 @@ impl ZoneSigner {
         self.ksk.is_some()
     }
 
-    /// The ZSK, the KSK if any, and the prepublished keys.
     pub fn dnskeys(&self) -> Vec<Dnskey> {
         let mut v = vec![self.dnskey()];
         if let Some(k) = self.ksk_dnskey() {
@@ -253,13 +229,11 @@ impl ZoneSigner {
         v
     }
 
-    /// Flags 257 (SEP) when there is no KSK, 256 otherwise.
     pub fn dnskey(&self) -> Dnskey {
         let flags = if self.ksk.is_some() { 256 } else { 257 };
         dnskey_of(&self.key, flags)
     }
 
-    /// Always flagged SEP.
     pub fn ksk_dnskey(&self) -> Option<Dnskey> {
         self.ksk.as_ref().map(|k| dnskey_of(k, 257))
     }
@@ -294,15 +268,12 @@ impl ZoneSigner {
         v
     }
 
-    /// From the KSK if any, else the ZSK. The parent points at this key, so it must not change when
-    /// the ZSK rolls.
     pub fn ds(&self) -> Option<Ds> {
         let key = self.ksk_dnskey().unwrap_or_else(|| self.dnskey());
         Ds::from_dnskey(&key, &self.owner, 2)
     }
 
-    /// The child's request for the parent's DS. The parent applies it as is, so it must match the
-    /// real SEP key or the delegation breaks.
+    /// A parent applies CDS as it is, so it must match the key that signs the DNSKEY set.
     pub fn cds_cdnskey_records(&self, ttl: u32) -> Vec<Record> {
         let key = self.ksk_dnskey().unwrap_or_else(|| self.dnskey());
         let Some(ds) = self.ds() else {
@@ -326,7 +297,6 @@ impl ZoneSigner {
         ]
     }
 
-    /// Microseconds per Ed25519 signature, for comparison with algorithm 13.
     pub fn bench_ed25519_sign_us(iterations: usize) -> f64 {
         if iterations == 0 {
             return 0.0;
@@ -342,7 +312,6 @@ impl ZoneSigner {
         started.elapsed().as_secs_f64() * 1e6 / iterations as f64
     }
 
-    /// Microseconds per signature over a fixed digest, measuring the curve operation alone.
     pub fn bench_raw_sign_us(&self, iterations: usize) -> f64 {
         if iterations == 0 {
             return 0.0;
@@ -355,8 +324,7 @@ impl ZoneSigner {
         started.elapsed().as_secs_f64() * 1e6 / iterations as f64
     }
 
-    /// The KSK signs the DNSKEY RRset and the ZSK the rest. The labels field leaves out a leading
-    /// `*`, since validators use it to undo wildcard expansion. `None` for an empty RRset.
+    /// The labels field leaves out a leading `*`; validators undo wildcard expansion with it.
     pub fn sign_rrset(&self, rrset: &[Record], now: u64) -> Option<Record> {
         let first = rrset.first()?;
         let (signing_key, key_tag) = if first.rtype.0 == 48 {
@@ -397,8 +365,6 @@ impl ZoneSigner {
     }
 }
 
-/// Rehashes a seed outside the group order: the chance is negligible, but key generation must not
-/// panic.
 fn key_from_seed(seed: [u8; 32]) -> SigningKey {
     let mut seed = Zeroizing::new(seed);
     loop {
@@ -412,7 +378,6 @@ fn key_from_seed(seed: [u8; 32]) -> SigningKey {
     }
 }
 
-/// The public part of a stored ZSK, for the prepublication list.
 pub fn zsk_dnskey_from_pkcs8_pem(pem: &str) -> Option<Dnskey> {
     let key = SignKey::from_pkcs8_pem(pem)?;
     Some(dnskey_of(&key, 256))

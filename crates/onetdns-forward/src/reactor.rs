@@ -1,10 +1,3 @@
-//! Event-driven forwarding: one thread keeps many queries to upstream servers in flight, where the
-//! blocking path holds a thread per query. It asks in plain DNS, over UDP and over TCP for an
-//! answer that came back truncated, and in DoT, DoH, DoQ and DoH3, where the queries to one server
-//! share a connection; a forwarder with any other upstream stays on the blocking path. Which
-//! upstream to ask, how long to wait and what an answer means come from the `Walk` the blocking
-//! path drives too.
-
 mod link;
 
 use std::collections::HashMap;
@@ -26,52 +19,39 @@ use crate::upstream::{Endpoint, Transport};
 use crate::{validate_response, ForwardError};
 use link::{LinkTry, Links, LINK};
 
-/// Identifies a submitted query. The caller picks it and gets it back in the completion.
 pub type Token = u64;
 
 pub enum Completion {
-    /// The answer, with the index of the upstream that gave it among the forwarder's upstreams.
     Answer(Token, Message, usize),
 
     Fail(Token, ForwardError),
 }
 
 pub enum Submit {
-    /// Asked upstream.
     Accepted,
 
-    /// Joined an identical query already in flight.
     Merged,
 
     Full,
 
-    /// Only the blocking path can ask the forwarder's upstreams, or the query cannot be sent.
     Rejected,
 }
 
-/// One event-driven lane of forwarding, one per thread. It takes no lock per query.
 pub struct ForwardReactor<'a> {
-    /// How many sockets it may hold now, which leaves as many for others.
     left: fn() -> usize,
     exchanges: Vec<Option<Box<Exchange>>>,
     free: Vec<usize>,
-    /// Identical queries in flight, to the exchange that asks for all of them.
     asking: HashMap<Key, usize>,
     timers: Timers,
-    /// Queries that ended, for the caller to take.
     pub done: Vec<Completion>,
     sockets: Sockets<'a>,
 }
 
-/// What the exchanges ask through.
 struct Sockets<'a> {
     udp: UdpSockets<'a>,
-    /// Connections to the DoT, DoH, DoQ and DoH3 upstreams, shared by every exchange.
     links: Links,
 }
 
-/// What makes two queries the same to an upstream: the name in any case, the type and class, and
-/// the flags that change the answer.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     name: Vec<u8>,
@@ -96,24 +76,19 @@ impl Key {
     }
 }
 
-/// One query and the upstreams asked for it.
 struct Exchange {
     ask: Ask,
     walk: Walk,
     key: Key,
-    /// The query that started it, and those that joined.
     first: Token,
     joined: Vec<Token>,
-    /// The batch being asked: one upstream, or several under the parallel strategy.
     attempts: Vec<Attempt>,
 }
 
-/// What an exchange asks every upstream, and what their answers must match.
 struct Ask {
     forwarder: Arc<Forwarder>,
     request: Message,
     query: UpstreamQuery,
-    /// The exchange's slot, which tags its sockets and by which a link wakes it.
     slot: usize,
 }
 
@@ -121,16 +96,13 @@ struct Attempt {
     upstream: usize,
     to: SocketAddr,
     started: Instant,
-    /// When this upstream's answer is given up on.
     deadline: Instant,
     io: Io,
 }
 
 enum Io {
     Udp(Udp, Resend),
-    /// Asked again after a truncated answer, or the upstream speaks only TCP.
     Tcp(Box<ConnectionExchange>),
-    /// DoT, DoH, DoQ or DoH3, on a link other exchanges may share.
     Link(LinkTry),
 }
 
@@ -150,26 +122,21 @@ impl<'a> ForwardReactor<'a> {
         }
     }
 
-    /// Queries in flight, counting identical ones once.
     fn live(&self) -> usize {
         self.exchanges.len() - self.free.len()
     }
 
-    /// Whether sockets are left for another query to `forwarder`. One always fits, or with few left
-    /// it would never resolve anything.
+    /// One always fits, or with few sockets left nothing would ever resolve.
     pub fn has_capacity(&self, forwarder: &Forwarder) -> bool {
         let live = self.live();
         live == 0 || (live + 1).saturating_mul(forwarder.sockets()) <= (self.left)()
     }
 
-    /// To be called as each exchange starts or ends.
     fn fit_spares(&mut self, forwarder: &Forwarder) {
         let in_use = self.live().saturating_mul(forwarder.sockets());
         self.sockets.udp.fit(in_use);
     }
 
-    /// Asks `forwarder`'s upstreams for `request`, unless an identical query to the same forwarder
-    /// is already in flight, which this one then joins.
     pub fn submit(
         &mut self,
         forwarder: &Arc<Forwarder>,
@@ -228,8 +195,7 @@ impl<'a> ForwardReactor<'a> {
         Submit::Accepted
     }
 
-    /// `ready` is what the poller found. An event may be stale, its exchange over or its descriptor
-    /// reused; every read is non-blocking and checked, so it costs one empty read.
+    /// An event may be stale; reads never block, so that costs one empty read.
     pub fn advance(&mut self, ready: &[Ready], now: Instant) {
         for event in ready {
             let slot = event.tag as usize;
@@ -266,15 +232,12 @@ impl<'a> ForwardReactor<'a> {
         })
     }
 
-    /// When to call `advance` again though the poller finds nothing ready. What a submit left to do
-    /// is not counted: the caller advances after its submits, before it waits.
+    /// What a submit left to do is not counted: the caller advances before it waits.
     pub fn next_wake(&self) -> Option<Instant> {
         let link = self.sockets.links.next_wake();
         self.timers.next_due().into_iter().chain(link).min()
     }
 
-    /// Moves on the try whose `socket` is ready, or without one those on a link and those whose
-    /// time is up.
     fn drive(&mut self, slot: usize, socket: Option<Handle>, now: Instant) {
         let Some(exchange) = self.exchanges.get_mut(slot).and_then(Option::as_mut) else {
             return;
@@ -323,8 +286,6 @@ impl<'a> ForwardReactor<'a> {
         self.timers.arm(slot, exchange.wake_by());
     }
 
-    /// Ends exchange `slot` for every query that asked, with a final `answer` and the upstream that
-    /// gave it, or else the walk's best answer or last failure. Tries still out are given up.
     fn finish(&mut self, slot: usize, answer: Option<(Message, usize)>, now: Instant) {
         let Some(exchange) = self.exchanges[slot].take().map(|exchange| *exchange) else {
             return;
@@ -341,7 +302,6 @@ impl<'a> ForwardReactor<'a> {
         self.deliver(exchange.first, &exchange.joined, outcome);
     }
 
-    /// Hands `outcome`, an answer and the upstream that gave it, to every query that asked.
     fn deliver(
         &mut self,
         first: Token,
@@ -366,8 +326,6 @@ impl Sockets<'_> {
 }
 
 impl Exchange {
-    /// Asks the walk's next batch, skipping upstreams that could not be asked. False once no
-    /// upstream or no time is left.
     fn ask_next(&mut self, sockets: &mut Sockets, now: Instant) -> bool {
         let batch = self.ask.forwarder.batch();
         while let Some((positions, timeout)) = self.walk.take(batch, batch) {
@@ -482,7 +440,6 @@ impl Attempt {
         }
     }
 
-    /// When `advance` has something to do even if the socket stays quiet.
     fn wake_by(&self) -> Instant {
         match &self.io {
             Io::Udp(_, resend) => resend.at().min(self.deadline),
@@ -491,7 +448,6 @@ impl Attempt {
         }
     }
 
-    /// Does what the socket allows without waiting. Some once this upstream's try is over.
     fn advance(
         &mut self,
         ask: &Ask,
@@ -515,8 +471,7 @@ impl Attempt {
         }
     }
 
-    /// Asks the same upstream over TCP, within this try's time. The UDP socket goes first: it may
-    /// hold the last place for one.
+    /// The UDP socket goes first: it may hold the last place for one.
     fn over_tcp(self, ask: &Ask, sockets: &mut Sockets) -> Result<Self, ForwardError> {
         if let Io::Udp(udp, _) = self.io {
             sockets.udp.close(udp);
@@ -525,7 +480,6 @@ impl Attempt {
         Ok(Attempt { io, ..self })
     }
 
-    /// A query still waiting on a link stops waiting.
     fn close(self, result: &Result<Message, ForwardError>, sockets: &mut Sockets, now: Instant) {
         match self.io {
             Io::Udp(udp, _) => sockets.udp.close(udp),
@@ -535,9 +489,7 @@ impl Attempt {
     }
 }
 
-/// The next datagram, when it comes from `to` and answers the query; None when none has arrived
-/// or it does not. One datagram per call, so a flood of forged ones at this port cannot keep the
-/// thread from the other sockets; the poller reports the socket again while more wait.
+/// One a call, so a flood of forged datagrams cannot keep the thread from other sockets.
 fn read_answer(
     udp: &Udp,
     to: SocketAddr,

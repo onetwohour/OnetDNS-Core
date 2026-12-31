@@ -383,8 +383,7 @@ function Invoke-ProposalBatch($LeaderNode, [int]$First, [int]$Count) {
     }
 
     while ($pending.Count -gt 0) {
-        # Keep resource sampling alive while idle, but wake immediately when any
-        # request completes so each latency is captured at its own completion.
+        # Wakes when any request completes, so each latency ends at its own completion.
         $delay = [Threading.Tasks.Task]::Delay(20)
         $waiters = [Threading.Tasks.Task[]]@(@($pending | ForEach-Object { $_.Task }) + $delay)
         $null = ([Threading.Tasks.Task]::WhenAny($waiters)).GetAwaiter().GetResult()

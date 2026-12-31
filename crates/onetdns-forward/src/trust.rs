@@ -1,6 +1,3 @@
-//! Trust in TLS upstreams: the revocation hook run after each handshake, the key exchange policy,
-//! and the scope that ties cached connections to them and to the trust store.
-
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
@@ -11,23 +8,18 @@ use crate::ForwardError;
 
 type RevocationHook = Arc<dyn Fn(&[X509], &str) -> Result<(), String> + Send + Sync>;
 
-/// Ties the connection cache to the trust store and the policies a connection is made under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TlsCacheScope {
-    /// Identifies the trust store contents.
     trust: [u8; 32],
-    /// Identifies the revocation hook; 0 when none is installed.
     revocation_generation: u64,
     key_exchange: KeyExchangePolicy,
 }
 
 impl TlsCacheScope {
-    /// What a connection cached under this scope is made with.
     pub(crate) fn key_exchange(self) -> KeyExchangePolicy {
         self.key_exchange
     }
 
-    /// What a server must still pass on a connection made under this scope.
     pub(crate) fn clearance(self) -> Clearance {
         if self.revocation_generation == 0 {
             Clearance::Given
@@ -50,8 +42,6 @@ const UNSET: Policy = Policy {
     key_exchange: KeyExchangePolicy::PreferHybrid,
 };
 
-/// Read for every connection and replaced only with the config, so a read takes no lock another
-/// thread holds.
 #[cfg(not(test))]
 static POLICY: std::sync::LazyLock<onetdns_core::SnapshotCell<Policy>> =
     std::sync::LazyLock::new(|| onetdns_core::SnapshotCell::from_pointee(UNSET));
@@ -83,9 +73,7 @@ pub(crate) fn tls_cache_scope(trust: &TrustStore) -> TlsCacheScope {
     })
 }
 
-/// Runs right after the TLS handshake, before a query is sent, so no query goes to an upstream with
-/// a revoked certificate. The hook gets the verified chain, where the certificate after the leaf is
-/// the leaf's issuer.
+/// The certificate after the leaf is the leaf's issuer.
 pub fn set_revocation_hook(f: Box<dyn Fn(&[X509], &str) -> Result<(), String> + Send + Sync>) {
     let hook: RevocationHook = Arc::from(f);
     change_policy(|policy| Policy {
@@ -109,7 +97,6 @@ fn next_generation(generation: u64) -> u64 {
         .expect("Revocation policy generations exhausted")
 }
 
-/// Connections and tickets cached under another policy are not used again.
 pub fn set_key_exchange_policy(key_exchange: KeyExchangePolicy) {
     change_policy(|policy| Policy {
         key_exchange,
@@ -117,13 +104,10 @@ pub fn set_key_exchange_policy(key_exchange: KeyExchangePolicy) {
     });
 }
 
-/// For a connection that is not cached; a cached one takes its scope's.
 pub(crate) fn key_exchange_policy() -> KeyExchangePolicy {
     read_policy(|policy| policy.key_exchange)
 }
 
-/// The revocation hook in force when a connection is made, which its certificate is checked with
-/// whatever the policy is by then.
 pub(crate) struct RevocationCheck(Option<RevocationHook>);
 
 impl RevocationCheck {
@@ -131,7 +115,6 @@ impl RevocationCheck {
         RevocationCheck(read_policy(|policy| policy.revocation.clone()))
     }
 
-    /// Passes when no hook is installed: revocation checking is optional and enforced only when on.
     pub(crate) fn run(&self, verified_chain: &[X509], host: &str) -> Result<(), ForwardError> {
         if let Some(hook) = &self.0 {
             hook(verified_chain, host).map_err(|e| {
@@ -141,7 +124,7 @@ impl RevocationCheck {
         Ok(())
     }
 
-    /// Runs on a thread of its own: the check may wait on the network.
+    /// On a thread of its own, as the check may wait on the network.
     fn start(self, verified_chain: &[X509], host: &str) -> Result<Checking, ForwardError> {
         let (done, running) = pipe()?;
         let (tell, verdict) = sync_channel(1);
@@ -156,7 +139,6 @@ impl RevocationCheck {
     }
 }
 
-/// Whether a server whose handshake is over may be asked.
 pub(crate) enum Clearance {
     Owed(RevocationCheck),
     Checking(Checking),
@@ -164,16 +146,13 @@ pub(crate) enum Clearance {
     Refused,
 }
 
-/// A revocation check running on another thread.
 pub(crate) struct Checking {
-    /// Readable once `verdict` has the outcome.
     done: Pipe,
     verdict: Receiver<Result<(), ForwardError>>,
 }
 
 impl Clearance {
-    /// Whether the server may be asked. The first call starts the check. A `resumed` connection
-    /// presents no certificate, and the one its ticket came from was checked.
+    /// A resumed connection shows no certificate; the one its ticket came from was checked.
     pub(crate) fn settle(
         &mut self,
         resumed: bool,
@@ -202,7 +181,6 @@ impl Clearance {
         matches!(self, Clearance::Given)
     }
 
-    /// What turns readable when a running check ends.
     pub(crate) fn checking(&self) -> Option<&Pipe> {
         match self {
             Clearance::Checking(checking) => Some(&checking.done),

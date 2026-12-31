@@ -1,6 +1,3 @@
-//! DNSSEC lifetime caps for the cache. Signature expiry and the received TTL of the covered RRset
-//! together keep a signature that will expire from being cached as a validated answer.
-
 use onetdns_proto::{Record, RecordType};
 
 /// Caching past signature expiry would serve expired signatures as validated.
@@ -39,7 +36,6 @@ pub(crate) fn dnssec_ttl_cap(
         .min()
 }
 
-/// A cap from the RRSIG records alone, without the covered RRset.
 fn rrsig_record_ttl_cap(
     answers: &[Record],
     authorities: &[Record],
@@ -66,11 +62,7 @@ fn rrsig_record_ttl_cap(
     (has_rrsig, cap)
 }
 
-/// Some(u32::MAX) for an unsigned AD=0 response. With AD set or any RRSIG present, the received
-/// TTL, the Original TTL and the signature expiry are all checked: CD queries and paths without
-/// validation can return signed answers with AD=0, so AD alone cannot decide.
-///
-/// None when no valid RRSIG cap is found.
+/// AD alone cannot decide: CD queries can bring signed answers with AD=0.
 pub(crate) fn cache_dnssec_ttl_cap(
     authentic: bool,
     answers: &[Record],

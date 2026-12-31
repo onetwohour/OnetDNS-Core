@@ -16,7 +16,6 @@ use crate::zones::secondary::testing::{
 };
 use crate::zones::secondary::xfr::{encode_xfr_request, XfrFrame};
 
-/// Sends a valid transfer at a limited throughput.
 fn xfr_throttled_record_server(
     records: Vec<onetdns_proto::Record>,
     chunk_bytes: usize,
@@ -53,14 +52,6 @@ fn xfr_throttled_record_server(
 }
 
 #[test]
-/// Early in a transfer no bytes are credited, so the budget is nearly just the base time, which
-/// is set long enough for a late first byte on a loaded machine. The server sends at several
-/// times the throughput floor, so the budget stays ahead of elapsed time even when sleeps
-/// stretch. The record count makes the transfer outlast the base time while keeping each
-/// message under 65535 bytes.
-///
-/// With smaller numbers the test would finish within the base time and prove nothing; the
-/// elapsed-time assertion below catches that.
 fn axfr_progress_extends_the_total_deadline() {
     use onetdns_proto::{Name, RData, Record, Soa};
 
@@ -450,7 +441,6 @@ fn stalls_after_first_frame_primary(
     (address, server)
 }
 
-/// SOA and two transfer frames, all under a valid TSIG chain.
 fn signed_secondary_xfr_primary(
     origin: String,
     key: onetdns_dnssec::tsig::TsigKey,
@@ -525,7 +515,6 @@ fn signed_secondary_xfr_primary(
 }
 
 #[test]
-/// The TSIG chain starts from the request MAC.
 fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
     let origin = "signed-secondary.test";
     let key = onetdns_dnssec::tsig::TsigKey::new(
@@ -905,7 +894,6 @@ fn secondary_xfr_admission_test_server(
     (address, server)
 }
 
-/// Starts what a start from `cfg` does, with `timeout` for each exchange.
 fn spawn_secondary_refresh_with_timeout(
     cfg: &Config,
     tsig_keys: TsigKeys,
@@ -921,12 +909,10 @@ fn spawn_secondary_refresh_with_timeout(
 
 const PRIMARY: &str = "192.0.2.53:53";
 
-/// Zone state serving `zones`, whose NOTIFY queue sends nothing.
 fn serving(zones: onetdns_authority::ZoneStore) -> ZoneState {
     crate::zones::testing::serving(zones, crate::zones::CatalogSerials::beside(None))
 }
 
-/// A refresh task the test drives by hand.
 fn refresh_for(
     entries: Vec<XferEntry>,
     zones: onetdns_authority::ZoneStore,
@@ -943,7 +929,6 @@ fn refresh_for(
     .0
 }
 
-/// The zone's next job, taken out ahead of the others as NOTIFY takes it.
 fn take(refresh: &mut Refresh, origin: &str) -> SecondaryRefreshJob {
     let name = zone_name(origin);
     // Earlier checks finished on the clock, so their NOTIFY wait ends long after time 0.
@@ -954,7 +939,6 @@ fn take(refresh: &mut Refresh, origin: &str) -> SecondaryRefreshJob {
     job
 }
 
-/// One refresh of `origin` that ends in `result`, as the task runs it.
 fn refreshed(refresh: &mut Refresh, origin: &str, result: Result<SecondaryXferOutcome, String>) {
     let mut job = take(refresh, origin);
     refresh.sync(&mut job, &refresh.store.load());
@@ -973,7 +957,6 @@ fn catalog_refreshed(refresh: &mut Refresh, catalog: &str, serial: u32, members:
     );
 }
 
-/// Polls the admitted transfers until `count` of them are received.
 fn receive(refresh: &mut Refresh, count: usize) {
     let limit = std::time::Instant::now() + Duration::from_secs(5);
     while refresh.prepared.len() < count {
@@ -998,14 +981,11 @@ fn soa_zone(origin: &str, serial: u32, [refresh, retry, expire]: [u32; 3]) -> Zo
     .unwrap()
 }
 
-/// `zone` as a configured secondary's transfers leave it in the store.
 fn transferred(zone: Zone) -> Zone {
     zone.with_source_name(Arc::from(crate::zones::secondary::SECONDARY_SOURCE))
 }
 
 #[test]
-/// Counting only the zones due would hold a large catalog's primary to one query at a time, and
-/// counting the zones of other primaries would burst queries at a primary that serves few.
 fn the_window_to_a_primary_counts_the_zones_it_serves() {
     let primary = || {
         let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -1180,8 +1160,6 @@ fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
 }
 
 #[test]
-/// The NOTIFY wait grows only with checks that found nothing; one that took something answers the
-/// next NOTIFY at once, since the primary may have changed again.
 fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
     let primary = PRIMARY.parse().unwrap();
     let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
@@ -1349,7 +1327,6 @@ fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
         [300, 60, 600],
     ))]);
     let mut refresh = refresh_for(vec![entry], zones, Duration::from_secs(1));
-    // What the file holds after the task reads `clocks`, when it held 7 before.
     let mut written = |clocks: Clocks| {
         mark_secondary_refresh(&path, 7, 1)?;
         refresh.follow_wall_clock(clocks);

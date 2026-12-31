@@ -1,6 +1,3 @@
-//! The memory this process may use. Budgets for what clients can make the process hold are shares
-//! of it, so they follow the machine instead of a fixed figure.
-
 #[cfg(target_os = "linux")]
 mod cgroup;
 
@@ -11,9 +8,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// Bytes the process may use: physical memory, or less where its cgroups allow less or its address
-/// space cannot hold that much. Zero when the system does not say, so that what is budgeted from it
-/// is refused rather than guessed. Read once.
+/// Zero when the system does not say, so what is budgeted from it is refused.
 pub fn limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -33,51 +28,33 @@ pub fn limit() -> usize {
     })
 }
 
-/// The half of `limit()` for what the operator sizes: the answer cache, filters and zones.
 pub fn configured() -> usize {
     limit() / 2
 }
 
-/// What outsiders fill. An attacker can fill all at once, so each gets an equal part.
+/// An attacker can fill all at once, so each gets an equal part.
 #[derive(Clone, Copy, Debug)]
 pub enum Holder {
-    /// What recursion learns about zones and their name servers.
     RecursionCaches,
-    /// DNSSEC chains validated for forwarded answers.
     ForwardChains,
-    /// Keys shared with DNSCrypt clients.
     DnscryptKeys,
     ExtraWorkers,
-    /// Answers waiting to be written to the shared cache.
     SharedCacheWrites,
-    /// DNS clients' connections, as they are when they ask nothing.
     OpenConnections,
-    /// Queries that wait on upstream servers, relayed DNSCrypt queries and TFTP transfers, each
-    /// with its socket.
     Exchanges,
-    /// Input, queries and output held for those connections.
     Connections,
-    /// Connections to the management API, and its requests from their first byte until they are
-    /// answered.
     ControlRequests,
-    /// DoH requests over TCP, from their first byte until their answers are sent.
     DohRequests,
-    /// HTTP responses to this server's own requests, from their first byte until they are taken.
     UpstreamResponses,
     AuthorityServers,
-    /// TLS handshake messages still arriving.
     HandshakeMessages,
-    /// Query records the collector or the query log's disk has yet to take, and dnstap frames.
     QueryLogWrites,
-    /// Token buckets the query rate limits keep, one per source or subnet.
     RateLimitBuckets,
-    /// Leases, offers and declined addresses DHCPv4 and DHCPv6 clients make the server keep.
     DhcpLeases,
-    /// Signatures of TSIG-signed updates, kept until they expire so none is accepted twice.
     TsigSignatures,
 }
 
-/// The holders that count what they keep, in whose parts others may keep something meanwhile.
+/// Those that count what they keep, so others may borrow the rest.
 const LENDERS: [Holder; 6] = [
     Holder::Connections,
     Holder::ControlRequests,
@@ -90,7 +67,6 @@ const LENDERS: [Holder; 6] = [
 impl Holder {
     const COUNT: usize = 17;
 
-    /// Bytes this holder may keep.
     pub fn bytes(self) -> usize {
         // Naming every holder makes a new one fail to compile until it is counted.
         match self {
@@ -114,16 +90,13 @@ impl Holder {
         }
     }
 
-    /// `bytes`, and what the lenders leave of theirs, and `other`, which borrows too and keeps
-    /// `held`. A holder that comes to need its part gets it back, so this suits only what soon ends
-    /// or can be ended at any time.
+    /// The owner gets it back at any time, so only for what soon ends or can be ended.
     pub(crate) fn with_lent(self, other: Self, held: usize) -> usize {
         let unused = LENDERS.iter().map(|lender| lender.budget().unused());
         let lent = other.bytes() + unused.sum::<usize>();
         self.bytes() + lent.saturating_sub(held)
     }
 
-    /// What the whole process pays from for this holder.
     pub fn budget(self) -> &'static Arc<Budget> {
         static BUDGETS: [OnceLock<Arc<Budget>>; Holder::COUNT] =
             [const { OnceLock::new() }; Holder::COUNT];
@@ -131,17 +104,12 @@ impl Holder {
     }
 }
 
-/// The most a std `HashMap` or `HashSet` keeps per entry of type `T`, a key and value pair for a
-/// map: each of its slots holds a `T` and a control byte. Removed entries leave tombstones, and a
-/// table over 7/16 full of entries doubles rather than clear them, so it can reach nearly 32/7
-/// slots per entry, as long as [`crate::shrink_if_sparse`] gives back what removals leave.
+/// Tombstones: a table over 7/16 full doubles instead of clearing them.
 pub const fn map_entry_bytes<T>() -> usize {
     (32 * (size_of::<T>() + 1)).div_ceil(7)
 }
 
-/// A std `HashMap` that knows what it holds. A removed entry can leave a tombstone, whose slot
-/// stays taken but which `HashMap::capacity` no longer counts. Only removals lower that capacity
-/// and growth sets it to the table's, so the map notes it before anything that may remove.
+/// A tombstone keeps its slot but leaves `HashMap::capacity`.
 pub struct CountedMap<K, V> {
     map: HashMap<K, V>,
     /// The table's capacity as of the last removal.
@@ -149,13 +117,10 @@ pub struct CountedMap<K, V> {
 }
 
 impl<K, V> CountedMap<K, V> {
-    /// The least each entry adds to [`Self::held`]: a table has at least 8/7 slots for each entry
-    /// it has room for.
+    /// A table has at least 8/7 slots for each entry it has room for.
     pub const LEAST_ENTRY_BYTES: usize = 8 * (size_of::<(K, V)>() + 1) / 7;
 
-    /// What the table holds: a power of two slots, 7/8 of them usable (all but one below eight),
-    /// each a key and value pair and a control byte, then a group of at most 16 more control
-    /// bytes, aligned to the group.
+    /// std's table: a power of two slots, 7/8 usable, and a group of 16 control bytes.
     pub fn held(&self) -> usize {
         let capacity = self.capacity.max(self.map.capacity());
         if capacity == 0 {
@@ -228,12 +193,7 @@ impl<K, V> Deref for CountedMap<K, V> {
     }
 }
 
-/// What a std `BTreeMap` from `K` to `V`, or a `BTreeSet` of `K` with `V` as `()`, holds: n
-/// entries hold at most `first + n * each`. A node holds up to 11 entries beside a parent pointer
-/// and two `u16`s, and an inner node adds 12 child pointers. The first 11 entries fit one leaf. A
-/// split leaves at least 5 entries on each side, and a removal that leaves fewer merges or refills
-/// the node, so every node but the root holds at least 5, and the inner nodes hold one entry fewer
-/// than there are leaves: n entries fill at most (n + 1)/6 leaves and (n + 19)/30 inner nodes.
+/// n entries hold at most `first + n * each`: std fills nodes with 5 to 11 entries.
 pub const fn tree_bytes<K, V>() -> (usize, usize) {
     let mut align = align_of::<usize>();
     if align_of::<K>() > align {
@@ -250,24 +210,18 @@ pub const fn tree_bytes<K, V>() -> (usize, usize) {
     (first, (5 * leaf + inner).div_ceil(30))
 }
 
-/// What a std `VecDeque`, `Vec` or `BinaryHeap` of `T` that [`queue_room`] shrinks keeps per
-/// entry: four slots. One with fewer than two entries may keep eight.
+/// Four slots; one with fewer than two entries may keep eight.
 pub const fn queue_entry_bytes<T>() -> usize {
     4 * size_of::<T>()
 }
 
-/// The capacity to shrink a queue of `len` entries to once a peak has passed, or None while it
-/// keeps no more than four slots per entry, or eight. It shrinks to twice its entries, so it takes
-/// as many pushes to grow again and half as many pops to shrink again, and one that empties after
-/// every push keeps its room.
+/// Shrinks to twice the entries, so growing and shrinking never alternate.
 pub fn queue_room(len: usize, capacity: usize) -> Option<usize> {
     let room = len.max(2).saturating_mul(2);
     (capacity > room.saturating_mul(2)).then_some(room)
 }
 
-/// Appends `data` to `buf`, growing it by doubling as a `Vec` does but not past `end`, the most it
-/// is meant to hold. Data that overruns `end` grows it by doubling again, so data cut into single
-/// bytes still moves each byte only a few times.
+/// Doubles as `Vec` does, but not past `end`, the most it is meant to hold.
 pub fn extend_within(buf: &mut Vec<u8>, data: &[u8], end: usize) {
     let needed = buf.len() + data.len();
     if needed > buf.capacity() && needed <= end {
@@ -277,9 +231,7 @@ pub fn extend_within(buf: &mut Vec<u8>, data: &[u8], end: usize) {
     buf.extend_from_slice(data);
 }
 
-/// Bytes that many shares draw on, such as the connections of every listener. A share may keep the
-/// limit divided by the number of shares even when the budget is spent; past that it grows only
-/// into room left, so a few large shares cannot get the others refused.
+/// A few large shares cannot get the others refused.
 #[derive(Debug)]
 pub struct Budget {
     used: AtomicUsize,
@@ -298,7 +250,6 @@ impl Budget {
         Self::limited(Limit::Fixed(limit))
     }
 
-    /// Its limit is what `limit` returns at the time.
     pub fn following(limit: fn() -> usize) -> Self {
         Self::limited(Limit::Now(limit))
     }
@@ -326,9 +277,7 @@ impl Budget {
         self.limit().saturating_sub(self.used())
     }
 
-    /// What a share holding `held` may keep however full the budget is, with `used` spent. A share
-    /// holding nothing has none while the budget is overspent, or each share that joins then would
-    /// add its part to what the others still hold above theirs.
+    /// None while overspent, or new shares would add to what the others hold.
     fn part(&self, held: usize, used: usize) -> usize {
         let limit = self.limit();
         if held == 0 && used > limit {
@@ -338,7 +287,6 @@ impl Budget {
     }
 }
 
-/// One share of a [`Budget`]. What it keeps goes back when it is dropped.
 #[derive(Debug)]
 pub struct Share {
     budget: Arc<Budget>,
@@ -358,8 +306,7 @@ impl Share {
         self.held.load(Ordering::Relaxed)
     }
 
-    /// Changes `current` bytes of what this share keeps to `target`. Growth the room left does not
-    /// cover is refused, changing nothing, when it would take the share past its part.
+    /// A refusal changes nothing.
     pub fn resize(&self, current: usize, target: usize) -> bool {
         let budget = &self.budget;
         if target > current {
@@ -388,7 +335,6 @@ impl Share {
         true
     }
 
-    /// Keeps `more` bytes, whether the budget has them or not.
     pub(crate) fn overdraw(&self, more: usize) {
         self.budget.used.fetch_add(more, Ordering::Relaxed);
         self.held.fetch_add(more, Ordering::Relaxed);
@@ -414,14 +360,10 @@ impl Share {
         true
     }
 
-    /// What [`Share::resize`] lets this share grow by now: the room left in the budget, or what is
-    /// left of its part, whichever is more.
     pub fn room(&self) -> usize {
         self.room_with(0, 0)
     }
 
-    /// What [`Share::room`] would be with `current` bytes of what this share keeps changed to
-    /// `target`.
     pub fn room_with(&self, current: usize, target: usize) -> usize {
         let budget = &self.budget;
         let changed = |bytes: usize| bytes.saturating_sub(current).saturating_add(target);
@@ -430,8 +372,7 @@ impl Share {
         left.max(budget.part(held, used).saturating_sub(held))
     }
 
-    /// False while the budget is overspent and this share keeps more than its part; its owner then
-    /// lets it go. Shares within their part fit the limit together, so they never have to.
+    /// False while the budget is overspent and this share keeps more than its part.
     pub fn fits(&self) -> bool {
         let (used, held) = (self.budget.used(), self.held());
         used <= self.budget.limit() || held <= self.budget.part(held, used)
@@ -447,7 +388,6 @@ impl Drop for Share {
     }
 }
 
-/// Bytes whose memory a [`Share`] pays for, grown by [`Share::reserve`].
 #[derive(Debug)]
 pub struct Buffer {
     bytes: Vec<u8>,
@@ -462,7 +402,6 @@ impl Buffer {
         }
     }
 
-    /// `bytes` as they are, paid for by their capacity.
     pub fn adopt(share: Share, bytes: Vec<u8>) -> Result<Self, Vec<u8>> {
         if share.resize(0, bytes.capacity()) {
             Ok(Self { bytes, share })
@@ -475,7 +414,6 @@ impl Buffer {
         &self.share
     }
 
-    /// Appends `more`, grown by [`Share::reserve`]. False, appending nothing, if refused.
     pub fn extend(&mut self, more: &[u8], limit: usize) -> bool {
         if !self.share.reserve(&mut self.bytes, more.len(), limit) {
             return false;
@@ -484,12 +422,11 @@ impl Buffer {
         true
     }
 
-    /// Drops the first `count` bytes. Their room stays, paid for, for the bytes that come next.
+    /// Their room stays, paid for, for the bytes that come next.
     pub fn consume(&mut self, count: usize) {
         self.bytes.drain(..count);
     }
 
-    /// The bytes, and the share that pays for them until its owner lets it go.
     pub fn into_parts(self) -> (Vec<u8>, Share) {
         (self.bytes, self.share)
     }
@@ -503,14 +440,12 @@ impl std::ops::Deref for Buffer {
     }
 }
 
-/// Changes bytes in place; only `extend` can grow what the share pays for.
 impl std::ops::DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
     }
 }
 
-/// A value and the share that pays for what it holds.
 #[derive(Debug)]
 pub struct Paid<T> {
     value: T,

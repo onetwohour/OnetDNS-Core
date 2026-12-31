@@ -7,10 +7,9 @@ from dataclasses import dataclass
 
 from fixtures import Mix
 
-# Offered loads: a home network, an office, and a busy shared resolver.
+# Queries a second of a home network, an office and a busy shared resolver.
 HOME, OFFICE, BUSY = 100, 1_000, 10_000
-# NXDOMAIN for absent and blocked names, and NOERROR also for engines that answer a blocked name
-# with 0.0.0.0. The upstream fails names outside its zone, so NOERROR for one proves the block.
+# Some engines answer a blocked name with 0.0.0.0 under NOERROR.
 ANSWERED = frozenset({"NOERROR", "NXDOMAIN"})
 MIX = Mix()
 
@@ -23,18 +22,15 @@ class Scenario:
     queries: str = "hot"  # hot, unique, blocked, mix, or hierarchy
     warm: str | None = None  # hot or mix: asked once before the measured load
     transports: tuple[str, ...] = ("udp",)
-    # A new connection for every query over anything but UDP.
     per_connection: bool = False
     cores: tuple[int, ...] = (1,)
-    # Offered queries a second; None asks as fast as answers come back, 0 sends nothing.
+    # Queries a second; None asks as fast as answers come back, 0 sends nothing.
     rates: tuple[int | None, ...] = (None,)
-    # Connections that only rest, for what each of them costs in memory.
     resting: int = 0
     rtt_ms: float = 0.0  # round trip to the upstream servers
     loss: float = 0.0  # percent of upstream exchanges lost
     upstream: str = "udp"  # how forwarding engines ask the upstream: udp, dot, doh, doq, or doh3
     rules: int = 0  # blocklist size
-    # The engine's own cache size, query log, and statistics instead of the shared settings.
     defaults: bool = False
     expect: frozenset[str] = frozenset({"NOERROR"})
 
@@ -61,8 +57,7 @@ SCENARIOS = (
     Scenario("block-1m", BLOCK, queries="blocked", rules=1_000_000, expect=ANSWERED),
     Scenario("mix", MIXED, queries="mix", warm="mix", rates=(HOME, OFFICE, BUSY), rtt_ms=20,
              rules=100_000, expect=ANSWERED),
-    # The upstream one hop away: a closed loop could keep only so many misses waiting on a far
-    # one, and its rate would be that wait's, not the engine's.
+    # On a far upstream a closed loop would measure its wait, not the engine.
     Scenario("mix-max", MIXED, queries="mix", warm="mix", cores=(1, 4), rules=100_000,
              expect=ANSWERED),
     Scenario("mix-defaults", MIXED, queries="mix", warm="mix", rates=(OFFICE,), rtt_ms=20,

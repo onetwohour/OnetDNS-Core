@@ -22,8 +22,6 @@ fn section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// A module of `() -> ()` functions with these bodies, each without locals or its final end.
-/// The first is exported as `f`.
 fn module_with_bodies(bodies: &[Vec<u8>]) -> Vec<u8> {
     let mut m = HEADER.to_vec();
     section(&mut m, 1, &[1, 0x60, 0, 0]);
@@ -48,7 +46,6 @@ fn parse(wat: &str) -> Arc<Module> {
     Arc::new(Module::parse(&wat::parse_str(wat).unwrap()).unwrap())
 }
 
-/// Calls export `f` under the limits of a policy call.
 fn run(wat: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
     call(&parse(wat), args)
 }
@@ -163,7 +160,6 @@ fn module_semantics_are_checked_on_load() {
 }
 
 #[test]
-/// The text format cannot write this, so the official scripts never reach the binary check.
 fn a_type_with_two_supertypes_is_rejected() {
     let sub = |supers: &[u8]| {
         let mut payload = vec![
@@ -193,7 +189,6 @@ fn a_type_with_two_supertypes_is_rejected() {
 }
 
 #[test]
-/// Ops are larger than the bytes they come from, so the module-wide count caps decoding memory.
 fn translated_op_count_is_bounded_per_module() {
     let body: Vec<u8> = [0x41, 0, 0x1a].repeat(600_000);
     assert!(Module::parse(&module_with_bodies(&[body.clone()])).is_ok());
@@ -205,7 +200,6 @@ fn translated_op_count_is_bounded_per_module() {
 }
 
 #[test]
-/// Neither the validator nor the interpreter recurses on nesting.
 fn deep_nesting_does_not_use_the_host_stack() {
     let depth = 200_000;
     let mut body = [0x02, 0x40].repeat(depth);
@@ -341,7 +335,6 @@ fn growing_pays_fuel_for_what_it_zeroes() {
 }
 
 #[test]
-/// One query must not see what the guest wrote during another.
 fn a_reused_store_starts_from_zeroed_memory() {
     let module = parse(r#"(module (memory (export "memory") 1))"#);
     let mut first = Instance::instantiate(&module, 1_000, 2 << 20).unwrap();
@@ -393,7 +386,6 @@ fn call_indirect_checks_the_function_type() {
 }
 
 #[test]
-/// Compilers that know reference types write the table index as a two-byte LEB128 zero.
 fn call_indirect_reads_the_table_index_as_leb128() {
     let mut wasm = HEADER.to_vec();
     wasm.extend_from_slice(&[1, 5, 1, 0x60, 0, 1, 0x7f]);

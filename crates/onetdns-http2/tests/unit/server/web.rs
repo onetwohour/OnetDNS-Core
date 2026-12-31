@@ -17,8 +17,6 @@ use crate::server::TestServer;
 use crate::testing::send_frame;
 
 #[test]
-/// A page goes to the web server as HTTP/1.1 with cookies joined, and its response loses the
-/// HTTP/1.1 connection headers. DNS on the same connection still works.
 fn a_shared_listener_passes_other_requests_to_the_web_server() {
     let web = fixed_web(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage"
@@ -78,7 +76,6 @@ fn a_shared_listener_passes_other_requests_to_the_web_server() {
     let _ = server.join();
 }
 
-/// A JSON POST to `path`, its body to follow.
 fn json_post(path: &str) -> Vec<u8> {
     hpack::encode_response(&[
         (":method", "POST"),
@@ -90,9 +87,6 @@ fn json_post(path: &str) -> Vec<u8> {
 }
 
 #[test]
-/// A web body grows in the memory for web requests as it arrives, and an answered request gives
-/// that memory back. A body the memory cannot hold even alone gets the web server's refusal whole,
-/// then RST_STREAM NO_ERROR to stop the upload (RFC 9113).
 fn a_web_body_is_paid_for_as_it_arrives() {
     let web = fixed_web_holding(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
     let (addr, server) = spawn_shared(web.clone());
@@ -135,9 +129,6 @@ fn a_web_body_is_paid_for_as_it_arrives() {
 }
 
 #[test]
-/// A body that fits only once other requests are answered is refused for now. While the refusal
-/// waits for the client's window, the body still arriving is dropped without resetting the stream.
-/// RST_STREAM NO_ERROR follows the refusal's last byte unless the request ended meanwhile.
 fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
     let web = fixed_web_holding(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
     let (addr, server) = spawn_shared(web.clone());
@@ -150,7 +141,6 @@ fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
         (5, b"and the end".as_slice(), flags::END_STREAM),
     ] {
         open_stream(&mut client, sid, &json_post("/v1/setup"));
-        // Beside stream 1 a stream's part is 128 bytes, and 106 are left.
         send_frame(&mut client, frame_type::DATA, 0, sid, &[b' '; 129]).unwrap();
         let refused = barrier(&mut client);
         assert_eq!(
@@ -224,8 +214,6 @@ fn only_dns_queries_at_the_root_are_kept_from_the_web_server() {
 }
 
 #[test]
-/// `:method` and `:path` go into the request line and must not break it; HTTP/2 header rules
-/// still apply.
 fn web_requests_keep_the_request_line_and_header_rules() {
     let base: [(&'static [u8], &'static [u8]); 3] = [
         (b":method", b"POST"),
@@ -287,7 +275,6 @@ fn web_requests_keep_the_request_line_and_header_rules() {
     );
 }
 
-/// `bytes` in a buffer that a budget of its own pays for.
 fn paid(bytes: &[u8]) -> Buffer {
     let mut body = Buffer::new(Share::new(Arc::new(Budget::new(1 << 20))));
     assert!(body.extend(bytes, bytes.len()));
@@ -295,8 +282,6 @@ fn paid(bytes: &[u8]) -> Buffer {
 }
 
 #[test]
-/// The head goes in front of the body in the buffer that pays for it. A request the memory for web
-/// requests cannot hold even alone is too large; one it cannot hold beside the others waits.
 fn a_web_request_is_built_in_the_memory_of_its_body() {
     let login = owned_headers(&[
         (b":method", b"POST"),
@@ -347,8 +332,6 @@ fn web_replies_that_cannot_pass_as_they_are_become_502() {
     assert!(reply.fields.is_empty());
 }
 
-/// One HTTP/1.1 connection on a shared listener whose web server has `requests`: the request
-/// handed to the web server, or else the response.
 fn serve_shared_h1(request: &[u8], memory: usize) -> (Option<Vec<u8>>, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -372,7 +355,6 @@ fn serve_shared_h1(request: &[u8], memory: usize) -> (Option<Vec<u8>>, Vec<u8>) 
 }
 
 #[test]
-/// HTTP/1.1 is routed by its first request; a non-DNS request is returned unanswered.
 fn a_shared_http1_connection_goes_to_the_web_server_on_its_first_request() {
     let page: &[u8] = b"POST /v1/login HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
     let (handed, _) = serve_shared_h1(page, 1024);
@@ -387,7 +369,6 @@ fn a_shared_http1_connection_goes_to_the_web_server_on_its_first_request() {
 }
 
 #[test]
-/// Before routing, a head may take the web server's memory for requests, more or less than DoH's.
 fn a_shared_http1_head_may_take_the_memory_for_web_requests() {
     let head = |len: usize| {
         let mut head = b"GET / HTTP/1.1\r\nHost: dns.test\r\nX-Fill: ".to_vec();

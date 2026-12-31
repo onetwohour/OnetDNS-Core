@@ -1,6 +1,4 @@
-// The page: navigation, the theme and what every view shares.
-
-/** The page's data-dc-script calls this with support.js's base class. */
+// The page's data-dc-script calls this with support.js's base class.
 function dashboardComponent(DCLogic) {
 class Component extends DCLogic {
   language=new Language(this);
@@ -27,9 +25,7 @@ class Component extends DCLogic {
     const state={
       theme:this.initialTheme(),
       view:'dashboard',
-      // 폭 0은 "좁은 화면"이 아니라 "아직 배치되지 않음"이다. 숨은 탭이나 표시되지 않은
-      // 틀에서 마운트되면 0이 오는데, 그것을 모바일로 읽으면 데스크톱에서 사이드바가
-      // 사라진 채 고착된다.
+      // Width 0 means not laid out yet, as in a hidden tab, not a narrow window.
       vw:window.innerWidth||1280,vh:window.innerHeight||800,forms:{}
     };
     for(const part of this.parts){
@@ -45,19 +41,17 @@ class Component extends DCLogic {
     this.applyDocumentTheme(this.state.theme);
     for(const part of this.parts)part.start();
     for(const [id,view] of Object.entries(this.views))if(view.refreshMs)this.every(view.refreshMs,()=>{if(this.state.loggedIn&&this.state.view===id)view.refresh();});
-    // 이전 버전이 저장소에 넣어 둔 제어 토큰을 지운다. 이제 쓰지 않는 값이고, 남겨 두면
-    // 스크립트가 읽을 수 있는 곳에 비밀이 그대로 있는 셈이다.
+    // Earlier versions stored the control token here.
     try{localStorage.removeItem('onetdns_token');}catch(e){}
     requestAnimationFrame(this.language.localizeDom);
     this._onResize=()=>{if(window.innerWidth>0)this.setState(s=>({vw:window.innerWidth,vh:window.innerHeight,navOpen:s.navOpen&&window.innerWidth<SIDEBAR_WIDTH}));};
-    // 숨은 채로 마운트되면 배치가 늦어 resize가 오지 않을 수 있다. 보일 때 다시 측정한다.
+    // A page mounted hidden may get no resize event, so measure again once it shows.
     this._onVisible=()=>{this.toasts.runCountdowns();if(document.visibilityState==='visible')this._onResize();};
     this._onSubmitEnter=(e)=>{if(e.key!=='Enter'||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return;const target=e.target;if(!target||target.tagName!=='INPUT'||!target.hasAttribute('data-dc-tpl'))return;const box=target.closest&&target.closest('[data-submit-enter]');if(!box)return;const submit=box.querySelector('[data-enter-submit]:not([disabled])');if(!submit||submit.offsetParent===null)return;e.preventDefault();e.stopImmediatePropagation();submit.click();};
     this._onPopState=()=>{const view=this.viewFromLocation();if(view!==this.state.view)this.show(view);};
     window.addEventListener('resize',this._onResize);
     document.addEventListener('visibilitychange',this._onVisible);
     window.addEventListener('popstate',this._onPopState);
-    // 초안은 이 탭의 메모리에만 있다. 경고 없이 떠나면 적용한 줄 알았던 변경이 사라진다.
     this._onBeforeUnload=(e)=>{if(Object.keys(this.state.configDraft).length){e.preventDefault();e.returnValue='';}};
     window.addEventListener('beforeunload',this._onBeforeUnload);
     document.addEventListener('keydown',this._onSubmitEnter,true);
@@ -91,13 +85,7 @@ class Component extends DCLogic {
   viewFromLocation(){ const id=location.hash.replace(/^#\/?/,''); return this.hasView(id)?id:'dashboard'; }
   go(v){return ()=>{if(!this.hasView(v))return;if(v===this.state.view)return this.overlays.closeNav();history.pushState({view:v},'','#/'+v);this.show(v);};}
   show(v){ this.setState({view:v,...this.overlays.leaveView()}); }
-  /**
-   * 읽기 전용 세션에서 변경 컨트롤을 잠근다.
-   *
-   * 템플릿이 그린 것만 고르면 React로 만든 버튼이 그대로 눌린다. 서랍은 본문 밖에
-   * 그려지므로 본문만 훑어도 놓친다. 둘 다 훑고, 조회에만 쓰는 것은
-   * data-readonly-safe로 빼 준다.
-   */
+  // Buttons made with React and the drawer outside the page body are locked too.
   syncReadonlyControls(){
     if(typeof document==='undefined')return;
     const readonly=this.state.authRole==='readonly';
@@ -167,7 +155,6 @@ class Component extends DCLogic {
     if(typeof matchMedia!=='undefined'&&matchMedia('(prefers-color-scheme: dark)').matches)return 'dark';
     return this.props.defaultTheme||'light';
   }
-  // The page outside the app shell and native form controls follow the theme too.
   applyDocumentTheme(theme){
     if(typeof document==='undefined')return;
     const root=document.documentElement;
@@ -195,7 +182,6 @@ class Component extends DCLogic {
     const view=this.openView();
     const langDD=this.overlays.picker('lang',this.t('언어'),s.lang,LANGUAGES,this.language.setLang);
     const configStatus=s.configStatus||{in_sync:true,changed_keys:[]};
-    // 확인 실패도 배너로 드러낸다. 어긋남과 구분해 문구·적용 버튼을 달리한다.
     const configCheckFailed=configStatus.check_failed===true;
     const configOutOfSync=configStatus.in_sync===false||configCheckFailed;
     const configStatusKeys=configCheckFailed?'':(configStatus.changed_keys||[]).join(', ');
@@ -210,11 +196,8 @@ class Component extends DCLogic {
       configOutOfSync, configStatusTitle:this.t(configCheckFailed?'설정 동기화 상태 확인 실패':'미적용 설정 파일 변경'), configStatusText, configStatusKeys, configApplyLabel:this.t('설정 파일 변경 적용'), configApplyDisabled:configCheckFailed||Object.keys(s.mutationPending||{}).length>0||s.authRole!=='admin', configApplyOpacity:(configCheckFailed||Object.keys(s.mutationPending||{}).length>0||s.authRole!=='admin')?'0.55':'1', applyDiskConfig:this.config.applyDiskConfig,
       loginEnabled:s.loginEnabled, noAccounts:!s.loginEnabled,
       setupCodeHint:s.setupCodeFile?this.t('OnetDNS가 이 파일에 적어 둔 코드를 붙여 넣으세요:')+' '+s.setupCodeFile:this.t('OnetDNS를 다시 시작하면 설정 파일 옆의 setup-code.txt에 코드를 적습니다.'), authPending:s.authPending, authButtonOpacity:s.authPending?'0.55':'1', loginButtonLabel:this.t(s.authPending?'확인 중…':'로그인'),
-      // 제어 토큰은 API 전용이다. 사람이 외워 넣을 값이 아니므로 웹 콘솔은 계정으로만 받는다.
       createAccount:this.session.createAccount, setupKeyDown:this.session.setupKeyDown,
       setupButtonLabel:this.t(s.authPending?'만드는 중…':'관리자 계정 만들기'),
-      // 세션이 끊겨 돌아온 것과 처음 여는 것은 다르다. 이유를 말하지 않으면 사용자는
-      // 자기가 로그아웃했는지 무언가 고장 났는지 알 수 없다.
       loginSubtitle:this.t(!s.loginEnabled?'처음 실행입니다. 관리자 계정을 만드세요'
         :s.loginNotice?s.loginNotice
         :'등록된 사용자 계정으로 로그인하세요'),

@@ -12,19 +12,12 @@ sha2.workspace = true
 zeroize.workspace = true
 
 [features]
-# RSA 테스트 서명기(rsa::testsign)를 외부 크레이트 테스트에 노출한다.
 rsa-test-sign = []
-# 디렉터리 sync 실패 주입(fs::FAIL_DIRECTORY_SYNC)을 외부 크레이트 테스트에 노출한다.
 fs-test-faults = []
-# 결정적 RNG 와 입력 변형기(fuzz)를 외부 크레이트 테스트에 노출한다.
 fuzz = []
-# 시험용 소켓 도우미(test_sockets)를 외부 크레이트 테스트에 노출한다.
 test-sockets = []
-# 시험이 어떻게 끝나든 지워지는 임시 디렉터리(test_scratch)를 외부 크레이트 테스트에 노출한다.
 test-scratch = []
-# 스레드를 따로 띄우지 않는 작업 풀(workers::Pool::without_extras)을 외부 크레이트 테스트에 노출한다.
 test-workers = []
-# 스레드가 쥔 힙과 할당 횟수를 세는 시험용 전역 할당기(test_alloc)를 테스트에 노출한다.
 test-alloc = []
 
 [target.'cfg(unix)'.dependencies]

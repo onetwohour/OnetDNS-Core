@@ -1,5 +1,3 @@
-//! TFTP for PXE boot. Only Unix has a real implementation; on other platforms no server opens.
-
 #[cfg(unix)]
 mod imp;
 #[cfg(unix)]

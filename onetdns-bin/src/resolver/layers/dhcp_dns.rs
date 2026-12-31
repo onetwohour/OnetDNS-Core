@@ -1,5 +1,3 @@
-//! Answers forward and reverse names from the DHCP lease pool.
-
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -10,17 +8,12 @@ use super::{answer_message, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
 use onetdns_edge::dhcp::{hostname_key, valid_host_label, LeaseNameIndex, MAX_HOSTNAME};
 
-/// A question lease data can answer.
 enum LeaseQuestion<'a> {
-    /// A or AAAA for a name one label under the local domain, with no dot in the label; holds that
-    /// label.
+    /// One label under the local domain, with no dot in it.
     Host(&'a [u8]),
-    /// PTR for an IPv4 reverse name.
     Reverse(Ipv4Addr),
 }
 
-/// The one rule for which questions the lease layer takes. Both names are uncompressed wire in any
-/// case.
 fn lease_question<'a>(qname: &'a [u8], qtype: u16, domain: &[u8]) -> Option<LeaseQuestion<'a>> {
     match RecordType(qtype) {
         RecordType::A | RecordType::AAAA => {
@@ -34,7 +27,7 @@ fn lease_question<'a>(qname: &'a [u8], qtype: u16, domain: &[u8]) -> Option<Leas
     }
 }
 
-/// `d.c.b.a.in-addr.arpa` with decimal labels and no leading zeros.
+/// Decimal labels without leading zeros.
 fn ipv4_reverse(qname: &[u8]) -> Option<Ipv4Addr> {
     const SUFFIX: &[u8] = b"\x07in-addr\x04arpa\x00";
     let mut octets = [0u8; 4];
@@ -62,8 +55,7 @@ fn local_domain(domain: &str) -> Option<Name> {
         .filter(|name| !name.is_root())
 }
 
-/// The questions the fast paths leave to this layer. Leases only hold addresses in the served
-/// subnet, so reverse names outside it stay on the fast paths.
+/// Leases only hold addresses in the served subnet.
 #[derive(Clone)]
 pub(crate) struct LeaseNameScope {
     domain: Name,
@@ -72,7 +64,6 @@ pub(crate) struct LeaseNameScope {
 }
 
 impl LeaseNameScope {
-    /// None when the domain is empty or the root.
     pub(crate) fn new(domain: &str, server_ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Self> {
         let mask = u32::from(mask);
         Some(Self {
@@ -82,7 +73,6 @@ impl LeaseNameScope {
         })
     }
 
-    /// `qname` is uncompressed wire in any case.
     pub(crate) fn takes(&self, qname: &[u8], qtype: u16) -> bool {
         match lease_question(qname, qtype, self.domain.as_uncompressed_wire()) {
             Some(LeaseQuestion::Host(_)) => true,
@@ -95,9 +85,7 @@ impl LeaseNameScope {
 pub struct DhcpDnsLayer {
     inner: Arc<dyn Resolver>,
     names: LeaseNameIndex,
-    /// None disables name answers.
     domain: Option<Name>,
-    /// Cap on answer TTLs.
     local_ttl: Arc<AtomicU32>,
 }
 
@@ -116,7 +104,7 @@ impl DhcpDnsLayer {
         }
     }
 
-    /// Never longer than the lease; None once it expired. Lease times are uptime seconds.
+    /// Lease times are uptime seconds.
     fn lease_ttl(&self, expiry: u64, now: u64) -> Option<u32> {
         let remaining = expiry.saturating_sub(now).min(u64::from(u32::MAX)) as u32;
         (remaining > 0).then(|| self.local_ttl.load(Ordering::Acquire).min(remaining))

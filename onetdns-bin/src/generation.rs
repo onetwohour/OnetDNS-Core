@@ -1,10 +1,6 @@
-//! The serving loop. Each generation serves one config; a restart starts the next only after
-//! the previous one has released its threads and listeners.
-
 mod control;
 mod handler;
 pub(crate) mod handoff;
-/// Config swaps without restart.
 pub(crate) mod hot_apply;
 mod jobs;
 
@@ -51,9 +47,6 @@ use handler::{build_native_server, NativeDeps};
 use hot_apply::slot_host_resolver;
 use jobs::singletons_restart;
 
-/// Runs the server in this process without a supervisor. Unless supervised, it handles the
-/// update record and rolls back a trial version that exits with an error before it is ready;
-/// after an apply-and-stop it starts the swapped binary.
 pub(crate) fn serve_directly(config: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     if !update::install::supervised_child() {
         match update::trial::on_start(&mut || {}) {
@@ -74,8 +67,6 @@ pub(crate) fn serve_directly(config: Option<PathBuf>, no_web: bool) -> BoxResult
     result
 }
 
-/// Each config reload starts a new generation after the old one has released its threads and
-/// listeners, so ports are free.
 pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     let _raft_process_cleanup = RaftProcessCleanup;
     start_without_web(no_web);
@@ -127,21 +118,14 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     )
 }
 
-/// The config file as the loop read it for a generation.
 #[derive(Clone)]
 pub(crate) struct StartFile {
-    /// What a later change to the file is judged against.
     pub(crate) text: onetdns_core::SecretString,
-    /// Whether the generation runs `text`. When the file could not start, the generation runs the
-    /// last text that started instead, which stays the last applied text.
+    /// False when the file could not start and the last text that did runs instead.
     pub(crate) runs: bool,
 }
 
-/// Runs generations until one exits. When the config file cannot start, the next generation runs
-/// the last text that started, and the file stays as it is: it holds what was asked for, including
-/// what the cluster agreed on, and a restarted process reads only the file. `failed` then says why.
-/// A generation that reloads leaves `dashboard` open for the next one, so the loop closes it once
-/// none follows.
+/// The file stays as it is when it cannot start: it holds what was asked for.
 fn run_generations(
     path: Option<&std::path::Path>,
     applied: &ConfigTextSlot,
@@ -149,7 +133,6 @@ fn run_generations(
     dashboard: &ControlListeners,
     mut serve: impl FnMut(Config, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
-    // The error the file failed with, and the text running in its place.
     let mut recovery: Option<(String, onetdns_core::SecretString)> = None;
     let result = loop {
         let next = match &recovery {
@@ -209,7 +192,6 @@ fn file_config(
     Ok((cfg, Some(StartFile { text, runs: true })))
 }
 
-/// The last text that started, with the config file as it is now.
 fn last_config(
     path: Option<&std::path::Path>,
     last: &onetdns_core::SecretString,
@@ -223,8 +205,6 @@ fn last_config(
     Ok((Config::from_toml_str(last)?, file))
 }
 
-/// The last text that started, when it can stand in for the config file: unless it is the text that
-/// just failed.
 fn fallback_text(
     path: Option<&std::path::Path>,
     applied: &ConfigTextSlot,
@@ -235,36 +215,27 @@ fn fallback_text(
 }
 
 #[derive(Clone, Default)]
-/// State that survives generations: the control listener and sign-in state.
 pub(crate) struct ServeShared {
     sessions: onetdns_control::SessionStore,
     password_guesses: onetdns_control::PasswordGuesses,
     control: ControlListeners,
-    /// Long-running job progress across generations. Update jobs run to the end regardless of
-    /// generation; a per-generation registry would strand their results and restart job numbers at
-    /// 1, so the dashboard would read another job's result.
+    /// Update jobs outlive a generation, and a new registry would reuse their numbers.
     pub(crate) jobs: Arc<JobRegistry>,
 
     pub(crate) metrics: tui::MetricsSlot,
     audit: Arc<Mutex<Option<onetdns_control::AuditLog>>>,
-    /// What the console shows of the running generation.
     pub(crate) console: tui::GenerationSlot,
 
-    /// Last config text that started.
     applied_config_text: ConfigTextSlot,
-    /// The one before it, for rollback.
     previous_config_text: ConfigTextSlot,
-    /// Why the config file did not start, while the last text that started runs in its place.
     start_failure: StartFailureSlot,
 
     pub(crate) links: Arc<handoff::Links>,
     mac_cache: Arc<mac::MacCache>,
 }
 
-/// Config text holding credentials, shared and zeroized on drop.
 pub(crate) type ConfigTextSlot = Arc<Mutex<Option<onetdns_core::SecretString>>>;
 
-/// A config file text a generation could not start, and the error it stopped with.
 pub(crate) struct StartFailure {
     pub(crate) text: onetdns_core::SecretString,
     pub(crate) error: String,
@@ -273,10 +244,7 @@ pub(crate) struct StartFailure {
 pub(crate) type StartFailureSlot = Arc<Mutex<Option<StartFailure>>>;
 
 impl ServeShared {
-    /// Reuses the previous generation's recorder and store with new settings, so statistics and
-    /// the query log survive reloads. A successor neither reads nor writes the saved ones: it adds
-    /// its predecessor's counts later and saves only then, holding what it logs until the store
-    /// opens.
+    /// A successor saves nothing until its predecessor has handed its counts over.
     fn open_metrics(
         &self,
         cfg: &Config,
@@ -346,9 +314,7 @@ impl ServeShared {
     }
 }
 
-/// Starts one generation (listeners, filters, zones, policy, control plane) and waits. Returns
-/// true to reload, false to exit. On Linux with `run_as_user`, the first call must come before
-/// any other thread exists, or privileges cannot be dropped.
+/// With `run_as_user`, the first call must come before any other thread exists.
 pub(crate) fn serve(
     cfg: Config,
     start_file: Option<StartFile>,
@@ -367,7 +333,6 @@ pub(crate) fn serve(
     Ok(running.wait_and_stop(&shared.links))
 }
 
-/// Applies the process-wide settings, then on Linux drops privileges before any thread starts.
 fn prepare_process(cfg: &Config) -> BoxResult<()> {
     cfg.validate()?;
     ensure_resolution_sources_not_self(cfg).map_err(|error| crate::anyhow!(error))?;
@@ -377,9 +342,7 @@ fn prepare_process(cfg: &Config) -> BoxResult<()> {
 
     #[cfg(target_os = "linux")]
     if let Some(user) = cfg.run_as_user.as_deref() {
-        // Called before any thread starts: the first generation drops privileges here, and later
-        // threads inherit the kept capabilities and locks. Every generation calls it so one that
-        // changed `run_as_user` does not keep running as the previous user without an error.
+        // Every generation, so one that changed `run_as_user` does not run as the previous user.
         if let Err(e) = crate::os::privdrop::drop_privileges(user, cfg.run_as_group.as_deref()) {
             return Err(crate::anyhow!(format!(
                 "Could not start this configuration because process privileges could not be dropped: {e}"
@@ -391,16 +354,13 @@ fn prepare_process(cfg: &Config) -> BoxResult<()> {
             "Running with user and group privileges dropped and further privilege gain blocked"
         );
     }
-    // The deadline and console threads also start after privileges are dropped; the deadline
-    // thread execs when the deadline passes.
+    // After privileges are dropped, as the threads would otherwise keep them.
     update::trial::start_deadline_timer();
     tui::start_drawing();
     Ok(())
 }
 
-/// What every part of one generation shares: the config and file it started from, the flags that
-/// end it, the threads it joins on the way out, and the slots its parts fill. Fields drop in this
-/// order when a start fails, so the threads are joined before the predecessor link closes.
+/// Fields drop in this order: the threads are joined before the predecessor link closes.
 struct Generation {
     cfg: Config,
     runtime_cfg: Arc<SnapshotCell<Config>>,
@@ -413,54 +373,37 @@ struct Generation {
     reload: Arc<Signal>,
     external_stop: Option<Arc<Signal>>,
     exclusive: handoff::Exclusive,
-    /// Set when this generation takes over from another process.
     predecessor: Option<handoff::PredecessorLink>,
     jobs: GenerationJobs,
     restarts: RestartHooks,
 }
 
-/// Handles a generation creates empty, for one part to fill and others to read.
 #[derive(Default)]
 struct Slots {
-    /// Certificates live in a swappable slot: a new certificate applies from the next connection
-    /// while listen sockets stay.
     tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    /// `None` while not forwarding.
     forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
-    /// The listeners the dashboard and console show.
     listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     dnscrypt_identity: DnscryptIdentitySlot,
-    /// `None` while DHCPv4 is off.
     dhcp: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
-    /// `None` while DHCPv6 is off.
     dhcp6: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
-    /// `None` until the query handler is built.
     native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     cache: Arc<cache::CacheSlot>,
     query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
-    /// Control-plane auth is built later; the slot is taken now so an accounts-only change can
-    /// swap the list without touching DNS.
     console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
 }
 
-/// What the management API leaves to the listeners and to the running generation.
 struct Control {
     auth: Arc<onetdns_control::Auth>,
     audit: onetdns_control::AuditLog,
-    /// Served by the DoH listener when it shares the dashboard address.
     dashboard: doh::DashboardSlot,
     hot_apply: Arc<hot_apply::HotApplyDeps>,
 }
 
-/// What a generation starts before its management API and query handler.
 struct Parts {
     forward_slot: native::ForwardSlot,
-    /// What the forward backend was seeded with from the saved upstream statistics.
     upstream_seed: Vec<onetdns_forward::UpstreamStatReport>,
-    /// Resolves the host names in the server's own HTTP requests.
     blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     blocklist_resolver: onetdns_http::HostResolver,
-    /// Resolves the OCSP and CRL hosts of upstream certificates.
     revocation_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     filters: filters::runtime::FilterState,
     vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
@@ -468,7 +411,6 @@ struct Parts {
     acl_state: Arc<DynamicAccessControl>,
     rate_state: Arc<DynamicRateLimiter>,
     zones: ZoneState,
-    /// Incoming NOTIFY wakes secondary refresh.
     notify_kick: Arc<native::NotifyKick>,
     policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     recorder: onetdns_control::Recorder,
@@ -515,11 +457,9 @@ impl Generation {
         }
     }
 
-    /// Starts each part after the ones it needs.
     fn start_parts(&mut self, shared: &ServeShared) -> BoxResult<Parts> {
         let (forward_slot, upstream_seed) = self.start_forward()?;
-        // The servers these resolvers ask change without restart; keeping the startup ones would
-        // fetch lists from old servers after an address change, so only the inside is swapped.
+        // The servers these ask change without a restart, so only the inside is swapped.
         let blocklist_resolver_slot = Arc::new(Mutex::new(blocklist_host_resolver(&self.cfg)));
         let blocklist_resolver = slot_host_resolver(&blocklist_resolver_slot);
         let revocation_resolver_slot = Arc::new(Mutex::new(revocation_host_resolver(&self.cfg)));
@@ -569,7 +509,6 @@ impl Generation {
         })
     }
 
-    /// The forward backend, seeded with the upstream statistics the last process saved.
     fn start_forward(
         &self,
     ) -> BoxResult<(
@@ -590,8 +529,6 @@ impl Generation {
         Ok((native::ForwardSlot::new(Some(forwarder)), upstream_seed))
     }
 
-    /// Loads the MAC vendor database, follows the neighbor table, and starts the edge services
-    /// and DHCP lease sync.
     fn start_edge(
         &mut self,
         shared: &ServeShared,
@@ -641,8 +578,6 @@ impl Generation {
         Ok(vendor_db)
     }
 
-    /// Starts the zones and the jobs around them: the certificate watch, the singleton jobs, the
-    /// zone watch, ZSK rollover, and zone transfers.
     fn start_zones(
         &mut self,
         filters: &filters::runtime::FilterState,
@@ -710,12 +645,10 @@ impl Generation {
         Ok((zones, notify_kick))
     }
 
-    /// Builds hot apply, then the management API and Raft, which apply changes through it.
     fn start_control(&mut self, shared: &ServeShared, parts: &Parts) -> BoxResult<Control> {
         let control_proxy = Arc::new(SnapshotCell::from_pointee(control_proxy_policy(&self.cfg)));
         let hot_appliers = hot_apply::build(self.hot_apply_deps(parts, control_proxy.clone()));
-        // The control plane is built even without a listen address, so adding one later only opens
-        // the listener.
+        // Built without an address too, so adding one later only opens the listener.
         let controls = control_api::build(self.control_deps(shared, parts, &hot_appliers));
         let state = shared.control_state(
             &self.cfg,
@@ -821,8 +754,7 @@ impl Generation {
         }
     }
 
-    /// The first start compares the file with the text this generation read; restarts run under
-    /// hot apply's config lock and skip that.
+    /// Restarts run under hot apply's config lock and skip the comparison.
     fn start_raft(&mut self, shared: &ServeShared, apply: HotConfigApply) -> BoxResult<()> {
         let restart_raft = raft_restart(
             self.config_path.clone(),
@@ -845,7 +777,6 @@ impl Generation {
         Ok(())
     }
 
-    /// Builds the query handler and fills the slots that wait for it.
     fn start_native(&self, parts: &Parts) -> BoxResult<Arc<native::NativeServer>> {
         let acl: Arc<dyn AccessControl> = parts.acl_state.clone();
         let rate_limiters: Vec<Arc<dyn RateLimiter>> = vec![parts.rate_state.clone()];
@@ -875,7 +806,6 @@ impl Generation {
         Ok(native_handler)
     }
 
-    /// Opens the listeners, or takes them over with the rest of the predecessor's service.
     fn open_listeners(
         self,
         shared: &ServeShared,
@@ -942,7 +872,6 @@ impl Generation {
         })
     }
 
-    /// Matches the listeners to a config.
     fn listeners_restart(
         &self,
         listeners: &Arc<ListenerSet>,
@@ -974,7 +903,6 @@ impl Generation {
     }
 }
 
-/// A generation that answers queries until a stop, a reload, or a successor ends it.
 struct Running {
     handover: handoff::Handoff,
     listeners: Arc<ListenerSet>,
@@ -986,16 +914,11 @@ struct Running {
     reload: Arc<Signal>,
     external_stop: Option<Arc<Signal>>,
     predecessor: Option<handoff::PredecessorLink>,
-    /// What hot apply swaps lives as long as the generation; see [`hot_apply::HotAppliers`].
     _hot_apply: Arc<hot_apply::HotApplyDeps>,
 }
 
 impl Running {
-    /// Makes the config it runs the recovery baseline, reports ready, schedules update checks, and
-    /// tells the predecessor. When the config changed while it started, the next generation, which
-    /// runs the change, does the first two: a supervisor that took this ready would end the
-    /// previous version while the next generation could still fail with no baseline to fall back
-    /// on.
+    /// With a change pending the next generation reports ready, as this one runs no longer.
     fn go_live(
         &mut self,
         shared: &ServeShared,
@@ -1037,8 +960,6 @@ impl Running {
         }
     }
 
-    /// Waits for a stop, a reload, or a successor, then stops this generation. Returns true to
-    /// reload.
     fn wait_and_stop(self, links: &handoff::Links) -> bool {
         let stopping = || stop_requested(self.external_stop.as_deref());
         let retry = || self.handover.exclusive.retry(&self.runtime_cfg);
@@ -1065,7 +986,7 @@ impl Running {
         self.listeners.close_all();
 
         self.service_cleanup.shutdown_and_join();
-        // A reload keeps the recorder and a successor took over the files; only a stop ends them here.
+        // A reload keeps the recorder and a successor took over the files.
         if stopped {
             if let Err(error) = self.handover.recorder.save_now() {
                 onetdns_core::warn!(event = "stats.final_save_failed", %error, "Could not save the last statistics and query log before stopping");
@@ -1087,11 +1008,9 @@ fn stop_requested(external_stop: Option<&Signal>) -> bool {
 enum Wake {
     Stop,
     Reload,
-    /// A new process asks to take over.
     Successor(handoff::SuccessorLink),
 }
 
-/// `between` runs before each wait, and names the time to run it again.
 fn wait_for_wake(
     reload: &Signal,
     external_stop: Option<&Signal>,
@@ -1136,7 +1055,6 @@ fn wait_for_wake(
     }
 }
 
-/// True when the file no longer holds the text this generation started from.
 fn config_changed_since(
     path: Option<&std::path::Path>,
     text: Option<&onetdns_core::SecretString>,
@@ -1149,7 +1067,6 @@ fn config_changed_since(
     }
 }
 
-/// How clients matching no access rule are handled, in words.
 pub(crate) fn unlisted_client_policy(cfg: &Config) -> &'static str {
     match cfg.acl_unlisted_effect() {
         None => "allowed",
@@ -1158,7 +1075,6 @@ pub(crate) fn unlisted_client_policy(cfg: &Config) -> &'static str {
     }
 }
 
-/// Summarizes this generation's protections and warns about risky or ineffective settings.
 fn log_generation_settings(cfg: &Config, rate_state: &DynamicRateLimiter) {
     if cfg.dns64_prefix.is_some() {
         onetdns_core::info!(event = "dns64.enabled", prefix = ?cfg.dns64_prefix, "Synthesizing AAAA from A for IPv6-only networks");
@@ -1197,7 +1113,6 @@ fn log_generation_settings(cfg: &Config, rate_state: &DynamicRateLimiter) {
     warn_advisories(cfg.advisories());
 }
 
-/// Settings that will not work under current conditions are reported, not refused.
 pub(crate) fn warn_advisories(advisories: Vec<String>) {
     for advisory in advisories {
         onetdns_core::warn!(

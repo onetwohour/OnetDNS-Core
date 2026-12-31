@@ -1,11 +1,4 @@
-//! The query log on disk. A directory holds segments; each is a data file of checksummed chunks of
-//! records and an index file with one entry per sealed block of about 64 KiB. An entry keeps the
-//! block's id and time range, which actions, transports, tags and flags occur in it, and a bloom
-//! filter over its clients and name suffixes, so a search reads only the blocks that can match.
-//!
-//! One thread owns the files and publishes a catalog of them. Searches read through that catalog,
-//! so they never wait for a write and never hold a lock across IO. Every byte read back is checked
-//! again: a chunk whose checksum fails is skipped, and at startup a torn tail is cut off.
+//! A chunk whose checksum fails is skipped; a torn tail is cut off at startup.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -31,10 +24,8 @@ const VERSION: u16 = 1;
 const FILE_HEADER: u64 = 64;
 const CHUNK_HEADER: usize = 24;
 const ENTRY_FIXED: usize = 80;
-/// No chunk is longer.
 const CHUNK_TARGET: usize = 64 * 1024;
-/// A block is sealed when its chunks reach this size or the next chunk would take it over. Filters
-/// are capped at `BLOOM_MAX`, so a bigger block would pass more searches it cannot match.
+/// Filters are capped at `BLOOM_MAX`, so a bigger block would pass more searches.
 const BLOCK_TARGET: u64 = 64 * 1024;
 const SEGMENT_MAX: u64 = 64 << 20;
 /// A segment is closed after a day, so age limits delete at most a day late.
@@ -46,50 +37,42 @@ const BLOOM_BITS_PER_ITEM: usize = 10;
 const BLOOM_PROBES: u32 = 4;
 const ITEM_CLIENT: u8 = 1;
 const ITEM_SUFFIX: u8 = 2;
-/// Mask marker: every record on disk, readable or not, is masked to at most the prefix lengths in
-/// it.
+/// Every record on disk is masked to at most the prefix lengths in this file.
 const MASKED_FILE: &str = "masked";
-/// Held while the store is open, so a second process cannot open it. Never deleted: a process that
-/// created it anew would hold a lock of its own.
+/// Never deleted: a process that created it anew would hold a lock of its own.
 const LOCK_FILE: &str = "lock";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub(crate) max_bytes: u64,
-    /// 0 keeps records whatever their age.
     pub(crate) retention_us: u64,
 }
 
 impl Limits {
-    /// Trimming deletes whole segments, so a quarter of the limit leaves about three quarters.
+    /// Trimming deletes whole segments, so about three quarters of the limit always stay.
     fn segment_bytes(&self) -> u64 {
         (self.max_bytes / 4).min(SEGMENT_MAX)
     }
 
-    /// Whether a record from `ts_us` is past retention at `now_us`.
     fn expired(&self, ts_us: u64, now_us: u64) -> bool {
         self.retention_us > 0 && ts_us < now_us.saturating_sub(self.retention_us)
     }
 }
 
-/// What a block holds, for skipping it without reading it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Summary {
     pub(crate) count: u32,
     pub(crate) first_id: u64,
-    /// One past the last id.
     pub(crate) end_id: u64,
     pub(crate) ts_min: u64,
     pub(crate) ts_max: u64,
     pub(crate) actions: u8,
     pub(crate) transports: u8,
     pub(crate) flags: u16,
-    /// Bit `n` for tag `n` below 32.
     pub(crate) tags: u32,
 }
 
 impl Summary {
-    /// A record this version cannot show counts only for its id and time.
     fn add(&mut self, id: u64, ts_us: u64, record: Option<&RecordView<'_>>) {
         if self.count == 0 {
             self.first_id = id;
@@ -111,11 +94,9 @@ impl Summary {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BlockMeta {
-    /// Range in the data file, chunk headers included.
     offset: u64,
     len: u64,
     pub(crate) summary: Summary,
-    /// Where the bloom filter sits in the index file; none for the open block.
     bloom_at: u64,
     bloom_len: u32,
 }
@@ -127,11 +108,9 @@ pub(crate) struct SegmentMeta {
     index: PathBuf,
     key: [u64; 2],
     sealed: Arc<[BlockMeta]>,
-    /// Written but not yet in the index.
     open: Option<BlockMeta>,
     data_len: u64,
     index_len: u64,
-    /// What every record in it is masked to at most; None when one may not be.
     masked: Option<AnonymizePrefixes>,
 }
 
@@ -161,12 +140,10 @@ impl SegmentMeta {
         self.data_len <= FILE_HEADER
     }
 
-    /// Whether it holds records and all of them are past retention.
     fn expired(&self, limits: Limits, now_us: u64) -> bool {
         !self.is_empty() && limits.expired(self.ts_max(), now_us)
     }
 
-    /// The index up to the last bloom filter.
     fn bloom_end(&self) -> u64 {
         self.sealed
             .last()
@@ -204,7 +181,6 @@ fn item_hash(key: [u64; 2], kind: u8, bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// The client, then every suffix of the lower-case name down to the top label.
 fn record_items(key: [u64; 2], record: &RecordView<'_>, out: &mut Vec<u64>) {
     out.push(client_item(key, record.client()));
     let wire = record.name_wire();
@@ -227,7 +203,6 @@ pub(crate) fn client_item(key: [u64; 2], client: IpAddr) -> u64 {
     }
 }
 
-/// `wire` is a lower-case uncompressed name.
 pub(crate) fn suffix_item(key: [u64; 2], wire: &[u8]) -> u64 {
     item_hash(key, ITEM_SUFFIX, wire)
 }
@@ -272,7 +247,7 @@ struct FileHeader {
     key: [u64; 2],
     first_id: u64,
     created_us: u64,
-    /// New with every file written, so an index never passes for that of a rewritten data file.
+    /// New with every file, so an index never passes for that of a rewritten data file.
     epoch: u64,
 }
 
@@ -315,8 +290,6 @@ fn random_u64() -> io::Result<u64> {
     ))
 }
 
-/// The chunk at the start of `bytes` if it checks out: its length with the header, the id of its
-/// first record, and its records.
 fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<Frame<'_>>)> {
     let header = bytes.get(..CHUNK_HEADER)?;
     let len = u32_at(header, 0) as usize;
@@ -331,8 +304,6 @@ fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<Frame<'_>>)>
     Some((CHUNK_HEADER + len, u64_at(header, 8), parsed))
 }
 
-/// Calls `each` with every record of the chunks in `bytes` that this version can show, and its id.
-/// Stops at the first chunk that does not check out and returns how many bytes were good.
 fn walk_chunks<'a>(
     key: [u64; 2],
     bytes: &'a [u8],
@@ -350,7 +321,6 @@ fn walk_chunks<'a>(
     at
 }
 
-/// All `count` records, filling `records` exactly, or None.
 fn parse_records(records: &[u8], count: u32) -> Option<Vec<Frame<'_>>> {
     let mut out = Vec::with_capacity((count as usize).min(records.len() / record::HEADER_LEN));
     let mut at = 0;
@@ -362,8 +332,6 @@ fn parse_records(records: &[u8], count: u32) -> Option<Vec<Frame<'_>>> {
     (out.len() == count as usize).then_some(out)
 }
 
-/// Reads the next chunk into `buf`, header included. False at the end of the file or at a chunk
-/// that does not check out.
 fn read_chunk(file: &mut impl Read, key: [u64; 2], buf: &mut Vec<u8>) -> io::Result<bool> {
     buf.clear();
     if file.by_ref().take(CHUNK_HEADER as u64).read_to_end(buf)? < CHUNK_HEADER {
@@ -384,7 +352,6 @@ struct OpenBlock {
     items: Vec<u64>,
 }
 
-/// The files of one segment, opened for writing.
 struct SegmentFiles {
     header: FileHeader,
     data_path: PathBuf,
@@ -394,7 +361,6 @@ struct SegmentFiles {
     data_len: u64,
     index_len: u64,
     sealed: Vec<BlockMeta>,
-    /// Shared with the published catalog until the next seal.
     sealed_shared: Arc<[BlockMeta]>,
     open: Option<OpenBlock>,
     unsynced: bool,
@@ -402,7 +368,6 @@ struct SegmentFiles {
     masked: Option<AnonymizePrefixes>,
 }
 
-/// What the records of a segment that has none are masked to: every mask covers it.
 const NO_RECORDS: Option<AnonymizePrefixes> = Some(AnonymizePrefixes { v4: 0, v6: 0 });
 
 fn segment_paths(dir: &Path, first_id: u64, suffix: &str) -> (PathBuf, PathBuf) {
@@ -412,7 +377,6 @@ fn segment_paths(dir: &Path, first_id: u64, suffix: &str) -> (PathBuf, PathBuf) 
     )
 }
 
-/// The first id in a segment file name, and whether it is the data file.
 fn parse_segment_name(name: &str) -> Option<(u64, bool)> {
     let (id, data) = match name.strip_suffix(".qlog") {
         Some(id) => (id, true),
@@ -424,7 +388,6 @@ fn parse_segment_name(name: &str) -> Option<(u64, bool)> {
     Some((id, data))
 }
 
-/// The first ids of the data files in `dir`, in order, after removing what unfinished work left.
 fn segment_ids(dir: &Path) -> io::Result<Vec<u64>> {
     let mut data_ids = Vec::new();
     let mut index_ids = Vec::new();
@@ -458,7 +421,6 @@ fn segment_ids(dir: &Path) -> io::Result<Vec<u64>> {
 }
 
 impl SegmentFiles {
-    /// Creates both files, or neither when it fails.
     fn create(
         data_path: PathBuf,
         index_path: PathBuf,
@@ -498,8 +460,6 @@ impl SegmentFiles {
         })
     }
 
-    /// Reopens a segment whose records are masked to `masked`, keeping the index entries that check
-    /// out and indexing the chunks after them again. A torn tail is cut off.
     fn recover(
         data_path: PathBuf,
         index_path: PathBuf,
@@ -520,7 +480,6 @@ impl SegmentFiles {
             }
             Err(error) => return Err(error),
         };
-        // An index that does not belong to this data is rebuilt from the data.
         let (sealed, index_len) = match read_index(&mut index, &header, data_len) {
             Some((sealed, good)) => {
                 if good < index.metadata()?.len() {
@@ -570,7 +529,6 @@ impl SegmentFiles {
         Ok(files)
     }
 
-    /// Indexes a checked chunk that is already in the data file at `data_len`.
     fn note_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
         let Some((len, first_id, records)) = chunk_at(self.header.key, chunk) else {
             return Err(invalid("query log chunk does not check out"));
@@ -611,7 +569,7 @@ impl SegmentFiles {
         }
         open.len += chunk_len;
         self.data_len += chunk_len;
-        // The chunk is in the data file either way, so it is indexed before a failed seal is reported.
+        // The chunk is in the data file either way, so it is indexed before this reports.
         ended?;
         if open.len >= BLOCK_TARGET {
             self.seal()?;
@@ -619,7 +577,6 @@ impl SegmentFiles {
         Ok(())
     }
 
-    /// `bytes` are the `records`, back to back.
     fn write_chunk(
         &mut self,
         first_id: u64,
@@ -640,8 +597,7 @@ impl SegmentFiles {
         self.index_chunk(first_id, records, self.chunk.len() as u64)
     }
 
-    /// Writes the open block's index entry. The data it covers may not be on disk yet; reads check
-    /// every chunk, so an entry ahead of its data costs a skipped block, not a wrong answer.
+    /// The data may reach the disk later; reads check every chunk.
     fn seal(&mut self) -> io::Result<()> {
         let Some(open) = self.open.as_mut() else {
             return Ok(());
@@ -665,7 +621,6 @@ impl SegmentFiles {
         let sum = checksum(self.header.key, &[&entry, &bloom]);
         entry.extend_from_slice(&sum.to_le_bytes());
         entry.extend_from_slice(&bloom);
-        // On failure the block stays open, so the catalog still reads it whole.
         self.index.write_all(&entry)?;
         let open = self.open.take().expect("the open block was just sealed");
         self.sealed.push(BlockMeta {
@@ -711,8 +666,6 @@ impl SegmentFiles {
     }
 }
 
-/// The index entries that check out and cover the data file in order, and where they end. None
-/// when the file is not this segment's index.
 fn read_index(
     index: &mut File,
     header: &FileHeader,
@@ -766,19 +719,15 @@ fn read_index(
     Some((blocks, at as u64))
 }
 
-/// A segment that could not be read at open. The limits, the mask, and a clear still remove it.
 struct Unreadable {
     first_id: u64,
-    /// Of both files.
     bytes: u64,
-    /// When its data file last changed, which stands in for its records' times.
+    /// Stands in for its records' times.
     modified_us: u64,
-    /// The marker at open, which covers every record on disk.
     masked: Option<AnonymizePrefixes>,
 }
 
 impl Unreadable {
-    /// One whose times cannot be read counts as past any retention.
     fn at(
         dir: &Path,
         first_id: u64,
@@ -808,12 +757,11 @@ impl Unreadable {
     }
 }
 
-/// Owns the files; only the writer thread holds it.
 pub(crate) struct Store {
     dir: PathBuf,
     limits: Limits,
     closed: Vec<Arc<SegmentMeta>>,
-    /// First ids of the closed segments that may not be on disk yet; each sync tries them again.
+    /// First ids of closed segments that may not be on disk yet.
     unsynced: Vec<u64>,
     /// Older than every segment opened since, in order.
     unreadable: Vec<Unreadable>,
@@ -821,13 +769,11 @@ pub(crate) struct Store {
     catalog: Arc<SnapshotCell<Catalog>>,
     next_id: u64,
     masked: Option<AnonymizePrefixes>,
-    /// A mask the closed segments below an id are still to be rewritten to.
     mask_due: Option<(AnonymizePrefixes, u64)>,
     /// Last, so it is released after the files close.
     _lock: FileLock,
 }
 
-/// Records an append did not get into the files, and why.
 #[derive(Debug)]
 pub(crate) struct Unsaved {
     pub(crate) records: u64,
@@ -835,10 +781,6 @@ pub(crate) struct Unsaved {
 }
 
 impl Store {
-    /// Opens the directory, creating it private when missing. A segment that cannot be read is
-    /// reported and left until a limit, a mask or a clear removes it; when that is the newest and
-    /// holds records, where the ids end is not known, so the store does not open. Fails while
-    /// another store has the directory open, in this process or another.
     pub(crate) fn open(dir: &Path, limits: Limits) -> io::Result<(Self, Vec<String>)> {
         crate::persist::create_dir_private(dir)?;
         let lock = FileLock::try_new(&dir.join(LOCK_FILE))?.ok_or_else(|| {
@@ -858,8 +800,7 @@ impl Store {
         for (position, first_id) in data_ids.into_iter().enumerate() {
             let newest = position + 1 == count;
             let (data, index) = segment_paths(dir, first_id, "");
-            // One with no more than a header holds no record. The newest stays if it can be read,
-            // as its name is where the ids go on.
+            // One with no more than a header holds no record.
             let metadata = fs::metadata(&data)?;
             let holds_none = metadata.len() <= FILE_HEADER;
             let recovered = if holds_none && !newest {
@@ -891,8 +832,7 @@ impl Store {
                 }
             }
         }
-        // Every segment before the newest ends by its name, so ids go on from there even after it
-        // is deleted for holding no record.
+        // The newest names where the ids go on.
         let next_id = current
             .as_ref()
             .map(|files: &SegmentFiles| files.meta().end_id())
@@ -920,7 +860,6 @@ impl Store {
         Ok((store, problems))
     }
 
-    /// What searches read of this store, kept current as it changes.
     pub(crate) fn catalog(&self) -> &Arc<SnapshotCell<Catalog>> {
         &self.catalog
     }
@@ -948,7 +887,6 @@ impl Store {
         Ok(())
     }
 
-    /// The lowest id the next append may use.
     pub(crate) fn next_id(&self) -> u64 {
         self.next_id
     }
@@ -961,9 +899,6 @@ impl Store {
         self.limits = limits;
     }
 
-    /// Appends `count` records, back to back in `records`, numbered from `first_id`, with clients
-    /// masked to `masked` (None: unmasked). Stops at the first chunk that fails, telling how many
-    /// records are not in the files.
     pub(crate) fn append(
         &mut self,
         first_id: u64,
@@ -1016,8 +951,6 @@ impl Store {
         result
     }
 
-    /// A failure says whether the chunk is in the data file all the same, as when only its index
-    /// entry could not be written: the next open indexes it from the data.
     fn write_chunk(
         &mut self,
         first_id: u64,
@@ -1031,8 +964,7 @@ impl Store {
             files.data_len >= segment_bytes
                 || now_us.saturating_sub(files.header.created_us) >= SEGMENT_SPAN_US
         }) {
-            // The chunk goes to a new segment either way; a closed one that failed to sync is
-            // synced again, and reported, by each sync.
+            // A closed segment that failed to sync is synced again, and reported, by each sync.
             let _ = self.rotate();
         }
         if self.current.is_none() {
@@ -1050,13 +982,11 @@ impl Store {
             return Ok(());
         };
         let kept = files.data_len > before;
-        // Appending after a partly written chunk would hide everything after it from the next
-        // recovery, so the next chunk starts a new segment.
+        // Appending after a torn chunk would hide what follows from the next recovery.
         let _ = self.close_current();
         Err((error, kept))
     }
 
-    /// Closes the current segment unless it is empty.
     fn rotate(&mut self) -> io::Result<()> {
         if self
             .current
@@ -1068,8 +998,6 @@ impl Store {
         self.close_current()
     }
 
-    /// Seals and syncs the current segment and puts it with the closed ones. One that fails to be
-    /// is synced again by each sync, which fails until it is.
     fn close_current(&mut self) -> io::Result<()> {
         let Some(mut files) = self.current.take() else {
             return Ok(());
@@ -1082,7 +1010,6 @@ impl Store {
         result
     }
 
-    /// Syncs what was written and deletes what the limits no longer allow.
     pub(crate) fn tick(&mut self, now_us: u64) -> io::Result<()> {
         let mut result = self.sync();
         let limits = self.limits;
@@ -1096,9 +1023,6 @@ impl Store {
         result.and(self.trim(now_us))
     }
 
-    /// Deletes, oldest first, what is over the size limit, whether it can be read or not, and the
-    /// closed segments past retention or empty. One that cannot be read goes by its file's age.
-    /// Stops at the first that cannot be deleted.
     fn trim(&mut self, now_us: u64) -> io::Result<()> {
         let limits = self.limits;
         let closed = self.closed.iter().map(|segment| segment.bytes());
@@ -1145,8 +1069,7 @@ impl Store {
                     unreadable.bytes
                 }),
                 (None, Some(segment)) => {
-                    // An empty segment holds no record and goes, but the newest: a restart numbers
-                    // on from its name.
+                    // The newest stays though empty: a restart numbers on from its name.
                     let empty = segment.is_empty() && closed < newest;
                     if total <= limits.max_bytes && !segment.expired(limits, now_us) && !empty {
                         break Ok(());
@@ -1171,11 +1094,9 @@ impl Store {
         result
     }
 
-    /// Syncs what was written, the closed segments that failed to be synced included.
     pub(crate) fn sync(&mut self) -> io::Result<()> {
         let mut failed = None;
         let closed = &self.closed;
-        // One that is gone needs no sync.
         self.unsynced.retain(|first_id| {
             let Ok(at) = closed.binary_search_by_key(first_id, |segment| segment.first_id) else {
                 return false;
@@ -1190,9 +1111,6 @@ impl Store {
         failed.map_or(current, Err)
     }
 
-    /// Deletes every segment, those that could not be read too. Ids go on from `next_id` or the
-    /// store's own next, whichever is later: an empty segment named there is made first and stays,
-    /// so that a restart numbers on from there too.
     pub(crate) fn clear(&mut self, next_id: u64, now_us: u64) -> io::Result<()> {
         self.next_id = self.next_id.max(next_id);
         let next_id = self.next_id;
@@ -1236,8 +1154,6 @@ impl Store {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Rewrites every segment with clients masked, unless the marker already covers `prefixes`.
-    /// The segments that fail are tried again by [`Store::finish_mask`].
     pub(crate) fn mask_clients(&mut self, prefixes: AnonymizePrefixes) -> io::Result<()> {
         if !self.holds_records() {
             self.mask_due = None;
@@ -1247,15 +1163,12 @@ impl Store {
             self.mask_due = None;
             return Ok(());
         }
-        // Records logged from here on are masked as they come; those before are all in closed
-        // segments below the next id.
+        // Records logged from here on are masked as they come.
         let rotated = self.rotate();
         self.mask_due = Some((prefixes, self.next_id));
         rotated.and(self.finish_mask())
     }
 
-    /// Rewrites the closed segments a mask is still due for and deletes those that cannot be read,
-    /// leaving those it already covers.
     pub(crate) fn finish_mask(&mut self) -> io::Result<()> {
         let Some((prefixes, below)) = self.mask_due else {
             return Ok(());
@@ -1282,8 +1195,6 @@ impl Store {
                 }
             }
         }
-        // One that cannot be read cannot be rewritten, so it goes. Those left are covered, so the
-        // marker below need not count them.
         let dir = &self.dir;
         self.unreadable.retain(|segment| {
             if segment.masked.is_some_and(|masked| covers(masked, prefixes)) {
@@ -1307,7 +1218,6 @@ impl Store {
         self.set_masked(marker)
     }
 
-    /// Puts the segments in the catalog that searches read.
     pub(crate) fn publish(&self) {
         let mut segments = self.closed.clone();
         if let Some(files) = &self.current {
@@ -1317,12 +1227,10 @@ impl Store {
     }
 }
 
-/// True if masking to `masked` keeps no more bits than `prefixes`.
 fn covers(masked: AnonymizePrefixes, prefixes: AnonymizePrefixes) -> bool {
     masked.v4 <= prefixes.v4 && masked.v6 <= prefixes.v6
 }
 
-/// What records masked to `a` and records masked to `b` are masked to together.
 fn weakest(
     a: Option<AnonymizePrefixes>,
     b: Option<AnonymizePrefixes>,
@@ -1342,8 +1250,7 @@ fn read_masked(path: &Path) -> Option<AnonymizePrefixes> {
     (parts.next().is_none() && v4 <= 32 && v6 <= 128).then_some(AnonymizePrefixes { v4, v6 })
 }
 
-/// A new private file holding `header`, removed again if the write fails; on a full disk every
-/// retry would otherwise leave one behind.
+/// Removed again if the write fails, or every retry on a full disk would leave one.
 fn create_with_header(path: &Path, header: &[u8]) -> io::Result<File> {
     let mut file = open_private(path, PrivateOpen::CreateNew)?;
     file.write_all(header).inspect_err(|_| {
@@ -1359,7 +1266,7 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Syncs a closed segment's files through new handles; a sync covers what any handle wrote.
+/// Through new handles: a sync covers what any handle wrote.
 fn sync_files(segment: &SegmentMeta) -> io::Result<()> {
     for path in [&segment.data, &segment.index] {
         OpenOptions::new().write(true).open(path)?.sync_data()?;
@@ -1367,14 +1274,13 @@ fn sync_files(segment: &SegmentMeta) -> io::Result<()> {
     Ok(())
 }
 
-/// The data file goes first, so a segment is never left with data and no way to find it.
+/// The data file first, so no data is ever left without a way to find it.
 fn remove_segment(segment: &SegmentMeta) -> io::Result<()> {
     remove_if_present(&segment.data)?;
     remove_if_present(&segment.index)
 }
 
-/// A copy of the segment with every client masked, put in its place. Ids, chunks and the key stay
-/// as they were, so a search running meanwhile reads the same layout.
+/// Ids and chunks stay as they were, for the searches running meanwhile.
 fn rewrite_masked(
     dir: &Path,
     segment: &SegmentMeta,

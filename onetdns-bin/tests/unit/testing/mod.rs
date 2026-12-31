@@ -1,6 +1,3 @@
-//! The counting allocator, and sockets, servers, and DNS clients that the tests of several modules
-//! share.
-
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,10 +27,8 @@ pub(crate) fn error_count(transport: &str, stage: &str) -> u64 {
     found.map_or(0, |count| count.2)
 }
 
-/// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
 
-/// What a server says to `request` when the name it asks for has `rdata`.
 pub(crate) fn answer_for(request: &Message, rdata: RData) -> Message {
     let mut reply = Message::default();
     reply.header.id = request.header.id;
@@ -45,14 +40,12 @@ pub(crate) fn answer_for(request: &Message, rdata: RData) -> Message {
     reply
 }
 
-/// Answers every query with `answer`, so a reply shows which handler produced it.
 pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), move |request| {
         answer_for(request, RData::A(answer))
     })
 }
 
-/// Forwards every query to an upstream that answers with `answer`.
 pub(crate) fn handler_answering(answer: Ipv4Addr) -> crate::native::NativeServer {
     let engine = onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain);
     crate::native::NativeServer::new(
@@ -69,14 +62,12 @@ pub(crate) fn handler_answering(answer: Ipv4Addr) -> crate::native::NativeServer
     )
 }
 
-/// A TLS client certificate and the client ID of the connections that present it.
 pub(crate) struct CertifiedClient {
     pub(crate) cert: onetdns_tls::ClientCert,
     pub(crate) id: String,
 }
 
 impl CertifiedClient {
-    /// Also returns the certificate, for a client CA bundle.
     fn new() -> (Self, Vec<u8>) {
         let (cert, key) =
             onetdns_transport::tls::self_signed_client_material("client.test").unwrap();
@@ -93,12 +84,9 @@ impl CertifiedClient {
     }
 }
 
-/// Two clients with certificates of their own, and what a server needs to tell them apart.
 pub(crate) struct CertifiedClients {
-    /// The client the view answers.
     pub(crate) known: CertifiedClient,
     pub(crate) other: CertifiedClient,
-    /// A client CA bundle that trusts both.
     pub(crate) ca: onetdns_tls::TrustStore,
 }
 
@@ -114,9 +102,6 @@ impl CertifiedClients {
         Self { known, other, ca }
     }
 
-    /// A server whose view answers the known client alone; the other gets the upstream's address.
-    /// Its one client entry, named by [`PathTokens::LISTED`], blocks the view's name, so a token
-    /// that named a client in place of its certificate would show.
     pub(crate) fn server(&self) -> Arc<crate::native::NativeServer> {
         let view = crate::native::NativeView {
             ids: [self.known.id.as_str()].into_iter().collect(),
@@ -134,7 +119,6 @@ impl CertifiedClients {
         Arc::new(server)
     }
 
-    /// Asks through `ask`, as each client, for the name the view answers.
     pub(crate) fn assert_told_apart(
         &self,
         ask: impl Fn(&str, &CertifiedClient) -> onetdns_proto::Message,
@@ -161,13 +145,11 @@ impl CertifiedClients {
     }
 }
 
-/// DoH path tokens: one a client entry lists, whose entry blocks one name, and one none lists.
 pub(crate) struct PathTokens;
 
 impl PathTokens {
     pub(crate) const LISTED: &str = "000102030405060708090a0b0c0d0e0f";
     pub(crate) const UNLISTED: &str = "f0e0d0c0b0a090807060504030201000";
-    /// The name the listed token's entry blocks.
     pub(crate) const BLOCKED: &str = CertifiedClients::VIEW_NAME;
 
     fn filter() -> Arc<onetdns_filter::BlockEngine> {
@@ -187,15 +169,12 @@ impl PathTokens {
         )
     }
 
-    /// A server that answers the blocked name unless the listed token asks.
     pub(crate) fn server() -> Arc<crate::native::NativeServer> {
         let server = handler_answering(CertifiedClients::UPSTREAM_ADDRESS);
         server.filter.store(Self::filter());
         Arc::new(server)
     }
 
-    /// Posts a query for the blocked name to each path through `post`, which returns the status and
-    /// the answer.
     pub(crate) fn assert_checked(post: impl Fn(&str) -> (String, Option<onetdns_proto::Message>)) {
         let rcode = |path: &str| {
             let (status, answer) = post(path);
@@ -243,7 +222,6 @@ pub(crate) fn query(id: u16, name: &str) -> Vec<u8> {
     .unwrap()
 }
 
-/// The address in the answer to query `id`, or why there is none.
 fn answered_address(wire: &[u8], id: u16) -> Result<Ipv4Addr, String> {
     let reply = onetdns_proto::Message::parse(wire)
         .map_err(|error| format!("답을 해석하지 못했습니다: {error:?}"))?;
@@ -260,7 +238,6 @@ fn answered_address(wire: &[u8], id: u16) -> Result<Ipv4Addr, String> {
         .ok_or_else(|| format!("주소가 없는 답입니다 (rcode {})", reply.header.rcode))
 }
 
-/// Names the step at which an I/O error stopped a query.
 fn failed_at(step: &'static str) -> impl Fn(std::io::Error) -> String {
     move |error| format!("{step}: {error:?}")
 }
@@ -269,7 +246,7 @@ pub(crate) fn ask_udp(server: SocketAddr, id: u16, name: &str) -> Result<Ipv4Add
     ask_udp_from(Ipv4Addr::LOCALHOST, server, id, name)
 }
 
-/// Asks from `source`, so one host can be several clients: all of 127.0.0.0/8 is loopback.
+/// All of 127.0.0.0/8 is loopback, so one host can be several clients.
 pub(crate) fn ask_udp_from(
     source: Ipv4Addr,
     server: SocketAddr,
@@ -311,7 +288,6 @@ pub(crate) fn ask_tcp(server: SocketAddr, id: u16, name: &str) -> Result<Ipv4Add
     answered_address(&reply, id)
 }
 
-/// The resolver public key and client magic in the certificate served at `addr`.
 pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Vec<u8> {
     let mut question = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in provider_name.split('.') {
@@ -326,18 +302,14 @@ pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Ve
     client.send_to(&question, addr).unwrap();
     let mut reply = [0u8; 4096];
     let (n, _) = client.recv_from(&mut reply).expect("no certificate");
-    // The answer repeats the question, then a name pointer, type, class, TTL, length and the
-    // string length come before the certificate; its signed part starts 72 bytes in.
+    // The certificate follows a pointer, type, class, TTL, length and string length.
     let signed = question.len() + 13 + 72;
     assert!(n >= signed + 40, "the certificate is cut short");
     reply[signed..signed + 40].to_vec()
 }
 
-/// Longest a test waits for what should already have happened; past it the test fails rather
-/// than hangs.
 pub(crate) const WAIT: Duration = Duration::from_secs(30);
 
-/// Polls `done` until it holds, failing with `failure` after `WAIT`.
 pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
@@ -346,13 +318,10 @@ pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Set in the child process `run_alone` starts.
 #[cfg(unix)]
 const CHILD: &str = "ONETDNS_TEST_CHILD";
 
-/// Runs the test `name` alone in a child process of this test binary and fails unless it passed.
-/// For a test that takes what the whole process shares, such as every descriptor, which would
-/// starve the tests running beside it. That test returns at once unless `in_child`.
+/// For a test that takes what the whole process shares, such as every descriptor.
 #[cfg(unix)]
 pub(crate) fn run_alone(name: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -383,10 +352,6 @@ pub(crate) fn lower_descriptor_limit() {
     onetdns_core::test_sockets::lower_descriptor_limit();
 }
 
-/// Four clients asking a server over UDP and TCP in turn until finished, each asking again as soon
-/// as it has an answer, so queries are in flight whenever the server changes hands. An answer is
-/// counted by the address it carries; a query that gets another address or none is described, so a
-/// failed test says when and how it failed. Dropping it stops the clients.
 pub(crate) struct QueryLoad {
     stop: Arc<AtomicBool>,
     clients: Vec<std::thread::JoinHandle<()>>,
@@ -395,27 +360,22 @@ pub(crate) struct QueryLoad {
 
 struct Tally {
     started: Instant,
-    /// The connections refused at the limit when the load started.
     refused_before: u64,
     answers: [Ipv4Addr; 2],
     answered: [AtomicUsize; 2],
     unanswered: Mutex<Unanswered>,
 }
 
-/// The queries of a load that got neither expected address.
 #[derive(Default)]
 pub(crate) struct Unanswered {
     udp: usize,
     tcp: usize,
-    /// Connections any server of this process refused at its limit while the load ran: the clients
-    /// reconnect before a busy server has read their last close.
+    /// The clients reconnect before a busy server has read their last close.
     refused: u64,
-    /// The first few, each with when it was asked and how it failed.
     described: Vec<String>,
 }
 
 impl Unanswered {
-    /// Every failed query was a TCP connection the server refused at its limit.
     pub(crate) fn only_refused(&self) -> bool {
         self.udp == 0 && self.tcp as u64 <= self.refused
     }
@@ -467,7 +427,6 @@ impl Tally {
 }
 
 impl QueryLoad {
-    /// Returns once `answers[0]` has answered; `answers[1]` is whoever takes over.
     pub(crate) fn start(server: SocketAddr, answers: [Ipv4Addr; 2]) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let tally = Arc::new(Tally {
@@ -513,18 +472,15 @@ impl QueryLoad {
         tally.answered[index.expect("이 부하가 세지 않는 주소입니다")].load(Ordering::Relaxed)
     }
 
-    /// Waits until `answer` answers another query.
     pub(crate) fn wait_for_more(&self, answer: Ipv4Addr, failure: &str) {
         let before = self.answered(answer);
         wait_until(failure, || self.answered(answer) > before);
     }
 
-    /// The clock that the descriptions of failed queries count from.
     pub(crate) fn elapsed(&self) -> Duration {
         self.tally.started.elapsed()
     }
 
-    /// Stops the clients; the answer counts stay readable.
     pub(crate) fn finish(&mut self) -> Unanswered {
         assert_eq!(self.stop_clients(), 0, "질의하던 스레드가 패닉했습니다");
         let mut unanswered = std::mem::take(&mut *self.tally.unanswered.lock_recover());
@@ -534,7 +490,6 @@ impl QueryLoad {
         unanswered
     }
 
-    /// Returns how many clients panicked.
     fn stop_clients(&mut self) -> usize {
         self.stop.store(true, Ordering::Release);
         self.clients

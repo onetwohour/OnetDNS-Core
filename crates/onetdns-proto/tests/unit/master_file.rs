@@ -32,7 +32,6 @@ fn parentheses_join_lines_and_the_first_decides_the_owner() {
 }
 
 #[test]
-/// A TXT string may hold any of these, and dropping them changes the record.
 fn quoted_and_escaped_text_keeps_its_parentheses_and_semicolons() {
     assert_eq!(
         lines("a TXT \"x (y); z\" \\( \\;\n"),
@@ -41,8 +40,6 @@ fn quoted_and_escaped_text_keeps_its_parentheses_and_semicolons() {
 }
 
 #[test]
-/// An escaped space at the end is part of the last string, and a parenthesis ends the token
-/// before it.
 fn only_whitespace_between_tokens_is_dropped() {
     assert_eq!(
         lines("a  TXT\t\"b  c\" d\\   ; note\nb TXT e\\ \nc SOA ns host(1\n 2)\n"),

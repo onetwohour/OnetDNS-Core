@@ -26,8 +26,6 @@ impl Connection {
 }
 
 #[test]
-/// RFC 9000 has a client discard a server Initial that carries a token; it leaves no trace, so a
-/// later packet with the same number still counts.
 fn client_discards_a_server_initial_that_carries_a_token() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -90,7 +88,6 @@ fn padding_alone_draws_no_acknowledgment() {
 }
 
 #[test]
-/// Packets come out of order, so a smaller limit is an older one.
 fn limits_the_peer_sends_only_rise() {
     let mut conn = keyed_server();
     conn.send_stream(1, b"answer", true).unwrap();
@@ -112,9 +109,6 @@ fn limits_the_peer_sends_only_rise() {
 }
 
 #[test]
-/// A short header packet reads to the datagram's end and is opened where it lies. Trying its
-/// plaintext as another packet would count a failed authentication for every good packet, until
-/// the connection closed at the AEAD's integrity limit.
 fn good_packets_count_no_failed_authentication() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -124,9 +118,6 @@ fn good_packets_count_no_failed_authentication() {
 }
 
 #[test]
-/// Acknowledging would let the client drop its Handshake keys; a lost client Finished would
-/// then never be resent and the connection would stall. The client resends dropped queries
-/// after confirmation.
 fn server_ignores_one_rtt_before_handshake_completes() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -305,7 +296,6 @@ fn zero_rtt_rejects_ack_and_crypto_frames() {
 }
 
 #[test]
-/// Breaking that would allow bypassing the handshake.
 fn frame_encryption_level_and_sender_are_enforced() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -347,8 +337,6 @@ fn frame_encryption_level_and_sender_are_enforced() {
 }
 
 #[test]
-/// No ACK goes out before 1-RTT keys exist, so the packets received meanwhile must keep nothing
-/// each.
 fn packets_received_before_ack_keys_exist_keep_nothing_each() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -398,8 +386,6 @@ fn replayed_protected_packet_delivers_stream_only_once() {
 }
 
 #[test]
-/// Without an acknowledgment the server never gets that packet acknowledged: its PTO keeps
-/// doubling, and a response lost later goes unnoticed.
 fn handshake_done_alone_is_acknowledged() {
     let (mut client, mut server) = established_doq_pair();
     server.out_frames_app.push(Frame::HandshakeDone);
@@ -415,8 +401,6 @@ fn handshake_done_alone_is_acknowledged() {
 }
 
 #[test]
-/// RFC 9000 makes setting a reserved bit a connection error once the packet is authenticated, in
-/// long headers and short ones alike.
 fn authenticated_packet_with_reserved_bits_closes_the_connection() {
     let (mut client, mut server) = established_doq_pair();
     let ping = encode_frames(&[Frame::Ping]);
@@ -441,8 +425,6 @@ fn authenticated_packet_with_reserved_bits_closes_the_connection() {
 }
 
 #[test]
-/// RFC 9001 warns that acting on the reserved bits before the packet is authenticated exposes the
-/// connection to attacks: anyone could close it with one forged packet.
 fn reserved_bits_of_an_unauthenticated_packet_are_ignored() {
     let (mut client, mut server) = established_doq_pair();
     let mut datagram = forge_packet(&mut client, APP, &encode_frames(&[Frame::Ping]));
@@ -452,8 +434,6 @@ fn reserved_bits_of_an_unauthenticated_packet_are_ignored() {
 }
 
 #[test]
-/// Even after the Initial space is dropped, the peer may coalesce an Initial with other
-/// packets; stopping at the first would lose the ones after it.
 fn packet_after_undecryptable_long_packet_is_processed() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -478,8 +458,6 @@ fn packet_after_undecryptable_long_packet_is_processed() {
     assert_eq!(responses.len(), 1, "앞의 Initial 에서 처리를 멈췄습니다");
 }
 
-/// An Initial datagram, padded to the minimum, carrying only PING under this connection's
-/// Initial send keys.
 fn ping_initial(sender: &Connection, dcid: &[u8], scid: &[u8], pn: u64) -> Vec<u8> {
     let keys = sender.spaces[INITIAL]
         .send_keys
@@ -492,9 +470,6 @@ fn ping_initial(sender: &Connection, dcid: &[u8], scid: &[u8], pn: u64) -> Vec<u
 }
 
 #[test]
-/// Anyone who knows the destination ID can derive Initial keys, so accepting it would let one
-/// forged packet redirect this side's traffic. A client that processed a server Initial must
-/// drop a Retry as well.
 fn later_initial_with_another_source_id_is_discarded() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -545,9 +520,6 @@ fn later_initial_with_another_source_id_is_discarded() {
 }
 
 #[test]
-/// NEW_CONNECTION_ID and PATH_CHALLENGE may travel in 0-RTT. RETIRE_CONNECTION_ID may not, and
-/// receiving it there may be treated as a protocol violation; none of them may appear in
-/// Initial or Handshake packets.
 fn zero_rtt_carries_connection_id_and_path_challenge_frames() {
     let (_client, mut server) = established_doq_pair();
     let allowed = encode_frames(&[Frame::PathChallenge([7; 8]), new_cid(1, 0)]);

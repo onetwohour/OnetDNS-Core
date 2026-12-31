@@ -1,11 +1,9 @@
-//! The ZONEMD check (RFC 8976) that every way a zone loads goes through.
+//! RFC 8976.
 
 use onetdns_config::Config;
 use onetdns_proto::{Name, Record};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-/// How ZONEMD is checked before a zone loads; the same for zones from files, directories, external
-/// stores, and zone transfers.
 pub(crate) struct ZonemdPolicy {
     pub(super) check: bool,
     pub(super) reject_absence: bool,
@@ -19,8 +17,7 @@ impl ZonemdPolicy {
         }
     }
 
-    /// Whether the next load would refuse a zone of `records` for having no digest. A digest it has
-    /// is brought up to date when the zone is saved.
+    /// A digest it has is brought up to date when the zone is saved.
     pub(crate) fn misses_digest(self, records: &[Record], apex: &Name) -> bool {
         self.check && self.reject_absence && !onetdns_dnssec::has_zonemd(records, apex)
     }

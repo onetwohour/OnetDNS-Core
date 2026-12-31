@@ -1,5 +1,3 @@
-//! Maps and tables that the tests of several modules share.
-
 use crate::compact::CompactDomainMap;
 use crate::table::DomainTable;
 

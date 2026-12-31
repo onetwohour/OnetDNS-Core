@@ -1,11 +1,7 @@
-//! The operating system's log, for a process whose stderr goes nowhere, as under a Windows service
-//! or a launchd job: the event log on Windows, syslog on Unix.
-
 use std::ffi::CStr;
 
 use crate::log::Level;
 
-/// The event log source and the syslog identity.
 const SOURCE: &CStr = c"OnetDNS";
 
 #[cfg(windows)]
@@ -27,8 +23,7 @@ mod imp {
         }
 
         pub(crate) fn write(&self, level: Level, text: &str) {
-            // The macOS unified log keeps info entries only in memory but stores notice ones, and
-            // info lines are rare already.
+            // The macOS unified log keeps info entries only in memory.
             let priority = match level {
                 Level::Error => libc::LOG_ERR,
                 Level::Warn => libc::LOG_WARNING,
@@ -44,8 +39,7 @@ mod imp {
         }
     }
 
-    /// Standard error is /dev/null, as launchd leaves it unless the job names a file. The runtime
-    /// opens /dev/null for a standard descriptor that starts closed.
+    /// launchd leaves it at /dev/null unless the job names a file.
     pub(crate) fn stderr_discarded() -> bool {
         // SAFETY: All-zero bits are a valid stat, and each call writes only the one it is given.
         unsafe {
@@ -76,7 +70,7 @@ mod imp {
     const EVENTLOG_ERROR_TYPE: u16 = 0x0001;
     const EVENTLOG_WARNING_TYPE: u16 = 0x0002;
     const EVENTLOG_INFORMATION_TYPE: u16 = 0x0004;
-    /// EventCreate.exe has a message that is only the inserted text for every ID from 1 to 1000.
+    /// EventCreate.exe has a message that is only the inserted text for IDs 1 to 1000.
     const MESSAGE_FILE: &str = r"%SystemRoot%\System32\EventCreate.exe";
     const EVENT_ID: u32 = 1;
     /// The most UTF-16 units one inserted string may hold.
@@ -184,15 +178,14 @@ mod imp {
         }
     }
 
-    /// No standard error handle, as a service and the workers it starts have.
+    /// A service and the workers it starts have none.
     pub(crate) fn stderr_discarded() -> bool {
         // SAFETY: Takes no pointers.
         let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
         handle.is_null() || handle == INVALID_HANDLE_VALUE
     }
 
-    /// Names the message file the event viewer needs to show each line as written. Writes
-    /// `HKEY_LOCAL_MACHINE`, so it needs administrator rights.
+    /// Needs administrator rights.
     pub fn register_source() -> io::Result<()> {
         let mut key: Handle = ptr::null_mut();
         // SAFETY: The subkey name is NUL-terminated and `key` receives the opened handle.

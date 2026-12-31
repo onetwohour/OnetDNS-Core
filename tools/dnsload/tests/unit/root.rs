@@ -7,7 +7,6 @@ use onetdns_proto::{Message, RecordType};
 
 use super::*;
 
-/// Bakes a query list written to a scratch file.
 fn baked(lines: &[String], edns: bool) -> Result<Vec<Vec<u8>>, String> {
     let dir = ScratchDir::new();
     let path = dir.join("queries.txt");
@@ -106,9 +105,7 @@ fn queries_are_encoded_with_their_type_and_optional_edns() {
     assert!(baked(&["a.example NOSUCHTYPE".to_string()], false).is_err());
 }
 
-/// Answers every query on its own thread and counts the queries from each source port. Names
-/// starting with "x" get NXDOMAIN, names starting with "drop" get nothing, and when `deaf`, neither
-/// does the first source port it hears from.
+/// `x` names get NXDOMAIN, `drop` names nothing, and `deaf` ignores one source port.
 fn responder(
     stop: &AtomicBool,
     deaf: bool,
@@ -146,8 +143,6 @@ fn responder(
     (address, serve)
 }
 
-/// Drives `plan`, adjusted by `adjust`, against a responder; returns what the generator counted
-/// and the queries the responder heard from each source port.
 fn run_against_responder(
     queries: &[Vec<u8>],
     deaf: bool,
@@ -215,7 +210,7 @@ fn a_closed_loop_asks_again_on_the_socket_that_answered() {
         plan.deadline = Some(Duration::from_millis(250));
     });
     let (quiet, answering) = (heard.values().min().unwrap(), heard.values().max().unwrap());
-    // The unanswered port's two slots wait out a 100 ms timeout each time: three rounds at most.
+    // The unanswered port's two slots wait out a 100 ms timeout each time.
     assert!(
         *quiet <= 6 && tally.lost == *quiet,
         "{heard:?} lost {}",

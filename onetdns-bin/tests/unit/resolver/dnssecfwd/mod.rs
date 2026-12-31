@@ -7,9 +7,7 @@ use onetdns_core::MutexExt;
 use onetdns_proto::{RData, Soa};
 use std::sync::Mutex;
 
-/// Answers only from preset responses, so tests never reach a real upstream.
 struct Canned {
-    /// Keyed by lowercase name and type.
     answers: std::collections::HashMap<(String, u16), Message>,
     asked: std::sync::atomic::AtomicUsize,
 }
@@ -74,7 +72,6 @@ fn strict_policy() -> ForwardValidationPolicy {
     }
 }
 
-/// With no root anchors, no chain can be built.
 fn layer_without_anchors(inner: Arc<dyn Resolver>) -> ForwardValidateLayer {
     ForwardValidateLayer::new(
         inner,
@@ -83,14 +80,6 @@ fn layer_without_anchors(inner: Arc<dyn Resolver>) -> ForwardValidateLayer {
     )
 }
 
-/// Signed root and `com`. `com` delegates `signed.com` with a DS and `example.com` and
-/// `other.com` without one. `signed.com` holds a name five labels below its apex, and next to it
-/// delegates `lab.c.d.e.deep.signed.com` without a DS and `sec.c.d.e.deep.signed.com` with one;
-/// `far.signed.com` is an alias into `sec`.
-/// DNSKEY and DS queries are answered from the signed zones, except that a DS query for a name in
-/// an unsigned zone gets that zone's unsigned SOA, as from a real upstream. Other queries are
-/// answered from the responses set with `answer`, and A queries otherwise with an unsigned record.
-/// Every query is recorded.
 struct SignedTree {
     zones: Vec<(Name, Vec<Record>)>,
     unsigned: Vec<Name>,
@@ -223,7 +212,6 @@ impl SignedTree {
         records
     }
 
-    /// Answers `qname` and `qtype` with these sections from now on.
     fn answer(
         &self,
         qname: &str,
@@ -242,12 +230,10 @@ impl SignedTree {
             .insert((qname.to_string(), qtype), response);
     }
 
-    /// The queries recorded since the last call.
     fn take_asked(&self) -> Vec<(String, RecordType)> {
         std::mem::take(&mut *self.asked.lock_recover())
     }
 
-    /// The RRset and its signatures at `owner`.
     fn signed_rrset(records: &[Record], owner: &Name, rtype: RecordType) -> Vec<Record> {
         records
             .iter()
@@ -257,7 +243,6 @@ impl SignedTree {
             .collect()
     }
 
-    /// The NSEC whose interval holds `name`, with its signatures.
     fn covering_nsec(records: &[Record], name: &Name) -> Vec<Record> {
         let Some(covering) = records.iter().find(|record| {
             record.rtype == RecordType::NSEC
@@ -270,7 +255,6 @@ impl SignedTree {
     }
 }
 
-/// A record of `rtype`, or a signature over one.
 fn covers(record: &Record, rtype: RecordType) -> bool {
     record.rtype == rtype
         || record.rtype == RecordType::RRSIG
@@ -342,7 +326,6 @@ fn a_query(qname: &str) -> Message {
     Message::query(7, name(qname), RecordType::A)
 }
 
-/// A query from a client that wants AD and the DNSSEC records.
 fn do_query(qname: &str, qtype: RecordType) -> Message {
     let mut query = Message::query(7, name(qname), qtype);
     set_dnssec_ok(&mut query);
@@ -355,7 +338,6 @@ fn asked(list: &[(&str, RecordType)]) -> Vec<(String, RecordType)> {
         .collect()
 }
 
-/// The response, which must carry AD.
 fn authenticated(outcome: ResolveOutcome) -> Message {
     let ResolveOutcome::Response(response) = outcome else {
         panic!("검증할 수 있는 응답을 막았습니다");
@@ -372,14 +354,11 @@ fn bogus(outcome: &ResolveOutcome) -> bool {
         if *code == ede_code::DNSSEC_BOGUS)
 }
 
-/// The unsigned record went out without AD.
 fn passed_unsigned(outcome: &ResolveOutcome) -> bool {
     matches!(outcome, ResolveOutcome::Response(r) if r.answers.len() == 1 && !r.header.authentic_data)
 }
 
 #[test]
-/// The root and TLD keys are shared by every name, so they are fetched once, and an unsigned
-/// delegation decides every name below it.
 fn names_sharing_ancestors_share_the_chain_walk() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -420,7 +399,6 @@ fn names_sharing_ancestors_share_the_chain_walk() {
 }
 
 #[test]
-/// Resuming from a cached signed zone must still find the answer stripped.
 fn a_resumed_walk_still_blocks_a_stripped_answer() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -457,7 +435,6 @@ fn a_resumed_walk_still_blocks_a_stripped_answer() {
 }
 
 #[test]
-/// Depth alone does not fail validation: an IPv6 reverse name has 34 labels.
 fn a_deep_name_is_walked_like_any_other() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -480,8 +457,6 @@ fn a_deep_name_is_walked_like_any_other() {
 }
 
 #[test]
-/// No cut lies below a name proven not to exist, so a made-up deep name costs one DS query
-/// instead of one per label.
 fn a_nonexistent_name_ends_the_walk() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -505,8 +480,6 @@ fn a_nonexistent_name_ends_the_walk() {
 }
 
 #[test]
-/// Below an ordinary name the name itself is asked, so a deep name costs one DS query there instead
-/// of one per label, and a name next to it resumes from the ordinary name.
 fn a_deep_name_is_asked_directly_below_an_ordinary_name() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -540,8 +513,6 @@ fn a_deep_name_is_asked_directly_below_an_ordinary_name() {
 }
 
 #[test]
-/// The zone a DS answer comes from is checked from the zone above before the answer counts, and
-/// an unsigned one then decides every name below it.
 fn an_unsigned_zone_named_by_a_ds_answer_is_checked_from_above() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -575,8 +546,6 @@ fn an_unsigned_zone_named_by_a_ds_answer_is_checked_from_above() {
 }
 
 #[test]
-/// A signed zone found the same way is entered with its own keys, and stays usable for its
-/// signatures afterwards.
 fn a_signed_zone_named_by_a_ds_answer_is_entered() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -616,8 +585,6 @@ fn a_signed_zone_named_by_a_ds_answer_is_entered() {
 }
 
 #[test]
-/// A DS answer whose zone turns out to be an ordinary name fails, even where an unproven DS
-/// absence would pass as insecure.
 fn a_ds_answer_from_a_name_that_is_no_zone_fails() {
     let tree = SignedTree::new();
     let deep = "a.b.c.d.e.deep.signed.com";
@@ -653,8 +620,6 @@ fn a_ds_answer_from_a_name_that_is_no_zone_fails() {
 }
 
 #[test]
-/// A DS answer that names no zone, as one for a CNAME owner does, is walked toward one label at
-/// a time, so the unsigned delegation above the name is still found.
 fn an_answer_naming_no_zone_is_walked_one_label_at_a_time() {
     let tree = SignedTree::new();
     let below = "x.lab.c.d.e.deep.signed.com";
@@ -693,8 +658,6 @@ fn an_answer_naming_no_zone_is_walked_one_label_at_a_time() {
 }
 
 #[test]
-/// An NXDOMAIN for a name that exists has no proof, however many signed NSEC come with it; an
-/// unsigned one from a signed zone is stripped.
 fn a_forged_denial_from_a_signed_zone_is_not_answered() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -732,8 +695,6 @@ fn a_forged_denial_from_a_signed_zone_is_not_answered() {
 }
 
 #[test]
-/// The layers above trust an AD response whole, so a signed NSEC that proved nothing here must
-/// not ride along.
 fn a_proven_denial_keeps_only_what_it_proved() {
     let tree = SignedTree::new();
     let zone = tree.zone("signed.com");
@@ -772,7 +733,6 @@ fn a_proven_denial_keeps_only_what_it_proved() {
 }
 
 #[test]
-/// Below an unsigned delegation there is nothing to prove, so a NODATA passes without AD.
 fn an_unsigned_denial_passes_below_an_unsigned_delegation() {
     let tree = SignedTree::new();
     tree.answer(
@@ -810,7 +770,6 @@ fn a_signed_alias_chain_is_followed_to_its_answer() {
         authenticated(layer.resolve_outcome(&do_query("alias.signed.com", RecordType::A)));
     assert_eq!(response.answers.len(), alias.len() + target.len());
 
-    // The CNAME pointed elsewhere no longer matches its signature.
     let forged: Vec<Record> = alias
         .into_iter()
         .map(|record| match record.rtype {
@@ -868,14 +827,12 @@ fn an_alias_chain_is_followed_up_to_max_aliases() {
     );
 }
 
-/// The whole response is one verification budget, so the signatures earlier steps of an alias chain
-/// verified pay for failures at a later step.
 #[test]
 fn the_steps_of_an_alias_chain_share_one_verification_budget() {
     let tree = SignedTree::new();
     let layer = tree.layer();
     let zone = tree.zone("signed.com");
-    // The RRset with `broken` failing copies of its signature ahead of the real one.
+    // `broken` failing copies of its signature ahead of the real one.
     let wasting = |owner: &str, rtype: RecordType, broken: usize| {
         let rrset = SignedTree::signed_rrset(zone, &name(owner), rtype);
         let real = rrset
@@ -918,8 +875,6 @@ fn the_steps_of_an_alias_chain_share_one_verification_budget() {
     );
 }
 
-/// The chain walks of one response share one count of upstream queries, so an alias chain whose
-/// every step leads into a deep chain cannot make a full count of queries at each step.
 #[test]
 fn the_steps_of_an_alias_chain_share_one_query_budget() {
     let tree = SignedTree::new();
@@ -954,7 +909,6 @@ fn the_steps_of_an_alias_chain_share_one_query_budget() {
         ("sec.c.d.e.deep.signed.com", RecordType::DS),
         ("sec.c.d.e.deep.signed.com", RecordType::DNSKEY),
     ];
-    // The question itself, then the first `queries` of the chain.
     let sent = |queries: usize| {
         asked(&[&[("far.signed.com", RecordType::A)][..], &chain[..queries]].concat())
     };
@@ -981,8 +935,6 @@ fn the_steps_of_an_alias_chain_share_one_query_budget() {
     );
 }
 
-/// Otherwise a zone that answers slowly holds a worker for a query timeout per query the budget
-/// allows.
 #[test]
 fn validating_one_response_stops_asking_once_its_time_is_spent() {
     struct Slow(Arc<SignedTree>);
@@ -1078,8 +1030,6 @@ fn a_wildcard_answer_needs_the_proof_that_no_closer_name_exists() {
 }
 
 #[test]
-/// The root key sentinel verdict follows the anchors, which RFC 5011 may change at any time, so
-/// no cache may keep an answer it let through.
 fn a_root_key_sentinel_answer_is_not_kept() {
     let tree = SignedTree::new();
     let layer = tree.layer_with(ForwardValidationPolicy {
@@ -1155,7 +1105,6 @@ fn a_dname_answer_is_checked_through_its_signature() {
 }
 
 #[test]
-/// The zone above signs the proof that an unsigned delegation has no DS.
 fn a_missing_ds_is_proven_by_the_zone_above() {
     let tree = SignedTree::new();
     let response = authenticated(
@@ -1174,7 +1123,6 @@ fn a_missing_ds_is_proven_by_the_zone_above() {
 }
 
 #[test]
-/// A signature naming an unrelated unsigned zone does not make a signed zone's answer insecure.
 fn a_signer_outside_the_zone_does_not_downgrade_it() {
     let tree = SignedTree::new();
     let zone = tree.zone("signed.com");
@@ -1206,8 +1154,7 @@ fn a_signer_outside_the_zone_does_not_downgrade_it() {
 }
 
 #[test]
-/// A signature must name the apex of the zone holding the records (RFC 4035), even one made with
-/// that zone's key, and also once the name it names is cached as part of the zone.
+/// RFC 4035: the signer must be the apex of the zone holding the records.
 fn a_signer_that_is_no_apex_is_bogus() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -1237,7 +1184,6 @@ fn a_signer_that_is_no_apex_is_bogus() {
 }
 
 #[test]
-/// A forwarded answer that fails validation counts in the bogus metric, as a recursive one does.
 fn a_bogus_forwarded_answer_is_counted() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -1270,7 +1216,6 @@ fn a_bogus_forwarded_answer_is_counted() {
 }
 
 #[test]
-/// Signatures carry no signatures of their own, so a query for them cannot be validated.
 fn a_query_for_signatures_passes_without_ad() {
     let tree = SignedTree::new();
     let zone = tree.zone("signed.com");
@@ -1297,8 +1242,7 @@ fn a_query_for_signatures_passes_without_ad() {
 }
 
 #[test]
-/// RFC 8482 lets an ANY answer hold one RRset: the first the zone holds is checked and kept, and
-/// the DS at an apex belongs to the zone above.
+/// RFC 8482 lets an ANY answer hold one RRset.
 fn a_forwarded_any_answer_keeps_its_first_rrset() {
     let tree = SignedTree::new();
     let layer = tree.layer();
@@ -1377,8 +1321,6 @@ fn a_forwarded_any_answer_keeps_its_first_rrset() {
 }
 
 #[test]
-/// A zone can publish a key set far larger than an answer, so the chain cache charges each name the
-/// set it holds and keeps no more than its count of datagram-sized entries would.
 fn chain_cache_charges_the_key_set_each_name_holds() {
     const KEY: usize = 512;
     const CHAINS: usize = 4096;
@@ -1400,7 +1342,6 @@ fn chain_cache_charges_the_key_set_each_name_holds() {
     for index in 0..16_384 {
         layer.remember(&name(&format!("n{index}.example")), &verdict, u32::MAX, 0);
     }
-    // Each name holds at least the key bytes of its set.
     let held = layer.chains.len();
     assert!(held > 0, "예산 안에 드는 체인도 저장하지 않았습니다");
     assert!(

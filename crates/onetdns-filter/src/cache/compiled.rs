@@ -1,5 +1,3 @@
-//! The compiled filter sets' file: its layout, and writing and reading it whole or as a stream.
-
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use onetdns_proto::RecordType;
@@ -21,13 +19,9 @@ use super::{CacheError, CacheWriteError};
 use crate::compact::DecodeInput;
 use crate::engine::{DomainSet, EngineParts, RewriteException, RpzNameRule, RpzQnames};
 
-/// File identifier.
 pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
 
-/// Describes the stored layout. Change it whenever the layout changes; there is no version number
-/// to bump. Its hash is written in the header and compared on read, so editing this text along with
-/// the layout makes older files get rejected and rebuilt. The cache can always be rebuilt, so there
-/// is no reason to migrate it.
+/// Its hash is in the header: edit it along with the layout, and older files are rebuilt.
 const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets(pattern,source):block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_rewrites(target,pattern,source)|regex_typed(types,pattern,source):block,allow,block_except,allow_except|rewrites(target,source):exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|rpz_nsdname:zone,name,subdomains,verdict|rpz_zones|sources";
 
 pub fn encode_engine_cache(
@@ -52,8 +46,7 @@ pub fn encode_engine_cache(
     Ok(output)
 }
 
-/// Streams instead of building the whole file in memory: the filter sets can be hundreds of
-/// megabytes, and building them all would double memory use at the moment of saving.
+/// Streamed, as the sets can take hundreds of megabytes.
 pub fn write_engine_cache(
     parts: &mut EngineParts,
     input_fingerprint: [u8; 32],
@@ -80,8 +73,6 @@ pub fn write_engine_cache(
     Ok(())
 }
 
-/// The header fingerprint must match the current input and the payload hash must match too. If
-/// either does not, the file is discarded and the lists are parsed again.
 pub fn decode_engine_cache(
     encoded: &[u8],
     expected_fingerprint: [u8; 32],
@@ -90,9 +81,7 @@ pub fn decode_engine_cache(
     finish_parts(Decoder::new(payload))
 }
 
-/// [`decode_engine_cache`] for a file, which is read as it goes instead of all at once: the payload
-/// hash is checked in a first pass, and each large array is then read straight into its own buffer.
-/// Holding the whole file next to what is decoded from it would add its size to the peak.
+/// Read as it goes: the whole file beside the decoded sets would add its size to the peak.
 pub fn read_engine_cache(
     file: &mut (impl Read + Seek),
     expected_fingerprint: [u8; 32],
@@ -120,7 +109,6 @@ fn encode_parts(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheErr
     encode_parts_tail(w, parts)
 }
 
-/// The sets stored one after another, in the order `decode_parts` reads them.
 fn plain_sets(parts: &EngineParts) -> impl Iterator<Item = &DomainSet> {
     [
         &parts.block,
@@ -156,7 +144,6 @@ fn encode_domain_sets(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Ca
     Ok(())
 }
 
-/// The largest part, so it is not buffered in memory.
 fn encode_domain_sets_streaming<W: Write>(
     w: &mut PayloadStream<'_, W>,
     parts: &EngineParts,

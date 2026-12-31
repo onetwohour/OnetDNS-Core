@@ -1,11 +1,9 @@
-//! SVCB and HTTPS parameters as zone text (RFC 9460).
-
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::parse::{base64_decode, unescape_char_string};
 use crate::text::{base64_encode, escape_char_string};
 
-/// The registered names. A name's place is its key.
+/// A name's place is its key.
 const NAMES: [&str; 9] = [
     "mandatory",
     "alpn",
@@ -28,8 +26,6 @@ const IPV6HINT: u16 = 6;
 const DOHPATH: u16 = 7;
 const OHTTP: u16 = 8;
 
-/// The key and the wire value of one parameter. `value` is the token after `=`, if any. A
-/// registered name gives the value a format of its own; after `keyNNNNN` the text is the wire value.
 pub(super) fn parse_param(name: &str, value: Option<&str>) -> Result<(u16, Vec<u8>), String> {
     let text = value.map(unescape_char_string).unwrap_or_default();
     match registered(name) {
@@ -38,8 +34,6 @@ pub(super) fn parse_param(name: &str, value: Option<&str>) -> Result<(u16, Vec<u
     }
 }
 
-/// One parameter as `parse_param` reads it back. The form with the registered name is used only
-/// when it can hold the value.
 pub(super) fn param_text(key: u16, wire: &[u8]) -> String {
     if let Some((name, text)) = name_of(key).zip(named_text(key, wire)) {
         if named_value(key, text.clone()).is_ok_and(|read| read == wire) {
@@ -68,7 +62,6 @@ fn name_of(key: u16) -> Option<&'static str> {
     NAMES.get(usize::from(key)).copied()
 }
 
-/// The key of a `keyNNNNN` name.
 fn numbered(name: &str) -> Result<u16, String> {
     name.strip_prefix("key")
         .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
@@ -76,7 +69,6 @@ fn numbered(name: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("Invalid SVCB parameter key: {name}"))
 }
 
-/// The wire value `text` stands for after the registered name of `key`.
 fn named_value(key: u16, text: Vec<u8>) -> Result<Vec<u8>, String> {
     let name = name_of(key).unwrap_or_default();
     match (key, text.is_empty()) {
@@ -139,8 +131,6 @@ fn addresses<A: std::str::FromStr, const N: usize>(
     Ok(wire)
 }
 
-/// `wire` as the text after the registered name of `key`, empty for a key that takes none. It need
-/// not read back, which `param_text` checks. `None` when `wire` does not divide into items.
 fn named_text(key: u16, wire: &[u8]) -> Option<Vec<u8>> {
     match key {
         MANDATORY => fixed_list(wire, |listed| {
@@ -158,7 +148,6 @@ fn named_text(key: u16, wire: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// `wire` as a list of items of `N` bytes each.
 fn fixed_list<const N: usize>(wire: &[u8], item: impl Fn([u8; N]) -> String) -> Option<Vec<u8>> {
     let items: Option<Vec<String>> = wire
         .chunks(N)
@@ -167,7 +156,6 @@ fn fixed_list<const N: usize>(wire: &[u8], item: impl Fn([u8; N]) -> String) -> 
     items.map(|items| items.join(",").into_bytes())
 }
 
-/// The length-prefixed identifiers of `wire` as one list, where `split_list` finds them again.
 fn alpn_list(wire: &[u8]) -> Option<Vec<u8>> {
     let mut list = Vec::with_capacity(wire.len());
     let mut rest = wire;
@@ -186,8 +174,7 @@ fn alpn_list(wire: &[u8]) -> Option<Vec<u8>> {
     Some(list)
 }
 
-/// The items of a comma-separated list. A backslash takes the next byte as it is, so an item can
-/// hold a comma. It is another escape than the one in character strings, which is undone before.
+/// RFC 9460: a backslash here is another escape than the one of character strings.
 fn split_list(value: &[u8]) -> Vec<Vec<u8>> {
     let mut items = Vec::new();
     let mut item = Vec::new();
@@ -203,7 +190,6 @@ fn split_list(value: &[u8]) -> Vec<Vec<u8>> {
     items
 }
 
-/// `bytes` as one character string, quoted only when it has to be.
 fn string_text(bytes: &[u8]) -> String {
     let plain = bytes
         .iter()

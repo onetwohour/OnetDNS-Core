@@ -43,7 +43,6 @@ fn token_binds_ip_cid_time_and_authentication() {
 }
 
 #[test]
-/// The longest token: an IPv6 address and connection IDs of 20 bytes.
 fn a_retry_written_in_place_carries_an_issued_token_and_allocates_nothing() {
     let key = RetryKey([7; 32]);
     let ip: IpAddr = "2001:db8::1".parse().unwrap();
@@ -79,7 +78,6 @@ fn retry_packet_integrity_binds_original_destination_cid() {
 }
 
 #[test]
-/// msquic clients send this.
 fn initial_header_accepts_zero_length_source_connection_id() {
     let mut packet = vec![0xc0];
     packet.extend_from_slice(&VERSION_1.to_be_bytes());

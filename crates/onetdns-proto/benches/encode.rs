@@ -31,7 +31,6 @@ fn response() -> Message {
     message
 }
 
-/// Measures the cost of encoding a response.
 fn main() {
     let message = response();
     let iterations = 2_000_000usize;

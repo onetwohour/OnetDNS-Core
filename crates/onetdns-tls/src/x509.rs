@@ -1,9 +1,3 @@
-//! X.509 certificate parsing, limited to the fields this side uses: the public key, validity,
-//! names, and the extensions decisions depend on.
-//!
-//! This parser is where identity decisions start. A duplicated or malformed extension is rejected;
-//! accepting it lets implementations read it differently, and that difference is a bypass.
-
 mod algorithm;
 mod extension;
 mod time;
@@ -24,25 +18,20 @@ use algorithm::{public_key_algorithm_from_algid, public_key_encoding_valid};
 use extension::{parse_extensions, ParsedExt};
 
 const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
-/// Required of a CA.
 const KU_KEY_CERT_SIGN: u16 = 1 << 5;
 
 #[derive(Debug, Clone)]
 pub struct X509 {
-    /// Verification uses these bytes as is.
     pub tbs_raw: Vec<u8>,
 
-    /// 0 means a scheme this side cannot verify. With 0, `verify_signature` passes nothing with any
-    /// key, because `allows_signature_scheme` rejects 0 for every key type.
+    /// 0 means a scheme this side cannot verify; no key passes it.
     pub sig_scheme: u16,
 
     pub signature: Vec<u8>,
 
     pub public_key: Vec<u8>,
     pub public_key_algorithm: PublicKeyAlgorithm,
-    /// For pinning and comparison.
     pub cert_sha256: [u8; 32],
-    /// SHA-256 of the DER SubjectPublicKeyInfo, the usual key pin.
     pub spki_sha256: [u8; 32],
     pub not_before: i64,
     pub not_after: i64,
@@ -50,7 +39,6 @@ pub struct X509 {
 
     pub san_ip: Vec<IpAddr>,
 
-    /// Used to link the chain.
     pub issuer_raw: Vec<u8>,
 
     pub subject_raw: Vec<u8>,
@@ -67,7 +55,6 @@ pub struct X509 {
 
     pub name_constraints: Option<NameConstraints>,
 
-    /// Matched against CRLs.
     pub serial: Vec<u8>,
 
     pub ocsp_urls: Vec<String>,
@@ -176,7 +163,6 @@ impl NameConstraints {
     }
 }
 
-/// The TBSCertificate fields up to the subject, read in place.
 struct TbsHead<'a> {
     serial: &'a [u8],
     sig_algid: &'a [u8],
@@ -218,7 +204,6 @@ impl<'a> TbsHead<'a> {
     }
 }
 
-/// A certificate's issuer and subject, without reading the rest of it.
 pub(crate) fn names(der: &[u8]) -> Result<(&[u8], &[u8]), TlsError> {
     let mut top = Der::new(der);
     let (_, tbs) = Der::new(top.expect(der::SEQUENCE)?).next_raw()?;
@@ -230,8 +215,7 @@ pub(crate) fn names(der: &[u8]) -> Result<(&[u8], &[u8]), TlsError> {
 }
 
 impl X509 {
-    /// Rejects an extension that appears twice: which one applies is undefined, and implementations
-    /// choosing differently opens a way around constraints.
+    /// An extension that appears twice is rejected, as readers differ on which applies.
     pub fn parse(der: &[u8]) -> Result<X509, TlsError> {
         let mut top = Der::new(der);
         let cert = top.expect(der::SEQUENCE)?;
@@ -246,10 +230,7 @@ impl X509 {
             return Err(TlsError::BadCert);
         }
         let sig_algid = c.expect(der::SEQUENCE)?;
-        // The certificate is read even with a signature scheme that cannot be verified. A trusted
-        // root is where verification starts, not something verified, so dropping older roots
-        // self-signed with SHA-1 here would distrust every chain leading to them. With 0 here the
-        // signature verifies nothing, so the certificate cannot be used anywhere inside a chain.
+        // Older roots are self-signed with SHA-1, and a root's own signature is not checked.
         let sig_scheme = scheme_from_sig_algid(sig_algid)?;
         let signature = bit_string_bytes(c.expect(der::BIT_STRING)?)?.to_vec();
 
@@ -346,9 +327,7 @@ impl X509 {
         verify_signature(scheme, &self.public_key, content, signature)
     }
 
-    /// UnsupportedCertificate for an RSASSA-PSS public key, whose signature scheme is not handled.
-    /// IllegalParameter when the peer's chosen scheme does not fit the key type: the peer's choice
-    /// is wrong, not the certificate, so it is not bad_certificate.
+    /// A scheme that does not fit the key is the peer's fault, not the certificate's.
     pub fn verify_tls_signature(
         &self,
         scheme: u16,
@@ -394,8 +373,7 @@ impl X509 {
         self.not_before <= now && now <= self.not_after
     }
 
-    /// Only subject alternative names count; the legacy subject common name is ignored, since
-    /// trusting it would open a path that name constraints do not cover.
+    /// The subject common name is ignored, as name constraints do not cover it.
     pub fn matches_hostname(&self, host: &str) -> bool {
         let name = match peer_host(host) {
             PeerHost::Ip(ip) => return self.san_ip.contains(&ip),
@@ -412,7 +390,6 @@ impl X509 {
         })
     }
 
-    /// For diagnostics.
     pub fn issuer_label(&self) -> Option<String> {
         distinguished_name_label(&self.issuer_raw)
     }
@@ -424,13 +401,10 @@ impl X509 {
 
 pub(crate) enum PeerHost<'a> {
     Ip(IpAddr),
-    /// Trailing dot stripped.
     Name(&'a str),
 }
 
-/// Strips surrounding whitespace, IPv6 brackets, and the trailing dot; whatever then parses as an
-/// address is an address. Certificate name checks and SNI must share this one decision, so that
-/// leaving out SNI and checking the IP SAN when connecting by address never disagree.
+/// SNI and the name check share this, so they never disagree on what is an address.
 pub(crate) fn peer_host(host: &str) -> PeerHost<'_> {
     let trimmed = host
         .trim()

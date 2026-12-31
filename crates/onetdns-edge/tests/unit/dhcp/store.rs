@@ -130,9 +130,6 @@ fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
 }
 
 #[test]
-/// A line says what one client holds now, replacing what earlier lines said. An append cut short
-/// leaves a last line without its newline, whose client was not answered; a hostname can be any
-/// text, so the cut can fall inside a character.
 fn the_lease_file_replays_its_lines_in_order() {
     let dir = ScratchDir::new();
     let path = dir.join("lease-replay.txt");
@@ -166,8 +163,6 @@ fn the_lease_file_replays_its_lines_in_order() {
 }
 
 #[test]
-/// The file keeps wall-clock time, which outlives a restart; the pool counts uptime, which setting
-/// the wall clock does not move.
 fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {
     let dir = ScratchDir::new();
     let path = dir.join("lease-clock.txt");
@@ -207,7 +202,6 @@ fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {
 }
 
 #[test]
-/// Options a later release adds, and tokens no release writes.
 fn lease_and_static_lines_skip_options_they_do_not_know() {
     let dir = ScratchDir::new();
     let path = dir.join("line-options.txt");
@@ -306,7 +300,6 @@ fn the_static_file_lists_assignments_by_address() {
 }
 
 #[test]
-/// Saves are written after the pool lock is released, so an older one can reach the file last.
 fn an_older_reservation_save_does_not_undo_a_newer_one() {
     let dir = ScratchDir::new();
     let path = dir.join("static-order.txt");
@@ -327,8 +320,6 @@ fn an_older_reservation_save_does_not_undo_a_newer_one() {
 }
 
 #[test]
-/// A static assignment's name is one DNS label, which its lease answers to under the local domain.
-/// A lease keeps the name its client sent.
 fn a_static_assignment_takes_a_name_of_one_label() {
     let dir = ScratchDir::new();
     let path = dir.join("label.txt");
@@ -407,8 +398,6 @@ fn the_ended_lease_file_replays_its_lines_in_order() {
     assert!(read_ended(&dir.join("missing")).unwrap().is_none());
 }
 
-/// A stop between the two writes of a save leaves a lease and the record that ended it, or a
-/// record and the lease given after it, whether this process saved them or one it lent the files.
 #[test]
 fn of_a_lease_and_a_record_saved_apart_the_later_stays() {
     let dir = ScratchDir::new();

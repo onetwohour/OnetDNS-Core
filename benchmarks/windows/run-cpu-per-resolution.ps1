@@ -28,8 +28,7 @@ param(
     [string]$Binary = "target\release\onetdns.exe",
     [int]$Port = 15353,
     [int]$EchoPort = 15354,
-    # 0이면 기존 off/on 웹 기본값 비교를 유지한다. 두 바이너리에서 텔레메트리를 명시적으로
-    # 켜 같은 코드 경로를 비교할 때는 실행 중 서비스와 겹치지 않는 loopback 포트를 준다.
+    # 0 keeps the web defaults; otherwise a loopback port that no running server uses.
     [int]$ControlPort = 0,
     [int]$Owners = 20000,
     [int]$Rounds = 5,
@@ -38,8 +37,7 @@ param(
     [int]$Outstanding = 32,
     [int]$Workers = 1,
     [double]$DriftGate = 5.0,
-    # A/B. 이 호스트는 절대값 산포가 커서 축 하나만으로는 판정이 안 된다. 같은 라운드
-    # 안에서 두 팔을 번갈아 재고 그 비율만 인용하면 창의 열화가 양쪽에 같이 실려 상쇄된다.
+    # Two arms in turn within a round: only their ratio holds on this host.
     [string]$BinaryB = "",
     [string]$ArgsA = "--no-web",
     [string]$ArgsB = "--no-web"
@@ -97,7 +95,7 @@ if ((-not (Test-Path $zone)) -or (-not (Test-Path $queries))) {
 }
 if (-not (Test-Path $queries)) { throw "질의 목록을 만들지 못했습니다: $queries" }
 
-# 1단계: 이 호스트의 바닥값. DNS 처리가 0인 서버도 못 넘는 한계다.
+# The most this host's UDP path carries, whatever the server.
 $echo = Start-Process -FilePath $loader -ArgumentList '--serve-echo', $EchoPort, $Threads -PassThru -WindowStyle Hidden
 try {
     if (-not (Wait-Udp $EchoPort)) { throw "에코 서버가 $EchoPort 를 열지 못했습니다." }
@@ -136,7 +134,7 @@ if (-not (Test-Path $exeB)) { throw "B팔 바이너리가 없습니다: $exeB" }
 #>
 function Measure-Arm([string]$binary, [string]$extra, [string]$tag) {
     $argv = New-Object System.Collections.Generic.List[string]
-    # Under a supervisor this PID would be the parent, and the worker's CPU would go unmeasured.
+    # Under a supervisor this PID would be the parent, and the worker would go unmeasured.
     $argv.AddRange([string[]]@('run', '--config', $config, '--no-supervisor'))
     foreach ($piece in ($extra -split '\s+')) { if ($piece) { $argv.Add($piece) } }
 
@@ -146,7 +144,6 @@ function Measure-Arm([string]$binary, [string]$extra, [string]$tag) {
         -RedirectStandardError (Join-Path $Workdir "server-$tag.err")
     try {
         if (-not (Wait-Udp $Port)) { throw "포트 $Port 바인딩 실패. $Workdir\server-$tag.err 를 보십시오." }
-        # 콜드 페이지 폴트와 존 워밍을 이 레그에 몰아 버린다.
         Invoke-Load $loader "127.0.0.1:$Port" $queries 4 $Threads $Outstanding | Out-Null
 
         $before = (Get-Process -Id $proc.Id).UserProcessorTime.TotalSeconds
@@ -170,7 +167,6 @@ $ratios = New-Object System.Collections.Generic.List[double]
 $qpsA = New-Object System.Collections.Generic.List[double]
 
 foreach ($round in 1..$Rounds) {
-    # 순서를 라운드마다 뒤집는다. 창이 시간에 따라 열화하면 먼저 재는 팔이 유리해진다.
     if ($round % 2 -eq 1) {
         $a = Measure-Arm $exe $ArgsA 'a'
         $b = Measure-Arm $exeB $ArgsB 'b'

@@ -1,6 +1,3 @@
-//! HTTP/3, only as much as DoH3 needs: one DNS message per request. Requests and responses use
-//! bidirectional streams; settings use a unidirectional one.
-
 mod client;
 mod control;
 mod frames;
@@ -17,15 +14,13 @@ pub use server::H3Connection;
 
 use crate::conn::{Connection, QuicError};
 
-/// RFC 9114's code for a request the server refused before processing it.
+/// RFC 9114.
 const H3_REQUEST_REJECTED: u64 = 0x010b;
-/// RFC 9114's code for a request or response abandoned after processing began.
+/// RFC 9114.
 pub const H3_REQUEST_CANCELLED: u64 = 0x010c;
-/// The unidirectional streams the peer may have open: its control stream and its two QPACK
-/// streams, which RFC 9114 has each side allow. A stream of any other type carries nothing read.
+/// RFC 9114: a control stream and two QPACK streams.
 pub const PEER_UNI_STREAMS: u64 = 3;
 
-/// Reasons for closing the connection, each sent with its RFC 9114 or RFC 9204 error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H3Error {
     NoError,
@@ -101,8 +96,6 @@ fn close_with(conn: &mut Connection, error: H3Error) -> QuicError {
     error.into()
 }
 
-/// HTTP/3 errors keep their code, and anything else is H3_INTERNAL_ERROR. An already closed
-/// connection keeps its first reason.
 fn close_on_stream_error(conn: &mut Connection, error: QuicError) -> QuicError {
     let error = match error {
         QuicError::Application { .. } => error,

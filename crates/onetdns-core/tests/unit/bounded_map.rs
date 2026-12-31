@@ -61,7 +61,6 @@ fn iter_skips_freed_slots() {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-/// Larger indexes, or a free link beside the node, would cost more memory per entry.
 fn node_links_stay_compact() {
     assert_eq!(
         size_of::<Slot<Box<[u8]>, [u8; 16]>>(),
@@ -251,7 +250,6 @@ fn keys_do_not_need_clone() {
 }
 
 #[test]
-/// Mixing them up would serve another name's answer.
 fn hash_collisions_keep_keys_distinct_through_eviction() {
     let mut map = BoundedMap::new(3);
     map.put(CollidingKey(1), 10);
@@ -272,8 +270,7 @@ fn hash_collisions_keep_keys_distinct_through_eviction() {
     assert_eq!(map.evict(), None);
 }
 
-/// The same policy over plain collections, using the map's own digests for the ghost. Entries
-/// hold their value, use count, and weight.
+/// The same policy over plain collections.
 struct Reference {
     cap: usize,
     budget: usize,
@@ -405,7 +402,6 @@ impl Reference {
 
 #[test]
 fn randomized_operations_match_reference_model() {
-    // Count, budget, and the heaviest weight put; with weight 1 the budget never binds.
     let shapes = [
         (1usize, 1usize, 1u16),
         (2, 2, 1),
@@ -426,7 +422,6 @@ fn randomized_operations_match_reference_model() {
                 .wrapping_add(1_442_695_040_888_963_407);
             let key = ((state >> 32) as u16) & 63;
             let weight = 1 + (state >> 48) as u16 % heaviest;
-            // Any size within the weight's last unit rounds up to the weight.
             let bytes = usize::from(weight - 1) * UNIT + 1 + (state >> 16) as usize % UNIT;
             match state & 15 {
                 0..=6 => {
@@ -457,7 +452,6 @@ fn randomized_operations_match_reference_model() {
                     }
                 }
                 14 if step % 7 == 0 => {
-                    // Survivors change only in value; order and use counts stay the same.
                     let keep = |key: u16| (u32::from(key) ^ step) % 4 != 0;
                     map.retain(|key, value| {
                         *value = value.wrapping_add(1);
@@ -472,7 +466,6 @@ fn randomized_operations_match_reference_model() {
                     reference.main.retain(|key| entries.contains_key(key));
                 }
                 15 => {
-                    // Editing must not count as a use, or a later eviction would keep this key.
                     if let Some(value) = map.peek_mut(&key) {
                         *value = step;
                     }
@@ -511,8 +504,6 @@ fn a_budget_smaller_than_one_unit_holds_nothing() {
 }
 
 #[test]
-/// Room for a value heavier than the small queue's share would come out of the main queue, so a
-/// flood of such values seen once would push out the values in use.
 fn a_value_heavier_than_the_small_share_is_refused_without_evicting() {
     let mut map = BoundedMap::weighted(100, 100 * UNIT, RandomState::new());
     for key in 0..95u32 {
@@ -552,8 +543,6 @@ fn a_value_heavier_than_the_small_share_is_refused_without_evicting() {
 }
 
 #[test]
-/// Entries far lighter than the budget allows leave the count to bind. The small queue must
-/// still stop at a tenth of the count, or keys seen once would push out the keys in use.
 fn light_keys_seen_once_leave_the_used_ones_in_place() {
     let mut map = BoundedMap::weighted(100, 100 * 20 * UNIT, RandomState::new());
     for key in 0..10u32 {
@@ -568,8 +557,6 @@ fn light_keys_seen_once_leave_the_used_ones_in_place() {
 }
 
 #[test]
-/// A caller that also keeps the entries elsewhere must hear of each one that leaves, or its copy
-/// would outgrow the map.
 fn put_weighted_with_reports_every_entry_that_leaves() {
     let mut map = BoundedMap::weighted(16, 16 * 4 * UNIT, RandomState::new());
     let mut copy = HashSet::new();
@@ -579,7 +566,6 @@ fn put_weighted_with_reports_every_entry_that_leaves() {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         let key = ((state >> 32) as u16) & 63;
-        // Up to about three times the small queue's share, so some values are refused.
         let bytes = 1 + (state >> 48) as usize % (16 * UNIT);
         copy.insert((key, step));
         map.put_weighted_with(
@@ -597,7 +583,6 @@ fn put_weighted_with_reports_every_entry_that_leaves() {
 }
 
 #[test]
-/// A key may hold what readers of its entry need, so the replaced entry leaves with its own key.
 fn overwriting_stores_the_new_key_and_hands_back_the_old_pair() {
     #[derive(Debug)]
     struct Tagged(u32, &'static str);
@@ -633,7 +618,6 @@ fn overwriting_stores_the_new_key_and_hands_back_the_old_pair() {
 }
 
 #[test]
-/// Uses only the caller sees keep an entry one more round, as in `evict_with`.
 fn put_weighted_with_counts_the_callers_uses() {
     let mut map = BoundedMap::new(2);
     map.put(1u32, 1u32);

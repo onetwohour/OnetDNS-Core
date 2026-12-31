@@ -1,28 +1,5 @@
 #!/bin/sh
-# 최소 자원 바닥 찾기: 엔진이 여전히 **정답을 주는** 가장 작은 주소공간 한도를
-# 계단식으로 찾는다. 처리량 벤치는 자원이 넉넉한 조건만 재므로, 열악한 환경에서
-# 무엇이 먼저 죽는지는 알 수 없다.
-#
-# usage: sh run-memory-floor.sh BENCHDIR ONETDNS_BIN
-#
-# 주의: `ulimit -v`는 RSS가 아니라 **주소공간**을 제한한다. Go 런타임처럼 큰 VA를
-# 예약하는 엔진은 실제 사용 메모리보다 훨씬 큰 한도를 요구하므로, 이 값은
-# "필요 메모리"가 아니라 "이 한도 아래로는 못 내려간다"는 하한이다. 실제 RSS는
-# run-rss-interleave.sh에서 따로 측정한다.
-#
-# 바닥은 "한 번 답한다"가 아니라 **캐시를 채우는 부하를 견디고도 답한다**로 정의한다.
-# 시작·초기 응답은 되는데 캐시를 채우다 할당 실패로 죽는 구간이 실재한다 — 이 프로젝트도
-# lazy 할당 도입 직후 16,384 KiB에서 그렇게 죽었고(유실 6.85%), LruMap이 못 늘릴 때
-# 밀어내기로 퇴화하도록 고친 뒤 같은 한도에서 404,253질의·유실 0으로 살아남는다.
-#
-# 2026-07-27 실측(지속 부하 검증 포함, 전 엔진 정답 확인 통과·유실 0):
-#   OnetDNS 16,384 KiB(RSS 7,392)  dnsmasq 16,384 KiB(RSS 6,944)
-#   Unbound 32,768 KiB(RSS 18,816)
-# 처음 쟀을 때 OnetDNS 바닥은 32,768 KiB로 dnsmasq의 2배였다. 원인은 `LruMap::new(cap)`이
-# `HashMap::with_capacity(cap)`와 `Vec::with_capacity(cap)`를 시작 시 즉시 잡는 것이었고
-# (VmSize 24,052 KiB 중 익명 매핑 하나가 11,440 KiB, VmRSS는 5,600 KiB뿐), 초기 예약을
-# 1,024 엔트리로 제한해 16,384 KiB로 내렸다. 다만 그것만으로는 실패 시점이 시작에서
-# 부하 중으로 옮겨갈 뿐이라, 못 늘릴 때 밀어내기로 퇴화하는 수정이 함께 필요했다.
+# `ulimit -v` limits address space, not RSS, so this is a lower bound, not the need.
 set -eu
 H=${1:?benchdir}
 BIN=${2:?onetdns binary}
@@ -44,9 +21,7 @@ taskset -c 0 "$BIN" --config "$H/floor-auth.toml" --no-web --no-supervisor \
 PIDS="$PIDS $!"
 sleep 3
 
-# 한도 kib에서 엔진이 뜨고, 캐시를 채우는 부하를 견디고, 그 뒤에도 정답을 주면 0.
-# "한 번 답한다"만 보면 안 된다 — 시작·초기 응답은 되는데 캐시를 채우다 할당 실패로
-# 죽는 구간이 실재한다(이 프로젝트에서 실제로 관측·수정했다).
+# An engine can answer at first and still die once its cache fills.
 try_at() { # kib port cmd...
   kib=$1; port=$2; shift 2
   ( ulimit -v "$kib" 2>/dev/null || exit 1; exec "$@" ) >"$H/floor-try.log" 2>&1 &

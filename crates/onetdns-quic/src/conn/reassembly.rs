@@ -1,5 +1,3 @@
-//! Reassembly of CRYPTO and STREAM data that arrives out of order.
-
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -11,18 +9,13 @@ use super::memory::btree_retained_bytes;
 use crate::varint;
 
 #[derive(Default)]
-/// Reassembles data that arrives out of order: the contiguous prefix comes out, the rest waits.
 pub(super) struct Reasm {
-    /// Contiguous up to here.
     pub(super) recv_offset: u64,
-    /// Data past a gap, as pieces by offset with a gap before each.
     pending: BTreeMap<u64, VecDeque<u8>>,
-    /// Capacity of the pieces.
     held: usize,
 }
 
 impl Reasm {
-    /// Includes the tree and the spare capacity of each piece.
     pub(super) fn retained_payload_bytes(&self) -> usize {
         btree_retained_bytes::<u64, VecDeque<u8>>(self.pending.len()) + self.held
     }
@@ -31,8 +24,6 @@ impl Reasm {
         !self.pending.is_empty()
     }
 
-    /// Takes a piece and returns what became contiguous. FlowControl past the largest offset, Frame
-    /// when the data differs from what was received.
     pub(super) fn push(&mut self, offset: u64, mut data: Vec<u8>) -> Result<Vec<u8>, QuicError> {
         let end = offset
             .checked_add(u64::try_from(data.len()).map_err(|_| QuicError::FlowControl)?)
@@ -46,7 +37,6 @@ impl Reasm {
         let start = offset.max(self.recv_offset);
         data.drain(..before(offset, data.len(), start));
 
-        // The pieces the data overlaps or touches; with them it makes one piece.
         let first = self
             .pending
             .range(..start)
@@ -77,11 +67,7 @@ impl Reasm {
         Ok(Vec::from(piece))
     }
 
-    /// The data at `start` and the pieces from `first` to `last`, the ones it overlaps or touches,
-    /// as one piece. The data holds every byte of the pieces in its range, so only the first piece
-    /// adds bytes before it and only the last after it. The longest piece keeps its bytes and the
-    /// rest move in around it, so a stored byte moves only when the piece it is in at least
-    /// doubles, however the peer cuts and orders the data.
+    /// The longest piece stays put, so a byte moves only when its piece at least doubles.
     fn join(&mut self, start: u64, data: &[u8], first: u64, last: u64) -> (u64, VecDeque<u8>) {
         let base_offset = self
             .pending
@@ -131,7 +117,6 @@ impl Reasm {
     }
 }
 
-/// The CRYPTO data of one level that TLS has not read, which waits under the handshake budget.
 #[derive(Default)]
 pub(super) struct CryptoIn {
     asm: Reasm,
@@ -156,7 +141,6 @@ impl CryptoIn {
         self.asm.retained_payload_bytes() + self.ready.capacity()
     }
 
-    /// Unpaid until [`CryptoIn::pay`]; FlowControl from [`Reasm::push`] is CryptoBufferExceeded.
     pub(super) fn push(&mut self, offset: u64, data: Vec<u8>) -> Result<(), QuicError> {
         let contiguous = self.asm.push(offset, data).map_err(|error| match error {
             QuicError::FlowControl => QuicError::CryptoBufferExceeded,
@@ -183,7 +167,6 @@ impl CryptoIn {
         ready
     }
 
-    /// Has a share of `budget` pay for what waits. False when the budget refuses.
     pub(super) fn pay(&mut self, budget: &Arc<Budget>) -> bool {
         let held = self.retained_payload_bytes();
         if held == 0 {
@@ -194,8 +177,7 @@ impl CryptoIn {
     }
 }
 
-/// Whether the data at `start` and the piece at `piece_offset` hold the same bytes where they
-/// overlap; a peer that sends the same bytes twice must send the same contents.
+/// RFC 9000: bytes sent twice must be the same.
 fn agrees(start: u64, data: &[u8], piece_offset: u64, piece: &VecDeque<u8>) -> bool {
     let incoming = &data[before(start, data.len(), piece_offset)..];
     let from = before(piece_offset, piece.len(), start);
@@ -205,7 +187,6 @@ fn agrees(start: u64, data: &[u8], piece_offset: u64, piece: &VecDeque<u8>) -> b
     front == incoming_front && back == incoming_back
 }
 
-/// The bytes of `piece` in `range`, as the two slices a deque keeps them in.
 fn stored(piece: &VecDeque<u8>, range: Range<usize>) -> (&[u8], &[u8]) {
     let (front, back) = piece.as_slices();
     let split = front.len();
@@ -215,7 +196,6 @@ fn stored(piece: &VecDeque<u8>, range: Range<usize>) -> (&[u8], &[u8]) {
     )
 }
 
-/// How many of the `len` bytes stored from `from` come before `at`.
 fn before(from: u64, len: usize, at: u64) -> usize {
     usize::try_from(at.saturating_sub(from)).map_or(len, |count| count.min(len))
 }

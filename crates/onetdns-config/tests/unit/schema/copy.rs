@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use crate::key::Kind;
 use crate::KEYS;
 
-/// Filler that describes nothing.
 const GENERIC_PHRASES: &[&str] = &[
     "관련 보안",
     "이 설정에 대한 설명",
@@ -15,11 +14,9 @@ const GENERIC_PHRASES: &[&str] = &[
     "用途と影響を確認",
 ];
 
-/// Korean terms the settings screen no longer uses. 업스트림 stays: the key is upstream_urls, and
-/// another word on screen would not match what the reader wrote.
+/// The word for upstream stays, as the key is upstream_urls.
 const DEPRECATED_KO: &[&str] = &["리스너", "프리페치", "스테일", "롤백", "세대 교체"];
 
-/// Words that show a label was copied from the variable name.
 const GENERATED_EN: &[&str] = &[
     "Secs",
     "Pct",
@@ -40,7 +37,6 @@ const GENERATED_EN: &[&str] = &[
     "Querylog",
 ];
 
-/// English variable fragments left in Japanese labels.
 const GENERATED_JA: &[&str] = &[
     "secs",
     "pct",
@@ -82,7 +78,6 @@ const GENERATED_JA: &[&str] = &[
     "querylog",
 ];
 
-/// Each language with its label and description.
 fn texts(copy: &FieldCopy) -> [(&'static str, &'static str, &'static str); 4] {
     [
         ("ko", copy.label_ko, copy.description_ko),
@@ -96,7 +91,6 @@ fn has_hangul(text: &str) -> bool {
     text.chars().any(|c| ('가'..='힣').contains(&c))
 }
 
-/// Whole ASCII words only.
 fn has_word(text: &str, words: &[&str]) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| words.contains(&word))

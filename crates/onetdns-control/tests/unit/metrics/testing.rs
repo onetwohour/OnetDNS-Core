@@ -1,5 +1,3 @@
-//! Recorders, stores and queries that the tests of several modules share.
-
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
@@ -47,7 +45,6 @@ pub(super) fn with_store(dir: &Path) -> PersistOpts {
     }
 }
 
-/// What the open store holds, oldest first; nothing while none is open.
 pub(super) fn stored(stats: &Stats) -> Vec<(u64, String)> {
     let Some(disk) = stats.disk.lock_recover().clone() else {
         return Vec::new();
@@ -68,7 +65,6 @@ pub(super) fn stored(stats: &Stats) -> Vec<(u64, String)> {
     found
 }
 
-/// Everything a new subscription replays.
 pub(super) fn replayed(subscription: &mut QuerySubscription) -> Vec<QueryEvent> {
     let (mut events, mut copied) = (Vec::new(), CopiedRecords::default());
     while subscription.replaying() {
@@ -83,7 +79,6 @@ pub(super) fn push_event(recent: &mut RecentLog, event: QueryEvent) {
     recent.push(event.id, &encoded, 1);
 }
 
-/// Puts a query for `name` logged at `ts_us` in a shard, where the collector takes it from.
 pub(super) fn log(stats: &Stats, name: &str, ts_us: u64) {
     let name = Name::from_str(name).unwrap();
     let mut encoded = Vec::new();

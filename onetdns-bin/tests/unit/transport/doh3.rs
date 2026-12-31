@@ -32,7 +32,6 @@ fn known(client: &CertifiedClient) -> ClientConfig {
     }
 }
 
-/// Posts `query` and returns the response's `:status` and DNS answer.
 fn post(
     listener: &StreamListener<UdpSocket>,
     path: &str,
@@ -135,7 +134,6 @@ fn a_path_token_names_the_doh3_client_only_while_a_client_entry_lists_it() {
 }
 
 #[test]
-/// The certificate names the client even beside a path token, which must still be listed.
 fn a_client_certificate_identifies_the_doh3_client() {
     let clients = CertifiedClients::new();
     let tls = doh3_tls().with_client_ca(clients.ca.clone());

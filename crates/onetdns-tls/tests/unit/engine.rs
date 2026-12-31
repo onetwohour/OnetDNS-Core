@@ -36,7 +36,6 @@ fn debug_output_leaves_out_the_secret() {
 }
 
 #[test]
-/// Each side takes up a secret where it comes in the output, so what it protects comes behind it.
 fn a_whole_handshake_agrees_on_secrets_in_the_order_they_apply() {
     const SEND: &str = "send";
     const SECRETS: &str = "secrets";
@@ -99,8 +98,6 @@ fn a_whole_handshake_agrees_on_secrets_in_the_order_they_apply() {
 }
 
 #[test]
-/// RFC 7301 refuses two lists with nothing in common. RFC 9001 makes ALPN mandatory over QUIC, so
-/// there a side that has a list also refuses a peer without one.
 fn alpn_is_agreed_on_or_refused() {
     let refused = Err(TlsError::NoApplicationProtocol);
     for (client_alpn, server_alpn, over_quic, over_records) in [
@@ -141,7 +138,6 @@ fn mtls_pair() -> (ServerConfig, ClientCert) {
 }
 
 #[test]
-/// The certificate alone proves nothing: CertificateVerify and Finished must follow it.
 fn a_client_identity_is_given_out_once_the_handshake_is_done() {
     let (server_cfg, client_cert) = mtls_pair();
     let flight = |server: &mut Handshake| {
@@ -208,7 +204,6 @@ fn quic_engine_psk_resumption_and_zero_rtt() {
 }
 
 #[test]
-/// A server may send tickets for as long as the connection lasts; the client keeps only the newest.
 fn quic_engine_client_keeps_only_the_newest_ticket() {
     let mut client = quic_client(client_config());
     run_handshake(&mut client, &mut quic_server(server_config()));
@@ -235,7 +230,6 @@ fn quic_engine_client_keeps_only_the_newest_ticket() {
 }
 
 #[test]
-/// A client whose clock puts the ticket a minute older than the server does still resumes.
 fn quic_engine_resumes_whatever_age_the_client_reports() {
     let (server_cfg, mut session) = resumable_pair(|_| {});
     session.obtained_at_ms -= 60_000;
@@ -248,7 +242,6 @@ fn quic_engine_resumes_whatever_age_the_client_reports() {
 }
 
 #[test]
-/// The binder of the second hello covers the retry. Early data goes only with a first hello.
 fn quic_engine_psk_resumption_survives_hello_retry_request() {
     let retried = || {
         let (server_cfg, session) = resumable_pair(|_| {});
@@ -352,8 +345,6 @@ fn quic_engine_takes_handshake_data_only_at_the_receive_level() {
     assert!(!client.has_unconsumed_input() && !server.has_unconsumed_input());
 }
 
-/// The side that waits for flight `nth` of a handshake, and that flight: the ClientHello, the
-/// ServerHello, the rest of the server's, and the client's last.
 fn waiting_for(nth: usize) -> (Handshake, Level, Vec<u8>) {
     let mut client = quic_client(client_config());
     let mut server = quic_server(server_config());
@@ -396,7 +387,6 @@ fn a_finished_that_does_not_match_is_refused() {
 }
 
 #[test]
-/// Peers open the connections a server holds; a client opens its own.
 fn only_a_server_counts_what_it_holds() {
     let held = quic_server(server_config()).retained_payload_bytes();
     assert!(held >= size_of::<Server>() + b"stp".len(), "{held}");
@@ -404,7 +394,6 @@ fn only_a_server_counts_what_it_holds() {
 }
 
 #[test]
-/// Resumption still runs a hybrid key exchange; early data, keyed by the ticket alone, does not.
 fn quic_engine_requiring_a_hybrid_resumes_without_early_data() {
     use crate::negotiate::KeyExchangePolicy::{PreferHybrid, RequireHybrid};
 

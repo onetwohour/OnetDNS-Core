@@ -11,7 +11,6 @@ fn contact_is_recorded_only_for_configured_peers() {
 }
 
 #[test]
-/// The version log fires only on a change, which relies on this.
 fn peer_version_is_noted_only_when_it_changes() {
     let contacts = Contacts::new([2].into_iter());
     assert_eq!(contacts.version(2), None);

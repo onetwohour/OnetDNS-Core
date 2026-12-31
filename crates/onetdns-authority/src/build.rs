@@ -1,5 +1,3 @@
-//! Building a zone from records, and the checks that data from every source goes through.
-
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, OnceLock};
@@ -212,10 +210,6 @@ fn storable(record: &Record, origin: &Name) -> Result<(), String> {
     Ok(())
 }
 
-/// Catches violations across the whole zone at load, so the query path never has to handle them:
-/// CNAME beside other data leaves the answer undefined, two DNAMEs send one name two ways, and
-/// mixed NSEC3 parameters make validators reject denial proofs. Any violation fails the load, so a
-/// partly broken zone is never served.
 fn check_owners(records: &[Record], origin: &Name) -> Result<(), String> {
     let mut chain: Option<&[u8]> = None;
     let mut dname: Option<&Name> = None;
@@ -323,8 +317,7 @@ fn nsec3_salt<'a>(record: &'a Record, origin: &Name) -> Result<&'a [u8], String>
     Ok(salt)
 }
 
-/// Canonical form only: strictly increasing window numbers, block lengths in 1..=32, and a nonzero
-/// last octet. If one type set had several encodings, signature validation would disagree.
+/// A second encoding of one type set would not match its signature.
 fn valid_type_bitmaps(mut raw: &[u8]) -> bool {
     let mut previous = None;
     while let [window, len, rest @ ..] = raw {

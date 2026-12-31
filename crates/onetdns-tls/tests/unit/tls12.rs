@@ -62,8 +62,6 @@ fn master_and_keyblock_symmetry() {
 }
 
 #[test]
-/// No explicit nonce: only ciphertext and tag are carried, and the nonce is the fixed part
-/// XORed with the sequence number.
 fn chacha20_record_follows_rfc7905() {
     let key = vec![0x5au8; 32];
     let iv: Vec<u8> = (0u8..12).collect();
@@ -93,8 +91,6 @@ fn chacha20_record_follows_rfc7905() {
 }
 
 #[test]
-/// The record carries the sequence number as the explicit nonce, then the AEAD output, and the
-/// nonce is the fixed part followed by that number (RFC 5288).
 fn aes_gcm_record_carries_its_explicit_nonce() {
     let key = vec![0x33u8; 16];
     let salt = vec![0xAB, 0xCD, 0xEF, 0x12];
@@ -113,7 +109,7 @@ fn aes_gcm_record_carries_its_explicit_nonce() {
 }
 
 #[test]
-/// RFC 5288 leaves the explicit nonce to the sender, which need not use the sequence number.
+/// RFC 5288 leaves the explicit nonce to the sender.
 fn aes_gcm_record_is_opened_with_the_nonce_it_carries() {
     let (key, salt, explicit) = ([0x33; 16], [0xAB, 0xCD, 0xEF, 0x12], [7; 8]);
     let nonce: [u8; 12] = [&salt[..], &explicit].concat().try_into().unwrap();
@@ -135,7 +131,6 @@ fn record_crypto_rejects_wrong_key_or_iv_length() {
 }
 
 #[test]
-/// Rejected before decrypting.
 fn oversized_ciphertext_is_record_overflow() {
     for (aead, key, iv, explicit) in [
         (Aead::Aes128Gcm, vec![0x11; 16], vec![0; 4], 8),
@@ -207,7 +202,6 @@ fn aes_gcm_key_usage_limit_fails_closed() {
 }
 
 #[test]
-/// A local fault, not the peer's.
 fn oversized_plaintext_is_rejected_before_encryption() {
     let mut crypto = Tls12RecordCrypto::new(Aead::Aes128Gcm, &[0x11; 16], &[0; 4]).unwrap();
     assert_eq!(

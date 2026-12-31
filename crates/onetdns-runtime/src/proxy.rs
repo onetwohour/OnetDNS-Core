@@ -1,36 +1,26 @@
-//! PROXY protocol v1 and v2 header parser that restores the original client address behind a load
-//! balancer.
-//!
-//! Accept the header only from trusted sources: allowed from anyone, it lets anyone forge the
-//! source address and bypass the ACL and rate limiting. The caller decides trust; this parser
-//! checks only the format.
+//! Only for trusted sources: a header can name any address.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// Designed not to overlap with DNS, so these 12 bytes settle whether the header is v2.
+/// Chosen to match no DNS message.
 const V2_SIG: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
-/// The longest v1 line the specification allows, CRLF included.
+/// The specification's longest v1 line, CRLF included.
 pub(crate) const V1_MAX: usize = 107;
 
 pub enum ProxyParse {
-    /// Original client address and the header length. A v2 header's TLVs come after the address
-    /// and are counted in the length, whether or not they were in the bytes parsed.
     Addr(SocketAddr, usize),
 
-    /// The proxy's own connection, such as a health check: skip the header and keep the address.
+    /// A health check of the proxy's own.
     Local(usize),
 
-    /// Read more and call again.
     Incomplete,
 
-    /// Not a header, whatever follows.
     NotProxy,
 }
 
-/// No more than `V1_MAX` bytes are `Incomplete`.
 pub fn parse(buf: &[u8]) -> ProxyParse {
     if buf.len() >= 12 && buf[..12] == V2_SIG {
         return parse_v2(buf);
@@ -49,10 +39,7 @@ pub fn parse(buf: &[u8]) -> ProxyParse {
     ProxyParse::NotProxy
 }
 
-/// Without a CRLF within `V1_MAX` bytes it is not a header, so a connection that never sends one
-/// cannot grow the buffer. A protocol and address family that disagree are rejected: accepting
-/// IPv6 in a TCP4 header leaves address parsing to differ by implementation. The fields after
-/// UNKNOWN are optional and ignored; the connection keeps its real address.
+/// The fields after UNKNOWN are optional and ignored.
 fn parse_v1(buf: &[u8]) -> ProxyParse {
     let window = &buf[..buf.len().min(V1_MAX)];
     let Some(end) = window.windows(2).position(|w| w == b"\r\n") else {
@@ -102,9 +89,7 @@ fn parse_v1(buf: &[u8]) -> ProxyParse {
     ProxyParse::Addr(SocketAddr::new(src, sport), consumed)
 }
 
-/// Settled once the address block has arrived; the length field also counts the TLVs after it,
-/// which are not parsed. Only TCP over IPv4 (0x11) and IPv6 (0x21) are accepted; this server never
-/// receives UDP or Unix socket families over PROXY.
+/// 0x11 is TCP over IPv4, 0x21 over IPv6. The length also counts TLVs.
 fn parse_v2(buf: &[u8]) -> ProxyParse {
     if buf.len() < 16 {
         return ProxyParse::Incomplete;

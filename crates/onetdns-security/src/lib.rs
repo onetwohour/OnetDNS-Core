@@ -1,7 +1,3 @@
-//! Admission control: ACL, rate limiting and DNS Cookies, all decided before resolution starts. A
-//! refusal must not reach upstream or touch the cache, or refusing would itself become a way to
-//! consume resources.
-
 pub mod acl;
 pub mod bucket;
 pub mod cookie;

@@ -13,8 +13,6 @@ use crate::params::TransportParams;
 use crate::testing::{protect_long, protect_short};
 
 #[test]
-/// RFC 9001 derives packet keys with the hash of the negotiated suite; protect.rs checks the
-/// SHA-384 derivation itself.
 fn keys_follow_the_negotiated_suite() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -62,8 +60,6 @@ fn keys_follow_the_negotiated_suite() {
 }
 
 #[test]
-/// The next receive key opens the packet, but before the handshake completes it is dropped and
-/// the phase stays.
 fn next_phase_packet_before_the_handshake_completes_is_dropped() {
     let (mut client, mut server) = established_doq_pair();
     client.send_dns_message(0, b"\xAB\xCD Q").unwrap();
@@ -84,8 +80,6 @@ fn next_phase_packet_before_the_handshake_completes_is_dropped() {
 }
 
 #[test]
-/// RFC 9001 allows an update once the handshake is confirmed and the peer has acknowledged a
-/// packet from the current phase.
 fn key_update_waits_for_confirmation_and_an_acknowledgment() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -108,8 +102,6 @@ fn key_update_waits_for_confirmation_and_an_acknowledgment() {
 }
 
 #[test]
-/// RFC 9001 caps the packets one AES-GCM key may seal, so the key changes before the packet
-/// that would pass the cap, and the peer follows.
 fn send_key_is_updated_at_its_packet_limit() {
     let ping = |conn: &mut Connection| {
         if !conn.one_rtt_key_ready() {
@@ -145,8 +137,6 @@ fn send_key_is_updated_at_its_packet_limit() {
 }
 
 #[test]
-/// RFC 9001 has a connection stop being used once its key may seal no more packets and may not
-/// be updated yet: nothing more goes out, not even a close or the packets built before.
 fn spent_key_that_may_not_change_stops_the_connection() {
     let (mut client, _server) = established_doq_pair();
     client.key_update.as_mut().unwrap().sealed = client.suite.confidentiality_limit() - 1;
@@ -157,9 +147,6 @@ fn spent_key_that_may_not_change_stops_the_connection() {
 }
 
 #[test]
-/// RFC 9001 counts received packets that fail authentication and closes the connection with
-/// AEAD_LIMIT_REACHED once they pass the AEAD's integrity limit. A packet too short to try a
-/// key on is not counted.
 fn failed_authentications_past_the_integrity_limit_close_the_connection() {
     let (mut client, mut server) = established_doq_pair();
     let ping = encode_frames(&[Frame::Ping]);
@@ -198,7 +185,6 @@ fn failed_authentications_past_the_integrity_limit_close_the_connection() {
 }
 
 #[test]
-/// The limit is the negotiated AEAD's, and packets under long-header keys count as well.
 fn integrity_limit_follows_the_negotiated_aead() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -230,8 +216,6 @@ fn integrity_limit_follows_the_negotiated_aead() {
 }
 
 #[test]
-/// The first packet of a phase opens with the key made ahead, and the next with the key then in
-/// use, so each phase carries two queries.
 fn key_update_rotates_and_keeps_data_flowing() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -260,7 +244,6 @@ fn key_update_rotates_and_keeps_data_flowing() {
 }
 
 #[test]
-/// RFC 9002 has the backoff start over with them; it counted timeouts of packets that are gone.
 fn discarded_keys_take_their_pto_backoff_along() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
@@ -276,8 +259,6 @@ fn discarded_keys_take_their_pto_backoff_along() {
 }
 
 #[test]
-/// Kept, retransmissions of the finished handshake would take the PTO ahead of application
-/// data, and keys and reassembly buffers would stay for the connection's lifetime.
 fn confirmed_handshake_discards_initial_and_handshake_spaces() {
     let (client, server) = established_doq_pair();
     for conn in [&client, &server] {

@@ -7,13 +7,9 @@ use crate::frame;
 use crate::params::{TransportParams, DEFAULT_MAX_ACK_DELAY_MS};
 
 #[test]
-/// While all of an answer is in flight, the packets in flight keep at least
-/// [`Connection::sent_packets_bytes`]. The whole list is measured, not what it grew by, since room
-/// it had spare before holds the answer's packets too.
 fn packets_carrying_an_answer_keep_at_least_their_sent_bytes() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
-    // Room for the whole answer at once.
     server.cwnd = 1 << 40;
     server.burst_credit = 1 << 40;
     let answer = vec![0; usize::from(u16::MAX)];
@@ -32,7 +28,6 @@ fn packets_carrying_an_answer_keep_at_least_their_sent_bytes() {
 }
 
 #[test]
-/// A caller that sleeps until each deadline would spin on one that stays due.
 fn each_timeout_leaves_a_later_deadline() {
     let new_client = || {
         Connection::new_client(
@@ -109,7 +104,6 @@ fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
 }
 
 #[test]
-/// Accepting it would let the peer manipulate the RTT.
 fn ack_cannot_claim_an_unsent_packet() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -122,8 +116,6 @@ fn ack_cannot_claim_an_unsent_packet() {
 }
 
 #[test]
-/// Counting a close-only packet as awaiting acknowledgment would make a closing connection run
-/// loss recovery for acknowledgments that never come.
 fn only_padding_ack_and_close_do_not_elicit_acks() {
     let ack = Frame::Ack {
         largest: 0,
@@ -144,7 +136,6 @@ fn only_padding_ack_and_close_do_not_elicit_acks() {
 }
 
 #[test]
-/// Otherwise loss would make congestion worse.
 fn retransmissions_respect_congestion_window() {
     let mut conn = keyed_server();
     conn.cwnd = MAX_DATAGRAM as u64;
@@ -163,7 +154,6 @@ fn retransmissions_respect_congestion_window() {
 
     assert!(conn.bytes_in_flight <= conn.cwnd + MAX_DATAGRAM as u64);
     assert!(conn.spaces.app.sent.len() <= 2);
-    // A range cut to fit a packet leaves its rest queued, so the ranges still cover the data once.
     let mut outstanding: Vec<(u64, usize)> = conn
         .spaces
         .app
@@ -245,7 +235,6 @@ fn ack_processing_updates_rtt_and_clears_inflight() {
 }
 
 #[test]
-/// Going below would make retransmission too eager.
 fn ack_delay_is_removed_without_going_below_minimum_rtt() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -261,9 +250,6 @@ fn ack_delay_is_removed_without_going_below_minimum_rtt() {
 }
 
 #[test]
-/// RFC 9002 subtracts it for application data, up to the `max_ack_delay` the peer announced, and
-/// ignores it for Initial and Handshake packets. Rounded up, it would take off more than was
-/// reported.
 fn only_the_ack_delay_the_peer_may_take_comes_off_the_rtt() {
     let cases = [
         (APP, 0, 0),
@@ -291,8 +277,6 @@ fn only_the_ack_delay_the_peer_may_take_comes_off_the_rtt() {
 }
 
 #[test]
-/// Otherwise a peer that acknowledges at once grows the window over small answers, then stops
-/// acknowledging.
 fn congestion_window_grows_only_while_full() {
     let (mut client, mut server) = established_doq_pair();
     let initial = server.cwnd;
@@ -320,8 +304,6 @@ fn congestion_window_grows_only_while_full() {
 }
 
 #[test]
-/// An answer that spends the last of the burst credit leaves nothing held back, so the window was
-/// underused all the same.
 fn only_data_the_burst_credit_holds_back_grows_an_underused_window() {
     let (mut client, mut server) = established_doq_pair();
     let window = 4 * INITIAL_WINDOW;
@@ -355,7 +337,6 @@ fn only_data_the_burst_credit_holds_back_grows_an_underused_window() {
 }
 
 #[test]
-/// Reducing it more than once would be overly conservative.
 fn congestion_window_is_reduced_once_per_recovery_period() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -381,8 +362,6 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
     assert_eq!(conn.cwnd, once);
 }
 
-/// The window after `sent`, (packet number, send time) pairs, is declared lost by a connection
-/// that took its first RTT sample at `first_sample_ms`, for losses spanning `ptos` PTOs.
 fn window_after_losing(packet_numbers: &[u64], first_sample_ms: u64, ptos: u64) -> u64 {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -401,15 +380,13 @@ fn window_after_losing(packet_numbers: &[u64], first_sample_ms: u64, ptos: u64) 
         conn.bytes_in_flight += 1000;
     }
     conn.now_ms = 100 + span + 1;
-    // Three later packets acknowledged: the packet threshold declares every one of them lost.
+    // Three later packets acknowledged: the packet threshold declares each of them lost.
     conn.spaces.app.largest_acked = packet_numbers.last().map(|pn| pn + 3);
     conn.detect_lost(APP);
     conn.cwnd
 }
 
 #[test]
-/// RFC 9002: a path that lost everything sent over three PTOs has collapsed, and halving the window
-/// once leaves it far too large.
 fn losing_every_packet_over_three_ptos_collapses_the_window() {
     assert_eq!(window_after_losing(&[0, 1, 2], 0, 4), MINIMUM_WINDOW);
 
@@ -432,8 +409,6 @@ fn losing_every_packet_over_three_ptos_collapses_the_window() {
 }
 
 #[test]
-/// RFC 9002 has a sender pace or limit its bursts. A window grown large still lets out the initial
-/// window at once; time and acknowledgments let out more.
 fn a_large_window_still_sends_at_most_the_initial_window_at_once() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -467,10 +442,6 @@ fn a_large_window_still_sends_at_most_the_initial_window_at_once() {
 }
 
 #[test]
-/// ACK-only packets are not tracked, so this acknowledgment reports no bytes; skipping loss
-/// detection then would resend lost data only by PTO even while the peer keeps acknowledging.
-/// With ServerHello lost during the handshake, the client keeps resending its Initial and
-/// acknowledging the server's ACK, and a server waiting only on the PTO stalls.
 fn ack_of_ack_only_packets_detects_earlier_loss() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -523,10 +494,6 @@ fn ack_of_ack_only_packets_detects_earlier_loss() {
 }
 
 #[test]
-/// The server sent HANDSHAKE_DONE and the response separately and lost both. Carrying only the
-/// oldest packet per probe would send the response copy every other PTO with the interval
-/// doubling, and if those copies kept getting lost, a client that sends nothing would never get
-/// the response.
 fn first_probe_carries_data_behind_the_oldest_packet() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -556,8 +523,6 @@ fn first_probe_carries_data_behind_the_oldest_packet() {
 }
 
 #[test]
-/// Moving every unacknowledged frame would resend the whole window on one lost tail; the rest
-/// is resent by loss detection once a probe is acknowledged.
 fn pto_requeues_only_what_its_probes_carry() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -588,8 +553,6 @@ fn pto_requeues_only_what_its_probes_carry() {
 }
 
 #[test]
-/// Ranges of a stream stopped since are not sent, so they cannot stand in for the PING a probe
-/// needs to draw an acknowledgment.
 fn probe_without_live_frames_sends_a_ping() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -630,8 +593,6 @@ fn probe_without_live_frames_sends_a_ping() {
 }
 
 #[test]
-/// The original packets stay for acknowledgment, so measuring from the oldest one's age would
-/// put the deadline in the past right after a probe and send probes on every PTO.
 fn next_pto_waits_twice_as_long_after_the_latest_probe() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -675,8 +636,6 @@ fn next_pto_waits_twice_as_long_after_the_latest_probe() {
 }
 
 #[test]
-/// A PTO leaves the original packets in flight. A probe blocked by the window would stall
-/// recovery: the window opens only on acknowledgments, which come only after a probe goes out.
 fn probe_is_sent_when_congestion_window_is_full() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -700,8 +659,6 @@ fn probe_is_sent_when_congestion_window_is_full() {
 }
 
 #[test]
-/// The probes a PTO allows end with the datagrams that follow it, so data queued later still waits
-/// for the window.
 fn probes_a_pto_leaves_unused_do_not_pass_the_window_later() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -725,8 +682,6 @@ fn probes_a_pto_leaves_unused_do_not_pass_the_window_later() {
 }
 
 #[test]
-/// A PTO resends the oldest unacknowledged data in two probes, the first filling its datagram,
-/// so data whose copies keep getting lost goes out twice as fast as with one probe.
 fn a_pto_sends_two_probes_of_the_oldest_data() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -746,9 +701,6 @@ fn a_pto_sends_two_probes_of_the_oldest_data() {
 }
 
 #[test]
-/// When a later packet is acknowledged but an earlier one has not reached the time threshold,
-/// it must be checked again at that time; deciding only on ACKs would wait for the PTO unless
-/// another ACK comes.
 fn time_threshold_loss_fires_without_another_ack() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -796,7 +748,6 @@ fn time_threshold_loss_fires_without_another_ack() {
 }
 
 #[test]
-/// Probes to a peer that is gone must not keep the connection open.
 fn only_the_first_packet_sent_after_a_receive_restarts_the_idle_timer() {
     let (mut client, mut server) = established_doq_pair();
     deliver_query(&mut client, &mut server, 0);
@@ -825,8 +776,6 @@ fn only_the_first_packet_sent_after_a_receive_restarts_the_idle_timer() {
 }
 
 #[test]
-/// The peer acknowledges Initial and Handshake packets at once, and Application Data within the
-/// `max_ack_delay` it announced.
 fn only_the_application_pto_waits_for_the_peers_ack_delay() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
@@ -850,7 +799,6 @@ fn only_the_application_pto_waits_for_the_peers_ack_delay() {
 }
 
 #[test]
-/// Before that the peer may lack the keys of these packets, so a probe would draw no answer.
 fn the_application_pto_waits_for_the_handshake_to_be_confirmed() {
     let mut conn = keyed_server();
     conn.track_sent(APP, 0, true, 100);
@@ -921,8 +869,6 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
 }
 
 #[test]
-/// An answer stays owed while it waits to go out, while its packet waits for an acknowledgment,
-/// and after that packet is lost until it goes out again and is acknowledged.
 fn an_answer_is_delivered_only_once_the_peer_acknowledged_it() {
     let (mut client, mut server) = established_doq_pair();
     for stream in [0, 4, 8, 12] {
@@ -946,7 +892,6 @@ fn an_answer_is_delivered_only_once_the_peer_acknowledged_it() {
         "확인 응답을 받지 않은 답을 전한 것으로 봤습니다"
     );
 
-    // Three later packets the peer acknowledges make the first one lost.
     for stream in [4, 8, 12] {
         server.send_dns_message(stream, b"\x00\x00 ANSWER").unwrap();
         while let Some(datagram) = server.take_datagram() {

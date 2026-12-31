@@ -1,5 +1,3 @@
-//! The sockets new clients come to.
-
 use std::io;
 use std::net::{TcpListener, UdpSocket};
 use std::rc::Rc;
@@ -30,27 +28,22 @@ pub(super) struct Acceptor {
     pub socket: Arc<TcpListener>,
     pub listener: Arc<Listener>,
     pub service: Arc<dyn Service>,
-    /// The connections go to every loop in turn.
     pub deal: bool,
     _reading: Sender<()>,
 }
 
-/// A UDP socket, which its connections keep open. `_reading` goes last, as in `Acceptor`.
+/// `_reading` goes last, as in `Acceptor`.
 pub(super) struct Endpoint {
     pub socket: Arc<UdpSocket>,
     pub listener: Arc<Listener>,
     pub service: Arc<dyn DatagramService>,
-    /// Its place among the sockets of the listener.
     pub at: usize,
-    /// How long a datagram may be.
     pub longest: usize,
-    /// How many batches its receive buffer holds.
     pub batches: usize,
     _reading: Sender<()>,
 }
 
 impl Endpoint {
-    /// How many datagrams come at once, and how many go.
     pub(super) fn batch(&self) -> usize {
         READ_BYTES / self.longest
     }
@@ -109,8 +102,7 @@ impl Source {
         }
     }
 
-    /// Needed before it is dropped, as a duplicate of the socket that another process or listener
-    /// holds would keep it watched.
+    /// A duplicate that another holder keeps open would keep it watched.
     pub(super) fn unfollow(&mut self, poller: &Poller) {
         let watch = &mut self.watch;
         let _ = match &self.kind {
@@ -119,7 +111,6 @@ impl Source {
         };
     }
 
-    /// Whether its listener has stopped and no connection needs the socket.
     pub(super) fn is_over(&self) -> bool {
         self.listener().is_stopped()
             && match &self.kind {

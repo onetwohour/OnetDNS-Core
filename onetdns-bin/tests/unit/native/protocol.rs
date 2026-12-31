@@ -1,13 +1,7 @@
-//! Message handling: malformed queries, EDNS, opcodes, CHAOS names, NSID, and DNSSEC records.
-
 use super::*;
 
 #[test]
-/// Dropping it would leave the client waiting until its deadline before retrying. Parsing failed
-/// before the normal path's two gates, so they are checked here; otherwise a refused client would
-/// learn a server is there.
 fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
-    // The header claims two questions but holds one, so the parser rejects it.
     let mut packet = vec![0u8; 12];
     packet[0..2].copy_from_slice(&0xbeefu16.to_be_bytes());
     packet[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
@@ -56,9 +50,6 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
 }
 
 #[test]
-/// The recursive resolver asks upstream with DO set either way, to hold signatures for clients that
-/// want them; sending them to clients that did not ask only grows the response toward truncation.
-/// DNSKEY and DS stay, since clients ask for them directly.
 fn dnssec_records_go_only_to_clients_that_asked_for_them() {
     let name = ApName::from_str("signed.example").unwrap();
     let signed_response = || {
@@ -123,7 +114,6 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
         "직접 물을 수 있는 종류를 걷어냈습니다"
     );
 
-    // Signatures asked for are the answer, though the proof beside them is not.
     let mut signatures_request = plain_request.clone();
     signatures_request.questions[0].qtype = ApRt::RRSIG;
     let mut signatures = signed_response();
@@ -137,7 +127,6 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
         "직접 물은 서명만 남겨야 합니다"
     );
 
-    // Control: a DO client gets them, so stripping cannot be unconditional.
     let mut do_request = Message::query(1, name.clone(), ApRt::A);
     let mut edns = Edns::default();
     edns.dnssec_ok = true;
@@ -160,9 +149,6 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
 }
 
 #[test]
-/// RFC 6891 makes both MUST. Without it the peer assumes no EDNS and drops to 512 bytes, losing
-/// room for cookies, NSID, padding, and EDE; adding one to a plain request makes old clients reject
-/// the response.
 fn edns_request_gets_an_opt_back_and_a_plain_one_does_not() {
     let srv = server("");
     let ctx = RequestCtx {
@@ -196,8 +182,7 @@ fn edns_request_gets_an_opt_back_and_a_plain_one_does_not() {
 }
 
 #[test]
-/// RFC 9619 forbids QDCOUNT above 1 for opcode 0, and the response is opcode 0 too, so echoing the
-/// question section would break the same rule. BIND clears it here as well.
+/// RFC 9619 forbids QDCOUNT above 1 in the response too, so BIND also clears it.
 fn a_multi_question_query_gets_formerr_without_echoing_it() {
     let srv = server("");
     let ctx = RequestCtx {
@@ -222,7 +207,6 @@ fn a_multi_question_query_gets_formerr_without_echoing_it() {
         "1보다 큰 QDCOUNT를 그대로 돌려주면 응답이 같은 규칙을 어깁니다"
     );
 
-    // A query with no question takes the same branch, so clearing must be harmless.
     let mut empty = Message::default();
     empty.header.id = 7;
     let response = srv.handle(&empty, &ctx).expect("응답이 없습니다");
@@ -231,8 +215,6 @@ fn a_multi_question_query_gets_formerr_without_echoing_it() {
 }
 
 #[test]
-/// FORMERR means the request is broken, so the sender fixes and resends it. An unknown opcode means
-/// the request is fine but this server cannot do it, and diagnostics need to tell the two apart.
 fn unimplemented_opcodes_answer_not_implemented() {
     let srv = server("");
     let ctx = RequestCtx {
@@ -378,12 +360,7 @@ fn chaos_id_version_respects_hide_flags() {
 }
 
 #[test]
-/// A full ANY answer invites amplification. RFC 8482 lists only three ways to not answer and
-/// otherwise requires the standard algorithm, so a synthesized HINFO is the specified form, not a
-/// refusal.
-///
-/// Clients with DO set get the conventional answer: a signed zone would need RRSIGs, and a
-/// synthesized record has none.
+/// RFC 8482. A DO client gets the conventional answer, as a made one has no RRSIG.
 fn any_query_answers_with_the_minimal_hinfo() {
     let s = server("");
     let mut query = q("any.test");
@@ -409,7 +386,6 @@ fn any_query_answers_with_the_minimal_hinfo() {
         other => panic!("HINFO wire를 기대했습니다: {other:?}"),
     }
 
-    // With DO, no synthesis; no any.test zone exists here, so it takes the conventional path.
     let mut signed_query = query.clone();
     signed_query.additionals.push(ApRecord {
         name: ApName::root(),

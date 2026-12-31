@@ -1,5 +1,3 @@
-//! Lease files kept as logs of changes.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,36 +5,26 @@ use onetdns_core::Clocks;
 
 use crate::ordered_file::{OrderedFile, StagedWrite};
 
-/// A lease file whose lines each say what one key holds now, replacing what earlier lines said.
-/// A save appends a line per change, so its cost does not grow with the number of leases. Once the
-/// file would hold more than twice the lines of a rewrite, it is written whole; the lines appended
-/// since the last rewrite pay for that.
+/// Rewritten at twice the lines it needs, which the lines appended since have paid for.
 pub(crate) struct LeaseLog {
     file: Arc<OrderedFile>,
-    /// Lines for changes not yet staged.
     changes: String,
-    /// Lines the file holds after its header once what was staged is written.
     lines: usize,
-    /// The file must be written whole: it may hold what the leases no longer say.
+    /// The file may hold what the leases no longer say.
     stale: bool,
-    /// The clocks the file's times were converted with.
     clocks: Clocks,
     turn: Turn,
 }
 
-/// Who writes the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     Ours,
-    /// Another process may have written it since; it is read before this log writes again.
+    /// Another process may have written it since.
     Lent,
-    /// Lent, and reading it failed.
     Unread,
 }
 
 impl LeaseLog {
-    /// Written whole at the first save, which drops what the file held beyond the leases read
-    /// from it.
     pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             file: OrderedFile::new(path),
@@ -48,8 +36,6 @@ impl LeaseLog {
         }
     }
 
-    /// For a file that could not be read at start: like a lent one, it is read before anything
-    /// is written, as the leases in it may be in use.
     pub(crate) fn unread_file(path: PathBuf) -> Self {
         Self {
             turn: Turn::Unread,
@@ -61,13 +47,10 @@ impl LeaseLog {
         self.file.path()
     }
 
-    /// A write that is Ok once the file holds what was staged: another thread may still be
-    /// writing it, or have failed to. `None` while the file is lent.
     pub(crate) fn flush(&self) -> Option<StagedWrite> {
         (!self.lent()).then(|| self.file.flush())
     }
 
-    /// Leaves the file to another process: nothing is staged until [`LeaseLog::take_back`].
     pub(crate) fn lend(&mut self) {
         if self.turn == Turn::Ours {
             self.turn = Turn::Lent;
@@ -75,34 +58,26 @@ impl LeaseLog {
         self.stale = true;
     }
 
-    /// Whether the file must be read before this log writes it.
     pub(crate) fn lent(&self) -> bool {
         self.turn != Turn::Ours
     }
 
-    /// Reading the lent file failed. Whether it is the first failure since it was lent.
     pub(crate) fn unread(&mut self) -> bool {
         std::mem::replace(&mut self.turn, Turn::Unread) == Turn::Lent
     }
 
-    /// The lent file was read; the next save writes it whole. Whether reading it had failed.
     pub(crate) fn take_back(&mut self) -> bool {
         self.stale = true;
         std::mem::replace(&mut self.turn, Turn::Ours) == Turn::Unread
     }
 
-    /// Adds a change: `line` writes one line, ending in a newline, converting times with the
-    /// clocks it is given.
     pub(crate) fn note(&mut self, line: impl FnOnce(&mut String, Clocks)) {
         if !self.stale {
             line(&mut self.changes, self.clocks);
         }
     }
 
-    /// The write for the changes since the last call, if there is one; the caller writes it after
-    /// releasing the lock it calls this under. `whole` writes the file for the leases as they are,
-    /// converting times with the clocks it is given, and `live` is at least its lines after the
-    /// header. The file is written whole when the wall clock moved, which moves every time in it.
+    /// The file goes whole when the wall clock moved, since every time in it moves too.
     pub(crate) fn stage(
         &mut self,
         live: usize,
@@ -130,8 +105,7 @@ impl LeaseLog {
     }
 }
 
-/// The bytes of a log up to its last newline; `None` when the file is missing. What follows is an
-/// append cut short, whose clients were not answered, and it can end inside a character.
+/// What follows the last newline was cut short, and its clients were not answered.
 pub(crate) fn read_complete(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = match onetdns_core::fs::read_regular(path) {
         Ok(bytes) => bytes,
@@ -146,7 +120,6 @@ pub(crate) fn read_complete(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// The error for a lease file that holds no whole lease table.
 pub(crate) fn corrupted(what: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what.into())
 }

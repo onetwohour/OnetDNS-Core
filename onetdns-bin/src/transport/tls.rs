@@ -1,5 +1,3 @@
-//! TLS around the sessions of an encrypted stream listener.
-
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -11,14 +9,11 @@ use onetdns_runtime::stream::{Next, Queries, Received, Service, Session, MESSAGE
 use onetdns_tls::record::TlsRecord;
 use onetdns_tls::{ServerConfig, TlsConnection, TlsError, TlsHandshake};
 
-/// What a listener serves over TLS.
 pub(super) trait Protocol: Send + Sync + 'static {
     type Session: Session + 'static;
 
-    /// What the errors of its connections are counted under.
     const NAME: &'static str;
 
-    /// Whether a connection from `source` closes at once.
     fn ignores(&self, source: IpAddr) -> bool;
 
     fn start(self: &Arc<Self>, client: SocketAddr, tls: &TlsConnection) -> Self::Session;
@@ -72,21 +67,18 @@ struct Tls<P: Protocol> {
     stage: Stage<P::Session>,
     /// Set by the first byte of a record, or of a flight of the handshake.
     by: Option<Instant>,
-    /// The listener has stopped.
     stopped: bool,
 }
 
 enum Stage<S> {
     Handshake(Box<TlsHandshake>),
     Open(Box<Open<S>>),
-    /// The handshake failed.
     Over,
 }
 
 struct Open<S> {
     tls: TlsConnection,
     session: S,
-    /// Data the session has left unused.
     plain: Vec<u8>,
     next: Next,
 }
@@ -170,8 +162,7 @@ impl<P: Protocol> Session for Tls<P> {
         }
     }
 
-    /// RFC 8446 has a side that closes say so, or the client could not tell this from a truncated
-    /// answer.
+    /// RFC 8446, or the client could not tell this from a truncated answer.
     fn close(&mut self, cut: Option<ErrorKind>, out: &mut Vec<u8>) {
         let handshaking = matches!(self.stage, Stage::Handshake(_));
         if let Some(kind) = cut.filter(|_| self.deadline().is_some()) {
@@ -192,8 +183,6 @@ impl<P: Protocol> Session for Tls<P> {
 }
 
 impl<P: Protocol> Tls<P> {
-    /// Goes on with the handshake while there is one, and returns how much of `input` it used once
-    /// there is none.
     fn shake(
         &mut self,
         input: &mut [u8],
@@ -258,7 +247,6 @@ impl<S: Session> Open<S> {
         let _ = self.tls.finish(start, out);
     }
 
-    /// Returns how much of `input` the session came to.
     fn take(
         &mut self,
         input: &mut [u8],
@@ -281,7 +269,7 @@ impl<S: Session> Open<S> {
         Ok(used)
     }
 
-    /// Answers the data of one record in one record: dnsperf reads only one DoH answer from each.
+    /// dnsperf reads only one DoH answer from each record.
     fn feed(
         &mut self,
         data: &mut [u8],

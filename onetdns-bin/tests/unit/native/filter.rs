@@ -1,5 +1,3 @@
-//! Blocking, rewriting, and local answers: filter rules, policies, rebinding, reserved names.
-
 use super::*;
 
 fn server_local_only(domain_needed: bool, bogus_priv: bool, empty_zones: bool) -> NativeServer {
@@ -16,7 +14,6 @@ fn server_local_only(domain_needed: bool, bogus_priv: bool, empty_zones: bool) -
     })
 }
 
-/// Stands in for the authority slot.
 struct StaticAnswer {
     name: ApName,
 }
@@ -63,7 +60,6 @@ fn mock_private_upstream() -> SocketAddr {
 }
 
 #[test]
-/// A leftover empty success would claim the name has no addresses.
 fn rebind_filter_never_leaves_empty_success() {
     let srv = server_with_upstream(mock_private_upstream()).with_features(NativeFeatures {
         rebind_protection: true,
@@ -157,9 +153,6 @@ fn rpz_ip_blocks_resolved_answer_unless_a_higher_trigger_matched() {
         .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(7, 7, 7, 7))));
 }
 
-/// Hands up answers as the recursive backend does when `rule` names a name server it met: 192.0.2.81
-/// for passthru.example, 192.0.2.80 for the rest. Names under garden.example come without the rule,
-/// and so do the empty answers to AAAA queries.
 struct NsRuled {
     rule: FilterVerdict,
     calls: std::sync::atomic::AtomicUsize,
@@ -197,8 +190,6 @@ impl Resolver for NsRuled {
     }
 }
 
-/// `NsRuled` behind the response cache. RPZ exempts 192.0.2.9 by its address and passes the answer
-/// address 192.0.2.81; filtering is off for 192.0.2.10.
 fn ns_ruled_server(rule: FilterVerdict) -> (NativeServer, Arc<NsRuled>) {
     let mut parts = onetdns_filter::EngineParts::default();
     onetdns_filter::parse_rpz_text(
@@ -243,8 +234,6 @@ fn ctx_from(ip: &str) -> RequestCtx<'static> {
 }
 
 #[test]
-/// Whichever client's query filled the cache, the rule reaches only the clients it applies to, and
-/// the name is resolved once.
 fn a_nameserver_rule_applies_per_client_whoever_filled_the_cache() {
     let (server, backend) = ns_ruled_server(FilterVerdict::Block(BlockResponse::NxDomain));
     let exempt = ctx_from("192.0.2.9");
@@ -290,7 +279,6 @@ fn a_nameserver_rule_applies_per_client_whoever_filled_the_cache() {
 }
 
 #[test]
-/// The rule may be gone by the time the client asks again.
 fn an_answer_under_a_nameserver_rule_lives_no_longer_than_what_the_rule_makes_of_it() {
     let authority = spawn_parity_authority();
     for (action, ttl) in [(".", 7), ("garden.example.", 5), ("rpz-passthru.", 60)] {
@@ -356,7 +344,6 @@ fn a_nameserver_drop_answers_only_the_clients_it_does_not_apply_to() {
 }
 
 #[test]
-/// The synthesized records come from the A answer, so the rule that came with it goes with them.
 fn dns64_keeps_the_nameserver_rule_of_the_a_answer() {
     let (server, _) = ns_ruled_server(FilterVerdict::Block(BlockResponse::NxDomain));
     let mut prefix = [0u8; 16];
@@ -380,8 +367,6 @@ fn dns64_keeps_the_nameserver_rule_of_the_a_answer() {
 }
 
 #[test]
-/// A name that passes 255 octets under the garden is YXDOMAIN, as a DNAME substitution is; any
-/// other alias would send the client to a name the rule does not name.
 fn an_rpz_wildcard_target_puts_the_query_name_before_the_garden() {
     let mut parts = onetdns_filter::EngineParts::default();
     onetdns_filter::parse_rpz_text("*.bad.test CNAME *.garden.example.\n", &mut parts);
@@ -494,8 +479,6 @@ fn blocked_returns_nxdomain() {
 }
 
 #[test]
-/// The query log shows which subscription blocked from this value and picks the allow button from
-/// it. Rules added directly, outside any list, must record no list.
 fn filter_block_records_the_subscription_list() {
     let dir = onetdns_core::test_scratch::ScratchDir::new();
     let list = dir.join("ads.list");
@@ -598,8 +581,6 @@ fn rewrite_uses_local_ttl_instead_of_block_ttl() {
 }
 
 #[test]
-/// An alias answers as a query for its target would: from the same static zone when the target is
-/// in it, with the denial kept when the target has no data.
 fn a_static_alias_answers_its_target_as_a_query_for_it_would() {
     let name = |text: &str| ApName::from_str(text).unwrap();
     let mut zone = onetdns_filter::StaticZone::new("corp.test");
@@ -890,7 +871,6 @@ fn a_view_matches_its_clients_by_id_however_the_ids_were_written() {
 }
 
 #[test]
-/// Answering after the alias would let one alias extract an answer for a name meant to get none.
 fn cname_to_a_noresponse_name_answers_nothing() {
     let with_rules = |rules: &str| {
         NativeServer::new(
@@ -1081,9 +1061,6 @@ fn empty_zone_predicate_and_block() {
 }
 
 #[test]
-/// 100.64.0.0/10 is 64 zones; catching only one would let reverse lookups for the rest go out.
-/// DNS-SD queries with non-octet labels below a zone are inside it too. The test upstream answers
-/// NOERROR to everything, so NXDOMAIN means the local cut answered.
 fn cgnat_reverse_never_reaches_upstream() {
     let s = server_local_only(false, false, true);
     let ptr = |name: &str| Message::query(0x1234, ApName::from_str(name).unwrap(), RecordType::PTR);
@@ -1119,8 +1096,6 @@ fn cgnat_reverse_never_reaches_upstream() {
 }
 
 #[test]
-/// The zone names' nibbles are written by hand, so they are checked against names built from
-/// addresses.
 fn rfc6303_ipv6_reverse_zones_are_empty_zones() {
     fn reverse(address: &str) -> ApName {
         let address: std::net::Ipv6Addr = address.parse().unwrap();
@@ -1146,7 +1121,6 @@ fn rfc6303_ipv6_reverse_zones_are_empty_zones() {
 }
 
 #[test]
-/// This server's own home.arpa zone must not be overridden by its own `empty_zones` setting.
 fn local_answers_win_over_the_local_only_cut() {
     let local: Arc<dyn Resolver> = Arc::new(StaticAnswer {
         name: ApName::from_str("nas.home.arpa").unwrap(),
@@ -1188,7 +1162,6 @@ fn local_answers_win_over_the_local_only_cut() {
 }
 
 #[test]
-/// Repairing would let a different name hit the rule.
 fn text_policy_name_rejects_invalid_utf8_without_repair() {
     let configured = ApName::from_str("�.Example").unwrap();
     let raw = ApName::from_labels(vec![vec![0xff], b"Example".to_vec()]).unwrap();
@@ -1213,8 +1186,6 @@ fn domain_needed_blocks_dotless_forward() {
 }
 
 #[test]
-/// A fast path that hands a query on must not count its rule; the path that answers does. Counting
-/// in both would show each blocked or allowlisted query twice.
 fn each_answered_query_counts_its_rule_once() {
     use onetdns_runtime::WireDisposition;
 

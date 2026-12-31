@@ -1,6 +1,3 @@
-//! Opens and closes DNS sockets and encrypted listeners to match the config.
-
-/// DNS stamps and Apple configuration profiles for clients.
 pub(crate) mod client_setup;
 pub(crate) mod control;
 pub(crate) mod dnr;
@@ -41,8 +38,7 @@ use plain::PlainListener;
 use quic::QuicService;
 use tls::TlsService;
 
-/// The HPKE key a DoH listener's oblivious `role` decrypts with, kept in `file_name` next to the
-/// config. Clients and relays cache its public half, so it must not change on restart.
+/// Clients and relays cache its public half, so it must not change on restart.
 fn load_or_create_hpke_key(
     config_path: Option<&std::path::Path>,
     file_name: &str,
@@ -71,8 +67,6 @@ fn load_or_create_hpke_key(
     Ok(onetdns_tls::hpke::PrivateKey::from_bytes(&seed))
 }
 
-/// Loaded when a DoH listener with `odoh_target` opens. Clients fetch the public key once a day or
-/// after a 401.
 fn load_or_create_odoh_target(
     config_path: Option<&std::path::Path>,
 ) -> Result<Arc<OdohTarget>, String> {
@@ -88,7 +82,6 @@ fn load_or_create_odoh_target(
     Ok(Arc::new(target))
 }
 
-/// Loaded when a DoH listener with `ohttp_gateway` opens.
 fn load_or_create_ohttp_gateway(
     config_path: Option<&std::path::Path>,
 ) -> Result<GatewayKey, String> {
@@ -104,7 +97,6 @@ fn load_or_create_ohttp_gateway(
     Ok(gateway)
 }
 
-/// What the DoH listeners serve of Oblivious DoH and Oblivious HTTP; `None` when no role is on.
 fn open_oblivious(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
@@ -145,7 +137,6 @@ fn open_oblivious(
     }))
 }
 
-/// The DoH settings fixed when a DoH listener opens.
 fn doh_listener_variant(cfg: &Config) -> String {
     let mut variant = cfg.doh_path.clone();
     if cfg.odoh_target {
@@ -174,8 +165,7 @@ enum KeyFileError {
     Write(std::io::Error),
 }
 
-/// A 32-byte secret kept as hex in `path`, made on first use. Clients trust the public key derived
-/// from it, so a corrupt file is an error and is never replaced.
+/// Clients trust the public key derived from it, so a corrupt file is never replaced.
 fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>, KeyFileError> {
     match read_regular_text(path) {
         Ok(text) => {
@@ -201,29 +191,21 @@ fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>
     Ok(seed)
 }
 
-/// Swappable per-transport TLS configs, so a certificate change needs no listener reopen:
-/// established connections keep the old certificate, and new ones get the new one.
-///
-/// All four slots always come from the same certificate; only ALPN differs.
+/// All slots always come from one certificate; only ALPN differs.
 pub(crate) struct TlsSlots {
     dot: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
     doh: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
     doq: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
     doh3: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
-    /// The HTTPS management listener.
     control: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
-    /// Derived from the private key, so after a restart with the same key DoQ and DoH3 can still
-    /// reset the connections made before it.
+    /// From the private key, so connections made before a restart can still be reset.
     quic_reset: onetdns_quic::reset::ResetKey,
-    /// The file-based material the slots use now, which tells whether contents changed under an
-    /// unchanged path. Public values only; the private key stays in the slots, with no copy here.
     live_files: Mutex<LiveTlsFiles>,
 }
 
 #[derive(PartialEq, Eq)]
 struct LiveTlsFiles {
     certs: Vec<Vec<u8>>,
-    /// None without mTLS.
     client_ca: Option<Vec<u8>>,
 }
 
@@ -240,7 +222,6 @@ fn live_tls_files(cfg: &Config, certs: Vec<Vec<u8>>) -> Result<LiveTlsFiles, Str
     Ok(LiveTlsFiles { certs, client_ca })
 }
 
-/// The key each transport seals TLS session tickets with; None where resumption is off.
 #[derive(Default)]
 pub(crate) struct TicketKeys {
     dot: Option<Zeroizing<[u8; 32]>>,
@@ -251,7 +232,6 @@ pub(crate) struct TicketKeys {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl TicketKeys {
-    /// DoT, DoH, DoQ, DoH3.
     pub(crate) fn each(&self) -> [Option<&Zeroizing<[u8; 32]>>; 4] {
         [&self.dot, &self.doh, &self.doq, &self.doh3].map(Option::as_ref)
     }
@@ -267,9 +247,7 @@ impl TicketKeys {
 }
 
 impl TlsSlots {
-    /// Built from the current config if absent, so slots appear when a certificate and an encrypted
-    /// address are added later. Building them up front would fail startup without a certificate.
-    /// Fails when the certificate cannot be read.
+    /// When first needed: building at startup would fail without a certificate.
     fn get_or_build(
         handle: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
         cfg: &Config,
@@ -303,9 +281,6 @@ impl TlsSlots {
         })
     }
 
-    /// What the HTTPS management listener presents. Builds the slots when no encrypted DNS
-    /// listener has; those then start without the session ticket keys a predecessor handed over,
-    /// which only costs DNS clients one full handshake.
     pub(crate) fn control_certificate(
         handle: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
         cfg: &Config,
@@ -315,12 +290,7 @@ impl TlsSlots {
         Ok(slots.control.clone())
     }
 
-    /// Reloads certificates whose contents changed under the same path. Renewal tools overwrite the
-    /// certificate in place; the config keys stay the same, so comparing keys sees no change, and
-    /// without this the expired certificate would keep being presented until restart.
-    ///
-    /// Returns the config keys whose material was swapped; empty when nothing changed or when
-    /// running self-signed, which does not read files.
+    /// Renewal tools overwrite the files in place, which no config key shows.
     pub(crate) fn refresh_certificate_files(
         &self,
         cfg: &Config,
@@ -328,8 +298,7 @@ impl TlsSlots {
         if cfg.tls_self_signed_host.is_some() || cfg.tls_cert.is_none() || cfg.tls_key.is_none() {
             return Ok(Vec::new());
         }
-        // The whole swap happens under this lock. With a reapply and the watcher overlapping, slots
-        // filled from different certificates would present a different one per transport.
+        // Under this lock, or a reapply and the watcher could mix two certificates.
         let mut live = self.live_files.lock_recover();
         let material = native_tls_material(cfg, None)?;
         let fresh = live_tls_files(cfg, material.0.clone())?;
@@ -354,7 +323,6 @@ impl TlsSlots {
         Ok(changed)
     }
 
-    /// Leaves the slots alone. Fails on an invalid certificate or private key.
     pub(crate) fn prepare(
         cfg: &Config,
         self_signed_file: Option<&std::path::Path>,
@@ -372,7 +340,6 @@ impl TlsSlots {
         })
     }
 
-    /// All at once; swapping some would present different certificates per transport.
     pub(crate) fn install(&self, prepared: PreparedTls) {
         let mut live = self.live_files.lock_recover();
         self.dot.store(prepared.dot);
@@ -383,7 +350,6 @@ impl TlsSlots {
         *live = prepared.files;
     }
 
-    /// The chain every encrypted transport presents now, leaf first, and a signer holding its key.
     pub(crate) fn served_certificate(&self) -> (Vec<Vec<u8>>, client_setup::Signer) {
         let served = self.dot.load();
         let signer = client_setup::Signer {
@@ -409,7 +375,6 @@ impl TlsSlots {
     }
 }
 
-/// Read but not yet installed.
 pub(crate) struct PreparedTls {
     dot: Arc<onetdns_tls::ServerConfig>,
     doh: Arc<onetdns_tls::ServerConfig>,
@@ -419,7 +384,6 @@ pub(crate) struct PreparedTls {
     files: LiveTlsFiles,
 }
 
-/// One certificate shared by all four transports; only ALPN differs.
 #[allow(clippy::type_complexity)]
 pub(crate) fn tls_configs_from(
     cfg: &Config,
@@ -453,29 +417,21 @@ pub(crate) fn tls_configs_from(
     ))
 }
 
-/// Open listen addresses, each with a key naming the config it was opened with. An unchanged key
-/// leaves that listener alone, so not one query to it is cut.
-///
-/// New listeners all open before the old ones close; the other way around would leave a gap with
-/// nobody receiving. On Linux, SO_REUSEPORT lets the same address be opened twice.
+/// New listeners open before old ones close, so nobody finds a gap.
 #[derive(Default)]
 pub(crate) struct ListenerSet {
     plain: Mutex<Vec<(String, PlainListener)>>,
-    /// The loops that serve connections, with their number, while a listener needs them.
     streams: Mutex<Option<(usize, Streams)>>,
     dot: Mutex<Vec<(String, StreamListener)>>,
     doh: Mutex<Vec<(String, StreamListener)>>,
     doq: Mutex<Vec<(String, StreamListener<UdpSocket>)>>,
     doh3: Mutex<Vec<(String, StreamListener<UdpSocket>)>>,
     dnscrypt: Mutex<Vec<dnscrypt::Listener>>,
-    /// Open sockets that listeners take before binding their address.
     inherited: Mutex<SocketPool>,
-    /// The management server, for the DoH listener on the shared address.
     dashboard: doh::DashboardSlot,
 }
 
-/// Listeners that no longer read their sockets. Dropping them waits until the connections they
-/// accepted are idle, for at most DRAIN_LIMIT.
+/// Dropping them waits until their connections are idle, at most DRAIN_LIMIT.
 pub(crate) struct Closed {
     plain: Vec<(String, PlainListener)>,
     dot: Vec<(String, StreamListener)>,
@@ -507,9 +463,7 @@ impl ListenerSet {
         }
     }
 
-    /// Every listener stops reading its listening sockets and closes its handles to them; returns
-    /// once none reads them. All are told before any is waited for, so their waits overlap.
-    /// Connections already accepted are served until `close_all`.
+    /// All are told before any is waited for, so their waits overlap.
     pub(crate) fn stop_reading(&self) {
         for (_, listener) in self.plain.lock_recover().iter_mut() {
             listener.signal_stop();
@@ -536,8 +490,7 @@ impl ListenerSet {
         }
     }
 
-    /// After `stop_reading`, whether every connection the listeners accepted has ended. QUIC
-    /// listeners end theirs before they stop reading.
+    /// QUIC listeners end theirs before they stop reading.
     pub(crate) fn drained(&self) -> bool {
         self.plain
             .lock_recover()
@@ -554,8 +507,7 @@ impl ListenerSet {
                 .all(dnscrypt::Listener::drained)
     }
 
-    /// QUIC connection state lives in this process, so a successor reads these sockets only after
-    /// this returns. Every QUIC listener drains at the same time.
+    /// QUIC state lives in this process, so a successor may read only after this.
     pub(crate) fn stop_reading_quic(&self) {
         for listeners in [&self.doq, &self.doh3] {
             for (_, listener) in listeners.lock_recover().iter_mut() {
@@ -569,14 +521,10 @@ impl ListenerSet {
         }
     }
 
-    /// Called when a generation ends. Connections already accepted answer what they receive until
-    /// idle, for at most DRAIN_LIMIT.
     pub(crate) fn close_all(&self) {
         drop(self.take_all());
     }
 
-    /// Stops every listener reading and takes them out, so new ones can open while the connections
-    /// they accepted drain.
     pub(crate) fn take_all(&self) -> Closed {
         self.stop_reading();
         self.streams.lock_recover().take();
@@ -590,12 +538,10 @@ impl ListenerSet {
         }
     }
 
-    /// Listeners opened from now on take their sockets from `pool` where role and address match.
     pub(crate) fn adopt(&self, pool: SocketPool) {
         *self.inherited.lock_recover() = pool;
     }
 
-    /// Closes the adopted sockets no listener took, after the listeners for the config are open.
     pub(crate) fn drop_unclaimed(&self) {
         let unclaimed = std::mem::take(&mut *self.inherited.lock_recover());
         if !unclaimed.is_empty() {
@@ -607,8 +553,6 @@ impl ListenerSet {
         }
     }
 
-    /// Duplicates of every listening socket. They stay open after the listeners close, so the next
-    /// listeners, in this process or another, can take them over.
     pub(crate) fn export(&self) -> std::io::Result<SocketPool> {
         let mut pool = SocketPool::default();
         for (_, listener) in self.plain.lock_recover().iter() {
@@ -648,7 +592,6 @@ impl ListenerSet {
         Ok(started)
     }
 
-    /// Lets the loops end if no listener needs them.
     fn release_streams(&self) {
         let plain = |(_, listener): &(String, PlainListener)| listener.tcp_addr().is_some();
         let needed = self.plain.lock_recover().iter().any(plain)
@@ -662,7 +605,7 @@ impl ListenerSet {
         }
     }
 
-    /// One socket for each loop, or those handed over, which keep what is queued on them.
+    /// Those handed over keep what is queued on them.
     fn tcp_sockets(
         &self,
         role: SocketRole,
@@ -677,7 +620,6 @@ impl ListenerSet {
         }
     }
 
-    /// See [`ListenerSet::tcp_sockets`].
     fn udp_sockets(
         &self,
         role: SocketRole,
@@ -718,10 +660,7 @@ fn plain_listener_key(cfg: &Config, addr: &SocketAddr, workers: usize) -> String
     )
 }
 
-/// "Address in use" alone does not say who holds it, so the operator cannot fix it. A wildcard
-/// address is blocked even when every specific address looks free, which makes the config look
-/// wrong. The message adds a command that finds the holder. A public IP behind NAT is not on the
-/// machine, so that error says what to listen on instead.
+/// The OS error does not say who holds the address.
 fn listener_open_error(role: &str, addr: SocketAddr, error: &std::io::Error) -> String {
     let mut text = format!("Could not open the {role} listening address: {addr}: {error}");
     if error.kind() == std::io::ErrorKind::AddrNotAvailable {
@@ -746,12 +685,7 @@ fn listener_open_error(role: &str, addr: SocketAddr, error: &std::io::Error) -> 
     text
 }
 
-/// Removes the first entry whose configured or actual address matches. A new listener on the same
-/// address opens before the old one closes, so removing every match would also drop the one just
-/// opened.
-///
-/// Without this, an address removed from the config would stay listed as listening in the
-/// dashboard.
+/// The first match only: a new listener there opens before the old one closes.
 fn forget_listener(
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     kind: &str,
@@ -777,9 +711,7 @@ fn forget_plain(
     }
 }
 
-/// Closes, before anything opens, each listener the config no longer lists under its protocol
-/// whose port the config opens again on the same transport, under any protocol or for the
-/// dashboard: the new listener could not bind while the old one holds the port.
+/// A new listener could not bind while the old one holds the port.
 fn free_taken_ports(
     cfg: &Config,
     set: &ListenerSet,
@@ -840,11 +772,6 @@ fn free_taken_ports(
     });
 }
 
-/// Startup and every swap go through this. Addresses whose config is unchanged are left alone, so
-/// their queries are never cut. New listeners open before old ones close, except one whose port
-/// another protocol takes, which closes first.
-///
-/// Fails when an address cannot be opened; the other old listeners then stay up and keep answering.
 pub(crate) fn reconcile_listeners(
     cfg: &Config,
     set: &ListenerSet,
@@ -868,8 +795,7 @@ pub(crate) fn reconcile_listeners(
         if plain.iter().any(|(have, _)| have == key) {
             continue;
         }
-        // The old listener must release the port before the same address reopens; its drop waits
-        // until nothing reads its sockets.
+        // Its drop waits until nothing reads its sockets.
         let same_addr = format!("{addr}|");
         plain.retain(|(have, listener)| {
             let replaced = have.starts_with(&same_addr);
@@ -891,7 +817,6 @@ pub(crate) fn reconcile_listeners(
         );
         fresh_plain.push((key.clone(), *addr, listener));
     }
-    // Old listeners close, through Drop, only after all new ones are open.
     plain.retain(|(key, listener)| {
         let keep = wanted_plain.iter().any(|(want, _)| want == key);
         if !keep {
@@ -899,7 +824,7 @@ pub(crate) fn reconcile_listeners(
         }
         keep
     });
-    // Listed once every address opened: a failure closes the ones opened before it.
+    // After every address opened, as a failure closes those opened before it.
     let mut entries = registry.lock_recover();
     for (key, addr, listener) in fresh_plain {
         if let Some(bound) = listener.udp_addr() {
@@ -918,7 +843,6 @@ pub(crate) fn reconcile_listeners(
     Ok(())
 }
 
-/// Plain DNS is left alone.
 #[expect(clippy::too_many_lines)]
 fn reconcile_encrypted(
     cfg: &Config,
@@ -934,8 +858,7 @@ fn reconcile_encrypted(
     let self_signed_file = self_signed_file.as_deref();
     let loops = worker_count(cfg.workers);
 
-    // The DoH path, Oblivious DoH, and the number of loops are fixed when the listener opens, so
-    // they are part of its key. The same address reopens only after the old listener is taken down.
+    // What is fixed when a listener opens is part of its key.
     macro_rules! sync_one {
         ($field:ident, $addrs:expr, $kind:literal, $open:expr) => {{
             let mut live = set.$field.lock_recover();
@@ -977,7 +900,7 @@ fn reconcile_encrypted(
                 }
                 keep
             });
-            // Listed once every address opened: a failure closes the ones opened before it.
+            // After every address opened, as a failure closes those opened before it.
             let mut entries = registry.lock_recover();
             for (key, addr, listener) in fresh {
                 entries.push(($kind, addr.to_string(), listener.addr().to_string()));
@@ -1003,9 +926,7 @@ fn reconcile_encrypted(
     }
     if !cfg.listen_doh.is_empty() || !set.doh.lock_recover().is_empty() {
         let tls_cfg = slots()?.doh.clone();
-        // Built only when a listener opens, so a reload that leaves DoH alone never reads the key
-        // files, and before any listener closes, so a bad key file leaves the old ones up.
-        // Listeners opened together share it and the proxy's target connections.
+        // Before any listener closes, so a bad key file leaves the old ones up.
         let variant = format!("{}|{loops}", doh_listener_variant(cfg));
         let opening = {
             let live = set.doh.lock_recover();
@@ -1064,12 +985,9 @@ fn reconcile_encrypted(
     Ok(())
 }
 
-/// Renewals are rare and a few minutes' delay is fine; a shorter period only adds reads while
-/// nothing happens.
+/// Renewals are rare, so a delay of minutes is fine.
 pub(crate) const TLS_CERT_WATCH_SECS: u64 = 300;
 
-/// A renewal changes only the file contents at the same path, not the config. This lets new
-/// connections use the new certificate even though the renewal tool tells this server nothing.
 pub(crate) fn spawn_tls_cert_watch(
     runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
@@ -1097,8 +1015,7 @@ pub(crate) fn spawn_tls_cert_watch(
                             );
                         }
                     }
-                    // A read or two fail while a renewal tool is writing the file; logging the same
-                    // failure repeatedly would drown the log.
+                    // Reads fail while a renewal tool is writing the file.
                     Err(error) => {
                         if last_error.as_deref() != Some(error.as_str()) {
                             onetdns_core::warn!(
@@ -1114,8 +1031,7 @@ pub(crate) fn spawn_tls_cert_watch(
         })
 }
 
-/// A listener closed just before releases its socket only after its loop sees the stop signal;
-/// without waiting, reopening the address fails as in use. Returns the error if it never frees.
+/// A closed listener frees its socket only after its loop sees the stop.
 fn open_when_free<T>(mut open: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {

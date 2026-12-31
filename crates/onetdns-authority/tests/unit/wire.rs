@@ -7,7 +7,6 @@ use crate::parse::parse_zone;
 use crate::testing::{n, zone};
 
 #[test]
-/// Reserving the header at once must keep the bytes and limit failures exact.
 fn question_prologue_is_byte_exact_and_fails_atomically() {
     let qname = [
         3, b'W', b'W', b'W', 4, b'f', b'a', b's', b't', 4, b't', b'e', b's', b't', 0,
@@ -39,7 +38,6 @@ fn question_prologue_is_byte_exact_and_fails_atomically() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-authority --release bench_question_prologue_single_reserve -- --ignored --nocapture"]
-/// Measures three appends against one reserve for the question header.
 fn bench_question_prologue_single_reserve() {
     use std::hint::black_box;
 
@@ -114,7 +112,6 @@ fn bench_question_prologue_single_reserve() {
     }
 }
 
-/// A mismatch would make the answer depend on which path a query took.
 #[test]
 #[expect(clippy::too_many_lines)]
 fn simple_wire_matches_structured_answers_and_shaped_responses() {
@@ -209,9 +206,6 @@ fn simple_wire_matches_structured_answers_and_shaped_responses() {
     ));
     assert!(writer.buf.is_empty());
 
-    // A large RRset over the limit must roll back fully instead of leaving a half-written
-    // answer. The answer block reserves its space at once, so this is decided before the first
-    // record is written.
     let mut wide_text =
         String::from("$ORIGIN wide.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n");
     for index in 0..64 {
@@ -309,7 +303,6 @@ fn simple_wire_matches_structured_answers_and_shaped_responses() {
     }
 }
 
-/// The fast path must not change zone state; queries must not affect each other.
 #[test]
 fn shaped_zone_direct_wire_is_query_local() {
     let zone_text = "$ORIGIN mixed.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n*.wild IN A 192.0.2.1\nleaf.empty IN A 192.0.2.2\nold IN DNAME target.example.\n";

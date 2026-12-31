@@ -1,6 +1,3 @@
-//! Socket calls std does not expose, through libc; the Unix counterpart of `winsock`. Each takes a
-//! socket the caller owns.
-
 use std::io;
 use std::mem::size_of;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -22,7 +19,6 @@ pub(crate) fn set_option(
     set(socket, level, name, &value)
 }
 
-/// See `tcp::reset_on_close`.
 pub(crate) fn reset_on_close(socket: &impl AsRawFd) -> io::Result<()> {
     let linger = libc::linger {
         l_onoff: 1,
@@ -61,7 +57,7 @@ pub(crate) fn bind(socket: &impl AsRawFd, addr: SocketAddr) -> io::Result<()> {
     })
 }
 
-/// On a non-blocking socket a connect still in progress fails with `EINPROGRESS`.
+/// On a non-blocking socket a connect in progress fails with `EINPROGRESS`.
 pub(crate) fn connect(socket: &impl AsRawFd, addr: SocketAddr) -> io::Result<()> {
     let (raw, len) = sockaddr(addr);
     // SAFETY: as in `bind`.
@@ -74,7 +70,6 @@ pub(crate) fn connect(socket: &impl AsRawFd, addr: SocketAddr) -> io::Result<()>
     })
 }
 
-/// The address the OS left in `storage`. None if it is not IP.
 pub fn address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
     let raw: *const libc::sockaddr_storage = storage;
     match libc::c_int::from(storage.ss_family) {
@@ -94,12 +89,10 @@ pub fn address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
     }
 }
 
-/// `addr` as the OS takes it: the storage and how many of its bytes are used.
 pub fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     // SAFETY: all-zero bytes are a valid sockaddr_storage.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    // BSD systems have an extra length field, so the fields are set one by one on zeroed storage
-    // rather than with a struct literal.
+    // BSD systems have an extra length field, so no struct literal.
     let len = match addr {
         SocketAddr::V4(v4) => {
             // SAFETY: sockaddr_storage is larger than sockaddr_in and at least as aligned.

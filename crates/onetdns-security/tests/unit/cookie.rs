@@ -42,8 +42,6 @@ fn malformed_rejected() {
 }
 
 #[test]
-/// A different length or position would stop other implementations that share the secret from
-/// accepting our cookies.
 fn server_cookie_has_the_interoperable_layout() {
     let keeper = CookieKeeper::from_secret(&[5u8; 16]);
     let ip: IpAddr = "192.0.2.7".parse().unwrap();
@@ -159,7 +157,6 @@ fn cookie_outside_the_time_window_is_rejected() {
     assert!(!check(now + 3600), "한 시간 뒤는 거부합니다");
     assert!(check(now + 60), "1분 앞선 시계는 받아 줍니다");
 
-    // A matching hash with another version is still not ours.
     let mut wrong_version = client.to_vec();
     let mut server = keeper.server_cookie_at(&client, ip, now);
     server[0] = 2;

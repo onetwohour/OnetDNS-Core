@@ -76,7 +76,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[allow(dead_code)]
-/// Sized like real cache entries.
 enum ProbeEntry {
     Structured(Arc<()>),
     Wire(ProbeWireRef),
@@ -84,7 +83,6 @@ enum ProbeEntry {
 
 #[repr(C)]
 #[allow(dead_code)]
-/// Header sized like the real stored form.
 struct ProbeWireAllocation {
     inserted_nanos: i64,
     filter_tag: usize,
@@ -146,7 +144,6 @@ fn entry(inserted: Instant) -> ProbeEntry {
     ProbeEntry::Wire(ProbeWireRef::new(inserted))
 }
 
-/// Measures get and put cost and memory per entry.
 fn main() {
     assert_eq!(std::mem::size_of::<ProbeEntry>(), 16);
     assert_eq!(std::mem::size_of::<ProbeWireRef>(), 8);

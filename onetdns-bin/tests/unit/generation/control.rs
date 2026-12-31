@@ -13,7 +13,6 @@ use super::*;
 use crate::testing::{error_count, WAIT};
 
 #[test]
-/// Like every other listener, and as the listen address check assumes, `[::]` takes IPv4 too.
 /// Windows opens IPv6 sockets IPv6-only unless told otherwise.
 fn a_dashboard_on_the_unspecified_ipv6_address_accepts_ipv4() {
     if TcpListener::bind("[::1]:0").is_err() {
@@ -41,7 +40,6 @@ fn invalid_user_role_cannot_become_admin() {
 }
 
 #[test]
-/// The successor reads the management socket once this process has released it.
 fn a_released_management_socket_is_no_longer_read() {
     let control = free_addr();
     let mut cfg = Config::default();
@@ -52,7 +50,6 @@ fn a_released_management_socket_is_no_longer_read() {
     let generation = Running::serving(cfg, None, None, shared.clone());
 
     shared.control.release();
-    // From here on only a listener would keep the socket open.
     shared.control.0.lock_recover().spare = SocketPool::default();
     assert!(
         TcpStream::connect_timeout(&control, Duration::from_secs(3)).is_err(),
@@ -116,7 +113,6 @@ fn a_doh_address_shared_with_the_dashboard_serves_both() {
         }
     }
 
-    // The body's record moves with the connection, still sealed.
     let (mut conn, mut tcp, _) = https_client(shared, b"http/1.1").into_parts();
     let mut records = Vec::new();
     let login = "POST /v1/auth/login HTTP/1.1\r\nHost: admin.example.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n";
@@ -164,7 +160,6 @@ fn a_doh_address_shared_with_the_dashboard_serves_both() {
     generation.stop().unwrap();
 }
 
-/// A dashboard's connection, past the response that opened it.
 fn dashboard(addr: SocketAddr) -> TlsStream<TcpStream> {
     let mut tls = https_client(addr, b"http/1.1");
     let request = "GET /v1/dashboard/ws HTTP/1.1\r\nHost: admin.example.com\r\n\
@@ -183,12 +178,10 @@ fn dashboard(addr: SocketAddr) -> TlsStream<TcpStream> {
     tls
 }
 
-/// The code of the close frame the server ends `dashboard` with.
 fn close_code(mut dashboard: TlsStream<TcpStream>) -> u16 {
     let by = Instant::now() + Duration::from_secs(10);
     let (mut frames, mut piece) = (Vec::new(), [0; 4096]);
     loop {
-        // One left open goes on getting messages.
         assert!(Instant::now() < by, "대시보드를 닫지 않았습니다");
         match dashboard.read(&mut piece).unwrap() {
             0 => break,
@@ -256,7 +249,6 @@ fn a_generation_keeps_its_server_and_the_next_takes_the_socket_over() {
 }
 
 #[test]
-/// The process may end as soon as this returns.
 fn closing_waits_for_a_request_that_is_arriving() {
     let control = free_addr();
     let cfg = Config {
@@ -324,8 +316,6 @@ fn dashboards_leave_a_listener_that_serves_them_no_more() {
 }
 
 #[test]
-/// Both management listeners serve one generation; the HTTPS one with the encrypted DNS
-/// certificate, at the public origin only.
 fn the_management_api_answers_over_http_and_https_together() {
     let (control, https) = (free_addr(), free_addr());
     let mut cfg = Config::default();

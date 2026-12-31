@@ -22,7 +22,6 @@ fn invalid_rewrite_and_local_zone_cannot_disappear_silently() {
 }
 
 #[test]
-/// Loading a static zone like a redirect would answer unlisted names with the same address.
 fn static_local_zone_from_config_answers_listed_names_only() {
     let zones = vec![LocalZone {
         name: "corp.example".to_string(),
@@ -68,8 +67,6 @@ fn static_local_zone_from_config_answers_listed_names_only() {
 }
 
 #[test]
-/// A no-op transparent zone would silently ignore lifting a deny zone; lifting blocklists too
-/// would disable the subscribed lists.
 fn transparent_local_zone_lifts_enclosing_local_zone_only() {
     let zone = |name: &str, kind| LocalZone {
         name: name.to_string(),

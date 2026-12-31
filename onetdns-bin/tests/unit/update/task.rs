@@ -27,7 +27,6 @@ fn found(version: &str) {
 }
 
 #[test]
-/// Both are process-wide state, so one test checks them in turn.
 fn tasks_run_one_at_a_time_and_apply_only_the_checked_version() {
     let check = begin(Task::Check).expect("첫 작업");
     assert_eq!(check.task(), Task::Check);
@@ -108,8 +107,6 @@ fn tasks_run_one_at_a_time_and_apply_only_the_checked_version() {
 }
 
 #[test]
-/// Updating one node of a Raft cluster keeps it apart from the others until they match it, so
-/// the dashboard says so before it asks to apply.
 fn the_status_says_whether_raft_peers_share_this_nodes_settings() {
     let clustered = |cfg: &Config| {
         let status = onetdns_core::json::parse(&status_json(cfg)).expect("상태 JSON");

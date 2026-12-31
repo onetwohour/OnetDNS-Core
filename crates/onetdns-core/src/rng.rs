@@ -1,14 +1,8 @@
-//! The OS secure random source. Key material, nonces, DNS transaction IDs, and port randomization
-//! all come from here; there is no user-space PRNG, since predictable transaction IDs are where
-//! cache poisoning starts.
-
-/// Panics if the source fails: continuing would run crypto on predictable values, so stopping beats
-/// silently using weak ones.
+/// Panics if the source fails: predictable values would be worse.
 pub fn fill_random(buf: &mut [u8]) {
     try_fill_random(buf).expect("The OS secure random source is unavailable");
 }
 
-/// For checking the source at startup.
 pub fn try_fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -20,7 +14,6 @@ pub fn try_fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     }
 }
 
-/// Panics on failure.
 pub fn random_array<const N: usize>() -> [u8; N] {
     try_random_array().expect("The OS secure random source is unavailable")
 }
@@ -31,15 +24,9 @@ pub fn try_random_array<const N: usize>() -> std::io::Result<[u8; N]> {
     Ok(a)
 }
 
-/// Bytes fetched per system call.
 const EPHEMERAL_RANDOM_BUFFER_LEN: usize = 1_024;
 
-/// Per-thread prefetch. Each query needs 2 bytes of transaction ID plus bytes for 0x20 case
-/// randomization; a system call each time adds cost per resolution, so bytes are fetched in bulk
-/// and handed out.
-///
-/// Only for short-lived values that are harmless if exposed: unused bytes stay in memory later
-/// reused for other requests. Key material must use fill_random.
+/// Unused bytes stay in memory, so never for key material.
 struct EphemeralRandomBuffer {
     bytes: [u8; EPHEMERAL_RANDOM_BUFFER_LEN],
     cursor: usize,
@@ -59,8 +46,7 @@ thread_local! {
         const { std::cell::RefCell::new(EphemeralRandomBuffer::empty()) };
 }
 
-/// Short-lived values only; keys and nonces use fill_random. Requests larger than the buffer are
-/// filled straight from the OS.
+/// Never for keys or nonces.
 pub fn fill_ephemeral_random(out: &mut [u8]) {
     if out.is_empty() {
         return;
@@ -83,15 +69,14 @@ pub fn fill_ephemeral_random(out: &mut [u8]) {
     });
 }
 
-/// Short-lived values only.
+/// Never for keys or nonces.
 pub fn ephemeral_random_array<const N: usize>() -> [u8; N] {
     let mut out = [0; N];
     fill_ephemeral_random(&mut out);
     out
 }
 
-/// Calls the system-preferred RNG through a flag instead of opening an algorithm handle, so there
-/// is no initialization to fail.
+/// By flag instead of a handle, so there is no initialization to fail.
 #[cfg(windows)]
 fn try_fill_windows(buf: &mut [u8]) -> std::io::Result<()> {
     #[link(name = "bcrypt")]
@@ -109,8 +94,7 @@ fn try_fill_windows(buf: &mut [u8]) -> std::io::Result<()> {
     }
 
     for chunk in buf.chunks_mut(u32::MAX as usize) {
-        // SAFETY: each call passes chunk's pointer and length; chunks_mut keeps every length within
-        // u32.
+        // SAFETY: the pointer and length are chunk's own, and the length fits u32.
         let rc = unsafe {
             BCryptGenRandom(
                 core::ptr::null_mut(),
@@ -128,8 +112,7 @@ fn try_fill_windows(buf: &mut [u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Opens /dev/urandom once and reuses it; opening per call costs a descriptor each time and loses
-/// the source when descriptors run out.
+/// Opened once, or the source would be lost when descriptors run out.
 #[cfg(not(windows))]
 fn try_fill_urandom(buf: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;

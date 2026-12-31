@@ -15,8 +15,6 @@ use crate::testing::{
 use crate::trust::TrustStore;
 
 #[test]
-/// A point format list containing uncompressed is accepted in any order and count; no alert
-/// fits refusing a well-formed list.
 fn tls12_server_hello_rejections_name_the_matching_alert() {
     let (cfg, ch, sh) = valid_tls12_hellos();
     let with = |ext_type: u16, data: Vec<u8>| {
@@ -124,8 +122,6 @@ fn tls12_hello_validation_rejects_downgrade_and_unsolicited_values() {
     );
 }
 
-/// The first flight of a server without TLS 1.3 in answer to `client`, each message in a record of
-/// its own. It chooses ALPN `dot`.
 fn answer_in_tls12(client: &Party, cfg: &ServerConfig, suite: u16) -> Vec<OwnedRecord> {
     let (_, _, reply) = valid_tls12_hellos();
     let reply = ServerHello {
@@ -210,7 +206,6 @@ fn a_tls12_client_signs_every_message_so_far() {
     });
     let suite = tls12::suites::ECDHE_ECDSA_AES128_GCM_SHA256;
     let mut flight = answer_in_tls12(&client, &cfg, suite);
-    // For an ECDSA certificate, `ECDSA_SECP256R1_SHA256` and any authority.
     let asked = HandshakeMsg::new(
         HandshakeType::CertificateRequest,
         vec![1, 64, 0, 2, 4, 3, 0, 0],
@@ -232,7 +227,6 @@ fn a_tls12_client_signs_every_message_so_far() {
 }
 
 #[test]
-/// The client's keys start behind a ChangeCipherSpec of its own.
 fn tls12_server_takes_the_client_flight_in_order() {
     let refusal = |edit: &dyn Fn(&mut Vec<OwnedRecord>)| {
         let mut client = Party::tls12_client(insecure_test_client("localhost"));
@@ -271,8 +265,7 @@ fn tls12_server_takes_the_client_flight_in_order() {
 }
 
 #[test]
-/// A 1.2 suite names the key its ServerKeyExchange is signed with; RFC 8422 counts Ed25519 as
-/// ECDSA, and TLS 1.2 defines no ML-DSA.
+/// RFC 8422 counts Ed25519 as ECDSA, and TLS 1.2 defines no ML-DSA.
 fn tls12_server_key_exchange_is_signed_with_the_key_its_suite_names() {
     let p256 = self_signed_server("dns.example");
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
@@ -335,7 +328,6 @@ fn tls12_server_key_exchange_is_signed_with_the_key_its_suite_names() {
 }
 
 #[test]
-/// The keys come from the messages before them, so hellos that differ fail to decrypt instead.
 fn tls12_finished_must_match_the_transcript() {
     let mut client = Party::tls12_client(insecure_test_client("localhost"));
     let hello = first_hello(&client);
@@ -358,8 +350,6 @@ fn tls12_finished_must_match_the_transcript() {
 }
 
 #[test]
-/// The client sends plaintext until its ChangeCipherSpec; a protected alert would be unreadable
-/// to the server.
 fn tls12_wrong_hostname_rejected() {
     let mut client = dot_client("evil.example");
     let suite = tls12::suites::ECDHE_ECDSA_AES128_GCM_SHA256;
@@ -429,8 +419,6 @@ fn tls12_server_answers_point_formats_only_when_offered() {
 }
 
 #[test]
-/// supported_versions absent with legacy_version above 1.2 negotiates 1.2. legacy_version of
-/// SSL 3.0 or lower is refused with protocol_version whatever else is offered.
 fn tls12_server_marks_downgrade_and_accepts_rfc_variants() {
     let cfg = self_signed_server("localhost");
     let (_, mut hello, _) = valid_tls12_hellos();

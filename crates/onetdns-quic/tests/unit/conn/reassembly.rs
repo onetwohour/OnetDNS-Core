@@ -1,7 +1,6 @@
 use super::*;
 
 thread_local! {
-    /// How many bytes joining pieces moved.
     pub(super) static MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -103,8 +102,6 @@ fn crypto_data_waits_only_under_its_budget() {
 }
 
 #[test]
-/// Data sent backwards, one byte at a time or two at a time with the second filling the hole
-/// before the piece after it, joins the longest piece it touches, which keeps its bytes.
 fn data_sent_backwards_moves_each_byte_once() {
     let total: u16 = 4096;
     let byte = |offset: u16| offset.to_le_bytes()[0];
@@ -135,7 +132,6 @@ fn data_sent_backwards_moves_each_byte_once() {
 }
 
 #[test]
-/// However the data is cut, ordered and repeated, it comes out once and in order.
 fn data_cut_shuffled_and_repeated_comes_out_in_order() {
     let stream: Vec<u8> = (0u16..6000)
         .map(|at| at.to_le_bytes()[0] ^ at.to_le_bytes()[1])

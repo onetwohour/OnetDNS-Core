@@ -1,5 +1,3 @@
-//! Test fixtures: client and server configurations, connected pairs, and packet inspection.
-
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 
@@ -68,23 +66,19 @@ impl IndexMut<usize> for Spaces {
 }
 
 impl Connection {
-    /// The connection ID its packets go to.
     pub(super) fn destination(&self) -> &[u8] {
         &self.peer_cids.in_use.cid
     }
 
-    /// The next datagram in a buffer of its own.
     pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         self.next_datagram(&mut out).then_some(out)
     }
 
-    /// Takes a copy of `dg` in, so the caller keeps it as it was.
     pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
         self.recv_datagram(&mut dg.to_vec())
     }
 
-    /// Builds every datagram that may go out now and drops them, as if all were lost.
     pub(crate) fn flush(&mut self) {
         let mut out = Vec::new();
         while self.next_datagram(&mut out) {}
@@ -108,7 +102,6 @@ pub(crate) fn pump(client: &mut Connection, server: &mut Connection) {
     }
 }
 
-/// Stops at padding.
 pub(super) fn packet_kinds(dg: &[u8]) -> Vec<&'static str> {
     let mut kinds = Vec::new();
     let mut rest = dg;
@@ -133,9 +126,7 @@ pub(super) fn packet_kinds(dg: &[u8]) -> Vec<&'static str> {
     kinds
 }
 
-/// Decrypts with the sender's keys and lists each packet's space and frames in order. A
-/// receiver stops reading a packet after CONNECTION_CLOSE, so what went out with the close
-/// shows only with the sender's keys.
+/// With the sender's keys, as a receiver stops reading after CONNECTION_CLOSE.
 pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Frame>)> {
     let mut packets = Vec::new();
     let mut opened = dg.to_vec();
@@ -192,13 +183,11 @@ pub(super) fn sent_frames(sender: &Connection, dg: &[u8]) -> Vec<Frame> {
         .collect()
 }
 
-/// The sender's state machine never builds frames that break the rules, so raw bytes go in
-/// directly.
+/// The sender never builds frames that break the rules, so raw bytes go in directly.
 pub(super) fn forge_packet(sender: &mut Connection, space: usize, payload: &[u8]) -> Vec<u8> {
     forge_packet_with_bits(sender, space, payload, 0)
 }
 
-/// `forge_packet` with `bits` also set in the first byte.
 pub(super) fn forge_packet_with_bits(
     sender: &mut Connection,
     space: usize,
@@ -237,8 +226,6 @@ pub(super) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
     payload
 }
 
-/// A client that received a Retry with the longest token. Returns the client and the token; the
-/// Initial resent after the Retry has not been taken yet.
 pub(super) fn client_after_longest_retry() -> (Connection, Vec<u8>) {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
@@ -256,7 +243,6 @@ pub(super) fn client_after_longest_retry() -> (Connection, Vec<u8>) {
     (client, token)
 }
 
-/// Installs 1-RTT keys as TLS hands them over, for tests that skip the handshake.
 pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
     let secret = || Secret {
         suite: TLS_AES_128_GCM_SHA256,
@@ -269,7 +255,6 @@ pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
     });
 }
 
-/// A server that builds 1-RTT packets without a handshake.
 pub(super) fn keyed_server() -> Connection {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -299,7 +284,6 @@ pub(crate) fn established_doq_pair() -> (Connection, Connection) {
     (client, server)
 }
 
-/// Also relays the server's acknowledgment back to the client.
 pub(super) fn deliver_query(client: &mut Connection, server: &mut Connection, stream: u64) {
     client.send_dns_message(stream, b"\x00\x00 QUERY").unwrap();
     while let Some(dg) = client.take_datagram() {
@@ -311,7 +295,7 @@ pub(super) fn deliver_query(client: &mut Connection, server: &mut Connection, st
     }
 }
 
-/// 8 bytes, distinct per sequence; the peer reads short headers with the same length.
+/// 8 bytes, as the peer reads short headers with that length.
 pub(super) fn issued_cid(sequence: u64) -> Cid {
     let mut id = *b"PEERCID_";
     id[7] = sequence as u8;

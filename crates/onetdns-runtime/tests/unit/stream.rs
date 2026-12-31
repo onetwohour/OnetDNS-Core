@@ -41,7 +41,6 @@ fn serve(handler: Arc<dyn Handler>) -> StreamListener {
     listen(&start(handler, 1), PlainDns::new(None))
 }
 
-/// A connection that a loop of a stopped `listener` accepted before it heard of the stop.
 fn deal_late(streams: &Streams, listener: Arc<Listener>, service: impl Service) -> Client {
     let socket = TcpListener::bind(LOOPBACK).unwrap();
     let client = Client::to(socket.local_addr().unwrap());
@@ -76,7 +75,6 @@ impl Client {
         Self(stream)
     }
 
-    /// The server may have closed the connection already.
     fn send(&mut self, bytes: &[u8]) {
         let _ = self.0.write_all(bytes);
     }
@@ -105,7 +103,7 @@ impl Client {
         self.answered() == Some(id)
     }
 
-    /// Sooner than for having rested. A connection closed with input left unread is reset.
+    /// Sooner than for having rested. A connection closed with input unread is reset.
     fn closed(&mut self) -> bool {
         let started = Instant::now();
         let closed = match self.0.read(&mut [0; 1]) {
@@ -356,7 +354,6 @@ mod messages {
         wait_until("질의를 풀지 않았습니다", || {
             handler.entered.load(Ordering::SeqCst) == 1
         });
-        // Long enough for the loop to see the end of the input first.
         std::thread::sleep(Duration::from_millis(50));
         handler.open();
         assert_eq!(client.answered(), Some(1));
@@ -396,7 +393,6 @@ mod messages {
     }
 
     #[test]
-    /// The kernel buffers of a connection hold far fewer than these answers.
     fn a_client_that_takes_no_answers_is_read_no_further() {
         const QUERIES: u16 = 1000;
         let handler = Arc::new(Long::default());
@@ -677,7 +673,6 @@ mod lane {
     fn a_waiting_connection_is_let_in_for_as_long_as_there_is_room() {
         const QUERIES: u16 = 10;
         let mut script = Script::new(Finish::Never);
-        // The lane then never wakes its loop by itself.
         script.side = Some(onetdns_core::udp::bind(LOOPBACK).unwrap());
         script.room.store(0, Ordering::SeqCst);
         let script = Arc::new(script);
@@ -740,7 +735,6 @@ mod limit {
         Streams::start(Arc::new(EchoA::default()), &config).unwrap()
     }
 
-    /// Loops that hold at most `max` connections together.
     fn with_room(loops: usize, max: usize) -> Streams {
         limited(loops, limiter(max))
     }
@@ -1009,7 +1003,6 @@ mod stop {
     #[test]
     fn stopping_wakes_an_idle_acceptor_at_once() {
         let mut listener = serve(Arc::new(EchoA::default()));
-        // Answered, so the loop has gone back to waiting.
         assert!(Client::of(&listener).asked(1));
         let started = Instant::now();
         listener.stop_reading();
@@ -1021,7 +1014,6 @@ mod stop {
     fn stopping_answers_open_connections_then_closes_them_when_idle() {
         let mut listener = serve(Arc::new(EchoA::default()));
         let (mut client, mut silent) = (Client::of(&listener), Client::of(&listener));
-        // The last one answered may not rest yet when the stop comes.
         assert!(silent.asked(1) && client.asked(1));
         listener.stop_reading();
         crate::bind_tcp(listener.addr(), 1).expect("멈춘 뒤에도 포트를 쥐고 있습니다");

@@ -1,5 +1,4 @@
-//! Resolution with every upstream socket taken. That leaves none for anything else in the process,
-//! so this binary holds only these tests and runs them one at a time.
+//! A binary of its own, as these tests take every upstream socket in the process.
 #![cfg(unix)]
 
 use std::io::{Read, Write};
@@ -12,7 +11,6 @@ use onetdns_proto::{Header, Message, Name, RData, Record, RecordType};
 use onetdns_recurse::reactor::{Reactor, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Recursor};
 
-/// The root, answering each query as it comes.
 fn spawn_root() -> SocketAddr {
     let sock = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = sock.local_addr().unwrap();
@@ -31,9 +29,6 @@ fn serve_root(sock: UdpSocket) {
     });
 }
 
-/// The root's answer to `query`. It delegates `deleg.` to `ns.other.` without glue and `v6.` to
-/// `ns.v6.` at `::1` alone, points `alias.` at `target.`, cuts `cut.` short over UDP, and answers
-/// any other name itself, with its own address for `ns.other.`.
 fn answer(query: &[u8], over_udp: bool) -> Option<Vec<u8>> {
     let request = Message::parse(query).ok()?;
     let question = request.questions.first().cloned()?;
@@ -166,7 +161,6 @@ fn a_reply_cut_short_is_asked_for_over_tcp_without_a_second_socket() {
     assert_eq!(answers_over_one_socket(&recursor(root), "cut."), 1);
 }
 
-/// Resolves `qname` while its first query holds the last socket, and counts the answer's records.
 fn answers_over_one_socket(recursor: &Recursor, qname: &str) -> usize {
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
@@ -179,7 +173,6 @@ fn answers_over_one_socket(recursor: &Recursor, qname: &str) -> usize {
     }
 }
 
-/// Elsewhere a socket cannot change its port, and closes with its walk.
 #[test]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn the_sockets_of_a_burst_go_with_it() {
@@ -214,7 +207,6 @@ fn submit(reactor: &mut Reactor, recursor: &Recursor, qname: &str) {
     assert!(matches!(submitted, SubmitOutcome::Accepted));
 }
 
-/// Until `count` resolutions have ended.
 fn drive(reactor: &mut Reactor, recursor: &Recursor, poller: &Poller, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut ready = Vec::new();

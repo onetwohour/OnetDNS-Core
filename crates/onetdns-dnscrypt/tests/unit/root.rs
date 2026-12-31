@@ -42,10 +42,7 @@ fn persisted_signing_seed_keeps_provider_pubkey_stable() {
 }
 
 #[test]
-/// Expected values come from implementations independent of this crate: HChaCha20 from the
-/// XChaCha draft's public vectors, the message layout from libsodium's crypto_secretbox. The
-/// message is longer than 32 bytes so it spans the end of block 0 and block 1. A round-trip
-/// test alone passes when both sides are wrong the same way.
+/// HChaCha20 from the XChaCha draft, the layout from libsodium's crypto_secretbox.
 fn secretbox_matches_libsodium_layout() {
     let key: [u8; 32] = core::array::from_fn(|i| i as u8);
     let nonce: [u8; 24] = core::array::from_fn(|i| 100 + i as u8);
@@ -94,8 +91,6 @@ fn reissue_cert_keeps_keys_and_refreshes_window() {
 }
 
 #[test]
-/// A client holding the first provider's certificate gets the same shared key from a provider
-/// given its resolver secret, and the new certificate names the same resolver key.
 fn the_resolver_secret_answers_clients_holding_the_old_certificate() {
     let first = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
     let successor =
@@ -153,8 +148,6 @@ fn shared_keys_are_computed_once_per_client_key() {
 }
 
 #[test]
-/// A client that never fetches the certificate again keeps sealing to the resolver key from
-/// before the restart, and an unknown key gets no answer at all.
 fn a_restarted_server_answers_clients_holding_the_old_certificate() {
     let first = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
     let (resolver_pk, client_magic) =
@@ -252,7 +245,6 @@ fn full_dnscrypt_roundtrip() {
         decrypt_query(&server_shared, &client_nonce, &mut received).expect("서버 복호화");
     assert_eq!(decrypted, dns_query, "복호화된 질의 = 원본");
 
-    // A MAC moved to the end must be rejected; this pins it to the front.
     let mut tag_appended = qct[16..].to_vec();
     tag_appended.extend_from_slice(&qct[..16]);
     assert_eq!(
@@ -271,8 +263,6 @@ fn full_dnscrypt_roundtrip() {
 }
 
 #[test]
-/// Runs the real listener loop: correct crypto with a wrong wire layout would still lock out
-/// every client.
 fn dnscrypt_listener_answers_over_a_real_socket() {
     use std::sync::Arc;
 
@@ -318,8 +308,7 @@ fn dnscrypt_listener_answers_over_a_real_socket() {
     question.extend_from_slice(&[0, 0, 16, 0, 1]);
     client.send_to(&question, server_addr).expect("인증서 조회");
     let (n, _) = client.recv_from(&mut buf).expect("인증서 응답");
-    // The answer echoes the question; a compression pointer (2), type (2), class (2), TTL (4),
-    // length (2) and string length (1) precede the certificate.
+    // Pointer (2), type (2), class (2), TTL (4), length (2) and string length (1).
     let cert_start = question.len() + 13;
     let (resolver_pk, client_magic) = client_parse_cert(&buf[cert_start..n], &provider_pub);
 

@@ -7,8 +7,7 @@ use crate::testing::{
 };
 use crate::{signed_data, verify_rrsig};
 
-/// The tag sums the RDATA's 16-bit words, so fixing the sum of the first two words gives
-/// distinct keys one tag, as a KeyTrap attack would.
+/// The tag sums 16-bit words, so one sum for the first two gives every key the same tag.
 fn colliding_keys(count: usize, algorithm: u8) -> Vec<Dnskey> {
     (0..count)
         .map(|i| {
@@ -206,10 +205,6 @@ fn sign_ml_dsa(
 }
 
 #[test]
-/// The zone is signed with P-256 and ML-DSA-44, and its DS set names both. A valid P-256 path
-/// must not stand in for a broken ML-DSA-44 one, and the keys trusted afterwards are the
-/// ML-DSA-44 ones only, so the zone's data needs an ML-DSA-44 signature too. A DS set naming
-/// only P-256 keeps the any-algorithm rule.
 fn a_post_quantum_ds_requires_a_post_quantum_path() {
     const ZONE: &str = "pq.example.";
     let zone = Name::from_str(ZONE).unwrap();
@@ -342,7 +337,6 @@ fn dnskey_set_hashes_each_named_key_once() {
     });
 }
 
-/// A key of `like`'s kind whose public key starts with `marker` and whose tag is `tag`.
 fn key_with_tag(like: &Dnskey, marker: u16, tag: u16) -> Dnskey {
     let mut key = Dnskey {
         public_key: vec![0; like.public_key.len()],
@@ -358,7 +352,6 @@ fn key_with_tag(like: &Dnskey, marker: u16, tag: u16) -> Dnskey {
 }
 
 #[test]
-/// Only a key whose digest a DS holds is tried, so a ZSK that shares the KSK's tag costs nothing.
 fn dnskey_set_trusts_only_keys_a_ds_digest_matches() {
     let (sk, ksk) = p256_key(79);
     let zone = Name::from_str("tag.example.").unwrap();
@@ -781,8 +774,6 @@ fn chain_status_secure_insecure_bogus() {
 }
 
 #[test]
-/// A name that does not exist has nothing below it, so no cut can follow; below an empty
-/// non-terminal names exist and a cut may. Below a cut or a DNAME the parent's chain says nothing.
 fn names_at_any_depth_are_placed_by_the_parent_chain() {
     use crate::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
     let now: u32 = 1_700_000_000;

@@ -1,18 +1,6 @@
 name: Release
 
-# Pushing a tag that starts with v builds a binary for every target and publishes a
-# GitHub release. The tag must be v followed by the [workspace.package] version in
-# Cargo.toml. A version with a hyphen suffix, such as 0.1.0-alpha.1, is published as a
-# pre-release. This workflow does not rerun the tests. Instead it refuses to release
-# unless the tagged commit is on main and the CI workflow passed for that exact commit.
-#
-# Running installations update themselves from the bare executables, which the signed
-# OnetDNS-release.toml lists with their sizes and hashes. The publish job signs it in the
-# release environment with every scheme onetdns-bin/release-keys.txt names, and creates no
-# release unless a listed key of each scheme verifies that scheme's signature.
-#
-# Running it by hand builds every target the same way and publishes nothing, so a change to
-# the build can be checked without a release.
+# Run by hand, it builds every target and publishes nothing.
 on:
   push:
     tags: ["v*"]
@@ -51,7 +39,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # A tag pushed right after main may arrive while CI is still running, so wait for it.
+          # A tag pushed right after main may arrive while CI is still running.
           for attempt in $(seq 1 90); do
             runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=100")
             if [ "$(echo "$runs" | jq '[.workflow_runs[] | select(.conclusion == "success")] | length')" -gt 0 ]; then
@@ -77,8 +65,7 @@ jobs:
             exit 1
           fi
           case "$version" in
-            # Self-update skips tags it cannot order, and semver leaves build metadata out of
-            # the ordering, so such a release would never be offered.
+            # Semver leaves build metadata out of the ordering, so self-update would never offer it.
             *+*)
               echo "::error::Version $version carries build metadata (+...), so installations would not update to it. Remove it."
               exit 1
@@ -146,22 +133,18 @@ jobs:
           # Joins the flags of .cargo/config.toml, which RUSTFLAGS would replace.
           CARGO_BUILD_RUSTFLAGS="-D warnings"
           case "$RUNNER_OS" in
-            # Link statically with the musl CRT and rust-lld that ship with the target's
-            # standard library, so no C cross-compiler is needed.
+            # musl's CRT and rust-lld come with the target, so no C cross-compiler is needed.
             Linux) CARGO_BUILD_RUSTFLAGS+=" -C linker=rust-lld -C link-self-contained=yes" ;;
-            # Bundle the C runtime so the binary runs without the Visual C++ Redistributable.
+            # Bundles the C runtime, so no Visual C++ Redistributable is needed.
             Windows) CARGO_BUILD_RUSTFLAGS+=" -C target-feature=+crt-static" ;;
           esac
           export CARGO_BUILD_RUSTFLAGS
-          # The binary looks up its own executable in the release manifest by this key, and a
-          # binary built without it never updates itself.
+          # A binary built without it never updates itself.
           export ONETDNS_RELEASE_TARGET="$TARGET"
           if [ "$PGO" = false ]; then
             cargo build -p onetdns --release --locked --target "$TARGET"
             exit 0
           fi
-          # Profile-guided: an instrumented build serves the training workloads, and the release
-          # binary is compiled with the profile it wrote.
           root=$(pwd -W 2>/dev/null || pwd)
           python=python3
           exe=
@@ -228,8 +211,7 @@ jobs:
     if: github.event_name == 'push'
     # ML-DSA-87 signing needs OpenSSL 3.5 or later.
     runs-on: ubuntu-26.04
-    # The manifest signing keys are secrets of this environment. The environment requires the
-    # owner's approval, so pushing a tag alone cannot produce a signed release.
+    # It holds the signing keys and needs the owner's approval, so a tag alone signs nothing.
     environment: release
     permissions:
       contents: write
@@ -256,8 +238,7 @@ jobs:
         working-directory: dist
         env:
           VERSION: ${{ needs.version.outputs.version }}
-          # Update contract number. A test keeps it equal to CONTRACT in
-          # onetdns-bin/src/update/mod.rs.
+          # A test keeps it equal to CONTRACT in onetdns-bin/src/update/mod.rs.
           UPDATE_CONTRACT: 1
         run: |
           set -euo pipefail
@@ -269,9 +250,7 @@ jobs:
           for file in "$prefix"*; do
             target=${file#"$prefix"}
             target=${target%.exe}
-            # Installations derive the file name from their target and reject a manifest
-            # that names any file differently. A target name has no dot, so a file that
-            # is not a bare executable stops the release here.
+            # A target name has no dot, so a file that is not a bare executable stops here.
             case "$target" in
               *.*)
                 echo "::error::$file is not the executable of a target."
@@ -301,11 +280,7 @@ jobs:
           RELEASE_ML_DSA_SIGNING_KEY: ${{ secrets.RELEASE_ML_DSA_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          # Installations built from this commit trust only the listed keys, and for every scheme
-          # the list names they require a signature that one of its keys verifies. So sign with
-          # exactly those schemes and verify each signature before anything is published.
-          # Sets the secret holding the scheme's private key, the asset its signature goes to,
-          # the raw public key size, and the prefix that makes a raw key DER SubjectPublicKeyInfo.
+          # Arguments: secret, signature asset, raw key size, DER SubjectPublicKeyInfo prefix.
           scheme() {
             case "$1" in
               Ed25519)

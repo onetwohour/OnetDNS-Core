@@ -1,6 +1,3 @@
-//! Changing one zone while serving: signing the change, saving the zone file, swapping the zone in
-//! and recording the IXFR difference.
-
 use onetdns_authority::source::{read_zone_file, SourceDigest, ZoneHome};
 use onetdns_authority::{budget, Zone, ZoneStore};
 use onetdns_control::ChangeError;
@@ -19,11 +16,8 @@ pub(crate) struct ZoneApplyResult {
     pub(crate) serial: u32,
     /// Other than the SOA.
     pub(crate) records: usize,
-    /// False when the zone already was as asked, which leaves it as it is.
     pub(crate) changed: bool,
-    /// Kept in a file, so it outlives a restart.
     pub(crate) persisted: bool,
-    /// Signed by this server.
     pub(crate) signed: bool,
 }
 
@@ -33,8 +27,7 @@ pub(crate) fn zone_records_without_closing_soa(zone: &Zone) -> Vec<Record> {
     recs
 }
 
-/// Moves the serial past `old_serial` when the edit did not; otherwise secondaries would not notice
-/// the change.
+/// Otherwise secondaries would not notice the change.
 pub(super) fn bump_soa_serial_if_needed(recs: &mut [Record], old_serial: Option<u32>) {
     let Some(old) = old_serial else { return };
     for r in recs.iter_mut() {
@@ -49,11 +42,6 @@ pub(super) fn bump_soa_serial_if_needed(recs: &mut [Record], old_serial: Option<
     }
 }
 
-/// Whether the file is as this server last saw it. `base` is the zone in memory: if it came from
-/// the file, the file's digest must still match; if not, the file must not exist. Otherwise someone
-/// edited the file outside; writing or deleting would lose that edit, and the watcher would later
-/// read an already overwritten file.
-///
 /// Does not stop an outside write that lands between this check and the write.
 pub(super) fn ensure_zone_file_unchanged(
     path: &std::path::Path,
@@ -62,7 +50,6 @@ pub(super) fn ensure_zone_file_unchanged(
     read_unchanged(path, base).map(drop)
 }
 
-/// The file's bytes, None for no file, when [`ensure_zone_file_unchanged`] passes.
 fn read_unchanged(
     path: &std::path::Path,
     base: Option<&Zone>,
@@ -112,17 +99,14 @@ fn write_zone_text(
     Ok(digest)
 }
 
-/// The zone a change replaces, with its records minus the closing SOA.
+/// `records` leaves out the closing SOA.
 #[derive(Clone, Copy)]
 pub(crate) struct Replaced<'a> {
     pub(crate) zone: &'a Zone,
     pub(crate) records: &'a [Record],
 }
 
-/// `recs` as the zone that follows `replaced`. Only changed RRsets and new denial proofs are signed;
-/// the rest reuse the signatures this server made for `replaced`. A zone signed elsewhere is taken
-/// as given, so its serial must already be past the replaced one: moving it here would leave the
-/// SOA under a signature over the old serial.
+/// A zone signed elsewhere is taken as given: moving its serial would break its signature.
 fn rebuild_zone(
     mut recs: Vec<Record>,
     replaced: Option<Replaced<'_>>,
@@ -148,8 +132,7 @@ fn rebuild_zone(
         .map_err(|e| ChangeError::Invalid(format!("Could not rebuild the DNS zone: {e}")))
 }
 
-/// Whether `recs` hold DNSKEY at their apex. Validators then check every RRset in the zone against
-/// a signature, so a zone this server does not sign can be changed only by whoever holds its keys.
+/// Then only whoever holds the zone's keys can change it.
 pub(crate) fn has_apex_dnskey(recs: &[Record]) -> bool {
     let Some(apex) = recs
         .iter()
@@ -169,8 +152,7 @@ fn soa_serial(recs: &[Record]) -> Option<u32> {
     })
 }
 
-/// Serves `records` as the zone that follows `replaced`, saved first where `home` says and then
-/// installed as `swap_zone_journaled` does. Nothing changes when it fails.
+/// Nothing changes when it fails.
 pub(crate) fn change_zone(
     store: &SnapshotCell<ZoneStore>,
     journals: &mut ZoneJournalMap,
@@ -194,8 +176,6 @@ pub(crate) fn change_zone(
     })
 }
 
-/// Serves `zone` and journals the change from `replaced`. Returns how many records other than the
-/// SOA it holds.
 pub(super) fn swap_zone_journaled(
     store: &SnapshotCell<ZoneStore>,
     journals: &mut ZoneJournalMap,
@@ -215,8 +195,7 @@ pub(super) fn swap_zone_journaled(
 }
 
 impl ZoneState {
-    /// The keys this server signs `zone` with. They are those of a `[[zones]]` entry, so a zone of
-    /// the same name from anywhere else is not signed with them.
+    /// Only for a `[[zones]]` entry, not a zone of the same name from anywhere else.
     pub(crate) fn signer_of(&self, zone: &Zone) -> Option<ZoneSigningCtx> {
         if Keeper::of(zone) != Keeper::Config {
             return None;
@@ -228,8 +207,6 @@ impl ZoneState {
             .map(|(_, ctx)| ctx.clone())
     }
 
-    /// Serves `zone` in the place of the one at its origin, kept where its home says, and tells the
-    /// secondaries. `change` names the change in the log.
     pub(super) fn apply(
         &self,
         journals: &mut ZoneJournalMap,

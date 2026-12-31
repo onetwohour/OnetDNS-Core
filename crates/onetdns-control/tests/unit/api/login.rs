@@ -18,7 +18,6 @@ use crate::metrics::{channel, PersistOpts, RecorderOpts};
 const TEST_SETUP_CODE: &str = "test-setup-code";
 const TEST_SETUP_FILE: &str = "/etc/onetdns/setup-code.txt";
 
-/// Reproduces the first-run screen: no accounts and a setup code issued.
 fn state_without_accounts(
     user_create: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
 ) -> AppState {
@@ -43,7 +42,6 @@ fn setup_request(body: &str) -> String {
 }
 
 #[test]
-/// Left open after an account exists, anyone could add another admin.
 fn first_run_setup_creates_one_admin_and_then_closes() {
     let created = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
     let seen = created.clone();
@@ -179,7 +177,6 @@ fn a_control_token_never_becomes_a_browser_session() {
 }
 
 #[test]
-/// The dashboard reads `route` to tell which listener address it is on.
 fn auth_status_names_the_route_a_request_took() {
     let st = test_state("adm", "ro");
     for (route, name) in [
@@ -200,7 +197,6 @@ fn auth_status_names_the_route_a_request_took() {
 }
 
 #[test]
-/// The sign-in screen checks this first.
 fn auth_status_endpoint_is_public() {
     let st = test_state("adm", "ro");
     let (code, body) = call(&st, "GET", "/v1/auth", "", "");
@@ -218,7 +214,6 @@ fn auth_status_endpoint_is_public() {
 }
 
 #[test]
-/// Without Secure, a session cookie received over HTTPS would also go out on plain requests.
 fn a_proxied_sign_in_gets_a_secure_host_cookie() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {

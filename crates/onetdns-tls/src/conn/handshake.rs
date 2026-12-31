@@ -1,6 +1,3 @@
-//! The handshake over records, without I/O. The first hellos settle the version, and then the
-//! engine runs TLS 1.3 and [`Tls12`] the version before it.
-
 use std::sync::Arc;
 
 use super::io::{
@@ -17,15 +14,12 @@ use crate::msg::{ClientHello, Extension, ServerHello, HRR_RANDOM};
 use crate::record::{ContentType, TlsRecord};
 use crate::TlsError;
 
-/// A handshake that takes the peer's records and leaves this side's in the caller's buffer.
 pub struct TlsHandshake {
     stage: Stage,
-    /// None while this side sends plaintext.
     write: Option<RecordLayer>,
 }
 
 enum Stage {
-    /// Waiting for the peer's first hello.
     Hello(engine::Handshake, HandshakeReader),
     Tls13(Tls13),
     Tls12(Box<Tls12>),
@@ -34,16 +28,13 @@ enum Stage {
 
 struct Tls13 {
     engine: engine::Handshake,
-    /// None while the peer sends plaintext.
     read: Option<RecordCrypto>,
     application: Option<SecretPair>,
-    /// The ChangeCipherSpec that makes middleboxes take this for TLS 1.2 is still to go out: from a
-    /// client before its second flight, from a server after its first message.
+    /// A ChangeCipherSpec makes middleboxes take this for TLS 1.2.
     ccs: bool,
 }
 
 impl TlsHandshake {
-    /// Leaves the first hello in `out`. Internal when the configuration does not fit the wire.
     pub fn client(cfg: ClientConfig, out: &mut Vec<u8>) -> Result<Self, TlsError> {
         let mut engine = engine::Handshake::client(cfg, None)?;
         for output in engine.take_output() {
@@ -54,7 +45,6 @@ impl TlsHandshake {
         Ok(Self::new(engine))
     }
 
-    /// Internal when the configuration does not fit the wire.
     pub fn server(cfg: Arc<ServerConfig>) -> Result<Self, TlsError> {
         engine::Handshake::server(cfg, None).map(Self::new)
     }
@@ -66,9 +56,7 @@ impl TlsHandshake {
         }
     }
 
-    /// Takes the next record from the peer and appends what answers it to `out`, which the caller
-    /// sends whatever this returns: the last flight with the connection, or the alert with an
-    /// error, after which nothing more may be read.
+    /// The caller sends `out` whatever this returns: it may hold the alert.
     pub fn read(
         &mut self,
         record: TlsRecord<'_>,
@@ -81,7 +69,6 @@ impl TlsHandshake {
         result
     }
 
-    /// `read` for bytes the caller could not take for a record.
     pub fn fail(&mut self, error: &TlsError, out: &mut Vec<u8>) {
         if let Some(alert) = fatal_alert(error) {
             let _ = seal(&mut self.write, ContentType::Alert, &alert, out);
@@ -132,8 +119,7 @@ impl TlsHandshake {
         Ok(())
     }
 
-    /// Nothing may follow a TLS 1.3 hello before this side has the keys, while a TLS 1.2 server
-    /// sends its whole flight at once.
+    /// A TLS 1.2 server sends its whole flight at once; TLS 1.3 needs the keys first.
     fn on_server_hello(
         &mut self,
         mut engine: engine::Handshake,
@@ -205,7 +191,7 @@ impl TlsHandshake {
     }
 }
 
-/// Whether TLS 1.3 goes on from this hello. A HelloRetryRequest exists only there.
+/// A HelloRetryRequest exists only in TLS 1.3.
 fn chooses_tls13(hello: &ServerHello) -> bool {
     hello.random == HRR_RANDOM
         || hello
@@ -215,7 +201,6 @@ fn chooses_tls13(hello: &ServerHello) -> bool {
 }
 
 impl Tls13 {
-    /// Whether that was the last of the handshake.
     fn read(
         &mut self,
         record: TlsRecord<'_>,
@@ -236,7 +221,6 @@ impl Tls13 {
         Ok(self.engine.is_complete())
     }
 
-    /// Seals what the engine sends, and changes keys where it says to.
     fn flush(
         &mut self,
         write: &mut Option<RecordLayer>,

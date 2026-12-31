@@ -11,10 +11,8 @@ impl<J> Jobs<J> {
     }
 }
 
-/// Pools here take their places from their own `Places`, so they share none with other tests.
 const PLACES: usize = 4;
 
-/// True once `done` holds, false after five seconds.
 fn eventually(done: impl Fn() -> bool) -> bool {
     let give_up = Instant::now() + Duration::from_secs(5);
     while !done() {
@@ -26,7 +24,6 @@ fn eventually(done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Holds the jobs that wait on it until it opens.
 #[derive(Default)]
 struct Gate {
     open: Mutex<bool>,
@@ -51,7 +48,6 @@ fn job(f: impl FnOnce() + Send + 'static) -> Box<dyn FnOnce() + Send> {
     Box::new(f)
 }
 
-/// A job that counts itself running and then waits on `gate`.
 fn blocked(gate: &Arc<Gate>, running: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
     let (gate, running) = (gate.clone(), running.clone());
     job(move || {
@@ -70,7 +66,6 @@ fn counting(count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
 static BUSY_PLACES: Places = Places::new();
 
 #[test]
-/// Queued behind a busy thread, a job could start after whoever waits on it stopped waiting.
 fn a_job_finding_every_thread_busy_gets_a_new_one_or_goes_back() {
     let pool = Pool::taking("test-busy", Closures, 0, IDLE, || {
         BUSY_PLACES
@@ -96,7 +91,6 @@ fn a_job_finding_every_thread_busy_gets_a_new_one_or_goes_back() {
 static WAITING_PLACE: Places = Places::new();
 
 #[test]
-/// Behind busy threads, jobs wait as long as what waits fits in the pool's capacity.
 fn jobs_wait_behind_busy_threads_while_they_fit() {
     let waiting = 2 * std::mem::size_of::<<Closures as Work>::Job>();
     let pool = Pool::taking("test-waiting", Closures, waiting, IDLE, || {
@@ -185,7 +179,6 @@ fn a_job_that_panics_ends_only_itself() {
 }
 
 #[test]
-/// Whatever waits keeps a thread to take it, however late the thread decides to go.
 fn a_lent_thread_leaves_only_while_no_job_waits() {
     let pool = Pool::taking("test-lent", Closures, usize::MAX, IDLE, || None);
     assert!(
@@ -216,7 +209,6 @@ fn a_lent_thread_leaves_only_while_no_job_waits() {
 }
 
 #[test]
-/// A job no thread can take waits, while it fits, for the thread its owner lends.
 fn a_held_job_waits_for_its_owner_to_serve_it() {
     let bytes = std::mem::size_of::<Box<dyn FnOnce() + Send>>();
     let pool = Pool::taking("test-held", Closures, bytes, IDLE, || None);
@@ -255,7 +247,6 @@ fn a_held_job_waits_for_its_owner_to_serve_it() {
 }
 
 #[test]
-/// A lent thread waits without a period, so only its owner's wake makes it ask again.
 fn a_woken_lent_thread_asks_its_owner_again() {
     let pool = Pool::taking("test-woken", Closures, 0, IDLE, || None);
     let stay = Arc::new(AtomicBool::new(true));
@@ -274,7 +265,6 @@ fn a_woken_lent_thread_asks_its_owner_again() {
 }
 
 #[test]
-/// A base thread busy past the deadline is left to finish on its own, and still takes what waits.
 fn closing_waits_until_its_deadline_and_takes_no_more_jobs() {
     let pool = Pool::taking("test-closing", Closures, usize::MAX, IDLE, || None);
     pool.start(1).unwrap();
@@ -303,7 +293,6 @@ fn closing_waits_until_its_deadline_and_takes_no_more_jobs() {
 }
 
 #[test]
-/// What waits is gone by the time `abandon` returns; the job already running still finishes.
 fn abandoning_drops_what_waits_and_finishes_what_runs() {
     let pool = Pool::taking("test-abandoning", Closures, usize::MAX, IDLE, || None);
     pool.start(1).unwrap();
@@ -328,8 +317,6 @@ fn abandoning_drops_what_waits_and_finishes_what_runs() {
 }
 
 #[test]
-/// A backlog's room goes back as its jobs are taken, whichever order the pool takes them in, so
-/// each waiting job is counted at `waiting_bytes`.
 fn a_drained_backlog_gives_back_its_room() {
     let mut flow = Flow::default();
     for mut jobs in [Jobs::Arrival(VecDeque::new()), Jobs::turns()] {
@@ -346,7 +333,6 @@ fn a_drained_backlog_gives_back_its_room() {
     }
 }
 
-/// Puts a job of `flow` on the pool's one thread and keeps it there until the gate opens.
 fn occupy(pool: &Arc<Pool<Closures>>, flow: &mut Flow, running: &Arc<AtomicUsize>) -> Arc<Gate> {
     let gate = Arc::new(Gate::default());
     let before = running.load(Ordering::SeqCst);
@@ -357,8 +343,6 @@ fn occupy(pool: &Arc<Pool<Closures>>, flow: &mut Flow, running: &Arc<AtomicUsize
 }
 
 #[test]
-/// Flows with jobs waiting take one job each in turn. A flow that had nothing waiting starts at the
-/// current turn, so the time it sent nothing earns it no turns ahead of the others.
 fn flows_take_turns() {
     let jobs = Jobs::turns();
     let pool = Pool::build("test-turns", Closures, usize::MAX, IDLE, || None, jobs);

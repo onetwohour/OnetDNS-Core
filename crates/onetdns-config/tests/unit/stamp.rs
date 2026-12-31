@@ -13,7 +13,6 @@ fn a_published_dnscrypt_stamp_decodes() {
 }
 
 #[test]
-/// A relay stamp has no properties, only an address, whose port defaults to 443.
 fn a_relay_stamp_after_the_server_names_the_route() {
     let routed = |relay: &str| dnscrypt_upstream(&format!("{ADGUARD}#{relay}"));
     assert_eq!(
@@ -36,7 +35,6 @@ fn a_relay_stamp_after_the_server_names_the_route() {
     assert!(routed("").is_none(), "빈 릴레이");
 }
 
-/// A stamp of `kind` holding `fields` as length-prefixed values, after eight property bytes.
 fn stamp(kind: u8, fields: &[&[u8]]) -> String {
     let mut bytes = vec![kind, 0, 0, 0, 0, 0, 0, 0, 0];
     for field in fields {

@@ -1,6 +1,3 @@
-//! Files every row refers to, made once: certificates, zones, trust anchors and a policy module,
-//! and the secrets the rows hold.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -48,7 +45,6 @@ impl Secrets {
     }
 }
 
-/// Files every row refers to, made once.
 pub struct Fixtures {
     pub dir: PathBuf,
     pub server_pem: Vec<u8>,
@@ -61,13 +57,11 @@ fn anchor_key() -> onetdns_dnssec::Dnskey {
     onetdns_dnssec::sign::ZoneSigner::generate(Name::root(), [73; 32]).dnskey()
 }
 
-/// An RFC 5011 state file holding a generated root key, in the format the server keeps.
 fn anchor_state() -> String {
     onetdns_dnssec::anchor::AnchorManager::bootstrap(Name::root(), vec![anchor_key()], 0)
         .serialize()
 }
 
-/// The same key as a DNSKEY record in zone file format.
 fn anchor_record() -> String {
     let key = anchor_key();
     format!(
@@ -79,7 +73,6 @@ fn anchor_record() -> String {
     )
 }
 
-/// The real root's DS records.
 fn root_ds() -> String {
     onetdns_dnssec::anchor::root_trust_anchors()
         .iter()
@@ -95,7 +88,6 @@ fn root_ds() -> String {
         .collect()
 }
 
-/// With a ZONEMD record, so zones load whether or not ZONEMD is checked or required.
 pub fn zone(origin: &str, records: &str) -> String {
     let text = format!(
         "{ZONE_TTL}$ORIGIN {origin}\n@ IN SOA ns1 hostmaster 1 3600 600 86400 300\n@ IN NS ns1\nns1 IN A 192.0.2.53\n{records}"
@@ -125,7 +117,7 @@ fn make_cert(dir: &Path, host: &str, name: &str) -> Vec<u8> {
     std::fs::read(&cert).expect("인증서를 읽지 못했습니다")
 }
 
-/// Blocks names starting with `w` (current ABI: the name length at offset 32, the name at 36).
+/// Blocks names starting with `w`: the name length is at offset 32, the name at 36.
 const POLICY_WAT: &str = r#"
 (module
   (memory (export "memory") 1)
@@ -208,8 +200,6 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// The OS bundle plus the test upstream's certificate, so the server trusts public upstreams and
-/// the loopback relay targets together.
 pub fn external_trust_file(fixtures: &Fixtures) -> PathBuf {
     let candidates = [
         std::env::var_os("SSL_CERT_FILE").map(PathBuf::from),

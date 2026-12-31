@@ -3,15 +3,12 @@ use crate::generation::handoff::wire::Writer;
 
 /// Lists no test, so it exits at once.
 const EXITS: [&str; 3] = ["--list", "--exact", "no test has this name"];
-/// Runs until its stdin closes.
 const WAITS: [&str; 3] = [
     "--ignored",
     "--exact",
     "update::install::tests::waits_while_a_test_swaps_its_executable",
 ];
 
-/// A worker whose process is this test binary run with `args`, the far end of its channel, and
-/// the process's stdin.
 fn worker(args: &[&str]) -> (Worker, Stream, Option<std::process::ChildStdin>) {
     let (ours, theirs) = wire::pair().unwrap();
     ours.set_nonblocking(true).unwrap();
@@ -26,8 +23,6 @@ fn worker(args: &[&str]) -> (Worker, Stream, Option<std::process::ChildStdin>) {
     (Worker::new(Process::from(child), ours), theirs, stdin)
 }
 
-/// A worker that said hello with `protocol`, and the far end of its channel. Its process exits
-/// at once.
 fn introduced(protocol: u32) -> (Worker, Stream) {
     let (worker, theirs, _) = worker(&EXITS);
     let mut hello = Frame::new(channel::HELLO);
@@ -57,7 +52,6 @@ fn supervisor() -> Supervisor {
     }
 }
 
-/// The next thing the supervisor sent, or None once it closed its end.
 fn heard(theirs: &Stream) -> Option<u8> {
     match wire::recv(theirs, Instant::now() + Duration::from_secs(5), &|| false) {
         Ok(frame) => Some(frame.kind),

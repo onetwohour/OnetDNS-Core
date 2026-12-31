@@ -1,5 +1,3 @@
-//! Refreshes popular answers in the background before they expire.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,21 +10,16 @@ use super::outcome_to_option;
 use crate::cache::{CacheHandle, FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveOutcome, Resolver};
 
-/// When `pct` percent of the TTL has passed.
 fn refresh_at_pct(now: Uptime, ttl: u32, pct: u32) -> Uptime {
     now + Duration::from_secs((u64::from(ttl) * u64::from(pct) / 100).max(1))
 }
 
-/// How far the expiry derived from one answer can drift. The cache rounds the elapsed time down to
-/// whole seconds before subtracting it from the TTL, so for the same answer, receive time plus
-/// remaining TTL stays within this.
+/// The cache rounds elapsed time down to whole seconds.
 const SAME_ANSWER_DRIFT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct PrefetchEntry {
     refresh_at: Uptime,
-    /// Expiry of the answer `refresh_at` was set from; tells whether a later answer is the same
-    /// one.
     expires_at: Uptime,
     hits: u32,
     request: Message,
@@ -47,7 +40,6 @@ impl PrefetchEntry {
         self.expires_at = now + Duration::from_secs(u64::from(ttl));
     }
 
-    /// Judged by expiry time.
     fn same_answer(&self, now: Uptime, ttl: u32) -> bool {
         let expires_at = now + Duration::from_secs(u64::from(ttl));
         let drift = expires_at
@@ -57,20 +49,15 @@ impl PrefetchEntry {
     }
 }
 
-/// Keyed like the response cache below it.
 type Tracked = Sharded<BoundedMap<FlightKey, PrefetchEntry>>;
 
 /// Refreshing every due name at once would spike the load.
 const MAX_PREFETCH_REFRESH_BATCH: usize = 64;
 
-/// So the first client after expiry does not wait for an upstream round trip. Only popular names
-/// qualify; prefetching everything would load the upstreams.
 pub struct PrefetchLayer {
     inner: Arc<dyn Resolver>,
-    /// Says how long the answer behind a query lasts.
     cache: CacheHandle,
-    /// Names asked once are evicted first when full. Refusing new names instead would let names
-    /// asked once hold their slots until expiry and keep out names that became popular meanwhile.
+    /// Names asked once go first when full.
     tracked: Arc<Tracked>,
     ttl_pct: u32,
     stop: Arc<Signal>,
@@ -78,7 +65,6 @@ pub struct PrefetchLayer {
 }
 
 impl PrefetchLayer {
-    /// `cache` is the response cache `inner` answers from.
     pub fn with_policy(
         inner: Arc<dyn Resolver>,
         cache: CacheHandle,
@@ -117,7 +103,6 @@ impl PrefetchLayer {
         }
     }
 
-    /// Counts a query for an answer worth refreshing and sets when to refresh it.
     fn track(&self, req: &Message) {
         let Some(key) = NormalizedRequestKey::from_request(req) else {
             return;
@@ -127,8 +112,7 @@ impl PrefetchLayer {
         let Some(mut tracked) = self.tracked.try_lock_hashed(hash) else {
             return;
         };
-        // The answer's own TTLs do not tell: a negative answer behind an alias lasts as long as its
-        // SOA allows.
+        // A negative answer behind an alias lasts as long as its SOA allows.
         let Some(ttl) = self.cache.remaining_secs(key.as_slice()) else {
             tracked.pop(key.as_slice());
             return;
@@ -137,9 +121,7 @@ impl PrefetchLayer {
         match tracked.get_mut_hashed(hash, key.as_slice()) {
             Some(entry) => {
                 entry.hits = entry.hits.saturating_add(1);
-                // Rescheduling from the remaining TTL of the same answer would push the refresh
-                // back on every query, so the more popular a name, the less likely it is refreshed
-                // before expiry.
+                // Rescheduling would push the refresh back on every query.
                 if !entry.same_answer(now, ttl) {
                     entry.schedule(now, ttl, self.ttl_pct);
                 }
@@ -156,13 +138,11 @@ impl PrefetchLayer {
     }
 }
 
-/// Whether the answer is worth refreshing before it expires.
 fn is_tracked(answer: &Message) -> bool {
     answer.header.rcode == ResponseCode::NoError.0 && !answer.answers.is_empty()
 }
 
-/// The due names to refresh in this pass, and forgets due names asked fewer than `min_hits` times.
-/// The longest overdue go first, so names left over now come first in the next pass.
+/// The longest overdue first, so names left over come first next time.
 fn take_due(
     tracked: &Tracked,
     min_hits: u32,
@@ -178,7 +158,6 @@ fn take_due(
             if entry.hits < min_hits {
                 return false;
             }
-            // Names due at the same time keep the order they are found in.
             seen += 1;
             let place = (entry.refresh_at, seen);
             let full = due.len() == MAX_PREFETCH_REFRESH_BATCH;
@@ -196,7 +175,6 @@ fn take_due(
         .map(|((due_at, _), (key, request))| (due_at, key, request))
 }
 
-/// One pass over the due names, cut short by `stop`.
 fn refresh_due(
     tracked: &Tracked,
     inner: &dyn Resolver,
@@ -213,8 +191,6 @@ fn refresh_due(
     }
 }
 
-/// Refreshes one due name and sets its next refresh, or forgets the name when no answer worth
-/// refreshing is stored afterwards.
 fn refresh(
     tracked: &Tracked,
     inner: &dyn Resolver,
@@ -229,7 +205,7 @@ fn refresh(
         _ => None,
     };
     let mut shard = tracked.lock(key.as_slice());
-    // A query may have scheduled it again meanwhile, from an answer stored after a clear.
+    // A query may have scheduled it again meanwhile.
     let Some(entry) = shard
         .peek_mut(key)
         .filter(|entry| entry.refresh_at == due_at)
@@ -262,7 +238,7 @@ impl Resolver for PrefetchLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// An answer with a name server rule is not tracked: the rule may deny it to every client.
+    /// A name server rule may deny the answer to every client.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         let outcome = self.inner.resolve_outcome(req);
         if matches!(&outcome, ResolveOutcome::Response(answer) if is_tracked(answer)) {

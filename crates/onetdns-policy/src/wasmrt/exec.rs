@@ -1,8 +1,4 @@
-//! The store and the interpreter loop.
-//!
-//! Calls do not recurse on the host stack: callers wait in `frames` while the callee runs in the
-//! same loop, so call depth is a counter, tail calls replace a frame, and an exception unwinds by
-//! popping frames until a `try_table` region of a frame matches.
+//! Calls do not recurse on the host stack: callers wait in `frames`.
 
 mod call;
 mod gc;
@@ -22,7 +18,6 @@ use memory::{oob_memory, oob_table, span};
 
 pub type HostFunc = Arc<dyn Fn(&[Value]) -> Result<Vec<Value>, Error> + Send + Sync>;
 
-/// A store address of something an instance exports or imports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extern {
     Func(u32),
@@ -35,11 +30,8 @@ pub enum Extern {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub fuel: u64,
-    /// All memories together.
     pub memory_bytes: u64,
-    /// All tables together.
     pub table_elems: u64,
-    /// Structs, arrays and exceptions together.
     pub gc_bytes: u64,
     pub call_depth: usize,
     pub stack_slots: usize,
@@ -91,7 +83,6 @@ struct Frame {
     inst: Arc<InstData>,
     func: u32,
     pc: u32,
-    /// Stack index of the first parameter.
     base: u32,
     results: u32,
 }
@@ -115,7 +106,6 @@ pub struct Store {
     gc_bytes: u64,
     stack: Vec<Value>,
     frames: Vec<Frame>,
-    /// Memory buffers of a previous use, kept for their capacity.
     spare: Vec<Vec<u8>>,
 }
 
@@ -128,11 +118,8 @@ fn address(is64: bool, v: u64) -> Value {
 }
 
 enum Flow {
-    /// The same frame goes on.
     Next,
-    /// Another frame runs now.
     Switch,
-    /// The frame the host called returned.
     Done,
 }
 
@@ -161,7 +148,6 @@ impl Store {
         }
     }
 
-    /// Empties the store for another use, keeping memory buffers for their capacity.
     pub fn reset(&mut self, limits: Limits) {
         self.spare.extend(self.mems.drain(..).map(|m| m.data));
         self.funcs.clear();

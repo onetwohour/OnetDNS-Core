@@ -1,5 +1,3 @@
-//! Stats, the query log and top lists as JSON, and metrics in Prometheus text format.
-
 use onetdns_core::{json, unix_now, Transport};
 
 use super::AppState;
@@ -26,7 +24,6 @@ fn by_transport(m: &Totals) -> impl Iterator<Item = (&'static str, u64)> + '_ {
         .map(|transport| (transport.name(), m.by_transport[transport.index()]))
 }
 
-/// `null` where nothing was measured.
 fn average(value: Option<f64>) -> String {
     value.map_or_else(|| "null".to_string(), |value| format!("{value:.3}"))
 }
@@ -94,7 +91,6 @@ pub(super) fn top_json(st: &AppState) -> String {
     )
 }
 
-/// Prometheus text format.
 #[expect(clippy::too_many_lines)]
 pub(super) fn metrics_text(st: &AppState) -> String {
     let m = st.stats.metrics.snapshot();

@@ -23,7 +23,6 @@ fn openapi_is_public() {
 }
 
 #[test]
-/// A mismatch would advertise APIs that do not exist.
 fn openapi_covers_all_control_routes() {
     use std::collections::BTreeSet;
 
@@ -77,7 +76,6 @@ fn openapi_covers_all_control_routes() {
 }
 
 #[test]
-/// A client that follows the spec must not send a password the server refuses.
 fn password_fields_state_the_minimum_the_server_enforces() {
     let parsed = json::parse(openapi_json()).expect("OpenAPI JSON must parse");
     for (path, field) in [("/v1/setup", "password"), ("/v1/password", "new_password")] {
@@ -102,7 +100,6 @@ fn password_fields_state_the_minimum_the_server_enforces() {
 }
 
 #[test]
-/// API.md states the rule once for all bodies, so every body that lists its fields closes them.
 fn every_body_that_lists_its_fields_closes_them() {
     let parsed = json::parse(openapi_json()).expect("OpenAPI JSON must parse");
     let mut listed = 0;
@@ -132,8 +129,6 @@ fn every_body_that_lists_its_fields_closes_them() {
 }
 
 #[test]
-/// A body that lists no fields, a path off the template, and a body that is not JSON are left to
-/// their handlers.
 fn a_body_holds_only_the_fields_its_operation_lists() {
     for (method, path, body, unlisted) in [
         ("POST", "/v1/upstreams/test", r#"{"addr":"1.1.1.1"}"#, None),

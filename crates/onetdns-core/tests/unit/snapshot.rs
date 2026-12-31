@@ -80,7 +80,6 @@ fn a_replaced_value_is_freed_once_no_snapshot_holds_it() {
 }
 
 #[test]
-/// Otherwise one writer's change would be lost.
 fn update_serializes_concurrent_writers() {
     let value = Arc::new(SnapshotCell::from_pointee(0usize));
     let mut threads = Vec::new();

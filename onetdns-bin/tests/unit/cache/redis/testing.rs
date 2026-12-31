@@ -1,5 +1,3 @@
-//! Fake Redis for tests, handling only GET, SETEX, and AUTH.
-
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -11,27 +9,18 @@ use onetdns_core::MutexExt;
 
 #[derive(Clone, Default)]
 pub(crate) struct Behavior {
-    /// Before every reply.
     pub(crate) delay: Duration,
-    /// Username and password AUTH must carry; None accepts without authentication.
     pub(crate) credentials: Option<(Option<String>, String)>,
     pub(crate) tls: Option<Arc<onetdns_tls::ServerConfig>>,
-    /// Close the connection after one reply.
     pub(crate) close_after_reply: bool,
-    /// Data commands get no reply until this turns true.
     pub(crate) hold: Option<Arc<AtomicBool>>,
-    /// Replies wait until this many commands have arrived and then go out together, so a
-    /// client waiting for each reply before sending the next command never gets one.
     pub(crate) replies_after: usize,
 }
 
-/// Stops accepting when dropped.
 pub(crate) struct FakeRedis {
     pub(crate) addr: SocketAddr,
-    /// Tests read and write it directly.
     pub(crate) store: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
     pub(crate) connections: Arc<AtomicUsize>,
-    /// Data commands handled; AUTH is not counted.
     pub(crate) commands: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
@@ -82,14 +71,12 @@ impl FakeRedis {
         self.store.lock_recover().keys().cloned().collect()
     }
 
-    /// What anyone able to write to Redis can do.
     pub(crate) fn insert(&self, key: Vec<u8>, value: Vec<u8>) {
         self.store.lock_recover().insert(key, value);
     }
 }
 
 impl Drop for FakeRedis {
-    /// Connects once to wake the blocked accept.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.addr);

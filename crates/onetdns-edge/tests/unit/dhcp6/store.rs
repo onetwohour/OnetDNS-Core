@@ -3,7 +3,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
 #[test]
-/// No partial restore.
 fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
     let dir = ScratchDir::new();
     let path = dir.join("duplicate-lease6.txt");
@@ -25,8 +24,6 @@ fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
 }
 
 #[test]
-/// A line says what one IA holds now, replacing what earlier lines said. An append cut short leaves
-/// a last line without its newline, whose client was not answered.
 fn the_lease_file_replays_its_lines_in_order() {
     let dir = ScratchDir::new();
     let path = dir.join("lease6-replay.txt");
@@ -55,7 +52,6 @@ fn the_lease_file_replays_its_lines_in_order() {
 }
 
 #[test]
-/// Options a later release adds, and tokens no release writes.
 fn lease_lines_skip_options_they_do_not_know() {
     let dir = ScratchDir::new();
     let path = dir.join("lease6-options.txt");

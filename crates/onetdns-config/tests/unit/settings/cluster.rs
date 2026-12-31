@@ -15,7 +15,6 @@ fn raft_secrets_are_shared_and_redacted() {
 }
 
 #[test]
-/// Name resolution there would loop during startup.
 fn raft_addresses_never_require_os_dns() {
     let pubkey = "b".repeat(64);
     let mut config = Config {
@@ -38,7 +37,6 @@ fn raft_addresses_never_require_os_dns() {
 }
 
 #[test]
-/// A DNS or dashboard listener on Raft's port leaves one of them unable to bind.
 fn raft_takes_a_port_no_other_listener_has() {
     let mut config = Config {
         cluster_raft: true,
@@ -64,9 +62,6 @@ fn raft_takes_a_port_no_other_listener_has() {
 }
 
 #[test]
-/// Without them anyone could join consensus. As a warning the check would pass and the server
-/// still not start; a node without public keys drops out at runtime, so each such node would
-/// lead alone and consensus would split.
 fn raft_requires_node_key_and_peer_pubkeys() {
     let pubkey = "b".repeat(64);
     let base = Config {
@@ -101,8 +96,6 @@ fn raft_requires_node_key_and_peer_pubkeys() {
 }
 
 #[test]
-/// The current key can take the next one's value before the next one is removed, so the node
-/// signs with the new key without a moment in which it signs with the old one alone.
 fn a_next_node_key_equal_to_the_current_one_leaves_nothing_pending() {
     let mut config = Config {
         cluster_raft: true,

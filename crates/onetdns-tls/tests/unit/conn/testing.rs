@@ -1,5 +1,3 @@
-//! Handshakes in memory, and connections, hellos and streams the tests of several modules share.
-
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
@@ -18,7 +16,6 @@ use crate::testing::record;
 use crate::tls12;
 use crate::TlsError;
 
-/// What `test_tls13_connection` protects both directions with.
 fn test_secret() -> Secret {
     Secret {
         suite: TLS_AES_128_GCM_SHA256,
@@ -30,7 +27,6 @@ pub(super) fn test_peer_crypto() -> RecordCrypto {
     record_crypto(&test_secret()).unwrap()
 }
 
-/// A client's.
 pub(super) fn test_tls13_connection() -> TlsConnection {
     let layer = || RecordLayer::Tls13(test_peer_crypto());
     let traffic = Tls13Traffic {
@@ -71,7 +67,6 @@ impl OwnedRecord {
     }
 }
 
-/// `wire` ends with a whole record.
 pub(super) fn records(wire: &[u8]) -> Vec<OwnedRecord> {
     let mut wire = wire.to_vec();
     let mut rest = wire.as_mut_slice();
@@ -87,11 +82,9 @@ pub(super) fn records(wire: &[u8]) -> Vec<OwnedRecord> {
 
 type Step = dyn FnMut(TlsRecord<'_>, &mut Vec<u8>) -> Result<Option<TlsConnection>, TlsError>;
 
-/// One side of a handshake in memory.
 pub(super) struct Party {
     step: Box<Step>,
     pub(super) sent: Vec<u8>,
-    /// How much of what the peer sent this side took.
     taken: usize,
     result: Option<Result<TlsConnection, TlsError>>,
 }
@@ -123,7 +116,7 @@ impl Party {
         )
     }
 
-    /// A client that offers TLS 1.2 alone, which `TlsHandshake` never does.
+    /// `TlsHandshake` never offers TLS 1.2 alone.
     pub(super) fn tls12_client(cfg: ClientConfig) -> Self {
         let hello = tls12_only_hello(&cfg);
         let sent = hello.to_handshake();
@@ -155,7 +148,6 @@ impl Party {
         )
     }
 
-    /// Reads on in what the peer sent until this side is done, and tells whether any was left.
     pub(super) fn take(&mut self, peer: &[u8]) -> bool {
         let before = self.taken;
         let mut unread = RecordReader::new();
@@ -170,7 +162,6 @@ impl Party {
         self.taken > before
     }
 
-    /// What `peer` sent that this side left once it was done.
     pub(super) fn unread(&self, peer: &Self) -> Cursor<Vec<u8>> {
         Cursor::new(peer.sent[self.taken..].to_vec())
     }
@@ -186,13 +177,11 @@ impl Party {
     }
 }
 
-/// Runs both sides until neither has more to read.
 pub(super) fn converse(mut client: Party, mut server: Party) -> (Party, Party) {
     while server.take(&client.sent) | client.take(&server.sent) {}
     (client, server)
 }
 
-/// Both ends of a handshake that succeeds, once a message has gone each way.
 pub(super) fn talk(client: Party, server: Party) -> (TlsConnection, TlsConnection) {
     let (client, server) = converse(client, server);
     let mut to_client = client.unread(&server);
@@ -232,13 +221,11 @@ fn tls12_only_hello(cfg: &ClientConfig) -> ClientHello {
     }
 }
 
-/// The hello `client` opened with.
 pub(super) fn first_hello(client: &Party) -> ClientHello {
     let message = &records(&client.sent)[0].fragment;
     ClientHello::from_handshake(&parse_exact_handshake(message).unwrap()).unwrap()
 }
 
-/// What a server sends on `hello`, and why it stopped if it did.
 pub(super) fn answer(cfg: &ServerConfig, hello: &ClientHello) -> (Vec<u8>, Option<TlsError>) {
     let mut server = Party::server(cfg.clone());
     let hello = hello.to_handshake().encode();
@@ -247,7 +234,6 @@ pub(super) fn answer(cfg: &ServerConfig, hello: &ClientHello) -> (Vec<u8>, Optio
     (server.sent, error)
 }
 
-/// The ServerHello that answers `hello`, or the HelloRetryRequest, which has the same format.
 pub(super) fn first_server_hello(cfg: &ServerConfig, hello: &ClientHello) -> Option<ServerHello> {
     let (sent, error) = answer(cfg, hello);
     if error.is_some() {

@@ -1,14 +1,10 @@
-//! A global allocator for tests that hold code to a memory bound or a number of allocations. It
-//! counts for each thread, so tests running beside one another do not disturb each other's counts;
-//! a block counts on the thread that frees it. A realloc may move the block, holding the old one
-//! and the new one together for a moment, so it counts both.
+//! A realloc may hold the old block and the new one together, so it counts both.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 
 thread_local! {
-    /// What this thread allocated less what it freed, which blocks from other threads can make
-    /// negative.
+    /// Blocks from other threads can make it negative.
     static HELD: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
@@ -26,7 +22,6 @@ fn release(bytes: usize) {
     HELD.set(HELD.get() - bytes as isize);
 }
 
-/// The test binary's `#[global_allocator]`: the one it would have, with counts in front.
 pub struct Counting<A>(pub A);
 
 // SAFETY: only counts; every call goes to the inner allocator unchanged.
@@ -66,18 +61,14 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     }
 }
 
-/// What this thread holds now, by its own count.
 pub fn held() -> isize {
     HELD.get()
 }
 
-/// How often this thread has allocated or reallocated.
 pub fn allocations() -> u64 {
     ALLOCATIONS.get()
 }
 
-/// The most `run` held at once on this thread beyond what it held before, what it returns
-/// included.
 pub fn peak<T>(run: impl FnOnce() -> T) -> usize {
     let before = HELD.get();
     PEAK.set(before);
@@ -87,7 +78,6 @@ pub fn peak<T>(run: impl FnOnce() -> T) -> usize {
     peak as usize
 }
 
-/// What `run` leaves held on this thread beyond what it held before, which is what it returns.
 pub fn kept<T>(run: impl FnOnce() -> T) -> usize {
     let before = HELD.get();
     let result = run();

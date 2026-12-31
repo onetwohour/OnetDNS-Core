@@ -78,7 +78,6 @@ fn char_string_roundtrip_is_byte_exact_and_injection_safe() {
 }
 
 #[test]
-/// A console shows this text, so a value must not read as another one or as nothing.
 fn record_data_text_names_every_part() {
     let text = |line: &str| {
         let records = crate::parse::parse_records(line, "example.test.").unwrap();
@@ -133,8 +132,6 @@ $TTL 3600
 }
 
 #[test]
-/// Dynamic update results are written to a file and read back in this form; a writer and reader
-/// that disagree would change values across one restart.
 fn service_binding_parameters_survive_a_text_round_trip() {
     let source = concat!(
         "$ORIGIN rt.test.
@@ -176,9 +173,6 @@ fn service_binding_parameters_survive_a_text_round_trip() {
 }
 
 #[test]
-/// Saved zones are read back at restart. Written unescaped, an SOA RNAME whose first label holds
-/// a dot gains a label, a DNS-SD instance name with a space splits its line, and a newline byte
-/// adds a record of its own.
 fn names_in_record_data_survive_a_text_round_trip() {
     let source = r#"$ORIGIN rt.test.
 @ 60 IN SOA ns.rt.test. john\.doe.rt.test. 1 60 60 3600 60

@@ -1,6 +1,3 @@
-//! The ctl command, which calls a running server's management API. It waits as long as the server
-//! takes and reads all it sends: a reload answers once the lists are rebuilt.
-
 use std::net::{IpAddr, SocketAddr};
 
 use onetdns_config::Config;
@@ -10,7 +7,6 @@ use super::CtlArgs;
 use crate::error::BoxResult;
 use crate::resolver::host::blocklist_host_resolver;
 
-/// Without `--config` or `--url`, reads the config a server started without `--config` uses.
 fn resolve_ctl(ctl: &CtlArgs) -> BoxResult<(String, String)> {
     let config = match (&ctl.config, &ctl.url) {
         (Some(path), _) => Some(path.clone()),
@@ -48,9 +44,7 @@ fn base_url(addr: SocketAddr) -> String {
     }
 }
 
-/// A rejected request still gets an HTTP response, so without checking the status an auth failure
-/// or a non-leader's refusal would print as success. The server's error text, when present, becomes
-/// the error.
+/// A refused request still gets an HTTP response, which would print as success.
 fn ctl_body(resp: onetdns_http::Resp) -> BoxResult<Paid<String>> {
     let status = resp.status;
     let body = resp.into_text()?;

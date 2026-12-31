@@ -1,11 +1,6 @@
-//! Value formats several key groups share: DNS names, record types, DoH paths, times, and base64
-//! secrets.
-
 use super::load::ConfigError;
 use crate::toml::Value;
 
-/// The key a configured name is matched by once the chain is built: case and a trailing dot do
-/// not count. None when not a valid name.
 pub fn configured_name_key(raw: &str) -> Option<Vec<u8>> {
     onetdns_proto::Name::from_str(raw.trim())
         .ok()
@@ -29,8 +24,7 @@ pub(super) fn valid_qtype(raw: &str) -> bool {
     ) || raw.trim().parse::<u16>().is_ok()
 }
 
-/// In a request line a space ends the path and `?` and `#` start the query and fragment, so a
-/// path containing them matches no request.
+/// In a request line these end the path.
 pub(super) fn valid_doh_path(path: &str) -> bool {
     path.starts_with('/')
         && !path
@@ -38,8 +32,7 @@ pub(super) fn valid_doh_path(path: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'?' || b == b'#')
 }
 
-/// DDR and DNR advertise the DoH path in a URI template (RFC 9461), whose expansion copies only
-/// these characters as they are, and the listener compares the path a request names byte for byte.
+/// RFC 9461: a URI template copies only these characters as they are.
 pub(super) fn advertisable_doh_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     let mut at = 0;
@@ -58,17 +51,14 @@ pub(super) fn advertisable_doh_path(path: &str) -> bool {
     true
 }
 
-/// What a client ID that fails `valid_client_id` should be.
 pub(super) const TOKEN_IDENTITY_HINT: &str = "token: and the 64 hex digits of a SHA-256";
 
-/// A client ID that starts with `token:` must be a whole token identity.
 pub(super) fn valid_client_id(raw: &str) -> bool {
     let id = onetdns_core::canonical_client_id(raw);
     !id.starts_with(onetdns_core::token::TOKEN_PREFIX)
         || onetdns_core::token::is_token_identity(&id)
 }
 
-/// Accepts one trailing dot; labels up to 63 octets, the whole name up to 255.
 pub(crate) fn valid_dns_name(raw: &str) -> bool {
     let trimmed = raw.strip_suffix('.').unwrap_or(raw);
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -83,13 +73,11 @@ pub(crate) fn valid_dns_name(raw: &str) -> bool {
     })
 }
 
-/// Without the trailing dot, lowercased; `None` when not a valid name.
 pub(super) fn normalized_dns_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     valid_dns_name(trimmed).then(|| trimmed.trim_end_matches('.').to_ascii_lowercase())
 }
 
-/// Minutes since midnight; `None` when out of range.
 pub fn parse_hhmm(raw: &str) -> Option<u16> {
     let (hour, minute) = raw.split_once(':')?;
     let hour: u16 = hour.trim().parse().ok()?;
@@ -126,7 +114,6 @@ pub(super) fn validate_optional_time_pair(
     }
 }
 
-/// Base64 decoding to at least `min_decoded` bytes.
 pub(super) fn valid_base64_secret(raw: &str, min_decoded: usize) -> bool {
     let value = raw.trim();
     if value.is_empty() || value.len() % 4 != 0 {

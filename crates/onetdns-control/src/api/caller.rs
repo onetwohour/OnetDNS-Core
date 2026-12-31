@@ -1,5 +1,3 @@
-//! Who sent a request: the peer, the client a trusted proxy forwards, and the origin it addressed.
-
 use std::net::{IpAddr, SocketAddr};
 
 use onetdns_core::{HttpsOrigin, IpNet};
@@ -9,14 +7,10 @@ use super::http::{SECURE_SESSION_COOKIE, SESSION_COOKIE};
 use super::precondition::IfMatch;
 
 #[derive(Default)]
-/// Access from other machines. On the plain listener only `trusted` peers may use an `origins`
-/// Host and have X-Forwarded-For read; others need a loopback Host.
+/// On the plain listener only `trusted` peers may use `origins` and X-Forwarded-For.
 pub struct ProxyPolicy {
-    /// Addresses the reverse proxy connects from.
     pub trusted: Vec<IpNet>,
-    /// HTTPS origins the proxy serves the dashboard on.
     pub origins: Vec<HttpsOrigin>,
-    /// Allowed remote clients; empty allows all.
     pub allow: Vec<IpNet>,
 }
 
@@ -25,15 +19,12 @@ impl ProxyPolicy {
         self.trusted.iter().any(|net| net.contains(&ip))
     }
 
-    /// An unknown client is allowed only when `allow` is empty.
     fn admits(&self, client: Option<IpAddr>) -> bool {
         self.allow.is_empty()
             || client.is_some_and(|ip| self.allow.iter().any(|net| net.contains(&ip)))
     }
 
-    /// The first address from the right that is not a trusted proxy: clients can write anything on
-    /// the left, and each proxy appends the address it saw, IPv4 perhaps in its mapped form. Stops
-    /// at a non-address and returns `None`.
+    /// The first untrusted address from the right: clients can write anything on the left.
     fn forwarded_client(&self, forwarded_for: &str) -> Option<IpAddr> {
         for entry in forwarded_for.rsplit(',') {
             let ip = entry.trim().parse::<IpAddr>().ok()?.to_canonical();
@@ -45,31 +36,21 @@ impl ProxyPolicy {
     }
 }
 
-/// The sender of a request. Audit records, sign-in limits and the cookie form follow it.
 pub(super) struct Caller {
-    /// The TCP peer; the proxy when the request came through one.
     pub(super) peer: Option<SocketAddr>,
     pub(super) route: Route,
-    /// `Background` when the request carries `Prefer: respond-async`.
     pub(super) filter_apply: FilterApply,
     pub(super) if_match: Option<IfMatch>,
-    /// The request carries `If-None-Match: *`, so a PUT must not replace anything.
     pub(super) create_only: bool,
 }
 
-/// How a request reached this server.
 pub(super) enum Route {
-    /// A loopback connection to the plain HTTP listener.
     Local,
-    /// A trusted reverse proxy forwarding to a public origin. `client` comes from X-Forwarded-For
-    /// and is `None` when that is missing or malformed.
     Proxied { client: Option<IpAddr> },
-    /// The HTTPS listener, reached at a public origin.
     Https,
 }
 
 impl Route {
-    /// The name `/v1/auth` reports, which tells the dashboard which listener serves it.
     pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Local => "local",
@@ -90,12 +71,10 @@ impl Caller {
         }
     }
 
-    /// Reached through a public origin rather than a loopback address on this machine.
     pub(super) fn public(&self) -> bool {
         !matches!(self.route, Route::Local)
     }
 
-    /// Source for audit records and logs, naming both client and proxy when proxied.
     pub(super) fn label(&self) -> String {
         let peer = self.peer.map(|value| value.to_string()).unwrap_or_default();
         match &self.route {
@@ -107,11 +86,7 @@ impl Caller {
         }
     }
 
-    /// The network a password attempt comes from. From a public origin it is the client's: through
-    /// a proxy, the proxy's address would make every admin behind it one network, so it is used only
-    /// when the client is unknown. An IPv6 client is its /64, which one host usually holds whole.
-    /// Loopback requests all come from this machine and are one network; on Linux any address in
-    /// 127.0.0.0/8 can connect.
+    /// An IPv6 client is its /64, which one host usually holds whole.
     pub(super) fn login_source(&self) -> String {
         let client = match &self.route {
             Route::Local => return "local".to_string(),
@@ -128,7 +103,6 @@ impl Caller {
         )
     }
 
-    /// The Secure cookie when the request came to an HTTPS public origin.
     pub(super) fn session_cookie(&self) -> &'static str {
         if self.public() {
             SECURE_SESSION_COOKIE
@@ -138,8 +112,7 @@ impl Caller {
     }
 }
 
-/// Origin read from a loopback Host header; the host is normalized to a lowercase name or IP
-/// string. A Host without a port means 80, which is how it is compared with Origin.
+/// Without a port the Host means 80, as it is compared with Origin.
 #[derive(Debug, PartialEq, Eq)]
 struct LoopbackAuthority {
     host: String,
@@ -147,15 +120,12 @@ struct LoopbackAuthority {
 }
 
 impl LoopbackAuthority {
-    /// The port, with HTTP's 80 filled in when omitted.
     fn effective_port(&self) -> u16 {
         self.port.unwrap_or(80)
     }
 }
 
-/// Whether the Host header names this server; a port, if given, must be this socket's. This is
-/// the DNS rebinding defense: without it an attacker's page could point its name at loopback and
-/// call the control API through the browser.
+/// Against DNS rebinding: a page could point its own name at loopback.
 fn control_authority(value: &str, local_port: u16) -> Option<LoopbackAuthority> {
     let value = value.trim();
     if value.is_empty()
@@ -171,7 +141,6 @@ fn control_authority(value: &str, local_port: u16) -> Option<LoopbackAuthority> 
         .then_some(authority)
 }
 
-/// Parses `host[:port]` and returns it only for a loopback host.
 fn parse_loopback_authority(value: &str) -> Option<LoopbackAuthority> {
     if let Ok(address) = value.parse::<SocketAddr>() {
         return address.ip().is_loopback().then(|| LoopbackAuthority {
@@ -203,11 +172,7 @@ fn parse_loopback_authority(value: &str) -> Option<LoopbackAuthority> {
         })
 }
 
-/// Whether Origin is the same origin as the loopback Host: scheme http, since the socket serves
-/// plain HTTP, and the same host and effective port. A value with a path is not an Origin.
-/// Comparing hosts alone would let a page on another local port call the API and WebSocket;
-/// browsers do not apply the same-origin policy to WebSocket, so this check is the only guard
-/// against cross-site WebSocket hijacking.
+/// Browsers do not apply the same-origin policy to WebSocket, so this is the only guard.
 fn same_loopback_origin(origin: &str, host: &LoopbackAuthority) -> bool {
     let Some(authority) = origin.strip_prefix("http://") else {
         return false;
@@ -222,26 +187,12 @@ fn same_loopback_origin(origin: &str, host: &LoopbackAuthority) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum HostRejection {
-    /// Host is neither loopback nor a public origin reached through a trusted proxy.
     Misdirected,
-    /// Origin differs from Host.
     CrossOrigin,
-    /// The client is outside `allow`.
     NotAllowed,
 }
 
-/// Decides from Host and Origin whether to accept the request, and if so who sent it. A loopback
-/// Host needs a matching loopback Origin. Any other Host is accepted only from a trusted reverse
-/// proxy and only when listed as a public origin, with Origin, if present, equal to it; only then
-/// is X-Forwarded-For read. Opening public origins to non-proxy connections would let another
-/// local program pose as the proxy and forge X-Forwarded-For to evade sign-in limits.
-///
-/// The HTTPS listener (`https`) answers only at a public origin, from any peer, and ignores
-/// X-Forwarded-For. A loopback origin there would be `https`, which no loopback check expects.
-///
-/// `allow` then filters remote clients. A request from a trusted proxy is checked by its
-/// X-Forwarded-For client even with a loopback Host; otherwise a proxy that passes the client's
-/// Host through would make it look local.
+/// X-Forwarded-For counts only from a trusted proxy, or it could be forged to evade limits.
 pub(super) fn control_caller(
     policy: &ProxyPolicy,
     peer: Option<SocketAddr>,
@@ -289,7 +240,6 @@ pub(super) fn control_caller(
     })
 }
 
-/// Host must be a public origin and Origin, if present, the same one.
 fn check_public_origin(
     policy: &ProxyPolicy,
     host: &str,

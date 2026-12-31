@@ -4,8 +4,6 @@ use onetdns_core::{ClientInfo, IpNet, NetIndex, RateDecision, RateLimiter};
 
 use crate::bucket::TokenBucket;
 
-/// One budget per source address. Unsuitable for many clients behind NAT; use the subnet limiter
-/// there.
 pub struct KeyedRateLimiter {
     inner: TokenBucket<IpAddr>,
 
@@ -13,7 +11,6 @@ pub struct KeyedRateLimiter {
 }
 
 impl KeyedRateLimiter {
-    /// Rate 0 returns `None`, meaning no limit.
     pub fn new(per_second: u32, burst: u32) -> Option<Self> {
         Some(Self {
             inner: TokenBucket::new(per_second, burst)?,
@@ -21,7 +18,6 @@ impl KeyedRateLimiter {
         })
     }
 
-    /// For trusted sources such as internal monitoring.
     pub fn with_allow(mut self, allow: Vec<IpNet>) -> Self {
         self.allow = NetIndex::new(&allow);
         self

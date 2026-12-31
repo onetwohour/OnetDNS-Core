@@ -18,7 +18,6 @@ fn answered(client: &UdpSocket) -> Option<u16> {
     message.header.response.then_some(message.header.id)
 }
 
-/// Runs `test` with a lane of `script` that only the test drives, on a socket of its own.
 fn driven(
     script: &Arc<Script>,
     drain_until: Instant,
@@ -286,7 +285,6 @@ fn every_worker_reads_again_once_the_reactor_is_off() {
         "레인을 모는 워커만 소켓을 읽어야 합니다",
         || script.opened.load(Ordering::SeqCst) == 1 && readers() == 1,
     );
-    // Long enough for the others to go to sleep.
     std::thread::sleep(Duration::from_millis(50));
     script.active.store(false, Ordering::SeqCst);
     wait_until(
@@ -393,9 +391,6 @@ impl Lane for &SwitchingReactor {
 }
 
 #[test]
-/// Reactor use changes when the config is replaced: reading it once at thread start would keep
-/// queries away from a reactor turned on later. A lane that left the socket non-blocking would make
-/// the synchronous loop's receives spin.
 fn udp_worker_follows_the_reactor_switch_at_runtime() {
     let handler = Arc::new(SwitchingReactor {
         active: AtomicBool::new(false),
@@ -407,8 +402,6 @@ fn udp_worker_follows_the_reactor_switch_at_runtime() {
     client
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
-    // A worker that switched loops takes effect from the next query, so keep sending until the
-    // condition holds.
     let query_until = |failure: &str, done: &dyn Fn() -> bool| {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut id = 0u16;
@@ -445,8 +438,7 @@ fn udp_worker_follows_the_reactor_switch_at_runtime() {
         &|| handler.handled.load(Ordering::SeqCst) > handled,
     );
 
-    // The receive timeout is 100 ms, so a pause asks only a few times; spinning would ask tens
-    // of thousands of times.
+    // The receive timeout is 100 ms, so a pause asks a few times; spinning asks far more.
     let asked = handler.asked.load(Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(500));
     let idle = handler.asked.load(Ordering::SeqCst) - asked;

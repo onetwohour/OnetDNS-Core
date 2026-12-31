@@ -26,7 +26,6 @@ fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> TlsConn {
     TlsConn::open(dot(addr), scope, trust, Instant::now()).unwrap()
 }
 
-/// Waits for what the connection waits for, then drives it. Returns the streams answered.
 fn turn(conn: &mut TlsConn) -> Vec<u64> {
     let polled = match conn.checking() {
         Some(check) => (check as &dyn AsSocket, Interest::Read),
@@ -44,7 +43,6 @@ fn framed(message: &[u8]) -> Vec<u8> {
     [&len.to_be_bytes()[..], message].concat()
 }
 
-/// The answers `app` finds in records that carry `parts`, each under its ID.
 fn answers<'a>(
     app: &mut App,
     parts: impl IntoIterator<Item = &'a [u8]>,
@@ -107,7 +105,6 @@ fn a_query_given_up_while_the_connection_is_made_never_reaches_the_server() {
 }
 
 #[test]
-/// The server sends nothing after the handshake, and no one listens while it is checked.
 fn a_server_is_not_taken_for_silent_while_it_is_checked() {
     let (addr, trust, _reads) = tls_first_read_recorder(b"dot");
     let (pass, passes) = channel::<()>();
@@ -128,7 +125,6 @@ fn a_server_is_not_taken_for_silent_while_it_is_checked() {
 }
 
 #[test]
-/// A DoT query given up while the connection is made is dropped whole, and the others stay.
 fn a_query_given_up_before_it_is_sealed_never_goes() {
     let queries = [&[0, 1, 7, 7][..], &[0, 2, 8], &[0, 3]].map(framed);
     let mut queued = queries.concat();

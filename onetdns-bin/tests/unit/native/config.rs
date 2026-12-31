@@ -11,8 +11,6 @@ use crate::native::testing::AlwaysThrottle;
 use crate::{config::keys, native};
 
 #[test]
-/// A displayed name that does not read back is silently filtered and the caller falls back to A;
-/// a CAA query would get an answer about A without a single error.
 fn every_displayed_qtype_name_parses_back_to_its_own_number() {
     for number in 0u16..=u16::MAX {
         let rtype = onetdns_proto::RecordType(number);
@@ -33,7 +31,6 @@ fn every_displayed_qtype_name_parses_back_to_its_own_number() {
 }
 
 #[test]
-/// The query command asks for any registered type, as the server answers any.
 fn query_command_reads_every_registered_type() {
     use onetdns_proto::RecordType;
     assert_eq!(parse_qtype(Some("https")).unwrap(), RecordType::HTTPS);
@@ -52,8 +49,6 @@ fn a_policy_window_reads_its_times_as_the_config_check_does() {
 }
 
 #[test]
-/// The bit is set in one place and read in another, so changing only one would shift every time
-/// window rule by a day while each unit test still passes.
 fn policy_time_window_day_names_match_the_local_weekday_fold() {
     let window = parse_time_window(
         &["fri".to_string()],
@@ -125,7 +120,6 @@ fn schedule_and_policy_day_masks_agree() {
 }
 
 #[test]
-/// A vanished rule leaves the operator believing it applies.
 fn invalid_update_policy_name_cannot_disappear_silently() {
     let mut cfg = Config::default();
     cfg.update_policy.push(onetdns_config::UpdatePolicyRule {
@@ -138,7 +132,6 @@ fn invalid_update_policy_name_cannot_disappear_silently() {
 }
 
 #[test]
-/// Requests look these up before any check passes: names without case, networks by address.
 fn authority_settings_find_what_the_config_names() {
     let mut cfg = Config::default();
     for name in ["one.key", "two.key"] {
@@ -248,9 +241,6 @@ fn dynamic_acl_trivial_gate_tracks_hot_reload() {
 }
 
 #[test]
-/// The default allow list holds only private ranges, so a client with a public address matches
-/// no rule. When the config says to drop such clients, the address-only check transports use
-/// must drop them too.
 fn runtime_access_control_carries_the_unlisted_policy() {
     use onetdns_core::{AclDecision, DropReason};
     let client = onetdns_core::ClientInfo {
@@ -308,8 +298,6 @@ fn dynamic_rate_limiter_tracks_empty_hot_reload() {
 }
 
 #[test]
-/// The subnet limiter comes first, so a client over its own limit would otherwise spend the
-/// subnet's budget on every throttled query and throttle its neighbors.
 fn a_client_over_its_own_limit_leaves_its_subnet_budget() {
     use onetdns_core::RateDecision::{Permit, Throttle};
     let mut cfg = Config::default();
@@ -353,7 +341,6 @@ fn stable_resource_ids_do_not_depend_on_array_position() {
 }
 
 #[test]
-/// A policy plugin that failed to load does not let queries through.
 fn closed_wasm_policy_rejects_load_failures() {
     let dir = ScratchDir::new();
     let missing = dir.join("missing-policy.wasm");
@@ -392,8 +379,6 @@ fn per_plugin_fail_mode_overrides_global() {
 }
 
 #[test]
-/// Missing one would leave the dashboard or the file empty for that config; counting too
-/// broadly would make headless deployments pay for statistics nobody reads.
 fn telemetry_is_collected_only_where_something_reads_it() {
     let mut cfg = Config::default();
     cfg.control_listen = None;
@@ -518,11 +503,6 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
 }
 
 #[test]
-/// Fast paths answer on the assumption of the config they were built with. Accepting a setting
-/// that breaks that assumption hot while the lane stays open would keep serving old answers
-/// after the cache is turned off, or answer as if an enabled feature were absent.
-///
-/// A failure here means the setting must leave the hot-reload list or join the lane conditions.
 #[expect(clippy::too_many_lines)]
 fn hot_settings_that_break_a_lane_close_that_lane() {
     let facts = LaneFacts {
@@ -671,7 +651,6 @@ fn default_native_features_enable_lenient_cookies() {
     );
 }
 
-/// For a fixed client cookie, address, and time.
 fn server_cookie(features: &native::NativeFeatures) -> Vec<u8> {
     features
         .cookies
@@ -687,9 +666,6 @@ fn server_cookie(features: &native::NativeFeatures) -> Vec<u8> {
 }
 
 #[test]
-/// A random secret a node used before Raft was on must also switch to the shared root the
-/// moment Raft turns on; otherwise nodes would issue different server cookies, and a client
-/// moving to another node would fail the cookie check.
 fn raft_nodes_share_cookie_keys_and_secret_reload_rotates_them() {
     let first_cfg = Config {
         cluster_raft: true,
@@ -737,9 +713,6 @@ fn raft_nodes_share_cookie_keys_and_secret_reload_rotates_them() {
 }
 
 #[test]
-/// A new secret would invalidate every server cookie clients hold, and strict mode would refuse
-/// those clients. Changing only the mode, or writing a secret while Raft is off, also leaves
-/// the inputs unchanged.
 fn cookie_secret_survives_reloads_that_keep_its_root() {
     let running_cfg = Config::default();
     let running = build_native_features(&running_cfg, None).unwrap();
@@ -792,8 +765,6 @@ fn cookie_secret_survives_reloads_that_keep_its_root() {
 }
 
 #[test]
-/// Forwarding adds none of the layers only recursion adds, so their keys leave its reactor lane
-/// open; validating forwarded answers is a layer the lane would skip, so it closes the lane.
 fn the_reactor_lane_closes_only_for_layers_the_backend_adds() {
     let facts = LaneFacts {
         views_present: false,
@@ -843,7 +814,6 @@ fn the_reactor_lane_closes_only_for_layers_the_backend_adds() {
 }
 
 #[test]
-/// DDR intercepts one special name only, so the other cache-hit and cold-miss lanes stay open.
 fn ddr_keeps_general_lanes_open() {
     let mut cfg = Config {
         backend: BackendKind::Recurse,
@@ -865,7 +835,6 @@ fn ddr_keeps_general_lanes_open() {
 }
 
 #[test]
-/// The authority lane closes only for hot settings that change its answers.
 fn hot_settings_that_break_the_authority_lane_close_it() {
     let facts = LaneFacts {
         views_present: false,
@@ -882,10 +851,6 @@ fn hot_settings_that_break_the_authority_lane_close_it() {
         "lenient 쿠키는 COOKIE 옵션이 붙은 질의만 일반 경로로 보내므로 경로를 닫지 않아야 합니다"
     );
 
-    // The authority lane answers optionless A and AAAA queries from the same zone data as the
-    // authority layer. Local-only names are decided below the authority layer, NSID and padding
-    // change only answers to queries carrying those options, and ACME challenges change only
-    // TXT answers, so none of them alter this lane's answers.
     let keepers: Vec<(&str, fn(&mut Config))> = vec![
         ("acme_directory_url", |c| {
             c.acme_directory_url = Some("https://acme.test/dir".to_string())
@@ -968,8 +933,6 @@ fn configured_dnstap_open_failure_is_not_silently_disabled() {
 }
 
 #[test]
-/// A new stream would add another start frame and interleave the old writer's remaining frames
-/// with the new writer's, so readers could not parse the stream.
 fn dnstap_reload_on_the_same_file_keeps_one_stream() {
     let dir = ScratchDir::new();
     let path = dir.join("dnstap-reload.fstrm");

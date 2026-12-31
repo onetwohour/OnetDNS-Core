@@ -1,6 +1,3 @@
-//! Zone edits through the management API: what it may change, where a zone is kept once changed,
-//! and how records are shown and named.
-
 use onetdns_authority::source::ZoneHome;
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
@@ -19,14 +16,11 @@ use super::{
 };
 use crate::config::config_write_lock;
 
-/// Presentation format.
 pub(crate) fn zone_record_value(record: &Record) -> String {
     onetdns_authority::rdata_text(&record.rdata)
 }
 
-/// Names are absolute, with the trailing dot. The record delete API reads a name without the dot as
-/// relative to the zone, so a listed name sent back without the dot would get the zone name
-/// appended twice and never match.
+/// Absolute, as the record delete API reads a name without the dot as relative.
 pub(crate) fn zone_record_json(record: &Record) -> String {
     format!(
         "{{\"name\":{},\"type\":{},\"ttl\":{},\"value\":{}}}",
@@ -37,7 +31,7 @@ pub(crate) fn zone_record_json(record: &Record) -> String {
     )
 }
 
-/// Usable as a file name; rejects names that escape the directory.
+/// Rejects names that escape the directory.
 fn safe_zone_key(origin: &str) -> Result<String, String> {
     let key = origin.trim_end_matches('.').to_ascii_lowercase();
     if key.is_empty() {
@@ -73,8 +67,7 @@ fn refused(why: &str, what: &str) -> ChangeError {
     ChangeError::Refused(format!("{why}: {what}"))
 }
 
-/// The zone served at `origin`, unless something other than this API keeps its content: an edit
-/// here would be undone by the next transfer, publication or read.
+/// None when something else keeps the zone, as it would undo an edit made here.
 fn editable<'s>(store: &'s ZoneStore, origin: &Name) -> Result<Option<&'s Zone>, ChangeError> {
     let Some(zone) = store.zone_exact(origin) else {
         return Ok(None);
@@ -98,8 +91,7 @@ fn served<'s>(store: &'s ZoneStore, origin: &Name) -> Result<&'s Zone, ChangeErr
     })
 }
 
-/// Where the zone at `origin` is kept once changed: the file `served` came from, or a new one in
-/// `zones_dir` for a zone no file holds yet. Without `zones_dir` that one stays in memory.
+/// Without `zones_dir` a new zone stays in memory.
 fn home_for(cfg: &Config, origin: &Name, served: Option<&Zone>) -> Result<ZoneHome, ChangeError> {
     if let Some(home) = served.map(Zone::home).filter(|home| home.file.is_some()) {
         return Ok(home.clone());
@@ -121,9 +113,7 @@ fn home_for(cfg: &Config, origin: &Name, served: Option<&Zone>) -> Result<ZoneHo
     })
 }
 
-/// Whether serving `given` in the place of `served` would change nothing: it is kept in the same
-/// place, holds the same records and gives no later serial. In a zone this server signs, what
-/// signing adds is not part of what was given.
+/// What signing adds is not part of what was given.
 fn changes_nothing(served: &Zone, given: &Zone, signed_here: bool) -> bool {
     let soa = |zone: &Zone| {
         let mut record = zone.soa_record();
@@ -141,8 +131,7 @@ fn changes_nothing(served: &Zone, given: &Zone, signed_here: bool) -> bool {
 }
 
 impl ZoneState {
-    /// Runs `change` under the config write lock, so the config it sees is the one the zones were
-    /// built from, and under the zone change lock.
+    /// Under the config write lock, so the zones were built from the config it sees.
     fn edit<T>(
         &self,
         runtime_cfg: &SnapshotCell<Config>,
@@ -154,7 +143,6 @@ impl ZoneState {
         change(&cfg, &mut ledger, &self.store.load())
     }
 
-    /// Serves `given` in the place of `served` unless that changes nothing.
     fn replace(
         &self,
         ledger: &mut ZoneLedger,
@@ -178,8 +166,6 @@ impl ZoneState {
         }
     }
 
-    /// Replaces the zone at `origin` with the one `text` holds, or creates it; with `only_new`, only
-    /// creates it.
     pub(crate) fn put(
         &self,
         runtime_cfg: &SnapshotCell<Config>,
@@ -215,8 +201,7 @@ impl ZoneState {
         })
     }
 
-    /// Stops serving the zone and deletes its file, if any; returns whether there was one. Every
-    /// load reads the files `[[zones]]` names, so deleting one would stop the next load.
+    /// Refuses files `[[zones]]` names, as deleting one would stop the next load.
     pub(crate) fn delete(
         &self,
         runtime_cfg: &SnapshotCell<Config>,
@@ -253,8 +238,7 @@ impl ZoneState {
         Ok(file_removed)
     }
 
-    /// Adds the records `text` holds, written as in a zone file. One without a TTL takes that of
-    /// the RRset it joins.
+    /// One without a TTL takes that of the RRset it joins.
     pub(crate) fn add_records(
         &self,
         runtime_cfg: &SnapshotCell<Config>,
@@ -284,8 +268,6 @@ impl ZoneState {
         })
     }
 
-    /// Deletes the records of type `rtype` at `owner`, or with `value` those of that data, however
-    /// it is written. Returns how many there were beside what the zone became.
     pub(crate) fn delete_records(
         &self,
         runtime_cfg: &SnapshotCell<Config>,
@@ -343,8 +325,7 @@ impl ZoneState {
         })
     }
 
-    /// In a zone this server signs, signing drops the records of these types and makes its own, so
-    /// an edit of one would be acknowledged and then lost.
+    /// Signing drops these and makes its own, so an edit would be acknowledged and lost.
     fn refuse_signing_type(&self, zone: &Zone, rtype: RecordType) -> Result<(), ChangeError> {
         if made_by_signing(rtype) && self.signer_of(zone).is_some() {
             return Err(refused(

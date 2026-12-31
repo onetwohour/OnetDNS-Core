@@ -1,7 +1,3 @@
-//! `src/` holds what ships. A module's unit tests, and the items only they use, are in its crate's
-//! `tests/unit/`, at the module's path under `src/`. Helpers that several modules' tests share are
-//! in a `testing` module there.
-
 mod common;
 
 use common::{collect, read, rel, root};
@@ -9,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const UNIT: &str = "/tests/unit/";
 
-/// The lines of code, each with the attributes above it.
 fn code(source: &str) -> Vec<(Vec<&str>, &str)> {
     let mut found = Vec::new();
     let mut attributes = Vec::new();
@@ -31,13 +26,11 @@ fn without_visibility(line: &str) -> &str {
     scope.map_or(rest, |(_, item)| item).trim_start()
 }
 
-/// The name of the module `line` declares, and whether its body is in a file of its own.
 fn module(line: &str) -> Option<(&str, bool)> {
     let rest = without_visibility(line).strip_prefix("mod ")?;
     Some((rest.split([' ', ';', '{']).next()?, rest.ends_with(';')))
 }
 
-/// Whether `line` begins an item, and not a statement, a field or a variant.
 fn is_item(line: &str) -> bool {
     let line = without_visibility(line);
     [
@@ -62,7 +55,6 @@ fn is_item(line: &str) -> bool {
     .any(|kind| line.starts_with(kind))
 }
 
-/// Whether `line` names something in the `tests` of another module.
 fn borrows_tests(line: &str) -> bool {
     let in_code = |at: usize| line[..at].matches('"').count() % 2 == 0;
     line.match_indices("::tests::").any(|(at, _)| in_code(at))
@@ -74,7 +66,6 @@ fn only_in_tests(attribute: &str) -> bool {
         || all.is_some_and(|terms| terms.split([',', ')']).any(|term| term.trim() == "test"))
 }
 
-/// `path` as seen from the directory of `file`.
 fn resolve(file: &str, path: &str) -> String {
     let mut parts: Vec<&str> = file.split('/').collect();
     parts.pop();
@@ -90,7 +81,6 @@ fn resolve(file: &str, path: &str) -> String {
     parts.join("/")
 }
 
-/// Where the test module `name` of the module in `file` belongs, without `.rs` or `/mod.rs`.
 fn home(file: &str, name: &str) -> Option<String> {
     let place = file.strip_suffix(".rs")?.replacen("/src/", UNIT, 1);
     let (folder, stem) = place.rsplit_once('/')?;
@@ -105,7 +95,6 @@ fn home(file: &str, name: &str) -> Option<String> {
     }
 }
 
-/// Every file under `src/` and `tests/unit/`, by its path from the repository.
 fn sources() -> BTreeMap<String, String> {
     let repo = root();
     let mut found = Vec::new();
@@ -172,8 +161,6 @@ fn problems(files: &BTreeMap<String, String>) -> Vec<String> {
     found
 }
 
-/// Adds the test file `path` and the files its modules are in. One that `#[path]` names finds them
-/// beside it, as a mod.rs does.
 fn reach(
     files: &BTreeMap<String, String>,
     path: &str,

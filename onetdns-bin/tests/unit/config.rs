@@ -58,8 +58,6 @@ fn failed_config_edit_leaves_file_snapshot_and_reload_untouched() {
 }
 
 #[test]
-/// The file was edited by hand back to an older value: an edit that leaves it there must still
-/// make that value run, and a rollback then returns to what ran before.
 fn an_edit_the_file_already_holds_takes_effect() {
     let dir = ScratchDir::new();
     let path = dir.join("already-there.toml");
@@ -106,7 +104,6 @@ fn an_edit_the_file_already_holds_takes_effect() {
 }
 
 #[test]
-/// Hidden, it would look applied.
 fn pending_non_hot_file_change_cannot_be_hidden_by_a_hot_edit() {
     let active = Config::default();
     let mut proposed = active.clone();
@@ -138,7 +135,6 @@ fn stored_and_active_config_diff_reports_runtime_mismatch() {
 }
 
 #[test]
-/// A generic name would interrupt DNS service every time a password changes.
 fn stored_and_active_diff_detects_masked_user_changes() {
     let mut applied = Config::default();
     applied.users = vec![onetdns_config::UserConfig {
@@ -153,8 +149,6 @@ fn stored_and_active_diff_detects_masked_user_changes() {
 }
 
 #[test]
-/// Missing the masked one would report a token rotation as applied while the old token keeps
-/// working.
 fn masked_change_is_reported_alongside_a_visible_change() {
     let applied = Config {
         control_token: "control-token-a".into(),
@@ -172,8 +166,6 @@ fn masked_change_is_reported_alongside_a_visible_change() {
 }
 
 #[test]
-/// If the summary used names other than the config keys, the apply path would not know them and
-/// would restart the whole service.
 fn counted_summary_keys_map_to_their_hot_groups() {
     let applied = Config::default();
     let mut desired = applied.clone();
@@ -188,8 +180,6 @@ fn counted_summary_keys_map_to_their_hot_groups() {
 }
 
 #[test]
-/// Skipping it would save a value the validate API rejects, and the server would not start at
-/// the next restart.
 fn config_edit_runs_runtime_preflight_before_writing() {
     let dir = ScratchDir::new();
     let path = dir.join("preflight-edit.toml");
@@ -215,8 +205,6 @@ fn config_edit_runs_runtime_preflight_before_writing() {
 }
 
 #[test]
-/// Unlike a change the cluster agreed on, a request is refused whole: before it is written
-/// when it is invalid here, and undone when this node cannot run it.
 fn a_request_this_node_cannot_take_is_refused() {
     let dir = ScratchDir::new();
     let path = dir.join("untakable-edit.toml");
@@ -224,7 +212,6 @@ fn a_request_this_node_cannot_take_is_refused() {
     let never: HotConfigApply = Arc::new(|_, _| panic!("검증에 걸린 요청을 실행했습니다"));
     let fails: HotConfigApply = Arc::new(|_, _| Err("could not bind".to_string()));
     for (added, hot_apply, error) in [
-        // The upstream is this node's own listener.
         (
             "upstreams = [\"127.0.0.1\"]\n",
             never,
@@ -267,8 +254,6 @@ fn stored_and_active_diff_detects_masked_control_token_changes() {
 }
 
 #[test]
-/// The effective config summary lists these only by count or name, so comparing summaries
-/// misses a same-count rotation, and without the changed key no group can apply it.
 fn rotating_a_secret_list_names_the_key_it_changed() {
     let mut applied = Config {
         control_admin_tokens: vec!["admin-old".into()],
@@ -315,9 +300,6 @@ fn rotating_a_secret_list_names_the_key_it_changed() {
 }
 
 #[test]
-/// The effective config summary also carries derived items that are not config keys, such as
-/// `mtls_enforced` and `cachedb_redis_password_set`. The key table does not know them, so mixed
-/// into the changed keys they would turn a hot change into a restart.
 fn only_configuration_keys_are_reported_as_changed() {
     let applied = Config::default();
     for (key, mutate) in [
@@ -347,9 +329,6 @@ fn only_configuration_keys_are_reported_as_changed() {
 }
 
 #[test]
-/// The summary lists secondary zones by name only. When a change of only the primary address
-/// comes with other keys and this key is missing, the authority group is not swapped, and
-/// secondary refresh keeps pulling from the old primary.
 fn a_secondary_primary_change_is_reported_by_its_key() {
     let applied = Config {
         secondary: vec![onetdns_config::SecondaryZone {
@@ -462,7 +441,6 @@ fn forward_settings_rebuild_the_chain_only_when_the_chain_uses_them() {
 }
 
 #[test]
-/// Editing a zone only swaps the store.
 fn zone_edits_rebuild_the_chain_only_when_the_authority_layer_appears() {
     let zone = |origin: &str| onetdns_config::ZoneConfig {
         origin: origin.to_string(),
@@ -489,8 +467,6 @@ fn zone_edits_rebuild_the_chain_only_when_the_authority_layer_appears() {
 }
 
 #[test]
-/// The value goes out as DHCP option 15 and also names local hosts in the DHCP DNS layer;
-/// rebuilding only one would make the leased domain and the names DNS answers disagree.
 fn local_domain_change_rebuilds_dhcp_and_the_chain() {
     let plain = Config::default();
     let mut next = plain.clone();
@@ -504,7 +480,6 @@ fn local_domain_change_rebuilds_dhcp_and_the_chain() {
 }
 
 #[test]
-/// The query log directory deletes by the retention too, so its store takes the new one.
 fn a_retention_change_reaches_the_query_log_store() {
     let plain = Config::default();
     let mut next = plain.clone();
@@ -518,8 +493,6 @@ fn a_retention_change_reaches_the_query_log_store() {
 }
 
 #[test]
-/// DHCP announces the encrypted listeners through DNR, so moving one must restart DHCP even
-/// when DDR still announces the same port and the chain stays.
 fn dnr_inputs_restart_the_edge_services() {
     let base = "ddr_name = \"dns.example\"\ntls_self_signed_host = \"dns.example\"\n\
                 dhcp_enable = true\ndhcp_server_ip = \"192.168.1.1\"\n\
@@ -555,8 +528,6 @@ fn forward_upstream_change_is_hot_reload() {
 }
 
 #[test]
-/// The forward resolver slot exists from startup regardless of backend, and applying the config
-/// puts a resolver built with the new upstreams into it.
 fn forward_keys_follow_a_backend_switch_without_restart() {
     let current = Config::from_toml_str(
         "backend = \"recurse\"
@@ -589,7 +560,6 @@ fn forward_runtime_tuning_is_hot_reload() {
 }
 
 #[test]
-/// Route chains are built only at generation start.
 fn client_specific_upstream_tuning_requires_service_restart() {
     let current = Config::from_toml_str(
         "backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n[[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"9.9.9.9\"]\n",
@@ -610,8 +580,6 @@ fn client_specific_upstream_tuning_requires_service_restart() {
 }
 
 #[test]
-/// The chain rebuild makes a new recursive resolver from the plan, and the plan includes the
-/// query timeout.
 fn recursive_timeout_is_applied_by_rebuilding_the_chain() {
     let changed = ["query_timeout_secs".to_string()];
     for base in [
@@ -632,8 +600,6 @@ fn recursive_timeout_is_applied_by_rebuilding_the_chain() {
 }
 
 #[test]
-/// A forwarder is built anew when the new config forwards and the old one did not; the chain
-/// rebuilds when the backend changes.
 fn backend_switch_keeps_forward_tuning_hot() {
     let forward = "upstreams = [\"1.1.1.1\"]\nupstream_strategy = \"parallel\"\nupstream_concurrency = 4\nquery_timeout_secs = 2\n";
     let changed: Vec<String> = [
@@ -693,8 +659,6 @@ fn client_policy_change_is_hot_reload_but_route_change_is_not() {
 }
 
 #[test]
-/// A client takes its upstreams from the first profile it matches, so a profile without
-/// upstreams changes routes too, but only ahead of one that has them.
 fn a_profile_ahead_of_a_route_changes_routes() {
     let current = Config::from_toml_str(CLIENT_ROUTE).unwrap();
     let profile = "[[clients]]\nname = \"kids\"\nids = [\"192.0.2.0/25\"]\n";
@@ -711,8 +675,6 @@ fn a_profile_ahead_of_a_route_changes_routes() {
 }
 
 #[test]
-/// Hot apply starts reading the neighbor table, so naming the first device by MAC address
-/// restarts nothing.
 fn the_first_mac_address_applies_without_a_restart() {
     let current = Config::from_toml_str("").unwrap();
     for (key, toml) in [
@@ -739,7 +701,6 @@ fn the_first_mac_address_applies_without_a_restart() {
 const CLIENT_ROUTE: &str =
     "[[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"9.9.9.9\"]\n";
 
-/// `top` holds the top-level key lines; `tables` the table arrays after them.
 fn with_key(top: &str, key: &str, value: &str, tables: &str) -> String {
     let prefix = format!("{key} =");
     let mut text: String = top
@@ -752,9 +713,6 @@ fn with_key(top: &str, key: &str, value: &str, tables: &str) -> String {
 }
 
 #[test]
-/// Route chains are built only at generation start, so swapping only the default chain would
-/// leave route clients on the old config. The change preview uses this verdict too; missing
-/// here, the dashboard would announce a restarting change as hot.
 fn chain_changes_restart_while_client_routes_exist() {
     let verdict = |top: &str, key: &str, value: &str, routed: bool| {
         let tables = if routed { CLIENT_ROUTE } else { "" };
@@ -810,12 +768,6 @@ fn conditional_keys_follow_the_current_configuration() {
 }
 
 #[test]
-/// Tries a value of the right type for each key and fails when a key changes the plan but is
-/// announced as hot. A plan that starts reading another group's key without adding it to
-/// `ChainPlan::other_group_inputs` shows up here.
-///
-/// Each base config turns on only one of the components that function looks at; turning on
-/// several would let one component's list hide another's missing key.
 fn every_key_that_changes_the_chain_plan_is_announced() {
     let candidates = |kind: Kind| -> Vec<String> {
         let quoted = |values: &[&str]| values.iter().map(|v| format!("\"{v}\"")).collect();

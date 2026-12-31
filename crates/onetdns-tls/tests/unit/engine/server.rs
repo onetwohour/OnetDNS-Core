@@ -41,7 +41,6 @@ fn kdig_gnutls_client_hello_produces_server_hello() {
 }
 
 #[test]
-/// The hello is one for records, which carries more extensions than one for QUIC.
 fn server_answers_only_acceptable_client_hellos() {
     let cfg = Arc::new(server_config());
     let original = Handshake::client(client_config(), None)
@@ -115,7 +114,6 @@ fn server_answers_only_acceptable_client_hellos() {
 }
 
 #[test]
-/// RFC 8446 makes every implementation take secp256r1.
 fn server_takes_the_key_share_it_prefers_or_asks_for_one() {
     const TAKES: bool = false;
     const ASKS: bool = true;
@@ -209,7 +207,6 @@ fn server_takes_the_key_share_it_prefers_or_asks_for_one() {
 }
 
 #[test]
-/// It may change what this side does not read, such as padding, and settles the rest alone.
 fn quic_engine_server_checks_the_retried_client_hello() {
     const PADDING: u16 = 21;
     const REFUSED: Result<bool, TlsError> = Err(TlsError::IllegalParameter);
@@ -286,8 +283,6 @@ fn quic_engine_server_checks_the_retried_client_hello() {
 }
 
 #[test]
-/// A server that has not asked for a certificate takes only Finished from the client. The header of
-/// another message, or of a longer one, fails before its body arrives.
 fn a_refused_header_fails_before_its_body() {
     for (header, expected) in [
         (
@@ -315,7 +310,6 @@ fn server_handshake_shares_its_configuration() {
 }
 
 #[test]
-/// Otherwise mimicking a ticket would resume.
 fn quic_engine_psk_forged_binder_rejected() {
     let (server_cfg, mut session) = resumable_pair(|_| {});
     session.psk[0] ^= 0xff;
@@ -326,8 +320,6 @@ fn quic_engine_psk_forged_binder_rejected() {
 }
 
 #[test]
-/// RFC 8446 lets a ticket resume with another suite of the same hash, and early data only with the
-/// suite of the ticket. The server prefers AES-128. Its clock alone says how old the ticket is.
 fn a_ticket_resumes_where_it_was_issued_until_it_expires() {
     let cases: [(&str, &dyn Fn(&mut ResumptionState), bool, bool); 7] = [
         ("고치지 않은 티켓", &|_| {}, true, true),
@@ -382,7 +374,6 @@ fn a_ticket_resumes_where_it_was_issued_until_it_expires() {
 }
 
 #[test]
-/// A ticket does not say which certificate the client proved.
 fn a_server_that_asks_for_a_certificate_does_not_resume() {
     let (server_cfg, session) = resumable_pair(|_| {});
     let (ca, leaf, key) = issued_certificate("client.example");
@@ -426,8 +417,6 @@ fn a_ticket_goes_to_a_client_that_can_resume_with_it() {
 }
 
 #[test]
-/// The signatures are valid and only the scheme label changes, so the scheme check rejects them,
-/// not the key type check.
 fn server_takes_only_client_signature_schemes_it_asked_for() {
     let (certificate, key) = rsa_certificate("client.example");
     for (scheme, expected) in [

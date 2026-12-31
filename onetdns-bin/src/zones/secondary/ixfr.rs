@@ -1,5 +1,4 @@
-//! Incremental zone transfer (RFC 1995): telling a change list from a full zone, and applying the
-//! changes.
+//! RFC 1995.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +26,6 @@ enum IxfrBody {
     Add(u32),
 }
 
-/// Tracks only the shape, continuity, and end of the IXFR stream.
 pub(super) struct IxfrSequence {
     origin: Name,
     client_serial: u32,

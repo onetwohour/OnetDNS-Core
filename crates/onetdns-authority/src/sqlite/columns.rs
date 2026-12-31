@@ -1,11 +1,7 @@
-//! Which values a table row holds, in order, from the CREATE TABLE statement SQLite keeps.
-
-/// The columns of the table `sql` creates that its rows hold a value for, in their order: all but
-/// the generated ones that are VIRTUAL. Empty when `sql` lists no columns.
+/// All but VIRTUAL generated columns, which rows do not hold.
 pub(super) fn stored_columns(sql: &str) -> Vec<String> {
     let mut tokens = Tokens(sql);
     let mut columns = Vec::new();
-    // A quoted table name may hold a parenthesis of its own.
     if !tokens.any(|token| matches!(token, Token::Open)) {
         return columns;
     }
@@ -13,7 +9,6 @@ pub(super) fn stored_columns(sql: &str) -> Vec<String> {
         let name = match tokens.next() {
             Some(Token::Word(word)) if !starts_constraint(word) => word.to_string(),
             Some(Token::Quoted(name)) => name,
-            // Only constraints follow the first one.
             _ => return columns,
         };
         let (computed, last) = column_rest(&mut tokens);
@@ -26,8 +21,6 @@ pub(super) fn stored_columns(sql: &str) -> Vec<String> {
     }
 }
 
-/// Reads what follows a column's name: whether its value is computed at each read instead of kept,
-/// and whether it was the last column.
 fn column_rest(tokens: &mut Tokens<'_>) -> (bool, bool) {
     let mut computed = false;
     let mut depth = 0usize;
@@ -37,7 +30,6 @@ fn column_rest(tokens: &mut Tokens<'_>) -> (bool, bool) {
             Token::Close if depth == 0 => return (computed, true),
             Token::Close => depth -= 1,
             Token::Comma if depth == 0 => return (computed, false),
-            // `AS (expression)`, with STORED after it when the value is kept.
             Token::Word(word) if depth == 0 && word.eq_ignore_ascii_case("AS") => computed = true,
             Token::Word(word) if depth == 0 && word.eq_ignore_ascii_case("STORED") => {
                 computed = false;
@@ -48,7 +40,7 @@ fn column_rest(tokens: &mut Tokens<'_>) -> (bool, bool) {
     (computed, true)
 }
 
-/// SQLite takes none of these words as a column name unless it is quoted.
+/// Unquoted, SQLite takes none of these as a column name.
 fn starts_constraint(word: &str) -> bool {
     ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
         .iter()
@@ -56,9 +48,7 @@ fn starts_constraint(word: &str) -> bool {
 }
 
 enum Token<'a> {
-    /// A name, keyword or number.
     Word(&'a str),
-    /// A quoted name or a string, without the quotes.
     Quoted(String),
     Open,
     Close,
@@ -66,7 +56,6 @@ enum Token<'a> {
     Other,
 }
 
-/// The tokens of the SQL text that is left, without blanks and comments.
 struct Tokens<'a>(&'a str);
 
 impl<'a> Iterator for Tokens<'a> {
@@ -112,7 +101,7 @@ impl Tokens<'_> {
         }
     }
 
-    /// The text up to `close`, which stands for itself when doubled. A bracket cannot be.
+    /// `close` stands for itself when doubled, except a bracket.
     fn quoted(&mut self, close: char) -> String {
         let mut text = String::new();
         self.0 = &self.0[1..];

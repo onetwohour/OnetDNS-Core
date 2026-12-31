@@ -1,5 +1,3 @@
-//! The rules the config itself holds: rewrites, local zones, refused names, and RPZ files.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
@@ -47,7 +45,7 @@ fn parse_rewrite_answer(answer: &str) -> Option<RewriteTarget> {
     }
 }
 
-/// Whether two `rewrites` domains are one rule, of which only the last applies.
+/// Of these only the last applies.
 pub(crate) fn same_rewrite(a: &str, b: &str) -> bool {
     let key = |domain: &str| {
         let below = domain.trim().starts_with("*.");
@@ -87,8 +85,7 @@ fn local_answer_target(answer: &onetdns_config::LocalAnswer) -> Result<RewriteTa
     })
 }
 
-/// Only the most specific local zone applies to a name, so a transparent zone lifts the
-/// enclosing local zone's action and leaves blocklists and user rules alone.
+/// Only the most specific zone applies, so a transparent one lifts the one around it.
 fn apply_local_zone(parts: &mut EngineParts, lz: &LocalZone) -> Result<(), String> {
     if onetdns_proto::Name::from_str(lz.name.trim()).is_err() {
         return Err("name needs a valid DNS zone name".to_string());

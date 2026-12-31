@@ -1,4 +1,4 @@
-//! Full zone transfer (RFC 5936): where the response ends, and the records it carries.
+//! RFC 5936.
 
 use onetdns_authority::budget::Records;
 use onetdns_dnssec::tsig::TsigKey;
@@ -19,7 +19,7 @@ impl AxfrSequence {
         }
     }
 
-    /// Whether the closing SOA has arrived.
+    /// True once the closing SOA has arrived.
     pub(super) fn accept(&mut self, message: &Message) -> Result<bool, String> {
         for (at, record) in message.answers.iter().enumerate() {
             let is_soa =

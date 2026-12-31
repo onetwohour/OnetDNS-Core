@@ -14,7 +14,6 @@ use crate::resolver::layers::answer_message;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-/// Differs only in its key tag.
 fn ds(key_tag: u16) -> Ds {
     Ds {
         key_tag,
@@ -53,7 +52,6 @@ fn cachedb_layer(
     )
 }
 
-/// Connects nowhere; for looking at keys and envelopes.
 fn offline(context: &str) -> CacheDbLayer {
     cachedb_layer(
         EmptyMock::new(false),
@@ -76,7 +74,6 @@ fn now() -> u64 {
 }
 
 #[test]
-/// Equivalent queries share a key, and the namespace is 128 bits.
 fn cachedb_key_normalizes() {
     let layer = offline("ctx");
     let upper = key_of(&layer, &query("Example.COM", RecordType::A));
@@ -91,7 +88,6 @@ fn cachedb_key_normalizes() {
 }
 
 #[test]
-/// Anchors are sorted, so a different order alone keeps the same key.
 fn cachedb_key_separates_contexts_secrets_and_anchors() {
     let request = query("example.com", RecordType::A);
     let redis = SocketAddr::from(([127, 0, 0, 1], 1));
@@ -163,7 +159,6 @@ fn cachedb_accepts_only_matching_complete_positive_envelopes() {
 }
 
 #[test]
-/// Changing any one of them must break it.
 fn cachedb_envelope_binds_key_time_and_response() {
     let layer = offline("ctx");
     let key = key_of(&layer, &query("cache.example", RecordType::A));
@@ -204,7 +199,6 @@ fn the_longest_value_seals_a_message_of_the_largest_size() {
 }
 
 #[test]
-/// Otherwise a writer could extend lifetimes.
 fn cachedb_rejects_future_timestamp_and_ages_each_section() {
     let request = query("cache.example", RecordType::A);
     let q = request.questions[0].clone();
@@ -236,7 +230,6 @@ fn cachedb_rejects_future_timestamp_and_ages_each_section() {
 }
 
 #[test]
-/// The current max TTL counts from storage, not from the lookup.
 fn cachedb_max_ttl_is_an_absolute_age_cap() {
     let request = query("cache.example", RecordType::A);
     let q = request.questions[0].clone();
@@ -291,7 +284,6 @@ fn peer_with_the_same_scope_serves_the_shared_answer() {
 }
 
 #[test]
-/// A value made without the secret fails the HMAC.
 fn forged_value_is_rejected_and_replaced() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("bank.example", RecordType::A);
@@ -330,8 +322,6 @@ fn forged_value_is_rejected_and_replaced() {
 }
 
 #[test]
-/// The shared cache applied the minimum TTL when it stored the answer, so the local cache keeps
-/// it only as long as it has left there.
 fn the_local_cache_keeps_a_shared_answer_no_longer_than_it_has_left() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("aged.example", RecordType::A);
@@ -350,8 +340,6 @@ fn the_local_cache_keeps_a_shared_answer_no_longer_than_it_has_left() {
 }
 
 #[test]
-/// A refresh replaces the stored answer, so reading it back would end the refresh without a
-/// new one, here through the subnet layer between the two caches.
 fn a_refresh_asks_past_the_shared_answer() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("refresh.example", RecordType::A);
@@ -382,7 +370,6 @@ fn a_refresh_asks_past_the_shared_answer() {
 }
 
 #[test]
-/// Lowering `cachedb_redis_expire_secs` holds for values stored under the old limit too.
 fn a_lowered_expiry_holds_for_values_stored_before() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("kept.example", RecordType::A);
@@ -402,7 +389,6 @@ fn a_lowered_expiry_holds_for_values_stored_before() {
 }
 
 #[test]
-/// Deleting it could take a value another server stored after this one read the key.
 fn an_unusable_value_is_left_to_expire() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("gone.example", RecordType::A);
@@ -454,7 +440,6 @@ fn genuine_value_moved_to_another_context_is_rejected() {
 }
 
 #[test]
-/// Answers stored under the old anchors are not used.
 fn anchor_update_moves_to_a_new_namespace() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("anchored.example", RecordType::A);
@@ -485,7 +470,6 @@ fn anchor_update_moves_to_a_new_namespace() {
     assert!(fake.value(&after).is_some());
 }
 
-/// As when an RFC 5011 update lands mid-resolution.
 struct AnchorsChangeDuringResolution {
     handle: Arc<SnapshotCell<Vec<Ds>>>,
     inner: Arc<Mock>,
@@ -499,7 +483,6 @@ impl Resolver for AnchorsChangeDuringResolution {
 }
 
 #[test]
-/// Which anchors validated the answer is unknown.
 fn anchor_change_during_resolution_skips_the_store() {
     let fake = FakeRedis::start(Behavior::default());
     let handle = anchors(vec![ds(1)]);

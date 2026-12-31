@@ -1,5 +1,3 @@
-//! Records query results to metrics, dnstap, and the query log.
-
 use std::net::{IpAddr, SocketAddr};
 use std::time::SystemTime;
 
@@ -16,7 +14,6 @@ use crate::cache::wire::ScannedQuery;
 use crate::native::query::{dnstap_proto, RuleMatch};
 use crate::native::{NativeFeatures, NativeServer};
 
-/// What every record of this client carries.
 pub(crate) fn client_diag<'a>(client: &'a FilterClient, mut diag: EventDiag<'a>) -> EventDiag<'a> {
     diag.client_id = client.client_id.as_deref().unwrap_or("");
     diag.profile = client.profile();
@@ -26,7 +23,6 @@ pub(crate) fn client_diag<'a>(client: &'a FilterClient, mut diag: EventDiag<'a>)
     diag
 }
 
-/// What the log shows of the query itself.
 pub(crate) fn query_flags(request: &Message) -> u16 {
     let mut flags = 0;
     if request.header.recursion_desired {
@@ -45,7 +41,6 @@ pub(crate) fn query_flags(request: &Message) -> u16 {
     flags
 }
 
-/// [`query_flags`] of a query the wire fast path took.
 pub(crate) fn scanned_query_flags(scanned: &ScannedQuery<'_>) -> u16 {
     let mut flags = 0;
     if scanned.rd {
@@ -63,7 +58,6 @@ pub(crate) fn scanned_query_flags(scanned: &ScannedQuery<'_>) -> u16 {
     flags
 }
 
-/// What the log shows of the response a client got.
 pub(crate) fn response_flags(response: &Message) -> u16 {
     let mut flags = 0;
     if response.header.authoritative {
@@ -78,7 +72,6 @@ pub(crate) fn response_flags(response: &Message) -> u16 {
     flags
 }
 
-/// [`response_flags`] of an encoded response.
 pub(crate) fn wire_response_flags(wire: &[u8]) -> u16 {
     let (Some(&high), Some(&low)) = (wire.get(2), wire.get(3)) else {
         return 0;
@@ -96,7 +89,7 @@ pub(crate) fn wire_response_flags(wire: &[u8]) -> u16 {
     flags
 }
 
-/// The header rcode of an encoded response; extended rcodes live in OPT and are not read.
+/// Extended rcodes live in OPT and are not read.
 pub(crate) fn wire_rcode(wire: &[u8]) -> Rcode {
     Rcode::Code(wire.get(3).map_or(0, |low| u16::from(low & 0x0f)))
 }
@@ -105,7 +98,6 @@ pub(crate) fn wire_size(wire: &[u8]) -> u16 {
     u16::try_from(wire.len()).unwrap_or(u16::MAX)
 }
 
-/// dnstap for one query: logs each response as it goes out.
 pub(crate) struct Tap<'a> {
     writer: &'a DnstapWriter,
     client: SocketAddr,
@@ -114,7 +106,6 @@ pub(crate) struct Tap<'a> {
 }
 
 impl<'a> Tap<'a> {
-    /// None while dnstap is off.
     pub(crate) fn open(features: &'a NativeFeatures, ctx: &RequestCtx) -> Option<Self> {
         Some(Tap {
             writer: features.dnstap.as_deref()?,
@@ -284,8 +275,7 @@ impl NativeServer {
         }
     }
 
-    /// Counted as Throttled like rate limiting, but the reason differs, and it tells the operator
-    /// whether to look at the client or at server capacity.
+    /// The reason tells the operator to look at capacity, not at the client.
     pub(crate) fn rec_overloaded(&self, client: &FilterClient, name: &ApName, qtype: ApRt) {
         note_rejection(Action::Throttled, client);
         if let Some(recorder) = self.events() {
@@ -303,8 +293,7 @@ impl NativeServer {
         }
     }
 
-    /// Counted as blocked, with DROPPED where the rcode goes; logging the rcode of a response that
-    /// never went out would tell the operator the client got it.
+    /// The rcode of a response that never went out would say the client got it.
     pub(crate) fn rec_dropped<'r>(
         &self,
         client: &FilterClient,
@@ -328,8 +317,6 @@ impl NativeServer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// `reason` is for when the action alone does not decide it; otherwise it comes from the
-    /// action. `diag` brings what only the caller knows, such as the answers.
     pub(crate) fn rec_rc_diag_with<'r, 'n>(
         &self,
         recorder: &Recorder,
@@ -373,8 +360,7 @@ impl NativeServer {
     }
 }
 
-/// Logs refused clients. Otherwise the verdicts reach only the stats recorder, and with it off
-/// nothing shows why queries fail. Called per verdict, so only powers of two are logged per kind.
+/// Per verdict, so only powers of two are logged per kind.
 pub(super) fn note_rejection(action: Action, client: &ClientInfo) {
     static DENIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static THROTTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -391,7 +377,7 @@ pub(super) fn note_rejection(action: Action, client: &ClientInfo) {
         (Action::Throttled, _) => {
             onetdns_core::warn!(event = "dns.client_rejected", reason = "rate_limit", client = %client.source_ip, count = count, "Blocked a rate-limited query");
         }
-        // A relay's address stands for every device behind it, so the ID names the one refused.
+        // A relay's address stands for every device behind it.
         (_, Some(id)) => {
             onetdns_core::warn!(event = "dns.client_rejected", reason = "acl", client = %client.source_ip, client_id = %&*id, client_id_from = id.source().name(), count = count, "Blocked a query from a client that is not allowed");
         }
@@ -401,10 +387,7 @@ pub(super) fn note_rejection(action: Action, client: &ClientInfo) {
     }
 }
 
-/// Logs silent ACL drops. A dropped query has no rcode and appears in neither the query log nor
-/// stats, so this is the only trace. Called per packet and connection, so only powers of two are
-/// logged per reason. Unlisted drops come from Internet-wide scanning; one shared counter would
-/// bury the drop-list entries.
+/// The only trace of a silent drop, logged at powers of two per reason.
 pub(super) fn note_dropped(source: IpAddr, reason: DropReason) {
     static LISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static UNLISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -426,8 +409,7 @@ pub(super) fn note_dropped(source: IpAddr, reason: DropReason) {
     }
 }
 
-/// Logs a SERVFAIL for a query that could not be resolved. With stats off this is the only trace of
-/// resolution failures. Called per query, so only powers of two are logged.
+/// With stats off, the only trace of resolution failures.
 fn resolution_failed(reason: &'static str, stage: &'static str, name: Option<&ApName>) {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

@@ -29,8 +29,6 @@ fn deny_takes_precedence() {
 }
 
 #[test]
-/// An allowed client ID must not escape a drop either: drops apply before the ID is known, so
-/// escaping one would make the result depend on the transport.
 fn drop_takes_precedence_over_deny_and_allow() {
     let acl = IpAcl::new(
         vec!["10.0.0.0/8".parse().unwrap()],
@@ -55,8 +53,6 @@ fn drop_takes_precedence_over_deny_and_allow() {
 }
 
 #[test]
-/// If the address alone says drop, every ID must be dropped for the same reason, because
-/// transports act on it before the handshake. Without ID rules both decisions must match.
 fn drops_agrees_with_check() {
     let closed = || {
         IpAcl::new(
@@ -177,7 +173,6 @@ fn default_allow_when_open() {
 }
 
 #[test]
-/// The fast path trusts this answer.
 fn only_unconditional_acl_reports_trivial_allow() {
     assert!(!IpAcl::new(vec![], vec![], false).is_trivially_allow());
     assert!(IpAcl::new(vec!["192.0.2.0/24".parse().unwrap()], vec![], true,).is_trivially_allow());
@@ -233,8 +228,6 @@ fn listed_ids_match_however_they_were_written() {
 }
 
 #[test]
-/// The neighbor table, a DHCP lease and a relay report whatever MAC address a device sends, and
-/// anyone on the network can send another's.
 fn a_mac_address_never_allows() {
     let acl = IpAcl::new(vec![], vec![], false).with_ids(vec!["aa:bb:cc:dd:ee:0f".into()], vec![]);
     let mac = onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);

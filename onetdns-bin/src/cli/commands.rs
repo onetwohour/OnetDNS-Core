@@ -1,7 +1,3 @@
-//! Commands that run in this process and exit: checking a config, hashing a dashboard
-//! password, asking the upstreams, listing blockable services, printing the licenses, and
-//! installing the service.
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -18,9 +14,7 @@ use crate::zones::check_zone_files;
 use crate::CONFIG_FILE_NAME;
 use crate::{filters, filters::service_catalog, native, resolver::upstream};
 
-/// Prints a config snippet with a hashed dashboard account. Reads a single line, since reading
-/// stdin to EOF looks like a hang when typed by hand, and says first what to type. `name`
-/// defaults to admin.
+/// Reads one line: reading stdin to EOF looks like a hang when typed by hand.
 pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
     let login = name.unwrap_or_else(|| "admin".to_string());
     if login.trim().is_empty() || login.len() > 64 {
@@ -50,15 +44,11 @@ pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
     Ok(())
 }
 
-/// The `[[users]]` entry `gen_passwd` prints. The name is quoted, since a login may hold any
-/// character.
 fn user_snippet(login: &str, hash: &str) -> String {
     let name = crate::config::edit::toml_quote(login);
     format!("[[users]]\nname = {name}\npassword_hash = \"{hash}\"\nrole = \"admin\"\n")
 }
 
-/// Also lists settings that are valid but will not work under current conditions; otherwise
-/// they would show up only in the logs after startup.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     let cfg = Config::load_or_default(config.as_deref())?;
@@ -120,7 +110,7 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
         "  Clients that match no access rule: {}",
         unlisted_client_policy(&cfg)
     );
-    // 0 means off for limits; showing 0 would read as blocking every request.
+    // 0 means off; shown as 0 it would read as blocking everything.
     if cfg.rate_limit_per_sec == 0 {
         println!("  Per-client rate limit: off");
     } else {
@@ -221,7 +211,6 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     Ok(())
 }
 
-/// The upstreams the forwarder asks: the URLs and the plain addresses beside them.
 fn upstream_summary(cfg: &Config) -> Option<String> {
     let (encrypted, plain) = cfg.upstream_url_counts();
     let plain = plain + cfg.upstreams.len();
@@ -298,9 +287,7 @@ pub(crate) fn print_licenses() -> BoxResult<()> {
     }
 }
 
-/// Asks the upstreams in `config` directly, not the running server, so access control, filters,
-/// cache and backends are bypassed; send a real query to the listen address to see what the
-/// server answers. `qtype` defaults to A.
+/// Asks the upstreams directly, not the running server.
 pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>) -> BoxResult<()> {
     let cfg = Config::load_or_default(config.as_deref())?;
     let ups = upstream::native_upstreams(
@@ -337,7 +324,6 @@ pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>
     Ok(())
 }
 
-/// The answers as zone file lines, so a type reads back through `--type`.
 fn answer_text(resp: &onetdns_proto::Message) -> String {
     resp.answers
         .iter()

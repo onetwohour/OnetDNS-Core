@@ -1,13 +1,8 @@
-//! The request target of a DoH query (RFC 8484): the configured path with a client's token
-//! after it, and the `dns` parameter of a GET.
-
 pub(super) fn path_of(target: &[u8]) -> &[u8] {
     target.split(|&b| b == b'?').next().unwrap_or(b"")
 }
 
-/// Matches the path of `target` with the configured DoH path and takes the token after it. `None`
-/// when it does not match; `Some(None)` when it matches without a token. `/` matches too, for
-/// clients given only the server's host name.
+/// `/` matches too, for clients given only the server's host name.
 pub fn match_doh_path<'t>(target: &'t [u8], expected: &str) -> Option<Option<&'t str>> {
     let path = path_of(target);
     if path == expected.as_bytes() || path == b"/" {
@@ -21,7 +16,6 @@ pub fn match_doh_path<'t>(target: &'t [u8], expected: &str) -> Option<Option<&'t
     Some(Some(std::str::from_utf8(segment).ok()?))
 }
 
-/// Decoded value of the `dns` query parameter; DoH3 reads GET requests through it too.
 pub fn get_dns_param(path: &[u8]) -> Option<Vec<u8>> {
     let q = path.split(|&b| b == b'?').nth(1)?;
     for kv in q.split(|&b| b == b'&') {
@@ -32,7 +26,7 @@ pub fn get_dns_param(path: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Unpadded only; characters outside the alphabet are rejected.
+/// RFC 8484: without padding.
 fn base64url_decode(input: &[u8]) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u8> {
         match c {
@@ -47,7 +41,6 @@ fn base64url_decode(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() || input.len() % 4 == 1 || input.contains(&b'=') {
         return None;
     }
-    // Each character carries six bits.
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0u32;

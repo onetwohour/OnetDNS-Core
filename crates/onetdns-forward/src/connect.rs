@@ -1,6 +1,3 @@
-//! Outgoing connections: the source address a query leaves from, TCP to an upstream directly or
-//! through SOCKS5, and TLS over that TCP.
-
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -18,43 +15,31 @@ use crate::trust::{RevocationCheck, TlsCacheScope};
 use crate::upstream::Endpoint;
 use crate::ForwardError;
 
-/// What kept TLS connections and sessions are found by: where a connection goes and the policy it
-/// is made under.
 pub(crate) type TlsKey = (Endpoint, String, TlsCacheScope);
 
-/// TCP to an upstream, read and written within a deadline.
 pub(crate) type UpstreamTcp = DeadlineTcp<upstream::Socket<TcpStream>>;
 
-/// A connection [`connect_tls`] made: TCP to the upstream, TLS over it, and how long TCP took to
-/// connect.
 pub(crate) type Connected = (UpstreamTcp, TlsConnection, Duration);
 
-/// Where making a TLS connection to an upstream failed.
 pub(crate) enum TlsFailure {
     Tcp(ForwardError),
     Handshake(TlsError),
-    /// The revocation check refused the certificate.
     Revoked(ForwardError),
 }
 
 type QuerySource = (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>);
 
-/// Source addresses for upstream sockets, from config.
 static QUERY_SRC: std::sync::LazyLock<onetdns_core::SnapshotCell<QuerySource>> =
     std::sync::LazyLock::new(|| onetdns_core::SnapshotCell::from_pointee((None, None)));
 
 thread_local! {
-    /// The source of a config this thread prepares, which its lookups leave from.
     static TRIAL_SRC: Cell<Option<QuerySource>> = const { Cell::new(None) };
 }
 
-/// Pins the route on multihomed hosts.
 pub fn set_query_source(v4: Option<std::net::Ipv4Addr>, v6: Option<std::net::Ipv6Addr>) {
     QUERY_SRC.store(Arc::new((v4, v6)));
 }
 
-/// Sends this thread's lookups from `v4` and `v6` until the guard drops, while every other thread
-/// keeps the running source: a config being prepared may still be refused.
 pub fn trial_query_source(
     v4: Option<std::net::Ipv4Addr>,
     v6: Option<std::net::Ipv6Addr>,
@@ -63,7 +48,7 @@ pub fn trial_query_source(
     TrialSource(PhantomData)
 }
 
-/// Bound to the thread whose lookups it redirects.
+/// The raw pointer keeps the guard on the thread whose lookups it redirects.
 pub struct TrialSource(PhantomData<*const ()>);
 
 impl Drop for TrialSource {
@@ -76,10 +61,7 @@ fn query_source() -> QuerySource {
     TRIAL_SRC.get().unwrap_or_else(|| *QUERY_SRC.load())
 }
 
-/// A thread's kept connections, one per configured upstream; their sockets hold places that
-/// [`upstream::limit`] counts. They are dropped together once a new connection would leave from
-/// another source address, after the source changed or around preparing a config: a kept one
-/// would go on sending from the old address.
+/// Dropped when the source address changes: kept sockets go on sending from the old one.
 pub(crate) struct SourcedPool<K, V> {
     from: Option<QuerySource>,
     connections: HashMap<K, V>,
@@ -95,8 +77,7 @@ impl<K, V> Default for SourcedPool<K, V> {
 }
 
 impl<K: Hash + Eq, V> SourcedPool<K, V> {
-    /// Checked once per query: checking on each access could empty the pool between storing a
-    /// connection and using it.
+    /// Once per query, or the pool could empty between storing a connection and using it.
     pub(crate) fn retire_moved(&mut self) {
         let now = query_source();
         if self.from != Some(now) {
@@ -120,7 +101,6 @@ impl<K, V> std::ops::DerefMut for SourcedPool<K, V> {
     }
 }
 
-/// Matches the destination's family; port 0.
 fn pick_bind(
     upstream: SocketAddr,
     v4: Option<std::net::Ipv4Addr>,
@@ -138,28 +118,18 @@ pub fn outgoing_bind(upstream: SocketAddr) -> SocketAddr {
     pick_bind(upstream, v4, v6)
 }
 
-/// All TCP connections in this crate go through here: DeadlineTcp::connect picks no source address
-/// and would ignore query_source.
+/// `DeadlineTcp::connect` picks no source address and would ignore `query_source`.
 pub(crate) fn connect_upstream(
     addr: SocketAddr,
     deadline: Instant,
 ) -> std::io::Result<UpstreamTcp> {
     let stream = upstream::start_connect(addr, outgoing_bind(addr))?;
-    // With Nagle on, a query written while the previous one is unacknowledged waits for the
-    // server's delayed ACK.
+    // With Nagle on, a query written while another is unacknowledged waits for a delayed ACK.
     let _ = stream.set_nodelay(true);
     DeadlineTcp::connecting(stream, deadline)
 }
 
-/// TCP to `endpoint`, then the TLS handshake under `cfg`, then the revocation check in force on the
-/// chain it verified, before anything is sent: the other order would send a query to a server whose
-/// certificate is revoked. A certificate the check rejects is reported to the server with a fatal
-/// alert, as when TLS rejects it. A resumed session carries no certificate; the one it came from
-/// was checked.
-///
-/// Also how long TCP took to connect: about one round trip. Through a proxy this spans the tunnel
-/// setup, which the proxy completes only after reaching the server, so it still approximates the
-/// round trip to the server.
+/// The revocation check runs before anything is sent. The time is TCP's, about a round trip.
 pub(crate) fn connect_tls(
     endpoint: &Endpoint,
     cfg: ClientConfig,

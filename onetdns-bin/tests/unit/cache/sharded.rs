@@ -36,8 +36,7 @@ impl<V> BoundedReadMostly<V> {
     }
 }
 
-/// Equal under `counter_hash` whatever its key: each flips the top bit of an even number of
-/// eight-byte words.
+/// Each flips the top bit of an even number of words, equal under `counter_hash`.
 fn keys_colliding_under_every_seed() -> Vec<[u8; 64]> {
     (0..64u32)
         .map(|bits| {
@@ -170,8 +169,6 @@ fn a_bounded_map_keeps_what_reads_use() {
 }
 
 #[test]
-/// Values from a hostile zone can be far larger than an answer, so each is charged what it holds
-/// and the map holds no more than its count of answers would.
 fn a_bounded_map_charges_what_values_hold() {
     let map = BoundedReadMostly::new(64);
     let heavy = 6 * ENTRY_ALLOWANCE;
@@ -201,7 +198,6 @@ fn a_bounded_map_charges_what_values_hold() {
 }
 
 #[test]
-/// A key can be as long as a name, so it is charged along with its value.
 fn a_bounded_map_charges_the_key_too() {
     let map = BoundedReadMostly::new(64);
     let value = ENTRY_ALLOWANCE - 100;

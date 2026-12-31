@@ -207,7 +207,6 @@ fn nodata_returns_soa_no_answer() {
     assert!(matches!(r.authority[0].rdata, RData::Soa(_)));
 }
 
-/// Its TTL sets the negative cache time.
 #[test]
 fn nxdomain_returns_soa() {
     let r = zone().query(&n("nope.example.com"), RecordType::A);
@@ -231,8 +230,6 @@ fn cname_is_chased_in_zone() {
 }
 
 #[test]
-/// Merging the endings would send absence as NOERROR and drop the negative SOA, so nothing is
-/// cached negatively and the same query repeats.
 fn a_cname_chain_reports_where_it_stopped() {
     let zone = crate::parse::parse_zone(
         concat!(
@@ -392,7 +389,6 @@ fn of_cuts_below_each_other_the_one_nearest_the_apex_refers() {
     }
 }
 
-/// The DS at a cut belongs to the parent.
 #[test]
 fn delegation_cut_serves_parent_ds_authoritatively() {
     let r = zone().query(&n("sub.example.com"), RecordType::DS);
@@ -402,7 +398,6 @@ fn delegation_cut_serves_parent_ds_authoritatively() {
     assert_eq!(r.answers[0].rtype, RecordType::DS);
 }
 
-/// Glue below a delegation is child zone data.
 #[test]
 fn cname_chase_never_promotes_glue_below_delegation_to_answer() {
     let response = zone().query(&n("aliascut.example.com"), RecordType::A);
@@ -458,8 +453,6 @@ fn dname_chases_an_in_zone_terminal_rrset() {
 }
 
 #[test]
-/// A CNAME into a name below a DNAME restarts there, so the DNAME rewrites it as it would the
-/// query name.
 fn a_cname_chase_goes_through_a_dname() {
     let source = "$ORIGIN example.\n\
             @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
@@ -532,7 +525,6 @@ fn mx_includes_target_glue() {
 }
 
 #[test]
-/// Without them the client has to ask again.
 fn service_binding_includes_in_zone_target_records_and_addresses() {
     let source = "$ORIGIN example.\n\
             @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
@@ -662,8 +654,6 @@ fn minimal_any_puts_one_hinfo_in_place_of_a_names_data_and_answers_the_rest_as_a
 }
 
 #[test]
-/// A resolver follows `MAX_ALIASES` in one answer, so a longer chain stops where the resolver can
-/// still walk it to the end, and a loop ends there too.
 fn an_alias_chain_stops_where_a_resolver_would() {
     use onetdns_proto::alias::{answers_question, chain_end};
     use onetdns_proto::Message;
@@ -702,7 +692,6 @@ fn an_alias_chain_stops_where_a_resolver_would() {
         "리졸버가 이어 물을 이름에서 멈추지 않았습니다"
     );
 
-    // A loop through a DNAME, which loading does not catch, ends there too.
     let looped = ask("loop1.example").0;
     let aliases = looped
         .answers

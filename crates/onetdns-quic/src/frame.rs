@@ -1,13 +1,10 @@
-//! QUIC frame encoding and parsing. Frames are read one at a time from the payload, and nothing is
-//! held for a count the peer claims, so what a packet costs grows only with its size.
-
 use crate::cid::Cid;
 use crate::varint;
 
-/// Stream IDs must stay below 2^62.
+/// Stream IDs stay below 2^62.
 pub const MAX_STREAM_COUNT: u64 = 1 << 60;
 
-/// Frame types from RFC 9000.
+/// RFC 9000.
 pub mod ftype {
     pub const PADDING: u64 = 0x00;
     pub const PING: u64 = 0x01;
@@ -75,8 +72,6 @@ pub enum Frame {
         uni: bool,
         max: u64,
     },
-    /// Kept apart from the other blocked frames because its stream ID is checked against the
-    /// receive state.
     StreamDataBlocked {
         id: u64,
         limit: u64,
@@ -92,7 +87,6 @@ pub enum Frame {
         /// The handshake connection ID is 0.
         sequence: u64,
         retire_prior_to: u64,
-        /// Never empty.
         cid: Cid,
         reset_token: [u8; 16],
     },
@@ -103,11 +97,9 @@ pub enum Frame {
 
     PathResponse([u8; 8]),
 
-    /// A known type whose contents are checked and dropped.
     Other(u64),
 }
 
-/// Every read is bounds-checked.
 struct Cursor<'a> {
     b: &'a [u8],
     pos: usize,
@@ -119,7 +111,6 @@ impl<'a> Cursor<'a> {
         self.pos += n;
         Some(v)
     }
-    /// None leaves the position unchanged.
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         let s = self.b.get(self.pos..end)?;
@@ -136,9 +127,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The frames of a decrypted payload, read as they are taken. A frame that cannot be read comes out
-/// as None and ends the payload: an unknown type fails the whole packet, as RFC 9000 requires,
-/// since frames carry no length and the bytes after it cannot be read.
+/// RFC 9000: an unknown type fails the packet, as frames carry no length.
 pub fn frames(payload: &[u8]) -> Frames<'_> {
     Frames(Cursor { b: payload, pos: 0 })
 }
@@ -257,7 +246,7 @@ fn read_frame(c: &mut Cursor<'_>) -> Option<Frame> {
     Some(f)
 }
 
-/// The range count is not trusted for an allocation: ranges are kept only as they are read.
+/// The count is not trusted for an allocation.
 fn read_ack(c: &mut Cursor<'_>, ecn: bool) -> Option<Frame> {
     let largest = c.vi()?;
     let delay = c.vi()?;
@@ -442,7 +431,6 @@ pub(crate) fn encode_crypto(out: &mut Vec<u8>, offset: u64, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// A STREAM frame carrying `data`, which need not be a buffer of its own.
 pub(crate) fn encode_stream(out: &mut Vec<u8>, id: u64, offset: u64, fin: bool, data: &[u8]) {
     let mut t = ftype::STREAM | 0x02;
     if offset != 0 {
@@ -460,7 +448,6 @@ pub(crate) fn encode_stream(out: &mut Vec<u8>, id: u64, offset: u64, fin: bool, 
     out.extend_from_slice(data);
 }
 
-/// The bytes [`encode`] writes for `f`, so a frame goes into a packet only where it fits.
 pub(crate) fn encoded_len(f: &Frame) -> usize {
     use varint::len as v;
     match f {
@@ -544,14 +531,11 @@ pub(crate) fn encoded_len(f: &Frame) -> usize {
     }
 }
 
-/// The bytes [`encode_stream`] writes before the data's length.
 pub(crate) fn stream_fields(id: u64, offset: u64) -> usize {
     let offset_len = if offset == 0 { 0 } else { varint::len(offset) };
     1 + varint::len(id) + offset_len
 }
 
-/// The most data a STREAM or CRYPTO frame carries in `room` bytes, `fields` of them taken by the
-/// fields before its length; None when not even an empty one fits.
 pub(crate) fn data_fits(fields: usize, room: usize) -> Option<usize> {
     let room = room.checked_sub(fields)?;
     let mut n = room.checked_sub(1)?;

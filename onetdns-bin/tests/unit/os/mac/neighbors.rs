@@ -14,7 +14,6 @@ fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
-/// The addresses that name a device.
 fn texts(neighbors: Neighbors) -> Vec<String> {
     let mut texts: Vec<_> = neighbors
         .into_iter()
@@ -180,7 +179,6 @@ fn only_a_report_that_may_change_the_reading_counts() {
     );
 }
 
-/// Sets `2001:db8::1` on `lo` to `hardware` in `state`, or deletes it, as `ip neigh` does.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn on_lo(kind: u16, state: u16, hardware: &[u8]) {
     let IpAddr::V6(address) = ip("2001:db8::1") else {
@@ -207,13 +205,11 @@ fn on_lo(kind: u16, state: u16, hardware: &[u8]) {
     assert_eq!(errno, 0, "커널이 이웃 항목 요청을 받아들여야 합니다");
 }
 
-/// Needs CAP_NET_ADMIN, e.g. in `unshare -rn` with `lo` up.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[ignore]
 fn the_kernel_reports_what_changes_the_reading() {
     const PERMANENT: u16 = 0x80;
-    // Raised from the start, so each wait reads what is queued and returns.
     let stop = onetdns_core::signal::Signal::default();
     stop.raise();
     let changes = Changes::subscribe().unwrap();
@@ -250,7 +246,7 @@ fn a_netlink_error_or_a_cut_message_fails_the_read() {
     assert_eq!(cut.kind(), std::io::ErrorKind::InvalidData);
 }
 
-/// A routing message: rt_msghdr, then the addresses `present` names, each padded to four bytes.
+/// rt_msghdr, then the addresses `present` names, each padded to four bytes.
 fn route(present: u32, sockaddrs: &[&[u8]]) -> Vec<u8> {
     let mut out = vec![0u8; 92];
     out[12..16].copy_from_slice(&present.to_ne_bytes());

@@ -1,6 +1,3 @@
-//! Rebuilds the filter outside a request: after a change that was answered before it took effect,
-//! when the service blocking schedule turns, and again after a build that failed.
-
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,10 +6,9 @@ use onetdns_core::signal::{self, Signal};
 use onetdns_core::{MutexExt, Uptime};
 
 pub(super) struct Pace {
-    /// How long a requested rebuild waits for more changes, so a burst costs one build.
+    /// How long a rebuild waits for more changes, so a burst costs one build.
     pub(super) settle: Duration,
-    /// How often an idle worker looks for a reason to build: a schedule boundary takes effect up to
-    /// this late.
+    /// A schedule boundary takes effect up to this late.
     pub(super) check: Duration,
 }
 
@@ -21,27 +17,22 @@ pub(super) const PACE: Pace = Pace {
     check: Duration::from_secs(20),
 };
 
-/// A failed build runs again after this many times its own duration, so a filter that keeps
-/// failing takes about a hundredth of one core.
+/// In build times, so a filter that keeps failing takes a hundredth of one core.
 const RETRY_AFTER: u32 = 100;
 
 #[derive(Default)]
 struct WorkerState {
-    /// Asks for a build. Each build puts a new one here as it starts.
     queued: Arc<Signal>,
     running: bool,
-    /// The running filter stays as it was.
     failure: Option<Failure>,
 }
 
 struct Failure {
     error: String,
-    /// Tells this failure from an earlier one with the same error.
     failed_ms: u64,
     retry_at: Uptime,
 }
 
-/// Requests made while a build runs merge into one later build, which reads the newest inputs.
 #[derive(Default)]
 pub(crate) struct DeferredRebuild(Mutex<WorkerState>);
 
@@ -63,14 +54,11 @@ impl DeferredRebuild {
         format!("{{\"pending\":{pending},{failure}}}")
     }
 
-    /// For an engine installed by any build: what failed before no longer matters.
     pub(super) fn clear_failure(&self) {
         self.0.lock_recover().failure = None;
     }
 
-    /// Runs until `shutdown`. `stale` says whether the running filter no longer fits the schedule.
-    /// A request still waiting at the end is dropped: the next generation builds its filter from
-    /// the config.
+    /// Drops a request still waiting at the end: the next generation builds from the config.
     pub(super) fn run(
         &self,
         rebuild: &dyn Fn() -> Result<(usize, usize), String>,

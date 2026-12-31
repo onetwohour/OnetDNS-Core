@@ -1,10 +1,8 @@
-//! The OpenAPI document of the control API.
-
 use std::sync::OnceLock;
 
 use onetdns_core::json::{self, Json};
 
-// Adding a path means updating this and regenerating docs/API.md.
+// Regenerate docs/API.md after a change.
 const SPEC: &str = r##"{
   "openapi": "3.1.0",
   "info": {
@@ -156,16 +154,13 @@ const SPEC: &str = r##"{
   }
 }"##;
 
-/// The longest path in the document. Before authentication a path only tells which route was
-/// tried, so the audit log keeps no more of it.
+/// Before authentication the audit log keeps no more of a path than this.
 pub(super) const LONGEST_PATH: usize = 34;
 
-/// Served without authentication.
 pub(super) fn openapi_json() -> &'static str {
     SPEC
 }
 
-/// Object fields in written order; empty when missing or not an object.
 pub(super) fn fields(value: Option<&Json>) -> &[(String, Json)] {
     match value {
         Some(Json::Obj(fields)) => fields,
@@ -174,11 +169,8 @@ pub(super) fn fields(value: Option<&Json>) -> &[(String, Json)] {
 }
 
 struct Operation {
-    /// Uppercase.
     method: String,
-    /// Path template.
     path: String,
-    /// The only fields its JSON body may hold, when its schema closes them.
     closed: Option<Vec<String>>,
 }
 
@@ -188,7 +180,6 @@ impl Operation {
     }
 }
 
-/// In document order.
 fn operations() -> &'static [Operation] {
     static OPERATIONS: OnceLock<Vec<Operation>> = OnceLock::new();
     OPERATIONS.get_or_init(|| {
@@ -219,15 +210,12 @@ fn operations() -> &'static [Operation] {
     })
 }
 
-/// The place in the document of the first operation that serves the request.
 pub(super) fn operation(method: &str, path: &str) -> Option<usize> {
     operations()
         .iter()
         .position(|operation| operation.serves(method, path))
 }
 
-/// The first field of a JSON body that its operation's schema does not list, when the schema
-/// closes its fields.
 pub(super) fn unlisted_field(method: &str, path: &str, body: &str) -> Option<String> {
     let closed = operations()
         .iter()
@@ -242,7 +230,6 @@ pub(super) fn unlisted_field(method: &str, path: &str, body: &str) -> Option<Str
         .find(|name| !closed.contains(name))
 }
 
-/// True when `path` is `template` with each `{name}` segment filled.
 fn fills_template(template: &str, path: &str) -> bool {
     let mut segments = path.split('/');
     template.split('/').all(|expected| {

@@ -1,7 +1,3 @@
-//! Builds minimal SQLite images by hand to pin format handling and rejection. Files from real
-//! sqlite3 would test the parser only narrowly; hand-built ones can carry crafted shapes such as
-//! out-of-bounds pointers and cycles.
-
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
@@ -16,14 +12,12 @@ fn read_with_wal(main: &[u8], wal: &[u8], table: &str) -> Result<Rows, String> {
     Ok(rows)
 }
 
-/// Without a WAL.
 fn read_table(main: &[u8], table: &str) -> Result<Rows, String> {
     read_with_wal(main, &[], table)
 }
 
 const PAGE: usize = 512;
 
-/// Counterpart of read_varint.
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     let mut bytes = Vec::new();
     loop {
@@ -40,7 +34,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-/// The header length field counts itself, so it is recomputed when its width grows.
+/// The header length counts itself, so it is recomputed when its width grows.
 fn record(values: &[Value]) -> Vec<u8> {
     let mut serials = Vec::new();
     let mut body = Vec::new();
@@ -76,9 +70,7 @@ fn record(values: &[Value]) -> Vec<u8> {
     out
 }
 
-/// Spills long payloads into an overflow chain. Cells grow from the end of the page and the
-/// pointer array from the front, matching what the parser expects. `first_page` starts after
-/// the 100-byte file header.
+/// Cells grow from the end of the page and the pointer array from the front.
 fn leaf_page(
     records: &[(u64, Vec<u8>)],
     next_overflow_page: &mut u32,
@@ -163,7 +155,6 @@ fn interior_page(children: &[(u32, u64)], rightmost: u32) -> Vec<u8> {
     page
 }
 
-/// A schema table row; the parser finds the root page and column names here.
 fn master_record(table: &str, rootpage: i64, sql: &str) -> Vec<u8> {
     record(&[
         Value::Text("table"),
@@ -188,7 +179,6 @@ fn file_header(npages: u32) -> Vec<u8> {
     h
 }
 
-/// Length grows with the host count, to push values onto overflow pages.
 fn zone_text(origin: &str, extra_hosts: usize) -> String {
     let mut t = format!(
         "$ORIGIN {origin}.\n$TTL 300\n@ IN SOA ns1 admin 7 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n"
@@ -255,7 +245,6 @@ fn reads_simple_zones_table() {
     );
 }
 
-/// A database of one row, which the leaf on page 2 holds.
 fn one_row_db(sql: &str, row: &[Value]) -> Vec<u8> {
     let mut ovf = 3u32;
     let mut overflow = Vec::new();
@@ -284,7 +273,6 @@ fn origins(store: &ZoneStore) -> Vec<String> {
 }
 
 #[test]
-/// A row left out would make its zone seem to have been deleted.
 fn a_row_without_the_text_of_its_zone_fails_the_read() {
     let zone = zone_text("a.db", 0);
     let (text, name) = (Value::Text(&zone), Value::Text("a.db"));
@@ -326,8 +314,6 @@ fn a_poll_reads_again_what_changed_in_either_file() {
 }
 
 #[test]
-/// The main file read before a checkpoint and the WAL read after it lack what the WAL held, and a
-/// WAL that started over may still end in pages of its previous run.
 fn a_read_that_a_writer_got_in_the_way_of_is_not_taken() {
     let dir = ScratchDir::new();
     let path = dir.join("zones.db");
@@ -368,8 +354,6 @@ fn a_read_that_a_writer_got_in_the_way_of_is_not_taken() {
 }
 
 #[test]
-/// The main file can hold part of a transaction while its rollback journal is open. A journal kept
-/// for the next transaction starts with zeros.
 fn a_database_with_an_open_journal_is_not_read() {
     let dir = ScratchDir::new();
     let path = dir.join("zones.db");
@@ -493,7 +477,6 @@ fn rejects_btree_page_cycle() {
     assert!(error.contains("same page more than once"), "{error}");
 }
 
-/// Thousands of cells on one chain would turn a small file into cells times chain bytes.
 #[test]
 fn two_cells_sharing_an_overflow_chain_are_refused() {
     let sql = "CREATE TABLE zones (origin TEXT, zone TEXT)";

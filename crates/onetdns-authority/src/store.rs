@@ -1,5 +1,3 @@
-//! The set of zones, and which one answers a name.
-
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,24 +10,16 @@ use super::layout::owner_hash;
 use super::query::Response;
 use super::Zone;
 
-/// Finds the zone with the longest matching suffix.
-///
-/// Zones sit in shards picked by a keyed hash of their name. A change copies the shard list and
-/// rebuilds only the shards it lands in, so replacing one of N zones copies about 2√N entries rather
-/// than N, and a changed store shares every other shard with the one it came from.
+/// A change copies the shard list and the shards it lands in, about 2 sqrt(N) entries.
 #[derive(Clone)]
 pub struct ZoneStore {
-    /// Kept by every store `with_changes` derives, so the shards it leaves alone stay placed.
     hasher: RandomState,
     shards: Box<[Arc<Shard>]>,
     len: usize,
     origin_set_id: u64,
-    /// The shards' `depths` together.
     depths: u128,
 }
 
-/// Process-wide, so stores built apart never share an ID by chance: a store rebuilt from the config
-/// replaces one it did not derive from.
 static LAST_ORIGIN_SET_ID: AtomicU64 = AtomicU64::new(0);
 
 fn new_origin_set_id() -> u64 {
@@ -52,25 +42,20 @@ pub(super) fn entry_bytes(origin: &Name) -> usize {
         + size_of::<Zone>()
 }
 
-/// 8 bytes, so several fit in a cache line, and the tag turns most mismatches away before an entry
-/// is read.
+/// 8 bytes, so several fit in a cache line.
 #[derive(Clone, Copy, Default)]
 struct Slot {
     /// High hash bits with the low bit set, since 0 marks an empty slot.
     tag: u32,
-    /// A shard holds about √N entries, so a position fits in 32 bits for any N that fits in memory.
     entry: u32,
 }
 
-/// An open-addressing table over a dense array of entries. Built whole and never changed, so probes
-/// need no tombstones.
 #[derive(Default)]
 struct Shard {
-    /// A power of two at most half full: zone selection mostly misses, and with linear probing a
-    /// miss reads 2.5 slots on average at half load but 8.5 at three quarters.
+    /// Half full: a miss reads 2.5 slots, against 8.5 at three quarters.
     slots: Box<[Slot]>,
     entries: Box<[Entry]>,
-    /// Bit n is set when an origin here has n labels. A name has at most 127.
+    /// Bit n is set when an origin here has n labels.
     depths: u128,
 }
 
@@ -120,7 +105,6 @@ impl Shard {
     }
 }
 
-/// A change to one name: `zone` replaces it, or removes it when None.
 struct Change {
     hash: u64,
     key: Arc<[u8]>,
@@ -137,7 +121,6 @@ impl Change {
     }
 }
 
-/// `changes` sorted by hash.
 fn names_entry(changes: &[Change], entry: &Entry) -> bool {
     let first = changes.partition_point(|change| change.hash < entry.hash);
     changes[first..]
@@ -150,7 +133,6 @@ fn tag_of(hash: u64) -> u32 {
     ((hash >> 32) as u32) | 1
 }
 
-/// Labels in a canonical key; the root has none.
 fn depth(mut key: &[u8]) -> u32 {
     let mut labels = 0;
     while let Some(parent) = parent_canonical_key(key) {
@@ -164,13 +146,12 @@ fn depths_of(shards: &[Arc<Shard>]) -> u128 {
     shards.iter().fold(0, |depths, shard| depths | shard.depths)
 }
 
-/// The high half picks the shard and the low half the slot, so the two never share bits.
+/// The shard comes from the high half and the slot from the low, so they share no bits.
 fn shard_index(hash: u64, count: usize) -> usize {
     (hash >> 32) as usize & (count - 1)
 }
 
-/// A change copies the shard list and one shard, about count + len / count entries, which is least
-/// at count = √len. A power of two, so a mask picks the shard.
+/// A change costs count + len / count entries, least at count = sqrt(len).
 fn shard_count(len: usize) -> usize {
     let mut count = 1usize;
     while count.saturating_mul(count) < len {
@@ -185,7 +166,6 @@ impl Default for ZoneStore {
     }
 }
 
-/// A later zone replaces an earlier one with the same origin.
 impl FromIterator<Zone> for ZoneStore {
     fn from_iter<I: IntoIterator<Item = Zone>>(zones: I) -> Self {
         Self::new().with_changes(&[], zones.into_iter().collect())
@@ -217,12 +197,6 @@ impl ZoneStore {
         }
     }
 
-    /// A copy without the zones at `remove`, with `add` in place of any zone of the same origin.
-    /// The last change to a name wins.
-    ///
-    /// The shard count grows with the store but never shrinks: shrinking at a size boundary would
-    /// place every zone again on each change there, while a store that shrank pays only √ of its
-    /// largest size per change.
     pub fn with_changes(&self, remove: &[Name], add: Vec<Zone>) -> ZoneStore {
         let mut latest = HashMap::new();
         for name in remove {
@@ -287,8 +261,6 @@ impl ZoneStore {
         self.len
     }
 
-    /// Stores with the same ID hold zones at the same origins. A change that only replaces zones
-    /// keeps the ID; one that adds or removes an origin takes an ID never used before.
     pub fn origin_set_id(&self) -> u64 {
         self.origin_set_id
     }
@@ -301,18 +273,15 @@ impl ZoneStore {
         self.shards.iter().flat_map(|shard| shard.entries.iter())
     }
 
-    /// In no particular order.
     pub fn zones(&self) -> impl Iterator<Item = &Zone> {
         self.entries().map(|entry| &*entry.zone)
     }
 
-    /// For paths that name the apex, such as transfer requests.
     pub fn zone_exact(&self, origin: &Name) -> Option<&Zone> {
         let mut storage = [0u8; 255];
         self.zone_exact_key(origin.canonical_key_into(&mut storage)?)
     }
 
-    /// `zone_exact` by `Name::canonical_key`.
     pub fn zone_exact_key(&self, key: &[u8]) -> Option<&Zone> {
         if self.is_empty() {
             return None;
@@ -327,15 +296,11 @@ impl ZoneStore {
             .map(|entry| &*entry.zone)
     }
 
-    /// Deepest zone containing the name.
     pub fn zone_for(&self, qname: &Name) -> Option<&Zone> {
         let mut storage = [0u8; 255];
         self.zone_for_key(qname.canonical_key_into(&mut storage)?)
     }
 
-    /// Longest suffix wins; picking a shorter one would let the parent answer names of a child
-    /// zone. Only suffixes as deep as some origin are looked up, so a name outside every zone costs
-    /// a hash per origin depth rather than one per label.
     pub(super) fn zone_for_key(&self, mut key: &[u8]) -> Option<&Zone> {
         if self.is_empty() {
             return None;
@@ -356,8 +321,7 @@ impl ZoneStore {
         None
     }
 
-    /// The zone that answers `qtype` at `qname`: the deepest one holding the name, except that DS
-    /// at a zone apex is data of the parent (RFC 4035), so a parent zone served here answers it.
+    /// RFC 4035: the DS at an apex belongs to the parent zone.
     pub fn zone_answering(&self, qname: &Name, qtype: RecordType) -> Option<&Zone> {
         let mut storage = [0u8; 255];
         let key = qname.canonical_key_into(&mut storage)?;

@@ -1,6 +1,3 @@
-//! A WebAssembly 3.0 interpreter: decoding, validation, and execution in a store that the policy
-//! plugin layer creates afresh for every call.
-
 mod exec;
 mod module;
 mod num;
@@ -22,7 +19,6 @@ pub use module::{Export, ExportKind, GlobalType, Import, ImportKind, MemType, Mo
 pub use types::{FuncType, HeapType, RefType, ValType};
 pub use value::{Ref, Value};
 
-/// Defines a function type for a host function.
 pub fn func_type(params: &[ValType], results: &[ValType]) -> &'static types::TypeInfo {
     types::define_group(vec![types::SubType {
         is_final: true,
@@ -37,18 +33,12 @@ pub fn func_type(params: &[ValType], results: &[ValType]) -> &'static types::Typ
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// The bytes are not a module.
     Malformed,
-    /// The module does not validate.
     Invalid,
-    /// The module or a call exceeds an implementation or configured limit.
     Limit,
-    /// The imports do not satisfy the module.
     Link,
     Trap,
-    /// The call stack or value stack ran out.
     Exhausted,
-    /// An exception reached the caller uncaught.
     Exception,
     OutOfFuel,
 }
@@ -116,8 +106,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Limits for one policy call: no host access, and everything the guest allocates counted
-/// against the same memory budget.
 fn policy_limits(fuel: u64, mem_limit: usize) -> Limits {
     Limits {
         fuel,
@@ -129,7 +117,6 @@ fn policy_limits(fuel: u64, mem_limit: usize) -> Limits {
     }
 }
 
-/// A store kept between policy calls, so a call reuses the buffers of the last.
 #[derive(Default)]
 pub struct InstanceState {
     store: Option<Store>,
@@ -141,7 +128,6 @@ impl InstanceState {
     }
 }
 
-/// One policy module instantiated in its own store.
 pub struct Instance {
     store: Store,
     instance: u32,

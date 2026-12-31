@@ -1,11 +1,5 @@
-//! Answer checks and response shaping on the way into and out of the cache. The question must
-//! actually be answered, and authority records covering a negative answer must cover the queried
-//! name. Responses are built from cached content, and a shared result gets this request's ID and
-//! question.
-
 use onetdns_proto::{Header, Message, RData, Record, ResponseCode};
 
-/// Subtracts the elapsed time and drops expired records.
 pub(super) fn age_records(records: &mut Vec<Record>, elapsed_secs: u64) {
     records.retain_mut(|record| {
         let remaining = u64::from(record.ttl).saturating_sub(elapsed_secs);
@@ -18,8 +12,7 @@ pub(super) fn age_records(records: &mut Vec<Record>, elapsed_secs: u64) {
     });
 }
 
-/// Only authority records covering the queried name count; accepting unrelated ones would let
-/// anyone plant a nonexistence answer in this cache.
+/// Unrelated records would let anyone plant a nonexistence answer.
 pub(super) fn negative_soa_minimum(
     request: &Message,
     answers: &[Record],
@@ -44,7 +37,6 @@ pub(super) fn negative_soa_minimum(
         .min()
 }
 
-/// Without this request's ID and question, the client would not recognize the answer as its own.
 pub(crate) fn retarget(response: &mut Message, request: &Message) {
     response.header.id = request.header.id;
     response.header.opcode = request.header.opcode;
@@ -53,7 +45,6 @@ pub(crate) fn retarget(response: &mut Message, request: &Message) {
     response.questions.clone_from(&request.questions);
 }
 
-/// A response to `request` carrying `rcode` and the answer, authority and additional records.
 pub(super) fn reply(
     request: &Message,
     rcode: u16,

@@ -48,7 +48,6 @@ impl Generation {
     }
 }
 
-/// A connection the server has answered a query on, sent behind `prefix`.
 fn answered_connection(addr: SocketAddr, prefix: &[u8]) -> TcpStream {
     let stream = TcpStream::connect(addr).unwrap();
     stream
@@ -71,9 +70,6 @@ fn answered(mut stream: TcpStream, prefix: &[u8]) -> TcpStream {
 }
 
 #[test]
-/// Queries keep being answered while the listeners of one handler give their sockets to the
-/// next: on Unix the next starts reading before the first stops, on Windows after, and either
-/// way a query waiting on the socket is answered by whoever reads it next.
 fn listeners_hand_their_sockets_over_without_dropping_queries() {
     let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = udp.local_addr().unwrap();
@@ -101,7 +97,6 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
     let new = Generation::new(new_answer);
     if cfg!(windows) {
         old.set.stop_reading();
-        // Nobody reads meanwhile; queries sent now must wait on the socket, not be refused.
         std::thread::sleep(Duration::from_millis(200));
     }
     let opening = load.elapsed();
@@ -126,8 +121,6 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
 }
 
 #[test]
-/// Every listener is told before any is waited for, so stopping many takes about as long as one:
-/// up to a poll interval where a UDP receive has a timeout.
 fn stopping_many_listeners_waits_about_as_long_as_one() {
     let mut pool = SocketPool::default();
     let mut listen = Vec::new();
@@ -157,7 +150,6 @@ fn stopping_many_listeners_waits_about_as_long_as_one() {
 }
 
 #[test]
-/// Listeners that stopped reading are drained only once the connections they accepted have closed.
 fn stopped_listeners_are_drained_once_their_connections_close() {
     let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = udp.local_addr().unwrap();
@@ -176,7 +168,6 @@ fn stopped_listeners_are_drained_once_their_connections_close() {
     generation.open(&cfg, pool);
 
     let mut stream = answered_connection(addr, b"");
-    // Half a length prefix: a request has started, so the connection does not close when idle.
     stream.write_all(&[0]).unwrap();
 
     generation.set.stop_reading();
@@ -358,9 +349,6 @@ fn every_address_shares_the_connection_loops() {
 }
 
 #[test]
-/// When another service holds the port, the error alone points at the config, especially for a
-/// wildcard address that is blocked while every specific address is free. The message must name
-/// a command to find the holder and mention binding a specific address instead.
 fn an_occupied_listen_address_says_how_to_find_what_holds_it() {
     let busy = std::io::Error::new(std::io::ErrorKind::AddrInUse, "이미 쓰는 중");
     let wildcard = listener_open_error("일반 DNS", "0.0.0.0:53".parse().unwrap(), &busy);
@@ -393,7 +381,7 @@ fn an_occupied_listen_address_says_how_to_find_what_holds_it() {
 
 #[test]
 fn an_address_this_machine_lacks_points_to_the_wildcard() {
-    // 192.0.2.1 is reserved for documentation, so no machine running the tests has it.
+    // 192.0.2.1 is reserved for documentation, so no machine has it.
     let addr: SocketAddr = "192.0.2.1:5443".parse().unwrap();
     let error = onetdns_core::udp::bind(addr).expect_err("문서용 주소에 바인드됐습니다");
     assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
@@ -451,7 +439,6 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
         );
     }
 
-    // The client CA bundle is also replaced under the same path.
     let ca_path = dir.join("ca.pem");
     let (first_ca, _) =
         onetdns_transport::generate_self_signed_pem("ca-one.test").expect("CA 하나");
@@ -493,8 +480,6 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
 }
 
 #[test]
-/// Reopened from the sockets it exported, after a handoff or when one fails, a DNSCrypt address
-/// answers with the same resolver key, so clients holding its certificate keep working.
 fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
     let dir = ScratchDir::new();
     let config_path = Some(dir.join(CONFIG_FILE_NAME));
@@ -538,7 +523,6 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
 }
 
 #[test]
-/// A listener opened before one that fails closes with it, so the status list must not keep it.
 fn listeners_that_fail_together_leave_no_entry() {
     let dir = ScratchDir::new();
     let free = free_addr();
@@ -578,7 +562,6 @@ fn listeners_that_fail_together_leave_no_entry() {
 }
 
 #[test]
-/// A port moved to another protocol on the same transport reopens under it, and moves back.
 fn a_port_moves_between_protocols_in_one_change() {
     let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
@@ -627,7 +610,6 @@ fn a_port_moves_between_protocols_in_one_change() {
 }
 
 #[test]
-/// Moving DNSCrypt to another address in one change must not leave the old one listed.
 fn a_dnscrypt_address_given_up_leaves_the_status_list() {
     let dir = ScratchDir::new();
     let (first, second) = (free_addr(), free_addr());
@@ -663,7 +645,6 @@ fn a_dnscrypt_address_given_up_leaves_the_status_list() {
 }
 
 #[test]
-/// The generation's end waits on every thread it tracks, and only a listener stops its renewal.
 fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
     let dir = ScratchDir::new();
     let (tcp, udp, addr) = tcp_udp_pair();
@@ -701,8 +682,6 @@ fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
 }
 
 #[test]
-/// Clients cache the target's config, so the key survives a restart, and a damaged key file
-/// stops the listener instead of quietly becoming a new key.
 fn odoh_target_key_survives_reload_and_is_never_replaced() {
     let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
@@ -728,7 +707,6 @@ fn odoh_target_key_survives_reload_and_is_never_replaced() {
 }
 
 #[test]
-/// The gateway key has its own file, so replacing it leaves the ODoH target key alone.
 fn ohttp_gateway_key_survives_reload_and_is_never_replaced() {
     let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
@@ -775,8 +753,6 @@ fn quic_reset_key_follows_the_private_key() {
 }
 
 #[test]
-/// The target key is read before the DoH listener it changes closes, so a damaged key file
-/// fails the reload and leaves plain DoH up.
 fn a_bad_odoh_key_on_reload_keeps_the_doh_listener() {
     bad_key_on_reload_keeps_the_doh_listener("odoh-target.key", |cfg| Config {
         odoh_target: true,

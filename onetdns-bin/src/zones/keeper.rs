@@ -1,5 +1,3 @@
-//! What keeps each zone this server serves, which decides who may change it.
-
 use onetdns_authority::Zone;
 use onetdns_config::Config;
 use onetdns_proto::Name;
@@ -10,17 +8,11 @@ use super::secondary::is_transferred;
 /// Told from the zone itself: the config may by now name another file or source for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Keeper {
-    /// A file `[[zones]]` names.
     Config,
-    /// A file in `zones_dir`.
     Directory,
-    /// This process alone, until it ends.
     Memory,
-    /// The primary it is transferred from.
     Primary,
-    /// The task that publishes this server's catalog.
     Publisher,
-    /// A database, etcd or LMDB.
     External,
 }
 
@@ -36,7 +28,6 @@ impl Keeper {
         }
     }
 
-    /// As the management API names it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Config => "config",
@@ -49,8 +40,6 @@ impl Keeper {
     }
 }
 
-/// Whether the config gives the name `origin` to a zone of its own: one in `[[zones]]` or
-/// `[[secondary]]`, or a catalog this server follows or publishes.
 pub(super) fn named_in_config(cfg: &Config, origin: &Name) -> bool {
     let files = cfg.zones.iter().map(|zone| &zone.origin);
     let transferred = cfg

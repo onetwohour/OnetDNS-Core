@@ -1,92 +1,60 @@
-//! Oblivious DoH (RFC 9230) and Oblivious HTTP (RFC 9458) on a DoH listener: the traits an
-//! implementor fills in, and the routes that reach them.
-
 use super::target::path_of;
 use super::{AppResponse, HttpReply, STATUS_BAD_REQUEST, STATUS_UNSUPPORTED_MEDIA_TYPE};
 
 pub const ODOH_MEDIA_TYPE: &str = "application/oblivious-dns-message";
 
-/// Where an Oblivious DoH target publishes its ObliviousDoHConfigs.
 pub const ODOH_CONFIGS_PATH: &str = "/.well-known/odohconfigs";
 
-/// The largest ObliviousDoHMessage: a type byte and two fields with 16-bit lengths.
+/// A type byte and two fields with 16-bit lengths.
 pub const MAX_ODOH_MESSAGE: usize = 1 + 2 * (2 + u16::MAX as usize);
 
-/// Oblivious DoH (RFC 9230) on a DoH listener. This crate only routes requests by media type, path
-/// and the proxy variables; the implementor opens, resolves, seals and relays.
 pub trait Oblivious {
-    /// The ObliviousDoHConfigs served at `ODOH_CONFIGS_PATH`; `None` when this listener is not a
-    /// target.
     fn configs(&self) -> Option<Vec<u8>>;
 
-    /// An ObliviousDoHMessage POSTed to the DoH path for this server to answer.
     fn target(&self, message: &[u8]) -> ObliviousReply;
 
-    /// An ObliviousDoHMessage to relay to the target the `targethost` and `targetpath` variables
-    /// name, both percent-decoded.
     fn proxy(&self, target_host: &str, target_path: &str, message: &[u8]) -> ObliviousReply;
 }
 
 pub enum ObliviousReply {
-    /// A 200 carrying this ObliviousDoHMessage.
     Message(Vec<u8>),
     Status(&'static str),
-    /// No response; the connection closes, as for a DNS query the handler does not answer.
     Drop,
-    /// No response to this message alone. A proxy carries other clients' messages on the same
-    /// connection, so closing it would drop theirs too.
+    /// A proxy carries other clients' messages on the same connection.
     Unanswered,
-    /// The target's non-200 status, passed on with Proxy-Status `received-status`.
     TargetStatus(u16),
-    /// The proxy relayed nothing back: this status, and the Proxy-Status error type saying why.
     ProxyError {
         status: &'static str,
         error: &'static str,
     },
 }
 
-/// RFC 9540's Oblivious Gateway Resource: POST takes encapsulated requests, GET returns the key
-/// configuration.
+/// RFC 9540.
 pub const OHTTP_GATEWAY_PATH: &str = "/.well-known/ohttp-gateway";
 pub const OHTTP_REQUEST_MEDIA_TYPE: &str = "message/ohttp-req";
 pub const OHTTP_RESPONSE_MEDIA_TYPE: &str = "message/ohttp-res";
 pub const OHTTP_KEYS_MEDIA_TYPE: &str = "application/ohttp-keys";
 
-/// Oblivious HTTP (RFC 9458) on this listener: a gateway in front of its DoH path, relay resources,
-/// or both. This crate routes the requests; the implementor decapsulates, answers, encapsulates
-/// and relays.
 pub trait ObliviousHttp {
-    /// The `application/ohttp-keys` body served by GET at `OHTTP_GATEWAY_PATH`; `None` when this
-    /// listener is no gateway.
     fn keys(&self) -> Option<Vec<u8>>;
 
-    /// An Encapsulated Request POSTed to `OHTTP_GATEWAY_PATH`; `None` when this listener is no
-    /// gateway.
     fn answer(&self, encapsulated: &[u8]) -> Option<GatewayReply>;
 
-    /// Whether `path`, without its query, is one of this listener's relay resources.
     fn relays(&self, path: &[u8]) -> bool;
 
-    /// An Encapsulated Request POSTed to a path `relays` accepted, passed to that resource's
-    /// gateway.
     fn relay(&self, path: &[u8], encapsulated: &[u8]) -> ObliviousReply;
 }
 
 pub enum GatewayReply {
-    /// A 200 carrying this Encapsulated Response.
     Response(Vec<u8>),
-    /// An error found before the request could be decapsulated, so it cannot be encapsulated
-    /// either.
     Status(&'static str),
-    /// No response to this request alone. A relay carries other clients' requests on the same
-    /// connection, so closing it would drop theirs too.
+    /// A relay carries other clients' requests on the same connection.
     Unanswered,
 }
 
 pub(super) enum Route {
     Doh,
     Respond(AppResponse<'static>),
-    /// Send nothing and close the connection.
     Drop,
 }
 
@@ -99,8 +67,6 @@ impl Route {
     }
 }
 
-/// Routes the Oblivious DoH requests; everything else stays DoH. `oblivious_body` is the body of a
-/// POST whose content type is the ODoH one.
 pub(super) fn route_oblivious(
     method: &[u8],
     path: &[u8],
@@ -121,8 +87,7 @@ pub(super) fn route_oblivious(
     let Some(oblivious) = oblivious else {
         return Route::Respond(AppResponse::Status(STATUS_UNSUPPORTED_MEDIA_TYPE));
     };
-    // Path segments after the DoH path name a client, which means nothing for a message the proxy
-    // relayed.
+    // Segments after the DoH path name a client, which means nothing behind a proxy.
     if path_only != expected_path.as_bytes() {
         return Route::Respond(AppResponse::Status("404"));
     }
@@ -140,8 +105,6 @@ pub(super) fn route_oblivious(
     relayed_route(reply, HttpReply::oblivious_message)
 }
 
-/// The response for what the ODoH or OHTTP implementor decided. `message` wraps a 200 body in the
-/// protocol's media type.
 fn relayed_route(reply: ObliviousReply, message: fn(Vec<u8>) -> HttpReply) -> Route {
     let response = match reply {
         ObliviousReply::Message(body) => AppResponse::Http(message(body)),
@@ -160,9 +123,6 @@ fn relayed_route(reply: ObliviousReply, message: fn(Vec<u8>) -> HttpReply) -> Ro
     Route::Respond(response)
 }
 
-/// Routes Oblivious HTTP: the gateway's key configuration and requests, and the relay resources.
-/// `Route::Doh` leaves the request to the other routes. `ohttp_body` is the body of a POST whose
-/// content type is `message/ohttp-req`.
 pub(super) fn route_ohttp(
     method: &[u8],
     path: &[u8],
@@ -203,9 +163,6 @@ pub(super) fn route_ohttp(
     })
 }
 
-/// The `targethost` and `targetpath` variables of a proxy request, percent-decoded. `Ok(None)`
-/// when neither is there. Each must appear once, decode to printable ASCII, and the path must
-/// start with `/`; anything else is a malformed proxy request.
 fn proxy_target(path: &[u8]) -> Result<Option<(String, String)>, ()> {
     let Some(query) = path.splitn(2, |&b| b == b'?').nth(1) else {
         return Ok(None);

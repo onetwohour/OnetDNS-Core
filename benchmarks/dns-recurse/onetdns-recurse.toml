@@ -10,5 +10,5 @@ cache_enabled = true
 cache_size = 20000
 querylog = false
 root_hints = ["127.0.1.1"]
-# 가짜 루트 계층이 루프백에 있으므로 벤치에서만 사설 대상 질의를 허용한다.
+# The benchmark's root servers are on loopback.
 recurse_allow_server = ["127.0.0.0/8"]

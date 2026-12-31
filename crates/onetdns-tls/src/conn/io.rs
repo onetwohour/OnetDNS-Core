@@ -1,6 +1,3 @@
-//! What a connection and its handshake share about records: the protection each direction uses,
-//! alerts, and what a record may hold while the handshake runs.
-
 use std::io::Read;
 
 use crate::aead::{aead_for_suite, RecordCrypto, TAG_LEN};
@@ -21,10 +18,7 @@ pub(super) const ALERT_USER_CANCELED: u8 = 90;
 
 pub(super) const CHANGE_CIPHER_SPEC: [u8; 6] = [20, 3, 3, 0, 1, 1];
 
-/// Keeps close_notify apart from errors. A warning-level user_canceled is not an error: RFC 8446
-/// counts it as a closure alert and the sender follows it with close_notify, which is read next. A
-/// fatal alert in 1.2 ends the connection at once (RFC 5246). `None` when the record holds only a
-/// warning-level user_canceled; the caller reads the next record.
+/// RFC 8446: close_notify follows a user_canceled.
 pub(super) fn alert_error(payload: &[u8]) -> Option<TlsError> {
     if payload.len() < 2 || payload.len() % 2 != 0 {
         return Some(TlsError::Decode);
@@ -40,9 +34,7 @@ pub(super) fn alert_error(payload: &[u8]) -> Option<TlsError> {
     close_notify.then_some(TlsError::CloseNotify)
 }
 
-/// TLS 1.3 puts exactly one alert per record and ignores the level, so user_canceled is a closure
-/// alert at any level. An empty record is not an alert, and a wrong length means the alert could
-/// not be read. Returns as `alert_error` does.
+/// TLS 1.3 puts one alert in a record and ignores its level.
 pub(super) fn tls13_alert_error(payload: &[u8]) -> Option<TlsError> {
     match payload {
         [] => Some(TlsError::UnexpectedMessage),
@@ -58,7 +50,6 @@ pub(super) enum RecordLayer {
 }
 
 impl RecordLayer {
-    /// Appends the protected record, header included, to `out`.
     pub(super) fn seal_into(
         &mut self,
         ct: ContentType,
@@ -70,8 +61,6 @@ impl RecordLayer {
         self.finish(ct, start, out)
     }
 
-    /// Makes room at the end of `out` for what precedes the plaintext of a record, with capacity
-    /// for `expected` bytes of it, and returns where the record starts.
     pub(super) fn begin(&self, expected: usize, out: &mut Vec<u8>) -> usize {
         let start = out.len();
         let prefix = self.prefix_len();
@@ -80,7 +69,6 @@ impl RecordLayer {
         start
     }
 
-    /// Protects what follows the room `begin` made. A failure takes all of it back out of `out`.
     pub(super) fn finish(
         &mut self,
         ct: ContentType,
@@ -94,12 +82,10 @@ impl RecordLayer {
         .inspect_err(|_| out.truncate(start))
     }
 
-    /// How much of a record comes before its plaintext.
     pub(super) fn prefix_len(&self) -> usize {
         HEADER_LEN + self.explicit_len()
     }
 
-    /// How much of a fragment comes before what it protects.
     pub(super) fn explicit_len(&self) -> usize {
         match self {
             RecordLayer::Tls13(_) => 0,
@@ -107,8 +93,7 @@ impl RecordLayer {
         }
     }
 
-    /// The decrypting side checks the plaintext limit. A changed record version is `Decrypt`: the
-    /// version is AEAD additional data, so it fails authentication.
+    /// The version is authenticated, so a changed one is `Decrypt`.
     pub(super) fn open<'a>(
         &mut self,
         rec: TlsRecord<'a>,
@@ -126,8 +111,6 @@ impl RecordLayer {
     }
 }
 
-/// Appends `data` in records of `content_type`, split to the record limit, under `write` or in
-/// plaintext.
 pub(super) fn seal(
     write: &mut Option<RecordLayer>,
     content_type: ContentType,
@@ -146,12 +129,10 @@ pub(super) fn seal(
     Ok(())
 }
 
-/// What tells the peer of `error`, when it hears of that one.
 pub(super) fn fatal_alert(error: &TlsError) -> Option<[u8; 2]> {
     Some([ALERT_LEVEL_FATAL, error.alert()?])
 }
 
-/// Record protection under a TLS 1.3 traffic secret.
 pub(super) fn record_crypto(secret: &Secret) -> Result<RecordCrypto, TlsError> {
     let (hash, key_len) = suite_params(secret.suite).ok_or(TlsError::Internal)?;
     let aead = aead_for_suite(secret.suite).ok_or(TlsError::Internal)?;
@@ -159,8 +140,6 @@ pub(super) fn record_crypto(secret: &Secret) -> Result<RecordCrypto, TlsError> {
     Ok(RecordCrypto::new(aead, &key, iv))
 }
 
-/// Waits for the next record and reads it into `buf`. `Eof` when the connection closes before the
-/// first byte.
 pub(super) fn read_record<'a, S: Read + ?Sized>(
     s: &mut S,
     buf: &'a mut Vec<u8>,
@@ -180,8 +159,6 @@ pub(super) fn read_record<'a, S: Read + ?Sized>(
     Ok(TlsRecord::new(header, buf))
 }
 
-/// The handshake data a plaintext record carries, or `None` for an alert that ends nothing and for
-/// a ChangeCipherSpec a middlebox may expect, which only `drop_ccs` allows.
 pub(super) fn plain_data(record: TlsRecord<'_>, drop_ccs: bool) -> Result<Option<&[u8]>, TlsError> {
     if record.fragment.len() > MAX_FRAGMENT {
         return Err(TlsError::RecordOverflow);
@@ -194,8 +171,7 @@ pub(super) fn plain_data(record: TlsRecord<'_>, drop_ccs: bool) -> Result<Option
     }
 }
 
-/// `plain_data` once the peer protects its records. Plaintext alerts still count: a peer failing on
-/// this side's ServerHello has no handshake keys yet.
+/// Plaintext alerts still count: a failing peer may have no keys yet.
 pub(super) fn protected_data<'a>(
     record: TlsRecord<'a>,
     read: &mut RecordCrypto,
@@ -221,8 +197,7 @@ pub(super) fn is_ccs(record: &TlsRecord<'_>) -> bool {
         && record.fragment == [1]
 }
 
-/// `Decode` when incomplete. Leftover bytes are `UnexpectedMessage`: at a key change the message
-/// must end at the record boundary.
+/// At a key change the message must end at the record boundary.
 pub(super) fn parse_exact_handshake(bytes: &[u8]) -> Result<HandshakeMsg, TlsError> {
     let (message, used) = HandshakeMsg::parse(bytes)?.ok_or(TlsError::Decode)?;
     if used != bytes.len() {

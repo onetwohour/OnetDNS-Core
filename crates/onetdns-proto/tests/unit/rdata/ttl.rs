@@ -40,7 +40,7 @@ fn one_rrset_leaves_with_one_ttl() {
 }
 
 #[test]
-/// Case-insensitive, per RFC 4343.
+/// RFC 4343.
 fn case_does_not_split_an_rrset() {
     let mut records = vec![
         a("Host.Example.COM", 900, 10),
@@ -51,7 +51,6 @@ fn case_does_not_split_an_rrset() {
 }
 
 #[test]
-/// A value zeroed by the ceiling pulls its whole RRset to 0.
 fn the_ceiling_rule_runs_before_the_rrset_rule() {
     let mut records = vec![
         a("host.example.com", 0x8000_0000, 10),
@@ -62,7 +61,6 @@ fn the_ceiling_rule_runs_before_the_rrset_rule() {
 }
 
 #[test]
-/// OPT's TTL field holds extended rcode and DO, not a lifetime.
 fn the_opt_pseudo_record_is_left_alone() {
     let flags = 0x8000_0000u32;
     let mut records = vec![Record {

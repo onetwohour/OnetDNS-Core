@@ -28,7 +28,6 @@ fn stats_recorded_for_all_strategies() {
 }
 
 #[test]
-/// A label names a TLS server, which several addresses can serve.
 fn upstreams_sharing_a_label_keep_their_own_stats() {
     let upstreams = || {
         ["127.0.0.1:853", "127.0.0.2:853"]
@@ -49,7 +48,6 @@ fn upstreams_sharing_a_label_keep_their_own_stats() {
 }
 
 #[test]
-/// The file is older than what the process taken over from timed since saving it.
 fn a_handed_over_latency_replaces_a_saved_one() {
     let good: SocketAddr = "127.0.0.1:53001".parse().unwrap();
     let report = |ewma_ms| UpstreamStatReport {
@@ -120,7 +118,6 @@ fn added_counts_sum_and_the_latency_average_stays_with_own_samples() {
 }
 
 #[test]
-/// Counts read one after another can take in an answer between them.
 fn a_snapshot_never_counts_more_answers_than_queries() {
     let good: SocketAddr = "127.0.0.1:53001".parse().unwrap();
     let forwarder = Forwarder::new(vec![good], Duration::from_secs(3));

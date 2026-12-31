@@ -1,9 +1,3 @@
-//! Session resumption: the resumption state goes into a ticket given to the client, and the server
-//! restores it by opening the ticket instead of remembering it.
-//!
-//! Tickets are encrypted and authenticated; otherwise a client could make up resumption state and
-//! this side would trust it.
-
 use zeroize::Zeroizing;
 
 use crate::aead::{aead_open, aead_seal, Aead};
@@ -14,7 +8,6 @@ pub const MAX_TICKET_LIFETIME_SECS: u32 = 604_800;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsSession {
-    /// Not reused for another SNI.
     pub server_name: String,
 
     pub suite: u16,
@@ -22,7 +15,7 @@ pub struct TlsSession {
     pub psk: Vec<u8>,
 
     pub ticket: Vec<u8>,
-    /// Added to hide the age.
+    /// RFC 8446's ticket_age_add.
     pub lifetime_secs: u32,
     pub age_add: u32,
 
@@ -32,7 +25,6 @@ pub struct TlsSession {
 
     pub server_transport_params: Vec<u8>,
 
-    /// The age is measured from here.
     pub obtained_at_ms: u64,
 }
 
@@ -57,7 +49,6 @@ impl TlsSession {
         age_secs < self.lifetime_secs.min(MAX_TICKET_LIFETIME_SECS) as u64
     }
 
-    /// Bytes the session holds in memory, itself and its allocations, counted by capacity.
     pub fn footprint(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.server_name.capacity()
@@ -67,23 +58,17 @@ impl TlsSession {
             + self.server_transport_params.capacity()
     }
 
-    /// None for an unknown suite. RFC 8446 lets a PSK be used with another suite that has the same
-    /// hash.
+    /// RFC 8446 lets a PSK go with another suite of the same hash.
     pub(crate) fn hash(&self) -> Option<crate::keyschedule::Hash> {
         crate::keyschedule::suite_params(self.suite).map(|(hash, _)| hash)
     }
 }
 
-/// What a client keeps to resume: the secret its handshake ended with and the newest ticket the
-/// server sent. It resumes with one session, so a newer ticket replaces the one before, and only
-/// the ticket taken costs a PSK derivation.
 pub(crate) struct ClientResumption {
     server_name: String,
     hash: crate::keyschedule::Hash,
     suite: u16,
-    /// Covers the handshake through the server Finished.
     master: Vec<u8>,
-    /// The newest ticket and when it came, until taken.
     ticket: Option<(crate::msg::NewSessionTicket, u64)>,
 }
 
@@ -117,7 +102,6 @@ impl ClientResumption {
         }
     }
 
-    /// The session from the newest ticket since the last call.
     pub(crate) fn take_session(
         &mut self,
         alpn: Option<&[u8]>,
@@ -140,7 +124,6 @@ impl ClientResumption {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// Resumption state carried inside a ticket.
 pub struct ResumptionState {
     pub server_name: Option<String>,
 
@@ -162,13 +145,12 @@ impl Drop for ResumptionState {
 }
 
 impl ResumptionState {
-    /// Same rule as `TlsSession::hash`.
+    /// RFC 8446 lets a PSK go with another suite of the same hash.
     pub(crate) fn hash(&self) -> Option<crate::keyschedule::Hash> {
         crate::keyschedule::suite_params(self.suite).map(|(hash, _)| hash)
     }
 
-    /// Past its lifetime. The ticket age the client reports serves only 0-RTT freshness checks
-    /// (RFC 8446), which this crate does not make.
+    /// RFC 8446: the reported ticket age serves only 0-RTT freshness checks.
     pub(crate) fn expired(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.issued_ms) > u64::from(self.lifetime_secs) * 1000
     }
@@ -289,8 +271,7 @@ impl Ticketer {
         ticketer
     }
 
-    /// Opens every ticket sealed with it and forges new ones, so it goes only to a process taking
-    /// over this one's listeners. Never store it.
+    /// Opens every ticket and forges new ones: only for the process that takes over.
     pub fn key(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(self.key)
     }
@@ -303,7 +284,6 @@ impl Ticketer {
         Some([&nonce[..], &sealed].concat())
     }
 
-    /// None when authentication fails; tickets from another server or tampered ones stop here.
     pub fn open(&self, ticket: &[u8]) -> Option<ResumptionState> {
         let (nonce, sealed) = ticket.split_first_chunk()?;
         let state = aead_open(Aead::Aes256Gcm, &self.key, nonce, TICKET_AAD, sealed).ok()?;

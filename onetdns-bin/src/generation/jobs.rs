@@ -1,6 +1,3 @@
-//! Background jobs a generation owns, and stopping them before the next generation starts its
-//! own.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -14,10 +11,7 @@ use crate::zones::signing::spawn_resign_timer;
 use crate::zones::ZoneState;
 use crate::{filters, resolver::upstream, tls_material};
 
-/// Starts the list refresh, DNSSEC re-signing, ACME renewal and upstream statistics writer after
-/// stopping and joining the ones started before. `jobs` joins them when it retires, so once that
-/// returns no download, signature, certificate order or statistics write of theirs is still running.
-/// A hot apply does not restart them, so each reads `runtime_cfg` as it runs.
+/// Joins the ones started before, so none of theirs still runs.
 pub(super) fn singletons_restart(
     jobs: Arc<JobGroup>,
     runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
@@ -57,28 +51,19 @@ pub(super) fn singletons_restart(
     })
 }
 
-/// Jobs stopped and restarted on config changes, each group with its own stop signal. When a
-/// generation ends, `spawn_retire` signals every group; a group added without it outlives its
-/// generation.
+/// `spawn_retire` must signal every group, or it outlives its generation.
 #[derive(Clone)]
 pub(crate) struct GenerationJobs {
-    /// DHCP, DHCPv6, router advertisements and TFTP.
     pub(crate) edge: Arc<JobGroup>,
-    /// Jobs attached to the recursive resolver; rebuilding it stops the old ones.
     pub(super) recursor: Arc<JobGroup>,
     pub(super) control: ControlListeners,
-    /// Secondary zone refresh and upkeep of the published catalog.
     pub(crate) zone_transfer: Arc<JobGroup>,
     pub(crate) lease_sync: Arc<JobGroup>,
-    /// Restarted when the zone list or interval changes.
     pub(crate) zsk_rollover: Arc<JobGroup>,
-    /// Jobs only one process may run, so a handoff stops them before the next process starts its
-    /// own.
     pub(crate) singletons: Arc<JobGroup>,
 }
 
 impl GenerationJobs {
-    /// Only the management listeners carry over from the previous generation.
     pub(super) fn new(control: ControlListeners) -> Self {
         Self {
             edge: Arc::default(),
@@ -91,8 +76,6 @@ impl GenerationJobs {
         }
     }
 
-    /// Starts the thread that signals every registered group when the generation ends; without it
-    /// those threads hold their ports into the next generation.
     pub(super) fn spawn_retire(
         &self,
         shutdown: Arc<Signal>,

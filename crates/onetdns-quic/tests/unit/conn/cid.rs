@@ -57,8 +57,6 @@ fn stateless_reset_closes_connection() {
 }
 
 #[test]
-/// A peer that never acknowledges keeps the congestion window full, so nothing queued leaves.
-/// Each PATH_CHALLENGE must not add a PATH_RESPONSE to that queue; the newest one is enough.
 fn unacknowledged_path_challenges_queue_one_response() {
     let (mut client, mut server) = established_doq_pair();
     server.bytes_in_flight = server.cwnd;
@@ -96,9 +94,6 @@ fn deliver_frames(
 }
 
 #[test]
-/// RFC 9000 says to stop using such an ID and send RETIRE_CONNECTION_ID. Using it would send
-/// packets the peer no longer accepts, and a reset token is not checked against a retired ID.
-/// An ID arriving late with a retired sequence is retired at once.
 fn peer_connection_ids_are_retired_as_the_peer_asks() {
     let (mut client, mut server) = established_doq_pair();
     assert_eq!(peer_sequences(&server), [0]);
@@ -170,7 +165,6 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
 }
 
 #[test]
-/// RFC 9000 makes a sequence or an ID that comes again with other content a protocol violation.
 fn an_issued_connection_id_never_changes() {
     let issued = |sequence, id, token| Frame::NewConnectionId {
         sequence,
@@ -198,8 +192,6 @@ fn the_smallest_sequence_left_takes_over() {
 }
 
 #[test]
-/// NEW_CONNECTION_ID frames come out of order too, so an ID retired once stays retired, and it is
-/// announced once until the peer acknowledges that.
 fn a_late_connection_id_stays_retired() {
     let (mut client, mut server) = established_doq_pair();
     for late in [new_cid(2, 2), new_cid(3, 0), new_cid(1, 0), new_cid(1, 0)] {
@@ -225,8 +217,6 @@ fn retirements_the_peer_never_acknowledges_are_bounded() {
 }
 
 #[test]
-/// RFC 9000 requires PROTOCOL_VIOLATION when a sender using a zero-length destination ID
-/// receives this frame.
 fn new_connection_id_is_refused_by_a_zero_length_sender() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -249,9 +239,6 @@ fn new_connection_id_is_refused_by_a_zero_length_sender() {
 }
 
 #[test]
-/// That ID is issued by the peer too and counts toward this side's limit; leaving it out would
-/// miss a server over the limit. Announcing the same ID again with NEW_CONNECTION_ID is not an
-/// error.
 fn preferred_address_connection_id_counts_as_sequence_one() {
     let mut tp = TransportParams::server_defaults();
     tp.preferred_address = Some(preferred_address(b"PREFERID"));
@@ -284,8 +271,6 @@ fn preferred_address_connection_id_counts_as_sequence_one() {
 }
 
 #[test]
-/// The server sends such a client short header packets with no destination ID and checks
-/// initial_source_connection_id as zero length.
 fn client_with_zero_length_connection_id_exchanges_query() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),

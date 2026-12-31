@@ -26,14 +26,11 @@ fn stored(layer: &ServeStaleLayer) -> usize {
     layer.store.each().map(|store| store.len()).sum()
 }
 
-/// A response cache nothing clears, for a layer whose inner resolver has none.
 fn cache() -> CacheHandle {
     crate::cache::CacheLayer::new(Mock::new(0, ResponseCode::ServFail.0), 1, 1, 0, 1, 0, 1).handle()
 }
 
 #[test]
-/// Clearing the response cache clears what the layer keeps too: neither its fresh copy nor, once
-/// the upstream fails, its stale one goes out.
 fn a_cleared_cache_takes_the_stale_copies_with_it() {
     let below = crate::cache::CacheLayer::new(
         Arc::new(FailAfterFirst {
@@ -74,7 +71,6 @@ fn a_cleared_cache_takes_the_stale_copies_with_it() {
 }
 use crate::native::Resolver;
 
-/// Answers once, then fails.
 struct FailAfterFirst {
     n: AtomicU32,
 }
@@ -204,7 +200,6 @@ fn serve_stale_reply_ttl_is_never_zero() {
 
 #[test]
 fn serve_stale_refresh_serves_stale_then_refreshes() {
-    /// Slow from the second call on.
     struct SlowAfterFirst {
         calls: AtomicU32,
     }
@@ -264,12 +259,10 @@ fn serve_stale_refresh_serves_stale_then_refreshes() {
 
 #[test]
 fn stale_first_answers_without_waiting_for_upstream() {
-    /// Slow after the first call.
     struct SlowAfterFirst {
         calls: AtomicU32,
     }
     impl Resolver for SlowAfterFirst {
-        /// Answers with a 1-second TTL.
         fn resolve(&self, req: &Message) -> Option<Message> {
             if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
                 std::thread::sleep(Duration::from_millis(500));
@@ -311,9 +304,7 @@ fn stale_first_answers_without_waiting_for_upstream() {
 }
 
 #[test]
-/// Otherwise the refresh would touch what is gone.
 fn dropping_serve_stale_waits_for_active_refresh() {
-    /// Blocks until released.
     struct BlockingRefresh {
         entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         release: Arc<(Mutex<bool>, Condvar)>,
@@ -378,10 +369,7 @@ fn refreshes_run_at_once_up_to_the_thread_budget() {
 
 #[cfg(unix)]
 #[test]
-/// Each refresh holds its thread until released. Runs only in the child process, where the
-/// budget is small and nothing else takes from it.
 fn refreshes_fill_the_thread_budget() {
-    /// Blocks every call until released.
     struct Held {
         entered: AtomicU32,
         release: Arc<(Mutex<bool>, Condvar)>,
@@ -399,8 +387,7 @@ fn refreshes_fill_the_thread_budget() {
             None
         }
     }
-    /// Releases the held calls when dropped, so that a failed assertion does not leave the
-    /// layer's drop waiting on them forever.
+    /// So that a failed assertion does not leave the layer's drop waiting forever.
     struct Release(Arc<(Mutex<bool>, Condvar)>);
     impl Drop for Release {
         fn drop(&mut self) {
@@ -432,7 +419,6 @@ fn refreshes_fill_the_thread_budget() {
         None,
         false,
     );
-    // Dropped before the layer.
     let _release = Release(release);
     for index in 0..=budget {
         let request = query(&format!("held-{index}.test"), RecordType::A);
@@ -485,8 +471,6 @@ fn serve_stale_store_honors_capacity_and_keeps_used_entries() {
 }
 
 #[test]
-/// An authority can put thousands of records in one answer, so the store charges each answer
-/// what it holds and keeps no more than its count of datagram-sized answers would.
 fn serve_stale_store_charges_what_answers_hold() {
     const RECORDS: u32 = 40;
     let cap = 64;
@@ -511,7 +495,6 @@ fn serve_stale_store_charges_what_answers_hold() {
         let answer = answer_message(request.header.id, name, RecordType::A, records);
         layer.store_answer(&request, key(&request), &answer);
     }
-    // Each answer holds at least its records, whatever else it costs.
     let least = RECORDS as usize * std::mem::size_of::<Record>();
     let held = stored(&layer);
     assert!(held > 0, "예산 안에 드는 응답도 저장하지 않았습니다");
@@ -609,7 +592,6 @@ fn serve_stale_fresh_window_is_capped_by_rrsig_expiration() {
 }
 
 #[test]
-/// Storing it would serve it when the upstream is down.
 fn serve_stale_rejects_unrelated_lame_answer() {
     struct UnrelatedAnswer {
         calls: AtomicU32,
@@ -710,7 +692,6 @@ fn serve_stale_fresh_hit_ages_and_expires_each_additional_rr() {
 }
 
 #[test]
-/// A query can be held up between finding its answer fresh and building it.
 fn a_fresh_hit_at_the_end_of_its_ttl_keeps_its_answer() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::NoError.0),
@@ -791,7 +772,6 @@ fn serve_stale_does_not_resurrect_expired_additional_records() {
 }
 
 #[test]
-/// Resetting the stale window revives the main answer, not a much shorter additional record.
 fn serve_stale_ttl_reset_preserves_per_record_ttl_offsets() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::ServFail.0),
@@ -945,12 +925,10 @@ fn non_query_envelope_bypasses_semantic_state() {
     assert_eq!(stored(&layer), 0);
 }
 
-/// Stores a stale answer of 192.0.2.1 for `request`.
 fn put_stale(layer: &ServeStaleLayer, request: &Message) {
     put_stale_for(layer, request, Duration::from_secs(60));
 }
 
-/// Stores a stale answer of 192.0.2.1 for `request` that may be served for `window`.
 fn put_stale_for(layer: &ServeStaleLayer, request: &Message, window: Duration) {
     let name = request.questions[0].name.clone();
     let now = Uptime::now();
@@ -978,7 +956,6 @@ fn put_stale_for(layer: &ServeStaleLayer, request: &Message, window: Duration) {
         .put_weighted(key(request), entry, bytes);
 }
 
-/// Answers SERVFAIL, as the response cache does while it remembers a failure.
 struct RemembersFailure;
 
 impl Resolver for RemembersFailure {
@@ -1018,7 +995,6 @@ fn a_remembered_failure_gets_the_stale_answer_with_or_without_a_deadline() {
     }
 }
 
-/// Hands up its answer with the rule of a name server it met.
 struct Ruled;
 
 impl Resolver for Ruled {
@@ -1035,8 +1011,6 @@ impl Resolver for Ruled {
 }
 
 #[test]
-/// The stale answer came before the rule; served in place of the new answer, it would skip
-/// the rule.
 fn an_answer_with_a_nameserver_rule_removes_the_stale_answer_and_is_not_kept() {
     for (client_timeout, stale_first) in [
         (None, false),
@@ -1080,7 +1054,6 @@ fn an_answer_with_a_nameserver_rule_removes_the_stale_answer_and_is_not_kept() {
     }
 }
 
-/// Answers with `0` for its rcode and no records: NXDOMAIN, or NODATA under NOERROR.
 struct Denies(u16);
 
 impl Resolver for Denies {
@@ -1093,8 +1066,7 @@ impl Resolver for Denies {
 }
 
 #[test]
-/// RFC 8767 counts a denial as an answer, so the old answer it replaces may not be served once the
-/// upstream fails.
+/// RFC 8767 counts a denial as an answer.
 fn a_denial_removes_the_stale_answer_on_every_path() {
     for rcode in [ResponseCode::NXDomain.0, ResponseCode::NoError.0] {
         for (client_timeout, stale_first) in [
@@ -1132,7 +1104,6 @@ fn a_denial_removes_the_stale_answer_on_every_path() {
     }
 }
 
-/// After `delay`, answers with `address`, or fails without one.
 struct AnswersAfter {
     delay: Duration,
     address: Option<Ipv4Addr>,
@@ -1217,8 +1188,6 @@ fn a_restarted_window_does_not_cut_a_newer_answer_short() {
 }
 
 #[test]
-/// Judged before the wait, the stale answer would go out whole after its window closed; with its
-/// records picked after the wait, it would go out without its A.
 fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
     let fresh = Ipv4Addr::new(198, 51, 100, 7);
     for (delay, address) in [
@@ -1253,8 +1222,6 @@ fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
     }
 }
 
-/// A layer whose queries wait up to `timeout` for the answer `inner` brings, holding an expired
-/// answer for `request`.
 fn waiting(inner: AnswersAfter, timeout: Duration, request: &Message) -> ServeStaleLayer {
     let layer = ServeStaleLayer::new(
         Arc::new(inner),
@@ -1316,8 +1283,6 @@ fn queries_during_a_refresh_wait_for_its_answer() {
     }
 }
 
-/// While the upstream is down, every query for the name would otherwise hold its thread for the
-/// whole timeout.
 #[test]
 fn queries_after_a_refresh_proved_slow_do_not_wait_for_it_again() {
     let request = query("slow.example", RecordType::A);

@@ -56,7 +56,6 @@ fn nullable_marks_only_settings_without_a_default() {
 }
 
 #[test]
-/// Examples such as `127.0.0.1/32` belong in `meta`.
 fn the_unit_column_carries_only_units() {
     const UNITS: &[&str] = &[
         "", "seconds", "ms", "bytes", "entries", "hits", "hops", "threads", "qps", "%",

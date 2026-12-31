@@ -1,6 +1,3 @@
-//! Edits one table of an array such as `[[clients]]`: the other tables and the comments around them
-//! stay as they are.
-
 use onetdns_config::{Config, Rewrite};
 
 use super::{
@@ -9,7 +6,6 @@ use super::{
 };
 use crate::filters::same_rewrite;
 
-/// Returns the `[[clients]]` block and the client name.
 pub(crate) fn client_block_from_json(body: &str) -> Result<(String, String), String> {
     use onetdns_core::json;
     let j = json::parse(body).map_err(|e| format!("Could not parse the JSON request body: {e}"))?;
@@ -62,14 +58,12 @@ pub(crate) fn remove_client_block(text: &str, name: &str) -> Option<String> {
     edit_named_tables(text, "clients", name, |_| TableEdit::Remove).ok()?
 }
 
-/// One table of a `[[root]]` array, as the text writes it.
 struct ArrayTable<'a> {
     entries: &'a [TomlEntry],
     header: usize,
 }
 
 impl ArrayTable<'_> {
-    /// A table's keys follow its header up to the next one.
     fn assigned(&self, wanted: &str) -> Option<(usize, usize, &onetdns_config::toml::Value)> {
         self.entries[self.header + 1..]
             .iter()
@@ -95,7 +89,6 @@ impl ArrayTable<'_> {
         self.string("name") == Some(name)
     }
 
-    /// Empty when the key is absent.
     fn strings(&self, key: &str) -> Vec<&str> {
         self.assigned(key)
             .and_then(|(_, _, value)| value.as_array())
@@ -105,14 +98,11 @@ impl ArrayTable<'_> {
 }
 
 enum TableEdit {
-    /// Sets (`Some`, the TOML text of the value) or removes (`None`) keys.
     Keys(Vec<(&'static str, Option<String>)>),
     Remove,
 }
 
-/// Edits the `[[root]]` tables in place, so their comments stay and so does their order, which
-/// decides the client entry a client matches first. Returns the new text and how many tables `edit`
-/// picked, by naming keys or removing the table, even where the text stays as it was.
+/// The order of the tables decides which entry a client matches first.
 fn edit_array_tables(
     text: &str,
     root: &str,
@@ -158,9 +148,7 @@ fn edit_array_tables(
     Ok((splice_config_edits(text, splices), picked))
 }
 
-/// `text` with an inline `root = [...]` written as `[[root]]` tables, the form edits work on. They
-/// go ahead of the tables already written, which the reader adds after them; comments on the
-/// inline array are lost.
+/// Ahead of the tables already written, as the reader adds those after the array.
 fn inline_written_as_tables(text: &str, root: &str) -> Result<String, String> {
     let entries = onetdns_config::toml::top_entries(text)?;
     let inline = entries.iter().find_map(|entry| match entry {
@@ -208,7 +196,6 @@ fn inline_written_as_tables(text: &str, root: &str) -> Result<String, String> {
     })
 }
 
-/// `edit_array_tables` on the `[[root]]` tables named `name`; `None` when there is none.
 fn edit_named_tables(
     text: &str,
     root: &str,
@@ -225,7 +212,7 @@ fn edit_named_tables(
     Ok((picked > 0).then_some(out))
 }
 
-/// `text` with `table` at its end: anywhere else the table would take the keys after it.
+/// Anywhere else the table would take the keys after it.
 fn append_table(text: &str, table: &str) -> String {
     let mut out = text.to_string();
     if !out.is_empty() {
@@ -247,7 +234,6 @@ pub(crate) fn update_client_disable(
     .ok_or_else(|| format!("Client not found: {name}"))
 }
 
-/// Lists `id` in the `client_ids` of the client entries named `name`.
 pub(crate) fn add_client_id(text: &str, name: &str, id: &str) -> Result<String, String> {
     edit_named_tables(text, "clients", name, |client| {
         let mut ids = client.strings("client_ids");
@@ -257,8 +243,6 @@ pub(crate) fn add_client_id(text: &str, name: &str, id: &str) -> Result<String, 
     .ok_or_else(|| format!("Client not found: {name}"))
 }
 
-/// Removes `id`, however it is spelled, from the `client_ids` of every client entry, and returns
-/// the new text and how many entries listed it.
 pub(crate) fn remove_client_id(text: &str, id: &str) -> Result<(String, usize), String> {
     let id = onetdns_core::canonical_client_id(id);
     edit_array_tables(text, "clients", |client| {
@@ -278,8 +262,7 @@ pub(crate) fn remove_client_id(text: &str, id: &str) -> Result<(String, usize), 
     })
 }
 
-/// Writes `to` where the client entries named `name` list `from`, in `mac` or `client_ids`, however
-/// it is spelled: a device that made up a new hardware address keeps its policy.
+/// A device that made up a new hardware address keeps its policy.
 pub(crate) fn replace_client_mac(
     text: &str,
     name: &str,
@@ -328,8 +311,6 @@ pub(crate) fn replace_client_mac(
     Ok(out)
 }
 
-/// Adds the first admin account. Fails when a `users` entry already exists, so it is only for
-/// creating the first account.
 pub(crate) fn append_user_block(text: &str, name: &str, hash: &str) -> Result<String, String> {
     let users = onetdns_config::toml::parse(text)?;
     if users
@@ -361,8 +342,6 @@ pub(crate) fn rewrite_user_password_hash(
     .ok_or_else(|| format!("User not found: {name}"))
 }
 
-/// Sets the rewrite rule for `domain`, or removes it without an `answer`. Returns the new text and
-/// how many rules it replaced or removed.
 pub(crate) fn set_rewrite(
     text: &str,
     domain: &str,

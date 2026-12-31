@@ -1,5 +1,3 @@
-//! Management API: reads, edits, and applies the config file.
-
 use super::*;
 use crate::config::{
     conditional_hot_reload_keys, config_changed_keys, config_status_json,
@@ -14,7 +12,6 @@ use crate::config::edit::{
 };
 
 impl ControlDeps {
-    /// Checks a snippet merged into the current text without applying it.
     pub(super) fn config_validate(&self, toml: &str) -> Result<(), String> {
         let startup = self.cfg_text.clone().unwrap_or_default();
         let current = current_config_text(self.config_path.as_deref(), &startup)?;
@@ -76,7 +73,7 @@ impl ControlDeps {
     pub(super) fn config_schema(&self) -> String {
         let keys = || onetdns_config::KEYS.iter().map(|key| key.name);
         let list: Vec<String> = keys().map(onetdns_core::json::escape).collect();
-        // Uses the rule applying uses, or the dashboard would call a restarting key hot.
+        // The rule applying uses, or the dashboard would call a restarting key hot.
         let conditional_keys = conditional_hot_reload_keys(&self.runtime_cfg.load());
         let hot: Vec<String> = keys()
             .filter(|key| keys::is_hot(key) && !conditional_keys.contains(key))
@@ -133,8 +130,7 @@ impl ControlDeps {
         )
     }
 
-    /// Applies the saved file. When it already runs, re-reads the certificate files, which can be
-    /// renewed without a change to any key.
+    /// The certificate files can be renewed without a change to any key.
     pub(super) fn config_reload(&self) -> Result<String, String> {
         let mut result = self.edit_config(|text| Ok(text.to_string()))?;
         let slots = self.tls_slot_handle.lock_recover().clone();
@@ -177,7 +173,6 @@ fn current_config_text(
     }
 }
 
-/// Shared by apply and preview, so a preview judges the same keys.
 fn config_patch(body: &str) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
     let onetdns_core::json::Json::Obj(mut pairs) = onetdns_core::json::parse(body)
         .map_err(|_| "Could not parse the JSON request body".to_string())?
@@ -192,7 +187,6 @@ fn config_patch(body: &str) -> Result<Vec<(String, onetdns_core::json::Json)>, S
     Ok(pairs)
 }
 
-/// A null value removes the key, returning it to its default.
 fn apply_config_patch(
     text: &str,
     pairs: &[(String, onetdns_core::json::Json)],
@@ -210,7 +204,6 @@ fn apply_config_patch(
     edit_config_keys(text, &edits)
 }
 
-/// Judges a change as applying does, by comparing the whole new config with the running one.
 fn change_report(active: &Config, current: &str, proposed: &str) -> Result<String, String> {
     let (added, removed, changed) =
         onetdns_config::Config::diff_toml(current, proposed).map_err(|e| e.to_string())?;

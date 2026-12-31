@@ -1,5 +1,3 @@
-//! Adds or strips EDNS Client Subnet.
-
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -8,11 +6,9 @@ use onetdns_proto::{Edns, Message, RecordType};
 use super::outcome_to_option;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
-/// With a subnet attached, upstreams answer by client location, so this layer closes the UDP fast
-/// path.
+/// Answers then depend on the subnet, so this closes the UDP fast path.
 pub struct EcsLayer {
     inner: Arc<dyn Resolver>,
-    /// None strips an incoming option.
     option: Option<(u16, Vec<u8>)>,
 }
 
@@ -34,7 +30,6 @@ impl EcsLayer {
         }
     }
 
-    /// Keeps this server's client locations from reaching upstreams.
     pub fn strip(inner: Arc<dyn Resolver>) -> Self {
         EcsLayer {
             inner,
@@ -43,8 +38,7 @@ impl EcsLayer {
     }
 }
 
-/// The query fails when the EDNS record cannot be rebuilt, and the client sees SERVFAIL; without a
-/// log the cause is invisible. Called per query, so only powers of two are logged.
+/// The client sees only SERVFAIL. Logged at powers of two.
 fn ecs_encode_failed(error: &impl std::fmt::Display) {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -54,8 +48,6 @@ fn ecs_encode_failed(error: &impl std::fmt::Display) {
 }
 
 impl EcsLayer {
-    /// The request with this layer's client subnet in place of the client's; None when the EDNS
-    /// record carrying it cannot be built.
     fn with_subnet(&self, req: &Message) -> Option<Message> {
         let mut r = req.clone();
         let opt_index = r

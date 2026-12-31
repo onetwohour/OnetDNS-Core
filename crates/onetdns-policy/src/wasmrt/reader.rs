@@ -1,6 +1,3 @@
-//! Byte reader for the binary format. LEB128 integers are checked for length and for unused bits,
-//! which the format requires to be zero or a sign extension.
-
 use super::Error;
 
 pub(crate) struct Reader<'a> {
@@ -135,8 +132,6 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| Error::malformed("malformed UTF-8 encoding"))
     }
 
-    /// A vector length that cannot exceed `max`; a larger count would only make the caller
-    /// allocate for elements the input cannot hold.
     pub(crate) fn count(&mut self, max: u32, what: &str) -> Result<u32, Error> {
         let n = self.u32()?;
         if n > max {

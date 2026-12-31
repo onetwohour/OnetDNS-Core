@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// Without the secret, anyone able to write to Redis could plant answers this server sends.
 fn shared_cache_requires_secret_and_masks_credentials() {
     let base = Config {
         cachedb_redis_host: Some("127.0.0.1".into()),

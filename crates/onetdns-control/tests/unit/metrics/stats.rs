@@ -9,8 +9,6 @@ use crate::metrics::testing::{ask, stored, with_store};
 use crate::metrics::{channel, Action, AnonymizePrefixes, Recorder, RecorderOpts};
 
 #[test]
-/// The store and the recent log give the same page, newest first, and the cursor goes on
-/// where the page ended.
 fn a_search_pages_through_the_store_and_the_recent_log() {
     let dir = ScratchDir::new();
     for persist in [with_store(&dir), PersistOpts::default()] {
@@ -121,7 +119,6 @@ fn disabling_persistence_flushes_the_previous_files() {
 }
 
 #[test]
-/// A save that fails says so, and the next period writes what it held, with nothing new counted.
 fn a_failed_save_is_reported_and_tried_again() {
     let dir = ScratchDir::new();
     let stats_file = dir.join("stats-unwritable.json");
@@ -150,8 +147,6 @@ fn a_failed_save_is_reported_and_tried_again() {
 }
 
 #[test]
-/// Closing the old store first would leave none open, and the rollback to the unchanged
-/// configuration would then find nothing to do.
 fn a_store_that_cannot_open_leaves_the_old_one_writing() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
@@ -171,7 +166,6 @@ fn a_store_that_cannot_open_leaves_the_old_one_writing() {
 }
 
 #[test]
-/// A change whose stats file cannot be written fails before the store moves.
 fn a_stats_file_that_cannot_be_written_leaves_the_store_alone() {
     let dir = ScratchDir::new();
     let previous = PersistOpts {
@@ -186,7 +180,6 @@ fn a_stats_file_that_cannot_be_written_leaves_the_store_alone() {
     let (_recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), previous.clone());
     assert!(stats.reconfigure_persist(next).is_err());
     stats.reconfigure_persist(previous).unwrap();
-    // A writer holds its store's lock, so the store gone back from opens again.
     let reopened = crate::querylog::store::Store::open(
         &dir.join("querylog-elsewhere"),
         crate::querylog::store::Limits {
@@ -201,15 +194,12 @@ fn a_stats_file_that_cannot_be_written_leaves_the_store_alone() {
 }
 
 #[test]
-/// A prepared change that is dropped, as when a later step of an update fails, leaves the store
-/// and the stats file it names as they were: nothing written, nothing trimmed.
 fn a_dropped_change_leaves_what_it_names_as_it_was() {
     let dir = ScratchDir::new();
     let mut next = filled(&dir, "candidate", &["kept.example"]);
     let candidate = dir.join("candidate.json");
     std::fs::write(&candidate, b"{}").unwrap();
     next.stats_file = Some(candidate.clone());
-    // The first trim under this would delete every record.
     next.querylog_store.as_mut().unwrap().max_bytes = 1;
     let (_recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
     drop(stats.prepare_persist(next.clone()).unwrap());
@@ -231,7 +221,6 @@ fn a_dropped_change_leaves_what_it_names_as_it_was() {
 }
 
 #[test]
-/// A store closes under its own limits, not those of the settings that replace it.
 fn a_store_closes_under_its_own_retention() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(8, 8, 0, RecorderOpts::default(), with_store(&dir));
@@ -256,8 +245,6 @@ fn a_store_closes_under_its_own_retention() {
 }
 
 #[test]
-/// A store a change opens deletes under the retention of that change from its first trim, not
-/// under the one in memory until the change is done.
 fn a_store_opens_under_its_own_retention() {
     let dir = ScratchDir::new();
     let mut next = with_store(&dir);
@@ -271,7 +258,6 @@ fn a_store_opens_under_its_own_retention() {
     let (_recorder, stats) = channel(8, 8, 3_600, RecorderOpts::default(), with_store(&dir));
     next.querylog_store.as_mut().unwrap().retention_secs = 3 * 3_600;
     stats.reconfigure_persist(next.clone()).unwrap();
-    // Closing trims once more.
     stats.reconfigure_persist(PersistOpts::default()).unwrap();
 
     next.querylog_store.as_mut().unwrap().retention_secs = 0;
@@ -285,7 +271,6 @@ fn a_store_opens_under_its_own_retention() {
 }
 
 #[test]
-/// A change prepared before the process handed its files over is dropped: it saves nothing more.
 fn a_change_prepared_before_a_handoff_is_dropped() {
     let dir = ScratchDir::new();
     let persist = PersistOpts {
@@ -306,8 +291,6 @@ fn a_change_prepared_before_a_handoff_is_dropped() {
 }
 
 #[test]
-/// A predecessor that takes the stats file back after a cancelled handoff adds what the successor
-/// saved there, once.
 fn taking_a_stats_file_back_adds_what_the_successor_saved_once() {
     let dir = ScratchDir::new();
     let persist = PersistOpts {
@@ -348,9 +331,6 @@ fn taking_a_stats_file_back_adds_what_the_successor_saved_once() {
 }
 
 #[test]
-/// A predecessor that could not read its stats file hands it over as such. The successor reads it
-/// before writing it, and the predecessor taking it back adds what the successor saved there
-/// beyond what was handed over, or the whole file when the successor never wrote it.
 fn a_stats_file_never_read_goes_over_unread() {
     let readable = |persist: &PersistOpts| {
         let path = persist.stats_file.as_deref().unwrap();
@@ -411,9 +391,6 @@ fn a_stats_file_never_read_goes_over_unread() {
 }
 
 #[test]
-/// A stats file still unread when taken back goes over unread again, so the next successor adds
-/// what it holds instead of writing over it: the counts no process read, or what a cancelled
-/// successor saved there. Neither side adds what it already has.
 fn a_stats_file_still_unread_goes_over_unread_again() {
     let path = |persist: &PersistOpts| persist.stats_file.clone().unwrap();
     // A directory where the file goes cannot be read.
@@ -437,7 +414,6 @@ fn a_stats_file_still_unread_goes_over_unread_again() {
         new.merge_state(state, persist).unwrap();
         new_stats.reconfigure_persist(persist.clone()).unwrap();
         ask(&new, "new.example", Action::Resolved, true);
-        // Dropping it saves what it counted, where it can.
         new.metrics().snapshot().total
     };
     let start = |persist: &PersistOpts| {
@@ -446,7 +422,6 @@ fn a_stats_file_still_unread_goes_over_unread_again() {
         (old, old_stats)
     };
 
-    // No process read the file, and the first successor could not write it.
     let dir = ScratchDir::new();
     let persist = unreadable_stats_file(&dir);
     let (old, old_stats) = start(&persist);
@@ -467,7 +442,6 @@ fn a_stats_file_still_unread_goes_over_unread_again() {
     old_stats.reconfigure_persist(persist.clone()).unwrap();
     assert_eq!(old.metrics().snapshot().total, 7);
 
-    // The first successor saved under the mark, and the predecessor could not read that.
     let dir = ScratchDir::new();
     let persist = unreadable_stats_file(&dir);
     let (old, old_stats) = start(&persist);
@@ -487,7 +461,6 @@ fn a_stats_file_still_unread_goes_over_unread_again() {
     old_stats.reconfigure_persist(persist.clone()).unwrap();
     assert_eq!(old.metrics().snapshot().total, 8);
 
-    // The predecessor read the file and handed it over as such; the successor's save is unread.
     let dir = ScratchDir::new();
     let persist = PersistOpts {
         stats_file: Some(dir.join("stats.json")),
@@ -510,8 +483,6 @@ fn a_stats_file_still_unread_goes_over_unread_again() {
 }
 
 #[test]
-/// Searches read the store switched to, which already has the record: memory goes on from its
-/// IDs, so the record is not written twice.
 fn a_store_switched_to_shows_what_it_held() {
     let dir = ScratchDir::new();
     let mut other = with_store(&dir);
@@ -532,7 +503,6 @@ fn a_store_switched_to_shows_what_it_held() {
     );
 }
 
-/// A store in `dir/name` that `names` were logged to, closed again.
 fn filled(dir: &ScratchDir, name: &str, names: &[&str]) -> PersistOpts {
     let mut persist = with_store(dir);
     persist.querylog_store.as_mut().unwrap().dir = dir.join(name);
@@ -546,7 +516,6 @@ fn filled(dir: &ScratchDir, name: &str, names: &[&str]) -> PersistOpts {
 }
 
 #[test]
-/// Searches stay on the old store until the new one takes over.
 fn searches_move_to_a_new_store_when_it_takes_over() {
     let dir = ScratchDir::new();
     let new = filled(&dir, "new", &["new.example"]);
@@ -568,8 +537,6 @@ fn searches_move_to_a_new_store_when_it_takes_over() {
 }
 
 #[test]
-/// Another store takes what memory holds, numbered after its own, so that an ID in memory and in
-/// the store names the same record, whether the store's IDs run past memory's or not.
 fn another_store_takes_what_memory_holds_under_its_ids() {
     for (theirs, ours) in [(3, 1), (2, 4)] {
         let dir = ScratchDir::new();
@@ -608,8 +575,6 @@ fn another_store_takes_what_memory_holds_under_its_ids() {
 }
 
 #[test]
-/// A successor holds what it logs for a store it does not have yet. Held records the ring let go
-/// reach the store too when they are numbered below its IDs.
 fn held_records_below_a_stores_ids_move_too() {
     let dir = ScratchDir::new();
     let busy = filled(&dir, "busy", &["a.example", "b.example", "c.example"]);
@@ -630,7 +595,6 @@ fn held_records_below_a_stores_ids_move_too() {
 }
 
 #[test]
-/// The dashboard drops the rows it holds by this ID, and keeps what came after.
 fn clearing_gives_the_id_the_deleted_queries_were_below() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
@@ -648,8 +612,6 @@ fn clearing_gives_the_id_the_deleted_queries_were_below() {
 }
 
 #[test]
-/// A run that starts with anonymization on masks what earlier runs saved unmasked: on disk, in the
-/// recent log filled from there, and in the top clients. So does a store it moves to.
 fn a_run_with_anonymization_masks_what_earlier_runs_saved() {
     let dir = ScratchDir::new();
     let at = |name: &str| {
@@ -702,14 +664,11 @@ fn a_run_with_anonymization_masks_what_earlier_runs_saved() {
 }
 
 #[test]
-/// IDs the recent log gave out stay given after a clear and a restart, though the disk never got
-/// their records.
 fn ids_go_on_after_a_clear_and_a_restart() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
     ask(&recorder, "old.example", Action::Resolved, true);
     recorder.save_now().unwrap();
-    // As when the writer's queue dropped the newest.
     stats.recent.lock_recover().advance_to(100);
     assert_eq!(stats.clear_queries().unwrap(), 100);
     drop((recorder, stats));
@@ -726,8 +685,6 @@ fn ids_go_on_after_a_clear_and_a_restart() {
 }
 
 #[test]
-/// Segments are deleted whole, so the directory can still hold records past retention; searches
-/// leave them out.
 fn a_search_leaves_out_records_past_retention() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
@@ -748,7 +705,6 @@ fn a_search_leaves_out_records_past_retention() {
 }
 
 #[test]
-/// Clearing only one would bring them back at restart.
 fn clearing_keeps_memory_when_the_disk_cannot_be_cleared() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
@@ -756,7 +712,6 @@ fn clearing_keeps_memory_when_the_disk_cannot_be_cleared() {
     recorder.save_now().unwrap();
     assert_eq!(stats.recent(8).len(), 1);
 
-    // A writer that has stopped refuses to clear, as a disk that cannot delete does.
     let disk = stats.disk.lock_recover().clone().unwrap();
     disk.close().unwrap();
     assert!(stats.clear_queries().is_err());
@@ -770,8 +725,6 @@ fn clearing_keeps_memory_when_the_disk_cannot_be_cleared() {
 }
 
 #[test]
-/// A stats file that is there but cannot be read is not written over: the first save that reads
-/// it adds what it saved.
 fn a_stats_file_read_late_is_added_before_it_is_written() {
     let dir = ScratchDir::new();
     let persist = unreadable_stats_file(&dir);
@@ -783,8 +736,6 @@ fn a_stats_file_read_late_is_added_before_it_is_written() {
 }
 
 #[test]
-/// The same for a successor adding the saved statistics because none were handed over. That the
-/// file cannot be read yet does not refuse the settings.
 fn a_successor_adds_a_stats_file_read_late() {
     let dir = ScratchDir::new();
     let persist = unreadable_stats_file(&dir);
@@ -797,7 +748,6 @@ fn a_successor_adds_a_stats_file_read_late() {
 }
 
 #[test]
-/// The clients of a stats file read late are masked as the ones counted here.
 fn a_stats_file_read_late_is_masked() {
     let dir = ScratchDir::new();
     let persist = unreadable_stats_file(&dir);
@@ -806,7 +756,6 @@ fn a_stats_file_read_late_is_masked() {
         ..RecorderOpts::default()
     };
     let (recorder, stats) = channel(8, 8, 60, opts, persist.clone());
-    // After the save that masking at startup makes.
     assert!(recorder.save_now().is_err());
     let path = persist.stats_file.as_deref().unwrap();
     std::fs::remove_dir(path).unwrap();
@@ -825,7 +774,6 @@ fn a_stats_file_read_late_is_masked() {
 }
 
 #[test]
-/// The file given up gets the last state, and no save after it.
 fn a_stats_file_given_up_is_not_saved_again() {
     let dir = ScratchDir::new();
     let path = dir.join("stats.json");
@@ -847,7 +795,6 @@ fn a_stats_file_given_up_is_not_saved_again() {
     assert!(!path.exists(), "내놓은 통계 파일에 다시 저장했습니다");
 }
 
-/// A stats file in `dir` that cannot be read, as a directory is where it goes.
 fn unreadable_stats_file(dir: &ScratchDir) -> PersistOpts {
     let path = dir.join("stats.json");
     std::fs::create_dir(&path).unwrap();
@@ -858,8 +805,6 @@ fn unreadable_stats_file(dir: &ScratchDir) -> PersistOpts {
     }
 }
 
-/// Makes the stats file readable, holding 5 queries an earlier run saved, and checks that the
-/// next save adds them to the one `recorder` counted.
 fn assert_added_once_readable(recorder: &Recorder, persist: &PersistOpts) {
     let path = persist.stats_file.as_deref().unwrap();
     std::fs::remove_dir(path).unwrap();

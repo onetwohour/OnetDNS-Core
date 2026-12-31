@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Isolated DHCPv4 initial-unicast and interface-bound broadcast proof. Run as root; only disposable
-# netns/veth state is changed.
+# Run as root. Changes only network namespaces and veth pairs of its own.
 set -euo pipefail
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
@@ -154,8 +153,7 @@ while time.monotonic() < deadline:
         raise SystemExit(f"wrong DHCP yiaddr: {socket.inet_ntoa(payload[16:20])}")
     if checksum(frame[14:14 + ihl]) != 0:
         raise SystemExit("invalid IPv4 header checksum")
-    # Only the unicast frame is built by OnetDNS. The kernel sends the broadcast, and veth
-    # checksum offload leaves its UDP checksum unfinished in the captured frame.
+    # veth checksum offload leaves the kernel's UDP checksum unfinished in the capture.
     pseudo = frame[26:34] + bytes((0, 17)) + udp_len.to_bytes(2, "big")
     if mode == "unicast" and (
         udp_sum == 0 or checksum(pseudo + frame[udp_at:udp_at + udp_len]) != 0
@@ -179,8 +177,7 @@ if grep -q 'dhcp4.initial_unicast_fallback' "$work/server.log"; then
   echo "server used broadcast fallback instead of direct L2 delivery" >&2
   exit 1
 fi
-# The server namespace has no default route, so a broadcast that is not bound to the interface
-# holding dhcp_server_ip fails with ENETUNREACH instead of reaching the client.
+# No default route here, so a broadcast not bound to the interface fails at once.
 if grep -q 'dhcp4.send_failed' "$work/server.log"; then
   cat "$work/server.log" >&2
   echo "server failed to send a DHCP reply" >&2

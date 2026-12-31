@@ -1,5 +1,3 @@
-//! UTCTime and GeneralizedTime, read into and written from Unix seconds.
-
 use crate::TlsError;
 
 fn days_in_month(y: i64, m: i64) -> i64 {
@@ -17,7 +15,6 @@ fn days_in_month(y: i64, m: i64) -> i64 {
     }
 }
 
-/// Both two-digit and four-digit year forms occur.
 pub fn parse_time(tlv: crate::der::Tlv) -> Result<i64, TlsError> {
     let s = tlv.value;
     let digs = |b: &[u8]| -> Option<i64> {
@@ -63,8 +60,7 @@ pub fn parse_time(tlv: crate::der::Tlv) -> Result<i64, TlsError> {
     Ok(days_from_civil(year, mo, d) * 86400 + h * 3600 + mi * 60 + se)
 }
 
-/// The DER Time that RFC 5280 requires for certificate validity: UTCTime through 2049,
-/// GeneralizedTime from 2050. The year must fit in four digits.
+/// RFC 5280: UTCTime through 2049, GeneralizedTime from 2050.
 pub fn encode_time(unix: i64) -> Vec<u8> {
     let (y, m, d) = civil_from_days(unix.div_euclid(86400));
     let secs = unix.rem_euclid(86400);

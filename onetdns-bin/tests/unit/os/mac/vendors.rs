@@ -19,8 +19,6 @@ fn builtin_vendors_are_known_without_a_file() {
 }
 
 #[test]
-/// QEMU gives its virtual machines locally administered addresses from a block of its own, which
-/// they keep.
 fn a_random_address_is_locally_administered_and_in_no_named_block() {
     let db = VendorDb::builtin();
     assert!(db.is_random(mac("da:a1:19:12:34:56")));

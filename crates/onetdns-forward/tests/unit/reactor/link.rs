@@ -33,9 +33,6 @@ fn asks_for(query: &Message, label: &str) -> bool {
     name.is_some_and(|name| name.starts_with(label))
 }
 
-/// Asks several queries at once. The upstream answers only once all of them have arrived, so a link
-/// that asked one at a time would get no answer, and a connection per query would show in the
-/// count. The idle link then carries one more query.
 fn queries_share_one_connection(alpn: &'static [u8], upstream_at: fn(SocketAddr) -> Upstream) {
     const QUERIES: usize = 8;
     let address = Ipv4Addr::new(10, 0, 1, 1);
@@ -90,8 +87,6 @@ fn queries_to_a_doh3_upstream_share_one_connection() {
 }
 
 #[test]
-/// The query is queued before the handshake, yet goes out only once the server's certificate is
-/// verified; the rejection is reported to the server.
 fn a_query_never_reaches_a_server_whose_certificate_fails() {
     let asked = Arc::new(AtomicUsize::new(0));
     let counter = asked.clone();
@@ -126,8 +121,6 @@ fn a_query_never_reaches_a_server_whose_certificate_fails() {
 }
 
 #[test]
-/// A connection kept idle can die without a word. The query that finds it silent is asked once more
-/// on a new connection, well before its deadline.
 fn a_link_that_died_while_idle_is_asked_again_on_a_new_one() {
     let address = Ipv4Addr::new(10, 0, 1, 3);
     let upstream = quic_upstream(b"doq", "dns.test", move |query, arrival| {
@@ -168,8 +161,6 @@ fn a_link_that_died_while_idle_is_asked_again_on_a_new_one() {
 }
 
 #[test]
-/// Otherwise a connection past its idle deadline would hold its socket until the next query to that
-/// server, and forever once the server leaves the config.
 fn an_idle_link_keeps_its_timers() {
     let address = Ipv4Addr::new(10, 0, 1, 8);
     let upstream = quic_upstream(b"doq", "dns.test", move |query, _| {
@@ -198,8 +189,6 @@ fn an_idle_link_keeps_its_timers() {
 }
 
 #[test]
-/// A DoH3 server going away names the first request it will not process. That query is asked again
-/// at once on a new connection; on the old one it would wait for an answer that never comes.
 fn a_query_refused_by_goaway_is_asked_again_at_once() {
     let address = Ipv4Addr::new(10, 0, 1, 4);
     let upstream = quic_upstream(b"h3", "dns.test", move |query, arrival| {
@@ -281,7 +270,6 @@ fn a_query_that_times_out_is_called_back_and_leaves_the_link_up() {
 }
 
 #[test]
-/// The server acknowledges the PINGs sent while it is slow, so the link waits for the answer.
 fn a_slow_answer_arrives_on_the_link_that_asked() {
     let address = Ipv4Addr::new(10, 0, 1, 10);
     let upstream = slow_upstream(b"doq", address);
@@ -306,8 +294,6 @@ fn a_slow_answer_arrives_on_the_link_that_asked() {
 }
 
 #[test]
-/// The server acknowledges the query and goes away. With nothing left in flight, only a PING it
-/// never acknowledges shows it gone before the deadline.
 fn a_server_gone_after_acknowledging_fails_its_query_early() {
     let upstream = quic_upstream(b"doq", "dns.test", |_, _| Act::Vanish);
     let forwarder = encrypted_forwarder(
@@ -332,7 +318,6 @@ fn a_server_gone_after_acknowledging_fails_its_query_early() {
 }
 
 #[test]
-/// A status is the server's answer to that request alone, and so is a reset of its stream.
 fn a_request_a_doh3_server_fails_leaves_the_link_up() {
     let address = Ipv4Addr::new(10, 0, 1, 9);
     let upstream = quic_upstream(b"h3", "dns.test", move |query, _| {
@@ -371,7 +356,6 @@ fn a_request_a_doh3_server_fails_leaves_the_link_up() {
 }
 
 #[test]
-/// An answer to another question means nothing on that connection can be trusted.
 fn a_wrong_answer_closes_the_link_with_a_protocol_error() {
     let upstream = quic_upstream(b"doq", "dns.test", |query, _| {
         let mut answer = answer_for(query, Ipv4Addr::new(10, 0, 1, 6));
@@ -427,13 +411,11 @@ fn doh_at(addr: SocketAddr) -> Upstream {
     Upstream::doh(addr, "dns.test", "/dns-query")
 }
 
-/// A DoH upstream that answers each query with an A record of `address`.
 fn answering_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
     doh_upstream(move |query| DohReply::Answer(answer_for(query, address)))
 }
 
 #[test]
-/// HTTP/2 carries each query on a stream of its own, so all of them ride the one connection.
 fn queries_to_a_doh_upstream_share_one_connection() {
     const QUERIES: usize = 8;
     let address = Ipv4Addr::new(10, 0, 3, 1);
@@ -473,8 +455,6 @@ fn queries_to_a_doh_upstream_share_one_connection() {
 }
 
 #[test]
-/// A kept connection whose server hung acknowledges no PING, so the query goes out again on a new
-/// one once the connection has been silent past its limit, well before the query's deadline.
 fn a_kept_doh_connection_that_went_silent_gives_way_to_a_new_one() {
     let address = Ipv4Addr::new(10, 0, 3, 2);
     let upstream = doh_upstream(move |query| DohReply::LastAnswer(answer_for(query, address)));
@@ -497,10 +477,6 @@ fn a_kept_doh_connection_that_went_silent_gives_way_to_a_new_one() {
 }
 
 #[test]
-/// The server here works on one request at a time. It acknowledges the PING ahead of the slow query
-/// before it works on the query, and the query behind, which it cannot answer sooner, does not
-/// check the link: both answers come on the link that asked, though each takes longer than a hung
-/// server is given.
 fn the_query_behind_a_slow_doh_answer_waits_its_turn() {
     let address = Ipv4Addr::new(10, 0, 3, 6);
     let upstream = doh_upstream(move |query| {
@@ -519,8 +495,6 @@ fn the_query_behind_a_slow_doh_answer_waits_its_turn() {
     reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
     let mut done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
     reactor.submit(&forwarder, &query("slow.test"), 2, Instant::now());
-    // Long enough for the PING to be acknowledged, so the query behind sends one of its own if it
-    // checks the link.
     assert!(run(&poller, &mut reactor, 1, Duration::from_millis(100)).is_empty());
     reactor.submit(&forwarder, &query("behind.test"), 3, Instant::now());
     done.extend(run(&poller, &mut reactor, 2, Duration::from_secs(5)));
@@ -542,9 +516,6 @@ fn the_query_behind_a_slow_doh_answer_waits_its_turn() {
 }
 
 #[test]
-/// The server is stuck on one query and answers nothing behind it. The query behind gives the link
-/// up once it has heard nothing for its whole time, so the one after it asks again on a new
-/// connection rather than waiting out its time too.
 fn a_doh_link_silent_for_a_whole_try_gives_way_to_a_new_one() {
     let address = Ipv4Addr::new(10, 0, 3, 7);
     let upstream = doh_upstream(move |query| {
@@ -563,8 +534,6 @@ fn a_doh_link_silent_for_a_whole_try_gives_way_to_a_new_one() {
     reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
     let first = run(&poller, &mut reactor, 1, Duration::from_secs(1));
     reactor.submit(&forwarder, &query("stuck.test"), 2, Instant::now());
-    // The server acknowledges the PING ahead of the stuck query, so what is sent after this hears
-    // nothing more.
     assert!(run(&poller, &mut reactor, 1, Duration::from_millis(100)).is_empty());
     reactor.submit(&forwarder, &query("behind.test"), 3, Instant::now());
     assert!(run(&poller, &mut reactor, 1, Duration::from_millis(300)).is_empty());
@@ -581,8 +550,6 @@ fn a_doh_link_silent_for_a_whole_try_gives_way_to_a_new_one() {
 }
 
 #[test]
-/// REFUSED_STREAM leaves its connection up, and the connection would refuse the query again, so it
-/// is asked again on a new one.
 fn a_query_refused_on_its_stream_is_asked_again_on_a_new_link() {
     let address = Ipv4Addr::new(10, 0, 3, 9);
     let upstream = stream_refusing_doh_upstream(address);
@@ -603,7 +570,6 @@ fn a_query_refused_on_its_stream_is_asked_again_on_a_new_link() {
 }
 
 #[test]
-/// The status answers that query alone, so the connection carries the next one.
 fn a_doh_error_status_fails_only_that_query() {
     let address = Ipv4Addr::new(10, 0, 3, 3);
     let upstream = doh_upstream(move |query| {
@@ -640,8 +606,6 @@ fn a_doh_error_status_fails_only_that_query() {
 }
 
 #[test]
-/// RFC 7766 lets a server answer the queries on a connection in any order, so each answer finds
-/// its query by ID.
 fn dot_queries_share_a_connection_and_take_their_answers_in_any_order() {
     const QUERIES: usize = 4;
     let address = Ipv4Addr::new(10, 0, 2, 1);
@@ -674,7 +638,6 @@ fn dot_queries_share_a_connection_and_take_their_answers_in_any_order() {
 }
 
 #[test]
-/// A query that left still gets its answer on the connection; here it comes after the next one's.
 fn a_late_dot_answer_to_a_query_that_left_is_not_taken_for_the_next() {
     let address = Ipv4Addr::new(10, 0, 2, 7);
     let upstream = dot_upstream(address, Script::Reversed(2));
@@ -697,8 +660,6 @@ fn a_late_dot_answer_to_a_query_that_left_is_not_taken_for_the_next() {
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 1);
 }
 
-/// The check waits on the network, so it leaves the reactor's thread, which answers other queries
-/// meanwhile. The queries that need the server go out, on its one connection, once it passed.
 fn queries_wait_for_the_check_off_the_reactor_thread(
     upstream: Upstream,
     trust: &Arc<TrustStore>,
@@ -781,7 +742,6 @@ fn queries_wait_for_the_check_of_a_quic_server() {
     }
 }
 
-/// Passes each connection on to `to`, but only after `delay`.
 fn behind_a_delay(to: SocketAddr, delay: Duration) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -796,8 +756,6 @@ fn behind_a_delay(to: SocketAddr, delay: Duration) -> SocketAddr {
 }
 
 #[test]
-/// The first query moves on after its share of the time, and the handshake it began still serves
-/// the next one.
 fn a_query_goes_out_on_the_connection_an_earlier_one_gave_up_on() {
     let address = Ipv4Addr::new(10, 0, 2, 9);
     let upstream = dot_upstream(address, Script::Each);
@@ -853,7 +811,6 @@ fn a_server_that_never_shakes_hands_does_not_keep_its_connection() {
 }
 
 #[test]
-/// Closing TCP without an alert would leave the server unable to tell a rejection from a cut.
 fn a_dot_certificate_the_revocation_check_rejects_fails_the_query_and_tells_the_server() {
     let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"dot");
     let forwarder = encrypted_forwarder(
@@ -902,8 +859,6 @@ fn a_dot_record_that_does_not_open_is_answered_with_an_alert() {
 }
 
 #[test]
-/// TLS cannot ask a server whether it is there, so a kept connection that stays silent past its
-/// limit is taken for dead and the query goes out again on a new one, before its deadline.
 fn a_kept_dot_connection_that_went_silent_gives_way_to_a_new_one() {
     let address = Ipv4Addr::new(10, 0, 2, 3);
     let upstream = dot_upstream(address, Script::FirstOnly);
@@ -925,8 +880,6 @@ fn a_kept_dot_connection_that_went_silent_gives_way_to_a_new_one() {
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
 }
 
-/// Servers end idle connections. The link closes its end then, or it would hold its socket until
-/// the next query to that server, which goes on a new connection that resumes the session.
 fn ended_connection_is_replaced_by_a_resumed_one(
     upstream: TlsUpstream,
     at: fn(SocketAddr) -> Upstream,

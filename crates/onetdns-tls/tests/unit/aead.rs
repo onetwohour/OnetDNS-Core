@@ -32,8 +32,6 @@ const KEYS: [(Aead, &[u8]); 3] = [
 ];
 
 #[test]
-/// RFC 8446 lays a record out as the header, then the AEAD output over the plaintext and its
-/// content type, with the header as additional data and the nonce moving with the sequence.
 fn a_sealed_record_is_the_header_and_the_aead_output() {
     let iv = [0x24; 12];
     for (aead, key) in KEYS {
@@ -109,7 +107,6 @@ fn wrong_key_fails() {
 }
 
 #[test]
-/// Rejects tampering with the outer type and version before decrypting.
 fn protected_record_header_is_canonical() {
     let key = vec![0x11; 16];
     let iv = [0x22; 12];
@@ -148,8 +145,7 @@ fn all_zero_inner_plaintext_is_unexpected() {
 }
 
 #[test]
-/// The limit covers the whole plaintext with content type and padding, as RFC 8446 sets it,
-/// even when the content left after stripping padding fits.
+/// RFC 8446 sets the limit on the plaintext with its content type and padding.
 fn padded_inner_plaintext_over_the_limit_is_record_overflow() {
     let key = vec![0x11; 16];
     let iv = [0x22; 12];
@@ -169,7 +165,6 @@ fn padded_inner_plaintext_over_the_limit_is_record_overflow() {
 }
 
 #[test]
-/// Wrapping would repeat the nonce.
 fn seq_exhaustion_fails_closed() {
     let key = vec![0x11; 32];
     let iv = [0u8; 12];
@@ -198,7 +193,6 @@ fn aes_gcm_key_usage_limit_fails_closed() {
 }
 
 #[test]
-/// A local fault, not the peer's.
 fn oversized_plaintext_is_rejected_before_encryption() {
     let mut crypto = RecordCrypto::new(Aead::Aes128Gcm, &[0x11; 16], [0; 12]);
     assert_eq!(

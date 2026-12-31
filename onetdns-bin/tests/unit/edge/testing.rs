@@ -1,5 +1,3 @@
-//! DHCPv4 pools that the tests of several modules share.
-
 use super::*;
 use std::sync::{Arc, Mutex};
 

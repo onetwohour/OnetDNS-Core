@@ -1,5 +1,5 @@
 #!/bin/bash
-# root 없이 BIND 유틸을 홈 아래에 푼다. 시스템 경로는 건드리지 않는다.
+# Unpacks the BIND tools under $HOME, without root.
 set -e
 D="$HOME/cmp-bind"
 if [ -x "$D/root/usr/bin/dnssec-signzone" ]; then

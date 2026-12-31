@@ -91,7 +91,6 @@ fn a_deadline_keeps_its_distance_from_now_on_either_clock() {
     }
 }
 
-/// `wall` and `uptime` in milliseconds.
 fn read(wall: u64, uptime: u64, kept: &AtomicI64) -> Clocks {
     let millis = std::time::Duration::from_millis;
     Clocks::read(millis(wall), millis(uptime), kept)
@@ -120,7 +119,6 @@ fn a_time_moved_to_the_wall_clock_and_back_is_the_same_until_the_wall_clock_move
     let kept = AtomicI64::new(i64::MIN);
     let first = read(1_800_000_000_700, 5_000_000, &kept);
     let saved = first.wall_of(5_600);
-    // The seconds of the two clocks start apart.
     for later in (0..2_000).step_by(100) {
         let next = read(1_800_000_000_700 + later, 5_000_000 + later, &kept);
         assert_eq!(

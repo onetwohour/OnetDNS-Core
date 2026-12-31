@@ -2,7 +2,6 @@ use super::*;
 use crate::update::testing::install_in;
 use onetdns_core::test_scratch::ScratchDir;
 
-/// Startup decisions only look at hashes, so it need not be executable.
 const NEW: &[u8] = b"new executable";
 const OLD: &[u8] = b"old executable";
 
@@ -11,13 +10,10 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Lives until exit, like the install path chosen at process start.
 fn installed_in(scratch: &std::path::Path) -> &'static Install {
     Box::leak(Box::new(install_in(scratch)))
 }
 
-/// Writes a record in this state into a directory as an update leaves it right after the swap.
-/// Both executables are recorded with this binary's version.
 fn swapped(scratch: &std::path::Path, state: State) -> &'static Install {
     let install = installed_in(scratch);
     std::fs::write(install.path(), NEW).expect("설치 경로");
@@ -45,7 +41,6 @@ fn stored_state(install: &Install) -> Option<State> {
     stored(install).map(|record| record.state)
 }
 
-/// For tests where no other process holds the lock.
 fn start(install: &'static Install) -> Startup {
     process(install, &mut || panic!("잠금을 기다릴 일이 없습니다"))
 }
@@ -193,7 +188,6 @@ fn a_trial_it_could_not_revert_counts_its_deadline_again() {
 }
 
 #[test]
-/// The previous version restarted before the new one ran.
 fn pending_update_waits_while_the_previous_version_runs() {
     let scratch = ScratchDir::new();
     let install = installed_in(&scratch);
@@ -234,8 +228,6 @@ fn unfinished_trial_is_reverted_at_the_next_start() {
 }
 
 #[test]
-/// Not reverted when .previous changed or is missing; keeping the record lets the next start
-/// try again.
 fn trial_that_cannot_be_reverted_keeps_its_record() {
     let scratch = ScratchDir::new();
     let install = swapped(&scratch, State::Trial);
@@ -268,8 +260,6 @@ fn expired_trial_is_reverted_with_the_deadline_as_reason() {
 }
 
 #[test]
-/// Must be the only test using this process's trial slot; two would run concurrently and take
-/// each other's trials.
 fn error_before_ready_reverts_the_active_trial_once() {
     let scratch = ScratchDir::new();
     let install = swapped(&scratch, State::Pending);
@@ -289,7 +279,6 @@ fn error_before_ready_reverts_the_active_trial_once() {
 }
 
 #[test]
-/// A broken record, and a committed record pointing at a hand-replaced executable.
 fn stale_records_and_leftovers_are_removed() {
     let scratch = ScratchDir::new();
     let install = installed_in(&scratch);

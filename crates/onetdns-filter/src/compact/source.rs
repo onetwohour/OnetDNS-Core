@@ -1,5 +1,3 @@
-//! The source of every entry, stored as narrow as the values allow.
-
 use std::mem::size_of;
 
 use super::codec::{read_u32, read_u32_vec, reserved_vec, DecodeInput};
@@ -11,8 +9,7 @@ const SOURCE_U16: u8 = 3;
 const SOURCE_U32: u8 = 4;
 
 #[derive(Debug, Default)]
-/// The representation is chosen to fit the value range. Most sets have only a few sources or just
-/// one; always using 4 bytes would waste memory in proportion to the entry count.
+/// Most sets have few sources, and four bytes each would cost memory per entry.
 pub(crate) enum SourceTable {
     #[default]
     Empty,
@@ -26,7 +23,6 @@ pub(crate) enum SourceTable {
 }
 
 impl SourceTable {
-    /// `len` is below `u32::MAX`, as every name count is.
     pub(crate) fn uniform(value: u32, len: usize) -> Self {
         if len == 0 {
             return Self::Empty;
@@ -37,7 +33,6 @@ impl SourceTable {
         }
     }
 
-    /// Picks the smallest representation for the value range.
     pub(crate) fn from_vec(values: Vec<u32>) -> Self {
         let Some(&value) = values.first() else {
             return Self::Empty;
@@ -161,7 +156,6 @@ impl SourceTable {
     }
 }
 
-/// Collects one source per name in order, keeping a single value until a second one appears.
 pub(crate) struct SourceTableBuilder {
     capacity: usize,
     uniform: Option<(u32, usize)>,
@@ -169,7 +163,6 @@ pub(crate) struct SourceTableBuilder {
 }
 
 impl SourceTableBuilder {
-    /// `capacity` is the most names that will be pushed.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity,
@@ -202,7 +195,6 @@ impl SourceTableBuilder {
     }
 }
 
-/// Rejects unknown or nonminimal representations.
 pub(super) fn decode_source_table(
     input: &mut impl DecodeInput,
     len: usize,

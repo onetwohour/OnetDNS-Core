@@ -1,10 +1,9 @@
-/// Fixed preface a client sends first (RFC 9113).
+/// RFC 9113.
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Length 3, type 1, flags 1, stream ID 4.
 pub const FRAME_HEADER_LEN: usize = 9;
 
-/// Larger frames are refused unless negotiated.
 pub const DEFAULT_MAX_FRAME: usize = 16_384;
 
 pub mod frame_type {
@@ -13,7 +12,6 @@ pub mod frame_type {
     pub const PRIORITY: u8 = 0x2;
     pub const RST_STREAM: u8 = 0x3;
     pub const SETTINGS: u8 = 0x4;
-    /// Push is disabled here, so receiving it is a protocol error.
     pub const PUSH_PROMISE: u8 = 0x5;
     pub const PING: u8 = 0x6;
     pub const GOAWAY: u8 = 0x7;
@@ -21,8 +19,7 @@ pub mod frame_type {
     pub const CONTINUATION: u8 = 0x9;
 }
 
-/// The same bit means different things per frame type: 0x1 is END_STREAM on DATA and HEADERS, ACK
-/// on SETTINGS and PING.
+/// 0x1 is END_STREAM on DATA and HEADERS, and ACK on SETTINGS and PING.
 pub mod flags {
     pub const END_STREAM: u8 = 0x1;
 
@@ -54,12 +51,10 @@ pub mod error_code {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
-    /// 24 bits on the wire.
     pub length: u32,
     pub frame_type: u8,
     pub flags: u8,
 
-    /// The reserved high bit is always cleared.
     pub stream_id: u32,
 }
 
@@ -73,8 +68,7 @@ impl FrameHeader {
         }
     }
 
-    /// Clears the reserved high bit of the stream ID, which the protocol says to ignore; kept, one
-    /// stream would appear under two IDs.
+    /// The reserved high bit is ignored, or one stream would have two IDs.
     pub fn parse(b: &[u8]) -> Option<FrameHeader> {
         if b.len() < FRAME_HEADER_LEN {
             return None;
@@ -87,7 +81,7 @@ impl FrameHeader {
         })
     }
 
-    /// Only the low 24 bits of the length are written.
+    /// The length takes 24 bits.
     pub fn encode(&self) -> [u8; FRAME_HEADER_LEN] {
         let l = self.length.to_be_bytes();
         let s = (self.stream_id & 0x7fff_ffff).to_be_bytes();
@@ -115,7 +109,6 @@ pub fn write_frame(out: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32,
     out.extend_from_slice(payload);
 }
 
-/// Writes a frame whose payload is what `write` appends.
 pub(crate) fn write_frame_with(
     out: &mut Vec<u8>,
     frame_type: u8,

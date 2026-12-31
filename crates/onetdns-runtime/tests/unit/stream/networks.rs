@@ -19,7 +19,6 @@ fn next(networks: &mut Networks, lack: Lack) -> Option<u32> {
     networks.next_to_close(lack, |_| false)
 }
 
-/// Closes `count` connections, none of them used.
 fn closed(networks: &mut Networks, count: usize) -> Vec<u32> {
     let close = |_| {
         let connection = next(networks, Lack::Memory).unwrap();
@@ -76,7 +75,6 @@ fn a_connection_in_use_is_passed_over_until_its_turn_comes_again() {
 }
 
 #[test]
-/// One IPv6 host may come from any address of its /64.
 fn connections_are_counted_by_network() {
     let mut networks = Networks::default();
     let clients = [
@@ -95,7 +93,7 @@ fn connections_are_counted_by_network() {
     assert_eq!(networks.network(3).address, network);
 }
 
-/// The same policy over plain queues: whatever is at the front has its turn.
+/// The same policy over plain queues.
 #[derive(Default)]
 struct Queues(Vec<VecDeque<(IpAddr, VecDeque<u32>)>>);
 
@@ -169,7 +167,6 @@ fn it_agrees_with_plain_queues() {
                 let Some(connection) = free.pop() else {
                     continue;
                 };
-                // Half of them come from one network.
                 let last = (state >> 8) as u8 % (2 * NETWORKS - 2);
                 let from = client(last.saturating_sub(NETWORKS - 2));
                 let socket = [Socket::Own, Socket::Shared][usize::from(state >> 63 == 1)];

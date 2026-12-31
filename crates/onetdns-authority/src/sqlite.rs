@@ -1,11 +1,3 @@
-//! Reads zones from an SQLite file by parsing the file format directly, without linking libsqlite:
-//! find the table's root page in the schema table and walk the B-tree. A WAL file, when present,
-//! takes precedence with its latest commit. The reader takes no lock and writes nothing; `try_read`
-//! tells whether a writer was at work meanwhile.
-//!
-//! The file is not written by this server: every offset is bounds-checked, and trees whose pages
-//! form a cycle must not trap the reader.
-
 mod columns;
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,31 +13,26 @@ use crate::source::{read_zone_file, HeldZones, ZoneSource};
 use crate::ZoneStore;
 use columns::stored_columns;
 
-/// SQLite's own BTCURSOR_MAX_DEPTH: SQLite declares a tree with more levels corrupt.
+/// SQLite's own BTCURSOR_MAX_DEPTH.
 const MAX_BTREE_LEVELS: usize = 20;
 /// The smallest usable page SQLite makes.
 const MIN_USABLE: usize = 480;
-/// A read that a writer got in the way of is tried this often; after that the old zones stay.
+/// A read that a writer disturbs fails; past this the old zones stay.
 const ATTEMPTS: usize = 3;
-/// Between two tries. A commit syncs a disk a few times, each of which takes one tens of
-/// milliseconds at most.
+/// A commit syncs a disk a few times, each some tens of milliseconds at most.
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const WAL_HEADER: usize = 32;
 const WAL_FRAME_HEADER: usize = 24;
 
-/// Reads the origin and zone columns.
 pub struct SqliteZoneSource {
     path: PathBuf,
     table: String,
-    /// The main file and the WAL as they stood before the last read that succeeded.
     stamps: Option<[FileStamp; 2]>,
     held: HeldZones<String>,
 }
 
-/// A database as one commit left it.
 struct Snapshot {
     main: Paid<Vec<u8>>,
-    /// Empty when there is none.
     wal: Paid<Vec<u8>>,
 }
 
@@ -63,7 +50,6 @@ impl SqliteZoneSource {
         }
     }
 
-    /// A file SQLite keeps next to the main one.
     fn beside(&self, suffix: &str) -> PathBuf {
         let mut path = self.path.clone().into_os_string();
         path.push(suffix);
@@ -82,11 +68,7 @@ impl SqliteZoneSource {
         Err("The database was being written during every read, or a program that stopped in the middle of a write left its rollback journal; opening the database with SQLite once rolls that write back".into())
     }
 
-    /// Both files, or None when a write may have been under way. A commit writes the main file only
-    /// under a rollback journal, or in WAL mode when a checkpoint copies the WAL into it, after
-    /// which the WAL may start over with another header. So the two belong together when no journal
-    /// was open and neither the main file nor the header changed since they were read. `meanwhile`
-    /// runs before that is checked.
+    /// A commit writes the main file only under a journal or while a checkpoint restarts the WAL.
     fn try_read(&self, meanwhile: impl FnOnce()) -> Result<Option<Snapshot>, String> {
         let wal_path = self.beside("-wal");
         let main = read_zone_file(&self.path)?
@@ -100,8 +82,7 @@ impl SqliteZoneSource {
         Ok(undisturbed.then_some(Snapshot { main, wal }))
     }
 
-    /// Whether a transaction is writing the main file, or stopped while it was. SQLite fills in the
-    /// start of the journal before it writes the main file, and clears it or the file to commit.
+    /// SQLite fills in the journal's start before it writes the file, and clears it to commit.
     fn has_open_journal(&self) -> Result<bool, String> {
         let journal = self.beside("-journal");
         let start = file_start(&journal, 1).map_err(of_file(&journal))?;
@@ -112,7 +93,6 @@ impl SqliteZoneSource {
 impl ZoneSource for SqliteZoneSource {
     fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
         let stamp = |path: &Path| FileStamp::of(path).map_err(of_file(path));
-        // Often only the WAL changes.
         let stamps = [stamp(&self.path)?, stamp(&self.beside("-wal"))?];
         let unchanged = self.stamps.as_ref().is_some_and(|earlier| {
             let mut pairs = stamps.iter().zip(earlier);
@@ -139,12 +119,10 @@ impl ZoneSource for SqliteZoneSource {
     }
 }
 
-/// Names the file an error is about.
 fn of_file(path: &Path) -> impl FnOnce(std::io::Error) -> String + '_ {
     move |error| format!("{}: {error}", path.display())
 }
 
-/// The first `len` bytes of the file at `path`, or all it has; empty when there is no file.
 fn file_start(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
     let mut start = Vec::with_capacity(len);
     match std::fs::File::open(path) {
@@ -157,7 +135,6 @@ fn file_start(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
     Ok(start)
 }
 
-/// Whether the file at `path` is exactly `bytes`.
 fn holds(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     let mut file = std::fs::File::open(path)?;
     let mut chunk = vec![0; 64 * 1024];
@@ -182,7 +159,6 @@ enum Value<'p> {
 struct Db<'a> {
     main: &'a [u8],
     page_size: usize,
-    /// Smaller than page_size by the reserved tail.
     usable: usize,
     wal: &'a [u8],
     committed: HashMap<u32, usize>,
@@ -473,8 +449,7 @@ fn committed_pages(
     Ok(pages)
 }
 
-/// Continues from the previous frame's value. `big_endian` comes from the header magic and depends
-/// on the machine that wrote the file.
+/// The header's magic gives the byte order of the machine that wrote the file.
 fn wal_checksum(mut s0: u32, mut s1: u32, data: &[u8], big_endian: bool) -> (u32, u32) {
     let rd = |b: &[u8]| -> u32 {
         let a = [b[0], b[1], b[2], b[3]];
@@ -557,8 +532,7 @@ fn decode_value(serial: u64, body: &[u8]) -> Result<Value<'_>, String> {
     })
 }
 
-/// Up to 9 bytes: 7 bits from each of the first 8 and all 8 bits of the ninth. Advances `pos` past
-/// what it read.
+/// 7 bits from each of up to 8 bytes, then all 8 bits of a ninth.
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
     let mut v: u64 = 0;
     for i in 0..9 {

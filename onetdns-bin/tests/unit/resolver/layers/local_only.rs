@@ -4,7 +4,6 @@ use onetdns_proto::{RData, Record, ResponseCode};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 
-/// Holds the first query until released, and answers every query with an upstream PTR.
 struct HeldUpstream {
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<mpsc::Receiver<()>>,
@@ -32,8 +31,6 @@ impl Resolver for HeldUpstream {
 }
 
 #[test]
-/// An answer from a query sent before bogus_priv was turned on must not re-enter the cache
-/// after the flush; private reverse lookups would get that upstream answer for its TTL.
 fn a_local_only_flush_is_not_undone_by_an_in_flight_answer() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();

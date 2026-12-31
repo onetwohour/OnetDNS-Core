@@ -78,8 +78,6 @@ fn an_expired_lease_stops_naming_its_device_at_the_next_save() {
 }
 
 #[test]
-/// A device that makes up a new address comes back as a new client, and the name its old lease had
-/// is the only hint that it is the same one.
 fn a_made_up_address_is_remembered_by_name_once_its_lease_ends() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
@@ -129,8 +127,7 @@ fn an_expired_lease_leaves_its_address_as_of_its_expiry() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
     let mac = [0xda, 0, 0, 0, 0, 1];
-    // The uptime clock starts at boot, so a machine up for less than a minute holds no expiry a
-    // minute old.
+    // The uptime clock starts at boot, so there may be no expiry a minute old.
     let now = uptime().as_secs();
     let ago = now.min(60);
     let expiry = now - ago;
@@ -235,7 +232,6 @@ fn the_name_index_follows_expiry_shared_names_and_static_assignments() {
         "만료된 임대는 이름을 붙잡지 않습니다"
     );
 
-    // HA sync and a loaded file can leave two live leases with one name.
     let shared = held(first, now + 600);
     pool.leases.insert(identity_for(1), shared);
     let mut key = [0u8; MAX_HOSTNAME];
@@ -344,10 +340,8 @@ fn address_index_releases_high_water_capacity_after_expiry() {
     );
 }
 
-/// Small enough to fill in a test.
 const CAP: usize = 32;
 
-/// A pool whose dynamic state stops at `CAP`.
 fn capped(c: &DhcpConfig) -> LeasePool {
     let mut pool = LeasePool::new(c);
     pool.cap = CAP;
@@ -355,7 +349,6 @@ fn capped(c: &DhcpConfig) -> LeasePool {
 }
 
 #[test]
-/// A pool full of the largest leases keeps DHCPv4's half of the DHCP share, and no more.
 fn a_full_pool_keeps_dhcpv4s_half_of_the_share() {
     let half = Holder::DhcpLeases.bytes() / 2;
     let full = LeasePool::new(&cfg()).cap * ENTRY_BYTES;
@@ -391,7 +384,6 @@ fn runtime_offer_state_has_a_hard_cardinality_limit() {
     );
 }
 
-/// Offers for clients that never come back, leaving `free` places in the shared budget.
 fn fill_offers(pool: &mut LeasePool, free: usize) {
     let taken = pool.cap - free - pool.dynamic_entries();
     for index in 0..taken {
@@ -404,7 +396,6 @@ fn fill_offers(pool: &mut LeasePool, free: usize) {
 }
 
 #[test]
-/// A departed device is only a hint, so live state takes its place in the budget, oldest first.
 fn departed_devices_give_their_place_to_live_state() {
     let c = cfg();
     let mut pool = capped(&c);
@@ -501,8 +492,6 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
 }
 
 #[test]
-/// Renewing takes no new place, so a client that holds a lease is answered when the budget is full,
-/// also when the lease ends before an offer would.
 fn a_full_table_still_answers_a_client_renewing_its_lease() {
     for lease_secs in [3600, 10] {
         let c = DhcpConfig {
@@ -526,8 +515,6 @@ fn a_full_table_still_answers_a_client_renewing_its_lease() {
 }
 
 #[test]
-/// A renewal under a shorter lease reaches the client only if its ACK does, so the address stays
-/// held until the lease the client already has would end.
 fn a_shorter_lease_holds_the_address_until_the_one_given_before() {
     let mut c = cfg();
     let mut pool = LeasePool::new(&c);
@@ -547,8 +534,6 @@ fn a_shorter_lease_holds_the_address_until_the_one_given_before() {
 }
 
 #[test]
-/// Static assignments come from the operator, so clients that fill the dynamic state cannot keep
-/// them out, and the cap on that state does not count them.
 fn clients_filling_the_state_do_not_keep_static_assignments_out() {
     let mut pool = capped(&cfg());
     fill_offers(&mut pool, 0);
@@ -593,7 +578,6 @@ fn decline_transition_stays_inside_shared_cardinality_limit() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp4_new_client_allocation_scaling -- --ignored --nocapture"]
-/// Measures whether picking an address for a new client scales with the state size.
 fn bench_dhcp4_new_client_allocation_scaling() {
     const OPS: usize = 256;
     const ROUNDS: usize = 6;
@@ -769,7 +753,6 @@ fn reservation_does_not_override_a_conflicting_request_target() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp4_init_reboot_request_scaling -- --ignored --nocapture"]
-/// Measures whether checking a REQUEST without an offer scales with the leases and assignments.
 fn bench_dhcp4_init_reboot_request_scaling() {
     const OPS: usize = 256;
     const ROUNDS: usize = 6;
@@ -892,8 +875,6 @@ fn pool_distinct_ips_and_exhaustion() {
 }
 
 #[test]
-/// The file holds a lease until a line says it ended, so its address cannot go to another client
-/// before that line.
 fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
     let dir = ScratchDir::new();
     let path = dir.join("lease-log.txt");
@@ -907,7 +888,6 @@ fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
     }
     pool.save();
     pool.release(&identity_for(0), start);
-    // As if the second lease ran out.
     let now = uptime().as_secs();
     pool.leases.map.get_mut(&identity_for(1)).unwrap().expiry = now;
     pool.next_expiry = now;
@@ -1005,7 +985,6 @@ fn add_reservation_reclaims_conflicting_dynamic_lease() {
 }
 
 #[test]
-/// Without a lease file, a fresh pool would hand the first device's address to the next one.
 fn reconfigure_keeps_issued_leases_without_a_lease_file() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
@@ -1024,8 +1003,6 @@ fn reconfigure_keeps_issued_leases_without_a_lease_file() {
 }
 
 #[test]
-/// A reload that fails puts the settings before back. The leases another subnet left out come
-/// back with them, or their addresses would look free while clients still use them.
 fn going_back_to_the_old_subnet_brings_its_leases_back() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
@@ -1079,8 +1056,6 @@ fn reconfigure_reads_the_new_reservation_file() {
 }
 
 #[test]
-/// A failed reload goes back to the settings before it: assignments a new static file replaced
-/// come back, and edits to a file that did not move stay.
 fn an_undone_move_of_the_static_file_brings_the_assignments_back() {
     let dir = ScratchDir::new();
     let (kept, listed) = (identity_for(1), identity_for(2));
@@ -1127,7 +1102,6 @@ fn an_undone_move_of_the_static_file_brings_the_assignments_back() {
     );
 }
 
-/// The test settings moved to 10.0.0.0/24, where no 192.168.1.0/24 assignment fits.
 fn moved(mut c: DhcpConfig) -> DhcpConfig {
     c.server_ip = Ipv4Addr::new(10, 0, 0, 1);
     c.router = Ipv4Addr::new(10, 0, 0, 1);
@@ -1143,8 +1117,6 @@ fn static_file(dir: &std::path::Path, name: &str, text: &str) -> std::path::Path
 }
 
 #[test]
-/// The operator edits the file, so settings an assignment no longer fits leave it in the file, and
-/// settings that fit again bring it back.
 fn static_assignments_that_do_not_fit_stay_in_the_file() {
     let dir = ScratchDir::new();
     let printer = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
@@ -1189,8 +1161,6 @@ fn static_assignments_that_do_not_fit_stay_in_the_file() {
 }
 
 #[test]
-/// The file does not say which of two assignments to one address it meant, so neither is applied
-/// and no third client gets the address; each can still be changed or removed.
 fn two_static_assignments_to_one_address_are_both_set_aside() {
     let dir = ScratchDir::new();
     let first = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
@@ -1278,8 +1248,6 @@ fn assignment(identity: usize, last: u8) -> (ClientIdentity, u32, String) {
 }
 
 #[test]
-/// The operator edits the file while the server runs; changes through the API and settings
-/// reloads go on top of the edit instead of writing the old assignments over it.
 fn changes_go_on_top_of_edits_to_the_static_file() {
     let dir = ScratchDir::new();
     let (printer, phone, tablet, mut camera) = (
@@ -1289,7 +1257,6 @@ fn changes_go_on_top_of_edits_to_the_static_file() {
         assignment(2, 100),
     );
     camera.2 = camera.2.replace('\n', " hostname=cam\n");
-    // Outside the subnet, so set aside.
     let away = format!("{} 10.0.0.5\n", identity_for(5).to_text());
     let mut c = cfg();
     let path = static_file(
@@ -1301,8 +1268,7 @@ fn changes_go_on_top_of_edits_to_the_static_file() {
     let mut pool = LeasePool::new(&c);
     assert!(pool.commit(&identity_for(9), mac_for(9), camera.1, None));
 
-    // The edit drops the set-aside entry and gives the camera, by name, an address another device
-    // holds dynamically.
+    // Drops the set-aside entry and gives the camera an address another device holds.
     let edited = format!("{RESERVATION_HEADER}{}{}", printer.2, camera.2);
     std::fs::write(&path, &edited).unwrap();
     // The first save lands last, so the second change finds the edit still on disk.
@@ -1343,7 +1309,6 @@ fn changes_go_on_top_of_edits_to_the_static_file() {
 }
 
 #[test]
-/// An edit that does not read is the operator's to finish: changes wait instead of erasing it.
 fn an_unreadable_edit_to_the_static_file_refuses_changes_and_stays() {
     let dir = ScratchDir::new();
     let (printer, phone) = (assignment(1, 50), assignment(3, 70));
@@ -1387,8 +1352,6 @@ fn an_unreadable_edit_to_the_static_file_refuses_changes_and_stays() {
 }
 
 #[test]
-/// A save decided under the pool lock may reach the disk after the next change reads the file; the
-/// older contents it finds are this server's own, not an edit to take in.
 fn a_save_still_on_its_way_is_not_taken_for_an_edit() {
     let dir = ScratchDir::new();
     let mut c = cfg();
@@ -1416,7 +1379,6 @@ fn a_save_still_on_its_way_is_not_taken_for_an_edit() {
 }
 
 #[test]
-/// Deleting the file is no edit to take in: the next save writes back the assignments in use.
 fn a_deleted_static_file_gets_the_assignments_in_use_back() {
     let dir = ScratchDir::new();
     let (printer, phone) = (assignment(1, 50), assignment(3, 70));

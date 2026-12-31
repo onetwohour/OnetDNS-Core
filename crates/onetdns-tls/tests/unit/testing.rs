@@ -1,6 +1,3 @@
-//! Configurations, certificates, AEAD output, records and handshake flights the tests of several
-//! modules share.
-
 use onetdns_core::ml_dsa::ParameterSet;
 use onetdns_core::rsa::RsaHash;
 
@@ -15,7 +12,6 @@ thread_local! {
     pub(crate) static SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The messages of a flight, which holds whole handshake messages only.
 pub(crate) fn handshake_messages(mut flight: &[u8]) -> Vec<HandshakeMsg> {
     let mut messages = Vec::new();
     while let Some((message, used)) = HandshakeMsg::parse(flight).unwrap() {
@@ -26,7 +22,6 @@ pub(crate) fn handshake_messages(mut flight: &[u8]) -> Vec<HandshakeMsg> {
     messages
 }
 
-/// Puts `with` in the place of the extension of its type.
 pub(crate) fn replace_extension(extensions: &mut [Extension], with: Extension) {
     let at = extensions
         .iter()
@@ -38,8 +33,6 @@ pub(crate) fn record(content_type: ContentType, fragment: &[u8]) -> Vec<u8> {
     [&header(content_type, fragment.len())[..], fragment].concat()
 }
 
-/// The record `seal` makes of `plaintext`, which lies behind `prefix` bytes of room for it. What
-/// the buffer holds before that is left alone.
 pub(crate) fn appended(
     prefix: usize,
     plaintext: &[u8],
@@ -52,7 +45,7 @@ pub(crate) fn appended(
     Ok(sealed)
 }
 
-/// What the AEAD crates' own allocating interface makes, to check the in-place sealing against.
+/// The AEAD crates' own allocating interface.
 pub(crate) fn library_seal(
     aead: Aead,
     key: &[u8],
@@ -90,7 +83,6 @@ pub(crate) fn self_signed_server(name: &str) -> ServerConfig {
     ServerConfig::from_pkcs8(ck.cert.der().to_vec(), &ck.key_pair.serialize_der()).unwrap()
 }
 
-/// A CA, the leaf it issued for `name`, and the key of the leaf. The CA is called after the leaf.
 pub(crate) fn issued_certificate(name: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
     let ca_key = KeyPair::generate().unwrap();
@@ -118,7 +110,6 @@ pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `private_key` is the encoded RFC 9881 private key choice.
 pub(crate) fn ml_dsa_pkcs8<P: ParameterSet>(private_key: &[u8]) -> Vec<u8> {
     use crate::der::{INTEGER, OCTET_STRING, OID, SEQUENCE};
     let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, P::OID));
@@ -130,8 +121,6 @@ pub(crate) fn ml_dsa_pkcs8<P: ParameterSet>(private_key: &[u8]) -> Vec<u8> {
     der_tlv(SEQUENCE, &content.concat())
 }
 
-/// A certificate for `name` and its key in the seed form. `issuer` is the issuing CA's seed and
-/// name; `None` makes it self-signed.
 pub(crate) fn ml_dsa_cert<P: ParameterSet>(
     seed: [u8; 32],
     name: &str,
@@ -193,8 +182,7 @@ pub(crate) fn ml_dsa_cert<P: ParameterSet>(
     (cert, ml_dsa_pkcs8::<P>(&der_tlv(0x80, &seed)))
 }
 
-/// A self-signed certificate from the testdata RSA key, and the key. RSA PKCS#1 signatures need an
-/// RSA key: with an EC key the key-type check rejects first and the scheme check goes untested.
+/// With an EC key the key-type check would reject before the scheme is tested.
 pub(crate) fn rsa_certificate(
     name: &str,
 ) -> (
@@ -204,7 +192,6 @@ pub(crate) fn rsa_certificate(
     use onetdns_core::rsa::testsign::TestRsaKey;
     use std::sync::Arc;
 
-    /// The RSA key rcgen signs the certificate with.
     struct Remote(Arc<TestRsaKey>, Vec<u8>);
     impl rcgen::RemoteKeyPair for Remote {
         fn public_key(&self) -> &[u8] {
@@ -232,7 +219,6 @@ pub(crate) fn rsa_certificate(
     (certificate.der().to_vec(), key)
 }
 
-/// Signs with that RSA key under the given scheme.
 pub(crate) fn rsa_signer(
     key: std::sync::Arc<onetdns_core::rsa::testsign::TestRsaKey>,
     scheme: u16,

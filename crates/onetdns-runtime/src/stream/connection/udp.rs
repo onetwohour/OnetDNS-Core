@@ -1,5 +1,3 @@
-//! A connection over the socket of its endpoint.
-
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Instant;
@@ -19,8 +17,7 @@ pub(in crate::stream) struct Udp {
 }
 
 impl Udp {
-    /// What the session wants to send waits for `settle`, so what a round brings is answered
-    /// together.
+    /// Output waits for `settle`, so what a round brings is answered together.
     pub(super) fn take(
         &mut self,
         common: &mut Common,
@@ -65,10 +62,8 @@ impl Udp {
         }
     }
 
-    /// False once the connection is over.
     pub(super) fn settle(&mut self, common: &mut Common, cx: &mut Context<'_>) -> bool {
-        // Until its turn for the handshake comes there is only the client's hello to acknowledge,
-        // which goes with the answer to it.
+        // Until its turn there is only the hello to acknowledge, which its answer does.
         if common.next != Next::Handshake {
             self.session.allow(common.room_for(self.session.held()));
             self.transmit(cx);
@@ -92,7 +87,6 @@ impl Udp {
         self.transmit(cx);
     }
 
-    /// None while it waits for its handshake.
     pub(super) fn due(&self, common: &Common) -> Option<Instant> {
         let waits = common.next == Next::Handshake;
         self.session.due().filter(|_| !waits)

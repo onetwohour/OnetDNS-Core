@@ -1,5 +1,3 @@
-//! What the console shows. Built from plain values, so it is tested without a terminal.
-
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -9,27 +7,20 @@ use onetdns_forward::UpstreamStatReport;
 use super::width::{char_width, text_width};
 
 const LOG_LINES: usize = 2000;
-/// A second q within this time quits.
 const QUIT_WINDOW: Duration = Duration::from_secs(3);
 const LABEL_WIDTH: usize = 13;
-/// Rows the listener panel takes at most; the last one says how many did not fit.
+/// The last one says how many did not fit.
 const MAX_LISTENER_ROWS: usize = 3;
-/// Rows the upstream panel takes at most, the count of those left out included.
 const MAX_UPSTREAM_ROWS: usize = 5;
-/// The status rows give way so the log keeps at least this many.
 const MIN_LOG_ROWS: usize = 3;
-/// Rate samples kept for the graph, one a second.
 pub(super) const RATE_HISTORY: usize = 60;
-/// The metric tiles, left to right.
 const METRICS: [&str; 5] = ["QUERIES/S", "TOTAL", "BLOCKED", "CACHE HITS", "LATENCY"];
-/// Below this, the metrics share one line of text instead of a tile each.
 const MIN_TILE_WIDTH: usize = 14;
-/// A share reads at most this wide, so its bar starts in one place whatever it reads.
+/// The widest a share reads, so every bar starts in one place.
 const SHARE_WIDTH: usize = "100.0%".len();
-/// Columns after an upstream's name: its average reply time, then the share that failed.
 const LATENCY_WIDTH: usize = "  12345 ms".len();
 const FAILED_WIDTH: usize = "   100.0% failed".len();
-/// Where a log line may wrap. A no-break space is not among them.
+/// A no-break space is not among them.
 const BREAKS: [char; 2] = [' ', '\u{3000}'];
 /// Shares of failed answers at which an upstream turns amber, then red.
 const FLAKY: f64 = 0.05;
@@ -44,7 +35,7 @@ const WARN: &str = "\x1b[38;5;179m";
 const BAD: &str = "\x1b[38;5;174m";
 const MUTED: &str = "\x1b[38;5;246m";
 const LINE: &str = "\x1b[38;5;239m";
-/// The title and key bars, which set their own text color so a light terminal stays readable.
+/// These set their own text color, so a light terminal stays readable.
 const BAR: &str = "\x1b[48;5;236;38;5;252m";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +58,9 @@ pub(super) enum Action {
 }
 
 struct Entry {
-    /// `None` for lines the server prints itself, such as the dashboard address.
+    /// None for lines the server prints itself, such as the dashboard address.
     level: Option<Level>,
     time: String,
-    /// Empty for lines the server prints itself.
     event: String,
     message: String,
     fields: String,
@@ -120,7 +110,6 @@ impl Log {
         });
     }
 
-    /// Each entry as a line of plain text, oldest first.
     pub(super) fn lines(&self) -> impl Iterator<Item = String> + '_ {
         self.entries.iter().map(|entry| {
             let mut line = entry.time.clone();
@@ -132,7 +121,6 @@ impl Log {
         })
     }
 
-    /// One past the newest entry.
     fn end(&self) -> u64 {
         self.first + self.entries.len() as u64
     }
@@ -142,7 +130,6 @@ impl Log {
             .get(usize::try_from(seq.checked_sub(self.first)?).ok()?)
     }
 
-    /// The last row of the newest entry; `None` while the log is empty.
     fn newest(&self, cols: usize) -> Option<Spot> {
         let seq = self.end().checked_sub(1)?;
         let entry = self.get(seq)?;
@@ -157,8 +144,6 @@ impl Log {
             .map_or(1, |entry| entry_rows(entry, cols).len())
     }
 
-    /// `spot` on this log at this width: the oldest row once its entry has left the ring, and its
-    /// entry's last row when the entry wraps into fewer rows.
     fn clamp(&self, spot: Spot, cols: usize) -> Spot {
         if spot.seq < self.first {
             return Spot {
@@ -172,7 +157,6 @@ impl Log {
         }
     }
 
-    /// `spot` moved `by` rows, down when positive. It stops at the first row and the last.
     fn step(&self, mut spot: Spot, by: isize, cols: usize) -> Spot {
         let mut left = by.unsigned_abs();
         while left > 0 {
@@ -207,7 +191,7 @@ impl Log {
     }
 }
 
-/// A row of the log: an entry, and a row of its text as wrapped at the screen's width.
+/// `row` counts the entry's text as wrapped at the screen's width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Spot {
     seq: u64,
@@ -216,14 +200,12 @@ struct Spot {
 
 #[derive(Default)]
 pub(super) struct View {
-    /// The bottom row while paused or scrolled; `None` follows new lines.
+    /// While paused or scrolled; None follows new lines.
     bottom: Option<Spot>,
-    /// Scroll keys pressed since the last frame. The next frame moves from what the last one
-    /// showed and pages by its own height, so lines that arrived meanwhile and a resize count.
+    /// Applied by the next frame, which knows its height and the lines that came meanwhile.
     moves: Vec<Key>,
-    /// The bottom row of the last frame.
     shown: Option<Spot>,
-    /// The paused rows left the ring, so the view shows the oldest rows it still holds.
+    /// The paused rows left the ring, so the view shows the oldest it still holds.
     dropped: bool,
     quit_armed: Option<Instant>,
 }
@@ -251,8 +233,6 @@ impl View {
         Action::None
     }
 
-    /// Applies the keys pressed since the last frame to a pane `pane` rows high, and returns the
-    /// row its bottom shows.
     fn settle(&mut self, log: &Log, cols: usize, pane: usize) -> Option<Spot> {
         let Some(newest) = log.newest(cols) else {
             self.moves.clear();
@@ -282,7 +262,6 @@ impl View {
                     None => Some(from),
                 },
             };
-            // The next key goes on from here, not from the last frame.
             at = Some(self.bottom.unwrap_or(newest));
             self.dropped = false;
         }
@@ -307,7 +286,6 @@ impl View {
     }
 }
 
-/// Error, warn, info, debug, then back to error.
 fn next_level(level: Level) -> Level {
     match level {
         Level::Error => Level::Warn,
@@ -318,43 +296,34 @@ fn next_level(level: Level) -> Level {
 }
 
 pub(super) struct Traffic {
-    /// `None` until a second has been measured.
     pub(super) per_second: Option<f64>,
-    /// The last RATE_HISTORY rates, oldest first.
     pub(super) recent: Vec<f64>,
     pub(super) total: u64,
     pub(super) blocked: u64,
-    /// `None` before the cache was asked.
     pub(super) cache_hit_pct: Option<f64>,
-    /// `None` before a query was timed.
     pub(super) latency_ms: Option<f64>,
 }
 
-/// What this process uses; `None` where the platform does not tell.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Usage {
-    /// Share of one core over the last second.
     pub(super) cpu_pct: Option<f64>,
-    /// Resident bytes; the working set on Windows.
+    /// The working set on Windows.
     pub(super) resident: Option<u64>,
 }
 
 pub(super) struct Status {
     pub(super) version: &'static str,
-    /// Mode and backend; `None` until the server answers queries.
     pub(super) serving: Option<(&'static str, &'static str)>,
     pub(super) uptime: Duration,
     pub(super) usage: Usage,
     pub(super) traffic: Option<Traffic>,
     pub(super) dashboard: Option<String>,
-    /// Kind and bound address.
     pub(super) listeners: Vec<(&'static str, String)>,
     pub(super) upstreams: Vec<UpstreamStatReport>,
     pub(super) level: Level,
 }
 
-/// Screen rows, each exactly as wide as the screen except the last, which stops one column short
-/// so a terminal that wraps at the margin does not scroll.
+/// The last row stops one column short, or a terminal that wraps would scroll.
 pub(super) fn render(
     status: &Status,
     log: &Log,
@@ -367,7 +336,6 @@ pub(super) fn render(
     }
     let room = rows - 1;
     let mut out = vec![title(status, cols)];
-    // The panels give way so the log keeps its bar and MIN_LOG_ROWS rows.
     out.extend(status_rows(
         status,
         cols,
@@ -392,7 +360,7 @@ fn title(status: &Status, cols: usize) -> String {
     row.plain();
     row.add(BOLD);
     row.text("OnetDNS");
-    // The version and the mode go whole or not at all: cut short, each reads as another.
+    // Whole or not at all: cut short, each reads as another.
     let version = format!(" {}", status.version);
     if row.width + text_width(&version) <= cols {
         row.paint(MUTED);
@@ -420,7 +388,6 @@ fn title(status: &Status, cols: usize) -> String {
         let extras: usize = extras.iter().map(|extra| 3 + text_width(extra)).sum();
         2 + text_width(state) + extras + 1
     };
-    // The usage gives way first, then the uptime, and the state last.
     let all = [usage.as_str(), up.as_str()];
     let options: [&[&str]; 3] = [&all[usize::from(usage.is_empty())..], &all[1..], &[]];
     let extras = options
@@ -443,8 +410,6 @@ fn title(status: &Status, cols: usize) -> String {
     row.finish()
 }
 
-/// The panels under the title in at most `height` rows. Each gets the rows the ones above it
-/// left, so a panel cut short says itself what it left out.
 fn status_rows(status: &Status, cols: usize, height: usize) -> Vec<String> {
     let mut rows = Vec::new();
     if let Some(traffic) = &status.traffic {
@@ -472,16 +437,13 @@ fn status_rows(status: &Status, cols: usize, height: usize) -> Vec<String> {
     rows
 }
 
-/// What a metric tile draws after its value.
 enum Gauge {
     None,
     Rates,
-    /// A percentage, in a color.
     Share(f64, &'static str),
 }
 
-/// A label row over a value row, one tile per metric; one line of text when the screen is too
-/// narrow for tiles or leaves them a single row.
+/// One line of text when tiles would not fit.
 fn metric_rows(traffic: &Traffic, cols: usize, height: usize) -> Vec<String> {
     if height == 0 {
         return Vec::new();
@@ -543,7 +505,7 @@ fn metric_rows(traffic: &Traffic, cols: usize, height: usize) -> Vec<String> {
     vec![labels.finish(), row.finish()]
 }
 
-/// The metrics on one line, each whole or not at all: a figure cut short reads as a smaller one.
+/// Whole or not at all: a figure cut short reads as a smaller one.
 fn metric_line(values: &[(String, Gauge)], cols: usize) -> String {
     const SEPARATOR: &str = " · ";
     let mut row = Row::new(cols);
@@ -565,7 +527,6 @@ fn metric_line(values: &[(String, Gauge)], cols: usize) -> String {
     row.finish()
 }
 
-/// A count in at most four figures and an SI prefix, for a tile too narrow for every digit.
 fn compact(number: u64) -> String {
     let mut value = number as f64;
     let mut prefix = "";
@@ -584,7 +545,6 @@ fn compact(number: u64) -> String {
     }
 }
 
-/// The newest `width` rates, each scaled to the largest shown.
 fn sparkline(rates: &[f64], width: usize) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let shown = &rates[rates.len().saturating_sub(width)..];
@@ -602,7 +562,6 @@ fn sparkline(rates: &[f64], width: usize) -> String {
         .collect()
 }
 
-/// `percent` of `width` cells in `color`, the rest dimmed.
 fn meter(row: &mut Row, percent: f64, width: usize, color: &'static str) {
     let filled = ((percent / 100.0).clamp(0.0, 1.0) * width as f64).round() as usize;
     row.paint(color);
@@ -611,8 +570,7 @@ fn meter(row: &mut Row, percent: f64, width: usize, color: &'static str) {
     row.text(&"━".repeat(width - filled));
 }
 
-/// Listeners separated by dots, continued on at most `max_rows` rows. The last row says how many
-/// did not fit, and gives up addresses for the count rather than cut it.
+/// The last row gives up addresses rather than cut its count of those left out.
 fn listener_rows(
     cols: usize,
     listeners: &[(&'static str, String)],
@@ -677,8 +635,6 @@ fn listener_rows(
         .collect()
 }
 
-/// A row under `name` that says how many rows above it left out. Under other rows, the count may
-/// start where their names do rather than lose its digits.
 fn count_row(cols: usize, name: &str, left: usize) -> String {
     let mut row = Row::new(cols);
     if name.is_empty() && LABEL_WIDTH + text_width(&more(left, cols)) > cols {
@@ -691,8 +647,7 @@ fn count_row(cols: usize, name: &str, left: usize) -> String {
     row.finish()
 }
 
-/// `+N more`, or `+N` where that does not fit in `room` columns; an ellipsis where neither does,
-/// as a count cut short reads as a smaller one.
+/// An ellipsis where neither fits, as a count cut short reads as a smaller one.
 fn more(count: usize, room: usize) -> String {
     let long = format!("+{count} more");
     let short = format!("+{count}");
@@ -707,9 +662,7 @@ fn more(count: usize, room: usize) -> String {
     }
 }
 
-/// A dot whose color says how often the upstream failed, its name, then its average reply time
-/// and the share that failed, as far as they fit beside the longest name: the figures give way
-/// before the names do. At most `height` rows, the last saying how many did not fit.
+/// The figures give way before the names do.
 fn upstream_rows(cols: usize, upstreams: &[UpstreamStatReport], height: usize) -> Vec<String> {
     let count = if upstreams.len() > height {
         height.saturating_sub(1)
@@ -780,7 +733,6 @@ fn upstream_rows(cols: usize, upstreams: &[UpstreamStatReport], height: usize) -
     rows
 }
 
-/// At most `width` columns, ending in an ellipsis when cut.
 fn clipped(text: &str, width: usize) -> String {
     if text_width(text) <= width {
         return text.to_string();
@@ -813,7 +765,6 @@ fn log_bar(status: &Status, view: &View, cols: usize) -> String {
         Some(_) => ("paused", WARN),
     };
     let state = format!(" {state} ");
-    // The state keeps its place at the right; a narrow bar cuts what comes before it.
     let end = cols.saturating_sub(text_width(&state) + 2);
     let mut row = Row::new(end);
     row.paint(LINE);
@@ -868,8 +819,6 @@ fn footer(view: &View, cols: usize) -> String {
     row.finish()
 }
 
-/// The wrapped rows that end at the view's bottom row; the oldest entry shown may lose its first
-/// rows. A log shorter than the pane leaves its last rows empty.
 fn log_pane(log: &Log, view: &mut View, cols: usize, pane: usize) -> Vec<String> {
     let mut rows: VecDeque<String> = VecDeque::with_capacity(pane);
     if let Some(bottom) = view.settle(log, cols, pane).filter(|_| pane > 0) {
@@ -895,8 +844,6 @@ fn log_pane(log: &Log, view: &mut View, cols: usize, pane: usize) -> Vec<String>
     rows
 }
 
-/// The event in the accent color, the message plain and the fields dimmed. Continued rows line up
-/// under the event.
 fn entry_rows(entry: &Entry, cols: usize) -> Vec<String> {
     let (tag, color) = match entry.level {
         Some(Level::Error) => ("ERROR", BAD),
@@ -937,8 +884,7 @@ fn entry_rows(entry: &Entry, cols: usize) -> Vec<String> {
     flow.rows
 }
 
-/// Text that continues on a new row, indented, when it reaches the right edge. Words move to the
-/// next row whole unless they are longer than a row.
+/// Words move to the next row whole unless they are longer than a row.
 struct Flow {
     rows: Vec<String>,
     row: Row,
@@ -959,8 +905,7 @@ impl Flow {
             }
             for ch in word.chars() {
                 if !self.row.fits(ch) {
-                    // A break too wide for what is left still ends the row, or the next word
-                    // would run into this one.
+                    // One too wide for what is left still ends the row, or two words would join.
                     if BREAKS.contains(&ch) {
                         self.row.pad_to(self.cols);
                         continue;
@@ -987,7 +932,6 @@ fn percent(part: u64, whole: u64) -> String {
     format!("{:.1}%", part as f64 * 100.0 / whole as f64)
 }
 
-/// With a comma every three digits.
 fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -1021,8 +965,7 @@ fn binary_size(bytes: u64) -> String {
     }
 }
 
-/// The smaller unit keeps two digits, so the width grows only with the larger one and what the
-/// title fits beside it stays put.
+/// The smaller unit keeps two digits, so what the title fits beside it stays put.
 fn uptime(duration: Duration) -> String {
     let seconds = duration.as_secs();
     match seconds {
@@ -1033,8 +976,7 @@ fn uptime(duration: Duration) -> String {
     }
 }
 
-/// One screen row: text cut at the width, then padded to it. Each style starts over from the
-/// row's base, so a bar keeps its background.
+/// Each style starts over from the row's base, so a bar keeps its background.
 struct Row {
     out: String,
     width: usize,
@@ -1076,14 +1018,12 @@ impl Row {
         }
     }
 
-    /// Replaces the style.
     fn paint(&mut self, sgr: &str) {
         self.out.push_str(RESET);
         self.out.push_str(self.base);
         self.out.push_str(sgr);
     }
 
-    /// Adds to the style.
     fn add(&mut self, sgr: &str) {
         self.out.push_str(sgr);
     }

@@ -1,6 +1,3 @@
-//! The system neighbor table: the hardware address behind each IPv4 and IPv6 neighbor, read from
-//! the kernel without running a program.
-
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::io;
@@ -8,12 +5,9 @@ use std::net::IpAddr;
 
 use onetdns_core::mac::MacText;
 
-/// The device behind each address. None marks an address two links give different hardware
-/// addresses, which names no device: link-local addresses repeat across links.
+/// None for one that two links resolve differently, as link-local addresses repeat.
 pub(super) type Neighbors = HashMap<IpAddr, Option<MacText>>;
 
-/// Holds as many neighbors as the kernel's table, which the kernel bounds and spends more on per
-/// neighbor than this copy does.
 pub(super) fn read() -> io::Result<Neighbors> {
     let mut table = Table::default();
     system::read(&mut table)?;
@@ -49,7 +43,7 @@ fn device(hardware: &[u8]) -> Option<MacText> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) use system::Changes;
 
-/// Darwin and Windows do not report changes to the table, so it is read on a timer there.
+/// Darwin and Windows do not report changes to the table.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(super) enum Changes {}
 
@@ -82,10 +76,8 @@ mod system {
     const NLM_F_DUMP: u16 = 0x300;
     /// The kernel puts at most 32 KiB in one datagram of a dump.
     const REPLY_BYTES: usize = 32 * 1024;
-    /// The group the kernel reports neighbor changes to.
     const RTMGRP_NEIGH: u32 = 1 << 2;
 
-    /// The kernel's reports of changes to the table.
     pub(in super::super) struct Changes(OwnedFd);
 
     impl Changes {
@@ -109,8 +101,6 @@ mod system {
             Ok(Self(socket))
         }
 
-        /// Returns false once a report may change what a read of the table gives, against
-        /// `known`; true once `stop` is raised. Reports already queued are read first.
         pub(in super::super) fn wait(&self, known: &Neighbors, stop: &Signal) -> io::Result<bool> {
             loop {
                 if self.changed(known)? {
@@ -125,8 +115,7 @@ mod system {
             }
         }
 
-        /// Reads the queued reports up to the first that may change what `known` names. Reports
-        /// the socket had no room for may have.
+        /// Reports the socket had no room for may have changed something.
         fn changed(&self, known: &Neighbors) -> io::Result<bool> {
             let mut report = [0u8; REPLY_BYTES];
             loop {
@@ -185,7 +174,7 @@ mod system {
         Ok(())
     }
 
-    /// One datagram, and the port that sent it: the kernel's is 0.
+    /// The kernel's port is 0.
     pub(super) fn receive(
         socket: &OwnedFd,
         buf: &mut [u8],
@@ -211,7 +200,7 @@ mod system {
 
     pub(super) fn read(table: &mut Table) -> io::Result<()> {
         let socket = open()?;
-        // A dump that outlasts the time between reads is stuck; giving up lets the cache stop.
+        // A dump that outlasts the time between reads is stuck.
         let timeout = libc::timeval {
             tv_sec: super::super::REFRESH_SECS as _,
             tv_usec: 0,
@@ -238,7 +227,6 @@ mod system {
         let mut reply = [0u8; REPLY_BYTES];
         loop {
             match receive(&socket, &mut reply, 0) {
-                // Only the kernel answers a dump.
                 Ok((len, 0)) => {
                     if netlink::parse(&reply[..len], table)? {
                         return Ok(());
@@ -253,7 +241,7 @@ mod system {
     }
 }
 
-/// rtnetlink as the kernel's UAPI headers lay it out, so the parser builds and is tested anywhere.
+/// The kernel's UAPI layout, so the parser builds and is tested anywhere.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 mod netlink {
     use std::io;
@@ -275,11 +263,9 @@ mod netlink {
     const NLA_TYPE_MASK: u16 = 0x3fff;
     const AF_INET: u8 = 2;
     const AF_INET6: u8 = 10;
-    /// REACHABLE, STALE, DELAY, PROBE and PERMANENT: the states whose hardware address the kernel
-    /// sends to.
+    /// REACHABLE, STALE, DELAY, PROBE and PERMANENT.
     const USABLE: u16 = 0x02 | 0x04 | 0x08 | 0x10 | 0x80;
 
-    /// Adds one datagram's neighbors; true once the dump is done.
     pub(super) fn parse(mut datagram: &[u8], table: &mut Table) -> io::Result<bool> {
         while datagram.len() >= NLMSG_HDRLEN {
             let len = u32_at(datagram, 0) as usize;
@@ -312,8 +298,6 @@ mod netlink {
         Ok(false)
     }
 
-    /// Whether a datagram of reports may change what a read of the table gives, against `known`.
-    /// A report cut short may.
     pub(super) fn changes(mut datagram: &[u8], known: &Neighbors) -> bool {
         while datagram.len() >= NLMSG_HDRLEN {
             let len = u32_at(datagram, 0) as usize;
@@ -335,7 +319,6 @@ mod netlink {
         false
     }
 
-    /// Whether `ip` now naming `now`, or no device, may change what a read names.
     fn alters(known: &Neighbors, ip: IpAddr, now: Option<MacText>) -> bool {
         match known.get(&ip) {
             // One of the links that disagreed may be gone.
@@ -345,7 +328,6 @@ mod netlink {
         }
     }
 
-    /// A neighbor's address, and the hardware address the kernel sends to it, if any.
     fn neighbor(body: &[u8]) -> Option<(IpAddr, Option<&[u8]>)> {
         let header = body.get(..NDMSG_LEN)?;
         let (mut destination, mut hardware) = (None, None);
@@ -399,8 +381,7 @@ mod system {
         Ok(())
     }
 
-    /// The table can grow between asking its size and reading it, so a read that finds the buffer
-    /// short asks again.
+    /// The table can grow between asking its size and reading it.
     fn dump(mib: &mut [libc::c_int; 6]) -> io::Result<Vec<u8>> {
         for _ in 0..3 {
             let mut len: libc::size_t = 0;
@@ -445,8 +426,7 @@ mod system {
     }
 }
 
-/// Routing messages as Darwin's `<net/route.h>` lays them out, so the parser builds and is tested
-/// anywhere.
+/// The layout of Darwin's `<net/route.h>`, so the parser builds and is tested anywhere.
 #[cfg(any(target_vendor = "apple", test))]
 mod routes {
     use std::net::IpAddr;
@@ -548,8 +528,7 @@ mod system {
     const AF_UNSPEC: u16 = 0;
     const AF_INET: u16 = 2;
     const AF_INET6: u16 = 23;
-    /// Probe, delay, stale, reachable and permanent: the states whose hardware address the system
-    /// sends to.
+    /// Probe, delay, stale, reachable and permanent.
     const USABLE: std::ops::RangeInclusive<i32> = 2..=6;
 
     #[repr(C)]
@@ -579,7 +558,6 @@ mod system {
         fn FreeMibTable(memory: *const std::ffi::c_void);
     }
 
-    /// The system allocates the table; this frees it.
     struct Owned(*mut MibIpNetTable2);
 
     impl Drop for Owned {
@@ -602,8 +580,7 @@ mod system {
             ));
         }
         let owned = Owned(raw);
-        // SAFETY: the system wrote `count` rows after the header of the table it returned, which
-        // stays allocated while `owned` lives.
+        // SAFETY: the system wrote `count` rows after the header, allocated while `owned` lives.
         let rows = unsafe {
             std::slice::from_raw_parts(
                 (&raw const (*owned.0).rows).cast::<MibIpNetRow2>(),

@@ -5,8 +5,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Mutex;
 
 #[test]
-/// The budget is the DNS message length; magic, nonce, tag and padding to a multiple of 64 make
-/// up the rest of the packet.
 fn a_response_never_outgrows_the_query_that_asked_for_it() {
     for query_len in [132usize, 256, 324, 512, 1024, 1500, 4096, 65535] {
         let envelope = Envelope {
@@ -69,14 +67,12 @@ fn query(src: SocketAddr) -> Query {
     }
 }
 
-/// The query itself, flagged as a response.
 fn echo(query: &[u8]) -> Option<Vec<u8>> {
     let mut answer = query.to_vec();
     answer[2] |= 0x80;
     Some(answer)
 }
 
-/// True once `done` holds, false after five seconds.
 fn eventually(done: impl Fn() -> bool) -> bool {
     let give_up = std::time::Instant::now() + Duration::from_secs(5);
     while !done() {
@@ -89,8 +85,6 @@ fn eventually(done: impl Fn() -> bool) -> bool {
 }
 
 #[test]
-/// A reader whose spares are all busy keeps what fits in its share of the receive buffer and
-/// drops the rest, as a full buffer would; with no spare at all it resolves the query itself.
 fn a_reader_drops_what_its_busy_spares_have_no_room_for() {
     let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let (closed, _all_closed) = mpsc::channel();
@@ -155,7 +149,6 @@ fn a_reader_drops_what_its_busy_spares_have_no_room_for() {
 }
 
 #[test]
-/// Once the readers stop, a spare answers what waits within the drain limit and drops the rest.
 fn a_query_still_waiting_past_the_drain_limit_is_dropped() {
     let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     client
@@ -217,8 +210,7 @@ fn ask_for_cert(allow: bool, drop: bool) -> bool {
     }
     query.extend_from_slice(&[0, 0, 16, 0, 1]);
 
-    // Connected, so a datagram another test's server sends to a port this socket took over is
-    // not taken for an answer.
+    // Connected, so a late answer from another test's server is not taken.
     let client = onetdns_core::udp::connect(addr).unwrap();
     client.send(&query).unwrap();
     client
@@ -261,7 +253,6 @@ fn build_query(provider: &Provider, dns: &[u8], pad_to: usize) -> Vec<u8> {
     packet
 }
 
-/// The budget `packet` opens with; None when it does not open as a query.
 fn budget(provider: &Provider, packet: &[u8], over_udp: bool) -> Option<usize> {
     let largest = if over_udp { packet.len() } else { 65535 };
     match open(provider, &mut packet.to_vec(), largest, || true)? {
@@ -274,8 +265,6 @@ fn budget(provider: &Provider, packet: &[u8], over_udp: bool) -> Option<usize> {
 }
 
 #[test]
-/// TCP sources are confirmed by the handshake, so answers keep their full size; shrinking them
-/// would leave large answers no way through.
 fn tcp_does_not_shrink_the_answer_to_the_query() {
     let provider = Provider::generate("2.dnscrypt-cert.test", 86_400);
     let packet = build_query(&provider, QUERY, 256);
@@ -290,8 +279,6 @@ fn tcp_does_not_shrink_the_answer_to_the_query() {
 }
 
 #[test]
-/// Packets between the minimum header and the smallest answerable size can still decrypt, so
-/// UDP must refuse them by length alone; TCP keeps answering them.
 fn short_udp_queries_are_refused_before_they_reach_the_handler() {
     let provider = Provider::generate("2.dnscrypt-cert.test", 86_400);
     let shortest = HEADER_LEN + AEAD_TAG_LEN + QUERY.len() + 1;
@@ -307,7 +294,6 @@ fn short_udp_queries_are_refused_before_they_reach_the_handler() {
     );
 }
 
-/// A listener on loopback that echoes every query.
 fn spawn_listener(
     provider: Provider,
     allow: Arc<AtomicBool>,
@@ -327,8 +313,6 @@ fn spawn_listener(
 }
 
 #[test]
-/// The relay passes a sealed query on to an allowed target and its answer back; another target
-/// or a client the gate refuses gets nothing.
 fn the_listener_relays_anonymized_queries_to_allowed_targets() {
     let server = Provider::generate("2.dnscrypt-cert.server", 3_600);
     let cert = crate::client::Certificate::verify(
@@ -382,8 +366,6 @@ fn the_listener_relays_anonymized_queries_to_allowed_targets() {
 }
 
 #[test]
-/// The certificate lookup needs no encryption or authentication, answers with four times the
-/// query size and bypasses the pipeline, so it has to be gated here.
 fn the_certificate_lookup_answers_only_allowed_clients() {
     assert!(
         ask_for_cert(true, false),
@@ -399,7 +381,6 @@ fn the_certificate_lookup_answers_only_allowed_clients() {
     );
 }
 
-/// Answers on the reader, `long.` queries beyond any budget and the others with themselves.
 struct Inline;
 
 impl Handler for Inline {
@@ -464,7 +445,6 @@ fn an_answer_over_udp_is_sent_whole_and_alone_or_not_at_all() {
     serving.join().unwrap().unwrap();
 }
 
-/// Leaves every query to `resolve`, which echoes it once the test lets it go.
 struct Held {
     entered: Mutex<Sender<()>>,
     release: Mutex<Receiver<()>>,
@@ -491,8 +471,6 @@ impl Handler for Held {
 }
 
 #[test]
-/// A successor reads the socket once this listener stops, so a query this one read is still its
-/// to answer: the spare keeps the socket open, and `serve` waits for it.
 fn a_query_read_before_shutdown_is_answered_before_serve_returns() {
     let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
     let cert = crate::client::Certificate::verify(
@@ -524,7 +502,6 @@ fn a_query_read_before_shutdown_is_answered_before_serve_returns() {
         .expect("예비 워커가 질의를 받지 않았습니다");
 
     stop.raise();
-    // Wakes the reader at once; it answers nothing to this and then ends.
     client.send(&[0]).unwrap();
     std::thread::sleep(SHUTDOWN_POLL * 2);
     assert!(

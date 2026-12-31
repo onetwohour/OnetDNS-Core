@@ -1,6 +1,3 @@
-//! Forwarding a query: the strategy that picks upstreams, failing over, and racing them in
-//! parallel.
-
 mod walk;
 
 use std::net::SocketAddr;
@@ -24,47 +21,37 @@ pub(crate) use walk::Walk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
-    /// Tries in order, so the first upstream is effectively primary.
     #[default]
     Sequential,
 
     RoundRobin,
 
-    /// Picks by observed latency and success rate.
     QueryStatistics,
 
-    /// Sends to several at once and takes the fastest answer: lower latency, more upstream load.
     Parallel,
 }
 
 pub struct Forwarder {
     upstreams: Vec<Upstream>,
-    /// Each upstream's [`Upstream::label`], built once since every answer notes one.
     labels: Box<[Box<str>]>,
-    /// Per request.
     timeout: Duration,
     strategy: Strategy,
     rr: AtomicUsize,
-    /// Upstreams tried at once under Parallel.
     parallel_limit: usize,
-    /// Threads the Parallel strategy asks upstreams on.
     parallel: Arc<Pool<Closures>>,
-    /// None uses the system store.
     trust: Option<Arc<TrustStore>>,
     stats: Arc<[Arc<UpstreamStat>]>,
     reactor: bool,
 }
 
 impl Drop for Forwarder {
-    /// The parallel threads leave with the forwarder rather than after `workers::IDLE`, so the
-    /// one a reload replaced does not keep their places; a thread still asking finishes alone.
+    /// Rather than after `workers::IDLE`, or a replaced forwarder would keep their places.
     fn drop(&mut self) {
         self.parallel.close(Some(Instant::now()));
     }
 }
 
 impl Forwarder {
-    /// Plain UDP upstreams.
     pub fn new(upstreams: Vec<SocketAddr>, timeout: Duration) -> Self {
         Self::with_upstreams(upstreams.into_iter().map(Upstream::udp).collect(), timeout)
     }
@@ -96,7 +83,6 @@ impl Forwarder {
         }
     }
 
-    /// The control plane reads current stats through it.
     pub fn stats_handle(&self) -> ForwardStats {
         ForwardStats {
             labels: self.labels.iter().map(|label| label.to_string()).collect(),
@@ -105,8 +91,7 @@ impl Forwarder {
         }
     }
 
-    /// Upstreams `previous` also counts keep its stats: queries still finishing on the forwarder
-    /// this one replaces count toward them, and what was learned, recent failures too, stays.
+    /// Queries still finishing on the replaced forwarder count toward the same stats.
     pub fn with_stats_of(mut self, previous: &ForwardStats) -> Self {
         self.stats = self
             .upstreams
@@ -129,13 +114,11 @@ impl Forwarder {
         self
     }
 
-    /// Higher limits load upstreams more.
     pub fn with_parallel_limit(mut self, limit: usize) -> Self {
         self.parallel_limit = limit;
         self
     }
 
-    /// Without one, the system store is used.
     pub fn with_trust(mut self, trust: Arc<TrustStore>) -> Self {
         self.trust = Some(trust);
         self
@@ -145,24 +128,18 @@ impl Forwarder {
         &self.upstreams
     }
 
-    /// The label of upstream `upstream`, an index into [`Forwarder::upstreams`].
     pub fn label(&self, upstream: usize) -> &str {
         &self.labels[upstream]
     }
 
-    /// Whether the event-driven reactor can ask every upstream: each straight at its address, in
-    /// plain DNS, over TLS or over QUIC.
     pub fn reactor_can_ask(&self) -> bool {
         self.reactor
     }
 
-    /// How long one query may take across all its upstreams.
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Sockets the reactor holds for one query: one for each plain upstream it asks at once. Those
-    /// over TLS and QUIC share connections.
     pub(crate) fn sockets(&self) -> usize {
         let plain =
             |upstream: &&Upstream| matches!(upstream.transport, Transport::Udp | Transport::Tcp);
@@ -170,7 +147,6 @@ impl Forwarder {
             .min(self.upstreams.iter().filter(plain).count())
     }
 
-    /// Upstreams asked at once: under Parallel all of them or `parallel_limit`, otherwise one.
     pub fn batch(&self) -> usize {
         match self.strategy {
             Strategy::Parallel if self.parallel_limit != 0 => {
@@ -186,9 +162,7 @@ impl Forwarder {
         self.trust.as_ref().unwrap_or_else(|| TrustStore::system())
     }
 
-    /// Picks a fresh outgoing transaction ID and restores the original on the response: reusing the
-    /// client's ID upstream would make it predictable and spoofing easier. Clears AD: relaying an
-    /// authenticity flag this server did not check would make clients take the answer as validated.
+    /// A fresh ID, and no AD: this server has not checked what the flag claims.
     pub fn resolve(&self, request: &Message) -> Result<Message, ForwardError> {
         if self.upstreams.is_empty() {
             return Err(ForwardError::NoUpstream);
@@ -204,7 +178,6 @@ impl Forwarder {
         Ok(answer)
     }
 
-    /// Asks one upstream at a time.
     fn resolve_in_turn(
         &self,
         request: &Message,
@@ -221,7 +194,6 @@ impl Forwarder {
         walk.finish()
     }
 
-    /// Asks `upstream` on this thread; Some with the final answer.
     fn ask(
         &self,
         walk: &mut Walk,
@@ -243,11 +215,7 @@ impl Forwarder {
         walk.settle(self, upstream, started.elapsed(), result, request)
     }
 
-    /// Asks a batch at a time on `parallel` threads; this thread asks the upstreams none is free
-    /// for. An upstream left unasked when the batch runs out of time is not held against it.
-    /// A final answer ends the walk even when it arrives after a faster one that was not final: a
-    /// fast "don't know" must not become the answer. Each thread counts its own exchange, so one
-    /// that ends after the walk has its answer still counts.
+    /// A fast "don't know" must not become the answer, so only a final one ends the walk.
     fn resolve_parallel(
         &self,
         request: &Message,
@@ -321,8 +289,7 @@ impl Forwarder {
 
 type JobResult = (usize, Result<(Message, RespClass), ForwardError>);
 
-/// The first final answer of `submitted` jobs, counting the rest into `walk`. One already sent
-/// counts past the deadline too: the upstreams the pool refused may have used it up on this thread.
+/// One already sent counts past the deadline: refused upstreams may have used it up here.
 fn first_final(
     rx: &mpsc::Receiver<JobResult>,
     submitted: usize,
@@ -344,15 +311,13 @@ fn first_final(
     None
 }
 
-/// A query as sent upstream.
 pub(crate) struct UpstreamQuery {
     pub(crate) wire: Vec<u8>,
-    /// The transaction ID in `wire`, which an answer must carry.
     pub(crate) id: u16,
 }
 
 impl UpstreamQuery {
-    /// Under a fresh random ID: reusing the client's would make it predictable and spoofing easier.
+    /// Reusing the client's ID would make it predictable.
     pub(crate) fn of(request: &Message) -> Result<Self, ForwardError> {
         let mut wire = upstream_wire(request)?;
         let id = next_id();

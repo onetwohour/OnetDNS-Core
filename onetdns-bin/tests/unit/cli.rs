@@ -31,9 +31,7 @@ fn licenses_needs_no_cli_prefix() {
 }
 
 #[test]
-// Help and `COMMAND_FLAGS` must agree, or typing what the help says gets an error.
 fn every_documented_option_is_accepted() {
-    // Selects a subcommand, so no command's list holds it.
     const NOT_A_COMMAND_FLAG: &[&str] = &["--cli"];
     let accepted: Vec<&str> = COMMAND_FLAGS
         .iter()
@@ -163,7 +161,6 @@ fn unknown_options_are_rejected_instead_of_ignored() {
 }
 
 #[test]
-/// Options are long, so a name that starts with one dash is a name; `--` ends the options.
 fn a_name_may_start_with_a_dash() {
     let query = |args: &[&str]| {
         let mut argv = vec!["--cli".to_string(), "query".to_string()];

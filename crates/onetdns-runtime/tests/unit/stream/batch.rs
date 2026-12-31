@@ -94,7 +94,6 @@ fn each_datagram_goes_to_its_client_from_its_endpoint() {
     let last = 3 * endpoints[0].batch() as u8;
     for number in 0..=last {
         for (endpoint, client) in endpoints.iter().zip(&clients) {
-            // Not every buffer that is asked for gets a datagram.
             outgoing.next(endpoint).push(255);
             outgoing.next(endpoint).push(number);
             outgoing.push(client.local_addr().unwrap());

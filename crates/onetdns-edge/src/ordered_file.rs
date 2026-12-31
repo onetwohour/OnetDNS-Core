@@ -1,6 +1,3 @@
-//! Lease and reservation files, which several threads write in the order their contents were
-//! decided.
-
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io::Write;
@@ -11,31 +8,24 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use onetdns_core::fs::atomic_write;
 use onetdns_core::MutexExt;
 
-/// A file several threads write, each with contents decided under a lock that orders them. The
-/// file gets what was staged in that order, whichever thread writes it.
 pub(crate) struct OrderedFile {
     path: PathBuf,
     pending: Mutex<Pending>,
     written: Mutex<Written>,
-    /// A write failed since the file was last replaced, so lines appended now could follow a gap.
+    /// Lines appended after a failed write could follow a gap.
     broken: AtomicBool,
-    /// Set for a file people edit too, to tell their contents from this process's.
     hand_edited: Option<RandomState>,
 }
 
-/// What was staged and not yet written.
 #[derive(Default)]
 struct Pending {
-    /// Of the last write staged.
     seq: u64,
-    /// Contents to replace the file with before `appended`.
     whole: Option<String>,
     appended: String,
 }
 
 struct Written {
     seq: u64,
-    /// Hash of what this process last read or wrote in a hand-edited file.
     seen: Option<u64>,
 }
 
@@ -44,7 +34,6 @@ impl OrderedFile {
         Self::with(path, None)
     }
 
-    /// For a file people edit while the server runs; see `hold`.
     pub(crate) fn hand_edited(path: PathBuf) -> Arc<Self> {
         Self::with(path, Some(RandomState::new()))
     }
@@ -63,13 +52,11 @@ impl OrderedFile {
         &self.path
     }
 
-    /// Whether only `replace` can bring the file back in line: a write failed since it last did.
     pub(crate) fn broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
     }
 
-    /// Call it under the lock that decided `contents`, so the order of calls is the order of
-    /// the states.
+    /// Under the lock that decided `contents`, so calls come in the order of the states.
     pub(crate) fn replace(self: &Arc<Self>, contents: String) -> StagedWrite {
         let mut pending = self.pending.lock_recover();
         pending.whole = Some(contents);
@@ -77,7 +64,6 @@ impl OrderedFile {
         self.staged(&mut pending)
     }
 
-    /// Like `replace`, for lines to add at the end of the file.
     pub(crate) fn append(self: &Arc<Self>, lines: String) -> StagedWrite {
         let mut pending = self.pending.lock_recover();
         if pending.appended.is_empty() {
@@ -88,7 +74,6 @@ impl OrderedFile {
         self.staged(&mut pending)
     }
 
-    /// Stages nothing: the write is Ok once what was staged is on disk, whichever thread wrote it.
     pub(crate) fn flush(self: &Arc<Self>) -> StagedWrite {
         let seq = self.pending.lock_recover().seq;
         StagedWrite {
@@ -105,8 +90,7 @@ impl OrderedFile {
         }
     }
 
-    /// Holds off this process's writes to a hand-edited file, so a write landing while the file is
-    /// read cannot pass for an edit. `None` for a file only this process writes.
+    /// A write that lands while the file is read must not pass for an edit.
     pub(crate) fn hold(&self) -> Option<Held<'_>> {
         Some(Held {
             hasher: self.hand_edited.as_ref()?,
@@ -120,17 +104,14 @@ pub(crate) struct Held<'a> {
     written: MutexGuard<'a, Written>,
 }
 
-/// Contents of a hand-edited file that this process did not read or write there.
 pub(crate) struct Edit(u64);
 
 impl Held<'_> {
-    /// `None` when `contents` are what this process last read or wrote there.
     pub(crate) fn edit(&self, contents: &[u8]) -> Option<Edit> {
         let seen = self.hasher.hash_one(contents);
         (self.written.seen != Some(seen)).then_some(Edit(seen))
     }
 
-    /// Takes the edit as read, so the same contents are not an edit again.
     pub(crate) fn note(&mut self, edit: Edit) {
         self.written.seen = Some(edit.0);
     }
@@ -146,9 +127,6 @@ impl StagedWrite {
         &self.file.path
     }
 
-    /// Ok once these contents and all staged before them are on disk. Writes what others staged
-    /// since, too, so a thread that finds its contents already written does nothing. What a failed
-    /// write took is lost, and so are lines staged after it until the file is replaced.
     pub(crate) fn write(&self) -> std::io::Result<()> {
         let file = &self.file;
         let mut written = file.written.lock_recover();
@@ -182,7 +160,7 @@ impl StagedWrite {
     }
 }
 
-/// Fails rather than create a missing file, which would hold the lines without what came before.
+/// Fails rather than create the file, which would hold the lines without what came before.
 fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
     file.write_all(bytes)?;

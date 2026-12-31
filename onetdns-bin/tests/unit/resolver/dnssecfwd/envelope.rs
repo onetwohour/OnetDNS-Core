@@ -1,10 +1,6 @@
-//! Around validation: what passes untouched, what goes upstream, and what reaches the client.
-
 use super::*;
 
 #[test]
-/// Otherwise a diagnosis that turns validation off to see the original answer would be blocked
-/// by this server's verdict.
 fn checking_disabled_passes_through_untouched() {
     let mut answers = std::collections::HashMap::new();
     answers.insert(
@@ -32,8 +28,6 @@ fn checking_disabled_passes_through_untouched() {
 }
 
 #[test]
-/// Upstream queries set DO, so signed answers come back. The branch that passes an error
-/// response through and the validated branch go through the same stripping.
 fn dnssec_records_do_not_reach_a_client_that_did_not_ask() {
     let owner = name("refused.test");
     let mut refused = Message::query(1, owner.clone(), RecordType::A);
@@ -75,8 +69,6 @@ fn dnssec_records_do_not_reach_a_client_that_did_not_ask() {
 }
 
 #[test]
-/// Without root anchors, whether signatures exist cannot even be decided; passing the answer
-/// would claim validation that never happened.
 fn an_unbuildable_chain_is_not_answered() {
     let mut answers = std::collections::HashMap::new();
     answers.insert(
@@ -147,7 +139,6 @@ fn existing_opt_keeps_its_payload_size() {
 }
 
 #[test]
-/// The response policy hands the answer to the clients the rule does not apply to.
 fn an_answer_with_a_nameserver_rule_is_checked_and_stripped_like_any_other() {
     struct Ruled(Canned);
     impl Resolver for Ruled {

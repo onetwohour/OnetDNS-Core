@@ -1,6 +1,3 @@
-//! The compiled engine and each list's parse result, kept on disk between builds, and the
-//! fingerprint that decides when the compiled engine is reused.
-
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,12 +10,10 @@ use sha2::{Digest, Sha256};
 use super::sources::{Kind, ListCopy};
 use crate::atomic_file::atomic_write_with;
 
-/// Bump when rule parsing changes meaning, so the compiled cache and every parsed list built by the
-/// old parser are rebuilt.
+/// Bump when rule parsing changes meaning.
 const FILTER_PARSE_FORMAT: &[u8] = b"onetdns-compiled-filter-input-v4";
 
-/// Covers everything the compiled engine is built from; the compiled cache is reused only when this
-/// matches.
+/// Must cover everything the engine is built from.
 pub(super) fn compiled_filter_fingerprint(
     config: &Config,
     service_rules: &[String],
@@ -82,8 +77,7 @@ fn fingerprint_files(digest: &mut Sha256, label: &[u8], paths: &[PathBuf]) {
     }
 }
 
-/// Leaves out the header of each copy: its fetch time and validators change on every refresh while
-/// the rules stay the same.
+/// Without the header, whose fetch time changes on every refresh.
 fn fingerprint_lists(digest: &mut Sha256, lists: &[ListCopy]) {
     fingerprint_header(digest, b"lists", lists.len() as u64);
     for list in lists {
@@ -121,7 +115,6 @@ pub(super) fn load_compiled_filter_cache(
     }
 }
 
-/// Streams the engine into a new file and swaps it in, without holding the encoding in memory.
 pub(super) fn save_compiled_filter_cache(
     path: &Path,
     parts: &mut EngineParts,
@@ -140,9 +133,7 @@ pub(super) fn save_compiled_filter_cache(
     }
 }
 
-/// Keeps each list file's parsed form between builds, so after one list changes only that list is
-/// parsed again. An entry is named by the rules it holds; entries the last build did not use are
-/// removed.
+/// Entries are named by the rules they hold; unused ones are removed.
 pub(super) struct ParsedListDir {
     dir: PathBuf,
     used: std::collections::HashSet<std::ffi::OsString>,

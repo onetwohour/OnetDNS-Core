@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 use testing::*;
 
 impl NativeFeatureSwap {
-    /// Returns the count since the last call and resets it.
     fn take_test_loads(&self) -> usize {
         self.test_loads.swap(0, Ordering::Relaxed)
     }
@@ -47,11 +46,8 @@ impl Resolver for FailBackend {
     }
 }
 
-/// A stream transport for tests: encodes each response whole and keeps the last. It takes the
-/// first `room` responses and fails on the next.
 struct Stream {
     wire: Vec<u8>,
-    /// Responses the handler tried to send.
     offered: usize,
     room: usize,
 }

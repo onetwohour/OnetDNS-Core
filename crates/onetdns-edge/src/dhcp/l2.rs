@@ -1,6 +1,4 @@
-//! Answers DHCPv4 clients that have no address yet, straight to their chaddr. Linux sends the
-//! Ethernet, IP, and UDP frame itself and never touches the kernel neighbor table. Windows has no
-//! raw Ethernet send API, so IP Helper pins the target's ARP entry for the duration of the send.
+//! Windows cannot send raw Ethernet, so the target's ARP entry is set for the send.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -10,7 +8,6 @@ mod windows;
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 
-/// IP unicast to the client's chaddr, before it has an address.
 pub fn send_initial_unicast(
     socket: &UdpSocket,
     server_ip: Ipv4Addr,
@@ -46,13 +43,7 @@ pub fn send_initial_unicast(
     }
 }
 
-/// A socket bound to 0.0.0.0 receives broadcasts from every interface, and answering them would
-/// reach devices on networks this server does not serve. Their addresses are outside its range, so
-/// they get a NAK and drop the address they were using.
-///
-/// On Windows, a socket bound to the server address receives broadcasts arriving on that interface,
-/// so it binds there. On Linux, a socket bound to the server address misses broadcasts, so it binds
-/// to 0.0.0.0 and reads the arrival interface with each request.
+/// Bound to 0.0.0.0 on Linux, which misses broadcasts on a socket bound to an address.
 pub fn bind_server_socket(server_ip: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     #[cfg(windows)]
     let socket = onetdns_core::udp::bind((server_ip, port))?;
@@ -65,8 +56,6 @@ pub fn bind_server_socket(server_ip: Ipv4Addr, port: u16) -> io::Result<UdpSocke
     Ok(socket)
 }
 
-/// The interface index is None where the platform cannot tell. Fails with `WouldBlock` when no
-/// request has arrived.
 pub fn recv_request(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Option<u32>)> {
     #[cfg(target_os = "linux")]
     {
@@ -78,7 +67,6 @@ pub fn recv_request(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Op
     }
 }
 
-/// Index of the interface holding the server address; None where the platform cannot tell.
 pub fn served_interface(server_ip: Ipv4Addr) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
@@ -91,13 +79,7 @@ pub fn served_interface(server_ip: Ipv4Addr) -> Option<u32> {
     }
 }
 
-/// Sent to 255.255.255.255 from a socket bound to 0.0.0.0, the kernel picks the way out from the
-/// routing table: a LAN-only device without a default route fails the send, and a device with both
-/// WAN and LAN sends the OFFER out the default route, away from the client.
-///
-/// Linux sends it out the interface holding the server address. Windows binds the socket to the
-/// server address, so it leaves through that interface. When the address is not local, the
-/// interface cannot carry broadcasts, or on other systems, the kernel chooses.
+/// A broadcast from 0.0.0.0 follows the default route, which may lead away from the client.
 pub fn send_broadcast(
     socket: &UdpSocket,
     server_ip: Ipv4Addr,
@@ -118,7 +100,6 @@ pub fn send_broadcast(
 }
 
 #[cfg(any(target_os = "linux", test))]
-/// Ones' complement checksum, for the IPv4 header and the UDP pseudo-header.
 fn checksum(parts: &[&[u8]]) -> u16 {
     let mut sum = 0u32;
     let mut high = None;
@@ -141,7 +122,6 @@ fn checksum(parts: &[&[u8]]) -> u16 {
 }
 
 #[cfg(any(target_os = "linux", test))]
-/// Ethernet II, IPv4, and UDP.
 fn build_frame(
     source_mac: [u8; 6],
     target_mac: [u8; 6],

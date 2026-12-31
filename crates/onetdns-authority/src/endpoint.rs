@@ -1,19 +1,12 @@
-//! Database server addresses: connection URLs, host and port, and the loopback rule for
-//! unencrypted SQL.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-/// How a SQL backend's URL is written, and what a part left out means.
 pub(super) struct UrlForm {
     pub(super) schemes: [&'static str; 2],
     pub(super) port: u16,
     pub(super) user: &'static str,
-    /// Empty leaves it to the server.
     pub(super) database: &'static str,
 }
 
-/// A `scheme://user:password@host:port/database` URL. User, password and database are
-/// percent-decoded as in any URL, so each can hold any character.
 pub(super) struct DbUrl {
     pub(super) user: String,
     pub(super) password: onetdns_core::SecretString,
@@ -23,7 +16,6 @@ pub(super) struct DbUrl {
 }
 
 impl DbUrl {
-    /// `None` for another scheme, or a host and port that do not parse.
     pub(super) fn parse(url: &str, form: &UrlForm) -> Option<DbUrl> {
         let rest = form
             .schemes
@@ -54,7 +46,6 @@ impl DbUrl {
     }
 }
 
-/// A `%` without two hex digits after it stays as written.
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
@@ -75,8 +66,6 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Handles bracketed IPv6 first, and takes a port only when there is exactly one colon, so colons
-/// inside an address are not read as a port separator. None for port 0 or an empty host.
 pub(super) fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     if let Some(bracketed) = authority.strip_prefix('[') {
         let end = bracketed.find(']')?;
@@ -97,9 +86,7 @@ pub(super) fn split_host_port(authority: &str, default_port: u16) -> Option<(Str
     (!authority.is_empty()).then_some((authority.to_string(), default_port))
 }
 
-/// Accepts only localhost or an IP literal: resolving a name needs DNS, which could be this server,
-/// a loop at startup. Rejects anything but loopback: the mysql and postgres backends speak without
-/// TLS, so a remote target would carry credentials and zone data in the clear.
+/// Only loopback, since there is no TLS, and no names, since this server may resolve them.
 pub(super) fn loopback_socket_addr(
     host: &str,
     port: u16,

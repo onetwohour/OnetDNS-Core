@@ -1,6 +1,3 @@
-//! How many times the thread that answers a query allocates for it, on each path a query takes.
-//! Unlike a latency, the count does not move with the load on the machine, so it can fail a change.
-
 use super::*;
 use crate::generation::testing::QueryHandler;
 use onetdns_core::test_alloc;
@@ -9,8 +6,7 @@ use onetdns_runtime::{process_datagram, Now, WireDisposition, SERVER_UDP_MAX};
 
 const CLIENT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9)), 5353);
 
-/// Queries each path answers. A buffer that doubles grows on at most log2(RUN) + 1 of them, so the
-/// fewest any query took is what the path costs once nothing grows.
+/// A doubling buffer grows on at most log2(RUN) + 1 queries, so the fewest is the cost.
 const RUN: usize = 64;
 
 #[test]
@@ -37,8 +33,7 @@ fn each_answer_path_allocates_as_often_as_pinned() {
         !on_wire(structured.server(), "hit.test"),
         "min_ttl 이 wire 레인을 닫아야 구조화 적중을 잽니다"
     );
-    // The Windows poller keeps its own list of sockets. On Linux the resolution keeps a socket for
-    // its next walk.
+    // The Windows poller keeps its own list of sockets.
     let recursion = if cfg!(windows) {
         39
     } else if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -132,7 +127,6 @@ fn fresh(prefix: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Answers each packet as a UDP worker answers a datagram.
 fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     packets
@@ -150,8 +144,6 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
         .unwrap()
 }
 
-/// Answers each packet as the worker that drives a lane answers a miss: the lane takes the query in
-/// one round and sends its answer in a later one.
 fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
     use onetdns_core::poll::Poller;
     use onetdns_runtime::{Asker, LaneDisposition, LaneSink, Tag};
@@ -177,7 +169,6 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
         .map(|packet| {
             let ctx = udp_ctx(packet);
             let mut sent = Sent(0);
-            // The resolver gives up after its timeout and the lane then answers SERVFAIL.
             let deadline = Instant::now() + Duration::from_secs(5);
             let before = test_alloc::allocations();
             server.begin_round();
@@ -208,7 +199,6 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
         .unwrap()
 }
 
-/// Whether the wire lane answers `name` without the query being parsed.
 fn on_wire(server: &NativeServer, name: &str) -> bool {
     let packet = crate::testing::query(7, name);
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);

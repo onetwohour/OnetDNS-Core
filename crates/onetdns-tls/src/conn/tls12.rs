@@ -1,6 +1,3 @@
-//! The TLS 1.2 handshake after the hellos, for peers without TLS 1.3. ECDHE and extended master
-//! secret only, without resumption or client certificates on the server.
-
 use zeroize::Zeroizing;
 
 use super::io::{
@@ -23,13 +20,11 @@ use crate::wire::Reader;
 use crate::x509::X509;
 use crate::TlsError;
 
-/// RFC 8446 requires a 1.3-capable server negotiating 1.2 to put this at the end of server
-/// random, so a 1.3 client can detect a downgrade.
+/// RFC 8446: ends a server's random, so a 1.3 client detects a downgrade.
 const DOWNGRADE_TLS12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];
 
 const DOWNGRADE_TLS11: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00];
 
-/// Whether the server that sent `random` could have chosen TLS 1.3.
 pub(super) fn marks_downgrade(random: &[u8; 32]) -> bool {
     random.ends_with(&DOWNGRADE_TLS12) || random.ends_with(&DOWNGRADE_TLS11)
 }
@@ -39,20 +34,16 @@ pub(super) struct Tls12 {
     reader: HandshakeReader,
     is_client: bool,
     transcript: Transcript,
-    /// The messages of the transcript, for a client that may have to sign them.
     signed: Option<Vec<u8>>,
     suite: Suite12,
     client_random: [u8; 32],
     server_random: [u8; 32],
     alpn: Option<Vec<u8>>,
-    /// The server's, when a client verified it.
     verified_chain: Vec<X509>,
 }
 
-/// What this side waits for, with what it needs then.
 enum State {
     Certificate(ClientConfig),
-    /// With the server's chain, leaf first.
     ServerKeyExchange(ClientConfig, Vec<X509>),
     ServerHelloDone(ClientConfig, Agreed, Option<CertificateRequest12>),
     ClientKeyExchange(KeyExchange),
@@ -62,7 +53,6 @@ enum State {
     Failed,
 }
 
-/// This side's half of the key exchange and the secret agreed.
 struct Agreed {
     public: Vec<u8>,
     secret: Zeroizing<Vec<u8>>,
@@ -71,13 +61,10 @@ struct Agreed {
 struct Keys {
     master: Zeroizing<Vec<u8>>,
     read: Tls12RecordCrypto,
-    /// A server's, which it uses once the client's Finished is in.
     write: Option<Tls12RecordCrypto>,
 }
 
 impl Tls12 {
-    /// The client's side after `reply`, the ServerHello in `message`, chose this version in answer
-    /// to `hello`, sent as `sent`. `reader` holds what came behind it, for `advance` to take.
     pub(super) fn client(
         cfg: ClientConfig,
         hello: &ClientHello,
@@ -105,7 +92,6 @@ impl Tls12 {
         Ok(client)
     }
 
-    /// Answers `hello`, which came as `message`, with the server's first flight.
     pub(super) fn server(
         cfg: &ServerConfig,
         message: &HandshakeMsg,
@@ -181,7 +167,6 @@ impl Tls12 {
         })
     }
 
-    /// Whether that was the last of the handshake.
     pub(super) fn read(
         &mut self,
         record: TlsRecord<'_>,
@@ -212,7 +197,6 @@ impl Tls12 {
         Ok(matches!(self.state, State::Done(_)))
     }
 
-    /// Takes the messages that are whole. Behind one that ends a flight none is accepted.
     pub(super) fn advance(
         &mut self,
         write: &mut Option<RecordLayer>,
@@ -276,8 +260,6 @@ impl Tls12 {
         }
     }
 
-    /// Checks the ServerKeyExchange in `body`, which the key of `leaf` signs, and agrees on a
-    /// secret with it.
     fn agree(&self, leaf: &X509, body: &[u8]) -> Result<Agreed, TlsError> {
         let (group, peer, params, scheme, signature) = tls12::parse_server_key_exchange(body)?;
         if !tls12::group_supported(group)
@@ -292,8 +274,7 @@ impl Tls12 {
         Ok(Agreed { public, secret })
     }
 
-    /// A server that asked for a certificate this side has none for gets an empty one, as RFC 5246
-    /// says.
+    /// RFC 5246: a client without a certificate sends an empty one.
     fn send_client_flight(
         &mut self,
         cfg: &ClientConfig,
@@ -367,7 +348,6 @@ impl Tls12 {
         Ok(())
     }
 
-    /// Switches to `write_key` and ends this side's messages.
     fn send_finished(
         &mut self,
         master: &[u8],
@@ -383,7 +363,6 @@ impl Tls12 {
         seal(write, ContentType::Handshake, &finished, out)
     }
 
-    /// Appends this side's next message to `flight`.
     fn send(&mut self, kind: HandshakeType, body: Vec<u8>, flight: &mut Vec<u8>) {
         let message = HandshakeMsg::new(kind, body);
         self.add(&message);
@@ -406,13 +385,12 @@ impl Tls12 {
         tls12::finished_verify_data(self.suite.hash, master, label, &self.transcript.hash())
     }
 
-    /// The transcript ends at ClientKeyExchange, as RFC 7627 asks.
+    /// RFC 7627: the transcript ends at ClientKeyExchange.
     fn master_secret(&self, agreed: &[u8]) -> Zeroizing<Vec<u8>> {
         let (hash, session_hash) = (self.suite.hash, self.transcript.hash());
         Zeroizing::new(tls12::extended_master_secret(hash, agreed, &session_hash))
     }
 
-    /// The client's and the server's.
     fn record_keys(
         &self,
         master: &[u8],
@@ -443,8 +421,7 @@ impl Tls12 {
     }
 }
 
-/// Whether a renegotiation_info extension names no connection before this one. `Decode` when it is
-/// malformed; `HandshakeFailure` when it names one, since this side never renegotiates.
+/// This side never renegotiates.
 fn check_renegotiation_info(extension: &Extension) -> Result<(), TlsError> {
     let mut reader = Reader::new(&extension.data);
     let renegotiated_connection = reader.vec8()?;
@@ -457,10 +434,7 @@ fn check_renegotiation_info(extension: &Extension) -> Result<(), TlsError> {
     Ok(())
 }
 
-/// A server may confirm the sent name with an empty server_name extension (RFC 6066), as many
-/// load balancers do. A point format list is fine if it contains uncompressed. An offered extension
-/// that cannot appear in a 1.2 ServerHello is `IllegalParameter`. Accepting a suite or extension
-/// this side did not offer would allow a downgrade. Returns the server's ALPN choice.
+/// Many load balancers confirm the name with an empty server_name (RFC 6066).
 fn validate_server_hello(
     cfg: &ClientConfig,
     hello: &ClientHello,
@@ -504,11 +478,7 @@ fn validate_server_hello(
         .transpose()
 }
 
-/// The compression list need only contain null, which RFC 5246 requires and the server picks.
-/// Renegotiation info on a first connection may come as an empty extension or the SCSV (RFC 5746).
-/// A point format list without uncompressed is refused, as RFC 8422 requires. Without extended
-/// master secret or renegotiation info nothing here is acceptable. The client must offer the scheme
-/// this side's certificate signs with.
+/// RFC 5246 requires null compression, RFC 8422 the uncompressed point format.
 fn validate_client_hello(hello: &ClientHello, sign_scheme: u16) -> Result<(), TlsError> {
     if !hello.compression_methods.contains(&0) {
         return Err(TlsError::IllegalParameter);

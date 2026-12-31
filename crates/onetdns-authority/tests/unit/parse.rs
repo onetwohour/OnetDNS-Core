@@ -1,7 +1,6 @@
 use super::*;
 use std::net::Ipv4Addr;
 
-/// An editor's BOM must not swallow the first record.
 #[test]
 fn utf8_bom_prefixed_zone_parses() {
     let body = "$ORIGIN bom.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.2\n";
@@ -17,7 +16,6 @@ fn utf8_bom_prefixed_zone_parses() {
 }
 
 #[test]
-/// In a zone file named after another name, the file name is not the first record's owner.
 fn a_first_record_without_an_owner_belongs_to_the_current_origin() {
     let records = parse_records(
         "$ORIGIN given.test.\n  A 192.0.2.1\nb A 192.0.2.2\n  TXT b\n",
@@ -29,8 +27,6 @@ fn a_first_record_without_an_owner_belongs_to_the_current_origin() {
 }
 
 #[test]
-/// An RRset has one TTL, the smallest, so the default would shorten that of the records the new
-/// one joins.
 fn an_added_record_without_a_ttl_takes_that_of_its_rrset() {
     let zone = parse_zone(
         "@ 60 IN SOA ns admin 1 300 60 86400 60\n@ 60 IN NS ns\nWWW 7200 IN A 192.0.2.1\n",
@@ -64,7 +60,6 @@ fn a_name_without_a_final_dot_is_under_the_origin() {
 }
 
 #[test]
-/// The zone writer ends each name in a dot, and writes a backslash in a label as two.
 fn a_name_ending_in_a_backslash_is_absolute() {
     for (text, absolute) in [
         (r"a\\.", true),
@@ -113,7 +108,6 @@ fn tokenize_quoted_txt() {
 }
 
 #[test]
-/// Grouping parentheses go, but quoted and escaped ones are part of the string.
 fn txt_keeps_quoted_and_escaped_parentheses() {
     let records = parse_records("note TXT ( \"a (b)\" c\\(d )\n", "example.test.").unwrap();
     assert_eq!(
@@ -130,8 +124,6 @@ fn unescape_roundtrips_decimal_and_char_escapes() {
     assert_eq!(unescape_char_string("plain"), b"plain".to_vec());
 }
 
-/// Unable to read ZONEMD, a zone published with it could not be loaded at all, and digest
-/// checks would be unusable.
 #[test]
 fn zonemd_presentation_parses_to_wire() {
     let origin = Name::from_str("example").unwrap();
@@ -154,8 +146,6 @@ fn zonemd_presentation_parses_to_wire() {
     parse_zone(&text, "example").expect("괄호로 나눈 ZONEMD가 든 영역");
 }
 
-/// An empty non-terminal's NSEC3 lists no types, and a presigned zone has one for every such
-/// name.
 #[test]
 fn presigned_zone_with_an_empty_non_terminal_loads() {
     let text = "$ORIGIN example.\n\
@@ -180,8 +170,6 @@ fn presigned_zone_with_an_empty_non_terminal_loads() {
     );
 }
 
-/// A presigned NSEC3 zone signs its NSEC3PARAM and lists it in the apex bitmap, as a DANE
-/// zone does TLSA; unread, the zone does not load.
 #[test]
 fn signatures_and_bitmaps_read_every_registered_type() {
     let origin = Name::from_str("example").unwrap();
@@ -215,7 +203,6 @@ fn hex_rdata_multibyte_token_does_not_panic() {
     }
 }
 
-/// Kept as bytes, an SOA would leave its zone without one and a CNAME would not be followed.
 #[test]
 fn known_types_in_the_generic_form_read_as_their_type() {
     let records = parse_records(
@@ -292,7 +279,6 @@ fn fixed_fields_take_nothing_after_them() {
     }
 }
 
-/// Unquoted, `\#` starts the generic form; quoted, it is a string like any other.
 #[test]
 fn a_quoted_generic_token_is_text() {
     let records = parse_records("note TXT \"\\#\" 4\n", "example.test.").unwrap();
@@ -302,7 +288,6 @@ fn a_quoted_generic_token_is_text() {
     );
 }
 
-/// Pins each type's token layout in one place.
 #[test]
 #[expect(clippy::too_many_lines)]
 fn typed_rdata_zone_parse() {
@@ -376,7 +361,7 @@ fn typed_rdata_zone_parse() {
     assert!(pr("SVCB 1 svc.example.net port=443 port=444").is_err());
     assert!(pr("SVCB 1 svc.example.net key2").is_err());
 
-    // Registered keys and their value formats from RFC 9460, each checked down to wire bytes.
+    // The keys and value formats of RFC 9460.
     let full = pr("HTTPS 1 svc.example.net alpn=h2,h3 port=8443 ipv4hint=192.0.2.1,192.0.2.2")
         .expect("등록된 키를 읽어야 합니다");
     match full {
@@ -395,7 +380,6 @@ fn typed_rdata_zone_parse() {
         other => panic!("HTTPS 기대: {other:?}"),
     }
 
-    // A comma inside an item is escaped; unescaping first would mix it with separators.
     match pr(r"SVCB 1 . alpn=one\\,two").expect("막은 쉼표") {
         RData::Svcb { params, .. } => {
             assert_eq!(params[0].1.as_ref(), b"one,two");
@@ -403,7 +387,6 @@ fn typed_rdata_zone_parse() {
         other => panic!("SVCB 기대: {other:?}"),
     }
 
-    // Values of unregistered keys are character-strings, not hex.
     match pr("SVCB 1 . key65000=hello").expect("미등록 키") {
         RData::Svcb { params, .. } => assert_eq!(params[0].1.as_ref(), b"hello"),
         other => panic!("SVCB 기대: {other:?}"),
@@ -412,8 +395,7 @@ fn typed_rdata_zone_parse() {
     assert!(pr("SVCB 1 . port=notanumber").is_err());
     assert!(pr("SVCB 1 . ipv4hint=2001:db8::1").is_err());
 
-    // RFC 4034 DNSSEC presentation formats. Without them presigned zones cannot load, leaving
-    // online signing as the only option. Wire bytes are checked against BIND.
+    // Wire bytes checked against BIND.
     match pr("DNSKEY 256 3 13 AQIDBA==").expect("DNSKEY") {
         RData::Unknown(48, wire) => {
             assert_eq!(wire, vec![0x01, 0x00, 3, 13, 1, 2, 3, 4]);
@@ -446,8 +428,7 @@ fn typed_rdata_zone_parse() {
     }
     match pr("NSEC next.sec.test. A AAAA RRSIG NSEC").expect("NSEC") {
         RData::Unknown(47, wire) => {
-            // The bitmap follows the name: window 0, length 6, A(1) AAAA(28) RRSIG(46)
-            // NSEC(47).
+            // Window 0, length 6: A(1) AAAA(28) RRSIG(46) NSEC(47).
             let bitmap = &wire[wire.len() - 8..];
             assert_eq!(bitmap, [0x00, 0x06, 0x40, 0x00, 0x00, 0x08, 0x00, 0x03]);
         }
@@ -472,10 +453,8 @@ fn typed_rdata_zone_parse() {
         }
         other => panic!("NSEC3 기대: {other:?}"),
     }
-    // A hash has one spelling, as the validator reads it: no padding, no stray bits.
     assert!(pr("NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T= A").is_err());
     assert!(pr("NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5 A").is_err());
-    // Unknown types must go into the bitmap as TYPEnnn.
     assert!(pr("NSEC next.sec.test. A TYPE300").is_ok());
     assert!(pr("DNSKEY 256 3 13 !!!not-base64!!!").is_err());
     assert!(pr("RRSIG A 13 3 3600 20261301000000 20260801000000 1 . AQ==").is_err());
@@ -496,8 +475,6 @@ fn typed_rdata_zone_parse() {
     assert!(pr("DS 3643 13 2 zz").is_err(), "16진수 오류 거부");
 }
 
-/// Zone text can be uploaded through the control plane, so this parser sits on a trust
-/// boundary.
 #[test]
 fn parser_no_panic_on_garbage() {
     let mut seed: u32 = 0x2545_f491;

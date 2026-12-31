@@ -1,6 +1,3 @@
-//! The query handler a generation serves with, built from the config and the parts the
-//! generation already opened.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,15 +18,12 @@ use crate::zones::ZoneState;
 use crate::{cache, filters, native, os::mac, resolver, resolver::layers};
 use onetdns_edge::dhcp;
 
-/// This generation's handles for building the query handler.
 pub(super) struct NativeDeps<'a> {
     pub(super) cfg: &'a Config,
-    /// Receives the handle that rebuilds the default chain.
     pub(super) chain_restart: &'a Mutex<Option<ChainRebuild>>,
     pub(super) forward_slot: native::ForwardSlot,
     pub(super) filters: &'a filters::runtime::FilterState,
     pub(super) zones: &'a ZoneState,
-    /// `None` while the service is off.
     pub(super) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     pub(super) cache_slot: Arc<cache::CacheSlot>,
     pub(super) recursor_jobs: Arc<JobGroup>,
@@ -38,16 +32,11 @@ pub(super) struct NativeDeps<'a> {
     pub(super) rate_limiters: Vec<Arc<dyn RateLimiter>>,
     pub(super) mac_cache: Arc<mac::MacCache>,
     pub(super) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
-    /// Incoming NOTIFY wakes secondary refresh.
     pub(super) notify_kick: Arc<native::NotifyKick>,
     pub(super) shutdown: Arc<Signal>,
-    /// Threads to wait for when the generation ends.
     pub(super) threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
-/// Installs the default chain, wraps per-client upstream routes in the same common layers, and
-/// adds the fast paths and feature set. Returns the handler and the state hot apply swaps with
-/// it.
 #[expect(clippy::too_many_lines)]
 pub(super) fn build_native_server(
     deps: NativeDeps<'_>,
@@ -146,8 +135,7 @@ pub(super) fn build_native_server(
 
     let views = build_views(cfg).map_err(|error| crate::anyhow!(error))?;
 
-    // The fast path structure is built regardless of conditions, which live in the feature set;
-    // a config change swaps only that set, keeping sockets and threads.
+    // Built whatever the config says, so a change swaps only the feature set.
     let authority_wire_path = Some(zones.store.clone());
 
     let wire_fast_path = cache_slot.get().map(|response_cache| {
@@ -172,8 +160,6 @@ pub(super) fn build_native_server(
     let mut features = build_native_features(cfg, None)?;
     features.lanes = lane_gates;
 
-    // The chain goes in a swappable slot, so a config change rebuilds only the chain, not threads
-    // and sockets.
     let chain_slot = Arc::new(native::ResolverSlot::new(chain));
     *chain_restart.lock_recover() = Some(ChainRebuild {
         chain: default_chain,

@@ -1,8 +1,3 @@
-//! Runs the real binary with rules and policy modules written to break it: regexes a backtracking
-//! engine would never finish or that exceed the engine's limits, and WASM modules that trap, loop,
-//! run out of memory or return nonsense. The server must keep answering, give each failure the
-//! configured failure mode, and refuse to start when a closed failure mode cannot load a module.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -63,7 +58,6 @@ impl Scratch {
         Self { root, trust }
     }
 
-    /// Writes `extra` under a config that answers `probe.test` itself and asks nobody else.
     fn config(&self, name: &str, dns: u16, extra: &str) -> PathBuf {
         let dir = self.root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -86,7 +80,6 @@ local_zones = [{{ name = "probe.test", kind = "static", records = [{records}] }}
     }
 }
 
-/// What came back: the single address, or the rcode.
 fn ask(dns: u16, name: &str, qtype: RecordType) -> (String, Duration) {
     let started = Instant::now();
     let seen = match udp_exchange(loopback(dns), &query(7, name, qtype)) {
@@ -107,7 +100,6 @@ fn zone_address(name: &str) -> &'static str {
     ZONE.iter().find(|(known, _)| *known == name).unwrap().1
 }
 
-/// A started server that must stay up and log no panic.
 fn ready(config: &Path, scratch: &Scratch) -> Server {
     let server = Server::start(config, &scratch.trust);
     if let Err(error) = server.wait_for("server.ready") {
@@ -134,10 +126,7 @@ fn still_healthy(server: &mut Server, dns: u16, during: &str) {
     );
 }
 
-// ---- regex rules ----
-
-/// Pathological for a backtracking engine against the 63-letter names, but none matches them.
-/// `$important` puts them ahead of the static zone those names are in, so they are evaluated.
+/// None match, but `$important` puts them ahead of the static zone, so they are run.
 const SLOW_IF_BACKTRACKING: &[&str] = &[
     r"/^(a+)+b/$important",
     r"/(x+x+)+y/$important",
@@ -145,7 +134,6 @@ const SLOW_IF_BACKTRACKING: &[&str] = &[
     r"/^(a|a?)+$/$important",
 ];
 
-/// Past the engine's limits or not regexes it takes. Each must be skipped and counted, not applied.
 fn rejected_regexes() -> Vec<String> {
     let deep = format!("/{}e{}/", "(".repeat(201), ")".repeat(201));
     let mut rules: Vec<String> = [
@@ -199,28 +187,21 @@ fn check_regex_verdicts(dns: u16, during: &str) {
         assert_eq!(seen, want, "{during}: {name} {qtype:?} 의 답이 다릅니다");
         took
     };
-    // No rule matches these, however long a backtracking engine would search.
     for (name, want) in [
         (long_label('a'), "192.0.2.30"),
         (long_label('x'), "192.0.2.31"),
         // `^(q|qq)+\.probe\.test$` matches; a backtracking engine also tries every split.
         (long_label('q'), "0.0.0.0"),
-        // One alternative out of 3000.
         ("alt2999.probe.test".into(), "0.0.0.0"),
         ("alt3001.probe.test".into(), "192.0.2.23"),
-        // A rejected rule blocks nothing.
         ("a.probe.test".into(), "192.0.2.1"),
     ] {
         slowest = slowest.max(expect(&name, RecordType::A, want));
     }
-    // `$dnstype=AAAA` on a regex blocks that type only.
     slowest = slowest.max(expect("mod-1.other.test", RecordType::AAAA, "::"));
-    // An unblocked name outside the zone reaches the closed upstream, so it waits for the failed
-    // connection and is not timed.
+    // Reaches the closed upstream, so it waits for the failed connection and is not timed.
     expect("mod-1.other.test", RecordType::A, "rcode 2");
-    // A regex allow rule beats a name block rule.
     expect("ok-zone.other.test", RecordType::A, "rcode 2");
-    // A linear engine answers these in milliseconds; a backtracking one would not answer at all.
     assert!(
         slowest < Duration::from_secs(1),
         "{during}: 정규식 규칙이 있는 질의의 답이 {slowest:?} 걸렸습니다"
@@ -273,10 +254,7 @@ control_token = "{token}"
     }
 }
 
-// ---- WASM policy modules ----
-
-/// Decides by the first letter of the name: `k` blocks, `r` refuses, and `t l m o s d c` each
-/// fail a different way. Every other name continues.
+/// `k` blocks, `r` refuses, `t l m o s d c` each fail differently, the rest continue.
 const HOSTILE_WAT: &str = r#"
 (module
   (memory (export "memory") 1)
@@ -367,7 +345,6 @@ fn failing_wasm_policies_get_their_failure_mode_and_the_server_keeps_answering()
                 _ => zone_address(name).into(),
             }
         };
-        // A failed call must leave nothing behind for the next one, which may reuse its state.
         for name in FAILING
             .iter()
             .chain(&["keep.probe.test", "refuse.probe.test"])
@@ -385,7 +362,6 @@ fn failing_wasm_policies_get_their_failure_mode_and_the_server_keeps_answering()
             );
         }
 
-        // Every failure at once from several clients.
         let names: Vec<&str> = FAILING
             .iter()
             .copied()
@@ -412,7 +388,6 @@ fn failing_wasm_policies_get_their_failure_mode_and_the_server_keeps_answering()
     }
 }
 
-/// The exit status, once the process ends within the ready timeout.
 fn exit_status(server: &mut Server) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + READY_TIMEOUT;
     while Instant::now() < deadline {

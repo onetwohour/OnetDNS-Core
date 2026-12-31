@@ -1,11 +1,7 @@
-//! How a check ends when its transfer does not move the zone forward.
-
 use super::*;
 use crate::zones::secondary::testing::xfr_record_server;
 
 #[test]
-/// A primary that went back between the check and the transfer, or that sends the whole zone after
-/// refusing IXFR, does not take the zone back with it.
 fn a_transfer_no_newer_than_the_copy_held_is_not_applied() {
     let primary = PRIMARY.parse().unwrap();
     let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
@@ -66,7 +62,6 @@ fn a_transfer_no_newer_than_the_copy_held_is_not_applied() {
 }
 
 #[test]
-/// A cut-short SOA answer gives no serial; the transfer, over TCP, tells whether the zone moved.
 fn a_check_without_the_primary_serial_goes_on_to_the_transfer() {
     let job = SecondaryRefreshJob {
         current_serial: Some(5),
@@ -80,8 +75,6 @@ fn a_check_without_the_primary_serial_goes_on_to_the_transfer() {
 }
 
 #[test]
-/// Changes that do not fit the copy held mean it drifted from the primary; the next transfer is a
-/// full one.
 fn changes_that_do_not_fit_the_copy_held_ask_for_a_full_transfer() {
     let timers = [300, 60, 86_400];
     let current = soa_zone("drift.test", 10, timers);

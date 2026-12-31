@@ -6,7 +6,6 @@ use onetdns_core::test_sockets::woken;
 use onetdns_core::MutexExt;
 
 impl NotifySender {
-    /// Queues for one target and sends nothing, so a test can read what was queued.
     pub(crate) fn queue_only() -> Self {
         Self {
             queue: Arc::default(),
@@ -19,7 +18,6 @@ impl NotifySender {
         }
     }
 
-    /// The zones queued and their serials, lowercase and sorted.
     pub(crate) fn queued(&self) -> Vec<(String, u32)> {
         let mut queued: Vec<(String, u32)> = self
             .queue
@@ -36,8 +34,7 @@ impl NotifySender {
 #[test]
 fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    // Read timeout for the notification and its resends; shorter than the resend interval, the
-    // read would end before a resend arrives.
+    // Longer than the resend interval, or the read would end before a resend arrives.
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -95,9 +92,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
         .send_to(&ack.try_encode().unwrap(), retry_source)
         .unwrap();
 
-    // The interval doubles, so the next resend comes 600 ms after the first. The silence window
-    // must be longer to show the resends really stopped, which also gives the sender that much
-    // time to handle the ACK.
+    // The next resend comes 600 ms after the first, so the silence must last longer.
     receiver
         .set_read_timeout(Some(Duration::from_millis(900)))
         .unwrap();
@@ -113,8 +108,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
     use onetdns_dnssec::tsig::{self, WireVerification};
 
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    // Read timeout for the notification and its resends; shorter than the resend interval, the
-    // read would end before a resend arrives.
+    // Longer than the resend interval, or the read would end before a resend arrives.
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -180,7 +174,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
         .send_to(&signed_ack.try_encode().unwrap(), retry_source)
         .unwrap();
 
-    // Longer than the next resend, as in the test above.
+    // Longer than the next resend.
     receiver
         .set_read_timeout(Some(Duration::from_millis(900)))
         .unwrap();
@@ -189,7 +183,6 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
     assert_eq!(verified.mac().len(), 32);
 }
 
-/// The target refused our time; resending cannot change that until a clock is fixed.
 #[test]
 fn a_signed_badtime_refusal_ends_the_notification() {
     use onetdns_dnssec::tsig::{self, WireVerification};
@@ -223,7 +216,6 @@ fn a_signed_badtime_refusal_ends_the_notification() {
 
     let mut wire = [0u8; 2048];
     let (length, source) = receiver.recv_from(&mut wire).unwrap();
-    // The target's clock runs 400 seconds behind ours.
     let target_now = onetdns_core::unix_now() - 400;
     let WireVerification::BadTime {
         stripped,
@@ -244,7 +236,7 @@ fn a_signed_badtime_refusal_ends_the_notification() {
         .send_to(&refusal.try_encode().unwrap(), source)
         .unwrap();
 
-    // Longer than the next resend, as in the tests above.
+    // Longer than the next resend.
     receiver
         .set_read_timeout(Some(Duration::from_millis(900)))
         .unwrap();
@@ -288,7 +280,6 @@ fn an_ack_is_matched_by_its_header_id_before_its_signature() {
     let mut wire = ack.try_encode().unwrap();
     let answer = |wire: &[u8]| notify_ack(wire, targets[0].address, &job_key, &outstanding);
     assert_eq!(answer(&wire), Some(NotifyAnswer::Acknowledged));
-    // The signature still carries the notification's ID; only the header differs.
     wire[..2].copy_from_slice(&outstanding.id.wrapping_add(1).to_be_bytes());
     assert_eq!(
         answer(&wire),
@@ -337,9 +328,6 @@ fn a_target_removed_while_its_notification_is_outstanding_is_dropped() {
 }
 
 #[test]
-/// A worker that wakes late sees the resend time and the ack in the same round; choosing
-/// resends before collecting acks would send the same notification to a target that already
-/// answered.
 fn notify_round_collects_arrived_acks_before_retransmitting() {
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let socket = onetdns_core::udp::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -462,8 +450,6 @@ fn a_queued_job_wakes_the_waiting_worker_once_and_no_target_wakes_nobody() {
     assert_eq!(sender.queued(), [("ring.test".to_owned(), 3)]);
 }
 
-/// Every job sits once in each index and holds at most one place in its target's window, so
-/// removing it leaves nothing behind.
 #[test]
 fn the_outbox_keeps_its_indexes_in_step_with_its_jobs() {
     let v4 = target("192.0.2.1:53");
@@ -524,7 +510,6 @@ fn the_outbox_keeps_its_indexes_in_step_with_its_jobs() {
     );
 }
 
-/// Message IDs are random per notification, so two in flight to one target can share one.
 #[test]
 fn an_answer_finds_its_notification_among_those_sharing_its_id() {
     let target = target("192.0.2.1:53");
@@ -615,8 +600,6 @@ fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
     let Ok(receiver) = onetdns_core::udp::bind((std::net::Ipv6Addr::LOCALHOST, 0)) else {
         return;
     };
-    // With zero retransmissions, a missed first notification never comes again, so the timeout
-    // is generous for slow machines.
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -650,7 +633,6 @@ fn a_stop_wakes_an_idle_worker() {
     stop_worker(&shutdown, worker);
 }
 
-/// Stops the worker the way a generation does, failing instead of hanging if it never wakes.
 fn stop_worker(shutdown: &Signal, worker: std::thread::JoinHandle<()>) {
     shutdown.raise();
     crate::testing::wait_until(
@@ -671,7 +653,6 @@ fn origin(zone: &str) -> Vec<u8> {
     onetdns_proto::Name::from_str(zone).unwrap().canonical_key()
 }
 
-/// A change to `zone` for `target`, first made at `queued`, as the worker takes it from the queue.
 fn queue_change(
     outbox: &mut Outbox,
     zone: &str,
@@ -694,8 +675,6 @@ fn queue_change(
     );
 }
 
-/// One round in the order `notify_round` takes it, without the wire: every notification sent to a
-/// target in `answering` is answered first. Returns the zones that went out for the first time.
 fn round(
     outbox: &mut Outbox,
     targets: &[NotifyRuntimeTarget],
@@ -728,10 +707,6 @@ fn round(
     first
 }
 
-/// A burst to one target leaves as its answers come back: one at first, then one more for each
-/// answer, up to the fewest in flight that send the whole burst within one resend interval. A
-/// target that does not answer gets one new notification per resend interval and holds back no
-/// other.
 #[test]
 fn a_burst_leaves_as_answers_come_back() {
     let near = target("192.0.2.1:53");
@@ -744,8 +719,7 @@ fn a_burst_leaves_as_answers_come_back() {
             queue_change(&mut outbox, &format!("z{index:02}.test"), target, 1, start);
         }
     }
-    // `near` answers in each round what it was sent in the one before, 100ms earlier, so 4 in
-    // flight send the 40 within the 1s resend interval.
+    // `near` answers 100 ms early, so 4 in flight send the 40 within the 1 s interval.
     let rounds: Vec<_> = (0..13u64)
         .map(|step| {
             let now = start + Duration::from_millis(1000 + 100 * step);
@@ -782,9 +756,6 @@ fn a_burst_leaves_as_answers_come_back() {
     );
 }
 
-/// The notification carries no serial, so a change merges into its zone's notification while that
-/// waits or is not yet sent. One already sent may have reached the target before the change, so
-/// the change goes out anew, behind the notifications already waiting.
 #[test]
 fn a_change_merges_until_sent_then_goes_out_anew_behind_the_waiting_ones() {
     let near = target("192.0.2.1:53");
@@ -842,8 +813,6 @@ fn a_change_merges_until_sent_then_goes_out_anew_behind_the_waiting_ones() {
     );
 }
 
-/// An answer to a resent notification could be to any copy, so it neither times the round trip
-/// nor widens the window (Karn's rule).
 #[test]
 fn only_a_notification_sent_once_times_the_round_trip() {
     let near = target("192.0.2.1:53");
@@ -885,9 +854,6 @@ fn only_a_notification_sent_once_times_the_round_trip() {
     );
 }
 
-/// A target that answers only after its timeout would have every notification resent, and Karn's
-/// rule would never time its round trip. The timeout doubles when a notification waits it out and
-/// stays doubled, so the next one is answered before it is resent.
 #[test]
 fn a_target_slower_than_its_timeout_gets_its_round_trip_timed() {
     let slow = target("192.0.2.1:53");
@@ -922,7 +888,6 @@ fn a_target_slower_than_its_timeout_gets_its_round_trip_timed() {
         "늘린 재전송 시간이 지나기 전에는 다시 보내지 않아야 합니다"
     );
 
-    // The target answers 1.5s after each notification.
     assert!(outbox
         .answer(&b, sent + Duration::from_millis(1500))
         .is_some());
@@ -937,8 +902,6 @@ fn a_target_slower_than_its_timeout_gets_its_round_trip_timed() {
     );
 }
 
-/// The window sends a target's burst within the target's resend timeout, the delay one lost
-/// notification already costs.
 #[test]
 fn a_burst_is_paced_over_its_targets_resend_timeout() {
     let slow = target("192.0.2.1:53");
@@ -953,7 +916,7 @@ fn a_burst_is_paced_over_its_targets_resend_timeout() {
         window.departed();
         window.landed(Some(Duration::from_secs(4)));
     }
-    // SRTT 4s and RTTVAR 2s x (3/4)^3 make a 7.375s timeout, within which 6 in flight send the 10.
+    // SRTT 4 s and RTTVAR 2 s x (3/4)^3 make a 7.375 s timeout: 6 in flight send the 10.
     assert_eq!(window.timeout(initial), Duration::from_millis(7375));
     outbox.admit(&[slow.clone()], initial);
     assert_eq!(
@@ -963,7 +926,6 @@ fn a_burst_is_paced_over_its_targets_resend_timeout() {
     );
 }
 
-/// The zones that reach `receiver`, `count` datagrams of them, sorted.
 fn received(receiver: &std::net::UdpSocket, count: usize) -> Vec<String> {
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -980,8 +942,6 @@ fn received(receiver: &std::net::UdpSocket, count: usize) -> Vec<String> {
     zones
 }
 
-/// With nothing else in flight no socket is open, so the round that lets in a notification already
-/// past its delay must open one before sending it.
 #[test]
 fn a_notification_let_in_when_due_goes_out_in_that_round() {
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -1008,8 +968,6 @@ fn a_notification_let_in_when_due_goes_out_in_that_round() {
     assert_eq!(received(&receiver, 1), ["due.test"]);
 }
 
-/// A resend gives up its place before waiting notifications are let in, so the next one goes out
-/// in the same round instead of at the next wake.
 #[test]
 fn a_resend_hands_its_place_on_in_the_same_round() {
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -1068,7 +1026,6 @@ fn keyed(key: &Arc<onetdns_dnssec::tsig::TsigKey>) -> NotifyRuntimeTarget {
     }
 }
 
-/// The answer a target signed with `key` gives to `request`.
 fn signed_answer(request: &[u8], key: &onetdns_dnssec::tsig::TsigKey) -> Vec<u8> {
     use onetdns_dnssec::tsig::{self, WireVerification};
     let Ok(WireVerification::Valid { stripped, tsig }) =
@@ -1082,9 +1039,6 @@ fn signed_answer(request: &[u8], key: &onetdns_dnssec::tsig::TsigKey) -> Vec<u8>
     answer.try_encode().unwrap()
 }
 
-/// A reload can give a target a new key while a notification to it is out. The target takes no
-/// copy signed with the old key, so the next goes out signed with the new one and its resends
-/// start over. An answer is checked with the key its copy went out under.
 #[test]
 fn a_target_whose_key_changed_gets_the_notification_signed_with_its_new_key() {
     let origin = onetdns_proto::Name::from_str("rekey.test").unwrap();
@@ -1124,8 +1078,7 @@ fn a_target_whose_key_changed_gets_the_notification_signed_with_its_new_key() {
     );
 }
 
-/// RFC 1996 ends the notification at a target that answers it does not implement NOTIFY, with or
-/// without the question. An unsigned answer does not end a signed notification.
+/// RFC 1996.
 #[test]
 fn a_target_that_does_not_implement_notify_ends_the_notification() {
     let origin = onetdns_proto::Name::from_str("notimp.test").unwrap();
@@ -1153,8 +1106,6 @@ fn a_target_that_does_not_implement_notify_ends_the_notification() {
     );
 }
 
-/// A notification whose first try failed never went out, so it keeps its place until it leaves
-/// and gives it back then: kept, the target's window would stay full.
 #[test]
 fn a_notification_whose_first_try_failed_keeps_its_place_until_it_leaves() {
     let near = target("192.0.2.1:53");
@@ -1206,9 +1157,6 @@ fn a_notification_whose_first_try_failed_keeps_its_place_until_it_leaves() {
     assert!(outbox.jobs[&b].sent.is_some());
 }
 
-/// A notification that cannot go out is tried on its timeout like one that went unanswered, and
-/// once given up its place goes to the next. A failed try must not leave the queue with nothing
-/// due.
 #[test]
 fn a_notification_that_cannot_go_out_is_given_up_and_the_next_goes_on() {
     // A broadcast address takes no datagram from a socket without SO_BROADCAST.

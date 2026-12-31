@@ -1,11 +1,7 @@
-//! DHCPv4 server. The protocol has no authentication, so a request never binds an address that
-//! another client owns or that this server did not hand out.
-
 mod addresses;
 mod departed;
 mod ended;
 mod holders;
-/// Layer-2 delivery to DHCPv4 clients that have no address yet.
 mod l2;
 mod message;
 mod names;
@@ -32,19 +28,17 @@ use std::path::PathBuf;
 
 #[derive(Clone)]
 struct Lease {
-    /// Hardware address last seen for this client.
     mac: [u8; 6],
     ip: u32,
-    /// Uptime second the lease ends, so setting the wall clock neither ends nor stretches it.
+    /// Uptime second, so setting the wall clock neither ends nor stretches a lease.
     expiry: u64,
     hostname: Option<String>,
-    /// Unix millisecond of the change that made this version, here or on a peer.
+    /// Unix millisecond.
     changed: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct DhcpConfig {
-    /// Sent as the server identifier.
     pub server_ip: Ipv4Addr,
     pub range_start: Ipv4Addr,
     pub range_end: Ipv4Addr,
@@ -59,11 +53,9 @@ pub struct DhcpConfig {
 
     pub domain_name: Option<String>,
 
-    /// DNR Instance Data for option 162, in priority order.
     pub dnr: Vec<Vec<u8>>,
 
     pub lease_file: Option<PathBuf>,
 
-    /// Where static assignments are saved.
     pub static_file: Option<PathBuf>,
 }

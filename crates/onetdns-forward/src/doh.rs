@@ -1,5 +1,3 @@
-//! DNS over HTTPS upstream on HTTP/2 (RFC 8484).
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +14,6 @@ use crate::{age_answer, validate_response, ForwardError, Lost};
 pub(crate) struct DohConn {
     pub(crate) client: H2Client<TlsStream<UpstreamTcp>>,
 
-    /// Observed round-trip time; sets the PING wait on reuse.
     pub(crate) rtt_hint: Duration,
 }
 
@@ -28,8 +25,6 @@ impl DohConn {
     }
 }
 
-/// The status `peer` answered a request with, why this side gave up that request alone, or the
-/// request lost with the connection.
 pub(crate) fn status_or_lost(
     peer: &str,
     error: H2Error,
@@ -48,11 +43,9 @@ pub(crate) fn status_or_lost(
     Err(error.into())
 }
 
-/// Where opening an HTTP/2 connection over TLS failed.
 pub(crate) enum ConnectError {
     Tcp(ForwardError),
     Tls(onetdns_tls::TlsError),
-    /// The revocation check refused the certificate.
     Revoked(ForwardError),
     Preface,
 }
@@ -70,7 +63,6 @@ impl From<TlsFailure> for ConnectError {
 thread_local! {
     static POOL: RefCell<crate::connect::SourcedPool<(Endpoint, String, String, crate::trust::TlsCacheScope), DohConn>> =
         RefCell::new(crate::connect::SourcedPool::default());
-    /// Sessions for resuming dropped HTTP/2 connections quickly.
     static SESSIONS: RefCell<HashMap<TlsKey, TlsSession>> = RefCell::new(HashMap::new());
 }
 
@@ -82,18 +74,13 @@ fn keep(key: &TlsKey, session: TlsSession) {
     SESSIONS.with(|sessions| sessions.borrow_mut().insert(key.clone(), session));
 }
 
-/// Keeps the newest session `tls` received, for this thread's next connection to `key`.
 pub(crate) fn keep_session(key: &TlsKey, tls: &mut onetdns_tls::TlsConnection) {
     if let Some(session) = tls.take_session() {
         keep(key, session);
     }
 }
 
-/// Sends a PING ahead of the query, giving a two-stage deadline: a dead connection is given up
-/// quickly, a live one gets the upstream's resolution time. A failed connection is dropped, and
-/// the query asked again as [`with_pooled`] does. An error status from the server leaves the
-/// connection in place and is not retried: it is the server's answer, a new connection would not
-/// change it, and 429 and 503 also ask clients not to retry at once.
+/// An error status is the server's answer: 429 and 503 ask clients not to retry at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exchange(
     endpoint: &Endpoint,
@@ -110,9 +97,6 @@ pub(crate) fn exchange(
     })?
 }
 
-/// Runs `roundtrip` on this thread's connection for `endpoint`, `server_name` and `path`. A
-/// request `roundtrip` lost takes the connection out of the pool, and is asked once more on a new
-/// connection if [`Lost::asks_again`].
 pub(crate) fn with_pooled<T>(
     endpoint: &Endpoint,
     server_name: &str,
@@ -177,7 +161,6 @@ pub(crate) fn with_pooled<T>(
     })
 }
 
-/// `error` as a query reports it. A failed handshake is logged too.
 fn forward_error(endpoint: &Endpoint, server_name: &str, error: ConnectError) -> ForwardError {
     match error {
         ConnectError::Tcp(e) | ConnectError::Revoked(e) => e,
@@ -189,7 +172,6 @@ fn forward_error(endpoint: &Endpoint, server_name: &str, error: ConnectError) ->
     }
 }
 
-/// Connects as [`connect_tls`] does and starts HTTP/2.
 pub(crate) fn connect_h2(
     endpoint: &Endpoint,
     server_name: &str,
@@ -204,7 +186,6 @@ pub(crate) fn connect_h2(
     Ok(DohConn { client, rtt_hint })
 }
 
-/// For a connection to the DoH server `key` names, resuming the session this thread kept for it.
 pub(crate) fn client_config(key: &TlsKey, trust: &Arc<TrustStore>) -> ClientConfig {
     let (_, server_name, scope) = key;
     h2_config(server_name, trust, scope.key_exchange(), kept_session(key))
@@ -227,8 +208,6 @@ fn h2_config(
     }
 }
 
-/// Sets the short deadline a probed request starts with; its `on_alive` moves it out to `deadline`.
-/// A live server acknowledges the PING sent with the request at once.
 pub(crate) fn arm_probe(conn: &mut DohConn, deadline: Instant) {
     let probe_deadline = crate::deadline::kept_try_until(conn.rtt_hint, deadline);
     conn.client
@@ -237,8 +216,7 @@ pub(crate) fn arm_probe(conn: &mut DohConn, deadline: Instant) {
         .set_deadline(probe_deadline);
 }
 
-/// An outer Err means the connection is unusable. An inner Err means this query alone failed and
-/// the connection is still good.
+/// An outer Err means the connection is unusable, an inner one that this query failed.
 fn roundtrip(
     conn: &mut DohConn,
     server_name: &str,

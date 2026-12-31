@@ -2,7 +2,6 @@ use super::*;
 use onetdns_core::signal::RESUME_LAG;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Builds only when asked to.
 const ON_REQUEST: Pace = Pace {
     settle: Duration::ZERO,
     check: Duration::from_secs(3600),
@@ -12,7 +11,6 @@ const EAGER: Pace = Pace {
     check: Duration::from_millis(5),
 };
 
-/// The worker on its own thread. A failing test leaves it behind rather than waiting on it.
 struct Worker {
     shutdown: Arc<Signal>,
     thread: std::thread::JoinHandle<()>,
@@ -27,7 +25,6 @@ impl Worker {
         Self::following(deferred, pace, || false, rebuild)
     }
 
-    /// Returns once the worker sleeps, so what wakes it is what the test does next.
     fn following(
         deferred: &Arc<DeferredRebuild>,
         pace: Pace,
@@ -43,13 +40,11 @@ impl Worker {
         Self { shutdown, thread }
     }
 
-    /// Stops the worker once `done` holds.
     fn stop_when(self, done: impl Fn() -> bool) {
         crate::testing::wait_until("작업자가 요청을 처리하지 못했습니다", done);
         self.stop();
     }
 
-    /// How long the worker takes to end once stopped.
     fn stop(self) -> Duration {
         let stopping = std::time::Instant::now();
         self.shutdown.raise();
@@ -63,7 +58,6 @@ impl Worker {
     }
 }
 
-/// A build that counts itself and ends with `result`.
 fn counted(
     builds: &Arc<AtomicUsize>,
     result: Result<(usize, usize), String>,

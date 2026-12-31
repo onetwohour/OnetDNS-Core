@@ -1,6 +1,3 @@
-//! Entry points the transports call, and the wire fast path that sends cached answers without
-//! parsing.
-
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
@@ -67,13 +64,11 @@ impl Handler for NativeServer {
         true
     }
 
-    /// The timeout `answer_edns` advertises in EDNS TCP Keepalive.
     fn stream_idle_timeout(&self) -> Option<std::time::Duration> {
         let timeout = self.features.load().tcp_keepalive_100ms?;
         Some(std::time::Duration::from_millis(u64::from(timeout) * 100))
     }
 
-    /// Tries the fast path before parsing.
     fn handle_wire(
         &self,
         packet: &[u8],
@@ -105,7 +100,6 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<bool> {
-        // Recorded as `handle_stream` records the transfer it would otherwise send.
         let mut pending = PendingResponse::open(self.events());
         self.handle_cached_axfr_wire(request, ctx, out, &mut |wire| {
             if !emit(wire) {
@@ -137,9 +131,7 @@ impl Handler for NativeServer {
         Some(responses)
     }
 
-    /// FORMERR, not silence: a dropped query makes the client wait out its deadline before
-    /// retrying. The response is a bare header, never larger than the query, so it cannot amplify.
-    /// This runs before the normal path, so access control and rate limits are checked here.
+    /// A dropped query makes the client wait. A bare header cannot amplify.
     fn handle_unparsable(&self, packet: &[u8], ctx: &RequestCtx) -> Option<Message> {
         if !self.client_allowed(ctx) {
             return None;
@@ -165,7 +157,6 @@ impl Handler for NativeServer {
     }
 
     fn handle_stream(&self, request: &Message, ctx: &RequestCtx, out: &mut dyn Transmit) -> bool {
-        // A zone transfer is one response of many messages.
         let mut pending = PendingResponse::open(self.events());
         let features = self.features.load();
         let tap = Tap::open(&features, ctx);
@@ -184,14 +175,11 @@ impl Handler for NativeServer {
     }
 }
 
-/// A query on its way through the fast paths, which share its scan, one feature set and what the
-/// filter said. Each is made by the first path that needs it.
 pub(crate) struct WirePacket<'a> {
     pub(crate) bytes: &'a [u8],
     swap: &'a NativeFeatureSwap,
     scanned: OnceCell<Option<ScannedQuery<'a>>>,
     features: OnceCell<Snapshot<NativeFeatures>>,
-    /// The filter that allows the query whoever asks it.
     allowed: OnceCell<Snapshot<BlockEngine>>,
 }
 
@@ -206,7 +194,6 @@ impl<'a> WirePacket<'a> {
         }
     }
 
-    /// None when no fast path can answer the query.
     pub(crate) fn scanned(&self) -> Option<&ScannedQuery<'a>> {
         self.scanned.get_or_init(|| scan_query(self.bytes)).as_ref()
     }
@@ -215,8 +202,6 @@ impl<'a> WirePacket<'a> {
         self.features.get_or_init(|| self.swap.load())
     }
 
-    /// The scan of a query `NativeServer::wire_local` left whose answer suits every client, so the
-    /// wire path may keep it, with the filter that allows it.
     pub(crate) fn shared(&self) -> Option<(&ScannedQuery<'a>, &Snapshot<BlockEngine>)> {
         let filter = self.allowed.get()?;
         Some((self.scanned()?, filter))
@@ -224,8 +209,7 @@ impl<'a> WirePacket<'a> {
 }
 
 impl NativeServer {
-    /// Also tells whether the pipeline ran to its end. Only such a response may go to the wire
-    /// cache: a hit checks the query name again but not the answer.
+    /// The flag tells whether the pipeline ran to its end; only then may it be cached.
     fn answer(
         &self,
         features: &NativeFeatures,
@@ -233,9 +217,7 @@ impl NativeServer {
         ctx: &RequestCtx,
         received: Instant,
     ) -> Option<(Message, bool)> {
-        // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
-        // at all. With client-ID rules the ID decides whether a client is listed, not just the
-        // address.
+        // Ahead of TSIG errors, so a dropped client gets no response at all.
         let (client, acl) = self.access(ctx, request)?;
         let filter = self.filter.load();
         let client = filter.client(client);
@@ -281,8 +263,7 @@ impl NativeServer {
         Some((resp, completed))
     }
 
-    /// For paths that answer before resolving. Responses outside the pipeline must also pass access
-    /// control and rate limits, or that path becomes an open amplifier.
+    /// Whatever answers outside the pipeline must ask this, or it is an open amplifier.
     pub fn client_allowed(&self, ctx: &RequestCtx) -> bool {
         let client = self.identify(ctx, None);
         match self.acl.check(&client) {
@@ -296,10 +277,6 @@ impl NativeServer {
         self.rate_limiters.check(&client) == RateDecision::Permit
     }
 
-    /// Answers without parsing what waits on no upstream: a query for this server's zones, a cached
-    /// one, or one the filter blocks on the name alone. Access control, rate limits, and blocking
-    /// are still checked against the current generation even on a hit; failing that, the query
-    /// takes the normal path.
     pub(crate) fn wire_local(
         &self,
         packet: &WirePacket,
@@ -358,7 +335,6 @@ impl NativeServer {
         Wire::Fallback
     }
 
-    /// Resolves a query `wire_local` left whose answer suits every client, and keeps the answer.
     fn wire_resolve(
         &self,
         packet: &WirePacket,
@@ -397,8 +373,6 @@ impl NativeServer {
         Wire::Respond
     }
 
-    /// Sends the cached answer once access control, the filter, and rate limits let the client
-    /// have it.
     fn answer_wire_hit(
         &self,
         filter: &BlockEngine,
@@ -408,7 +382,7 @@ impl NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> Wire {
-        // The structured path truncates what does not fit; deciding it first charges no limiter.
+        // The structured path truncates; decided first, no limiter is charged.
         if hit.entry().wire_len() > out.limit() {
             return Wire::Fallback;
         }
@@ -463,8 +437,6 @@ impl NativeServer {
         Wire::Respond
     }
 
-    /// Sends the block answer for a query the filter blocks on the name alone. Continues when the
-    /// filter allows the query.
     fn answer_wire_block(
         &self,
         f: &NativeFeatures,
@@ -474,8 +446,7 @@ impl NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> ControlFlow<Wire> {
-        // Also keeps the miss below from storing an answer that differs per client: every client
-        // gets a wire hit.
+        // Every client gets a wire hit, so no answer that differs by client may be stored.
         if filter.has_client_specific_rules() {
             return ControlFlow::Break(Wire::Fallback);
         }
@@ -494,8 +465,6 @@ impl NativeServer {
             FilterVerdict::Block(block) => block,
             _ => return ControlFlow::Break(Wire::Fallback),
         };
-        // Before the filter, the normal path changes nothing for the queries this lane scans except
-        // by access control and rate limits.
         if self.acl.check(&client) != AclDecision::Allow {
             return ControlFlow::Break(Wire::Fallback);
         }
@@ -558,7 +527,7 @@ impl NativeServer {
         }
         let filter = self.filter.load();
         let client = filter.client(client);
-        // These responses skip `postprocess`, and the transfer is signed as it is built.
+        // These skip `postprocess`, and the transfer is signed as it is built.
         let recursion_available = features.recursion_available(request.header.opcode);
         let mut reply = |mut response: Message| {
             response.header.recursion_available = recursion_available;

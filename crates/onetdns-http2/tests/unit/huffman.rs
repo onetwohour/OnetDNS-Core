@@ -50,7 +50,6 @@ fn roundtrip_common_headers() {
     }
 }
 
-/// Bit by bit against the code table, which is what decoding means.
 fn reference(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut code, mut len) = (0u32, 0u8);

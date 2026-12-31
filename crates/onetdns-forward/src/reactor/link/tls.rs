@@ -1,6 +1,3 @@
-//! The TLS side of a link: a DoT or DoH connection. DoT queries go out back to back and each answer
-//! is matched to its query by DNS ID, as RFC 7766 allows; each DoH query takes an HTTP/2 stream.
-
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,34 +17,24 @@ use crate::upstream::Endpoint;
 use crate::{doh, dot, ForwardError};
 
 pub(super) struct TlsConn {
-    /// Where the connection goes, and the policy it was made under.
     key: TlsKey,
     app: App,
     stream: Stream,
     clearance: Clearance,
-    /// Plaintext not taken yet: the start of a DNS message or of an HTTP/2 frame.
     plain: Vec<u8>,
-    /// When bytes last arrived.
     heard: Instant,
 }
 
-/// What runs over the connection.
 enum App {
-    /// DNS messages, each after its length.
     Dot {
-        /// Where the search for the next query's ID starts. An ID only tells apart the queries on
-        /// one connection, which no one off the path can answer, so it need not be random;
-        /// counting keeps the ID of a query that left from going to another before the late
-        /// answer comes.
+        /// Counts up, so the ID of a query that left is not reused before the late answer comes.
         next_id: u16,
-        /// Queries framed for the wire and not sent yet.
         queued: Vec<u8>,
     },
     Doh(Box<H2Connection>),
 }
 
 impl TlsConn {
-    /// Starts a connection to `server`, a DoT or DoH upstream.
     pub(super) fn open(
         server: LinkServer<'_>,
         scope: TlsCacheScope,
@@ -71,24 +58,18 @@ impl TlsConn {
         !self.stream.is_up()
     }
 
-    /// The end of the running revocation check. Until then the connection stands still, its socket
-    /// unread.
     pub(super) fn checking(&self) -> Option<&Pipe> {
         self.clearance.checking()
     }
 
-    /// Whether the server is verified and queries go out.
     pub(super) fn is_up(&self) -> bool {
         self.stream.is_up() && self.clearance.is_given()
     }
 
-    /// False once its HTTP/2 server is going away.
     pub(super) fn takes_queries(&self) -> bool {
         !matches!(&self.app, App::Doh(h2) if h2.is_going_away())
     }
 
-    /// Whether a query of `len` bytes can go out now. HTTP/2 caps the requests in flight and the
-    /// bytes sent ahead of the server's window.
     pub(super) fn has_room(&self, len: usize) -> bool {
         match &self.app {
             App::Dot { .. } => true,
@@ -96,15 +77,11 @@ impl TlsConn {
         }
     }
 
-    /// Whether the server has sent anything since `since`, or was not up to answer.
     pub(super) fn heard_since(&self, since: Instant) -> bool {
         !self.is_up() || self.heard > since
     }
 
-    /// Readies the check of a connection up from before: returns when the query sent next gives
-    /// the connection up unless the server has sent something since, as on the blocking path. A DoH
-    /// server is sent a PING ahead of the query, which it acknowledges before it works on the
-    /// query; a DoT server can only answer.
+    /// An HTTP/2 server acknowledges a PING before it works on the query.
     pub(super) fn probe(&mut self, deadline: Instant) -> Instant {
         if let App::Doh(h2) = &mut self.app {
             // The acknowledgement of a PING still unanswered comes after the query too.
@@ -123,9 +100,6 @@ impl TlsConn {
         self.stream.polled()
     }
 
-    /// Queues `query` for `server` and returns the stream its answer will come on: over DoT the
-    /// first DNS ID from the last one on that `in_flight` does not hold, over DoH the HTTP/2
-    /// stream. [`TlsConn::flush`] sends it once the connection is up.
     pub(super) fn send(
         &mut self,
         query: &[u8],
@@ -157,9 +131,6 @@ impl TlsConn {
         }
     }
 
-    /// Stops waiting on `stream`. A query not yet sent never goes out. Over DoH a sent stream is
-    /// reset, so the server stops on it; a sent DoT query cannot be called back, and its answer is
-    /// dropped when it comes.
     pub(super) fn cancel(&mut self, stream: u64) {
         match &mut self.app {
             App::Dot { queued, .. } => {
@@ -175,7 +146,6 @@ impl TlsConn {
         }
     }
 
-    /// Sends what is queued, the queries only once the connection is up.
     pub(super) fn flush(&mut self) -> Result<(), ForwardError> {
         if !self.is_up() {
             return self.stream.flush();
@@ -186,8 +156,6 @@ impl TlsConn {
         Ok(())
     }
 
-    /// Takes the connection as far as its socket, and the revocation check, let it. Hands each
-    /// answer to `arrived` under the stream it came on.
     pub(super) fn drive(
         &mut self,
         now: Instant,
@@ -209,7 +177,6 @@ impl TlsConn {
         }
         // A connection that failed needs no check.
         let up = self.is_up() || read.is_ok() && self.cleared()?;
-        // The handshake, what the server's frames ask for, and the queries that waited for both.
         let flushed = self.flush();
         if let Some(tls) = self.stream.tls_mut().filter(|_| up) {
             self.app.keep_session(&self.key, tls);
@@ -217,7 +184,6 @@ impl TlsConn {
         read.and(flushed)
     }
 
-    /// Whether the server's handshake is over and it passed the revocation check, if there is one.
     fn cleared(&mut self) -> Result<bool, ForwardError> {
         let Some(tls) = self.stream.tls() else {
             return Ok(false);
@@ -229,7 +195,6 @@ impl TlsConn {
 }
 
 impl App {
-    /// `protocol` is DoT or DoH.
     fn of(protocol: Protocol) -> Self {
         if protocol == Protocol::Doh {
             App::Doh(Box::default())
@@ -255,7 +220,6 @@ impl App {
         }
     }
 
-    /// The plaintext waiting to be sent.
     fn output(&mut self) -> &mut Vec<u8> {
         match self {
             App::Dot { queued, .. } => queued,
@@ -263,8 +227,6 @@ impl App {
         }
     }
 
-    /// Hands each answer that `data` completes, behind what `plain` holds, to `arrived` under the
-    /// stream it came on. `plain` keeps the start of one still arriving.
     fn take(
         &mut self,
         plain: &mut Vec<u8>,
@@ -301,14 +263,12 @@ fn reply(response: H2Response) -> Reply {
     }
 }
 
-/// The first ID from `from` on, counting up and wrapping, that `in_flight` does not hold.
 fn free_id(from: u16, in_flight: impl Fn(u16) -> bool) -> Option<u16> {
     (0..=u16::MAX)
         .map(|step| from.wrapping_add(step))
         .find(|&id| !in_flight(id))
 }
 
-/// Drops the DoT query with DNS ID `id` from `queued`, the queries framed and not yet sent.
 fn unqueue(queued: &mut Vec<u8>, id: u16) {
     let mut at = 0;
     while let Some(&[len_hi, len_lo, id_hi, id_lo]) = queued.get(at..at + 4) {

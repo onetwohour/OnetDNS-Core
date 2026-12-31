@@ -1,12 +1,8 @@
-//! Handing received stream data to the caller, and the credit that taking it gives back.
-
 use std::collections::HashMap;
 
 use super::*;
 
 #[test]
-/// RFC 9250 makes a DoQ message whose length prefix disagrees with its stream a connection error.
-/// Skipping it instead would leave its stream unanswered, holding a place under the stream limit.
 fn a_doq_length_that_disagrees_with_the_stream_closes_the_connection() {
     for message in [
         &b"\x00"[..],
@@ -29,8 +25,6 @@ fn a_doq_length_that_disagrees_with_the_stream_closes_the_connection() {
 }
 
 #[test]
-/// A server's connection limit stays where it is when the caller takes data, since the caller
-/// still holds it, and slides only when the caller allows the window again.
 fn application_reads_release_buffer_and_slide_flow_control_windows() {
     let mut tp = TransportParams::server_defaults();
     tp.initial_max_data = 4;
@@ -57,7 +51,6 @@ fn application_reads_release_buffer_and_slide_flow_control_windows() {
 }
 
 #[test]
-/// Returning credit twice would inflate the window.
 fn reset_after_application_read_releases_only_unconsumed_credit() {
     let mut tp = TransportParams::server_defaults();
     tp.initial_max_data = 4;
@@ -126,9 +119,6 @@ fn a_client_gets_the_window_of_a_reset_stream_back() {
 }
 
 #[test]
-/// A client holds nothing for later once it takes an answer, so its limit rises as it takes data,
-/// whole or as it arrives, keeping its first window, once the peer has used half of what it may
-/// send.
 fn a_client_keeps_its_first_window_as_it_takes_data() {
     let raised = |conn: &Connection| -> Vec<u64> {
         conn.out_limits
@@ -186,8 +176,6 @@ fn a_client_keeps_its_first_window_as_it_takes_data() {
 }
 
 #[test]
-/// Nor is its credit freed twice. The request is half the window, so credit freed twice would
-/// raise the limit again.
 fn retransmitted_stream_after_application_release_is_not_delivered_twice() {
     let request = b"\x00\x03dns";
     let window = 2 * request.len() as u64;
@@ -217,14 +205,12 @@ fn retransmitted_stream_after_application_release_is_not_delivered_twice() {
     assert_eq!(conn.recv_window.limit, max_data_after_release);
 }
 
-/// What `recv_payload` counts, found by walking it.
 fn walked_recv_payload(conn: &Connection) -> usize {
     let streams: usize = conn.streams.values().map(StreamRecv::held).sum();
     let arrived = conn.arrived.iter().map(|(_, data, _)| data.capacity());
     streams + arrived.sum::<usize>()
 }
 
-/// What `recv_window` counts as untaken, found by walking it.
 fn walked_untaken(conn: &Connection) -> u64 {
     let kept = |stream: &StreamRecv| {
         stream.highest_offset - stream.asm.recv_offset + stream.buf.len() as u64
@@ -235,9 +221,6 @@ fn walked_untaken(conn: &Connection) -> u64 {
 }
 
 #[test]
-/// However pieces of streams arrive, repeat, end, reset and are taken, the running counts match
-/// what the streams and the queue hold, the data waits in one place only, and each stream comes
-/// out at most once, whole.
 fn stream_data_is_held_once_and_counted_as_held() {
     const LENGTH: usize = 18;
     let message = |stream: u64| {
@@ -309,8 +292,6 @@ fn stream_data_is_held_once_and_counted_as_held() {
 }
 
 #[test]
-/// Once a stream's data has all come, RFC 9000 lets a reset change nothing, whether the data came
-/// in one frame or more.
 fn a_reset_after_all_the_data_changes_nothing() {
     for whole in [true, false] {
         let mut conn = Connection::new_server(
@@ -348,8 +329,6 @@ fn a_reset_after_all_the_data_changes_nothing() {
 }
 
 #[test]
-/// Pieces waiting to be taken go with the stream when it is reset, and take nothing else along.
-/// They count against the window until then, as they are still held.
 fn a_reset_stream_hands_on_none_of_its_pieces() {
     let mut conn = keyed_server();
     conn.read_streams_as_they_arrive();
@@ -363,10 +342,7 @@ fn a_reset_stream_hands_on_none_of_its_pieces() {
 }
 
 #[test]
-/// A request reset before its end never gets an answer, so this side resets its part too, once,
-/// and the stream is done, once, whether or not STOP_SENDING follows.
 fn reset_stream_releases_credit_once_and_reports_cancellation() {
-    // The reset stream is half of it, so credit released twice would raise the limit again.
     let final_size = 12;
     let initial_data = 2 * final_size;
     let mut tp = TransportParams::server_defaults();
@@ -410,8 +386,6 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
 }
 
 #[test]
-/// A connection that closes for a message whose length disagrees hands out none of the streams
-/// that ended behind it: their answers could not go out.
 fn a_closing_connection_hands_out_no_more_requests() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -464,7 +438,6 @@ fn the_connection_window_stops_at_the_largest_varint() {
 }
 
 #[test]
-/// Queues that grew while the caller fell behind give their room back as it takes from them.
 fn taken_queues_give_back_their_room_after_a_peak() {
     const STREAMS: u64 = 64;
     for whole in [true, false] {

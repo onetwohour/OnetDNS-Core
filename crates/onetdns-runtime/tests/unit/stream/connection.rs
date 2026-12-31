@@ -21,7 +21,6 @@ use crate::Handler;
 
 const IDLE: Duration = Duration::from_secs(4);
 
-/// A connection whose clock only the test moves.
 struct Driven<'a, 'b> {
     start: Instant,
     client: &'b mut TcpStream,

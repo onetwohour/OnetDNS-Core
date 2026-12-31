@@ -13,7 +13,6 @@ use crate::testing::{
 };
 
 #[test]
-/// What a failed resolution found stays cached, so the next one has only the rest to find.
 fn a_question_asked_again_goes_on_from_the_delegations_found() {
     const PORT: u16 = 5421;
     let child = Ipv4Addr::new(127, 0, 0, 87);
@@ -43,10 +42,6 @@ fn a_question_asked_again_goes_on_from_the_delegations_found() {
 }
 
 #[test]
-/// Without DO upstream the signatures never arrive, and a validating stub behind this server,
-/// or a forwarder validating through it, has nothing to check. The fake authority here adds
-/// signatures only when DO is set, so the test can tell whether this server sets it. The
-/// recursor has no trust anchor: it passes signatures on without validating.
 #[expect(clippy::too_many_lines)]
 fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
     const PORT: u16 = 5404;
@@ -217,7 +212,6 @@ fn iterative_walk_root_tld_auth() {
 }
 
 #[test]
-/// The server vouches for nothing the client did not ask for, nor for data it did not validate.
 fn an_answer_carries_only_the_records_asked_for() {
     const ASKED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
     let root = spawn_server("127.0.0.1", 0, |req| {
@@ -282,9 +276,6 @@ fn answer(rec: &Recursor, qname: &str, qtype: RecordType) -> Message {
 }
 
 #[test]
-/// NXDOMAIN after a CNAME speaks for the name the chain ends at, so the chain stays in the answer.
-/// `alias.test` is answered as if `www.test` lay in another zone, so the second link is asked for
-/// on its own.
 fn a_cname_to_a_missing_name_keeps_the_chain() {
     const PORT: u16 = 5440;
     let child_ip = Ipv4Addr::new(127, 0, 0, 161);
@@ -352,9 +343,6 @@ fn a_cname_to_a_missing_name_keeps_the_chain() {
 }
 
 #[test]
-/// The CNAME a DNAME stands for answers a CNAME question, so the target is not asked and its
-/// failure changes nothing. `nx.old.test` comes back NXDOMAIN, as from a server that followed the
-/// DNAME to a missing name.
 fn a_cname_question_under_a_dname_stops_at_the_dname() {
     const PORT: u16 = 5441;
     let child_ip = Ipv4Addr::new(127, 0, 0, 167);
@@ -442,10 +430,6 @@ fn owners_of(section: &[Record], rtype: RecordType) -> Vec<String> {
 }
 
 #[test]
-/// A validator behind this server checks the same records again, so a secure answer must carry
-/// every proof it validated with: the denial at the end of an alias chain, and the proof that no
-/// closer name exists for each wildcard expansion on the way. A chain with a broken link carries
-/// nothing at all, and the root key sentinel reads the name asked, not the one its aliases reach.
 fn a_signed_chain_keeps_its_proofs() {
     let name = |text: &str| Name::from_str(text).unwrap();
     let a = |owner: &str| Record::new(name(owner), 300, RData::A(Ipv4Addr::new(192, 0, 2, 7)));
@@ -558,7 +542,6 @@ fn an_insecure_alias_of_a_secure_name_is_not_answered_as_validated() {
 }
 
 #[test]
-/// Whatever the target holds, the answer cannot be validated any more.
 fn the_target_of_a_bogus_alias_is_not_asked() {
     const PORT: u16 = 5461;
     let forged = Record::new(
@@ -591,8 +574,6 @@ fn the_target_of_a_bogus_alias_is_not_asked() {
 }
 
 #[test]
-/// An ML-DSA-44 signature does not fit a UDP answer, so the zone validates only if every truncated
-/// answer, its DNSKEY set included, is asked again over TCP.
 fn a_post_quantum_zone_validates_over_tcp() {
     let host = Record::new(
         Name::from_str("host.test").unwrap(),

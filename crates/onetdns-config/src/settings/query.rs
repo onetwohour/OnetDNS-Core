@@ -1,5 +1,3 @@
-//! Query keys: timeouts, EDNS, ECS, DNS64, and how many queries run at once.
-
 use std::net::Ipv6Addr;
 
 use onetdns_runtime::{MAX_UDP_REQUEST, NON_EDNS_UDP_MAX};

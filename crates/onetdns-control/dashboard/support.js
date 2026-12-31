@@ -150,9 +150,7 @@
     const rootName = rootNameForDocument(doc, location);
     runtime.markFetched(rootName);
     runtime.adoptParsed(rootName, parsed);
-    // document-start 사용자 스크립트가 <x-dc>의 미해결 style/ref/event 속성을
-    // 건드릴 수 있다. live DOM은 빠른 첫 화면에만 사용하고, 서버에서 다시 받은
-    // 원문 HTML로 템플릿을 즉시 교체해 {{ ... }} 바인딩을 보존한다.
+    // User scripts may change the live template, so it is replaced by the server's HTML.
     fetch(location.href, { cache: "no-store", credentials: "same-origin" })
       .then((res) => res.ok ? res.text() : "")
       .then((text) => {
@@ -499,7 +497,7 @@
   function walkFor(el, host) {
     const listGet = compileAttr(el.getAttribute("list") || "");
     const asName = el.getAttribute("as") || "item";
-    // Without a key, items are told apart by position, so removing one hands its element to the next.
+    // Without a key, removing an item hands its element to the next one.
     const keyGet = el.hasAttribute("key") ? compileAttr(el.getAttribute("key")) : null;
     const hintN = parseInt(el.getAttribute("hint-placeholder-count") || "0", 10);
     const kids = walkChildren(el, host);

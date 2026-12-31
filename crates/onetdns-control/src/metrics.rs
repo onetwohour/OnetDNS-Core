@@ -1,10 +1,4 @@
-//! Metric collection and live delivery. The data path encodes each query as a binary record into
-//! a bounded per-worker shard and returns at once; a full shard drops the record but never the
-//! totals, which stay exact under the shard locks. A collector thread swaps the shard buffers out
-//! and feeds the top lists and the query log, which subscribers read where they are.
-//!
-//! This path must never block query handling: waiting for the collector turns metric collection
-//! into an outage.
+//! The data path never waits for the collector: a full shard drops the record.
 
 mod anonymize;
 mod collector;
@@ -57,8 +51,7 @@ pub enum Action {
 }
 
 impl Action {
-    /// Every query ends in exactly one of these, so the total equals their sum; leaving one out of
-    /// the export leaves an unexplained residue in collectors.
+    /// Every query ends in exactly one of these, so the total equals their sum.
     pub const ALL: [Action; 7] = [
         Action::Resolved,
         Action::Blocked,
@@ -69,7 +62,6 @@ impl Action {
         Action::Refused,
     ];
 
-    /// Position in [`Action::ALL`].
     pub(crate) fn index(self) -> usize {
         self as usize
     }
@@ -88,10 +80,8 @@ impl Action {
 }
 
 struct RecorderRuntime {
-    /// Ends the sampler.
     stop: Arc<AtomicBool>,
     sampler: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Ends the collector with `Stop`, which it takes after what is already queued.
     collector_events: mpsc::SyncSender<CollectorEvent>,
     collector: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -99,8 +89,7 @@ struct RecorderRuntime {
 impl Drop for RecorderRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Waits only while the queue is full, which the collector empties; a collector that has
-        // ended refuses it at once.
+        // Waits only while the queue is full, which the collector empties.
         let _ = self.collector_events.send(CollectorEvent::Stop);
         if let Some(thread) = self
             .sampler
@@ -129,7 +118,6 @@ impl Drop for RecorderRuntime {
     }
 }
 
-/// Records older than this are dropped; 0 keeps them all.
 fn retention_cutoff_us(retention_ms: u64) -> u64 {
     if retention_ms == 0 {
         return 0;
@@ -137,7 +125,6 @@ fn retention_cutoff_us(retention_ms: u64) -> u64 {
     onetdns_core::unix_now_us().saturating_sub(retention_ms.saturating_mul(1_000))
 }
 
-/// The records back to back in `bytes`, up to the first that does not parse.
 fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> {
     let mut at = 0;
     std::iter::from_fn(move || {
@@ -147,8 +134,6 @@ fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> {
     })
 }
 
-/// Creates the recorder and read handle and starts the background threads. The bounded channel
-/// separates the data path from collection; that boundary keeps metrics from blocking queries.
 pub fn channel(
     queue: usize,
     log_cap: usize,
@@ -163,7 +148,7 @@ pub fn channel(
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = sampler::spawn(Arc::downgrade(&stats.metrics), stop.clone());
     let collector = collector::spawn(stats.clone(), log_cap.clone(), idle.clone(), rx);
-    // Files saved while whole addresses were kept.
+    // The files may hold whole addresses from before.
     if let Some(prefixes) = opts.anonymize {
         let _ = tx.send(CollectorEvent::Anonymize(prefixes));
     }

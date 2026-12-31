@@ -26,7 +26,6 @@ fn nsec3_nodata_record(name: &str, zone: &str, salt: &[u8]) -> Record {
     Record::new(owner, 3600, RData::Unknown(RecordType::NSEC3.0, rdata))
 }
 
-/// Answers with a negative response carrying a proof.
 struct NsecNx {
     ad: bool,
     calls: AtomicU32,
@@ -111,7 +110,6 @@ fn aggressive_nsec_synthesizes_nxdomain() {
 }
 
 #[test]
-/// Doing so would spread what someone planted.
 fn aggressive_nsec_skips_unvalidated() {
     let inner = Arc::new(NsecNx {
         ad: false,
@@ -197,7 +195,6 @@ fn aggressive_nsec_honors_configured_negative_ttl_bounds() {
 }
 
 #[test]
-/// A validated terminal proof after a CNAME is reused under the negative TTL policy too.
 fn aggressive_nsec_learns_proof_from_cname_to_nodata() {
     let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 7);
     let alias = Name::from_str("alias.example.com").unwrap();
@@ -225,7 +222,6 @@ fn aggressive_nsec_learns_proof_from_cname_to_nodata() {
 }
 
 #[test]
-/// A signature expiring before the configured floor wins.
 fn aggressive_nsec_dnssec_cap_overrides_configured_minimum() {
     let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 120, 120);
     let mut response = answer_message(
@@ -318,7 +314,6 @@ fn a_denial_is_stored_only_when_every_rrset_has_a_current_signature() {
 }
 
 #[test]
-/// Storing it would synthesize from an expired proof.
 fn aggressive_nsec_never_caches_zero_ttl_proof_records() {
     let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
     let mut nsec = nsec_record("example.com", "a.example.com", &[6, 47]);
@@ -422,7 +417,6 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
 
 #[test]
 fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
-    // Room for the SOA, the apex NSEC, and two more NSEC, each with its signature.
     let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 8, 0, 86_400);
     let response = |span: u32| {
         let mut message = answer_message(
@@ -442,7 +436,6 @@ fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
                 &[1, 47],
             ),
         ];
-        // Each response lives a second longer than the one before.
         for record in &mut records {
             record.ttl = 1_000 + span;
         }
@@ -741,8 +734,6 @@ fn bench_aggressive_nsec_large_zone_synthesis() {
 }
 
 #[test]
-/// A changed proof replaces the old one at once; mixed, the old and new proofs would both be
-/// stored.
 fn aggressive_nsec_replaces_changed_rrset_atomically() {
     let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
     let response = |next: &str| {
@@ -783,7 +774,6 @@ fn aggressive_nsec_replaces_changed_rrset_atomically() {
 
 #[test]
 fn aggressive_nsec3_synthesizes_nodata_from_cache() {
-    /// Base32hex, as NSEC3 owner names use.
     fn b32hex(data: &[u8]) -> String {
         const A: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
         let (mut acc, mut bits, mut out) = (0u64, 0u32, String::new());
@@ -870,7 +860,6 @@ fn aggressive_nsec3_synthesizes_nodata_from_cache() {
 }
 
 #[test]
-/// Mixing them would deny names that exist, or the reverse.
 fn aggressive_nsec3_rollover_discards_previous_parameters() {
     let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
     let response = |salt: &[u8]| {
@@ -913,7 +902,6 @@ fn aggressive_nsec3_rollover_discards_previous_parameters() {
 
 #[test]
 fn aggressive_nsec3_synthesizes_nxdomain_from_cache() {
-    /// Base32hex, as NSEC3 owner names use.
     fn b32hex(data: &[u8]) -> String {
         const A: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
         let (mut acc, mut bits, mut out) = (0u64, 0u32, String::new());
@@ -1024,7 +1012,6 @@ fn aggressive_nsec3_synthesizes_nxdomain_from_cache() {
     );
 }
 
-/// `NsecNx`'s denial, handed up with the rule of a name server met on the way.
 struct RuledNsecNx(NsecNx);
 
 impl Resolver for RuledNsecNx {
@@ -1038,7 +1025,6 @@ impl Resolver for RuledNsecNx {
 }
 
 #[test]
-/// Proofs that came with a name server rule would answer other names without the rule.
 fn a_denial_with_a_nameserver_rule_is_passed_up_stripped_and_not_stored() {
     let inner = Arc::new(RuledNsecNx(NsecNx {
         ad: true,

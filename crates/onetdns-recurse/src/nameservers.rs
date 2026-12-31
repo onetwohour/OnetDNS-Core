@@ -1,5 +1,3 @@
-//! Nameserver addresses from glue or side queries, and the address and delegation caches.
-
 use std::net::{IpAddr, SocketAddr};
 
 use onetdns_proto::{DnsClass, Message, Name, RData, RecordType};
@@ -8,9 +6,7 @@ use crate::response::is_within;
 use crate::ttl::{cache_now_millis, min_optional_ttl, TtlLifetime};
 use crate::{Recursor, MAX_TOTAL_QUERIES};
 
-/// The addresses left to look up for a zone's name servers: each name's preferred type in turn,
-/// then each name's other. A server's two addresses are not asked for in a row, as a dead one would
-/// be waited for twice.
+/// Not a server's two addresses in a row, as a dead one would be waited for twice.
 #[derive(Clone, Default)]
 pub(crate) struct NsLookups {
     names: Vec<Name>,
@@ -42,7 +38,6 @@ pub(crate) struct NsAddrEntry {
 }
 
 impl NsAddrEntry {
-    /// Bytes the entry holds in memory, itself and its allocation.
     fn footprint(&self) -> usize {
         let addrs = self.addrs.len() * std::mem::size_of::<IpAddr>();
         std::mem::size_of::<Self>() + onetdns_proto::heap_block(addrs)
@@ -55,7 +50,6 @@ pub(crate) struct DelegationEntry {
 }
 
 impl DelegationEntry {
-    /// Bytes the entry holds in memory, itself and its allocation.
     fn footprint(&self) -> usize {
         let servers = self.servers.len() * std::mem::size_of::<SocketAddr>();
         std::mem::size_of::<Self>() + onetdns_proto::heap_block(servers)
@@ -63,9 +57,7 @@ impl DelegationEntry {
 }
 
 impl Recursor {
-    /// Glue comes from the parent and deserves less trust than child data, so only glue for names
-    /// inside the current zone is accepted; out-of-bailiwick glue would let one delegation plant
-    /// any address for any name. Returns the addresses, the names without one, and the minimum TTL.
+    /// Glue out of bailiwick would let one delegation plant any address for any name.
     pub(crate) fn glue_addrs(
         &self,
         resp: &Message,
@@ -108,7 +100,6 @@ impl Recursor {
         (out, missing, min_ttl)
     }
 
-    /// The address types asked for a name server without glue, the preferred one first.
     fn ns_address_types(&self) -> impl Iterator<Item = RecordType> {
         let aaaa = self.do_ip6 && self.ipv6_route();
         let mut types = [(self.do_ip4, RecordType::A), (aaaa, RecordType::AAAA)];
@@ -128,7 +119,6 @@ impl Recursor {
         ipv6_route_available()
     }
 
-    /// With the TTL left. Drops an expired entry on the way out.
     pub(crate) fn ns_addr_cached(
         &self,
         name: &Name,
@@ -158,8 +148,7 @@ impl Recursor {
         }
     }
 
-    /// The `rtype` addresses `reply` gives `owner` itself that queries may go to, and their TTL.
-    /// Taking another name's too would let whoever serves one name server send queries anywhere.
+    /// Another name's address would let one name server send queries anywhere.
     pub(crate) fn own_addrs(
         &self,
         reply: &Message,
@@ -209,8 +198,7 @@ impl Recursor {
             .put_weighted(key, entry, bytes);
     }
 
-    /// Deeper means fewer steps left. DS is parent data, so for DS a cut at `qname` itself is
-    /// skipped: its servers would answer from the child zone that DS does not exist.
+    /// The DS at a cut is the parent's, so for DS a cut at `qname` itself is skipped.
     pub(crate) fn deepest_cached_delegation(
         &self,
         qname: &Name,
@@ -262,8 +250,7 @@ impl Recursor {
         self.deleg_cache.lock(&key).put_weighted(key, entry, bytes);
     }
 
-    /// Adds servers found for the cached delegation, or each later query would start with the ones
-    /// that failed and then walk from the root.
+    /// Or each later query would start with the servers that failed.
     pub(crate) fn deleg_extend(&self, zone: &Name, servers: &[SocketAddr], ttl_secs: u32) {
         let key = zone.canonical_key();
         let cached = self.deleg_cache.lock(&key).peek(&key).and_then(|entry| {
@@ -278,8 +265,7 @@ impl Recursor {
         }
     }
 
-    /// Called when an attempt from a cached delegation fails. Which step is stale is unknown, so
-    /// the whole path goes and the walk restarts at the root.
+    /// Which step is stale is unknown.
     pub(crate) fn deleg_evict_path(&self, qname: &Name) {
         let total = qname.num_labels();
         let mut key = [0u8; 255];
@@ -291,15 +277,11 @@ impl Recursor {
     }
 }
 
-/// Connecting a UDP socket picks a route without sending, so it fails at once when there is
-/// none; resolving AAAA on such a host only spends time on unusable addresses. The target is
-/// a.root-servers.net's IPv6 address. The network can change, so the result is reused for 30
-/// seconds only.
+/// Connecting a UDP socket picks a route and sends nothing. This is a.root-servers.net.
 fn ipv6_route_available() -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     const RECHECK_SECS: u64 = 30;
-    /// The last check time (seconds of uptime, which the wall clock cannot move) in the upper bits,
-    /// the result in the lowest bit; 0 means not checked yet.
+    /// Uptime seconds of the last check, and its result in the lowest bit; 0 is unchecked.
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = onetdns_core::uptime().as_secs();
     let last = LAST.load(Ordering::Relaxed);

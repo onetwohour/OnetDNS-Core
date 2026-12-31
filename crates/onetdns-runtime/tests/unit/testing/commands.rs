@@ -5,11 +5,9 @@ use std::time::{Duration, Instant};
 
 use crate::stream::{Next, Promise, Queries, Received, Service, Session};
 
-/// A service whose sessions take commands of one byte each.
 #[derive(Clone)]
 pub(crate) struct Commands {
     pub(crate) idle: Duration,
-    /// Why each connection ended, in turn.
     pub(crate) cuts: Arc<Mutex<Vec<Option<ErrorKind>>>>,
     pub(crate) promises: Arc<Mutex<Vec<Promise>>>,
 }
@@ -47,7 +45,6 @@ struct Commanded {
     service: Commands,
     by: Option<Instant>,
     kept: Vec<u8>,
-    /// How many parts of an answer are yet to go out.
     parts: usize,
 }
 

@@ -28,7 +28,6 @@ fn v1_tcp6_and_unknown() {
 }
 
 #[test]
-/// The specification's longest line: UNKNOWN followed by addresses, which are ignored.
 fn v1_unknown_ignores_the_rest_of_its_line_up_to_the_longest_line() {
     let max = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
     let line = format!("PROXY UNKNOWN {max} {max} 65535 65535\r\n");
@@ -80,7 +79,6 @@ fn a_source_port_the_sender_left_at_zero_is_accepted() {
 }
 
 #[test]
-/// TLVs can be longer than anything worth buffering; the reader skips them by the length.
 fn v2_address_is_known_before_its_tlvs_arrive() {
     let tlvs = 300u16;
     let mut h = V2_SIG.to_vec();
@@ -110,7 +108,6 @@ fn v2_local_command() {
 }
 
 #[test]
-/// Misreading it would eat the start of the query.
 fn not_proxy_plain_dns() {
     assert!(matches!(
         parse(&[0x00, 0x1d, 0xab, 0xcd]),

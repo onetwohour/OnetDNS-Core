@@ -1,5 +1,4 @@
-//! What needs a low descriptor limit, or every descriptor taken: apart from the other tests, and
-//! one at a time.
+//! A binary of its own, as these tests take every descriptor.
 #![cfg(unix)]
 
 use std::net::{Ipv4Addr, SocketAddr};

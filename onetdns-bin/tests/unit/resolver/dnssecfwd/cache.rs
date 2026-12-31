@@ -1,11 +1,6 @@
-//! How long a built chain stays cached.
-
 use super::*;
 
 #[test]
-/// A cached chain stops counting once it expires or the anchors it was built from change, so a
-/// replaced anchor takes effect at once, both for keys lent from the cache and for walks resumed
-/// from it.
 fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
     let tree = SignedTree::new();
     let anchors = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![tree

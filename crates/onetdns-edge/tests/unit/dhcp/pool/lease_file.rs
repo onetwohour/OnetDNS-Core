@@ -1,5 +1,3 @@
-//! A pool that serves again after another process served from its lease file.
-
 use super::*;
 use crate::dhcp::store::read_leases;
 
@@ -98,8 +96,6 @@ fn a_lease_file_that_is_gone_leaves_the_leases_it_had() {
 }
 
 #[test]
-/// The leases the other process saved may be in what is left of it; only a person can recover
-/// them.
 fn a_corrupted_lease_file_holds_the_pool_and_stays_as_it_is() {
     let dir = ScratchDir::new();
     let c = with_lease_file(&dir);
@@ -145,7 +141,6 @@ fn the_records_move_with_the_lease_file() {
 }
 
 #[test]
-/// A lease file that moves before the lent one is read would leave the leases saved there behind.
 fn the_lease_file_cannot_move_before_the_lent_one_is_read() {
     let dir = ScratchDir::new();
     let c = with_lease_file(&dir);
@@ -161,7 +156,6 @@ fn the_lease_file_cannot_move_before_the_lent_one_is_read() {
         "옮기지 못한 임대 파일을 다 읽은 것으로 칩니다"
     );
 
-    // The other process writes a new file.
     std::fs::remove_file(&path).unwrap();
     let mut after = LeasePool::new(&c);
     let (identity, ip) = (identity_for(1), u32::from(c.range_start));
@@ -176,8 +170,6 @@ fn the_lease_file_cannot_move_before_the_lent_one_is_read() {
 }
 
 #[test]
-/// Answering from what it held would give out addresses the other process leased, and a save
-/// would write over its leases.
 fn a_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
     let dir = ScratchDir::new();
     let c = with_lease_file(&dir);
@@ -188,7 +180,7 @@ fn a_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
     before.save();
     before.lend_lease_file();
     std::fs::remove_file(&path).unwrap();
-    // Opening a directory as a file fails, and not as a missing file does.
+    // A directory here fails to open, and not as a missing file does.
     std::fs::create_dir(&path).unwrap();
 
     assert!(
@@ -217,8 +209,6 @@ fn a_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
 }
 
 #[test]
-/// The leases in a file the pool could not read may be in use: it writes nothing over them and
-/// answers no client until it reads them.
 fn a_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
     let dir = ScratchDir::new();
     let c = with_lease_file(&dir);
@@ -251,7 +241,6 @@ fn a_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
 }
 
 #[test]
-/// A write another thread took holds the leases decided before it: replies wait for its end.
 fn a_save_reports_the_write_another_thread_took() {
     let dir = ScratchDir::new();
     let c = with_lease_file(&dir);
@@ -265,7 +254,7 @@ fn a_save_reports_the_write_another_thread_took() {
         .commit(&identity_for(1), mac_for(1), ip, None));
     let taken = pool.lock().unwrap().take_save().leases.unwrap();
     std::fs::remove_file(&path).unwrap();
-    // Opening a directory as a file fails.
+    // A directory here fails to open, and not as a missing file does.
     std::fs::create_dir(&path).unwrap();
     assert!(
         !save_unlocked(&pool),

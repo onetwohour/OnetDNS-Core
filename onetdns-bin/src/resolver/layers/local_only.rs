@@ -1,5 +1,3 @@
-//! Keeps domain_needed, bogus_priv, and empty_zones names from reaching upstreams.
-
 use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RecordType};
@@ -11,8 +9,6 @@ pub const LOCAL_ONLY_DOMAIN_NEEDED: u8 = 1;
 pub const LOCAL_ONLY_BOGUS_PRIV: u8 = 2;
 pub const LOCAL_ONLY_EMPTY_ZONES: u8 = 4;
 
-/// The enabled categories. They change on reload, so layers read them here instead of copying; bits
-/// let one load read all three.
 pub struct LocalOnlyNames {
     bits: std::sync::atomic::AtomicU8,
 }
@@ -45,9 +41,7 @@ impl LocalOnlyNames {
     }
 }
 
-/// Answers NXDOMAIN for these names right before the upstream query. It sits inside local zones,
-/// DHCP leases, stub delegations, and local addresses so they answer first; placed outside them, it
-/// would hide a configured home.arpa or private reverse zone behind NXDOMAIN.
+/// Innermost, or it would hide a configured home.arpa or private reverse zone.
 pub struct LocalOnlyLayer {
     inner: Arc<dyn Resolver>,
     names: Arc<LocalOnlyNames>,

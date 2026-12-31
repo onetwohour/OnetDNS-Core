@@ -48,7 +48,6 @@ fn binary_roundtrip_preserves_rank_sources_and_suffixes() {
 }
 
 #[test]
-/// A cycle left in would send verdicts into an infinite loop.
 fn binary_decoder_rejects_cycles_and_never_panics_on_corruption() {
     let map = compact(&[("a.example", 1), ("b.example", 2), ("deep.a.example", 3)]);
     let mut encoded = Vec::new();

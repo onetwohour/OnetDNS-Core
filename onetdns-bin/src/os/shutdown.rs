@@ -1,5 +1,3 @@
-//! The shutdown signal: Ctrl+C, SIGINT and SIGTERM raise it, and it ends the serving loop.
-
 use std::sync::{Arc, OnceLock};
 
 use onetdns_core::signal::Signal;
@@ -13,14 +11,13 @@ use libc::__error as errno_slot;
 
 static INSTALLED: OnceLock<Arc<Signal>> = OnceLock::new();
 
-/// Stops the server the way a shutdown signal does.
 pub(crate) fn request_shutdown() {
     if let Some(installed) = INSTALLED.get() {
         installed.raise();
     }
 }
 
-/// `errno` is put back, since the code the signal interrupted may be about to read it.
+/// The code the signal interrupted may be about to read `errno`.
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     // SAFETY: errno_slot returns this thread's errno, which lives as long as the thread.
@@ -33,8 +30,6 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     unsafe { errno.write(saved) };
 }
 
-/// Ctrl+C and Ctrl+Break stop the server; other events, such as closing the console, keep their
-/// default handling.
 #[cfg(windows)]
 unsafe extern "system" fn handle_console_ctrl(event: u32) -> i32 {
     const CTRL_C_EVENT: u32 = 0;

@@ -1,5 +1,3 @@
-//! Recursion keys: address families, split routing, and what recursion may answer.
-
 use onetdns_core::bounded_map::MAX_CAPACITY;
 
 use super::choices::{BackendKind, EcsMode};

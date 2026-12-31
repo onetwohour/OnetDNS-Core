@@ -1,5 +1,3 @@
-//! Asks a running row over every transport and relay it serves, and lists every failure.
-
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +27,6 @@ pub struct Probe<'a> {
     pub external: bool,
 }
 
-/// The certificates the row's listeners and the upstream present.
 fn trust_source(probe: &Probe, dir: &Path, cfg: &Config) -> Vec<u8> {
     let mut pem = if cfg.tls_self_signed_host.is_some() {
         std::fs::read(dir.join("tls-self-signed.pem")).unwrap_or_default()
@@ -45,7 +42,6 @@ impl Probe<'_> {
         Arc::new(TrustStore::from_pem(&trust_source(self, dir, cfg)))
     }
 
-    /// Every failure of the row, one per line.
     #[expect(clippy::too_many_lines)]
     pub fn run(&self, row: &RowConfig, dir: &Path) -> Vec<String> {
         let cfg = &row.cfg;
@@ -69,7 +65,6 @@ impl Probe<'_> {
                 && (cfg.proxy_protocol_ports.contains(&addr.port()) && !proxy_trusted(cfg, addr)
                     || !cfg.do_tcp)
         };
-        // The probe sends no client ID, so only acl_allow can list it.
         let unlisted = |addr: &SocketAddr| {
             let source = probe_source(addr);
             cfg.acl_unlisted_effect()
@@ -85,7 +80,6 @@ impl Probe<'_> {
             }
         };
         let rejected = tls_upstream_rejected(cfg, self.external);
-        // For what reaches the upstream only over TLS.
         let unverified = |addr: &SocketAddr, result: Result<Message, String>| match unlisted(addr) {
             Some(effect) => check_unlisted(effect, false, result),
             None => expect_refused(result, "폐기 여부를 확인할 수 없는 상류로 중계했습니다"),
@@ -154,7 +148,6 @@ impl Probe<'_> {
                 .collect(),
         ]
         .concat();
-        // The probe has no client certificate, so mTLS must turn it away.
         let mtls = cfg.tls_client_ca.is_some();
         const NO_CLIENT_CERT: &str = "tls_client_ca 가 있는데 클라이언트 인증서 없이 답했습니다";
         for (addr, label, upstream) in encrypted {
@@ -189,7 +182,6 @@ impl Probe<'_> {
                 format!("DNSCrypt {addr}"),
                 judge(addr, false, result, &|answer| check_probe(expect, answer)),
             );
-            // Through this server's relay to the upstream's DNSCrypt listener.
             let target = loopback(self.upstream.ports["dnscrypt"]);
             let relays = cfg.dnscrypt_relay
                 && cfg.dnscrypt_relay_ports.contains(&target.port())

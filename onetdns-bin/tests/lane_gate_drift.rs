@@ -1,7 +1,3 @@
-//! Keeps the layer order and the hot-apply step order from changing silently. The layer order is
-//! read from the source between markers and the methods it calls there, and the hot-apply path is
-//! checked for checks before changes.
-//!
 //! The layer list is pinned on purpose, not computed.
 
 const CHAIN_RS: &str = include_str!("../src/resolver.rs");
@@ -18,8 +14,6 @@ fn gate_body(begin: &str, end: &str) -> String {
     CHAIN_RS[start..stop].to_string()
 }
 
-/// `body` with each `self.` method call replaced by that method's source, so the layers read in
-/// the order they are stacked.
 fn inline_calls(body: &str) -> String {
     let mut inlined = String::new();
     let mut rest = body;
@@ -39,7 +33,6 @@ fn inline_calls(body: &str) -> String {
 }
 
 #[test]
-/// The order is the priority.
 fn layer_stack_order_is_pinned() {
     let body = inline_calls(&gate_body("// layer-order:begin", "// layer-order:end"));
     let mut seen = Vec::new();
@@ -88,11 +81,6 @@ fn layer_stack_order_is_pinned() {
 }
 
 #[test]
-/// Changing anything before the check that every changed key can be hot-applied would, when a
-/// restart-only key is mixed in, leave changes applied and then answer that a restart is needed,
-/// for example after swapping a certificate and restarting DHCP.
-///
-/// New group apply code goes below this check.
 fn hot_apply_checks_before_it_changes_anything() {
     let guard = HOT_APPLY_RS
         .find("if !service_restart_keys(&previous_cfg, next, &changed).is_empty() {")
@@ -108,11 +96,6 @@ fn hot_apply_checks_before_it_changes_anything() {
 }
 
 #[test]
-/// Startup defaults are not in the file, so comparing against the file alone shows them as removed:
-/// turning off one query log switch would drop an untouched control address and close the
-/// dashboard.
-///
-/// Removing this normalization brings that back.
 fn hot_apply_fills_startup_defaults_before_comparing() {
     let apply = HOT_APPLY_RS
         .find("let changed = config_changed_keys(&previous_cfg, next);")
@@ -130,11 +113,6 @@ fn hot_apply_fills_startup_defaults_before_comparing() {
 }
 
 #[test]
-/// The control listener can be hot-applied without rebuilding the generation. Keeping the startup
-/// decision would show an empty dashboard to someone who opens the address later, and keep
-/// collecting stats nobody reads for someone who closes it.
-///
-/// Removing this call brings both back silently; neither surfaces as an error.
 fn hot_apply_redecides_whether_to_collect() {
     let end = HOT_APPLY_RS
         .find("// hot-apply:end")
@@ -150,11 +128,6 @@ fn hot_apply_redecides_whether_to_collect() {
 }
 
 #[test]
-/// A hot-applied change starts no generation, so the advisories it brings (a MAC address in
-/// `acl_allow_ids`, a path token no client entry lists) would reach the log only at the next
-/// restart.
-///
-/// Removing this call loses them silently; nothing else fails.
 fn hot_apply_logs_the_advisories_a_change_brings() {
     let done = HOT_APPLY_RS
         .find("event = \"config.runtime_hot_applied\"")
@@ -171,15 +144,6 @@ fn hot_apply_logs_the_advisories_a_change_brings() {
 }
 
 #[test]
-/// The feature set holds the path conditions and the chain and wire generations. Visible before the
-/// chain, a request tagged with the new generation would build an answer with the old chain and
-/// store it in the new cache, and a lane would resolve a newly added stub zone's name by plain
-/// recursion and serve it for that TTL. Clearing the cache before publishing would let answers
-/// taken under the old conditions meanwhile be stored under the post-clear generation.
-///
-/// `commit` ends with the publish, so a write is early enough when `commit` makes it, or a helper
-/// that `commit` calls. New response-changing state is changed before the publish and added to
-/// the list below.
 fn hot_apply_publishes_the_fast_path_snapshot_last() {
     let commit = method(HOT_APPLY_RS, "commit");
     let publish_call = commit
@@ -228,7 +192,6 @@ fn hot_apply_publishes_the_fast_path_snapshot_last() {
     );
 }
 
-/// The method `name` in `source`, from its `fn` to just before its closing brace.
 fn method(source: &'static str, name: &str) -> &'static str {
     let start = source
         .find(&format!("    fn {name}("))
@@ -239,7 +202,6 @@ fn method(source: &'static str, name: &str) -> &'static str {
     &source[start..start + len]
 }
 
-/// The name of the `hot_apply.rs` method that holds the first `needle`.
 fn method_holding(needle: &str) -> &'static str {
     let at = HOT_APPLY_RS
         .find(needle)

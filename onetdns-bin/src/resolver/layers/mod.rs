@@ -1,8 +1,4 @@
-//! Layers of the resolver chain. Each holds an inner resolver and answers when it can, otherwise
-//! passes the query on. Stacking order is priority, and tests pin it.
-//!
-//! A layer that makes responses depend on the request, the client, or the time must add itself to
-//! the UDP fast path conditions; otherwise cached answers go out as if the layer were absent.
+//! A layer whose answers depend on more than the question must close the fast path.
 
 mod acme_challenge;
 mod aggressive_nsec;
@@ -53,15 +49,13 @@ use onetdns_proto::{DnsClass, Message, Name, Question, Record, RecordType};
 
 use crate::native::ResolveOutcome;
 
-/// The canonical wire name followed by the class. The tail from any label start is the key of that
-/// ancestor in the same class, so a walk up the name fills the buffer once.
+/// The tail from any label start is the key of that ancestor.
 fn name_class_key<'a>(name: &Name, class: DnsClass, buf: &'a mut [u8; 257]) -> Option<&'a [u8]> {
     let len = name.canonical_key_into(&mut buf[..255])?.len();
     buf[len..len + 2].copy_from_slice(&class.0.to_be_bytes());
     Some(&buf[..len + 2])
 }
 
-/// Where each suffix of a wire name starts, the name itself first and the root last.
 fn suffix_starts(wire: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let mut next = Some(0);
     std::iter::from_fn(move || {
@@ -72,7 +66,6 @@ fn suffix_starts(wire: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// [`retarget`](crate::cache::retarget) for a response built here.
 fn retarget_message(mut response: Message, request: &Message) -> Message {
     crate::cache::retarget(&mut response, request);
     response
@@ -116,9 +109,7 @@ fn nsec3_has_optout(records: &[Record]) -> bool {
         .any(|n| n.flags & 1 != 0)
 }
 
-/// Sets DO on the request a proof-learning layer sends down. Backends strip NSEC and RRSIG from
-/// answers to requests without DO, and most clients do not set it, so asking as is would learn no
-/// proofs. After learning, the response is stripped again to match the original request.
+/// Backends strip proofs from answers to requests without DO.
 fn with_dnssec_records(req: &Message) -> std::borrow::Cow<'_, Message> {
     if req.dnssec_ok() {
         return std::borrow::Cow::Borrowed(req);
@@ -128,8 +119,7 @@ fn with_dnssec_records(req: &Message) -> std::borrow::Cow<'_, Message> {
     std::borrow::Cow::Owned(asked)
 }
 
-/// An answer an RPZ name server rule names counts as none: a caller that wants a bare message
-/// cannot apply the rule.
+/// A caller that wants a bare message cannot apply a name server rule.
 pub(crate) fn outcome_to_option(outcome: ResolveOutcome) -> Option<Message> {
     match outcome {
         ResolveOutcome::Response(response) => Some(response),

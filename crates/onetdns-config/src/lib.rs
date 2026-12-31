@@ -1,11 +1,6 @@
-//! Config file parsing and validation, with our own TOML parser. Unknown keys are rejected rather
-//! than ignored, so one typo cannot silently disable what was intended. Validation fails closed: a
-//! dangerous combination refuses to start unless the operator explicitly accepts it.
-
 mod key;
 mod keys;
 pub mod mode;
-/// Per-key UI metadata the dashboard builds its settings screens from.
 pub mod schema;
 pub mod settings;
 pub mod stamp;

@@ -1,10 +1,6 @@
-//! Error context for startup paths: without the file or step, a message alone does not say where it
-//! failed.
-
 pub type BoxResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub trait Context<T> {
-    /// The message is built only on failure.
     fn with_context<C: std::fmt::Display, F: FnOnce() -> C>(self, f: F) -> BoxResult<T>;
 }
 

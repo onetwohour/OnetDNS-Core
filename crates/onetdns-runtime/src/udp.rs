@@ -1,7 +1,3 @@
-//! Do53 UDP workers. A reader answers what waits on no upstream and leaves the rest to spares, or
-//! to the lane it drives, so its socket never goes unread. The synchronous paths resolve through
-//! `process_datagram`, so the order of the pre-parse fast paths cannot drift between them.
-
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,16 +19,14 @@ pub use batch::recv_batch_counters;
 use batch::{send_or_record, Batch};
 pub use server::{UdpConfig, UdpServer};
 
-/// The EDNS UDP size RFC 6891 suggests advertising. Larger datagrams are dropped unparsed, so this
-/// server never advertises a larger one.
+/// RFC 6891's suggested EDNS size.
 pub const MAX_UDP_REQUEST: usize = 4096;
 
 const FULL_UDP_BATCH: usize = 32;
 
 const SHARED_UDP_BATCH: usize = 16;
 
-/// Smaller batches when workers share a socket: one worker grabbing a big batch starves the others
-/// reading it and piles latency on one side.
+/// One worker that grabs a big batch starves the others on its socket.
 fn batch_size_for(workers: usize, cpus: usize) -> usize {
     if workers > cpus.max(1) {
         SHARED_UDP_BATCH
@@ -48,27 +42,16 @@ fn worker_batch_size(workers: usize) -> usize {
     batch_size_for(workers, cpus)
 }
 
-/// What a UDP worker does. Only Unix has lanes.
 enum Role {
-    /// Reads the socket, and leaves what waits on an upstream to spares.
     Read,
-    /// While the handler resolves through the reactor, drives the lane of the socket; otherwise
-    /// reads.
     #[cfg(unix)]
     Drive(lane::Post),
-    /// While the handler resolves through the reactor, resolves what the lane of the socket leaves
-    /// to the synchronous path; otherwise reads. A second lane on the socket would only wake for
-    /// every datagram.
+    /// A second lane on the socket would only wake for every datagram.
     #[cfg(unix)]
     Spare,
 }
 
-/// One role for each handle in `socks`, dealt round-robin over the `sockets` distinct sockets as
-/// `sys::fan_out_udp` deals them, and the queues worker `i` takes as `queues[i % queues.len()]`.
-/// While a reactor runs only the first worker on a socket reads it, and the others are its spares;
-/// otherwise every worker reads. Each reader holds into a queue of its own, so readers share no
-/// lock, and the queues of a socket split its receive buffer. The queues keep the handles their
-/// workers read through and close the rest.
+/// Each reader has a queue of its own, so readers share no lock.
 fn roles<H: Handler>(
     socks: Vec<UdpSocket>,
     sockets: usize,
@@ -101,14 +84,7 @@ fn roles<H: Handler>(
     Ok((roles, queues))
 }
 
-/// Serves until the server stops. A worker of a reactor server changes what it does whenever the
-/// handler's answer changes, as it does when the config is replaced: asked once at thread start, it
-/// would keep queries away from a reactor enabled later. A spare with nothing to resolve waits
-/// without a period: the lane's worker wakes it when the lane ends, and so does the server's stop.
-///
-/// Every worker reads through its queue's handle on the socket, and resolves what it held for
-/// itself only after letting go of it, so the stop takes the socket back at the drain deadline
-/// from any worker still resolving.
+/// Asked again and again, as a new config may turn the reactor on or off.
 fn worker<H: Handler>(
     handler: Arc<H>,
     shutdown: Arc<AtomicBool>,
@@ -146,11 +122,7 @@ struct Reader<'a, H> {
 }
 
 impl<H: Handler> Reader<'_, H> {
-    /// Reads the socket until `leave` returns true or the worker held a query for itself, which it
-    /// then resolves. False once the server has stopped.
-    ///
-    /// Asks between batches: Unix wakes on the socket's receive timeout, Windows on the datagram a
-    /// stopping server sends.
+    /// Unix wakes on the receive timeout, Windows on a datagram from the stopping server.
     fn read(&self, leave: impl Fn() -> bool) -> bool {
         let spares = self.fallbacks.work();
         let open = spares.read_with(self.shutdown, |sock| {
@@ -172,8 +144,7 @@ impl<H: Handler> Reader<'_, H> {
     }
 }
 
-/// Resolves what a worker held for itself while no spare could take it, without a handle on the
-/// socket, so a stop leaves it at the drain deadline as it leaves a spare.
+/// Without a handle on the socket, so a stop can take it back meanwhile.
 fn serve_owed(fallbacks: &Fallbacks) {
     if fallbacks.work().owed.swap(false, Ordering::Relaxed) {
         let mut writer = fallbacks.work().local();
@@ -183,32 +154,19 @@ fn serve_owed(fallbacks: &Fallbacks) {
 
 static FALLBACKS_DROPPED: LazyLock<Counter> = LazyLock::new(Counter::default);
 
-/// UDP queries dropped because the queue they waited in was full, for a spare of their reader or
-/// for room in its lane, or because the drain deadline at shutdown passed while they waited or were
-/// resolved.
 pub fn fallbacks_dropped() -> u64 {
     FALLBACKS_DROPPED.total()
 }
 
-/// The queries a reader leaves to the synchronous path until a spare takes them. The synchronous
-/// path may wait on an upstream, and a reader that waited along would leave its socket unread. The
-/// spares are the socket's other workers while its reactor runs, threads the pool starts while none
-/// is free, and the reader itself, once it has let go of the socket, while the pool can start none.
 type Fallbacks = Pool<Spares>;
 
-/// What the spares of a reader do with the queries it held: resolve each as the synchronous loop
-/// does, and answer through the reader's socket.
 struct Spares {
-    /// Taken back at the drain deadline: a spare still resolving then must not keep the port, or a
-    /// listener opened on it next could not bind it or would share its datagrams with it.
+    /// A spare still resolving must not keep the port at the drain deadline.
     sock: RwLock<Option<UdpSocket>>,
     handler: Arc<dyn Handler>,
-    /// Set by the server's stop, the same for every queue; what is held or answered past it is
-    /// dropped.
     drain_until: Arc<OnceLock<Instant>>,
-    /// Queries wait that were held while no thread served the queue, for a worker to resolve.
     owed: AtomicBool,
-    /// The workers reading the socket, which a stop wakes where a receive has no timeout.
+    /// A stop wakes them where a receive has no timeout.
     readers: AtomicUsize,
 }
 
@@ -235,8 +193,6 @@ impl Spares {
         self.owed.load(Ordering::Relaxed)
     }
 
-    /// Runs `read` on the socket unless the stop has begun or taken the handle back, when this
-    /// returns false. Counted among the readers meanwhile.
     fn read_with(&self, shutdown: &AtomicBool, read: impl FnOnce(&UdpSocket)) -> bool {
         let sock = self.socket();
         self.readers.fetch_add(1, Ordering::SeqCst);
@@ -253,7 +209,6 @@ impl Spares {
         self.readers.load(Ordering::SeqCst)
     }
 
-    /// Closes this queue's handle on the socket, once the spares that will still answer are done.
     fn release(&self) {
         drop(
             self.sock
@@ -290,8 +245,6 @@ impl Work for Spares {
         Writer::with_limit(SERVER_UDP_MAX)
     }
 
-    /// Resolves a held query as the synchronous loop does. One the drain deadline passes, before or
-    /// while it is resolved, is dropped.
     fn run(&self, writer: &mut Writer, query: Held) {
         let Held {
             packet,
@@ -316,9 +269,7 @@ impl Work for Spares {
     }
 }
 
-/// The queue of a reader of `sock`, one of `share` that split the socket's receive buffer: the
-/// memory the kernel would have spent on the datagrams it holds had they stayed unread, so a full
-/// queue drops what arrives as a full buffer would.
+/// What the kernel would have spent had they stayed unread.
 fn fallbacks(
     sock: UdpSocket,
     share: usize,
@@ -334,8 +285,6 @@ fn fallbacks(
     Ok(Pool::new("onetdns-udp-spare", spares, capacity))
 }
 
-/// Holds the query of `bytes` that `make` builds for a spare. With no spare to take it, holds it
-/// for this worker, which resolves it once it has let go of the socket ([`serve_owed`]).
 fn hold(fallbacks: &Arc<Fallbacks>, bytes: usize, make: impl FnOnce() -> Held) {
     let held = match fallbacks.submit_with(bytes, make) {
         Err(Refused::Unserved(make)) => fallbacks
@@ -348,8 +297,6 @@ fn hold(fallbacks: &Arc<Fallbacks>, bytes: usize, make: impl FnOnce() -> Held) {
     }
 }
 
-/// Answers what waits on no upstream and holds the rest for a spare: resolving it here would leave
-/// the socket unread while it waits. True when `writer` holds a response to send.
 fn answer_or_hold<H: Handler>(
     handler: &H,
     packet: &[u8],
@@ -373,9 +320,7 @@ fn answer_or_hold<H: Handler>(
     })
 }
 
-/// Hands `answer` a datagram that can be a query. One with the response bit set is dropped, or two
-/// servers could answer each other's responses forever. A panic from crafted input ends only its
-/// query. Returns true when `writer` holds a response to send.
+/// Answering responses could make two servers answer each other forever.
 fn on_query(
     packet: &[u8],
     src: SocketAddr,
@@ -395,8 +340,6 @@ fn on_query(
     onetdns_core::isolation::catch_request(|| answer(&ctx, writer)) == Ok(true)
 }
 
-/// Resolves a datagram on this thread. The wire fast path runs before parsing: sending cache hits
-/// without parsing is why it exists. Returns true when `writer` holds a response to send.
 pub fn process_datagram<H: Handler + ?Sized>(
     handler: &H,
     packet: &[u8],

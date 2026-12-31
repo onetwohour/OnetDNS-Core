@@ -1,6 +1,3 @@
-//! What stands behind the zones served: their IXFR journals, and the zones the running sources give
-//! under names another zone is served at.
-
 use std::sync::{Arc, Mutex};
 
 use onetdns_authority::{Zone, ZoneStore};
@@ -12,11 +9,7 @@ use super::secondary::is_member;
 use super::sources::RunningSource;
 use super::{moved_zones, Keeper, ZoneJournalMap};
 
-/// This Mutex is the only lock for changing the zone store: dynamic update, the management API, the
-/// zone watch, secondary transfers, and config rebuilds all take it.
-///
-/// It may be taken while holding an outer lock such as the config lock. While holding it, take only
-/// locks that never come back for it, such as the NOTIFY queue.
+/// The only lock for changing zones. While holding it, take no lock that comes back for it.
 pub(crate) type SharedLedger = Arc<Mutex<ZoneLedger>>;
 
 #[derive(Default)]
@@ -26,13 +19,13 @@ pub(crate) struct ZoneLedger {
     sources: Vec<SourceEntry>,
 }
 
-/// A running source, and the zones it gives that wait because another zone has their name.
+/// `waiting` holds zones whose name another zone has.
 pub(super) struct SourceEntry {
     pub(super) running: Arc<RunningSource>,
     pub(super) waiting: Arc<ZoneStore>,
 }
 
-/// What a build was made over: the zones served and the zones waiting. Equal while neither changed.
+/// Equal while neither the zones served nor those waiting changed.
 pub(crate) struct Basis(Vec<Arc<ZoneStore>>);
 
 impl PartialEq for Basis {
@@ -47,7 +40,6 @@ impl PartialEq for Basis {
 }
 
 impl ZoneLedger {
-    /// `store` is what is served now.
     pub(crate) fn basis(&self, store: Arc<ZoneStore>) -> Basis {
         let waiting = self.sources.iter().map(|source| source.waiting.clone());
         Basis(std::iter::once(store).chain(waiting).collect())
@@ -73,7 +65,6 @@ impl ZoneLedger {
             .position(|entry| entry.running.name() == name)
     }
 
-    /// What the source at `place` gives, served or waiting.
     pub(super) fn given_by<'a>(
         &'a self,
         store: &'a ZoneStore,
@@ -86,7 +77,6 @@ impl ZoneLedger {
             .chain(source.waiting.zones())
     }
 
-    /// The zone the source at `place` gives under `origin`.
     pub(super) fn given_at<'a>(
         &'a self,
         store: &'a ZoneStore,
@@ -100,8 +90,7 @@ impl ZoneLedger {
             .or_else(|| source.waiting.zone_exact(origin))
     }
 
-    /// Whether `served` keeps its name when the source at `place` gives a zone under it too. A
-    /// build of the store goes by the same order.
+    /// A build of the store goes by the same order.
     fn keeps_name(&self, served: &Zone, place: usize) -> bool {
         match Keeper::of(served) {
             Keeper::Config | Keeper::Publisher => true,
@@ -117,8 +106,7 @@ impl ZoneLedger {
         self.place_named(zone.source_name()?)
     }
 
-    /// The zones served at `origins` go. Returns the zones that waited for those names, each from
-    /// the last source that has one, to be served in their place.
+    /// Returns the zones that waited for those names.
     fn release(&mut self, origins: &[Name]) -> Vec<Zone> {
         let mut released = vec![Vec::new(); self.sources.len()];
         let mut zones = Vec::new();
@@ -137,8 +125,6 @@ impl ZoneLedger {
         zones
     }
 
-    /// Takes what the source at `place` gives now: `gone` no longer, `given` new or changed.
-    /// Returns the names it no longer serves, and the zones to serve.
     pub(super) fn give(
         &mut self,
         store: &ZoneStore,
@@ -185,8 +171,6 @@ impl ZoneLedger {
         source.waiting = Arc::new(source.waiting.with_changes(gone, zones));
     }
 
-    /// Puts `sources`, which the store about to be served was built from, in place of those
-    /// running.
     pub(super) fn run(&mut self, sources: Vec<SourceEntry>) {
         for old in &self.sources {
             let name = old.running.name();
@@ -216,7 +200,6 @@ impl ZoneLedger {
     }
 }
 
-/// Names the zones of `source` that begin to wait, which its administrator expects to be served.
 fn warn_of_waiting<'z>(
     source: &RunningSource,
     waited: &ZoneStore,
@@ -236,8 +219,6 @@ fn warn_of_waiting<'z>(
     }
 }
 
-/// Stops serving the zones at `origins`. A name a source has a zone waiting for is served from
-/// there.
 pub(crate) fn remove_zones(
     store: &SnapshotCell<ZoneStore>,
     ledger: &mut ZoneLedger,
@@ -248,9 +229,7 @@ pub(crate) fn remove_zones(
     replace_zones(store, ledger, notify, origins, waited);
 }
 
-/// Stops serving the zones at `gone` and serves `zones`, in one store change. The IXFR journal of
-/// every zone that goes or changes is dropped, even when its serial stayed, since it ends at
-/// content no longer served. Zones that are new or whose serial changed are queued for NOTIFY.
+/// Drops the IXFR journal of every zone that goes or changes, even with its serial kept.
 pub(super) fn replace_zones(
     store: &SnapshotCell<ZoneStore>,
     ledger: &mut ZoneLedger,

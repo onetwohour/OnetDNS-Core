@@ -113,8 +113,6 @@ fn dnskey_cache_honors_zero_ttl_and_expiry() {
 }
 
 #[test]
-/// A hostile zone can publish a key set far larger than an answer, so the key caches charge each
-/// set what it holds and keep no more than their count of datagram-sized sets would.
 fn key_caches_charge_what_a_key_set_holds() {
     const BLOB: usize = 512;
     let cap = 64;
@@ -146,7 +144,6 @@ fn key_caches_charge_what_a_key_set_holds() {
         let trust = ZoneTrust::Secure(vec![key.clone(); 8].into());
         rec.validated_keys_store(zone.canonical_key(), trust, anchors.clone(), 3600);
     }
-    // Each set holds at least its key and signature bytes, whatever else it costs.
     let held = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>();
     let fetched = held(&mut rec.dnskey_cache.each().map(|shard| shard.len()));
     let validated = held(&mut rec.validated_keys.each().map(|shard| shard.len()));
@@ -372,8 +369,6 @@ fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
 }
 
 #[test]
-/// The root delegates `parent.test` without a DS, where the chain of trust ends. The zones have no
-/// keys, so only a permissive validator gives the answer.
 fn the_ds_of_a_cut_below_an_unsigned_delegation_is_not_asked_for() {
     const PORT: u16 = 5414;
     let (root, ds_queries) = spawn_cohosted_zones(
@@ -402,10 +397,6 @@ fn the_ds_of_a_cut_below_an_unsigned_delegation_is_not_asked_for() {
     assert_eq!(ds_queries.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// Each zone has its own key. The child's NS is answered authoritatively and its DS, signed
-/// with the parent key, only to DS queries. `child_ds_seed` picks the key the DS is made from;
-/// a key other than the child's gives a forged DS, and without one the queries for it are refused.
-/// Returns the root address and the root trust anchor.
 #[expect(clippy::too_many_lines)]
 fn spawn_signed_cohosted_zones(
     root_ip: Ipv4Addr,
@@ -529,8 +520,6 @@ fn spawn_signed_cohosted_zones(
 }
 
 #[test]
-/// Unlike a referral, this cut comes without DS evidence. The child key is trusted only through the
-/// DS fetched from the parent; without it the child zone would drop to Insecure unproven.
 fn a_signed_answer_zone_cut_validates_through_the_fetched_ds() {
     const PORT: u16 = 5415;
     let (root, anchor) = spawn_signed_cohosted_zones(
@@ -563,8 +552,6 @@ fn a_signed_answer_zone_cut_validates_through_the_fetched_ds() {
 }
 
 #[test]
-/// The parent's signature is valid but the DS points at another key. The child's DNSKEY cannot
-/// be trusted: Bogus, never Insecure with the answer passed on.
 fn a_signed_answer_zone_cut_with_a_mismatched_ds_is_bogus() {
     const PORT: u16 = 5416;
     let (root, anchor) = spawn_signed_cohosted_zones(
@@ -588,7 +575,6 @@ fn a_signed_answer_zone_cut_with_a_mismatched_ds_is_bogus() {
 }
 
 #[test]
-/// A refusal is no proof that the child has no DS, so its answer does not pass as Insecure.
 fn an_answer_zone_cut_whose_ds_is_refused_is_not_followed() {
     const PORT: u16 = 5460;
     let (root, anchor) = spawn_signed_cohosted_zones(
@@ -609,9 +595,6 @@ fn an_answer_zone_cut_whose_ds_is_refused_is_not_followed() {
 }
 
 #[test]
-/// Asked for the child's apex, the shared server answers from the child at once, so no NS
-/// query reveals the cut. The answer's signer names the child; its DS from the parent and its
-/// DNSKEY then validate the answer. Validating with the parent's keys instead was Bogus.
 fn a_signed_answer_at_a_hidden_child_apex_validates_through_its_ds() {
     for (port, ip, child_ds_seed, secure) in [
         (5426, Ipv4Addr::new(127, 0, 0, 76), 73, true),
@@ -645,9 +628,6 @@ fn a_signed_answer_at_a_hidden_child_apex_validates_through_its_ds() {
 
 type Counter = Arc<std::sync::atomic::AtomicUsize>;
 
-/// Root, `test`, and `sub.test`, each signed. With `wrong_sub_ds`, the DS for `sub.test` names
-/// another key. Also returns how many queries the root got and how many final
-/// `host.sub.test` queries the leaf got.
 #[expect(clippy::too_many_lines)]
 fn spawn_three_level_signed_hierarchy(
     port: u16,
@@ -784,7 +764,6 @@ fn spawn_three_level_signed_hierarchy(
     (root, anchor, root_queries, leaf_queries)
 }
 
-/// Resolves `host.test`, so `test` is a cached delegation with validated keys.
 fn warmed_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) -> Recursor {
     let rec = Recursor::new(vec![root], AMPLE)
         .with_port(port)
@@ -798,8 +777,6 @@ fn warmed_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) -> R
 }
 
 #[test]
-/// The child is validated from the cached keys of the zone the walk started at; walking from the
-/// root instead would ask the child again.
 fn a_validated_cached_start_validates_the_child_without_walking_from_the_root() {
     use std::sync::atomic::Ordering;
     let ips = ["127.0.0.110", "127.0.0.111", "127.0.0.112"];
@@ -845,9 +822,6 @@ fn a_validated_cached_start_still_rejects_a_mismatched_child_ds() {
     assert!(!resp.header.authentic_data);
 }
 
-/// `test`, signed below a signed root. The `test` server holds the answer for `host.test` until
-/// it is asked for the zone's DNSKEY, a second at most; the flag says whether the keys were
-/// asked before the answer went out.
 fn spawn_signed_zone_holding_its_answer(
     port: u16,
     [root_ip, test_ip]: [&str; 2],
@@ -967,8 +941,6 @@ fn validating_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) 
 }
 
 #[test]
-/// Entering a signed zone asks for its keys alongside the query, so validating the answer does
-/// not wait another round trip for them.
 fn a_signed_zone_is_asked_for_its_keys_alongside_the_query() {
     use std::sync::atomic::Ordering;
     let (root, anchor, keys_first) =
@@ -987,14 +959,10 @@ fn a_signed_zone_is_asked_for_its_keys_alongside_the_query() {
 }
 
 #[test]
-/// The root answers address queries but not DNSKEY queries. With no proof of being unsigned the
-/// answer is still SERVFAIL, but the code must be EDE 22 and the bogus metric must not count
-/// it; EDE 6 would send operators to check sound signatures.
 fn unfetchable_keys_are_reported_as_an_unreachable_authority() {
     const PORT: u16 = 5424;
     let root = spawn_server("127.0.0.93", PORT, |req| {
         if req.questions.first().unwrap().qtype == RecordType::DNSKEY {
-            // Mimics a silent server by answering with an ID this server discards.
             let mut m = base(req);
             m.header.id = req.header.id.wrapping_add(1);
             return m;

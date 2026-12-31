@@ -1,4 +1,4 @@
-// Korean text for the server's English messages; the screen text is Korean already.
+// Only the server's English messages: the screen text is Korean already.
 I18N.ko = {
   "The filter build stopped unexpectedly": "필터를 만드는 작업이 비정상적으로 끝났습니다",
   "Raft is not configured": "Raft 고가용성 기능이 설정되어 있지 않습니다",

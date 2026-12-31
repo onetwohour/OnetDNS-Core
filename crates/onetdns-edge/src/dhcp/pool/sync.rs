@@ -1,8 +1,3 @@
-//! Exchanging bindings with peer servers. Every server keeps the newest version of each binding it
-//! hears of: of two versions of one client's binding the later change wins, and of two clients'
-//! leases on one address the newer one, so servers that disagree come to agree whatever order the
-//! bindings reach them in.
-
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
@@ -11,28 +6,22 @@ use onetdns_core::Clocks;
 use super::{End, Lease, LeasePool};
 use crate::dhcp::message::ClientIdentity;
 
-/// One client's binding as servers exchange it.
 pub struct Binding {
     pub identity: ClientIdentity,
-    /// Unix millisecond of the change that made this version.
+    /// Unix millisecond.
     pub changed: u64,
-    /// Unix second the lease ends, or for a lease that ended early, would have ended.
+    /// Unix second.
     pub expiry: u64,
-    /// `None` for a lease that ended early.
     pub held: Option<Held>,
 }
 
-/// What a client holds.
 pub struct Held {
     pub mac: [u8; 6],
     pub ip: Ipv4Addr,
     pub hostname: Option<String>,
 }
 
-/// Orders versions by their change. A lease outranks the record of a lease that ended at the same
-/// change, since keeping an address too long is safe and freeing it early is not; what is still
-/// equal breaks the same way on every server. Expiry orders only leases saved before leases had
-/// changes: the wall clock moves it by a second between two readings of one version.
+/// On a tie the lease wins: keeping an address too long is safe, freeing it early is not.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Version<'a> {
     changed: u64,
@@ -61,7 +50,6 @@ impl<'a> Version<'a> {
     }
 }
 
-/// A server holds one binding per client and one lease per address.
 fn distinct(batch: &[Binding]) -> Result<(), String> {
     let mut clients = HashSet::with_capacity(batch.len());
     let mut addresses = HashSet::with_capacity(batch.len());
@@ -79,7 +67,6 @@ fn distinct(batch: &[Binding]) -> Result<(), String> {
     Ok(())
 }
 
-/// A binding newer than what this server holds for its client.
 struct Claim {
     identity: ClientIdentity,
     changed: u64,
@@ -99,20 +86,15 @@ impl Claim {
     }
 }
 
-/// What a batch ends besides the bindings its claims replace.
 #[derive(Default)]
 struct Contest {
-    /// Claims that lose their address to a newer lease here.
     lost: Vec<usize>,
-    /// Leases here that lose their address to a claim, with their records.
     ended: Vec<(ClientIdentity, End)>,
-    /// Clients whose offer here is for an address a claim takes.
     withdrawn: Vec<ClientIdentity>,
 }
 
 impl LeasePool {
-    /// What peers get: the live leases the settings give, since a peer with the same settings
-    /// refuses a batch with one it would not give, and the records of leases that ended early.
+    /// Only what the settings give, since a peer refuses a batch with anything else.
     pub fn peer_snapshot(&self) -> Vec<Binding> {
         let clocks = Clocks::now();
         let leases = self
@@ -145,10 +127,6 @@ impl LeasePool {
         leases.chain(ended).collect()
     }
 
-    /// Takes in the bindings a peer sent where they are newer than what this server holds, and
-    /// returns how many it took. A lease that loses its address to a newer one ends with a record.
-    /// Fails, changing nothing, on a batch that repeats a client or an address, on a lease the
-    /// settings do not give its client, or on more state than the budget holds.
     pub fn merge(&mut self, batch: Vec<Binding>) -> Result<usize, String> {
         distinct(&batch)?;
         self.share();
@@ -165,8 +143,6 @@ impl LeasePool {
         Ok(self.apply(claims, contest))
     }
 
-    /// The bindings newer than what this server holds for their client, but for the ones that
-    /// ended on their way here.
     fn claims(&self, batch: Vec<Binding>, clocks: Clocks) -> Result<Vec<Claim>, String> {
         let mut claims = Vec::new();
         for binding in batch {
@@ -224,9 +200,6 @@ impl LeasePool {
         }
     }
 
-    /// Settles the addresses claims take that something here still uses once the clients the
-    /// batch moves have left: a lease, the newer of it and the claim keeps the address; an offer,
-    /// it gives way. Fails on an address assigned to another client or used by this server.
     fn contest(&self, claims: &[Claim]) -> Result<Contest, String> {
         let moving: HashSet<&ClientIdentity> = claims.iter().map(|claim| &claim.identity).collect();
         let mut leaving: HashMap<u32, u32> = HashMap::new();
@@ -235,8 +208,7 @@ impl LeasePool {
                 *leaving.entry(lease.ip).or_default() += 1;
             }
         }
-        // References to a claimed address that settle nothing: the claim's own, the leases of the
-        // clients the batch moves, and a declined hold.
+        // References that settle nothing: the claim's own, moved leases, and declined holds.
         let mut used: HashMap<u32, (usize, u32)> = HashMap::new();
         for (index, claim) in claims.iter().enumerate() {
             let Some(ip) = claim.lease.as_ref().map(|lease| lease.ip) else {
@@ -308,7 +280,6 @@ impl LeasePool {
         Ok(contest)
     }
 
-    /// Fails when the batch would leave more live state than before and than the budget holds.
     fn admit(&self, claims: &[Claim], contest: &Contest) -> Result<(), String> {
         let mut withdrawn: HashSet<&ClientIdentity> = contest.withdrawn.iter().collect();
         let mut leases = self.leases.len().saturating_sub(contest.ended.len());

@@ -1,20 +1,10 @@
-//! Shared snapshots replaced whole and atomically: the hot-reload path for state that is read
-//! constantly and replaced rarely, such as blocklists, zones, and config.
-
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::MutexExt;
 
-/// The value is replaced under an RwLock, but readers do not take it: each thread loads through a
-/// Mutex-guarded slot of its own holding a per-thread Arc of the current value, so a load writes
-/// only that thread's cache lines. Cloning the shared Arc from every core would bounce its count between them.
-/// A slot is used only while its generation is current, so once any thread has seen a new value,
-/// no thread is served the old one. A snapshot taken stays valid after replacement.
-///
-/// Every lock path recovers from poisoning; if one request's panic made this state unreachable for
-/// good, the server would stop.
+/// Each thread loads through a slot of its own: the shared count would bounce.
 pub struct SnapshotCell<T: ?Sized> {
     current: RwLock<Arc<T>>,
     /// Raised under the write lock with each replacement.
@@ -26,7 +16,6 @@ pub struct SnapshotCell<T: ?Sized> {
 #[repr(align(128))]
 struct Slot<T: ?Sized>(Mutex<Option<(u64, Arc<Arc<T>>)>>);
 
-/// A loaded value. Cloning or dropping it writes only the loading thread's count.
 pub struct Snapshot<T: ?Sized>(Arc<Arc<T>>);
 
 impl<T: ?Sized> Deref for Snapshot<T> {
@@ -50,7 +39,6 @@ impl<T: ?Sized> From<Arc<T>> for Snapshot<T> {
 }
 
 impl<T: ?Sized> Snapshot<T> {
-    /// The shared value, for keeping beyond this query or comparing identity.
     pub fn as_arc(&self) -> &Arc<T> {
         &self.0
     }
@@ -62,15 +50,13 @@ impl<T: ?Sized + std::fmt::Debug> std::fmt::Debug for Snapshot<T> {
     }
 }
 
-/// How many per-thread slots a holder keeps: four per core, so the threads besides the workers
-/// rarely share one.
+/// Four per core, so the threads besides the workers rarely share one.
 pub fn slot_count() -> usize {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     (threads * 4).next_power_of_two().min(256)
 }
 
-/// This thread's index among `len` slots, a power of two. Threads are numbered as they first ask, so
-/// up to `len` threads get slots of their own.
+/// `len` must be a power of two.
 pub fn thread_slot(len: usize) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
@@ -94,13 +80,11 @@ impl<T: ?Sized> SnapshotCell<T> {
         }
     }
 
-    /// Allocated on first use, so a holder never loaded costs nothing per thread.
     fn slots(&self) -> &[Slot<T>] {
         self.slots
             .get_or_init(|| (0..slot_count()).map(|_| Slot(Mutex::new(None))).collect())
     }
 
-    /// The snapshot stays the same for the whole query even if the value is replaced meanwhile.
     pub fn load(&self) -> Snapshot<T> {
         let slots = self.slots();
         let mut slot = slots[thread_slot(slots.len())].0.lock_recover();
@@ -125,7 +109,7 @@ impl<T: ?Sized> SnapshotCell<T> {
         Snapshot(local)
     }
 
-    /// The shared Arc itself. Every call writes its count, so keep this off per-query paths.
+    /// Every call writes the shared count, so keep this off per-query paths.
     pub fn load_full(&self) -> Arc<T> {
         Arc::clone(
             &self
@@ -135,7 +119,6 @@ impl<T: ?Sized> SnapshotCell<T> {
         )
     }
 
-    /// Snapshots already taken are untouched; every load after this returns sees `val`.
     pub fn store(&self, val: Arc<T>) {
         let old = {
             let mut current = self
@@ -150,9 +133,7 @@ impl<T: ?Sized> SnapshotCell<T> {
         drop(old);
     }
 
-    /// Builds the new value from the current one under the write lock, so concurrent updates
-    /// serialize; load then store would let two updates overwrite each other. Locking the same
-    /// holder inside the closure deadlocks.
+    /// Locking the same cell inside the closure deadlocks.
     pub fn update(&self, update: impl FnOnce(&T) -> T)
     where
         T: Sized,
@@ -171,8 +152,7 @@ impl<T: ?Sized> SnapshotCell<T> {
         drop(old);
     }
 
-    /// Frees the old value: a load that read it holds its slot until it has stored it, so clearing
-    /// each slot under its lock leaves none holding it.
+    /// A load holds its slot until it has stored the value, so no old one stays.
     fn forget_loaded(&self) {
         for slot in self.slots() {
             let stale = slot.0.lock_recover().take();

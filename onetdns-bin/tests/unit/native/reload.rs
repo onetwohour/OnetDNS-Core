@@ -1,5 +1,3 @@
-//! Replacing features, lanes, and resolvers at run time: each query sees one generation.
-
 use super::*;
 
 #[test]
@@ -327,8 +325,6 @@ fn resolver_slot_replaces_new_requests_without_invalidating_old_handles() {
 }
 
 #[test]
-/// A lane with queries in flight sends new ones to the blocking path until it drains, so a reload
-/// that keeps the resolver must keep the lane's runtime too.
 fn lane_runtime_stays_while_its_resolver_stays() {
     let forwarder = || {
         Arc::new(Forwarder::new(

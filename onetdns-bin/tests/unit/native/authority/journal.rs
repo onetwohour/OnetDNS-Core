@@ -12,7 +12,6 @@ fn soa_with_serial(soa: &ApRecord, serial: u32) -> ApRecord {
     r
 }
 
-/// The records of a zone with eight hosts besides `extra`, closing SOA left out.
 fn zone(serial: u32, refresh: u32, exchange: &str, extra: &str) -> Vec<ApRecord> {
     let hosts: String = (1..=8)
         .map(|host| format!("h{host} IN A 192.0.2.{host}\n"))
@@ -28,8 +27,6 @@ fn zone(serial: u32, refresh: u32, exchange: &str, extra: &str) -> Vec<ApRecord>
 }
 
 #[test]
-/// RFC 1995: each change goes out between the SOA it started from and the one it ended at, and
-/// a name that only changed case is no change.
 fn a_change_goes_out_between_the_soa_records_it_had() {
     let old = zone(1, 300, "Mail", "");
     let new = zone(2, 600, "mail", "added IN A 198.51.100.1\n");
@@ -49,7 +46,6 @@ fn a_change_goes_out_between_the_soa_records_it_had() {
 }
 
 #[test]
-/// A secondary at a serial that now names another version cannot be led anywhere from it.
 fn a_change_that_keeps_the_serial_drops_the_journal() {
     let mut journal = ZoneJournal::default();
     journal.record(&zone(1, 300, "mail", ""), &zone(2, 300, "mail", ""));

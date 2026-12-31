@@ -4,7 +4,6 @@ use std::time::Instant;
 use crate::parse::parse_zone;
 use crate::testing::{n, zone};
 
-/// A larger layout costs memory and cache efficiency for every zone.
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn authoritative_storage_layout_stays_compact() {
@@ -13,8 +12,6 @@ fn authoritative_storage_layout_stays_compact() {
 }
 
 #[test]
-/// Over-limit TTLs are clamped, and other types must report their type without reading the
-/// arena.
 fn stored_record_packs_tag_and_value_without_losing_either() {
     let owner = Name::from_str("h.bench.test.").unwrap();
     let address = Ipv6Addr::LOCALHOST;
@@ -41,7 +38,6 @@ fn stored_record_packs_tag_and_value_without_losing_either() {
 }
 
 #[test]
-/// An RRset slice must not include neighboring types.
 fn owner_records_are_type_sorted_for_single_pass_rrset_writes() {
     let zone = parse_zone(
         concat!(
@@ -71,7 +67,6 @@ fn owner_records_are_type_sorted_for_single_pass_rrset_writes() {
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-authority --release bench_sorted_rrset_slice -- --ignored --nocapture"]
-/// Measures two filtering passes against one pass over the type slice.
 fn bench_sorted_rrset_slice() {
     use std::hint::black_box;
 
@@ -132,7 +127,6 @@ fn bench_sorted_rrset_slice() {
     }
 }
 
-/// The hash seed must be cloned too.
 #[test]
 fn cloned_owner_index_preserves_exact_and_missing_lookups() {
     let zone = parse_zone(
@@ -147,7 +141,6 @@ fn cloned_owner_index_preserves_exact_and_missing_lookups() {
     assert_eq!(zone.query(&missing, RecordType::A).rcode, 3);
 }
 
-/// A collision would serve another name's answer.
 #[test]
 fn binary_owner_names_do_not_collide() {
     let first = Name::from_labels(vec![vec![0xff], b"example".to_vec(), b"com".to_vec()]).unwrap();

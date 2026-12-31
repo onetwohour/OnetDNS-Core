@@ -1,6 +1,4 @@
-//! Raft consensus state machine. It does no I/O apart from persisting the state file and the
-//! WAL: votes and terms must reach disk before any reply goes out, or after a restart the node
-//! could vote twice in one term and the cluster could elect two leaders.
+//! Votes and terms reach the disk before a reply goes out, or a restart could vote twice.
 
 pub(crate) mod bytes;
 mod election;
@@ -42,7 +40,6 @@ pub struct LogEntry {
     pub data: Vec<u8>,
 }
 
-/// Whether `entries` go on after `index` without a gap, and none is longer than `max_entry_bytes`.
 fn follows(index: u64, entries: &[LogEntry], max_entry_bytes: usize) -> bool {
     entries
         .iter()
@@ -50,10 +47,8 @@ fn follows(index: u64, entries: &[LogEntry], max_entry_bytes: usize) -> bool {
         .all(|(entry, index)| entry.index == index && entry.data.len() <= max_entry_bytes)
 }
 
-/// State applied up to a point; the result of log compaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Last index the snapshot covers.
     pub index: u64,
     pub term: u64,
     pub data: Vec<u8>,
@@ -71,19 +66,16 @@ pub enum Msg {
         term: u64,
         granted: bool,
     },
-    /// Asks whether an election in `term` could win, before the candidate raises its own term.
     PreVote {
         term: u64,
         candidate: NodeId,
         last_log_index: u64,
         last_log_term: u64,
     },
-    /// `term` is the asked term when granted, and the responder's own term when refused.
     PreVoteResp {
         term: u64,
         granted: bool,
     },
-    /// Replicates the log; with no entries it is a heartbeat.
     AppendEntries {
         term: u64,
         leader: NodeId,
@@ -97,7 +89,6 @@ pub enum Msg {
         success: bool,
         match_index: u64,
     },
-    /// Sends a snapshot chunk to a follower whose next entries were compacted away.
     InstallSnapshot {
         term: u64,
         leader: NodeId,
@@ -107,7 +98,6 @@ pub enum Msg {
         data: Vec<u8>,
         done: bool,
     },
-    /// `next_offset` tells the leader where to resume.
     InstallSnapshotResp {
         term: u64,
         last_included_index: u64,
@@ -116,30 +106,23 @@ pub enum Msg {
     },
 }
 
-/// A message the state machine asks the caller to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     pub to: NodeId,
     pub msg: Msg,
 }
 
-/// Timing is in ticks. The election timeout must stay well above the heartbeat; otherwise followers
-/// start elections under a healthy leader and terms climb without progress.
+/// In ticks. An election timeout near the heartbeat raises terms under a healthy leader.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Base election timeout; each node adds random jitter.
     pub election_base: u32,
     pub heartbeat: u32,
-    /// The longest entry the application proposes. One message carries it, and a snapshot goes out
-    /// in chunks no longer.
     pub max_entry_bytes: usize,
-    /// The applied entries that make a snapshot due.
     pub(crate) snapshot_log_bytes: usize,
 }
 
 impl Config {
-    /// Elections take at least three heartbeats. A snapshot waits for as much log as the largest
-    /// one takes, so writing it never costs more than the log it replaces.
+    /// A snapshot waits for as much log as the largest one takes, so it never costs more.
     pub fn new(max_entry_bytes: usize) -> Self {
         Self {
             election_base: 10,
@@ -149,23 +132,17 @@ impl Config {
         }
     }
 
-    /// Entry headers included.
     pub(crate) fn max_append_bytes(&self) -> usize {
         bytes::ENTRY_HEADER_LEN + self.max_entry_bytes
     }
 }
 
-/// Another node. All but its id is what this node learned of it as the leader of this term.
 #[derive(Clone, Copy)]
 struct Peer {
     id: NodeId,
-    /// The next entry to send.
     next: u64,
-    /// The last entry its log is known to share.
     matched: u64,
-    /// How much of the snapshot it has received.
     snapshot_offset: u64,
-    /// Answered since the last quorum check.
     heard: bool,
 }
 
@@ -181,7 +158,6 @@ impl Peer {
     }
 }
 
-/// Invariant: `commit_index >= last_applied`, and committed entries are on a majority.
 pub struct RaftNode {
     id: NodeId,
     peers: Vec<Peer>,
@@ -194,44 +170,32 @@ pub struct RaftNode {
     leader_id: Option<NodeId>,
 
     votes: HashSet<NodeId>,
-    /// The term a pre-vote round asks about, and who granted it.
     pre_votes: Option<(u64, HashSet<NodeId>)>,
 
-    /// Ticks since the leader was last heard from; on the leader, since its last quorum check.
     election_elapsed: u32,
     heartbeat_elapsed: u32,
-    /// Randomized per node so nodes do not all stand at once.
     election_timeout: u32,
     rng_state: u64,
     cfg: Config,
     storage_path: Option<PathBuf>,
-    /// An unrecoverable error; the node stops making progress.
     fatal: Option<String>,
-    /// Boot epoch; never goes back across restarts.
     boot_counter: u64,
     snapshot: Option<Snapshot>,
     incoming_snapshot: Option<IncomingSnapshot>,
-    /// The next persist rewrites the state file: a WAL frame carries neither the snapshot nor the
-    /// voters.
+    /// A WAL frame carries neither the snapshot nor the voters.
     rewrite_state: bool,
 
-    /// Hash of the current state file, which the WAL names.
     base_digest: Option<[u8; 32]>,
-    /// Valid length of the WAL.
     wal_len: u64,
     wal_file: Option<File>,
 }
 
 impl RaftNode {
-    /// In memory only, for tests and non-persistent setups.
     pub fn new(id: NodeId, peers: Vec<NodeId>, cfg: Config) -> Self {
         Self::from_stable(id, peers, cfg, None, StableState::default())
     }
 
-    /// Restores the state file and WAL when present. A damaged tail is cut back to the last
-    /// complete frame: accepting a half-written frame would corrupt the log. Voters that differ
-    /// from the recorded ones are recorded before the node takes part, so a change made while it
-    /// was stopped counts too.
+    /// A half-written frame at the end is cut off.
     pub fn new_persistent(
         id: NodeId,
         peers: Vec<NodeId>,
@@ -304,9 +268,6 @@ impl RaftNode {
         &self.cfg
     }
 
-    /// The longest election timeout: a follower that hears nothing from the leader for this
-    /// long always starts an election. Peer liveness checks use the same bound so the two never
-    /// disagree.
     pub fn election_timeout_ceiling(&self) -> u32 {
         self.cfg.election_base.max(2).saturating_mul(2)
     }
@@ -319,12 +280,10 @@ impl RaftNode {
         self.current_term
     }
 
-    /// `None` during an election.
     pub fn leader(&self) -> Option<NodeId> {
         self.leader_id
     }
 
-    /// After full compaction, the snapshot index.
     pub fn last_index(&self) -> u64 {
         self.log
             .last()
@@ -343,18 +302,14 @@ impl RaftNode {
         self.snapshot.as_ref()
     }
 
-    /// 0 without a snapshot.
     pub fn snapshot_index(&self) -> u64 {
         self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index)
     }
 
-    /// Log entries left after compaction.
     pub fn retained_log_len(&self) -> usize {
         self.log.len()
     }
 
-    /// False under a fatal error even in the leader role: a leader that cannot persist would lose
-    /// what it committed on restart.
     pub fn is_leader(&self) -> bool {
         self.role == Role::Leader && self.fatal.is_none()
     }
@@ -363,8 +318,6 @@ impl RaftNode {
         self.fatal.as_deref()
     }
 
-    /// Called when persistence fails. Continuing would break Raft's safety, so this node drops out
-    /// and the rest form the quorum.
     pub fn fail_stop(&mut self, error: impl Into<String>) {
         let error = error.into();
         onetdns_core::error!(
@@ -387,12 +340,10 @@ impl RaftNode {
         self.peers.iter_mut().find(|peer| peer.id == id)
     }
 
-    /// A majority of the nodes, this one included.
     fn quorum(&self) -> usize {
         self.peers.len().div_ceil(2) + 1
     }
 
-    /// Election jitter only; not for cryptography.
     fn next_random(&mut self) -> u64 {
         let mut x = self.rng_state;
         x ^= x << 13;
@@ -405,7 +356,6 @@ impl RaftNode {
         x
     }
 
-    /// The entries after `index`; empty when the snapshot covers some of them.
     fn log_after(&self, index: u64) -> &[LogEntry] {
         index
             .checked_sub(self.snapshot_index())
@@ -414,7 +364,6 @@ impl RaftNode {
             .unwrap_or_default()
     }
 
-    /// The entries after `index` that one message takes.
     fn batch_after(&self, index: u64) -> impl Iterator<Item = &LogEntry> {
         let max = self.cfg.max_append_bytes();
         let mut bytes = 0;
@@ -424,7 +373,6 @@ impl RaftNode {
         })
     }
 
-    /// 0 for a compacted index, meaning unknown.
     fn term_at(&self, index: u64) -> u64 {
         match &self.snapshot {
             Some(snapshot) if snapshot.index == index => snapshot.term,
@@ -435,19 +383,15 @@ impl RaftNode {
         }
     }
 
-    /// 0 for an index the log no longer holds, meaning unknown.
     pub fn entry_term(&self, index: u64) -> u64 {
         self.term_at(index)
     }
 
-    /// After full compaction this is the snapshot term; returning 0 would let a node that missed
-    /// committed entries win this node's vote.
+    /// 0 after compaction would let a node that missed committed entries win this vote.
     fn last_log_term(&self) -> u64 {
         self.term_at(self.last_index())
     }
 
-    /// Counts heartbeat or election time. The caller ticks at a fixed interval; the state machine
-    /// never reads the clock.
     pub fn tick(&mut self) -> Vec<Output> {
         if self.fatal.is_some() {
             return Vec::new();
@@ -480,9 +424,7 @@ impl RaftNode {
         }
     }
 
-    /// `from` is the sender the transport authenticated; a message naming another leader or
-    /// candidate is refused, or any node could impersonate the leader. A higher term turns this
-    /// node into a follower, which is also how a partitioned old leader steps down.
+    /// A message that names a leader or candidate other than `from` is refused.
     #[expect(clippy::too_many_lines)]
     pub fn step(&mut self, from: NodeId, msg: Msg) -> Vec<Output> {
         if self.fatal.is_some() || self.peer(from).is_none() {

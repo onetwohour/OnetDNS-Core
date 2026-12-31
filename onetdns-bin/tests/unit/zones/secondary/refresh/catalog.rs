@@ -1,5 +1,3 @@
-//! Catalog members, and the catalog's own SOA timers.
-
 use super::*;
 use onetdns_core::memory::{Budget, Share};
 
@@ -98,7 +96,6 @@ fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
 }
 
 #[test]
-/// A root member would answer for every name and so take over this server's resolution.
 fn a_catalog_never_configures_the_root() {
     let mut refresh = refresh_for(
         vec![catalog_entry("catalog.test", PRIMARY.parse().unwrap())],
@@ -124,7 +121,6 @@ fn a_catalog_never_configures_the_root() {
 fn catalog_configures_and_removes_only_its_own_members() {
     let primary = PRIMARY.parse().unwrap();
     let zone = |origin: &str| soa_zone(origin, 1, [300, 60, 86_400]);
-    // A transferred secondary and a primary zone; neither came from a catalog.
     let zones = onetdns_authority::ZoneStore::from_iter([zone("static.test"), zone("local.test")]);
     let mut refresh = refresh_for(
         vec![
@@ -285,8 +281,6 @@ fn a_list_too_long_to_track_leaves_the_last_one_in_place() {
 }
 
 #[test]
-/// A zone directory can start serving a name a member held. The member's entry stays until the
-/// catalog drops it or the member expires, and neither may take the directory's zone along.
 fn a_member_that_leaves_or_expires_keeps_the_zone_another_source_put_at_its_name() {
     let mut refresh = refresh_for(
         vec![catalog_entry("a.catalog.test", PRIMARY.parse().unwrap())],

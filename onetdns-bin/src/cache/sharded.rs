@@ -1,7 +1,4 @@
-//! Read-mostly maps keyed by name bytes.
-//!
-//! `ReadMostly` places keys with SipHash. A cheaper multiply-xor mix has collisions that hold under
-//! every key, so chosen names would land in one trie leaf whatever the process secret.
+//! SipHash: a multiply-xor mix has collisions that hold under every key.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -12,10 +9,8 @@ use onetdns_core::{BoundedMap, KeyCounts, Sharded, SnapshotCell};
 
 use super::store::ENTRY_ALLOWANCE;
 
-/// Capacity per shard of a `ReadMostly` while it has fewer than the maximum.
 const READ_MOSTLY_PER_SHARD: usize = 256;
 
-/// Writers to one shard take turns.
 const READ_MOSTLY_MAX_SHARDS: usize = 16;
 
 /// Hash bits below this pick the shard; the trie levels take the bits above.
@@ -27,22 +22,16 @@ const BRANCH: usize = 1 << BRANCH_BITS;
 /// The trie is made deep enough that a leaf holds about this many entries.
 const LEAF_ENTRIES: usize = 8;
 
-/// Keeps the trie's hash bits within the 64 a hash has.
 const MAX_DEPTH: u32 = (64 - READ_MOSTLY_SHARD_BITS) / BRANCH_BITS;
 
-/// A map read on every query and written rarely. Reads take no lock and write no shared memory.
-/// Each shard is a trie that a write copies only along the path to its key, so a write costs the
-/// same at any capacity. A key with no entry is usually answered by a counter alone.
 pub(crate) struct ReadMostly<V> {
     shards: Box<[SnapshotCell<Option<Node<V>>>]>,
-    /// Levels from a shard's root down to its leaves.
     depth: u32,
     present: KeyCounts,
     hasher: RandomState,
 }
 
-/// Never changed once built: a write builds new nodes along one path and shares the rest with
-/// readers of the old trie.
+/// Never changed once built, so readers keep the old trie without a lock.
 enum Node<V> {
     Branch(Arc<[Option<Node<V>>; BRANCH]>),
     Leaf(Arc<[(Arc<[u8]>, Arc<V>)]>),
@@ -81,7 +70,6 @@ impl<V> Node<V> {
         }
     }
 
-    /// `node` with `key` set, and whether the key is new.
     fn inserted(
         node: Option<&Self>,
         level: u32,
@@ -112,7 +100,6 @@ impl<V> Node<V> {
         (Node::Branch(Arc::new(children)), added)
     }
 
-    /// None if `key` is absent; otherwise the node without it, None once it is left empty.
     fn removed(&self, level: u32, hash: u64, key: &[u8]) -> Option<Option<Self>> {
         match self {
             Node::Leaf(entries) => {
@@ -220,13 +207,8 @@ impl<V> ReadMostly<V> {
     }
 }
 
-/// A `ReadMostly` of at most `capacity` values taken from answers, charged their memory as the
-/// response cache charges its entries. A read marks its entry used without a lock, writing only the
-/// first time after each eviction pass, and eviction gives a used entry another round, as
-/// `BoundedMap` does for the reads it sees.
 pub(crate) struct BoundedReadMostly<V> {
     map: ReadMostly<Marked<V>>,
-    /// The stored keys in eviction order. A key's writes to `map` happen under its shard here.
     order: Sharded<BoundedMap<Box<[u8]>, ()>>,
 }
 
@@ -253,13 +235,10 @@ impl<V> BoundedReadMostly<V> {
         })
     }
 
-    /// Charges the entry its key and the `bytes` its value holds. Readers see the value only once
-    /// the order has taken it.
     pub(crate) fn insert(&self, key: &[u8], value: V, bytes: usize) {
         let mut order = self.order.lock(key);
         let map = &self.map;
         let existed = order.contains_key(key);
-        // Pairs with this key that leave: the one an overwrite replaces, then the new one if dropped.
         let mut left = 0;
         order.put_weighted_with(
             key.into(),

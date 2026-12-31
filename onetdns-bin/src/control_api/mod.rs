@@ -1,5 +1,3 @@
-//! Connects the management API callbacks to one server generation through `ControlDeps`.
-
 mod accounts;
 mod client_setup;
 mod clients;
@@ -7,7 +5,6 @@ mod config;
 mod dhcp;
 mod filter;
 mod jobs;
-/// Previews and explains query decisions.
 mod query_explain;
 mod runtime;
 mod subscriptions;
@@ -41,8 +38,7 @@ use crate::transport::TlsSlots;
 use crate::zones::ZoneState;
 use crate::{cache, config::keys, native, os, os::mac, resolver::upstream, tls_material::revoke};
 
-/// State-changing management requests go through here. A successor taking over may already have
-/// read the configuration, so they wait until the handoff ends.
+/// A successor may already have read the config, so changes wait for the handoff to end.
 fn config_write(
     method: &str,
     path: &str,
@@ -64,46 +60,34 @@ fn config_write(
     cluster_routed_write(method, path, body, dispatch)
 }
 
-/// The handles of this generation that the management API reads and changes.
 pub(crate) struct ControlDeps {
     pub(crate) zones: ZoneState,
     pub(crate) filters: FilterState,
     pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
-    /// `None` when running without a config file.
     pub(crate) config_path: Option<PathBuf>,
-    /// The config text read when this generation started.
     pub(crate) cfg_text: Option<onetdns_core::SecretString>,
-    /// Asks for a new generation.
     pub(crate) reload: Arc<Signal>,
-    /// The config text before the last change, for rollback.
     pub(crate) config_prev: ConfigTextSlot,
     pub(crate) applied_config_text: ConfigTextSlot,
     pub(crate) start_failure: crate::generation::StartFailureSlot,
     pub(crate) status_memo: crate::config::StatusMemo,
     pub(crate) hot_config_apply: HotConfigApply,
-    /// Like `hot_config_apply`, but leaves the filter build to the background.
     pub(crate) hot_config_apply_background: HotConfigApply,
     pub(crate) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     pub(crate) blocklist_resolver: onetdns_http::HostResolver,
-    /// `None` while DHCPv4 is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<onetdns_edge::dhcp::LeasePool>>>>>,
-    /// `None` while DHCPv6 is off.
     pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<onetdns_edge::dhcp6::Lease6Pool>>>>>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     pub(crate) cache_slot: Arc<cache::CacheSlot>,
-    /// Set once the query handler is built. Weak, so it does not outlive this generation.
+    /// Weak, so it does not outlive this generation.
     pub(crate) query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
-    /// `None` while not forwarding.
     pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     pub(crate) listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
-    /// `None` without an encrypted listener.
     pub(crate) tls_slot_handle: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     pub(crate) dnscrypt_identity: crate::transport::dnscrypt::DnscryptIdentitySlot,
     pub(crate) jobs: Arc<JobRegistry>,
-    /// Threads to join when this generation ends.
     pub(crate) service_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
-    /// This generation's shutdown signal. Downloads and ACME issuance started from the API end on
-    /// it, so they do not hold up the end of the generation.
+    /// Ends downloads and ACME issuance started from the API.
     pub(crate) shutdown: Arc<Signal>,
 }
 
@@ -115,7 +99,6 @@ impl ControlDeps {
         self.edit_config_with(FilterApply::Wait, edit)
     }
 
-    /// Edits the config text and applies it, hot or through a new generation as the keys require.
     fn edit_config_with(
         &self,
         filter_apply: FilterApply,
@@ -140,7 +123,7 @@ impl ControlDeps {
     }
 }
 
-/// Wraps one method as a callback. Untyped closure parameters would pin `&str` to one lifetime.
+/// Untyped closure parameters would pin `&str` to one lifetime.
 macro_rules! bind {
     ($deps:ident . $method:ident ( $($arg:ident : $ty:ty),* )) => {{
         let deps = Arc::clone(&$deps);

@@ -102,7 +102,6 @@ fn ring_kat_pss() {
 }
 
 #[test]
-/// Accepting another hash or padding would let a signature be swapped.
 fn wrong_hash_and_wrong_padding_rejected() {
     let n = unhex(KAT_N);
     let e = unhex(KAT_E);
@@ -125,22 +124,15 @@ fn wrong_hash_and_wrong_padding_rejected() {
 const E3_MSG: &[u8] = b"onetdns e3 vector";
 const E3_N: &str = "b7d295f19268575d17d1f92b6c4df32054ffd157ea9a19177ea2e98627b12aa13771910be1ee59becc448dc4adcd727b81a48498e748d45808d88200f0a6014301465b16d3816dc2e978d3a0f4277c32b4038a1f3bc9d72d00a10e127ad99f2546fb61df302737c06b99029c5cbbb0ba7a1d622d38e3641a60428e33262ebbcb3343aa176d69bdfe2be51be415c278c2304cce8b369c4c8fc58883eb646e6ee11cbcde330c978d9d6f8844e500f64cd7d84a5cdf3b5b569c121c6233197978992ff584e546c388819f562e61afb3b6d0e0d61f39cdd04fcdb0612db579f241bfd2b9f8f54058abc0cc33947aa4a9b178b36d401b9ece84093824a16efe9aeb6b";
 const E3_SIG: &str = "0f4738b29e1f4f5ad4cb33483567b3067d9a01ef2285ef58f2ce75367810d2cd99f9906a72b4a11217c543dc62a6ea9cb93b0489f681164899aa83b1d978e1275a85a32a1ad5e71ba5c94250d87a1cf5e85b01a3383901dbf732601fa616e96d9670a19664ed97368e1a1d598a9a1d55e999c960e265e88b8336a217125e89a2a5e472ce0b0cae3a275f3305f27a4b919f61f30aa32a20ed9866eafff41500514d39d39b5e1eb200ad1fcf56ab50b68a715ffde4ce638a96a62c21e6a51e1be43e135715c75bbe337439a156a8c142ad59397861896fc2948353742cf15ce9f7dc5c32923d8e7b14005994f7448afba77cea7db31f2388b269ec3107eca0b93f";
-/// Cube root of an EM whose padding is cut to 8 bytes and whose tail is filled, made without
-/// the private key.
+/// Cube root of an EM with its padding cut to 8 bytes, made without the private key.
 const E3_FORGED: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000032cbfd4a7adc7905583d767520f51640759176d37826f2ef63ae3dc7a7d1bdf411de33ccbee7a5eaa0a2d7274fc50fc0a2fcd1cb50711c4748a1961c0be8a1436a98f1dc47abdf4a9dac502c659be511bbc4559a9b";
 
 #[test]
-/// Cubing the forged signature gives 00 01 FF..FF 00 DigestInfo in the expected shape, followed
-/// by filler. A verifier that ignores padding length or extracts only DigestInfo accepts it;
-/// this one rebuilds the whole EM and rejects it.
-///
-/// This test is why the exponent floor is 3; start here before touching the exponent check.
 fn exponent_three_accepted_but_small_exponent_forgery_rejected() {
     let n = unhex(E3_N);
     let e = [3u8];
 
-    // First check the vector is a real forgery attempt: the cube must hold the expected prefix
-    // and DigestInfo, or a loose verifier would not accept it either.
+    // The cube must hold the expected prefix, or a loose verifier would refuse it too.
     let forged_em = Modulus::parse(&n, MIN_MODULUS_BITS)
         .unwrap()
         .pow(&unhex(E3_FORGED), &e)
@@ -175,8 +167,7 @@ fn key_constraints_enforced() {
         pkcs1
     };
 
-    // Exponent 3 is a valid key; this signature was made with another exponent, so it fails as
-    // a signature.
+    // Made with another exponent, so it fails as a signature.
     assert_eq!(verify(&n, &[3], &sig), Err(RsaError::BadSignature));
     assert_eq!(verify(&n, &[1], &sig), Err(RsaError::BadKey));
     assert_eq!(verify(&n, &[1, 0, 0], &sig), Err(RsaError::BadKey));
@@ -199,7 +190,6 @@ fn key_constraints_enforced() {
 }
 
 #[test]
-/// The signature must be exactly the modulus length.
 fn signature_range_enforced() {
     let n = unhex(KAT_N);
     let e = unhex(KAT_E);
@@ -252,7 +242,6 @@ const DOTNET_PKCS1_SHA256: &str = "112b264f61c49b9edd6a26710cd2f2fce6c050597378c
 const DOTNET_PSS_SHA512: &str = "55d2ccdc5f5e3582ed29ec7d71ce416fb92f081a49c704f9e94c0cbc90eaf2246d5f190ea29411f6f579655c1c6ef3160cd52e6ba30332fe75434f0b29df00e29d11ffae58659a632bded89da0559301787b12c49308778d26829803f9abd7675e6d0b6690c92ed8f89fc647afb0e1c8fe7dacf5992b07a585621f6ce540bdb9aee231b80b59edacb1aed89aa33cbceffcee6fbefadf19a274d7b4774f9bc6fc651e8eea07564a0a2c905806637c4c83c30012d46fc91391cb2974d942b25d87347dc66c64ba3d66587974c9bdffa1c97175a4073ac6131e980fc8ba31bdb69c46737a6cf6c778bd44a58d8e178a88970d5249e5a9b27e8a2730488c2615fcbd333aedfc58d87924b73fa51bebce5a59581bcd3b0bf959a70a0b9ea495ec2b61c9f7204fbe2c3658caf43b75481d14e684f6514027781f19d099f349db235792205f7f7a96e3fcf8b9a1638e7298ae6f3521fb2e78b076a303fd062cccfc01285145ce77a481ecf7430adbb843a1c688a09b59f1a7e3a5bfbaa3c1e7b74cb25cacb7ba43b89dd523a66af3f27e351b8b730e6e77334f9219329b58ea9be89d74366f6b094ce2d4d0a02fd1ae15e84585083781bd78f82f582622f061ce60f05a16138c3897fcabb6c7d217e3ec6dce14d724ed83cc00b6e9355402002a2bddae57de13c600f04236c09bea626a017c9b041076a245927778d4bf22fcefcdedfe";
 
 #[test]
-/// Agreeing only with our own signer would not catch a shared mistake.
 fn dotnet_cross_validation_4096() {
     let n = unhex(DOTNET_N);
     let e = unhex(KAT_E);

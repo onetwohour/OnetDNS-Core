@@ -1,6 +1,3 @@
-//! Lease host names by name and by address, for the DNS layer to answer without the pool
-//! lock.
-
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -10,10 +7,8 @@ use onetdns_core::{shrink_if_sparse, KeyCounts};
 
 use super::Lease;
 
-/// Longest hostname `valid_hostname` accepts.
 pub const MAX_HOSTNAME: usize = 255;
 
-/// ASCII-lowercases `name` into `buf`; None when it is longer than any stored hostname.
 pub fn hostname_key<'a>(name: &[u8], buf: &'a mut [u8; MAX_HOSTNAME]) -> Option<&'a [u8]> {
     let key = buf.get_mut(..name.len())?;
     for (out, byte) in key.iter_mut().zip(name) {
@@ -22,8 +17,6 @@ pub fn hostname_key<'a>(name: &[u8], buf: &'a mut [u8; MAX_HOSTNAME]) -> Option<
     Some(key)
 }
 
-/// Normally one holder per name, but a loaded file, HA sync or static assignments can give
-/// several clients the same name.
 enum Holders<T> {
     One(T),
     Many(Vec<T>),
@@ -50,7 +43,6 @@ impl<T: PartialEq> Holders<T> {
         }
     }
 
-    /// None when nobody is left.
     fn without(self, holder: &T) -> Option<Self> {
         match self {
             Self::One(first) if first == *holder => None,
@@ -67,7 +59,6 @@ impl<T: PartialEq> Holders<T> {
     }
 }
 
-/// Name to holders, keyed by `hostname_key`.
 pub(super) struct NameMap<T>(HashMap<Box<[u8]>, Holders<T>>);
 
 impl<T: PartialEq> NameMap<T> {
@@ -75,7 +66,6 @@ impl<T: PartialEq> NameMap<T> {
         self.0.get(key).map_or(&[], Holders::as_slice)
     }
 
-    /// Whether the name had no holder before.
     pub(super) fn add(&mut self, name: &str, holder: T) -> bool {
         let mut buf = [0u8; MAX_HOSTNAME];
         let Some(key) = hostname_key(name.as_bytes(), &mut buf) else {
@@ -93,7 +83,6 @@ impl<T: PartialEq> NameMap<T> {
         }
     }
 
-    /// Whether the name is left with no holder.
     pub(super) fn remove(&mut self, name: &str, holder: &T) -> bool {
         let mut buf = [0u8; MAX_HOSTNAME];
         let Some(key) = hostname_key(name.as_bytes(), &mut buf) else {
@@ -121,17 +110,14 @@ impl<T> Default for NameMap<T> {
     }
 }
 
-/// Lease hostnames by name and by address. Expired leases stay until the pool removes them, so
-/// readers check the expiry.
 pub struct LeaseNames {
     by_name: NameMap<u32>,
-    /// Hostname as the client sent it, and the lease expiry.
+    /// The hostname as the client sent it, and the lease expiry.
     by_ip: HashMap<u32, (Box<str>, u64)>,
-    /// Name and address keys present in the maps, readable without the lock.
     present: Arc<KeyCounts>,
 }
 
-/// Unlike a `hostname_key`, starts with a zero byte, so the two never share a key.
+/// Starts with a zero byte, which no `hostname_key` does.
 fn address_key(ip: u32) -> [u8; 5] {
     let [a, b, c, d] = ip.to_be_bytes();
     [0, a, b, c, d]
@@ -145,13 +131,10 @@ fn count_name(present: &KeyCounts, name: &str, count: fn(&KeyCounts, &[u8])) {
 }
 
 impl LeaseNames {
-    /// The most one lease adds: its name as a key and as a value, and their slots.
     pub(super) const LEASE_BYTES: usize = 2 * MAX_HOSTNAME
         + map_entry_bytes::<(Box<[u8]>, Holders<u32>)>()
         + map_entry_bytes::<(u32, (Box<str>, u64))>();
 
-    /// The lowest address whose lease holds `key` and is live at `now`, with its expiry. `key` is
-    /// a `hostname_key`.
     #[inline]
     pub fn address(&self, key: &[u8], now: u64) -> Option<(Ipv4Addr, u64)> {
         self.by_name
@@ -165,14 +148,12 @@ impl LeaseNames {
             .map(|(ip, expiry)| (Ipv4Addr::from(ip), expiry))
     }
 
-    /// Hostname and expiry of the lease on `ip`, live or not.
     pub fn hostname(&self, ip: Ipv4Addr) -> Option<(&str, u64)> {
         self.by_ip
             .get(&u32::from(ip))
             .map(|(name, expiry)| (&**name, *expiry))
     }
 
-    /// Whether a live lease other than the one on `own_ip` holds `key`.
     pub(super) fn held_by_other(&self, key: &[u8], own_ip: Option<u32>, now: u64) -> bool {
         self.by_name.holders(key).iter().any(|ip| {
             Some(*ip) != own_ip && self.by_ip.get(ip).is_some_and(|(_, expiry)| *expiry > now)
@@ -221,14 +202,13 @@ impl LeaseNames {
     }
 }
 
-/// Shared by the pool, which writes it, and the DNS layer, which reads it without the pool lock.
 #[derive(Clone)]
 pub struct LeaseNameIndex {
     names: Arc<std::sync::RwLock<LeaseNames>>,
     present: Arc<KeyCounts>,
 }
 
-/// Counters for the keys; more leases than this only make lookups take the lock more often.
+/// More leases than this only make lookups take the lock more often.
 const LEASE_KEY_COUNTERS: usize = 1 << 14;
 
 impl Default for LeaseNameIndex {
@@ -246,12 +226,10 @@ impl Default for LeaseNameIndex {
 }
 
 impl LeaseNameIndex {
-    /// Every IPv4 PTR query asks this, so an address nobody leases is answered without the lock.
     pub fn may_hold_address(&self, ip: Ipv4Addr) -> bool {
         self.present.may_hold(&address_key(u32::from(ip)))
     }
 
-    /// `key` is a `hostname_key`.
     pub fn may_hold_name(&self, key: &[u8]) -> bool {
         self.present.may_hold(key)
     }

@@ -1,5 +1,3 @@
-//! What a probe must get back, judged from the row's config alone.
-
 use std::net::{IpAddr, Ipv4Addr};
 
 use onetdns_config::Config;
@@ -9,20 +7,17 @@ use super::client::{addresses, describe};
 use super::net::{route_source, PUBLIC_V6};
 use super::{PROBE_ADDR, PUBLIC_NAME};
 
-/// What a row's listeners are asked and how they must answer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Expect {
-    /// The loopback upstream's address for the probe name.
     Upstream,
     /// Recursion to the real roots: some answer is enough locally.
     AnyAnswer,
-    /// An address for the public name.
     Public,
-    /// NXDOMAIN: rebinding protection removed the upstream's documentation-range address.
+    /// Rebinding protection removed the upstream's documentation-range address.
     Rebound,
-    /// SERVFAIL: no upstream passed the revocation check.
+    /// No upstream passed the revocation check.
     Unverified,
-    /// SERVFAIL: recursion may use only IPv6, and this host has no IPv6 route.
+    /// Recursion may use only IPv6, and this host has no IPv6 route.
     NoRoute,
 }
 
@@ -37,8 +32,7 @@ impl Expect {
     }
 }
 
-/// Revocation checking that must succeed rejects the loopback upstream: its certificate is
-/// self-signed, so there is no issuer to ask. DNSCrypt does not use TLS.
+/// The upstream's certificate is self-signed, so there is no issuer to ask.
 pub fn tls_upstream_rejected(cfg: &Config, external: bool) -> bool {
     !external && cfg.tls_revocation != "off" && !cfg.tls_revocation_softfail
 }
@@ -150,8 +144,7 @@ pub fn check_probe(expect: Expect, answer: &Message) -> Result<(), String> {
     }
 }
 
-/// What a client no access rule lists gets: REFUSED under "deny", nothing under "drop". Encrypted
-/// transports may refuse at their own layer instead.
+/// Encrypted transports may refuse at their own layer instead.
 pub fn check_unlisted(
     effect: onetdns_config::AclUnlisted,
     plain: bool,
@@ -175,7 +168,6 @@ pub fn check_unlisted(
     }
 }
 
-/// For a probe the server must turn away.
 pub fn expect_refused(result: Result<Message, String>, why: &str) -> Result<(), String> {
     match result {
         Ok(answer) => Err(format!("{why}: {}", describe(&answer))),

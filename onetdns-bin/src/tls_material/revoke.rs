@@ -1,9 +1,3 @@
-//! Revocation checks for upstream certificates: fetches OCSP or CRLs from the URLs in the
-//! certificate. The tls crate verifies them; this fetches and decides.
-//!
-//! What happens when the check fails is policy. Passing lets anyone who can block the check use a
-//! revoked certificate; blocking stops this server whenever the responder is down.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,7 +16,6 @@ pub enum RevocationMode {
     Ocsp,
     Crl,
 
-    /// Chooses by what the certificate lists.
     Auto,
 }
 
@@ -39,12 +32,9 @@ impl RevocationMode {
 
 pub struct RevocationChecker {
     pub mode: RevocationMode,
-    /// Pass when the check cannot be made.
     pub soft_fail: bool,
-    /// For OCSP and for CRLs each, shared across their URLs. Auto checks OCSP and then CRLs, so it
-    /// can take twice this.
+    /// For OCSP and for CRLs each, so Auto can take twice this.
     pub timeout: Duration,
-    /// Resolves responder names without asking this server.
     resolver: Option<onetdns_http::HostResolver>,
 }
 
@@ -63,9 +53,7 @@ impl RevocationChecker {
         self
     }
 
-    /// `chain` must be the path TLS verification built; the certificate after the leaf is taken as
-    /// its issuer. The chain the peer sent will not do: when a root issued the leaf directly, its
-    /// second certificate is unverified, and a forged response signed with that key would pass.
+    /// `chain` must be the verified path: an unverified issuer could sign a forged response.
     pub fn check_chain(&self, chain: &[X509]) -> Result<RevocationStatus, String> {
         if self.mode == RevocationMode::Off {
             return Ok(RevocationStatus::Good);
@@ -99,7 +87,6 @@ impl RevocationChecker {
         }
     }
 
-    /// Follows the operator's choice, and always logs why.
     fn soft(&self, why: &str) -> Result<RevocationStatus, String> {
         if self.soft_fail {
             let count = SOFT_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -137,8 +124,7 @@ impl RevocationChecker {
         })
     }
 
-    /// Judges the answer by the clock after it arrived: a responder that signs on request stamps
-    /// the time it signed, which the clock before the request has not reached.
+    /// By the clock after it arrived: some responders stamp the time they signed.
     fn ocsp_once(
         &self,
         url: &str,
@@ -189,10 +175,7 @@ impl RevocationChecker {
     }
 }
 
-/// Tries the URLs in order and stops at the first revoked or good answer; an unknown answer or a
-/// failed fetch moves on. Each try gets only the time left, so the total stays within the budget.
-///
-/// Without a definitive answer: Unknown if any server answered unknown, None otherwise.
+/// Unknown if any server said so, None without an answer.
 fn first_definitive(
     urls: &[String],
     budget: Duration,
@@ -264,7 +247,6 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// For the dashboard.
 pub fn check_pem_chain_json(
     pem: &str,
     timeout: Duration,
@@ -309,8 +291,7 @@ fn status_json(s: Option<RevocationStatus>) -> &'static str {
     }
 }
 
-/// A policy change bumps the forward layer's generation, so pooled connections and session
-/// tickets verified under the old policy are not used from the next query.
+/// A policy change must retire connections and tickets verified under the old one.
 pub(crate) fn install_revocation_policy(cfg: &Config, resolver: onetdns_http::HostResolver) {
     let mode = RevocationMode::parse(&cfg.tls_revocation);
     if mode == RevocationMode::Off {

@@ -2,13 +2,11 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-/// Wiped when dropped, for building a message that carries a secret. Reserve the full length up
-/// front: growing the buffer leaves unwiped copies behind.
+/// Reserve the full length: growing leaves unwiped copies behind.
 pub type SecretBytes = Zeroizing<Vec<u8>>;
 
 #[derive(Clone, Default, Eq, PartialEq)]
-/// Secret string whose clones share one buffer. The last owner wipes it, so config reloads and
-/// worker threads leave no plaintext copies behind.
+/// Clones share one buffer, which the last owner wipes.
 pub struct SecretString(Arc<Zeroizing<String>>);
 
 impl SecretString {
@@ -49,9 +47,7 @@ impl AsRef<str> for SecretString {
     }
 }
 
-/// Splits what follows `scheme://` into the credentials and the rest. The credentials end at the
-/// last '@' before the first '/', so a '?' or '#' left unencoded in a password stays in it. Both
-/// reading a password and hiding one split with this, so they agree on where it ends.
+/// At the last '@' before the first '/', so a '?' in a password stays in it.
 pub fn split_url_credentials(rest: &str) -> (Option<&str>, &str) {
     let authority = rest.find('/').map_or(rest, |end| &rest[..end]);
     match authority.rfind('@') {

@@ -1,6 +1,3 @@
-//! The lane of one thread that reads queries: it answers what the wire path can and keeps the other
-//! queries it can resolve in flight, without a thread waiting on any of them.
-
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
@@ -45,14 +42,13 @@ pub(crate) struct ServerLane<'a> {
     generations: Vec<Generation<'a>>,
 }
 
-/// The queries in flight on one generation of the cache and resolver.
 struct Generation<'a> {
     runtime: Arc<LaneRuntime>,
-    /// None once it has panicked: it may have lost track of its queries.
+    /// None once it has panicked, as it may have lost track of its queries.
     engine: Option<Box<Engine<'a>>>,
     clients: HashMap<Token, Client<'a>>,
     next: Token,
-    /// For the clients. One that joined a resolution costs less than one that started it.
+    /// One that joined a resolution costs less than one that started it.
     room: Room,
 }
 
@@ -76,19 +72,14 @@ struct Client<'a> {
 struct LaneQuery {
     asker: Asker,
     received: Instant,
-    /// Without the options that end at this server.
     request: Message,
-    /// The OPT of the answer.
     edns: Option<Edns>,
     client: ClientInfo<'static>,
-    /// Read when the query was let in. An answer chosen under these conditions and tagged with
-    /// later ones would keep going out after they changed.
+    /// Those of when the query was let in: later ones would tag its answer as new.
     features: Snapshot<NativeFeatures>,
     filter: Snapshot<BlockEngine>,
-    /// Taken before the query was resolved, and the only generation its answer is stored under.
-    /// None for one that joined a resolution in flight, whose answer the first to ask stores.
+    /// None for one that joined a resolution, which the first to ask stores.
     epoch: Option<CacheEpoch>,
-    /// The answer suits every client, so the wire path may keep it.
     shared: bool,
 }
 
@@ -167,8 +158,7 @@ impl<'a> ServerLane<'a> {
         }
     }
 
-    /// None leaves the query to the synchronous path, which checks and records all of it: nothing
-    /// is recorded here before the lane is sure to answer, and a limiter's charge is refunded.
+    /// None leaves the query whole to the synchronous path, with nothing recorded or charged.
     fn resolve(
         &mut self,
         packet: &WirePacket,
@@ -216,7 +206,6 @@ impl<'a> ServerLane<'a> {
         disposition
     }
 
-    /// None when `runtime` has no resolver.
     fn generation(&mut self, runtime: &Arc<LaneRuntime>) -> Option<&mut Generation<'a>> {
         let mut generations = self.generations.iter();
         let at = generations.position(|generation| generation.serves(runtime));
@@ -249,13 +238,11 @@ impl<'a> Generation<'a> {
         !self.clients.is_empty()
     }
 
-    /// Whether `start` would take a query unlike those in flight.
     fn has_room(&self) -> bool {
         let engine = self.engine.as_ref();
         engine.is_some_and(|engine| engine.has_room() && self.room.fits(self.exchanges(1)))
     }
 
-    /// What its clients take of the room with `more` of them.
     fn exchanges(&self, more: usize) -> usize {
         let each = self.engine.as_ref().map_or(1, |engine| engine.exchanges());
         (self.clients.len() + more).saturating_mul(each)
@@ -264,7 +251,6 @@ impl<'a> Generation<'a> {
     fn next_wake(&self) -> Option<Instant> {
         match &self.engine {
             Some(engine) => engine.next_wake(),
-            // Its clients are handed over at once.
             None => self.busy().then(Instant::now),
         }
     }
@@ -329,7 +315,6 @@ impl<'a> Generation<'a> {
     }
 }
 
-/// Runs the engine out of its place, so that one that panics is gone.
 fn drive<'a, T>(
     place: &mut Option<Box<Engine<'a>>>,
     run: impl FnOnce(&mut Engine<'a>) -> T,
@@ -366,7 +351,6 @@ impl Waiting<'_, '_> {
         }
     }
 
-    /// None when only the synchronous path can finish the query.
     fn answer(&mut self, client: &mut Client<'_>, mut outcome: ResolveOutcome) -> Option<()> {
         let Client { query, packet, .. } = client;
         self.cache
@@ -400,7 +384,6 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Whether there are sockets for another query.
     fn has_room(&self) -> bool {
         match self {
             Engine::Recurse { reactor, .. } => reactor.has_capacity(),
@@ -408,7 +391,6 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// How many exchanges a query keeps under way.
     fn exchanges(&self) -> usize {
         match self {
             Engine::Recurse { .. } => 1,
@@ -500,8 +482,6 @@ impl Client<'_> {
 }
 
 impl LaneQuery {
-    /// Whether a rule on the answer's addresses or name servers may give the client another name,
-    /// which only the synchronous path can resolve.
     fn may_redirect(&self, outcome: &ResolveOutcome) -> bool {
         let (answer, server_rule) = match outcome {
             ResolveOutcome::Response(answer) => (answer, None),
@@ -516,8 +496,6 @@ impl LaneQuery {
     }
 }
 
-/// Parses a query a lane can resolve. None for one that a layer above the cache and the upstreams
-/// answers.
 fn resolvable(f: &NativeFeatures, packet: &[u8]) -> Option<Message> {
     if f.harden_large_queries && packet.len() > MAX_LARGE_QUERY_BYTES {
         return None;
@@ -545,7 +523,6 @@ fn resolvable(f: &NativeFeatures, packet: &[u8]) -> Option<Message> {
 }
 
 impl NativeServer {
-    /// None when only the synchronous path can answer the query.
     fn lane_query(
         &self,
         packet: &WirePacket,
@@ -555,8 +532,7 @@ impl NativeServer {
     ) -> Option<LaneQuery> {
         let features = packet.features();
         let epoch = features.lane_runtime.as_ref()?.cache.epoch();
-        // The answer is stored under this epoch without checking the conditions again. Under a set
-        // replaced before the epoch was taken, it would pass for one of the new conditions.
+        // A set replaced before the epoch would pass for one of the new conditions.
         if !Arc::ptr_eq(features.as_arc(), self.features.load().as_arc()) {
             return None;
         }
@@ -592,7 +568,6 @@ impl NativeServer {
         })
     }
 
-    /// The filter in force, when it lets `client` have `request` resolved as it is.
     fn filter_allowing(
         &self,
         client: ClientInfo,
@@ -610,9 +585,6 @@ impl NativeServer {
         allowed.then_some(filter)
     }
 
-    /// Answers `query` in `out` through the stages the synchronous path ends with, and gives the
-    /// wire path the answer under the key of `scanned`. `out` stays empty when the filter drops the
-    /// query.
     fn lane_reply(
         &self,
         query: &mut LaneQuery,

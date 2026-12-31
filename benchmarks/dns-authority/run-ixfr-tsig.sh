@@ -1,6 +1,4 @@
 #!/bin/sh
-# OnetDNS의 TSIG 필수 AXFR와 DDNS 뒤 IXFR를 실제 dig/nsupdate로 검증하고 측정한다.
-#
 # usage: sh run-ixfr-tsig.sh WORKDIR ONETDNS_BIN [OWNERS=10000]
 set -eu
 

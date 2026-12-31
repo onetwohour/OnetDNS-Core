@@ -1,12 +1,9 @@
-//! Leader election with pre-vote: the election timer, the vote handlers, and taking office.
-
 use std::collections::HashSet;
 
 use super::{LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role};
 
 impl RaftNode {
-    /// The jitter is required: nodes that start elections together split the vote, and terms climb
-    /// without a leader.
+    /// Nodes that start elections together split the vote.
     pub(super) fn reset_election_timeout(&mut self) {
         let base = self.cfg.election_base.max(2);
         let jitter = (self.next_random() % u64::from(base)) as u32;
@@ -14,8 +11,7 @@ impl RaftNode {
         self.election_elapsed = 0;
     }
 
-    /// Raises the term only once a majority says an election could win. A node cut off from the
-    /// others would otherwise raise it every timeout and unseat the leader when it comes back.
+    /// A node cut off from the rest would raise its term each timeout and unseat the leader.
     pub(super) fn start_pre_vote(&mut self) -> Vec<Output> {
         if self.quorum() == 1 {
             return self.start_election();
@@ -50,8 +46,7 @@ impl RaftNode {
             .collect()
     }
 
-    /// Persists the new term and self-vote before asking: otherwise a restarted node could vote for
-    /// another candidate in the same term.
+    /// On disk before asking, or a restarted node could vote twice in the term.
     fn start_election(&mut self) -> Vec<Output> {
         let Some(next_term) = self.current_term.checked_add(1) else {
             self.fail_stop("Raft term overflowed");
@@ -93,7 +88,7 @@ impl RaftNode {
             .collect()
     }
 
-    /// Appends a no-op, which commits what earlier leaders left once it is replicated, and sends it.
+    /// An empty entry of this term commits what earlier leaders left.
     fn become_leader(&mut self) -> Vec<Output> {
         self.role = Role::Leader;
         onetdns_core::info!(
@@ -133,8 +128,7 @@ impl RaftNode {
         self.broadcast_append()
     }
 
-    /// A leader that no majority answers cannot commit, and its heartbeats would keep the others
-    /// from electing one that can.
+    /// The heartbeats of a leader without a majority would keep others from electing one.
     pub(super) fn check_quorum(&mut self) {
         let heard = self.peers.iter().filter(|peer| peer.heard).count() + 1;
         if heard < self.quorum() {
@@ -156,8 +150,6 @@ impl RaftNode {
         }
     }
 
-    /// Votes only for a candidate whose log is at least as up to date; this keeps committed entries
-    /// from being lost.
     pub(super) fn handle_request_vote(
         &mut self,
         term: u64,
@@ -209,8 +201,6 @@ impl RaftNode {
         Vec::new()
     }
 
-    /// Changes no state. Refused while this node still hears a leader, so a node that lost only
-    /// its own link to the leader cannot unseat it.
     pub(super) fn handle_pre_vote(
         &self,
         term: u64,
@@ -258,8 +248,6 @@ impl RaftNode {
     }
 }
 
-/// Compares terms first, then length; the other order would call a short log with a newer term
-/// out of date.
 fn log_up_to_date(candidate_term: u64, candidate_index: u64, my_term: u64, my_index: u64) -> bool {
     candidate_term > my_term || (candidate_term == my_term && candidate_index >= my_index)
 }

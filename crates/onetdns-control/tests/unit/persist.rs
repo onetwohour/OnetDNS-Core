@@ -1,7 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
-/// The lines of the state a running process hands to its successor.
 const CARRIED_LINES: &str = concat!(
     r#"{"next_event_id":"3","seconds":{"end":["1700000000"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]},"minutes":{"end":["1699999980"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]}}"#,
     "\n",
@@ -9,7 +8,6 @@ const CARRIED_LINES: &str = concat!(
     "\n",
 );
 
-/// `lines`, then a record of each name, each after its ID.
 fn carried(lines: &str, records: &[(u64, &str)]) -> Vec<u8> {
     let mut state = lines.as_bytes().to_vec();
     for (id, name) in records {
@@ -99,8 +97,6 @@ fn a_carried_state_with_a_malformed_value_is_rejected_whole() {
 }
 
 #[test]
-/// What a later release adds and an earlier one lacks: a reader skips names it does not know
-/// and reads missing ones as zero or empty.
 fn a_carried_state_reads_names_it_does_not_know_and_misses() {
     let records = [(1, "a.example"), (2, "b.example")];
     let example = decode_carried(&carried_example()).unwrap();
@@ -156,7 +152,6 @@ fn a_carried_state_reads_names_it_does_not_know_and_misses() {
 }
 
 #[test]
-/// A release that keeps a longer history hands over more intervals than this one holds.
 fn a_longer_history_keeps_its_newest_intervals() {
     let ends: Vec<String> = (0..crate::metrics::MAX_SECONDS + 2)
         .map(|end| format!("\"{}\"", 1_700_000_000 + end))
@@ -171,7 +166,6 @@ fn a_longer_history_keeps_its_newest_intervals() {
 }
 
 #[test]
-/// A query log the frame cannot take whole keeps its newest records.
 fn carried_records_past_the_room_leave_out_the_oldest() {
     let state = carried_example();
     let lines = CARRIED_LINES.len();
@@ -199,7 +193,6 @@ fn carried_records_past_the_room_leave_out_the_oldest() {
 }
 
 #[test]
-/// A release that keeps longer top lists writes files this one still reads.
 fn top_lists_past_the_cap_load_trimmed() {
     let dir = ScratchDir::new();
     let path = dir.join("past-cap-stats-test.json");
@@ -266,8 +259,6 @@ fn atomic_write_leaves_only_the_owner_acl_on_windows() {
 }
 
 #[test]
-/// Each counter comes back as itself, which catches one that `COUNTERS` leaves out or reads
-/// for another.
 fn stats_roundtrip() {
     let dir = ScratchDir::new();
     let path = dir.join("stats-test.json");
@@ -334,16 +325,13 @@ fn stats_larger_than_http_json_limit_roundtrip() {
 }
 
 #[test]
-/// Query names decide how long the top lists get; a file that does not read back loses the
-/// statistics at the next start.
 fn the_longest_top_lists_read_back() {
     let dir = ScratchDir::new();
     let path = dir.join("longest-stats-test.json");
     let cap = crate::metrics::TOP_CAP;
     let mut top = TopCounters::default();
     for index in 0..cap {
-        // Every byte prints as `\DDD`, the longest form, and none is an upper-case letter, as
-        // the live lists hold names in lower case.
+        // Every byte prints as `\DDD`, the longest form.
         let mut first = vec![1u8; 63];
         for (byte, shift) in first.iter_mut().zip([14, 7, 0]) {
             *byte = 0x80 | ((index >> shift) & 0x7f) as u8;
@@ -419,8 +407,6 @@ fn the_stats_line_skips_unknown_names_and_rejects_malformed_known_ones() {
 }
 
 #[test]
-/// The stats file the process handing over could not read goes over with the mark its
-/// successor's saves carry.
 fn an_unread_stats_file_goes_over_with_its_mark() {
     let line = stats_json(Totals::default(), &TopCounters::default(), None);
     let none = VecDeque::new();

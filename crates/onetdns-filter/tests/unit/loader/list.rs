@@ -86,7 +86,6 @@ const EXTRA_BLOCK: &[&str] = &[
 ];
 const EXTRA_ALLOW: &[&str] = &["||user-allow.example^", "||b-only.example^"];
 
-/// What the bin adds after the lists: a cancelled name added back and a name a list already has.
 fn tail(parts: &mut EngineParts) -> std::io::Result<()> {
     parts.refuse.add_suffix("cross-cancel.example");
     parts.block.add_suffix("cross-cancel.example");
@@ -96,7 +95,6 @@ fn tail(parts: &mut EngineParts) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Every list in one pass, as loading worked before lists were parsed one at a time.
 fn load_in_one_pass(lists: &[(&str, bool, &str)]) -> EngineParts {
     let mut acc = Accum::new();
     for (name, allow, text) in lists {
@@ -159,8 +157,6 @@ impl ListFiles {
     }
 }
 
-/// Loads block files `a` and `b`, allow file `c`, and subscription `d` from a file, the way the
-/// bin does.
 fn load_from_files(
     files: &ListFiles,
     b_text: &str,
@@ -197,7 +193,6 @@ fn reference(files: &ListFiles, b_text: &str) -> EngineParts {
     ])
 }
 
-/// Every rule with its list, and the verdict, explanation, and counts for each probe.
 #[expect(clippy::too_many_lines)]
 fn describe(parts: EngineParts) -> Vec<String> {
     let source = |id: u32| parts.sources.get(id as usize).cloned();
@@ -333,8 +328,6 @@ fn assert_same(actual: EngineParts, expected: EngineParts) {
 }
 
 #[test]
-/// Each list is parsed on its own and merged; the result must be what one pass over every list
-/// gives, down to which list each rule is credited to.
 fn lists_parsed_one_by_one_match_a_single_pass() {
     let files = ListFiles::new();
     let parts = load_from_files(&files, LIST_B, None);
@@ -355,7 +348,6 @@ fn stored_lists_build_the_same_engine_as_parsing_them() {
 }
 
 #[test]
-/// Only the changed list is parsed again, and the engine matches a full rebuild.
 fn changing_one_list_reparses_only_that_list() {
     let files = ListFiles::new();
     let mut store = MemoryStore::default();
@@ -422,7 +414,6 @@ fn the_same_rules_as_block_and_allow_are_stored_apart() {
 }
 
 #[test]
-/// The build that stopped it reads those lists from the store instead of parsing them again.
 fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
     let files = ListFiles::new();
     let mut store = MemoryStore::default();
@@ -562,7 +553,6 @@ fn of_subscriptions_that_do_not_fit_together_the_largest_is_named() {
 }
 
 #[test]
-/// A damaged entry is not used; the list is parsed again and the entry replaced.
 fn corrupted_stored_list_falls_back_to_parsing() {
     let files = ListFiles::new();
     let mut store = MemoryStore::default();

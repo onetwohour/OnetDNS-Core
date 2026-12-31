@@ -1,5 +1,3 @@
-//! DoH listener: DNS over HTTP/2 over TLS, with HTTP/1.1 for clients that do not negotiate h2.
-
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -22,8 +20,6 @@ use super::tls::Protocol;
 use crate::cache::wire::{record_at, skip_questions};
 use crate::native::NativeServer;
 
-/// The management server, set while `control_listen_https` equals a `listen_doh` address. The DoH
-/// listener there forwards non-DNS requests to it.
 #[derive(Clone)]
 pub(crate) struct DashboardSlot(
     Arc<onetdns_core::SnapshotCell<Option<(SocketAddr, Arc<ControlServer>)>>>,
@@ -40,7 +36,6 @@ impl DashboardSlot {
         self.0.store(Arc::new(shared));
     }
 
-    /// The slot as seen by the DoH listener on `addr`.
     pub(crate) fn at(&self, addr: SocketAddr) -> DashboardAt {
         DashboardAt {
             slot: self.clone(),
@@ -56,7 +51,7 @@ pub(crate) struct DashboardAt {
 }
 
 impl DashboardAt {
-    /// Read per connection, so new connections stop reaching it once the dashboard moves.
+    /// Read per connection, so none reaches a dashboard that has moved.
     fn for_client(&self, peer: SocketAddr) -> Option<Dashboard> {
         let slot = self.slot.0.load();
         let (addr, web) = slot.as_ref().as_ref()?;
@@ -68,7 +63,6 @@ impl DashboardAt {
     }
 }
 
-/// The management server as the web server of one connection.
 #[derive(Clone)]
 struct Dashboard {
     web: Arc<ControlServer>,
@@ -89,9 +83,7 @@ impl Web for Dashboard {
     }
 }
 
-/// max-age for the response `wire`. RFC 8484 caps it at the smallest answer TTL and, for a negative
-/// answer, at the SOA MINIMUM, which also holds behind an alias; 0 when there is neither. Without
-/// it, intermediate caches would guess a lifetime and could keep the answer past its TTL.
+/// RFC 8484. Without it, caches would guess a lifetime past the TTL.
 pub(crate) fn http_freshness_secs(wire: &[u8]) -> u32 {
     shortest_life(wire).unwrap_or(0)
 }
@@ -119,7 +111,6 @@ fn shortest_life(wire: &[u8]) -> Option<u32> {
     shortest
 }
 
-/// The response as an HTTP body; one that cannot be encoded becomes a 502.
 struct Body(Option<Result<DohAnswer, &'static str>>);
 
 impl Transmit for Body {
@@ -133,8 +124,7 @@ impl Transmit for Body {
     }
 }
 
-/// The identity of a client's path token, if a client entry lists it: anyone can make one up. A
-/// refused token is logged by its identity, never by the token.
+/// Anyone can make a token up, and a refused one is logged by its identity.
 fn path_token(
     handler: &NativeServer,
     transport: &'static str,
@@ -162,9 +152,7 @@ fn path_token(
     None
 }
 
-/// The identity of a request's path token, if it has one, or the status that refuses the request.
-/// What has no answer in DNS is the request's fault, so it gets a 4xx; a 5xx means a server fault,
-/// and clients would resend to the same server.
+/// A 4xx for what has no answer in DNS; on a 5xx clients would send it again.
 pub(crate) fn admit(
     handler: &NativeServer,
     transport: &'static str,
@@ -183,7 +171,7 @@ pub(crate) fn admit(
     identity.map(Some).ok_or("403")
 }
 
-/// What names the client: its certificate, which proves a private key, over a bearer token.
+/// The certificate proves a private key, so it goes before a bearer token.
 pub(crate) fn auth_identity<'a>(
     certificate: Option<&'a str>,
     token: Option<&'a TokenIdentity>,
@@ -191,8 +179,6 @@ pub(crate) fn auth_identity<'a>(
     certificate.or(token.map(TokenIdentity::as_str))
 }
 
-/// What a DoH listener serves: DNS, the `oblivious` services, and the management server while
-/// `dashboard` holds one.
 pub(super) struct Doh {
     pub handler: Arc<NativeServer>,
     pub path: String,
@@ -234,12 +220,10 @@ pub(super) struct Http {
 enum Version {
     H1(H1),
     H2(Box<H2>),
-    /// An HTTP/1.1 connection whose one request is for the management server.
     Web(Box<ControlConnection>),
 }
 
 impl Http {
-    /// Goes on as a connection of the management server, with the input that is for it.
     fn turn_to_web(
         &mut self,
         input: &mut [u8],
@@ -387,7 +371,6 @@ impl Client {
         body.0.transpose()
     }
 
-    /// The HTTP/1.1 response to `errand`, which may wait for a target or a gateway.
     fn run(&self, errand: &Errand) -> Option<Vec<u8>> {
         let service = self.doh.oblivious.as_deref()?;
         let resolve = |query: &[u8]| self.resolve(query);
@@ -416,7 +399,6 @@ impl Client {
     }
 }
 
-/// A connection's client while its input is read.
 struct Visit<'a, 'q> {
     client: &'a Client,
     queries: &'a mut Queries<'q>,

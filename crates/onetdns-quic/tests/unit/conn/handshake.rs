@@ -55,9 +55,7 @@ fn retry_path_handshake_completes_like_doq_listener() {
     tp.original_destination_connection_id = Some(original_dcid);
     tp.retry_source_connection_id = Some(cid(retry_scid));
 
-    // A server that sent a Retry may pick another ID in its first Initial after it, and real
-    // public servers do. A different value here catches checking both parameters against one
-    // value.
+    // A server may pick another ID in its first Initial after a Retry, and real ones do.
     let server_scid = b"AFTERRTY";
     assert_ne!(server_scid, retry_scid);
     let mut server = Connection::new_server(server_cfg(vec![b"doq".to_vec()]), server_scid, tp);
@@ -104,9 +102,6 @@ fn loopback_quic_handshake_completes() {
 }
 
 #[test]
-/// Only a server may send one. A server that decided to close but still sent its handshake
-/// reply would hand its certificate chain to the rejected peer and spend what it may send
-/// before address validation. The close must be readable with the client's Initial keys.
 fn client_cannot_send_stateless_reset_token_parameter() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -158,7 +153,6 @@ fn client_cannot_send_stateless_reset_token_parameter() {
     );
 }
 
-/// Assumes the sender sent in offset order and panics otherwise.
 fn sent_crypto(sender: &Connection, dgs: &[Vec<u8>]) -> [Vec<u8>; 2] {
     let mut streams = [Vec::new(), Vec::new()];
     for dg in dgs {
@@ -250,8 +244,6 @@ fn handshake_data_waiting_for_a_gap_is_paid_for_by_the_handshake_budget() {
 }
 
 #[test]
-/// Data inside the received range is dropped. New data past its end comes after TLS left that
-/// level and cannot be processed: the PROTOCOL_VIOLATION of RFC 9001.
 fn handshake_data_at_a_finished_level_is_only_accepted_as_retransmission() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -287,7 +279,6 @@ fn handshake_data_at_a_finished_level_is_only_accepted_as_retransmission() {
     );
 }
 
-/// A client that has sent its hello, and the Initial and Handshake data the server answers it with.
 fn answered_client() -> (Connection, [Vec<u8>; 2]) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -311,8 +302,6 @@ fn answered_client() -> (Connection, [Vec<u8>; 2]) {
 }
 
 #[test]
-/// Initial bytes after ServerHello, right behind it or past a gap, cannot be processed once TLS has
-/// moved to the Handshake level; RFC 9001 makes this PROTOCOL_VIOLATION.
 fn bytes_left_behind_a_level_change_are_a_protocol_violation() {
     let (mut client, [mut hello, _]) = answered_client();
     hello.extend_from_slice(&[8, 0]);
@@ -325,13 +314,10 @@ fn bytes_left_behind_a_level_change_are_a_protocol_violation() {
 }
 
 #[test]
-/// RFC 9001 has such data kept until TLS reaches the level. Dropping it means waiting for a
-/// retransmission; passing it at the current level makes TLS reject it.
 fn handshake_data_ahead_of_the_tls_level_waits_for_it() {
     let (mut client, [hello, handshake]) = answered_client();
 
-    // Data goes in without packets, so update the peer IDs as receiving the server's Initial
-    // would; otherwise the transport parameter ID check closes the connection.
+    // Data goes in without packets, so set the peer ID as receiving an Initial would.
     client.peer_cids.in_use.cid = cid(b"SERVERID");
     client.opening.as_mut().unwrap().peer_scid = Some(cid(b"SERVERID"));
     assert_eq!(client.on_crypto(HANDSHAKE, 0, handshake), Ok(()));
@@ -344,8 +330,6 @@ fn handshake_data_ahead_of_the_tls_level_waits_for_it() {
 }
 
 #[test]
-/// Accepting a Retry after the Handshake keys are gone would restart the connection from the
-/// ClientHello. RFC 9000 drops a Retry once a server Initial has been processed.
 fn retry_after_handshake_is_ignored() {
     let (mut client, _server) = established_doq_pair();
     let before = client.peer_cids.in_use.cid;
@@ -359,8 +343,6 @@ fn retry_after_handshake_is_ignored() {
 }
 
 #[test]
-/// The tag shows that a Retry comes from a server that saw the client's Initial, and RFC 9000 has a
-/// client take one Retry, with a token and an ID in it.
 fn a_client_takes_one_genuine_retry() {
     let retry = |odcid: &[u8], scid: &[u8], token_len| {
         crate::testing::build_retry(odcid, b"CLIENTID", scid, &vec![0xab; token_len])
@@ -409,8 +391,6 @@ fn a_server_takes_no_retry() {
 }
 
 #[test]
-/// RFC 9000 authenticates the connection IDs of a handshake this way: one changed on the path is
-/// not the one the peer names.
 fn parameters_must_name_the_connection_ids_used() {
     let naming =
         |original: Option<&[u8]>, initial: Option<&[u8]>, retry: Option<&[u8]>| TransportParams {
@@ -498,8 +478,6 @@ fn each_side_goes_by_what_the_other_announced() {
 }
 
 #[test]
-/// TLS goes on after the parameters, as when a ticket comes, and taking them again would undo what
-/// the peer has raised since.
 fn the_peers_parameters_are_taken_once() {
     let (mut client, [hello, handshake]) = answered_client();
     client.opening.as_mut().unwrap().peer_scid = Some(cid(b"SERVERID"));
@@ -514,8 +492,6 @@ fn the_peers_parameters_are_taken_once() {
 }
 
 #[test]
-/// RFC 9000 lets only a server send a preferred address, and not one using a zero-length
-/// connection ID.
 fn misplaced_preferred_address_is_a_transport_parameter_error() {
     let mut client_tp = TransportParams::server_defaults();
     client_tp.preferred_address = Some(preferred_address(b"PREFERID"));
@@ -591,8 +567,6 @@ fn accepting_early_data() -> onetdns_tls::ServerResumption {
     }
 }
 
-/// A client that may send early data to a server with `res`, and a server that takes it if
-/// `accepts`.
 fn early_pair(accepts: bool) -> (Connection, Connection) {
     let res = accepting_early_data();
     let client = Connection::new_client(
@@ -617,7 +591,6 @@ fn early_pair(accepts: bool) -> (Connection, Connection) {
 }
 
 #[test]
-/// Until the parameters come, early data keeps to the limits the server allowed before.
 fn a_query_past_the_remembered_limits_goes_out_under_the_new_ones() {
     let (mut client, mut server) = early_pair(true);
     client.peer_max_streams_bidi = 1;
@@ -633,8 +606,6 @@ fn a_query_past_the_remembered_limits_goes_out_under_the_new_ones() {
 }
 
 #[test]
-/// STOP_SENDING queued as early data, sent or not, reaches the server whether it takes early data
-/// or not.
 fn frames_queued_as_early_data_all_reach_the_server() {
     for accepts in [true, false] {
         let (mut client, mut server) = early_pair(accepts);
@@ -825,7 +796,6 @@ fn a_hello_retry_request_refuses_early_data_at_once() {
 }
 
 #[test]
-/// The hello that answers a HelloRetryRequest costs the handshake, and waits as the first does.
 fn each_held_hello_waits_until_it_is_answered() {
     for (send_key_share, hellos) in [(true, 1), (false, 2)] {
         let mut server = Connection::new_server(
@@ -908,10 +878,7 @@ fn a_held_hello_the_server_cannot_answer_closes_the_connection() {
 }
 
 #[test]
-/// RFC 9000 forbids rolling back packet numbers in any space after a Retry; 0-RTT keys survive
-/// a Retry, so a rollback would protect different content with the same nonce. A server that
-/// sent a Retry dropped its 0-RTT, so waiting for loss detection would delay the query by a
-/// PTO.
+/// RFC 9000 forbids rolling back packet numbers after a Retry, as 0-RTT keys survive it.
 fn retry_keeps_packet_numbers_and_resends_early_data() {
     use crate::retry::{parse_initial_header, RetryKey};
     use crate::testing::build_retry;

@@ -7,24 +7,16 @@ use std::sync::{Arc, Mutex};
 use crate::wasmrt::{Instance, InstanceState, Module, ValType, Value};
 use crate::{Action, PolicyError, PolicyInput, ResponseInput, ResponseVerdict};
 
-/// Instruction budget for one plugin call; without it, a plugin that loops forever holds a worker
-/// forever. Running out traps, and the failure mode applies.
 const FUEL_LIMIT: u64 = 50_000;
 
-/// Linear memory cap per call; enough for the policy context.
 const MEM_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 const STATE_POOL_MAX: usize = 4;
 
-/// States whose memory grew past this are dropped instead of pooled; otherwise one large call would
-/// keep its memory for the plugin's lifetime.
 const STATE_POOL_RETAIN_MEM_MAX: usize = 2 * 1024 * 1024;
 
-/// What a plugin failure does. The default refuses (fail-closed): passing queries the policy could
-/// not judge amounts to turning the policy off, so that happens only when the operator picks open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FailureMode {
-    /// Pass despite the failure, trading correctness for availability.
     Open,
     ClosedBlock,
     #[default]
@@ -68,7 +60,6 @@ pub struct PluginMetrics {
     pub eval_total: AtomicU64,
     pub error_total: AtomicU64,
 
-    /// Calls that ran out of fuel; finds plugins whose budget is too small.
     pub timeout_total: AtomicU64,
     pub block_total: AtomicU64,
 
@@ -79,31 +70,22 @@ pub struct PluginMetrics {
 pub struct PluginMetricsSnapshot {
     pub eval_total: u64,
     pub error_total: u64,
-    /// Calls that ran out of fuel.
     pub timeout_total: u64,
     pub block_total: u64,
     pub latency_us_total: u64,
 }
 
-/// One WASM policy plugin. The module is parsed once and instantiated per call; instance states are
-/// pooled, so calls do not allocate memory afresh.
 pub struct WasmPolicy {
     module: Arc<Module>,
-    /// Shown in logs and the dashboard.
     name: String,
     fail_mode: FailureMode,
     metrics: PluginMetrics,
     state_pool: Mutex<Vec<InstanceState>>,
-    /// Whether the plugin exports on_response.
     response_hook: bool,
 }
 
 impl WasmPolicy {
-    /// Parses the module and checks the ABI, including the signatures of the required exports
-    /// (memory, alloc, evaluate). Checking names alone would let a mismatched function trap only
-    /// when called, mid-query, where it falls to the failure mode; it must be caught at load.
-    ///
-    /// on_response is optional: checked when present, otherwise the response hook is off.
+    /// Types are checked at load: a mismatch would trap only in a query.
     pub fn from_wasm(bytes: &[u8]) -> Result<Self, PolicyError> {
         let module = Arc::new(Module::parse(bytes).map_err(|e| PolicyError::Wasm(e.to_string()))?);
         if !module.has_memory_export("memory") {
@@ -179,8 +161,6 @@ impl WasmPolicy {
         }
     }
 
-    /// Execution errors, traps, and fuel exhaustion all map to the failure mode, so a plugin defect
-    /// cannot break query handling.
     pub fn evaluate(&self, input: &PolicyInput) -> Action {
         let start = std::time::Instant::now();
         self.metrics.eval_total.fetch_add(1, Ordering::Relaxed);
@@ -204,11 +184,6 @@ impl WasmPolicy {
         action
     }
 
-    /// A failure with no fuel left counts as budget exhaustion, apart from other traps, so plugins
-    /// with too small a budget can be found.
-    ///
-    /// The instance state goes back to the pool even after a failure: memory is reset when the next
-    /// call starts, so nothing leaks between calls.
     fn try_eval(&self, input: &PolicyInput) -> Result<Action, String> {
         let state = {
             let mut pool = self.state_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -277,12 +252,8 @@ impl WasmPolicy {
         result
     }
 
-    /// Bounds the response context size.
     const RESP_CTX_MAX_ADDRS: usize = 16;
 
-    /// Serializes the response context in the guest ABI layout, all little-endian. The name and
-    /// address list are cut at their caps; without them, one huge response would push that much
-    /// context into guest memory.
     fn encode_response_context(input: &ResponseInput) -> Vec<u8> {
         let qname = input.qname.as_bytes();
         let qname = &qname[..qname.len().min(255)];
@@ -313,9 +284,6 @@ impl WasmPolicy {
         ctx
     }
 
-    /// Memory for the context must come from the guest's alloc; writing anywhere else would
-    /// overwrite memory the guest is using. An unknown return code is an error, so the failure mode
-    /// applies.
     fn eval_response_in(
         inst: &mut Instance,
         input: &ResponseInput,
@@ -347,18 +315,13 @@ impl WasmPolicy {
         }
     }
 
-    /// Query context ABI version. Bump it with any layout change: there is no negotiation, so this
-    /// is the only way a guest knows whether it understands the context.
+    /// Plugins know the layout only by this number.
     const CTX_VERSION: u16 = 1;
 
-    /// Offset of the client address in the context.
     const CTX_ADDR: usize = 8;
 
-    /// Fixed header length before the variable-length tail.
     const CTX_HEADER_LEN: usize = 36;
 
-    /// Serializes the query context in the guest ABI layout: a little-endian fixed header, then the
-    /// name and client ID, each cut at 255 octets.
     fn encode_context(input: &PolicyInput) -> Vec<u8> {
         let qname = input.qname.as_bytes();
         let qname = &qname[..qname.len().min(255)];
@@ -391,8 +354,7 @@ impl WasmPolicy {
         ctx
     }
 
-    /// A rewrite (code 4) passes its address by overwriting the client address field in the
-    /// context, since one return value cannot carry an address.
+    /// One return value cannot carry an address, so a rewrite puts it in the context.
     fn eval_in(inst: &mut Instance, input: &PolicyInput) -> Result<Action, String> {
         let call_i32 = |inst: &mut Instance, name: &str, args: Vec<Value>| -> Result<i32, String> {
             match inst.call_export(name, args)?.first() {

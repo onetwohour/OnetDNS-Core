@@ -16,7 +16,6 @@ fn off_mode_passes() {
 }
 
 #[test]
-/// A leaf trusted through a certificate pin has no issuer in the path.
 fn missing_issuer_softfails_or_hardfails() {
     let (certs, _key) = onetdns_transport::self_signed_material("leaf.test").unwrap();
     let leaf = X509::parse(&certs[0]).unwrap();

@@ -25,7 +25,6 @@ fn rfc_4648_vectors_round_trip() {
 }
 
 #[test]
-/// Otherwise one hash would have several spellings.
 fn every_byte_string_has_one_spelling() {
     assert_eq!(from_base32hex(b"00"), Some(vec![0]));
     assert_eq!(from_base32hex(b"0"), None, "5비트가 남는 길이");

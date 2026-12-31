@@ -1,11 +1,4 @@
-//! Checks that the OnetDNS TLS parser accepts what rustls accepts. It mutates seeds, feeds both and
-//! reports inputs where they disagree: accepted only by OnetDNS means OnetDNS lets through what
-//! others reject, rejected only by OnetDNS means real clients cannot connect. A ClientHello
-//! accepted only by OnetDNS is retried in rustls without the extensions OnetDNS does not interpret;
-//! if rustls still rejects it, it goes into a real server handshake to see whether the server
-//! answers with a ServerHello.
-//!
-//! This is a separate workspace so its dependencies stay out of the root workspace.
+//! Exits with 1 when the server answers a ClientHello that rustls rejects.
 
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
@@ -43,10 +36,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().take(400).map(|x| format!("{x:02x}")).collect()
 }
 
-/// Matches the scope of our parser: anything that is not a client or server first message, or whose
-/// declared length differs from the body, counts as rejected. rustls accepts Finished and unknown
-/// bodies without parsing them and ignores bytes past the declared length; without this filter
-/// those would show up as rustls-only accepts.
+/// rustls takes unknown bodies unparsed and ignores bytes past the declared length.
 fn rustls_accepts(data: &[u8]) -> bool {
     let [typ, l0, l1, l2, body @ ..] = data else {
         return false;
@@ -64,9 +54,7 @@ fn rustls_accepts(data: &[u8]) -> bool {
     matches!(Message::try_from(plain), Ok(m) if matches!(m.payload, MessagePayload::Handshake { .. }))
 }
 
-/// RFC 8446 has unknown extensions ignored. rustls parses some extensions OnetDNS does not, so
-/// inputs that break only those are rejected by rustls alone; the implementations truly disagree
-/// only if rustls still rejects with them removed.
+/// RFC 8446 has unknown extensions ignored, and rustls parses some OnetDNS does not.
 fn rustls_accepts_interpreted_part(hello: &ClientHello) -> bool {
     let mut interpreted = hello.clone();
     interpreted
@@ -92,7 +80,6 @@ fn ours_accepts(data: &[u8]) -> bool {
     }
 }
 
-/// Connection that serves fixed input and collects the output.
 struct Replay {
     input: Cursor<Vec<u8>>,
     output: Vec<u8>,
@@ -115,8 +102,7 @@ impl Write for Replay {
     }
 }
 
-/// Only checks whether the server answers the first message. The certificate and signature just
-/// need to be well-formed: the server uses them after it has already sent ServerHello.
+/// Never verified: the server uses these only after its ServerHello.
 fn probe_server() -> Arc<ServerConfig> {
     Arc::new(ServerConfig {
         cert_chain: vec![vec![0x30, 0x00]],
@@ -129,8 +115,7 @@ fn probe_server() -> Arc<ServerConfig> {
     })
 }
 
-/// Sends the message as one plaintext handshake record and checks that the first record written is
-/// a handshake. A HelloRetryRequest has the same form and counts as an answer.
+/// A HelloRetryRequest has the same form and counts as an answer.
 fn ours_server_answers(data: &[u8], cfg: &Arc<ServerConfig>) -> bool {
     let Ok(len) = u16::try_from(data.len()) else {
         return false;
@@ -180,8 +165,6 @@ fn havoc(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Exits with 1 when our server answered a ClientHello that rustls rejects even without the
-/// extensions OnetDNS does not interpret.
 fn main() {
     let iters: u64 = std::env::args()
         .nth(1)

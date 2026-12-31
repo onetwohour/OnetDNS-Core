@@ -1,5 +1,3 @@
-//! Proposals from this node until they commit.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -10,8 +8,7 @@ use super::RaftHandle;
 
 pub(super) const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The callers waiting for their proposals. SeqCst on both fields: either a caller sees the node
-/// closed, or the node that closed sees the caller waiting.
+/// SeqCst on both: a caller sees the node closed, or the node sees the caller.
 pub(super) struct Proposals {
     open: AtomicBool,
     pending: AtomicUsize,
@@ -25,7 +22,6 @@ impl Proposals {
         }
     }
 
-    /// `None` once closed.
     fn begin<'a>(&'a self, progress: &'a Progress) -> Option<PendingProposal<'a>> {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let pending = PendingProposal {
@@ -44,14 +40,12 @@ impl Proposals {
     }
 }
 
-/// Counts a proposal in flight and releases it on every path, failures included.
 struct PendingProposal<'a> {
     proposals: &'a Proposals,
     progress: &'a Progress,
 }
 
 impl Drop for PendingProposal<'_> {
-    /// The last one wakes the apply thread.
     fn drop(&mut self) {
         if self.proposals.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.progress.signal();
@@ -59,19 +53,11 @@ impl Drop for PendingProposal<'_> {
     }
 }
 
-/// The caller decides from this what to do with state it changed alongside the proposal. An entry
-/// in the log may still commit after the caller gave up waiting, so answering that it will not
-/// apply would be false.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposalError {
-    /// Never entered the log; will not apply.
     Rejected(String),
-    /// The caller's check refused it, so it never entered the log; will not apply.
     Refused(String),
-    /// Entered the log but was overwritten after a leader change; will not apply.
     Discarded,
-    /// May be in the log, but the commit was not confirmed; if it commits later, every node applies
-    /// it.
     Undetermined(String),
 }
 
@@ -95,11 +81,6 @@ impl From<ProposalError> for String {
 const STOPPED: &str = "Cannot propose a change to a stopped Raft node";
 
 impl RaftHandle {
-    /// Waits until the entry commits and returns its index. `check` judges the entry against the
-    /// state machine with every earlier entry applied, and the entry goes in right after them; if
-    /// another goes in first, `check` runs again. Every node applies a committed entry, so one the
-    /// state machine cannot take would stop them all. On failure the error says whether the entry
-    /// might still apply.
     pub fn propose(
         &self,
         data: Vec<u8>,
@@ -119,8 +100,7 @@ impl RaftHandle {
             if (node.last_index(), node.term()) != end {
                 continue;
             }
-            // A stop sets the flag under this lock, so a check that outlasted the shutdown drain
-            // adds nothing to the log of a stopped node.
+            // The stop is set under this lock, so nothing enters the log of a stopped node.
             if shared.stopped.is_raised() {
                 return Err(ProposalError::Rejected(STOPPED.into()));
             }
@@ -161,7 +141,6 @@ impl RaftHandle {
         }
     }
 
-    /// Where the log ends, as index and term, once this leader has applied all of it.
     fn settled(&self, deadline: Instant) -> Result<(u64, u64), ProposalError> {
         let shared = &*self.shared;
         loop {
@@ -189,8 +168,6 @@ impl RaftHandle {
     }
 }
 
-/// What became of the entry proposed at `index` in `term`, once the entry applied at that index
-/// has `applied_term`: 0 when a snapshot replaced it, and then which entry applied is unknown.
 fn outcome(index: u64, term: u64, applied_term: u64) -> Result<u64, ProposalError> {
     match applied_term {
         0 => Err(ProposalError::Undetermined(

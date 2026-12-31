@@ -1,6 +1,3 @@
-//! Finds out in the background which encryptions a server answers over. One thread runs every probe
-//! and ends once none is left.
-
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -22,19 +19,14 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue {
     waker: None,
 });
 
-/// Probes the thread has yet to take.
 struct Queue {
     waiting: Vec<Probe>,
-    /// Wakes the thread, while there is one.
     waker: Option<Arc<Waker>>,
 }
 
-/// Asks a server over each encryption not known to fail, in order, until one answers. Trying the
-/// next in the same probe keeps a server that offers only DoT from being asked in plaintext until
-/// another probe. Dropping a probe gives back its place and the server's mark.
+/// In one probe, so a server with only DoT is not asked in plaintext until the next.
 pub(super) struct Probe {
     server: Endpoints,
-    /// The endpoint being asked.
     key: Key,
     request: Message,
     _place: Place<'static>,
@@ -47,14 +39,11 @@ impl Drop for Probe {
 }
 
 impl Probe {
-    /// None when nothing is to be asked, or when probes hold as many places as are left for
-    /// queries.
     pub(super) fn claim(server: Endpoints, request: &Message) -> Option<Self> {
         Self::claim_in(&PROBES, upstream::left(), server, request)
     }
 
-    /// Asks the server's shard first: after every plaintext answer each server of the zone comes
-    /// here, and nearly all have a route or failed.
+    /// The shard first: nearly every server that comes here has a route or failed.
     fn claim_in(
         places: &'static Places,
         limit: usize,
@@ -75,7 +64,6 @@ impl Probe {
         })
     }
 
-    /// Hands the probe to the thread, which it starts if none runs.
     pub(super) fn run(self) {
         let mut queue = QUEUE.lock_recover();
         let waker = match &queue.waker {
@@ -96,8 +84,6 @@ impl Probe {
         }
     }
 
-    /// Asks over the encryption claimed, or over the next while that cannot start. None once there
-    /// is none.
     fn ask(mut self) -> Option<Asking> {
         loop {
             let (endpoint, encryption) = self.key;
@@ -116,7 +102,6 @@ impl Probe {
         }
     }
 
-    /// Moves on from an endpoint whose outcome is on record. None when no other is to be asked.
     fn next(mut self) -> Option<Self> {
         let mut memory = memory().lock_hashed(self.server.hash);
         let next = memory.claim_probe(&self.server, Instant::now());
@@ -126,14 +111,12 @@ impl Probe {
     }
 }
 
-/// A probe whose question is out.
 struct Asking {
     probe: Probe,
     exchange: ConnectionExchange,
 }
 
 impl Asking {
-    /// Does what the socket allows. None once the probe is over.
     fn advance(mut self, poller: &Poller, tag: u32) -> Option<Self> {
         while let Some(result) = self.exchange.advance(&self.probe.request, poller, tag) {
             self.exchange.close(poller, &result);
@@ -166,8 +149,6 @@ fn not_run(error: &io::Error) {
         "Could not find out which authoritative servers answer over encryption; they are asked in plaintext until the next try");
 }
 
-/// The probes handed over since the last call. None when there is none and the thread is `idle`,
-/// which then ends.
 fn handed_over(idle: bool) -> Option<Vec<Probe>> {
     let mut queue = QUEUE.lock_recover();
     if idle && queue.waiting.is_empty() {
@@ -234,14 +215,13 @@ impl Prober {
         })
     }
 
-    /// The call may be stale, its slot free or in other hands by now; then it costs one empty read.
+    /// The call may be stale; then it costs one empty read.
     fn advance(&mut self, slot: usize) {
         if let Some(asking) = self.asking[slot].take() {
             self.go_on(slot, || Some(asking));
         }
     }
 
-    /// Advances what `asks` gives and leaves it in `slot`, or frees the slot once it is over.
     fn go_on(&mut self, slot: usize, asks: impl FnOnce() -> Option<Asking>) {
         let poller = &self.poller;
         let left = catch_request(|| asks()?.advance(poller, slot as u32));

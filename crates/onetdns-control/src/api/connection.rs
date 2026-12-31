@@ -1,5 +1,3 @@
-//! A management connection: a request and its response, or a dashboard that stays.
-
 use std::io::ErrorKind;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -24,7 +22,6 @@ pub struct ControlConnection {
 
 enum Stage {
     Request(Arriving),
-    /// What the request leads to comes from the thread that answers it.
     Answering(Receiver<Answered>),
     Response(Response),
     Dashboard(Arc<Viewer>),
@@ -46,7 +43,6 @@ impl ControlConnection {
         }
     }
 
-    /// Has a thread answer the whole request. The socket is left alone until it has.
     fn hand_over(&mut self, queries: &mut Queries<'_>, out: &mut Vec<u8>) -> Next {
         let Stage::Request(arriving) = std::mem::replace(&mut self.stage, Stage::Over) else {
             return Next::End;
@@ -86,7 +82,6 @@ impl ControlConnection {
         Next::End
     }
 
-    /// Returns how much of `input` it read, and the code to close with if it is to.
     fn read_frames(viewer: &Viewer, input: &mut [u8], out: &mut Vec<u8>) -> (usize, Option<u16>) {
         let mut used = 0;
         loop {

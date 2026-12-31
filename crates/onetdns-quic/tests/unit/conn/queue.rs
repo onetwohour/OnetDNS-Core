@@ -19,17 +19,14 @@ impl SentPackets {
         self.live
     }
 
-    /// Oldest first.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &SentPacket> {
         self.slots.iter().filter_map(Slot::live)
     }
 
-    /// The frames `packet` would resend.
     fn frames_of(&self, packet: &SentPacket) -> impl Iterator<Item = &OutFrame> {
         self.frames.range(self.at(&packet.frames)).flatten()
     }
 
-    /// The frames all listed packets would resend, oldest first.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &OutFrame> {
         self.frames.iter().flatten()
     }
@@ -143,9 +140,6 @@ fn a_newer_limit_replaces_the_queued_one_of_its_kind() {
 }
 
 #[test]
-/// Whatever order packets are acknowledged, lost and probed in, the list holds the rest in order
-/// with their own frames, the totals match them, no hole stays at either end, and the room left
-/// behind is given back.
 fn acknowledged_lost_and_probed_packets_leave_in_any_order() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = |bound: u64| {
@@ -155,7 +149,6 @@ fn acknowledged_lost_and_probed_packets_leave_in_any_order() {
         state % bound
     };
     let mut sent = SentPackets::default();
-    // Each packet's size and the data of its one frame, 0 once a probe moved the frame.
     let mut model: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
     let carried = |pn, len| if len > 0 { vec![pn] } else { Vec::new() };
     let mut next = 0u64;
@@ -245,7 +238,6 @@ fn acknowledged_lost_and_probed_packets_leave_in_any_order() {
 }
 
 #[test]
-/// A list that grew while many packets were in flight gives the room back once they are gone.
 fn the_list_gives_back_its_room_after_a_peak() {
     let mut sent = SentPackets::default();
     for pn in 0..64 {
@@ -262,8 +254,6 @@ fn the_list_gives_back_its_room_after_a_peak() {
 }
 
 #[test]
-/// A packet carrying one frame keeps a slot and a frame's place, what
-/// [`SentPackets::ONE_RANGE_BYTES`] counts for it.
 fn a_packet_of_one_frame_keeps_one_range() {
     let mut sent = SentPackets::default();
     for pn in 0..5 {

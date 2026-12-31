@@ -1,5 +1,3 @@
-//! Building a recursor: its settings, their defaults, and what they allow.
-
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -12,27 +10,21 @@ use crate::infra::{InfraKey, InfraStat, INFRA_KEY_MAX};
 use crate::response::is_within;
 use crate::Recursor;
 
-/// What a zone cache charges an entry on average: one datagram's largest answer.
+/// One datagram's largest answer.
 const ZONE_ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
 
-/// A cache of zone data. The zone decides how big an entry gets, so entries are charged their
-/// memory against a budget of `ZONE_ENTRY_ALLOWANCE` per entry.
 fn zone_cache<V>(entries: usize) -> Sharded<BoundedMap<Vec<u8>, V>> {
     Sharded::weighted_maps(entries, ZONE_ENTRY_ALLOWANCE)
 }
 
-/// Each of the six caches gets an equal part of the recursion caches' memory.
 fn cache_part() -> usize {
     Holder::RecursionCaches.bytes() / 6
 }
 
-/// The zone sets the iteration count and the validator must hash that often, so without a cap one
-/// query forces arbitrary hashing (CVE-2023-50868, CVE-2026-1519). NSEC3 records above it are left
-/// out of proofs and do not authenticate a denial.
+/// Every NSEC3 hash is this server's work (CVE-2023-50868, CVE-2026-1519).
 const DEFAULT_NSEC3_MAX_ITERATIONS: u16 = onetdns_dnssec::MAX_NSEC3_ITERATIONS;
 
 impl Recursor {
-    /// Other settings come from the `with_` methods.
     pub fn new(roots: Vec<SocketAddr>, timeout: Duration) -> Self {
         Self {
             roots,
@@ -78,7 +70,6 @@ impl Recursor {
         }
     }
 
-    /// The caller owns and flips the flag.
     pub fn with_authority_tcp(
         mut self,
         switch: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -92,13 +83,11 @@ impl Recursor {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Never above `onetdns_dnssec::MAX_NSEC3_ITERATIONS`.
     pub fn with_nsec3_max_iterations(mut self, max: u16) -> Self {
         self.nsec3_max_iterations = max.min(onetdns_dnssec::MAX_NSEC3_ITERATIONS);
         self
     }
 
-    /// Resizes every cache; 0 keeps the defaults.
     pub fn with_ns_cache_max(mut self, max: usize) -> Self {
         if max > 0 {
             self.infra = Sharded::maps(max);
@@ -128,10 +117,7 @@ impl Recursor {
         self
     }
 
-    /// Whether the answer or SERVFAIL comes back depends on the label and on whether this server
-    /// trusts that tag, so clients learn the anchor state from the difference. Applied to validated
-    /// answers only; an unvalidated one signals nothing. The answer has TTL 0: RFC 5011 may change
-    /// the anchors at any time, and a cached answer would report the old ones.
+    /// TTL 0, as RFC 5011 may change the anchors at any time.
     pub(crate) fn apply_sentinel(&self, qname: &Name, qtype: RecordType, out: &mut Message) {
         if !self.root_key_sentinel || !out.header.authentic_data {
             return;
@@ -174,8 +160,6 @@ impl Recursor {
         self
     }
 
-    /// Asks servers known to answer over DoT or DoQ that way first, with plaintext as the
-    /// fallback.
     pub fn with_opportunistic_encryption(
         mut self,
         encryption: Option<onetdns_forward::OpportunisticEncryption>,
@@ -199,7 +183,6 @@ impl Recursor {
         self
     }
 
-    /// Only domains the operator lists explicitly.
     pub fn with_domain_insecure(mut self, domains: Vec<Name>) -> Self {
         self.domain_insecure = domains;
         self
@@ -216,7 +199,6 @@ impl Recursor {
         }
     }
 
-    /// 0 for the preferred family; the first sort key.
     pub(crate) fn family_rank(&self, ip: IpAddr) -> u8 {
         let is_v6 = ip.is_ipv6();
         if self.prefer_ip6 && is_v6 || self.prefer_ip4 && !is_v6 {
@@ -230,19 +212,16 @@ impl Recursor {
         Self::new(default_roots(), timeout)
     }
 
-    /// For tests.
     pub fn with_port(mut self, port: u16) -> Self {
         self.port = port;
         self
     }
 
-    /// Enables validation.
     pub fn with_trust_anchors(self, anchors: Vec<onetdns_dnssec::Ds>) -> Self {
         self.trust_anchors.store(std::sync::Arc::new(anchors));
         self
     }
 
-    /// Automatic anchor updates swap anchors through this.
     pub fn anchors_handle(
         &self,
     ) -> std::sync::Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>> {
@@ -254,7 +233,6 @@ impl Recursor {
         self
     }
 
-    /// Diagnostic only, not for production.
     pub fn with_dnssec_permissive(mut self, permissive: bool) -> Self {
         self.permissive = permissive;
         self
@@ -276,14 +254,11 @@ impl Recursor {
         self
     }
 
-    /// Checks the family and the address ranges.
     pub(crate) fn server_eligible(&self, ip: IpAddr) -> bool {
         self.family_allowed(ip) && self.is_queryable(ip)
     }
 
-    /// The allow list first, then the deny list, then global routability. By default only global
-    /// addresses: querying internal ones would let a crafted delegation use this server to probe
-    /// the internal network (SSRF).
+    /// Queries to internal addresses would let a delegation probe the network (SSRF).
     pub(crate) fn is_queryable(&self, ip: IpAddr) -> bool {
         if self.allow_servers.iter().any(|n| n.contains(&ip)) {
             return true;
@@ -298,7 +273,6 @@ impl Recursor {
         self.with_trust_anchors(onetdns_dnssec::anchor::root_trust_anchors())
     }
 
-    /// 0 is ignored.
     pub fn with_recursion_limit(mut self, limit: u8) -> Self {
         if limit > 0 {
             self.max_referrals = limit as usize;
@@ -306,7 +280,6 @@ impl Recursor {
         self
     }
 
-    /// 0 is ignored.
     pub fn with_cname_limit(mut self, limit: u8) -> Self {
         if limit > 0 {
             self.max_cnames = limit as usize;
@@ -314,7 +287,6 @@ impl Recursor {
         self
     }
 
-    /// 0 is ignored.
     pub fn with_dname_limit(mut self, limit: u8) -> Self {
         if limit > 0 {
             self.max_dnames = limit as usize;
@@ -322,7 +294,6 @@ impl Recursor {
         self
     }
 
-    /// Whether the answer to a query is validated; `cd` is its CD bit.
     pub fn validates(&self, cd: bool) -> bool {
         (self.ignore_cd || !cd) && !self.trust_anchors.load().is_empty()
     }
@@ -333,7 +304,6 @@ impl Recursor {
     }
 }
 
-// The root servers of the IANA root hints, IPv4 first.
 pub fn default_roots() -> Vec<SocketAddr> {
     [
         "198.41.0.4",

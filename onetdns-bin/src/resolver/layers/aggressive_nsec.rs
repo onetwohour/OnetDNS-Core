@@ -1,5 +1,3 @@
-//! RFC 8198: synthesizes negative answers from cached NSEC and NSEC3 proofs.
-
 mod proof;
 mod tree;
 mod zone;
@@ -21,22 +19,16 @@ use zone::{NsecZone, NsecZoneEntry};
 
 /// Written only with the store lock held.
 struct NsecStore {
-    /// Record count of each zone; a whole zone is evicted at a time.
     order: BoundedMap<Box<[u8]>, usize>,
     records: usize,
 }
 
-/// One proof covers a whole span of names, so other names in it are answered without asking.
-///
-/// Only validated proofs are stored: synthesizing from unvalidated ones would spread a "does not
-/// exist" someone planted.
+/// RFC 8198. Validated proofs only, or a planted denial would spread.
 pub struct AggressiveNsecLayer {
     inner: Arc<dyn Resolver>,
-    /// Keyed by `name_class_key` of the zone apex.
     zones: ReadMostly<NsecZone>,
     store: Mutex<NsecStore>,
 
-    /// Total records.
     cap: usize,
     neg_min_ttl: u32,
     neg_max_ttl: u32,
@@ -58,7 +50,6 @@ impl AggressiveNsecLayer {
         }
     }
 
-    /// Stores the proofs of a validated denial so they answer for other names.
     fn maybe_cache(&self, response: &Message) {
         let Some((soa, negative_ttl)) = self.validated_denial(response) else {
             return;
@@ -76,9 +67,6 @@ impl AggressiveNsecLayer {
         }
     }
 
-    /// The zone's SOA in a validated negative answer, and how long the denial may answer: its
-    /// negative TTL within the configured bounds, cut to the signatures' lifetime. None for any
-    /// other response, or when that time is zero.
     fn validated_denial<'a>(&self, response: &'a Message) -> Option<(&'a Record, u32)> {
         if !response.header.authentic_data {
             return None;
@@ -115,9 +103,7 @@ impl AggressiveNsecLayer {
         (negative_ttl != 0).then_some((soa_record, negative_ttl))
     }
 
-    /// The SOA, NSEC and NSEC3 records of `soa`'s zone with the signatures over them, TTLs cut to
-    /// `negative_ttl`. None unless they prove this denial by themselves, or when one has TTL 0,
-    /// which would synthesize from an already expired proof.
+    /// None with a TTL of 0, which would answer from an expired proof.
     fn denial_records(
         &self,
         response: &Message,
@@ -181,9 +167,7 @@ impl AggressiveNsecLayer {
         replayable.then_some(eligible)
     }
 
-    /// Adds `proofs` to their zone, then keeps the store within `cap`: other zones go whole, least
-    /// recently used first, and a zone that alone outgrows the cap gives up the proofs that expire
-    /// first.
+    /// Evicts other zones whole, then this one's proofs that expire first.
     fn add_proofs(&self, zone_name: &[u8], proofs: &[Arc<Proof>], now: Uptime) {
         let build = |stored: Option<&NsecZone>| {
             let mut zone =
@@ -233,7 +217,6 @@ impl AggressiveNsecLayer {
         );
     }
 
-    /// None without a covering proof.
     fn try_synthesize(&self, request: &Message) -> Option<Message> {
         let question = request.questions.first()?;
         let qname = &question.name;
@@ -241,7 +224,7 @@ impl AggressiveNsecLayer {
         let now = Uptime::now();
         let mut key = [0u8; 257];
         let key = name_class_key(qname, question.qclass, &mut key)?;
-        // The longest stored zone answers or nothing does; a shorter one is not tried.
+        // The longest stored zone answers or nothing does.
         let (rcode, mut proof, signatures) = suffix_starts(key).find_map(|start| {
             self.zones
                 .with(&key[start..], |zone| zone.synthesize(qname, qtype, now))
@@ -268,7 +251,6 @@ impl Resolver for AggressiveNsecLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// Synthesizes when it can; otherwise asks and stores the proofs.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if req.questions.is_empty() {
             return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
@@ -277,7 +259,7 @@ impl Resolver for AggressiveNsecLayer {
             return ResolveOutcome::Response(synth);
         }
         let outcome = self.inner.resolve_outcome(&with_dnssec_records(req));
-        // Proofs that came with a name server rule would answer other names without the rule.
+        // These would answer other names without the rule.
         if let ResolveOutcome::Response(resp) = &outcome {
             self.maybe_cache(resp);
         }

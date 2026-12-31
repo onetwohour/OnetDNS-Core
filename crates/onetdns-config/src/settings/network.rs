@@ -1,5 +1,3 @@
-//! Network keys: ipset sets and the shared Redis cache.
-
 use super::load::ConfigError;
 use crate::keys::Config;
 

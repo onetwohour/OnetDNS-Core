@@ -1,5 +1,3 @@
-//! Classifies a response as an answer, a referral, or unusable, and checks bailiwick.
-
 use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use crate::alias::{cname_owner_is_valid, cname_target, dname_rewrite};
@@ -15,12 +13,11 @@ pub(crate) fn strip_out_of_bailiwick_dnames(resp: &mut Message, zone: &Name) {
         .retain(|r| !matches!(r.rdata, RData::Dname(_)) || is_within(&r.name, zone));
 }
 
-/// One of the conditions for following a referral.
 pub(crate) fn is_closer(cand: &Name, cur: &Name) -> bool {
     cand.num_labels() > cur.num_labels() && is_within(cand, cur)
 }
 
-/// Looks only at authority NS; answer NS is about the zone itself, not a delegation.
+/// NS records in the answer are about the zone itself.
 pub(crate) fn extract_referral(resp: &Message, qname: &Name) -> (Option<Name>, Vec<Name>) {
     if resp.header.rcode != ResponseCode::NoError.0
         || resp.header.authoritative
@@ -60,11 +57,7 @@ pub(crate) fn extract_referral(resp: &Message, qname: &Name) -> (Option<Name>, V
     (Some(zone), ns)
 }
 
-/// When one server serves parent and child, it answers from the child, so the cut's NS comes in
-/// the answer section rather than a referral's authority section; RFC 9156 treats that as a cut
-/// too. Not following it would mistake the current zone for the parent and discard a negative
-/// answer carrying the child's SOA as irrelevant. The name asked must be deeper than the current
-/// zone; the zone's own apex NS is not a cut. Returns the cut's name server names.
+/// RFC 9156: a server of both parent and child answers from the child, which is a cut too.
 pub(crate) fn answer_zone_cut(resp: &Message, plan: &NextQuery, zone: &Name) -> Option<Vec<Name>> {
     if plan.is_final
         || plan.mtype != RecordType::NS
@@ -89,10 +82,7 @@ pub(crate) fn answer_zone_cut(resp: &Message, plan: &NextQuery, zone: &Name) -> 
     (!ns.is_empty()).then_some(ns)
 }
 
-/// A final answer from a zone below the current one, served by the same server: no NS query
-/// showed the cut, because the query name is the child's apex or minimization was abandoned. The
-/// answer still names its zone, as the signer of its RRSIGs or the owner of a negative answer's
-/// SOA. Returns the shallowest such zone; a deeper one is found from there.
+/// The signer of the RRSIGs or the owner of the SOA names the zone that answered.
 pub(crate) fn hidden_zone_cut(resp: &Message, qname: &Name, zone: &Name) -> Option<Name> {
     if !resp.header.authoritative {
         return None;
@@ -122,7 +112,6 @@ pub(crate) fn has_direct_qtype_answer(resp: &Message, qname: &Name, qtype: Recor
     })
 }
 
-/// A record of `rtype`, or an RRSIG over that type.
 pub(crate) fn is_type_or_rrsig_over(record: &Record, rtype: RecordType) -> bool {
     record.rtype == rtype
         || record.rtype == RecordType::RRSIG
@@ -130,19 +119,14 @@ pub(crate) fn is_type_or_rrsig_over(record: &Record, rtype: RecordType) -> bool 
                 .is_some_and(|signature| signature.type_covered == rtype.0)
 }
 
-/// How a resolution ends, which decides what is validated and what of the response is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Terminal {
-    /// An RRset at the name: the one asked for, or an alias leading on.
     Answer,
-    /// NXDOMAIN or NODATA.
     Denial,
-    /// YXDOMAIN: a DNAME's substitution would exceed the name length.
     DnameOverflow,
 }
 
 impl Terminal {
-    /// For a response in which no alias leads on from `qname`.
     pub(crate) fn of(response: &Message, qname: &Name, qtype: RecordType) -> Self {
         if is_dname_yxdomain(response, qname) {
             Self::DnameOverflow
@@ -156,7 +140,6 @@ impl Terminal {
     }
 }
 
-/// A DNAME result exceeding the name length gives YXDOMAIN, also a final answer.
 pub(crate) fn is_dname_yxdomain(resp: &Message, qname: &Name) -> bool {
     resp.header.rcode == ResponseCode::YXDomain.0
         && resp.header.authoritative
@@ -170,7 +153,6 @@ pub(crate) fn is_dname_yxdomain(resp: &Message, qname: &Name) -> bool {
         })
 }
 
-/// The basis of a negative answer.
 fn has_relevant_soa(resp: &Message, qname: &Name, zone: &Name) -> bool {
     is_within(qname, zone)
         && resp.authorities.iter().any(|record| {
@@ -191,16 +173,12 @@ pub(crate) fn is_relevant_positive(resp: &Message, qname: &Name, qtype: RecordTy
         && (has_direct_qtype_answer(resp, qname, qtype) || has_relevant_alias(resp, qname))
 }
 
-/// Requires the AA bit and zone relevance; accepting any server's NXDOMAIN would let anyone
-/// delete arbitrary names.
+/// Any server's NXDOMAIN without AA could delete arbitrary names.
 pub(crate) fn is_authoritative_negative(resp: &Message, qname: &Name, zone: &Name) -> bool {
     resp.header.authoritative && has_relevant_soa(resp, qname, zone)
 }
 
-/// RFC 2308 lists this shape as a form of NODATA. Load-balancing authorities often give an alias
-/// for A and answer other types this way; refusing it would make every server of the zone look
-/// failed and end in SERVFAIL. Without an SOA there is no negative TTL, and the cache layer
-/// declines to store it. In a signed zone the denial validation requires an SOA, so it is bogus.
+/// RFC 2308 lists this shape as NODATA, and load balancers send it.
 fn is_bare_authoritative_nodata(resp: &Message, qname: &Name, zone: &Name) -> bool {
     resp.header.rcode == ResponseCode::NoError.0
         && resp.header.authoritative
@@ -222,9 +200,6 @@ fn retryable_rcode(rcode: u16) -> bool {
     )
 }
 
-/// The ID and question must match what this server sent, and the rcode must be usable; otherwise
-/// the next server is tried. A negative answer from a zone below the current one is usable because
-/// it shows a cut; it is asked again from that zone.
 pub(crate) fn response_usable_for_iteration(resp: &Message, query: &Message, zone: &Name) -> bool {
     let Some(question) = query.questions.first() else {
         return false;
@@ -252,16 +227,13 @@ pub(crate) fn response_usable_for_iteration(resp: &Message, query: &Message, zon
     }
 }
 
-/// NODATA, for example.
 pub(crate) fn is_terminal_response(resp: &Message, qname: &Name, zone: &Name) -> bool {
     resp.header.rcode == ResponseCode::NoError.0
         && (is_authoritative_negative(resp, qname, zone)
             || is_bare_authoritative_nodata(resp, qname, zone))
 }
 
-/// Keeps only records related to the query name and zone; passing on unrelated records an
-/// upstream added would poison the cache. NSEC and NSEC3 of the zone stay with an answer too, as
-/// the proof a wildcard expansion needs.
+/// Unrelated records would poison the cache. NSEC stays, as wildcards need it.
 pub(crate) fn sanitize_terminal_response(
     response: &mut Message,
     qname: &Name,

@@ -42,12 +42,9 @@ fn ask_doq(endpoint: SocketAddr, name: &str) -> Result<Message, ForwardError> {
     ask_within(endpoint, Encryption::Doq, name, SOON * 3)
 }
 
-/// More than loopback needs, and more than a probe that has to give up on DoQ: a closed UDP port
-/// reports nothing on Windows, so such a probe reaches DoT only once DoQ has timed out.
+/// A closed UDP port reports nothing on Windows, so DoT is tried only after DoQ times out.
 const SOON: Duration = Duration::from_secs(10);
 
-/// Its certificate names no address the client knows, so a handshake that completes proves
-/// nothing was checked.
 fn doq_server(act: impl FnMut(&Message, &Arrival) -> Act + Send + 'static) -> QuicUpstream {
     quic_upstream(b"doq", "unrelated.test", act)
 }
@@ -56,7 +53,6 @@ fn answer(query: &Message, _: &Arrival) -> Act {
     Act::Answer(answer_for(query, ANSWER))
 }
 
-/// A memory of its own and a server to remember in it, asked over DoQ first.
 fn remembering(answered: bool) -> (Memory, Endpoints) {
     let endpoint = SocketAddr::from(([192, 0, 2, 1], 853));
     let hasher = RandomState::new();
@@ -93,7 +89,6 @@ fn memory_keeps_answers_for_persistence_and_failures_for_damping() {
 }
 
 #[test]
-/// A zone may name anyone's address, and the first DoQ packet is many times what made it go out.
 fn a_server_that_has_not_answered_is_probed_over_dot_alone() {
     let (mut memory, mut server) = remembering(false);
     let [doq, dot] = server.keys;
@@ -221,8 +216,6 @@ fn a_server_that_answers_wrongly_over_doq_is_asked_over_dot_in_the_same_probe() 
 }
 
 #[test]
-/// The third query fails on a kept connection, and the one opened in its place spends a ticket.
-/// It answers from early data, so its own ticket comes only with the next answer.
 fn every_doq_connection_leaves_a_ticket_of_its_own() {
     let mut answered = HashSet::new();
     let upstream = doq_server(move |query, arrival| {
@@ -252,8 +245,6 @@ fn every_doq_connection_leaves_a_ticket_of_its_own() {
 }
 
 #[test]
-/// A connection leaves a ticket; once it is gone, the next query resumes and goes out as early
-/// data the server accepts.
 fn a_new_doq_connection_resumes_with_the_query_in_early_data() {
     let early = Arc::new(AtomicUsize::new(0));
     let counted = early.clone();
@@ -273,14 +264,12 @@ fn a_new_doq_connection_resumes_with_the_query_in_early_data() {
 }
 
 #[test]
-/// A query sent this way because of the record finds the connection.
 fn a_connection_is_kept_before_its_answer_is_recorded() {
     let upstream = doq_server(answer);
     let endpoint = upstream.addr;
     let unrecorded = memory_of(endpoint.ip());
     let first = thread::spawn(move || ask_doq(endpoint, "kept.test"));
     let second = thread::spawn(move || {
-        // Whatever this finds, it answers only after the first did.
         thread::sleep(Duration::from_millis(500));
         ask_doq(endpoint, "after.test")
     });
@@ -350,8 +339,6 @@ fn a_doq_exchange_leaves_a_silent_kept_connection_before_its_deadline() {
 }
 
 #[test]
-/// Whether the server would have answered is unknown, so nothing is recorded; the resolver
-/// reports a query that outlasted its patience instead.
 fn a_dropped_doq_query_records_nothing_and_an_outlasted_one_drops_the_route() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let endpoint = silent.local_addr().unwrap();

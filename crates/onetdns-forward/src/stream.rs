@@ -1,6 +1,3 @@
-//! A TCP connection to a server, with or without TLS on it, that never blocks: `drive` does what
-//! the socket allows and `polled` says what to wait for next, so one thread can drive many.
-
 use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -14,17 +11,14 @@ use onetdns_tls::{
 
 use crate::ForwardError;
 
-/// Reads per `drive`, so a server that floods its connection cannot hold the thread; the poller
-/// reports the socket again while more waits.
+/// A server that floods its connection cannot hold the thread.
 const READS_PER_DRIVE: usize = 64;
 
-/// What takes the plaintext that arrives.
 type Take<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), ForwardError>;
 
 pub(crate) struct Stream {
     socket: upstream::Socket<TcpStream>,
     state: State,
-    /// Bytes the socket has not taken yet.
     out: Vec<u8>,
     rtt: Duration,
 }
@@ -32,7 +26,6 @@ pub(crate) struct Stream {
 enum State {
     Connecting {
         since: Instant,
-        /// How to start TLS then, unless the connection stays plain.
         tls: Option<Box<ClientConfig>>,
     },
     Plain,
@@ -56,8 +49,7 @@ impl Drop for Stream {
 }
 
 impl Stream {
-    /// Starts a connection to `server` that leaves from `bind`. TLS under `tls` follows once TCP
-    /// has connected, so its keys are made only for a server that is there.
+    /// TLS starts once TCP is up, so its keys are made only for a server that is there.
     pub(crate) fn connect(
         server: SocketAddr,
         bind: SocketAddr,
@@ -72,7 +64,6 @@ impl Stream {
         })
     }
 
-    /// Ends the connection and starts another as `connect` does, in the place of its socket.
     pub(crate) fn reconnect(
         &mut self,
         server: SocketAddr,
@@ -87,8 +78,7 @@ impl Stream {
         Ok(())
     }
 
-    /// Without close_notify the server cannot tell the end from a cut. A connection that failed
-    /// sends the alert that says why instead.
+    /// Without close_notify the server cannot tell the end from a cut.
     fn end(&mut self) {
         if let Some(tls) = self.state.tls_mut() {
             let _ = tls.send_close_notify(&mut self.out);
@@ -102,9 +92,7 @@ impl Stream {
         &self.socket
     }
 
-    /// What to wait for. While bytes for the server wait nothing is read: what is read may need
-    /// answering, and a server that does not read what this side sends could otherwise have it
-    /// queue answers without end.
+    /// Nothing is read while bytes wait, or a server could have answers queued without end.
     pub(crate) fn polled(&self) -> (&dyn AsSocket, Interest) {
         let writes = matches!(self.state, State::Connecting { .. }) || !self.out.is_empty();
         let interest = if writes {
@@ -115,12 +103,10 @@ impl Stream {
         (&*self.socket, interest)
     }
 
-    /// Whether `send` may be called: TCP has connected, and TLS on it where there is any.
     pub(crate) fn is_up(&self) -> bool {
         matches!(self.state, State::Plain) || self.tls().is_some()
     }
 
-    /// Some once the TLS handshake is over.
     pub(crate) fn tls(&self) -> Option<&TlsConnection> {
         match &self.state {
             State::Tls(tls) => match &tls.session {
@@ -135,13 +121,10 @@ impl Stream {
         self.state.tls_mut()
     }
 
-    /// How long TCP took to connect: about one round trip. Zero until it has.
     pub(crate) fn rtt(&self) -> Duration {
         self.rtt
     }
 
-    /// Sends `plain` on a connection that is up. What the socket does not take now waits for
-    /// `drive` to find room.
     pub(crate) fn send(&mut self, mut plain: &[u8]) -> Result<(), ForwardError> {
         if let Some(tls) = self.state.tls_mut() {
             tls.seal(plain, &mut self.out).map_err(broken)?;
@@ -154,11 +137,7 @@ impl Stream {
         self.flush()
     }
 
-    /// Connects, shakes hands, writes what waits and reads what arrived, as far as the socket goes
-    /// now. Hands the plaintext that came to `take`, in pieces cut anywhere, and returns whether
-    /// the server sent anything. What TLS answers waits for `send` or `flush`, so that the end of
-    /// the handshake leaves in one packet with the query. A connection that failed can only be
-    /// dropped.
+    /// What TLS answers waits, so the handshake's end leaves in one packet with the query.
     pub(crate) fn drive(&mut self, take: Take<'_>) -> Result<bool, ForwardError> {
         if let State::Connecting { since, tls } = &mut self.state {
             if tcp::connect_done(&self.socket)? {
@@ -175,8 +154,6 @@ impl Stream {
         self.read(take)
     }
 
-    /// Gives back the memory a connection needs only while it is used. False when a message was cut
-    /// short, so the connection cannot serve another query.
     pub(crate) fn rest(&mut self) -> bool {
         if !self.out.is_empty() {
             return false;
@@ -189,22 +166,18 @@ impl Stream {
         }
     }
 
-    /// Whether a connection at rest is still up; `rest` it again after. The server has nothing to
-    /// say on one but that it ends, or in TLS a new ticket or key.
     pub(crate) fn still_open(&mut self) -> bool {
         self.drive(&mut |_| Err(ForwardError::BadResponse))
             .and_then(|_| self.flush())
             .is_ok()
     }
 
-    /// Tells the server that a check outside TLS refused its certificate, as TLS would.
     pub(crate) fn reject_peer_certificate(&mut self) {
         if let Some(tls) = self.state.tls_mut() {
             tls.reject_peer_certificate(&mut self.out);
         }
     }
 
-    /// Writes what waits, as far as the socket takes it.
     pub(crate) fn flush(&mut self) -> Result<(), ForwardError> {
         if !self.out.is_empty() {
             let written = write(&self.socket, &self.out)?;
@@ -215,7 +188,6 @@ impl Stream {
 
     fn read(&mut self, take: Take<'_>) -> Result<bool, ForwardError> {
         thread_local! {
-            /// A record's worth, so one read mostly brings a whole one.
             static BUFFER: RefCell<Box<[u8]>> = RefCell::new(vec![0; MAX_FRAGMENT].into());
         }
         BUFFER.with_borrow_mut(|buffer| {
@@ -246,8 +218,7 @@ impl Stream {
 impl State {
     fn connecting(socket: &TcpStream, tls: Option<ClientConfig>) -> Self {
         if tls.is_some() {
-            // Queries may share such a connection. With Nagle on, one written while the last is
-            // unacknowledged waits for the server's delayed ACK.
+            // With Nagle on, a query sent while another is unacknowledged waits for a delayed ACK.
             let _ = socket.set_nodelay(true);
         }
         State::Connecting {
@@ -256,7 +227,6 @@ impl State {
         }
     }
 
-    /// Where TCP leads once it connected. TLS leaves its first flight in `out`.
     fn connected(tls: Option<Box<ClientConfig>>, out: &mut Vec<u8>) -> Result<Self, ForwardError> {
         let Some(cfg) = tls else {
             return Ok(State::Plain);
@@ -280,7 +250,6 @@ impl State {
 }
 
 impl Tls {
-    /// Takes `data` from the server, and leaves in `out` what TLS answers.
     fn receive(
         &mut self,
         data: &[u8],
@@ -316,7 +285,6 @@ impl Tls {
     }
 }
 
-/// How many of `bytes` the socket took.
 fn write(mut socket: &TcpStream, bytes: &[u8]) -> Result<usize, ForwardError> {
     let mut written = 0;
     while written < bytes.len() {
@@ -339,8 +307,7 @@ fn refused(error: TlsError) -> ForwardError {
     ForwardError::Io(format!("TLS handshake failed: {error}"))
 }
 
-/// Keeps the detailed reason inside: if which check failed showed in the response, a peer could use
-/// it as an oracle.
+/// Which check failed would be an oracle for the peer.
 fn broken(_: TlsError) -> ForwardError {
     ForwardError::Io("I/O error on the TLS connection".into())
 }

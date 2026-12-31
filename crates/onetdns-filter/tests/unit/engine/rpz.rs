@@ -5,7 +5,6 @@ use onetdns_proto::RecordType;
 use crate::engine::testing::{client, engine_with, name};
 use crate::engine::{ClientPolicy, EngineParts};
 
-/// An engine with these rpz-nsdname rules of one zone: owner name, whether it had `*.`, verdict.
 fn nsdname_engine(rules: &[(&str, bool, FilterVerdict)]) -> BlockEngine {
     let mut parts = EngineParts::default();
     for (domain, subdomains, verdict) in rules {
@@ -16,7 +15,6 @@ fn nsdname_engine(rules: &[(&str, bool, FilterVerdict)]) -> BlockEngine {
     engine_with(parts)
 }
 
-/// An engine built from these zones, read in order.
 fn zones_engine(zones: &[&str]) -> BlockEngine {
     let mut parts = EngineParts::default();
     for zone in zones {
@@ -39,7 +37,6 @@ fn rpz_ip_matches_answer_ip() {
     assert!(eng.answer_rule(["8.8.8.8".parse().unwrap()]).is_none());
 }
 
-/// The block response of the rpz-ip rule of one zone these answer addresses trigger.
 fn answer_ip_verdict(rules: &[(&str, BlockResponse)], answers: &[&str]) -> Option<BlockResponse> {
     let mut parts = EngineParts::default();
     for (net, response) in rules {
@@ -310,8 +307,6 @@ fn rpz_nsdname_ignores_case_and_keeps_the_later_rule_on_one_owner() {
     assert!(eng.nameserver_rule(&[name("example.net.")], []).is_none());
 }
 
-/// Blocks the answer address 192.0.2.7 and the nameserver ns.evil.example, and has triggers of
-/// higher kinds: on query names, and on the client address 192.0.2.9.
 const RANKED_ZONE: &str = "ok.example CNAME rpz-passthru.
 *.wild.example CNAME rpz-passthru.
 listed.example CNAME .
@@ -321,8 +316,6 @@ ns.evil.example.rpz-nsdname CNAME .
 ";
 
 #[test]
-/// RPZ ranks trigger kinds: one on the query name decides before one on an answer address or a
-/// nameserver, whatever its action and even when a list rule overrode that action.
 fn a_query_name_trigger_outranks_answer_and_nameserver_rules() {
     let mut parts = EngineParts::default();
     crate::parse_rpz_text(RANKED_ZONE, &mut parts);
@@ -368,8 +361,6 @@ fn a_query_name_trigger_outranks_answer_and_nameserver_rules() {
 }
 
 #[test]
-/// A trigger on the client's address outranks one on an answer address or a name server, and a
-/// client whose filtering is off gets none.
 fn a_client_trigger_or_disabled_filtering_outranks_answer_and_nameserver_rules() {
     let mut parts = EngineParts::default();
     crate::parse_rpz_text(RANKED_ZONE, &mut parts);
@@ -431,14 +422,11 @@ fn an_answer_address_rule_outranks_a_nameserver_rule() {
     ));
 }
 
-/// 10.0.0.0/8 answers NXDOMAIN; 10.0.0.7/32 lets the answer through.
 const WIDE_IP: &str = "8.0.0.0.10.rpz-ip CNAME .\n8.0.0.0.10.rpz-nsip CNAME .\n";
 const NARROW_IP: &str =
     "32.7.0.0.10.rpz-ip CNAME rpz-passthru.\n32.7.0.0.10.rpz-nsip CNAME rpz-passthru.\n";
 
 #[test]
-/// RPZ takes the rule of the first zone that has one before the longest prefix, for answer and
-/// nameserver addresses alike; a later zone decides only the addresses the earlier ones leave.
 fn an_address_takes_the_first_zones_rule() {
     let verdicts = |zones: &[&str], ips: &[&str]| {
         let eng = zones_engine(zones);
@@ -480,7 +468,6 @@ fn an_address_takes_the_first_zones_rule() {
 }
 
 #[test]
-/// A client address takes the first zone's rule before the longest prefix.
 fn a_client_address_takes_the_first_zones_rule() {
     let wide = "16.0.0.168.192.rpz-client-ip CNAME *.\n";
     let narrow = "32.5.1.168.192.rpz-client-ip CNAME .\n";
@@ -501,8 +488,6 @@ fn a_client_address_takes_the_first_zones_rule() {
 }
 
 #[test]
-/// A nameserver name takes the first zone's rule before an owner equal to it, before the rule
-/// of the same owner in a later zone, and before canonical order among nameservers.
 fn a_nameserver_name_takes_the_first_zones_rule() {
     let eng = zones_engine(&[
         "*.evil.example.rpz-nsdname CNAME .\n\

@@ -1,18 +1,15 @@
-//! Zone transfer exchanges (RFC 5936, RFC 1995): the request, and the checks every response
-//! message passes before its records are read.
+//! RFC 5936 and RFC 1995.
 
 use onetdns_core::memory::Share;
 use onetdns_core::unix_now;
 use onetdns_proto::{Message, Record};
 
-/// Kept to verify the response's TSIG.
 pub(super) struct EncodedXfrRequest {
     pub(super) query: onetdns_proto::Message,
     pub(super) framed_wire: Box<[u8]>,
     pub(super) request_mac: Option<Vec<u8>>,
 }
 
-/// Request sent and every frame received through the closing SOA.
 pub(super) struct PreparedXfrIo {
     pub(super) query: onetdns_proto::Message,
     pub(super) request_mac: Option<Vec<u8>>,
@@ -20,8 +17,7 @@ pub(super) struct PreparedXfrIo {
     pub(super) share: Share,
 }
 
-/// One response message and the wall-clock second it arrived. Frames are verified only after the
-/// closing SOA, so a TSIG time read then would fail every transfer longer than the fudge.
+/// With its arrival time, as TSIG is verified only after the closing SOA.
 pub(super) struct XfrFrame {
     pub(super) wire: Box<[u8]>,
     pub(super) received: u64,
@@ -50,10 +46,8 @@ pub(super) fn encode_xfr_request(
     })
 }
 
-/// Why a transfer gave no zone.
 #[derive(Debug, PartialEq)]
 pub(super) enum XfrError {
-    /// The primary answered with this response code.
     Rcode(u16),
     /// The changes do not fit the zone held.
     Diverged,

@@ -1,8 +1,3 @@
-//! TLS 1.2 support. Key derivation, record protection, and handshake messages all differ from TLS
-//! 1.3; it stays for peers that still use it.
-//!
-//! Suites without forward secrecy are left out entirely, so they cannot be negotiated.
-
 use hmac::Mac;
 use zeroize::Zeroizing;
 
@@ -25,7 +20,7 @@ pub mod suites {
 /// Only the uncompressed format is used.
 pub const EXT_EC_POINT_FORMATS: u16 = 11;
 pub const EC_POINT_FORMAT_UNCOMPRESSED: u8 = 0;
-/// Binds the transcript into key derivation, which stops session confusion attacks.
+/// RFC 7627, against session confusion.
 pub const EXT_EXTENDED_MASTER_SECRET: u16 = 23;
 /// Sent empty; this side never renegotiates.
 pub const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
@@ -36,7 +31,6 @@ pub const CERT_TYPE_ECDSA_SIGN: u8 = 64;
 
 const VERIFY_DATA_LEN: usize = 12;
 
-/// The key a TLS 1.2 signature is made with, which both a suite and a client certificate type name.
 /// RFC 8422 counts EdDSA keys as ECDSA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
@@ -45,7 +39,6 @@ pub enum KeyType {
 }
 
 impl KeyType {
-    /// `None` for a scheme TLS 1.2 does not define, such as ML-DSA.
     pub fn of(scheme: u16) -> Option<Self> {
         use crate::msg::consts::*;
         match scheme {
@@ -125,7 +118,6 @@ pub const SUITES: [u16; 6] = [
     suites::ECDHE_RSA_AES256_GCM_SHA384,
 ];
 
-/// Picks an offered suite the local certificate can serve.
 pub fn choose_server_suite(offered: &[u16], key_type: KeyType) -> Option<u16> {
     let mut suites = aead::preferred(SUITES).into_iter();
     suites.find(|suite| {
@@ -178,8 +170,7 @@ pub fn prf(hash: Hash, secret: &[u8], label: &str, seed: &[u8], out_len: usize) 
     p_hash(hash, secret, &ls, out_len)
 }
 
-/// The original derivation is left out: it uses only the randoms, so different handshakes can reach
-/// the same secret, which allows session confusion attacks.
+/// RFC 7627.
 pub fn extended_master_secret(hash: Hash, pms: &[u8], session_hash: &[u8]) -> Vec<u8> {
     prf(hash, pms, "extended master secret", session_hash, 48)
 }
@@ -187,14 +178,11 @@ pub fn extended_master_secret(hash: Hash, pms: &[u8], session_hash: &[u8]) -> Ve
 pub struct KeyMaterial {
     pub client_key: Zeroizing<Vec<u8>>,
     pub server_key: Zeroizing<Vec<u8>>,
-    /// Fixed part of the nonce; `fixed_iv_len` sets its length.
     pub client_iv: Zeroizing<Vec<u8>>,
     pub server_iv: Zeroizing<Vec<u8>>,
 }
 
-/// Whether records carry the 8-byte explicit nonce part. AES-GCM does, per RFC 5288;
-/// ChaCha20-Poly1305 does not, per RFC 7905, and XORs the sequence number into the fixed part
-/// instead.
+/// RFC 5288 has 8 explicit bytes; RFC 7905 XORs the sequence number in instead.
 fn explicit_nonce(aead: Aead) -> bool {
     !matches!(aead, Aead::ChaCha20Poly1305)
 }
@@ -207,7 +195,6 @@ fn fixed_iv_len(aead: Aead) -> usize {
     }
 }
 
-/// The fixed nonce length follows the suite's cipher.
 pub fn key_material(
     suite: &Suite12,
     master: &[u8],
@@ -241,10 +228,9 @@ pub fn finished_verify_data(
     prf(hash, master, label, transcript_hash, VERIFY_DATA_LEN)
 }
 
-/// The nonce layout differs by cipher; see `explicit_nonce`.
 pub struct Tls12RecordCrypto {
     key: AeadKey,
-    /// The fixed part of the nonce, with zeros where a record carries the rest.
+    /// Zeros where a record carries the rest.
     iv: [u8; 12],
     seq: u64,
 }
@@ -257,7 +243,6 @@ impl Drop for Tls12RecordCrypto {
 }
 
 impl Tls12RecordCrypto {
-    /// Internal when the key or the fixed part of the nonce does not fit the cipher.
     pub fn new(aead: Aead, key: &[u8], iv: &[u8]) -> Result<Self, TlsError> {
         if iv.len() != fixed_iv_len(aead) {
             return Err(TlsError::Internal);
@@ -271,7 +256,6 @@ impl Tls12RecordCrypto {
         })
     }
 
-    /// The sequence number and the record header.
     fn aad(seq: u64, ct: ContentType, plaintext_len: usize) -> [u8; 13] {
         let s = seq.to_be_bytes();
         [
@@ -291,8 +275,6 @@ impl Tls12RecordCrypto {
         ]
     }
 
-    /// `explicit` is the part carried in the record for AES-GCM, or the sequence number for
-    /// ChaCha20-Poly1305.
     fn nonce(&self, explicit: &[u8; 8]) -> [u8; 12] {
         let mut n = self.iv;
         for (byte, explicit) in n[4..].iter_mut().zip(explicit) {
@@ -301,7 +283,6 @@ impl Tls12RecordCrypto {
         n
     }
 
-    /// How much of a fragment comes before what it protects.
     pub(crate) fn explicit_len(&self) -> usize {
         if explicit_nonce(self.key.aead()) {
             8
@@ -310,7 +291,6 @@ impl Tls12RecordCrypto {
         }
     }
 
-    /// `RecordCrypto::seal_from`, with room for the explicit nonce behind that for the header.
     pub(crate) fn seal_from(
         &mut self,
         content_type: ContentType,
@@ -336,9 +316,7 @@ impl Tls12RecordCrypto {
         Ok(())
     }
 
-    /// Decrypts `record` where it lies. Fails on a sequence mismatch. RecordOverflow when the
-    /// plaintext exceeds 2^14 bytes; without compression, the plaintext limit RFC 5246 sets applies
-    /// directly.
+    /// RFC 5246: at most 2^14 bytes, as there is no compression.
     pub fn open<'a>(&mut self, record: TlsRecord<'a>) -> Result<&'a mut [u8], TlsError> {
         let explicit_len = self.explicit_len();
         let len = record.fragment.len().checked_sub(explicit_len + TAG_LEN);
@@ -419,14 +397,12 @@ pub fn certificate(chain: &[Vec<u8>]) -> Vec<u8> {
     w.buf
 }
 
-/// The parts of a TLS 1.2 CertificateRequest this side uses.
 pub struct CertificateRequest12 {
     pub certificate_types: Vec<u8>,
     pub signature_algorithms: Vec<u16>,
 }
 
 impl CertificateRequest12 {
-    /// Whether a signature with this scheme, and a certificate holding its key, is acceptable.
     pub fn accepts(&self, scheme: u16) -> bool {
         KeyType::of(scheme)
             .is_some_and(|key| self.certificate_types.contains(&key.certificate_type()))
@@ -434,8 +410,7 @@ impl CertificateRequest12 {
     }
 }
 
-/// The CA list is not used, so only its format is checked. Decode on malformed input or on an empty
-/// list that must not be empty.
+/// The CA list is not used, so only its format is checked.
 pub fn parse_certificate_request(body: &[u8]) -> Result<CertificateRequest12, TlsError> {
     let mut r = Reader::new(body);
     let certificate_types = r.vec8()?.to_vec();
@@ -464,8 +439,7 @@ pub fn parse_certificate_request(body: &[u8]) -> Result<CertificateRequest12, Tl
     })
 }
 
-/// Both randoms followed by the parameters. The randoms keep the signature from being reused in
-/// another handshake.
+/// The randoms keep the signature from being used in another handshake.
 pub fn ske_signed_content(
     client_random: &[u8; 32],
     server_random: &[u8; 32],

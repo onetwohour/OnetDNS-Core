@@ -1,6 +1,3 @@
-//! Builds the filter engine from every rule source, and checks a config for what a build would
-//! reject.
-
 use std::time::SystemTime;
 
 use onetdns_config::{parse_hhmm, Config};
@@ -29,8 +26,7 @@ fn named_services<'c>(catalog: &'c Catalog, names: &[String]) -> Result<Vec<&'c 
         .collect()
 }
 
-/// Inside a `service_schedule` window only the service rules are lifted; blocklists and user
-/// rules still apply.
+/// Lifts only the service rules.
 pub(super) fn service_blocking_paused(cfg: &Config, now: SystemTime) -> bool {
     let windows = cfg
         .service_schedule
@@ -49,15 +45,13 @@ pub(super) fn service_blocking_paused(cfg: &Config, now: SystemTime) -> bool {
     native::Schedule { windows }.is_active(now)
 }
 
-/// An engine that is not running yet.
 pub(crate) struct BuiltFilter {
     pub(super) engine: BlockEngine,
-    /// Whether it was built inside a `service_schedule` window.
     pub(super) services_paused: bool,
     pub(super) left_out: Vec<(Source, String)>,
 }
 
-/// Leaves out the largest downloads that do not fit: no list server may stop DNS.
+/// Leaves out the largest lists that do not fit: no list server may stop DNS.
 pub(crate) fn build_filter(
     config: &Config,
     store: &SourceStore,
@@ -206,7 +200,7 @@ fn client_policies(
         .collect()
 }
 
-/// Checks what a filter build can reject, except list files, without paying for the lists.
+/// Does not read the list files.
 pub(crate) fn validate_filter_config(config: &Config) -> Result<(), String> {
     let catalog = onetdns_filter::services::current();
     named_services(&catalog, &config.blocked_services)?;

@@ -1,9 +1,3 @@
-//! Anonymized DNSCrypt relay. A client puts a server's address in front of its packet; the relay
-//! sends the packet on over UDP and passes the answer back, so the server sees the relay's address
-//! instead of the client's. Anyone can name any address, so only packets that look like DNSCrypt
-//! go out, only to targets the operator allows, and only a reply to that packet, no larger than it,
-//! comes back.
-
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
@@ -19,26 +13,23 @@ use onetdns_core::upstream::{self, Room, Socket};
 
 use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
 
-/// Eight 0xff bytes and two zeros, which no client magic or DNS query starts with. An IPv6 or
-/// IPv4-mapped address and a big-endian port follow.
+/// No client magic or DNS query starts with these.
 pub const ANON_MAGIC: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00];
 
 /// The largest packet the protocol allows.
 pub const MAX_PACKET: usize = 4096;
 
-/// The largest packet a client sends a relay: the target's address and port, then the packet.
 pub const MAX_ANONYMIZED: usize = ANON_MAGIC.len() + 16 + 2 + MAX_PACKET;
 
 /// Resolver magic, nonce, MAC and a DNS header with one byte of padding.
 const MIN_RESPONSE: usize = RESOLVER_MAGIC.len() + 24 + 16 + 12 + 1;
 
-/// No answer fits a shorter query.
 const MIN_QUERY: usize = MIN_RESPONSE;
 
-/// Clients give up on a server after about this long: dnscrypt-proxy's default query timeout.
+/// dnscrypt-proxy's default query timeout.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Datagrams read from one target per wake, so a target flooding its socket cannot hold the thread.
+/// A target flooding its socket cannot hold the thread.
 const READS_PER_WAKE: usize = 8;
 
 const RELAY_STACK_BYTES: usize = 128 * 1024;
@@ -47,7 +38,6 @@ pub fn is_anonymized(packet: &[u8]) -> bool {
     packet.starts_with(&ANON_MAGIC)
 }
 
-/// `packet` as a client sends it to a relay to have it passed on to `target`.
 pub fn wrap(target: SocketAddr, packet: &[u8]) -> Vec<u8> {
     let ip = match target.ip() {
         IpAddr::V4(ip) => ip.to_ipv6_mapped(),
@@ -67,35 +57,27 @@ pub struct Relay {
     shared: Arc<Shared>,
 }
 
-/// What a relay shares with its thread.
 struct Shared {
     waker: Waker,
-    /// Set while the thread waits, so only a query handed over then wakes it.
     parked: AtomicBool,
-    /// Queries handed over and not yet taken, counted in before their sockets open.
     queued: AtomicUsize,
-    /// Half of it for the queries handed over, half for those the thread waits on.
     room: Room,
-    /// How many sockets each half may hold.
     left: fn() -> usize,
 }
 
 impl Shared {
-    /// Whether one of the halves may hold `queries`.
     fn fits(&self, queries: usize) -> bool {
         queries <= (self.left)() && self.room.fits(2 * queries)
     }
 }
 
 impl Drop for Relay {
-    /// Closes the queue, and wakes the relay thread to find it closed and end.
     fn drop(&mut self) {
         self.queue = mpsc::channel().0;
         self.shared.waker.wake();
     }
 }
 
-/// A packet accepted for relaying, with where it goes.
 pub struct Forward {
     target: SocketAddr,
     packet: Vec<u8>,
@@ -104,23 +86,16 @@ pub struct Forward {
 
 enum Kind {
     Query,
-    /// The question as `read_qname` gives it, with type and class.
-    Certificate {
-        question: Vec<u8>,
-    },
+    Certificate { question: Vec<u8> },
 }
 
-/// What one receive from the target amounts to.
 enum Heard {
     Answer(usize),
     Nothing,
-    /// The target's port is closed, so no answer will come.
     Refused,
-    /// Not the answer; the wait goes on.
     Other,
 }
 
-/// A relayed UDP query whose answer the relay thread waits for.
 struct Query {
     socket: Socket<UdpSocket>,
     forward: Forward,
@@ -129,7 +104,6 @@ struct Query {
 }
 
 impl Relay {
-    /// Starts the relay thread, which waits on every relayed UDP query at once.
     pub fn new(
         allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
@@ -163,8 +137,6 @@ impl Relay {
         })
     }
 
-    /// None when `packet` must not be relayed: not anonymized, not DNSCrypt inside, or headed for a
-    /// target the operator does not allow.
     pub fn accept(&self, packet: &[u8]) -> Option<Forward> {
         let rest = packet.strip_prefix(&ANON_MAGIC)?;
         let (address, rest) = rest.split_first_chunk::<16>()?;
@@ -179,8 +151,6 @@ impl Relay {
         })
     }
 
-    /// Sends the packet on and leaves the wait to the relay thread, which passes the answer to
-    /// `reply`. No answer drops `reply`: at once when that thread has fallen behind.
     pub fn send(&self, forward: Forward, reply: impl FnOnce(&[u8]) + Send + 'static) {
         let shared = &*self.shared;
         if !shared.fits(shared.queued.fetch_add(1, Ordering::Relaxed) + 1) {
@@ -201,8 +171,7 @@ impl Relay {
             shared.queued.fetch_sub(1, Ordering::Relaxed);
             return;
         }
-        // Pairs with the fence in `wait_for_answers`: this sees the thread parked, or the thread
-        // sees the query.
+        // Pairs with `wait_for_answers`: this sees the thread parked, or it sees the query.
         fence(Ordering::SeqCst);
         if shared.parked.load(Ordering::Relaxed) && shared.parked.swap(false, Ordering::Relaxed) {
             shared.waker.wake();
@@ -210,7 +179,6 @@ impl Relay {
     }
 }
 
-/// The relay thread.
 fn wait_for_answers(handed: &Receiver<Query>, shared: &Shared, started: &Sender<io::Result<()>>) {
     let mut woken = Watch::default();
     let poller = Poller::new().and_then(|poller| {
@@ -254,11 +222,9 @@ fn wait_for_answers(handed: &Receiver<Query>, shared: &Shared, started: &Sender<
     }
 }
 
-/// The queries the relay thread waits on.
 struct Table<'a> {
     shared: &'a Shared,
     poller: Poller,
-    /// Each query's slot tags its socket.
     slots: Vec<Option<Box<(Watch, Query)>>>,
     free: Vec<usize>,
     timers: Timers,
@@ -279,7 +245,6 @@ impl<'a> Table<'a> {
         self.slots.len() - self.free.len()
     }
 
-    /// Takes the queries handed over; false once the relay is gone.
     fn take(&mut self, handed: &Receiver<Query>) -> bool {
         loop {
             match handed.try_recv() {
@@ -292,7 +257,6 @@ impl<'a> Table<'a> {
         }
     }
 
-    /// When no more fit, the query that has waited longest gives way.
     fn admit(&mut self, query: Query) {
         while !self.shared.fits(self.len() + 1) && self.give_up_one() {
             onetdns_core::debug!(
@@ -335,7 +299,6 @@ impl<'a> Table<'a> {
         while let Some(slot) = self.timers.due(now) {
             match self.slots[slot].as_deref() {
                 Some((_, query)) if query.deadline <= now => return Some(slot),
-                // Its last query left this wake-up.
                 Some((_, query)) => self.timers.arm(slot, query.deadline),
                 None => {}
             }
@@ -380,8 +343,7 @@ impl Query {
 }
 
 impl Forward {
-    /// Sends the packet from a socket connected to the target, so the kernel drops datagrams from
-    /// anywhere else.
+    /// Connected, so the kernel drops datagrams from anywhere else.
     fn open(&self) -> io::Result<Socket<UdpSocket>> {
         let socket = upstream::udp_to(self.target)?;
         onetdns_core::udp::allow_fragmentation(&socket);
@@ -414,8 +376,7 @@ impl Forward {
 
     fn answered_by(&self, response: &[u8]) -> bool {
         match &self.kind {
-            // The client nonce sits after a key-exchange field whose size depends on the
-            // encryption system, so only the client checks it.
+            // The nonce follows a field whose size depends on the cipher; the client checks it.
             Kind::Query => response.len() >= MIN_RESPONSE && response.starts_with(&RESOLVER_MAGIC),
             Kind::Certificate { question } => {
                 response.len() >= 12
@@ -428,20 +389,17 @@ impl Forward {
     }
 }
 
-/// A sealed query, or a lookup of a provider's certificates.
 fn kind_of(inner: &[u8]) -> Option<Kind> {
     if let Some(question) = certificate_lookup(inner) {
         return Some(Kind::Certificate { question });
     }
-    // A client magic of all 0xff would nest another anonymized packet, and seven zeros would look
-    // like QUIC to a server sharing the port.
+    // All 0xff would nest another anonymized packet, and seven zeros look like QUIC.
     let query = (MIN_QUERY..=MAX_PACKET).contains(&inner.len())
         && inner[..CLIENT_MAGIC_LEN] != [0xff; CLIENT_MAGIC_LEN]
         && inner[..7] != [0; 7];
     query.then_some(Kind::Query)
 }
 
-/// One TXT question and nothing else but an OPT record for padding.
 fn certificate_lookup(packet: &[u8]) -> Option<Vec<u8>> {
     if packet.len() < 12 || packet.len() > MAX_PACKET {
         return None;
@@ -454,7 +412,6 @@ fn certificate_lookup(packet: &[u8]) -> Option<Vec<u8>> {
     certificate_question_at(packet)
 }
 
-/// The first question if it asks TXT IN of a name starting `2.dnscrypt`, as provider names do.
 fn certificate_question_at(packet: &[u8]) -> Option<Vec<u8>> {
     let (mut name, end) = read_qname(packet, 12)?;
     let kind = packet.get(end..end + 4)?;

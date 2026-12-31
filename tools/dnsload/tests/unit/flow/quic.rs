@@ -62,15 +62,12 @@ impl Server for H3Connection {
     }
 }
 
-/// What each connection did.
 #[derive(Default)]
 struct Seen {
     queries: usize,
     closed: bool,
 }
 
-/// Answers each query with itself, and resets the streams of those that begin with "drop", until
-/// `stop`.
 fn serve<S: Server>(socket: &UdpSocket, streams: u64, alpn: &[u8], stop: &AtomicBool) -> Vec<Seen> {
     let (certificates, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
     let config = ServerConfig::from_pkcs8(certificates[0].clone(), &key).unwrap();

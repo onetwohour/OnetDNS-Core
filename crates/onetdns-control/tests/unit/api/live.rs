@@ -10,7 +10,6 @@ use crate::api::testing::{exchange, masked_frame, serve, test_state, NoQueries, 
 use crate::api::websocket::{CLOSE, CLOSE_PROTOCOL_ERROR, PING, PONG, TEXT};
 use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
 
-/// Sends the upgrade request with the admin token and `protocols`, and reads the 101 response.
 fn open_dashboard(addr: SocketAddr, protocols: &str) -> TcpStream {
     let mut ws = deadline_connect(addr);
     ws.write_all(
@@ -46,7 +45,6 @@ fn open_dashboard(addr: SocketAddr, protocols: &str) -> TcpStream {
     ws
 }
 
-/// The opcode and payload of the next frame the server sends.
 fn next_frame(ws: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut head = [0u8; 2];
     ws.read_exact(&mut head).expect("프레임 헤더");
@@ -74,7 +72,6 @@ fn next_text(ws: &mut TcpStream) -> String {
     String::from_utf8(payload).expect("텍스트 프레임이 UTF-8이 아닙니다")
 }
 
-/// The payload of the next frame that is `wanted`. A dashboard gets others every second.
 #[track_caller]
 fn next_that(ws: &mut TcpStream, wanted: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {
     let by = Instant::now() + Duration::from_secs(10);
@@ -94,7 +91,6 @@ fn next_of(ws: &mut TcpStream, kind: &str) -> String {
     String::from_utf8(message).unwrap()
 }
 
-/// Reads up to the close frame and returns its code, once the connection has closed.
 #[track_caller]
 fn closing_code(ws: &mut TcpStream) -> u16 {
     let code = next_that(ws, |opcode, _| opcode == CLOSE);
@@ -107,8 +103,6 @@ fn closing_code(ws: &mut TcpStream) -> u16 {
 }
 
 #[test]
-/// Control tokens are API-only: they must not become browser credentials, yet API clients
-/// still need live subscriptions.
 fn a_control_token_opens_the_stream_without_becoming_a_cookie() {
     let st = test_state("adm", "ro");
     let auth = exchange(
@@ -127,7 +121,6 @@ fn a_control_token_opens_the_stream_without_becoming_a_cookie() {
 }
 
 #[test]
-/// A request that is no handshake, or carries its token where proxies log it, is refused.
 fn a_handshake_the_dashboard_does_not_make_is_refused() {
     let st = test_state("adm", "ro");
     let ask = |key: &str, protocols: &str, auth: &str| {
@@ -150,8 +143,6 @@ fn a_handshake_the_dashboard_does_not_make_is_refused() {
 }
 
 #[test]
-/// The dashboard first gets what it missed as replay, then queries as they come. Reconnecting
-/// with the last query it read, it gets only those after.
 fn a_dashboard_gets_what_it_missed_then_follows_the_query_log() {
     let mut st = test_state("adm", "ro");
     let (recorder, stats) = channel(8, 100, 0, RecorderOpts::default(), PersistOpts::default());
@@ -279,7 +270,6 @@ fn a_dashboard_gets_all_it_missed_before_the_topics_and_each_of_them_once() {
 }
 
 #[test]
-/// What it does not take would pile up.
 fn a_dashboard_gets_no_more_until_its_last_message_has_left() {
     let server = ControlServer::new(test_state("adm", "ro"));
     let promise = TestQueries::new(Arc::new(NoQueries)).with(|queries| queries.promise(0, 0));
@@ -309,7 +299,6 @@ fn a_dashboard_gets_no_more_until_its_last_message_has_left() {
 }
 
 #[test]
-/// The publisher otherwise goes on with the next second.
 fn a_dashboard_gets_at_once_what_is_new_to_it() {
     let st = test_state("adm", "ro");
     let started = Instant::now();
@@ -320,7 +309,6 @@ fn a_dashboard_gets_at_once_what_is_new_to_it() {
         let ask = masked_frame(TEXT, br#"{"type":"history","range":60}"#);
         ws.write_all(&ask).unwrap();
         next_of(&mut ws, "history");
-        // The publisher waits again by then.
         std::thread::sleep(Duration::from_millis(20));
         served.server.retire();
         assert_eq!(closing_code(&mut ws), CLOSE_GOING_AWAY);
@@ -336,7 +324,6 @@ fn the_publisher_hears_of_each_message_that_has_left() {
     let mut ws = open_dashboard(served.listener.addr(), "onetdns.v1");
     next_of(&mut ws, "hello");
     let by = Instant::now() + Duration::from_secs(5);
-    // The dashboard, the switch of protocols, and the first message.
     let mut heard = 0;
     while heard < 3 {
         assert!(Instant::now() < by, "{heard}번만 들었습니다");
@@ -354,7 +341,6 @@ fn dashboards_hear_that_their_publisher_failed() {
 }
 
 #[test]
-/// The dashboard asks for a new sign-in on 1008 and reconnects on any other code.
 fn the_server_says_why_it_closes_a_dashboard() {
     let cases: [(fn(&AppState, &mut Served), u16, &str); 3] = [
         (
@@ -414,7 +400,6 @@ fn a_dashboard_is_answered_frame_by_frame() {
 }
 
 #[test]
-/// The publisher runs while there is a dashboard, and one that comes later gets another.
 fn dashboards_share_a_publisher_that_ends_with_the_last() {
     let served = serve(&test_state("adm", "ro"));
     let addr = served.listener.addr();
@@ -438,7 +423,6 @@ fn dashboards_share_a_publisher_that_ends_with_the_last() {
 }
 
 #[test]
-/// A wait of one bin from the last send drifts, and then skips one.
 fn every_bin_of_the_graph_goes_out_once_it_is_whole() {
     let mut shown = Graph::default();
     let mut due = |graph: Option<u64>, seconds: std::ops::Range<u64>| -> Vec<u64> {
@@ -457,7 +441,6 @@ fn every_bin_of_the_graph_goes_out_once_it_is_whole() {
 }
 
 #[test]
-/// However many dashboards show it and however often they are looked at.
 fn a_topic_is_made_once_a_period() {
     let mut st = test_state("adm", "ro");
     let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -1,7 +1,5 @@
 use super::*;
 
-/// A name that reads back as another number would make a type written in a log, a bitmap, or
-/// a config a different type.
 #[test]
 fn every_mnemonic_reads_back_as_its_own_number() {
     assert!(
@@ -64,7 +62,6 @@ fn boxed_params(params: Vec<(u16, Vec<u8>)>) -> Box<[(u16, Box<[u8]>)]> {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-/// The largest variant sets the cost of every record.
 fn rdata_layout_stays_cache_compact() {
     assert_eq!(
         std::mem::size_of::<RData>(),
@@ -77,7 +74,6 @@ fn rdata_layout_stays_cache_compact() {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-/// Caches bound their memory by these figures, so they must follow what records hold.
 fn footprint_counts_what_a_record_holds() {
     let name = Name::from_str("n1234.big.test").unwrap();
     let address = Record::new(name.clone(), 300, RData::A(Ipv4Addr::LOCALHOST));
@@ -150,7 +146,6 @@ fn typed_rdata_wire_roundtrip() {
     assert_eq!(dname.record_type(), RecordType::DNAME);
 }
 
-/// A record owned by `owner` whose RDATA is `rdata`, as a message holds it from offset 0.
 fn record_wire(owner: &Name, rtype: u16, rdata: &[u8]) -> Vec<u8> {
     let mut wire = owner.as_uncompressed_wire().to_vec();
     wire.extend_from_slice(&rtype.to_be_bytes());
@@ -161,9 +156,7 @@ fn record_wire(owner: &Name, rtype: u16, rdata: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-/// Copied whole into another message, a compression pointer would aim at the wrong place, so
-/// the names of the obsolete types are read out in full. Each layout is the type's RFC: fixed
-/// bytes before the names, the names, then the rest.
+/// Each layout is the type's RFC: fixed bytes before the names, the names, then the rest.
 fn obsolete_types_carry_their_names_whole() {
     const LAYOUTS: [(u16, usize, usize, bool); 14] = [
         (3, 0, 1, false),
@@ -239,7 +232,6 @@ fn svcb_wire_rejects_compressed_target_and_non_increasing_keys() {
 }
 
 #[test]
-/// Outside a message a pointer aims into nothing, so bytes a message would follow are refused.
 fn rdata_outside_a_message_takes_no_compression_pointer() {
     let pointer = [0, 10, 0xc0, 0x00];
     let in_message = RData::parse(RecordType::MX, &mut Reader::new(&pointer), pointer.len());
@@ -270,17 +262,9 @@ fn rdata_outside_a_message_takes_no_compression_pointer() {
 }
 
 #[test]
-/// RFC 3597 limits compression to RFC 1035 types: a pointer means something only inside its
-/// message, so a party copying RDATA whole would produce names pointing at the wrong place. The
-/// owner name is written first so the shared suffix is already in the message and compression
-/// has somewhere to happen.
-///
-/// MX in the same message is an RFC 1035 type and must be compressed; turning compression off
-/// entirely would grow responses, so both sides are pinned.
+/// RFC 3597 limits compression to RFC 1035 types.
 fn rdata_names_outside_rfc1035_are_never_compressed() {
-    /// Walks the name field in RDATA looking for a compression pointer. The pointer comes after
-    /// some literal labels, not at the first byte, and searching the whole buffer for 0xC0 bits
-    /// would also hit ordinary values like ports or TTLs.
+    /// Searching the whole buffer for 0xC0 bits would also hit ports or TTLs.
     fn name_is_compressed(rdata: &[u8], mut at: usize) -> bool {
         while at < rdata.len() {
             let len = rdata[at];
@@ -297,7 +281,7 @@ fn rdata_names_outside_rfc1035_are_never_compressed() {
 
     let apex = Name::from_str("wire.test").unwrap();
     let target = Name::from_str("t.wire.test").unwrap();
-    // NAPTR's name field starts at 15: after order 2, preference 2, and three strings.
+    // NAPTR's name starts at 15: after order 2, preference 2, and three strings.
     let cases: Vec<(&str, RData, usize, bool)> = vec![
         (
             "SRV",
@@ -349,8 +333,7 @@ fn rdata_names_outside_rfc1035_are_never_compressed() {
 
     for (label, rdata, name_at, compressible) in cases {
         let mut writer = Writer::new();
-        // The suffix must already be in the message for compression to have somewhere to
-        // happen.
+        // The suffix must already be in the message for compression to have a target.
         apex.encode(&mut writer);
         let start = writer.buf.len();
         rdata.encode(&mut writer);

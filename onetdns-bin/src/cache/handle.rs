@@ -1,5 +1,3 @@
-//! The cache as the fast paths and other layers reach it, without the resolver layer.
-
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::{MutexExt, Uptime};
@@ -15,15 +13,11 @@ use crate::native::ResolveOutcome;
 #[derive(Clone)]
 pub struct CacheHandle {
     pub(super) cache: Arc<NativeCache>,
-    /// Whether answers are kept, or only failures.
     pub(super) positive: bool,
 }
 
-/// A generation's response caches: the default chain's, which the fast paths read, and one per
-/// client upstream route. A flush clears them all.
 #[derive(Default)]
 pub(crate) struct CacheSlot {
-    /// None until the default chain is installed.
     default: Mutex<Option<CacheHandle>>,
     routes: Mutex<Vec<CacheHandle>>,
 }
@@ -41,7 +35,6 @@ impl CacheSlot {
         *self.routes.lock_recover() = caches;
     }
 
-    /// The number of entries cleared.
     pub(crate) fn clear(&self) -> usize {
         let routes: usize = self
             .routes
@@ -53,8 +46,7 @@ impl CacheSlot {
     }
 }
 
-/// A wire answer found in the cache, readable while this lives. It holds a read of the cache, so
-/// it should cover only the hit's own work: a store on the same thread meanwhile deadlocks.
+/// Holds a read of the cache: a store on the same thread meanwhile deadlocks.
 pub(crate) struct WireHit<'a> {
     wire: Found<'a, WireEntry>,
     elapsed_secs: u32,
@@ -72,7 +64,6 @@ impl WireHit<'_> {
 }
 
 pub(crate) struct WirePromotionCandidate {
-    /// What the slot held when seen; promotion checks it has not changed.
     entry: Entry,
     lifetime_secs: u32,
     fixed_local_ttl: bool,
@@ -98,8 +89,7 @@ impl CacheHandle {
         self.cache.epoch()
     }
 
-    /// Entries from another filter generation are not used: serving the old generation's allowed
-    /// answers would delay every new block.
+    /// Entries of another filter generation are not used, or new blocks would come late.
     pub(crate) fn wire_get(&self, key: &[u8], filter_tag: u64, now: Uptime) -> Option<WireHit<'_>> {
         let (mut elapsed_secs, mut expired) = (0, false);
         let wire = self.cache.find(key)?.filter_map(|entry| match entry {
@@ -120,8 +110,7 @@ impl CacheHandle {
         })
     }
 
-    /// An answer with a name server rule is not promoted: a wire hit skips the response policy
-    /// that applies the rule.
+    /// Not one with a name server rule: a wire hit skips the policy that applies it.
     pub(crate) fn wire_candidate(&self, key: &[u8], now: Uptime) -> Option<WirePromotionCandidate> {
         let entry = (*self.cache.find(key)?).clone();
         if matches!(entry, Entry::NsRule(_)) {
@@ -138,12 +127,7 @@ impl CacheHandle {
         })
     }
 
-    /// Replaces the slot only if it still holds the candidate; otherwise a newer answer that
-    /// arrived meanwhile would be overwritten with an older one.
-    ///
-    /// `epoch` is taken before the resolution that built `wire` started. The candidate may have
-    /// been stored after a clear, so an unchanged candidate alone does not prove `wire` belongs to
-    /// the new generation.
+    /// An unchanged candidate alone does not prove `wire` belongs to this epoch.
     pub(crate) fn promote_wire(
         &self,
         epoch: CacheEpoch,
@@ -170,7 +154,6 @@ impl CacheHandle {
         })
     }
 
-    /// Marks the slot as answered by a fixed address, so promotion can tell it from other answers.
     pub(crate) fn ensure_local_wire_candidate(&self, request: &Message) {
         let Some(key) = FlightKey::from_request(request) else {
             return;
@@ -188,7 +171,6 @@ impl CacheHandle {
         });
     }
 
-    /// The stored answer, or SERVFAIL while the last resolution failed recently.
     #[inline]
     pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<ResolveOutcome> {
         let answer = if self.positive {
@@ -202,9 +184,6 @@ impl CacheHandle {
         })
     }
 
-    /// Keeps the answer of `outcome`. It ends the run of failures, and goes in with its TTLs first
-    /// lowered to the caps the kept copy has, so the answer sent agrees with it. `epoch` is taken
-    /// before the resolution started; `kept` as in `NativeCache::store`.
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
@@ -234,8 +213,6 @@ impl CacheHandle {
         self.answer(key.as_slice(), request)
     }
 
-    /// Keeps what a lane resolved as the cache layer does. `epoch` is None for a query that joined
-    /// a resolution in flight, whose outcome the query that started it keeps.
     pub(crate) fn lane_store(
         &self,
         epoch: Option<CacheEpoch>,
@@ -251,7 +228,6 @@ impl CacheHandle {
         }
     }
 
-    /// Seconds the answer stored for `key` still lasts.
     pub(crate) fn remaining_secs(&self, key: &[u8]) -> Option<u32> {
         self.cache.find(key)?.remaining_lifetime(Uptime::now())
     }

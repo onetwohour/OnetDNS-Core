@@ -1,5 +1,3 @@
-//! Authority keys: zones and their stores, transfers, NOTIFY, TSIG, and dynamic updates.
-
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,8 +9,6 @@ use super::load::ConfigError;
 use crate::keys::Config;
 
 impl Config {
-    /// Without a zone source the authority layer is not added, so zones added through the control
-    /// API would not answer.
     pub fn has_zone_sources(&self) -> bool {
         !self.zones.is_empty()
             || self.zones_dir.is_some()
@@ -44,10 +40,8 @@ impl Config {
         self.check_zones(&tsig_keys, soft)
     }
 
-    /// Values the zone stores would refuse only when they load the zones.
     fn check_zone_stores(&self) -> Result<(), ConfigError> {
-        // Table names go into queries as written, so they take only the characters the store
-        // accepts.
+        // Table names go into queries as written.
         for (key, table) in [
             ("zones_db_table", &self.zones_db_table),
             ("zones_sql_table", &self.zones_sql_table),
@@ -92,7 +86,6 @@ impl Config {
         Ok(())
     }
 
-    /// Checks the `[[tsig_keys]]` entries, and returns their names as other keys refer to them.
     fn check_tsig_keys(&self, soft: &mut Vec<String>) -> Result<HashSet<String>, ConfigError> {
         let mut names = HashSet::new();
         for key in &self.tsig_keys {
@@ -170,7 +163,6 @@ impl Config {
         Ok(())
     }
 
-    /// Each zone name and zone file is used once across `zones`, `secondary`, and `catalog`.
     fn check_zones(
         &self,
         tsig_keys: &HashSet<String>,
@@ -205,7 +197,6 @@ impl Config {
                 self.check_transferred_zone(kind, zone, tsig_keys, &mut claims)?;
             }
         }
-        // The published catalog would replace the configured zone of the same name.
         if let Some(served) = &self.catalog_serve {
             let served = zone_origin(served);
             if let Some(kind) = claims.origins.get(&served) {
@@ -217,7 +208,6 @@ impl Config {
         Ok(())
     }
 
-    /// A `secondary` or `catalog` entry needs a primary that is not this server.
     fn check_transferred_zone(
         &self,
         kind: &'static str,
@@ -230,7 +220,6 @@ impl Config {
                 "Enter the zone name (`origin`) in the {kind} zone entry"
             ));
         }
-        // The refresh task reads the name with this parser.
         if onetdns_proto::Name::from_str(&zone.origin).is_err() {
             return invalid(format!(
                 "The {kind} zone name '{}' is not a valid DNS name",
@@ -268,17 +257,13 @@ impl Config {
     }
 }
 
-/// The zone names and files the entries checked so far use.
 #[derive(Default)]
 struct ZoneClaims {
-    /// The key that sets each zone name.
     origins: HashMap<String, &'static str>,
-    /// The zone that uses each file.
     files: HashMap<PathBuf, String>,
 }
 
 impl ZoneClaims {
-    /// Claims the zone name and its file for `kind`, and returns the name as zones are matched.
     fn claim(
         &mut self,
         kind: &'static str,
@@ -308,7 +293,6 @@ impl ZoneClaims {
     }
 }
 
-/// A zone name as zones are matched: lowercase, without the final dot, and `.` for the root.
 fn zone_origin(origin: &str) -> String {
     let origin = origin.trim().trim_end_matches('.').to_ascii_lowercase();
     if origin.is_empty() {
@@ -318,7 +302,6 @@ fn zone_origin(origin: &str) -> String {
     }
 }
 
-/// A TSIG key name as other keys refer to it: lowercase and without the final dot.
 fn tsig_key_name(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
@@ -365,7 +348,6 @@ pub(super) fn validate_update_policy_values<'a>(
     Ok(())
 }
 
-/// A mnemonic spelled exactly as registered, or a decimal number.
 pub fn parse_update_rtype(raw: &str) -> Option<u16> {
     let code = match onetdns_proto::RecordType::from_name(raw) {
         Some(rtype) if rtype.name() == raw => rtype.0,

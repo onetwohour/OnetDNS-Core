@@ -3,7 +3,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use super::*;
 
 #[test]
-/// The defaults are public resolvers, so a query that reaches this upstream read the file.
 fn query_asks_the_upstreams_in_the_config_file() {
     let dir = ScratchDir::new();
     let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -37,7 +36,6 @@ fn query_asks_the_upstreams_in_the_config_file() {
 }
 
 #[test]
-/// A start from the config would end on it.
 fn the_check_reads_the_zone_files_the_config_names() {
     let dir = ScratchDir::new();
     let config = dir.join("OnetDNS.toml");
@@ -56,7 +54,6 @@ fn the_check_reads_the_zone_files_the_config_names() {
 }
 
 #[test]
-/// Each answer's type is printed the way `--type` reads it.
 fn answer_types_read_back_as_query_types() {
     let mut resp = onetdns_proto::Message::default();
     for text in [
@@ -79,8 +76,6 @@ fn answer_types_read_back_as_query_types() {
 }
 
 #[test]
-/// The forwarder asks the plain addresses beside the URLs, whether or not encrypted ones are
-/// among them.
 fn the_check_counts_every_upstream_the_forwarder_asks() {
     let mut cfg = Config::default();
     cfg.upstream_urls = vec!["udp://192.0.2.1:53".to_string()];

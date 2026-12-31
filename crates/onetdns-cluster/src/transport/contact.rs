@@ -1,5 +1,3 @@
-//! When each peer was last heard from and which version it runs.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -9,10 +7,6 @@ use onetdns_core::MutexExt;
 
 use crate::raft::NodeId;
 
-/// Frames flow one way and replies come as separate frames, so round-trip time cannot be measured.
-/// A frame that passed signature and decryption still proves the node is alive and uses the same
-/// cluster key. Frames dropped for a version mismatch passed authentication too and are recorded as
-/// well.
 pub(super) struct Contacts {
     origin: Instant,
     peers: HashMap<NodeId, Contact>,
@@ -33,7 +27,6 @@ impl Contacts {
         }
     }
 
-    /// Returns true when the version differs from the recorded one, including on the first frame.
     pub(super) fn record(&self, from: NodeId, version: &str) -> bool {
         let Some(contact) = self.peers.get(&from) else {
             return false;

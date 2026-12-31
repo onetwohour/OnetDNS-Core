@@ -1,5 +1,4 @@
-//! Cross-checks against hickory: our encoder and parser agreeing with each other proves nothing if
-//! the spec was misread.
+//! Our encoder and parser agreeing with each other proves nothing if both misread the RFCs.
 
 use onetdns_proto::*;
 use std::net::Ipv4Addr;

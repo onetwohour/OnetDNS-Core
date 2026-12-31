@@ -3,8 +3,6 @@ use std::time::Duration;
 
 use crate::testing::wait_until;
 
-/// Runs a configuration change on another thread while `turn` builds, and returns once the
-/// change is done. `install` says whether the change installs its engine.
 fn change_during(builds: &FilterBuilds, turn: BuildTurn<'_>, install: bool) {
     std::thread::scope(|scope| {
         let change = scope.spawn(|| {
@@ -23,7 +21,6 @@ fn change_during(builds: &FilterBuilds, turn: BuildTurn<'_>, install: bool) {
 }
 
 #[test]
-/// The change reads newer inputs, so the rebuild it stopped has nothing left to do.
 fn a_configuration_change_stops_a_running_rebuild_and_stands_in_for_it() {
     let builds = FilterBuilds::default();
     let request = builds.request();
@@ -48,7 +45,6 @@ fn a_rebuild_stopped_for_a_change_that_installed_nothing_runs_again() {
 }
 
 #[test]
-/// The rebuild that starts again reflects both requests, so the older one no longer stops it.
 fn a_newer_request_stops_the_running_rebuild_and_one_build_covers_both() {
     let builds = FilterBuilds::default();
     let first = builds.request();
@@ -75,7 +71,6 @@ fn a_newer_request_stops_the_running_rebuild_and_one_build_covers_both() {
 }
 
 #[test]
-/// The change read its inputs before the request, so it cannot stand in for it.
 fn a_request_made_while_a_change_builds_still_builds_after_it() {
     let builds = FilterBuilds::default();
     let change = builds.change_turn();

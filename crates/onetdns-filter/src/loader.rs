@@ -1,9 +1,4 @@
-//! Blocklist parsers for AdGuard, ABP, hosts, and RPZ formats; every format ends up as domain sets
-//! and rule lists.
-//!
-//! A file that cannot be read is an error: skipping it would start normally with the filter gone. A
-//! file that fails partway applies none of its rules, since a half-loaded filter is worse than
-//! none.
+//! A list that cannot be read is an error: half a filter is worse than none.
 
 mod file;
 mod list;
@@ -39,9 +34,6 @@ pub fn load_parts(
     load_parts_with_subscriptions(blocklists, allowlists, &[], extra_block, extra_allow)
 }
 
-/// One subscribed blocklist, read from its copy on disk. Its name is registered as the source of
-/// its rules, which is how the query log shows which list blocked a name; the rule text itself is
-/// not kept.
 pub struct SubscriptionSource<'a> {
     pub name: &'a str,
     pub path: &'a Path,
@@ -69,7 +61,6 @@ pub fn load_parts_with_subscriptions(
 
 #[derive(Debug)]
 pub struct NoRoom {
-    /// The largest subscription. `None` when the files alone do not fit.
     pub subscription: Option<usize>,
     room: usize,
 }
@@ -92,7 +83,6 @@ impl std::fmt::Display for NoRoom {
 
 impl std::error::Error for NoRoom {}
 
-/// `tail` adds rules after every list, where `$badfilter` does not reach them.
 #[allow(clippy::too_many_arguments)]
 pub fn load_parts_with_store(
     blocklists: &[impl AsRef<Path>],
@@ -146,12 +136,10 @@ fn checkpoint(stop: &dyn Fn() -> bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Keeps parsed lists between builds. `rules` digests a list's trimmed rule lines and whether they
-/// were read as allow rules, so comment-only changes keep the same entry.
+/// `rules` leaves comments out, so a list that changed only its header keeps its entry.
 pub trait ParsedListStore {
     fn load(&mut self, rules: &[u8; 32]) -> Option<ParsedList>;
 
-    /// A list that is not kept is parsed again next time.
     fn save(&mut self, rules: &[u8; 32], list: &ParsedList);
 }
 
@@ -174,7 +162,6 @@ pub fn load_lists_with(
     Ok(BlockEngine::new(parts, default_block))
 }
 
-/// For tests and validation.
 pub fn build_from_str(
     block_text: &str,
     allow_text: &str,
@@ -191,7 +178,6 @@ pub fn build_from_str(
     BlockEngine::new(acc.parts, default_block)
 }
 
-/// Keeps each source's name.
 pub fn build_from_named(
     sources: &[(String, String)],
     extra_allow: &str,

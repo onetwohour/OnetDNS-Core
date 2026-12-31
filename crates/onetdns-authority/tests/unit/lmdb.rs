@@ -1,5 +1,3 @@
-//! Builds minimal LMDB images by hand to pin format handling.
-
 use std::io::Cursor;
 
 use super::*;
@@ -7,8 +5,7 @@ use super::*;
 const PSIZE: usize = 4096;
 const LEAF: usize = 2 * PSIZE;
 
-/// Two meta pages and one leaf. Nodes fill from the end of the page and the pointer array grows
-/// from the front, the real layout, so the parser is tested properly.
+/// Nodes fill from the end of the page and the pointer array grows from the front.
 fn build_lmdb(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut file = vec![0u8; PSIZE * 3];
 
@@ -69,8 +66,6 @@ fn read(image: Vec<u8>) -> Result<Pairs, String> {
     snapshot(&mut Cursor::new(image)).map(|(_, pairs)| pairs)
 }
 
-/// Commits into the meta slot that was read each time the reader goes to the leaf, `commits`
-/// times. With `damage`, the leaf does not parse while one is under way.
 struct BusyWriter {
     image: Cursor<Vec<u8>>,
     commits: usize,
@@ -124,7 +119,6 @@ fn detect_and_read_leaf_entries() {
     assert_eq!(pairs[1].1, b"zoneB-longer-text");
 }
 
-/// Otherwise a half-written state would be read.
 #[test]
 fn picks_higher_txnid_meta() {
     let mut img = build_lmdb(&[("x.test", b"z")]);
@@ -142,7 +136,6 @@ fn picks_higher_txnid_meta() {
 }
 
 #[test]
-/// The other slot alone could be the older commit.
 fn a_file_without_both_meta_pages_is_refused() {
     let img = build_lmdb(&[("x.test", b"z")]);
     for slot in [0, PSIZE] {
@@ -189,7 +182,6 @@ fn a_poll_reads_again_what_changed_in_the_file_or_its_meta_pages() {
 }
 
 #[test]
-/// Characters put in the place of the bytes would be served as if the zone had them.
 fn an_entry_that_is_not_utf8_fails_the_read() {
     let dir = onetdns_core::test_scratch::ScratchDir::new();
     let path = dir.join("data.mdb");
@@ -201,7 +193,6 @@ fn an_entry_that_is_not_utf8_fails_the_read() {
 }
 
 #[test]
-/// What such a read found, an error too, may come of pages the writer reused.
 fn a_commit_into_the_slot_being_read_reads_again() {
     for damage in [false, true] {
         let mut writer = BusyWriter {
@@ -219,7 +210,6 @@ fn a_database_that_changes_during_every_read_is_not_loaded() {
     assert!(error.contains("changed during every read"), "{error}");
 }
 
-/// Grows the file by a leaf and commits it when the reader first reads.
 struct GrowingWriter {
     image: Cursor<Vec<u8>>,
     grown: bool,
@@ -254,7 +244,6 @@ fn a_commit_that_grows_the_file_as_the_read_begins_is_read() {
     assert_eq!(pairs.len(), 1);
 }
 
-/// The size comes from the file; reading it before the check would allocate whatever it says.
 #[test]
 fn an_oversized_value_is_refused_before_it_is_read() {
     let mut img = build_lmdb(&[("big.test", &3u64.to_le_bytes())]);
@@ -268,7 +257,6 @@ fn an_oversized_value_is_refused_before_it_is_read() {
     assert!(error.contains("past the end"), "{error}");
 }
 
-/// Two nodes on one overflow run would copy the value twice.
 #[test]
 fn two_nodes_sharing_an_overflow_value_are_refused() {
     let image = |big_nodes: usize| {
@@ -292,8 +280,6 @@ fn two_nodes_sharing_an_overflow_value_are_refused() {
 
 #[test]
 fn a_tree_deeper_than_lmdb_reads_is_refused() {
-    // Branch pages from page 3 down, each with one node pointing at the next; the last points
-    // at the leaf on page 2.
     let read_chain = |levels: u32| {
         let mut img = build_lmdb(&[("a.test", b"zoneA")]);
         let branches = u64::from(levels - 1);

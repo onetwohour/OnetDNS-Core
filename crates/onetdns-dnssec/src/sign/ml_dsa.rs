@@ -1,5 +1,3 @@
-//! ML-DSA-44 zone keys in PKCS#8.
-
 use onetdns_core::ml_dsa::{MlDsa44, ParameterSet, SigningKey};
 use p256::pkcs8::der::asn1::OctetStringRef;
 use p256::pkcs8::{

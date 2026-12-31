@@ -1,5 +1,3 @@
-//! Asks a fallback path again only when the primary path's transport failed.
-
 use std::sync::Arc;
 
 use onetdns_proto::{Message, RecordType, ResponseCode};
@@ -7,8 +5,7 @@ use onetdns_proto::{Message, RecordType, ResponseCode};
 use super::outcome_to_option;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
-/// Only transport failures fall back. A config or validation failure would repeat, and falling back
-/// on it would bypass validation.
+/// Falling back on a validation failure would bypass validation.
 pub struct FallbackLayer {
     primary: Arc<dyn Resolver>,
     fallback: Arc<dyn Resolver>,
@@ -25,8 +22,7 @@ impl Resolver for FallbackLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// Retries with a clean query with RD set: response-only flags and records in the client's
-    /// request would otherwise reach the fallback as if this server had sent them.
+    /// Response-only flags of the client's request must not reach the fallback.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         match self.primary.resolve_outcome(req) {
             outcome @ (ResolveOutcome::Response(_)

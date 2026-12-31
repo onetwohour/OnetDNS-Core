@@ -1,8 +1,4 @@
-// The overview: counters, the throughput graph, and the most frequent domains, clients and rules.
-
-// The ranges the server has graphs of: seconds, the button, and the period in words.
 const GRAPH_RANGES = [[60,'1분','최근 1분'],[300,'5분','최근 5분'],[3600,'1시간','최근 1시간'],[86400,'1일','최근 24시간'],[604800,'1주','최근 7일']];
-// The viewBox of the graph.
 const GRAPH_WIDTH = 600, GRAPH_HEIGHT = 100;
 const STAT_ICONS = {
   total:'M3 13h7V3H3v10Zm11 8h7V11h-7v10Z',
@@ -10,13 +6,12 @@ const STAT_ICONS = {
   latency:'M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z',
   cache:'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Zm0 0v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6'
 };
-// The kinds of rules in /v1/filter/top-rules.
 const RULE_KINDS = {block:'차단',allow:'허용',rewrite:'재작성',rpz:'RPZ',local_zone:'로컬 DNS 영역'};
 
 class DashboardView extends View {
   icon='dashboard';
   refreshMs=10000;
-  // The rank of each row of the rankings and how far down its list it was, by list and entry.
+  // The rank of each row and how far down its list it was, by list and entry.
   _places = new Map();
   title(){ return this.t('대시보드'); }
   subtitle(){ return this.t('DNS 상태'); }
@@ -40,26 +35,20 @@ class DashboardView extends View {
     ];
   }
   statIcon(name){ return React.createElement('svg',{width:15,height:15,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round'},React.createElement('path',{d:STAT_ICONS[name]})); }
-  // 눈금선은 축을 똑같은 간격으로 나눈다. 그래서 축의 최대값이 그 칸 수로 나누어떨어지지
-  // 않으면, 같은 간격의 선에 4·3·1·0 처럼 폭이 들쭉날쭉한 숫자가 붙는다. 최대값을 1·2·
-  // 2.5·5·10 배수의 칸 크기로 올려 잡아, 칸마다 같은 크기의 정수가 오게 한다. 값이 칸
-  // 크기 안에서 오르내리는 동안에는 축이 아예 움직이지 않아 눈금이 덜 흔들리기도 한다.
+  // Steps of 1, 2, 2.5 or 5 x 10^n, so the evenly spaced lines get even numbers.
   niceAxisMax(value,steps){
     const raw=Math.max(value,steps)/steps;
     const magnitude=Math.pow(10,Math.floor(Math.log10(raw)));
     const normalized=raw/magnitude;
     const size=(normalized<=1?1:normalized<=2?2:normalized<=2.5?2.5:normalized<=5?5:10)*magnitude;
-    // 질의 수는 정수로 세므로 칸이 1보다 작으면 같은 숫자가 여러 눈금에 붙는다.
+    // Counts are whole, so a step below 1 would repeat a label.
     return Math.max(1,Math.ceil(size))*steps;
   }
-  // 부드럽게 잇는 곡선은 봉우리와 골에서 데이터 밖으로 부푼다(Catmull-Rom 특성). 삼차
-  // 베지에는 제어점 네 개의 볼록껍질 안에 들어가므로, 제어점의 세로만 그릴 수 있는 띠로
-  // 자르면 곡선 전체가 그 안에 머문다. 자르지 않으면 봉우리가 위아래에서 잘려 평평해진다.
+  // Catmull-Rom overshoots, and a Bezier curve stays in the hull of its control points.
   smoothPath(pts,lo,hi,above){
     const text=values=>values.map(v=>v.toFixed(2)).join(' ');
     return 'M'+text(pts[0])+this.curve(pts,lo,hi,above).map(stretch=>' C'+text(stretch)).join('');
   }
-  /** Each stretch of the curve: its two control points and its end. With `above`, none of them is higher than that curve's. */
   curve(pts,lo,hi,above){
     const roof=above&&this.curve(above,lo,hi);
     return pts.slice(1).map((end,i)=>{
@@ -76,7 +65,6 @@ class DashboardView extends View {
         style:`padding:4px 10px;border-radius:2px;border:0;cursor:pointer;font:inherit;font-size:11.5px;font-weight:${on?'700':'500'};background:${on?'var(--surface)':'transparent'};color:${on?'var(--accent)':'var(--muted)'};box-shadow:${on?'var(--shadow)':'none'}`};
     });
   }
-  /** The graph of `history`, which is still the one of the range before until the server sends the next. */
   graph(history,pick){
     const {range_secs:range,bucket_secs:binSecs,points}=history,step=GRAPH_WIDTH/(points.length-2);
     const yFracs=[1,0.75,0.5,0.25,0];
@@ -99,7 +87,6 @@ class DashboardView extends View {
       gridYs:yFracs.map(part=>y(most*part).toFixed(1)),yTicks:yFracs.map(part=>this.app.language.fmt(most*part)),
       xTicks:ticks.map((ms,i)=>this.axisTime(ms,range,dated&&i%4===0)+(shifted?' '+this.app.language.utcOffset(ms):'')),
       now:label+'. '+this.binText(history,bins[last]),picked:picked<0?'':pick.text,
-      // The tip goes to the half of the graph the point is not in.
       mark:picked<0?null:{left:x+'%',top:pickedY+'%',shift:`translateX(-${x}%)`,place:pickedY<GRAPH_HEIGHT/2?'bottom:4px':'top:4px',text:this.binText(history,bins[picked])}
     };
   }
@@ -107,16 +94,14 @@ class DashboardView extends View {
     const clock=this.app.language.fmtClock(ms),day=new Date(ms),time=range<3600?clock:clock.slice(0,5);
     return dated||range>=604800?`${day.getMonth()+1}/${day.getDate()} ${time}`:time;
   }
-  /** When a bin was and what it counted. The newest one may still be filling. */
+  // The newest bin may still be filling.
   binText({range_secs:range,bucket_secs:binSecs,now_ms:now},bin){
     const language=this.app.language,end=bin.ts_ms+binSecs*1000;
     const parts=binSecs<60?{second:'2-digit'}:range>3600?{month:'numeric',day:'numeric'}:{};
     const time=language.fmtSpan(bin.ts_ms,Math.min(end,now),parts)+(end>now?` (${this.t('진행 중')})`:'');
     return this.tr('{time} · 질의 {qps} · 차단 {blocked}',{time,qps:language.fmt(bin.queries),blocked:language.fmt(bin.blocked)});
   }
-  /** The bins on the screen. */
   bins(){ const {history}=this.state; return history?history.points.slice(1):[]; }
-  /** Where the picked bin is among `bins`, or -1 once it has moved off the graph. */
   pickedIndex(bins){ const pick=this.state.graphPick; return pick?bins.findIndex(bin=>bin.ts_ms===pick.at):-1; }
   pick(index){
     const bin=this.bins()[index],{history,graphPick}=this.state;
@@ -127,7 +112,6 @@ class DashboardView extends View {
     const box=e.currentTarget.getBoundingClientRect(),part=(e.clientX-box.left)/box.width;
     this.pick(Math.round(Math.max(0,Math.min(1,part))*(this.bins().length-1)));
   };
-  /** The first arrow key picks the newest bin. */
   onGraphKey=(e)=>{
     if(e.key==='Escape')return this.unpick();
     const bins=this.bins(),last=bins.length-1,found=this.pickedIndex(bins),at=found<0?bins.length:found;
@@ -135,10 +119,6 @@ class DashboardView extends View {
     if(next===undefined)return;
     e.preventDefault();this.pick(next);
   };
-  /**
-   * When the graph moved on by one bin, the curves come in from where they were until the next
-   * history is due. They stay still under a picked bin, whose mark does not move with them.
-   */
   slideCurves(){
     const {history}=this.state,curves=document.getElementById('graph-curves'),before=this._drawn;
     this._drawn=history;
@@ -157,7 +137,6 @@ class DashboardView extends View {
       return {kind,count,label:this.t(ACT[kind].label),color:ACT[kind].c,countText:this.app.language.fmt(count),percent:(count/metrics.total*100).toFixed(1)};
     });
   }
-  /** The slice of each kind of answer: the angle is its share, the radius grows with its count. */
   answerSlices(rows){
     const sum=rows.reduce((n,row)=>n+row.count,0),most=Math.max(...rows.map(row=>row.count));
     let turn=-Math.PI/2;
@@ -167,7 +146,6 @@ class DashboardView extends View {
       return {...row,from,to,middle,radius:14+30*row.count/most};
     });
   }
-  /** The names there is room for around the chart, larger slices first. The legend has them all. */
   answerNames(slices){
     const names=[];
     for(const {kind,label,middle} of [...slices].sort((a,b)=>b.count-a.count)){
@@ -189,7 +167,6 @@ class DashboardView extends View {
   }
   transportRows(metrics){
     const counted=metrics?metrics.by_transport:{};
-    // Transports with no listener and no traffic are left out.
     const listening=new Set(this.state.listeners.map(l=>l.proto)),proto={'do53-udp':'Do53','do53-tcp':'Do53',doh:'DoH',doh3:'DoH3',dot:'DoT',doq:'DoQ',dnscrypt:'DNSCrypt'};
     const shown=Object.keys(TRANSPORT).filter(t=>!listening.size||listening.has(proto[t])||counted[t]),most=Math.max(1,...shown.map(t=>counted[t]||0));
     return shown.map(t=>{
@@ -197,7 +174,6 @@ class DashboardView extends View {
       return {label,desc:this.t(desc),count:metrics?this.app.language.fmt(count):'—',barStyle:`display:block;height:100%;border-radius:4px;background:${color};width:${(count/most*100).toFixed(1)}%;transition:width .55s cubic-bezier(.4,0,.2,1)`};
     });
   }
-  /** The first rows of a ranking. `entries` are `{key,name,note,count}`, the most frequent first. */
   rankingEl(id,entries,color,mono,empty){
     const R=React.createElement,rows=entries.slice(0,7);
     if(!rows.length)return R('div',{style:{padding:'12px 0',fontSize:'12.5px',color:'var(--muted)'}},empty);
@@ -213,7 +189,6 @@ class DashboardView extends View {
     const empty=this.t(top?'아직 집계된 질의가 없습니다.':'아직 읽지 못했습니다');
     const rules=topRules&&topRules.enabled?topRules.top:[];
     return {
-      // Four lists in pairs, three side by side, each under the other on a narrow page.
       columns:`repeat(auto-fit,minmax(min(100%,${topRules&&topRules.enabled?440:300}px),1fr))`,
       domains:this.rankingEl('domains',named('domains'),'var(--accent)',true,empty),
       blocked:this.rankingEl('blocked',named('blocked'),'var(--block)',true,empty),
@@ -225,7 +200,6 @@ class DashboardView extends View {
         note:this.t(RULE_KINDS[kind])+(client?' · '+this.tr('클라이언트 {name}',{name:client}):'')})),'var(--violet)',true,this.t('집계된 규칙 적중 기록이 없습니다.'))
     };
   }
-  /** Rows whose rank changed move there from where they were, new ones from just below. */
   slideRows(){
     const before=this._places,places=new Map(),moved=[];
     document.querySelectorAll('[data-ranking]').forEach(list=>[...list.children].forEach((row,rank)=>{

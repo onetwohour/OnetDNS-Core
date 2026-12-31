@@ -1,5 +1,3 @@
-//! The zone and names that the tests of several modules share.
-
 use std::alloc::System;
 
 use onetdns_core::test_alloc::Counting;
@@ -35,7 +33,6 @@ aliascut IN CNAME ns1.sub.example.com.
 old      IN DNAME target.example.net.
 "#;
 
-/// Has a delegation, a wildcard, and a DNAME, for comparing the two paths.
 pub(super) fn zone() -> Zone {
     parse_zone(ZONE, "example.com").unwrap()
 }

@@ -176,8 +176,6 @@ fn below_nxdomain_keeps_only_the_records_its_proof_uses() {
 }
 
 #[test]
-/// An NXDOMAIN that came with a name server rule would answer the names below it without the
-/// rule.
 fn an_nxdomain_with_a_nameserver_rule_is_passed_up_stripped_and_not_remembered() {
     struct RuledNx {
         calls: AtomicU32,
@@ -221,10 +219,7 @@ fn an_nxdomain_with_a_nameserver_rule_is_passed_up_stripped_and_not_remembered()
 }
 
 #[test]
-/// Backends strip NSEC and RRSIG from answers to requests without DO; asking with the request
-/// as received would learn nothing from most clients.
 fn below_nxdomain_learns_from_clients_without_do() {
-    /// Strips DNSSEC records for requests without DO, as the backends do.
     struct StrippingBackend {
         calls: AtomicU32,
     }
@@ -383,9 +378,6 @@ fn below_nxdomain_honors_configured_negative_ttl_bounds() {
 }
 
 #[test]
-/// A signer can attach signatures far larger than an answer to a proof, so each proof is
-/// charged what it holds and the layer keeps no more than its count of datagram-sized proofs
-/// would.
 fn below_nxdomain_charges_what_a_proof_holds() {
     const SIGNATURE: usize = 1_200;
     struct HeavyNx;
@@ -421,7 +413,6 @@ fn below_nxdomain_charges_what_a_proof_holds() {
     for index in 0..1_024 {
         layer.resolve(&query(&format!("n{index}.example"), RecordType::A));
     }
-    // Each proof holds at least its three signatures.
     let held = layer.nx.len();
     assert!(held > 0, "예산 안에 드는 증명도 저장하지 않았습니다");
     assert!(

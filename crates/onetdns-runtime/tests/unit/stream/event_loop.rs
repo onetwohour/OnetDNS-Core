@@ -5,7 +5,6 @@ use super::*;
 use crate::stream::inbox::ListenSocket;
 use crate::testing::{Correspondent, EchoA, Letters, LOOPBACK};
 
-/// A loop that moves only when `test` tells it to.
 fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
     let handler: Arc<dyn Handler> = Arc::new(EchoA::default());
     let inbox = Arc::new(Inbox::new().unwrap());
@@ -40,7 +39,6 @@ fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
 #[test]
 fn a_burst_of_events_leaves_little_room_behind() {
     by_hand(|serving, engine, inbox| {
-        // The loop and its inbox take turns with two queues.
         for events in [10_000, 1, 1] {
             for _ in 0..events {
                 inbox.post(Event::End);

@@ -1,5 +1,3 @@
-//! The simulated cluster and the election helper that the tests of several modules share.
-
 use std::collections::HashSet;
 
 use crate::raft::{Config, Msg, NodeId, RaftNode};
@@ -35,8 +33,6 @@ impl Cluster {
         self.step(|_| true, |from, to| group_of(from) == group_of(to));
     }
 
-    /// Ticks the nodes that are `up`, then delivers what `passes` from one node to another until
-    /// nothing is left to send.
     pub(super) fn step(
         &mut self,
         up: impl Fn(NodeId) -> bool,
@@ -98,7 +94,6 @@ impl Cluster {
     }
 }
 
-/// Ticks until the node asks for pre-votes, grants one, and returns the vote request that follows.
 pub(super) fn tick_until_vote_request(node: &mut RaftNode) -> Msg {
     for _ in 0..=node.election_timeout_ceiling() {
         for output in node.tick() {

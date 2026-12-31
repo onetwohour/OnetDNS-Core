@@ -246,7 +246,6 @@ fn stale_wal_from_interrupted_compaction_is_discarded() {
 }
 
 #[test]
-/// A crash before the sync leaves the last frame short, or its room in the file unwritten.
 fn torn_wal_tail_is_ignored_and_repaired() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");
@@ -328,7 +327,6 @@ fn non_current_state_version_is_rejected() {
 }
 
 #[test]
-/// What a later release adds after the fixed fields.
 fn later_values_are_skipped_unless_marked_must_understand() {
     let state = RaftNode::new(1, vec![1], Config::default())
         .encode_state()
@@ -370,7 +368,6 @@ fn later_values_are_skipped_unless_marked_must_understand() {
 }
 
 #[test]
-/// A node reads back only the entries its own limit admits, from the WAL and from the state file.
 fn stored_entries_over_the_limit_are_refused() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");
@@ -403,7 +400,6 @@ fn stored_entries_over_the_limit_are_refused() {
 }
 
 #[test]
-/// A release reads the files an earlier one wrote.
 fn state_and_wal_files_keep_their_format() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");
@@ -496,8 +492,6 @@ fn state_and_wal_files_keep_their_format() {
 }
 
 #[test]
-/// Voters edited in each node's config must change one node at a time, or a majority of the old
-/// set and one of the new need not overlap. A change made while the node was stopped counts too.
 fn voters_more_than_one_node_from_the_last_start_are_refused() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");
@@ -522,8 +516,6 @@ fn voters_more_than_one_node_from_the_last_start_are_refused() {
 }
 
 #[test]
-/// A state file written before the list existed has none; its node records the voters it starts
-/// with.
 fn a_state_file_without_voters_records_them_on_start() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");

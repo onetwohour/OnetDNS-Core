@@ -1,5 +1,3 @@
-//! Query events: a record decoded for the API and live delivery.
-
 use std::net::IpAddr;
 
 use onetdns_core::{json, ClientSource};
@@ -23,15 +21,12 @@ pub struct QueryEvent {
 
     pub answers: String,
     pub upstream: String,
-    /// Empty when the rule belongs to no list.
     pub rule: String,
     pub list: String,
 
     pub latency_us: u64,
-    /// Bits from [`flag`], without [`flag::STAT`].
     pub flags: u16,
     pub client_id: String,
-    /// The client entry's name and what matched it.
     pub profile: Option<(String, ClientSource)>,
     /// 0 when unknown.
     pub response_size: u16,
@@ -41,7 +36,6 @@ pub struct QueryEvent {
 }
 
 impl QueryEvent {
-    /// One JSON object; the API and live delivery share the format.
     pub fn to_json(&self) -> String {
         let mut flags = String::new();
         for (bit, name) in record::FLAG_NAMES {

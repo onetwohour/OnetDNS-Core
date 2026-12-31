@@ -107,7 +107,6 @@ fn lagging_follower_installs_chunked_snapshot_before_log_suffix() {
     assert_eq!(follower.entry_term(4), 3);
 }
 
-/// A complete snapshot of `index` from node 1, in one chunk.
 fn whole_snapshot(index: u64) -> Msg {
     Msg::InstallSnapshot {
         term: 1,
@@ -120,7 +119,6 @@ fn whole_snapshot(index: u64) -> Msg {
     }
 }
 
-/// Node 3 leads in term 2.
 fn heartbeat_from_a_later_leader() -> Msg {
     Msg::AppendEntries {
         term: 2,
@@ -133,7 +131,6 @@ fn heartbeat_from_a_later_leader() -> Msg {
 }
 
 #[test]
-/// Mixing chunks from two snapshots would corrupt the state.
 fn pending_snapshot_is_discarded_when_a_new_term_leader_arrives() {
     let mut follower = RaftNode::new(2, vec![1, 2, 3], Config::default());
     let responses = follower.step(1, whole_snapshot(10));
@@ -148,7 +145,6 @@ fn pending_snapshot_is_discarded_when_a_new_term_leader_arrives() {
 }
 
 #[test]
-/// The state machine holds it by then, and what a snapshot covers is committed.
 fn an_install_under_way_finishes_after_its_leader_is_gone() {
     let mut follower = RaftNode::new(2, vec![1, 2, 3], Config::default());
     follower.step(1, whole_snapshot(10));
@@ -162,7 +158,6 @@ fn an_install_under_way_finishes_after_its_leader_is_gone() {
 }
 
 #[test]
-/// Installing it would take the state machine back.
 fn a_snapshot_behind_the_applied_index_is_not_installed() {
     let mut follower = RaftNode::new(2, vec![1, 2, 3], Config::default());
     follower.step(

@@ -15,7 +15,6 @@ use crate::testing::{
 use crate::trust::TrustStore;
 use crate::wire::Writer;
 
-/// The flight of `server` behind its ServerHello, which `client` has taken.
 fn server_flight(client: &mut Handshake, server: &mut Handshake) -> Vec<HandshakeMsg> {
     client.send_to(server).unwrap();
     let flight = server.take_crypto();
@@ -24,7 +23,6 @@ fn server_flight(client: &mut Handshake, server: &mut Handshake) -> Vec<Handshak
     handshake_messages(&flight[1].1)
 }
 
-/// What `client` makes of the EncryptedExtensions of `server` with `edit` applied.
 fn takes_extensions(
     mut client: Handshake,
     mut server: Handshake,
@@ -55,7 +53,6 @@ fn retry_request(extension: Extension) -> ServerHello {
 }
 
 #[test]
-/// Servers that enforce RFC 6066 strictly drop the handshake on an address in SNI.
 fn client_hello_names_only_host_names() {
     let sni = |server_name: &str| {
         first_hello(&insecure_test_client(server_name), None, &[], None)
@@ -103,8 +100,6 @@ fn client_takes_the_server_flight_in_order() {
 }
 
 #[test]
-/// illegal_parameter when an offered extension appears where it cannot, unsupported_extension
-/// when it was not offered, missing_extension when transport parameters are absent.
 fn encrypted_extensions_rejections_name_the_matching_alert() {
     let server_cfg = Arc::new(server_config());
     let reply = |edit: &dyn Fn(&mut Vec<Extension>)| {
@@ -148,8 +143,6 @@ fn encrypted_extensions_rejections_name_the_matching_alert() {
 }
 
 #[test]
-/// No SNI is sent when connecting by address, and RFC 8446 requires aborting on a reply to an
-/// extension that was not sent.
 fn server_name_reply_requires_an_offered_name() {
     let server_cfg = Arc::new(server_config());
     for (server_name, expected) in [
@@ -169,7 +162,6 @@ fn server_name_reply_requires_an_offered_name() {
 }
 
 #[test]
-/// Either one makes the client close with illegal_parameter.
 fn quic_engine_client_checks_resumed_alpn_and_early_data_suite() {
     let reply = |suite, known: bool, edit: &dyn Fn(&mut Vec<Extension>)| {
         let (mut server_cfg, session) = resumable_pair(|state| state.suite = suite);
@@ -254,7 +246,6 @@ fn a_client_answers_retries_for_another_group_or_a_cookie() {
 }
 
 #[test]
-/// Each with the alert RFC 8446 sets.
 fn a_client_refuses_retries_that_change_nothing_or_too_much() {
     let answer = |client: &mut Handshake, hello: ServerHello| {
         client.provide(Level::Initial, &hello.to_handshake().encode())
@@ -313,7 +304,6 @@ fn a_client_offers_a_session_until_it_expires() {
 }
 
 #[test]
-/// RFC 8446 has the second hello leave out early data and a PSK the suite chosen cannot use.
 fn a_retried_hello_offers_a_session_of_the_same_hash() {
     for (suite, offered) in [
         (TLS_AES_128_GCM_SHA256, true),
@@ -334,8 +324,6 @@ fn a_retried_hello_offers_a_session_of_the_same_hash() {
 }
 
 #[test]
-/// Even when the peer appends a fake root with the same name after a leaf the root issued
-/// directly.
 fn quic_engine_verified_chain_ends_at_the_stored_root() {
     let (ca, leaf, key) = issued_certificate("dns.example");
     let (impostor, _, _) = issued_certificate("dns.example");
@@ -360,7 +348,6 @@ fn quic_engine_verified_chain_ends_at_the_stored_root() {
 }
 
 #[test]
-/// The signatures are all valid and the key types fit, so only the scheme check rejects them.
 fn quic_engine_client_accepts_only_certificate_verify_schemes_rfc_8446_allows() {
     let (certificate, key) = rsa_certificate("localhost");
     for (scheme, expected) in [
@@ -384,7 +371,6 @@ fn quic_engine_client_accepts_only_certificate_verify_schemes_rfc_8446_allows() 
 }
 
 #[test]
-/// RFC 8446 has a client without a fitting certificate say so, and the server decide.
 fn a_client_signs_only_with_a_scheme_the_server_asked_for() {
     let (ca, leaf, _) = issued_certificate("client.example");
     let store = TrustStore::from_ders([ca.as_slice()]);
@@ -434,8 +420,6 @@ fn a_certificate_request_in_the_handshake_has_no_context() {
 }
 
 #[test]
-/// A resumption does not sign with the certificate, so RFC 8446 lets the hello leave out the
-/// schemes. An empty key share can still finish as a resumption, so a retry must be requested.
 fn resumption_does_not_need_the_certificate_signature_scheme() {
     let (server_cfg, session) = resumable_pair(|_| {});
     let forgetful = ServerConfig {

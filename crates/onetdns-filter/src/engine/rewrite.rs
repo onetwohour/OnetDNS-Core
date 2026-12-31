@@ -1,5 +1,3 @@
-//! Configured rewrites, and the values and exceptions of `$dnsrewrite` rules.
-
 use std::collections::HashMap;
 
 use onetdns_core::RewriteTarget;
@@ -10,11 +8,9 @@ use super::name::{normalize_str, suffixes};
 use super::pattern::compile_isolated;
 use crate::regex::Regex;
 
-/// A rewrite rule and the list it came from.
 #[derive(Debug)]
 pub(crate) struct Rewrite {
     pub(crate) target: RewriteTarget,
-    /// NO_SOURCE for a rule from no list.
     pub(crate) source: u32,
     pub(super) hits: HitCount,
 }
@@ -35,7 +31,6 @@ pub struct RewriteSet {
 
     pub(crate) suffix: HashMap<Box<str>, Rewrite>,
 
-    /// `$dnsrewrite` rules, in rule order. Each covers the name and every name under it.
     pub(crate) rules: HashMap<Box<str>, Vec<Rewrite>>,
 }
 
@@ -75,8 +70,6 @@ impl RewriteSet {
         self.exact.len() + self.suffix.len() + self.rules.values().map(Vec::len).sum::<usize>()
     }
 
-    /// Removes an exact entry only when it still holds `target`, and every `$dnsrewrite` rule
-    /// with `target`.
     pub(crate) fn remove(&mut self, domain: &str, exact: bool, target: &RewriteTarget) {
         let key = normalize_str(domain);
         if exact {
@@ -95,9 +88,6 @@ impl RewriteSet {
         }
     }
 
-    /// The rule for the name and the name it is written for. An exact match wins, then the
-    /// longest suffix. On the same name a configured rewrite wins over `$dnsrewrite` rules, and of
-    /// those the last one not `lifted` wins.
     pub(super) fn get(
         &self,
         normalized: &str,
@@ -119,7 +109,6 @@ impl RewriteSet {
         })
     }
 
-    /// Every rule and the name it is written for.
     pub(super) fn entries(&self) -> impl Iterator<Item = (&str, &Rewrite)> {
         let single = self.exact.iter().chain(&self.suffix);
         let single = single.map(|(name, rewrite)| (&**name, rewrite));
@@ -132,7 +121,6 @@ impl RewriteSet {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-/// What a `$dnsrewrite` rule answers.
 pub enum RewriteValue {
     NxDomain,
     Refused,
@@ -142,17 +130,13 @@ pub enum RewriteValue {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-/// An `@@` rule with `$dnsrewrite`. The `$dnsrewrite` rules with `value`, or all of them when it is
-/// None, do not apply to the names it covers. Other rules still do.
+/// `None` lifts every `$dnsrewrite` rule for the names it covers.
 pub struct RewriteException {
-    /// A normalized name, covering it and every name under it, or a regex.
     pub pattern: String,
     pub regex: bool,
     pub value: Option<RewriteValue>,
 }
 
-/// [`RewriteException`]s by the name they cover, so a query looks up only its own name and its
-/// parents.
 #[derive(Debug, Default)]
 pub(super) struct RewriteExceptions {
     names: HashMap<Box<str>, Vec<Option<RewriteValue>>>,
@@ -160,7 +144,6 @@ pub(super) struct RewriteExceptions {
 }
 
 impl RewriteExceptions {
-    /// Leaves out a regex that does not compile.
     pub(super) fn new(exceptions: &[RewriteException]) -> Self {
         let mut index = Self::default();
         for exception in exceptions {
@@ -178,8 +161,6 @@ impl RewriteExceptions {
         index
     }
 
-    /// Whether an exception covering `key` lifts the `$dnsrewrite` rules whose value passes
-    /// `is_value`.
     pub(super) fn lift(&self, key: &str, is_value: impl Fn(&RewriteValue) -> bool) -> bool {
         let lifts = |value: &Option<RewriteValue>| value.as_ref().is_none_or(&is_value);
         let by_name = || {

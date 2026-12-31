@@ -5,7 +5,6 @@ use crate::api::controls::{Controls, SavedConfig};
 use crate::api::testing::{exchange, test_state};
 use crate::api::AppState;
 
-/// A server whose config file is `file`. Applying a fragment appends it.
 fn server(file: &Arc<Mutex<String>>) -> AppState {
     let mut controls = Controls::noop();
     let read = file.clone();
@@ -79,7 +78,6 @@ fn a_change_made_from_a_stale_read_is_refused() {
 }
 
 #[test]
-/// Comparing tags before authentication would tell anyone whether a guessed tag is current.
 fn only_an_allowed_change_has_its_tag_compared() {
     let file = Arc::new(Mutex::new(String::new()));
     let st = server(&file);
@@ -107,7 +105,6 @@ fn only_an_allowed_change_has_its_tag_compared() {
 }
 
 #[test]
-/// Adding a list saves under its own lock after the download, so no tag compared before it holds.
 fn a_change_saved_outside_the_change_lock_cannot_be_conditional() {
     let st = server(&Arc::new(Mutex::new(String::new())));
     let headers = "Authorization: Bearer adm\r\nContent-Type: application/json\r\nIf-Match: *\r\n";

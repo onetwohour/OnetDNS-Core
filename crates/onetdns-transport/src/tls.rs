@@ -3,14 +3,12 @@ use std::path::Path;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::EncodePrivateKey;
 
-/// Certificate setup errors; all occur at startup.
 #[derive(Debug)]
 pub enum TlsError {
     Io(String),
     NoCert(String),
     NoKey(String),
     SelfSigned(String),
-    /// The private key does not match the certificate.
     Mismatch(String),
 }
 
@@ -28,7 +26,6 @@ impl std::fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
-/// Uses the shortest long form from 0x80 up.
 fn der_len(len: usize, out: &mut Vec<u8>) {
     if len < 0x80 {
         out.push(len as u8);
@@ -56,9 +53,7 @@ fn seq(content: &[u8]) -> Vec<u8> {
     tlv(0x30, content)
 }
 
-/// DER requires the minimal length: a leading 0x00 only when the next byte has its top bit set,
-/// since without it the value reads as negative, and strict parsers reject any other leading zero.
-/// Leading zeros in `magnitude` are dropped; zero encodes as one byte.
+/// DER: a leading 0x00 only where the next byte has its top bit set.
 fn der_positive_integer(magnitude: &[u8]) -> Vec<u8> {
     let start = magnitude
         .iter()
@@ -77,12 +72,11 @@ fn der_positive_integer(magnitude: &[u8]) -> Vec<u8> {
     tlv(0x02, &content)
 }
 
-/// ecdsa-with-SHA256; certificates made here are P-256 only.
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 
 const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 
-/// Modern clients read subjectAltName, not the CN.
+/// Clients read subjectAltName, not the CN.
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 
 const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
@@ -93,10 +87,9 @@ const OID_KP_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x
 #[cfg(feature = "test-certs")]
 const OID_KP_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
-/// Apple platforms reject a TLS server certificate valid for longer, even one the user trusts.
+/// Apple platforms reject a server certificate valid for longer.
 pub const MAX_VALIDITY_DAYS: i64 = 825;
 
-/// SubjectPublicKeyInfo header for an uncompressed P-256 point; curve and length are fixed.
 const SPKI_PREFIX: &[u8] = &[
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
@@ -111,7 +104,6 @@ fn x509_name(cn: &str) -> Vec<u8> {
     seq(&tlv(0x31, &attr))
 }
 
-/// ECDSA omits the parameters.
 fn sig_alg() -> Vec<u8> {
     seq(&tlv(0x06, OID_ECDSA_SHA256))
 }
@@ -129,10 +121,7 @@ fn ext_key_usage(purpose: &[u8]) -> Vec<u8> {
     seq(&c)
 }
 
-/// A self-signed P-256 certificate for `purpose` and its PKCS#8 key, in DER. The serial is 16
-/// random bytes kept positive. The validity starts an hour back to absorb client clock skew and
-/// stays under `MAX_VALIDITY_DAYS`, the notAfter second included. The key is drawn in a loop since
-/// a random 32-byte value can fall outside the group order, and reducing it would bias the key.
+/// Reducing a random key into the group order would bias it, so another is drawn.
 fn generate_der(hostname: &str, purpose: &[u8]) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
@@ -229,8 +218,6 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Skips line breaks and stops at the first `=`; `None` on any other character outside the
-/// alphabet.
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u8> {
         match c {
@@ -263,7 +250,6 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Every block with the label, in order: a chain needs its intermediates.
 fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
@@ -280,7 +266,6 @@ fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// Accepts PKCS#8 and SEC1 (`EC PRIVATE KEY`) and returns PKCS#8, so callers handle one format.
 fn key_der_from_pem(pem: &str) -> Option<Vec<u8>> {
     if let Some(d) = pem_blocks(pem, "PRIVATE KEY").into_iter().next() {
         return Some(d);
@@ -301,14 +286,11 @@ fn der_to_pem(der: &[u8], label: &str) -> String {
     format!("-----BEGIN {label}-----\n{body}-----END {label}-----\n")
 }
 
-/// Returns a one-certificate chain and the PKCS#8 key.
 pub fn self_signed_material(hostname: &str) -> Result<(Vec<Vec<u8>>, Vec<u8>), TlsError> {
     let (cert, key) = generate_der(hostname, OID_KP_SERVER_AUTH)?;
     Ok((vec![cert], key))
 }
 
-/// A TLS client certificate and its PKCS#8 key, in DER. Not a CA, so a server whose client CA
-/// bundle holds it pins it.
 #[cfg(feature = "test-certs")]
 pub fn self_signed_client_material(name: &str) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
     generate_der(name, OID_KP_CLIENT_AUTH)
@@ -332,7 +314,6 @@ pub fn parse_pem(cert_pem: &str, key_pem: &str) -> Result<(Vec<Vec<u8>>, Vec<u8>
     Ok((certs, key))
 }
 
-/// A mismatched pair starts but fails every handshake, so it is caught before the listener opens.
 pub fn verify_key_matches_cert(cert_der: &[u8], key_pkcs8_der: &[u8]) -> Result<(), TlsError> {
     let public_key = onetdns_tls::pkcs8_public_key(key_pkcs8_der).ok_or_else(|| {
         TlsError::NoKey(

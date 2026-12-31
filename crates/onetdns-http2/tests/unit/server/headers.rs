@@ -5,14 +5,7 @@ use crate::server::testing::owned_headers;
 use crate::server::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
 
 #[test]
-/// Each rejection gets the status that matches its reason, the same on both transports. RFC
-/// 8484 names 415 for an unsupported type, and a client seeing it may move to another server.
-///
-/// A missing content-type is 415 too: RFC 9110 lets it be read as application/octet-stream,
-/// which this server does not accept either.
-///
-/// A duplicated content-type is 400, not 415: it lets a front end and this server read the same
-/// bytes differently, which is not a type problem.
+/// RFC 8484 names 415 for an unsupported type, on which a client may try another server.
 fn doh_header_rejections_carry_the_matching_status() {
     let base: [(&[u8], &[u8]); 5] = [
         (b":method", b"POST"),

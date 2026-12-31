@@ -185,7 +185,6 @@ fn a_query_waits_until_the_lane_has_room() {
     client.send(b'd', b"");
     assert!(seen(&script.taken).is_empty());
     script.room.store(1, Ordering::SeqCst);
-    // Wakes the loop.
     client.send(b'd', b"");
     wait_until("자리가 나도 묻지 않았습니다", || {
         !seen(&script.taken).is_empty()
@@ -247,7 +246,6 @@ fn an_answer_does_not_wait_for_the_handshake_of_another() {
     let clients = [1, 2, 3].map(|route| Correspondent::opened(listener.addr(), route));
     let (pass, passes) = mpsc::sync_channel(0);
     *letters.0.passes.lock().unwrap() = Some(passes);
-    // The loop reads what the others send in one round, as it is held up meanwhile.
     clients[0].send(b'd', b"pp");
     pass.send(()).unwrap();
     clients[1].send(b'd', b"hp");

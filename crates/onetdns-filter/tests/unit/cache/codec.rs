@@ -1,6 +1,5 @@
 use super::*;
 
-/// Three one-byte elements followed by `bytes`.
 fn decode_three(bytes: &[u8]) -> (Result<Vec<u8>, CacheError>, usize) {
     let mut payload = 3u32.to_le_bytes().to_vec();
     payload.extend_from_slice(bytes);

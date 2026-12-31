@@ -76,7 +76,6 @@ fn records_outside_the_contract_are_not_read() {
 }
 
 #[test]
-/// Any mismatched version or hash means a stale record.
 fn startup_actions_follow_the_table() {
     let from = "0.1.0-alpha.5";
     let to = "0.1.0-alpha.6";
@@ -107,9 +106,6 @@ fn startup_actions_follow_the_table() {
 }
 
 #[test]
-/// The record is written before the swap. A crash before the swap leaves the old executable, so
-/// only the record is removed; a crash after the swap but before startup starts the new version
-/// on trial; a crash during the trial makes the restarted new version revert.
 fn crashes_between_steps_resolve_to_a_consistent_state() {
     let pending = record(State::Pending);
     assert_eq!(

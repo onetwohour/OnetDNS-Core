@@ -1,5 +1,3 @@
-//! Master file text for records and zones; `parse_zone` reads it back.
-
 use std::io::{self, Write};
 
 use onetdns_core::to_hex;
@@ -32,7 +30,6 @@ fn svcb_text(priority: u16, target: &Name, params: &[(u16, Box<[u8]>)]) -> Strin
     s
 }
 
-/// The ech value uses this form.
 pub(crate) fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -59,9 +56,6 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Quotes and escapes for master files: backslash before quotes and backslashes, three-digit
-/// decimal escapes for bytes outside printable ASCII and for comment and parenthesis characters,
-/// which not every reader takes as part of a quoted string.
 pub(crate) fn escape_char_string(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() + 2);
     s.push('"');
@@ -82,8 +76,6 @@ pub(crate) fn escape_char_string(bytes: &[u8]) -> String {
     s
 }
 
-/// One record as `owner TTL IN type data` and a line end. The owner ends in a dot: a relative name
-/// would read back as a different name depending on the origin.
 pub fn record_to_master_line(r: &Record) -> String {
     let rtype = match &r.rdata {
         RData::Unknown(number, _) => format!("TYPE{number}").into(),
@@ -92,9 +84,6 @@ pub fn record_to_master_line(r: &Record) -> String {
     format!("{} {} IN {rtype} {}\n", r.name, r.ttl, rdata_text(&r.rdata))
 }
 
-/// The data as master files have it. Names are absolute and keep their case: an SVCB target is
-/// signed as written. Types this server does not interpret are in generic form, so the round trip
-/// is lossless.
 pub fn rdata_text(rdata: &RData) -> String {
     match rdata {
         RData::A(ip) => ip.to_string(),

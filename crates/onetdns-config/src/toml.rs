@@ -1,7 +1,3 @@
-//! TOML parser covering what the config file needs; formats this server does not use, such as
-//! dates, are left out. Duplicate keys and loose separators are rejected: a lenient parser leaves
-//! room to read one file two ways, which ends in a configuration nobody intended.
-
 use std::collections::BTreeMap;
 
 use onetdns_core::memory::tree_bytes;
@@ -60,9 +56,8 @@ struct Parser<'a> {
 }
 
 type PResult<T> = Result<T, String>;
-/// Deeper documents are rejected so nesting cannot overflow the stack.
+/// Nesting may not overflow the stack.
 const MAX_NESTING: usize = 64;
-/// Bytes of an unrecognized value its error quotes.
 const EXCERPT_BYTES: usize = 40;
 
 impl<'a> Parser<'a> {
@@ -86,7 +81,6 @@ impl<'a> Parser<'a> {
         c
     }
 
-    /// Also skips comments and newlines.
     fn skip_ws(&mut self) {
         while let Some(c) = self.peek() {
             match c {
@@ -106,7 +100,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Stops at the newline.
     fn skip_inline_ws(&mut self) {
         while let Some(c) = self.peek() {
             match c {
@@ -205,7 +198,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Rejects a key that appears twice: overwriting would silently drop the earlier setting.
     fn insert(
         &self,
         root: &mut BTreeMap<String, Value>,
@@ -496,11 +488,9 @@ pub fn parse(s: &str) -> Result<Value, String> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-/// A top-level entry and where it sits in the source.
 pub enum TopEntry {
     Assign {
         key: String,
-        /// The header it is under, as an index into the entries; `None` at the top level.
         table: Option<usize>,
         start: usize,
         end: usize,
@@ -515,8 +505,6 @@ pub enum TopEntry {
     },
 }
 
-/// Reads top-level entries with their source spans, so a partial rewrite can replace one entry and
-/// leave the rest of the file untouched.
 pub fn top_entries(s: &str) -> Result<Vec<TopEntry>, String> {
     let Some(body) = s.strip_prefix(UTF8_BOM) else {
         return Parser::new(s).parse_top_entries();
@@ -604,21 +592,15 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// What a parse error holds besides the tokens it quotes. `format!` holds up to three times what it
-/// writes, and every message has under 128 bytes of its own. An unrecognized value quotes
-/// `EXCERPT_BYTES` of input, which `{:?}` escapes to at most 10 bytes a character and which, made
-/// lossy, holds up to 4 bytes a byte while it is quoted.
+/// `format!` holds up to three times what it writes, and `{:?}` up to 10 bytes a character.
 const ERROR_BYTES: usize = 3 * (128 + 10 * EXCERPT_BYTES) + 4 * EXCERPT_BYTES;
 
-/// A string's first buffer.
 const STRING_START: usize = 8;
 
 fn token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+')
 }
 
-/// Where a string opened by `quote` just before `i` ends: past its closing quote, or at the end of
-/// its line, since a string cannot hold a newline. Only `"` strings have escapes.
 fn string_end(s: &[u8], mut i: usize, quote: u8) -> usize {
     while let Some(&byte) = s.get(i) {
         match byte {
@@ -631,20 +613,15 @@ fn string_end(s: &[u8], mut i: usize, quote: u8) -> usize {
     i.min(s.len())
 }
 
-/// The most heap `parse` or `top_entries` holds at once for `text`, its result included, so a
-/// caller can pay for the parse before it runs. Reads strings, comments and headers as the parser
-/// does and counts the slots each byte can make.
 pub fn memory_bound(text: &str) -> usize {
     let s = text.strip_prefix(UTF8_BOM).unwrap_or(text).as_bytes();
     let (table, entry) = tree_bytes::<String, Value>();
     let (set, set_entry) = tree_bytes::<String, ()>();
     let (value, top) = (size_of::<Value>(), size_of::<TopEntry>());
-    // `parse` fills tables, and `top_entries` a list of entries and sets of keys; a slot costs what
-    // the dearer of the two pays for it. A header's table gets its first leaf with its first key.
+    // A header's table gets its first leaf with its first key.
     let header = (table + entry).max(3 * top + set_entry);
     let key = entry.max(3 * top + set_entry);
-    // A list starts with four slots, and when it grows past c items it holds its c old slots beside
-    // 2c new ones; n items take n - 1 commas.
+    // A list starts with four slots and holds c old ones beside 2c new; n items take n - 1 commas.
     let (array, item) = (4 * value, 3 * value);
     let (mut held, mut depth, mut line_start, mut longest) = (0u128, 0usize, true, 0usize);
     let mut i = 0;
@@ -692,9 +669,7 @@ pub fn memory_bound(text: &str) -> usize {
         longest = longest.max(i - start);
         held += slot as u128;
     }
-    // Text costs three bytes a byte: a string holds at most two, and the one being read its old
-    // buffer too; a key or header name is copied once more. An error quotes at most two tokens and
-    // joins one of them again first; a number is read into a buffer of its own.
+    // A string holds two bytes a byte and its old buffer; a name is copied once more.
     let fixed = (table + 2 * size_of::<String>()).max(3 * set + top) + ERROR_BYTES;
     let total = held + 3 * s.len() as u128 + 7 * longest as u128 + fixed as u128;
     usize::try_from(total).unwrap_or(usize::MAX)

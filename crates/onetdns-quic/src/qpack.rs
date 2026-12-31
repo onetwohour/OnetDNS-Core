@@ -1,15 +1,9 @@
-//! QPACK header compression (RFC 9204) without the dynamic table. This side allows the peer no
-//! table and never uses the peer's, so every field line is a static table reference or a literal,
-//! and no field section waits for or acknowledges table updates. The static table already holds the
-//! DoH media type.
-//!
-//! Compression amplifies: a byte that names a static entry decodes to the whole entry, so a caller
-//! that keeps the lines it decodes says how many it may keep.
+//! A byte that names a static entry decodes to all of it, so a caller limits what it keeps.
 
 use onetdns_http2::fields::Coded;
 use onetdns_http2::Fields;
 
-/// RFC 9204 static table.
+/// RFC 9204.
 pub static STATIC: &[(&str, &str)] = &[
     (":authority", ""),
     (":path", "/"),
@@ -125,7 +119,7 @@ fn static_entry(idx: u64) -> Option<(&'static str, &'static str)> {
     STATIC.get(usize::try_from(idx).ok()?).copied()
 }
 
-/// Caps the continuation bytes so the value cannot grow without bound.
+/// Continuation bytes could otherwise go on for ever.
 fn read_int(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Option<u64> {
     if !(1..=8).contains(&prefix_bits) {
         return None;
@@ -157,8 +151,7 @@ fn read_int(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Option<u64> {
     Some(val)
 }
 
-/// A string whose length has `prefix_bits` bits in the first byte; the bit above them marks
-/// Huffman coding.
+/// The bit above the length marks Huffman coding.
 fn read_coded<'a>(buf: &'a [u8], pos: &mut usize, prefix_bits: u32) -> Option<Coded<'a>> {
     let huff = buf.get(*pos)? & (1 << prefix_bits) != 0;
     let len = usize::try_from(read_int(buf, pos, prefix_bits)?).ok()?;
@@ -192,9 +185,6 @@ fn push_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-/// Decodes the field section `buf` into `out` while `keep` agrees with the list so far, and the
-/// rest only to check it. None when the section is malformed or refers to the dynamic table;
-/// otherwise whether every line was kept.
 pub fn decode(buf: &[u8], out: &mut Fields, mut keep: impl FnMut(&Fields) -> bool) -> Option<bool> {
     out.clear();
     let mut kept = true;
@@ -207,8 +197,6 @@ pub fn decode(buf: &[u8], out: &mut Fields, mut keep: impl FnMut(&Fields) -> boo
     Some(kept)
 }
 
-/// Hands each line of the field section `buf` to `each` through `scratch`; true if `each` took
-/// them all.
 pub fn decode_each(
     buf: &[u8],
     scratch: &mut Fields,
@@ -225,11 +213,9 @@ pub fn decode_each(
     Some(took)
 }
 
-/// Appends each line of `buf` to `out`, then calls `after`, which may clear it.
 fn each_line(buf: &[u8], out: &mut Fields, mut after: impl FnMut(&mut Fields)) -> Option<()> {
     let mut pos = 0;
-    // With no table the Required Insert Count is zero and the Base goes unused, but RFC 9204
-    // still rejects the negative Base a sign bit would give.
+    // RFC 9204 rejects the negative Base that a sign bit would give.
     if read_int(buf, &mut pos, 8)? != 0 || buf.get(pos)? & 0x80 != 0 {
         return None;
     }
@@ -241,8 +227,6 @@ fn each_line(buf: &[u8], out: &mut Fields, mut after: impl FnMut(&mut Fields)) -
     Some(())
 }
 
-/// Appends the field line at `pos`. A line that refers to the dynamic table fails: the table is
-/// always empty.
 fn read_line(fields: &mut Fields, buf: &[u8], pos: &mut usize) -> Option<()> {
     let first = *buf.get(*pos)?;
     if first & 0xc0 == 0xc0 {
@@ -260,10 +244,8 @@ fn read_line(fields: &mut Fields, buf: &[u8], pos: &mut usize) -> Option<()> {
     Some(())
 }
 
-/// Appends the field section for `headers`. A header in the static table becomes its index, one
-/// whose name is there refers to the name, and the rest are literals.
 pub fn encode_field_section(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
-    // Required Insert Count and Base: no line refers to the dynamic table.
+    // Required Insert Count and Base.
     out.extend_from_slice(&[0, 0]);
     for &(name, value) in headers {
         match static_index(name, value) {
@@ -281,15 +263,12 @@ pub fn encode_field_section(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
     }
 }
 
-/// The most bytes encode_field_section writes for `headers`: every line as a literal, which is never
-/// shorter than a static reference.
 pub(crate) fn max_field_section_len(headers: &[(&[u8], &[u8])]) -> usize {
     headers.iter().fold(2, |len, (name, value)| {
         len + int_len(name.len(), 3) + name.len() + int_len(value.len(), 7) + value.len()
     })
 }
 
-/// The static entry for a header and whether its value matches too; when not, only the name does.
 fn static_index(name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
     let mut name_only = None;
     for (index, (n, v)) in (0..).zip(STATIC) {
@@ -303,7 +282,6 @@ fn static_index(name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
     name_only
 }
 
-/// The bytes push_int writes for `val` after a prefix of `prefix_bits` bits.
 fn int_len(val: usize, prefix_bits: u32) -> usize {
     let mask = (1 << prefix_bits) - 1;
     if val < mask {
@@ -318,33 +296,28 @@ fn int_len(val: usize, prefix_bits: u32) -> usize {
     len
 }
 
-/// Set Dynamic Table Capacity with zero, the only encoder instruction a decoder that allows no
-/// table can take: every other one adds or refers to an entry.
+/// Set Dynamic Table Capacity with zero, all a side without a table can take.
 const SET_ZERO_CAPACITY: u8 = 0x20;
 
-/// Whether bytes from the peer's encoder stream hold only instructions this side's decoder accepts.
 /// Each is one byte, so any piece of the stream can be checked alone.
 pub(crate) fn valid_encoder_instructions(data: &[u8]) -> bool {
     data.iter().all(|&byte| byte == SET_ZERO_CAPACITY)
 }
 
-/// Reads the peer's decoder stream. Field sections from this side never refer to the dynamic table,
-/// so the only instruction the peer may send is Stream Cancellation, which asks nothing of this side.
+/// Only Stream Cancellation is valid, as this side never refers to the dynamic table.
 #[derive(Default)]
 pub(crate) struct DecoderInstructions {
-    /// Continuation bytes read of a stream ID that goes on; None between instructions.
     continued: Option<u8>,
 }
 
-/// A stream ID has at most 62 bits: past the 6-bit prefix, nine 7-bit continuation bytes.
+/// A stream ID has at most 62 bits: a 6-bit prefix and nine 7-bit continuations.
 const MAX_CONTINUATION: u8 = 9;
 
 impl DecoderInstructions {
     pub(crate) fn read(&mut self, data: &[u8]) -> Result<(), ()> {
         for &byte in data {
             self.continued = match self.continued {
-                // Section Acknowledgment and Insert Count Increment report table use that never
-                // happened.
+                // These report table use that never happened.
                 None if byte & 0xc0 != 0x40 => return Err(()),
                 None if byte & 0x3f == 0x3f => Some(0),
                 None => None,

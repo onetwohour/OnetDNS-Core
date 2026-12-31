@@ -1,35 +1,23 @@
-//! What a thread's queries travel over.
-
 use std::net::{SocketAddr, UdpSocket};
 
 pub(crate) mod quic;
 
-/// Large enough that truncated responses are still counted.
 pub(crate) const RECV_BUF: usize = 4096;
 
-/// One client of the server, with a source port of its own.
 pub(crate) trait Flow {
-    /// Whether the server has more to say than answers.
     const LISTENS: bool;
 
-    /// Sends `query` as `id`, or returns false when it cannot leave now.
     fn send(&mut self, id: u16, query: &[u8]) -> bool;
 
-    /// Sends what the queries and the answers since the last call left to send.
     fn settle(&mut self) {}
 
-    /// The next of what came.
     fn receive(&mut self) -> Arrival;
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Arrival {
     Nothing,
-    Answer {
-        id: u16,
-        rcode: u8,
-    },
-    /// Matches no query.
+    Answer { id: u16, rcode: u8 },
     Stray,
 }
 
@@ -58,8 +46,7 @@ impl Flow for Udp {
     }
 
     fn receive(&mut self) -> Arrival {
-        // WouldBlock ends the socket's turn, and so does an ICMP error an earlier send left
-        // behind; the next pass reads on.
+        // WouldBlock, or an ICMP error of an earlier send; the next pass reads on.
         let Ok(len) = self.socket.recv(&mut self.buffer) else {
             return Arrival::Nothing;
         };

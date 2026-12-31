@@ -23,7 +23,6 @@ fn a_reply_giving_a_lease_the_file_does_not_hold_stays_back() {
 }
 
 #[test]
-/// All_DHCP_Relay_Agents_and_Servers on the chosen link.
 fn multicast_join_uses_rfc_group_and_selected_interface() {
     let mut joined = Vec::new();
     join_dhcp6_multicast_with(17, |group, interface| {
@@ -36,7 +35,6 @@ fn multicast_join_uses_rfc_group_and_selected_interface() {
 }
 
 #[test]
-/// Answers a direct client on any source port at 546, keeping the scope.
 fn direct_client_reply_uses_port_546_and_preserves_scope() {
     let peer = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
         "fe80::1234".parse().unwrap(),

@@ -1,7 +1,3 @@
-//! The response cache's entries. A read finds its entry without a lock and writes only its own
-//! thread's memory; a writer locks one shard, and frees what it unlinked once every read that might
-//! still see it has ended (`Readers::wait`).
-
 use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -19,50 +15,36 @@ use super::store::slot_bytes;
 pub(super) struct Table {
     shards: Box<[Shard]>,
     readers: Readers,
-    /// SipHash, shared with the shards' orders: one hash picks the shard and finds the key.
     hasher: RandomState,
     mask: usize,
 }
 
 struct Shard {
-    /// Replaced whole when it grows or is cleared.
     cells: AtomicPtr<Cells>,
     state: Mutex<State>,
 }
 
 struct State {
-    /// The eviction order and weights of the slots the cells hold. It owns those slots.
     order: BoundedMap<SlotRef, ()>,
     retired: Retired,
-    /// Retired memory is freed once it weighs a tenth of the shard's budget, the most one entry may
-    /// weigh (the small queue's share), so what waits to be freed never weighs more than two such
-    /// entries.
+    /// A tenth of the budget, the most one entry may weigh.
     retired_cap: usize,
 }
 
-/// Linear probing from the low bits of a key's digest, never more than half full. A cell is null
-/// or holds a live slot. Removal shifts the rest of the run back instead of leaving a marker, so a
-/// read racing it may miss a key that is there, which only sends the query down the uncached path.
+/// Linear probing, at most half full. A read racing a removal may miss a present key.
 struct Cells(Box<[AtomicPtr<Slot>]>);
 
-/// What a cell points to. Nothing in it changes once a cell holds it, except `used`.
 struct Slot {
     key: CacheKey,
     entry: Entry,
-    /// The low half of the key's hash, as the order's map keys it: where the probe starts, and a
-    /// check before comparing keys.
     digest: u32,
-    /// Set by reads, which the order does not see, so eviction gives the entry another round.
-    /// Written only while unset, so hits on a hot entry leave its cache line shared.
+    /// Written only while unset, so hits leave the entry's cache line shared.
     used: AtomicBool,
 }
 
-/// The order's handle on a live slot. It compares and hashes as the slot's key, so the order finds
-/// it by key bytes. It owns nothing: a slot that leaves the order is retired, not dropped.
+/// Owns nothing: a slot that leaves the order is retired, not dropped.
 struct SlotRef(NonNull<Slot>);
 
-/// Slots and cell tables unlinked under a shard's lock, which reads that began before the
-/// unlinking may still use.
 #[derive(Default)]
 struct Retired {
     slots: Vec<NonNull<Slot>>,
@@ -70,13 +52,11 @@ struct Retired {
     bytes: usize,
 }
 
-/// An entry a read found, readable until this drops.
 pub(super) struct Found<'r, T: ?Sized> {
     value: &'r T,
     _reading: Reading<'r>,
 }
 
-/// Changes to the entry of one key, under its shard's lock.
 pub(super) struct Writer<'a> {
     cells: &'a AtomicPtr<Cells>,
     state: &'a mut State,
@@ -84,16 +64,13 @@ pub(super) struct Writer<'a> {
     key: &'a [u8],
 }
 
-// SAFETY: the handle only reads the slot, which reads on other threads share and any thread may
-// free; the bound checks that a slot allows both.
+// SAFETY: only reads the slot, which other threads read and any may free, as the bound asks.
 unsafe impl Send for SlotRef where Slot: Send + Sync {}
 
 // SAFETY: as for `SlotRef`; a `Cells` holds only atomics.
 unsafe impl Send for Retired where Slot: Send + Sync {}
 
 impl Table {
-    /// `capacity` entries, each charged against `allowance` bytes on average, in about `shards`
-    /// shards: a power of two, and no more than there are entries.
     pub(super) fn new(capacity: usize, shards: usize, allowance: usize) -> Self {
         let capacity = capacity.max(1);
         let requested = shards.clamp(1, capacity);
@@ -119,18 +96,15 @@ impl Table {
         }
     }
 
-    /// The high half of the hash picks the shard; the low half places the key within it.
     fn place(&self, key: &[u8]) -> (&Shard, u32) {
         let hash = self.hasher.hash_one(key);
         (&self.shards[(hash >> 32) as usize & self.mask], hash as u32)
     }
 
-    /// The entry for `key`, counting a use.
     pub(super) fn find(&self, key: &[u8]) -> Option<Found<'_, Entry>> {
         let (shard, digest) = self.place(key);
         let reading = self.readers.enter();
-        // SAFETY: tables and slots are freed only after a wait that began once they were unlinked,
-        // and `reading` holds this read's slot until the `Found` drops.
+        // SAFETY: `reading` keeps this slot allocated until the `Found` drops.
         let slot = unsafe { (*shard.cells.load(Ordering::Acquire)).find(digest, key) }?;
         slot.mark_used();
         Some(Found {
@@ -139,8 +113,7 @@ impl Table {
         })
     }
 
-    /// Runs `write` under the lock of `key`'s shard, then frees what the shard retired if enough
-    /// has piled up. Freeing waits for every read, so this thread must hold no `Found`.
+    /// Freeing waits for every read, so this thread must hold no `Found`.
     pub(super) fn write<R>(&self, key: &[u8], write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
         let (shard, digest) = self.place(key);
         let (result, retired) = {
@@ -164,7 +137,6 @@ impl Table {
         result
     }
 
-    /// Returns how many entries it removed.
     pub(super) fn clear(&self) -> usize {
         let mut retired = Retired::default();
         let mut removed = 0;
@@ -217,7 +189,6 @@ impl Drop for Shard {
 }
 
 impl Cells {
-    /// The fewest cells that hold one slot at half load.
     const MIN: usize = 2;
 
     fn new(len: usize) -> Box<Self> {
@@ -237,8 +208,7 @@ impl Cells {
     unsafe fn find(&self, digest: u32, key: &[u8]) -> Option<&Slot> {
         let mask = self.mask();
         let mut index = digest as usize & mask;
-        // A run never covers a half-empty table; the bound only stops a read that writers keep
-        // shifting ahead of.
+        // Bounds only a read that writers keep shifting ahead of.
         for _ in 0..self.0.len() {
             // SAFETY: as the caller promises.
             let slot = unsafe { self.0[index].load(Ordering::Acquire).as_ref() }?;
@@ -421,8 +391,7 @@ impl<T: ?Sized> Deref for Found<'_, T> {
 }
 
 impl<'r, T: ?Sized> Found<'r, T> {
-    /// Narrows the read to a part of the value. `part` works for any lifetime, so it cannot keep
-    /// what it is shown past the read.
+    /// `part` works for any lifetime, so it cannot keep what it is shown past the read.
     pub(super) fn filter_map<U: ?Sized>(
         self,
         part: impl for<'x> FnOnce(&'x T) -> Option<&'x U>,
@@ -446,15 +415,12 @@ impl Writer<'_> {
         unsafe { self.cells().find(self.digest, self.key) }
     }
 
-    /// Counts a use, as a read does.
     pub(super) fn get(&self) -> Option<&Entry> {
         let slot = self.slot()?;
         slot.mark_used();
         Some(&slot.entry)
     }
 
-    /// Stores `entry`, charged `bytes`, in place of what the key held. `key` is the key of this
-    /// write.
     pub(super) fn put(&mut self, key: CacheKey, entry: Entry, bytes: usize) {
         debug_assert_eq!(key.as_slice(), self.key, "A write stores only its own key");
         let digest = self.digest;
@@ -467,7 +433,7 @@ impl Writer<'_> {
         let fresh = new.0;
         let (cells, key) = (self.cells, self.key);
         let State { order, retired, .. } = &mut *self.state;
-        // Once a cell holds the new slot, reads may use it, so it is retired rather than freed.
+        // Once a cell holds the new slot, reads may use it, so it is retired, not freed.
         let mut published = false;
         let mut dropped = false;
         order.put_weighted_with(
@@ -485,9 +451,7 @@ impl Writer<'_> {
                         unsafe { cells.unlink(gone.0) };
                     }
                 } else if gone.slot().key.as_slice() == key {
-                    // The pair this write overwrites: the new slot takes its cell, so no read
-                    // misses the key meanwhile.
-                    // SAFETY: the lock this writer holds.
+                    // SAFETY: this writer holds the lock. The new slot takes the old one's cell.
                     published = unsafe { cells.replace(gone.0, fresh) };
                 } else {
                     // SAFETY: the lock this writer holds.
@@ -501,7 +465,6 @@ impl Writer<'_> {
         }
     }
 
-    /// Removes the entry if `remove`, shown it, says so.
     pub(super) fn remove_if(&mut self, remove: impl FnOnce(&Entry) -> bool) {
         let Some(slot) = self.slot() else {
             return;
@@ -516,8 +479,6 @@ impl Writer<'_> {
         self.state.retired.push_slot(SlotRef(slot));
     }
 
-    /// Stores what `replace`, shown the current entry, returns with the bytes it holds, and counts
-    /// a use; returns whether it did.
     pub(super) fn replace(
         &mut self,
         replace: impl FnOnce(&Entry) -> Option<(Entry, usize)>,
@@ -533,7 +494,6 @@ impl Writer<'_> {
         true
     }
 
-    /// Grows the table first if the slot would leave it more than half full.
     fn insert(&mut self, slot: NonNull<Slot>) {
         let live = self.state.order.len();
         if live > self.cells().0.len() / 2 {

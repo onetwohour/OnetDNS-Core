@@ -1,6 +1,3 @@
-//! SOA serial queries for many zones over one UDP socket per address family, paced and resent per
-//! primary.
-
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -17,7 +14,6 @@ use crate::zones::window::{Window, INITIAL_TIMEOUT};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct SecondarySoaProbeKey {
-    /// The response is matched by this socket and the query ID.
     source: SocketAddr,
     id: u16,
 }
@@ -28,12 +24,9 @@ struct PendingSecondarySoa {
     request_mac: Option<Vec<u8>>,
     /// Resent as is, so the answer to any copy is its answer.
     wire: Vec<u8>,
-    /// When it last went out.
     sent: Instant,
-    /// Resent: it no longer holds a place in its primary's window, and its answer, which could be
-    /// to any copy, does not time the round trip (Karn's rule).
+    /// It holds no place in the window and does not time the round trip (Karn's rule).
     resent: bool,
-    /// When it is next resent, or fails once that is its deadline.
     due: Instant,
     deadline: Instant,
 }
@@ -50,15 +43,14 @@ impl PendingSecondarySoa {
 
 pub(super) struct SecondarySoaProbeResult {
     pub(super) job: SecondaryRefreshJob,
-    /// The primary's serial; None when the answer was cut short, and the transfer must tell.
+    /// None when the answer was cut short, and the transfer must tell.
     pub(super) result: Result<Option<u32>, String>,
 }
 
-/// One primary's window and the zones waiting their turn.
 #[derive(Default)]
 struct Primary {
     window: Window,
-    /// NOTIFY'd zones and zones not held go before `background`; each in the order they came due.
+    /// NOTIFY'd zones and zones not held go before `background`.
     priority: VecDeque<SecondaryRefreshJob>,
     background: VecDeque<SecondaryRefreshJob>,
 }
@@ -82,20 +74,16 @@ fn trim(line: &mut VecDeque<SecondaryRefreshJob>) {
     }
 }
 
-/// The queries out, by key and by when each is next due, and the primaries they and the waiting
-/// zones go to, so a round works only on the queries it answers, resends, fails or sends.
 struct Queries {
     pending: HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
-    /// Each query out once, by when it is next resent or fails.
     due: BTreeSet<(Instant, SecondarySoaProbeKey)>,
     primaries: HashMap<SocketAddr, Primary>,
-    /// Primaries given a zone or a free place since they last sent: the only ones that can send.
+    /// Primaries given a zone or a free place: the only ones that can send.
     touched: HashSet<SocketAddr>,
     share: Share,
 }
 
 impl Queries {
-    /// Takes the query out of flight, answered at `answered` or given up.
     fn land(
         &mut self,
         key: &SecondarySoaProbeKey,
@@ -117,8 +105,7 @@ impl Queries {
     }
 }
 
-/// Asks the serials of many zones over a few sockets; a socket per zone would run out of handles
-/// with many zones.
+/// A socket per zone would run out of handles with many zones.
 pub(super) struct SecondarySoaProber {
     ipv4: Option<UdpSocket>,
     ipv6: Option<UdpSocket>,
@@ -156,8 +143,7 @@ impl SecondarySoaProber {
         })
     }
 
-    /// The sockets answers come in on; none while no query is out, when a late answer would keep
-    /// them ready with nothing to read it for.
+    /// None while no query is out, or a late answer would keep them ready.
     pub(super) fn sockets(&self) -> impl Iterator<Item = &UdpSocket> {
         let asking = !self.queries.pending.is_empty();
         [&self.ipv4, &self.ipv6]
@@ -166,8 +152,6 @@ impl SecondarySoaProber {
             .filter(move |_| asking)
     }
 
-    /// When the prober has work no answer brings: at once when a primary got room or a zone since
-    /// the last `poll`, else when the next query out is resent or fails.
     pub(super) fn wake_at(&self) -> Option<Instant> {
         if !self.queries.touched.is_empty() {
             return Some(Instant::now());
@@ -194,7 +178,6 @@ impl SecondarySoaProber {
         }
     }
 
-    /// Puts the zone in line at its primary; `poll` sends the query once the primary has room.
     pub(super) fn start(&mut self, job: SecondaryRefreshJob) {
         let address = job.entry.primary_addr();
         let primary = self.queries.primaries.entry(address).or_default();
@@ -206,8 +189,7 @@ impl SecondarySoaProber {
         self.queries.touched.insert(address);
     }
 
-    /// Reads at most one datagram for each query out, the most one round can use, so a flood of
-    /// them cannot keep the task from its other work.
+    /// At most one datagram per query out, so a flood cannot hold up other work.
     fn receive_socket(
         socket: &UdpSocket,
         now: Instant,
@@ -241,8 +223,7 @@ impl SecondarySoaProber {
                     probe.request_mac.as_deref(),
                 ) {
                     Ok((stripped, _)) => soa_answer(&stripped, key.id, origin),
-                    // The MAC matched, so the primary answered; asking again cannot help until a
-                    // clock is fixed.
+                    // The MAC matched, so asking again cannot help until a clock is fixed.
                     Err(error @ onetdns_dnssec::tsig::TsigError::BadTime { .. }) => {
                         Some(Err(format!("TSIG time check failed: {error}")))
                     }
@@ -260,10 +241,7 @@ impl SecondarySoaProber {
         }
     }
 
-    /// Resends each query whose answer did not come within its primary's timeout, and fails those
-    /// at their deadline or that cannot be resent, as a first send that cannot go out fails. A query
-    /// first due unanswered gives up its place in the window and shrinks it, whether it goes again
-    /// or fails: it is likely lost, and holding the place would hold back the zones behind it.
+    /// One unanswered gives up its place, so a lost query does not hold back the rest.
     fn resend_due(&mut self, now: Instant, completed: &mut Vec<SecondarySoaProbeResult>) {
         let mut later = Vec::new();
         while self.queries.due.first().is_some_and(|&(due, _)| due <= now) {
@@ -307,9 +285,6 @@ impl SecondarySoaProber {
         self.queries.due.extend(later);
     }
 
-    /// Collects answers, resends or fails the queries due, then sends waiting queries while their
-    /// primaries have room: a window that asks every zone `zones_at` says a primary serves within
-    /// one timeout.
     pub(super) fn poll(
         &mut self,
         tsig_keys: &TsigKeys,
@@ -368,8 +343,6 @@ impl SecondarySoaProber {
     }
 }
 
-/// Signs and sends the zone's SOA query under an ID no other query out to its primary uses, to be
-/// resent if unanswered `resend_after` and failed if unanswered `timeout`.
 fn send(
     socket: Option<&UdpSocket>,
     pending: &HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
@@ -501,7 +474,6 @@ fn soa_serial_from_response(
     Ok(Some(serial))
 }
 
-/// None when `wire` is not the answer to query `id` about `origin`.
 fn soa_answer(
     wire: &[u8],
     id: u16,

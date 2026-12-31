@@ -1,6 +1,3 @@
-//! The collector thread: taking the shards' records into the top lists, the recent log and the disk
-//! writer, answering the recorder's requests, and saving the stats file.
-
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -19,33 +16,19 @@ use crate::persist::UnreadStats;
 use crate::querylog::recent::mask_records;
 use crate::querylog::record::flag;
 
-/// A wake signal, or a request the collector answers.
 pub(super) enum CollectorEvent {
-    /// A record entered an empty shard, or the stats file settings changed.
     Ready,
-    /// Counts everything still queued, gives the stats file up, then replies with the state for a
-    /// successor, at most this many bytes.
     Export(usize, mpsc::SyncSender<Vec<u8>>),
-    /// Counts everything still queued, then adds a predecessor's state.
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
-    /// Counts everything still queued, then writes it to disk, and replies how that went.
     Save(mpsc::SyncSender<Result<(), String>>),
-    /// Counts everything still queued, then moves the stats file, saving to both.
     MoveFile(Option<std::path::PathBuf>, mpsc::SyncSender<()>),
-    /// Counts everything still queued, then deletes every logged query and replies with the ID
-    /// they were all numbered below.
     Clear(mpsc::SyncSender<std::io::Result<u64>>),
-    /// Masks the clients already recorded, in memory and on disk.
     Anonymize(AnonymizePrefixes),
-    /// Counts what the shards still hold, saves the stats file, and ends the collector.
     Stop,
 }
 
-/// Under load, shards keep draining at this interval.
 const BUSY_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Starts the collector thread. It runs until `Stop` comes, then counts what the shards still hold
-/// and saves the stats file.
 pub(super) fn spawn(
     stats: Stats,
     log_cap: Arc<AtomicUsize>,
@@ -65,15 +48,12 @@ pub(super) fn spawn(
     }
 }
 
-/// What the collector fills, and when it last saved the stats file.
 struct Collector {
     stats: Stats,
     log_cap: Arc<AtomicUsize>,
-    /// Swapped with each shard's buffers, so neither side allocates again.
     spare: (Vec<u8>, Vec<u8>),
     warnings: PersistWarnings,
     last_save: Instant,
-    /// Something changed since the stats file was last saved.
     dirty: bool,
 }
 
@@ -93,9 +73,7 @@ impl Collector {
         loop {
             let mut busy = self.drain();
             if !busy {
-                // Records arriving between the first drain and the idle flag are caught by the
-                // recheck after setting it. The first record after that clears the flag and sends a
-                // wake token.
+                // Catches records that arrived between the last drain and the idle flag.
                 idle.store(true, Ordering::Release);
                 busy = self.drain();
             }
@@ -121,9 +99,6 @@ impl Collector {
         let _ = self.save();
     }
 
-    /// How long to sleep before draining again. While the shards have work, records do not wake
-    /// the collector, so it looks again shortly. Idle, it sleeps until a record or a request wakes
-    /// it, or until the stats file is due or the first logged query expires.
     fn wait(&self, busy: bool) -> Option<Duration> {
         if busy {
             return Some(BUSY_DRAIN_INTERVAL);
@@ -131,7 +106,6 @@ impl Collector {
         self.save_due().into_iter().chain(self.expiry_due()).min()
     }
 
-    /// Time left until the first logged query is older than the retention.
     fn expiry_due(&self) -> Option<Duration> {
         let retention_ms = self.stats.retention_ms.load(Ordering::Acquire);
         if retention_ms == 0 {
@@ -139,19 +113,16 @@ impl Collector {
         }
         let first = self.stats.recent.lock_recover().first_ts()?;
         let expires = first.saturating_add(retention_ms.saturating_mul(1_000));
-        // Older than the cutoff, not equal to it.
         let left = expires.saturating_add(1).saturating_sub(unix_now_us());
         Some(Duration::from_micros(left))
     }
 
-    /// Drops the logged queries at the front that are older than the retention.
     fn expire(&self) {
         let cutoff = self.stats.cutoff_us();
         self.stats.recent.lock_recover().expire(cutoff);
     }
 
-    /// A request that waits for a reply first counts what the shards hold, as records may have
-    /// entered them since the last drain.
+    /// Counts what the shards hold first, as records may have entered since the last drain.
     fn answer(&mut self, event: CollectorEvent) -> ControlFlow<()> {
         match event {
             CollectorEvent::Stop => return ControlFlow::Break(()),
@@ -198,14 +169,11 @@ impl Collector {
         ControlFlow::Continue(())
     }
 
-    /// Empties every shard into the top lists and the query log, then wakes subscribers. True if any
-    /// shard had records.
     fn drain(&mut self) -> bool {
         self.drain_counting(None)
     }
 
-    /// [`Self::drain`], giving what the shards had counted as each was emptied: the totals of
-    /// exactly the queries the top lists now hold.
+    /// The totals of exactly the queries the top lists now hold.
     fn drain_cut(&mut self) -> Totals {
         let mut counted = Totals::default();
         self.drain_counting(Some(&mut counted));
@@ -242,14 +210,13 @@ impl Collector {
         seen
     }
 
-    /// Assigns IDs, counts top lists, keeps the last `log_cap` records and queues all for disk.
     fn take_log(&self, bytes: &[u8], count: usize, masked: Option<AnonymizePrefixes>) {
         if bytes.is_empty() {
             return;
         }
         let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
         let mut recent = self.stats.recent.lock_recover();
-        // A store about to open needs them all; the trim below hands it the older ones.
+        // A store about to open needs them all.
         let keep_from = if recent.holding() {
             0
         } else {
@@ -271,8 +238,6 @@ impl Collector {
         if let Some(disk) = self.stats.disk.lock_recover().as_ref() {
             disk.push(first_id, &bytes[..end], taken, masked);
         }
-        // When the batch alone fills the ring, the records before its last `log_cap` never reach
-        // it, and the trim below removes all older ones.
         recent.skip_dropped(first_id.saturating_add(keep_from.min(taken) as u64));
         if taken > keep_from {
             recent.push(
@@ -285,9 +250,7 @@ impl Collector {
         recent.trim(log_cap, retention_cutoff_us(retention_ms));
     }
 
-    /// Deletes every logged query, on disk first, and gives the ID they were all numbered below.
-    /// Logging is this thread's work, so nothing is logged meanwhile. If deleting on disk fails,
-    /// memory is kept too; clearing only one would bring back records thought deleted at restart.
+    /// Disk first: clearing only memory would bring the records back at restart.
     fn clear(&self) -> std::io::Result<u64> {
         let mut recent = self.stats.recent.lock_recover();
         let disk = self.stats.disk.lock_recover().clone();
@@ -298,10 +261,7 @@ impl Collector {
         Ok(recent.next_id())
     }
 
-    /// What a successor goes on counting from: `totals`, the top lists and the graph history, and
-    /// the stats file `unread` when this process could not read it. The store takes no more
-    /// records from this process, and the successor reads them there, so the query log goes along
-    /// only when no store is open.
+    /// The successor reads the store itself, so the log goes along only without one.
     fn export(&self, totals: Totals, unread: Option<&UnreadStats>, max_bytes: usize) -> Vec<u8> {
         let stats = &self.stats;
         let disk = stats.disk.lock_recover().clone();
@@ -324,9 +284,6 @@ impl Collector {
         })
     }
 
-    /// Adds a predecessor's state, its clients masked as ours. Its records come first with their
-    /// IDs; the ones logged here follow, numbered after them. Nothing reads these IDs yet, as the
-    /// successor's dashboard starts after the merge.
     fn merge(&self, carried: crate::persist::CarriedStats) {
         let crate::persist::CarriedStats {
             saved,
@@ -358,20 +315,17 @@ impl Collector {
         );
     }
 
-    /// Masks the clients already recorded in memory.
     fn mask(&self, prefixes: AnonymizePrefixes) {
         self.stats.recent.lock_recover().mask(prefixes);
         self.stats.top.lock_recover().mask_clients(prefixes);
     }
 
-    /// Saves the stats file once the period has passed since the last save, if anything changed.
     fn save_if_due(&mut self) {
         if self.save_due() == Some(Duration::ZERO) {
             let _ = self.save();
         }
     }
 
-    /// Time left until the stats file is due, if anything changed and a file is named.
     fn save_due(&self) -> Option<Duration> {
         if !self.dirty {
             return None;
@@ -380,14 +334,11 @@ impl Collector {
         Some(period.saturating_sub(self.last_save.elapsed()))
     }
 
-    /// Counts what is still queued and writes the stats file, if the settings name one.
     fn save(&mut self) -> std::io::Result<()> {
         let counted = self.drain_cut();
         self.save_at(counted)
     }
 
-    /// Writes the stats file with the totals of `counted`. What a failed write held is written
-    /// again next period, even with nothing new.
     fn save_at(&mut self, counted: Totals) -> std::io::Result<()> {
         let saved = self.stats.save_named(counted, &mut self.warnings);
         self.last_save = Instant::now();

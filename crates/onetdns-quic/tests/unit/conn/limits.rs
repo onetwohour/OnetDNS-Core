@@ -3,8 +3,6 @@ use crate::conn::testing::server_cfg;
 use crate::conn::Connection;
 
 #[test]
-/// Advertising more would let the peer send datagrams that get truncated, fail authentication,
-/// and are dropped silently, stalling a handshake in progress.
 fn advertised_datagram_size_never_exceeds_the_buffer_we_read() {
     let asked = TransportParams {
         max_udp_payload_size: 65_527,

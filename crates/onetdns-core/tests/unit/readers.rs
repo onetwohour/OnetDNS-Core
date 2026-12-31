@@ -16,7 +16,6 @@ fn wait_returns_only_after_a_read_in_progress_ends() {
         });
         entered_rx.recv().unwrap();
         let waiter = scope.spawn(move || readers.wait());
-        // A wait that skipped the read would end well within this.
         let until = Instant::now() + Duration::from_millis(20);
         while Instant::now() < until {
             assert!(

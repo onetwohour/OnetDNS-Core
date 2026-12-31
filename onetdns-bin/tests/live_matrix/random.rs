@@ -1,11 +1,4 @@
-//! Rows drawn at random for `live_matrix_random`, reaching value combinations and values the
-//! pairwise rows never hold. Each key takes one of its listed values or, for an integer, bool or
-//! enum key, sometimes any value of its kind; a row validation refuses moves keys back to the base
-//! until it is accepted. Every row also gets random queries and mangled packets.
-//!
-//! A drawn config may rate-limit, drop, truncate or refuse anything, so only what holds for every
-//! config fails a row: the server starts, reloads, stays up and never panics. What the probes
-//! expected of listed values is printed for a person to judge.
+//! A drawn config may drop or refuse anything, so only what holds for every one can fail.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -19,8 +12,7 @@ use super::net::probe_source;
 use super::pairwise::Row;
 use super::rows::{named_keys, Param};
 
-/// Every order of magnitude about as likely as the next, and the edges a parser or a timer can
-/// trip on.
+/// Every order of magnitude about as likely as the next, and the edges.
 fn integer(rng: &mut Rng) -> String {
     match rng.below(11) {
         0 => "0".into(),
@@ -34,7 +26,6 @@ fn integer(rng: &mut Rng) -> String {
     }
 }
 
-/// What a key of the schema's `kind` may take beyond its listed values, if anything.
 fn drawn(kind: Kind, rng: &mut Rng) -> Option<String> {
     match kind {
         Kind::Int => Some(integer(rng)),
@@ -44,8 +35,6 @@ fn drawn(kind: Kind, rng: &mut Rng) -> Option<String> {
     }
 }
 
-/// `test` says why a row is invalid. Keys it names go back to the base one at a time, so the rest
-/// of the draw survives; when it names none this row changed, a changed key goes back.
 fn repair(
     params: &[Param],
     mut row: Row,
@@ -72,8 +61,6 @@ fn repair(
     None
 }
 
-/// `count` valid rows. Drawn values are added to `params` so rows can index them. `check` is the
-/// fast validation, `confirm` the server's own check.
 pub fn plan(
     params: &mut [Param],
     count: usize,
@@ -127,7 +114,6 @@ pub fn plan(
     rows
 }
 
-/// The values of `row` that no listed value of its key produces, for the run's output.
 pub fn describe(params: &[Param], listed: &[usize], row: &Row) -> String {
     params
         .iter()
@@ -182,14 +168,11 @@ fn random_type(rng: &mut Rng) -> RecordType {
     }
 }
 
-/// How many queries got any answer, out of how many were sent.
 pub struct Traffic {
     pub sent: usize,
     pub answered: usize,
 }
 
-/// Random names and types to the plain listeners over UDP and TCP, then mangled packets. A
-/// listener that times out three times in a row is left alone: the config may drop the probe.
 pub fn traffic(cfg: &Config, rng: &mut Rng) -> Traffic {
     const QUERIES: usize = 24;
     const MANGLED: usize = 16;

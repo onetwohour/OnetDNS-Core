@@ -18,7 +18,6 @@ use crate::session::ClientResumption;
 use crate::testing::{insecure_test_client, ml_dsa_cert, self_signed_server};
 use crate::trust::TrustStore;
 
-/// Reads the end of the input as a closed connection.
 struct Scripted {
     input: Cursor<Vec<u8>>,
     output: Vec<u8>,
@@ -69,8 +68,6 @@ fn user_canceled_does_not_end_the_read() {
 }
 
 #[test]
-/// Records that carry nothing upward are dropped however many come: RFC 8446 has a receiver drop
-/// compatibility ChangeCipherSpec and allows zero-length application data as padding.
 fn records_without_data_are_dropped_however_many_come() {
     let canceled = (ContentType::Alert, &[1, ALERT_USER_CANCELED][..]);
     let empty = (ContentType::ApplicationData, &[][..]);
@@ -91,7 +88,6 @@ fn records_without_data_are_dropped_however_many_come() {
 }
 
 #[test]
-/// A client keeps only the newest ticket, and derives a PSK only for the one taken.
 fn a_newer_ticket_replaces_the_one_before() {
     let mut conn = test_tls13_connection();
     conn.outcome.resumption = Some(ClientResumption::new(
@@ -223,8 +219,6 @@ fn post_handshake_ticket_is_validated_across_records() {
 }
 
 #[test]
-/// After the handshake a server takes only KeyUpdate, and a client also NewSessionTicket. The
-/// header of another message, or of a longer one, ends the read before the next record.
 fn post_handshake_messages_are_refused_on_their_header() {
     let server = TlsConnection {
         is_client: false,
@@ -257,7 +251,6 @@ fn post_handshake_messages_are_refused_on_their_header() {
 }
 
 #[test]
-/// A fatal alert from the peer gets no reply, and a dropped connection is not marked failed.
 fn fatal_alert_ends_the_connection() {
     let mut conn = test_tls13_connection();
     let mut wire = encrypted_records(&[(ContentType(0xff), b"x")]);
@@ -325,10 +318,7 @@ fn rejected_peer_certificate_sends_certificate_unknown() {
 }
 
 #[test]
-/// After a partial record, the peer would read the next record as its rest; a trailing
-/// close_notify would show up as an authentication failure instead of a clean close.
 fn unfinished_record_write_stops_later_writes() {
-    /// Accepts a fixed number of bytes, then blocks.
     struct SendBuffer(usize);
 
     impl Write for SendBuffer {
@@ -467,7 +457,6 @@ fn full_tls13_handshake_over_tcp() {
 
 #[test]
 fn each_flight_goes_out_in_one_write() {
-    /// A stream to a peer in memory that takes each write as it comes.
     struct Counted {
         peer: Party,
         written: Vec<u8>,
@@ -536,7 +525,6 @@ fn a_configuration_that_does_not_fit_the_wire_sends_nothing() {
 }
 
 #[test]
-/// A dropped connection has nowhere to send, and nothing more goes out after a fatal alert.
 fn a_failed_handshake_sends_an_alert_unless_the_peer_is_gone() {
     for (input, error, alert) in [
         (vec![22, 3, 3, 0, 1, 20], TlsError::UnexpectedMessage, true),
@@ -567,7 +555,6 @@ fn a_failed_handshake_sends_an_alert_unless_the_peer_is_gone() {
     }
 }
 
-/// Moves to the next write key and asks for the peer's, which only a peer does.
 fn request_key_update(conn: &mut TlsConnection, out: &mut Vec<u8>) {
     let request = [HandshakeType::KeyUpdate.0, 0, 0, 1, 1];
     conn.write
@@ -578,8 +565,6 @@ fn request_key_update(conn: &mut TlsConnection, out: &mut Vec<u8>) {
 }
 
 #[test]
-/// RFC 8446 wants the answer ahead of the next application data, and one answer covers every
-/// request that came before it.
 fn key_update_requests_are_answered_once_ahead_of_the_next_data() {
     let (mut client, mut server) = talk(
         Party::client(insecure_test_client("localhost")),
@@ -671,9 +656,6 @@ fn large_certificate_handshake_spans_tls13_records() {
 }
 
 #[test]
-/// ML-DSA signs the certificates and CertificateVerify of both sides, and each side checks the
-/// other's chain against an ML-DSA root of the same parameter set. TLS 1.2 defines no ML-DSA, so a
-/// client offering only 1.2 is refused.
 fn ml_dsa_certificates_serve_only_tls13() {
     fn handshakes<P: ParameterSet>(scheme: u16) {
         let ca_seed = [0x41; 32];

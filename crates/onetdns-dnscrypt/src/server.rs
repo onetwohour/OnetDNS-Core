@@ -22,42 +22,29 @@ const AEAD_TAG_LEN: usize = 16;
 
 const RESPONSE_OVERHEAD: usize = RESOLVER_MAGIC.len() + 24 + AEAD_TAG_LEN;
 
-/// How long an answer may be when its packet may take `largest` bytes. The plaintext is padded to a
-/// multiple of 64 with at least one byte of padding. Zero means no answer fits.
+/// Padded to a multiple of 64 with at least one byte.
 fn response_budget(largest: usize) -> usize {
     let room = largest.saturating_sub(RESPONSE_OVERHEAD);
     (room / PAD_BLOCK * PAD_BLOCK).saturating_sub(1)
 }
 
-/// The DNS server behind a UDP listener. It sees plain DNS messages, never their envelopes, and
-/// answers within `budget` bytes.
 pub trait Handler {
-    /// Answers what needs no upstream, on the thread that read the query.
     fn local(&self, query: &[u8], src: SocketAddr, budget: usize) -> Local;
 
-    /// Answers anything, waiting on upstreams if it must.
     fn resolve(&self, query: &[u8], src: SocketAddr, budget: usize) -> Option<Vec<u8>>;
 
-    /// Whether `src` may have what bypasses the pipeline: a certificate, which anyone can ask for
-    /// without encryption, and a relayed answer. Without this check both would be amplification
-    /// paths past access control and rate limiting.
+    /// A certificate and a relayed answer amplify, so both pass access control first.
     fn allowed(&self, src: SocketAddr) -> bool;
 
-    /// Asked first about every UDP packet: a source dropped by address gets nothing whatever the
-    /// packet holds, so it must not cost a key exchange.
     fn drops(&self, src: SocketAddr) -> bool;
 }
 
-/// What `Handler::local` made of a query.
 pub enum Local {
     Answer(Vec<u8>),
-    /// Nothing goes back.
     Drop,
-    /// It waits on upstreams, so `Handler::resolve` answers it.
     Resolve,
 }
 
-/// What seals the answer to one query.
 pub struct Envelope {
     budget: usize,
     key: Zeroizing<[u8; 32]>,
@@ -65,7 +52,6 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Appends the packet that carries `answer` to `out`, or nothing when it is over the budget.
     #[must_use]
     pub fn seal(&self, answer: &[u8], out: &mut Vec<u8>) -> bool {
         if answer.len() > self.budget {
@@ -84,7 +70,6 @@ impl Envelope {
     }
 }
 
-/// A query that waits for a spare.
 struct Query {
     message: Box<[u8]>,
     src: SocketAddr,
@@ -93,14 +78,9 @@ struct Query {
 
 pub enum Packet<'a> {
     Query(&'a [u8], Envelope),
-    /// The answer to a certificate lookup.
     Certificate(Vec<u8>),
 }
 
-/// The first 8 bytes tell an encrypted query (client magic), which is decrypted where it lies, from
-/// a possible certificate lookup, answered when `allowed`; anything else gets nothing. The answer
-/// takes `largest` bytes at most: over UDP no more than the query, or a small spoofed query becomes
-/// an amplifier.
 pub fn open<'a>(
     provider: &Provider,
     packet: &'a mut [u8],
@@ -111,8 +91,7 @@ pub fn open<'a>(
         if packet.len() < HEADER_LEN + AEAD_TAG_LEN {
             return None;
         }
-        // Before the key exchange: a packet too short to carry any answer must not cost a scalar
-        // multiplication and a decryption.
+        // Before the key exchange, which costs a scalar multiplication.
         let budget = response_budget(largest);
         if budget == 0 {
             return None;
@@ -133,7 +112,6 @@ pub fn open<'a>(
     }
 }
 
-/// An unreachable client sending many queries repeats this, so only some are logged.
 fn record_send_error(src: SocketAddr, error: &std::io::Error) {
     static FAILURES: LazyLock<Counter> = LazyLock::new(Counter::default);
     if let Some(count) = FAILURES.sampled() {
@@ -147,7 +125,6 @@ fn send(socket: &UdpSocket, packet: &[u8], to: SocketAddr) {
     }
 }
 
-/// Seals `answer` in `out` and sends it to whoever asked.
 fn reply(
     socket: &UdpSocket,
     src: SocketAddr,
@@ -163,18 +140,13 @@ fn reply(
 
 static DROPPED: LazyLock<Counter> = LazyLock::new(Counter::default);
 
-/// UDP queries dropped because every spare of their reader was busy and its queue was full, or
-/// because they still waited once `DRAIN_LIMIT` had passed after the readers stopped.
 pub fn dropped() -> u64 {
     DROPPED.total()
 }
 
-/// What the spares of one reader do: resolve what waits on upstreams, so the reader goes on
-/// reading, and answer through the socket.
 struct Spares<H> {
     socket: Arc<Socket>,
     handler: Arc<H>,
-    /// Set when the readers stop; what still waits past it is dropped.
     drain_until: OnceLock<Instant>,
 }
 
@@ -207,27 +179,13 @@ impl<H: Handler + Send + Sync + 'static> Work for Spares<H> {
     }
 }
 
-/// The listener socket, shared by the readers and the spares answering for them. Dropping the last
-/// holder closes the socket and then `_closed`, which `serve` waits on.
 struct Socket {
     udp: UdpSocket,
     _closed: Sender<Infallible>,
 }
 
-/// How often a reader on Unix looks at the shutdown signal.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
-/// `workers` threads read the socket. A reader answers what needs no upstream itself and hands the
-/// rest to its spares, so a query waiting on its upstreams does not leave the socket unread. While
-/// every spare is busy the query waits in the reader's share of the receive buffer, and a full
-/// share drops it as a full buffer would; the reader resolves a query itself only when it has no
-/// spare at all. Each packet runs inside a fault isolation boundary, so a panic from a crafted
-/// packet cannot kill a thread.
-///
-/// Returns once every query read has been answered, or dropped for still waiting `DRAIN_LIMIT`
-/// after the readers stopped. Every reader must end on shutdown, or the socket stays bound after a
-/// reload: on Unix they see the signal through the socket's receive timeout, and on Windows this
-/// thread wakes them. Calls `ready` once a reader runs; an error before that means none will.
 pub fn serve<H: Handler + Send + Sync + 'static>(
     provider: Provider,
     socket: UdpSocket,
@@ -290,7 +248,6 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
         }
         Ok(())
     });
-    // With the readers gone no query is handed over; the spares answer what they hold.
     let drain_until = Instant::now() + DRAIN_LIMIT;
     for spares in &spares {
         let _ = spares.work().drain_until.set(drain_until);
@@ -305,7 +262,7 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
     }
     drop(spares);
     drop(socket);
-    // Nothing is ever sent; this returns once a relayed answer being sent lets the socket go too.
+    // Nothing is ever sent; this returns once a relayed answer lets the socket go too.
     let _ = all_closed.recv();
     served
 }
@@ -321,7 +278,7 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
     } = spares.work();
     let mut buf = vec![0u8; relay::MAX_ANONYMIZED];
     let mut out = Vec::new();
-    // Checked before receiving, not after: a query read during a handoff must still be answered.
+    // Before receiving: a query read during a handoff is still answered.
     while !shutdown.is_raised() {
         let (n, src) = match socket.udp.recv_from(&mut buf) {
             Ok(x) => x,
@@ -365,7 +322,6 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
     }
 }
 
-/// Answers on this thread what needs no upstream and leaves the rest to a spare.
 fn answer_or_hand_off<H: Handler + Send + Sync + 'static>(
     spares: &Arc<Pool<Spares<H>>>,
     message: &[u8],
@@ -390,7 +346,6 @@ fn answer_or_hand_off<H: Handler + Send + Sync + 'static>(
         Err(Refused::Full(_)) => {
             DROPPED.add(1);
         }
-        // With no spare at all the socket waits here, as it does behind a busy Do53 reader.
         Err(Refused::Unserved(query)) => {
             let query = query();
             work.resolve(&query.message, src, &query.envelope, out);

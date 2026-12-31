@@ -1,4 +1,3 @@
-// Where GET /v1/zones says a zone is kept, and what can be changed of such a zone here.
 const ZONE_SOURCES = {
   config:{label:'설정 파일',editable:true},
   directory:{label:'영역 디렉터리',editable:true,removable:true},
@@ -11,7 +10,6 @@ const RECORD_TYPES = ['A','AAAA','CNAME','MX','TXT','NS'].map(type=>[type,type])
 const RECORD_COLORS = {SOA:'var(--violet)',A:'var(--accent)',AAAA:'var(--accent)',CNAME:'var(--warn)',MX:'var(--ok)',TXT:'var(--muted)',NS:'var(--violet)'};
 
 const zonePath = origin=>'/v1/zones/'+encodeURIComponent(origin);
-/** The form keys of the record typed on the card of the zone at `origin`. */
 const recordDraft = origin=>({name:'recName:'+origin,type:'recType:'+origin,value:'recValue:'+origin});
 
 class ZonesView extends View {
@@ -35,7 +33,7 @@ class ZonesView extends View {
     if(!r.ok)this.toastMsg('DNSSEC 상태 조회 실패',true);
   };
 
-  /** Says what a change came to. A zone without a file is gone after a restart. */
+  // A zone without a file is gone after a restart.
   toastChange(r,done){
     if(r.body.persisted===false)this.toastMsg(this.tr('{done}. 저장되지 않아 다시 시작하면 사라집니다',{done:this.t(done)}),true);
     else this.toastMsg(done);
@@ -72,7 +70,7 @@ class ZonesView extends View {
     const name=sent[draft.name].trim(),type=forms[draft.type]||'A',data=recordData(type,sent[draft.value]);
     if(!validRecordName(name))return this.toastMsg('유효한 레코드 이름을 입력하세요',true);
     if(data===null)return this.toastMsg('레코드 유형에 맞는 값을 입력하세요',true);
-    // The TTL is for the first record of its name and type; another takes the TTL they have.
+    // The TTL is for the first record of its name and type; others take the one they have.
     const text=`$TTL 300\n${name} IN ${type} ${data}`;
     const r=await this.app.api.serialWrite('zones',()=>this.apiSend(zonePath(origin)+'/records','POST',text));
     if(r.stale)return;
@@ -97,7 +95,6 @@ class ZonesView extends View {
       reload:()=>this.loadZones(),failure:'삭제 실패: '}))this.toastChange(answer,'레코드를 삭제했습니다');
   };
 
-  /** The last DNSSEC check shows on the card of the zone it was run for. */
   dnssecOf(origin){
     const d=this.state.zoneDnssec;
     if(!d||d.origin!==origin)return {dnssecShown:false};

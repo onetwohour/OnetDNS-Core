@@ -1,5 +1,3 @@
-//! A generation serving in its own thread, and the query handler a generation builds, for tests.
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,9 +38,6 @@ pub(super) fn control_request(addr: SocketAddr, method: &str, path: &str, body: 
     response
 }
 
-/// Dropping it stops the generation and waits for it, so its files are closed even when an
-/// assertion failed. A generation that reloads leaves its dashboard to the next one; with none
-/// following, dropping closes it, as the generation loop does.
 pub(super) struct Running {
     shared: ServeShared,
     ready: Arc<AtomicBool>,
@@ -51,7 +46,6 @@ pub(super) struct Running {
 }
 
 impl Running {
-    /// Does not wait for the generation to be ready.
     pub(super) fn start(
         cfg: Config,
         file: Option<StartFile>,
@@ -81,7 +75,6 @@ impl Running {
         }
     }
 
-    /// Returns once the generation is ready; panics with its error if it ended first.
     pub(super) fn serving(
         cfg: Config,
         file: Option<StartFile>,
@@ -109,18 +102,15 @@ impl Running {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Asks the generation to stop without waiting for it.
     pub(super) fn ask_to_stop(&self) {
         self.stop.raise();
     }
 
-    /// Stops the generation and returns what `serve` returned.
     pub(super) fn stop(self) -> BoxResult<bool> {
         self.ask_to_stop();
         self.join()
     }
 
-    /// Waits for the generation to end and returns what `serve` returned.
     pub(super) fn join(mut self) -> BoxResult<bool> {
         let thread = self.thread.take().expect("joined once");
         thread.join().expect("the generation panicked")
@@ -137,8 +127,6 @@ impl Drop for Running {
     }
 }
 
-/// The query handler a generation builds from its config, without the listeners and the management
-/// API. Dropping it stops the threads its parts started.
 pub(crate) struct QueryHandler {
     server: Arc<crate::native::NativeServer>,
     parts: Parts,
@@ -164,7 +152,6 @@ impl QueryHandler {
         }
     }
 
-    /// Starts the management API too. What the DoH listener on `addr` serves of it.
     pub(crate) fn dashboard_at(&mut self, addr: SocketAddr) -> DashboardAt {
         let control = self.generation.start_control(&self.shared, &self.parts);
         control
@@ -181,7 +168,6 @@ impl QueryHandler {
         &self.parts.zones
     }
 
-    /// Whether the management API has upstream counts to show.
     pub(super) fn counts_upstreams(&self) -> bool {
         self.generation.slots.forward_stats.lock_recover().is_some()
     }
@@ -190,8 +176,6 @@ impl QueryHandler {
         self.generation.slots.forward_stats.lock_recover().clone()
     }
 
-    /// Hot applies `next`, with `rebind` where the management API reopens its listener. Returns
-    /// whether that was possible without a restart.
     pub(super) fn apply(
         &self,
         next: &Config,

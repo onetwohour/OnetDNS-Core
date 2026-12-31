@@ -1,6 +1,3 @@
-//! Values in a payload: integers, lengths, strings, vectors, and the DNS values and load report
-//! both kinds of file store.
-
 use std::collections::BTreeMap;
 
 use onetdns_proto::{Name, RData, Reader as DnsReader, RecordType, Writer as DnsWriter};
@@ -86,7 +83,6 @@ impl<'a> Encoder<'a> {
     }
 }
 
-/// Every read is bounds-checked.
 pub(super) struct Decoder<I> {
     pub(super) input: I,
 }
@@ -96,7 +92,6 @@ impl<I: DecodeInput> Decoder<I> {
         Self { input }
     }
 
-    /// Fails when too short.
     pub(super) fn take(&mut self, count: usize) -> Result<&[u8], CacheError> {
         if count > self.input.remaining() {
             return Err(CacheError::new("Compiled filter cache is truncated"));
@@ -159,7 +154,6 @@ impl<I: DecodeInput> Decoder<I> {
         Err(CacheError::new("Oversized number in compiled filter cache"))
     }
 
-    /// Values other than 0 and 1 are errors.
     pub(super) fn boolean(&mut self) -> Result<bool, CacheError> {
         match self.u8()? {
             0 => Ok(false),
@@ -318,7 +312,6 @@ pub(super) fn decode_rdata(r: &mut Decoder<impl DecodeInput>) -> Result<RData, C
     Ok(rdata)
 }
 
-/// Prefixed with a presence flag.
 pub(super) fn encode_option<T>(
     w: &mut Encoder<'_>,
     value: Option<&T>,

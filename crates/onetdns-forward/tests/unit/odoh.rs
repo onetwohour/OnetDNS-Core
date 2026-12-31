@@ -12,8 +12,6 @@ mod client {
 
     use crate::testing::tls::server_config;
 
-    /// Proxy and target in one server: the proxy relays to its own address, as a real proxy
-    /// would to another host.
     struct ProxyAndTarget {
         key: Mutex<TargetKey>,
         addr: SocketAddr,
@@ -103,8 +101,6 @@ mod client {
     }
 
     #[test]
-    /// The query reaches the target only through the proxy. The target's config is fetched by
-    /// the first query, and after a 401 only by the background refresh.
     fn queries_go_through_the_proxy_and_follow_a_key_change() {
         let (server, trust) = serve();
         let target_host = format!("dns.test:{}", server.addr.port());
@@ -163,9 +159,6 @@ mod client {
         assert_eq!(server.relayed_to.lock_recover().len(), 4);
     }
 
-    /// Answers the first request on its connection, reversed, and closes the connection on the
-    /// next without a reply or a GOAWAY, as a server that may have processed it would. Its
-    /// OHTTP side is a relay resource, the route that can close a connection.
     struct AnswersOnce {
         answered: AtomicBool,
         requests: Arc<AtomicUsize>,
@@ -245,9 +238,7 @@ mod client {
     }
 
     #[test]
-    /// A pooled connection that ends without an answer may have carried the request to the
-    /// server. RFC 9458 forbids sending an Encapsulated Request again then; an ODoH message
-    /// goes again on a new connection.
+    /// RFC 9458 forbids sending an Encapsulated Request again; an ODoH message may go again.
     fn only_odoh_messages_are_sent_again_after_a_pooled_connection_ends() {
         let (addr, trust, requests) = serve_answering_once();
         let relay = Relay::with_trust(trust);
@@ -437,8 +428,6 @@ fn plaintexts_are_padded_to_the_rfc_8467_blocks() {
 }
 
 #[test]
-/// The largest DNS message still seals: padding gives way so the encrypted field keeps a 16-bit
-/// length.
 fn padding_never_outgrows_the_length_field() {
     let target = target();
     let largest = vec![1; usize::from(u16::MAX) - 4 - N_T];
@@ -468,7 +457,7 @@ fn padding_never_outgrows_the_length_field() {
 fn config_publishes_the_key_and_its_id() {
     let target = target();
     let configs = target.configs();
-    // ObliviousDoHConfigs<..> { version 1, length, contents { 0x20, 1, 1, public_key } }
+    // ObliviousDoHConfigs: version 1, length, contents { 0x20, 1, 1, public_key }.
     assert_eq!(&configs[..2], &((configs.len() - 2) as u16).to_be_bytes());
     assert_eq!(&configs[2..4], &[0, 1]);
     assert_eq!(&configs[6..12], &[0, 0x20, 0, 1, 0, 1]);
@@ -495,7 +484,6 @@ fn unsupported_configs_are_skipped_for_a_supported_one() {
     let target = target();
     let supported = &target.configs()[2..];
     let mut list = Vec::new();
-    // Version 2, which this client does not know.
     list.extend_from_slice(&[0, 2, 0, 3, 9, 9, 9]);
     // Version 1 with a P-256 KEM.
     let p256 = [0, 0x10, 0, 1, 0, 1, 0, 2, 4, 4];

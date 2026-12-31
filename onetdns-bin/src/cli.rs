@@ -1,8 +1,4 @@
-//! Parses command-line arguments into the command to run.
-
-/// Commands that run once and exit.
 pub(crate) mod commands;
-/// `ctl` commands that call the control API.
 pub(crate) mod ctl;
 
 use std::path::PathBuf;
@@ -55,24 +51,18 @@ pub(crate) enum Command {
     },
     Update {
         action: UpdateAction,
-        /// The server's config: resolves names and checks the new version against it.
         config: Option<PathBuf>,
     },
 }
 
 pub(crate) enum UpdateAction {
     Check,
-    Apply {
-        /// When given, installs only if the new release is this version.
-        version: Option<String>,
-    },
-    /// Reinstalls the version the last update replaced.
+    Apply { version: Option<String> },
     Rollback,
 }
 
 pub(crate) enum ServiceAction {
     Install {
-        /// Pinned into the service definition.
         config: Option<PathBuf>,
     },
     Uninstall,
@@ -148,8 +138,6 @@ const VALUE_FLAGS: &[&str] = &[
 
 const CTL_FLAGS: &[&str] = &["--config", "--url", "--token"];
 
-/// Every long flag each command accepts. Unknown flags are rejected: a mistyped `--config` would
-/// otherwise run the command against another config without a word.
 const COMMAND_FLAGS: &[(&str, &[&str])] = &[
     ("run", &["--config", "--no-web", "--no-supervisor"]),
     ("query", &["--type", "--config"]),
@@ -167,9 +155,7 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
     ("update", &["--config"]),
 ];
 
-/// Rejects flags the command does not take and value flags given no value: a `--config` left
-/// without its path would otherwise run the command against the default config. Commands missing
-/// from `COMMAND_FLAGS`, such as help and version, are not checked.
+/// A mistyped `--config` would otherwise run against another config without a word.
 fn check_flags(sub: &str, rest: &[String]) -> Result<(), String> {
     let Some((_, allowed)) = COMMAND_FLAGS.iter().find(|(name, _)| *name == sub) else {
         return Ok(());
@@ -194,7 +180,7 @@ fn check_flags(sub: &str, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The arguments before a lone `--`, which ends the options: every word after it is a word.
+/// A lone `--` ends the options.
 fn options(args: &[String]) -> &[String] {
     let end = args
         .iter()
@@ -203,7 +189,6 @@ fn options(args: &[String]) -> &[String] {
     &args[..end]
 }
 
-/// Accepts both `--flag=value` and `--flag value`.
 fn opt_val(args: &[String], flag: &str) -> Option<String> {
     let pref = format!("{flag}=");
     let mut it = options(args).iter();
@@ -222,7 +207,6 @@ fn opt_path(args: &[String], flag: &str) -> Option<PathBuf> {
     opt_val(args, flag).map(PathBuf::from)
 }
 
-/// The words that are not options. Every option is long, so a name such as `-x.example` is a word.
 fn positionals(args: &[String]) -> Vec<String> {
     let before = options(args);
     let mut found = Vec::new();

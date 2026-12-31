@@ -18,7 +18,6 @@ fn dot_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
     (upstream.addr, upstream.trust)
 }
 
-/// Counts connections and full-handshake signatures.
 fn dot_server_ex(
     ip: Ipv4Addr,
 ) -> (
@@ -103,7 +102,6 @@ fn dot_does_not_reuse_a_connection_made_under_another_key_exchange_policy() {
 }
 
 #[test]
-/// A kept connection would go on leaving from the old address after `query_source` changed.
 fn dot_does_not_reuse_a_connection_from_another_source() {
     let (addr, trust, accepts, _) = dot_server_ex(Ipv4Addr::new(8, 8, 4, 4));
     let fwd = Forwarder::with_upstreams(
@@ -143,7 +141,6 @@ fn dot_resumes_the_session_after_the_server_ended_the_kept_connection() {
 }
 
 #[test]
-/// A kept connection may have died while idle, so the query it lost goes to a new one.
 fn dot_query_lost_on_a_kept_connection_is_asked_again() {
     let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 8), Script::FirstOnly);
     let fwd = Forwarder::with_upstreams(
@@ -158,8 +155,6 @@ fn dot_query_lost_on_a_kept_connection_is_asked_again() {
 }
 
 #[test]
-/// A connection opened for the query that loses it shows the server failing: asking again
-/// would only cost the server another connection and handshake.
 fn dot_query_lost_on_a_new_connection_is_not_asked_again() {
     let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 9), Script::Drops);
     let fwd = Forwarder::with_upstreams(
@@ -176,8 +171,6 @@ fn dot_query_lost_on_a_new_connection_is_not_asked_again() {
 }
 
 #[test]
-/// Closing TCP without an alert leaves the server unable to tell a rejection from a connection
-/// cut on the way.
 fn dot_revocation_rejection_is_reported_to_the_server() {
     let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"dot");
     crate::trust::set_revocation_hook(Box::new(|_, host| {
@@ -236,7 +229,6 @@ fn dot_rejects_untrusted_cert() {
 }
 
 #[test]
-/// A stricter trust policy must not reuse connections or sessions from before.
 fn dot_cache_is_scoped_to_trust_policy() {
     let (addr, trust) = dot_server(Ipv4Addr::new(5, 5, 5, 6));
     let trusted = Forwarder::with_upstreams(
@@ -263,7 +255,6 @@ fn named(addr: SocketAddr) -> [(&'static str, IpAddr); 1] {
 }
 
 #[test]
-/// Nothing on this machine can resolve dns.test, so an answer means the proxy did.
 fn dot_through_socks5_lets_the_proxy_resolve_the_name() {
     let (addr, trust, accepts, _signatures) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 1));
     let proxy = proxy::spawn(Mode::Open, &named(addr));

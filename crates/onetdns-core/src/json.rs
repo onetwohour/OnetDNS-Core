@@ -1,13 +1,7 @@
-//! JSON parser and serializer for the control API, the etcd client, and dashboard data. Input is
-//! untrusted, so its size and depth are bounded; without the bounds one short input could recurse
-//! without limit or exhaust memory. Item counts are not: nesting splits items across containers,
-//! so only the size bounds them all.
-
-/// The largest integer a JSON number, an f64 here, holds exactly.
+/// The largest integer an f64 holds exactly.
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-/// Objects are a Vec, not a map, to keep key order; reordering would change signed bodies and
-/// human-readable output on every write. Duplicate keys are rejected at parse time.
+/// A Vec keeps key order, which signed bodies and readers rely on.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 pub enum Json {
@@ -45,9 +39,6 @@ impl Json {
         }
     }
 
-    /// Only exact non-negative integers. JSON numbers are f64 and cannot hold integers past 2^53
-    /// exactly; converting past that would silently change the value, so out-of-range, fractional,
-    /// and non-finite values are all rejected.
     pub fn as_u64(&self) -> Option<u64> {
         let number = self.as_num()?;
         (number.is_finite()
@@ -63,8 +54,7 @@ impl Json {
         }
     }
 
-    /// parse reads the result back to the same value. Non-finite numbers, absent from JSON, are
-    /// written as null.
+    /// JSON has no non-finite numbers, so those become null.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         self.write_text(&mut out);
@@ -107,8 +97,6 @@ impl Json {
     }
 }
 
-/// Quoted JSON string literal, in its shortest form. Control characters become escapes; missing one
-/// lets outside input break the JSON structure.
 pub fn escape(s: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
@@ -132,18 +120,14 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-/// Parser cursor over bytes; UTF-8 is decoded only where needed.
 struct P<'a> {
     s: &'a [u8],
     i: usize,
-    /// Items of each container still to open, in the order they open.
     sizes: std::vec::IntoIter<usize>,
-    /// Room to sort one object's keys, as many as the widest object has.
     keys: Vec<usize>,
 }
 
-/// The parser is recursive, so this bound is the stack overflow defense: a few kilobytes of [[[[
-/// would overflow the stack without it. A container nested deeper is refused.
+/// The parser is recursive, so this keeps it from overflowing the stack.
 const MAX_JSON_DEPTH: usize = 128;
 
 impl<'a> P<'a> {
@@ -152,7 +136,6 @@ impl<'a> P<'a> {
             self.i += 1;
         }
     }
-    /// `depth` is how many containers hold the value.
     fn value(&mut self, depth: usize) -> Result<Json, String> {
         self.ws();
         match self.s.get(self.i) {
@@ -185,11 +168,7 @@ impl<'a> P<'a> {
             Err(format!("Expected '{kw}'"))
         }
     }
-    /// Unescapes and checks surrogate pairs fully: a lone high or low surrogate is not a valid
-    /// scalar value and would corrupt the string later. Unescaped control characters are rejected
-    /// (RFC 8259). Text between escapes is copied a run at a time; a run ends before an ASCII byte,
-    /// so it holds whole characters. An escape is longer than what it stands for, so the string
-    /// never outgrows its text.
+    /// An escape is longer than what it stands for, so the string never outgrows its text.
     fn string(&mut self) -> Result<String, String> {
         self.i += 1;
         let mut out = String::with_capacity(closing_quote(self.s, self.i) - self.i);
@@ -250,7 +229,6 @@ impl<'a> P<'a> {
             }
         }
     }
-    /// Exactly 4 hex digits after the escape, or an error.
     fn hex4(&mut self) -> Result<u16, String> {
         let end = self.i.checked_add(4).ok_or("Unicode escape overflowed")?;
         let raw = self
@@ -263,9 +241,7 @@ impl<'a> P<'a> {
         self.i = end;
         Ok(value)
     }
-    /// RFC 8259 grammar: rejects leading zeros, a point with no digits after it, and an empty
-    /// exponent. Rejects values that overflow to infinity, since they cannot be written back as
-    /// JSON.
+    /// RFC 8259.
     fn number(&mut self) -> Result<Json, String> {
         let start = self.i;
         if self.s.get(self.i) == Some(&b'-') {
@@ -311,8 +287,6 @@ impl<'a> P<'a> {
             .ok_or_else(|| "JSON number is out of range".to_string())?;
         Ok(Json::Num(number))
     }
-    /// Steps into the container opening here, `depth` containers deep counting itself, and returns
-    /// how many items the scan found in it.
     fn open(&mut self, depth: usize) -> Result<usize, String> {
         if depth > MAX_JSON_DEPTH {
             return Err("JSON nesting is too deep".into());
@@ -341,8 +315,7 @@ impl<'a> P<'a> {
             }
         }
     }
-    /// Rejects duplicate keys. Taking the last value would let implementations disagree on which
-    /// value counts, a path for config injection. After a comma comes an entry, as in an array.
+    /// Readers disagree on which of two equal keys counts.
     fn object(&mut self, depth: usize) -> Result<Json, String> {
         let mut out = Vec::with_capacity(self.open(depth)?);
         self.ws();
@@ -378,7 +351,6 @@ impl<'a> P<'a> {
     }
 }
 
-/// Sorts the places of the entries by key in `order`, so no key is copied and no list is allocated.
 fn has_duplicate_key(order: &mut Vec<usize>, entries: &[(String, Json)]) -> bool {
     if entries.len() < 2 {
         return false;
@@ -391,30 +363,20 @@ fn has_duplicate_key(order: &mut Vec<usize>, entries: &[(String, Json)]) -> bool
         .any(|pair| entries[pair[0]].0 == entries[pair[1]].0)
 }
 
-/// A container as the parser reads it.
 #[derive(Clone, Copy)]
 struct Container {
-    /// Its place among the containers, in the order they open.
     order: usize,
     object: bool,
     items: usize,
 }
 
-/// What a scan finds besides each container.
 struct Scanned {
     containers: usize,
-    /// Bytes of text inside strings, keys included.
     string_bytes: usize,
-    /// The most entries one object holds.
     widest_object: usize,
 }
 
-/// Reads `s` as the parser does without building anything, and calls `each` for every container
-/// the parser can allocate, once its items are counted. Brackets and commas inside strings do not
-/// count, and an item counts from its first byte, so a trailing comma adds none. The scan stops at
-/// the first container nested deeper than `MAX_JSON_DEPTH`, which the parser refuses before it
-/// allocates. A container still open where the scan ends counts the items begun in it, all the
-/// parser can read there.
+/// Finds sizes as the parser would, so everything is allocated once at its final size.
 fn scan(s: &[u8], mut each: impl FnMut(Container)) -> Scanned {
     let (mut string_bytes, mut widest_object) = (0, 0);
     let mut close = |container: Container| {
@@ -423,8 +385,6 @@ fn scan(s: &[u8], mut each: impl FnMut(Container)) -> Scanned {
         }
         each(container);
     };
-    // Each open container, and whether it is past its opening bracket or a comma and waiting for
-    // an item.
     let mut stack = [(
         Container {
             order: 0,
@@ -492,8 +452,6 @@ fn scan(s: &[u8], mut each: impl FnMut(Container)) -> Scanned {
     }
 }
 
-/// Where the string whose text starts at `i` ends: at its closing quote, or at the end of `s` if
-/// it has none. The byte after a backslash is skipped, as the parser reads escapes.
 fn closing_quote(s: &[u8], mut i: usize) -> usize {
     while let Some(offset) = s
         .get(i..)
@@ -508,10 +466,7 @@ fn closing_quote(s: &[u8], mut i: usize) -> usize {
     s.len()
 }
 
-/// Rejects anything but whitespace after the value: accepting trailing data lets implementations
-/// read one body differently. The size of `s` is bounded where it was read. Every container and
-/// string is allocated at its final size: one scan of `s` counts the containers, and another their
-/// items.
+/// Readers disagree on what trailing data means.
 pub fn parse(s: &str) -> Result<Json, String> {
     let s = s.as_bytes();
     let mut sizes = vec![0; scan(s, |_| {}).containers];
@@ -530,7 +485,6 @@ pub fn parse(s: &str) -> Result<Json, String> {
     Ok(value)
 }
 
-/// `parse` for a value that must also fit `max_bytes`; a longer one is rejected unread.
 pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
     if s.len() > max_bytes {
         return Err("JSON input is too large".into());
@@ -541,8 +495,6 @@ pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
 /// More than the error `parse` returns holds: `format!` reserves twice its literal text.
 const ERROR_BYTES: u128 = 128;
 
-/// The most heap `parse` holds at once for `text`, its result included, so a caller can pay for
-/// the parse before it runs. It is what the parse of valid text holds, plus room for an error.
 pub fn memory_bound(text: &str) -> usize {
     let s = text.as_bytes();
     let mut slots = 0u128;

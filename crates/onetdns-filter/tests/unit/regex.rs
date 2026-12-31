@@ -204,7 +204,6 @@ fn regex_set_new_fails_on_bad_pattern() {
 }
 
 #[test]
-/// A pattern that takes exponential time in a backtracking engine.
 fn no_redos_blowup() {
     let re = Regex::new("(a+)+$").unwrap();
     let hay = "a".repeat(40) + "!";

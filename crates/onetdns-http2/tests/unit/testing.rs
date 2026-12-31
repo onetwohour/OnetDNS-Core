@@ -1,5 +1,3 @@
-//! The counting allocator, and the frames that the tests of several modules exchange.
-
 use std::alloc::System;
 use std::io::{Read, Write};
 

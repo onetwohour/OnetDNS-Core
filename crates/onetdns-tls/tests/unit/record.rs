@@ -2,7 +2,6 @@ use super::*;
 use crate::testing::record;
 
 impl<'a> TlsRecord<'a> {
-    /// The one record `wire` holds.
     pub(crate) fn from_wire(wire: &'a mut [u8]) -> Self {
         let len = wire.len();
         let (record, used) = Self::parse(wire).unwrap().unwrap();
@@ -76,8 +75,6 @@ fn a_record_reader_yields_each_record_however_the_bytes_arrive() {
 }
 
 #[test]
-/// Records already read are dropped when more bytes come, so a long connection keeps only what
-/// it has not read.
 fn a_record_reader_keeps_only_unread_bytes() {
     let record = record(ContentType::ApplicationData, &[0; 100]);
     let mut reader = RecordReader::new();

@@ -37,7 +37,6 @@ fn authority_layer_refers_below_root_delegation_without_hitting_backend() {
 }
 
 #[test]
-/// A large zone must not fall back to a linear scan.
 fn indexed_denial_lookup_handles_ten_thousand_node_chain() {
     const NODES: usize = 10_000;
     let unsigned = onetdns_authority::parse_zone(
@@ -267,8 +266,6 @@ fn signed_authority_serves_validatable_dnssec() {
 }
 
 #[test]
-/// An ML-DSA-44 signature does not fit a UDP answer: the client gets TC and nothing partial,
-/// and over TCP the whole answer, which validates.
 fn a_post_quantum_signed_answer_moves_to_tcp() {
     use onetdns_dnssec::sign::{sign_zone, SignAlgorithm, ZoneSigner};
 
@@ -465,8 +462,6 @@ fn signed_authority_proves_wildcard_and_empty_nonterminal_answers() {
 }
 
 #[test]
-/// A wildcard answer gets a proof that no closer name exists; one whose alias leads nowhere
-/// gets a second, for the missing target.
 fn a_signed_wildcard_answer_carries_each_proof_record_once() {
     use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
 
@@ -616,8 +611,6 @@ fn signed_delegation_serves_ds_and_its_signature() {
 }
 
 #[test]
-/// The RRSIG is re-owned to the query name but keeps the wildcard's label count, from which
-/// validators rebuild the signed owner.
 fn wildcard_answer_carries_reowned_rrsig() {
     use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
 
@@ -668,8 +661,6 @@ fn wildcard_answer_carries_reowned_rrsig() {
 }
 
 #[test]
-/// RFC 4035: an alias whose target a wildcard answers proves the target's name, not the
-/// question's.
 fn a_wildcard_answer_behind_an_alias_proves_its_own_name() {
     use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
 

@@ -1,11 +1,4 @@
-//! Creates files whose access is settled at creation: private files for secrets, query logs and
-//! dnstap output, and replacements that keep the ACL of the file they replace. Replaces files
-//! whole, so a crash never leaves one half-written. Reads files only up to a size cap, or whole
-//! when the operator chose the file.
-//!
-//! On Windows the ACL goes into the `CreateFileW` call itself. A file restricted after it is
-//! created can be opened by another account in between, and that handle keeps reading whatever
-//! is written later.
+//! Access is set at creation: a handle opened before a later restriction keeps reading.
 
 mod stamp;
 #[cfg(windows)]
@@ -20,19 +13,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory::{Paid, Share};
 
-/// How [`open_private`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrivateOpen {
-    /// Create a file that must not exist yet, for writing.
     CreateNew,
-    /// Append, creating the file when it is missing. An existing file keeps its access rules.
+    /// An existing file keeps its access rules.
     Append,
 }
 
-/// Opens a file that only its owner can read if this call creates it.
-///
-/// Unix uses mode 0600 and does not follow a symlink. Windows gives the file a protected ACL
-/// for the owner, the running account, SYSTEM and Administrators.
+/// Unix: 0600, no symlinks. Windows: a protected ACL.
 pub fn open_private(path: &Path, how: PrivateOpen) -> io::Result<File> {
     #[cfg(windows)]
     {
@@ -54,8 +42,6 @@ pub fn open_private(path: &Path, how: PrivateOpen) -> io::Result<File> {
     }
 }
 
-/// Copies `contents` to a file in `folder` for this process alone, gone once it is closed, however
-/// that comes about. The file is left at its start.
 pub fn unnamed_copy(folder: &Path, mut contents: impl Read) -> io::Result<File> {
     let mut file = create_unnamed(folder)?;
     io::copy(&mut contents, &mut file)?;
@@ -89,8 +75,6 @@ fn create_unnamed(folder: &Path) -> io::Result<File> {
     }
 }
 
-/// Creates a private file to rename over `target`. On Windows, whoever could use `target` keeps
-/// access even when another account writes the replacement.
 pub fn create_private_replacing(path: &Path, target: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
@@ -104,31 +88,25 @@ pub fn create_private_replacing(path: &Path, target: &Path) -> io::Result<File> 
     }
 }
 
-/// Creates `path` for writing with the ACL of `template`, so that renaming it over `template`
-/// keeps who can read the file. Without this the replacement gets the folder's inherited ACL.
-/// When `template` does not exist the new file inherits from the folder as usual.
+/// Otherwise the replacement gets the folder's inherited ACL.
 #[cfg(windows)]
 pub fn create_new_like(path: &Path, template: &Path) -> io::Result<File> {
     let descriptor = windows::Descriptor::of_file(template)?
         .map(|descriptor| descriptor.keeping_access(path, template))
         .transpose()?;
     let file = windows::create(path, PrivateOpen::CreateNew, descriptor.as_ref())?;
-    // Creation drops the auto-inherited flag that later folder ACL changes rely on. A DACL
-    // without the flag is already copied as is; re-inheriting would add the folder's entries a
-    // second time.
+    // Re-applied, as creation drops the auto-inherited flag that later folder changes need.
     if let Some(descriptor) = descriptor.as_ref().filter(|d| d.inherits_automatically()) {
         descriptor.apply_inheriting(path)?;
     }
     Ok(file)
 }
 
-/// Replaces the ACL of an existing file with a private one.
 #[cfg(windows)]
 pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
     windows::Descriptor::private(path, Some(path))?.apply(path)
 }
 
-/// The file's ACL in SDDL. Tests use it to check that a file stayed private.
 #[cfg(windows)]
 pub fn access_rules(path: &Path) -> io::Result<String> {
     windows::Descriptor::of_file(path)?
@@ -136,26 +114,21 @@ pub fn access_rules(path: &Path) -> io::Result<String> {
         .to_sddl()
 }
 
-/// The ACL [`open_private`] gives a new file at `path`, in SDDL, for tests to compare with.
 #[cfg(windows)]
 pub fn private_rules(path: &Path) -> io::Result<String> {
     windows::Descriptor::private(path, None)?.to_sddl()
 }
 
-/// Replaces `path` so that a crash never leaves a half-written file. An existing file keeps its
-/// Unix mode or Windows ACL.
+/// An existing file keeps its mode or ACL.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     atomic_write_with(path, false, |file| file.write_all(data))
 }
 
-/// Like [`atomic_write`], but only the owner can read the result.
 pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     atomic_write_with(path, true, |file| file.write_all(data))
 }
 
-/// Writes a temporary file next to `path` and renames it over `path`. Ok once the new file
-/// survives a crash. An error from flushing the directory after the rename is marked, since the
-/// new file is already what readers see: see [`replaced_before_error`].
+/// The new file is in place already when flushing the directory fails.
 pub fn atomic_write_with<T>(
     path: &Path,
     private: bool,
@@ -197,8 +170,6 @@ pub fn atomic_write_with<T>(
     replaced
 }
 
-/// Whether [`atomic_write_private`] could replace `path`: creates the file it would write first,
-/// and removes it. `path` is left as it is.
 pub fn check_replaceable(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Err(io::Error::new(
@@ -217,7 +188,6 @@ fn folder_of(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// A name beside `path` for the file that replaces it, which no other write uses.
 fn replacement_path(path: &Path) -> io::Result<std::path::PathBuf> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let fname = path
@@ -232,8 +202,7 @@ fn replacement_path(path: &Path) -> io::Result<std::path::PathBuf> {
     )))
 }
 
-/// Creates the replacement for `target` with its final ACL: the rename gives `target` this
-/// file's ACL, and restricting it afterwards would let another account open it first.
+/// With its final ACL: restricted later, another account could open it first.
 fn create_replacement(tmp: &Path, target: &Path, private: bool) -> io::Result<File> {
     if private {
         return create_private_replacing(tmp, target);
@@ -271,17 +240,14 @@ impl std::error::Error for Replaced {
     }
 }
 
-/// True when the atomic write failed after the new file was already in place.
 pub fn replaced_before_error(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Replaced>())
 }
 
-/// Reads a whole file, failing with `FileTooLarge` when it holds more than `max_bytes`.
 pub fn read_bytes_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     read_limited(File::open(path)?, max_bytes)
 }
 
-/// [`read_bytes_limited`] for a file the caller opened, so a failed open can be told apart.
 pub fn read_limited(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
     let size = file.metadata().map_or(0, |meta| meta.len()).min(max_bytes);
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
@@ -296,13 +262,12 @@ pub fn read_limited(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Like [`read_bytes_limited`], and fails with `InvalidData` on text that is not UTF-8.
 pub fn read_text_limited(path: &Path, max_bytes: u64) -> io::Result<String> {
     let bytes = read_bytes_limited(path, max_bytes)?;
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Only a regular file: a FIFO or a device can block or never end.
+/// A FIFO or a device can block or never end.
 pub fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -346,7 +311,6 @@ pub fn read_paid(path: &Path, share: Share) -> io::Result<Paid<Vec<u8>>> {
     }
 }
 
-/// Like [`read_regular`], and fails with `InvalidData` on text that is not UTF-8.
 pub fn read_regular_text(path: &Path) -> io::Result<String> {
     String::from_utf8(read_regular(path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
@@ -354,7 +318,6 @@ pub fn read_regular_text(path: &Path) -> io::Result<String> {
 
 #[cfg(all(unix, any(test, feature = "fs-test-faults")))]
 thread_local! {
-    /// Fails this thread's directory flushes while set.
     pub static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -372,14 +335,13 @@ pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     std::fs::rename(src, dst)
 }
 
-/// Returns once the move has reached the disk.
 #[cfg(windows)]
 pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     let (src, dst) = (windows::wide(src), windows::wide(dst));
     retry_windows_replace(|| windows::move_replacing(&src, &dst))
 }
 
-/// Retries a replace that collided with an antivirus scan or another short exclusive open.
+/// An antivirus scan can hold the file open for a moment.
 #[cfg(windows)]
 fn retry_windows_replace(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     // Waits at most 191 ms in total.

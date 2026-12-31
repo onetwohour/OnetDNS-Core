@@ -5,8 +5,6 @@ use crate::engine::testing::{client, engine_with, name, rule_hits};
 use crate::engine::{ClientCond, EngineParts, RpzIpRule, RuleHits, RuleKind, StaticZone};
 
 #[test]
-/// If transparent also opened blocklists, the operator's subscribed lists would be silently
-/// disabled.
 fn most_specific_local_zone_wins_and_transparent_only_lifts_local_zones() {
     let a = |ip: &str| RewriteTarget::Records(vec![onetdns_proto::RData::A(ip.parse().unwrap())]);
     let mut parts = EngineParts::default();
@@ -77,9 +75,6 @@ fn most_specific_local_zone_wins_and_transparent_only_lifts_local_zones() {
 }
 
 #[test]
-/// With NXDOMAIN for an intermediate name, some resolvers would cache everything below as
-/// nonexistent and the listed names would vanish. Taking a name outside the zone would hijack
-/// another zone's answers.
 fn static_local_zone_answers_only_listed_names() {
     let a = |ip: &str| RewriteTarget::Records(vec![onetdns_proto::RData::A(ip.parse().unwrap())]);
     let mut data = StaticZone::new("corp.example.");
@@ -137,7 +132,6 @@ fn static_local_zone_answers_only_listed_names() {
 }
 
 #[test]
-/// Accepting one would match every name, and the two paths would disagree.
 fn empty_suffix_rule_is_rejected_so_both_paths_agree() {
     for rule in [".", "", ".."] {
         let mut set = DomainSet::default();
@@ -358,7 +352,6 @@ fn explain_reports_stage_and_matched() {
 
 const LIST: &str = "https://lists.example/malware.txt";
 
-/// Parts with `lines` as one subscribed list, and `user` rules entered by hand.
 fn from_list(lines: &[&str], user: &[&str]) -> EngineParts {
     let dir = onetdns_core::test_scratch::ScratchDir::new();
     let path = dir.join("malware.list");
@@ -377,8 +370,6 @@ fn from_list(lines: &[&str], user: &[&str]) -> EngineParts {
 }
 
 #[test]
-/// Building the engine freezes lists into automata, so sources must survive freezing. Rules
-/// entered by hand are not a list and have no source.
 fn explain_reports_source_list_after_freezing() {
     let parts = from_list(
         &[
@@ -420,8 +411,6 @@ fn explain_reports_source_list_after_freezing() {
 }
 
 #[test]
-/// A `$dnsrewrite` rule an exception lifts does not answer, so when an RPZ trigger or a local zone
-/// answers at its stage, the list of the lifted rule is not the source.
 fn explain_names_the_list_of_the_rule_that_answered() {
     let mut parts = from_list(
         &[
@@ -456,8 +445,6 @@ fn explain_names_the_list_of_the_rule_that_answered() {
 }
 
 #[test]
-/// A `$dnsrewrite` rule counts once for each query it answers, and not at all when an exception
-/// lifts it.
 fn a_dnsrewrite_rule_counts_only_the_queries_it_answers() {
     let parts = from_list(
         &[
@@ -479,7 +466,6 @@ fn a_dnsrewrite_rule_counts_only_the_queries_it_answers() {
 }
 
 #[test]
-/// If they disagree, the explanation is false.
 fn explain_verdict_agrees_with_verdict() {
     let mut parts = EngineParts::default();
     parts.block.add_suffix("block.test");
@@ -504,7 +490,6 @@ fn explain_verdict_agrees_with_verdict() {
             std::mem::discriminant(&e.verdict),
             "{q}: verdict/explain 일치하지 않습니다"
         );
-        // The query path logs this instead of asking explain a second time.
         let mut key = NameKey::default();
         let r = eng
             .client(client())
@@ -523,8 +508,6 @@ fn explain_verdict_agrees_with_verdict() {
 }
 
 #[test]
-/// If a block won, one block or refuse rule in another list would make the server answer a name
-/// it was meant to hide. A plain allow does not lift no response; only an important allow does.
 fn noresponse_sits_between_important_allow_and_important_block() {
     let mut parts = EngineParts::default();
     parts.no_response.add_suffix("quiet.test");
@@ -606,7 +589,6 @@ fn important_block_beats_allow() {
 }
 
 #[test]
-/// The top of the ladder.
 fn important_allow_beats_important_block() {
     let mut parts = EngineParts::default();
     parts.block_important.add_suffix("example.com");

@@ -1,5 +1,3 @@
-//! What the rest of the process leaves for a loop.
-
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc::Sender;
@@ -14,15 +12,8 @@ use crate::Tag;
 pub(super) enum Event {
     Listen(Listen),
     Stop(Arc<Listener>),
-    /// A connection another loop accepted.
     Connection(Accepted, Arc<dyn Service>),
-    /// An empty `wire` is no answer.
-    Answer {
-        tag: Tag,
-        wire: Vec<u8>,
-        then: Then,
-    },
-    /// No listener will come any more.
+    Answer { tag: Tag, wire: Vec<u8>, then: Then },
     End,
 }
 
@@ -33,7 +24,6 @@ pub(super) struct Listen {
     pub outcome: Sender<io::Result<()>>,
 }
 
-/// See `Acceptor` and `Endpoint`, which it becomes.
 pub(super) enum ListenSocket {
     Tcp {
         socket: Arc<TcpListener>,
@@ -55,18 +45,14 @@ pub(super) struct Accepted {
     pub listener: Arc<Listener>,
 }
 
-/// Runs in the loop once a message has left, and is dropped if it cannot.
 pub(super) type Left = Box<dyn FnOnce() + Send>;
 
 pub(super) enum Then {
-    /// More messages answer the query.
     More(Left),
-    /// What it `paid` goes back to the connection's share.
     Done { paid: usize, close: bool },
 }
 
-/// The answer to something asked on a connection, which code outside the loop gives. The
-/// connection closes when it is dropped without one.
+/// The connection closes when it is dropped without an answer.
 pub struct Promise {
     inbox: Arc<Inbox>,
     tag: Tag,
@@ -84,8 +70,6 @@ impl Promise {
         }
     }
 
-    /// Sends `wire`, which more is to follow. `left` runs in the loop once it has left, and is
-    /// dropped if it cannot.
     pub fn send(&self, wire: Vec<u8>, left: impl FnOnce() + Send + 'static) {
         self.inbox.post(Event::Answer {
             tag: self.tag,
@@ -94,7 +78,6 @@ impl Promise {
         });
     }
 
-    /// `wire` comes to `Session::answer`, empty or not.
     pub fn keep(mut self, wire: Vec<u8>) {
         self.wire = Some(wire);
     }
@@ -112,7 +95,6 @@ impl Drop for Promise {
 }
 
 pub(super) struct Inbox {
-    /// None once the loop has ended.
     events: Mutex<Option<Vec<Event>>>,
     pub waker: Waker,
 }
@@ -139,14 +121,12 @@ impl Inbox {
         }
     }
 
-    /// `into` is empty, and its buffer takes the next events.
     pub(super) fn take(&self, into: &mut Vec<Event>) {
         if let Some(events) = self.lock().as_mut() {
             std::mem::swap(events, into);
         }
     }
 
-    /// Drops what waits and what comes later, so nobody waits for the loop.
     pub(super) fn close(&self) {
         let events = self.lock().take();
         drop(events);

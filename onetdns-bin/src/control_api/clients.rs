@@ -1,6 +1,3 @@
-//! Management API: client groups, the path tokens that tell their DoH clients apart, and the
-//! random MAC addresses their devices come back under.
-
 mod rotation;
 
 use super::*;
@@ -15,8 +12,7 @@ use onetdns_core::mac::{names_device, parse_mac, MacText};
 use onetdns_core::token::{is_token_identity, new_token};
 use rotation::{rotations, Rotation};
 
-/// `routing` marks an entry that decides where some client's queries go: removing it or changing
-/// what it matches starts a new generation.
+/// `routing`: removing the entry or changing its match starts a new generation.
 fn clients_json(cfg: &onetdns_config::Config, rotations: &[Vec<Rotation>]) -> String {
     let routing = cfg.routing_clients().len();
     let items: Vec<String> = cfg
@@ -109,7 +105,7 @@ impl ControlDeps {
         ))
     }
 
-    /// The token is in this answer only; the client entry lists its identity.
+    /// The only answer that shows the token.
     pub(super) fn client_token_issue(
         &self,
         name: &str,
@@ -169,12 +165,9 @@ impl ControlDeps {
     }
 }
 
-/// What `PATCH /v1/clients` changes in one client entry: at least one of these. The dashboard sends
-/// a new MAC address when an operator confirms one of the `mac_candidates` of `clients_list`.
 struct ClientChange {
     name: String,
     disable: Option<bool>,
-    /// A MAC address the entry lists, and the one to write in its place.
     mac: Option<([u8; 6], [u8; 6])>,
 }
 
@@ -224,7 +217,7 @@ impl ClientChange {
         Ok(Self { name, disable, mac })
     }
 
-    /// Both changes in one edit, so a request never applies half.
+    /// Both in one edit, so a request never applies half.
     fn apply(&self, text: &str) -> Result<String, String> {
         let text = match self.disable {
             Some(disable) => update_client_disable(text, &self.name, disable)?,

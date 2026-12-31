@@ -1,8 +1,5 @@
-//! What single frames do to a connection.
-
 use super::*;
 
-/// A connection that has the headers of a query on stream 1 and waits for its body.
 fn waiting() -> H2 {
     let mut conn = driven();
     let block = doh_post_header_block();
@@ -158,7 +155,6 @@ fn a_refused_request_is_stopped_unless_it_has_ended() {
 }
 
 #[test]
-/// A 5xx instead would make the client ask again.
 fn a_withheld_answer_ends_the_connection_without_a_word() {
     let mut input = frame::PREFACE.to_vec();
     write_frame(&mut input, frame_type::SETTINGS, 0, 0, &[]);

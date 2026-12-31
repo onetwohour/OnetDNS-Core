@@ -1,6 +1,3 @@
-//! The address pool: what each identity association holds, leased or only offered, and the
-//! addresses clients declined.
-
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::path::Path;
@@ -18,27 +15,22 @@ use super::Dhcp6Config;
 use crate::dhcp::{FreeAddresses, OFFER_SECS};
 use crate::lease_log::LeaseLog;
 
-/// The most one binding or declined address holds. A binding holds the most: its slots, the key of
-/// its IA, which the client chose, and the run of free addresses its address splits off.
+/// A binding holds the most of the two.
 const ENTRY_BYTES: usize = map_entry_bytes::<(Box<[u8]>, Binding)>()
     + MAX_DUID_LEN
     + size_of::<[u8; 4]>()
     + FreeAddresses::TAKEN_BYTES;
 
-/// How many bindings and declined addresses clients may make the pool keep: DHCPv6's half of the
-/// DHCP share.
 fn state_cap() -> usize {
     Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
 }
 
-/// An identity association (IA) as the key of its binding: the client's DUID, then the IAID.
 pub(super) struct Ia {
     bytes: [u8; MAX_DUID_LEN + 4],
     len: usize,
 }
 
 impl Ia {
-    /// `None` unless the DUID is valid.
     pub(super) fn new(duid: &[u8], iaid: [u8; 4]) -> Option<Self> {
         if !valid_duid(duid) {
             return None;
@@ -55,23 +47,19 @@ impl Ia {
     }
 }
 
-/// The DUID and the IAID of a key.
 pub(super) fn split_key(key: &[u8]) -> (&[u8], [u8; 4]) {
     let (duid, iaid) = key.split_last_chunk().expect("a key ends with an IAID");
     (duid, *iaid)
 }
 
-/// The address an IA holds.
 pub(super) struct Binding {
     pub(super) ip: u128,
-    /// Uptime second the binding ends, so setting the wall clock neither ends nor stretches it.
+    /// Uptime second, so setting the wall clock neither ends nor stretches a lease.
     pub(super) expiry: u64,
-    /// Until a Request leases the address, it is only offered.
     pub(super) leased: bool,
 }
 
-/// The uptime second a lease given at `now` ends, rounded up so the address is held for the whole
-/// lifetime. An infinite lease on the wire stays a never-expiring time internally.
+/// Rounded up, so the address is held for the whole lifetime; infinite stays infinite.
 pub(super) fn lease_expiry(now: Duration, lease: u32) -> u64 {
     if lease == u32::MAX {
         u64::MAX
@@ -83,7 +71,6 @@ pub(super) fn lease_expiry(now: Duration, lease: u32) -> u64 {
 }
 
 pub struct Lease6Info {
-    /// Identifies the IA_NA within this client.
     pub duid: Vec<u8>,
     pub iaid: [u8; 4],
     pub ip: Ipv6Addr,
@@ -95,22 +82,15 @@ pub struct Lease6Pool {
     end: Ipv6Addr,
     lease_secs: u32,
     server_duid: Vec<u8>,
-    /// By the key of the IA. At most `cap` with `declined`: any client can add to them.
     bindings: HashMap<Box<[u8]>, Binding>,
-    /// Live leases the last reconfigure removed. The next one looks at them again, so going back
-    /// to the settings before, as a failed reload does, brings them back.
+    /// Kept so that a failed reload can bring them back.
     set_aside: Vec<(Box<[u8]>, Binding)>,
-    /// Addresses clients found in use by another device, with the uptime second each may go out
-    /// again.
+    /// With the uptime second each may go out again.
     declined: HashMap<u128, u64>,
-    /// The addresses of the range that no binding holds and no client declined.
     free: FreeAddresses,
-    /// No binding or decline expires before it.
     next_expiry: u64,
     log: Option<LeaseLog>,
-    /// Whether exhaustion was already reported, so each request does not repeat the warning.
     exhausted: bool,
-    /// How many bindings and declines clients may make the pool keep.
     cap: usize,
 }
 
@@ -138,9 +118,7 @@ impl Lease6Pool {
         pool
     }
 
-    /// Keeps the leases across a service restart; a fresh table would give addresses already out to
-    /// other devices. Fails, changing nothing, when the lease file moves before the lent one is
-    /// read: the leases another process saved there would be lost.
+    /// Another process may have saved leases to a lent file, so it is read before it moves.
     pub fn reconfigure(&mut self, cfg: &Dhcp6Config) -> Result<(), String> {
         if self.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref() {
             if !self.take_lease_file() {
@@ -161,14 +139,10 @@ impl Lease6Pool {
         Ok(())
     }
 
-    /// The server identifier the leases were given under, which their clients name to renew them.
     pub fn server_duid(&self) -> &[u8] {
         &self.server_duid
     }
 
-    /// Offers go, and leases outside the range of `cfg` are set aside, since their addresses reach
-    /// nowhere; leases set aside before, unless their client or address has moved on, are judged
-    /// again.
     fn fit(&mut self, cfg: &Dhcp6Config) {
         self.start = cfg.range_start;
         self.end = cfg.range_end;
@@ -177,14 +151,12 @@ impl Lease6Pool {
         self.fit_range();
     }
 
-    /// Lets another process serve from the lease file until [`Lease6Pool::take_lease_file`].
     pub fn lend_lease_file(&mut self) {
         if let Some(log) = self.log.as_mut() {
             log.lend();
         }
     }
 
-    /// [`LeasePool::take_lease_file`](crate::dhcp::LeasePool::take_lease_file) for the bindings.
     #[must_use]
     pub fn take_lease_file(&mut self) -> bool {
         let Some(log) = self.log.as_mut().filter(|log| log.lent()) else {
@@ -215,8 +187,6 @@ impl Lease6Pool {
         true
     }
 
-    /// Puts back the leases the last check set aside, unless their IA or their address holds a
-    /// live lease since. An offer does not count: the check that follows drops it.
     fn take_back_set_aside(&mut self) {
         let now = uptime().as_secs();
         let live = |binding: &Binding| binding.leased && binding.expiry > now;
@@ -236,8 +206,6 @@ impl Lease6Pool {
         }
     }
 
-    /// Fits the bindings and declined addresses to the range: offers go, and live leases outside
-    /// it, or on an address another binding took first, are set aside.
     fn fit_range(&mut self) {
         let now = uptime().as_secs();
         let mut free = FreeAddresses::new(self.start.into(), self.end.into());
@@ -253,7 +221,6 @@ impl Lease6Pool {
             })
             .collect();
         for (key, binding) in removed {
-            // An offer was never logged.
             if !binding.leased {
                 continue;
             }
@@ -278,7 +245,6 @@ impl Lease6Pool {
         self.exhausted = false;
     }
 
-    /// Drops expired bindings and declines once the earliest of them expires.
     pub(super) fn cleanup_expired(&mut self, now: u64) {
         if now < self.next_expiry {
             return;
@@ -310,13 +276,10 @@ impl Lease6Pool {
         shrink_if_sparse(&mut self.declined);
     }
 
-    /// Bindings and declined addresses, which share `cap`.
     fn entries(&self) -> usize {
         self.bindings.len() + self.declined.len()
     }
 
-    /// Reports only when exhaustion changes; clients keep asking after failures, so reporting per
-    /// request would pile up the same warning.
     fn note_availability(&mut self, available: bool) {
         match (available, self.exhausted) {
             (false, false) => {
@@ -330,8 +293,6 @@ impl Lease6Pool {
         self.exhausted = !available;
     }
 
-    /// The address to advertise to the IA: the one it holds, or a free one kept for it from now
-    /// on. `None` at the cap or with no free address.
     pub(super) fn offer(&mut self, ia: &Ia) -> Option<u128> {
         let now = uptime().as_secs();
         self.cleanup_expired(now);
@@ -362,7 +323,6 @@ impl Lease6Pool {
         Some(ip)
     }
 
-    /// Leases the IA the address it holds, for a full lease from now, if `may` allows it.
     pub(super) fn lease(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> Option<u128> {
         let now = uptime();
         self.cleanup_expired(now.as_secs());
@@ -385,7 +345,6 @@ impl Lease6Pool {
         Some(binding.ip)
     }
 
-    /// Frees the address the IA holds, if `may` allows it.
     pub(super) fn release(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> bool {
         let Some(ip) = self.unbind(uptime().as_secs(), ia, may) else {
             return false;
@@ -394,8 +353,6 @@ impl Lease6Pool {
         true
     }
 
-    /// Holds back the address the IA holds, if `may` allows it: the client found another device
-    /// using it. No IA gets the address until a lease given now would end.
     pub(super) fn decline(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> bool {
         let now = uptime();
         let Some(ip) = self.unbind(now.as_secs(), ia, may) else {
@@ -408,7 +365,6 @@ impl Lease6Pool {
         true
     }
 
-    /// Ends the IA's binding if `may` allows it, and returns its address.
     fn unbind(&mut self, now: u64, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> Option<u128> {
         self.cleanup_expired(now);
         if !self.bindings.get(ia.key()).is_some_and(may) {
@@ -422,7 +378,6 @@ impl Lease6Pool {
         Some(binding.ip)
     }
 
-    /// Live leases by the key of their IA, without offers.
     fn leases(&self) -> impl Iterator<Item = (&[u8], &Binding)> {
         let now = uptime().as_secs();
         self.bindings
@@ -435,7 +390,6 @@ impl Lease6Pool {
         self.leases().count()
     }
 
-    /// For the dashboard.
     pub fn snapshot(&self) -> Vec<Lease6Info> {
         let clocks = Clocks::now();
         let mut out: Vec<Lease6Info> = self
@@ -454,8 +408,6 @@ impl Lease6Pool {
         out
     }
 
-    /// The lease file write for the changes since the last call. The caller writes it after
-    /// releasing the pool lock and before answering the clients those changes are for.
     pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
         let bindings = &self.bindings;
         self.log
@@ -463,8 +415,7 @@ impl Lease6Pool {
             .stage(bindings.len(), |clocks| lease_file_text(clocks, bindings))
     }
 
-    /// DHCPv6 lifetimes count from the reply, which goes out after the lease file write: the
-    /// leases in `replies` hold their addresses for a full lifetime from now.
+    /// Lifetimes count from the reply, which goes out after the lease file write.
     pub(super) fn count_from_now<'a>(&mut self, replies: impl IntoIterator<Item = &'a [u8]>) {
         let expiry = lease_expiry(uptime(), self.lease_secs);
         for (duid, leases) in replies.into_iter().filter_map(leases_in) {
@@ -482,14 +433,12 @@ impl Lease6Pool {
     }
 }
 
-/// For a binding that was leased; offers are not in the file.
 fn note_removal(log: &mut Option<LeaseLog>, key: &[u8]) {
     if let Some(log) = log {
         log.note(|text, _| push_removal_line(text, key));
     }
 }
 
-/// [`dhcp::save_unlocked`](crate::dhcp::save_unlocked) for the bindings.
 pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) -> bool {
     use onetdns_core::MutexExt;
     let save = {

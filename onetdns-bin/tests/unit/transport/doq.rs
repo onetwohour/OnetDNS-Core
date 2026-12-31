@@ -51,8 +51,6 @@ fn doq_blocked_query_returns_nxdomain_over_self_quic() {
 }
 
 #[test]
-/// Not even a Retry. The listener asks the query handler about every datagram; without that, a
-/// dropped address would get a Retry and learn a server is there.
 fn doq_listener_sends_nothing_to_dropped_clients() {
     let first_packet_answered = |acl: IpAcl, wait| {
         let listener = listen(handler_with(acl, upstream_answering(ANSWER)));
@@ -70,9 +68,6 @@ fn doq_listener_sends_nothing_to_dropped_clients() {
 }
 
 #[test]
-/// The listener stops while the upstream is still answering a query: the answer still goes out,
-/// and a close without error follows, so the client neither loses the query nor holds a dead
-/// connection until its idle deadline.
 fn stopping_the_listener_answers_queries_in_flight_then_closes() {
     let slow = udp_server(([127, 0, 0, 1], 0), |request| {
         thread::sleep(Duration::from_millis(400));
@@ -119,7 +114,6 @@ fn doq_protocol_errors_are_recognized() {
     message.additionals.push(edns.try_to_record().unwrap());
     assert_eq!(violation(&message.try_encode().unwrap()), None);
 
-    // The data of a record that is not OPT may read as the option.
     let owner = message.questions[0].name.clone();
     let record = Record::new(owner, 0, RData::Unknown(65_280, vec![0, 11, 0, 0]));
     message.authorities.push(record);
@@ -129,7 +123,6 @@ fn doq_protocol_errors_are_recognized() {
     message.additionals[0] = edns.try_to_record().unwrap();
     let keepalive = message.try_encode().unwrap();
     assert!(violation(&keepalive).is_some());
-    // What cannot be read is for the server to answer.
     for end in 12..keepalive.len() {
         assert_eq!(violation(&keepalive[..end]), None, "{end}바이트");
     }

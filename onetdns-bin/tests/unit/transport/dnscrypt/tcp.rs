@@ -42,11 +42,9 @@ fn sealer(provider: &Provider) -> Sealer {
 fn send(stream: &mut TcpStream, packet: &[u8]) {
     let mut message = Vec::new();
     push(packet, &mut message);
-    // A server that has closed already shows in what is received.
     let _ = stream.write_all(&message);
 }
 
-/// All that comes until the server closes: at most one packet, behind its length.
 fn received(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let _ = stream.read_to_end(&mut bytes);
@@ -55,7 +53,6 @@ fn received(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(packet.to_vec())
 }
 
-/// The answer to `query`, sealed into a packet of at least `len` bytes.
 fn ask(listener: &StreamListener, sealer: &Sealer, query: &[u8], len: usize) -> Option<Message> {
     let mut stream = connect(listener.addr());
     let (packet, nonce) = sealer.seal(query, len);
@@ -158,7 +155,6 @@ fn the_longest_packet_arrives_in_pieces() {
     assert!(ask(&listener, &sealer(&provider), &query("a.test"), longest).is_some());
 }
 
-/// Clients need the certificate before they can seal a query.
 #[test]
 fn a_certificate_lookup_is_answered() {
     let listener = listen(&provider(), handler(), None);

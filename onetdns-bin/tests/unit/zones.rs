@@ -4,7 +4,6 @@ use crate::zones::testing::{serving, started, tiny_zone, tiny_zone_text};
 use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
-/// A config apply makes both restarts ready before the steps that may still fail.
 fn a_restart_stops_the_running_jobs_only_when_it_starts() {
     let zones = serving(Default::default(), CatalogSerials::beside(None));
     let reload: StoreReload = Arc::new(|_: &ConfigWriteGuard<'_>| Ok(()));
@@ -35,8 +34,6 @@ fn serial_gt_rfc1982() {
 }
 
 #[test]
-/// A secondary behind the served serial asks for the journal, and must end at what is served: a
-/// file edited without a serial change leaves a journal that ends at the old content.
 fn replacing_the_store_keeps_journals_only_for_unchanged_zones() {
     let read = |origin: &str, text: &str| {
         onetdns_authority::parse_zone(text, origin)
@@ -89,8 +86,6 @@ fn replacing_the_store_keeps_journals_only_for_unchanged_zones() {
 }
 
 #[test]
-/// Secondaries hear of a rebuilt zone only through NOTIFY or their refresh timer, and an
-/// unchanged serial gives them nothing to transfer.
 fn replacing_the_store_announces_new_zones_and_new_serials() {
     let zones = ["same.test", "bumped.test", "gone.test"]
         .into_iter()
@@ -116,8 +111,6 @@ fn replacing_the_store_announces_new_zones_and_new_serials() {
 }
 
 #[test]
-/// A zone file edit or a key roll rebuilds the whole store, and only the zones whose serial
-/// changed are worth a transfer.
 fn a_store_reload_notifies_the_zones_whose_serial_changed() {
     let dir = ScratchDir::new();
     let file = |origin: &str| dir.join(format!("{origin}.zone"));
@@ -140,7 +133,6 @@ fn a_store_reload_notifies_the_zones_whose_serial_changed() {
         [("edited.test".to_string(), 1), ("kept.test".to_string(), 1)],
         "시작할 때는 멈춘 사이의 변경을 놓치지 않게 모든 영역을 알려야 합니다"
     );
-    // What a catalog transfer gave: kept, and not announced again.
     let member = tiny_zone("member.test", 1).with_source_name(Arc::from("member of catalog.test"));
     assert!(secondary::is_transferred(&member));
     swap_zone(
@@ -175,8 +167,6 @@ fn a_store_reload_notifies_the_zones_whose_serial_changed() {
 }
 
 #[test]
-/// A ZSK rollover step reaches the zones through this reload, which must sign them under a new
-/// serial that the file keeps; a reload with nothing changed leaves them alone.
 fn a_store_reload_signs_a_zone_again_under_a_new_serial_only_when_its_keys_changed() {
     let dir = ScratchDir::new();
     let file = dir.join("signed.test.zone");
@@ -223,7 +213,6 @@ fn a_store_reload_signs_a_zone_again_under_a_new_serial_only_when_its_keys_chang
     reload(&config_write_lock().lock()).unwrap();
     assert_eq!(served(), Some(2), "키가 그대로인데 serial 을 올렸습니다");
 
-    // What a rollover step does to the key file.
     let key = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [7; 32])
         .to_pkcs8_pem()
         .unwrap();
@@ -241,8 +230,6 @@ fn a_store_reload_signs_a_zone_again_under_a_new_serial_only_when_its_keys_chang
 }
 
 #[test]
-/// The refresh restarts even on a config that transfers nothing, so what an old one transferred
-/// is not served on.
 fn a_transfer_restart_drops_what_the_new_config_does_not_transfer() {
     let member = tiny_zone("member.test", 1).with_source_name(Arc::from("member of catalog.test"));
     assert!(secondary::is_transferred(&member));
@@ -273,8 +260,6 @@ fn a_transfer_restart_drops_what_the_new_config_does_not_transfer() {
 }
 
 #[test]
-/// The restart hook is what starts catalog upkeep; without it a zone that arrives while serving
-/// stays out of the catalog until the next config change.
 fn the_transfer_restart_keeps_the_published_catalog_current() {
     let origin = onetdns_proto::Name::from_str("catalog.test").unwrap();
     let serials = CatalogSerials::beside(None);

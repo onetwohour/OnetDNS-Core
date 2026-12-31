@@ -1,8 +1,5 @@
-//! Leases on addresses the settings no longer give.
-
 use super::*;
 
-/// One dynamic address, leased; its client then gets a static address outside the range.
 fn moved_to_a_static_address(dir: &ScratchDir) -> (DhcpConfig, u32, u32) {
     let mut c = cfg();
     c.range_end = c.range_start;
@@ -23,7 +20,6 @@ fn moved_to_a_static_address(dir: &ScratchDir) -> (DhcpConfig, u32, u32) {
 }
 
 #[test]
-/// Its client uses the address until the lease ends; given to another device, both would use it.
 fn a_restart_keeps_a_lease_the_settings_no_longer_give_until_it_ends() {
     let dir = ScratchDir::new();
     let (c, leased, assigned) = moved_to_a_static_address(&dir);
@@ -48,7 +44,6 @@ fn a_restart_keeps_a_lease_the_settings_no_longer_give_until_it_ends() {
 }
 
 #[test]
-/// A peer with the same settings refuses a whole snapshot for one lease it would not give.
 fn peers_get_only_the_leases_the_settings_give() {
     let dir = ScratchDir::new();
     let (c, _, _) = moved_to_a_static_address(&dir);

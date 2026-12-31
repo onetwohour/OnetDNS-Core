@@ -1,25 +1,19 @@
-//! The entries after the snapshot.
-
 use std::ops::Deref;
 
 use super::bytes::encoded_len;
 use super::storage::{MAX_STATE_BYTES, STATE_OVERHEAD};
 use super::{LogEntry, MAX_SNAPSHOT_BYTES};
 
-/// What a state file has room for beside the largest snapshot.
 const MAX_LOG_BYTES: usize = MAX_STATE_BYTES - STATE_OVERHEAD - MAX_SNAPSHOT_BYTES;
 
 #[derive(Default)]
 pub(super) struct Log {
     entries: Vec<LogEntry>,
-    /// What the entries take in a state file.
     bytes: usize,
-    /// How many of the entries are on disk.
     durable: usize,
 }
 
 impl Log {
-    /// Entries read from disk.
     pub(super) fn stored(entries: Vec<LogEntry>) -> Self {
         Self {
             bytes: encoded_len(&entries),
@@ -40,9 +34,7 @@ impl Log {
         self.durable = self.entries.len();
     }
 
-    /// Changes leave room for the empty entries of new leaders, as much as the longest entry:
-    /// nothing commits without them. `beside` is what else the state file holds past its fixed
-    /// fields.
+    /// Room stays for a new leader's empty entry: nothing commits without it.
     pub(super) fn has_room(&self, entry: &LogEntry, max_entry_bytes: usize, beside: usize) -> bool {
         let reserved = if entry.data.is_empty() {
             0
@@ -63,8 +55,6 @@ impl Log {
         self.durable = self.durable.min(len);
     }
 
-    /// Drops the first `count` entries, which a snapshot covers. The files hold the old log until
-    /// they are written with that snapshot.
     pub(super) fn drop_covered(&mut self, count: usize) {
         self.bytes -= encoded_len(&self.entries[..count]);
         self.entries.drain(..count);

@@ -1,12 +1,8 @@
-//! RFC 6455 as the dashboard's stream uses it: the handshake and the frames.
-
 use sha1::{Digest, Sha1};
 
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-/// The longest payload a browser frame may carry. RFC 6455 holds control frames to 125 bytes, and
-/// the one message the dashboard sends, a history request, is shorter.
+/// RFC 6455's limit for control frames; the dashboard sends nothing longer.
 const MAX_BROWSER_PAYLOAD: usize = 125;
-/// Two header bytes and the mask: a payload that short needs no extended length.
 const BROWSER_HEADER: usize = 2 + 4;
 
 pub(super) const TEXT: u8 = 0x1;
@@ -20,19 +16,16 @@ pub(super) const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 pub(super) const CLOSE_POLICY_VIOLATION: u16 = 1008;
 pub(super) const CLOSE_INTERNAL_ERROR: u16 = 1011;
 
-/// The request header fields a WebSocket upgrade reads.
 #[derive(Default)]
 pub(super) struct Handshake {
     pub(super) upgrade: String,
     pub(super) connection: String,
     pub(super) key: String,
     pub(super) version: String,
-    /// Every `Sec-WebSocket-Protocol` value, joined with commas.
     pub(super) protocols: String,
 }
 
 impl Handshake {
-    /// The subprotocols offered, when the request is a WebSocket upgrade this side accepts.
     pub(super) fn accepted_protocols(&self) -> Option<Vec<&str>> {
         let offered: Vec<&str> = self
             .protocols
@@ -53,7 +46,6 @@ impl Handshake {
         accepted.then_some(offered)
     }
 
-    /// The response that ends the handshake and HTTP on the connection.
     pub(super) fn switch_protocols(&self) -> Vec<u8> {
         format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: onetdns.v1\r\n\r\n",
@@ -63,7 +55,6 @@ impl Handshake {
     }
 }
 
-/// The Sec-WebSocket-Accept value answering `key`.
 fn websocket_accept(key: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
@@ -71,7 +62,6 @@ fn websocket_accept(key: &str) -> String {
     base64_standard(&hasher.finalize())
 }
 
-/// A frame no dashboard sends.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct InvalidFrame;
 
@@ -79,12 +69,10 @@ pub(super) struct InvalidFrame;
 pub(super) struct BrowserFrame<'a> {
     pub(super) opcode: u8,
     pub(super) payload: &'a [u8],
-    /// The bytes of the input it took.
     pub(super) len: usize,
 }
 
-/// The frame at the start of `input`, unmasked where it is; None until all of it has arrived.
-/// Client frames must be masked; unmasked ones can be used to poison intermediaries.
+/// RFC 6455: unmasked client frames can poison intermediaries, so they are refused.
 pub(super) fn read_frame(input: &mut [u8]) -> Result<Option<BrowserFrame<'_>>, InvalidFrame> {
     let &mut [first, second, ..] = input else {
         return Ok(None);
@@ -139,7 +127,6 @@ pub(super) fn write_text(out: &mut Vec<u8>, text: &str) {
     write_frame(out, TEXT, text.as_bytes());
 }
 
-/// Server frames are not masked.
 pub(super) fn write_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
     let mut header = [0x80 | opcode, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let header_len = match payload.len() {
@@ -163,7 +150,6 @@ pub(super) fn write_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// A close frame, always a message of its own.
 pub(super) fn close_frame(code: u16) -> Vec<u8> {
     let mut frame = Vec::new();
     write_frame(&mut frame, CLOSE, &code.to_be_bytes());
@@ -174,9 +160,7 @@ pub(super) fn is_close(message: &[u8]) -> bool {
     message.first() == Some(&(0x80 | CLOSE))
 }
 
-/// Sec-WebSocket-Key must be 16 bytes in standard base64: 24 characters ending in `==`, with
-/// the low 4 bits of the last data character zero. Without this check any string completes the
-/// handshake.
+/// 16 bytes in base64: 24 characters ending in `==`, the last 4 data bits zero.
 fn websocket_key_valid(key: &str) -> bool {
     fn sextet(byte: u8) -> Option<u8> {
         match byte {
@@ -195,7 +179,6 @@ fn websocket_key_valid(key: &str) -> bool {
         && sextet(bytes[21]).is_some_and(|last| last & 0x0f == 0)
 }
 
-/// For the WebSocket handshake response.
 fn base64_standard(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);

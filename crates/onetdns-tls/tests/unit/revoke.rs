@@ -143,7 +143,6 @@ fn build_basic_ocsp_custom(
     seq(&basic)
 }
 
-/// The GeneralizedTime of a moment that a certificate would write as a UTCTime of this century.
 fn gen_time(unix: i64) -> Vec<u8> {
     let utc = crate::x509::encode_time(unix);
     assert_eq!(utc[0], 0x17);
@@ -203,7 +202,6 @@ fn ocsp_rejects_wrong_certid_issuer_hashes() {
     );
 }
 
-/// The status at `now` of a response for `leaf` with these times.
 fn ocsp_status_at(
     status_tag: u8,
     produced_at: i64,
@@ -231,8 +229,6 @@ fn ocsp_status_at(
 }
 
 #[test]
-/// From the this update time to the next update time, with a second of clock difference either
-/// way. Without a next update time, never.
 fn ocsp_good_counts_only_between_its_update_times() {
     use RevocationStatus::{Good, Unknown};
     let now = 1_700_000_000i64;
@@ -316,7 +312,6 @@ fn ocsp_responder_id_must_match_signer() {
     assert!(check_ocsp_response(&wrap_ocsp(&response), &ca, &leaf.serial, now).is_err());
 }
 
-/// A responder certificate `issuer` authorized for OCSP signing, and the key it signs with.
 fn ocsp_responder(issuer: &CrlIssuer) -> (Vec<u8>, X509, SigningKey) {
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     params
@@ -336,7 +331,6 @@ fn ocsp_responder(issuer: &CrlIssuer) -> (Vec<u8>, X509, SigningKey) {
     (der, x509, SigningKey::from(secret))
 }
 
-/// A good response for serial 7 that `responder` signed, carrying `certs`.
 fn delegated_response(
     issuer: &X509,
     responder: &X509,
@@ -377,7 +371,6 @@ fn ocsp_delegated_responder_signs_for_its_issuer() {
 }
 
 #[test]
-/// An impostor under the same names, put first, is the only certificate tried.
 fn ocsp_tries_only_the_first_certificate_naming_the_responder() {
     let issuer = crl_issuer();
     let (der, responder, key) = ocsp_responder(&issuer);
@@ -391,7 +384,6 @@ fn ocsp_tries_only_the_first_certificate_naming_the_responder() {
 }
 
 #[test]
-/// Non-critical extensions are skipped.
 fn ocsp_critical_extensions_are_rejected() {
     let (ca, leaf, sk, _) = gen_ca_and_leaf();
     let now = 1_700_000_000i64;
@@ -536,8 +528,6 @@ fn crl_detects_revoked_and_good() {
 }
 
 #[test]
-/// A good status needs the list current, with a second of clock difference either way; a
-/// listed certificate is revoked whatever the list's times.
 fn crl_good_needs_a_current_list_and_revoked_does_not() {
     use RevocationStatus::{Good, Revoked, Unknown};
     let (ca, leaf, sk, _) = gen_ca_and_leaf();
@@ -581,7 +571,6 @@ fn crl_bad_signature_rejected() {
 /// Inside the update window of the CRLs rcgen builds.
 const RCGEN_CRL_NOW: i64 = 1_705_276_800;
 
-/// rcgen needs the original certificate and key to sign a CRL.
 struct CrlIssuer {
     cert: rcgen::Certificate,
     key: rcgen::KeyPair,
@@ -625,8 +614,6 @@ fn idp(url: &str, scope: Option<rcgen::CrlScope>) -> rcgen::CrlIssuingDistributi
     }
 }
 
-/// Always carries an authority key identifier and a CRL number, and a reason code and
-/// invalidity date per entry.
 fn rcgen_crl(
     issuer: &CrlIssuer,
     revoked: &[u64],
@@ -656,7 +643,6 @@ fn rcgen_crl(
 }
 
 #[test]
-/// With the extensions public CAs attach.
 fn crl_with_standard_extensions_is_read() {
     let issuer = crl_issuer();
     let url = "http://crl.test/7.crl";
@@ -676,7 +662,6 @@ fn crl_with_standard_extensions_is_read() {
 }
 
 #[test]
-/// The shard does not list this certificate, so treating it as good would hide a revocation.
 fn crl_shard_for_another_distribution_point_does_not_vouch() {
     let issuer = crl_issuer();
     let leaf = issued_with_crl_url(&issuer, 0x2001, "http://crl.test/7.crl", false);
@@ -717,8 +702,6 @@ fn crl_scope_follows_certificate_kind() {
 }
 
 #[test]
-/// Unknown critical extensions, the delta CRL indicator, and scope markers this side does not
-/// handle. Unknown non-critical extensions are skipped.
 fn crl_extensions_it_cannot_interpret_are_rejected() {
     let (ca, leaf, sk, _) = gen_ca_and_leaf();
     let now = 1_700_000_000i64;
@@ -797,7 +780,6 @@ fn crl_extensions_it_cannot_interpret_are_rejected() {
 }
 
 #[test]
-/// The same number even when the certificate and the CRL write it differently.
 fn crl_serial_comparison_ignores_leading_zeros() {
     let (ca, leaf, sk, _) = gen_ca_and_leaf();
     let now = 1_700_000_000i64;

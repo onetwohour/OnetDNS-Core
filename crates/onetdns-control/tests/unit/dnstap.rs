@@ -3,7 +3,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-/// Waits for the writer thread to end the stream and close the file.
 fn finished(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while OPEN.lock_recover().iter().any(|(open, _)| open == path) {
@@ -36,7 +35,6 @@ fn encode_message(
 
 #[cfg(unix)]
 #[test]
-/// Frames past what the share pays for are dropped, not waited for.
 fn a_stalled_reader_does_not_hold_up_queries() {
     let dir = ScratchDir::new();
     let path = dir.join("dnstap_fifo");
@@ -224,7 +222,6 @@ fn protobuf_message_roundtrips_response_wire() {
     );
 }
 
-/// `message` in a frame, checked against the length the frame counted for itself.
 fn framed(identity: &[u8], message: &Message) -> Vec<u8> {
     let frame = Frame::new(identity, b"OnetDNS", message);
     let mut bytes = Vec::new();
@@ -236,7 +233,6 @@ fn framed(identity: &[u8], message: &Message) -> Vec<u8> {
 }
 
 #[test]
-/// The lengths a frame states match the bytes it writes, at every length width.
 fn a_frame_states_the_lengths_it_writes() {
     let client = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
     for size in [0, 1, 127, 128, 16_383, 16_384, u16::MAX as usize] {
@@ -255,7 +251,6 @@ fn a_frame_states_the_lengths_it_writes() {
 }
 
 #[test]
-/// Once its slot has room, a query's frame is encoded straight into it: nothing is allocated.
 fn a_frame_takes_no_allocation_once_its_slot_has_room() {
     let message = Message {
         client: "192.0.2.1:1234".parse().unwrap(),
@@ -281,7 +276,6 @@ fn a_frame_takes_no_allocation_once_its_slot_has_room() {
 }
 
 #[test]
-/// A busy slot keeps the emptied buffer; an idle one frees both.
 fn a_slot_keeps_its_buffers_only_while_queries_come() {
     let message = Message {
         client: "192.0.2.1:1234".parse().unwrap(),
@@ -317,7 +311,6 @@ fn a_slot_keeps_its_buffers_only_while_queries_come() {
     assert_eq!(share.held(), held, "비운 버퍼를 슬롯이 돌려받지 않았습니다");
     assert_eq!(capacity(&slot).1, frame.len());
 
-    // A burst grows a buffer to four frames; once the queries fill one a cycle, it goes.
     push(3);
     let (burst, _) = slot.take().unwrap();
     assert_eq!(burst.capacity(), 4 * frame.len());
@@ -342,7 +335,6 @@ fn a_slot_keeps_its_buffers_only_while_queries_come() {
 }
 
 #[test]
-/// A frame the stream's share cannot pay for is dropped and counted, never waited for.
 fn a_frame_the_share_cannot_pay_for_is_dropped_and_counted() {
     let dir = ScratchDir::new();
     let path = dir.join("dnstap_poor.fstrm");
@@ -362,7 +354,6 @@ fn a_frame_the_share_cannot_pay_for_is_dropped_and_counted() {
 }
 
 #[test]
-/// A frame put into an empty slot wakes the writer.
 fn a_frame_wakes_the_sleeping_writer() {
     let dir = ScratchDir::new();
     let path = dir.join("dnstap_wake.fstrm");
@@ -463,7 +454,6 @@ fn file_has_framestreams_start_and_data() {
     );
 }
 
-/// Splits a file into frames: control frames as their type, data frames as 0.
 fn frame_kinds(bytes: &[u8]) -> Vec<u32> {
     let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
     let mut kinds = Vec::new();
@@ -483,7 +473,6 @@ fn frame_kinds(bytes: &[u8]) -> Vec<u32> {
 }
 
 #[test]
-// A second stream on the file would put its stop frame in the middle of the first.
 fn identity_change_keeps_one_stream() {
     let dir = ScratchDir::new();
     let path = dir.join("dnstap_identity.fstrm");

@@ -1,5 +1,3 @@
-//! Filtering keys: block responses, lists, rewrites, and local answers.
-
 use std::net::IpAddr;
 
 use onetdns_core::mac::parse_mac;
@@ -11,8 +9,7 @@ use super::load::ConfigError;
 use crate::keys::Config;
 
 impl Config {
-    /// Whether a client profile, a view or `acl_deny_ids` names a device by MAC address, which the
-    /// neighbor table or a DHCPv4 lease tells. `acl_allow_ids` does not count: a MAC address allows no one.
+    /// `acl_allow_ids` does not count: a MAC address allows no one.
     pub fn matches_by_mac(&self) -> bool {
         let names_mac = |id: &String| parse_mac(id).is_some();
         self.clients
@@ -137,8 +134,6 @@ impl Config {
     }
 }
 
-/// The downloader knows only http and https; anything else would be stored and then fail on
-/// every refresh.
 fn valid_http_url(raw: &str) -> bool {
     let rest = raw
         .trim()

@@ -1,66 +1,48 @@
-//! One row per config key: what a change swaps in, whether the cluster shares the value, and
-//! which fast paths it closes. The `key!` macro takes all three, so a new key without them does
-//! not compile, and it builds the field comparison that tells which keys changed. Keeping these
-//! in separate lists would let a new key go missing from one without any failure.
+//! `key!` takes all of it, so a new key without a row does not compile.
 
 use crate::native::config::LaneFacts;
 use onetdns_config::{BackendKind, Config, EcsMode};
 use onetdns_core::IpNet;
 
-/// Parts swapped without a new generation. Sorted by name; changed groups are handled in sorted
-/// order.
+/// Sorted by name; changed groups are handled in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ApplyGroup {
     Acl,
-    /// Nothing to swap: ACME issuance runs only when asked through the control API and reads the
-    /// running config then.
+    /// Nothing to swap: issuance reads the running config when asked.
     Acme,
     Authority,
     BlockTtl,
-    /// Rebuilds the resolver chain into its slot; sockets and threads stay.
     Chain,
-    /// Reopens only the cluster listener and the consensus runtime.
     Cluster,
     ConsoleAccounts,
     ControlTokens,
-    /// Clock policy for DNSSEC validation.
     DnssecClock,
-    /// Restarts only DHCP, DHCPv6, router advertisements and TFTP; they use their own sockets, so
-    /// name resolution continues.
     EdgeServices,
     Filter,
     Forward,
-    /// Opens every new address before closing removed ones.
     Listeners,
     LocalTtl,
     Log,
-    /// Swaps nothing itself: `MacCache::follow` takes every config that is applied.
+    /// Nothing to swap: `MacCache::follow` takes every config that is applied.
     MacCache,
     MacVendor,
-    /// Only what is shown on screen changes.
     Metadata,
-    /// The response feature set read per query.
     Native,
     Persistence,
     Policy,
-    /// Nothing to swap: the job that uses the value reads the running config each time it looks.
+    /// Nothing to swap: the job reads the running config each time it looks.
     Polled,
     QueryLog,
-    /// Source address for upstream queries.
     QuerySource,
     RateLimit,
     SafeSearch,
-    /// Swaps only the server TLS config slots: open connections keep the old certificate and key
-    /// exchange policy, new ones get the new ones.
     Tls,
-    /// Revocation checks and key exchange policy for TLS to upstreams.
     UpstreamTls,
     Views,
 }
 
 impl ApplyGroup {
-    /// Restarting edge services creates a new DHCP lease pool, and the chain's DHCP DNS layer holds
-    /// the pool it was built with.
+    /// The chain's DHCP layer holds the lease pool that a restart replaces.
     pub(crate) fn also_rebuilds(self) -> Option<ApplyGroup> {
         match self {
             ApplyGroup::EdgeServices => Some(ApplyGroup::Chain),
@@ -69,27 +51,20 @@ impl ApplyGroup {
     }
 }
 
-/// Whether the change from the first config to the second can be applied without a new
-/// generation.
 pub(crate) type Swappable = fn(&Config, &Config) -> bool;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Reload {
     Hot(ApplyGroup),
-    /// Swaps the group when the condition holds, otherwise starts a new generation. The condition
-    /// reads only other keys, so changing this key alone can be judged from the current config.
+    /// The condition reads only other keys.
     HotWhile(ApplyGroup, Swappable),
-    /// Swaps the group when the condition holds, otherwise starts a new generation. The condition
-    /// reads this key's new value, so it cannot be judged before the value is known.
+    /// The condition reads this key's new value.
     HotIf(ApplyGroup, Swappable),
-    /// Dropping privileges cannot be undone within a process and works only before threads start,
-    /// so a new generation only checks that the value matches the current user and otherwise fails
-    /// back to the last config.
+    /// Dropped privileges cannot be raised, and only before threads start.
     NewGeneration,
 }
 
 impl Reload {
-    /// `None` when a new generation is needed.
     fn group(self) -> Option<ApplyGroup> {
         match self {
             Reload::Hot(group) | Reload::HotWhile(group, _) | Reload::HotIf(group, _) => {
@@ -104,8 +79,7 @@ pub(crate) fn has_client_routes(cfg: &Config) -> bool {
     !cfg.routing_clients().is_empty()
 }
 
-/// Client routes are built at generation start and never swapped, so a change to what a routing
-/// profile matches or where it sends queries needs a new generation.
+/// Client routes are built at generation start and never swapped.
 fn clients_swappable(previous: &Config, next: &Config) -> bool {
     fn routes(cfg: &Config) -> Vec<(&[IpNet], &[String], &[String], &[String])> {
         cfg.routing_clients()
@@ -123,39 +97,25 @@ fn clients_swappable(previous: &Config, next: &Config) -> bool {
     routes(previous) == routes(next)
 }
 
-/// Client route forwarders copy the query timeout, upstream strategy and upstream proxy at
-/// generation start and are not swapped; the default forwarder, the recursive resolver, stubs and
-/// fallback upstreams are rebuilt with the new values.
+/// Client route forwarders copy these at generation start.
 fn without_client_routes(previous: &Config, next: &Config) -> bool {
     !has_client_routes(previous) && !has_client_routes(next)
 }
 
-/// Whether the Raft cluster replicates the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
-    /// Replicated to every node when the leader changes it.
     Shared,
-    /// Kept per node. Secrets, since replicating them makes one leaked node leak all. Node-specific
-    /// values such as listen addresses, node ID, certificates and DHCP, which would collide or fail
-    /// to bind elsewhere. Local file paths and authority stores, which need not exist on other
-    /// nodes; zones sync by zone transfer instead.
+    /// Secrets, and what would collide or not exist on another node.
     Node,
 }
 
-/// Whether the key closes a fast path under this config; facts not in the config come in
-/// `LaneFacts`.
 pub(crate) type Blocks = fn(&Config, &LaneFacts) -> bool;
 
-/// The condition under which a key closes each fast path; `None` means its value does not
-/// change that path's responses. The wire path reevaluates ACL, rate limits and filters with the
-/// current generation on a hit, so their keys leave it open.
+/// The wire path rechecks ACL, limits and filters on a hit, so those keep it open.
 #[derive(Clone, Copy)]
 pub(crate) struct Lanes {
-    /// Fast path for cache hits.
     pub(crate) wire: Option<Blocks>,
-    /// Lane for recursive queries not in the cache.
     pub(crate) reactor: Option<Blocks>,
-    /// Wire fast path for authoritative answers.
     pub(crate) authority: Option<Blocks>,
 }
 
@@ -167,12 +127,11 @@ impl Lanes {
     };
 }
 
-/// The backend resolves names by recursion, so the layers only recursion adds are in the chain.
 fn recurses(cfg: &Config) -> bool {
     !matches!(cfg.backend, BackendKind::Forward)
 }
 
-/// The reactor lane needs the wire path open, so it closes too.
+/// The reactor lane needs the wire path open.
 const fn wire(blocks: Blocks) -> Lanes {
     Lanes {
         wire: Some(blocks),
@@ -180,8 +139,6 @@ const fn wire(blocks: Blocks) -> Lanes {
     }
 }
 
-/// For resolution features the reactor lane does not implement, even when the answer depends
-/// only on the request.
 const fn reactor(blocks: Blocks) -> Lanes {
     Lanes {
         reactor: Some(blocks),
@@ -197,8 +154,7 @@ const fn wire_and_authority(blocks: Blocks) -> Lanes {
     }
 }
 
-/// For features that filter addresses in resolved answers. The wire path stays open: it holds only
-/// answers already filtered, and a change bumps the generation so old entries are not served.
+/// The wire path holds only answers already filtered, so it stays open.
 const fn authority(blocks: Blocks) -> Lanes {
     Lanes {
         authority: Some(blocks),
@@ -214,7 +170,6 @@ pub(crate) struct KeySpec {
     changed: fn(&Config, &Config) -> bool,
 }
 
-/// Takes the key name as a `Config` field and builds the comparison of that field.
 macro_rules! key {
     ($field:ident, $reload:expr, $scope:expr, $lanes:expr $(,)?) => {
         KeySpec {
@@ -227,12 +182,10 @@ macro_rules! key {
     };
 }
 
-/// `None` for an unknown key.
 pub(crate) fn spec(name: &str) -> Option<&'static KeySpec> {
     KEYS.iter().find(|spec| spec.key == name)
 }
 
-/// `None` when a new generation is needed or the key is unknown.
 pub(crate) fn hot_group(name: &str) -> Option<ApplyGroup> {
     spec(name)?.reload.group()
 }
@@ -241,14 +194,12 @@ pub(crate) fn is_hot(name: &str) -> bool {
     hot_group(name).is_some()
 }
 
-/// In table order.
 pub(crate) fn hot_keys() -> impl Iterator<Item = &'static str> {
     KEYS.iter()
         .filter(|spec| spec.reload.group().is_some())
         .map(|spec| spec.key)
 }
 
-/// In table order.
 pub(crate) fn changed_keys<'a>(
     previous: &'a Config,
     next: &'a Config,
@@ -258,7 +209,6 @@ pub(crate) fn changed_keys<'a>(
         .map(|spec| spec.key)
 }
 
-/// False for an unknown key. Ignores whether other changed keys rebuild the chain.
 pub(crate) fn swappable(name: &str, previous: &Config, next: &Config) -> bool {
     spec(name).is_some_and(|spec| match spec.reload {
         Reload::Hot(_) => true,
@@ -267,9 +217,7 @@ pub(crate) fn swappable(name: &str, previous: &Config, next: &Config) -> bool {
     })
 }
 
-/// Whether changing only this key could need a new generation under the current config.
-/// `HotWhile` conditions do not read the key, so judging with the current config on both sides
-/// matches changing it alone; `HotIf` conditions read the new value, so this is always true.
+/// `HotIf` reads the new value, so it always may.
 pub(crate) fn may_need_new_generation(name: &str, now: &Config) -> bool {
     spec(name).is_some_and(|spec| match spec.reload {
         Reload::Hot(_) => false,
@@ -278,25 +226,21 @@ pub(crate) fn may_need_new_generation(name: &str, now: &Config) -> bool {
     })
 }
 
-/// Keys come from control API input, so lookup is lowercased; a key differing only in case must
-/// not pass as shared config. Unknown keys count as shared and are rejected when the config is
-/// parsed.
+/// Lowercased: a key differing only in case must not pass as shared.
 pub(crate) fn node_local(name: &str) -> bool {
     spec(&name.to_ascii_lowercase()).is_some_and(|spec| spec.scope == Scope::Node)
 }
 
-/// Exact names only: config keys are case-sensitive, so no other spelling names the setting.
+/// Config keys are case-sensitive, so no other spelling names the setting.
 pub(crate) fn shared(name: &str) -> bool {
     spec(name).is_some_and(|spec| spec.scope == Scope::Shared)
 }
 
-/// How many keys a set holds, and how long their names are together.
 pub(crate) struct KeyTotals {
     pub(crate) count: usize,
     pub(crate) name_bytes: usize,
 }
 
-/// The keys the cluster replicates.
 pub(crate) const SHARED: KeyTotals = {
     let mut totals = KeyTotals {
         count: 0,
@@ -315,10 +259,8 @@ pub(crate) const SHARED: KeyTotals = {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Lane {
-    /// Fast path for cache hits.
     Wire,
     Reactor,
-    /// Wire fast path for authoritative answers.
     Authority,
 }
 

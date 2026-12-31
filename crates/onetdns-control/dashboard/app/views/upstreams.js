@@ -1,10 +1,9 @@
-// What each URL scheme the server takes is called on screen. A plain address is asked over UDP.
 const UPSTREAM_PROTOCOLS={udp:'UDP',tcp:'TCP',tls:'DoT',https:'DoH',h3:'DoH3',quic:'DoQ',odoh:'ODoH',ohttp:'OHTTP',sdns:'DNSCrypt'};
 function upstreamProtocol(addr){const scheme=/^([a-z0-9]+):\/\//i.exec(addr);return scheme?(UPSTREAM_PROTOCOLS[scheme[1].toLowerCase()]||scheme[1].toUpperCase()):'UDP';}
 class UpstreamsView extends View {
   icon='upstream';
   reads=['/v1/upstreams'];
-  // Upstream stats do not come over the stream, so the open view reads them again.
+  // Upstream stats do not come over the stream.
   refreshMs=5000;
   title(){ return this.t('업스트림 DNS 서버'); }
   subtitle(){ return this.t('질의 처리 방식과 서버'); }
@@ -31,7 +30,6 @@ class UpstreamsView extends View {
     const [up,enc]=await Promise.all([this.apiGet('/v1/upstreams',background),this.apiGet('/v1/upstreams/authority-encryption',background)]);
     if(enc.ok&&Array.isArray(enc.body))this.setState({encryptedAuthorities:enc.body});
     if(!(up.ok&&Array.isArray(up.body))||!fresh()) return;
-    // A reload brings live stats; a test result stays with its address until the next test.
     this.setState(s=>{const tested=new Map(s.upstreams.map(u=>[u.addr,u]));return {upstreams:up.body.map(x=>{const row=this.upstreamRow(x),old=tested.get(row.addr);return old?{...row,status:old.status,latency:old.latency,testError:old.testError}:row;})};});
     return true;
   }
@@ -63,8 +61,7 @@ class UpstreamsView extends View {
     hintsList.filter(ip=>!canonicalIps.has(ip)).forEach(ip=>rows.push({id:'custom-'+ip,name:this.t('사용자 지정 루트'),ip,op:this.t('사용자 설정'),enabled:true,canonical:false}));
     return rows;
   }
-  // 사용자가 넣은 루트는 설정 목록에만 있어서 꺼 둘 수 없다. 끄면 다음 조회에서 행이 사라지므로
-  // 지우기만 둔다.
+  // An added root is only in the config list, so turned off it would be gone.
   removeRoot=(id)=>async()=>{
     const target=this.state.rootServers.find(r=>r.id===id);
     if(!target||target.canonical)return;
@@ -134,8 +131,6 @@ class UpstreamsView extends View {
     const s=this.state;
     const protoColor={UDP:'var(--muted)',TCP:'var(--muted)',DoH:'var(--accent)',DoH3:'var(--accent)',DoT:'var(--accent)',DoQ:'var(--violet)',ODoH:'var(--accent)',OHTTP:'var(--accent)',DNSCrypt:'var(--violet)'};
     const upstreams=s.upstreams.map(u=>{
-      // The latency names its source. A test latency shows once: in the latency column without live
-      // traffic, in the stats line with it.
       const live=u.queries>0&&u.ewma!=null,speed=live?Math.round(u.ewma):u.latency;
       const test=u.status==='error'?(u.testError?this.tr('테스트 실패: {error}',{error:this.t(u.testError)}):this.t('테스트 실패')):u.status==='unavailable'?this.t('테스트 미지원'):u.status==='ok'&&live&&u.latency!=null?this.tr('테스트 {ms}ms',{ms:u.latency}):'';
       return {...u, onRemove:this.removeUpstream(u.id),removeLabel:this.tr('{addr} 업스트림 DNS 서버 삭제',{addr:u.addr}),

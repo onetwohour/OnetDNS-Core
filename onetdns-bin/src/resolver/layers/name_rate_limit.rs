@@ -1,5 +1,3 @@
-//! Per-name query rate limit.
-
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,18 +8,13 @@ use onetdns_proto::{Message, Name, ResponseCode};
 use super::{answer_message, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
 
-/// Fixed, so a flood of new names costs no memory and no name is refused for lack of room.
+/// Fixed, so a flood of new names costs no memory.
 const COUNTERS: usize = 1 << 18;
 
-/// Random-subdomain floods share the end of the name, so queries are counted by that suffix. Cache
-/// hits count too; otherwise a cached name could be flooded without limit.
-///
-/// Each name counts in two counters chosen by a keyed hash and is limited only when both are over,
-/// so a name is limited by mistake only if both its counters are shared with flooded names.
+/// By the end of the name, which random-subdomain floods share.
 pub struct NameRateLimitLayer {
     inner: Arc<dyn Resolver>,
     per_sec: u32,
-    /// How many labels from the end form the key.
     labels: usize,
     /// The second in the high half, the count in that second in the low half.
     counters: Box<[AtomicU64]>,
@@ -32,8 +25,7 @@ impl NameRateLimitLayer {
     pub fn new(inner: Arc<dyn Resolver>, per_sec: u32, labels: usize) -> Self {
         NameRateLimitLayer {
             inner,
-            // Room above the limit for the adds of threads racing past it, so a count never
-            // carries into the second.
+            // Room for racing adds, so a count never carries into the second.
             per_sec: per_sec.clamp(1, u32::MAX >> 1),
             labels: labels.max(1),
             counters: (0..COUNTERS).map(|_| AtomicU64::new(0)).collect(),
@@ -61,9 +53,7 @@ impl NameRateLimitLayer {
         first || second
     }
 
-    /// Whether the counter is still within the limit. One already over it is only read, so a
-    /// flooded name stops writing a line every core shares; within a second, counting is a single
-    /// add that never retries.
+    /// One over the limit is only read, so a flood does not write a shared line.
     fn count(&self, counter: &AtomicU64, second: u64) -> bool {
         let mut current = counter.load(Ordering::Relaxed);
         loop {

@@ -1,6 +1,3 @@
-//! Listen keys: listener addresses and how they collide, DoH, Oblivious DoH, OHTTP, DNSCrypt,
-//! and DDR.
-
 use std::net::SocketAddr;
 
 use super::formats::{advertisable_doh_path, valid_dns_name, valid_doh_path};
@@ -45,8 +42,6 @@ impl Config {
         let doh_prefix = self.doh_path.trim_end_matches('/');
         for (index, relay) in self.ohttp_relays.iter().enumerate() {
             let path = relay.path.as_str();
-            // Paths the DoH listener already answers: DoH with or without a client ID, and the
-            // gateway and ODoH key configurations.
             let taken = path == self.doh_path
                 || path
                     .strip_prefix(doh_prefix)
@@ -103,8 +98,6 @@ impl Config {
         }
 
         if !self.ddr_name.is_empty() {
-            // Advertising without encrypted listeners sends clients to an upgrade they cannot
-            // reach.
             if !self.tls_enabled() {
                 return Err(ConfigError::Invalid(
                     "ddr_name is set but there is no encrypted listening address to announce; open at least one of listen_dot, listen_doh, listen_doq, or listen_doh3".into(),
@@ -163,8 +156,6 @@ impl Config {
         Ok(())
     }
 
-    /// The addresses DNS listeners open, TCP then UDP, each with the key that names it. DNSCrypt
-    /// opens both.
     pub fn dns_listen_addrs(&self) -> ListenAddrs {
         let mut tcp: Vec<(SocketAddr, &'static str)> = Vec::new();
         let mut udp: Vec<(SocketAddr, &'static str)> = Vec::new();
@@ -183,8 +174,6 @@ impl Config {
         (tcp, udp)
     }
 
-    /// The TCP addresses the dashboard's own listeners open, with their keys. DoH opens a shared
-    /// one.
     pub fn dashboard_addrs(&self) -> impl Iterator<Item = (SocketAddr, &'static str)> {
         let https = self
             .control_listen_https
@@ -194,7 +183,6 @@ impl Config {
             .chain(https.map(|addr| (addr, "control_listen_https")))
     }
 
-    /// Whether a DNS listener or the dashboard takes the port of `addr` over TCP.
     pub fn takes_tcp_port(&self, addr: SocketAddr) -> bool {
         let (tcp, _) = self.dns_listen_addrs();
         tcp.into_iter()
@@ -203,14 +191,12 @@ impl Config {
     }
 }
 
-/// TCP then UDP addresses with the keys that name them.
 pub type ListenAddrs = (
     Vec<(SocketAddr, &'static str)>,
     Vec<(SocketAddr, &'static str)>,
 );
 
-/// Whether listeners on `a` and `b` take the same port: the same address, or a wildcard that
-/// covers the other, the IPv6 one covering IPv4 as well.
+/// A wildcard covers every address of its family, and `::` covers IPv4 too.
 pub fn bind_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     if a.port() != b.port() {
         return false;
@@ -223,7 +209,6 @@ pub fn bind_overlap(a: SocketAddr, b: SocketAddr) -> bool {
         || (a_ip.is_unspecified() || b_ip.is_unspecified()) && (same_family || dual_stack_wildcard)
 }
 
-/// An `https://` upstream URL with the path proxy requests must name exactly.
 fn valid_odoh_proxy_target(raw: &str) -> bool {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return false;
@@ -237,8 +222,6 @@ fn valid_odoh_proxy_target(raw: &str) -> bool {
         && valid_doh_path(&format!("/{path}"))
 }
 
-/// Pointing at itself would loop queries forever. Addresses are normalized, since the answer
-/// depends on the bound family.
 pub fn dns_endpoint_conflicts(listener: SocketAddr, target: SocketAddr) -> bool {
     if listener.port() != target.port() {
         return false;
@@ -279,9 +262,7 @@ fn first_bind_conflict(addrs: &[(SocketAddr, &str)]) -> Option<String> {
     None
 }
 
-/// DoH and the dashboard split a shared address by path, so their paths must not overlap. The
-/// handshake comes before the path: browsers send no client certificate, so `tls_client_ca` is
-/// refused there, and one key exchange policy serves both.
+/// Browsers send no client certificate, and the handshake comes before the path.
 fn check_shared_dashboard(cfg: &Config, addr: SocketAddr) -> Result<(), ConfigError> {
     if cfg.tls_client_ca.is_some() {
         return Err(ConfigError::Invalid(format!(

@@ -26,7 +26,6 @@ fn process_stat_values(
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_stat_top_batch_lock -- --ignored --nocapture"]
-/// Top-list lock per event versus per slot batch.
 fn bench_stat_top_batch_lock() {
     const BATCHES: usize = 128;
     const PER_BATCH: usize = 4096;
@@ -85,7 +84,6 @@ fn bench_stat_top_batch_lock() {
 }
 
 #[test]
-/// Counts of one address and of a whole network must not read alike.
 fn a_masked_client_is_counted_as_its_network() {
     let client = |text: &str, masked| ClientNet::of(text.parse().unwrap(), masked);
     let prefixes = |v4, v6| AnonymizePrefixes { v4, v6 };
@@ -97,7 +95,6 @@ fn a_masked_client_is_counted_as_its_network() {
             client("2001:db8:1:2::3", Some(prefixes(24, 48))),
             "2001:db8:1::/48",
         ),
-        // Masking that leaves every bit leaves one address.
         (client("10.1.2.3", Some(prefixes(32, 128))), "10.1.2.3"),
     ] {
         assert_eq!(client.to_string(), text);
@@ -120,7 +117,6 @@ fn a_masked_client_is_counted_as_its_network() {
 }
 
 #[test]
-/// Added clients are masked before the list is cut to the cap, so what fits once merged stays.
 fn added_clients_are_masked_before_the_cap() {
     let mut top = TopCounters::default();
     for i in 0..TOP_CAP - 1 {
@@ -154,8 +150,6 @@ impl TopKey for String {
 }
 
 #[test]
-/// Once at the cap, a new name is admitted only every few misses. A frequent name misses
-/// repeatedly and soon gets in; a one-off name does not churn the map.
 fn bump_evicts_least_count_when_full() {
     let mut map = std::collections::HashMap::new();
     for i in 0..TOP_CAP {
@@ -178,8 +172,6 @@ fn bump_evicts_least_count_when_full() {
 }
 
 #[test]
-/// A resolver nearly always sees more distinct names than the cap. Churning the map and heap on
-/// every miss would cost that on every query, and the top lists would only push each other out.
 fn one_off_names_do_not_churn_the_map() {
     let mut map = std::collections::HashMap::new();
     for i in 0..TOP_CAP {
@@ -204,7 +196,6 @@ fn one_off_names_do_not_churn_the_map() {
 }
 
 #[test]
-/// Without eviction, maintaining it is waste.
 fn bump_leaves_heap_untouched_below_capacity() {
     let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut heap = CounterHeap::new();
@@ -256,9 +247,6 @@ fn bump_builds_heap_only_when_eviction_is_admitted() {
 }
 
 #[test]
-/// Increments do not update the heap, so after reaching the cap, bumping counts makes every
-/// heap entry stale. If eviction did not rebuild the heap then, the new name would vanish
-/// silently.
 fn bump_admits_newcomer_even_when_heap_is_entirely_stale() {
     let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut heap = CounterHeap::new();
@@ -273,7 +261,7 @@ fn bump_admits_newcomer_even_when_heap_is_entirely_stale() {
     assert_eq!(heap.len(), TOP_CAP, "첫 축출이 힙을 만들어야 합니다");
 
     assert_eq!(map.len(), TOP_CAP);
-    // Bump every key left after the first eviction once, so all heap counts go stale.
+    // Makes every heap count stale.
     let keys: Vec<_> = map.keys().cloned().collect();
     for key in keys {
         bump(&mut map, &mut heap, &mut misses, &key);
@@ -291,7 +279,6 @@ fn bump_admits_newcomer_even_when_heap_is_entirely_stale() {
 }
 
 #[test]
-/// A name counted since its heap entry went in can still be the smallest, and is the one to go.
 fn the_entry_replaced_has_the_smallest_count() {
     let mut map: std::collections::HashMap<String, u64> = (0..TOP_CAP)
         .map(|i| (format!("k{i}"), if i == 0 { 1 } else { 5 }))

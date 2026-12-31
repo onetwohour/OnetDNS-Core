@@ -1,5 +1,3 @@
-//! The synchronous path of the stream transports. It may wait on an upstream, so a pool runs it.
-
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,7 +27,6 @@ pub(super) struct Query {
     pub asker: Asker,
     pub identity: Option<Box<str>>,
     pub received: Instant,
-    /// What it takes of its connection's share until it ends.
     pub paid: usize,
 }
 
@@ -62,7 +59,6 @@ impl Work for Resolve {
 }
 
 impl Resolve {
-    /// False when the connection is to close.
     fn answer(&self, query: &Query, writer: &mut Writer, reply: &mut Reply<'_>) -> bool {
         let packet = &query.packet;
         let ctx = RequestCtx {
@@ -129,7 +125,7 @@ impl Transmit for Responses<'_, '_> {
     }
 }
 
-/// Keeps each message until the next one comes, as the last goes with the end of the query.
+/// The last message goes with the end of the query, so each waits for the next.
 struct Reply<'a> {
     inbox: &'a Inbox,
     asker: Asker,
@@ -139,7 +135,7 @@ struct Reply<'a> {
 }
 
 impl Reply<'_> {
-    /// Waits until the message before has left, so a slow client makes a transfer hold two at most.
+    /// Waits for the message before, so a slow client makes a transfer hold two at most.
     fn send(&mut self, wire: &[u8]) -> bool {
         let before = std::mem::replace(&mut self.last, wire.to_vec());
         if before.is_empty() {

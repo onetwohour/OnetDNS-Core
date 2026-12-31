@@ -1,7 +1,6 @@
 use super::*;
 
-/// KDF slots are process-wide and shared with other tests that sign in during the same run, so
-/// a single attempt would measure contention, not the code under test.
+/// KDF slots are process-wide, so another test may hold them.
 fn acquire_eventually(caller: Option<[u8; 32]>) -> KdfSlot {
     loop {
         match KdfSlot::acquire(caller) {
@@ -45,8 +44,6 @@ fn distinct_salts_distinct_hashes() {
 }
 
 #[test]
-/// A stored account that cannot sign in has no recovery after the first account is created. The
-/// long password is about as large as the longest control API request body.
 fn every_accepted_password_can_sign_in() {
     // Multi-byte, so a length counted in bytes would pass the short one.
     let short = "가".repeat(MIN_PASSWORD_CHARS - 1);
@@ -61,7 +58,6 @@ fn every_accepted_password_can_sign_in() {
 }
 
 #[test]
-/// The setup and password-change fields hint at the minimum enforced here.
 fn the_dashboard_hints_the_enforced_minimum() {
     let page = include_str!("../../dashboard/index.html");
     let hint = format!("placeholder=\"{MIN_PASSWORD_CHARS}자 이상\"");
@@ -84,7 +80,7 @@ fn rejects_malformed() {
 }
 
 #[test]
-/// Checks PBKDF2 against a published vector.
+/// A published PBKDF2 vector.
 fn pbkdf2_rfc_style_vector() {
     let mut dk = [0u8; 32];
     pbkdf2(b"password", b"salt", 1, &mut dk);
@@ -105,7 +101,6 @@ fn rejects_salts_and_hashes_of_the_wrong_length() {
 }
 
 #[test]
-/// Otherwise one caller sending wrong passwords back to back keeps every other check waiting.
 fn a_caller_holds_one_kdf_slot_at_a_time() {
     let caller = Some([7; 32]);
     let held = acquire_eventually(caller);

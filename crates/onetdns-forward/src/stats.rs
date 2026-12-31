@@ -1,30 +1,21 @@
-//! Counters and latency per upstream. They rank upstreams for the statistics strategy, and the
-//! control plane shows and saves them.
-
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::classify::RespClass;
 
-/// Every finished exchange writes it and every ranked query reads it, so it is atomics; a lock
-/// would serialize all workers on each upstream.
+/// Written by every exchange and read by every ranked query, so no lock.
 #[derive(Default)]
 pub(crate) struct UpstreamStat {
-    /// A [`Latency`] word.
     latency: AtomicU64,
-    /// Lowered by each success, raised by each failure.
     pub(crate) failures: AtomicU32,
     ok: AtomicU64,
     fail: AtomicU64,
-    /// Answers that were not final, by class, so the log of them can thin out.
     incomplete: AtomicU64,
     retryable: AtomicU64,
 }
 
-/// A latency average, weighted toward recent samples so a slowed upstream drops in rank at once,
-/// and where it came from. One word holds both, so each write decides by what the word holds: two
-/// first samples cannot both start the average.
+/// One word for both, so two first samples cannot both start the average.
 #[derive(Clone, Copy)]
 struct Latency {
     ms: f32,
@@ -34,9 +25,7 @@ struct Latency {
 #[derive(Clone, Copy, PartialEq)]
 enum Origin {
     Unmeasured,
-    /// Saved, or handed over by another generation or process.
     Inherited,
-    /// Timed by this process, so newer than anything carried.
     Timed,
 }
 
@@ -73,7 +62,6 @@ impl UpstreamStat {
         self.latency().origin == Origin::Unmeasured
     }
 
-    /// Takes a carried average in place of one whose origin `replaces` accepts.
     fn carry(&self, ms: f64, replaces: impl Fn(Origin) -> bool) -> bool {
         let carried = Latency {
             ms: ms as f32,
@@ -122,7 +110,6 @@ impl UpstreamStat {
         }
     }
 
-    /// How many answers of this class the upstream has now sent that were not final.
     pub(crate) fn note_non_final(&self, class: RespClass) -> u64 {
         let counter = match class {
             RespClass::Incomplete => &self.incomplete,
@@ -131,8 +118,7 @@ impl UpstreamStat {
         counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     }
 
-    /// Lower ranks first. An upstream with no samples yet ranks below zero, before every measured
-    /// one, in rotating order, so each gets measured.
+    /// One without samples ranks first, in rotating order, so each gets measured.
     pub(crate) fn rank(&self, index: usize, upstreams: usize, probe_start: usize) -> f64 {
         if self.unmeasured() {
             let turn = (index + upstreams - probe_start % upstreams) % upstreams;
@@ -144,11 +130,9 @@ impl UpstreamStat {
     }
 }
 
-/// For the dashboard and persistence.
 #[derive(Debug, Clone)]
 pub struct UpstreamStatReport {
     pub label: String,
-    /// The upstream's [`Upstream::key`](crate::Upstream::key), which stats are carried over by.
     pub key: String,
     pub queries: u64,
     pub ok: u64,
@@ -156,7 +140,6 @@ pub struct UpstreamStatReport {
     pub ewma_ms: f64,
 }
 
-/// Shared between the forwarder and the control plane.
 #[derive(Clone)]
 pub struct ForwardStats {
     pub(crate) labels: Vec<String>,
@@ -165,7 +148,6 @@ pub struct ForwardStats {
 }
 
 impl ForwardStats {
-    /// Each upstream's stat with the report about it.
     fn reported<'a>(
         &'a self,
         reports: &'a [UpstreamStatReport],
@@ -176,8 +158,6 @@ impl ForwardStats {
             .filter_map(|(key, stat)| Some((&**stat, reports.iter().find(|r| &r.key == key)?)))
     }
 
-    /// Restores saved stats, so a restart does not lose what was learned. Fills only upstreams with
-    /// nothing measured yet; existing observations are newer.
     pub fn seed(&self, reports: &[UpstreamStatReport]) {
         for (stat, r) in self.reported(reports) {
             if r.queries > 0 && stat.carry(r.ewma_ms, |held| held == Origin::Unmeasured) {
@@ -187,8 +167,6 @@ impl ForwardStats {
         }
     }
 
-    /// Adds counts another process observed, and its latency average unless this process has
-    /// timed the upstream itself: its own samples are newer than any saved one.
     pub fn add(&self, reports: &[UpstreamStatReport]) {
         for (stat, r) in self.reported(reports) {
             if r.queries > 0 {

@@ -1,13 +1,9 @@
-//! Local time for policy schedules and the console. Conversion differs per platform.
-//!
-//! Falls back to UTC when conversion fails: a schedule slightly off beats one that never runs.
+//! Falls back to UTC: a schedule slightly off beats one that never runs.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(all(unix, target_env = "musl"))]
-/// The libc crate marks musl's time_t deprecated, so this uses c_long, its current definition on
-/// 32- and 64-bit. If libc changes time_t, the mismatch with localtime_r's argument type fails the
-/// build.
+/// The libc crate marks musl's time_t deprecated.
 type LocalTimeT = libc::c_long;
 #[cfg(all(unix, not(target_env = "musl")))]
 type LocalTimeT = libc::time_t;
@@ -46,7 +42,6 @@ unsafe extern "C" {
     fn localtime64_s(output: *mut LocalTm, time: *const LocalTimeT) -> i32;
 }
 
-/// 0 before the epoch.
 pub fn unix_seconds(now: SystemTime) -> u64 {
     now.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -56,7 +51,6 @@ pub fn unix_seconds(now: SystemTime) -> u64 {
 pub fn local_weekday_minute(now: SystemTime) -> (u8, u16) {
     let seconds = unix_seconds(now);
     local_weekday_minute_from_unix(seconds).unwrap_or_else(|| {
-        /// Per-query path; warn once.
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             onetdns_core::warn!(event = "policy.localtime_fallback", "Could not convert to local time; using UTC, so time-of-day policy rules may fire at the wrong time");
@@ -65,7 +59,6 @@ pub fn local_weekday_minute(now: SystemTime) -> (u8, u16) {
     })
 }
 
-/// Minutes since Sunday 00:00, local time.
 pub fn local_minute_of_week(now: SystemTime) -> u32 {
     let (weekday, minute) = local_weekday_minute(now);
     u32::from(weekday) * 1_440 + u32::from(minute)
@@ -77,7 +70,6 @@ fn utc_parts(seconds: u64) -> (u8, u16) {
     (weekday, minute)
 }
 
-/// Hour, minute and second, falling back to UTC.
 pub fn local_clock(now: SystemTime) -> (u8, u8, u8) {
     let seconds = unix_seconds(now);
     match local_tm(seconds) {
@@ -108,7 +100,6 @@ fn local_weekday_minute_from_unix(seconds: u64) -> Option<(u8, u16)> {
     ))
 }
 
-/// `None` when conversion fails or the hour or minute is out of range.
 fn local_tm(seconds: u64) -> Option<LocalTm> {
     let time: LocalTimeT = seconds.try_into().ok()?;
     let mut local: LocalTm = unsafe { std::mem::zeroed() };

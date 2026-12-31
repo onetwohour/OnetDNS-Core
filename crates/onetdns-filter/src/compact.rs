@@ -1,12 +1,3 @@
-//! Compact form of a domain set: domains are reversed, sorted, and frozen into a minimal acyclic
-//! automaton. Domains sharing a suffix share states, so millions of entries shrink to a fraction.
-//!
-//! The rank summed during a walk is the entry's position in sorted order and indexes the source
-//! array directly. The matched text is a slice of the query itself, so it is not stored.
-//!
-//! Decoding validates the whole structure: a cycle or out-of-range index left in would send the
-//! verdict path into an infinite loop or a wrong read.
-
 mod build;
 mod codec;
 mod dawg;
@@ -27,14 +18,10 @@ use prefilter::Prefilter;
 const NONE: u32 = u32::MAX;
 
 #[derive(Debug, Default)]
-/// Immutable once built.
 pub(crate) struct CompactDomainMap {
-    /// Every state as one block, the root at 0: a header with the edge count and the terminal
-    /// flag, the edge labels in order, then one record per edge. A step reads one block, so a walk
-    /// waits on one load per state instead of one per array.
+    /// A state is one block, so a step waits on one load instead of one per array.
     states: Box<[u8]>,
-    /// An edge's tail position points at a length byte followed by the bytes the edge consumes
-    /// after its label. Position 0 means none, so the first byte is left empty.
+    /// A tail is a length byte and the bytes the edge takes after its label; 0 means none.
     tail_bytes: Box<[u8]>,
     prefilter: Prefilter,
     sources: SourceTable,
@@ -67,15 +54,11 @@ impl CompactDomainMap {
         self.sources.get(index)
     }
 
-    /// For statistics without keeping the strings.
     pub(crate) fn indexed_sources(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
         (0..self.len()).filter_map(|index| self.source(index).map(|source| (index, source)))
     }
 
-    /// Rebuilds every name the automaton accepts, in rank order. Thawing for edits, naming hits,
-    /// filling the prefilter, and checking a decoded map walk it; the query path never does.
-    ///
-    /// Not recursive: a corrupt cache or a long test key must not exhaust the call stack.
+    /// Not recursive: a corrupt cache must not exhaust the call stack.
     pub(crate) fn for_each_entry(
         &self,
         mut visitor: impl FnMut(usize, &str, u32),
@@ -90,8 +73,7 @@ impl CompactDomainMap {
 
         let mut reversed = Vec::new();
         let mut forward = Vec::new();
-        // The fifth value is how many bytes were pushed on entering this slot. One edge carries
-        // several bytes, so popping a single byte on the way out would corrupt the name.
+        // The fifth value is how many bytes the slot's edge pushed.
         let mut stack = vec![(0usize, 0usize, 0u32, false, 0usize)];
         while !stack.is_empty() {
             let frame_index = stack.len() - 1;
@@ -155,8 +137,7 @@ impl CompactDomainMap {
         self.matched_entry(rank, domain)
     }
 
-    /// Matches only at label boundaries; otherwise evil-example.com would match an example.com
-    /// rule.
+    /// At label boundaries, or evil-example.com would match a rule for example.com.
     pub(crate) fn lookup_suffix<'a>(&self, domain: &'a str) -> Option<CompactMatch<'a>> {
         if self.states.is_empty() || !self.prefilter.may_contain_suffix(domain.as_bytes()) {
             return None;
@@ -190,8 +171,6 @@ impl CompactDomainMap {
         Some(CompactMatch { key, index, source })
     }
 
-    /// Reads the name from the end and advances one edge. Returns the next state, the summed rank,
-    /// and the new consumed count; one edge can consume several bytes.
     #[inline]
     fn step(
         &self,
@@ -223,8 +202,7 @@ impl CompactDomainMap {
     }
 }
 
-/// Compares strings by their reversed bytes. Read from the end, domains under the same parent sit
-/// together, which is what lets states sharing a suffix merge.
+/// Read from the end, names under one parent sit together and share states.
 pub(crate) fn reverse_cmp(left: &str, right: &str) -> Ordering {
     left.as_bytes()
         .iter()

@@ -1,20 +1,14 @@
-//! Extensions: the format certificates, CRLs, and OCSP responses share, and the
-//! certificate extensions identity decisions read.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{IpConstraint, NameConstraints};
 use crate::der::{self, bit_string_bytes, Der};
 use crate::TlsError;
 
-/// Host name matching uses only the values here.
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
-/// Whether it is a CA, and the path length.
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 /// Tells server authentication from client authentication.
 const OID_EKU: &[u8] = &[0x55, 0x1d, 0x25];
-/// Bounds the names a CA may issue.
 const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
 
 /// Holds the OCSP address.
@@ -44,15 +38,12 @@ pub(super) struct ParsedExt {
 
 pub(crate) struct Extension<'a> {
     pub oid: &'a [u8],
-    /// When set and the extension cannot be interpreted, the certificate, CRL, or OCSP response
-    /// holding it must not be used.
+    /// If it cannot be interpreted, what holds it must not be used.
     pub critical: bool,
-    /// The extension value inside the OCTET STRING.
     pub value: &'a [u8],
 }
 
-/// Certificates, CRLs, and OCSP responses share this format. Rejects an extension that appears
-/// twice: which one is followed differs by implementation, and that difference is a bypass.
+/// One that appears twice is rejected, as readers differ on which applies.
 pub(crate) fn extensions(seq_content: &[u8]) -> Result<Vec<Extension<'_>>, TlsError> {
     let mut e = Der::new(seq_content);
     let mut out: Vec<Extension<'_>> = Vec::new();
@@ -83,7 +74,6 @@ pub(crate) fn extensions(seq_content: &[u8]) -> Result<Vec<Extension<'_>>, TlsEr
     Ok(out)
 }
 
-/// Fails on an unknown critical extension.
 pub(super) fn parse_extensions(ext_data: &[u8]) -> Result<ParsedExt, TlsError> {
     let exts = Der::new(ext_data).expect(der::SEQUENCE)?;
     let mut out = ParsedExt::default();
@@ -121,8 +111,7 @@ fn parse_subject_alt_names(value: &[u8], out: &mut ParsedExt) -> Result<(), TlsE
     while !g.is_empty() {
         let name = g.next()?;
         if name.tag == 0x82 {
-            // dNSName is an IA5String. Taking a non-ASCII value as a name would pass
-            // certificates other verifiers reject.
+            // dNSName is an IA5String.
             if !name.value.is_ascii() {
                 return Err(TlsError::BadCert);
             }
@@ -143,9 +132,7 @@ fn parse_subject_alt_names(value: &[u8], out: &mut ParsedExt) -> Result<(), TlsE
     Ok(())
 }
 
-/// cA BOOLEAN DEFAULT FALSE, then pathLenConstraint INTEGER (0..MAX) OPTIONAL, and nothing else.
-/// Passing other orders, duplicates, or unknown values would read it differently from other
-/// verifiers.
+/// cA BOOLEAN DEFAULT FALSE, then pathLenConstraint INTEGER (0..MAX) OPTIONAL.
 fn parse_basic_constraints(value: &[u8], out: &mut ParsedExt) -> Result<(), TlsError> {
     let mut b = Der::new(only_value(value, der::SEQUENCE)?);
     let mut field = if b.is_empty() { None } else { Some(b.next()?) };
@@ -229,8 +216,7 @@ fn collect_ocsp_urls(value: &[u8], out: &mut Vec<String>) -> Result<(), TlsError
     Ok(())
 }
 
-/// The http URIs in the full names of the CRL distribution points (RFC 5280). The CRL issuer field
-/// names who signs the list, not where to fetch it.
+/// RFC 5280: the CRL issuer field names who signs, not where to fetch.
 fn collect_crl_urls(value: &[u8], out: &mut Vec<String>) {
     let Ok(points) = only_value(value, der::SEQUENCE) else {
         return;
@@ -350,7 +336,7 @@ fn decode_key_usage(bits: &[u8]) -> u16 {
     mask
 }
 
-/// Ignoring trailing bytes would accept certificates other verifiers reject.
+/// Other verifiers reject trailing bytes.
 fn only_value(val: &[u8], tag: u8) -> Result<&[u8], TlsError> {
     let mut d = Der::new(val);
     let value = d.expect(tag)?;

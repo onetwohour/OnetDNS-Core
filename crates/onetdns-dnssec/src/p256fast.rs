@@ -1,9 +1,4 @@
-//! Fast P-256 ECDSA verification, for the algorithm DNSSEC uses most. It uses a Montgomery-form
-//! field, Jacobian coordinates and a precomputed generator table. A field element is four
-//! little-endian limbs, index 0 least significant.
-//!
-//! Nothing here is constant time. That is acceptable for verification, which handles only public
-//! values; signing with this code would leak the secret scalar.
+//! P-256 verification in Montgomery form, limbs little-endian. Not constant time: never sign here.
 
 const P: [u64; 4] = [
     0xffff_ffff_ffff_ffff,
@@ -74,7 +69,6 @@ fn fe_sub(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     r
 }
 
-/// Callers guarantee the result is in range, so the borrow is dropped.
 fn fe_sub_p(r: &mut [u64; 4]) {
     let mut borrow = 0i128;
     for i in 0..4 {
@@ -97,8 +91,7 @@ fn fe_is_zero(a: &[u64; 4]) -> bool {
     a == &[0u64; 4]
 }
 
-/// Montgomery multiplication (CIOS). P has n0' = 1, so each round's m is `t[0]` itself and needs
-/// no multiplication.
+/// CIOS; P has n0' = 1, so each round's m is `t[0]` itself.
 fn fe_mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     let mut t = [0u64; 6];
     for &ai in a.iter() {
@@ -141,13 +134,11 @@ fn to_mont(a: &[u64; 4]) -> [u64; 4] {
     fe_mul(a, &R2)
 }
 
-/// Multiplying by 1 leaves only the Montgomery reduction.
 fn from_mont(a: &[u64; 4]) -> [u64; 4] {
     fe_mul(a, &[1, 0, 0, 0])
 }
 
-/// a^(P-2) by Fermat's little theorem. The exponent is a constant, so no branch depends on the
-/// input.
+/// a^(P-2), by Fermat's little theorem.
 fn fe_inv(a: &[u64; 4]) -> [u64; 4] {
     let exp: [u64; 4] = [
         0xffff_ffff_ffff_fffd,
@@ -176,7 +167,7 @@ fn fe_inv(a: &[u64; 4]) -> [u64; 4] {
     result
 }
 
-/// Rejects values of P or more: accepting them would give one point two encodings.
+/// A value of P or more would give one point two encodings.
 fn fe_from_be(be: &[u8]) -> Option<[u64; 4]> {
     if be.len() != 32 {
         return None;
@@ -213,7 +204,7 @@ const ONE_MONT: [u64; 4] = [
     0x0000_0000_ffff_fffe,
 ];
 
-/// The group order; r and s must be in [1, N).
+/// The group order.
 const N: [u64; 4] = [
     0xf3b9_cac2_fc63_2551,
     0xbce6_faad_a717_9e84,
@@ -234,16 +225,14 @@ fn fe_mul8(a: &[u64; 4]) -> [u64; 4] {
     fe_dbl(&fe_mul4(a))
 }
 
-/// Affine (x/z^2, y/z^3), so additions need no inversion until the end.
+/// The affine point is (x/z^2, y/z^3); z = 0 is infinity.
 #[derive(Clone, Copy)]
 struct Jac {
     x: [u64; 4],
     y: [u64; 4],
-    /// Zero for the point at infinity.
     z: [u64; 4],
 }
 
-/// Only z = 0 matters; x and y are arbitrary.
 const INF: Jac = Jac {
     x: ONE_MONT,
     y: ONE_MONT,
@@ -255,7 +244,7 @@ impl Jac {
         fe_is_zero(&self.z)
     }
 
-    /// The doubling formula for a = -3, which P-256 satisfies.
+    /// The doubling formula for a = -3.
     fn double(&self) -> Jac {
         if self.is_inf() {
             return INF;
@@ -277,9 +266,7 @@ impl Jac {
         }
     }
 
-    /// When the x coordinates match (h = 0), equal y means the same point, handed to `double`, and
-    /// different y means inverses, giving infinity. Without this branch the formula divides by
-    /// zero.
+    /// With equal x the formula divides by zero: the points are equal or inverse.
     fn add(&self, other: &Jac) -> Jac {
         if self.is_inf() {
             return *other;
@@ -327,7 +314,6 @@ impl Jac {
         }
     }
 
-    /// Verification needs only x, so y is not recovered. `None` at infinity.
     fn affine_x(&self) -> Option<[u64; 4]> {
         if self.is_inf() {
             return None;
@@ -352,8 +338,7 @@ const G_JAC: Jac = Jac {
     z: ONE_MONT,
 };
 
-/// Checks the curve equation; an unchecked point would allow an invalid-curve attack. `None` when
-/// a coordinate is out of range or the point is not on the curve.
+/// A point off the curve would allow an invalid-curve attack.
 fn public_point(qx_be: &[u8], qy_be: &[u8]) -> Option<Jac> {
     let x = fe_from_be(qx_be)?;
     let y = fe_from_be(qy_be)?;
@@ -372,11 +357,9 @@ fn public_point(qx_be: &[u8], qy_be: &[u8]) -> Option<Jac> {
 
 /// The generator table is built once, so its window is wide.
 const WG: u32 = 8;
-/// A public key's table is built per verification, so its window balances build cost against
-/// additions.
+/// Built per verification, so the window weighs its table against additions.
 const WQ: u32 = 5;
 
-/// 1P, 3P, 5P, ...; wNAF digits are always odd.
 fn odd_multiples(p: &Jac, w: u32) -> Vec<Jac> {
     let n = 1usize << (w - 2);
     let mut table = Vec::with_capacity(n);
@@ -388,15 +371,12 @@ fn odd_multiples(p: &Jac, w: u32) -> Vec<Jac> {
     table
 }
 
-/// Built on the first verification and kept for the process lifetime.
 fn g_table() -> &'static [Jac] {
     static T: std::sync::OnceLock<Vec<Jac>> = std::sync::OnceLock::new();
     T.get_or_init(|| odd_multiples(&G_JAC, WG))
 }
 
-/// Signed width-w digits with at least w-1 zeros between nonzero ones, which cuts additions. A
-/// digit above half becomes negative and carries into the rest; a negative digit adds the negated
-/// point. Returns the digits and how many are used.
+/// Digits of width w, odd and signed, with at least w-1 zeros between nonzero ones.
 fn wnaf(be: &[u8], w: u32) -> ([i32; 257], usize) {
     let mut k = [0u64; 4];
     for i in 0..4 {
@@ -448,7 +428,7 @@ fn wnaf(be: &[u8], w: u32) -> ([i32; 257], usize) {
     (digits, i)
 }
 
-/// u1*G + u2*Q in one pass (Shamir's trick), sharing the doublings.
+/// Shamir's trick: u1*G + u2*Q in one pass.
 fn lincomb(u1_be: &[u8], u2_be: &[u8], q: &Jac) -> Jac {
     let gt = g_table();
     let qt = odd_multiples(q, WQ);
@@ -476,8 +456,7 @@ fn lincomb(u1_be: &[u8], u2_be: &[u8], q: &Jac) -> Jac {
     acc
 }
 
-/// R's x coordinate reduced mod N, for comparison with r. P - N is small, so one subtraction
-/// suffices. `None` when the key is not on the curve or R is infinity.
+/// R's x coordinate mod N; P - N is small, so one subtraction reduces it.
 pub(crate) fn lincomb_rx(
     u1_be: &[u8],
     u2_be: &[u8],
@@ -500,9 +479,7 @@ pub(crate) fn lincomb_rx(
     Some(fe_to_be(&xn))
 }
 
-/// Scalar arithmetic stays in the p256 crate; only point arithmetic runs here. r and s must be in
-/// [1, N): a zero would let a signature pass for any key. `pubkey` is the 64-byte x||y of an
-/// algorithm 13 DNSKEY, and `sig` is r||s.
+/// r and s outside [1, N) would let a signature pass for any key.
 pub(crate) fn verify(pubkey: &[u8], digest32: &[u8; 32], sig: &[u8]) -> Result<(), ()> {
     use p256::elliptic_curve::ff::Field;
     use p256::elliptic_curve::ops::Reduce;

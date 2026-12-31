@@ -1,6 +1,3 @@
-//! One request or response on a request stream, read under the message rules of RFC 9114: frame
-//! order, header fields, and the DNS body.
-
 use onetdns_http2::server::{
     get_dns_param, valid_doh_request_headers, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST,
     STATUS_UNSUPPORTED_MEDIA_TYPE,
@@ -16,9 +13,7 @@ use super::H3Error;
 use crate::conn::Role;
 use crate::{qpack, varint};
 
-/// Checked before the message content, since RFC 9114 makes control-only frames, reserved HTTP/2
-/// types, and DATA before HEADERS connection errors. Only a server may send PUSH_PROMISE, and this
-/// side's client never allows push.
+/// RFC 9114: connection errors, so before the content.
 fn check_message_frames(frames: Frames<'_>, role: Role) -> Result<(), H3Error> {
     let mut headers_seen = false;
     for (frame_type, _) in frames {
@@ -37,38 +32,27 @@ fn check_message_frames(frames: Frames<'_>, role: Role) -> Result<(), H3Error> {
     Ok(())
 }
 
-/// The outcome of reading one request or response.
 pub(super) enum Extracted<T> {
     Done(T),
-    /// Rejects that message only.
     Bad,
-    /// Frame layout or header compression broke a rule that RFC 9114 or RFC 9204 makes a connection
-    /// error. The QPACK state may now differ from the peer's, so later messages on the connection
-    /// cannot be trusted.
+    /// The QPACK state may differ from the peer's now.
     Fatal(H3Error),
-    /// Valid, but not accepted by this resource; the status code says why. Folding everything into
-    /// 400 would not tell the client whether to fix its headers or change the method.
     Refused(&'static [u8]),
-    /// The request's header list does not fit in the room the connection has left, so the request
-    /// is rejected unprocessed and may be sent again.
     Unpaid,
 }
 
 #[derive(Debug, Clone)]
 pub struct H3DnsRequest {
     pub stream_id: u64,
-    /// The DNS query, then the request target.
     buf: Vec<u8>,
     wire_len: usize,
 }
 
 impl H3DnsRequest {
-    /// The DNS query.
     pub fn wire(&self) -> &[u8] {
         &self.buf[..self.wire_len]
     }
 
-    /// The request target; the listener reads the DoH path and the client ID from it.
     pub fn path(&self) -> &[u8] {
         &self.buf[self.wire_len..]
     }
@@ -79,20 +63,12 @@ impl H3DnsRequest {
     }
 }
 
-/// What [`qpack::decode`] or [`qpack::decode_each`] said of a section. RFC 9204 makes a section
-/// that does not decode a connection error.
+/// RFC 9204: a section that does not decode is a connection error.
 fn decoded<T>(outcome: Option<bool>) -> Result<bool, Extracted<T>> {
     outcome.ok_or(Extracted::Fatal(H3Error::DecompressionFailed))
 }
 
-/// Strict about frame order and header rules: HEADERS before DATA, the request header rules HTTP/2
-/// follows too, and a declared length that matches the body. A request is a header section, a
-/// body, and at most one trailer section; HEADERS or DATA after the trailers is a connection error
-/// under RFC 9114. The header list goes in `head` while it holds no more than `limit` bytes.
-///
-/// Reading loosely lets implementations disagree about one request, and that disagreement is a way
-/// past front-end devices. For the same reason both header sections are decoded whatever the head
-/// says, so a section that does not decode closes the connection either way.
+/// A front end that reads one request another way could be bypassed.
 pub(super) fn extract_dns_request(
     head: &mut Fields,
     limit: usize,
@@ -138,7 +114,6 @@ pub(super) fn extract_dns_request(
     request
 }
 
-/// The DNS query in a request with this head and these frames, or the status to answer it with.
 fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H3DnsRequest> {
     let body = frames
         .filter(|&(frame_type, _)| frame_type == FRAME_DATA)
@@ -177,30 +152,19 @@ fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum H3Response {
-    /// Status 200 with application/dns-message, and the seconds an HTTP cache held it (RFC 9111),
-    /// 0 when no cache did.
-    Dns { body: Vec<u8>, age: u32 },
-    /// The status of a final response without a DNS message; the body is dropped. A 200 lands here
-    /// too when content-type is not exactly application/dns-message or the body exceeds the DNS
-    /// message limit.
+    /// `age` is RFC 9111's.
+    Dns {
+        body: Vec<u8>,
+        age: u32,
+    },
+    /// A 200 without a DNS message is one too.
     NotDns(u16),
-    /// The server did not process the request, so it may go again: it reset the stream with
-    /// H3_REQUEST_REJECTED, or its GOAWAY left the request out.
     Unprocessed,
-    /// The stream was reset, and the server may have acted on the request.
     Reset,
-    /// This side had no room for the response and refused the rest of it.
     NoRoom,
 }
 
-/// A response is any number of 1xx interim responses, then the final one; HTTP/3 has no 101. Which
-/// HEADERS is which shows only after decoding, so they are decoded in order, through `scratch`.
-/// Interim responses have no body, so DATA before the final response is malformed; DATA before any
-/// HEADERS is caught earlier by the frame layout check. Frames after the final response stay in
-/// `frames`. content-type only decides whether the body is a DNS message: a 404 text/html is still
-/// a well-formed HTTP message.
-///
-/// None when there is no final response.
+/// HTTP/3 has no 101. Which HEADERS is final shows only once it is decoded.
 fn read_final_head(
     scratch: &mut Fields,
     frames: &mut Frames<'_>,
@@ -225,9 +189,6 @@ fn read_final_head(
     Ok(None)
 }
 
-/// Same strictness as requests: frame order, duplicate status, and length match. A response is
-/// interim responses, the final response, the body, and at most one trailer section. A well-formed
-/// final response is a result even without a DNS message. A DNS message is taken in `message`.
 pub(super) fn extract_dns_response(
     scratch: &mut Fields,
     mut message: Vec<u8>,
@@ -276,8 +237,6 @@ pub(super) fn extract_dns_response(
     }
 }
 
-/// Moves the payloads of the DATA frames in a whole message to its front, in order, and drops the
-/// rest, so the body needs no buffer of its own.
 fn keep_data(message: &mut Vec<u8>) {
     let (mut read, mut kept) = (0, 0);
     loop {
@@ -296,8 +255,7 @@ fn keep_data(message: &mut Vec<u8>) {
     message.truncate(kept);
 }
 
-/// Appends a HEADERS frame for `headers`. Its length goes before the field section but is known
-/// only once the section is written, so it is rotated in front.
+/// The length is known only once the section is written, so it is rotated in front.
 fn push_headers_frame(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
     varint::write(out, FRAME_HEADERS);
     let start = out.len();
@@ -307,14 +265,11 @@ fn push_headers_frame(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
     out[start..].rotate_right(varint::len(len));
 }
 
-/// The most bytes the frames before a body of `body_len` bytes take.
 fn head_capacity(headers: &[(&[u8], &[u8])], body_len: usize) -> usize {
     let section = qpack::max_field_section_len(headers);
     frame_header_len(FRAME_HEADERS, section) + section + frame_header_len(FRAME_DATA, body_len)
 }
 
-/// A request or response: a HEADERS frame for `headers`, then `body` as one DATA frame unless it is
-/// empty.
 pub(super) fn encode_message(headers: &[(&[u8], &[u8])], body: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(head_capacity(headers, body.len()) + body.len());
     push_headers_frame(&mut message, headers);
@@ -324,8 +279,7 @@ pub(super) fn encode_message(headers: &[(&[u8], &[u8])], body: &[u8]) -> Vec<u8>
     message
 }
 
-/// What a request stream carries back for the answer `dns`. `max_age` is at most its smallest TTL
-/// (RFC 8484).
+/// RFC 8484: `max_age` is at most the lowest TTL.
 pub fn answer(dns: &[u8], max_age: u32) -> Vec<u8> {
     let cache_control = onetdns_http2::DohCacheControl(max_age).value();
     let headers: [(&[u8], &[u8]); 3] = [

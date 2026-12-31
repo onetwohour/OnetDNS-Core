@@ -14,7 +14,6 @@ fn open(st: &AppState) -> TestSession {
     TestSession::open(&service, Arc::new(NoQueries)).unwrap()
 }
 
-/// What the client gets when its input ends for `cut`.
 fn last_word(connection: &mut TestSession, cut: ErrorKind) -> String {
     let mut out = Vec::new();
     connection.session.close(Some(cut), &mut out);
@@ -22,7 +21,6 @@ fn last_word(connection: &mut TestSession, cut: ErrorKind) -> String {
 }
 
 #[test]
-/// Only a request that began to arrive and then stopped is told so.
 fn a_request_that_stalls_is_told_so() {
     let st = test_state("adm", "ro");
     let mut silent = open(&st);

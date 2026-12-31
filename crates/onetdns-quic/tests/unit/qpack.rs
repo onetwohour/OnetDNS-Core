@@ -60,7 +60,6 @@ fn static_table_key_entries() {
 }
 
 #[test]
-/// A header in the static table takes one byte, and one whose name is there refers to it.
 fn request_headers_roundtrip() {
     let headers: [(&[u8], &[u8]); 6] = [
         (b":method", b"POST"),
@@ -77,8 +76,6 @@ fn request_headers_roundtrip() {
 }
 
 #[test]
-/// The bound holds for static entries, static names, and literals, with integers on both sides
-/// of each prefix.
 fn sections_stay_within_their_bound() {
     let long = [b'a'; 200];
     let cases: [&[(&[u8], &[u8])]; 6] = [
@@ -98,8 +95,6 @@ fn sections_stay_within_their_bound() {
 }
 
 #[test]
-/// Huffman strings decode wherever a string may appear: a literal name, and a value after a
-/// static or a literal name.
 fn huffman_names_and_values_decode() {
     let huffman = |text: &[u8]| {
         let mut coded = Vec::new();
@@ -130,8 +125,6 @@ fn huffman_names_and_values_decode() {
 }
 
 #[test]
-/// The table is always empty, so a nonzero Required Insert Count, a negative Base, and every
-/// line that refers to the table fail.
 fn dynamic_table_references_are_rejected() {
     for section in [
         &[0x01, 0x00][..],
@@ -146,8 +139,6 @@ fn dynamic_table_references_are_rejected() {
 }
 
 #[test]
-/// Every encoder instruction but Set Dynamic Table Capacity with zero adds or refers to an
-/// entry.
 fn encoder_instructions_may_only_set_a_zero_capacity() {
     assert!(valid_encoder_instructions(&[0x20; 3]));
     for instruction in [
@@ -165,8 +156,6 @@ fn encoder_instructions_may_only_set_a_zero_capacity() {
 }
 
 #[test]
-/// Stream Cancellation is read across pieces of the stream; Section Acknowledgment and Insert
-/// Count Increment report table use that never happened.
 fn decoder_instructions_may_only_cancel_streams() {
     let mut cancellations = Vec::new();
     push_int(&mut cancellations, 4, 6, 0x40);

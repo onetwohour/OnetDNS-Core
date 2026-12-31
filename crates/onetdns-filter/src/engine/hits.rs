@@ -1,6 +1,3 @@
-//! Per-rule hit counts: one for each regex or rewrite rule, and those kept beside a domain set
-//! only when they are asked for.
-
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,24 +6,19 @@ use crate::compact::CompactDomainMap;
 use crate::table::DomainTable;
 
 #[derive(Debug, Default)]
-/// Per-rule hit counts; allocated only when enabled.
 pub(super) struct HitCounters {
     dense: Box<[AtomicU64]>,
-    /// Rebuilt only when tracking is on.
     dense_names: DenseHitNames,
-    /// For names not compacted.
     sparse: HashMap<Box<str>, AtomicU64>,
 }
 
 #[derive(Debug, Default)]
 struct DenseHitNames {
     text: Box<str>,
-    /// Each name's start, plus the end of the last.
     offsets: Box<[u32]>,
 }
 
 impl DenseHitNames {
-    /// Walks the automaton once to build the names for reports.
     fn from_compact(compact: &CompactDomainMap) -> Self {
         if compact.is_empty() {
             return Self::default();
@@ -126,7 +118,6 @@ impl HitCounters {
     }
 }
 
-/// The hits of one rule. Counted only while hit tracking is on.
 #[derive(Debug, Default)]
 pub(super) struct HitCount(AtomicU64);
 

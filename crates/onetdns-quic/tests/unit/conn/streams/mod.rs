@@ -17,23 +17,19 @@ use crate::params::TransportParams;
 mod taking;
 
 impl Connection {
-    /// Every DoQ message [`Connection::next_stream_request`] would give.
     pub(crate) fn take_stream_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
         std::iter::from_fn(|| self.next_stream_request()).collect()
     }
 
-    /// Every piece [`Connection::next_readable`] would give.
     pub(crate) fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
         std::iter::from_fn(|| self.next_readable()).collect()
     }
 
-    /// Every reset [`Connection::next_reset`] would give.
     pub(crate) fn take_resets(&mut self) -> Vec<(u64, u64)> {
         std::iter::from_fn(|| self.next_reset()).collect()
     }
 }
 
-/// The ranges of the stream's data the packets awaiting acknowledgment carry, in order.
 fn sent_ranges(conn: &Connection, stream: u64) -> Vec<StreamRange> {
     conn.spaces
         .app
@@ -46,7 +42,6 @@ fn sent_ranges(conn: &Connection, stream: u64) -> Vec<StreamRange> {
         .collect()
 }
 
-/// The stream's data the packets awaiting acknowledgment carry, in order.
 fn sent_stream_data(conn: &Connection, stream: u64) -> Vec<u8> {
     sent_ranges(conn, stream)
         .iter()
@@ -60,13 +55,10 @@ fn sent_frames(conn: &Connection) -> Vec<&OutFrame> {
 }
 
 #[test]
-/// What a stream the peer opens keeps while its request comes in, added to what it keeps while its
-/// answer goes out, is at least [`Connection::PEER_STREAM_BYTES`].
 fn a_peer_stream_keeps_at_least_its_stream_bytes() {
     let mut conn = keyed_server();
     let before = conn.retained_payload_bytes();
-    // Each map ends full, so no slack hides an overcount. The requests answered come and go before
-    // the requests that stay, as an entry removed among others can leave a map grown.
+    // Each map ends full, so no slack hides an overcount.
     let streams = 56;
     for id in (streams..2 * streams).map(|number| number << 2) {
         conn.on_stream(id, 0, true, b"\x00\x01q".to_vec()).unwrap();
@@ -84,7 +76,6 @@ fn a_peer_stream_keeps_at_least_its_stream_bytes() {
     );
 }
 
-/// The largest DNS message as a DoQ stream carries it.
 fn largest_doq_message() -> Vec<u8> {
     let mut message = vec![0x5a; MAX_STREAM_BYTES];
     message[..2].copy_from_slice(&u16::MAX.to_be_bytes());
@@ -92,8 +83,6 @@ fn largest_doq_message() -> Vec<u8> {
 }
 
 #[test]
-/// A DoQ message keeps no more room than its length gives, however the peer cuts it: whole but
-/// for its last byte, or its end before its start.
 fn doq_messages_keep_no_more_than_their_length() {
     let message = largest_doq_message();
     let (whole, last) = (message.len(), message.len() - 1);
@@ -124,7 +113,6 @@ fn doq_messages_keep_no_more_than_their_length() {
     }
 }
 
-/// A client with the client defaults and its server, past the handshake.
 fn established_with_client_defaults() -> (Connection, Connection) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -143,8 +131,6 @@ fn established_with_client_defaults() -> (Connection, Connection) {
 }
 
 #[test]
-/// A DoQ client takes answers whole, so it keeps room for a whole answer to each query it waits
-/// on, also after answers that each sent part of themselves filled the window it had.
 fn a_doq_client_keeps_room_for_every_answer() {
     let mut client = DoqClient::new(established_with_client_defaults().0);
     let asked: Vec<u64> = (0..3)
@@ -173,12 +159,9 @@ fn a_doq_client_keeps_room_for_every_answer() {
 }
 
 #[test]
-/// What an upstream may send a DoQ client that it has not taken is a whole answer for each query in
-/// flight and no more, from the first query on.
 fn a_doq_client_lets_in_no_more_than_an_answer_per_query() {
     let mut client = DoqClient::new(established_with_client_defaults().0);
     let id = client.send_query(b"\x00\x00 query").unwrap();
-    // Without its first byte, so none of it can be taken.
     let answer = largest_doq_message();
     let rest = answer[1..].to_vec();
     client.conn_mut().on_stream(id, 1, false, rest).unwrap();
@@ -191,9 +174,6 @@ fn a_doq_client_lets_in_no_more_than_an_answer_per_query() {
 }
 
 #[test]
-/// An HTTP/3 client takes responses as they arrive, yet keeps room for a DNS message for each
-/// request in flight, both as it sends requests and as it takes data. As with the room for
-/// streams, the limit rises once the peer has used half of it, so the peer always has half.
 fn an_h3_client_keeps_room_for_every_response() {
     fn assert_room(client: &H3Client, requests: u64) {
         let conn = client.conn();
@@ -223,7 +203,6 @@ fn an_h3_client_keeps_room_for_every_response() {
             .on_stream(id, 0, false, vec![0; MAX_DNS_MESSAGE])
             .unwrap();
     }
-    // The server's acknowledgment of the requests makes the client take the data.
     while let Some(dg) = server.take_datagram() {
         client.recv_copy(&dg).unwrap();
     }
@@ -231,9 +210,6 @@ fn an_h3_client_keeps_room_for_every_response() {
 }
 
 #[test]
-/// The peer may have `open` streams that are not done at once, none with no room. The limit goes
-/// up only once the peer has used half of what it may have, never goes down, and stops at what
-/// RFC 9000 allows.
 fn peer_stream_credit_follows_the_room_it_is_given() {
     // (opened, done, limit, open, limit after)
     let cases = [
@@ -283,8 +259,6 @@ fn peer_stream_credit_follows_the_room_it_is_given() {
 }
 
 #[test]
-/// Answers a peer never acknowledges are all taken, and they and the packets that carry them count
-/// in what the connection holds, so the listener's memory lease bounds them.
 fn unacknowledged_answers_are_taken_and_counted() {
     let (mut client, _server) = established_doq_pair();
     client.cwnd = 1 << 40;
@@ -336,8 +310,6 @@ fn local_stream_and_flow_limits_are_non_destructive_backpressure() {
 }
 
 #[test]
-/// Connection credit that comes in small steps goes to one stream's data until it is whole, then
-/// to the next's: an answer is of use only whole.
 fn credit_in_small_steps_finishes_one_answer_before_the_next() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 2;
@@ -385,8 +357,6 @@ fn without_connection_credit_only_an_end_without_data_starts_a_packet() {
 }
 
 #[test]
-/// Streams waiting on their limits are out of turn, so building a packet does not look at them, and
-/// a raised limit brings back only its own stream.
 fn waiting_streams_cost_nothing_until_their_limit_rises() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1 << 20;
@@ -418,8 +388,6 @@ fn waiting_streams_cost_nothing_until_their_limit_rises() {
 }
 
 #[test]
-/// While nothing can go out, a limit the peer raises a byte at a time cuts no frames; the data is
-/// framed once packets can carry it.
 fn credit_raised_a_byte_at_a_time_cuts_frames_only_as_packets_go_out() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1;
@@ -447,8 +415,7 @@ fn credit_raised_a_byte_at_a_time_cuts_frames_only_as_packets_go_out() {
 }
 
 #[test]
-/// RFC 9000 makes the final size the bytes sent, which the peer counts against flow control; the
-/// bytes still queued are not in it.
+/// RFC 9000 makes the final size the bytes sent, not those still queued.
 fn stop_sending_resets_at_the_framed_size_and_drops_the_rest() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1;
@@ -485,8 +452,6 @@ fn stop_sending_resets_at_the_framed_size_and_drops_the_rest() {
 }
 
 #[test]
-/// A send of nothing but a FIN holds entries without data, and so does a limit the peer raised;
-/// what they hold counts in what the connection holds too.
 fn empty_sends_are_counted() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
@@ -555,10 +520,7 @@ fn loopback_doq_query_response() {
 }
 
 #[test]
-/// The flow control credit a finished request frees goes in the packet that acknowledges the
-/// request. With room for one stream at a time, the stream it held goes back with the response.
 fn request_credit_is_never_sent_alone() {
-    // One request uses half of it, so taking each one raises the limit.
     let window = 2 * (2 + b"query".len() as u64);
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
@@ -637,8 +599,6 @@ fn request_credit_is_never_sent_alone() {
 }
 
 #[test]
-/// Two requests need more than the first window, so the second one goes through only on the
-/// credit the first one freed.
 fn completed_stream_replenishes_stream_and_connection_credit() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
@@ -675,8 +635,6 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
 }
 
 #[test]
-/// With room for one stream at a time, the peer gets one back only once its requests are answered
-/// or reset: a request waiting for its answer still holds its stream.
 fn a_stream_returns_to_the_peer_only_with_its_answer() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
@@ -724,7 +682,6 @@ fn a_stream_returns_to_the_peer_only_with_its_answer() {
 }
 
 #[test]
-/// The stream is done with the answer; STOP_SENDING arriving after it does not count it again.
 fn stop_sending_after_the_answer_returns_no_second_stream() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -743,8 +700,6 @@ fn stop_sending_after_the_answer_returns_no_second_stream() {
 }
 
 #[test]
-/// RESET_STREAM may be the first frame of a stream. The server answers it with its own reset,
-/// which the client must take as a frame for a stream it opened.
 fn a_stream_opened_by_its_reset_takes_the_peers_reset() {
     let (mut client, mut server) = established_doq_pair();
     client.reset_stream(0, 0x3).unwrap();
@@ -755,8 +710,6 @@ fn a_stream_opened_by_its_reset_takes_the_peers_reset() {
 }
 
 #[test]
-/// A STREAM frame waiting to be resent when STOP_SENDING arrives is dropped when the packet is
-/// built.
 fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
     let (mut client, mut server) = established_doq_pair();
     client.send_dns_message(0, b"query").unwrap();
@@ -831,8 +784,6 @@ fn stop_sending_before_response_prevents_late_stream_send() {
 }
 
 #[test]
-/// A fully received stream has nothing to refuse, and RFC 9000 says not to send STOP_SENDING on
-/// a stream that got RESET_STREAM.
 fn stop_sending_skips_streams_that_already_ended() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
@@ -860,8 +811,6 @@ fn stop_sending_skips_streams_that_already_ended() {
 }
 
 #[test]
-/// Data on a stream past the limit waits for MAX_STREAMS, but STOP_SENDING would go out at once
-/// and name a stream the peer has not allowed.
 fn stop_sending_skips_our_streams_past_the_peer_limit() {
     let (mut client, _server) = established_doq_pair();
     client.peer_max_streams_bidi = 1;
@@ -881,9 +830,6 @@ fn stop_sending_skips_our_streams_past_the_peer_limit() {
 }
 
 #[test]
-/// A request given up before it went out never goes. Under the peer's stream limit its sending part
-/// is reset at once. Past it nothing may name the stream yet, but the peer opens it on seeing a
-/// later one, so it is reset and stopped once the limit covers it.
 fn an_abandoned_request_never_goes_out() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1;
@@ -925,8 +871,6 @@ fn an_abandoned_request_never_goes_out() {
 }
 
 #[test]
-/// A request given up before the handshake brings the peer's stream limit is ended once it does,
-/// and the server never sees the query.
 fn a_request_abandoned_before_the_limits_arrive_is_ended_with_them() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -949,8 +893,6 @@ fn a_request_abandoned_before_the_limits_arrive_is_ended_with_them() {
 }
 
 #[test]
-/// These frames can also open a peer's bidirectional stream. STOP_SENDING is answered with
-/// RESET_STREAM.
 fn send_side_frames_follow_stream_direction_and_limits() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
@@ -982,8 +924,6 @@ fn send_side_frames_follow_stream_direction_and_limits() {
 }
 
 #[test]
-/// RFC 9000 fixes the final size of a stream once it is known, and lets it be no less than what has
-/// come.
 fn the_final_size_of_a_stream_never_changes() {
     type Step = fn(&mut Connection) -> Result<(), QuicError>;
     let ends_at_ten: Step = |conn| conn.on_stream(0, 6, true, vec![0; 4]);
@@ -1030,7 +970,6 @@ fn each_kind_of_peer_stream_has_its_own_limit() {
 }
 
 #[test]
-/// Stream ID spaces are split by role.
 fn peer_cannot_open_or_grant_credit_to_local_stream_ids() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
@@ -1083,8 +1022,6 @@ fn receive_side_frames_follow_stream_direction_and_limits() {
 }
 
 #[test]
-/// Once its FIN is sent a stream needs no more credit, so MAX_STREAM_DATA changes nothing, and once
-/// the peer has the stream it does not bring its state back.
 fn max_stream_data_after_send_fin_does_not_recreate_state() {
     let mut conn = keyed_server();
     conn.peer_max_data = 1024;
@@ -1103,7 +1040,6 @@ fn max_stream_data_after_send_fin_does_not_recreate_state() {
 }
 
 #[test]
-/// A lost update would leave the peer blocked for good.
 fn flow_control_updates_are_retransmittable() {
     assert!(is_retransmittable(&Frame::MaxData(10).into()));
     assert!(is_retransmittable(
@@ -1127,8 +1063,6 @@ fn flow_control_updates_are_retransmittable() {
 }
 
 #[test]
-/// With room for one stream at a time, a peer can keep opening and cancelling them, past those it
-/// was first allowed. What the closed streams leave behind must not grow with the cycles.
 fn reset_cycles_leave_no_per_stream_state() {
     let (mut client, mut server) = established_doq_pair();
     let cycles = 2 * TransportParams::server_defaults().initial_max_streams_bidi;
@@ -1157,9 +1091,6 @@ fn reset_cycles_leave_no_per_stream_state() {
 }
 
 #[test]
-/// RFC 9000 holds the peer to the stream limit this side has sent. A raise still queued behind a
-/// full window does not count yet; otherwise a peer that never acknowledges could open and close
-/// streams without end, each leaving a frame queued.
 fn peer_streams_are_held_to_the_limit_actually_sent() {
     let (mut client, mut server) = established_doq_pair();
     let limit = TransportParams::server_defaults().initial_max_streams_bidi;
@@ -1219,8 +1150,6 @@ fn peer_streams_are_held_to_the_limit_actually_sent() {
 }
 
 #[test]
-/// A client lets the server open no bidirectional stream, so one the server opens is a stream
-/// limit error rather than data the client reads and drops.
 fn a_client_lets_the_server_open_no_bidirectional_stream() {
     let client = |params| {
         Connection::new_client(

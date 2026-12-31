@@ -4,7 +4,6 @@ fn taken(pool: &Pool) -> usize {
     pool.taken.load(Ordering::Relaxed)
 }
 
-/// Grows `room` until nothing more fits.
 fn fill(room: &Room) -> usize {
     (1..).take_while(|&exchanges| room.fits(exchanges)).count()
 }

@@ -1,5 +1,3 @@
-//! Starting the swapped-in binary, which depends on how the server was started.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -8,16 +6,12 @@ use onetdns_core::signal::Signal;
 #[cfg(unix)]
 use super::install::Install;
 
-/// Exit code that asks for the swapped-in binary; a supervisor parent starts the install path on
-/// it. Same value as EX_TEMPFAIL.
+/// Asks a supervisor parent to start the install path. Same value as EX_TEMPFAIL.
 pub(crate) const UPDATE_EXIT_CODE: i32 = 75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Launch {
-    /// Child of the supervisor, which starts the install path beside it to take over. If that cannot
-    /// happen, it exits with UPDATE_EXIT_CODE and the parent starts the install path.
     SupervisedChild,
-    /// Unix process without a supervisor; shuts down cleanly, then execs the install path.
     SingleProcess,
     /// The operator restarts: a Windows process without a supervisor.
     Manual,
@@ -39,7 +33,6 @@ struct Server {
 
 /// Absent in processes that are not servers, such as management commands.
 static SERVER: OnceLock<Server> = OnceLock::new();
-/// Set when the server stops to start the swapped-in binary.
 static RESTART: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn register(stop: Arc<Signal>) {
@@ -56,9 +49,6 @@ pub(crate) fn current() -> Launch {
     }
 }
 
-/// Starts the installed binary: beside this server to take over from it, or after it stops
-/// cleanly. Call after the apply finishes.
-///
 /// False when the operator has to restart; the server keeps running then.
 pub(crate) fn request_restart() -> bool {
     let Some(server) = SERVER.get() else {
@@ -83,8 +73,7 @@ fn restart(stop: &Signal) {
     stop.raise();
 }
 
-/// Asks from its own thread, so the update job that called this finishes first and its result is
-/// handed over with the job list.
+/// On its own thread, so the job that called this ends first and its result goes along.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn hand_over_or_restart(stop: Arc<Signal>) {
     use crate::supervisor::Requested;
@@ -112,7 +101,6 @@ pub(crate) fn restart_requested() -> bool {
 }
 
 #[cfg(unix)]
-/// The installed binary with this process's arguments and `argv[0]`.
 pub(crate) fn installed_command(install: &Install) -> std::process::Command {
     use std::os::unix::process::CommandExt;
 
@@ -126,10 +114,7 @@ pub(crate) fn installed_command(install: &Install) -> std::process::Command {
 }
 
 #[cfg(unix)]
-/// Replaces this process with the installed binary. The PID stays, so the service manager sees no
-/// exit. Files and sockets are CLOEXEC, so locks and listeners do not carry over.
-///
-/// Returns only when exec fails.
+/// The PID stays, so the service manager sees no exit. Returns only when exec fails.
 pub(crate) fn exec_installed(install: &Install) -> std::io::Error {
     use std::os::unix::process::CommandExt;
 
@@ -137,9 +122,7 @@ pub(crate) fn exec_installed(install: &Install) -> std::io::Error {
     installed_command(install).exec()
 }
 
-/// Starts the restored binary after a failed trial. A server that never got ready may never check
-/// the stop flag, so this does not wait for a clean shutdown. A Windows console cannot start it, so
-/// this asks for a restart and exits.
+/// A server that never got ready may never check the stop flag, so this does not wait.
 pub(crate) fn start_reverted() -> ! {
     crate::tui::leave();
     #[cfg(unix)]
@@ -160,11 +143,7 @@ pub(crate) fn start_reverted() -> ! {
     std::process::exit(1)
 }
 
-/// Starts the swapped-in binary once the server has stopped after an apply. A supervised child
-/// exits with the update code and leaves it to the parent. A Unix single process execs it; if that
-/// fails, it reverts the swap and execs the restored binary.
-///
-/// Returns only when neither could start, with the reason.
+/// Returns only when neither version could start, with the reason.
 pub(crate) fn start_installed() -> String {
     crate::tui::leave();
     if super::install::supervised_child() {

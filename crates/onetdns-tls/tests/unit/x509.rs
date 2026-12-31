@@ -2,8 +2,6 @@ use super::*;
 use crate::msg::consts;
 
 #[test]
-/// A scheme that does not fit the key is the peer's fault, not the certificate's, and a wrong
-/// signature is decrypt_error. Mixing them sends the peer the wrong alert.
 fn tls_signature_failures_name_their_cause() {
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
     use p256::pkcs8::DecodePrivateKey;

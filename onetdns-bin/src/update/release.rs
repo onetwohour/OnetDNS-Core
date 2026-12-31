@@ -1,6 +1,4 @@
-//! Finds new versions among GitHub releases and downloads executables. Only tag names are read from
-//! the listing; download URLs are built under the fixed repository, and versions and hashes come
-//! only from the signed manifest.
+//! Only tag names are taken from the listing; the rest comes from the signed manifest.
 
 use std::fs::File;
 use std::io::Read;
@@ -14,7 +12,6 @@ use onetdns_http::{HostResolver, HttpError, Resp};
 use super::manifest::{self, Asset, ManifestError, Scheme, TrustedKeys};
 use super::version::Version;
 
-/// The first page holds the 30 most recent releases.
 const RELEASES_API: &str = "https://api.github.com/repos/onetwohour/OnetDNS-Core/releases";
 const DOWNLOAD_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases/download";
 const RELEASE_PAGE_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases/tag";
@@ -22,10 +19,8 @@ const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
 const EXECUTABLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// A verified release and the executable this binary takes from it.
 pub(crate) struct Release {
     pub(crate) version: String,
-    /// The one matching this binary's asset key.
     pub(crate) asset: Asset,
 }
 
@@ -33,7 +28,7 @@ pub(crate) struct Release {
 pub(crate) enum Finding {
     UpToDate,
     Available(Release),
-    /// Self-update cannot install the highest candidate; lower candidates are not tried.
+    /// Lower candidates are not tried.
     Manual {
         version: String,
         reason: String,
@@ -44,8 +39,7 @@ pub(crate) fn release_page(version: &str) -> String {
     format!("{RELEASE_PAGE_BASE}/v{version}")
 }
 
-/// A bad manifest signature or a failed fetch is an error; a release that needs a manual install is
-/// a result.
+/// A release that needs a manual install is a result, not an error.
 pub(crate) fn check(
     current: &Version,
     channel: UpdateChannel,
@@ -83,7 +77,7 @@ pub(crate) fn check(
     open_release(manifest.as_deref(), &signatures, &version, target, keys)
 }
 
-/// Downloads the executable to a file in `folder`. What it holds is checked when it is staged.
+/// What it holds is checked when it is staged.
 pub(crate) fn download(
     release: &Release,
     folder: &Path,
@@ -100,13 +94,12 @@ pub(crate) fn download(
         .map_err(|error| failed(&url, error))
 }
 
-/// The version is signature-checked or parsed from a tag, so it goes into the path as is.
+/// The version is signature-checked or parsed from a tag, so it goes in as is.
 fn asset_url(version: &str, file: &str) -> String {
     format!("{DOWNLOAD_BASE}/v{version}/{file}")
 }
 
-/// None for a 404. Names resolve only through `resolver`, and internal addresses are never
-/// connected to, redirects included.
+/// None for a 404. Never connects to internal addresses, redirects included.
 fn fetch(url: &str, timeout: Duration, resolver: &HostResolver) -> Result<Option<Resp>, String> {
     let response = onetdns_http::get(url, Some(timeout))
         .resolver(resolver.clone())
@@ -124,7 +117,6 @@ fn failed(url: &str, error: impl std::fmt::Display) -> String {
     format!("Could not download {url}: {error}")
 }
 
-/// Only tag names are read; tags that do not start with v or do not parse as versions are skipped.
 fn newest_candidate(
     listing: Resp,
     current: &Version,
@@ -140,9 +132,7 @@ fn newest_candidate(
     Ok(newest)
 }
 
-/// `manifest` is None when the release lacks it, and `signatures` holds the signatures it has. A
-/// bad signature is an error rather than a manual-install notice: it may be a key change, but it
-/// may also be a replaced asset.
+/// A bad signature is an error: it may be a key change or a replaced asset.
 fn open_release(
     manifest: Option<&[u8]>,
     signatures: &[(Scheme, Vec<u8>)],

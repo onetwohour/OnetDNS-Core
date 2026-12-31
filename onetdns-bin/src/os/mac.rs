@@ -1,11 +1,3 @@
-//! Client hardware addresses and vendors. A source on the server's own network is named by the MAC
-//! address the system neighbor table gives, else by the DHCPv4 lease the server gave it, and a
-//! relay in `edns_mac_trusted` names the device it relays for by the MAC address it puts in the
-//! query; client profiles, views and `acl_deny_ids` can name it.
-//!
-//! A failed read of the table leaves devices without a lease unnamed, so rules that name them match
-//! nothing until a read works.
-
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,22 +18,15 @@ mod vendors;
 use neighbors::Neighbors;
 pub use vendors::VendorDb;
 
-/// Between reads where the system does not report changes to the table.
 const REFRESH_SECS: u64 = 30;
 
-/// The process keeps one (`ServeShared`), so a generation that restarts keeps the table and its
-/// thread.
+/// One a process (`ServeShared`), so a restarted generation keeps the table.
 pub struct MacCache {
-    /// Swapped as a whole on refresh.
     map: Arc<SnapshotCell<Neighbors>>,
-    /// The DHCPv4 pool's, while the server runs one.
     leases: SnapshotCell<Option<Arc<SnapshotCell<LeaseHolders>>>>,
-    /// Sources trusted to name the device they relay for (`edns_mac_trusted`).
     relays: SnapshotCell<NetIndex>,
-    /// Lookups answer only while the config names a MAC address.
     wanted: AtomicBool,
     refresh: Mutex<Refresh>,
-    /// Ends the refresh thread when the cache is dropped.
     stop: Arc<Signal>,
 }
 
@@ -60,20 +45,16 @@ impl Default for MacCache {
 
 #[derive(Default)]
 enum Refresh {
-    /// The first config that names a MAC address starts the thread.
     #[default]
     Idle,
-    /// Reads until the cache is dropped, since a later config may name a MAC address again.
+    /// Until the cache is dropped, as a later config may name a MAC address again.
     Running(JoinHandle<()>),
-    /// The table was given and nothing reads the system's.
     #[cfg(test)]
     Fixed,
 }
 
 impl MacCache {
-    /// `relayed`, the MAC address in the query, if `ip` is a trusted relay; else the device the
-    /// neighbor table or a lease names for `ip`. The neighbor table decides an address it lists,
-    /// even one it names no device for: the device that sent is the one it saw.
+    /// The neighbor table wins over a lease: it saw the device that sent.
     pub fn lookup(&self, ip: IpAddr, relayed: Option<MacText>) -> Option<ClientId<'static>> {
         if let Some(mac) = relayed.filter(|_| self.relays.load().contains(&ip)) {
             return Some(ClientId::Relay(mac));
@@ -89,13 +70,10 @@ impl MacCache {
         Some(ClientId::Lease(mac))
     }
 
-    /// Names devices by the leases these holders track, or by none once DHCPv4 stops.
     pub(crate) fn follow_leases(&self, holders: Option<Arc<SnapshotCell<LeaseHolders>>>) {
         self.leases.store(Arc::new(holders));
     }
 
-    /// Looks clients up while `cfg` names a MAC address (`Config::matches_by_mac`), the first time
-    /// starting the refresh thread, and trusts the relays it lists in `edns_mac_trusted`.
     pub(crate) fn follow(&self, cfg: &Config) -> std::io::Result<()> {
         let wanted = cfg.matches_by_mac();
         if wanted {
@@ -123,8 +101,6 @@ impl MacCache {
     }
 }
 
-/// Reads the table again on each reported change that may matter, or every `REFRESH_SECS` where
-/// the system reports none and after a read that failed.
 fn refresh(map: &SnapshotCell<Neighbors>, stop: &Signal) {
     // Subscribed before the first read, so no change falls between the two.
     let mut changes = neighbors::Changes::subscribe().inspect_err(unfollowed).ok();
@@ -152,8 +128,7 @@ fn unfollowed(error: &std::io::Error) {
     }
 }
 
-/// A failed read empties the table: an address may have passed to another device since the last
-/// read that worked.
+/// Emptied on failure, as an address may have passed to another device.
 fn store(map: &SnapshotCell<Neighbors>, healthy: &mut bool, read: std::io::Result<Neighbors>) {
     match read {
         Ok(neighbors) => {

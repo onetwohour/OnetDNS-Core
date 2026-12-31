@@ -45,8 +45,6 @@ fn infra_success_clears_fail_cooldown() {
 }
 
 #[test]
-/// Pushed back but still listed, since the query must ask it when the first server does not
-/// answer.
 fn failed_servers_are_asked_last_until_cooldown_expires() {
     let r = Recursor::new(vec![], Duration::from_millis(100));
     let failed: SocketAddr = "8.8.8.8:53".parse().unwrap();
@@ -69,8 +67,6 @@ fn failed_servers_are_asked_last_until_cooldown_expires() {
 }
 
 #[test]
-/// Dropping a once-failed server from the list would fail the query when the remaining server
-/// is silent, even though the dropped one has recovered.
 fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
     const PORT: u16 = 5425;
     let recovered = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 94)), PORT);
@@ -101,9 +97,6 @@ fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
 }
 
 #[test]
-/// A server that failed once may have lost one packet and is still asked. Asking servers that
-/// failed repeatedly would spend the full timeout on each query, and ending in `NoReachableNs`
-/// would keep the bin from moving to the fallback.
 fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
     let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = blackhole.local_addr().unwrap();
@@ -232,8 +225,6 @@ fn a_server_whose_back_off_ended_is_probed_by_one_query() {
 }
 
 #[test]
-/// Failures while the server is down are not counted, so queries sent just before it went down
-/// do not push the back-off straight to the maximum.
 fn a_down_server_backs_off_exponentially() {
     let r = Recursor::new(vec![], Duration::from_millis(100));
     let ip: IpAddr = "8.8.4.4".parse().unwrap();
@@ -267,9 +258,7 @@ fn a_down_server_backs_off_exponentially() {
     failed_ago(&r, SERVER_DOWN_BASE * 2 + half);
     assert_eq!(asking_order(&r, &[server], &zone), vec![server]);
 
-    // Moves the check time forward rather than the failure time back: Instant counts from
-    // around boot, so on a host up for less than the maximum the failure time cannot move that
-    // far back.
+    // Instant counts from around boot, so the failure time may not move back that far.
     let mut infra = r.infra.lock(&key);
     let state = infra.get_mut(&key).unwrap();
     state.consecutive_failures = u8::MAX;
@@ -296,8 +285,6 @@ fn dns_protocol_error_does_not_open_transport_cooldown() {
 }
 
 #[test]
-/// Parent and child zones often share servers; treating a server measured slow in the child as
-/// new in the parent would ask it first for the parent's DNSKEY.
 fn round_trip_time_is_shared_across_zones() {
     let recursor = Recursor::new(vec![], Duration::from_millis(100));
     let slow: SocketAddr = "8.8.8.8:53".parse().unwrap();
@@ -313,8 +300,6 @@ fn round_trip_time_is_shared_across_zones() {
 }
 
 #[test]
-/// A client could spend the query's time on a slow server of its own, then lead the query to any
-/// other server.
 fn a_server_asked_too_late_to_answer_is_not_at_fault() {
     let server: SocketAddr = "8.8.8.8:53".parse().unwrap();
     let zone = Name::root();

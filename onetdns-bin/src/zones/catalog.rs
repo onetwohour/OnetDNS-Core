@@ -1,5 +1,3 @@
-//! Catalog zones (RFC 9432): the one this server publishes, and the members of one it follows.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,11 +11,7 @@ use sha2::{Digest, Sha256};
 use super::edit::{swap_zone_journaled, zone_records_without_closing_soa, Replaced};
 use super::{serial_gt, ZoneState};
 
-/// The zones the catalog lists, as the PTR targets at its member nodes `<id>.zones.<catalog>`:
-/// lowercase, sorted, without duplicates. A PTR further down is a member property such as `coo`,
-/// whose target is another catalog. RFC 9432 forbids using a broken catalog: one with two PTRs at
-/// a member node, or without exactly one TXT at `version.<catalog>` naming a schema version the
-/// consumer supports.
+/// RFC 9432 forbids using a broken catalog.
 pub(crate) fn catalog_members(records: &[Record], catalog: &Name) -> Result<Vec<Name>, String> {
     check_catalog_version(records, catalog)?;
     let node_labels = catalog.num_labels() + 2;
@@ -97,7 +91,6 @@ fn check_catalog_version(records: &[Record], catalog: &Name) -> Result<(), Strin
     }
 }
 
-/// The name of the catalog this server publishes, if any.
 pub(super) fn served_catalog(cfg: &Config) -> Option<Name> {
     let name = cfg.catalog_serve.as_deref()?;
     let origin = Name::from_str(name);
@@ -107,16 +100,13 @@ pub(super) fn served_catalog(cfg: &Config) -> Option<Name> {
     origin.ok()
 }
 
-/// Marks the catalog this server publishes, so the publisher never replaces another zone that a
-/// source or transfer put at that name.
+/// So the publisher never replaces a zone another source put at that name.
 const PUBLISHER: &str = "catalog publisher";
 
 pub(super) fn is_published(zone: &onetdns_authority::Zone) -> bool {
     zone.source_name() == Some(PUBLISHER)
 }
 
-/// The catalog this server publishes at `origin`, listing every other zone in `store`, with the
-/// serial it is built under, to be recorded once it is served. None when it cannot be built.
 pub(super) fn build_catalog(
     store: &onetdns_authority::ZoneStore,
     origin: &Name,
@@ -144,13 +134,9 @@ pub(super) fn build_catalog(
     }
 }
 
-/// Catalog serials follow Unix seconds, so republishing at most once a second keeps them on the
-/// clock, and changes within that second share one rebuild.
+/// Serials follow Unix seconds, so one a second keeps them on the clock.
 const PUBLISH_CHECK: Duration = Duration::from_secs(1);
 
-/// Keeps the published catalog listing the zones the store holds while it serves: source watchers,
-/// secondary transfers and catalogs this server follows add and remove zones without rebuilding the
-/// store from the config.
 pub(super) fn keep_catalog_current(zones: ZoneState, origin: Name, stop: &Signal) {
     let mut publisher = CatalogPublisher {
         zones,
@@ -165,7 +151,6 @@ pub(super) fn keep_catalog_current(zones: ZoneState, origin: Name, stop: &Signal
 struct CatalogPublisher {
     zones: ZoneState,
     origin: Name,
-    /// The origin set the last check saw; None before the first.
     seen: Option<u64>,
 }
 
@@ -179,9 +164,7 @@ impl CatalogPublisher {
         }
     }
 
-    /// Replaces only the catalog this server published, and only while it is still the one served:
-    /// a config rebuild meanwhile has published its own, and one that dropped the catalog leaves
-    /// nothing to replace.
+    /// A config rebuild meanwhile may have published its own or dropped the catalog.
     fn republish(&self, store: &onetdns_authority::ZoneStore) {
         let Some(held) = store
             .zone_exact(&self.origin)
@@ -217,8 +200,7 @@ impl CatalogPublisher {
     }
 }
 
-/// Must not change between builds: a consumer resets a member whose ID changes. Zero keys and the
-/// 0xff terminator keep the IDs earlier releases published.
+/// Must not change between builds: a consumer resets a member whose ID changes.
 fn catalog_member_id(member: &Name) -> String {
     let mut h = onetdns_security::siphash::SipHasher13::new_with_keys(0, 0);
     h.write(member.to_ascii_lower().as_bytes());
@@ -226,26 +208,21 @@ fn catalog_member_id(member: &Name) -> String {
     format!("m{:016x}", h.finish())
 }
 
-/// Serials of the catalog this server publishes. A consumer transfers the catalog only when its
-/// serial rises, so the same content keeps its serial and new content gets one above every serial
-/// issued before, across rebuilds and restarts and whatever the clock does.
+/// A consumer transfers only when the serial rises, so none is ever issued twice.
 pub(crate) struct CatalogSerials {
     /// None keeps the last issue in memory only.
     path: Option<PathBuf>,
     last: Mutex<Last>,
 }
 
-/// The last serial issued, and whether the state file holds it.
 struct Last {
     issued: Option<Issued>,
-    /// A failed save is tried again, so a restart whose clock went back cannot issue a serial at or
-    /// below it.
+    /// Tried again, so a restart whose clock went back cannot issue an old serial.
     saved: bool,
-    /// The save before failed: a run of failures is logged once, and so is the save that ends it.
+    /// A run of failures is logged once, and so is the save that ends it.
     failing: bool,
 }
 
-/// A serial and the digest of the content it was issued for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Issued {
     serial: u32,
@@ -253,8 +230,6 @@ pub(super) struct Issued {
 }
 
 impl CatalogSerials {
-    /// Kept beside the config file, as the Raft state is, and continued from what an earlier run
-    /// left there.
     pub(crate) fn beside(config: Option<&Path>) -> Self {
         let path = config.map(|config| {
             let mut path = config.as_os_str().to_os_string();
@@ -272,8 +247,7 @@ impl CatalogSerials {
         }
     }
 
-    /// What content with `digest` is published under. Nothing is issued until it is recorded, so a
-    /// catalog that is built and not served leaves no trace.
+    /// Nothing is issued until it is recorded.
     fn next(&self, digest: [u8; 32], now: u64) -> Issued {
         let serial = match self.last.lock_recover().issued {
             Some(last) if last.digest == digest => last.serial,
@@ -283,8 +257,6 @@ impl CatalogSerials {
         Issued { serial, digest }
     }
 
-    /// `issued` is the serial of the catalog at `origin` that is about to be served beside the
-    /// other zones of `store`.
     pub(super) fn record(
         &self,
         issued: Issued,
@@ -303,7 +275,6 @@ impl CatalogSerials {
         onetdns_core::info!(event = "authority.catalog_published", catalog = %origin.to_ascii_lower(), members, serial = issued.serial, "Published catalog DNS zone");
     }
 
-    /// Saves an issue whose save failed before.
     pub(super) fn save_pending(&self) {
         self.save(&mut self.last.lock_recover());
     }
@@ -334,7 +305,6 @@ impl CatalogSerials {
 /// A serial in decimal, a space, the digest in hex, and a newline.
 const STATE_MAX_BYTES: u64 = 10 + 1 + 64 + 1;
 
-/// None when an earlier run saved nothing usable at `path`.
 fn read_issued(path: &Path) -> Option<Issued> {
     let read = match onetdns_core::fs::read_text_limited(path, STATE_MAX_BYTES) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -358,7 +328,7 @@ fn parse_issued(text: &str) -> Option<Issued> {
     fields.next().is_none().then_some(Issued { serial, digest })
 }
 
-/// The clock unless it does not pass `last`, so a clock set back cannot lower the serial.
+/// A clock set back cannot lower the serial.
 fn next_serial(last: u32, now: u64) -> u32 {
     let clock = clock_serial(now);
     if serial_gt(clock, last) {
@@ -368,12 +338,11 @@ fn next_serial(last: u32, now: u64) -> u32 {
     }
 }
 
-/// Unix seconds wrapped to 32 bits, as serials wrap.
 fn clock_serial(now: u64) -> u32 {
     (now & u64::from(u32::MAX)) as u32
 }
 
-/// Every record of the catalog, the SOA first with serial 0 until one is issued.
+/// The SOA first, with serial 0 until one is issued.
 fn catalog_records(origin: &Name, members: &[Name]) -> Result<Vec<Record>, String> {
     let apex = origin.to_ascii_lower();
     let mut records = Vec::with_capacity(members.len() + 3);
@@ -412,8 +381,7 @@ fn catalog_soa(origin: &Name, serial: u32) -> Record {
     )
 }
 
-/// Equal records give an equal digest in any run. It covers the catalog's name, so a renamed
-/// catalog is new content.
+/// Covers the catalog's name, so a renamed catalog is new content.
 fn catalog_digest(records: &[Record]) -> [u8; 32] {
     let mut digest = Sha256::new();
     for record in records {

@@ -5,7 +5,6 @@ use onetdns_core::test_scratch::ScratchDir;
 
 const INTERVAL: u64 = 100;
 
-/// A zone that rolls, with the steps taken by hand.
 struct Roll {
     _dir: ScratchDir,
     zones: [RollingZone; 1],
@@ -13,7 +12,6 @@ struct Roll {
 }
 
 impl Roll {
-    /// In `phase` with its wait over, and the key files that phase holds.
     fn at(phase: Phase) -> Roll {
         let dir = ScratchDir::new();
         let zone = RollingZone {
@@ -48,7 +46,6 @@ impl Roll {
         &self.zones[0]
     }
 
-    /// Serves the zone with `ttl` as its longest TTL.
     fn serve_ttl(&self, ttl: u32) {
         let text = format!(
             "$TTL 60\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns {ttl} IN A 192.0.2.1\n"
@@ -60,7 +57,6 @@ impl Roll {
         .unwrap()])));
     }
 
-    /// One check, with `reload` serving the zones.
     fn check(&self, reload: impl FnOnce() -> Result<(), String>) {
         roll_due(&self.zones, INTERVAL, &self.store, reload);
     }
@@ -77,7 +73,6 @@ impl Roll {
         self.zone().save(ended).unwrap();
     }
 
-    /// The active, next and old keys.
     fn keys(&self) -> [Option<String>; 3] {
         let zsk = &self.zone().zsk;
         [zsk.clone(), next_path(zsk), prev_path(zsk)].map(|slot| std::fs::read_to_string(slot).ok())
@@ -115,8 +110,6 @@ fn a_roll_publishes_the_next_key_signs_with_it_and_drops_the_old_one() {
 }
 
 #[test]
-/// A wait counted from before the zones were served, or for a step they never served, would let
-/// the old key leave the DNSKEY set before validators saw the new one sign.
 fn a_wait_counts_from_when_the_step_was_served() {
     let roll = Roll::at(Phase::Stable);
     let mut served = 0;
@@ -140,7 +133,6 @@ fn a_wait_counts_from_when_the_step_was_served() {
 }
 
 #[test]
-/// A stop after the key files changed leaves the same files as a failed reload.
 fn a_step_the_zones_did_not_serve_is_finished_at_the_next_check() {
     for (phase, next) in [
         (Phase::Stable, Phase::Publish),
@@ -170,7 +162,6 @@ fn a_step_the_zones_did_not_serve_is_finished_at_the_next_check() {
 
 #[test]
 #[cfg(unix)]
-/// The flush fails after the state file was replaced, so the state on disk is the new one.
 fn a_state_that_was_replaced_but_not_flushed_matches_the_keys() {
     let flushing_fails = |fail| {
         onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|flag| flag.set(fail));
@@ -194,7 +185,6 @@ fn a_state_that_was_replaced_but_not_flushed_matches_the_keys() {
 }
 
 #[test]
-/// What the old key signed under the higher TTL may still be cached.
 fn lowering_the_ttl_does_not_shorten_the_wait_for_the_old_key() {
     for lowered_in in [Phase::Publish, Phase::Activate] {
         let roll = Roll::at(Phase::Stable);
@@ -278,7 +268,6 @@ fn a_roll_without_a_readable_state_starts_over_from_stable() {
 }
 
 #[test]
-/// A next key of another algorithm would fail the load that activates it.
 fn the_next_zsk_keeps_the_zone_algorithm() {
     let mut roll = Roll::at(Phase::Stable);
     for algorithm in [
@@ -299,8 +288,6 @@ fn the_next_zsk_keeps_the_zone_algorithm() {
 }
 
 #[test]
-/// A config apply restarts this job while it holds the config write lock, and waits for the
-/// old job to end. A generation ending under a config apply stops the job without waking it.
 fn a_rollover_told_to_stop_while_waiting_for_the_config_lock_ends_without_a_step() {
     use std::time::{Duration, Instant};
 
@@ -324,7 +311,6 @@ fn a_rollover_told_to_stop_while_waiting_for_the_config_lock_ends_without_a_step
     restart(&cfg).unwrap()();
 
     let held = config_write_lock().lock();
-    // The job checks after a second, then waits for the lock.
     std::thread::sleep(Duration::from_millis(1500));
     let applying = {
         let (restart, cfg) = (restart.clone(), cfg.clone());
@@ -336,7 +322,6 @@ fn a_rollover_told_to_stop_while_waiting_for_the_config_lock_ends_without_a_step
     }
     let restarted = applying.is_finished();
     let while_held = roll.keys();
-    // The job the restart started waits for the lock in turn.
     std::thread::sleep(Duration::from_millis(1500));
     jobs.replace_all(None);
     drop(held);
@@ -397,7 +382,6 @@ fn path_slots() {
 }
 
 #[test]
-/// A short period must not end a wait before validators drop what they cached.
 fn waits_scale_with_the_period_and_outlast_cached_keys_and_signatures() {
     let waits = |interval| {
         [Phase::Stable, Phase::Publish, Phase::Activate].map(|phase| {

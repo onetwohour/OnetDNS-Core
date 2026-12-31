@@ -1,5 +1,3 @@
-//! A connection with a TCP socket of its own.
-
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -13,22 +11,16 @@ use super::{Common, Context, Engine};
 use crate::stream::inbox::{Left, Then};
 use crate::stream::{Next, Received, Session};
 
-/// Its methods return false for the connection to close.
 pub(super) struct Tcp {
     watch: Watch,
     pub(super) stream: TcpStream,
     pub(super) session: Box<dyn Session>,
     pub(super) unread: Vec<u8>,
-    /// Output the socket had no room for, sent up to `sent`.
     pub(super) out: Vec<u8>,
     pub(super) sent: usize,
-    /// When the client must have taken more of the output.
     taking: Pace,
-    /// What runs once `out` has left.
     left: Vec<Left>,
-    /// Why the client's input ended.
     cut: Option<ErrorKind>,
-    /// The listener stopped while the session needed nothing.
     missed_stop: bool,
 }
 
@@ -116,7 +108,6 @@ impl Tcp {
         true
     }
 
-    /// None closes the connection.
     pub(super) fn receive(
         &mut self,
         common: &mut Common,
@@ -204,7 +195,6 @@ impl Tcp {
         }
     }
 
-    /// The listener has stopped.
     pub(super) fn stop(&mut self, common: &Common, now: Instant) {
         if self.out.is_empty() {
             self.taking.begin(now);
@@ -216,7 +206,6 @@ impl Tcp {
         }
     }
 
-    /// The connection closes once the queries asked on it have ended.
     fn end(&mut self, common: &mut Common) {
         common.next = Next::End;
         self.unread = Vec::new();
@@ -231,7 +220,7 @@ impl Tcp {
         drained
     }
 
-    /// Lets the session have the last word. A client that was told to leave cut nothing short.
+    /// A client that was told to leave cut nothing short.
     pub(super) fn close(mut self, common: &Common, cx: &mut Context<'_>) {
         let cut = self.cut.filter(|_| !common.listener.is_stopped());
         cx.out.clear();
@@ -266,7 +255,6 @@ impl Tcp {
         watched.is_ok()
     }
 
-    /// When the connection closes should nothing happen on it. None while it waits for the server.
     pub(super) fn due(&self, common: &Common, idle: Option<Duration>) -> Option<Instant> {
         if !self.out.is_empty() || common.next == Next::Output {
             return self.taking.by();

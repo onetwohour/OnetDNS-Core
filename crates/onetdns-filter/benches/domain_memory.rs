@@ -12,7 +12,6 @@ use onetdns_filter::{
 };
 use onetdns_proto::{Name, RecordType};
 
-/// Counts live bytes and their peak.
 struct TrackingAllocator;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -52,10 +51,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
         CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 
-    /// When the block moved, the old and new buffers are both live during the copy. Counting that
-    /// overlap is what shows the peaks of a doubling container; counting only the growth would make
-    /// the peak always equal what is held. Growing in place has no overlap, so only the difference
-    /// counts.
+    /// A moved block keeps both buffers alive during the copy, which counts toward the peak.
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_pointer = unsafe { System.realloc(pointer, layout, new_size) };
         if new_pointer.is_null() {
@@ -82,7 +78,6 @@ fn mib(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-/// To check that what was stored matches.
 fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x1000_0000_01b3)
@@ -123,7 +118,6 @@ impl Seek for CountingWriter {
     }
 }
 
-/// Memory and stored size by rule count.
 fn main() {
     let rule_count = std::env::var("ONETDNS_DOMAIN_BENCH_RULES")
         .ok()

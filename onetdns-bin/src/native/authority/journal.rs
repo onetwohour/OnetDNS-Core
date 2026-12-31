@@ -1,5 +1,3 @@
-//! The zone change journal that IXFR answers from.
-
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -9,7 +7,6 @@ use onetdns_proto::{RData as ApRData, Record as ApRecord, RecordType as ApRt};
 
 use crate::zones::serial_gt;
 
-/// What changed from one zone serial to the next.
 struct ZoneDelta {
     from: u32,
     to: u32,
@@ -41,7 +38,6 @@ impl Default for ZoneJournal {
 }
 
 impl ZoneJournal {
-    /// Journals the change from `old` to `new`, the zone's records before and after, SOA included.
     pub fn record(&mut self, old: &[ApRecord], new: &[ApRecord]) {
         let (Some((old_soa, from)), Some((new_soa, to))) = (soa_of(old), soa_of(new)) else {
             self.clear();
@@ -125,15 +121,13 @@ fn soa_of(records: &[ApRecord]) -> Option<(&ApRecord, u32)> {
     })
 }
 
-/// A record as the journal compares it: canonical form and TTL, so a name that only changed case
-/// is no change.
+/// Canonical, so a name that only changed case is no change.
 fn key(record: &ApRecord) -> (Vec<u8>, u32) {
     (record.canonical_key(), record.ttl)
 }
 
 type Keyed<'a> = Vec<((Vec<u8>, u32), &'a ApRecord)>;
 
-/// The records `new` deletes from `old` and those it adds, SOA aside.
 fn changes<'a>(old: &'a [ApRecord], new: &'a [ApRecord]) -> (Vec<&'a ApRecord>, Vec<&'a ApRecord>) {
     fn keyed(records: &[ApRecord]) -> Keyed<'_> {
         records

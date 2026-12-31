@@ -1,5 +1,3 @@
-//! The status the management API shows.
-
 use std::time::Duration;
 
 use onetdns_core::json::escape;
@@ -29,7 +27,6 @@ impl RaftHandle {
             )
         };
         let voters = node.voters();
-        // Only the leader hears from every node.
         let keeps_majority = |removed: NodeId| {
             let up = |id: NodeId| id == node.id() || heard(id) == Some(true);
             json_bool(leading.then(|| majority_without(&voters, removed, up)))
@@ -88,9 +85,6 @@ fn json_number(value: Option<u64>) -> String {
     value.map_or_else(|| "null".into(), |value| value.to_string())
 }
 
-/// `expected` says whether the peer should be sending to us steadily: the leader hears from every
-/// follower, a follower only from the leader. Returns `None` when a silent peer has no reason to
-/// send, so nothing can be told.
 fn peer_health(since: Option<Duration>, window: Duration, expected: bool) -> Option<bool> {
     match since {
         Some(age) if age <= window => Some(true),

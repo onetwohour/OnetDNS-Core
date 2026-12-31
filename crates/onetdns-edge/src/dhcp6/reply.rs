@@ -1,5 +1,3 @@
-//! What each client message does to the pool, and the reply it gets.
-
 use super::message::{
     Kind, Reply, Request, ADVERTISE, OPT_CLIENT_ID, OPT_SERVER_ID, OPT_STATUS_CODE, REPLY,
     STATUS_NOT_ON_LINK, STATUS_NO_ADDRS_AVAIL, STATUS_NO_BINDING, STATUS_SUCCESS,
@@ -7,7 +5,7 @@ use super::message::{
 use super::pool::{Binding, Ia, Lease6Pool};
 use super::Dhcp6Config;
 
-/// RFC 9915 recommended T1 and T2 for the configured lease, without overflow.
+/// RFC 9915.
 fn renewal_timers(lease: u32) -> (u32, u32) {
     if lease == u32::MAX {
         return (u32::MAX, u32::MAX);
@@ -15,9 +13,7 @@ fn renewal_timers(lease: u32) -> (u32, u32) {
     (lease / 2, (u64::from(lease) * 4 / 5) as u32)
 }
 
-/// Whether the message is for this server and has what its kind needs. Solicit, Confirm and
-/// Rebind go to every server; the others that touch a lease must name this one, or it would
-/// answer requests sent to another.
+/// Solicit, Confirm and Rebind go to every server; the rest must name this one.
 fn acceptable(request: &Request, cfg: &Dhcp6Config) -> bool {
     let names_us = |server_id: &[u8]| server_id == cfg.server_duid;
     let to_us = match request.kind {
@@ -35,20 +31,16 @@ fn acceptable(request: &Request, cfg: &Dhcp6Config) -> bool {
     to_us && complete
 }
 
-/// Whether this server hands out the address.
 fn in_range(cfg: &Dhcp6Config, address: u128) -> bool {
     (u128::from(cfg.range_start)..=u128::from(cfg.range_end)).contains(&address)
 }
 
-/// Whether the address is in a /64 the range reaches. Interface IDs are 64 bits (RFC 4291), so
-/// a /64 is not split between links.
+/// RFC 4291: interface IDs are 64 bits, so links do not share a /64.
 fn on_link(cfg: &Dhcp6Config, address: u128) -> bool {
     let subnet = |address: u128| address >> 64;
     (subnet(cfg.range_start.into())..=subnet(cfg.range_end.into())).contains(&subnet(address))
 }
 
-/// Success when every address of the IAs is on this link, else NotOnLink. `None` without an
-/// address, which gets no reply.
 fn confirmation(request: &Request, cfg: &Dhcp6Config) -> Option<u16> {
     let mut addresses = request.ias().flat_map(|ia| ia.addresses()).peekable();
     addresses.peek()?;
@@ -59,7 +51,7 @@ fn confirmation(request: &Request, cfg: &Dhcp6Config) -> Option<u16> {
     })
 }
 
-/// `None` for a message that gets no reply. Nothing changes in the pool unless the reply fits.
+/// Nothing changes in the pool unless the reply fits.
 pub(super) fn handle(
     request: &Request,
     pool: &mut Lease6Pool,
@@ -106,7 +98,6 @@ pub(super) fn handle(
         let holder = Ia::new(request.client_id?, ia.iaid)?;
         let named = |held: &Binding| ia.addresses().any(|address| address == held.ip);
         let owned = |held: &Binding| held.leased && named(held);
-        // `None` leaves the IA out of the reply.
         let held = match request.kind {
             Kind::Solicit => Some(pool.offer(&holder).ok_or(STATUS_NO_ADDRS_AVAIL)),
             // Addresses in a Request are hints, and a client may send none.
@@ -127,7 +118,6 @@ pub(super) fn handle(
             },
             Kind::Release => (!pool.release(&holder, owned)).then_some(Err(STATUS_NO_BINDING)),
             Kind::Decline => (!pool.decline(&holder, owned)).then_some(Err(STATUS_NO_BINDING)),
-            // A Confirm is answered above, and an Information-request has no IA.
             Kind::Confirm | Kind::InformationRequest => None,
         };
         match held {

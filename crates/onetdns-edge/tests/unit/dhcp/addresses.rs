@@ -8,7 +8,6 @@ impl AddressUse {
     }
 }
 
-/// At both ends of the address space, where the neighbor of an address does not exist.
 #[test]
 fn runs_hold_what_a_set_of_free_addresses_would() {
     for (first, last) in [(0, 40), (u128::MAX - 40, u128::MAX)] {

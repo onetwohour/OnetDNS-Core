@@ -1,6 +1,3 @@
-//! A config key's type decides how TOML writes it, how the effective config shows it and how the
-//! dashboard edits it. `keys!` turns one table of fields into `Config`, its defaults and `KEYS`.
-
 use std::fmt::{Display, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -15,19 +12,14 @@ use crate::settings::{
 use crate::toml::Value;
 use crate::{Config, Mode};
 
-/// How the dashboard edits a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Bool,
     Int,
     String,
-    /// One of these strings.
     Enum(&'static [&'static str]),
-    /// Strings, one per line.
     Strings,
-    /// Integers, one per line.
     Ints,
-    /// Edited in the config file only.
     Table,
 }
 
@@ -44,15 +36,10 @@ impl Kind {
     }
 }
 
-/// One config key. Built by `keys!`; the fields a row may set are `meta` and `values`, and `read`
-/// and `show` for a key its type does not describe.
 pub struct Key {
     pub name: &'static str,
-    /// The dashboard group.
     pub group: &'static str,
-    /// An int's unit, or an example shown in an empty string or array input.
     pub meta: &'static str,
-    /// The only strings a string key takes; empty takes any.
     pub(crate) values: &'static [&'static str],
     pub(crate) kind: Kind,
     pub(crate) secret: bool,
@@ -89,12 +76,10 @@ impl Key {
         }
     }
 
-    /// Never shown; it can only be replaced.
     pub fn secret(&self) -> bool {
         self.secret
     }
 
-    /// Holds secrets, such as password hashes inside its tables.
     pub fn sensitive(&self) -> bool {
         self.secret || self.holds_secrets
     }
@@ -111,8 +96,7 @@ impl Key {
     }
 }
 
-/// What is wrong with a value, written as the rest of the message after its key: `: must be a
-/// bool`, `[2]: must be a string` for an item, or `[2].path: must be a string` inside it.
+/// Follows the key: `: must be a bool`, or `[2].path: must be a string` inside an item.
 #[derive(Debug)]
 pub(crate) struct Problem(String);
 
@@ -144,7 +128,6 @@ fn choose<'v>(value: &'v Value, values: &[&str]) -> Result<&'v str, Problem> {
     }
 }
 
-/// The effective config, written as one JSON object.
 #[derive(Default)]
 pub(crate) struct Shown(String);
 
@@ -175,33 +158,26 @@ impl Shown {
     }
 }
 
-/// A key's value type.
 pub(crate) trait Setting: Sized {
     const KIND: Kind;
-    /// Shown only as whether it is set.
     const SECRET: bool = false;
     const HOLDS_SECRETS: bool = false;
     fn read(value: &Value) -> Result<Self, Problem>;
     fn show(&self, key: &str, out: &mut Shown);
-    /// How an unset optional value shows.
     fn show_none(key: &str, out: &mut Shown) {
         out.raw(key, "null");
     }
 }
 
-/// An item of a list key.
 pub(crate) trait Item: Sized {
-    /// The kind of the list.
     const KIND: Kind;
     const SECRET: bool = false;
     const HOLDS_SECRETS: bool = false;
-    /// Said of a value that is not an array.
     const LIST: &'static str = match Self::KIND {
         Kind::Table => "must be an array of tables",
         _ => "must be an array",
     };
     fn read(value: &Value) -> Result<Self, Problem>;
-    /// Shows the list; by default only how many items it has.
     fn show(items: &[Self], key: &str, out: &mut Shown) {
         out.raw(key, items.len());
     }
@@ -375,7 +351,6 @@ impl Item for SecretString {
     }
 }
 
-/// Values written as a string with a fixed format.
 macro_rules! formatted {
     ($($ty:ty => $expected:literal),* $(,)?) => {$(
         impl Setting for $ty {
@@ -432,7 +407,6 @@ impl Item for HttpsOrigin {
     }
 }
 
-/// `[name, address]` pairs, shown as how many there are.
 macro_rules! named {
     ($($ty:ty),*) => {$(
         impl Item for (String, $ty) {
@@ -456,8 +430,6 @@ macro_rules! named {
 
 named!(Ipv4Addr, Ipv6Addr);
 
-/// An enum written as one of its names, so the names are the only values the key takes, and the
-/// effective config shows the name the file would hold.
 macro_rules! choices {
     ($($ty:ty { $($variant:ident = $name:literal),* $(,)? })*) => {$(
         impl Setting for $ty {
@@ -502,9 +474,7 @@ choices! {
     KeyExchange { PreferHybrid = "prefer_hybrid", RequireHybrid = "require_hybrid" }
 }
 
-/// Builds `Config`, its `Default` and `KEYS` from one row per key, grouped by dashboard group. A
-/// row is `field: Type = default`, then any of the `Key` fields `meta`, `values`, `read` and
-/// `show`.
+/// A row is `field: Type = default`, then `meta`, `values`, `read` or `show` as needed.
 macro_rules! keys {
     ($(
         $group:ident {
@@ -514,7 +484,6 @@ macro_rules! keys {
             )*
         }
     )*) => {
-        /// The whole config.
         #[derive(Debug, Clone)]
         pub struct Config {
             $($(
@@ -531,8 +500,6 @@ macro_rules! keys {
             }
         }
 
-        /// Every config key, in the order of the rows. The dashboard keeps it within a group and
-        /// orders the groups itself.
         pub static KEYS: &[$crate::key::Key] = &[
             $($(
                 $crate::key::Key {

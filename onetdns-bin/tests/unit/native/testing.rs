@@ -1,5 +1,3 @@
-//! Servers, queries and zones that the tests of several modules share.
-
 use super::*;
 use crate::native::response::base_response;
 use crate::testing::upstream_answering;
@@ -20,8 +18,6 @@ pub(super) fn server(block_list: &str) -> NativeServer {
     server_with_chain(block_list, |base| base)
 }
 
-/// Includes the local-only cut that sits right before the upstream, as in real assembly; without it
-/// the test would measure something else.
 pub(super) fn server_with_chain(
     block_list: &str,
     wrap: impl FnOnce(Arc<dyn Resolver>) -> Arc<dyn Resolver>,
@@ -41,7 +37,6 @@ pub(super) fn server_with_chain(
     .with_features(recursive())
 }
 
-/// The features of a server that resolves names outside its zones.
 pub(super) fn recursive() -> NativeFeatures {
     NativeFeatures {
         recursion_offered: true,
@@ -60,7 +55,6 @@ impl NativeServer {
         self
     }
 
-    /// When required, unsigned requests are rejected.
     pub(super) fn with_tsig(
         self,
         keys: Vec<onetdns_dnssec::tsig::TsigKey>,
@@ -93,7 +87,6 @@ pub(super) fn ctx<'a>() -> RequestCtx<'a> {
     }
 }
 
-/// A lane driven as its thread drives it, keeping what comes out.
 pub(super) struct TestLane<'a> {
     pub(super) lane: crate::native::lane::ServerLane<'a>,
     poller: &'a onetdns_core::poll::Poller,
@@ -101,7 +94,6 @@ pub(super) struct TestLane<'a> {
     pub(super) out: Outbox,
 }
 
-/// What the clients got, how many got nothing, and the queries handed to the synchronous path.
 #[derive(Default)]
 pub(super) struct Outbox {
     pub(super) sent: Vec<Message>,
@@ -161,7 +153,6 @@ impl<'a> TestLane<'a> {
         disposition
     }
 
-    /// Runs the lane until nothing is in flight.
     pub(super) fn finish(&mut self) {
         use onetdns_runtime::Lane;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -285,14 +276,10 @@ pub(super) fn big_zone_store(n: usize) -> Arc<SnapshotCell<onetdns_authority::Zo
     Arc::new(SnapshotCell::new(Arc::new(zs)))
 }
 
-/// Answers every name authoritatively. The few names it answers otherwise give the shapes of answer
-/// the reactor lane must give as the synchronous path does.
 pub(super) fn spawn_parity_authority() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), parity_answer)
 }
 
-/// None for the name the authority is silent on, and for a query with options, which end at the
-/// server under test.
 fn parity_answer(request: &Message) -> Option<Message> {
     let question = request.questions.first()?;
     let options = |opt| Edns::options_in(opt).next().is_some();
@@ -362,14 +349,11 @@ fn parity_answer(request: &Message) -> Option<Message> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// How the parity server resolves a miss: by recursion from the parity authority, or by forwarding
-/// to it.
 pub(super) enum Parity {
     Recurse,
     Forward,
 }
 
-/// `recursor` as the end of a chain, with the name server rules of `ns_rpz`.
 pub(super) fn recursion(recursor: Recursor, ns_rpz: Option<Arc<SharedFilter>>) -> Arc<Recursion> {
     Arc::new(Recursion {
         recursor,
@@ -424,7 +408,6 @@ pub(super) fn parity_server_recording(
     (server.with_recorder(Some(recorder)), stats)
 }
 
-/// The tokens held: a check takes one and a refund gives it back.
 pub(super) struct CountingLimiter(pub(super) AtomicUsize);
 
 impl RateLimiter for CountingLimiter {
@@ -484,7 +467,6 @@ pub(super) fn querylog_recorder() -> (onetdns_control::Recorder, onetdns_control
     )
 }
 
-/// Events are collected on another thread.
 pub(super) fn wait_for_event(
     stats: &onetdns_control::Stats,
     name: &str,

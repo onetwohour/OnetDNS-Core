@@ -1,5 +1,3 @@
-//! The GC instructions (prefix 0xFB): structs, arrays, casts and `i31` references.
-
 use super::{mismatch, ref_of, Compiler, Fixup};
 use crate::wasmrt::op::{Cast, Extend, Op};
 use crate::wasmrt::types::{self, HeapType, RefType, StorageType, ValType};
@@ -91,7 +89,6 @@ impl Compiler<'_, '_, '_> {
         Ok(())
     }
 
-    /// Array instructions other than those on data and element segments.
     fn arrays(&mut self, sub: u32) -> Result<(), Error> {
         match sub {
             6 | 7 => {
@@ -193,7 +190,6 @@ impl Compiler<'_, '_, '_> {
         Ok(())
     }
 
-    /// `array.new_data`, `array.new_elem`, `array.init_data` and `array.init_elem`.
     fn array_segments(&mut self, sub: u32) -> Result<(), Error> {
         match sub {
             9 | 18 => {
@@ -250,7 +246,6 @@ impl Compiler<'_, '_, '_> {
         Ok(())
     }
 
-    /// `ref.test`, `ref.cast`, `br_on_cast` and `br_on_cast_fail`.
     fn casts(&mut self, sub: u32) -> Result<(), Error> {
         match sub {
             20..=23 => {
@@ -314,7 +309,6 @@ impl Compiler<'_, '_, '_> {
         Ok(())
     }
 
-    /// `any.convert_extern`, `extern.convert_any` and the `i31` instructions.
     fn conversions(&mut self, sub: u32) -> Result<(), Error> {
         match sub {
             26 | 27 => {

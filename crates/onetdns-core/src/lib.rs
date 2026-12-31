@@ -1,12 +1,5 @@
-//! Policy traits and primitives shared by the upper crates.
-//!
-//! This is the layer right above onetdns-proto. Its traits are the boundary between the data
-//! plane and the filter, ACL and rate-limit implementations, so upper crates meet only here.
-
-/// Per-client connection limits shared by the TCP and QUIC listeners.
 pub mod admission;
 mod base32hex;
-/// Bounded caches.
 pub mod bounded_map;
 pub mod client;
 mod counter;
@@ -16,44 +9,33 @@ pub mod fs;
 pub mod fuzz;
 mod hex;
 pub mod ipnet;
-/// Confines a panic to the query that caused it.
 pub mod isolation;
 pub mod json;
 mod key_counts;
-/// Listening sockets; the unspecified IPv6 address takes IPv4 too.
 pub mod listen;
 pub mod lock;
 pub mod log;
 pub mod mac;
 pub mod memory;
-/// ML-DSA signing and verification.
 pub mod ml_dsa;
-/// The HTTPS origin the dashboard is published under.
 pub mod origin;
 pub mod pace;
 pub mod places;
-/// What ACLs, rate limits and blocking must guarantee.
 pub mod policy;
-/// Waiting for sockets to become readable or writable.
 pub mod poll;
 #[cfg(unix)]
 pub mod posix;
 mod readers;
 pub mod rng;
-/// RSA signature verification.
 pub mod rsa;
-/// A secret string whose clones share one buffer.
 pub mod secret;
 pub mod sharded;
 pub mod signal;
-/// A value that is replaced as a whole.
 pub mod snapshot;
 pub mod state_line;
 pub mod system_log;
 #[cfg(unix)]
-/// An allocator with a small per-thread cache.
 pub mod talloc;
-/// TCP streams that honor an absolute deadline and a stop signal, and connects that do not block.
 pub mod tcp;
 #[cfg(feature = "test-alloc")]
 pub mod test_alloc;
@@ -63,7 +45,6 @@ pub mod test_scratch;
 pub mod test_sockets;
 pub mod timers;
 pub mod token;
-/// UDP sockets that ICMP errors cannot break.
 pub mod udp;
 pub mod upstream;
 #[cfg(windows)]
@@ -96,16 +77,11 @@ pub use snapshot::{slot_count, thread_slot, Snapshot, SnapshotCell};
 use std::collections::HashMap;
 use std::hash::Hash;
 
-/// Size classes of the thread-local allocator. A request is rounded up to one of these so that
-/// freed blocks of the same class can be reused.
 pub const ALLOC_SIZE_CLASSES: [usize; 12] =
     [16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048];
 
-/// Largest alignment the size classes handle; larger ones go to the system allocator.
 pub const ALLOC_MAX_ALIGN: usize = 16;
 
-/// The smallest class that fits `size`, or `size` itself when no class fits or the alignment is
-/// too large.
 pub fn alloc_class_size(size: usize, align: usize) -> usize {
     if size == 0 || align > ALLOC_MAX_ALIGN {
         return size;
@@ -116,11 +92,7 @@ pub fn alloc_class_size(size: usize, align: usize) -> usize {
     }
 }
 
-/// Locks a mutex even when a panicking thread poisoned it.
-///
-/// Unwrapping a poisoned lock would spread one request's panic to every later request that
-/// takes the lock. Recovery does not make the data consistent: state behind these locks must
-/// stay usable after a partial update.
+/// Unwrapping would spread one request's panic to all; the state may be half updated.
 pub trait MutexExt<T: ?Sized> {
     fn lock_recover(&self) -> std::sync::MutexGuard<'_, T>;
 }
@@ -131,9 +103,7 @@ impl<T: ?Sized> MutexExt<T> for std::sync::Mutex<T> {
     }
 }
 
-/// Returns bucket memory after a peak: shrinks to room for twice the entries once that needs fewer
-/// slots, about when a quarter of the room is used, so it does not churn. Removed entries keep
-/// slots that `HashMap::capacity` leaves out, so only `shrink_to` can tell.
+/// Removed entries keep slots that `HashMap::capacity` leaves out.
 pub fn shrink_if_sparse<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
     if map.is_empty() {
         map.shrink_to_fit();
@@ -142,22 +112,19 @@ pub fn shrink_if_sparse<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
     map.shrink_to(map.len().saturating_mul(2));
 }
 
-/// Seconds since 1970; 0 when the clock reads earlier.
+/// 0 when the clock reads before 1970.
 pub fn unix_now() -> u64 {
     since_epoch().as_secs()
 }
 
-/// [`unix_now`] in milliseconds.
 pub fn unix_now_ms() -> u64 {
     since_epoch().as_millis() as u64
 }
 
-/// [`unix_now`] in microseconds.
 pub fn unix_now_us() -> u64 {
     since_epoch().as_micros() as u64
 }
 
-/// [`unix_now`] in nanoseconds.
 pub fn unix_now_ns() -> u64 {
     since_epoch().as_nanos() as u64
 }
@@ -166,13 +133,11 @@ fn since_epoch() -> std::time::Duration {
     std::time::UNIX_EPOCH.elapsed().unwrap_or_default()
 }
 
-/// Time since boot. Unlike the wall clock it never steps, and unlike `Instant` on Linux and macOS
-/// it keeps counting while the system sleeps.
+/// Never steps, and counts the time the system sleeps, as `Instant` may not.
 pub fn uptime() -> std::time::Duration {
     Uptime::now().since_boot()
 }
 
-/// A point on the [`uptime`] clock in nanoseconds, to measure ages with as `Instant` does.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Uptime(u64);
 
@@ -210,7 +175,6 @@ impl Uptime {
         Uptime(Self::nanos(since_boot).unwrap_or(u64::MAX))
     }
 
-    /// None past the 584 years that a `u64` of nanoseconds holds.
     fn nanos(duration: std::time::Duration) -> Option<u64> {
         u64::try_from(duration.as_nanos()).ok()
     }
@@ -219,7 +183,6 @@ impl Uptime {
         std::time::Duration::from_nanos(self.0)
     }
 
-    /// Zero when `earlier` is later.
     pub fn saturating_duration_since(self, earlier: Uptime) -> std::time::Duration {
         std::time::Duration::from_nanos(self.0.saturating_sub(earlier.0))
     }
@@ -237,7 +200,6 @@ impl Uptime {
     }
 }
 
-/// Saturates: a lifetime too long to count never ends.
 impl std::ops::Add<std::time::Duration> for Uptime {
     type Output = Uptime;
 
@@ -246,7 +208,6 @@ impl std::ops::Add<std::time::Duration> for Uptime {
     }
 }
 
-/// Stops at boot.
 impl std::ops::Sub<std::time::Duration> for Uptime {
     type Output = Uptime;
 
@@ -255,8 +216,7 @@ impl std::ops::Sub<std::time::Duration> for Uptime {
     }
 }
 
-/// `now` plus `wait`. A wait past the last instant `Instant` can hold is cut to at least half of
-/// the time left before it.
+/// `Instant` overflows on a wait too long, so that one is cut.
 pub fn instant_after(now: std::time::Instant, mut wait: std::time::Duration) -> std::time::Instant {
     loop {
         match now.checked_add(wait) {
@@ -266,27 +226,22 @@ pub fn instant_after(now: std::time::Instant, mut wait: std::time::Duration) -> 
     }
 }
 
-/// Both clocks in one unit, read together to move deadlines between them: the wall clock outlives a
-/// restart, and uptime does not move when the wall clock is set. On both, `u64::MAX` means never.
+/// `u64::MAX` means never on both.
 #[derive(Clone, Copy, Debug)]
 pub struct Clocks {
     pub wall: u64,
     pub uptime: u64,
 }
 
-/// Wall clock less uptime in whole seconds, kept by [`Clocks::now`]; `i64::MIN` until it runs.
+/// In whole seconds; `i64::MIN` until `Clocks::now` runs.
 static WALL_LESS_UPTIME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 
 impl Clocks {
-    /// In seconds. The difference between the two clocks is kept from one read to the next until
-    /// the wall clock moves ([`Clocks::wall_moved_since`]), so a time moved to the other clock and
-    /// back is the time it was. `wall` never runs ahead of the wall clock, so a time saved with it
-    /// is never in the future to the next process.
+    /// The difference is kept until the clock moves, so a time converted both ways is itself.
     pub fn now() -> Self {
         Self::read(since_epoch(), uptime(), &WALL_LESS_UPTIME)
     }
 
-    /// `uptime` in both clocks, by the difference `kept` holds unless the wall clock moved from it.
     fn read(
         wall: std::time::Duration,
         uptime: std::time::Duration,
@@ -307,7 +262,6 @@ impl Clocks {
         }
     }
 
-    /// The uptime second a wall-clock deadline falls on; one already past is now.
     pub fn uptime_of(self, wall: u64) -> u64 {
         if wall == u64::MAX {
             return u64::MAX;
@@ -315,7 +269,6 @@ impl Clocks {
         self.uptime.saturating_add(wall.saturating_sub(self.wall))
     }
 
-    /// The wall-clock second an uptime deadline falls on; one already past is now.
     pub fn wall_of(self, uptime: u64) -> u64 {
         if uptime == u64::MAX {
             return u64::MAX;
@@ -323,8 +276,6 @@ impl Clocks {
         self.wall.saturating_add(uptime.saturating_sub(self.uptime))
     }
 
-    /// Whether the wall clock moved against uptime since `earlier`, both read by [`Clocks::now`]:
-    /// someone set it, or a time service slewed it.
     pub fn wall_moved_since(self, earlier: Clocks) -> bool {
         let apart = |clocks: Clocks| clocks.wall.wrapping_sub(clocks.uptime);
         apart(self) != apart(earlier)

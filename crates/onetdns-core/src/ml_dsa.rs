@@ -1,6 +1,4 @@
-//! ML-DSA (FIPS 204) for every signer and verifier in the tree: DNSSEC, TLS certificates and
-//! update manifests. Signatures are pure ML-DSA with an empty context, and private keys take the
-//! RFC 9881 forms.
+//! FIPS 204, pure, with an empty context.
 
 use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes,
@@ -9,9 +7,8 @@ use ml_dsa::{
 pub use ml_dsa::{MlDsa44, MlDsa65, MlDsa87};
 use zeroize::Zeroizing;
 
-/// A parameter set and its algorithm identifier.
 pub trait ParameterSet: MlDsaParams {
-    /// Contents of the DER object identifier (RFC 9881).
+    /// RFC 9881.
     const OID: &'static [u8];
 }
 
@@ -39,8 +36,7 @@ const SEED_LEN: usize = 32;
 /// The RFC 9881 private key holding the seed alone.
 const SEED_ALONE: [u8; 2] = [0x80, SEED_LEN as u8];
 
-/// Keeps the seed to save the key with, the expanded key so signing does not expand it again, and
-/// the encoded public key, which DNSSEC needs for every signature's key tag.
+/// DNSSEC needs the encoded public key for every signature's key tag.
 pub struct SigningKey<P: ParameterSet> {
     seed: Zeroizing<Seed>,
     key: Box<ExpandedSigningKey<P>>,
@@ -48,9 +44,7 @@ pub struct SigningKey<P: ParameterSet> {
 }
 
 impl<P: ParameterSet> SigningKey<P> {
-    /// Expands on a thread of its own with the standard stack: ml-dsa builds the whole key on the
-    /// stack, and in unoptimized builds ML-DSA-87's outgrows the threads that load keys. Panics, as
-    /// `std::thread::spawn` does, when no thread can be started.
+    /// On a thread of its own: ml-dsa builds the key on the stack, which some lack.
     pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
         let seed = Zeroizing::new(Seed::from(*seed));
         std::thread::scope(|scope| scope.spawn(|| Self::expand(seed)).join())
@@ -67,9 +61,7 @@ impl<P: ParameterSet> SigningKey<P> {
         }
     }
 
-    /// The `privateKey` of an RFC 9881 key: the seed alone, or the seed and the expanded key it must
-    /// expand to. RFC 9881 calls a key whose two halves disagree malformed. The expanded key alone
-    /// carries no seed to save the key with.
+    /// RFC 9881 calls a key whose two halves disagree malformed.
     pub fn from_private_key(private_key: &[u8]) -> Option<Self> {
         let (seed, expanded) = seed_of::<P>(private_key)?;
         let key = Self::from_seed(seed.try_into().ok()?);
@@ -78,7 +70,7 @@ impl<P: ParameterSet> SigningKey<P> {
             .then_some(key)
     }
 
-    /// The seed alone, the form RFC 9881 recommends.
+    /// The form RFC 9881 recommends.
     pub fn private_key(&self) -> Zeroizing<[u8; SEED_ALONE.len() + SEED_LEN]> {
         let mut out = Zeroizing::new([0u8; SEED_ALONE.len() + SEED_LEN]);
         out[..SEED_ALONE.len()].copy_from_slice(&SEED_ALONE);
@@ -90,9 +82,7 @@ impl<P: ParameterSet> SigningKey<P> {
         &self.public_key
     }
 
-    /// Hedged, as FIPS 204 recommends: a fault while signing cannot be compared with another
-    /// signature over the same message. The two zero bytes open a pure ML-DSA message with an empty
-    /// context.
+    /// Hedged, as FIPS 204 recommends. The two zero bytes: pure, with an empty context.
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         let rnd = crate::rng::random_array::<32>();
         self.key
@@ -111,7 +101,6 @@ impl<P: ParameterSet> SigningKey<P> {
     }
 }
 
-/// The seed alone, or the seed and the expanded key that follows it.
 fn seed_of<P: ParameterSet>(private_key: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     if let Some(seed) = private_key.strip_prefix(&SEED_ALONE) {
         return Some((seed, None));
@@ -126,7 +115,7 @@ fn seed_of<P: ParameterSet>(private_key: &[u8]) -> Option<(&[u8], Option<&[u8]>)
     (expanded.len() == expanded_len).then_some((seed, Some(expanded)))
 }
 
-/// A tag and a length DER writes in two bytes, as every expanded key's is.
+/// Every expanded key's length takes two bytes.
 fn der_header(tag: u8, len: usize) -> [u8; 4] {
     let [high, low] = u16::try_from(len)
         .expect("expanded keys are shorter than 64 KiB")

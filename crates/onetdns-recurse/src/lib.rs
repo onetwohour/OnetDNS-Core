@@ -1,9 +1,3 @@
-//! Iterative recursive resolution: walks delegations down from the root and decides itself which
-//! servers to trust. Bailiwick is the core safety property: a referral is followed only when it
-//! moves toward the query name and stays inside the current zone; a looser check would let any
-//! server hijack another zone. Referrals, CNAMEs, DNAMEs and side queries each have a budget, so
-//! one query cannot hold this server indefinitely.
-
 mod alias;
 mod exchange;
 mod infra;
@@ -39,26 +33,21 @@ use nameservers::{DelegationEntry, NsAddrEntry};
 pub enum RecurseError {
     NoResponse,
 
-    /// Referral budget spent; possibly a delegation loop.
     TooManyReferrals,
 
     TooManyCnames,
 
     TooManyDnames,
 
-    /// `MAX_TOTAL_QUERIES` asked and still no answer.
     TooManyQueries,
 
-    /// Every delegated server failed to answer or was lame; passed on to the client as is.
     NoReachableNs,
 
-    /// A server went unasked because no socket was free, so the failure says nothing about the
-    /// name or its servers.
+    /// Says nothing about the name or its servers.
     Busy,
 }
 
 impl RecurseError {
-    /// Out of sockets or queries, which says nothing about the name or its servers.
     pub(crate) fn is_shortage(&self) -> bool {
         matches!(self, Self::Busy | Self::TooManyQueries)
     }
@@ -81,48 +70,38 @@ impl std::fmt::Display for RecurseError {
 
 impl std::error::Error for RecurseError {}
 
-/// Shared across threads; every cache sits behind a mutex held briefly on the query path.
 pub struct Recursor {
     roots: Vec<SocketAddr>,
-    /// Deadline for the whole resolution, not each round trip.
+    /// For the whole resolution, not for each round trip.
     timeout: Duration,
 
-    /// Not 53 only in tests.
     port: u16,
     max_referrals: usize,
     max_cnames: usize,
     max_dnames: usize,
 
-    /// How deep name server address lookups may nest.
     max_ns_depth: usize,
 
-    /// Swapped atomically, since automatic updates change it from outside.
     trust_anchors: std::sync::Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
 
-    /// Treats every validation failure as Bogus.
     strict: bool,
 
-    /// Reports validation failures but still answers. Diagnostic only, not for production.
     permissive: bool,
 
-    /// 0x20 encoding: mixed-case query names make spoofing harder.
     caps_for_id: bool,
 
-    /// Asks authorities over TCP only. Whether UDP 53 is intercepted is a property of the host
-    /// network, so the flag is shared with whatever detects it and survives a rebuild on reload.
+    /// Shared, so it survives a reload: interception belongs to the network, not the config.
     authority_tcp: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
-    /// Improves cache hits; cannot be combined with 0x20.
+    /// Cannot be combined with 0x20.
     lowercase_outgoing: bool,
 
     opportunistic: Option<onetdns_forward::OpportunisticEncryption>,
 
-    /// Always validates, ignoring the client's CD bit.
     ignore_cd: bool,
 
     deny_servers: Vec<IpNet>,
 
-    /// When non-empty, only these ranges are queried.
     allow_servers: Vec<IpNet>,
 
     do_ip4: bool,
@@ -130,42 +109,31 @@ pub struct Recursor {
     prefer_ip6: bool,
     prefer_ip4: bool,
 
-    /// Lenient mode falls back to the full name for servers that do not cope with minimization.
     qname_min_strict: bool,
 
-    /// Accepts only name servers the upstream zone handed down.
     harden_referral_path: bool,
 
-    /// Only domains the operator lists explicitly.
     domain_insecure: Vec<Name>,
 
-    /// Lets outsiders check which anchor is in use.
     root_key_sentinel: bool,
 
-    /// Zones above it are not validated.
     nsec3_max_iterations: u16,
 
     recursive_cache_ttl_max: u32,
 
-    /// Failure history per server and zone, which orders the servers to ask. Timeouts and lame
-    /// answers concern whether the server serves that zone, so they are kept per zone.
+    /// Per zone: whether a server serves it, not whether it is up.
     infra: Sharded<BoundedMap<InfraKey, InfraStat>>,
 
-    /// Smoothed RTT per address. RTT depends on the path, not the zone; measuring per zone would
-    /// treat a server known to be slow in one zone as new in its parent and ask it first.
+    /// Per address: the RTT belongs to the path, not to the zone.
     rtt: Sharded<BoundedMap<IpAddr, u32>>,
 
-    /// Saves most side queries.
     ns_addr_cache: Sharded<BoundedMap<Vec<u8>, NsAddrEntry>>,
 
-    /// Saves walking down from the root again.
     deleg_cache: Sharded<BoundedMap<Vec<u8>, DelegationEntry>>,
 
     dnskey_cache: Sharded<BoundedMap<Vec<u8>, DnskeyEntry>>,
-    /// Saves walking the whole chain each time.
     validated_keys: Sharded<BoundedMap<Vec<u8>, ValidatedKeyEntry>>,
 
     #[cfg(test)]
-    /// Stands in for the host's IPv6 route.
     ipv6_route: Option<bool>,
 }

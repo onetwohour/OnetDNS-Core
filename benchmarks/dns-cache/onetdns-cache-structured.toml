@@ -12,5 +12,5 @@ cache_size = 20000
 sharded_cache = false
 prefetch = false
 querylog = false
-# Disable the wire lane without changing this fixture's authoritative TTLs.
+# Closes the wire lane and leaves these TTLs unchanged.
 min_ttl = 1

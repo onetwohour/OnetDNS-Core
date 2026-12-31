@@ -1,5 +1,3 @@
-//! Requests that have not ended: what a connection keeps of them to ask the site once they do.
-
 use onetdns_core::memory::{Buffer, Share};
 
 use crate::server::site::{ask, ask_web, extend_web, Reply, Site};
@@ -13,19 +11,16 @@ pub(super) enum Arriving {
 
 pub(super) struct DohRequest {
     content: Content,
-    /// What `ask` needs of the target, then the body so far.
     bytes: Vec<u8>,
     body_at: usize,
 }
 
-/// A request for the web server, whose budget pays for the body once some of it has come.
 pub(super) struct WebRequest {
     headers: Fields,
     body: Option<Buffer>,
 }
 
 impl Arriving {
-    /// None if `paid` cannot pay to keep `target`.
     pub(super) fn doh(content: Content, target: &[u8], paid: &Share) -> Option<Self> {
         let mut request = DohRequest {
             content,
@@ -37,7 +32,6 @@ impl Arriving {
         kept.then_some(Arriving::Doh(request))
     }
 
-    /// None if `paid` cannot pay to keep `headers`.
     pub(super) fn web(headers: &Fields, paid: &Share) -> Option<Self> {
         let request = Arriving::Web(Box::new(WebRequest {
             headers: headers.clone(),
@@ -46,7 +40,6 @@ impl Arriving {
         paid.resize(0, request.held()).then_some(request)
     }
 
-    /// What the connection's share pays for.
     pub(super) fn held(&self) -> usize {
         match self {
             Arriving::Doh(request) => request.bytes.capacity(),
@@ -54,8 +47,6 @@ impl Arriving {
         }
     }
 
-    /// Keeps `more` of the body. False if `paid` cannot pay for it; an error is the answer to a
-    /// request that must not go on.
     pub(super) fn extend(
         &mut self,
         site: &impl Site,
@@ -76,8 +67,6 @@ impl Arriving {
         }
     }
 
-    /// Asks `site` the request, which ends with `last`. None if `paid` cannot pay to keep `last`.
-    /// A query `site` has no room for is kept whole, to be asked again.
     pub(super) fn ask<'s, S: Site>(
         &mut self,
         site: &'s mut S,

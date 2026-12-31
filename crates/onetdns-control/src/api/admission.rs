@@ -1,5 +1,3 @@
-//! Admission: a request gets a thread once all of it has arrived, in memory its share pays for.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,13 +7,11 @@ use onetdns_core::pace::Pace;
 
 use super::http::{overloaded, Halt};
 
-/// The memory the requests of every management listener may hold until they are answered. It is
-/// apart from that of the DNS listeners, so filling a DNS port does not keep anyone off this API.
+/// Apart from the DNS listeners', so filling a DNS port keeps no one off this API.
 pub fn request_budget() -> Arc<Budget> {
     Holder::ControlRequests.budget().clone()
 }
 
-/// A request that is still coming in.
 pub(super) struct Arriving {
     received: Buffer,
     scan: RequestScan,
@@ -31,7 +27,6 @@ impl Arriving {
         }
     }
 
-    /// Takes what the parser will read of `input`. True once the request is whole.
     pub(super) fn take(
         &mut self,
         mut input: &[u8],
@@ -60,12 +55,10 @@ impl Arriving {
         }
     }
 
-    /// Whether any of it has arrived.
     pub(super) fn begun(&self) -> bool {
         !self.received.is_empty()
     }
 
-    /// When more of it must have arrived.
     pub(super) fn by(&self) -> Option<Instant> {
         self.pace.by()
     }
@@ -75,17 +68,12 @@ impl Arriving {
     }
 }
 
-/// How far a request has been read.
 enum RequestScan {
-    /// The head has not ended within the first `searched` bytes.
     Head { searched: usize },
-    /// The head has ended, and the parser will read `required` bytes in all.
     Body { required: usize },
 }
 
 impl RequestScan {
-    /// Total bytes the parser will read, as far as `received` tells; `received` extends what the
-    /// last call saw. Only new bytes are searched for the end of the head.
     fn required(&mut self, received: &[u8], limit: usize) -> usize {
         const END: &[u8] = b"\r\n\r\n";
         match *self {
@@ -99,7 +87,6 @@ impl RequestScan {
                     *self = Self::Head {
                         searched: received.len().saturating_sub(END.len() - 1),
                     };
-                    // Until it ends, a head may take all the memory for requests.
                     return limit;
                 };
                 let required =
@@ -111,10 +98,7 @@ impl RequestScan {
     }
 }
 
-/// Total bytes the parser will read for a request whose headers are complete. Admits nothing:
-/// only a single valid Content-Length is waited for; duplicates, malformed values,
-/// Transfer-Encoding and requests longer than `limit` count as ready at the headers, so the parser
-/// rejects them at once.
+/// What the parser will reject counts as whole at the headers, so it answers at once.
 fn control_request_required_bytes(header: &[u8], header_end: usize, limit: usize) -> usize {
     let Ok(text) = std::str::from_utf8(&header[..header_end]) else {
         return header_end;

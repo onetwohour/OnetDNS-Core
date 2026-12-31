@@ -1,7 +1,3 @@
-//! TFTP server for PXE boot. The protocol has no authentication, so this side narrows what it
-//! serves and accepts: a file name is a single component, and every open goes through a handle on
-//! the root directory. Reopening by path would let the root change between check and use.
-
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
@@ -27,20 +23,18 @@ const OP_ACK: u16 = 4;
 const OP_ERROR: u16 = 5;
 const BLOCK: usize = 512;
 
-/// Block numbers are 16 bits; a transfer stops before they wrap and become ambiguous.
+/// Block numbers are 16 bits and would become ambiguous once they wrap.
 const MAX_CLASSIC_TRANSFER: u64 = (u16::MAX as u64) * (BLOCK as u64) - 1;
 const MAX_WRITE: u64 = MAX_CLASSIC_TRANSFER;
 const MAX_READ: u64 = MAX_CLASSIC_TRANSFER;
-/// Keeps temporary file names unique.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// The served directory, held as a handle so the path cannot be swapped after the check.
+/// A handle, so the path cannot be swapped after the check.
 struct RootHandle {
     dir: File,
 }
 
 impl RootHandle {
-    /// Refuses a symlink or a non-directory.
     fn open(root: &Path) -> std::io::Result<Self> {
         let canonical = root.canonicalize()?;
         let metadata = canonical.symlink_metadata()?;
@@ -59,8 +53,6 @@ impl RootHandle {
         Ok(Self { dir })
     }
 
-    /// Does not follow symlinks, which could point outside the root, and refuses a file larger than
-    /// a classic transfer carries.
     fn open_read(&self, name: &str) -> std::io::Result<File> {
         let name =
             safe_file_name(name).ok_or_else(|| std::io::Error::other("Unsafe TFTP file name"))?;
@@ -70,8 +62,7 @@ impl RootHandle {
 
         let name = CString::new(std::ffi::OsStr::new(name).as_bytes())
             .map_err(|_| std::io::Error::other("TFTP file name contains NUL"))?;
-        // Without O_NONBLOCK, a FIFO or device under this name would hold the disk thread in open,
-        // before the check below. Reading a regular file ignores the flag.
+        // Without O_NONBLOCK, opening a FIFO would hold the disk thread.
         let fd = unsafe {
             libc::openat(
                 self.dir.as_raw_fd(),
@@ -93,7 +84,7 @@ impl RootHandle {
         Ok(file)
     }
 
-    /// Refuses an existing entry that is not a regular file: a symlink would overwrite its target.
+    /// A symlink would overwrite its target.
     fn validate_final_name(&self, name: &str, allow_overwrite: bool) -> std::io::Result<()> {
         use std::ffi::CString;
         use std::os::fd::AsRawFd;
@@ -135,20 +126,17 @@ impl RootHandle {
     }
 }
 
-/// Received under a temporary name and renamed only when complete, so an interrupted upload never
-/// leaves a half boot image under the real name.
+/// Renamed only when complete, so no half boot image gets the real name.
 struct TempUpload {
     file: Option<File>,
     root: Arc<RootHandle>,
     temp_name: String,
     final_name: String,
     allow_overwrite: bool,
-    /// Without a commit the temporary file is removed on drop.
     committed: bool,
 }
 
 impl TempUpload {
-    /// Fails if the name already exists.
     fn create(root: Arc<RootHandle>, name: &str, allow_overwrite: bool) -> std::io::Result<Self> {
         let name =
             safe_file_name(name).ok_or_else(|| std::io::Error::other("Unsafe TFTP file name"))?;
@@ -194,7 +182,7 @@ impl TempUpload {
             .ok_or_else(|| std::io::Error::other("Upload file is closed"))
     }
 
-    /// Rechecks the target right before renaming; something may have appeared there meanwhile.
+    /// Something may have appeared at the target meanwhile.
     fn commit(mut self) -> std::io::Result<()> {
         if let Some(file) = self.file.take() {
             file.sync_all()?;
@@ -237,9 +225,7 @@ impl Drop for TempUpload {
     }
 }
 
-/// Without overwrite this must succeed only when the target is absent, in one step: checking and
-/// renaming separately would overwrite a file created in between. Platforms without such a rename
-/// link the new name and remove the temporary one.
+/// In one step: a file created between a check and the rename would be overwritten.
 fn atomic_install(
     dirfd: std::os::fd::RawFd,
     temp: *const libc::c_char,
@@ -315,7 +301,6 @@ pub enum Op {
     Write,
 }
 
-/// The request kind and file name, or why the packet is malformed.
 pub fn parse_request(buf: &[u8]) -> Result<(Op, String), &'static str> {
     if buf.len() < 4 {
         return Err("Packet is too short");
@@ -354,7 +339,6 @@ pub fn parse_request(buf: &[u8]) -> Result<(Op, String), &'static str> {
     Ok((op, name.to_string()))
 }
 
-/// Cuts a long message at a character boundary.
 fn error_packet(code: u16, msg: &str) -> Vec<u8> {
     let mut end = msg.len().min(256);
     while end > 0 && !msg.is_char_boundary(end) {
@@ -369,7 +353,6 @@ fn error_packet(code: u16, msg: &str) -> Vec<u8> {
     p
 }
 
-/// Refuses path separators and parent references, which would reach outside the root.
 fn safe_file_name(name: &str) -> Option<&str> {
     let name = name.trim();
     if name.is_empty()
@@ -385,29 +368,22 @@ fn safe_file_name(name: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Loopback, or an address inside one of `nets`.
 fn source_allowed(source: IpAddr, nets: &[IpNet]) -> bool {
     let source = source.to_canonical();
     source.is_loopback() || nets.iter().any(|net| net.contains(&source))
 }
 
-/// Each request gets its own transfer socket, and one thread serves every transfer. A request from
-/// outside the list for its operation is dropped without a reply before it takes a transfer slot,
-/// since the source of a UDP request can be forged.
+/// The source of a UDP request can be forged, so one not allowed gets no reply.
 pub struct Server {
     root: Arc<RootHandle>,
     sock: UdpSocket,
-    /// The listening address, where each transfer gets a port of its own.
     ip: IpAddr,
     read_allow: Vec<IpNet>,
     write_allow: Vec<IpNet>,
     allow_overwrite: bool,
-    /// Opens and reads the files sent.
     reads: Disk,
-    /// Creates, writes and puts in place the files received; present when uploads are allowed.
-    /// Apart from `reads`, so an upload held up by the disk holds up no boot.
+    /// Apart from `reads`, so a slow upload holds up no boot.
     uploads: Option<Disk>,
-    /// Woken by the disk threads.
     waker: Arc<Waker>,
 }
 
@@ -444,7 +420,7 @@ impl Server {
     pub fn run(&self, shutdown: &Signal) {
         let mut transfers: Vec<Transfer<'_>> = Vec::new();
         let mut poll = PacedPoll::default();
-        // Holds a request, which RFC 2347 keeps within 512 bytes, and a DATA packet.
+        // RFC 2347 keeps a request within 512 bytes.
         let mut buf = [0u8; 4 + BLOCK];
         while !shutdown.is_raised() {
             let Ok(stopped) = shutdown.socket() else {
@@ -487,7 +463,6 @@ impl Server {
         }
     }
 
-    /// Takes one request and starts its transfer, unless it is refused.
     fn accept<'s>(&'s self, transfers: &mut Vec<Transfer<'s>>, buf: &mut [u8]) {
         let (len, client) = match self.sock.recv_from(buf) {
             Ok(received) => received,
@@ -521,7 +496,6 @@ impl Server {
         }
     }
 
-    /// The request, when it parses and its source may make it.
     fn admit(&self, packet: &[u8], client: SocketAddr) -> Option<(Op, String)> {
         let may_read = source_allowed(client.ip(), &self.read_allow);
         let may_write = source_allowed(client.ip(), &self.write_allow);
@@ -551,8 +525,7 @@ impl Server {
         Some(request)
     }
 
-    /// Opens the transfer's socket, and hands opening its file to a disk thread. A refusal goes out
-    /// from that socket, as the first packet of the transfer would have.
+    /// A refusal goes out from the socket of the transfer.
     fn start(&self, op: Op, name: String, client: SocketAddr) -> Option<Transfer<'_>> {
         let opened =
             upstream::udp_at(self.ip).and_then(|sock| sock.set_nonblocking(true).map(|()| sock));

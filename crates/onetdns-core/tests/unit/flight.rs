@@ -47,7 +47,6 @@ fn a_waiting_follower_is_woken_with_the_leaders_result() {
     assert_eq!(table.in_flight(), 0);
 }
 
-/// Waiting on itself would hang.
 #[test]
 fn the_leaders_own_thread_goes_alone() {
     let table = table();
@@ -58,7 +57,6 @@ fn the_leaders_own_thread_goes_alone() {
     assert!(table.is_followed(|key| *key == KEY));
 }
 
-/// The thread that hands the request over waits for it as the others do.
 #[test]
 fn a_flight_handed_to_another_thread_is_followed_by_all_who_ask() {
     let table = Arc::new(table());
@@ -83,7 +81,6 @@ fn a_flight_handed_to_another_thread_is_followed_by_all_who_ask() {
     );
 }
 
-/// A follower that joins late waits only for what is left.
 #[test]
 fn followers_waiting_for_one_age_give_up_together() {
     let table = table();
@@ -124,7 +121,6 @@ fn a_follower_gives_up_at_its_deadline() {
     assert_eq!(follow(&table).wait(Duration::from_millis(20)), None);
 }
 
-/// A panic while leading must not leave the followers waiting.
 #[test]
 fn a_leader_dropped_without_a_result_fails_its_followers() {
     let table = table();

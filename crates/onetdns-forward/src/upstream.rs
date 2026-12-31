@@ -1,5 +1,3 @@
-//! Upstreams: where each one is, the transport that reaches it, and one exchange with it.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,8 +35,6 @@ pub enum Transport {
         path: String,
     },
 
-    /// Certificates are fetched as TXT records of `provider_name` and must be signed by
-    /// `public_key`. With a `relay`, everything goes through that Anonymized DNSCrypt relay.
     Dnscrypt {
         provider_name: String,
         public_key: [u8; 32],
@@ -46,9 +42,6 @@ pub enum Transport {
         state: DnscryptState,
     },
 
-    /// Oblivious DoH through the proxy at the upstream's address. `path` already names the target
-    /// in `targethost` and `targetpath`; the target's key config comes from `target_addr`, checked
-    /// against `target_name`.
     Odoh {
         server_name: String,
         path: String,
@@ -56,9 +49,6 @@ pub enum Transport {
         target_addr: SocketAddr,
     },
 
-    /// Oblivious HTTP through the relay resource at the upstream's address and `path`, to the
-    /// gateway at `target_host` that answers DoH at `target_path`. The gateway's key config comes
-    /// from `target_addr`, checked against `target_name`.
     Ohttp {
         server_name: String,
         path: String,
@@ -69,12 +59,10 @@ pub enum Transport {
     },
 }
 
-/// Where an upstream's connections go.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Endpoint {
     Direct(SocketAddr),
-    /// Through a SOCKS5 proxy, which opens the connection and resolves `host` when it is a name.
-    /// Only DoT and DoH run over it; the proxy carries TCP only.
+    /// Only DoT and DoH: the proxy carries TCP alone.
     Socks5 {
         proxy: Arc<Socks5Proxy>,
         host: String,
@@ -114,7 +102,6 @@ impl Upstream {
         }
     }
 
-    /// `server_name` is the name the certificate is checked against.
     pub fn dot(addr: SocketAddr, server_name: impl Into<String>) -> Self {
         Upstream {
             endpoint: Endpoint::Direct(addr),
@@ -124,7 +111,6 @@ impl Upstream {
         }
     }
 
-    /// DoT through `proxy`, which is given `host` as written.
     pub fn dot_via(
         proxy: Arc<Socks5Proxy>,
         host: impl Into<String>,
@@ -153,7 +139,6 @@ impl Upstream {
         }
     }
 
-    /// DoH through `proxy`, which is given `host` as written.
     pub fn doh_via(
         proxy: Arc<Socks5Proxy>,
         host: impl Into<String>,
@@ -183,8 +168,6 @@ impl Upstream {
         }
     }
 
-    /// Tells apart upstreams with the same label, which names a TLS or DNSCrypt server and leaves
-    /// out the address it is reached at.
     pub fn key(&self) -> String {
         match self.transport {
             Transport::Udp | Transport::Tcp => self.label(),
@@ -192,7 +175,6 @@ impl Upstream {
         }
     }
 
-    /// Transport and address, for logs and stats.
     pub fn label(&self) -> String {
         match &self.transport {
             Transport::Udp => self.endpoint.to_string(),
@@ -241,7 +223,6 @@ impl Upstream {
         }
     }
 
-    /// `path` is from `odoh::proxy_request_path`.
     pub fn odoh(
         proxy: SocketAddr,
         server_name: impl Into<String>,

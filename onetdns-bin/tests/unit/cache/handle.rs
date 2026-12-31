@@ -8,12 +8,10 @@ use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use crate::native::ResolveFailure;
 
 impl CacheHandle {
-    /// For generation swap tests.
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.cache, &other.cache)
     }
 
-    /// For tests.
     pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<WireEntry> {
         let key = NormalizedRequestKey::from_request(request)?;
         match &*self.cache.find(key.as_slice())? {
@@ -105,7 +103,6 @@ fn stale_wire_promotion_cannot_replace_a_newer_structured_answer() {
 }
 
 #[test]
-/// Splitting it into two caches would store everything twice.
 fn wire_lookup_uses_filter_generation_without_a_second_lru() {
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
@@ -165,9 +162,6 @@ fn wire_lookup_uses_filter_generation_without_a_second_lru() {
 }
 
 #[test]
-/// Prefetch and lanes store after resolving, and wire promotion happens after the response is
-/// sent; an answer stored after a clear in between was built from the old config. The promotion
-/// candidate may itself be new after the clear, so an unchanged candidate does not block it.
 fn writes_that_started_before_a_clear_do_not_land_after_it() {
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
@@ -288,7 +282,6 @@ fn promoted_wire_answers_age_on_the_structured_path() {
 }
 
 #[test]
-/// The lanes send the answer they store, so the client that asked first gets the caps too.
 fn a_stored_answer_goes_out_with_the_ttls_it_is_kept_with() {
     let request = Message::query(
         1,
@@ -319,8 +312,6 @@ fn a_stored_answer_goes_out_with_the_ttls_it_is_kept_with() {
 }
 
 #[test]
-/// An answer ends the run of failures, as in the cache layer; kept, the run would make the next
-/// failure wait twice as long.
 fn a_stored_answer_ends_the_run_of_failures() {
     let request = Message::query(
         1,
@@ -359,7 +350,6 @@ fn answered(request: &Message) -> Message {
 }
 
 #[test]
-/// Only the response policy may hand the answer out, and only with the rule.
 fn a_nameserver_rule_stays_with_its_answer_and_keeps_it_off_the_wire_path() {
     let handle = CacheHandle {
         cache: Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60)),

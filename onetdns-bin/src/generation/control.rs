@@ -1,6 +1,3 @@
-//! The management listeners of a generation: the HTTP and HTTPS dashboards, the accounts
-//! and tokens they accept, and handing a listener to the next generation.
-
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -17,8 +14,6 @@ use crate::config::RestartHook;
 use crate::error::BoxResult;
 use crate::transport::{self, doh, TlsSlots};
 
-/// Beside the config file, so a restart or an update keeps the entries; in memory only without
-/// one.
 fn audit_log(config_path: Option<&Path>) -> onetdns_control::AuditLog {
     const ENTRIES: usize = 1000;
     match config_path.and_then(Path::parent) {
@@ -28,8 +23,6 @@ fn audit_log(config_path: Option<&Path>) -> onetdns_control::AuditLog {
 }
 
 impl ServeShared {
-    /// Tokens and accounts come from this generation's config; sign-in state and the audit log
-    /// carry over.
     pub(super) fn control_state(
         &self,
         cfg: &Config,
@@ -63,8 +56,7 @@ impl ServeShared {
         })
     }
 
-    /// Opens or closes both management listeners. Those of another generation make way even on the
-    /// same address, since they answer with its state.
+    /// Those of another generation answer with its state, so they close at the same address too.
     pub(super) fn control_restart(
         &self,
         state: AppState,
@@ -103,13 +95,11 @@ impl ServeShared {
     }
 }
 
-/// The management listeners. They outlive the generation that opened them, so the dashboard stays
-/// up until the next one opens its own.
 #[derive(Clone, Default)]
 pub(crate) struct ControlListeners(Arc<Mutex<Listeners>>);
 
 impl ControlListeners {
-    /// Closes both. Returns once what was asked has been answered, or after DRAIN_LIMIT.
+    /// After what was asked has been answered, or DRAIN_LIMIT.
     pub(crate) fn close(&self) {
         let mut listeners = std::mem::take(&mut *self.0.lock_recover());
         let mut own: Vec<_> = listeners.own().collect();
@@ -121,8 +111,7 @@ impl ControlListeners {
         }
     }
 
-    /// Closes both and returns once nothing reads their sockets, which stay open for the listeners
-    /// opened next.
+    /// Nothing reads the sockets after this, but they stay open.
     pub(super) fn release(&self) {
         let mut listeners = self.0.lock_recover();
         let mut spare = SocketPool::default();
@@ -137,14 +126,12 @@ impl ControlListeners {
         };
     }
 
-    /// Puts duplicates of the sockets into `pool`.
     pub(super) fn export(&self, pool: &mut SocketPool) -> io::Result<()> {
         let mut listeners = self.0.lock_recover();
         let mut own = listeners.own();
         own.try_for_each(|listener| pool.put_tcp(SocketRole::Control, listener))
     }
 
-    /// Takes from `pool` the sockets for the listeners `cfg` opens.
     pub(super) fn adopt(&self, pool: &mut SocketPool, cfg: &Config) {
         let mut listeners = self.0.lock_recover();
         for (addr, _) in cfg.dashboard_addrs() {
@@ -158,28 +145,21 @@ impl ControlListeners {
 
 #[derive(Clone, Copy)]
 enum Which {
-    /// `control_listen`, on a loopback address.
     Http,
-    /// `control_listen_https`.
     Https,
 }
 
 #[derive(Default)]
 struct Listeners {
     serving: [Option<Serving>; 2],
-    /// The loop of both, started with the first.
     streams: Option<Streams>,
-    /// Sockets nothing reads yet.
     spare: SocketPool,
 }
 
-/// The server of one generation at one address. Dropping it closes its dashboards, which then
-/// connect to the one that took its place.
 struct Serving {
     addr: SocketAddr,
     state: Arc<AppState>,
     server: Arc<ControlServer>,
-    /// None while the DoH listener at the address serves it.
     listener: Option<StreamListener>,
 }
 
@@ -221,8 +201,6 @@ impl Listeners {
         }
     }
 
-    /// Has the DoH listener at `addr` serve `control_listen_https`, whose own listener closes first
-    /// to leave it the address.
     fn share(&mut self, addr: SocketAddr, state: &Arc<AppState>, dashboard: &doh::DashboardSlot) {
         if self.serves(Which::Https, addr, state, true) {
             return;
@@ -239,7 +217,7 @@ impl Listeners {
         onetdns_core::info!(event = "control.started", %addr, "Serving the HTTPS dashboard and API on the DoH listener at the same address");
     }
 
-    /// Opens the address, unless this generation has. The listener it replaces closes only then.
+    /// The listener it replaces closes only once this one is open.
     fn open<S: Service>(
         &mut self,
         which: Which,
@@ -274,8 +252,7 @@ impl Listeners {
         Ok(())
     }
 
-    /// Reads the socket of the listener it replaces, if that has the address. Closing it and
-    /// opening the address again would refuse clients in between.
+    /// Closing the socket and opening the address again would refuse clients in between.
     fn listen<S: Service>(
         &mut self,
         which: Which,

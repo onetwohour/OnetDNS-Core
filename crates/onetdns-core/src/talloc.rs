@@ -1,27 +1,17 @@
-//! Global allocator with a thread-local free list in front. Query handling creates and drops many
-//! small short-lived blocks; caching them for the freeing thread to reuse avoids the system
-//! allocator's global lock. When the cache is empty or unavailable, allocation falls through to the
-//! system allocator. This layer is purely an optimization and must not change behavior.
-//!
-//! Cached blocks are allocated and freed with their size class's layout (class_layout); a mismatch
-//! between allocation and free layouts is undefined behavior.
+//! A block is freed with its class's layout, or the behavior is undefined.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Alignment above this is not cached.
 const MAX_ALIGN: usize = crate::ALLOC_MAX_ALIGN;
 
 const CLASSES: [usize; 12] = crate::ALLOC_SIZE_CLASSES;
 
-/// Blocks a thread may hold per class, fewer for larger classes. A thread can pin the sum of class
-/// size times this; the same count for large classes would pin several MiB per thread.
+/// A thread can pin the sum of class size times this.
 const SLOT_CAPS: [u8; 12] = [32, 32, 32, 32, 24, 24, 16, 16, 8, 8, 8, 4];
 
-/// Must be at least the largest SLOT_CAPS entry.
 const MAX_SLOTS: usize = 32;
 
-/// Smallest class that fits; None for 0 or above the largest class.
 fn class_of(size: usize) -> Option<usize> {
     if size == 0 {
         return None;
@@ -29,13 +19,11 @@ fn class_of(size: usize) -> Option<usize> {
     CLASSES.iter().position(|&c| size <= c)
 }
 
-/// Every cached block moves in this layout.
 fn class_layout(class: usize) -> Layout {
     // SAFETY: every CLASSES entry is a nonzero multiple of MAX_ALIGN; class_boundaries pins this.
     unsafe { Layout::from_size_align_unchecked(CLASSES[class], MAX_ALIGN) }
 }
 
-/// Over-aligned and oversized layouts are not cached.
 fn cacheable(layout: Layout) -> Option<usize> {
     if layout.align() > MAX_ALIGN {
         return None;
@@ -43,8 +31,7 @@ fn cacheable(layout: Layout) -> Option<usize> {
     class_of(layout.size())
 }
 
-/// One thread's free lists per class. counts[c] <= SLOT_CAPS[c] <= MAX_SLOTS, and only the first
-/// counts[c] entries of slots[c] are valid.
+/// Only the first `counts[c]` entries of `slots[c]` are valid.
 struct ThreadCache {
     slots: [[*mut u8; MAX_SLOTS]; CLASSES.len()],
     counts: [u8; CLASSES.len()],
@@ -67,7 +54,6 @@ impl ThreadCache {
         Some(self.slots[class][usize::from(n) - 1])
     }
 
-    /// False when the class is full; the caller must then free to the system allocator.
     fn push(&mut self, class: usize, ptr: *mut u8) -> bool {
         let n = self.counts[class];
         if n >= SLOT_CAPS[class] {
@@ -78,12 +64,10 @@ impl ThreadCache {
         true
     }
 
-    /// Returns every held block to the system; runs at thread exit.
     fn flush(&mut self) {
         for class in 0..CLASSES.len() {
             for i in 0..usize::from(self.counts[class]) {
-                // SAFETY: each cached block was allocated with class_layout(class) and is still
-                // live; counts is reset below, so none is freed twice.
+                // SAFETY: each cached block is live with this layout, and counts is reset below.
                 unsafe { System.dealloc(self.slots[class][i], class_layout(class)) };
             }
             self.counts[class] = 0;
@@ -91,29 +75,25 @@ impl ThreadCache {
     }
 }
 
-/// 0 uninitialized, 1 initializing, 2 ready, 3 failed for good. Without 3, an environment where key
-/// creation fails would retry on every allocation.
+/// 0 uninitialized, 1 initializing, 2 ready, 3 failed for good.
 static KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 
 /// Valid only when KEY_STATE is 2.
 static KEY: AtomicUsize = AtomicUsize::new(0);
 
-/// pthread destructor that flushes and frees the cache at thread exit.
 unsafe extern "C" fn flush_cache(p: *mut libc::c_void) {
     let cache = p.cast::<ThreadCache>();
     if cache.is_null() {
         return;
     }
-    // SAFETY: p is null or the ThreadCache this module stored under the key; nothing else is stored
-    // there.
+    // SAFETY: p is null or the ThreadCache stored under this module's key.
     unsafe {
         (*cache).flush();
         System.dealloc(cache.cast::<u8>(), Layout::new::<ThreadCache>());
     }
 }
 
-/// Creates the key once. Threads arriving during initialization get None and use the system
-/// allocator; waiting here would put a lock wait in the allocation path.
+/// None while another thread initializes: waiting here would put a lock in this path.
 fn cache_key() -> Option<libc::pthread_key_t> {
     match KEY_STATE.load(Ordering::Acquire) {
         2 => Some(KEY.load(Ordering::Relaxed) as libc::pthread_key_t),
@@ -136,15 +116,12 @@ fn cache_key() -> Option<libc::pthread_key_t> {
     }
 }
 
-/// Creates and registers the cache on first use. Not thread_local!, whose initialization may
-/// allocate and recurse into the global allocator; a pthread key does not. Null when the key or
-/// allocation fails, and the caller falls through to the system allocator.
+/// `thread_local!` may allocate when it initializes, which would recurse.
 fn cache_ptr() -> *mut ThreadCache {
     let Some(key) = cache_key() else {
         return std::ptr::null_mut();
     };
-    // SAFETY: the block comes straight from the system allocator with ThreadCache's layout and is
-    // initialized with write before use; if setspecific fails it is freed here.
+    // SAFETY: allocated with ThreadCache's layout, written before use, freed if storing fails.
     unsafe {
         let existing = libc::pthread_getspecific(key).cast::<ThreadCache>();
         if !existing.is_null() {
@@ -174,8 +151,6 @@ fn cache_pop(class: usize) -> Option<*mut u8> {
     unsafe { (*cache).pop(class) }
 }
 
-/// Goes to the freeing thread's cache, not the allocating one. When producer-consumer traffic flows
-/// one way, blocks pile up on one side, but the per-class caps bound it.
 fn cache_push(class: usize, ptr: *mut u8) -> bool {
     let cache = cache_ptr();
     if cache.is_null() {
@@ -187,9 +162,7 @@ fn cache_push(class: usize, ptr: *mut u8) -> bool {
 
 pub struct ThreadCachedSystem;
 
-// SAFETY: alloc returns either a system allocation for the requested layout or a cached block of a
-// class that covers its size and alignment, and dealloc frees cacheable blocks with the class
-// layout they were allocated with.
+// SAFETY: a cached block covers its class's size and alignment and is freed with that layout.
 unsafe impl GlobalAlloc for ThreadCachedSystem {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if let Some(class) = cacheable(layout) {
@@ -206,15 +179,13 @@ unsafe impl GlobalAlloc for ThreadCachedSystem {
             if cache_push(class, ptr) {
                 return;
             }
-            // SAFETY: cacheable blocks were allocated with class_layout in alloc; the caller's
-            // layout would not match their size.
+            // SAFETY: alloc used class_layout for cacheable blocks, not the caller's layout.
             return unsafe { System.dealloc(ptr, class_layout(class)) };
         }
         unsafe { System.dealloc(ptr, layout) }
     }
 
-    /// Returns the same pointer within one class, since the block already has the room; growing a
-    /// buffer in small steps then copies nothing. Null if the new layout is invalid.
+    /// The block already has the room of its class.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return std::ptr::null_mut();
@@ -227,8 +198,7 @@ unsafe impl GlobalAlloc for ThreadCachedSystem {
             _ => {
                 let new_ptr = unsafe { self.alloc(new_layout) };
                 if !new_ptr.is_null() {
-                    // SAFETY: new_ptr is a fresh block, so it does not overlap ptr, and both hold
-                    // at least the smaller of the two sizes.
+                    // SAFETY: new_ptr is a fresh block, and both hold the smaller size.
                     unsafe {
                         std::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
                         self.dealloc(ptr, layout);

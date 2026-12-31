@@ -1,6 +1,3 @@
-//! Certificate and key helpers: PEM input and output, and self-signed certificates. Despite the
-//! crate name it opens no listeners; the transports live in onetdns-bin and onetdns-tls.
-
 pub mod tls;
 
 pub use tls::{

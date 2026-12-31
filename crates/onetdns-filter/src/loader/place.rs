@@ -1,6 +1,3 @@
-//! The sets a rule lands in, and adding a rule to its set or removing one that `$badfilter`
-//! cancels.
-
 use onetdns_core::RewriteTarget;
 use onetdns_proto::RecordType;
 
@@ -10,15 +7,12 @@ use crate::engine::{DomainSet, EngineParts, RegexRule, RewriteException};
 pub(super) struct Accum {
     pub(super) parts: EngineParts,
 
-    /// Placements of `$badfilter` rules, removed once every rule has been read.
     pub(super) cancels: Vec<Placement>,
 
     pub(super) cur_source: u32,
 
     pub(super) domains_held: usize,
 
-    /// Set while one list is parsed for a `ParsedList`: only domain entries are placed, and a
-    /// line with any other rule sets `deferred_line` so its text is kept instead.
     pub(super) defer_others: bool,
     pub(super) deferred_line: bool,
 }
@@ -47,7 +41,6 @@ impl Accum {
     }
 }
 
-/// The plain sets, each kept once for domain rules and once for regex rules.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Kind {
     Block,
@@ -86,14 +79,12 @@ impl Kind {
 pub(crate) enum Slot {
     Plain(Kind),
     Typed(RecordType),
-    /// Every type except these, sorted and deduplicated.
     TypedExcept(Vec<RecordType>),
     TypedAllow(RecordType),
     TypedAllowExcept(Vec<RecordType>),
 }
 
-/// Where one rule lands. A `$badfilter` rule computes its placement the same way and removes it,
-/// so it cancels only the rule written the same way without `$badfilter`.
+/// A `$badfilter` rule finds the same place, so it cancels only the rule written alike.
 pub(super) enum Placement {
     Domain {
         slot: Slot,
@@ -163,7 +154,6 @@ fn domain_set(parts: &mut EngineParts, slot: Slot) -> &mut DomainSet {
     }
 }
 
-/// Unlike `domain_set`, does not create a typed set that no rule has used.
 fn existing_domain_set<'a>(parts: &'a mut EngineParts, slot: &Slot) -> Option<&'a mut DomainSet> {
     fn typed<'a, K: PartialEq>(
         sets: &'a mut [(K, DomainSet)],
@@ -287,7 +277,6 @@ fn cancel(parts: &mut EngineParts, placement: &Placement) {
     }
 }
 
-/// Runs after every rule has been read, so a `$badfilter` rule cancels its rule wherever it is.
 pub(super) fn apply_badfilter(acc: &mut Accum) {
     for placement in std::mem::take(&mut acc.cancels) {
         cancel(&mut acc.parts, &placement);

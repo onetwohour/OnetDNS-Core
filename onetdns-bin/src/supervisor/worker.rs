@@ -1,6 +1,3 @@
-//! The worker's side: joins the supervisor that started it, and asks it for a successor after an
-//! update is swapped in.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -15,14 +12,10 @@ use crate::generation::handoff::{wire, Link, Links};
 /// The predecessor introduces itself as soon as it gets the link.
 const INTRODUCTION_WAIT: Duration = Duration::from_secs(30);
 
-/// Kept for the successor requests of the worker side.
 static LINKS: OnceLock<Arc<Links>> = OnceLock::new();
-/// Set from a successor request until the supervisor says this process serves on.
 static HANDING_OVER: AtomicBool = AtomicBool::new(false);
 
-/// Introduces this process to the supervisor that started it. A successor also takes the link to
-/// its predecessor into `links`. On Linux it blocks dumps and restores the process name, so call it
-/// before starting threads.
+/// On Linux call it before starting threads.
 pub fn join(links: &Arc<Links>) -> BoxResult<Joined> {
     if std::env::var_os(channel::CHANNEL_ENV).is_none() {
         return Ok(Joined::default());
@@ -54,7 +47,7 @@ pub fn join(links: &Arc<Links>) -> BoxResult<Joined> {
                 onetdns_core::error!(event = "supervisor.ready_signal_failed", %error, "Could not send the service ready signal; aborting startup");
                 std::process::exit(1);
             }
-            // Not before: privileges can be dropped only while this process has one thread.
+            // Privileges can be dropped only while this process has one thread.
             #[cfg(unix)]
             if let Err(error) = channel::watch_supervisor() {
                 onetdns_core::error!(event = "supervisor.watch_failed", %error, "Could not watch the supervisor; this process keeps running if the supervisor dies");
@@ -65,20 +58,15 @@ pub fn join(links: &Arc<Links>) -> BoxResult<Joined> {
 }
 
 pub(crate) enum Requested {
-    /// The new version is on trial, and the link to it waits in `Links::successor`.
     Linked,
-    /// The new version failed and was put back.
     Cancelled,
-    /// It cannot take over beside this process.
     Unavailable(String),
 }
 
-/// Whether the supervisor would start a successor beside this process now, as far as memory goes.
 pub(crate) fn successor_fits() -> bool {
     super::room_for_successor(sys::own_memory()).is_ok()
 }
 
-/// Asks the supervisor to start the installed version beside this process.
 pub(crate) fn request_successor() -> Requested {
     HANDING_OVER.store(true, Ordering::Release);
     let stream = match channel::request_successor() {
@@ -101,8 +89,7 @@ pub(crate) fn request_successor() -> Requested {
     Requested::Linked
 }
 
-/// After a handoff, whether this process ends. `handed` is how the handoff went here; the
-/// supervisor's verdict decides.
+/// The supervisor's verdict decides, not `handed`.
 pub fn settle(handed: bool, abort: &dyn Fn() -> bool) -> bool {
     let ends = channel::settle(handed, abort);
     if !ends {

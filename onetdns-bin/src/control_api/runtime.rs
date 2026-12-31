@@ -1,5 +1,3 @@
-//! Management API handlers that read and act on the running server.
-
 use super::query_explain::{backend_label, explain_query, simulate_policy};
 use super::*;
 use crate::cluster::{
@@ -113,7 +111,6 @@ pub(super) fn cluster_propose(body: &str) -> Result<String, String> {
     ))
 }
 
-/// Metrics the data path keeps outside the control plane's counters.
 pub(super) fn metrics_extra() -> String {
     let mut s = String::new();
     let failures = onetdns_runtime::observe::snapshot();
@@ -168,11 +165,7 @@ pub(super) fn metrics_extra() -> String {
     s
 }
 
-/// Runs one query through this server's query handler, so the answer passes access control,
-/// filters, cache and backends as a client of the first plain listen address would get it, or a
-/// loopback client when there is none; explain only describes the decision. It stays in process because software that intercepts
-/// port 53, such as a VPN, also catches this server's queries to itself. Returns JSON with the
-/// rcode and answers, or an error message.
+/// In process: what intercepts port 53, such as a VPN, also takes queries to itself.
 fn resolve_probe(
     handler: &native::NativeServer,
     listeners: &[SocketAddr],
@@ -200,7 +193,6 @@ fn resolve_probe(
             .ok_or("Unknown query type")?,
     );
 
-    // 0.0.0.0 and :: mean every address; a local client reaches them through loopback.
     let target = match listeners.first() {
         Some(addr) => match addr.ip() {
             IpAddr::V4(ip) if ip.is_unspecified() => {
@@ -222,8 +214,7 @@ fn resolve_probe(
     let wire = request
         .try_encode()
         .map_err(|_| "Could not encode the query".to_string())?;
-    // A query this host sends to its own address arrives from that address. A stream transport
-    // never truncates the answer.
+    // A query this host sends to its own address arrives from that address.
     let ctx = onetdns_runtime::RequestCtx {
         src: SocketAddr::new(target.ip(), 0),
         transport: onetdns_runtime::Transport::Do53Tcp,

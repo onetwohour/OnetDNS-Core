@@ -1,5 +1,3 @@
-//! DNSKEY and DS along the chain of trust, and caches of fetched and validated keys.
-
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -10,17 +8,13 @@ use crate::validate::now_secs;
 use crate::walk::ZoneStep;
 use crate::Recursor;
 
-/// A DNSKEY RRset and the signatures over it, not validated.
 pub(crate) type KeySet = (Vec<Record>, Vec<onetdns_dnssec::Rrsig>);
 
-/// Handed to the replies that wait for the keys, as the cache may not keep them.
 pub(crate) struct FetchedKeys {
     pub(crate) zone: Name,
-    /// None when no server of the zone gave any answer.
     pub(crate) keys: Option<KeySet>,
 }
 
-/// Not yet validated.
 pub(crate) struct DnskeyEntry {
     records: Vec<Record>,
     signatures: Vec<onetdns_dnssec::Rrsig>,
@@ -28,7 +22,6 @@ pub(crate) struct DnskeyEntry {
 }
 
 impl DnskeyEntry {
-    /// Bytes the entry holds in memory, itself and its allocations.
     fn footprint(&self) -> usize {
         let records = self.records.iter().map(Record::footprint);
         let signatures = self.signatures.iter().map(onetdns_dnssec::Rrsig::footprint);
@@ -37,7 +30,6 @@ impl DnskeyEntry {
 }
 
 #[derive(Clone)]
-/// Holds the anchors used; once they change the entry is stale.
 pub(crate) struct ValidatedKeyEntry {
     trust: ZoneTrust,
     anchors: std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
@@ -45,7 +37,6 @@ pub(crate) struct ValidatedKeyEntry {
 }
 
 impl ValidatedKeyEntry {
-    /// Bytes the entry holds in memory. Every entry shares the anchors, so they are not counted.
     fn footprint(&self) -> usize {
         let keys = match &self.trust {
             ZoneTrust::Secure(keys) => keys.iter().map(onetdns_dnssec::Dnskey::footprint).sum(),
@@ -59,25 +50,19 @@ impl ValidatedKeyEntry {
     }
 }
 
-/// Why a chain leaves its last zone without trust to validate with.
 pub(crate) enum NoTrust<'a> {
-    /// With the EDE code for the client.
     Bogus(u16),
-    /// The keys of this step have to be fetched first.
     Missing(&'a ZoneStep),
 }
 
 #[derive(Clone)]
-/// Also records that a zone is unsigned; otherwise such zones could not start from a cached
-/// delegation and every query would walk from the root.
+/// Unsigned is recorded too, or every query for such a zone would walk from the root.
 pub(crate) enum ZoneTrust {
     Secure(std::sync::Arc<[onetdns_dnssec::Dnskey]>),
-    /// The parent proved the DS absent with signatures, so signatures here are not validated.
     Insecure,
 }
 
-/// The shortest lifetime the chain's records and signatures allow: using a result past signature
-/// expiry would keep trusting a revoked key.
+/// Past a signature's expiry a revoked key would still be trusted.
 fn chain_validity_ttl(links: &[onetdns_dnssec::ChainLink], now: u32) -> u32 {
     let mut ttl = u32::MAX;
     for link in links {
@@ -108,8 +93,6 @@ fn chain_validity_ttl(links: &[onetdns_dnssec::ChainLink], now: u32) -> u32 {
     }
 }
 
-/// The steps whose DNSKEY validation reads: down to the first delegation without a supported DS,
-/// where the chain is Insecure and no key below is checked.
 pub(crate) fn keyed_steps(chain: &[ZoneStep]) -> impl Iterator<Item = &ZoneStep> {
     chain
         .iter()
@@ -119,8 +102,6 @@ pub(crate) fn keyed_steps(chain: &[ZoneStep]) -> impl Iterator<Item = &ZoneStep>
 }
 
 impl Recursor {
-    /// Cached no longer than the records and their signatures allow; keeping expired signatures
-    /// would keep trusting a revoked key.
     pub(crate) fn absorb_dnskey_response(&self, zone: &Name, resp: &Message) -> KeySet {
         let key = zone.canonical_key();
         let keys: Vec<Record> = resp
@@ -143,7 +124,7 @@ impl Recursor {
         (keys, sigs)
     }
 
-    /// Lowers the TTLs to the remaining time, or clients would cache longer than they may.
+    /// Lowered to what is left, or clients would cache longer than they may.
     pub(crate) fn dnskey_cached(&self, key: &[u8]) -> Option<KeySet> {
         let hash = self.dnskey_cache.hash(key);
         let mut cache = self.dnskey_cache.lock_hashed(hash);
@@ -168,7 +149,6 @@ impl Recursor {
         }
     }
 
-    /// Not stored once the TTL reaches 0.
     pub(crate) fn dnskey_store(
         &self,
         key: Vec<u8>,
@@ -198,8 +178,7 @@ impl Recursor {
             .map(|entry| entry.trust)
     }
 
-    /// Used only when the stored anchors are the same object as the current ones; after an anchor
-    /// change, an old result would validate with keys no longer trusted.
+    /// Only for the anchors now in use.
     pub(crate) fn validated_key_entry(
         &self,
         zone_key: &[u8],
@@ -252,7 +231,6 @@ impl Recursor {
         self.validated_keys_cached(leaf.zone.canonical_key_into(&mut key)?, anchors.as_arc())
     }
 
-    /// Whether validation has to fetch this step's DNSKEY.
     pub(crate) fn lacks_keys(&self, step: &ZoneStep) -> bool {
         let known = |key: &[u8]| {
             let cache = self.dnskey_cache.lock(key);
@@ -263,7 +241,6 @@ impl Recursor {
         step.start_trust.is_none() && !step.zone.canonical_key_into(&mut key).is_some_and(known)
     }
 
-    /// What was fetched goes first, as the cache may not have kept it.
     pub(crate) fn step_keys<'a>(
         &self,
         step: &'a ZoneStep,
@@ -273,8 +250,7 @@ impl Recursor {
         if let Some(fetched) = fetched.find(|keys| keys.zone.eq_ignore_case(&step.zone)) {
             return fetched.keys.clone().ok_or_else(|| {
                 onetdns_core::debug!(event = "dnssec.chain_build_failed", zone = %step.zone.to_ascii_lower(), "Could not fetch the keys for the chain of trust; answering SERVFAIL");
-                // Whether a signature is broken is unknown, and claiming so would send operators
-                // looking at the wrong zone.
+                // No signature is known to be broken, so operators are not sent to the wrong zone.
                 NoTrust::Bogus(ede_code::NO_REACHABLE_AUTHORITY)
             });
         }
@@ -284,9 +260,6 @@ impl Recursor {
             .ok_or(NoTrust::Missing(step))
     }
 
-    /// What the last zone of `chain` is validated with: from the cache when it can, otherwise by
-    /// validating the chain from the anchor, or from the keys a chain starting below the root was
-    /// given. Any other chain is Bogus: the delegations above it were never checked.
     pub(crate) fn chain_trust<'a>(
         &self,
         chain: &'a [ZoneStep],
@@ -323,8 +296,7 @@ impl Recursor {
         let links = self.build_chain_links(chain, fetched)?;
         if self.chain_has_excessive_nsec3(&links) {
             onetdns_core::debug!(event = "dnssec.chain_nsec3_excessive", zone = %leaf.zone.to_ascii_lower(), "NSEC3 iterations exceed the budget; treating as bogus");
-            // RFC 9276: this server refused the computation, the signature is not broken. A
-            // distinct code tells operators to fix the zone parameters.
+            // RFC 9276: the computation was refused; the signature is not broken.
             return Err(NoTrust::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS));
         }
         let now = now_secs();
@@ -350,8 +322,6 @@ impl Recursor {
     }
 }
 
-/// `records` is a referral's authority section or the answer to a separate DS query to the
-/// parent.
 pub(crate) fn extract_ds(
     records: &[Record],
     child_zone: &Name,

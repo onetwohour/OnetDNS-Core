@@ -1,14 +1,4 @@
-//! Runs the real binary under configs that together put every value of every config key next to
-//! every value of every other key (`values.rs`, `pairwise.rs`). Each row starts a server, is
-//! asked over every transport and relay it serves, reloads into the next row, is asked again, and
-//! must still be running at the end.
-//!
-//! The local run needs nothing outside this machine: a second server on loopback is the upstream,
-//! ODoH target, OHTTP gateway, DNSCrypt relay target and zone primary. Recursion is the exception:
-//! rows that recurse ask the real root servers, and preset lists are fetched from their publishers;
-//! only their liveness is checked locally. The
-//! external run (`live_matrix_external`, ignored by default) uses public upstreams instead; see
-//! docs/development/verification.md.
+//! Rows that recurse ask the real roots; the rest of the local run stays on this machine.
 
 mod client;
 mod expect;
@@ -42,26 +32,20 @@ use server::{serve_socks, unexpected_lines, Server, UpstreamServer};
 use values::{DOMAINS, EXCLUDED, UNIX_ONLY};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
-/// A reload answers once its filter is built, after any build already running, and a row that
-/// turns on the preset lists starts one at launch.
+/// A reload answers once its filter is built, after any build already running.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
 const PROGRAM: &str = env!("CARGO_BIN_EXE_OnetDNS");
 const SERVER_NAME: &str = "live.test";
 const UPSTREAM_NAME: &str = "up.live.test";
 const PROBE_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
-/// Asked of public upstreams and the real roots in the external run.
 const PUBLIC_NAME: &str = "example.com";
 
 #[derive(Clone, Copy)]
 enum Mode {
     Local,
     External,
-    /// `rows` rows drawn from `seed`.
-    Random {
-        seed: u64,
-        rows: usize,
-    },
+    Random { seed: u64, rows: usize },
 }
 
 #[expect(clippy::too_many_lines)]
@@ -82,7 +66,6 @@ fn run_matrix(mode: Mode) {
         _ => (plan(external, &fixtures.dir, &secrets), None),
     };
     print_plan(&matrix, external);
-    // Comma-separated row numbers.
     let only: Option<Vec<usize>> = std::env::var("ONETDNS_LIVE_ROW").ok().map(|rows| {
         rows.split(',')
             .filter_map(|row| row.trim().parse().ok())
@@ -113,7 +96,6 @@ fn run_matrix(mode: Mode) {
         external,
     };
     let mut failures: Vec<String> = Vec::new();
-    // Probe results of random rows, for a person to judge.
     let mut notes: Vec<String> = Vec::new();
     for (index, row) in matrix.rows.iter().enumerate() {
         if only.as_ref().is_some_and(|only| !only.contains(&index)) {
@@ -135,7 +117,6 @@ fn run_matrix(mode: Mode) {
             Ok(_) => {
                 let probed = probe.run(&current, &dir);
                 match traffic_rng.as_mut() {
-                    // A drawn config may answer a probe differently for a valid reason.
                     Some(rng) => {
                         row_notes.extend(probed);
                         let traffic = random::traffic(&current.cfg, rng);
@@ -148,7 +129,6 @@ fn run_matrix(mode: Mode) {
                     }
                     None => row_failures.extend(probed),
                 }
-                // Into the next row, the first for the last one.
                 let next_index = (index + 1) % matrix.rows.len();
                 if let Some(port) = control_port(&current) {
                     let next = row_config(&matrix.params, &matrix.rows[next_index], &env, &dir);
@@ -243,8 +223,6 @@ fn run_matrix(mode: Mode) {
     }
 }
 
-/// The plan's size, the keys left out and why, and one line per validation rule with one pair it
-/// rejected.
 fn print_plan(matrix: &Matrix, external: bool) {
     eprintln!(
         "live matrix: 키 {} 개, 행 {} 개, 성립하지 않는 쌍 {} 개",
@@ -281,13 +259,11 @@ fn print_plan(matrix: &Matrix, external: bool) {
     }
 }
 
-/// Reloads the server into `next` and waits until it serves again.
 fn reload(server: &mut Server, port: u16, token: &str, next: &RowConfig) -> Result<(), String> {
     let (status, body) = http(port, "POST", "/v1/config/reload", token, "", RELOAD_TIMEOUT)?;
     if status != 200 {
         return Err(format!("상태 {status} {body:.300}"));
     }
-    // The supervisor logs the new child whatever `log_level` says.
     if body.contains("\"service_restart\"") {
         server.wait_for("supervisor.child_started")?;
         server.wait_ready(&next.cfg)?;
@@ -295,8 +271,6 @@ fn reload(server: &mut Server, port: u16, token: &str, next: &RowConfig) -> Resu
     Ok(())
 }
 
-/// A row's findings with what a person needs to judge them: the config without secrets, what the
-/// reload changed, and the last lines both servers logged.
 fn row_report(
     index: usize,
     dir: &Path,
@@ -312,7 +286,6 @@ fn row_report(
             && !line.contains("secret")
             && !line.contains("key =")
     };
-    // A failure after the reload depends on what the reload changed.
     let changes = reloaded
         .map(|(next_index, next)| {
             let before: Vec<&str> = config.lines().collect();

@@ -1,5 +1,3 @@
-//! The threads of a running node and what they wait on.
-
 use std::sync::{Condvar, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
@@ -25,8 +23,6 @@ impl Threads {
         Ok(())
     }
 
-    /// Must finish on reload: a thread left behind keeps the next generation from opening the same
-    /// port.
     pub(super) fn join(&self) {
         loop {
             let threads = std::mem::take(&mut *self.0.lock_recover());
@@ -40,8 +36,7 @@ impl Threads {
     }
 }
 
-/// Counts the signals that the node moved. A thread reads the count before it looks at the node,
-/// so a signal that comes between the look and the wait is not lost.
+/// Read before the node, so a signal between the look and the wait is not lost.
 #[derive(Default)]
 pub(super) struct Progress {
     signals: Mutex<u64>,
@@ -59,7 +54,6 @@ impl Progress {
         *self.signals.lock_recover()
     }
 
-    /// Returns on the first signal after `seen`.
     pub(super) fn wait_past(&self, seen: u64) {
         let signals = self.signals.lock_recover();
         drop(
@@ -68,7 +62,6 @@ impl Progress {
         );
     }
 
-    /// Like `wait_past`, for at most `timeout`.
     pub(super) fn wait_past_within(&self, seen: u64, timeout: Duration) {
         let signals = self.signals.lock_recover();
         drop(

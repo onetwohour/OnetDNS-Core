@@ -1,6 +1,5 @@
 use std::process::{Command, Stdio};
 
-/// Set in a child the detection test starts.
 const CHILD: &str = "ONETDNS_SYSTEM_LOG_TEST_CHILD";
 
 #[test]

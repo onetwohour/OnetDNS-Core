@@ -1,5 +1,3 @@
-//! Links and streams with both ends in this process.
-
 use super::*;
 
 pub(crate) fn stream_pair() -> (wire::Stream, wire::Stream) {

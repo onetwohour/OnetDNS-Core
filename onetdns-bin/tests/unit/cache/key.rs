@@ -8,7 +8,6 @@ impl FlightKey {
 }
 
 #[test]
-/// Normalizing more would give one query another's answer.
 fn flight_key_normalizes_only_id_case_and_edns_padding() {
     let mut first = Message::query(1, Name::from_str("WWW.Example").unwrap(), RecordType::A);
     let mut first_edns = onetdns_proto::Edns {
@@ -96,9 +95,6 @@ fn flight_key_rejects_multiple_or_malformed_opt() {
 }
 
 #[test]
-/// The wire path builds the key from bytes without parsing, the structured cache from the
-/// parsed message. If they differ, promotion never finds the slot, so queries of that shape
-/// never take the lane and do the work twice.
 fn wire_and_structured_cache_keys_agree() {
     let name = Name::from_str("key.parity.test").unwrap();
     let mut cases: Vec<(&str, Message)> = Vec::new();
@@ -144,10 +140,6 @@ fn wire_and_structured_cache_keys_agree() {
 }
 
 #[test]
-/// Tries every combination of the two header flag bytes, and every value of each byte of the
-/// OPT UDP size and TTL. If the wire path accepts a query with no structured key, it serves a
-/// stored answer to a query the normal path does not cache; if the keys differ, two queries
-/// share one answer.
 fn wire_scanner_accepts_only_what_the_structured_key_accepts() {
     let name = Name::from_str("Scan.Parity.test").unwrap();
     let plain = Message::query(1, name.clone(), RecordType::A)
@@ -158,7 +150,7 @@ fn wire_scanner_accepts_only_what_the_structured_key_accepts() {
     edns.options.push((onetdns_proto::EDNS_PADDING, vec![0; 4]));
     padded.additionals.push(edns.try_to_record().unwrap());
     let padded = padded.try_encode().unwrap();
-    // OPT is the last record: root name 1, type 2, UDP size 2, TTL 4, RDLENGTH 2, options 8.
+    // OPT is last: root name 1, type 2, UDP size 2, TTL 4, RDLENGTH 2, options 8.
     let opt = padded.len() - (1 + 2 + 2 + 4 + 2 + 8);
     assert_eq!(
         &padded[opt..opt + 3],

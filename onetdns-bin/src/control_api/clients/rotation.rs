@@ -1,5 +1,3 @@
-//! Client entries whose device seems to have come back under a new random hardware address.
-
 use std::collections::{HashMap, HashSet};
 
 use onetdns_config::ClientConfig;
@@ -9,14 +7,12 @@ use onetdns_edge::dhcp::{hostname_key, LeasePool, MAX_HOSTNAME};
 
 use crate::os::mac::VendorDb;
 
-/// A random hardware address a client entry lists that holds no lease, and the random address no
-/// client entry lists that holds the name its last lease had.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Rotation {
     pub(super) from: [u8; 6],
     pub(super) to: [u8; 6],
     pub(super) hostname: String,
-    /// The Unix second the lease of `from` ended.
+    /// Unix seconds.
     pub(super) left_at: u64,
 }
 
@@ -32,18 +28,14 @@ impl Rotation {
     }
 }
 
-/// The live leases with a name a departed device had.
 enum NameHolder {
     Nobody,
-    /// One lease, from a random address no client entry lists.
     Stranger([u8; 6], String),
-    /// Another lease, or more than one: static assignments, a lease file or HA sync can give two
-    /// leases one name, and then the name points at no one device.
+    /// A name on two leases points at no one device.
     Taken,
 }
 
-/// For each client entry, in order. A device that makes up a new address asks for its name again,
-/// but any device can ask for that name, so an operator confirms each before a policy follows it.
+/// Any device can ask for the name, so an operator confirms each.
 pub(super) fn rotations(
     clients: &[ClientConfig],
     pool: &LeasePool,
@@ -111,7 +103,6 @@ pub(super) fn rotations(
         .collect()
 }
 
-/// The hardware addresses `client` lists, each once.
 fn listed_macs(client: &ClientConfig) -> Vec<[u8; 6]> {
     let mut macs: Vec<[u8; 6]> = Vec::new();
     for mac in client.matched_ids().filter_map(parse_mac) {

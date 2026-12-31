@@ -11,8 +11,6 @@ fn roundtrip(f: Frame) {
 }
 
 #[test]
-/// Every frame sent is measured before it is written, so each length must match the encoding
-/// at every varint width.
 fn encoded_len_matches_encode_at_every_varint_width() {
     for n in [
         0,
@@ -198,8 +196,6 @@ fn unknown_frame_errors() {
 }
 
 #[test]
-/// A range count the payload does not hold fails when the ranges run out, and the parser holds
-/// no more for it than for the ranges that are there.
 fn parser_rejects_claimed_counts_and_invalid_connection_ids() {
     let ack_claiming = |count: u64| {
         let mut ack = Vec::new();

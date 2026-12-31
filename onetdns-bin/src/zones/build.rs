@@ -1,6 +1,3 @@
-//! Builds the zone store from the config: zone files, what the zone sources give, saved secondary
-//! zones and the catalog zone, beside the zones transfers gave.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,7 +21,7 @@ use super::tsig::TsigKeys;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use crate::atomic_file::change_together;
 
-/// A store built from the config. Nothing outside it changed yet.
+/// Nothing outside it changed yet.
 pub(crate) struct ZoneBuild {
     store: ZoneStore,
     sources: Vec<SourceEntry>,
@@ -32,17 +29,14 @@ pub(crate) struct ZoneBuild {
     unsaved: Vec<Unsaved>,
 }
 
-/// A build whose zone files hold what it serves.
-/// [`ZoneState::install`](super::ZoneState::install) serves it.
+/// Its zone files hold what it serves.
 pub(crate) struct SavedZones {
     pub(super) store: ZoneStore,
     pub(super) sources: Vec<SourceEntry>,
-    /// The catalog this server publishes, and the serial it was built under.
     pub(super) catalog: Option<(Name, Issued)>,
 }
 
-/// A configured zone its file does not hold as it is served: signed, or with the signing removed
-/// that the file still has.
+/// A configured zone its file does not hold as it is served.
 #[derive(Debug, PartialEq)]
 struct Unsaved {
     origin: Name,
@@ -50,9 +44,7 @@ struct Unsaved {
 }
 
 impl ZoneBuild {
-    /// Saves the zones signed anew and the zones whose signing was removed, so a restart does not
-    /// go back to the old ones. Runs under the zone change lock. A failure leaves the files as they
-    /// were: the files saved before the one that failed are put back.
+    /// On failure, the files saved before the one that failed are put back.
     pub(crate) fn save(self) -> Result<SavedZones, String> {
         let unsaved: Vec<(&Zone, &Path, bool)> = self
             .unsaved
@@ -101,8 +93,6 @@ fn not_saved(zone: &Zone, signed: bool, error: &onetdns_control::ChangeError) ->
     )
 }
 
-/// What the server serves while a new store is built: the store, and the keys that signed its
-/// signed zones.
 #[derive(Clone, Copy)]
 pub(crate) struct Served<'a> {
     pub(crate) store: &'a ZoneStore,
@@ -110,8 +100,7 @@ pub(crate) struct Served<'a> {
 }
 
 impl<'a> Served<'a> {
-    /// The zone served at `origin` from a configured zone file, with the keys that signed it. A zone
-    /// a source, a transfer or the catalog gave carries a source name, so it is not one.
+    /// None for a zone a source, a transfer or the catalog gave.
     fn configured(&self, origin: &Name) -> Option<(&'a Zone, Option<&'a ZoneSigningCtx>)> {
         let zone = self
             .store
@@ -126,10 +115,6 @@ impl<'a> Served<'a> {
     }
 }
 
-/// `sources` are the zone sources of `cfg` with the zones they give. `current` is what the server
-/// serves now: a configured zone whose file and keys did not change stays as it is, what transfers
-/// gave is kept until the refresh task drops it, and so is a zone the management API holds in
-/// memory unless the config now uses its name.
 pub(crate) fn build_zone_store(
     cfg: &Config,
     tsig_keys: &TsigKeys,
@@ -148,7 +133,7 @@ pub(crate) fn build_zone_store(
             _ => false,
         })
         .partition(|zone| is_transferred(zone) && !is_member(zone));
-    // Of the zones of one name the last is served. `ZoneLedger::keeps_name` goes by the same order.
+    // Of the zones of one name the last is served, as in `ZoneLedger::keeps_name`.
     let mut zones: Vec<Zone> = found.into_iter().cloned().collect();
     zones.extend(sources.iter().flat_map(|(_, given)| given).cloned());
     zones.extend(transferred.into_iter().cloned());
@@ -200,7 +185,6 @@ pub(crate) fn build_zone_store(
     })
 }
 
-/// Whether every zone file the config names loads, as a start from `cfg` requires.
 pub(crate) fn check_zone_files(cfg: &Config) -> Result<(), String> {
     let zonemd = ZonemdPolicy::of(cfg);
     for config in &cfg.zones {
@@ -209,7 +193,7 @@ pub(crate) fn check_zone_files(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The name `config` gives its zone; an empty one is the root.
+/// An empty name is the root.
 pub(super) fn configured_origin(config: &ZoneConfig) -> Result<Name, String> {
     Name::from_str(origin_text(config))
         .map_err(|_| format!("Invalid DNS zone name: {}", config.origin))
@@ -223,7 +207,6 @@ fn origin_text(config: &ZoneConfig) -> &str {
     }
 }
 
-/// A zone file the config names, as it is on disk.
 struct ZoneFile<'c> {
     config: &'c ZoneConfig,
     path: &'c Path,
@@ -287,7 +270,6 @@ impl<'c> ZoneFile<'c> {
     }
 }
 
-/// The keys `config` has `origin` signed with; None for a zone it does not sign.
 fn configured_signer<'s>(
     config: &ZoneConfig,
     origin: &Name,
@@ -308,10 +290,7 @@ fn configured_signer<'s>(
         })
 }
 
-/// A zone file the config names, signed when the config asks for it. Unlike a zone source, a file
-/// that cannot be loaded fails the build, so a configured zone never disappears silently. The zone
-/// `current` serves from it stays as it is while the file and the keys that signed it are
-/// unchanged. Comes with false when the file does not hold it as it is returned ([`Unsaved`]).
+/// False when the file does not hold the zone as it is returned.
 fn configured_zone(
     config: &ZoneConfig,
     zone_signers: &[(Name, ZoneSigningCtx)],
@@ -333,7 +312,7 @@ fn configured_zone(
         file.check(zone, zonemd)?;
         return Ok((zone.clone().with_home(file.home()), true));
     }
-    // Checks the ZONEMD digest before signing computes it again.
+    // Before signing computes the digest again.
     let zone = file.parse(zonemd)?;
     let (zone, saved) = match signer {
         Some(ctx) => {
@@ -360,10 +339,7 @@ fn configured_zone(
     Ok((zone.with_source_digest(file.digest).with_home(home), saved))
 }
 
-/// Signs `zone`, keeping signatures from the zone `held` serves from its file, or else from the
-/// file itself when it is `marked` as a signed zone this server saved. A result that differs from
-/// what was served moves past its serial unless the file already did. Comes with false unless the
-/// file already holds the result.
+/// False unless the file already holds the result.
 fn sign_configured(
     zone: Zone,
     ctx: &ZoneSigningCtx,
@@ -372,8 +348,7 @@ fn sign_configured(
 ) -> Result<(Zone, bool), String> {
     let file_serial = zone.soa().serial;
     let mut records = zone_records_without_closing_soa(&zone);
-    // Secondaries hold the served serial, so new keys or signatures move past it when the file did
-    // not. With no zone served, they may hold the file's.
+    // Secondaries hold the served serial, or the file's when no zone is served.
     let previous = match held {
         Some((held, signed_with)) => {
             bump_soa_serial_if_needed(&mut records, Some(held.soa().serial));
@@ -384,8 +359,7 @@ fn sign_configured(
         }
         None if marked => {
             let kept = ctx.sign_reusing(&records, &records);
-            // Every signature came from the file and nothing in it was dropped, so the file is
-            // the signed zone.
+            // Every signature came from the file and nothing in it was dropped.
             if kept.new_signatures == 0 && kept.records.len() == records.len() {
                 return Ok((zone, true));
             }
@@ -401,9 +375,7 @@ fn sign_configured(
     Ok((zone, false))
 }
 
-/// `zone`, which this server signed, without what signing added, under a serial past the one
-/// secondaries may hold: `served`, else the file's. Validating resolvers reject the zone while the
-/// parent zone publishes the DS this server asked for, so the warning names it.
+/// Validating resolvers reject the zone while the parent still publishes the DS.
 fn unsign_configured(zone: Zone, served: Option<u32>) -> Result<Zone, String> {
     let (signing, mut records): (Vec<_>, Vec<_>) = zone_records_without_closing_soa(&zone)
         .into_iter()
@@ -419,7 +391,6 @@ fn unsign_configured(zone: Zone, served: Option<u32>) -> Result<Zone, String> {
     Zone::from_records(records)
 }
 
-/// The DS records the CDS records among `records` ask the parent of `origin` to publish.
 fn requested_ds(records: &[onetdns_proto::Record], origin: &Name) -> Vec<String> {
     let zone = origin.to_ascii_lower();
     records
@@ -430,9 +401,7 @@ fn requested_ds(records: &[onetdns_proto::Record], origin: &Name) -> Vec<String>
         .collect()
 }
 
-/// The copy of a secondary zone served until its refresh replaces it: the one a transfer gave
-/// `current`, else the one the last transfer saved. None when there is neither, or when a setting
-/// rules the zone out.
+/// Served until its refresh replaces it.
 fn saved_secondary_zone(
     secondary: &onetdns_config::SecondaryZone,
     cfg: &Config,

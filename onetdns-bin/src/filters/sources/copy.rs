@@ -1,6 +1,3 @@
-//! The copy of a downloaded list on disk: a header with the list's URL, its fetch time and its HTTP
-//! validators, then the list as it came.
-
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -10,7 +7,6 @@ use onetdns_filter::read_list;
 use super::Kind;
 use crate::atomic_file::atomic_write_with;
 
-/// Every header line starts with this.
 const HEADER_PREFIX: &str = "# onetdns-";
 const UPDATED_LINE: &str = "# onetdns-updated:";
 const ETAG_LINE: &str = "# onetdns-etag:";
@@ -23,7 +19,6 @@ pub(super) struct Header {
 }
 
 impl Header {
-    /// `url_line` comes first and says which list the copy holds.
     fn text(&self, url_line: &str) -> String {
         let mut text = format!("{url_line}\n{UPDATED_LINE}{}\n", self.updated_unix);
         for (name, value) in [
@@ -42,7 +37,7 @@ fn invalid(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
-/// Opens the copy saved under `url_line` and reads its header. The reader is left at the list.
+/// The reader is left at the list.
 pub(super) fn open(path: &Path, url_line: &str) -> io::Result<(Header, BufReader<File>)> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut lines = Vec::new();
@@ -89,8 +84,7 @@ pub(super) fn write(
 ) -> io::Result<()> {
     let header = header.text(url_line);
     let room = most.saturating_sub(header.len() as u64);
-    // Windows does not replace an open file, so `list`, which may read the old copy, has to be
-    // closed when this returns.
+    // Windows does not replace an open file, so `list` must be closed when this returns.
     atomic_write_with(path, false, move |file| {
         let mut out = BufWriter::new(file);
         out.write_all(header.as_bytes())?;
@@ -101,10 +95,8 @@ pub(super) fn write(
     })
 }
 
-/// What the dashboard shows of a list.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Summary {
-    /// Empty when the list names none.
     pub(super) title: String,
     pub(super) rules: usize,
 }
@@ -114,8 +106,7 @@ const TITLE_LINES: usize = 64;
 /// Enough of a list to tell it from a web page.
 const START_BYTES: usize = 512;
 
-/// Reads a list to its end under the limits a build reads it with. Refuses one that a build could
-/// not use, and a web page, whose text would block arbitrary names.
+/// The text of a web page would block arbitrary names.
 pub(super) fn summarize(kind: Kind, list: impl BufRead) -> Result<Summary, String> {
     let mut summary = Summary::default();
     let mut lines = 0;
@@ -179,8 +170,6 @@ fn is_rpz_rule(line: &str) -> bool {
         })
 }
 
-/// HTTP validators kept in a copy's header and sent back on the next refresh, so a list that has
-/// not changed comes back as 304 instead of in full.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct Validators {
     pub(super) etag: Option<String>,

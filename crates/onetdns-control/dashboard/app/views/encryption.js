@@ -1,10 +1,9 @@
-// 대시보드를 IP 로 열었으면 그 주소를 클라이언트 접속 주소의 기본값으로 쓴다. 루프백은 다른 기기가 쓸 수 없다.
+// Other devices cannot use a loopback address.
 function pageAddress(){
   try{const host=window.location.hostname.replace(/^\[|\]$/g,'');
     if(host==='::1'||host.startsWith('127.'))return '';
     return /^\d{1,3}(\.\d{1,3}){3}$/.test(host)||host.includes(':')?host:'';}catch(e){return '';}
 }
-// The client setup inputs last used in this browser, so the stamps can be made again after a reload.
 const CLIENT_SETUP_KEY = 'onetdns_client_setup';
 function clientSetupForms(){
   let saved=null;
@@ -30,7 +29,6 @@ class EncryptionView extends View {
   load(){ return [this.loadTls()]; }
   // A path token in the form means a device is being set up, so a failure is shown.
   loadOpen(){ this.loadListenerStatus();if(this.state.authRole==='admin')this.loadClientSetup(!this.clientSetupBody().token); }
-  // A saved certificate is served once the listeners reload, which the config read follows.
   configRead(){ this.loadListenerStatus();this.loadTls(); }
   fromConfig(c){
     const kinds=[['listen','Do53'],['listen_dot','DoT'],['listen_doh','DoH'],['listen_doq','DoQ'],['listen_doh3','DoH3'],['listen_dnscrypt','DNSCrypt']];
@@ -44,21 +42,17 @@ class EncryptionView extends View {
       const x=r.body;
       const names=Array.isArray(x.sans)&&x.sans.length?x.sans.join(', '):(x.subject||'SAN 없음');
       this.setState({cert:{configured:true,valid:x.material_valid===true,domain:names,daysLeft:x.days_left==null?null:Number(x.days_left),daysLeftLabel:x.days_left==null?'—':this.tr('{count}일',{count:Number(x.days_left).toLocaleString(this.app.language.locale())})}});
-      // 카드에는 이름과 남은 날만 들어간다. 판정과 그 이유는 알림으로 알려야 사라지지 않는다.
       if(x.material_valid!==true){const problems=[x.all_times_valid===false&&this.t('유효 기간 밖'),x.chain_links_valid===false&&this.t('체인 연결 불일치'),x.chain_constraints_valid===false&&this.t('체인 제약 위반')].filter(Boolean).join(', ');this.toastMsg(this.tr('인증서 문제: {problems}',{problems}),true);}
     }else{this.setState(s=>({cert:{...s.cert,valid:false,domain:'검증 실패',daysLeft:null,daysLeftLabel:'—'}}));this.toastMsg(this.tr('인증서 검증 실패: {error}',{error:this.errorText(r)}),true);}
   };
   // The path token is sent when given, and rememberClientSetup never keeps it.
   clientSetupBody(){const f=this.state.forms,token=String(f.setupToken||'').trim();return {address:String(f.setupAddress||'').trim(),hostname:String(f.setupHost||'').trim(),...(token?{token}:{})};}
-  /** Client setup for the device a path token is issued to. */
   setUpWithToken(token){this._focusToken=true;this.app.setForm('setupToken',token);this.app.go('encryption')();}
   updated(){if(!this._focusToken)return;this._focusToken=false;const input=document.querySelector('[data-k="setupToken"]');if(input)input.focus();}
   rememberClientSetup(){
     const f=this.state.forms;
     try{localStorage.setItem(CLIENT_SETUP_KEY,JSON.stringify({address:String(f.setupAddress||''),hostname:String(f.setupHost||''),ssids:String(f.setupSsids||'')}));}catch(e){}
   }
-  // `quiet` is for opening the page: a failure then leaves the section empty instead of raising a toast.
-  // A result is shown only for the inputs it was made from, and only the latest request's.
   async loadClientSetup(quiet){
     const body=this.clientSetupBody(),run=this._setupRun=(this._setupRun||0)+1;
     // A token just issued is listed once its change reaches the filter.
@@ -80,7 +74,6 @@ class EncryptionView extends View {
     this.rememberClientSetup();
     try{const blob=new Blob([r.body],{type:'application/x-apple-aspen-config'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='onetdns-'+protocol+'.mobileconfig';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
     catch(e){return this.toastMsg('프로필 파일을 저장하지 못했습니다',true);}
-    // 이 컴퓨터가 믿지 않는 인증서면 프로필에 루트 인증서가 들어가고, 기기에서 따로 신뢰를 켜야 한다.
     // A signed profile carries the plist as is, so the same search reads both forms.
     this.toastMsg(new TextDecoder().decode(r.body).includes('com.apple.security.root')
       ?'프로필을 내려받았습니다. 설치한 뒤 인증서 신뢰 설정도 켜세요'
@@ -117,7 +110,6 @@ class EncryptionView extends View {
       if(r.ok&&r.body&&r.body.account)return this.toastMsg('ACME 계정을 등록했습니다');
       this.toastMsg(this.t('인증서 발급 실패: ')+this.errorText(r),true);
     }); };
-  // 수신 주소는 설정 배열 그 자체다. 켜고 끄는 상태가 따로 없으므로 고치거나 지운다.
   listenerRow(id){ return (this.state.listeners||[]).find(x=>x.id===id); }
   listenerArray(key){ return settingList(this.app.config.setting(key)).map(String); }
   beginListenerEdit=(id)=>()=>{
@@ -165,7 +157,7 @@ class EncryptionView extends View {
     const lprotoColor={Do53:'var(--muted)',DoH:'var(--accent)',DoH3:'var(--accent)',DoT:'var(--accent)',DoQ:'var(--violet)',DNSCrypt:'var(--violet)'};
     const lnSockets={Do53:'UDP · TCP',DoT:'TCP',DoH:'TCP',DoQ:'UDP',DoH3:'UDP',DNSCrypt:'UDP · TCP'};
     const lstat=Array.isArray(s.listenerStatus)?s.listenerStatus:[];
-    // 행 하나는 주소 하나다. 접두사로 고르면 DoH 행에 DoH3 주소가 섞이고, 같은 프로토콜의 모든 행에 같은 목록이 나온다.
+    // Matching by prefix would put DoH3 addresses in the DoH rows.
     const boundFor=(l)=>{ const key=String(l.proto).toLowerCase(); const hits=lstat.filter(x=>{const p=String(x.protocol||'');return (p===key||(key==='do53'&&p.startsWith('do53-')))&&String(x.configured)===String(l.savedAddr);}); return hits.length?this.tr('수신 중 · {bound}',{bound:[...new Set(hits.map(h=>h.bound))].join(', ')}):null; };
     const lnKinds=[['listen','DNS'],['listen_dot','DoT'],['listen_doh','DoH'],['listen_doq','DoQ'],['listen_doh3','DoH3'],['listen_dnscrypt','DNSCrypt']];
     const lnEdit=s.lnEdit;

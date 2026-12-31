@@ -3,12 +3,10 @@ use ed25519_dalek::{Signer, SigningKey};
 
 type MlDsa87Key = ml_dsa::SigningKey<MlDsa87>;
 
-/// Unrelated to the release key.
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-/// Unrelated to the release key.
 fn ml_dsa_key(seed: u8) -> MlDsa87Key {
     MlDsa87Key::from_seed(&[seed; 32])
 }
@@ -71,8 +69,6 @@ fn manifest_signed_by_a_trusted_key_opens() {
 }
 
 #[test]
-/// A bad signature must stop before parsing, so bytes that are not even TOML go in unsigned and
-/// must fail with Signature; parsing them would give Invalid.
 fn tampered_or_foreign_signatures_are_rejected_before_parsing() {
     let text = manifest_text("0.1.0-alpha.6");
     let trusted = signing_key(7);
@@ -121,7 +117,6 @@ fn tampered_or_foreign_signatures_are_rejected_before_parsing() {
 }
 
 #[test]
-/// Breaking one scheme is not enough to forge a release.
 fn a_release_needs_a_signature_for_every_scheme_the_keys_use() {
     let text = manifest_text("0.1.0-alpha.6");
     let bytes = text.as_bytes();
@@ -242,7 +237,6 @@ fn signed_but_malformed_manifests_are_rejected() {
 }
 
 #[test]
-/// A bad line would block every release.
 fn repository_key_list_parses() {
     trusted_keys().expect("onetdns-bin/release-keys.txt");
 }

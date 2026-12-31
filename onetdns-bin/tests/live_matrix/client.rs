@@ -1,6 +1,3 @@
-//! The probes' side of each exchange: DNS over UDP, TCP and the forwarder's transports, TFTP, and
-//! the management API.
-
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -29,8 +26,6 @@ pub fn addresses(answer: &Message) -> Vec<IpAddr> {
         .collect()
 }
 
-/// The rcode, the addresses, and the owner of the authority section, which tells whose answer it
-/// is.
 pub fn describe(answer: &Message) -> String {
     let authority: Vec<String> = answer
         .authorities
@@ -60,7 +55,6 @@ pub fn udp_exchange(addr: SocketAddr, request: &Message) -> Result<Message, Stri
     Message::parse(&buf[..n]).map_err(|e| format!("응답을 읽지 못했습니다: {e:?}"))
 }
 
-/// `proxy` puts a PROXY protocol v2 header naming the probe's own address first.
 pub fn tcp_exchange(addr: SocketAddr, request: &Message, proxy: bool) -> Result<Message, String> {
     let mut stream =
         TcpStream::connect_timeout(&addr, ANSWER_TIMEOUT).map_err(|e| e.to_string())?;
@@ -127,8 +121,6 @@ pub fn proxy_trusted(cfg: &Config, addr: &SocketAddr) -> bool {
         .any(|net| net.contains(&source))
 }
 
-/// Plain DNS as a stub sends it: over UDP, again over TCP when the answer is truncated, with a
-/// PROXY header on ports that expect one.
 pub fn plain_exchange(
     cfg: &Config,
     addr: SocketAddr,
@@ -153,8 +145,7 @@ pub fn plain_exchange(
     }
 }
 
-/// Whether a socket holds `addr`. A closed loopback port refuses at once; a row's ACL or rate
-/// limit may leave the probe unanswered, so silence counts as bound.
+/// Silence counts as bound: a row's ACL or rate limit may leave the probe unanswered.
 pub fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
     let Ok(socket) = onetdns_core::udp::bind((probe_source(&addr), 0)) else {
         return false;
@@ -171,7 +162,7 @@ pub fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
         }
 }
 
-/// Reads one file by TFTP (RFC 1350), octet mode.
+/// RFC 1350, octet mode.
 pub fn tftp_read(server: SocketAddr, file: &str) -> Result<Vec<u8>, String> {
     let socket = onetdns_core::udp::bind((probe_source(&server), 0)).map_err(|e| e.to_string())?;
     socket
@@ -215,7 +206,6 @@ pub fn tftp_read(server: SocketAddr, file: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Status and body.
 pub fn http(
     port: u16,
     method: &str,

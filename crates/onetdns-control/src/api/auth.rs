@@ -1,5 +1,3 @@
-//! Accounts, roles, sessions, password checks, and credential digests.
-
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
@@ -16,7 +14,6 @@ pub enum Role {
 }
 
 impl Role {
-    /// Name used in the audit log and in exported sessions.
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Role::Admin => "admin",
@@ -32,9 +29,7 @@ impl Role {
         }
     }
 
-    /// Read-only callers may send GET, diagnostic POSTs that change nothing, and their own password
-    /// change. Blocking diagnostics would make operators reach for an admin token to investigate,
-    /// which is worse. HEAD is not routed, so it is not allowed here either.
+    /// Blocking diagnostics would make operators use an admin token to investigate.
     pub(super) fn allows(self, method: &str, path: &str) -> bool {
         self == Role::Admin
             || method == "GET"
@@ -47,7 +42,6 @@ impl Role {
 }
 
 #[derive(Clone)]
-/// A dashboard user. Only the password hash is kept.
 pub struct UserCred {
     pub name: String,
     pub hash: SecretString,
@@ -58,7 +52,6 @@ pub struct UserCred {
 struct Session {
     role: Role,
     name: String,
-    /// Credential used to sign in; a password change ends the sessions made with the old one.
     credential_id: String,
     idle_expires_ms: u64,
     absolute_expires_ms: u64,
@@ -79,10 +72,9 @@ fn kept_per_account(accounts: usize, bytes: usize) -> usize {
 }
 
 #[derive(Clone, Default)]
-/// Survives config generations, so applying config does not sign anyone out.
+/// Outlives generations, so applying a config signs no one out.
 pub struct SessionStore(Arc<Mutex<std::collections::HashMap<[u8; 32], Session>>>);
 
-/// Copy of the store for rolling back a failed config apply.
 pub struct SessionCheckpoint(std::collections::HashMap<[u8; 32], Session>);
 
 impl SessionStore {
@@ -95,9 +87,7 @@ impl SessionStore {
     }
 }
 
-/// `{"sessions":[{"key","role","name","credential","idle_ms","absolute_ms"}]}` for the sessions
-/// still valid. Expiries are the time left, so the two processes need not share a clock. A reader
-/// ignores keys it does not know, so a later release can add some.
+/// Expiries are the time left, so the two processes need not share a clock.
 fn encode_sessions(sessions: &std::collections::HashMap<[u8; 32], Session>, now: u64) -> Vec<u8> {
     let entries: Vec<String> = sessions
         .iter()
@@ -118,9 +108,6 @@ fn encode_sessions(sessions: &std::collections::HashMap<[u8; 32], Session>, now:
     format!("{{\"sessions\":[{}]}}", entries.join(",")).into_bytes()
 }
 
-/// Reads `encode_sessions` onto this process's clock. A session in a role this version does not
-/// know is skipped, so its user signs in again. A malformed value, or a time left past the session
-/// limits, rejects the whole state.
 fn decode_sessions(state: &[u8], now: u64) -> Result<Vec<([u8; 32], Session)>, String> {
     let text = std::str::from_utf8(state).map_err(|_| "The sessions are not valid text")?;
     let top = json::parse(text)?;
@@ -184,8 +171,7 @@ fn admit(
     sessions.insert(digest, session);
 }
 
-/// Milliseconds since boot, which sessions are timed by: setting the wall clock neither stretches
-/// nor ends them.
+/// Since boot: setting the wall clock neither stretches nor ends a session.
 fn now_ms() -> u64 {
     onetdns_core::uptime().as_millis() as u64
 }
@@ -195,34 +181,25 @@ const SESSION_IDLE_TTL_MS: u64 = 60 * 60 * 1000;
 pub(super) const SESSION_ABSOLUTE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, PartialEq, Eq)]
-/// Why a password was not accepted. A busy KDF stays apart from a wrong password; merging them
-/// would tell a valid user their password is wrong because of someone else's load.
+/// Merged, a user with the right password would be told it is wrong under someone's load.
 pub(super) enum Refusal {
     Wrong,
-    /// Too many wrong passwords in a row for this network to try.
     Locked,
-    /// No KDF slot free, or this network already has a check running.
     Busy,
 }
 
 #[derive(Default)]
-/// Bearer tokens from config and sessions from sign-in, mapped onto the same roles.
 pub struct Auth {
-    /// Keyed digests of admin tokens; the tokens themselves are not kept.
     admin: Mutex<Vec<[u8; 32]>>,
-    /// Keyed digests of read-only tokens.
     readonly: Mutex<Vec<[u8; 32]>>,
     users: Mutex<Vec<UserCred>>,
     sessions: SessionStore,
     guesses: PasswordGuesses,
-    /// One-time code required to create the first admin account; cleared once it exists.
     setup_code: Mutex<Option<SetupCode>>,
 }
 
 struct SetupCode {
-    /// Keyed digest; the code itself is not kept.
     digest: [u8; 32],
-    /// File the code was written to, shown on the setup screen.
     file: String,
 }
 
@@ -258,7 +235,7 @@ impl Auth {
         self
     }
 
-    /// Sessions opened with a removed token end at once; otherwise they would keep the access.
+    /// Ends the sessions opened with a removed token.
     pub fn replace_tokens(&self, admin: Vec<SecretString>, readonly: Vec<SecretString>) {
         let digest = |tokens: Vec<SecretString>| {
             tokens
@@ -272,23 +249,18 @@ impl Auth {
         self.reconcile_sessions();
     }
 
-    /// Syncs accounts with the config file. Accounts do not affect DNS, so changing them needs no
-    /// DNS restart, and a file edited outside the server takes effect here without one. Sessions of
-    /// removed accounts are dropped by `reconcile_sessions`.
     pub fn replace_users(&self, users: Vec<UserCred>) {
         *self.users.lock_recover() = users;
         self.reconcile_sessions();
         self.reconcile_guesses();
     }
 
-    /// Keeps sign-ins across a config apply.
     pub fn with_sessions(mut self, sessions: SessionStore) -> Self {
         self.sessions = sessions;
         self.reconcile_sessions();
         self
     }
 
-    /// Keeps the count of wrong passwords across a config apply.
     pub fn with_password_guesses(mut self, guesses: PasswordGuesses) -> Self {
         self.guesses = guesses;
         self.reconcile_guesses();
@@ -305,8 +277,6 @@ impl Auth {
         self.guesses.retain_accounts(&names);
     }
 
-    /// Drops sessions of users whose credential was removed or changed, which would otherwise keep
-    /// access.
     fn reconcile_sessions(&self) {
         let now = now_ms();
         let users = self.users.lock_recover().clone();
@@ -331,14 +301,11 @@ impl Auth {
         });
     }
 
-    /// The sessions still valid, for a successor process. They are keyed by digests under this
-    /// process's credential key, so only a process sharing that key can use them.
+    /// Keyed by digests under this process's credential key.
     pub fn export_sessions(&self) -> Vec<u8> {
         encode_sessions(&self.sessions.0.lock_recover(), now_ms())
     }
 
-    /// Adds the sessions a predecessor exported, then drops those this process's tokens and
-    /// accounts no longer allow.
     pub fn adopt_sessions(&self, state: &[u8]) -> Result<(), String> {
         let adopted = decode_sessions(state, now_ms())?;
         {
@@ -351,13 +318,10 @@ impl Auth {
         Ok(())
     }
 
-    /// The wrong passwords counted, for a successor process. Keyed by digests as the sessions are.
     pub fn export_password_guesses(&self) -> Vec<u8> {
         self.guesses.export()
     }
 
-    /// Takes the wrong passwords a predecessor counted, then drops the accounts this process's
-    /// config does not have.
     pub fn adopt_password_guesses(&self, state: &[u8]) -> Result<(), String> {
         self.guesses.adopt(state)?;
         self.reconcile_guesses();
@@ -375,10 +339,7 @@ impl Auth {
             .any(|user| user.name == name)
     }
 
-    /// Reaching the dashboard does not mean being allowed to edit the config file: anyone can
-    /// reach a public origin, and on a shared machine other users' programs reach loopback too. So
-    /// the first account needs a code that only someone who can read the file next to the config
-    /// knows.
+    /// Reaching the dashboard is no proof of being allowed to edit the config file.
     pub fn set_setup_code(&self, code: &str, file: String) {
         *self.setup_code.lock_recover() = Some(SetupCode {
             digest: credential_digest("setup", &[code]),
@@ -386,12 +347,11 @@ impl Auth {
         });
     }
 
-    /// Called once the account exists or there is nowhere to put the code.
     pub fn clear_setup_code(&self) {
         *self.setup_code.lock_recover() = None;
     }
 
-    /// Constant-time; always false without a code.
+    /// Constant time.
     pub(super) fn setup_code_matches(&self, offered: &str) -> bool {
         let digest = credential_digest("setup", &[offered]);
         self.setup_code
@@ -407,7 +367,7 @@ impl Auth {
             .map(|code| code.file.clone())
     }
 
-    /// Constant-time comparison.
+    /// Constant time.
     pub(super) fn role_for(&self, token: &str) -> Option<Role> {
         if token.is_empty() {
             return None;
@@ -432,9 +392,7 @@ impl Auth {
         None
     }
 
-    /// A bearer token, when sent, decides alone; a wrong one is not rescued by a valid session.
-    /// Falling back to the session would skip the CSRF check, which treats the request as bearer,
-    /// while the authority came from the cookie.
+    /// Falling back to the session would skip the CSRF check, which bearer requests do not get.
     pub(super) fn resolve(&self, bearer: &str, session: &str) -> Option<Role> {
         if bearer.is_empty() {
             self.role_for_session(session)
@@ -443,7 +401,7 @@ impl Auth {
         }
     }
 
-    /// `None` once expired. Checking is not activity; `note_activity` is.
+    /// Does not count as activity.
     pub(super) fn role_for_session(&self, token: &str) -> Option<Role> {
         if token.is_empty() {
             return None;
@@ -458,7 +416,6 @@ impl Auth {
         session.live(now_ms()).then(|| read(session))
     }
 
-    /// Restarts a live session's idle time, never past its absolute expiry.
     pub(super) fn note_activity(&self, token: &str) {
         if token.is_empty() {
             return;
@@ -493,8 +450,7 @@ impl Auth {
         token
     }
 
-    /// Checks a password for `name` from `network` within the guess limit. Runs the KDF for a name
-    /// that is not an account too, so timing does not reveal which names exist.
+    /// Runs the KDF for unknown names too, so timing does not reveal which exist.
     pub(super) fn check_password(
         &self,
         network: &str,
@@ -527,7 +483,6 @@ impl Auth {
         Ok(user)
     }
 
-    /// Session token, role and user name.
     pub(super) fn login(
         &self,
         network: &str,
@@ -540,14 +495,11 @@ impl Auth {
         Ok((token, user.role, user.name))
     }
 
-    /// For the audit log.
     pub(super) fn session_name(&self, token: &str) -> Option<String> {
         self.live_session(token, |session| session.name.clone())
     }
 
-    /// Opens a session for an account just created, without verifying the password again: this
-    /// server stored it in the same request, and a busy KDF would fail a valid account. `None` if
-    /// the account disappeared meanwhile.
+    /// Verifying the password again would fail a valid account while the KDF is busy.
     pub(super) fn start_session_for(&self, name: &str) -> Option<(String, Role)> {
         let user = {
             let users = self.users.lock_recover();
@@ -558,8 +510,7 @@ impl Auth {
         Some((token, user.role))
     }
 
-    /// Adds the first admin only when there is no account. Checking and adding under one lock keeps
-    /// two concurrent requests from creating two admins. Returns whether it added one.
+    /// Checks and adds under one lock, or two requests could create two admins.
     pub(super) fn add_first_user(&self, name: String, hash: String) -> bool {
         let mut users = self.users.lock_recover();
         if !users.is_empty() {
@@ -582,7 +533,6 @@ impl Auth {
         true
     }
 
-    /// Called on password change.
     pub(super) fn revoke_user_sessions(&self, name: &str) {
         self.sessions
             .0
@@ -598,17 +548,14 @@ impl Auth {
     }
 }
 
-/// Made on first use unless a predecessor's key was adopted before it.
 static CREDENTIAL_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 
-/// The key that credential and session digests are made with. Sessions are kept by digest, so only
-/// a process using the same key recognizes them. Never store it.
+/// Never store it.
 pub fn credential_key() -> [u8; 32] {
     *CREDENTIAL_KEY.get_or_init(onetdns_core::random_array::<32>)
 }
 
-/// Uses the key of the process this one takes over from. Call it before any digest is made, that is
-/// before building `Auth`; fails if this process already uses another key.
+/// Call before any digest is made.
 pub fn adopt_credential_key(key: &[u8; 32]) -> Result<(), String> {
     if CREDENTIAL_KEY.get_or_init(|| *key) == key {
         Ok(())
@@ -617,7 +564,7 @@ pub fn adopt_credential_key(key: &[u8; 32]) -> Result<(), String> {
     }
 }
 
-/// Keyed digest of a credential, for the audit log; a leaked log must not grant access.
+/// Keyed, as a leaked log must not grant access.
 fn credential_digest(prefix: &str, parts: &[&str]) -> [u8; 32] {
     type HmacSha256 = Hmac<Sha256>;
     let mut hasher =
@@ -630,7 +577,6 @@ fn credential_digest(prefix: &str, parts: &[&str]) -> [u8; 32] {
     hasher.finalize().into_bytes().into()
 }
 
-/// Short form of the digest for the audit log.
 fn credential_fingerprint_from_digest(prefix: &str, digest: &[u8; 32]) -> String {
     let mut id = String::with_capacity(prefix.len() + 21);
     id.push_str(prefix);
@@ -643,7 +589,6 @@ pub(super) fn credential_fingerprint(prefix: &str, parts: &[&str]) -> String {
     credential_fingerprint_from_digest(prefix, &credential_digest(prefix, parts))
 }
 
-/// Changes when the password changes.
 fn user_credential_id(user: &UserCred) -> String {
     credential_fingerprint(
         "user",
@@ -651,17 +596,16 @@ fn user_credential_id(user: &UserCred) -> String {
     )
 }
 
-/// The name comes from the request body and can be as long as it, so tables keep its digest.
+/// The name can be as long as the request body, so tables keep its digest.
 fn name_digest(name: &str) -> [u8; 32] {
     credential_digest("login-name", &[name])
 }
 
-/// Changes with the password, so a new one starts the count of wrong passwords over.
 fn password_digest(user: &UserCred) -> [u8; 32] {
     credential_digest("password", &[user.hash.as_str()])
 }
 
-/// Constant time; an early return would let token bytes be guessed one at a time from timing.
+/// Constant time: an early return would let a token be guessed byte by byte.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

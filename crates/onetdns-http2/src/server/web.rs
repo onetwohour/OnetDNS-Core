@@ -1,6 +1,3 @@
-//! A web server sharing the DoH listener: which requests are DNS, and the HTTP/1.1 the web
-//! server reads and writes.
-
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -12,38 +9,25 @@ use super::target::{get_dns_param, match_doh_path, path_of};
 use super::{find_sub, AppResponse, HttpReply, Media, STATUS_BAD_GATEWAY};
 use crate::{token_byte, valid_header_field, Fields};
 
-/// A web server sharing a DoH listener. It gets non-DNS requests as HTTP/1.1; its HTTP/1.1
-/// response is sent in the client's protocol, or 502 if it cannot be read as one.
 pub trait Web {
-    /// Pays for a request from its first body byte until it is answered; a request it cannot pay
-    /// for goes to `refuse` instead.
     fn requests(&self) -> &Arc<Budget>;
 
-    /// The HTTP/1.1 response to a request `requests` cannot pay for, which the web server records
-    /// as it records an HTTP/1.1 request it turns away for the same reason.
     fn refuse(&self, refusal: Refusal) -> Vec<u8>;
 }
 
-/// Why `requests` cannot pay for a web request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// It needs more than all of it; the body has at least this many bytes.
     TooLarge(usize),
-    /// Other requests hold what it needs; it fits once they are answered.
     Overloaded,
 }
 
-/// Why a complete web request did not reach the web server.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum NotRelayed {
-    /// HTTP/1.1 cannot carry it as it is: 400.
     Malformed,
-    /// For the web server to answer.
     Refused(Refusal),
 }
 
-/// Whether a request on a shared listener is DNS: `doh_path` and below, and the Oblivious paths.
-/// `/` is also the web server's, so there only `GET ?dns=` and POST application/dns-message are.
+/// `/` is the web server's too, so only a DoH request there is DNS.
 pub(super) fn serves_dns(
     method: &[u8],
     target: &[u8],
@@ -65,7 +49,6 @@ pub(super) fn serves_dns(
         || match_doh_path(target, doh_path).is_some()
 }
 
-/// The body of a request for `web` with `more` after it, if the memory for web requests has room.
 pub(super) fn extend_body(
     web: &dyn Web,
     body: Option<Buffer>,
@@ -84,9 +67,7 @@ pub(super) fn extend_body(
     })
 }
 
-/// Converts an HTTP/2 request to HTTP/1.1 in the buffer that already holds its body, so the body is
-/// never held twice; `limit` is all the memory for web requests. Cookies are joined with "; "
-/// (RFC 9113). Method and path go into the request line, so spaces and control bytes are rejected.
+/// RFC 9113: cookies are joined with "; ". The buffer already holds the body.
 pub(super) fn web_request(
     headers: &Fields,
     mut body: Buffer,
@@ -151,13 +132,11 @@ pub(super) fn web_request(
     Ok(body)
 }
 
-/// The web server's HTTP/1.1 response as HTTP/2 sends it; one `web_reply` cannot convert is 502.
 pub(super) fn relayed(response: &[u8]) -> AppResponse<'static> {
     web_reply(response).map_or(AppResponse::Status(STATUS_BAD_GATEWAY), AppResponse::Http)
 }
 
-/// Converts the web server's HTTP/1.1 response for HTTP/2: drops connection-specific headers and
-/// recomputes content-length. `None` for anything else, including 1xx.
+/// None for a 1xx.
 pub(super) fn web_reply(response: &[u8]) -> Option<HttpReply> {
     let end = find_sub(response, b"\r\n\r\n")?;
     let head = std::str::from_utf8(&response[..end]).ok()?;

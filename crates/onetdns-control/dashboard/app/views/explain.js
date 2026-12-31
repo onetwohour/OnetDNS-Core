@@ -1,5 +1,5 @@
 class ExplainView extends View {
-  // Filters put in use since the page opened. An answer from before the last one may be out of date.
+  // Filters put in use since the page opened.
   _built=0;
   icon='explain';
   title(){ return this.t('질의 테스트'); }
@@ -12,7 +12,6 @@ class ExplainView extends View {
     if(!qname)return this.toastMsg('유효한 도메인을 입력하세요',true);
     return this.test({qname,qtype:f.exQtype,client:f.exClient.trim()||undefined});
   };
-  /** Shows how the server would treat the query of a client, and what it answers itself. */
   async test(query){
     const run=this._exRun=(this._exRun||0)+1,built=this._built;
     this._exQuery=query;
@@ -25,7 +24,6 @@ class ExplainView extends View {
     this.setState({exAsking:false,pageExplain:{at:Date.now(),outdated:built!==this._built,preview:preview.body,
       answer:answer.ok&&answer.body&&!answer.body.error?answer.body:{error:this.errorText(answer)}}});
   }
-  /** Tests again only on the open screen: each test is a query of its own to the server. */
   filterBuilt(open){
     this._built++;
     if(open&&this._exQuery)this.test(this._exQuery);

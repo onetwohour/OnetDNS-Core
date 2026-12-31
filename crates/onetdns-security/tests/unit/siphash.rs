@@ -16,9 +16,7 @@ fn deterministic_and_keyed() {
 }
 
 #[test]
-/// Vectors are from appendix A of the SipHash paper: key 00..0f, input 00, 01, ... up to the
-/// length. A single different bit would stop other implementations that share the secret from
-/// accepting our cookies.
+/// Appendix A of the SipHash paper: key 00..0f, input 00, 01, ... up to the length.
 fn siphash24_matches_reference_vectors() {
     let k0 = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
     let k1 = u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]);
@@ -33,8 +31,6 @@ fn siphash24_matches_reference_vectors() {
     assert_eq!(run(8), 0x93f5_f579_9a93_2462, "8바이트(블록 경계)");
     assert_eq!(run(15), 0xa129_ca61_49be_45e5, "15바이트");
 
-    // Variants with different round counts must give different values; swapping them breaks
-    // compatibility silently.
     let mut thirteen = SipHasher13::new_with_keys(k0, k1);
     thirteen.write(&[]);
     assert_ne!(thirteen.finish(), run(0));

@@ -1,6 +1,3 @@
-//! Per-worker shards: the counters and record buffers a worker fills under its own lock and the
-//! collector empties.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -9,11 +6,9 @@ use onetdns_core::MutexExt;
 
 use super::totals::{Tally, Totals};
 
-/// Threads take shards in turn, so no lock or counter is shared by every core.
 const SHARDS: usize = 16;
 
-/// One worker group's counters and the records waiting for the collector. Aligned so that two
-/// shards never share a cache line.
+/// Aligned so that two shards never share a cache line.
 #[repr(align(128))]
 #[derive(Default)]
 pub(super) struct Shard {
@@ -22,12 +17,9 @@ pub(super) struct Shard {
 
 #[derive(Default)]
 struct ShardState {
-    /// Kept when the collector empties the buffers.
     counted: Totals,
-    /// Query log records, back to back.
     log: Vec<u8>,
     log_count: u32,
-    /// Records only the top lists read, without time or tagged fields.
     stat: Vec<u8>,
 }
 
@@ -62,9 +54,6 @@ impl ShardState {
 }
 
 impl Shard {
-    /// Swaps the record buffers with `spare`, so neither side allocates again, and returns how many
-    /// query log records they held. None when the shard held no records. With `cut`, adds what the
-    /// shard counted, the queries of those records and of every one before.
     pub(super) fn take(
         &self,
         spare: &mut (Vec<u8>, Vec<u8>),
@@ -89,7 +78,6 @@ impl Shard {
 
 pub(super) struct Shards {
     shards: Box<[Shard]>,
-    /// Pays for the shards' buffers and the collector's spare.
     share: Share,
 }
 
@@ -103,12 +91,10 @@ impl Default for Shards {
 }
 
 impl Shards {
-    /// The calling thread's shard.
     pub(super) fn current(&self) -> &Shard {
         &self.shards[shard_index()]
     }
 
-    /// [`ShardState::push`] into the calling thread's shard, under its lock.
     pub(super) fn push(
         &self,
         record: &[u8],
@@ -124,7 +110,6 @@ impl Shards {
         self.shards.iter()
     }
 
-    /// What every shard counted.
     pub(super) fn totals(&self) -> Totals {
         let mut totals = Totals::default();
         for shard in self.iter() {
@@ -137,7 +122,6 @@ impl Shards {
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    /// Assigned on first use and kept.
     static SHARD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 

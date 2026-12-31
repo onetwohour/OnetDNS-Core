@@ -1,5 +1,3 @@
-//! Rules that apply to some clients, and the policy of a client group.
-
 use std::collections::HashMap;
 
 use onetdns_core::{ClientIndex, ClientInfo, ClientSource, IpNet};
@@ -16,11 +14,9 @@ pub enum ClientCond {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-/// A rule that applies only to certain clients.
 pub struct ClientRule {
     pub domain: String,
 
-    /// Used instead of the name.
     pub regex: Option<String>,
 
     pub allow: bool,
@@ -29,12 +25,9 @@ pub struct ClientRule {
 
     pub ctags: Vec<(bool, String)>,
 
-    /// Names excluded from this rule.
     pub denyallow: Vec<String>,
 }
 
-/// Client rule positions by domain, so a query checks only the rules for its name and its parents
-/// and the rules without a domain.
 #[derive(Debug, Default)]
 pub(super) struct ClientRuleIndex {
     by_domain: HashMap<Box<str>, Vec<u32>>,
@@ -59,7 +52,6 @@ impl ClientRuleIndex {
         index
     }
 
-    /// In no particular order.
     pub(super) fn candidates<'a>(&'a self, key: &'a str) -> impl Iterator<Item = usize> + 'a {
         suffixes(key)
             .filter_map(|suffix| self.by_domain.get(suffix))
@@ -134,9 +126,7 @@ impl ClientRule {
 }
 
 #[derive(Debug)]
-/// Policy for one client group.
 pub struct ClientPolicy {
-    /// The client entry's name, which the query log shows.
     name: String,
 
     nets: Vec<IpNet>,
@@ -149,7 +139,6 @@ pub struct ClientPolicy {
 
     pub(super) disable_filtering: bool,
 
-    /// None follows the global setting.
     safe_search: Option<bool>,
 
     ignore_querylog: bool,
@@ -224,7 +213,6 @@ impl ClientPolicy {
     }
 }
 
-/// Client policies. Of the policies a client matches, the first in the list wins.
 #[derive(Debug, Default)]
 pub(super) struct ClientPolicies {
     list: Vec<ClientPolicy>,
@@ -255,12 +243,10 @@ impl ClientPolicies {
         self.list.is_empty()
     }
 
-    /// Whether a policy can change a verdict, rather than only safe search or logging.
     pub(super) fn affects_verdict(&self) -> bool {
         self.affects_verdict
     }
 
-    /// Every policy's block and allow rules, with its name.
     pub(super) fn rule_sets(&self) -> impl Iterator<Item = (&str, RuleKind, &DomainSet)> {
         self.list.iter().flat_map(|policy| {
             [
@@ -277,9 +263,7 @@ impl ClientPolicies {
     }
 }
 
-/// A query's client with the engine that judges it and the policy it matches there, found once.
-/// Everything asked of it comes from that one engine, so a reload during the query cannot mix
-/// the verdict of one engine with the settings of another.
+/// One engine for the whole query, so a reload cannot mix two engines' answers.
 #[derive(Clone, Copy)]
 pub struct FilterClient<'e, 'c> {
     pub(super) engine: &'e BlockEngine,
@@ -296,7 +280,6 @@ impl BlockEngine {
         }
     }
 
-    /// Whether a client entry lists `id`, written as `canonical_client_id` writes it.
     pub fn lists_client_id(&self, id: &str) -> bool {
         self.clients.index.lists(id)
     }
@@ -311,18 +294,15 @@ impl<'e> FilterClient<'e, '_> {
         self.matched.map(|(policy, _)| policy)
     }
 
-    /// The name of the client entry this client matched, and what matched it.
     pub fn profile(&self) -> Option<(&'e str, ClientSource)> {
         self.matched
             .map(|(policy, source)| (policy.name.as_str(), source))
     }
 
-    /// None follows the global setting.
     pub fn safe_search(&self) -> Option<bool> {
         self.policy().and_then(|policy| policy.safe_search)
     }
 
-    /// Whether this client's queries go to the query log and to the stats.
     pub fn log_stat(&self) -> (bool, bool) {
         self.policy().map_or((true, true), |policy| {
             (!policy.ignore_querylog, !policy.ignore_stats)

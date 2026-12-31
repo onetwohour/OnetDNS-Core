@@ -1,6 +1,3 @@
-//! The compiled file's rules other than domain sets: regexes, rewrites, local zones, client rules,
-//! RPZ address triggers, and the verdicts and responses they carry.
-
 use std::collections::HashMap;
 
 use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, RewriteTarget};

@@ -1,12 +1,6 @@
-//! QUIC variable-length integers. The top two bits of the first byte give the length: 1, 2, 4 or 8
-//! bytes.
-//!
-//! Reading accepts non-minimal encodings; writing always uses the shortest one.
-
 pub const MAX_LEN: usize = 8;
 pub const MAX: u64 = (1 << 62) - 1;
 
-/// Returns the value and the bytes consumed; None when truncated.
 pub fn read(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;
     let len = 1usize << (first >> 6);

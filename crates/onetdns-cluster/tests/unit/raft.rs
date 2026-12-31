@@ -1,6 +1,5 @@
 use super::*;
 
-/// Compacts after a few entries.
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -11,7 +10,6 @@ impl Default for Config {
 }
 
 #[test]
-/// Otherwise a node could impersonate another.
 fn message_identity_must_match_transport_sender() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
 

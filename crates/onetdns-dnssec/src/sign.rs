@@ -1,6 +1,3 @@
-//! Online signing of authoritative zones. Signing builds its input with the same `signed_data`
-//! the validator uses, so the two cannot drift apart.
-
 mod denial_chain;
 mod ml_dsa;
 #[cfg(any(test, feature = "denial-test-proofs"))]
@@ -25,15 +22,11 @@ pub fn sign_zone(records: &[Record], signer: &ZoneSigner, now: u64) -> Vec<Recor
     sign_zone_with(records, signer, now, &DenialMode::Nsec)
 }
 
-/// The types signing drops from its input and makes itself: DNSKEY, RRSIG, NSEC, NSEC3,
-/// NSEC3PARAM, CDS and CDNSKEY.
+/// DNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, CDS and CDNSKEY.
 pub fn made_by_signing(rtype: RecordType) -> bool {
     matches!(rtype.0, 46 | 47 | 48 | 50 | 51 | 59 | 60)
 }
 
-/// Removes existing DNSSEC records first, so old and new signatures do not mix. Data below a
-/// delegation belongs to the child zone and stays unsigned; at a delegation this server signs only
-/// the DS and the denial records.
 pub fn sign_zone_with(
     records: &[Record],
     signer: &ZoneSigner,
@@ -43,17 +36,12 @@ pub fn sign_zone_with(
     sign_zone_reusing(records, signer, now, mode, &[]).records
 }
 
-/// A signed zone, with how many of its RRsets needed a new signature rather than keeping one from
-/// the previous signing.
 pub struct Signed {
     pub records: Vec<Record>,
     pub new_signatures: usize,
 }
 
-/// Re-signing a whole zone for each edit costs time proportional to its size, so an unchanged
-/// RRset with enough lifetime left keeps its signature. `previous` must hold only records this
-/// server signed and stored itself: an RRSIG from elsewhere would be served unverified. An empty
-/// `previous` signs everything.
+/// `previous` must hold only records this server signed: they are reused unverified.
 pub fn sign_zone_reusing(
     records: &[Record],
     signer: &ZoneSigner,
@@ -66,7 +54,6 @@ pub fn sign_zone_reusing(
         .filter(|r| !made_by_signing(r.rtype))
         .cloned()
         .collect();
-    // An RRset is served, signed and digested under one TTL.
     onetdns_proto::normalize_ttls(&mut out);
     zonemd::keep_computed(&mut out, &signer.owner);
     let (soa_ttl, denial_ttl) = soa_ttls(records);
@@ -109,7 +96,6 @@ pub fn sign_zone_reusing(
     let mut new_signatures = unsigned.len();
     sign_rrsets_into(&mut out, &unsigned, signer, now);
 
-    // The zone digest covers every signature but its own.
     zonemd::refresh_zonemd(&mut out);
     let digests: Vec<Record> = out
         .iter()
@@ -128,8 +114,7 @@ pub fn sign_zone_reusing(
     }
 }
 
-/// The SOA's TTL, which DNSKEY, CDS and CDNSKEY take, and the TTL of denials: the lower of the
-/// SOA's TTL and its MINIMUM (RFC 9077), so a denial is not cached longer than its SOA.
+/// RFC 9077: a denial's TTL is the lower of the SOA's TTL and its MINIMUM.
 fn soa_ttls(records: &[Record]) -> (u32, u32) {
     records
         .iter()
@@ -140,18 +125,13 @@ fn soa_ttls(records: &[Record]) -> (u32, u32) {
         .unwrap_or((300, 300))
 }
 
-/// Where a name stands against the zone's delegations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
-    /// Authoritative data of this zone.
     Zone,
-    /// A delegation point.
     Cut,
-    /// Below a delegation point: the child zone's data, glue included.
     Child,
 }
 
-/// The zone's delegation points; an NS set below one is the child's, not another cut.
 struct Delegations {
     apex_labels: usize,
     cuts: HashSet<Vec<Vec<u8>>>,
@@ -190,8 +170,6 @@ impl Delegations {
         }
     }
 
-    /// Whether the denial chain lists the record's type at its owner. At a delegation point it
-    /// lists NS and DS only.
     fn chained(&self, record: &Record) -> bool {
         match self.place(&record.name) {
             Place::Zone => true,
@@ -200,8 +178,6 @@ impl Delegations {
         }
     }
 
-    /// Whether this zone signs the record's RRset. At a delegation point it signs DS and NSEC only:
-    /// the NS set there is the child's.
     fn signed(&self, record: &Record) -> bool {
         match self.place(&record.name) {
             Place::Zone => true,
@@ -211,8 +187,6 @@ impl Delegations {
     }
 }
 
-/// The names the denial chain covers, in canonical order, with the types each has. Empty
-/// non-terminals are among them: they exist, so their NODATA answer needs a record that matches.
 fn chain_owners(
     records: &[Record],
     apex: &Name,
@@ -246,9 +220,7 @@ fn chain_owners(
 /// Below this, starting threads costs more than signing in parallel.
 const PARALLEL_SIGN_MIN_RRSETS: usize = 256;
 
-/// RRsets sign independently and the signer is not mutated, so a large zone spreads the work over
-/// cores. Chunks are appended in order, so the output does not depend on the core count. A panic in
-/// a chunk is re-raised: a half-signed zone would be bogus to validators.
+/// A panic in a chunk is raised again: a half-signed zone would be bogus.
 fn sign_rrsets_into(out: &mut Vec<Record>, rrsets: &[&Vec<Record>], signer: &ZoneSigner, now: u64) {
     let sign_part = |part: &[&Vec<Record>]| -> Vec<Record> {
         part.iter()
@@ -281,7 +253,6 @@ fn sign_rrsets_into(out: &mut Vec<Record>, rrsets: &[&Vec<Record>], signer: &Zon
     });
 }
 
-/// Labels reversed and lowercased.
 fn canonical_key(name: &Name) -> Vec<Vec<u8>> {
     name.labels()
         .iter()

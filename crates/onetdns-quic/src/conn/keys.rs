@@ -1,6 +1,3 @@
-//! Packet protection keys per space, the limits on their use, 1-RTT key updates, and discarding
-//! finished spaces.
-
 use onetdns_tls::engine::{Level, SecretPair};
 
 use super::error::QuicError;
@@ -18,17 +15,12 @@ pub(super) fn level_space(level: Level) -> usize {
     }
 }
 
-/// What 1-RTT key updates need: RFC 9001 derives each phase's secret from the one before. The next
-/// receive key is made ahead, since making it when a packet calls for it would let the time taken
-/// to open a packet tell whether its Key Phase bit was flipped.
+/// The next receive key is made ahead, or timing would tell if the Key Phase bit flipped.
 pub(super) struct KeyUpdate {
     send_secret: TrafficSecret,
-    /// The number of the send key's first packet. RFC 9001 lets the key change again once the peer
-    /// acknowledges a packet at or past it.
+    /// RFC 9001: the key may change once the peer acknowledges a packet at or past it.
     send_start: u64,
-    /// Packets the send key has sealed, which RFC 9001 caps.
     sealed: u64,
-    /// The secret `next_recv` comes from.
     next_recv_secret: TrafficSecret,
     next_recv: PacketKey,
 }
@@ -45,8 +37,6 @@ impl KeyUpdate {
         }
     }
 
-    /// Moves the send secret to the next phase, whose first packet is `next_pn`, and returns that
-    /// phase's key.
     fn next_send(&mut self, suite: Suite, next_pn: u64) -> PacketKey {
         self.send_secret = suite.next_secret(&self.send_secret);
         self.send_start = next_pn;
@@ -54,7 +44,6 @@ impl KeyUpdate {
         suite.packet_key(&self.send_secret)
     }
 
-    /// Returns the next receive key and makes the one after it.
     fn take_next_recv(&mut self, suite: Suite) -> PacketKey {
         self.next_recv_secret = suite.next_secret(&self.next_recv_secret);
         let after = suite.packet_key(&self.next_recv_secret);
@@ -75,7 +64,6 @@ impl Connection {
         }
     }
 
-    /// A suite TLS does not negotiate gets no keys, so the handshake goes no further.
     pub(super) fn install_secrets(&mut self, sp: SecretPair) {
         let space = level_space(sp.level);
         let Some(state) = self.spaces.get_mut(space) else {
@@ -96,9 +84,7 @@ impl Connection {
         }
     }
 
-    /// Moves the send key to the next phase where RFC 9001 allows it: once the handshake is
-    /// confirmed and the peer has acknowledged a packet the current key sealed, which shows the peer
-    /// holds that key.
+    /// RFC 9001: only once the peer has acknowledged a packet of the current key.
     pub(super) fn initiate_key_update(&mut self) -> bool {
         let Some(update) = &self.key_update else {
             return false;
@@ -124,9 +110,7 @@ impl Connection {
         self.send_key_phase = !self.send_key_phase;
     }
 
-    /// Whether the 1-RTT key may seal one more packet. RFC 9001 caps the packets one key may seal,
-    /// so a key at the cap is updated first; false when it may not be updated yet, after which no
-    /// packet may go out.
+    /// RFC 9001 caps the packets one key may seal.
     pub(super) fn one_rtt_key_ready(&mut self) -> bool {
         let Some(update) = &self.key_update else {
             return false;
@@ -134,8 +118,6 @@ impl Connection {
         update.sealed < self.suite.confidentiality_limit() || self.initiate_key_update()
     }
 
-    /// Seals a 1-RTT packet started once [`Connection::one_rtt_key_ready`] held, and takes its
-    /// number.
     pub(super) fn seal_one_rtt(&mut self, buf: &mut Vec<u8>, packet: &Unsealed) {
         self.spaces.app.seal(buf, packet);
         if let Some(update) = &mut self.key_update {
@@ -143,8 +125,6 @@ impl Connection {
         }
     }
 
-    /// The peer moved to the next phase: its packets open with the next receive key from now on,
-    /// and this side's send key follows unless it moved first.
     pub(super) fn commit_key_update(&mut self) {
         let recv = &mut self.spaces.app.recv_keys;
         let (Some(update), Some(recv)) = (&mut self.key_update, recv) else {
@@ -157,9 +137,7 @@ impl Connection {
         }
     }
 
-    /// Returns the packet and whether the peer moved to the next key phase; None without 1-RTT
-    /// keys, for a packet that does not open, or for a next-phase packet before the handshake
-    /// completes, since a peer may update keys only after that.
+    /// A peer may update keys only after the handshake completes.
     pub(super) fn unprotect_one_rtt<'a>(
         &mut self,
         pkt: &'a mut [u8],
@@ -177,7 +155,7 @@ impl Connection {
             self.local_cid.len(),
             largest,
         ) {
-            // Checked after opening, so the time taken does not tell whether the bit was flipped.
+            // After opening, so the time taken does not tell whether the bit was flipped.
             Ok((packet, next_phase)) => {
                 Ok((self.handshake_complete || !next_phase).then_some((packet, next_phase)))
             }
@@ -185,8 +163,7 @@ impl Connection {
         }
     }
 
-    /// RFC 9001 closes a connection once more of the packets it receives fail authentication,
-    /// under any key, than its AEAD allows.
+    /// RFC 9001 caps failed authentications over all keys.
     pub(super) fn note_unopened(&mut self, error: OpenError) -> Result<(), QuicError> {
         if error == OpenError::Unauthenticated {
             self.auth_failures += 1;
@@ -197,10 +174,7 @@ impl Connection {
         Ok(())
     }
 
-    /// At the points RFC 9001 sets: a server drops Initial when it processes its first Handshake
-    /// packet, and both sides drop Handshake once the handshake is confirmed. A client drops
-    /// Initial when it sends its first Handshake packet, which next_datagram handles. A server has
-    /// to drop the early data keys soon after the handshake, too.
+    /// RFC 9001 sets these points.
     pub(super) fn discard_finished_spaces(&mut self) {
         let handshake = self.spaces.get(HANDSHAKE);
         if self.role == Role::Server && handshake.is_some_and(|state| state.largest_recv.is_some())
@@ -214,9 +188,7 @@ impl Connection {
         }
     }
 
-    /// Its remaining packets will never be acknowledged or declared lost, so they leave bytes in
-    /// flight and the PTO count resets. Otherwise retransmissions of a finished handshake would get
-    /// ahead of the application PTO.
+    /// Its packets will never be acknowledged, so they leave bytes in flight.
     pub(super) fn discard_space(&mut self, space: usize) {
         if let Some(dropped) = self.spaces.discard(space) {
             self.leave_flight(dropped.sent.in_flight());

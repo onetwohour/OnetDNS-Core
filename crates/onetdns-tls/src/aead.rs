@@ -1,8 +1,4 @@
-//! Record protection. The nonce is the base IV XORed with the sequence number, which grows by one
-//! per record.
-//!
-//! Reusing a nonce with the same key breaks AEAD completely, so when the sequence number would
-//! overflow this fails instead of continuing.
+//! A nonce used twice under one key breaks the AEAD, so a spent sequence number fails.
 
 use aes::{Aes128Enc, Aes256Enc};
 use aes_gcm::aead::consts::U12;
@@ -22,7 +18,7 @@ pub enum Aead {
     ChaCha20Poly1305,
 }
 
-/// Records per AES-GCM key; more conservative than RFC 9846.
+/// Below RFC 9846's limit.
 const AES_GCM_MAX_ENCRYPTED_RECORDS: u64 = 1 << 24;
 
 impl Aead {
@@ -43,8 +39,6 @@ pub fn aead_for_suite(suite: u16) -> Option<Aead> {
     }
 }
 
-/// `suites`, given in preference order for a CPU with AES instructions, in that of this one.
-/// They are as many with AES-128-GCM, ChaCha20-Poly1305 and AES-256-GCM, in that order.
 pub(crate) fn preferred<const N: usize>(suites: [u16; N]) -> [u16; N] {
     ranked(suites, has_aes_instructions())
 }
@@ -57,7 +51,7 @@ fn ranked<const N: usize>(mut suites: [u16; N], aes_instructions: bool) -> [u16;
     suites
 }
 
-/// Whether AES-GCM runs on them, both its cipher and its authentication.
+/// For the cipher and for the authentication.
 fn has_aes_instructions() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let found = is_x86_feature_detected!("aes") && is_x86_feature_detected!("pclmulqdq");
@@ -72,11 +66,10 @@ fn has_aes_instructions() -> bool {
 
 pub const TAG_LEN: usize = 16;
 
-/// Its round keys live for one message and are wiped after it.
 type Aes128Gcm = AesGcm<Aes128Enc, U12>;
 type Aes256Gcm = AesGcm<Aes256Enc, U12>;
 
-/// Holds no AES round keys: with many connections open they take longer to load than to make.
+/// No AES round keys: with many connections they take longer to load than to make.
 pub enum AeadKey {
     Aes128Gcm(Zeroizing<[u8; 16]>),
     Aes256Gcm(Zeroizing<[u8; 32]>),
@@ -84,8 +77,7 @@ pub enum AeadKey {
 }
 
 impl AeadKey {
-    /// Internal when the key length does not fit the algorithm, a local fault unrelated to the
-    /// peer.
+    /// Internal, as the fault is not the peer's.
     pub fn new(aead: Aead, key: &[u8]) -> Result<Self, TlsError> {
         let key = match aead {
             Aead::Aes128Gcm => key
@@ -108,7 +100,6 @@ impl AeadKey {
         }
     }
 
-    /// Encrypts `msg` in place and returns the tag.
     pub fn seal_detached(
         &self,
         nonce: &[u8; 12],
@@ -129,7 +120,6 @@ impl AeadKey {
         Ok(tag.into())
     }
 
-    /// Encrypts `buf[from..]` in place and appends the tag; a failure leaves none of it in `buf`.
     pub(crate) fn seal_in_place(
         &self,
         nonce: &[u8; 12],
@@ -144,8 +134,6 @@ impl AeadKey {
         Ok(())
     }
 
-    /// Opens `sealed`, the ciphertext followed by its tag, in place and returns the plaintext
-    /// length. Decrypt when authentication fails.
     pub fn open_in_place(
         &self,
         nonce: &[u8; 12],
@@ -182,8 +170,6 @@ impl Drop for RecordCrypto {
 }
 
 impl RecordCrypto {
-    /// Panics when the length of `key` does not fit `aead`; the key schedule takes both from one
-    /// cipher suite.
     pub fn new(aead: Aead, key: &[u8], iv: [u8; 12]) -> Self {
         Self {
             key: AeadKey::new(aead, key).expect("Cipher key length must match the algorithm"),
@@ -201,15 +187,11 @@ impl RecordCrypto {
         n
     }
 
-    /// The record header as is.
     fn aad(ct_len: usize) -> [u8; 5] {
         record::header(ContentType::ApplicationData, ct_len)
     }
 
-    /// Protects the plaintext at the end of `out` where it lies, as the record that starts at
-    /// `start` with room for its header. Fails when the sequence number would overflow; wrapping
-    /// would repeat the nonce. Internal when the plaintext exceeds the record limit: the caller
-    /// failed to split it, so the peer must not be told record_overflow.
+    /// Internal when the plaintext is too long: the caller failed to split it.
     pub(crate) fn seal_from(
         &mut self,
         content_type: ContentType,
@@ -237,10 +219,7 @@ impl RecordCrypto {
         self.seq >= self.key.aead().encryption_limit().saturating_sub(1)
     }
 
-    /// Decrypts `record` where it lies. Decrypt when authentication fails, and for another outer
-    /// version, which the authenticated data covers. UnexpectedMessage when only padding is left,
-    /// as RFC 8446 requires. RecordOverflow when the plaintext with content type and padding
-    /// exceeds 2^14 + 1 bytes; the outer record's extra 256 bytes are for the tag and expansion.
+    /// RFC 8446: only padding is UnexpectedMessage; the limit is 2^14 + 1 with type and padding.
     pub fn open<'a>(
         &mut self,
         record: TlsRecord<'a>,
@@ -265,7 +244,7 @@ impl RecordCrypto {
     }
 }
 
-/// Seals one message under a key used for nothing else.
+/// `key` must be used for nothing else.
 pub fn aead_seal(aead: Aead, key: &[u8], nonce: &[u8; 12], aad: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut sealed = Vec::with_capacity(msg.len() + TAG_LEN);
     sealed.extend_from_slice(msg);
@@ -275,8 +254,6 @@ pub fn aead_seal(aead: Aead, key: &[u8], nonce: &[u8; 12], aad: &[u8], msg: &[u8
     sealed
 }
 
-/// Internal when the key length does not fit the algorithm, a local fault unrelated to the peer;
-/// Decrypt when authentication fails.
 pub(crate) fn aead_open(
     aead: Aead,
     key: &[u8],

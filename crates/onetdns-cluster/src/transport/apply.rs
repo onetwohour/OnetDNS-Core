@@ -1,5 +1,3 @@
-//! Applies committed entries to the state machine, and takes and installs its snapshots.
-
 use onetdns_core::MutexExt;
 
 use super::{ApplyError, Shared, StateMachine};
@@ -28,8 +26,6 @@ pub(super) fn run(shared: &Shared, machine: &mut impl StateMachine) {
     }
 }
 
-/// Takes one step, or returns false when there is none to take. The node is unlocked while the
-/// state machine works, so a slow one does not hold up heartbeats.
 fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, ApplyError> {
     let pending = {
         let node = shared.node.lock_recover();
@@ -77,7 +73,6 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, App
 }
 
 impl ApplyError {
-    /// Puts what failed before the reason.
     fn context(self, what: std::fmt::Arguments) -> Self {
         match self {
             Self::Failed(reason) => Self::Failed(format!("{what}: {reason}")),

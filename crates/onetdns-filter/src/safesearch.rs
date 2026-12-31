@@ -1,6 +1,3 @@
-//! Safe search rewriting: a search service's name is answered with the safe-search name that
-//! service provides. Filtering happens at the service, not here.
-
 pub const SAFE_SEARCH: &[(&str, &str)] = &[
     ("google.com", "forcesafesearch.google.com"),
     ("www.google.com", "forcesafesearch.google.com"),

@@ -15,7 +15,7 @@ fn an_edit_that_keeps_the_length_and_the_modification_time_shows() {
     let before = later(&path, 60);
     assert!(later(&path, 60).unchanged_since(&before));
 
-    // Long enough for the clock the file system stamps changes with to move on.
+    // Long enough for the file system's clock to move on.
     std::thread::sleep(Duration::from_millis(50));
     std::fs::write(&path, "two").unwrap();
     std::fs::File::options()
@@ -54,7 +54,6 @@ fn a_file_put_in_the_place_of_another_or_of_none_shows() {
 }
 
 #[test]
-/// Two writes within one tick of the file system's clock carry the same time.
 fn a_file_just_written_does_not_count_as_unchanged() {
     let dir = ScratchDir::new();
     let path = dir.join("zone");

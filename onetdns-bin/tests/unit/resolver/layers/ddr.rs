@@ -94,8 +94,7 @@ fn ddr_layer_answers_resolver_arpa_with_encrypted_endpoints() {
         }
         other => panic!("SVCB가 아님: {other:?}"),
     };
-    // alpn (1) is a length-prefixed list, port (3) a big-endian u16, dohpath (7) a template,
-    // and ohttp (8) empty.
+    // alpn (1) is a length-prefixed list, port (3) a big-endian u16, ohttp (8) empty.
     assert_eq!(doh[0], (1, Box::from(&b"\x02h2"[..])));
     assert_eq!(doh[1], (3, Box::from(&443u16.to_be_bytes()[..])));
     assert_eq!(doh[2], (7, Box::from(&b"/dns-query{?dns}"[..])));
@@ -106,7 +105,6 @@ fn ddr_layer_answers_resolver_arpa_with_encrypted_endpoints() {
         "SVCB 매개변수 키는 오름차순이어야 합니다"
     );
 
-    // Encoding fails on a wrong parameter order.
     let wire = resp.try_encode().expect("DDR 응답 인코딩");
     let parsed = Message::parse(&wire).expect("DDR 응답 재파싱");
     assert_eq!(parsed.answers.len(), 2);

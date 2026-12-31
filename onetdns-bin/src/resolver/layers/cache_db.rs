@@ -1,9 +1,4 @@
-//! Cache layer that shares responses through an external Redis, treated as untrusted storage. Each
-//! value carries an HMAC under a shared secret and is dropped when it does not match. The HMAC
-//! covers the key too, so a value moved to another key fails.
-//!
-//! Anyone who can write to Redis can only delete values or replay one stored under the same key
-//! within its lifetime; they cannot plant a new answer.
+//! Redis is untrusted: whoever writes to it can delete or replay a value, not forge one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,14 +21,10 @@ const KEY_PREFIX: &str = "onetdns:v5:";
 /// 128 bits.
 const NAMESPACE_HEX: usize = 32;
 const MAC_LEN: usize = 32;
-/// The longest value this layer stores: the HMAC, the storage time and a DNS message.
 pub const LONGEST_SHARED_VALUE: usize = MAC_LEN + 8 + MAX_DNS_WIRE_LEN;
-/// Keeps the namespace input apart from the value HMAC input.
 const NAMESPACE_LABEL: &[u8] = b"onetdns cachedb namespace\0";
 const VALUE_LABEL: &[u8] = b"onetdns cachedb value\0";
 
-/// A response that mismatches the question, is truncated, or lacks the requested answer is not
-/// stored; otherwise a planted wrong answer would stick.
 fn response_not_cacheable(req: &Message, resp: &Message) -> bool {
     resp.header.rcode != ResponseCode::NoError.0
         || !resp.header.response
@@ -52,29 +43,20 @@ fn response_not_cacheable(req: &Message, resp: &Message) -> bool {
         || !onetdns_proto::alias::answers_question(req, &resp.answers)
 }
 
-/// Where this chain's answers sit in the shared cache: only servers with the same secret,
-/// resolution context, and current trust anchors see each other's answers.
 pub struct CacheDbScope {
-    /// Shared by every server using the same Redis; never sent to Redis.
+    /// Never sent to Redis.
     pub secret: SecretString,
-    /// Normalized settings below `CacheDbLayer` that change answers.
     pub context: String,
-    /// Trust anchors the lower layers validate with. The recursive resolver's anchors change at run
-    /// time through RFC 5011 updates, so the namespace follows the anchors' current contents, not a
-    /// file path.
+    /// Handles, as RFC 5011 updates change the anchors at run time.
     pub anchors: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
 }
 
-/// Derived from one set of trust anchors.
 struct Namespace {
-    /// In the same order as the handles.
     anchors: Vec<Arc<Vec<Ds>>>,
-    /// Includes the version and the namespace.
     prefix: Vec<u8>,
 }
 
 impl Namespace {
-    /// Whether the handles still point at the anchors this was derived from.
     fn is_current(&self, handles: &[Arc<SnapshotCell<Vec<Ds>>>]) -> bool {
         self.anchors.len() == handles.len()
             && handles
@@ -98,8 +80,7 @@ fn update_field(mac: &mut HmacSha256, field: &[u8]) {
     mac.update(field);
 }
 
-/// Anchors are sorted and deduplicated, so servers listing the same anchors in another order share
-/// answers. Keyed by the secret, so servers with different secrets never share keys.
+/// Sorted, so servers listing the same anchors in another order share answers.
 fn derive_namespace(
     keyed: &HmacSha256,
     context: &str,
@@ -135,22 +116,17 @@ fn derive_namespace(
     Namespace { anchors, prefix }
 }
 
-/// Keys include the resolution context and the trust anchors; otherwise this server would use
-/// answers stored by a server running a different config.
 pub struct CacheDbLayer {
     inner: Arc<dyn Resolver>,
     redis: Arc<RedisClient>,
-    /// Caps the Redis expiry; 0 leaves it to the records' TTL.
+    /// 0 leaves it to the records' TTL.
     expire_secs: u64,
     min_ttl: u32,
     max_ttl: u32,
-    /// Holds the secret; cloned for each use.
     keyed: HmacSha256,
     context: String,
     anchors: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
-    /// Last derived; recomputed when the anchors change.
     namespace: SnapshotCell<Namespace>,
-    /// Values dropped for a bad HMAC; logged at powers of two.
     rejected: AtomicU64,
 }
 
@@ -195,7 +171,7 @@ impl CacheDbLayer {
         fresh.into()
     }
 
-    /// Covers the key, the storage time, and the response.
+    /// Covers the key, so a value moved to another key fails.
     fn value_mac(&self, key: &[u8], stored_at: u64, wire: &[u8]) -> HmacSha256 {
         let mut mac = self.keyed.clone();
         mac.update(VALUE_LABEL);
@@ -205,7 +181,6 @@ impl CacheDbLayer {
         mac
     }
 
-    /// HMAC, storage time, then the response.
     fn seal(&self, key: &[u8], stored_at: u64, wire: &[u8]) -> Vec<u8> {
         let tag = self.value_mac(key, stored_at, wire).finalize().into_bytes();
         let mut value = Vec::with_capacity(MAC_LEN + 8 + wire.len());
@@ -215,7 +190,6 @@ impl CacheDbLayer {
         value
     }
 
-    /// Returns the storage time and the response when the HMAC matches.
     fn open<'a>(&self, key: &[u8], value: &'a [u8]) -> Option<(u64, &'a [u8])> {
         let (tag, rest) = value.split_at_checked(MAC_LEN)?;
         let (stored_at, wire) = rest.split_at_checked(8)?;
@@ -226,8 +200,6 @@ impl CacheDbLayer {
         Some((stored_at, wire))
     }
 
-    /// Servers sharing the secret never write such values, so someone else is writing to Redis, or
-    /// Redis corrupted the value.
     fn note_rejected(&self) {
         let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
         if count.is_power_of_two() {
@@ -235,10 +207,7 @@ impl CacheDbLayer {
         }
     }
 
-    /// Ages the records by the time since storing, and caps them so `keep`, the seconds a value
-    /// may be read after storing, counts from storage. Rejects a storage time in the future: a
-    /// value stored by a server whose clock runs ahead would otherwise live longer by the
-    /// difference.
+    /// A value from a clock running ahead would live longer, so a future time is rejected.
     fn decode_value(stored_at: u64, wire: &[u8], keep: u64) -> Option<(Message, u64)> {
         let elapsed = onetdns_core::unix_now().checked_sub(stored_at)?;
         let remaining_cap = keep.checked_sub(elapsed)?;
@@ -270,8 +239,6 @@ impl CacheDbLayer {
         any_live.then_some((message, u64::from(elapsed)))
     }
 
-    /// Seconds a value may be read after storing: the current max TTL and shared cache expiry, so
-    /// lowering either holds for values stored before.
     fn keep_secs(&self) -> u64 {
         match self.expire_secs {
             0 => u64::from(self.max_ttl),
@@ -279,7 +246,6 @@ impl CacheDbLayer {
         }
     }
 
-    /// Fits the cached response to this request; None when it is stale or does not answer it.
     fn cached_response(&self, req: &Message, stored_at: u64, wire: &[u8]) -> Option<Message> {
         let (mut m, _elapsed) = Self::decode_value(stored_at, wire, self.keep_secs())?;
         let ttl_fresh = m
@@ -306,8 +272,7 @@ impl CacheDbLayer {
         Some(m)
     }
 
-    /// Stores an answer resolved in `namespace`. An answer with a name server rule stays out:
-    /// whoever reads it would not apply the rule.
+    /// Whoever reads an answer with a name server rule would not apply the rule.
     fn keep(&self, req: &Message, namespace: &Namespace, key: &[u8], outcome: &ResolveOutcome) {
         if let ResolveOutcome::Response(resp) = outcome {
             if namespace.is_current(&self.anchors) {
@@ -316,7 +281,6 @@ impl CacheDbLayer {
         }
     }
 
-    /// Applies the TTL bounds and queues the write.
     fn store(&self, req: &Message, key: &[u8], resp: &Message) {
         if resp.header.rcode != ResponseCode::NoError.0
             || resp.answers.is_empty()
@@ -378,11 +342,7 @@ impl Resolver for CacheDbLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// An unusable cached value is overwritten by the new answer or left to expire: deleting it
-    /// could take a value another server stored meanwhile. Writes are queued without waiting.
-    ///
-    /// Nothing is stored when the trust anchors change during resolution: which anchors validated
-    /// the answer is unknown, so it could land in the old anchors' namespace or the reverse.
+    /// Not stored when the anchors change meanwhile: which ones validated it is unknown.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if req.questions.is_empty() {
             return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
@@ -408,7 +368,6 @@ impl Resolver for CacheDbLayer {
         outcome
     }
 
-    /// Skips the stored value, the answer being replaced, and stores what comes back.
     fn refresh(&self, req: &Message) -> ResolveOutcome {
         let namespace = self.namespace();
         let Some(key) = namespace.key(req) else {

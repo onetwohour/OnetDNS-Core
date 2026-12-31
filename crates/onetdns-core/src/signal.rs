@@ -1,5 +1,3 @@
-//! What happens once, such as a stop, and what threads wait for along with their sockets.
-
 use std::io;
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -9,15 +7,12 @@ use crate::listen::ACCEPT_RETRY;
 use crate::poll::{any_ready, AsSocket, Interest, Waker};
 use crate::Uptime;
 
-/// A wait does not count time suspended, so one that ends at an [`Uptime`] looks at that clock this
-/// often: after a resume it ends at most this late. The jobs that run most often sleep this long.
+/// Waits do not count time suspended, so the clock is read this often.
 pub const RESUME_LAG: Duration = Duration::from_secs(30);
 
-/// Once raised, it stays so.
 #[derive(Default)]
 pub struct Signal {
     raised: AtomicBool,
-    /// Opened by the first thread that waits.
     waker: OnceLock<Waker>,
 }
 
@@ -26,7 +21,7 @@ impl Signal {
         self.raised.load(Ordering::Acquire)
     }
 
-    /// Ends every wait for it, those that begin later too. A signal handler may call this.
+    /// A signal handler may call this.
     pub fn raise(&self) {
         self.raised.store(true, Ordering::Release);
         // Paired with `open`: one of the two sees what the other wrote.
@@ -36,7 +31,7 @@ impl Signal {
         }
     }
 
-    /// Readable once raised. An error comes after a pause, so a loop may go on at once.
+    /// An error comes after a pause, so a loop may go on at once.
     pub fn socket(&self) -> io::Result<&dyn AsSocket> {
         let waker = self.waker.get().map_or_else(|| self.open(), Ok)?;
         Ok(waker.socket())
@@ -52,12 +47,11 @@ impl Signal {
         Ok(waker)
     }
 
-    /// Sleeps for `time`, counting time suspended. Returns true as soon as this is raised.
     pub fn sleep(&self, time: Duration) -> bool {
         sleep(time, &[self])
     }
 
-    /// Waits until `socket` has something to read, `time` passes or this is raised. May end early.
+    /// May end early.
     pub fn wait_readable(&self, socket: &dyn AsSocket, time: Duration) {
         if !self.is_raised() {
             wait_once(&[self], Some(socket), time);
@@ -65,7 +59,6 @@ impl Signal {
     }
 }
 
-/// Sleeps for `time`, counting time suspended. Returns true as soon as one of `signals` is raised.
 pub fn sleep(time: Duration, signals: &[&Signal]) -> bool {
     let started = Uptime::now();
     loop {
@@ -80,7 +73,6 @@ pub fn sleep(time: Duration, signals: &[&Signal]) -> bool {
     }
 }
 
-/// Waits until one of `signals` is raised.
 pub fn wait_any(signals: &[&Signal]) {
     while !any_raised(signals) {
         wait_once(signals, None, Duration::MAX);

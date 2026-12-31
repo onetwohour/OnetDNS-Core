@@ -13,7 +13,6 @@ use onetdns_security::CookieKeeper;
 use crate::native::{CookiePolicy, OPT_COOKIE, OPT_NSID};
 
 #[test]
-/// Stripping more would change the response.
 fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
     fn request(client: u8) -> Message {
         let mut request = q("edns-hop.example");
@@ -153,9 +152,7 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
 }
 
 #[test]
-/// RFC 7873 makes a COOKIE whose length is neither 8 nor 16 to 40 a FORMERR, and RFC 6891
-/// requires OPT in the response when the request had one; without it, the peer falls back to
-/// 512-byte plain DNS.
+/// RFC 7873: a COOKIE is 8 or 16 to 40 octets long.
 fn malformed_cookie_is_formerr_that_still_carries_opt() {
     let server = shaped_server(true);
     update_features(&server, |features| {
@@ -204,7 +201,6 @@ fn malformed_cookie_is_formerr_that_still_carries_opt() {
 }
 
 #[test]
-/// A datagram keeps no connection open, and HTTP and QUIC manage their own.
 fn only_a_tcp_or_dot_client_learns_how_long_an_idle_connection_stays() {
     let features = NativeFeatures {
         tcp_keepalive_100ms: Some(300),

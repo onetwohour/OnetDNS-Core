@@ -1,11 +1,7 @@
-//! Graph history: what was counted per second and per minute, sampled from the totals.
-
 use std::collections::VecDeque;
 
 use super::totals::{mean_ms, percent, Totals};
 
-/// A range the dashboard graphs, in bins of one width. The width divides the range, and is whole
-/// minutes when the bins come from the per-minute intervals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphRange {
     pub secs: u64,
@@ -38,31 +34,25 @@ const GRAPH_RANGES: [GraphRange; 5] = [
 ];
 
 impl GraphRange {
-    /// `None` for a range the dashboard does not offer.
     pub fn of(secs: u64) -> Option<Self> {
         GRAPH_RANGES.into_iter().find(|range| range.secs == secs)
     }
 
-    /// The newest bin, as many before it as the range holds, and one more for the curve to slide
-    /// in from.
+    /// One more bin, for the curve to slide in from.
     const fn bins(self) -> u64 {
         self.secs / self.bin_secs + 2
     }
 
-    /// How far back those bins start at most.
     const fn reach_secs(self) -> u64 {
         self.bins() * self.bin_secs
     }
 }
 
-/// The most intervals each resolution keeps: what its longest graph draws, both ends included.
 pub(crate) const MAX_SECONDS: usize = FIVE_MINUTES.reach_secs() as usize + 1;
 pub(crate) const MAX_MINUTES: usize = (WEEK.reach_secs() / 60) as usize + 1;
 
-/// What was counted in one second, or one minute.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MetricBucket {
-    /// The interval ends where this second begins.
     pub(crate) end_sec: u64,
     pub(crate) queries: u64,
     pub(crate) blocked: u64,
@@ -85,7 +75,6 @@ impl MetricBucket {
         }
     }
 
-    /// Saturates instead of overflowing.
     fn add(&mut self, other: MetricBucket) {
         self.queries = self.queries.saturating_add(other.queries);
         self.blocked = self.blocked.saturating_add(other.blocked);
@@ -95,7 +84,6 @@ impl MetricBucket {
         self.cache_lookups = self.cache_lookups.saturating_add(other.cache_lookups);
     }
 
-    /// Takes back what `add` added, stopping at zero.
     fn sub(&mut self, other: MetricBucket) {
         self.queries = self.queries.saturating_sub(other.queries);
         self.blocked = self.blocked.saturating_sub(other.blocked);
@@ -107,24 +95,18 @@ impl MetricBucket {
 }
 
 #[derive(Default)]
-/// Second and minute resolutions are kept apart; storing a long range at one-second resolution
-/// would grow memory with the range.
 pub(super) struct MetricHistory {
     seconds: VecDeque<MetricBucket>,
     minutes: VecDeque<MetricBucket>,
-    /// The totals of the last sample, and the second it was taken in. No interval ends later than
-    /// the second after it, so an interval beyond means the clock went back.
+    /// An interval ending more than a second later means the clock went back.
     previous: Totals,
     previous_sec: u64,
-    /// The longest range the graphs show; 0 is the longest they offer.
     pub(super) retention_secs: u64,
 }
 
 impl MetricHistory {
-    /// Adds what the totals grew by since the last sample.
     pub(super) fn sample(&mut self, totals: Totals, now_sec: u64) {
         let counted = totals.since(self.previous);
-        // The first sample of a second closes the one before it.
         let end_sec = if now_sec > self.previous_sec {
             now_sec
         } else {
@@ -134,8 +116,7 @@ impl MetricHistory {
         self.previous_sec = now_sec;
         let second = MetricBucket::new(end_sec, &counted);
         let minute = MetricBucket::new(end_sec.div_ceil(60) * 60, &counted);
-        // The seconds a clock set back drops leave the minute that stays, so both resolutions
-        // keep counting the same samples.
+        // Seconds dropped by a clock set back leave the minute too, so both count the same.
         let mut dropped = MetricBucket::default();
         append(&mut self.seconds, second, |gone| {
             if gone.end_sec <= minute.end_sec {
@@ -149,7 +130,6 @@ impl MetricHistory {
         self.trim(now_sec);
     }
 
-    /// Adds another process's intervals to the ones here that end at the same time.
     pub(super) fn merge(
         &mut self,
         seconds: Vec<MetricBucket>,
@@ -158,21 +138,17 @@ impl MetricHistory {
     ) {
         merge_buckets(&mut self.seconds, seconds);
         merge_buckets(&mut self.minutes, minutes);
-        // A process that sampled twice in its last second hands over an interval ending a second
-        // ahead; the next sample here adds to it instead of taking it for a clock set back.
+        // A process that sampled twice in its last second hands over one a second ahead.
         if let Some(last) = self.seconds.back() {
             self.previous_sec = self.previous_sec.max(last.end_sec.saturating_sub(1));
         }
         self.trim(now_sec);
     }
 
-    /// Per second, then per minute.
     pub(super) fn intervals(&self) -> (&VecDeque<MetricBucket>, &VecDeque<MetricBucket>) {
         (&self.seconds, &self.minutes)
     }
 
-    /// Drops the intervals no graph draws. A graph as long as the retention is drawn whole, and an
-    /// interval goes only when all of it is too old.
     fn trim(&mut self, now_sec: u64) {
         let retention_secs = match self.retention_secs {
             0 => WEEK.secs,
@@ -197,8 +173,6 @@ impl MetricHistory {
         }
     }
 
-    /// The bins of a graph that ends at `now_sec`, oldest first. The last one is the bin of the
-    /// second before it, with all it has counted so far, seconds after `now_sec` included.
     pub(super) fn points(&self, range: GraphRange, now_sec: u64) -> Vec<MetricPoint> {
         let width = range.bin_secs;
         let intervals = if width < 60 {
@@ -230,8 +204,7 @@ impl MetricHistory {
     }
 }
 
-/// Adds to the interval that ends when `counted` does. A clock that moved back leaves intervals of
-/// a time still to come; they go to `dropped`, as the intervals stay in order.
+/// A clock that moved back leaves intervals still to come; they go to `dropped`.
 fn append(
     intervals: &mut VecDeque<MetricBucket>,
     counted: MetricBucket,
@@ -251,7 +224,6 @@ fn append(
     }
 }
 
-/// Both sides are ordered by end time; so is the result.
 fn merge_buckets(into: &mut VecDeque<MetricBucket>, from: Vec<MetricBucket>) {
     let mut merged = VecDeque::with_capacity(into.len() + from.len());
     let mut ours = std::mem::take(into).into_iter().peekable();
@@ -273,17 +245,12 @@ fn merge_buckets(into: &mut VecDeque<MetricBucket>, from: Vec<MetricBucket>) {
     *into = merged;
 }
 
-/// A bin of a graph.
 #[derive(Debug, Clone)]
 pub struct MetricPoint {
-    /// Where the bin starts.
     pub ts_ms: u64,
-    /// A total for the bin, not a rate.
     pub queries: u64,
     pub blocked: u64,
-    /// `None` when no query was timed.
     pub avg_latency_ms: Option<f64>,
-    /// `None` when the cache was not asked.
     pub cache_hit_pct: Option<f64>,
 }
 

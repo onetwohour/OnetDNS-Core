@@ -9,8 +9,6 @@ use onetdns_core::MutexExt;
 
 use crate::testing::WAIT;
 
-/// Runs the generation loop over a file holding `asked`, with `last` as the last text that started.
-/// `serve` sees each generation's listen port and file; the file must never change.
 fn run_generations_over(
     asked: &str,
     last: Option<&str>,
@@ -37,9 +35,6 @@ const ASKED: &str = "listen = [\"127.0.0.1:1\"]\n";
 const LAST: &str = "listen = [\"127.0.0.1:2\"]\n";
 
 #[test]
-/// The file holds what was asked for, which can include what the cluster agreed on, so a start that
-/// fails must not overwrite it: the last text that started runs in its place, and a reload tries
-/// the file again. Why the file did not start stays for the status to report.
 fn a_config_that_cannot_start_stays_in_the_file_while_the_last_one_runs() {
     let failed = StartFailureSlot::default();
     let mut started = Vec::new();
@@ -76,9 +71,6 @@ fn a_config_that_cannot_start_stays_in_the_file_while_the_last_one_runs() {
 }
 
 #[test]
-/// A file that does not parse falls back the same way, and the generation still judges later
-/// changes against what the file held. The status reads that error from the file itself, so no
-/// start failure is kept for it.
 fn a_config_that_does_not_parse_also_falls_back() {
     let broken = "listen = [\n";
     let failed: StartFailureSlot = Arc::new(Mutex::new(Some(StartFailure {
@@ -103,8 +95,6 @@ fn a_config_that_does_not_parse_also_falls_back() {
 }
 
 #[test]
-/// With nothing that started before, or when what failed is the last text itself, there is nothing
-/// to fall back to; when the last text fails too, both errors are reported.
 fn the_loop_gives_up_when_nothing_else_can_start() {
     for (last, attempts, error) in [
         (None, 1, "could not bind 1"),
@@ -133,8 +123,6 @@ fn the_loop_gives_up_when_nothing_else_can_start() {
 }
 
 #[test]
-/// A generation that reloads leaves the dashboard open for the next one. When the next cannot
-/// start, the dashboard would otherwise answer with no generation behind it until the process ends.
 fn the_loop_closes_the_dashboard_when_no_generation_follows_a_reload() {
     let control = free_addr();
     let root = ScratchDir::new();
@@ -191,9 +179,6 @@ fn the_loop_closes_the_dashboard_when_no_generation_follows_a_reload() {
 }
 
 #[test]
-/// A generation that runs the last text in place of the file leaves that text as the last applied
-/// one; recording the file would make the next failure fall back to the text that just failed. The
-/// start failure goes once the file runs.
 fn a_generation_records_only_the_text_it_runs() {
     let dns = free_addr();
     let last = format!(
@@ -223,7 +208,6 @@ fn a_generation_records_only_the_text_it_runs() {
 }
 
 #[test]
-/// Otherwise the next attempt fails too.
 fn partial_listener_failure_releases_previously_bound_port() {
     let first_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let first_addr = first_probe.local_addr().unwrap();
@@ -247,8 +231,6 @@ fn partial_listener_failure_releases_previously_bound_port() {
 }
 
 #[test]
-/// RFC 9539 resolvers ask authoritative servers on DoT and DoQ without checking the
-/// certificate; zones served here must answer there as they do over Do53.
 fn local_zones_answer_opportunistic_dot_and_doq() {
     use onetdns_forward::{ConnectionExchange, EncryptedRoute, Encryption};
     use onetdns_proto::{Message, Name, RData, RecordType};
@@ -363,8 +345,6 @@ fn occupied_enabled_tftp_listener_fails_before_readiness() {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// The run loop restarts a failed generation with the last config, so one process runs several
-/// generations. A missing user is used, so no real privileges change.
 fn every_generation_fails_when_privileges_cannot_be_dropped() {
     for generation in 1..=2 {
         let mut cfg = Config::default();
@@ -394,7 +374,6 @@ fn every_generation_fails_when_privileges_cannot_be_dropped() {
     }
 }
 
-/// A `[[zones]]` entry for a small zone `origin`, whose file goes in `dir`.
 fn zone_entry(dir: &ScratchDir, origin: &str) -> String {
     let file = dir.join(format!("{origin}.zone"));
     let text = format!(
@@ -408,9 +387,6 @@ fn zone_entry(dir: &ScratchDir, origin: &str) -> String {
 }
 
 #[test]
-/// The config file reverts; blocking rules swapped early would answer with rules not in the
-/// file and silently vanish at the next restart. Preflight does not read zone file contents, so
-/// this config is refused only on the swap path.
 fn failed_hot_apply_leaves_the_running_configuration_alone() {
     let dns = free_addr();
     let control = free_addr();
@@ -470,8 +446,6 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
 }
 
 #[test]
-/// A DNS listener takes the port the dashboard leaves in the same change, the dashboard takes it
-/// back once DNS leaves it, and the two trade ports.
 fn a_port_moves_between_the_dashboard_and_dns_in_one_hot_apply() {
     let answer = std::net::Ipv4Addr::new(192, 0, 2, 9);
     let upstream = crate::testing::upstream_answering(answer);
@@ -522,7 +496,6 @@ fn a_port_moves_between_the_dashboard_and_dns_in_one_hot_apply() {
 }
 
 #[test]
-/// A flush clears the caches of client upstream routes, not only the default one.
 fn a_flush_clears_the_caches_of_client_routes() {
     let answer = std::net::Ipv4Addr::new(192, 0, 2, 10);
     let upstream = crate::testing::upstream_answering(answer);
@@ -555,9 +528,6 @@ fn a_flush_clears_the_caches_of_client_routes() {
 }
 
 #[test]
-/// The restart hooks keep the management API, and the management API keeps hot apply. Were hot
-/// apply to keep the hooks in turn, nothing a generation built would be freed: every reload would
-/// keep the last generation's filters and zones, and its query log stayed open.
 fn a_generation_that_ends_frees_what_it_built() {
     let mut cfg = Config::default();
     cfg.control_listen = Some(free_addr());
@@ -578,8 +548,6 @@ fn a_generation_that_ends_frees_what_it_built() {
 }
 
 #[test]
-/// The audit log is how an operator finds who changed what; a restart or an update must not erase
-/// it. Each generation gets its own shared state, as a new process would.
 fn the_audit_log_survives_a_restart() {
     let dir = ScratchDir::new();
     let path = dir.join("OnetDNS.toml");
@@ -610,8 +578,6 @@ fn the_audit_log_survives_a_restart() {
 }
 
 #[test]
-/// The new generation would end on the zone file it cannot load. Only the files are at fault, so
-/// nothing that reads the settings alone finds it.
 fn a_change_that_restarts_into_a_broken_zone_file_is_refused() {
     let dns = free_addr();
     let control = free_addr();
@@ -658,9 +624,6 @@ fn a_change_that_restarts_into_a_broken_zone_file_is_refused() {
 }
 
 #[test]
-/// Opening an extra listen address succeeds, then moving the control address to a busy port
-/// fails. A leftover new address would answer for a config not in the file; the original
-/// address must keep answering with the old blocking rules.
 fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     let dns = free_addr();
     let added = free_addr();
@@ -750,7 +713,6 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     drop(occupied);
 }
 
-/// A config of `zones` whose management address is a new one each time.
 fn rebinding_config(zones: &str) -> Config {
     let text = format!(
         "control_listen = \"{}\"\n\
@@ -761,8 +723,6 @@ fn rebinding_config(zones: &str) -> Config {
 }
 
 #[test]
-/// The list shows counts by position, so those of a forwarder no query reaches would pass for the
-/// listed upstreams'.
 fn recursion_shows_no_forwarding_counts() {
     let forwarding = rebinding_config("upstreams = [\"192.0.2.53\"]\n");
     let handler = QueryHandler::build(forwarding.clone());
@@ -802,7 +762,6 @@ fn a_forwarder_built_again_keeps_counting_its_upstreams() {
         ..forwarding
     };
     assert_eq!(handler.apply(&next, |_| Ok(())), Ok(true));
-    // A query still finishing on the replaced forwarder.
     answered(2);
     assert_eq!(
         handler.upstream_stats().unwrap().snapshot()[0].ok,
@@ -812,8 +771,6 @@ fn a_forwarder_built_again_keeps_counting_its_upstreams() {
 }
 
 #[test]
-/// A secondary may take a zone as soon as it is served, and would keep it once the old one is back
-/// under a lower serial. A transferred zone that was never saved could not come back at all.
 fn a_change_that_fails_never_serves_its_zones() {
     let dir = ScratchDir::new();
     let transferred = "[[secondary]]\norigin = \"held.test\"\nprimary = \"192.0.2.53\"\n";
@@ -851,8 +808,6 @@ fn a_change_that_fails_never_serves_its_zones() {
 }
 
 #[test]
-/// With a serial taken by the failed change, the same catalog would go out again under another one
-/// at the next change.
 fn a_change_that_fails_takes_no_catalog_serial() {
     let dir = ScratchDir::new();
     let kept = zone_entry(&dir, "kept.test");
@@ -878,8 +833,6 @@ fn a_change_that_fails_takes_no_catalog_serial() {
 }
 
 #[test]
-/// The new zones are built before the listeners reopen and served after that. A dynamic update,
-/// which does not wait for the config lock, must not be lost in between.
 fn a_dynamic_update_while_a_change_applies_is_kept() {
     use crate::zones::{change_zone, zone_records_without_closing_soa, Replaced};
 
@@ -919,8 +872,6 @@ fn a_dynamic_update_while_a_change_applies_is_kept() {
 }
 
 #[test]
-/// Secondaries hear of a zone a hot apply added only through NOTIFY: they have no refresh timer for
-/// a zone they have never transferred.
 fn hot_applied_zones_are_notified() {
     let dns = free_addr();
     let control = free_addr();
@@ -960,7 +911,7 @@ fn hot_applied_zones_are_notified() {
     let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
     assert!(applied.starts_with("HTTP/1.1 200"), "{applied}");
 
-    // The startup NOTIFY for first.test keeps coming back unanswered, so only the new zone counts.
+    // The startup NOTIFY for first.test keeps coming back, so only the new zone counts.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut wire = [0u8; 2048];
     loop {
@@ -988,9 +939,6 @@ fn hot_applied_zones_are_notified() {
 }
 
 #[test]
-/// `ecs_mode` and `ecs_custom_ip` rebuild the chain but also decide whether the client's ECS
-/// option is echoed; a feature set left on the old config would skip the echo RFC 7871 requires
-/// after ECS is turned on.
 fn hot_applied_chain_keys_reach_the_response_features() {
     let dns = free_addr();
     let control = free_addr();
@@ -1067,11 +1015,6 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 }
 
 #[test]
-/// Route chains are built only at generation start, so chain settings restart the service. The
-/// dashboard asks `/v1/config/diff` in the raw editor, `/v1/config/set/diff` in the settings
-/// view and `/v1/config/status` when applying the saved file, and labels follow the schema and
-/// status classification. Any of them answering hot applies without asking, so all must match
-/// what applying does.
 fn client_routes_make_chain_changes_announce_a_restart() {
     let dns = free_addr();
     let control = free_addr();
@@ -1179,9 +1122,6 @@ fn client_routes_make_chain_changes_announce_a_restart() {
 }
 
 #[test]
-/// The fast paths answer from the shared cache before any view is asked, so a view that lists
-/// names must close them, at start and after a hot apply. Another client caches the name first:
-/// with nothing cached, a fast path left open would miss and the view would answer anyway.
 fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
     use crate::testing::{ask_udp_from, upstream_answering};
     use std::net::Ipv4Addr;
@@ -1246,8 +1186,6 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
 }
 
 #[test]
-/// Lookups in the neighbor table are off until a config names a MAC address, so the generation
-/// start and the hot apply must each turn them on for the config they bring.
 fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
     use crate::testing::{ask_udp_from, upstream_answering};
     use std::net::Ipv4Addr;
@@ -1320,7 +1258,6 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
 }
 
 #[test]
-/// The first try stops nothing, so only a wait that ends when due gets to the second.
 fn the_wait_ends_when_the_next_try_is_due() {
     let (end, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

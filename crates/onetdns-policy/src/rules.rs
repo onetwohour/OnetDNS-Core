@@ -2,22 +2,16 @@ use std::net::IpAddr;
 
 use crate::{Action, PolicyInput};
 
-/// Weekday and time-of-day window in local time. start_min > end_min means the window crosses
-/// midnight.
 #[derive(Debug, Clone, Copy)]
 pub struct TimeWindow {
-    /// Weekday bitmask, bit 0 is Sunday; 0 means every day.
+    /// Bit 0 is Sunday; 0 means every day.
     pub days: u8,
-    /// Minutes since midnight.
     pub start_min: u16,
-    /// Minutes since midnight.
     pub end_min: u16,
 }
 
 impl TimeWindow {
-    /// In a window that crosses midnight, the part after midnight counts as the previous weekday;
-    /// otherwise a Friday 22:00 to 02:00 window misses early Saturday. `minute_of_week` counts from
-    /// Sunday 00:00, local time.
+    /// After midnight the window still belongs to the day it opened on.
     fn contains(&self, minute_of_week: u32) -> bool {
         let weekday = ((minute_of_week / 1_440) % 7) as u8;
         let minute = (minute_of_week % 1_440) as u16;
@@ -34,7 +28,6 @@ impl TimeWindow {
     }
 }
 
-/// Without a prefix it is a host route.
 #[derive(Debug, Clone, Copy)]
 struct Cidr {
     base: IpAddr,
@@ -42,7 +35,6 @@ struct Cidr {
 }
 
 impl Cidr {
-    /// A prefix longer than the family allows is refused.
     fn parse(s: &str) -> Option<Cidr> {
         let (ip_s, pfx) = match s.split_once('/') {
             Some((a, b)) => (a, b.parse::<u8>().ok()?),
@@ -57,7 +49,6 @@ impl Cidr {
         Some(Cidr { base, prefix })
     }
 
-    /// Always false across address families.
     fn contains(&self, ip: IpAddr) -> bool {
         match (self.base, ip) {
             (IpAddr::V4(b), IpAddr::V4(x)) => mask_match(&b.octets(), &x.octets(), self.prefix),
@@ -67,7 +58,6 @@ impl Cidr {
     }
 }
 
-/// Whether the first `prefix` bits are equal.
 fn mask_match(a: &[u8], b: &[u8], prefix: u8) -> bool {
     let full = (prefix / 8) as usize;
     if a[..full] != b[..full] {
@@ -81,8 +71,6 @@ fn mask_match(a: &[u8], b: &[u8], prefix: u8) -> bool {
     (a[full] & mask) == (b[full] & mask)
 }
 
-/// Matches only at label boundaries; a plain ends_with would make evil-example.com match a rule for
-/// example.com.
 fn suffix_match(qname: &str, suffix: &str) -> bool {
     let s = suffix.trim_matches('.');
     if s.is_empty() {
@@ -94,8 +82,6 @@ fn suffix_match(qname: &str, suffix: &str) -> bool {
             && qname.as_bytes()[qname.len() - s.len() - 1] == b'.')
 }
 
-/// All conditions must hold; within one condition, any value may match. An empty condition matches
-/// anything.
 #[derive(Debug, Clone)]
 pub struct Rule {
     clients: Vec<Cidr>,
@@ -106,7 +92,6 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// A rule with no conditions, which matches every query.
     pub fn new(action: Action) -> Self {
         Rule {
             clients: vec![],
@@ -116,13 +101,10 @@ impl Rule {
             action,
         }
     }
-    /// Entries that do not parse are dropped silently, so a typo in one rule cannot stop the server
-    /// from starting; config validation checks the format separately.
     pub fn with_clients(mut self, cidrs: &[String]) -> Self {
         self.clients = cidrs.iter().filter_map(|c| Cidr::parse(c)).collect();
         self
     }
-    /// Stored lowercased.
     pub fn with_suffixes(mut self, suffixes: &[String]) -> Self {
         self.suffixes = suffixes
             .iter()
@@ -159,7 +141,6 @@ impl Rule {
     }
 }
 
-/// Rules in config order, which is their priority; the first match wins.
 #[derive(Default)]
 pub struct RuleEngine {
     rules: Vec<Rule>,
@@ -172,7 +153,6 @@ impl RuleEngine {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
-    /// The first matching rule's action, or Continue if none matches.
     pub fn evaluate(&self, input: &PolicyInput) -> Action {
         for r in &self.rules {
             if r.matches(input) {

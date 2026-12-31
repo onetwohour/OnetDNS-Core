@@ -64,7 +64,6 @@ fn remove_client_block_matches_escaped_name() {
 const TWO_CLIENTS: &str = "[[clients]]\nname = \"a\"\n# 아이 방\nids = [\"10.0.0.0/8\"]\n\n[[clients]]\nname = \"b\"\nids = [\"10.1.0.0/16\"]\n";
 
 #[test]
-/// The first entry a client matches decides its policy.
 fn turning_filtering_off_leaves_the_client_entry_in_place() {
     let off = update_client_disable(TWO_CLIENTS, "a", true).unwrap();
     assert_eq!(
@@ -156,7 +155,6 @@ fn a_new_password_hash_replaces_the_password_even_after_a_last_line_without_a_ne
 }
 
 #[test]
-/// The reader takes an inline array as the same entries, ahead of any written as tables.
 fn inline_entries_are_edited_as_tables() {
     let text = "clients = [{ ids = [\"10.0.0.0/8\"], name = \"a\" }, { name = \"b\" }] # 집\n\n[[clients]]\nname = \"c\"\n";
     let off = update_client_disable(text, "b", true).unwrap();
@@ -195,8 +193,6 @@ fn inline_entries_are_edited_as_tables() {
 }
 
 #[test]
-/// The filter reads every spelling of a name as one rule, and only the last of them applies. A
-/// rule left behind would answer again once the new one is deleted.
 fn a_rewrite_replaces_every_rule_for_its_name() {
     let text = "[[rewrites]]\n# 공유기\ndomain = \"Router.Home.\"\nanswer = \"192.0.2.1\"\n\n[[rewrites]]\ndomain = \"*.router.home\"\nanswer = \"192.0.2.2\"\n\n[[rewrites]]\n# NAS\ndomain = \"nas.home\"\nanswer = \"192.0.2.3\"\n\n[[rewrites]]\ndomain = \"router.home\"\nanswer = \"192.0.2.4\"\n";
     let (set, replaced) = set_rewrite(text, "router.home", Some("192.0.2.9")).unwrap();

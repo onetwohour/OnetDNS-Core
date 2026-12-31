@@ -1,6 +1,3 @@
-//! Normal query handling: access control, cookies, policy, resolution, and response
-//! post-processing, in that order.
-
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
@@ -64,7 +61,6 @@ impl NativeServer {
         Some(vec![ApRecord::new(qname.clone(), ttl, rdata)])
     }
 
-    /// Answers CHAOS name and version queries, and refuses them when they are configured hidden.
     fn handle_chaos(
         &self,
         request: &Message,
@@ -92,10 +88,7 @@ impl NativeServer {
         Some((m, Action::Resolved))
     }
 
-    /// The ID is the identity the transport verified, else the hardware address of the device: the
-    /// one a trusted relay puts in `query`, else the source's. Paths that read only the wire pass
-    /// no `query`, and they take no query with an option other than padding. A dual-stack socket
-    /// sees IPv4 clients as IPv4-mapped IPv6, which IPv4 rules would not match.
+    /// A dual-stack socket sees IPv4 clients as mapped IPv6, which IPv4 rules do not match.
     pub(crate) fn identify<'a>(
         &self,
         ctx: &RequestCtx<'a>,
@@ -113,8 +106,7 @@ impl NativeServer {
         }
     }
 
-    /// Logs when it drops. Transports call this before reading a query or handshaking: a single
-    /// FORMERR or TLS alert would reveal a server at that address.
+    /// Before reading anything: one FORMERR or TLS alert would reveal a server.
     pub fn drops_source(&self, source: IpAddr) -> bool {
         let source = source.to_canonical();
         match self.acl.drops(source) {
@@ -126,10 +118,7 @@ impl NativeServer {
         }
     }
 
-    /// The query's client and access decision, made once; None when the client is dropped. Unlike
-    /// drops_source, this also checks the client ID. With ID rules, the ID decides whether a client
-    /// is listed, so clients the address check could not drop reach this point. Called after the
-    /// query is read and before any response goes out.
+    /// With ID rules the ID decides, which the address check could not know.
     pub(crate) fn access<'a>(
         &self,
         ctx: &RequestCtx<'a>,
@@ -145,8 +134,7 @@ impl NativeServer {
         }
     }
 
-    /// The ACL and rate limits for a message an Oblivious DoH proxy relays. The query inside is
-    /// sealed, so nothing else applies, and the query log has nothing to record.
+    /// The query inside is sealed, so nothing else applies.
     pub(crate) fn admit_relay(&self, ctx: &RequestCtx) -> RelayAdmission {
         let client = self.identify(ctx, None);
         match self.acl.check(&client) {
@@ -167,8 +155,6 @@ impl NativeServer {
         RelayAdmission::Allow
     }
 
-    /// Admission, request policy, resolution, answer completion, then response policy. Once a stage
-    /// settles the response, the rest are skipped and the result is Break.
     pub(crate) fn handle_inner(
         &self,
         request: &Message,
@@ -197,7 +183,6 @@ impl NativeServer {
         self.finish(&mut scope, f, policy, resolved)
     }
 
-    /// The stages after resolution, which a lane runs too.
     pub(super) fn finish<'r>(
         &self,
         scope: &mut QueryScope<'r>,
@@ -241,9 +226,7 @@ impl NativeServer {
         )
     }
 
-    /// Message format, opcode, access control, EDNS, cookies, and rate limits. UPDATE and NOTIFY
-    /// are handed to authority handling here. A query that passes is a normal query with exactly
-    /// one question.
+    /// A query that passes has exactly one question.
     #[expect(clippy::too_many_lines)]
     fn admit<'r>(
         &self,
@@ -258,8 +241,7 @@ impl NativeServer {
         }
 
         if request.header.opcode == 4 || request.header.opcode == 5 {
-            // A different ZCLASS on UPDATE is not a format error: RFC 2136 treats it as a zone this
-            // server is not authoritative for and requires NOTAUTH, so it goes to handle_update.
+            // A wrong ZCLASS on UPDATE is NOTAUTH, not a format error (RFC 2136).
             let valid_zone_question = request.questions.len() == 1
                 && request.questions[0].qtype == ApRt::SOA
                 && (request.header.opcode == 5 || request.questions[0].qclass == DnsClass::IN);
@@ -325,8 +307,7 @@ impl NativeServer {
             )));
         }
         if request.questions.len() != 1 {
-            // RFC 9619 forbids QDCOUNT above 1 in opcode 0 messages. The response is opcode 0 too,
-            // so echoing the questions would break the same rule; the question section is cleared.
+            // RFC 9619 forbids QDCOUNT above 1, in this response too.
             let mut response = edns_error_resp(request, ResponseCode::FormErr, f.edns_buffer);
             response.questions.clear();
             return ControlFlow::Break(Some(response));
@@ -371,8 +352,6 @@ impl NativeServer {
         ControlFlow::Continue(scope)
     }
 
-    /// Rules that can decide before resolution, in order: zone transfer, CHAOS, minimal ANY outside
-    /// the served zones, local answers, AAAA blocking, policy engine, filter.
     #[expect(clippy::too_many_lines)]
     fn apply_request_policy(
         &self,
@@ -421,10 +400,7 @@ impl NativeServer {
             );
         }
 
-        // Outside the zones this server serves, whether the name exists is unknown, so the answer
-        // is synthesized right away. Inside them, the zone answers once the request rules have run
-        // (`resolve_query`): NOERROR for a nonexistent name would claim it exists, and no negative
-        // cache entry would form.
+        // Inside the zones, NOERROR would claim that a nonexistent name exists.
         if f.minimal_any(request) && !self.serves_zone_for(qname) {
             self.rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
             return ControlFlow::Break(scope.reply(
@@ -555,7 +531,6 @@ impl NativeServer {
         ControlFlow::Continue(())
     }
 
-    /// Returns the guard to hold until resolution ends.
     fn acquire_inflight(
         &self,
         scope: &mut QueryScope<'_>,
@@ -568,8 +543,6 @@ impl NativeServer {
         ControlFlow::Break(scope.reply(error_resp(scope.request, ResponseCode::ServFail), None))
     }
 
-    /// When safe search rewrites the name, the chain is asked for the rewritten one. A minimal ANY
-    /// is not asked of the chain at all. A failure logs its reason and ends in SERVFAIL.
     fn resolve_query<'r>(
         &self,
         scope: &mut QueryScope<'r>,
@@ -601,10 +574,7 @@ impl NativeServer {
             }
         }
 
-        // RA and RCODE mean nothing in a query. Left in, an upstream might answer differently, and
-        // the cache key would split from normal queries so every such query goes out. Clearing them
-        // shares the normal cache entry; this server sets the response's RA and RCODE itself, so
-        // clients see no difference.
+        // Meaningless in a query; left in, they would split the cache key.
         let normalize_header = request.header.recursion_available || request.header.rcode != 0;
         let resolve_req =
             if resolve_name == *qname && request.additionals.is_empty() && !normalize_header {
@@ -640,7 +610,6 @@ impl NativeServer {
         })
     }
 
-    /// DNS64 synthesis. An upstream SERVFAIL or REFUSED ends here without the filter.
     fn complete_answer<'r>(
         &self,
         scope: &mut QueryScope<'r>,
@@ -659,9 +628,7 @@ impl NativeServer {
                 .answers
                 .iter()
                 .any(|record| matches!(&record.rdata, ApRData::Aaaa(_)));
-            // NOERROR only. NXDOMAIN must stay, and synthesizing from an A-query SERVFAIL or
-            // REFUSED would turn an upstream failure into a normal answer, sending the client down
-            // a path that does not exist.
+            // NOERROR only, or an upstream failure would turn into an answer.
             if qtype == ApRt::AAAA
                 && resp.header.rcode == ResponseCode::NoError.0
                 && (!has_aaaa || f.dns64_synthall)
@@ -709,7 +676,6 @@ impl NativeServer {
                             resp.authorities.clear();
                             resp.header.rcode = ResponseCode::NoError.0;
                             clear_dnssec_assertion(resp);
-                            // The rule of the answer the records came from applies to them.
                             if let Some(rule) = a_rule {
                                 resolved.nameserver.get_or_insert(rule);
                             }
@@ -719,10 +685,7 @@ impl NativeServer {
             }
         }
 
-        // An unproven empty NOERROR passes through too. RFC 2308 lists all-empty sections as a form
-        // of NODATA, and without a SOA the rule is not to cache it, not to reject it. RFC 4074
-        // records that a SERVFAIL for the AAAA of a name without IPv6 keeps resolvers from falling
-        // back to A. The cache layer handles not storing it.
+        // RFC 2308 counts this as NODATA, and RFC 4074 warns that SERVFAIL stops IPv4 too.
         if resp.header.rcode == ResponseCode::NoError.0
             && !onetdns_proto::alias::answers_question(&resolved.request, &resp.answers)
             && !has_negative_soa(resp)
@@ -762,9 +725,6 @@ impl NativeServer {
         ControlFlow::Continue(resolved)
     }
 
-    /// Filters the finished answer, in order: rebind protection, bogus NXDOMAIN addresses, the
-    /// answer address deny list, blocking behind aliases, RPZ IP rules, the response policy engine.
-    /// Rules that strip answers build and return their own response.
     #[expect(clippy::too_many_lines)]
     fn apply_response_policy(
         &self,
@@ -871,7 +831,7 @@ impl NativeServer {
             None => {}
         }
 
-        // RPZ ranks the rules on the answer's addresses above those on its name servers.
+        // RPZ ranks rules on the answer's addresses above those on its name servers.
         let answer_rule = Self::rpz_ip_check(&scope.client, qname, &resp.answers)
             .map(|rule| (rule, "rpz-ip"))
             .or_else(|| {
@@ -908,8 +868,6 @@ impl NativeServer {
             }
         }
 
-        // The same check after post-processing. When this server's filter strips an answer to
-        // empty, the stripping site returns its own response, so that case never reaches here.
         if resp.header.rcode == ResponseCode::NoError.0
             && !onetdns_proto::alias::answers_question(request, &resp.answers)
             && !has_negative_soa(&resp)
@@ -978,24 +936,19 @@ impl NativeServer {
     }
 }
 
-/// Ends processing because a stage settled the response or chose to drop. The Break value becomes
-/// handle_inner's return; None sends no response.
 pub(super) type Stage<T> = ControlFlow<Option<Message>, T>;
 
-/// Values a query carries through the stages after admission.
 pub(super) struct QueryScope<'r> {
     request: &'r Message,
     edns_buffer: EdnsBuffer,
     block_ttl: u32,
     client: FilterClient<'r, 'r>,
-    /// None when the request had no OPT.
     resp_edns: Option<Edns>,
     qname: &'r ApName,
     qtype: ApRt,
 }
 
 impl<'r> QueryScope<'r> {
-    /// `request` has one question.
     pub(super) fn new(
         request: &'r Message,
         f: &NativeFeatures,
@@ -1015,7 +968,7 @@ impl<'r> QueryScope<'r> {
         }
     }
 
-    /// `ede` adds the reason. Takes the response OPT, so call it once per query.
+    /// Takes the response OPT, so call it once per query.
     fn reply(&mut self, message: Message, ede: Option<(u16, &str)>) -> Option<Message> {
         let edns = self.resp_edns.take();
         let edns = match ede {
@@ -1028,11 +981,8 @@ impl<'r> QueryScope<'r> {
 
 pub(super) struct Resolved<'r> {
     response: Message,
-    /// A copy when the name was rewritten or client-hop EDNS was stripped.
     request: Cow<'r, Message>,
-    /// CNAME from the original name to the safe-search name, prepended to the answer.
     safe_cname: Option<ApRecord>,
-    /// The rule of a name server the resolution met, for the clients it applies to.
     nameserver: Option<FilterVerdict>,
 }
 
@@ -1054,12 +1004,10 @@ impl<'r> Resolved<'r> {
 #[derive(Default, Clone, Copy)]
 pub(crate) struct RuleMatch<'a> {
     pub(crate) rule: &'a str,
-    /// Empty when the rule belongs to no list.
     pub(crate) list: &'a str,
 }
 
 impl<'a> RuleMatch<'a> {
-    /// The rule and list behind a filter verdict; the stage stands for a verdict with no rule.
     pub(crate) fn filter(stage: MatchStage, rule: Option<&'a str>, list: Option<&'a str>) -> Self {
         RuleMatch {
             rule: rule.unwrap_or(stage.as_str()),
@@ -1087,7 +1035,6 @@ pub(crate) fn dnstap_proto(t: RtTransport) -> onetdns_control::DnstapProtocol {
     }
 }
 
-/// The MAC address a forwarder put in `query` for the device it relays for.
 fn relayed_mac(query: &Message) -> Option<MacText> {
     let (_, mac) =
         Edns::options_in(query.opt()?).find(|&(code, _)| code == onetdns_proto::EDNS_CLIENT_MAC)?;
@@ -1106,8 +1053,7 @@ pub(crate) fn is_client_hop_option(code: u16) -> bool {
     )
 }
 
-/// Strips the options `is_client_hop_option` names. Passed upstream, they would leak client
-/// information or split the response cache key for nothing.
+/// Upstream they would leak client information and split the cache key.
 pub(crate) fn strip_client_hop_edns(request: &mut Message) {
     request
         .additionals
@@ -1127,13 +1073,11 @@ pub(crate) fn strip_client_hop_edns(request: &mut Message) {
     }
 }
 
-/// RFC 6891: the OPT a response to `request` carries, none when the request had none, or the
-/// BADVERS response when the request asks for an EDNS version this server does not speak.
+/// RFC 6891. `Err` is the BADVERS response.
 pub(crate) fn negotiate_edns(
     request: &Message,
     buffer: EdnsBuffer,
 ) -> Result<Option<Edns>, Message> {
-    // Edits the request's EDNS, parsed once, rather than parsing it again in `base_edns`.
     let Some(mut edns) = request.opt().and_then(Edns::from_record) else {
         return Ok(None);
     };
@@ -1163,8 +1107,6 @@ pub(crate) fn base_edns(request: &Message, buffer: EdnsBuffer) -> Edns {
     edns
 }
 
-/// The OPT of the answer to `request`: what `negotiate_edns` settles, with the idle timeout, server
-/// cookie and name server ID it asks for. `Err` is the response to a request that gets no other.
 pub(crate) fn answer_edns(
     f: &NativeFeatures,
     request: &Message,
@@ -1198,8 +1140,7 @@ pub(crate) fn answer_edns(
                 }
             }
             None if strict => {
-                // BADCOOKIE would hand a client that sent no cookie nothing to send back. TC sends
-                // it to TCP, where its address is not forged.
+                // BADCOOKIE says nothing to a client that sent none; TC sends it to TCP.
                 let mut truncated = error_resp(request, ResponseCode::NoError);
                 truncated.header.truncated = true;
                 return Err(finalize(truncated, edns));

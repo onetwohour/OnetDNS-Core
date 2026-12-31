@@ -1,6 +1,3 @@
-//! What was counted: the shards' counters and the few counted elsewhere, the totals carried in from
-//! saved or handed-over state, and the graph history sampled from what this process counts.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -11,7 +8,6 @@ use super::history::{GraphRange, MetricBucket, MetricHistory, MetricPoint};
 use super::shard::{Shard, Shards};
 use super::Action;
 
-/// Everything the statistics count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
     pub total: u64,
@@ -22,7 +18,6 @@ pub struct Totals {
     pub refused: u64,
     pub throttled: u64,
     pub servfail: u64,
-    /// By `Transport::index`.
     pub by_transport: [u64; Transport::COUNT],
 
     pub latency_sum_us: u64,
@@ -30,28 +25,19 @@ pub struct Totals {
     pub cache_hits: u64,
     pub cache_lookups: u64,
 
-    /// Query log records dropped on a full shard; a rising value means collection cannot keep up.
     pub dropped_log_events: u64,
-    /// Stats-only records dropped on a full shard. Totals are added before the limit is checked,
-    /// so they are never lost; only top-list attribution is, so a rising value means the top lists
-    /// are a sample.
     pub dropped_stat_events: u64,
-    /// Live query log subscribers closed because they fell behind.
     pub dropped_stream_events: u64,
-    /// Query log records dropped before they could be saved to disk.
     pub dropped_store_events: u64,
     pub persist_failures: u64,
 }
 
-/// What one query adds to the totals. A shard adds it in one go, so no graph bin holds a query
-/// without its latency.
+/// Added in one go, so no graph bin holds a query without its latency.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Tally {
     pub(super) transport: Transport,
     pub(super) action: Action,
-    /// From the start of the request to the record; none outside a timed request.
     pub(super) latency_us: Option<u64>,
-    /// The request's cache lookups and hits.
     pub(super) cache: (u64, u64),
 }
 
@@ -107,7 +93,6 @@ impl Totals {
         }
     }
 
-    /// What was counted after `earlier` was read.
     pub(crate) fn since(mut self, mut earlier: Totals) -> Totals {
         for (now, then) in self.counters().zip(earlier.counters()) {
             *now = now.saturating_sub(*then);
@@ -115,7 +100,6 @@ impl Totals {
         self
     }
 
-    /// Counts one query, with its latency and cache lookups.
     pub(super) fn count(&mut self, tally: &Tally) {
         let by_action = match tally.action {
             Action::Resolved => &mut self.resolved,
@@ -139,12 +123,10 @@ impl Totals {
         self.cache_hits = self.cache_hits.saturating_add(hits);
     }
 
-    /// `None` before any query was timed.
     pub fn avg_latency_ms(&self) -> Option<f64> {
         mean_ms(self.latency_sum_us, self.latency_count)
     }
 
-    /// `None` before the cache was asked.
     pub fn cache_hit_pct(&self) -> Option<f64> {
         percent(self.cache_hits, self.cache_lookups)
     }
@@ -158,11 +140,9 @@ pub(super) fn percent(part: u64, whole: u64) -> Option<f64> {
     (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
 }
 
-/// The totals and the graph history. Queries are counted in per-worker shards.
 #[derive(Default)]
 pub struct Metrics {
-    /// Counted before this process, and kept apart from what it counts, so that adding to it shows
-    /// in no graph as a spike.
+    /// Kept apart from what this process counts, or graphs would show a spike.
     carried: Mutex<Totals>,
     shards: Shards,
     pub(crate) dropped_stream_events: AtomicU64,
@@ -186,7 +166,6 @@ impl Metrics {
         self.shards.iter()
     }
 
-    /// What this process counted, the shards' part given.
     fn counted_with(&self, mut shards: Totals) -> Totals {
         shards.dropped_stream_events = self.dropped_stream_events.load(Ordering::Relaxed);
         shards.dropped_store_events = self.dropped_store_events.load(Ordering::Relaxed);
@@ -198,25 +177,20 @@ impl Metrics {
         self.counted_with(self.shards.totals())
     }
 
-    /// Everything counted, what was carried in included.
     pub fn snapshot(&self) -> Totals {
         self.total_of(self.shards.totals())
     }
 
-    /// [`Self::snapshot`] with what the shards had counted given, as when they were emptied.
     pub(super) fn total_of(&self, shards: Totals) -> Totals {
         let mut totals = *self.carried.lock_recover();
         totals.add(self.counted_with(shards));
         totals
     }
 
-    /// Adds totals counted elsewhere.
     pub(crate) fn carry(&self, totals: Totals) {
         self.carried.lock_recover().add(totals);
     }
 
-    /// Adds what was counted since the last sample to the history. Returns what this process
-    /// counted so far.
     pub(super) fn sample_now(&self) -> Totals {
         let mut history = self.history.lock_recover();
         let counted = self.counted();
@@ -228,20 +202,17 @@ impl Metrics {
         self.history.lock_recover().retention_secs = retention_secs;
     }
 
-    /// Adds the intervals another process counted.
     pub(super) fn add_history(&self, seconds: Vec<MetricBucket>, minutes: Vec<MetricBucket>) {
         self.history
             .lock_recover()
             .merge(seconds, minutes, unix_now());
     }
 
-    /// The bins of a graph that ends at `now_sec`, oldest first.
     pub fn history(&self, range: GraphRange, now_sec: u64) -> Vec<MetricPoint> {
         self.sample_now();
         self.history.lock_recover().points(range, now_sec)
     }
 
-    /// Runs `f` on the intervals, per second and per minute, while no sample can be added.
     pub(super) fn with_history<R>(
         &self,
         f: impl FnOnce(&VecDeque<MetricBucket>, &VecDeque<MetricBucket>) -> R,

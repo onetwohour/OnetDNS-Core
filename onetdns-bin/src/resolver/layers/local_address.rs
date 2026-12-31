@@ -1,5 +1,3 @@
-//! Synthesizes local A and AAAA answers in split mode, and the table behind them.
-
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -9,7 +7,6 @@ use onetdns_proto::{Message, Name, RData, Record, RecordType};
 use super::{answer_message, configured_name_key, outcome_to_option};
 use crate::native::{negative_soa, ResolveFailure, ResolveOutcome, Resolver};
 
-/// The TTL is an atomic so a reload applies from the next query.
 pub struct LocalAddressTable {
     addresses: HashMap<Vec<u8>, LocalAddresses>,
     local_ttl: Arc<std::sync::atomic::AtomicU32>,
@@ -22,7 +19,6 @@ struct LocalAddresses {
 }
 
 impl LocalAddressTable {
-    /// Fails on an invalid or duplicate name.
     pub fn new(
         local_a: &[(String, Ipv4Addr)],
         local_aaaa: &[(String, Ipv6Addr)],
@@ -77,8 +73,7 @@ impl LocalAddressTable {
     }
 }
 
-/// Marks its answers in the cache; otherwise an outer layer's answer could later be taken for this
-/// layer's and promoted to a fixed-TTL entry.
+/// Marks its answers, or promotion would take another layer's for fixed ones.
 pub struct LocalAddressLayer {
     inner: Arc<dyn Resolver>,
     addresses: Arc<LocalAddressTable>,

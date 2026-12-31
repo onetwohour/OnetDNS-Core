@@ -29,8 +29,6 @@ fn client_hello_longer_than_a_packet_goes_out_at_once() {
 }
 
 #[test]
-/// A CRYPTO frame takes as much of the room left in the packet as fits with its fields, and never
-/// more, whatever length the field holding its length takes.
 fn a_crypto_frame_fills_the_room_left_and_no_more() {
     let offset = 1 << 14;
     for used in 0..=FRAMES_END {
@@ -56,9 +54,6 @@ fn a_crypto_frame_fills_the_room_left_and_no_more() {
 }
 
 #[test]
-/// RFC 9000 requires datagrams carrying an Initial to be at least 1200 bytes, and a receiver
-/// may drop smaller ones, stalling the handshake without an error. The server's Initial packets
-/// here all carry its hello, which the rule covers too.
 fn datagrams_carrying_initial_packets_are_padded_to_the_minimum() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -116,8 +111,6 @@ fn carries_initial(dg: &[u8]) -> bool {
 }
 
 #[test]
-/// RFC 9000 has a server pad only datagrams carrying an ack-eliciting Initial, so acknowledging
-/// part of a hello that spans datagrams costs a small datagram, not 1200 bytes.
 fn a_server_initial_that_only_acknowledges_is_not_padded() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -171,8 +164,6 @@ fn a_server_answers_with_initial_and_handshake_packets_in_one_datagram() {
 }
 
 #[test]
-/// A 1-RTT packet reads to the datagram's end, so no padding can follow it; it must go
-/// separately for the Initial datagram to be padded.
 fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -217,7 +208,6 @@ fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
 }
 
 #[test]
-/// An ACK covers what earlier ACKs did, so the peer counts nothing lost when one of them is.
 fn an_ack_repeats_what_earlier_acks_covered() {
     let mut conn = keyed_server();
     let mut ping = Vec::new();
@@ -246,7 +236,6 @@ fn an_ack_repeats_what_earlier_acks_covered() {
 }
 
 #[test]
-/// Every other packet of the window makes the most ranges.
 fn the_longest_ack_fits_beside_the_longest_token() {
     let mut space = SpaceState::default();
     let first = 1 << 40;
@@ -310,13 +299,8 @@ fn large_stream_is_packetized_within_datagram_limit() {
 }
 
 #[test]
-/// This side does no path MTU discovery, so RFC 9000 keeps it at 1200 bytes; the peer's
-/// max_udp_payload_size is what the peer can receive, not what the path carries. A Handshake
-/// packet in a datagram the path drops would be resent at the same size on every PTO and never
-/// arrive.
 fn coalesced_datagrams_stay_within_the_unprobed_path_limit() {
-    // Uses the RFC 9000 value instead of MAX_DATAGRAM; tied to that constant, the test would
-    // loosen along with it and miss the regression.
+    // The RFC 9000 value, not MAX_DATAGRAM, or the test would loosen along with it.
     let unprobed_path_limit = 1200;
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -364,8 +348,6 @@ fn coalesced_datagrams_stay_within_the_unprobed_path_limit() {
 }
 
 #[test]
-/// The token rides in every Initial packet, so the frame room must shrink by that much;
-/// otherwise an Initial full of handshake data would exceed the limit.
 fn initial_with_the_longest_retry_token_fits_the_datagram_limit() {
     let (mut client, token) = client_after_longest_retry();
     client.spaces[INITIAL]
@@ -389,8 +371,6 @@ fn initial_with_the_longest_retry_token_fits_the_datagram_limit() {
 }
 
 #[test]
-/// With nothing else outstanding, a PING still draws an acknowledgment, which tells a live peer
-/// from one that is gone. The acknowledgment restarts the idle timer.
 fn a_ping_is_acknowledged() {
     let (mut client, mut server) = established_doq_pair();
     assert_eq!(client.bytes_in_flight(), 0);
@@ -412,8 +392,6 @@ fn a_ping_is_acknowledged() {
 }
 
 #[test]
-/// Data resent after a loss is cut to the room its packet has left, the rest staying in front, so
-/// the packet is filled and a packet whose header grew since the first send still takes the data.
 fn resent_data_is_cut_to_the_room_left() {
     let mut streams = SendStreams::default();
     streams.add(0, vec![7; 2000], true);
@@ -466,8 +444,6 @@ fn resent_data_is_cut_to_the_room_left() {
         assert!(sent > 0 && sent + rest == 2000 && queue.is_empty());
     }
 
-    // Room for a frame's fields and length but no data takes no frame of data, and a FIN alone
-    // goes once that room is there.
     let append = |queue: &mut FrameQueue, buf: &mut Vec<u8>| {
         append_queued_frames(
             queue,
@@ -519,7 +495,6 @@ fn resent_data_is_cut_to_the_room_left() {
 }
 
 #[test]
-/// A stream with only its FIN left waits for room for the frame like one with data.
 fn a_fin_alone_waits_for_room_for_its_frame() {
     let mut conn = keyed_server();
     conn.send_streams.add(0, Vec::new(), true);
@@ -540,8 +515,6 @@ fn a_fin_alone_waits_for_room_for_its_frame() {
 }
 
 #[test]
-/// A short header packet reads to the datagram's end, so the next packet starts a new datagram
-/// however much room is left.
 fn nothing_follows_a_short_header_packet() {
     let mut conn = keyed_server();
     let mut buf = Vec::new();
@@ -560,8 +533,6 @@ fn nothing_follows_a_short_header_packet() {
 }
 
 #[test]
-/// A short header packet fits where a Handshake packet does not, so ending the datagram at the one
-/// that did not fit is what keeps a later space from going ahead of it.
 fn no_packet_goes_ahead_of_one_that_did_not_fit() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -606,8 +577,6 @@ fn no_packet_goes_ahead_of_one_that_did_not_fit() {
 }
 
 #[test]
-/// A connection flushes after every datagram it receives, mostly with nothing to send, and a
-/// closed congestion window holds back what waits; neither may cost an allocation.
 fn a_flush_that_sends_nothing_allocates_nothing() {
     let (mut client, mut server) = established_doq_pair();
     let mut sent = None;
@@ -627,8 +596,6 @@ fn a_flush_that_sends_nothing_allocates_nothing() {
 }
 
 #[test]
-/// Packets fill the datagram they go in, whatever their headers take, so an answer goes out in as
-/// few datagrams as the path limit allows.
 fn answer_datagrams_are_full_but_the_last() {
     let (client, mut server) = established_doq_pair();
     let mut client = crate::doq::DoqClient::new(client);
@@ -669,7 +636,6 @@ fn answer_datagrams_are_full_but_the_last() {
 }
 
 #[test]
-/// A closed connection never sends its queued frames; a PING queued there would only hold memory.
 fn a_closed_connection_queues_no_ping() {
     let (mut client, _server) = established_doq_pair();
     client.close(0, "done");

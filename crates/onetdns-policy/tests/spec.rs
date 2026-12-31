@@ -1,9 +1,4 @@
-//! Runs the official WebAssembly test scripts against the policy interpreter.
-//!
-//! The scripts are not vendored. `ONETDNS_WASM_TESTSUITE` names a checkout of
-//! WebAssembly/testsuite; CI fetches the pinned commit and runs every top-level `.wast` file, the
-//! WebAssembly 3.0 core tests. Without the variable the test reports that it ran nothing.
-//! `ONETDNS_WASM_SPEC_FILTER` limits the run to files whose name contains it.
+//! ONETDNS_WASM_TESTSUITE names a checkout of WebAssembly/testsuite; without it nothing runs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,7 +43,6 @@ struct Runner {
     named: HashMap<String, u32>,
     definitions: HashMap<String, Arc<Module>>,
     current: Option<u32>,
-    /// Directives run, passed or not.
     run: usize,
 }
 
@@ -211,7 +205,6 @@ impl Runner {
             }
             WastDirective::AssertMalformed { mut module, .. } => match module.encode() {
                 Ok(bytes) => Self::rejected(&bytes, ErrorKind::Malformed)?,
-                // Malformed text that never becomes a binary.
                 Err(_) => {}
             },
             WastDirective::AssertInvalid { mut module, .. } => {
@@ -389,7 +382,6 @@ fn matches_core(v: Value, r: &WastRetCore<'_>) -> bool {
     }
 }
 
-/// Parses and runs `text`, a whole script or one top-level form of it starting on line `line0`.
 fn run_text(
     runner: &mut Runner,
     text: &str,
@@ -416,7 +408,6 @@ fn run_text(
     Ok(())
 }
 
-/// The top-level forms of a script with the byte offset each starts at.
 fn top_level_forms(text: &str) -> Vec<(usize, &str)> {
     let b = text.as_bytes();
     let mut forms = Vec::new();
@@ -469,11 +460,7 @@ fn top_level_forms(text: &str) -> Vec<(usize, &str)> {
     forms
 }
 
-/// Runs one script; returns its failures, each with the line it is on.
-///
-/// A script the text parser cannot read whole runs form by form. A form it cannot read fails the
-/// run, except a module the script expects rejected: text no encoder accepts is rejected before
-/// any decoder sees it.
+/// A script the text parser cannot read whole runs form by form.
 fn run_file(path: &Path) -> (usize, Vec<String>) {
     let text = std::fs::read_to_string(path).expect("테스트 파일을 읽지 못했습니다");
     let mut runner = Runner::new();

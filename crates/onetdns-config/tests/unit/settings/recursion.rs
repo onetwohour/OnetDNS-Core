@@ -2,7 +2,6 @@ use super::*;
 use crate::settings::testing::saved_with_advisory;
 
 #[test]
-/// Such values pass validation, and the server then does not start.
 fn split_and_family_contradictions_are_rejected() {
     for text in [
         "do_ip4 = false\ndo_ip6 = false\n",
@@ -31,7 +30,6 @@ fn rejects_unbounded_recursive_state_cache() {
 }
 
 #[test]
-/// The two cancel each other out.
 fn recursive_case_randomization_is_secure_by_default_and_exclusive() {
     let default = Config::default();
     assert!(default.use_caps_for_id);
@@ -91,7 +89,6 @@ fn split_only_keys_are_rejected_outside_split_backend() {
 }
 
 #[test]
-/// Recursion builds its own queries, so the option never leaves this server.
 fn sending_a_client_subnet_is_flagged_under_recursion() {
     let send = "ecs_mode = \"send\"\necs_custom_ip = \"203.0.113.0\"\n";
     assert!(saved_with_advisory(&format!(

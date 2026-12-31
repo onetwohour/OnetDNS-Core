@@ -1,5 +1,3 @@
-//! The management API over TLS.
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -12,7 +10,6 @@ use super::tls::{Protocol, TlsService};
 
 struct HttpsControl {
     server: Arc<ControlServer>,
-    /// The listener's.
     port: u16,
 }
 

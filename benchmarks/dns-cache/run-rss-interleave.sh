@@ -1,11 +1,4 @@
 #!/bin/sh
-# 엔진별 startup RSS와 같은 질의 집합으로 데운 뒤의 RSS를 같은 창에서 측정한다.
-# RSS는 CPU 경합에 둔감해 처리량보다 호스트 상태에 덜 흔들리지만, 잘못 뜬 엔진은
-# 캐시가 비어 있어 RSS만 작게 나오므로 워밍 전에 정답을 확인한다.
-#
-# usage: sh run-rss-interleave.sh BENCHDIR ONETDNS_BIN
-#
-# netns로 감싸지 말 것 — 이유는 run-engines-interleave.sh 주석 참조.
 set -eu
 H=${1:?benchdir}
 BIN=${2:?onetdns binary}
@@ -26,10 +19,7 @@ sed "s|/home/ubuntu/onetdns-bench|$H|g" "$SRC/onetdns-cache.toml" > "$H/rss-cach
 sed "s|/home/ubuntu/onetdns-bench|$H|g" "$SRC/unbound.conf" > "$H/rss-unbound.conf"
 PROBE=$(awk 'NR==1{print $1}' "$H/queries.txt")
 
-# 권한 서버를 OnetDNS 바이너리 그대로 시작하면 **OnetDNS 목표만** 텍스트 페이지를 공유해
-# Pss가 낮게 나온다. 경쟁 엔진은 공유할 상대가 없으므로 이 비교는 OnetDNS에 유리하게
-# 기운다. 실측에서 그 치우침이 2.2 MiB로, 엔진 사이 차이보다 큰 축도 있었다.
-# 별도 사본으로 시작해 아무도 공유하지 않게 한다.
+# A copy, so that no engine shares its text pages, which would lower that engine's Pss.
 AUTH_BIN="$H/rss-auth-bin"
 cp "$BIN" "$AUTH_BIN"
 chmod +x "$AUTH_BIN"
@@ -38,9 +28,6 @@ taskset -c 0 "$AUTH_BIN" --config "$H/rss-auth.toml" --no-web --no-supervisor \
 PIDS="$PIDS $!"
 sleep 3
 
-# 프로세스 트리 전체를 측정한다. 자식을 fork하는 엔진은 하네스가 붙잡은 PID 하나만
-# 보면 크게 낮게 나온다(권한 축에서 NSD가 실제로 8배 낮게 잡혔다). procs가 1보다
-# 크면 단일 PID 수치는 무의미하다.
 leg() { # label port cmdline_needle cmd...
   lbl=$1; port=$2; needle=$3; shift 3
   "$@" >"$H/rss-$lbl.log" 2>&1 &

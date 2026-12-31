@@ -71,9 +71,6 @@ fn any_query_accepts_normal_rrset_response() {
 }
 
 #[test]
-/// A negative answer carrying the SOA of a zone between the current zone and the name asked
-/// shows a cut the same server serves. Refusing it would count the server as broken and ask
-/// the others first. An SOA outside that range shows nothing.
 fn a_negative_answer_from_a_hidden_child_is_usable() {
     let zone = Name::from_str("parent.test").unwrap();
     let qname = Name::from_str("l.parent.test").unwrap();
@@ -118,9 +115,6 @@ fn a_negative_answer_from_a_hidden_child_is_usable() {
 }
 
 #[test]
-/// Otherwise the next server is tried, and a zone whose servers all answer this way gets
-/// SERVFAIL. No AA bit, a delegation, an out-of-zone name or mixed answers mean it is not
-/// NODATA.
 fn bare_authoritative_nodata_is_terminal_and_usable() {
     let qname = Name::from_str("host.gslb.test").unwrap();
     let zone = Name::from_str("gslb.test").unwrap();

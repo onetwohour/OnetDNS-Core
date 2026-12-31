@@ -2,8 +2,6 @@ use super::Undo;
 use std::cell::RefCell;
 
 #[test]
-/// Undoing in registration order would overlap later listeners or jobs with the earlier
-/// ones' old state, and one failed step must not stop the rest.
 fn failure_runs_every_undo_in_reverse() {
     let order = RefCell::new(Vec::new());
     let mut undo = Undo::default();
@@ -35,8 +33,6 @@ fn failure_runs_every_undo_in_reverse() {
 }
 
 #[test]
-/// DNS, Raft and the dashboard each take a port another leaves in the same change and any two
-/// trade ports; a change that fails leaves every port where it was.
 fn ports_move_between_dns_raft_and_the_dashboard() {
     use super::{Reopen, RestartHook};
     use onetdns_config::Config;
@@ -45,7 +41,6 @@ fn ports_move_between_dns_raft_and_the_dashboard() {
 
     type Bound = Arc<Mutex<Vec<(&'static str, SocketAddr)>>>;
     let bound: Bound = Arc::default();
-    // Binds the ports `ports` gives for `owner`, refusing one another holds.
     let hook = |owner: &'static str, ports: fn(&Config) -> Vec<SocketAddr>| {
         let bound = bound.clone();
         let hook: RestartHook = Arc::new(move |cfg: &Config| {
@@ -138,8 +133,6 @@ fn ports_move_between_dns_raft_and_the_dashboard() {
 }
 
 #[test]
-/// Unset, the directory goes beside the config file and may fail to open; named, it must open;
-/// empty turns it off.
 fn the_query_log_directory_defaults_beside_the_config_file() {
     use std::path::{Path, PathBuf};
 
@@ -162,7 +155,6 @@ fn the_query_log_directory_defaults_beside_the_config_file() {
 }
 
 #[test]
-/// Closing the store would leave what is stored on disk past the retention period.
 fn the_store_stays_open_with_the_query_log_off() {
     let mut cfg = onetdns_config::Config::default();
     cfg.querylog = false;

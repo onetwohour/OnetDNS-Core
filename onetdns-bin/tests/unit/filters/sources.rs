@@ -7,7 +7,6 @@ const URL: &str = "https://lists.example/ads.txt";
 const HOUR: Duration = Duration::from_secs(3600);
 
 impl SourceStore {
-    /// A store whose lists are in `dir` and whose downloads reach no server.
     pub(crate) fn offline(dir: &Path) -> Arc<Self> {
         Self::new(Some(dir.to_path_buf()), Arc::new(|_, _| Ok(Vec::new())))
     }
@@ -18,7 +17,6 @@ impl SourceStore {
         store
     }
 
-    /// Saves `list` as if it had just been downloaded.
     pub(crate) fn save(self: &Arc<Self>, source: &Source, list: &str) {
         let claim = self.claim(source).unwrap();
         receive(&claim, &ok("\"1\"", list)).unwrap();
@@ -33,7 +31,6 @@ fn config(text: &str) -> Config {
     Config::from_toml_str(text).unwrap()
 }
 
-/// Takes `answer` as what the list server sent to a request for the claimed list.
 fn receive(claim: &Claim, answer: &str) -> Result<bool, String> {
     let sent = claim.validators();
     let response = onetdns_http::Resp::parsed(answer.as_bytes());
@@ -48,7 +45,6 @@ fn ok(etag: &str, list: &str) -> String {
     )
 }
 
-/// The rules a build reads for `source`.
 fn rules(store: &SourceStore, source: &Source) -> Option<String> {
     let copies = store.copies(vec![source.clone()]);
     let text = std::io::read_to_string(copies.first()?.open().unwrap()).unwrap();
@@ -112,7 +108,6 @@ fn a_304_keeps_the_rules_and_takes_the_new_validators() {
 }
 
 #[test]
-/// A changed fingerprint would recompile the engine on every refresh.
 fn only_a_changed_list_changes_the_fingerprint() {
     let dir = ScratchDir::new();
     let store = store(&dir);
@@ -133,7 +128,6 @@ fn only_a_changed_list_changes_the_fingerprint() {
 }
 
 #[test]
-/// Another server can share the config directory.
 fn a_304_does_not_stand_for_a_copy_saved_after_the_request() {
     let dir = ScratchDir::new();
     let store = store(&dir);
@@ -176,7 +170,6 @@ fn a_refused_download_leaves_the_saved_copy() {
 }
 
 #[test]
-/// A build that failed on the copy would keep the server from starting.
 fn a_copy_that_cannot_be_read_is_fetched_again() {
     let dir = ScratchDir::new();
     let source = Source::blocklist(URL);

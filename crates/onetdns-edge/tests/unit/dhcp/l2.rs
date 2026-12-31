@@ -2,8 +2,6 @@ use super::*;
 
 #[cfg(target_os = "linux")]
 #[test]
-/// A wrong index sends the OFFER away from the client, or fails the send on a device without a
-/// default route.
 fn broadcast_interface_is_the_one_holding_the_server_address() {
     // SAFETY: The literal is NUL-terminated.
     let loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };

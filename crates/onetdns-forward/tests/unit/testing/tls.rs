@@ -1,5 +1,3 @@
-//! Fake DoT and DoH upstreams.
-
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -20,17 +18,12 @@ use super::answer_for;
 
 pub(crate) struct TlsUpstream {
     pub(crate) addr: SocketAddr,
-    /// Trusts only the upstream's certificate, which is for dns.test.
     pub(crate) trust: Arc<TrustStore>,
-    /// Connections accepted.
     pub(crate) accepts: Arc<AtomicUsize>,
-    /// Handshakes the upstream signed; a resumed one is not signed.
     pub(crate) signatures: Arc<AtomicUsize>,
-    /// A message for each connection the upstream is done with.
     pub(crate) over: Receiver<()>,
 }
 
-/// A TLS server for dns.test that offers `alpn`, and a store that trusts only its certificate.
 pub(crate) fn server_config(alpn: &[u8]) -> (ServerConfig, Arc<TrustStore>) {
     let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
     let cert_der = ck.cert.der().to_vec();
@@ -48,8 +41,6 @@ pub(crate) fn server_config(alpn: &[u8]) -> (ServerConfig, Arc<TrustStore>) {
     (config, trust)
 }
 
-/// A TLS server for dns.test that offers `alpn` and resumes sessions. Each connection goes to
-/// `serve` on a thread of its own.
 fn tls_upstream(
     alpn: &[u8],
     serve: impl Fn(TlsConnection, TcpStream) + Send + Sync + 'static,
@@ -95,8 +86,6 @@ fn tls_upstream(
     }
 }
 
-/// Ends a connection as a server ends one left idle: after the answer has arrived, and closing its
-/// own side only, until the client closes too.
 fn end_idle(mut stream: &TcpStream) {
     std::thread::sleep(Duration::from_millis(50));
     if stream.shutdown(Shutdown::Write).is_ok() {
@@ -105,46 +94,30 @@ fn end_idle(mut stream: &TcpStream) {
     }
 }
 
-/// What the DoT upstream does with the queries on a connection.
 #[derive(Clone, Copy)]
 pub(crate) enum Script {
-    /// Answers each query as it comes.
     Each,
-    /// Waits for this many queries, then answers them last first.
     Reversed(usize),
-    /// Answers the first query and no other, though it goes on reading.
     FirstOnly,
-    /// Closes the connection at the first query, without answering it.
     Drops,
-    /// Answers the first query, then ends the connection.
     Ends,
-    /// Answers the first query with a record that does not open, and is done with the connection
-    /// once an alert says so.
     Forges,
 }
 
-/// A DoT upstream that answers each question with an A record of `ip`, as `script` says.
 pub(crate) fn dot_upstream(ip: Ipv4Addr, script: Script) -> TlsUpstream {
     tls_upstream(b"dot", move |mut conn, mut stream| {
         serve_dot(&mut conn, &mut stream, ip, script);
     })
 }
 
-/// What the DoH upstream sends back for a query.
 pub(crate) enum DohReply {
     Answer(Message),
-    /// An HTTP status and no message.
     Status(&'static str),
-    /// Answers, then reads nothing more on the connection, as a server that hung would.
     LastAnswer(Message),
-    /// Answers, then ends the connection.
     Ends(Message),
-    /// Ends the connection with a GOAWAY that leaves every request on it unprocessed.
     Refuse,
 }
 
-/// A DoH upstream at /dns-query that replies to each query as `reply` says. It works on one
-/// request at a time, as [`TestServer`] does.
 pub(crate) fn doh_upstream(
     reply: impl Fn(&Message) -> DohReply + Send + Sync + 'static,
 ) -> TlsUpstream {
@@ -168,7 +141,6 @@ pub(crate) fn doh_upstream(
                     ended.set(true);
                     message
                 }
-                // The server stops without a word, for the GOAWAY to follow.
                 DohReply::Refuse => {
                     refused.set(true);
                     return Ok(None);
@@ -188,8 +160,6 @@ pub(crate) fn doh_upstream(
     })
 }
 
-/// A DoH upstream whose first connection refuses every request with REFUSED_STREAM and stays up,
-/// as a server at its stream limit does; later connections answer with an A record of `address`.
 pub(crate) fn stream_refusing_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
     let opened = AtomicUsize::new(0);
     tls_upstream(b"h2", move |conn, stream| {
@@ -208,7 +178,6 @@ pub(crate) fn stream_refusing_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
     })
 }
 
-/// Speaks enough HTTP/2 to refuse each request stream, and answers pings so the link stays up.
 fn refuse_streams(stream: &mut (impl Read + Write)) {
     let mut preface = [0; 24];
     if stream.read_exact(&mut preface).is_err() {
@@ -256,8 +225,7 @@ fn refuse_streams(stream: &mut (impl Read + Write)) {
     }
 }
 
-/// Sends a GOAWAY naming stream 0 as the last one processed, then reads until the client closes,
-/// so the GOAWAY is not lost to a reset.
+/// Reads until the client closes, so the GOAWAY is not lost to a reset.
 fn refuse_all(stream: &mut (impl Read + Write)) {
     let mut goaway = Vec::new();
     write_frame(&mut goaway, frame_type::GOAWAY, 0, 0, &[0; 8]);
@@ -271,7 +239,6 @@ fn refuse_all(stream: &mut (impl Read + Write)) {
     }
 }
 
-/// A stream that reads nothing once `hung` is set, and reads its end once `ended` is.
 struct Hangs<'a, S> {
     stream: S,
     hung: &'a Cell<bool>,
@@ -300,7 +267,6 @@ impl<S: Write> Write for Hangs<'_, S> {
     }
 }
 
-/// Answers the queries on one connection until the client closes it.
 fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, script: Script) {
     let mut received = Vec::new();
     let mut held = Vec::new();
@@ -344,7 +310,6 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
     }
 }
 
-/// The next length-prefixed message; None once the connection ends.
 fn read_message(
     conn: &mut TlsConnection,
     stream: &mut TcpStream,

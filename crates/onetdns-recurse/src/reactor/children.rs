@@ -1,6 +1,3 @@
-//! What a walk cannot go on without, found in slots of their own: name server addresses and zone
-//! keys. They ask on the budget of the query they serve.
-
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -13,8 +10,6 @@ use crate::walk::{Walk, WalkStart};
 use crate::{RecurseError, Recursor};
 
 impl Slot {
-    /// The slot to look up the next address this one, `idx`, waits for. None once an address found
-    /// will do, or no name, nesting depth or time is left.
     fn next_lookup(&mut self, r: &Recursor, idx: usize, now: Instant) -> Option<Slot> {
         let Some(Wait::Address(wait)) = &mut self.wait else {
             return None;
@@ -101,8 +96,7 @@ impl Reactor<'_> {
         self.find_address(r, parent, now);
     }
 
-    /// Fetches the keys of the zones the walk in slot `idx` enters, so the answer finds them there.
-    /// One zone at a time, or a query would hold a socket for each zone of a long signed chain.
+    /// One zone at a time, or a query would hold a socket for each zone of a signed chain.
     pub(super) fn fetch_keys_ahead(&mut self, r: &Recursor, idx: usize, now: Instant) {
         if !self.has_capacity() {
             return;
@@ -122,8 +116,7 @@ impl Reactor<'_> {
         }
     }
 
-    /// Asks for the keys of the zone at `start` on the budget of the root in slot `idx`, but for as
-    /// long as a query may take: others may come to wait for them too.
+    /// For as long as a query may take, since others may come to wait for the keys.
     fn start_key_fetch(
         &mut self,
         r: &Recursor,
@@ -153,7 +146,6 @@ impl Reactor<'_> {
         Some(fetch)
     }
 
-    /// Keeps `reply` until the keys of the zone at `start` have come, or the time has run out.
     pub(super) fn wait_for_keys(
         &mut self,
         r: &Recursor,
@@ -191,7 +183,6 @@ impl Reactor<'_> {
         }
     }
 
-    /// The timer of a root that waits for keys. After one left from before the wait, it waits on.
     pub(super) fn end_key_wait(&mut self, r: &Recursor, idx: usize, now: Instant) {
         let Some(slot) = self.slots[idx].as_deref_mut() else {
             return;
@@ -256,7 +247,7 @@ impl Reactor<'_> {
             wait.fetched.push(keys.clone());
             self.answer_root(r, waiter, wait.reply, wait.fetched, now);
         }
-        // Only now, as a slot that waits for another fetch in this one would look like a waiter.
+        // Only now: a slot that waits for another fetch in this one would look like a waiter.
         self.free.push(idx);
         let ran_ahead = |root: &mut Root| root.ahead.take_if(|fetch| *fetch == idx).is_some();
         if self.root_mut(root).is_some_and(ran_ahead) {

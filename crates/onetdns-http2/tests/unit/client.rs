@@ -27,7 +27,6 @@ fn error_page_yields_bad_status() {
 }
 
 #[test]
-/// Without a cap an endless sender fills memory.
 fn response_body_is_bounded_without_content_length() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -81,8 +80,6 @@ fn response_body_is_bounded_without_content_length() {
 /// Frame type, flags, stream ID, payload.
 type ScriptedFrame<'a> = (u8, u8, u32, &'a [u8]);
 
-/// Exchanges one query with a server that answers the first request with `frames`, in order.
-/// `send_settings_first` sends an empty SETTINGS before the request is read.
 fn scripted_response(
     send_settings_first: bool,
     frames: &[ScriptedFrame],
@@ -108,8 +105,6 @@ fn scripted_response(
         }
         read_request(&mut stream, 1);
         for (kind, frame_flags, stream_id, payload) in &frames {
-            // The client may fail on an earlier frame and close, so a failed send does not
-            // matter.
             let _ = send_frame(&mut stream, *kind, *frame_flags, *stream_id, payload);
         }
         let mut byte = [0u8; 1];
@@ -128,7 +123,6 @@ fn scripted_response(
     result
 }
 
-/// Server side with the preface checked and an empty SETTINGS sent.
 fn accept_client(listener: &TcpListener) -> TcpStream {
     let mut stream = deadline_accept(listener);
     let mut preface = [0u8; 24];
@@ -138,7 +132,6 @@ fn accept_client(listener: &TcpListener) -> TcpStream {
     stream
 }
 
-/// Reads until the request stream ends; returns the frames of other streams seen meanwhile.
 fn read_request(stream: &mut TcpStream, sid: u32) -> Vec<(FrameHeader, Vec<u8>)> {
     let mut others = Vec::new();
     loop {
@@ -193,9 +186,6 @@ fn malformed_control_frames_are_rejected() {
 }
 
 #[test]
-/// A response is any number of interim responses, the final response, the body, and an optional
-/// trailer section. Rejecting them would turn a compliant answer into a protocol error and drop
-/// the connection.
 fn interim_responses_and_trailers_are_accepted() {
     let continue_head = hpack::encode_response(&[(":status", "100")]);
     let early_hints =
@@ -228,9 +218,6 @@ fn interim_responses_and_trailers_are_accepted() {
 }
 
 #[test]
-/// HTTP/2 has no 101. Interim responses cannot end the stream or follow body data. Trailers
-/// must end the stream and carry no pseudo-headers or connection-specific fields. A response
-/// ending in trailers must still match the announced body length.
 fn interim_and_trailer_violations_are_rejected() {
     const MORE: u8 = flags::END_HEADERS;
     const END: u8 = flags::END_HEADERS | flags::END_STREAM;
@@ -312,9 +299,6 @@ fn interim_and_trailer_violations_are_rejected() {
 }
 
 #[test]
-/// The client resets an error response's stream with CANCEL without reading the body. The body
-/// and trailers the server sent before seeing the reset arrive while the next query is read.
-/// The body is dropped but its connection window is returned; the trailers are dropped.
 fn error_status_cancels_only_that_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -383,8 +367,6 @@ fn error_status_cancels_only_that_stream() {
 }
 
 #[test]
-/// A stream both sides ended with END_STREAM is closed, and RFC 9113 allows no frame but
-/// PRIORITY on a closed stream.
 fn ended_error_response_is_not_reset() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -417,7 +399,6 @@ fn ended_error_response_is_not_reset() {
 }
 
 #[test]
-/// Without replenishing, the response stalls midway.
 fn receive_window_is_replenished_across_large_responses() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -452,7 +433,6 @@ fn receive_window_is_replenished_across_large_responses() {
     server.join().unwrap();
 }
 
-/// Reads what the server sends from a script and keeps each write the client makes apart.
 struct Scripted {
     from_server: std::io::Cursor<Vec<u8>>,
     to_server: Vec<Vec<u8>>,
@@ -494,7 +474,6 @@ fn goaway(last_stream: u32) -> Vec<u8> {
     payload
 }
 
-/// The frames in one write, as header and payload.
 fn frames_in(mut write: &[u8]) -> Vec<(FrameHeader, &[u8])> {
     let mut frames = Vec::new();
     while let Some(header) = FrameHeader::parse(write) {
@@ -513,9 +492,6 @@ fn frame_types(write: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-/// Each write is a TLS record and a system call. A request leaves in one write, after the PING
-/// that probes the server, and the window update for the last DATA of an answer waits for the
-/// next request instead of taking a write of its own before the answer comes back.
 fn a_request_leaves_in_one_write_with_the_window_it_owes() {
     let head = hpack::encode_response(&[
         (":status", "200"),
@@ -567,7 +543,6 @@ fn a_request_leaves_in_one_write_with_the_window_it_owes() {
 }
 
 #[test]
-/// Until the reset arrives the server keeps sending a body nobody reads.
 fn a_reset_does_not_wait_for_the_next_request() {
     let head = hpack::encode_response(&[(":status", "404")]);
     let mut client = scripted_client(&[(frame_type::HEADERS, flags::END_HEADERS, 1, &head)]);
@@ -578,9 +553,6 @@ fn a_reset_does_not_wait_for_the_next_request() {
 }
 
 #[test]
-/// RFC 9113: streams up to the one a GOAWAY names are still answered, as a server shutting
-/// down gracefully first names the highest ID. Streams after it were not processed and can be
-/// sent again elsewhere. Either way the connection opens no more streams.
 fn goaway_ends_only_the_streams_after_the_one_it_names() {
     let head = hpack::encode_response(&[
         (":status", "200"),
@@ -619,7 +591,6 @@ fn goaway_ends_only_the_streams_after_the_one_it_names() {
 }
 
 #[test]
-/// Left on, the peer fills resources this client never uses.
 fn client_preface_disables_unsupported_server_push() {
     let mut client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
     let bytes = client.stream_mut().get_ref().clone();
@@ -669,7 +640,6 @@ fn doh_post_roundtrip_against_serve_doh() {
     let tcp = deadline_connect(addr);
     let mut client = H2Client::connect(tcp).unwrap();
 
-    // The server sees each query with ID 0 and sends it back reversed.
     let (r1, _) = client
         .query("dns.test", "/dns-query", &[0xAB, 0xCD, 0x01, 0x02])
         .unwrap();
@@ -684,8 +654,6 @@ fn doh_post_roundtrip_against_serve_doh() {
 }
 
 #[test]
-/// The server here works on one request at a time and holds the query until the client has
-/// heard from it, so only a PING that went ahead of the query can be answered in time.
 fn a_probe_is_answered_before_the_query_it_goes_with() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

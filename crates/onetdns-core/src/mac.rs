@@ -1,24 +1,19 @@
-//! MAC address text: one lowercase colon-separated spelling, and reading it back.
-
 use std::fmt;
 
 use crate::from_hex_array;
 use crate::hex::DIGITS;
 
-/// Whether a hardware address names one device. The low bit of the first octet marks a group
-/// address: broadcast or multicast.
+/// The low bit of the first octet marks broadcast and multicast.
 pub fn names_device(mac: [u8; 6]) -> bool {
     mac != [0; 6] && mac[0] & 1 == 0
 }
 
-/// Whether the device made `mac` up instead of taking it from its vendor's block: the second-lowest
-/// bit of the first octet marks a locally administered address. Phones and computers make one up
-/// per network for privacy and may change it; virtual machines use them too.
+/// The second-lowest bit of the first octet; phones make up one per network.
 pub fn locally_administered(mac: [u8; 6]) -> bool {
     mac[0] & 0b10 != 0
 }
 
-/// Lowercase hex pairs split by colons, held inline so a copy never allocates.
+/// Held inline, so a copy never allocates.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MacText([u8; 17]);
 
@@ -50,8 +45,6 @@ impl fmt::Debug for MacText {
     }
 }
 
-/// Reads six hex pairs split by colons or hyphens, in either case; surrounding whitespace is
-/// ignored.
 pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
     let mut groups = text.trim().split([':', '-']);
     let mut mac = [0u8; 6];

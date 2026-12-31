@@ -74,7 +74,6 @@ fn subscribe_after_replays_only_missing_events() {
     assert_eq!(replay[0].id, ordered[1].id);
     assert_eq!(replay[1].id, ordered[2].id);
 
-    // Another record under the ID read, as a run that never stored it gives out again.
     let other = LastRead {
         ts_ms: ordered[0].ts_ms + 1,
         ..read(&ordered[0])
@@ -87,7 +86,6 @@ fn subscribe_after_replays_only_missing_events() {
     assert_eq!(replayed(&mut subscription).len(), 3);
 }
 
-/// Where a client that read `event` last goes on from.
 fn read(event: &QueryEvent) -> LastRead {
     LastRead {
         id: event.id,
@@ -109,9 +107,7 @@ fn subscribe_after_reports_retention_gap() {
             true,
         );
     }
-    // The background thread processes records. Two recent records also happens when only the
-    // first two or three were processed, and then the record after #1 is still there with no
-    // gap, so wait for the last one.
+    // Two recent records may mean only the first few were processed, so wait for the last.
     for _ in 0..100 {
         if stats.recent(1).first().is_some_and(|event| event.id == 4) {
             break;
@@ -210,7 +206,6 @@ fn subscribe_after_reports_restart_gap_when_recent_is_empty() {
 }
 
 #[test]
-/// IDs start over when the server restarts without a store.
 fn an_id_from_another_run_replays_everything() {
     let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     record_resolved(&rec, 3);
@@ -221,7 +216,6 @@ fn an_id_from_another_run_replays_everything() {
 }
 
 #[test]
-/// Records it had not read left the ring, so the client must reconnect to learn of the gap.
 fn a_subscriber_that_falls_behind_is_closed() {
     let (rec, stats) = channel(1024, 64, 0, RecorderOpts::default(), PersistOpts::default());
     let mut subscription = stats.subscribe_after(None);
@@ -241,8 +235,6 @@ fn a_subscriber_that_falls_behind_is_closed() {
 }
 
 #[test]
-/// Records dropped before subscribing leave a gap; the ones before it are still replayed. Records
-/// dropped after subscribing close the subscription, as trimmed ones do.
 fn only_records_dropped_while_subscribed_close_it() {
     let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     record_resolved(&rec, 2);
@@ -270,7 +262,6 @@ fn only_records_dropped_while_subscribed_close_it() {
 }
 
 #[test]
-/// What arrives after subscribing is not replayed, and replaying stops before it.
 fn replay_ends_where_live_records_begin() {
     let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     record_resolved(&rec, 3);
@@ -292,7 +283,6 @@ fn replay_ends_where_live_records_begin() {
 }
 
 #[test]
-/// One read never copies the whole ring.
 fn a_long_replay_is_read_in_pieces() {
     let (rec, stats) = channel(64, 4096, 0, RecorderOpts::default(), PersistOpts::default());
     record_resolved(&rec, 2_000);

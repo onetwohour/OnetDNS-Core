@@ -1,6 +1,3 @@
-//! The heap tables keep, measured against `memory::map_entry_bytes`, `CountedMap::held`,
-//! `memory::tree_bytes` and `BoundedMap::ENTRY_BYTES`.
-
 use std::alloc::System;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
@@ -13,20 +10,15 @@ use onetdns_core::test_alloc::{self, Counting};
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
 
-/// Entries just past 7/16 of a power of two, where a table that doubles to clear its tombstones
-/// ends with the most slots per entry, and two counts further past it.
+/// Just past 7/16 of a power of two, where doubling to clear tombstones leaves most slots.
 const SIZES: [usize; 3] = [897, 1_000, 1_500];
 
-/// How many times over a full table replaces its entries, enough for its tombstones to make it
-/// double.
+/// Enough for the tombstones to make a full table double.
 const ROUNDS: u64 = 30;
 
-/// Entries a table is filled with, then how many of them are left.
 const EMPTIED: [(u64, u64); 6] = [(1, 0), (3, 1), (56, 6), (56, 56), (896, 1), (897, 400)];
 
 #[test]
-/// The count is what the table allocates, or up to 16 bytes more where its control group is 8 bytes
-/// wide, whichever way its entries leave.
 fn counted_maps_hold_what_they_count() {
     let mut lowered = false;
     for (fill, left) in EMPTIED {
@@ -69,8 +61,6 @@ fn counted_maps_hold_what_they_count() {
 }
 
 #[test]
-/// Shrinking after each removal keeps a table within what its entries are counted at, however
-/// many it once held.
 fn sparse_tables_give_back_what_removals_left() {
     for (fill, left) in [(56u64, 6u64), (896, 100), (1_500, 7)] {
         let kept = test_alloc::kept(|| {
@@ -126,7 +116,7 @@ fn full_tables_keep_no_more_than_counted() {
             "항목 {size}개인 BoundedMap 이 {kept}바이트를 쥐었습니다. 셈은 {counted}바이트입니다"
         );
 
-        // An odd multiplier is a bijection, so keys stay distinct and leave the tree from all over.
+        // An odd multiplier is a bijection, so keys stay distinct.
         let scattered = |order: u64| u128::from(order.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let kept = test_alloc::kept(|| {
             let mut tree = BTreeMap::new();

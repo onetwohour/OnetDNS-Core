@@ -1,7 +1,4 @@
 #!/bin/sh
-# DNSSEC 보안 점검(강화): 자식 존이 정상적으로 서명돼 있으나 부모 DS가 가리키는
-# 키와 다른 키로 서명된 경우(키 치환 위조) 검증 리졸버가 bogus로 거부하는지 확인.
-# leaf를 sub 키가 아닌 root 키로 서명 → test.의 DS(sub-ksk)와 불일치 → 거부 기대.
 # usage: unshare -rn sh -c 'ip link set lo up; sh run-dnssec-forgery.sh DNSSEC_DIR BIN KEYDIR'
 set -eu
 D=${1:?dnssec benchdir}
@@ -21,7 +18,7 @@ trap cleanup EXIT
 trap 'trap - EXIT; cleanup; exit 130' HUP INT TERM
 track() { PIDS="$PIDS $1"; }
 
-# leaf를 root 키로 재서명하도록 설정 치환(부모 test.의 DS는 sub-ksk 그대로).
+# Signed with the root's keys, the leaf no longer matches the DS in test.
 sed -e "s#$KEYDIR/sub-zsk.pem#$KEYDIR/root-zsk.pem#g" \
     -e "s#$KEYDIR/sub-ksk.pem#$KEYDIR/root-ksk.pem#g" \
     "$D/authority-leaf.toml" > "$WORK/leaf-wrongkey.toml"
@@ -40,7 +37,6 @@ sed -e "s/^dnssec = .*/dnssec = true/" "$SRC/onetdns-recurse.toml" > "$WORK/val.
   echo "dnssec_rfc5011 = true"
   echo "dnssec_strict = true"
 } >> "$WORK/val.toml"
-# A/B 실험용: 추가 설정 줄을 환경으로 주입한다.
 if [ -n "${ONETDNS_EXTRA_CONF:-}" ]; then
   printf '%s
 ' "$ONETDNS_EXTRA_CONF" >> "$WORK/val.toml"

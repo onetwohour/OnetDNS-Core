@@ -1,16 +1,11 @@
-//! Directories for tests, removed however the test ends: a test that deletes its files as its last
-//! step leaves them behind whenever an assertion before that step fails.
-
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// A new empty directory under the system temporary directory, removed on drop.
 pub struct ScratchDir(PathBuf);
 
 impl ScratchDir {
-    /// The path is canonical, with symlinks resolved, so it compares equal to what the code under
-    /// test reports for files inside it.
+    /// Canonical, as the code under test reports paths.
     #[expect(
         clippy::new_without_default,
         reason = "each call creates a directory on disk"

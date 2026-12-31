@@ -48,7 +48,6 @@ fn a_host_that_keeps_failing_is_asked_less_often() {
     );
 }
 
-/// Answers through a CNAME of TTL 5 to an A of TTL 300.
 struct ShortAlias;
 
 impl native::Resolver for ShortAlias {
@@ -82,7 +81,6 @@ fn a_host_behind_an_alias_is_kept_no_longer_than_the_alias() {
     assert_eq!(ttl, 5, "별칭이 바뀐 뒤에도 옛 주소를 쓰게 됩니다");
 }
 
-/// Answers A at once and AAAA only after `AAAA_DELAY`.
 struct SlowAaaa;
 
 const AAAA_DELAY: Duration = Duration::from_secs(3);
@@ -119,7 +117,6 @@ fn addresses_at_hand_do_not_wait_for_the_other_family() {
 }
 
 #[test]
-/// Asking this machine would loop while the server is starting.
 fn revocation_dns_servers_never_include_loopback() {
     let mut config = Config::default();
     config.bootstrap = vec![
@@ -160,7 +157,6 @@ fn wildcard_listener_rejects_local_interface_resolution_sources() {
 }
 
 #[test]
-/// `bootstrap` points nowhere, so a lookup sent there would fail.
 fn blocklist_hosts_resolve_through_the_upstreams_not_bootstrap() {
     let upstream = udp_server(([127, 0, 0, 1], 0), |request| {
         let address = RData::A(Ipv4Addr::new(192, 0, 2, 7));

@@ -1,4 +1,3 @@
-//! Helpers for tests that scan the repository's sources for convention checks.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -10,7 +9,6 @@ pub fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Skips build output.
 pub fn collect(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -44,8 +42,6 @@ pub fn dashboard_logic() -> String {
     dashboard_scripts().iter().map(|path| read(path)).collect()
 }
 
-/// A base is a directory, or a module file such as `api.rs` together with its submodules under
-/// `api/`.
 pub fn rust_sources(bases: &[&str]) -> Vec<PathBuf> {
     let repo = root();
     let mut out = Vec::new();
@@ -62,8 +58,6 @@ pub fn rust_sources(bases: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// The files of `bases` that ship, which are those under a `src/`: tests, benches and examples live
-/// beside it.
 pub fn production_files(bases: &[&str]) -> Vec<PathBuf> {
     rust_sources(bases)
         .into_iter()
@@ -71,13 +65,11 @@ pub fn production_files(bases: &[&str]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Panics if the file cannot be read.
 pub fn read(path: &Path) -> String {
     std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("{} 를 읽지 못했습니다: {error}", path.display()))
 }
 
-/// With forward slashes.
 pub fn rel(path: &Path) -> String {
     path.strip_prefix(root())
         .unwrap_or(path)

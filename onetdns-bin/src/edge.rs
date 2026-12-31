@@ -1,6 +1,3 @@
-//! Builds DHCP, RA and PXE services from config, and syncs leases with the control API and the
-//! cluster.
-
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -20,8 +17,6 @@ use crate::{os::mac, transport::dnr};
 mod lease_sync;
 pub(crate) use lease_sync::{apply_lease_sync, lease_sync_restart};
 
-/// Converts the shared DHCP lease lifetime to the 32-bit value both wire formats carry, without
-/// loss.
 fn wire_dhcp_lease_secs(value: u64) -> Result<u32, String> {
     let value = u32::try_from(value).map_err(|_| {
         "dhcp_lease_secs must not exceed 4294967295 seconds, the DHCP wire limit".to_string()
@@ -133,7 +128,6 @@ pub(crate) fn build_dhcp_config(cfg: &Config) -> Result<dhcp::DhcpConfig, String
     })
 }
 
-/// DNR instances for the DNS servers a service hands out; none without `ddr_name`.
 fn dnr_instances<A>(cfg: &Config, dns: &[A]) -> Result<Vec<Instance<A>>, String>
 where
     A: Copy + Into<std::net::IpAddr>,
@@ -144,7 +138,6 @@ where
     }
 }
 
-/// Fails without a readable `ra_prefix`; config validation already checks value ranges.
 fn build_ra_config(cfg: &Config) -> Result<ra::RaConfig, String> {
     let missing = || "ra_enable needs ra_prefix, written like fd00:1::/64".to_string();
     let spec = cfg.ra_prefix.as_deref().ok_or_else(missing)?;
@@ -181,8 +174,7 @@ fn build_ra_config(cfg: &Config) -> Result<ra::RaConfig, String> {
     })
 }
 
-/// May create the server identifier file; checks use `dhcp6_addresses` instead. A running pool
-/// keeps its identifier.
+/// May create the identifier file; checks use `dhcp6_addresses`.
 fn build_dhcp6_config(
     cfg: &Config,
     pool: Option<&Mutex<dhcp6::Lease6Pool>>,
@@ -205,8 +197,6 @@ fn build_dhcp6_config(
     })
 }
 
-/// Range start, range end and DNS servers; touches no file. Fails on an unreadable address or an
-/// inverted range.
 #[allow(clippy::type_complexity)]
 fn dhcp6_addresses(
     cfg: &Config,
@@ -284,8 +274,7 @@ fn distinct_state_files(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The file `path` names, so that two names for one file compare equal: resolved whole when it
-/// exists, else its directory.
+/// Two names for one file compare equal.
 fn resolved_path(path: &str) -> std::path::PathBuf {
     let path = std::path::Path::new(path);
     std::fs::canonicalize(path).unwrap_or_else(|_| {
@@ -300,8 +289,7 @@ fn resolved_path(path: &str) -> std::path::PathBuf {
     })
 }
 
-/// Checks that enabled edge services can start, without creating files. For state files only the
-/// directory is checked; without it DHCPv4 loses leases and DHCPv6 does not start.
+/// Creates no files.
 pub(crate) fn edge_service_preflight(cfg: &Config) -> Result<(), String> {
     let parent_exists = |path: &Option<String>, key: &str| -> Result<(), String> {
         let Some(path) = path else { return Ok(()) };
@@ -374,12 +362,10 @@ pub(crate) fn edge_service_preflight(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The hex this server writes for the longest DUID, and a line ending an editor may add.
+/// The hex of the longest DUID, and a line ending an editor may add.
 const DUID_FILE_MAX: u64 = 2 * dhcp6::MAX_DUID_LEN as u64 + 2;
 
-/// Clients recognize this server by its identifier, so the same one must survive restarts. A
-/// running server keeps the one its leases were given under, `kept`, which moves with the lease
-/// file.
+/// Clients know the server by this, so it must survive restarts.
 fn load_or_create_server_duid6(
     lease_file: Option<&str>,
     kept: Option<Vec<u8>>,
@@ -402,7 +388,6 @@ fn load_or_create_server_duid6(
             None => true,
         },
         Err(error) if error.kind() == ErrorKind::NotFound => false,
-        // Too large or not text: corrupted like bad hex.
         Err(error)
             if matches!(
                 error.kind(),
@@ -433,7 +418,7 @@ fn load_or_create_server_duid6(
     Ok(duid)
 }
 
-/// Keeps finite leases and wire infinity apart in JSON.
+/// Infinity on the wire is a value of its own.
 fn lease_time_json(expiry: u64, now: u64) -> String {
     if expiry == u64::MAX {
         "\"expires\":null,\"remaining\":null,\"infinite\":true".to_string()
@@ -489,9 +474,7 @@ pub(crate) fn leases_json(
     )
 }
 
-/// Static reservations, and whether one can be added now. Reservations live only in the running
-/// DHCPv4 pool; returning just an empty list without a pool would not tell no reservations from
-/// nowhere to put one, so the dashboard would take input it cannot store and fail on submit.
+/// Without a pool there is nowhere to put one, which an empty list would not tell.
 pub(crate) fn static_reservations_json(pool: Option<&Arc<Mutex<dhcp::LeasePool>>>) -> String {
     use onetdns_core::MutexExt;
     let Some(pool) = pool else {
@@ -520,8 +503,7 @@ pub(crate) fn static_reservations_json(pool: Option<&Arc<Mutex<dhcp::LeasePool>>
     )
 }
 
-/// The static file is written under the pool lock, so no client gets an assignment that is not
-/// saved, and other clients' leases on its address end only once it is.
+/// Written under the pool lock, so no client gets an assignment that is not saved.
 pub(crate) fn apply_static_add(
     pool: &Arc<Mutex<dhcp::LeasePool>>,
     body: &str,
@@ -580,8 +562,6 @@ fn unchanged(error: String) -> ChangeError {
     ChangeError::Failed(format!("{error}. Nothing was changed"))
 }
 
-/// One key per enabled service. Any setting change alters the key, which restarts that service;
-/// an unchanged key leaves it running.
 pub(crate) fn edge_service_keys(cfg: &Config) -> Vec<String> {
     let dnr = dnr::Source::new(cfg);
     let mut keys = Vec::new();
@@ -640,9 +620,7 @@ pub(crate) fn edge_service_keys(cfg: &Config) -> Vec<String> {
     keys
 }
 
-/// [`reconcile_edge_services`] for the edge part of what only one process runs. A kept DHCP pool
-/// whose service is stopped lends its lease file first: the part may come back from a successor
-/// that leased addresses from it.
+/// A successor may have leased addresses from the kept pool's file.
 pub(crate) fn start_edge_services(
     cfg: &Config,
     services: &JobGroup,
@@ -672,11 +650,7 @@ pub(crate) fn start_edge_services(
     reconcile_edge_services(cfg, services, dhcp_slot, dhcp6_slot, mac_cache, &announce)
 }
 
-/// Fails without stopping anything when the config is invalid. A service that cannot start leaves
-/// the others to start, and the call fails naming each; the caller undoes it with an
-/// [`EdgeRollback`] kept before. A port is never reopened before the previous thread ends, and a
-/// pool that stays enabled is kept, so the control API and the DNS layer see the same pool. Router
-/// advertisements it starts send nothing before `announce` is raised.
+/// On failure the caller undoes it with an [`EdgeRollback`] kept before.
 pub(crate) fn reconcile_edge_services(
     cfg: &Config,
     services: &JobGroup,
@@ -728,9 +702,7 @@ pub(crate) fn reconcile_edge_services(
     })
 }
 
-/// What a change of the edge services can take away, to put back when it is undone: the lease
-/// pools, which the DNS layer and the control API go on reading, and the static assignments a new
-/// static file replaces.
+/// The lease pools stay the ones that the DNS layer and the control API read.
 pub(crate) struct EdgeRollback {
     dhcp: Option<(Arc<Mutex<dhcp::LeasePool>>, dhcp::KeptReservations)>,
     dhcp6: Option<Arc<Mutex<dhcp6::Lease6Pool>>>,
@@ -751,7 +723,6 @@ impl EdgeRollback {
         }
     }
 
-    /// Puts back what was kept, then runs the services of `previous` with it.
     pub(crate) fn undo(
         self,
         previous: &Config,
@@ -775,8 +746,6 @@ impl EdgeRollback {
     }
 }
 
-/// Starts each service of `wanted` that is not running. One that fails leaves the rest to start;
-/// their errors come back together.
 fn start_missing(
     running: &mut JobGroupLock<'_>,
     wanted: Vec<String>,
@@ -819,7 +788,6 @@ fn start_tftp(cfg: &Config, root: &str, stop: Arc<Signal>) -> std::io::Result<Jo
     thread.spawn(move || server.run(&stop))
 }
 
-/// `None` when the service has nothing to do.
 fn start_edge_service(
     kind: &str,
     cfg: &Config,

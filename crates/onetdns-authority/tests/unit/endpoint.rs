@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// Resolving it would loop at startup.
 fn plaintext_sql_endpoint_never_uses_hostname_dns() {
     assert_eq!(
         loopback_socket_addr("localhost", 3306, "SQL").unwrap(),
@@ -16,7 +15,6 @@ fn plaintext_sql_endpoint_never_uses_hostname_dns() {
 }
 
 #[test]
-/// Otherwise a password could not hold a '/', a user name a ':', or either a '%' meant as is.
 fn url_credentials_and_database_are_percent_decoded() {
     const FORM: UrlForm = UrlForm {
         schemes: ["mysql", "mariadb"],

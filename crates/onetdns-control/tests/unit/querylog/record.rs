@@ -138,7 +138,6 @@ fn a_record_reads_back_what_was_written() {
     assert_eq!(record.response_size(), 512);
 }
 
-/// A response as it went out, with or without one answer.
 fn wire(truncated: bool, rcode: u16, answered: bool) -> Vec<u8> {
     let mut response = onetdns_proto::Message::default();
     response.header.response = true;
@@ -228,7 +227,6 @@ fn the_record_shows_the_response_the_client_got() {
 #[test]
 fn a_reader_skips_tags_it_does_not_know() {
     let mut bytes = encode_one("a.example", &diag());
-    // A field a later version adds, between known ones.
     let at = HEADER_LEN + bytes[NAME_LEN] as usize;
     bytes.splice(at..at, [200u8, 3, 0, 1, 2, 3]);
     let len = bytes.len() as u16;
@@ -363,7 +361,6 @@ fn answers_are_summarized_straight_into_the_record() {
 }
 
 #[test]
-/// The worker keeps bytes; read back, they say what the old text said for every type it showed.
 fn stored_answers_read_as_the_summary_did() {
     let name = |text: &str| Name::from_str(text).unwrap();
     let rdatas = [
@@ -451,7 +448,6 @@ fn masking_rewrites_only_the_client() {
     assert_eq!(bytes[CLIENT + 16..], before[CLIENT + 16..]);
 }
 
-/// Search compares this text, so what the dashboard shows must find the query.
 #[test]
 fn name_text_reads_as_the_dashboard_shows_the_name() {
     let mut out = Vec::new();

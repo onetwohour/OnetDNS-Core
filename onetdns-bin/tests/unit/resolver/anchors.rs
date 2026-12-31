@@ -117,8 +117,6 @@ fn trust_anchor_file_takes_root_ds_and_dnskey_records() {
 }
 
 #[test]
-/// Validation starts from what was saved, and the job continues from the same state: a file not
-/// written yet starts from the built-in anchors, one that cannot be read stops the chain.
 fn saved_anchors_are_read_once_and_fail_closed() {
     let dir = ScratchDir::new();
     let path = dir.join("saved.txt");
@@ -145,8 +143,6 @@ fn saved_anchors_are_read_once_and_fail_closed() {
 }
 
 #[test]
-/// Seeing the same keys again saves when they were seen but leaves the anchors validation uses
-/// as they are: a new copy would throw away the keys validated with them.
 fn unchanged_anchors_are_not_published_again() {
     let dir = ScratchDir::new();
     let now = 1_700_000_000;
@@ -172,8 +168,6 @@ fn unchanged_anchors_are_not_published_again() {
 }
 
 #[test]
-/// A state without a trusted key cannot validate the next look and fails the next start, so it
-/// is neither saved nor published.
 fn a_set_leaving_no_trusted_key_is_not_taken_in() {
     let dir = ScratchDir::new();
     let now = 1_700_000_000;
@@ -195,7 +189,6 @@ fn a_set_leaving_no_trusted_key_is_not_taken_in() {
 }
 
 #[test]
-/// A replaced chain's job saves nothing over what its successor saves.
 fn a_stopped_job_saves_nothing() {
     let dir = ScratchDir::new();
     let now = 1_700_000_000;

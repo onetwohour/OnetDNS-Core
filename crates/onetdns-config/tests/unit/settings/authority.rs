@@ -32,8 +32,6 @@ fn a_config_without_zone_sources_is_not_an_authority_server() {
 }
 
 #[test]
-/// Such values pass validation and then fail on every zone load, or stay as rules matching no
-/// request.
 fn unusable_authority_values_are_rejected() {
     for text in [
         "zones_db_table = \"\"\n",
@@ -119,7 +117,6 @@ fn a_transferred_zone_name_must_be_a_dns_name() {
 }
 
 #[test]
-/// The published catalog would replace the configured zone and lose its records.
 fn catalog_serve_needs_a_name_no_configured_zone_has() {
     for (table, kind) in [
         (
@@ -201,7 +198,6 @@ fn zone_signing_algorithm_accepts_only_known_names() {
 }
 
 #[test]
-/// Higher counts burn validator CPU.
 fn authoritative_nsec3_iterations_must_be_zero() {
     assert!(saved_with_advisory(
         "zones = [{ origin = \"example.\", dnssec_nsec3 = true, dnssec_nsec3_iterations = 1 }]\n"

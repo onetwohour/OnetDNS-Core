@@ -1,20 +1,8 @@
-//! Assembles the resolution chain from the config. A `ChainPlan` is built from the config first,
-//! and the chain is assembled from the plan alone. On a config change the old and new plans are
-//! compared, and only when they differ is a new chain built and swapped into the slot; sockets and
-//! threads stay.
-//!
-//! The layer order and its reasons are in the layer-order document.
-
-/// Root trust anchors and the jobs that keep and report them.
 mod anchors;
-/// DNSSEC validation of answers in forward mode.
 mod dnssecfwd;
 pub(crate) mod host;
-/// Layers of the resolver chain.
 pub(crate) mod layers;
-/// Recursive resolver setup.
 pub(crate) mod recursion;
-/// Resolving upstream addresses.
 pub(crate) mod upstream;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -35,22 +23,12 @@ use anchors::{forward_trust_anchors, spawn_ta_signaling, starting_anchors, Rfc50
 use onetdns_edge::dhcp;
 use recursion::{detect_dns53_interception, new_recursor, recursor_roots};
 
-/// Config values the chain assembly needs; assembly takes this instead of `Config`, so every
-/// setting that affects the chain lives here, and equal plans build equal chains. A config swap
-/// compares the old and new plans to decide whether to rebuild.
-///
-/// Values of unused components are left out: with no recursion, fallback upstreams, or stub zones,
-/// the query timeout is absent, so changing only it touches neither the chain nor the cache, and
-/// assembly cannot read it either.
-///
-/// Everything assembly reads comes from this struct. Reading the config directly would leave the
-/// chain answering with the old value after that value changes.
+/// Assembly reads only this, so equal plans build equal chains.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChainPlan {
     base: BasePlan,
     fallback: Option<ForwarderPlan>,
-    /// Present whenever dnssec is on, regardless of backend, since client routes forward upstream
-    /// even under recursion. `ChainBase` decides which chains get the validation layer.
+    /// Kept under recursion too, as client routes forward upstream.
     validation: Option<ValidationPlan>,
     cachedb: Option<CacheDbPlan>,
     ecs_mode: EcsMode,
@@ -79,14 +57,12 @@ pub(crate) struct ChainPlan {
     stub_zones: Vec<(String, ForwarderPlan)>,
     dhcp_local_domain: String,
     ipset: Option<IpsetPlan>,
-    /// Some zone source exists.
     authority: bool,
     acme_challenge: bool,
     ddr: Option<DdrPlan>,
     dynamic_records: Vec<onetdns_config::DynamicRecord>,
 }
 
-/// Recursion settings are present only when recursion is used.
 #[derive(Clone, Debug, PartialEq)]
 enum BasePlan {
     Forward,
@@ -137,9 +113,7 @@ pub(crate) struct RecursivePlan {
     neg_max_ttl: u32,
 }
 
-/// Forwarder for one fallback upstream or stub zone. Carries this server's listen addresses: an
-/// upstream pointing at one would loop queries back here, so a listen address change must rebuild
-/// the forwarder and recheck.
+/// An upstream pointing at a listen address would loop, so those are part of the plan.
 #[derive(Clone, Debug, PartialEq)]
 struct ForwarderPlan {
     servers: Vec<String>,
@@ -163,10 +137,7 @@ struct ValidationPlan {
     max_ttl: u32,
 }
 
-/// Host names are resolved through `bootstrap` at assembly. The default forward upstreams and
-/// local-only name settings are not used to assemble the chain, but they change answers below
-/// `CacheDbLayer`, so they are carried here, into the resolution context, only when the shared
-/// cache is on. Without it, changing only these does not rebuild the chain.
+/// Here to tell this server's answers apart in the shared cache.
 #[derive(Clone, Debug, PartialEq)]
 struct CacheDbPlan {
     host: String,
@@ -178,9 +149,7 @@ struct CacheDbPlan {
     password: Option<onetdns_core::SecretString>,
     tls: bool,
     tls_ca: Option<std::path::PathBuf>,
-    /// As `upstream_list` gives them.
     upstreams: Vec<String>,
-    /// Of the default forwarder.
     route: upstream::UpstreamRoute,
     domain_needed: bool,
     bogus_priv: bool,
@@ -188,7 +157,6 @@ struct CacheDbPlan {
 }
 
 impl CacheDbPlan {
-    /// Reads the trust store when TLS is on.
     fn redis_options(&self) -> Result<redis::RedisOptions, String> {
         let server = redis::RedisServer::new(self.host.clone(), self.port, self.bootstrap.clone())?;
         let tls = if self.tls {
@@ -214,7 +182,6 @@ struct IpsetPlan {
     domains: Vec<String>,
 }
 
-/// The advertised transports come from the encrypted listen addresses.
 #[derive(Clone, Debug, PartialEq)]
 struct DdrPlan {
     name: String,
@@ -222,7 +189,6 @@ struct DdrPlan {
 }
 
 impl ChainPlan {
-    /// Reads no files or network.
     #[expect(clippy::too_many_lines)]
     pub(crate) fn new(cfg: &Config) -> Self {
         let recursive = || RecursivePlan::new(cfg);
@@ -332,17 +298,11 @@ impl ChainPlan {
         }
     }
 
-    /// Whether the default chain adds the Split local address layer.
     pub(crate) fn is_split(&self) -> bool {
         matches!(self.base, BasePlan::Split { .. })
     }
 
-    /// Keys this plan reads whose config-key-table group does not rebuild the chain. A change to
-    /// one swaps its own group, and also rebuilds the chain when the plan has a component reading
-    /// it. Zone sources are always included, since whether any exist decides the authority layer.
-    ///
-    /// When `new` starts reading another group's key, add it here; otherwise the dashboard
-    /// announces that key as hot, while with client routes it really restarts.
+    /// Add a key here when `new` starts reading another group's.
     pub(crate) fn other_group_inputs(&self) -> Vec<&'static str> {
         let mut keys = vec![
             "zones",
@@ -403,18 +363,11 @@ impl ChainPlan {
     }
 }
 
-/// What the common layers sit on. The shared cache uses it to pick this chain's resolution context
-/// and trust anchors.
 pub(crate) enum ChainBase {
-    /// The base the plan's backend builds; holds the trust anchors when recursion validates.
     Planned(Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>),
-    /// Client route forwarding only to these upstreams.
     Route {
-        /// Normalized.
         upstreams: String,
-        /// Trust anchors the same generation's recursive resolver validates with; None when it does
-        /// not validate. Route answers are validated with them too, so RFC 5011 updates apply to
-        /// the default chain and routes alike.
+        /// The recursive resolver's, so RFC 5011 updates reach the routes too.
         anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     },
 }
@@ -426,9 +379,7 @@ impl ChainBase {
         }
     }
 
-    /// Whether this base passes upstream answers up as is; if so and dnssec is on, the validation
-    /// layer goes on top. A recursive base validates itself while walking delegations, so it gets
-    /// none. Client routes forward regardless of backend.
+    /// Recursion validates on its way down the delegations.
     fn forwards(&self, plan: &ChainPlan) -> bool {
         match self {
             ChainBase::Planned(_) => !matches!(plan.base, BasePlan::Recurse(_)),
@@ -437,16 +388,7 @@ impl ChainBase {
     }
 }
 
-/// Resolution context separating this chain's answers in the shared cache: only settings below
-/// `CacheDbLayer` that change answer content. The plan and its sub-plans are destructured field by
-/// field, so a new field does not compile until it is decided here. Lists are sorted and
-/// deduplicated, so order alone does not change the context. Trust anchors change at run time, so
-/// `CacheDbLayer` adds the current ones per request instead. ECS options and the DO and CD bits are
-/// already in the request key.
-///
-/// Servers sharing a Redis use each other's answers only when this matches; leaving out a value
-/// that changes answers would let this server use answers stored by a server configured
-/// differently.
+/// Destructured field by field, so a new field does not compile until decided here.
 fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBase) -> String {
     let ChainPlan {
         base: planned,
@@ -535,9 +477,7 @@ fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBas
     )
 }
 
-/// Recursion settings that change answers or validation results. Values that only change which
-/// servers are reachable, such as timeouts, cache size, and address families, are left out: they
-/// only change how many queries fail, and failed answers are not shared.
+/// Without what only decides how many queries fail, as failures are not shared.
 fn recursion_context(plan: &RecursivePlan) -> String {
     let RecursivePlan {
         roots,
@@ -589,7 +529,6 @@ fn recursion_context(plan: &RecursivePlan) -> String {
     )
 }
 
-/// Which upstreams it asks.
 fn forwarder_context(plan: &ForwarderPlan) -> String {
     let ForwarderPlan {
         servers,
@@ -606,8 +545,7 @@ fn forwarder_context(plan: &ForwarderPlan) -> String {
     )
 }
 
-/// In order when the strategy asks them in order, since another order picks other answers;
-/// otherwise sorted, so reordering alone does not rebuild the chain.
+/// Sorted unless the strategy asks in order, or reordering would rebuild the chain.
 fn upstream_list<T: ToString>(
     servers: impl IntoIterator<Item = T>,
     strategy: UpstreamStrategy,
@@ -618,8 +556,7 @@ fn upstream_list<T: ToString>(
     }
 }
 
-/// Who resolves the upstream names: the bootstrap servers, or the proxy, whose password is left
-/// out.
+/// Leaves out the proxy's password.
 fn route_context(route: &upstream::UpstreamRoute) -> String {
     match route {
         upstream::UpstreamRoute::Direct {
@@ -634,7 +571,6 @@ fn route_context(route: &upstream::UpstreamRoute) -> String {
     }
 }
 
-/// Trust anchors are added by `CacheDbLayer`.
 fn validation_context(plan: &ValidationPlan) -> String {
     let ValidationPlan {
         dnssec_strict,
@@ -654,7 +590,6 @@ fn validation_context(plan: &ValidationPlan) -> String {
     )
 }
 
-/// Sorted and deduplicated.
 fn canonical_list<T: ToString>(values: impl IntoIterator<Item = T>) -> Vec<String> {
     let mut values: Vec<String> = values.into_iter().map(|value| value.to_string()).collect();
     values.sort_unstable();
@@ -662,7 +597,6 @@ fn canonical_list<T: ToString>(values: impl IntoIterator<Item = T>) -> Vec<Strin
     values
 }
 
-/// Names differing only in case or a trailing dot become one.
 fn canonical_names(names: &[String]) -> Vec<String> {
     canonical_list(
         names
@@ -711,12 +645,10 @@ impl RecursivePlan {
         }
     }
 
-    /// Per recursive query.
     pub(crate) fn timeout(&self) -> Duration {
         Duration::from_secs(self.query_timeout_secs)
     }
 
-    /// Defaults to a file in the working directory.
     pub(crate) fn anchor_state_file(&self) -> std::path::PathBuf {
         self.dnssec_anchor_file
             .clone()
@@ -727,7 +659,6 @@ impl RecursivePlan {
         self.roots.clone()
     }
 
-    /// Deny and allow lists for the authoritative servers asked.
     pub(crate) fn server_acl(&self) -> (Vec<onetdns_core::IpNet>, Vec<onetdns_core::IpNet>) {
         (
             self.recurse_deny_server.clone(),
@@ -749,7 +680,6 @@ impl RecursivePlan {
         }
     }
 
-    /// The resolver queries go through.
     fn recursor(&self) -> BoxResult<onetdns_recurse::Recursor> {
         let insecure: Vec<onetdns_proto::Name> = self
             .domain_insecure
@@ -794,8 +724,6 @@ impl RecursivePlan {
         })
     }
 
-    /// A resolver for side tasks: the roots, server ACL and address families of recursion, with
-    /// caches of its own.
     pub(crate) fn side_recursor(&self) -> onetdns_recurse::Recursor {
         let (deny, allow) = self.server_acl();
         new_recursor(self.roots(), self.timeout())
@@ -806,8 +734,6 @@ impl RecursivePlan {
 }
 
 impl ForwarderPlan {
-    /// `label` names the setting in the error. Fails when an upstream is one of this server's
-    /// listen addresses.
     fn upstreams(&self, label: &str) -> Result<Vec<onetdns_forward::Upstream>, String> {
         let upstreams = upstream::servers_to_upstreams(&self.servers, &self.route);
         upstream::ensure_not_listener(&upstreams, &self.listeners, label)?;
@@ -824,10 +750,7 @@ impl ForwarderPlan {
     }
 }
 
-/// Side tasks of a new recursive resolver. Their threads start with it, so one that cannot start
-/// fails the preparation, but they wait until the resolver is adopted. Dropped before that, it
-/// stops them: a chain that is discarded never acts, and a thread updating an anchor handle nobody
-/// uses does not live until the generation ends.
+/// Their threads start with it but wait until the resolver is adopted.
 pub(crate) struct PendingJobs(Option<JobSignals>);
 
 impl PendingJobs {
@@ -836,7 +759,6 @@ impl PendingJobs {
         (Self(Some(signals.clone())), signals)
     }
 
-    /// Stops the previous tasks and lets these run; with none, only stops the previous ones.
     fn adopt(mut self, jobs: &JobGroup) {
         let signals = self.0.take();
         jobs.replace_all(signals.as_ref().map(|signals| signals.stop.clone()));
@@ -854,7 +776,6 @@ impl Drop for PendingJobs {
     }
 }
 
-/// What a side task of a recursive resolver waits on.
 #[derive(Clone, Default)]
 pub(crate) struct JobSignals {
     go: Arc<Signal>,
@@ -862,50 +783,38 @@ pub(crate) struct JobSignals {
 }
 
 impl JobSignals {
-    /// Waits until the resolver is adopted; false when it was dropped or replaced first.
     pub(crate) fn installed(&self) -> bool {
         signal::wait_any(&[&self.go, &self.stop]);
         !self.stopped()
     }
 
-    /// The resolver was dropped or replaced.
     pub(crate) fn stopped(&self) -> bool {
         self.stop.is_raised()
     }
 
-    /// True when stopped before `secs` passed.
     pub(crate) fn sleep(&self, secs: u64) -> bool {
         self.stop.sleep(Duration::from_secs(secs))
     }
 }
 
-/// With recursion, also holds the resolver and its tasks.
 pub(crate) struct PreparedBase {
     resolver: Arc<dyn native::Resolver>,
-    /// For the reactor lane; None when only forwarding.
     recursion: Option<Arc<native::Recursion>>,
     jobs: PendingJobs,
-    /// None without DNSSEC validation.
     anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
 }
 
-/// This generation's handles for building the recursive base.
 pub(crate) struct RecursiveBase {
     pub(crate) block_ttl: Arc<std::sync::atomic::AtomicU32>,
-    /// Block engine applied to NS names.
     pub(crate) filter: Arc<SharedFilter>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
-    /// Threads to wait for at generation end. `ServiceCleanup` stops every thread on drop, and
-    /// passing a clone would kill the service when the base is dropped, so only the tracking list
-    /// is passed.
+    /// Not a clone of `ServiceCleanup`, whose drop stops every thread.
     pub(crate) thread_tracker: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     pub(crate) shutdown: Arc<Signal>,
 }
 
 impl RecursiveBase {
-    /// Builds the recursive resolver per the plan and adds the recursion-only layers. Side tasks
-    /// wait for this base to be installed, and previous tasks stop only then, so failing here, or
-    /// discarding the result, leaves the running resolver's tasks alone.
+    /// The running resolver's tasks go on until the result is installed.
     fn build(&self, plan: &RecursivePlan) -> BoxResult<PreparedBase> {
         let Self {
             block_ttl,
@@ -958,8 +867,6 @@ impl RecursiveBase {
         })
     }
 
-    /// Sets the anchors validation starts from, read once here, and starts the jobs that keep
-    /// and report them.
     fn anchor_jobs(
         &self,
         plan: &RecursivePlan,
@@ -995,14 +902,12 @@ impl RecursiveBase {
     }
 }
 
-/// Builds the base resolver for the plan's backend.
 pub(crate) struct ResolverBase {
     pub(crate) forward_slot: native::ForwardSlot,
     pub(crate) recurse: RecursiveBase,
 }
 
 impl ResolverBase {
-    /// Wraps the slot, so swapping the forward path carries over.
     fn forward(&self) -> Arc<dyn native::Resolver> {
         Arc::new(self.forward_slot.clone())
     }
@@ -1047,27 +952,19 @@ impl ResolverBase {
     }
 }
 
-/// Builds the default resolution chain and installs it in this generation. Building can fail but
-/// changes no generation state; installing cannot fail. A config swap installs only after every
-/// other preparation succeeded, so a failure at any step leaves the running chain, its cache, and
-/// the recursive resolver's side tasks in place.
+/// Preparing changes no state, and installing cannot fail.
 pub(crate) struct DefaultChain {
     pub(crate) base: ResolverBase,
     pub(crate) layers: ChainLayers,
-    /// Takes the default chain's response cache.
     pub(crate) cache_slot: Arc<cache::CacheSlot>,
     pub(crate) recursor_jobs: Arc<JobGroup>,
 }
 
-/// Built but not installed; dropping it stops its tasks too.
 pub(crate) struct PreparedChain {
     resolver: Arc<dyn native::Resolver>,
     cache: cache::CacheHandle,
-    /// For the reactor lane; None when only forwarding.
     recursion: Option<Arc<native::Recursion>>,
-    /// None without DNSSEC validation.
     anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
-    /// None without a shared cache.
     shared_cache: Option<Arc<redis::RedisClient>>,
     jobs: PendingJobs,
 }
@@ -1075,17 +972,13 @@ pub(crate) struct PreparedChain {
 pub(crate) struct InstalledChain {
     pub(crate) resolver: Arc<dyn native::Resolver>,
     pub(crate) cache: cache::CacheHandle,
-    /// For the reactor lane; None when only forwarding.
     pub(crate) recursion: Option<Arc<native::Recursion>>,
-    /// Client route validation uses them too.
     pub(crate) anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
-    /// Client routes share this client: a client per route would mean a connection pool per route,
-    /// multiplying the shared cache connection cap by the number of routes.
+    /// A client per route would multiply the cap on shared cache connections.
     pub(crate) shared_cache: Option<Arc<redis::RedisClient>>,
 }
 
 impl DefaultChain {
-    /// Changes no generation state.
     pub(crate) fn prepare(&self, plan: &ChainPlan) -> Result<PreparedChain, String> {
         let PreparedBase {
             resolver,
@@ -1115,8 +1008,6 @@ impl DefaultChain {
         })
     }
 
-    /// Brings up the cache and the recursive resolver and stops the previous side tasks; the caller
-    /// swaps the chain slot.
     pub(crate) fn install(&self, prepared: PreparedChain) -> InstalledChain {
         let PreparedChain {
             resolver,
@@ -1138,26 +1029,19 @@ impl DefaultChain {
     }
 }
 
-/// This generation's handles for stacking the common layers.
 #[derive(Clone)]
 pub(crate) struct ChainLayers {
     pub(crate) block_ttl: Arc<std::sync::atomic::AtomicU32>,
-    /// None while the DHCPv4 service is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     pub(crate) health_checks: Arc<layers::HealthChecks>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,
-    /// Logs cache hits; None logs nothing.
     pub(crate) recorder: Option<onetdns_control::Recorder>,
     pub(crate) shutdown: Arc<Signal>,
     pub(crate) zone_store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 
 impl ChainLayers {
-    /// Changes no generation state. `report` logs the enabled features; `split_local_addresses`
-    /// adds the Split local address layer; `kind` says what `base` is, which the shared cache uses
-    /// for its context and anchors; `shared_cache` is the client the generation's chains share,
-    /// required when the plan has a shared cache. Returns the chain and its response cache.
     pub(crate) fn wrap_common_layers(
         &self,
         plan: &ChainPlan,
@@ -1176,7 +1060,6 @@ impl ChainLayers {
         Ok((chain, response_cache))
     }
 
-    /// What an answer passes before the response cache stores it.
     fn wrap_below_cache(
         &self,
         plan: &ChainPlan,
@@ -1206,8 +1089,7 @@ impl ChainLayers {
             base = Arc::new(layers::FallbackLayer::new(base, fallback));
         }
 
-        // Added after the fallback upstreams are wrapped, so whichever upstream answered, only
-        // answers this server validated go up, and the caches above hold only validated responses.
+        // Above the fallback upstreams, so whichever answered is validated.
         if let Some(validation) = plan.validation.as_ref().filter(|_| kind.forwards(plan)) {
             let (validation_anchors, policy) = forward_validation(validation, kind)?;
             if !anchors
@@ -1257,7 +1139,6 @@ impl ChainLayers {
         Ok(base)
     }
 
-    /// The response cache, and the layers that serve its answers stale or refresh them early.
     fn wrap_cache(
         &self,
         plan: &ChainPlan,
@@ -1319,7 +1200,6 @@ impl ChainLayers {
         (chain, response_cache)
     }
 
-    /// The layers above the response cache, which see its hits and answer ahead of it.
     fn wrap_above_cache(
         &self,
         plan: &ChainPlan,
@@ -1421,8 +1301,7 @@ impl ChainLayers {
     }
 }
 
-/// The anchors and policy that validate forwarded answers. With a recursive resolver in the same
-/// generation its anchors are shared, so RFC 5011 updates apply to forwarded answers at once.
+/// Shares recursion's anchors, so RFC 5011 updates apply at once.
 fn forward_validation(
     validation: &ValidationPlan,
     kind: &ChainBase,
@@ -1464,7 +1343,6 @@ fn forward_validation(
     ))
 }
 
-/// A forwarder for each stub zone, behind a failure guard.
 fn stub_resolvers(plan: &ChainPlan) -> Result<Vec<(String, Arc<dyn native::Resolver>)>, String> {
     plan.stub_zones
         .iter()

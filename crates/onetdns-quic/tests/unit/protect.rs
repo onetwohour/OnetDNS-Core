@@ -65,7 +65,7 @@ fn rfc9001_a1_initial_keys() {
 }
 
 #[test]
-/// RFC 9001 has no vectors for SHA-384; these come from an independent HKDF (Python's hashlib).
+/// RFC 9001 has no vectors for SHA-384; these come from Python's hashlib.
 fn sha384_suite_derives_with_sha384() {
     let suite = Suite::from_tls(0x1302).unwrap();
     let secret: Vec<u8> = (0..48).collect();
@@ -127,8 +127,6 @@ fn rfc9001_a5_chacha20_header_mask() {
 }
 
 #[test]
-/// The nonce carries the packet number and the header is authenticated, so either differing
-/// fails the open.
 fn sealing_binds_the_packet_number_and_header() {
     for (aead, key) in [
         (Aead::Aes128Gcm, hex("1f369613dd76d5467730efcbe3b1a22d")),
@@ -165,7 +163,6 @@ fn header_mask_removes_what_it_applies() {
 }
 
 #[test]
-/// Masking more would corrupt the long header packet type.
 fn long_header_masks_low_4_bits_only() {
     let mut packet = [0xc3];
     HeaderMask([0xff, 0, 0, 0, 0]).apply(&mut packet, 1, 0);

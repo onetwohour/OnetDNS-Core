@@ -1,30 +1,15 @@
-//! RSA signature verification, built in-tree because the dependency allowlist has no RSA crate.
-//! DNSSEC algorithms 8 and 10 and TLS certificate signatures use it. There is no signing outside
-//! tests.
-//!
-//! Deliberately not constant-time: verification handles only public data, so timing leaks no
-//! secret. Do not reuse this code for private-key operations.
-//!
-//! Key constraints follow ring's RSA_*_2048_8192_* with lower floors for exponent and modulus: n
-//! odd with no leading zero, e odd in 3..=2^33-1, signature length equal to the modulus length.
-//! Exponent 3 is accepted for older root certificates still in wide use; its safety rests on
-//! verify_pkcs1 comparing the whole EM.
+//! Not constant-time: it handles public data only. Never use it with a private key.
 
 use std::cmp::Ordering;
 
-/// Matches MAX_LIMBS.
 pub const MAX_MODULUS_BITS: u32 = 8192;
 
-/// Default floor, used for TLS certificate signatures. Public CAs no longer issue keys below 2048
-/// bits.
+/// Public CAs no longer issue keys below 2048 bits.
 pub const MIN_MODULUS_BITS: u32 = 2048;
 
-/// Floor for DNSSEC verification. Many zones, org and nl among them, still sign with 1024-bit ZSKs;
-/// a 2048 floor would make all of them Bogus. Signing is unaffected: this implementation signs only
-/// with algorithm 13.
+/// Many zones, org and nl among them, still sign with 1024-bit keys.
 pub const MIN_MODULUS_BITS_DNSSEC: u32 = 1024;
 
-/// Only the three hashes DNSSEC and TLS use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RsaHash {
     Sha256,
@@ -41,7 +26,6 @@ impl RsaHash {
         }
     }
 
-    /// Hashes the parts in sequence without joining them into one buffer.
     fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
         use sha2::Digest as _;
         match self {
@@ -63,9 +47,7 @@ impl RsaHash {
         }
     }
 
-    /// DigestInfo DER prefix for PKCS#1 v1.5. Verification builds the expected encoding from it
-    /// instead of parsing the DER in the signature; parsing would admit several encodings of the
-    /// same hash.
+    /// Compared, never parsed: parsing admits several encodings of one hash.
     fn digest_info_prefix(self) -> &'static [u8] {
         match self {
             RsaHash::Sha256 => &[
@@ -90,9 +72,7 @@ pub enum RsaError {
     BadSignature,
 }
 
-/// Verifies an RSASSA-PKCS1-v1_5 signature. The block from raising the signature to the public
-/// exponent is compared in full against the expected encoding built from scratch; never parsing the
-/// DER back is what keeps this safe. `n` and `e` are big-endian, and `n` must have no leading zero.
+/// Compares the whole block, so a small exponent offers no forgery.
 pub fn verify_pkcs1(
     hash: RsaHash,
     n: &[u8],
@@ -103,7 +83,6 @@ pub fn verify_pkcs1(
     verify_pkcs1_min_bits(hash, n, e, msg, sig, MIN_MODULUS_BITS)
 }
 
-/// verify_pkcs1 with an explicit modulus floor; DNSSEC passes MIN_MODULUS_BITS_DNSSEC.
 pub fn verify_pkcs1_min_bits(
     hash: RsaHash,
     n: &[u8],
@@ -123,10 +102,7 @@ pub fn verify_pkcs1_min_bits(
     }
 }
 
-/// Verifies an RSASSA-PSS signature (RFC 8017). Checks, in order: zero leading padding, trailing
-/// 0xbc, zero unused top bits, the 0x00…0x01 separator in place after MGF1 unmasking, and the hash
-/// rebuilt from the salt matching the one in the signature. Skipping any check lets a forgery
-/// through; without the unused-bit check one signature has several encodings.
+/// RFC 8017. Every check is needed, or a forgery passes.
 pub fn verify_pss(
     hash: RsaHash,
     n: &[u8],
@@ -180,8 +156,7 @@ pub fn verify_pss(
     }
 }
 
-/// Builds the expected `k`-byte PKCS#1 v1.5 block: 0x00 0x01 0xff… 0x00 DigestInfo hash. Padding
-/// must be at least 8 bytes, so a modulus shorter than t_len + 11 is rejected.
+/// RFC 8017: at least 8 bytes of padding.
 fn emsa_pkcs1(hash: RsaHash, msg: &[u8], k: usize) -> Result<Vec<u8>, RsaError> {
     let prefix = hash.digest_info_prefix();
     let t_len = prefix.len() + hash.digest_len();
@@ -197,7 +172,7 @@ fn emsa_pkcs1(hash: RsaHash, msg: &[u8], k: usize) -> Result<Vec<u8>, RsaError> 
     Ok(em)
 }
 
-/// MGF1 from RFC 8017.
+/// RFC 8017.
 fn mgf1(hash: RsaHash, seed: &[u8], mask_len: usize) -> Vec<u8> {
     let mut mask = Vec::with_capacity(mask_len + hash.digest_len());
     let mut counter = 0u32;
@@ -209,12 +184,7 @@ fn mgf1(hash: RsaHash, seed: &[u8], mask_len: usize) -> Vec<u8> {
     mask
 }
 
-/// Accepts only odd exponents in 3..=2^33-1. Even values are not valid RSA exponents, and 1 makes
-/// the signature the message itself.
-///
-/// Small exponents such as 3 make forgery easy against verifiers that check padding loosely.
-/// verify_pkcs1 rebuilds the full-length EM and compares all of it, so that forgery has no path
-/// here.
+/// 1 would make the signature the message itself.
 fn parse_exponent(e: &[u8]) -> Result<Vec<u8>, RsaError> {
     if e.is_empty() || e[0] == 0 || e.len() > 5 {
         return Err(RsaError::BadKey);
@@ -228,12 +198,9 @@ fn parse_exponent(e: &[u8]) -> Result<Vec<u8>, RsaError> {
     Ok(e.to_vec())
 }
 
-/// 8192 bits in 64-bit limbs. A fixed size means no heap allocation and puts the key size bound in
-/// the type.
 const MAX_LIMBS: usize = 128;
 
-/// Modulus preprocessed for Montgomery arithmetic. n is odd and only the low k limbs are used;
-/// n0inv is -n^-1 mod 2^64.
+/// `n0inv` is -n^-1 mod 2^64.
 struct Modulus {
     n: [u64; MAX_LIMBS],
 
@@ -243,13 +210,11 @@ struct Modulus {
 
     bits: u32,
 
-    /// The signature length must equal this.
     bytes: usize,
 }
 
 impl Modulus {
-    /// Rejects a leading zero byte: if one key had several lengths, the signature length check
-    /// would mean nothing. Rejects an even modulus, which has no Montgomery inverse.
+    /// With a leading zero the length check would mean nothing; an even n has no inverse.
     fn parse(n: &[u8], min_bits: u32) -> Result<Self, RsaError> {
         let Some(&first) = n.first() else {
             return Err(RsaError::BadKey);
@@ -273,12 +238,7 @@ impl Modulus {
         })
     }
 
-    /// Raises the signature to the public exponent to recover the encoded block, with left-to-right
-    /// square-and-multiply. The leading doublings move the base into Montgomery form (multiplying
-    /// by 2^(64k)); multiplying by 1 at the end moves it back.
-    ///
-    /// Rejects a signature whose length differs from the modulus or whose value is not below it;
-    /// otherwise one signature would have several representations.
+    /// The leading doublings move the base into Montgomery form.
     fn pow(&self, base: &[u8], exp: &[u8]) -> Result<Vec<u8>, RsaError> {
         if base.len() != self.bytes {
             return Err(RsaError::BadSignature);
@@ -317,9 +277,7 @@ impl Modulus {
         Ok(out)
     }
 
-    /// CIOS Montgomery multiplication: a·b·R^-1 mod n. Multiply and reduce share one outer loop, so
-    /// there is no double-length intermediate. The final conditional subtraction is not
-    /// constant-time, which is fine for public data.
+    /// CIOS: a*b*R^-1 mod n.
     fn mont_mul(&self, a: &[u64; MAX_LIMBS], b: &[u64; MAX_LIMBS]) -> [u64; MAX_LIMBS] {
         let k = self.k;
         let n = &self.n;
@@ -356,7 +314,6 @@ impl Modulus {
     }
 }
 
-/// Big-endian bytes to little-endian 64-bit limbs.
 fn be_to_limbs(bytes: &[u8]) -> [u64; MAX_LIMBS] {
     let mut limbs = [0u64; MAX_LIMBS];
     for (i, &byte) in bytes.iter().rev().enumerate() {
@@ -365,7 +322,6 @@ fn be_to_limbs(bytes: &[u8]) -> [u64; MAX_LIMBS] {
     limbs
 }
 
-/// Writes only out.len() bytes.
 fn limbs_to_be(limbs: &[u64; MAX_LIMBS], out: &mut [u8]) {
     let len = out.len();
     for i in 0..len {
@@ -383,7 +339,6 @@ fn cmp(a: &[u64], b: &[u64]) -> Ordering {
     Ordering::Equal
 }
 
-/// a -= b; requires a >= b.
 fn sub_in_place(a: &mut [u64], b: &[u64]) {
     let mut borrow = 0u64;
     for (x, &y) in a.iter_mut().zip(b.iter()) {
@@ -394,8 +349,7 @@ fn sub_in_place(a: &mut [u64], b: &[u64]) {
     }
 }
 
-/// t = 2t mod n, used to move the base into Montgomery form. Counts the bit carried out of the top
-/// limb; ignoring it breaks values near 2n.
+/// The bit out of the top limb counts, or values near 2n break.
 fn double_mod(t: &mut [u64], n: &[u64]) {
     let mut carry = 0u64;
     for limb in t.iter_mut() {
@@ -408,8 +362,7 @@ fn double_mod(t: &mut [u64], n: &[u64]) {
     }
 }
 
-/// -n0^-1 mod 2^64, the Montgomery reduction factor. For odd n0, x = n0 is already its own inverse
-/// to 3 bits, and each Newton step doubles the correct bits, so 5 steps pass 64.
+/// n0 is its own inverse to 3 bits, and each Newton step doubles them.
 fn neg_inv64(n0: u64) -> u64 {
     let mut x = n0;
     for _ in 0..5 {
@@ -418,8 +371,7 @@ fn neg_inv64(n0: u64) -> u64 {
     x.wrapping_neg()
 }
 
-/// Test-only RSA signer, exposed only through the rsa-test-sign feature. Not constant-time and
-/// handles private keys: never use it in a production path.
+/// Not constant-time: for tests only.
 #[cfg(any(test, feature = "rsa-test-sign"))]
 pub mod testsign {
     use super::{emsa_pkcs1, mgf1, Modulus, RsaHash, MIN_MODULUS_BITS};
@@ -435,7 +387,7 @@ pub mod testsign {
             TestRsaKey { n, e, d }
         }
 
-        /// Minimal checks: reads test fixtures only, never untrusted input.
+        /// Reads test fixtures only.
         pub fn from_pkcs8(der: &[u8]) -> Option<Self> {
             let (body, rest) = read_tlv(der, 0x30)?;
             if !rest.is_empty() {
@@ -465,12 +417,10 @@ pub mod testsign {
             })
         }
 
-        /// Equals the signature length.
         pub fn modulus_len(&self) -> usize {
             self.n.len()
         }
 
-        /// RSAPublicKey DER.
         pub fn public_key_der(&self) -> Vec<u8> {
             let mut body = der_integer(&self.n);
             body.extend_from_slice(&der_integer(&self.e));
@@ -486,7 +436,7 @@ pub mod testsign {
             self.raw_sign(&em)
         }
 
-        /// `salt` must be the hash length; verification assumes it.
+        /// `salt` must be as long as the hash.
         pub fn sign_pss(&self, hash: RsaHash, msg: &[u8], salt: &[u8]) -> Vec<u8> {
             let hlen = hash.digest_len();
             assert_eq!(salt.len(), hlen, "PSS salt must match the hash length");
@@ -525,7 +475,6 @@ pub mod testsign {
         }
     }
 
-    /// Reads one DER TLV with the expected tag; returns its contents and the rest.
     fn read_tlv(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
         let (&t, rest) = input.split_first()?;
         if t != tag {
@@ -548,12 +497,11 @@ pub mod testsign {
         Some((value, rest))
     }
 
-    /// Drops the sign byte of a DER INTEGER; RSA values are positive.
     fn strip_leading_zero(v: &[u8]) -> &[u8] {
         v.strip_prefix(&[0]).unwrap_or(v)
     }
 
-    /// Prepends 0 when the top bit is set, so the value does not read as negative.
+    /// Prepends 0 when the top bit is set, or the value would read as negative.
     fn der_integer(v: &[u8]) -> Vec<u8> {
         let sign_pad = usize::from(v.first().is_some_and(|&b| b & 0x80 != 0));
         let mut out = vec![0x02];
@@ -565,7 +513,6 @@ pub mod testsign {
         out
     }
 
-    /// Short form and 1- or 2-byte long forms only.
     fn der_len(len: usize) -> Vec<u8> {
         if len < 0x80 {
             vec![len as u8]

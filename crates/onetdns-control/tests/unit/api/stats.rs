@@ -26,8 +26,6 @@ fn prometheus_exposes_cache_and_overload_counters() {
 }
 
 #[test]
-/// Derived from `Action::ALL`, so a new disposition must be exported; a fixed list here would
-/// keep passing.
 fn prometheus_exports_every_query_disposition() {
     let text = metrics_text(&test_state("adm", "ro"));
     for action in crate::metrics::Action::ALL {

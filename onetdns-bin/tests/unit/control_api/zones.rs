@@ -49,7 +49,6 @@ fn a_record_delete_does_not_widen_for_a_value_it_cannot_read() {
     assert_eq!(named(r#"{"type":"A"}"#), None);
 }
 
-/// `origin` signed by `signer` `seconds_ago`.
 fn signed(origin: &str, signer: &ZoneSigner, seconds_ago: u64) -> Zone {
     Zone::from_records(sign_zone_with(
         &zone_records_without_closing_soa(&parsed(origin)),
@@ -98,7 +97,6 @@ fn the_dnssec_status_lists_a_key_published_for_a_rollover() {
 }
 
 #[test]
-/// The status describes the zone served, whoever signed it.
 fn the_dnssec_status_shows_a_zone_signed_elsewhere() {
     let signer = ZoneSigner::generate(Name::from_str("ext.test").unwrap(), [4; 32]);
     let status = |zone: &Zone| {

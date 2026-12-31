@@ -1,11 +1,7 @@
-//! CIDR IP networks, for ACLs, RPZ client-IP rules, and ECS, and which addresses the public
-//! internet routes.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-/// Host bits are cleared at parse time, so Eq and Hash see 10.0.0.1/8 and 10.0.0.0/8 as one network
-/// and it is not registered twice.
+/// Host bits are cleared, so Eq and Hash see 10.0.0.1/8 and 10.0.0.0/8 as one network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IpNet {
     network: IpAddr,
@@ -14,8 +10,7 @@ pub struct IpNet {
 }
 
 impl IpNet {
-    /// The network of `addr` under a `prefix`-bit mask. None for a prefix longer than the address;
-    /// clamping it would open a wider range than intended.
+    /// None for a prefix too long: clamping would open a wider range.
     pub fn new(addr: IpAddr, prefix: u8) -> Option<Self> {
         let max = if addr.is_ipv4() { 32 } else { 128 };
         (prefix <= max).then(|| IpNet {
@@ -24,7 +19,6 @@ impl IpNet {
         })
     }
 
-    /// The network of `addr` alone.
     pub fn host(addr: IpAddr) -> Self {
         let prefix = if addr.is_ipv4() { 32 } else { 128 };
         IpNet {
@@ -33,7 +27,6 @@ impl IpNet {
         }
     }
 
-    /// Whether it holds one address.
     pub fn is_host(&self) -> bool {
         *self == IpNet::host(self.network)
     }
@@ -46,8 +39,7 @@ impl IpNet {
         self.network
     }
 
-    /// IPv4 and IPv6 never match each other: 0.0.0.0/0 does not contain IPv6 addresses, so opening
-    /// both families takes a rule for each.
+    /// 0.0.0.0/0 holds no IPv6 address.
     pub fn contains(&self, addr: &IpAddr) -> bool {
         match (self.network, addr) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -63,13 +55,9 @@ impl IpNet {
     }
 }
 
-/// Lookups over a fixed list of networks, for lists too long to scan per query. Each network keeps
-/// its list position; among equal networks `longest` picks the later one, as `max_by_key` over the
-/// list would.
+/// Among equal networks `longest` picks the later one.
 #[derive(Clone, Debug, Default)]
 pub struct NetIndex {
-    /// Per prefix length, longest first: each network with its list position, sorted by network
-    /// and then position.
     v4: Vec<(u8, Vec<(u32, u32)>)>,
     v6: Vec<(u8, Vec<(u128, u32)>)>,
 }
@@ -83,7 +71,6 @@ impl NetIndex {
         )
     }
 
-    /// Each network at the position given with it; several networks may share one.
     pub fn with_positions<'a>(nets: impl IntoIterator<Item = (&'a IpNet, usize)>) -> Self {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
@@ -110,7 +97,6 @@ impl NetIndex {
         self.longest(addr).is_some()
     }
 
-    /// The list position of the longest network holding `addr`, with its prefix length.
     pub fn longest(&self, addr: &IpAddr) -> Option<(u8, usize)> {
         match addr {
             IpAddr::V4(address) => longest_in(&self.v4, u32::from(*address), v4_mask),
@@ -118,7 +104,6 @@ impl NetIndex {
         }
     }
 
-    /// The earliest list position among the networks holding `addr`.
     pub fn first(&self, addr: &IpAddr) -> Option<usize> {
         match addr {
             IpAddr::V4(address) => first_in(&self.v4, u32::from(*address), v4_mask),
@@ -178,7 +163,7 @@ fn first_in<T: Ord + Copy + std::ops::BitAnd<Output = T>>(
         .min()
 }
 
-/// 0 and 32 or more are handled apart, since shifting a u32 by 32 overflows.
+/// Shifting a u32 by 32 overflows.
 fn v4_mask(prefix: u8) -> u32 {
     match prefix {
         0 => 0,
@@ -187,7 +172,6 @@ fn v4_mask(prefix: u8) -> u32 {
     }
 }
 
-/// Same edge handling as v4_mask.
 fn v6_mask(prefix: u8) -> u128 {
     match prefix {
         0 => 0,
@@ -196,7 +180,6 @@ fn v6_mask(prefix: u8) -> u128 {
     }
 }
 
-/// Holds the input text, so config errors show which entry failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseIpNetError(String);
 
@@ -211,7 +194,6 @@ impl std::error::Error for ParseIpNetError {}
 impl FromStr for IpNet {
     type Err = ParseIpNetError;
 
-    /// Accepts addr/prefix or a bare address, which becomes a host route (/32 or /128).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let invalid = || ParseIpNetError(s.to_string());
         let (addr_str, prefix_str) = match s.split_once('/') {
@@ -227,7 +209,6 @@ impl FromStr for IpNet {
     }
 }
 
-/// `addr` with every bit after the first `prefix` cleared.
 pub fn mask_addr(addr: IpAddr, prefix: u8) -> IpAddr {
     match addr {
         IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4) & v4_mask(prefix))),
@@ -241,10 +222,7 @@ impl std::fmt::Display for IpNet {
     }
 }
 
-/// False for loopback, private, link-local, documentation and other special-use addresses,
-/// including IPv4 ones wrapped in IPv6, which would otherwise slip through. An address someone
-/// else named (a delegation, a relay target) must pass this before this server sends to it, or
-/// they could make it probe the internal network.
+/// An address someone else named must pass this, or it could probe the internal network.
 pub fn is_globally_routable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(address) => !is_special_v4(address),

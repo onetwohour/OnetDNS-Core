@@ -17,14 +17,12 @@ pub(crate) fn secretbox_seal(key: &[u8; 32], nonce: &[u8; 24], plaintext: &[u8])
     boxed
 }
 
-/// The message `boxed` holds, without its padding.
 pub(crate) fn unsealed(key: &[u8; 32], nonce: &[u8; 24], boxed: &[u8]) -> Option<Vec<u8>> {
     let mut boxed = boxed.to_vec();
     let padded = secretbox_open(key, nonce, &mut boxed)?;
     Some(padded[..unpadded_len(padded)?].to_vec())
 }
 
-/// What a server whose handler makes `answer` of a query sends back for `packet`.
 pub(crate) fn respond(
     provider: &Provider,
     packet: &[u8],
@@ -44,7 +42,6 @@ pub(crate) fn respond(
     }
 }
 
-/// Leaves every query to `resolve`, which `answer` answers.
 pub(crate) struct Answering<F> {
     pub(crate) answer: F,
     pub(crate) allow: Arc<AtomicBool>,
@@ -52,7 +49,6 @@ pub(crate) struct Answering<F> {
 }
 
 impl<F: Fn(&[u8]) -> Option<Vec<u8>>> Answering<F> {
-    /// Gating nothing.
     pub(crate) fn new(answer: F) -> Self {
         Answering {
             answer,

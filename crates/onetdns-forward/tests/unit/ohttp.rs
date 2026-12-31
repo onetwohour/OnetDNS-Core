@@ -12,8 +12,7 @@ fn vector_key() -> GatewayKey {
 const VECTOR_REQUEST: &str = "010020000100014b28f881333e7c164ffc499ad9796f877f4e1051ee6d31bad19dec96c208b4726374e469135906992e1268c594d2a10c695d858c40a026e7965e7d86b83dd440b2c0185204b4d63525";
 
 #[test]
-/// RFC 9458 appendix A, whose key configuration also lists ChaCha20Poly1305; this gateway
-/// lists AES-128-GCM alone.
+/// RFC 9458 appendix A.
 fn the_rfc_example_decapsulates_and_encapsulates() {
     let key = vector_key();
     assert_eq!(
@@ -82,7 +81,6 @@ fn a_client_round_trip_carries_the_response() {
 }
 
 #[test]
-/// The client takes the first configuration it can use and skips the others whole.
 fn the_client_picks_a_configuration_it_supports() {
     let vector = vector_key();
     // RFC 9458 appendix A: two suites, AES-128-GCM and ChaCha20Poly1305.
@@ -131,8 +129,6 @@ mod client {
     use crate::odoh::{refresh_due, Relay, Relayed, REFETCH_AFTER_UNKNOWN_KEY};
     use crate::testing::tls::server_config;
 
-    /// Relay and gateway in one server: the relay passes requests to its own address, as a
-    /// real relay would to another host.
     struct RelayAndGateway {
         key: Mutex<GatewayKey>,
         addr: SocketAddr,
@@ -233,8 +229,6 @@ mod client {
     }
 
     #[test]
-    /// The query reaches the gateway only through the relay. The gateway's keys are fetched by
-    /// the first query, and after a 4xx only by the background refresh.
     fn queries_go_through_the_relay_and_follow_a_key_change() {
         let (server, trust) = serve();
         let target_host = format!("dns.test:{}", server.addr.port());

@@ -1,5 +1,3 @@
-//! Upstream answers: what passes through unchanged, DNS64, and EDE for failures.
-
 use super::*;
 use crate::native::response::error_resp;
 use crate::testing::answer_for;
@@ -47,9 +45,6 @@ fn forward_backend_never_reasserts_unvalidated_ad() {
 }
 
 #[test]
-/// The upstream is the authority, not this server. Echoing it would claim authority for names this
-/// server does not serve, and since cache hits lose the bit, two paths of one server would answer
-/// differently. The authority layer above sets it for this server's zones.
 fn the_forward_backend_does_not_echo_the_upstream_authoritative_bit() {
     let backend = NativeBackend::forward(Forwarder::new(
         vec![mock_upstream_authoritative()],
@@ -71,8 +66,7 @@ fn mock_empty_upstream() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), base_response)
 }
 
-/// What real upstreams send when a CNAME chain ends without the requested type, such as AAAA for a
-/// name with no IPv6 address; several public resolvers leave out the SOA.
+/// Several public resolvers leave out the SOA here.
 fn mock_alias_only_upstream() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
         let target = ApName::from_str("target.example.").unwrap();
@@ -116,8 +110,6 @@ fn resolved_address_survives_client_wire_roundtrip() {
 }
 
 #[test]
-/// Upstreams answer such a chain with a CNAME and NOERROR, often without a negative SOA; failing it
-/// would fail AAAA for every name behind a CNAME.
 fn an_alias_only_answer_is_not_turned_into_a_failure() {
     let srv = server_with_upstream(mock_alias_only_upstream());
     let response = srv.handle(&q("alias.example."), &ctx()).expect("응답");
@@ -136,12 +128,7 @@ fn an_alias_only_answer_is_not_turned_into_a_failure() {
 }
 
 #[test]
-/// RFC 2308 lists all-empty sections as one form of NODATA. Without an SOA the standard says not to
-/// cache it, not to refuse it; the cache layer handles not caching
-/// (`unproven_empty_noerror_is_not_cached`).
-///
-/// SERVFAIL here is the behavior RFC 4074 warns about: for AAAA of a name without IPv6, the client
-/// cannot fall back to A and keeps retrying.
+/// RFC 2308 says not to cache it; RFC 4074 warns that SERVFAIL stops clients using A.
 fn unproven_empty_noerror_is_passed_through_not_failed() {
     let srv = server_with_upstream(mock_empty_upstream());
     let response = srv.handle(&q("empty.example."), &ctx()).expect("응답");
@@ -157,12 +144,7 @@ fn unproven_empty_noerror_is_passed_through_not_failed() {
 }
 
 #[test]
-/// RFC 7871 binds both directions: a server using ECS must not add the option when the query had
-/// none, and must when it had one. A downstream forwarder sets its cache scope from it, so leaving
-/// it out makes a cache that gives per-subnet answers to everyone.
-///
-/// SCOPE is 0: this server asks upstream with a fixed configured subnet, so every client gets the
-/// same answer, and a nonzero value would make downstream cache it for that subnet only.
+/// RFC 7871: SCOPE is 0, as the subnet asked with is fixed and every client gets this.
 fn client_subnet_is_echoed_only_when_the_query_carried_one() {
     let with_ecs = |raw: Option<Vec<u8>>| {
         let mut request = q("a.example.");
@@ -186,7 +168,7 @@ fn client_subnet_is_echoed_only_when_the_query_carried_one() {
         })
     };
 
-    // FAMILY 1, SOURCE 24, SCOPE 0, 192.0.2.0
+    // FAMILY 1, SOURCE 24, SCOPE 0, 192.0.2.0.
     let asked = vec![0, 1, 24, 0, 192, 0, 2];
     let response = using(true)
         .handle(&with_ecs(Some(asked.clone())), &ctx())
@@ -197,7 +179,6 @@ fn client_subnet_is_echoed_only_when_the_query_carried_one() {
         "FAMILY, SOURCE, ADDRESS 는 질의의 것과 같고 SCOPE 는 0 입니다"
     );
 
-    // Even with a wrong SCOPE from the client, this server's response carries 0.
     let bad_scope = vec![0, 1, 24, 24, 192, 0, 2];
     let response = using(true)
         .handle(&with_ecs(Some(bad_scope)), &ctx())
@@ -218,8 +199,7 @@ fn client_subnet_is_echoed_only_when_the_query_carried_one() {
         "대역 정보를 쓰지 않으면 그대로 돌려줄 것도 없습니다"
     );
 
-    // SOURCE 24 with only two address octets is malformed; echoing it would pass a broken option
-    // downstream.
+    // SOURCE 24 with only two address octets is malformed.
     let short = vec![0, 1, 24, 0, 192, 0];
     let response = using(true).handle(&with_ecs(Some(short)), &ctx()).unwrap();
     assert_eq!(
@@ -459,8 +439,6 @@ fn the_first_client_upstream_route_a_client_matches_takes_it() {
 }
 
 #[test]
-/// A client's policy comes from the first profile it matches, so a later profile's upstreams must
-/// not reach it when that profile has none.
 fn a_profile_without_upstreams_keeps_its_clients_on_the_servers_upstreams() {
     let s = server("").with_client_upstreams(vec![
         ClientUpstream::server_upstreams(vec!["127.0.0.1/32".parse().unwrap()], vec![]),
@@ -562,7 +540,6 @@ fn dns64_synthesizes_aaaa() {
     }
 }
 
-/// Answers A for 60 seconds and AAAA for 300.
 fn dual_stack_upstream() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
         if request.questions[0].qtype == RecordType::A {
@@ -575,7 +552,6 @@ fn dual_stack_upstream() -> SocketAddr {
 }
 
 #[test]
-/// RFC 2181 gives an RRset one TTL, and the synthesized records join the ones the upstream sent.
 fn dns64_synthall_gives_the_aaaa_records_one_ttl() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::new(

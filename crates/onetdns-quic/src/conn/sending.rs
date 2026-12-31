@@ -1,8 +1,4 @@
-//! Each stream's sending part, from the data queued until the peer acknowledges it. A packet keeps
-//! only the range of stream data it carried, so data is held once however it is cut, and a lost
-//! range is read from its stream again. Frames are cut as packets are built, so a peer that raises
-//! flow control limits a byte at a time gets one-byte frames only as fast as packets go out, not a
-//! frame for every byte it allowed.
+//! Frames are cut as packets are built, so limits raised a byte at a time cost packets.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
@@ -13,34 +9,22 @@ use super::memory::btree_retained_bytes;
 use super::queue::StreamRange;
 use crate::frame;
 
-/// Where a stream waits for its turn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Turn {
-    /// Has nothing left to send.
     Idle,
-    /// In the turn queue.
     Queued,
-    /// Until the peer raises the stream's flow control limit.
     Credit,
-    /// Until the peer allows more of this side's streams.
     Streams,
-    /// Stopped. Leaves when its place in the turn queue comes first.
     Gone,
 }
 
-/// A stream's sending part.
 pub(super) struct SendStream {
-    /// Stream offset of `data[0]`. The peer has acknowledged everything before it.
     base: u64,
-    /// Data sent and not yet acknowledged, then data not yet sent.
     data: Vec<u8>,
-    /// Index in `data` of the first byte not yet sent.
     cursor: usize,
-    /// Bytes sent and not yet acknowledged, the FIN counting as one.
+    /// The FIN counts as one.
     owed: usize,
-    /// The largest flow control limit the peer's MAX_STREAM_DATA frames gave the stream.
     peer_max: u64,
-    /// The last data is queued.
     fin: bool,
     fin_sent: bool,
     turn: Turn,
@@ -58,43 +42,32 @@ impl SendStream {
         turn: Turn::Idle,
     };
 
-    /// Stream offset of the next byte to send, which RFC 9000 makes the final size of a stream
-    /// reset now.
+    /// RFC 9000: the final size of a stream reset now.
     fn sent(&self) -> u64 {
         self.base + self.cursor as u64
     }
 
-    /// Data or the FIN not yet sent.
     pub(super) fn has_unsent(&self) -> bool {
         self.cursor < self.data.len() || (self.fin && !self.fin_sent)
     }
 }
 
-/// The stream whose turn it is, as [`SendStreams::first_turn`] finds it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Next {
     pub(super) id: u64,
-    /// Stream offset of the next byte to send.
     pub(super) offset: u64,
-    /// Data bytes left to send; none when only the FIN is.
     pub(super) remaining: usize,
-    /// As in [`SendStream`].
     pub(super) peer_max: u64,
 }
 
-/// The order the streams with something to send take turns in.
 #[derive(Default)]
 struct Turns {
-    /// IDs of the Queued and Gone streams, one each, in turn order.
     order: VecDeque<u64>,
-    /// Queued streams.
     queued: usize,
-    /// Streams waiting for a limit.
     waiting: usize,
 }
 
 impl Turns {
-    /// Gives an idle or waiting stream the last turn.
     fn join(&mut self, id: u64, stream: &mut SendStream) {
         if stream.turn != Turn::Idle {
             self.waiting -= 1;
@@ -104,7 +77,6 @@ impl Turns {
         self.queued += 1;
     }
 
-    /// The stream whose turn it is leaves the queue, to wait for a limit or as it has sent all.
     fn leave(&mut self, stream: &mut SendStream, turn: Turn) {
         if turn != Turn::Idle {
             self.waiting += 1;
@@ -115,21 +87,14 @@ impl Turns {
     }
 }
 
-/// Every stream with a sending part, and the order the streams with something to send take turns
-/// in. A stream waiting for a limit leaves the turn queue until the peer raises that limit, so
-/// building a packet never looks at it.
 #[derive(Default)]
 pub(super) struct SendStreams {
     streams: CountedMap<u64, SendStream>,
     turns: Turns,
-    /// This side's streams over the peer's stream limit: bidirectional, then unidirectional. This
-    /// tree and the next are replaced once empty, as an emptied tree keeps its root leaf.
+    /// Bidirectional, then unidirectional; replaced once empty, as a tree keeps its root leaf.
     over_limit: [BTreeSet<u64>; 2],
-    /// Streams given up while over the limit, by kind as in `over_limit`, with the code each is
-    /// reset with once the limit covers it. The peer opens such a stream when it sees a later one,
-    /// so it must still be ended.
+    /// The peer opens such a stream when it sees a later one, so it must still be ended.
     abandoned: [BTreeMap<u64, u64>; 2],
-    /// Heap the streams' data owns.
     heap: usize,
 }
 
@@ -150,12 +115,10 @@ impl SendStreams {
             + self.heap
     }
 
-    /// Some stream has data or its FIN to send, now or once the peer raises a limit.
     pub(super) fn has_unsent(&self) -> bool {
         self.turns.queued + self.turns.waiting > 0
     }
 
-    /// Some stream has data or its FIN to send without waiting for the peer.
     pub(super) fn has_turn(&self) -> bool {
         self.turns.queued > 0
     }
@@ -164,13 +127,10 @@ impl SendStreams {
         self.streams.get(&id)
     }
 
-    /// As in [`SendStream`], 0 for a stream without a sending part.
     pub(super) fn peer_max(&self, id: u64) -> u64 {
         self.streams.get(&id).map_or(0, |stream| stream.peer_max)
     }
 
-    /// Queues `data` after what the stream has queued, and its FIN if `fin`. A stream that had
-    /// sent everything takes the last turn.
     pub(super) fn add(&mut self, id: u64, data: Vec<u8>, fin: bool) {
         let stream = self.streams.entry(id).or_insert(SendStream::NEW);
         debug_assert!(stream.turn != Turn::Gone && !stream.fin);
@@ -187,7 +147,6 @@ impl SendStreams {
         }
     }
 
-    /// The stream whose turn it is. It keeps the turn until it waits or has sent everything.
     pub(super) fn first_turn(&mut self) -> Option<Next> {
         while let Some(&id) = self.turns.order.front() {
             match self.streams.get(&id) {
@@ -208,7 +167,6 @@ impl SendStreams {
         None
     }
 
-    /// The stream whose turn it is waits until the peer raises its flow control limit.
     pub(super) fn wait_for_credit(&mut self, id: u64) {
         debug_assert_eq!(self.turns.order.front(), Some(&id));
         if let Some(stream) = self.streams.get_mut(&id) {
@@ -216,7 +174,6 @@ impl SendStreams {
         }
     }
 
-    /// The stream whose turn it is waits until the peer allows more of this side's streams.
     pub(super) fn wait_for_streams(&mut self, id: u64) {
         debug_assert_eq!(self.turns.order.front(), Some(&id));
         if let Some(stream) = self.streams.get_mut(&id) {
@@ -225,10 +182,7 @@ impl SendStreams {
         }
     }
 
-    /// Writes to `out` a STREAM frame of the next `len` bytes of the stream whose turn it is, at
-    /// most what remains, with the FIN after the last of them, and returns the range it carries.
-    /// The stream keeps the turn while data remains: a DNS message is of use only whole, so taking
-    /// turns would only make every answer arrive later.
+    /// A DNS message is of use only whole, so a stream keeps the turn while data remains.
     pub(super) fn send(&mut self, id: u64, len: usize, out: &mut Vec<u8>) -> Option<StreamRange> {
         debug_assert_eq!(self.turns.order.front(), Some(&id));
         let stream = self.streams.get_mut(&id)?;
@@ -251,8 +205,6 @@ impl SendStreams {
         })
     }
 
-    /// The peer raised the stream's flow control limit to `max`. A stream waiting on it takes its
-    /// turn again.
     pub(super) fn raise_limit(&mut self, id: u64, max: u64) {
         let stream = self.streams.entry(id).or_insert(SendStream::NEW);
         stream.peer_max = max;
@@ -261,7 +213,6 @@ impl SendStreams {
         }
     }
 
-    /// The peer allows this side's streams of the kind numbered below `max`.
     pub(super) fn streams_raised(&mut self, uni: bool, max: u64) {
         let over_limit = &mut self.over_limit[usize::from(uni)];
         while let Some(id) = over_limit.first().copied().filter(|&id| id >> 2 < max) {
@@ -275,8 +226,6 @@ impl SendStreams {
         }
     }
 
-    /// Every limit may have changed, as when the peer's transport parameters arrive, so every
-    /// waiting stream looks again.
     pub(super) fn limits_changed(&mut self, max_streams_bidi: u64, max_streams_uni: u64) {
         for (&id, stream) in self.streams.iter_mut() {
             if stream.turn == Turn::Credit {
@@ -287,8 +236,6 @@ impl SendStreams {
         self.streams_raised(true, max_streams_uni);
     }
 
-    /// Drops the stream, as when the peer stops it or this side resets it, and returns its final
-    /// size.
     pub(super) fn stop(&mut self, id: u64) -> u64 {
         let Some(stream) = self.streams.get_mut(&id) else {
             return 0;
@@ -321,15 +268,11 @@ impl SendStreams {
         final_size
     }
 
-    /// Drops a stream over the peer's stream limit, and keeps it to reset with `error_code` once
-    /// the limit covers it.
     pub(super) fn abandon(&mut self, id: u64, error_code: u64) {
         self.stop(id);
         self.abandoned[kind(id)].insert(id, error_code);
     }
 
-    /// A stream given up while over the limit that the peer's limit `max` on its kind now covers,
-    /// with the code to reset it with.
     pub(super) fn take_abandoned(&mut self, uni: bool, max: u64) -> Option<(u64, u64)> {
         let abandoned = &mut self.abandoned[usize::from(uni)];
         let first = abandoned
@@ -342,8 +285,6 @@ impl SendStreams {
         Some(taken)
     }
 
-    /// The peer acknowledged `range`. Once it has everything sent and nothing is left to send, a
-    /// stream that sent its FIN ends, and one that did not drops its data.
     pub(super) fn acked(&mut self, range: &StreamRange) {
         let Some(stream) = self
             .streams
@@ -366,7 +307,6 @@ impl SendStreams {
         }
     }
 
-    /// The data of a lost `range`, or None once its stream is stopped.
     pub(super) fn resend(&self, range: &StreamRange) -> Option<&[u8]> {
         let stream = self
             .streams
@@ -380,7 +320,6 @@ impl SendStreams {
         *self = Self::default();
     }
 
-    /// Gives back the room of what has emptied. Every stream in the turn queue has an entry.
     pub(super) fn rest(&mut self) {
         if self.streams.is_empty() && self.abandoned.iter().all(BTreeMap::is_empty) {
             self.clear();
@@ -390,7 +329,6 @@ impl SendStreams {
     }
 }
 
-/// Index into `over_limit`.
 fn kind(id: u64) -> usize {
     usize::from(id & 0x02 != 0)
 }

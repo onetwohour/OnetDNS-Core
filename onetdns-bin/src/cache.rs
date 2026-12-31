@@ -1,10 +1,4 @@
-//! Response cache, plus coalescing of identical queries in flight: when the same query arrives
-//! several times at once, one goes upstream and the rest share its result. A hit takes no lock other
-//! threads share; a store locks one shard.
-//!
-//! The key must hold everything that changes the response: holding less gives one query another's
-//! answer, and holding more makes the cache miss. A response is stored only when what was asked is
-//! actually in it, and a negative one only with the authority record that proves it.
+//! The key must hold everything that changes the response, and nothing else.
 
 mod answer;
 mod entry;
@@ -19,7 +13,6 @@ mod table;
 #[path = "../tests/unit/cache/testing.rs"]
 pub(crate) mod testing;
 mod ttl;
-/// Wire-form storage for the UDP fast path.
 pub(crate) mod wire;
 
 pub(crate) use answer::retarget;

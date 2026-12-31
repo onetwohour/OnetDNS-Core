@@ -27,8 +27,6 @@ impl Handler for CountingWireHandler {
 }
 
 #[test]
-/// Without this the client gets no response, the failure RFC 8906 points out. Handler unit
-/// tests cannot see this wiring, so the worker side is checked here.
 fn an_unparsable_datagram_reaches_the_handler_instead_of_being_dropped() {
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     assert!(process_datagram(
@@ -79,18 +77,14 @@ fn oversized_udp_payload_is_dropped_before_the_wire_handler() {
 }
 
 thread_local! {
-    /// Servers bound on this thread start no spare, so a reader with no worker lent to its queue
-    /// resolves what it holds itself.
+    /// Per thread, so only the servers a test binds start no spare.
     pub(super) static WITHOUT_SPARES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Keeps the reader of the socket, worker 0, in its synchronous loop while its spares wait for
-/// work, as between a config switch and the reader's next receive.
 #[cfg(unix)]
 #[derive(Default)]
 struct ReaderAside {
     reader_asked: AtomicBool,
-    /// How often each spare asked whether the reactor runs.
     spares_asked: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
 }
 
@@ -118,12 +112,9 @@ impl Handler for ReaderAside {
 
 #[cfg(unix)]
 #[test]
-/// A spare waits for work without a period. Its reader wakes it on leaving a lane, but a reader in
-/// its synchronous loop at the stop leaves without waking it, so the stop itself must.
 fn a_stop_wakes_the_spares_waiting_for_work() {
     let handler = Arc::new(ReaderAside::default());
     let (server, _, _) = server(handler.clone(), 3, true);
-    // A spare asks once before it lends itself to the queue and again before it waits for work.
     let lent = || {
         let asked = handler.spares_asked.lock().unwrap();
         let waiting = asked.values().filter(|&&times| times >= 2).count();
@@ -149,8 +140,6 @@ fn a_stop_wakes_the_spares_waiting_for_work() {
 }
 
 #[test]
-/// The synchronous path may wait on an upstream, so no reader waits along: a single worker reads,
-/// and its queue starts a spare for each query the others are busy with.
 fn a_slow_query_leaves_the_socket_answering() {
     for reactor in [false, true] {
         let handler = Arc::new(SlowFallback::default());
@@ -184,7 +173,6 @@ fn a_slow_query_leaves_the_socket_answering() {
 }
 
 #[test]
-/// A query held for a spare is answered through the reader's socket by a thread the queue starts.
 fn a_held_query_is_answered_by_a_started_spare() {
     let handler = Arc::new(SlowFallback::default());
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
@@ -204,9 +192,6 @@ fn a_held_query_is_answered_by_a_started_spare() {
 }
 
 #[test]
-/// While every spare is busy the queue holds no more than its share of the socket's receive buffer,
-/// as the kernel would, and counts what it drops. A reader no spare can serve holds the query for
-/// itself, to resolve once it has let go of the socket.
 fn fallbacks_beyond_the_receive_buffer_are_dropped() {
     let handler = Arc::new(SlowFallback::default());
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
@@ -271,8 +256,6 @@ fn fallbacks_beyond_the_receive_buffer_are_dropped() {
 }
 
 #[test]
-/// At shutdown a held query is still answered within the drain limit. Once it passes, a held query
-/// is dropped unresolved, and one that was resolving goes unanswered.
 fn a_held_query_is_dropped_once_the_drain_limit_passes() {
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
     let handler = Arc::new(SlowFallback::default());
@@ -308,7 +291,6 @@ fn a_held_query_is_dropped_once_the_drain_limit_passes() {
         "유예가 지나 버린 질의를 세지 않았습니다"
     );
 
-    // The stop sets the deadline while the query resolves, and it passes before the answer.
     let until = Arc::new(OnceLock::new());
     let crossing = spares(&until);
     let dropped = fallbacks_dropped();
@@ -338,9 +320,6 @@ fn a_held_query_is_dropped_once_the_drain_limit_passes() {
 }
 
 #[test]
-/// A reader no spare serves answers what it held for itself, and resolves it without its handle on
-/// the socket: a stop leaves it at the drain deadline as it leaves a spare, the port is free, and
-/// the answer never goes out.
 fn a_reader_resolving_what_it_held_is_left_behind() {
     let modes = if cfg!(unix) {
         vec![false, true]
@@ -403,8 +382,6 @@ fn a_reader_resolving_what_it_held_is_left_behind() {
 }
 
 #[test]
-/// A spare still resolving at the drain deadline holds up neither the stop nor the port, and its
-/// answer never goes out, whether the queue started it or a reactor's worker lent itself.
 fn a_spare_resolving_past_the_drain_deadline_is_left_behind() {
     let modes = if cfg!(unix) {
         vec![(1, false), (2, true)]

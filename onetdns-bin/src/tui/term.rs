@@ -1,5 +1,3 @@
-//! Raw keyboard input and the alternate screen.
-
 use std::io::Write;
 
 use super::view::Key;
@@ -14,8 +12,7 @@ pub(super) fn write(text: &str) {
     let _ = out.flush();
 }
 
-/// Decodes the keys the console uses; other input is dropped. Returns how many bytes it used: an
-/// escape sequence that `bytes` ends inside is left for the next read to finish.
+/// Returns how many bytes it used; an unfinished escape sequence waits for the next read.
 #[cfg(any(unix, test))]
 fn parse_keys(bytes: &[u8], keys: &mut Vec<Key>) -> usize {
     let mut at = 0;
@@ -42,8 +39,7 @@ fn parse_keys(bytes: &[u8], keys: &mut Vec<Key>) -> usize {
     at
 }
 
-/// `bytes` starts with Esc. Returns the key and the bytes the sequence used, or `None` while the
-/// sequence is unfinished.
+/// None while the sequence is unfinished.
 #[cfg(any(unix, test))]
 fn escape(bytes: &[u8]) -> Option<(Option<Key>, usize)> {
     match bytes.get(1)? {
@@ -93,7 +89,6 @@ mod unix {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     const VDISABLE: libc::cc_t = libc::_POSIX_VDISABLE;
 
-    /// Terminal settings to put back.
     pub(crate) struct Saved(libc::termios);
 
     impl Saved {
@@ -125,7 +120,7 @@ mod unix {
             .to_vec()
         }
 
-        /// Bytes `to_bytes` made in a process on the same system.
+        /// Only bytes `to_bytes` made on the same system.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
             (bytes.len() == std::mem::size_of::<libc::termios>()).then(|| {
@@ -143,8 +138,7 @@ mod unix {
         !term.is_empty() && term != "dumb" && foreground
     }
 
-    /// Keys arrive one by one without echo. Ctrl+C still raises SIGINT; Ctrl+Z and Ctrl+\ are off
-    /// because stopping or killing the process would leave the terminal in this state.
+    /// Ctrl+Z and Ctrl+\ are off, as they would leave the terminal in this state.
     pub(in crate::tui) fn enter() -> Option<Saved> {
         let saved = Saved::capture()?;
         let mut raw = saved.0;
@@ -178,15 +172,13 @@ mod unix {
         }
     }
 
-    /// The start of an escape sequence the last read ended inside.
     #[derive(Default)]
     pub(in crate::tui) struct Keyboard {
         pending: Vec<u8>,
     }
 
     impl Keyboard {
-        /// Waits up to `timeout` for input. A sequence still unfinished when input pauses for
-        /// that long was a lone Esc or noise, and is dropped.
+        /// A sequence still unfinished after `timeout` was a lone Esc or noise.
         pub(in crate::tui) fn read(&mut self, timeout: Duration, keys: &mut Vec<Key>) {
             let mut poll = libc::pollfd {
                 fd: 0,
@@ -284,7 +276,6 @@ mod windows {
         ) -> i32;
     }
 
-    /// Console modes to put back.
     pub(crate) struct Saved {
         input: isize,
         output: isize,
@@ -373,7 +364,6 @@ mod windows {
     pub(in crate::tui) struct Keyboard {}
 
     impl Keyboard {
-        /// Waits up to `timeout` for input.
         pub(in crate::tui) fn read(&mut self, timeout: Duration, keys: &mut Vec<Key>) {
             let input = handle(STD_INPUT_HANDLE);
             let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);

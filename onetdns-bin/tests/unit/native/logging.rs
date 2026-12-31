@@ -1,12 +1,7 @@
-//! What the query log and dnstap record about each answer.
-
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
-/// The same name under an ordinary block rule must get an answer, which shows the silence comes
-/// from the rule. A log entry with the block response's code would make the operator believe the
-/// client received that answer.
 fn filter_noresponse_answers_nothing_and_logs_the_drop() {
     let blocked = server("||quiet.test^\n")
         .handle(&q("quiet.test"), &ctx())
@@ -56,8 +51,6 @@ fn a_failure_on_a_client_route_is_logged_as_that_route() {
     );
 }
 
-/// Swaps an engine in, as a reload would, while a query resolves. Names under `failed.` get
-/// SERVFAIL, which is logged on a path of its own.
 struct ReloadWhileResolving {
     filter: Arc<SharedFilter>,
     next: Arc<BlockEngine>,
@@ -104,7 +97,6 @@ fn a_query_is_logged_with_the_client_entry_it_matched() {
 }
 
 #[test]
-/// A reload can land while a query resolves, and the new engine may log the client differently.
 fn a_query_is_logged_as_the_engine_that_judged_it_says() {
     let engine = |ignore_querylog| {
         Arc::new(
@@ -154,7 +146,6 @@ fn a_query_is_logged_as_the_engine_that_judged_it_says() {
 }
 
 #[test]
-/// A query of a type the rule has no records for gets none, so only the detail shows the target.
 fn rewrite_log_names_the_rule_target() {
     let (recorder, stats) = querylog_recorder();
     let s = server("||rw.test^$dnsrewrite=192.0.2.7\n").with_recorder(Some(recorder));
@@ -177,7 +168,6 @@ fn rewrite_log_names_the_rule_target() {
 }
 
 #[test]
-/// The structured path records a query before the transport encodes the response.
 fn structured_responses_log_the_size_that_went_out() {
     let (recorder, stats) = querylog_recorder();
     let s = server("||blocked.test^\n").with_recorder(Some(recorder));
@@ -201,13 +191,11 @@ fn structured_responses_log_the_size_that_went_out() {
 }
 
 #[test]
-/// The client got TC and none of the answers, and asks again over TCP.
 fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
     let (recorder, stats) = querylog_recorder();
     let s = server("||cut.test^$dnsrewrite=192.0.2.7\n").with_recorder(Some(recorder));
     let request = q("cut.test");
     let mut wire = onetdns_proto::Writer::new();
-    // Fits the question but not the answer.
     let mut out = onetdns_runtime::Datagram::within(&request, &mut wire, 40);
     assert!(s.respond(&request, &ctx(), Instant::now(), &mut out));
     let sent = Message::parse(&wire.buf).unwrap();
@@ -230,7 +218,6 @@ fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
 }
 
 #[test]
-/// dnstap gets the bytes the client got, not the response before the transport cut it.
 fn dnstap_logs_the_response_as_it_went_out() {
     let dir = ScratchDir::new();
     let path = dir.join("tap.fstrm");

@@ -32,7 +32,6 @@ fn other_handles_neither_hold_the_lock_nor_are_kept_out() {
 
 #[cfg(unix)]
 #[test]
-/// A duplicate handle to the same open file stands in for a child that inherited it.
 fn a_released_lock_ignores_inherited_handles() {
     let dir = ScratchDir::new();
     let path = dir.join("inherited");

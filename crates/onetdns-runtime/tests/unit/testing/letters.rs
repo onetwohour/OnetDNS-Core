@@ -12,26 +12,18 @@ use crate::stream::{
 };
 use crate::{RequestCtx, Transport};
 
-/// What a session holds after the command `k`. After `m` it holds more than there is.
 pub(crate) const KEPT: usize = 1_000;
 
-/// How long a session goes on once it is closed.
 pub(crate) const CLOSING: Duration = Duration::from_millis(300);
 
-/// A service whose datagrams have one byte for what they are, eight for their connection and then
-/// commands of one byte each. Those that are `o` open a connection, and those that are `?` get a
-/// reply.
 #[derive(Clone, Default)]
 pub(crate) struct Letters(pub(crate) Arc<Post>);
 
 #[derive(Default)]
 pub(crate) struct Post {
     pub(crate) ignoring: AtomicBool,
-    /// The socket and the thread each connection came to.
     pub(crate) opened: Mutex<Vec<(usize, ThreadId)>>,
-    /// What each session was allowed, the first time at its start.
     pub(crate) rooms: Mutex<Vec<usize>>,
-    /// The command `p` waits here for one.
     pub(crate) passes: Mutex<Option<Receiver<()>>>,
 }
 
@@ -117,7 +109,6 @@ impl Letter {
         self.out.push_back(words.into());
     }
 
-    /// The rest of the datagram, once the lane has room for it.
     fn ask(&mut self, at: usize, queries: &mut Queries<'_>) -> Next {
         let ctx = RequestCtx {
             src: self.client,
@@ -252,7 +243,6 @@ impl Correspondent {
         }
     }
 
-    /// With its connection open.
     pub(crate) fn opened(server: SocketAddr, route: Route) -> Self {
         let correspondent = Self::of(server, route);
         correspondent.send(b'o', b"!");
@@ -282,7 +272,6 @@ impl Correspondent {
         String::from_utf8_lossy(&self.receives()).into_owned()
     }
 
-    /// Whether its connection answers, and not the listener for want of one.
     pub(crate) fn is_connected(&self) -> bool {
         self.send(b'?', b"!");
         self.hears() == "!"

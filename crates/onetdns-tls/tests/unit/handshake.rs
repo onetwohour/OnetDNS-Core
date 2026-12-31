@@ -6,9 +6,6 @@ fn header(kind: HandshakeType, len: usize) -> Vec<u8> {
 }
 
 #[test]
-/// A type the read does not take fails on its first byte, and a length past what the type
-/// allows on the four header bytes, so the reader never buffers toward either; a length at the
-/// limit waits for its body.
 fn a_refused_message_fails_before_its_body() {
     let mut other_type = HandshakeReader::new();
     other_type.feed(&[HandshakeType::Certificate.0]).unwrap();
@@ -45,8 +42,6 @@ fn a_refused_message_fails_before_its_body() {
 }
 
 #[test]
-/// Even the longest Certificate the length field allows holds only what the budget gives, and
-/// a message taken whole gives its room back.
 fn a_message_still_arriving_holds_only_what_its_budget_gives() {
     let budget = Arc::new(Budget::new(64 * 1024));
     let mut reader = HandshakeReader::drawing_on(budget.clone());

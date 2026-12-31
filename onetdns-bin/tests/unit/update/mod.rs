@@ -1,8 +1,4 @@
-//! Pins the update contract. An older version downloads, checks, and launches the newer one, and
-//! each reads the records the other writes, so these shapes bind two versions.
-//!
-//! If this breaks, the contract changed. Adding a key older versions may skip only updates the
-//! fixtures; any other change bumps CONTRACT with them, or older versions misread the new format.
+//! If this breaks, the contract changed: bump CONTRACT unless older versions may skip it.
 
 use super::manifest::{self, Scheme};
 use super::record::{Record, State};
@@ -41,8 +37,7 @@ fn argv(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
-/// Signatures over the raw bytes. The ML-DSA-87 key and signature come from OpenSSL, as the
-/// release workflow makes them; testdata/README.md says how.
+/// The ML-DSA-87 key and signature come from OpenSSL; see testdata/README.md.
 fn manifest_fixture_opens() {
     let key = SigningKey::from_bytes(&[42; 32]);
     let (ml_dsa_key, ml_dsa_signature) =
@@ -93,7 +88,6 @@ fn manifest_fixture_opens() {
 }
 
 #[test]
-/// Writing back what was read must be byte-identical.
 fn record_fixture_round_trips() {
     let record = Record::parse(RECORD).expect("계약 1 의 기록");
     assert_eq!(record.state, State::Reverted);
@@ -103,7 +97,6 @@ fn record_fixture_round_trips() {
 }
 
 #[test]
-/// What a later version adds, at the top of the manifest, in an asset, and in a record.
 fn keys_a_later_version_adds_are_skipped() {
     let key = SigningKey::from_bytes(&[42; 32]);
     let keys = manifest::parse_keys(&format!(
@@ -134,16 +127,11 @@ fn keys_a_later_version_adds_are_skipped() {
 }
 
 #[test]
-/// The --version output the preflight compares.
 fn version_line_is_product_and_version() {
     assert_eq!(version_line("0.1.0-alpha.6"), "OnetDNS 0.1.0-alpha.6");
 }
 
 #[test]
-/// An older supervisor launches the new binary with its own arguments, and the service
-/// registration uses the older version's command line; if the new version cannot parse them, it
-/// exits before reading the record and the trial never runs. The preflight's config check
-/// command is included.
 fn server_start_command_lines_parse() {
     let Ok(Command::Run {
         config,
@@ -207,8 +195,6 @@ fn server_start_command_lines_parse() {
 }
 
 #[test]
-/// The workflow writes UPDATE_CONTRACT as format. Bumping only CONTRACT would ship a changed
-/// format under the old number, and older versions would fail installing it automatically.
 fn release_workflow_writes_this_contract_number() {
     let declared: Vec<&str> = include_str!("../../../../.github/workflows/release.yml")
         .lines()
@@ -219,7 +205,6 @@ fn release_workflow_writes_this_contract_number() {
 }
 
 #[test]
-/// The workflow reads the key list and writes each signature asset under the same names.
 fn release_workflow_signs_with_every_scheme() {
     let workflow = include_str!("../../../../.github/workflows/release.yml");
     for scheme in Scheme::ALL {

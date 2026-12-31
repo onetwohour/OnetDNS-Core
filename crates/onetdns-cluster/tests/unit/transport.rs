@@ -15,8 +15,7 @@ const QUICK_ELECTION: Config = Config {
     snapshot_log_bytes: 256,
 };
 
-/// Nodes 1 and up on loopback ports. Every listener is bound up front, so no other socket takes the
-/// address of a node that starts late; frames sent to it until then wait in the backlog.
+/// Every listener is bound up front, so no other socket takes a late node's address.
 struct Cluster {
     timing: Config,
     members: Vec<(NodeId, SocketAddr)>,
@@ -40,7 +39,6 @@ impl Cluster {
         }
     }
 
-    /// One node that leads already.
     fn single(machine: impl StateMachine) -> Self {
         let mut cluster = Self::new(1, QUICK_ELECTION);
         cluster.start(1, TEST_VERSION, machine).unwrap();
@@ -76,7 +74,6 @@ impl Cluster {
         Ok(())
     }
 
-    /// Waits until one of `ids` leads and all of them know it.
     fn elect(&self, ids: &[NodeId]) -> NodeId {
         let mut leader = None;
         let elected = wait_until(|| {
@@ -96,7 +93,6 @@ impl Cluster {
         &self.nodes[&id]
     }
 
-    /// What `id` says of `peer` in its status.
     fn view(&self, id: NodeId, peer: NodeId) -> String {
         let status = self.node(id).status_json("Native", 1);
         let start = status
@@ -119,7 +115,6 @@ impl Drop for Cluster {
     }
 }
 
-/// Keeps every entry it applies in one string; that is its snapshot too.
 #[derive(Clone, Default)]
 struct Record(Arc<Mutex<Vec<u8>>>);
 
@@ -145,7 +140,6 @@ impl StateMachine for Record {
     }
 }
 
-/// Calls a function for every entry and keeps nothing.
 struct OnApply<F>(F);
 
 impl<F> StateMachine for OnApply<F>
@@ -176,7 +170,6 @@ fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// Proposes `entries` at the same time, each from its own thread.
 fn propose_together(
     node: &RaftHandle,
     entries: impl ExactSizeIterator<Item = String>,
@@ -222,8 +215,6 @@ fn shutdown_drains_an_already_appended_proposal() {
 }
 
 #[test]
-/// A machine that waits on what its owner holds while stopping the node gives the entry up. Waiting
-/// for it to apply would wait out the whole drain, and calling it a failure would report one.
 fn shutdown_does_not_wait_for_an_entry_the_machine_gives_up() {
     let cluster = Cluster::single(OnApply(|_: &[u8]| Err(ApplyError::Stopping)));
     let node = cluster.node(1);
@@ -261,7 +252,6 @@ fn a_refused_proposal_never_enters_the_log() {
 }
 
 #[test]
-/// A stop that comes while the check runs, as one whose drain timed out, leaves the log as it was.
 fn a_proposal_whose_check_outlasts_the_stop_never_enters_the_log() {
     let cluster = Cluster::single(Record::default());
     let node = cluster.node(1);
@@ -278,8 +268,6 @@ fn a_proposal_whose_check_outlasts_the_stop_never_enters_the_log() {
 }
 
 #[test]
-/// A check that ran while an earlier entry was still applying would judge a state the entry never
-/// applies to.
 fn a_proposal_is_checked_after_every_earlier_entry_applies() {
     let applied = Arc::new(AtomicBool::new(false));
     let applied_in_machine = applied.clone();
@@ -309,7 +297,6 @@ fn a_proposal_is_checked_after_every_earlier_entry_applies() {
 }
 
 #[test]
-/// An entry that goes in between the check and the append changes the state the check judged.
 fn a_proposal_overtaken_by_another_is_checked_again() {
     let cluster = Cluster::single(Record::default());
     let node = cluster.node(1);
@@ -458,7 +445,6 @@ fn offline_follower_recovers_state_through_authenticated_snapshot_transport() {
 }
 
 #[test]
-/// Otherwise a healthy cluster would elect a new leader.
 fn slow_state_machine_application_does_not_starve_heartbeats() {
     let applying = Arc::new(AtomicBool::new(false));
     let mut cluster = Cluster::new(
@@ -495,8 +481,6 @@ fn slow_state_machine_application_does_not_starve_heartbeats() {
 }
 
 #[test]
-/// Retrying would apply the entries before it again and could pass once the cause is gone, on a
-/// node that already reported itself stopped.
 fn an_entry_that_fails_to_apply_is_not_applied_again() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_in_machine = calls.clone();
@@ -541,8 +525,7 @@ fn spawn_rejects_versions_peers_would_refuse() {
     }
 }
 
-/// Whether the node keeps the connection. It closes a refused one right after accepting it and
-/// sends nothing on the others.
+/// A refused connection is closed right after accept; the others get nothing.
 fn held(stream: &mut TcpStream) -> bool {
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -598,7 +581,6 @@ fn a_silent_connection_does_not_hold_the_stop_up() {
 }
 
 #[test]
-/// What a node sends on a dead connection is lost without an error.
 fn a_connection_to_a_silent_peer_is_replaced() {
     let mut cluster = Cluster::new(2, QUICK_ELECTION);
     let silent = cluster.listeners.remove(&2).unwrap();
@@ -634,9 +616,6 @@ fn an_ipv4_peer_may_connect_to_an_ipv6_listener() {
 }
 
 #[test]
-/// Nodes 1 and 2 share a version, elect a leader and commit a change. Node 3 runs another
-/// version: its frames pass authentication but are dropped, so it learns no leader and applies
-/// nothing. Each side still records the other's version.
 fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
     let records = [(); 3].map(|()| Record::default());
     let mut cluster = Cluster::new(

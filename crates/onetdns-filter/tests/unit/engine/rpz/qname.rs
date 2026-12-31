@@ -13,7 +13,6 @@ fn rpz_parts(zone: &str) -> EngineParts {
     parts
 }
 
-/// The verdict, its stage, and the rule behind it, as `explain` gives them.
 fn judged(engine: &BlockEngine, asked: &str) -> String {
     let explained = engine.explain(&name(asked), RecordType::A, &client());
     format!(
@@ -36,8 +35,6 @@ fn records(text: &[&str]) -> FilterVerdict {
 }
 
 #[test]
-/// A `*.` owner that matched the name itself would let `*.example passthru` open `example` that an
-/// `example` trigger blocks.
 fn a_wildcard_owner_covers_only_the_names_under_it() {
     let engine = engine_with(rpz_parts("*.wild.test CNAME .\n"));
     assert_eq!(judged(&engine, "wild.test."), "Allow DefaultAllow -");
@@ -52,8 +49,6 @@ fn a_wildcard_owner_covers_only_the_names_under_it() {
 }
 
 #[test]
-/// The `*` owner right below the apex is the farthest `*.` owner: it covers one-label names, any
-/// nearer trigger wins over it, and the root itself is not under it.
 fn the_root_wildcard_is_the_farthest_wildcard() {
     let engine = engine_with(rpz_parts(
         "* CNAME .
@@ -89,8 +84,6 @@ exact.test CNAME *.
 }
 
 #[test]
-/// RPZ looks at the owner equal to the name first, whatever the actions; ordering by action would
-/// let a wildcard passthru open a blocked owner or a wildcard rewrite cover an exempted one.
 fn an_owner_beats_a_wildcard_above_it() {
     let engine = engine_with(rpz_parts(
         "example.test CNAME .
@@ -137,7 +130,6 @@ fn the_nearest_wildcard_wins() {
 }
 
 #[test]
-/// An RPZ owner's local data is one RRset; keeping only the last record would drop the rest.
 fn local_data_on_one_owner_is_one_answer() {
     let engine = engine_with(rpz_parts(
         "host.test A 192.0.2.1
@@ -187,8 +179,6 @@ fn local_data_stops_at_what_one_message_can_carry() {
 }
 
 #[test]
-/// A trigger answers where a list rule with the same answer would: list rules of earlier stages
-/// still win, and it beats those of later stages.
 fn a_trigger_takes_the_stage_of_a_list_rule_with_the_same_answer() {
     let mut parts = rpz_parts(
         "listed.test CNAME rpz-passthru.
@@ -233,9 +223,6 @@ blocked.test CNAME .
 }
 
 #[test]
-/// In its stage a trigger comes after the rules without `$dnsrewrite` and before the `$dnsrewrite`
-/// rules and local zones. Config rewrites and `$dnsrewrite` answers share one lookup, so both come
-/// before RPZ local data.
 fn a_trigger_follows_the_plain_rules_of_its_stage() {
     let mut parts = rpz_parts(
         "sub.plain.test CNAME .
@@ -327,8 +314,6 @@ kept.test CNAME .
 }
 
 #[test]
-/// A zone read after freezing ranks after the frozen triggers: it neither replaces nor joins one on
-/// their owners, and their `*.` owners still cover its owners.
 fn a_zone_read_after_freezing_ranks_after_the_frozen_triggers() {
     let mut parts =
         rpz_parts("host.test A 192.0.2.1\nold.test CNAME .\n*.w.test CNAME .\n* CNAME *.\n");
@@ -372,7 +357,6 @@ fn a_zone_read_after_freezing_ranks_after_the_frozen_triggers() {
     );
 }
 
-/// An engine built from these zones, read in order.
 fn zones_engine(zones: &[&str]) -> BlockEngine {
     let mut parts = EngineParts::default();
     for zone in zones {
@@ -382,8 +366,6 @@ fn zones_engine(zones: &[&str]) -> BlockEngine {
 }
 
 #[test]
-/// RPZ takes the trigger of the first zone that has one for the name, before an owner equal to
-/// it and before a nearer `*.` owner in a later zone.
 fn the_first_zone_with_a_trigger_decides() {
     let wildcard = "*.example.test CNAME .\n";
     let owner = "ads.example.test CNAME rpz-passthru.\n";
@@ -425,7 +407,6 @@ fn the_first_zone_with_a_trigger_decides() {
 }
 
 #[test]
-/// Local data on one owner adds up within a zone; a later zone's records do not join it.
 fn local_data_of_a_later_zone_does_not_join() {
     let engine = zones_engine(&["host.test A 192.0.2.1\n", "host.test A 192.0.2.2\n"]);
     assert_eq!(
@@ -438,7 +419,6 @@ fn local_data_of_a_later_zone_does_not_join() {
 }
 
 #[test]
-/// Each trigger's source is a position in the actions; one past them is a corrupt cache.
 fn frozen_triggers_must_point_at_an_action() {
     let mut exact = DomainSet::default();
     exact.add_exact_src("a.test", 1);

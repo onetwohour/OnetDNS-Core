@@ -1,6 +1,3 @@
-//! The config file used without `--config`, created with a control token on first start,
-//! and the dashboard a start turns on when the config leaves `control_listen` unset.
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +10,6 @@ use crate::error::BoxResult;
 use crate::tui;
 use crate::{CONFIG_FILE_NAME, DEFAULT_CONTROL_LISTEN, PRODUCT_NAME};
 
-/// `--no-web`, as this process was started.
 static NO_WEB: AtomicBool = AtomicBool::new(false);
 
 /// Set once, before the first config is read.
@@ -21,12 +17,10 @@ pub(crate) fn start_without_web(no_web: bool) {
     NO_WEB.store(no_web, Ordering::Relaxed);
 }
 
-/// The dashboard a config without `control_listen` runs, started or applied.
 pub(crate) fn default_control_listen() -> Option<SocketAddr> {
     (!NO_WEB.load(Ordering::Relaxed)).then_some(DEFAULT_CONTROL_LISTEN)
 }
 
-/// Values in the config win.
 pub(crate) fn apply_web_defaults(cfg: &mut Config, config_path: Option<&std::path::Path>) {
     if cfg.control_listen.is_some() {
         return;
@@ -53,7 +47,7 @@ pub(crate) fn apply_web_defaults(cfg: &mut Config, config_path: Option<&std::pat
             }
         }
     }
-    // Whoever wrote the token into the config already knows it, so only the address is shown.
+    // Whoever wrote the token into the config already knows it.
     let mut banner = vec![format!("Dashboard: http://{addr}/")];
     if auto_token {
         banner.push(format!("Token: {}", cfg.control_token.as_str()));
@@ -68,7 +62,6 @@ pub(crate) fn apply_web_defaults(cfg: &mut Config, config_path: Option<&std::pat
     tui::print_block(&banner);
 }
 
-/// Writes a generated control token into the config file.
 fn persist_control_token(path: &std::path::Path, token: &str) -> Result<(), String> {
     let text =
         onetdns_core::SecretString::from(Config::read_text(path).map_err(|e| e.to_string())?);
@@ -90,7 +83,6 @@ fn auto_config_path() -> Option<PathBuf> {
     base.map(|b| b.join(PRODUCT_NAME).join(CONFIG_FILE_NAME))
 }
 
-/// The config file OnetDNS reads without `--config`, if it exists.
 pub(crate) fn existing_auto_config() -> Option<PathBuf> {
     auto_config_path().filter(|path| path.is_file())
 }
@@ -100,9 +92,6 @@ const CONFIG_ACCESS_HINT: &str = "If OnetDNS last ran as administrator, run it a
 #[cfg(not(windows))]
 const CONFIG_ACCESS_HINT: &str = "Check the owner and permissions of the file";
 
-/// The config file a start reads: the one given, else the one used without `--config`. A start
-/// with the dashboard creates that file when it is missing, since the dashboard's token is kept
-/// there; a start without the dashboard reads it only when it exists.
 pub(crate) fn start_config(given: Option<PathBuf>, no_web: bool) -> BoxResult<Option<PathBuf>> {
     if given.is_some() {
         return Ok(given);
@@ -129,8 +118,7 @@ fn open_auto_config(path: PathBuf, create: bool) -> BoxResult<Option<PathBuf>> {
     settle_auto_config(path, exists, prepared)
 }
 
-/// An existing config that cannot be used stops the start: running on defaults would hide its
-/// settings and accounts behind a first-time setup. With no file there is nothing to hide.
+/// Defaults would hide its settings and accounts behind a first-time setup.
 fn settle_auto_config(
     path: PathBuf,
     exists: bool,
@@ -184,8 +172,7 @@ fn prepare_auto_config(path: &std::path::Path, exists: bool) -> std::io::Result<
     Ok(())
 }
 
-/// A double-clicked program's window closes when it exits, taking the reason with it. Timed, so
-/// a hidden console cannot hang.
+/// A double-clicked program's window closes on exit, taking the reason with it.
 #[cfg(windows)]
 fn hold_console_window(message: &str) {
     #[link(name = "kernel32")]

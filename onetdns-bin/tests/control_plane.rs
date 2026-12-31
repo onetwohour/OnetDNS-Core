@@ -1,10 +1,3 @@
-//! Checks that control-plane safeguards remain in the source. The applied config and the one being
-//! edited differ; mixing them shows changed values on screen while the server keeps the old ones,
-//! with no way back. So this checks the boundary between them, the rollback order, and the paths
-//! that keep stats and audit records across restarts.
-//!
-//! Some items name test functions; removing those tests fails here.
-
 mod common;
 
 use common::{dashboard_logic, production_files, read, rust_sources};
@@ -131,7 +124,6 @@ fn require(source: &str, required: &[&str], subject: &str) {
     );
 }
 
-/// Every file, not a chosen list, so code that moves stays covered.
 fn bin_source() -> String {
     production_files(&["onetdns-bin/src"])
         .iter()
@@ -207,7 +199,6 @@ fn an_invalid_desired_file_is_reported_rather_than_replaced() {
 }
 
 #[test]
-/// The Windows service runs this loop too, in the worker its supervisor starts.
 fn session_rollback_comes_after_its_checkpoint() {
     let source = bin_source();
     let checkpoint = source

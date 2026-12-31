@@ -1,5 +1,4 @@
 #!/bin/sh
-# 계측 바이너리(coldprof)로 콜드-미스 구간별 시간을 수집한다(임시 측정용).
 # usage: unshare -rn sh -c 'ip link set lo up; sh run-coldprof.sh BENCHDIR AUTH_BIN PROF_BIN'
 set -eu
 H=${1:?benchdir}
@@ -10,7 +9,7 @@ mkdir -p "$WORK"
 SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cp "$SRC/onetdns-recurse.toml" "$WORK/onetdns-recurse.toml"
 
-# 자기가 시작한 PID만 회수한다. 이름으로 pkill하면 호스트에서 돌던 남의 프로세스까지 죽인다.
+# By PID: pkill by name would also kill processes this script did not start.
 PIDS=""
 cleanup() {
   for p in $PIDS; do kill "$p" 2>/dev/null || true; done

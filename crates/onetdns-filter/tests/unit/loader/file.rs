@@ -3,7 +3,6 @@ use crate::loader::{load_parts, load_parts_with_subscriptions, SubscriptionSourc
 use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
-/// A half-applied file must not happen.
 fn invalid_utf8_file_is_rejected_before_any_rule_is_applied() {
     let dir = ScratchDir::new();
     let path = dir.join("filter-invalid-utf8.list");
@@ -37,7 +36,6 @@ fn a_list_is_read_up_to_its_limit_and_refused_past_it() {
 }
 
 #[test]
-/// Otherwise the filter would silently disappear.
 fn configured_filter_files_cannot_fail_open() {
     let dir = ScratchDir::new();
     let missing = dir.join("filter-missing.list");

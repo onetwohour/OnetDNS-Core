@@ -1,7 +1,6 @@
 use super::*;
 
 impl PasswordGuesses {
-    /// Through the lookup a claim makes, so a replaced password reads as starting over.
     pub(crate) fn failures(&self, name: &[u8; 32], password: &[u8; 32]) -> u8 {
         self.0.lock_recover().account(name, password).failures
     }

@@ -24,7 +24,6 @@ fn ids(conns: impl IntoIterator<Item = Conn>) -> Vec<usize> {
     conns.into_iter().map(|conn| conn.id).collect()
 }
 
-/// A pool of one shard, so every key hashed by it lands in that shard.
 fn one_shard(cap: usize, no_reuse: usize) -> Sharded<IdlePool<usize, Conn>> {
     Sharded::with_hasher(1, |_, hasher| IdlePool::new(cap, no_reuse, hasher))
 }
@@ -68,7 +67,6 @@ fn a_server_that_left_a_connection_unanswered_has_none_kept() {
 fn a_full_pool_lets_go_of_the_connection_unused_longest() {
     let cap = 4;
     for crowded in [false, true] {
-        // The places run out before the pool is full.
         let room = if crowded { cap * 2 } else { cap };
         let shards = one_shard(room, 1);
         let key = |key| shards.hashed(key);
@@ -104,7 +102,6 @@ fn connections_their_servers_closed_go_as_others_come() {
     assert_eq!(put(3, open(3)), []);
     assert_eq!(put(4, closed(4)), [2]);
     assert_eq!(put(5, open(5)), [4]);
-    // Past the last connection the check starts over.
     pool.conns.get_mut(&1).unwrap().1.open = false;
     let swept: Vec<_> = (0..4).flat_map(|_| ids(pool.sweep())).collect();
     assert_eq!(swept, [0]);
@@ -128,7 +125,6 @@ fn closed_connections_make_room_before_an_open_one_goes() {
 fn connections_and_servers_not_reused_take_their_parts() {
     let shared: SharedIdle<usize, Conn> = SharedIdle::new();
     let part = server_table_bytes();
-    // Two of the parts are here, and one each goes to the statuses and the tickets.
     assert!(4 * part <= Holder::AuthorityServers.bytes());
     let shards = shared.shards.each().count();
     let conns: usize = shared.shards.each().map(|shard| shard.cap).sum();

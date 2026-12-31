@@ -1,5 +1,3 @@
-//! Config, clients and messages that the tests of several modules share.
-
 use std::net::Ipv6Addr;
 
 use crate::dhcp6::message::{Options, Request, OPT_CLIENT_ID, OPT_IA_ADDR, OPT_IA_NA, SOLICIT};
@@ -38,7 +36,6 @@ impl Message {
         }
     }
 
-    /// `None` when absent or repeated.
     pub(super) fn option(&self, code: u16) -> Option<&[u8]> {
         let mut matching = self.options.iter().filter(|(c, _)| *c == code);
         let value = matching.next()?.1.as_slice();
@@ -46,7 +43,6 @@ impl Message {
     }
 }
 
-/// The reply to the message as it arrives.
 pub(super) fn answer(
     message: &Message,
     pool: &mut Lease6Pool,

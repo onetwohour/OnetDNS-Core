@@ -1,7 +1,5 @@
 #!/bin/sh
-# 재귀 정상상태 인터리브. 비특권 network namespace 안에서 실행한다.
-# usage: unshare -rn sh -c 'ip link set lo up; sh run-recurse-bench.sh BENCHDIR ONETDNS_BIN [RATE=40000]'
-# BENCHDIR 예: /home/ubuntu/onetdns-bench/recurse
+# usage: unshare -rn sh -c 'ip link set lo up; sh run-recurse-bench.sh BENCHDIR BIN [RATE=40000]'
 set -eu
 H=${1:?usage: run-recurse-bench.sh BENCHDIR ONETDNS_BIN [RATE]}
 BIN=${2:?onetdns binary path}
@@ -13,8 +11,6 @@ fi
 Q="$H/queries-recurse.txt"
 PROBE=$(awk 'NR==1{print $1}' "$Q")
 SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-# 생성물·로그는 실행자 소유의 고유 작업 디렉터리에만 쓴다. 기존 측정 자료를
-# 삭제하거나 다른 실행과 충돌하지 않는다.
 WORK="$H/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir "$WORK" || { echo "작업 디렉터리를 만들 수 없습니다: $WORK"; exit 1; }
 ROOTHINTS="$WORK/root.hints"
@@ -39,19 +35,16 @@ abort() {
 trap cleanup EXIT
 trap abort HUP INT TERM
 
-# root.hints 준비
 cat >"$ROOTHINTS" <<EOF
 .                        3600000      NS    ns.root.
 ns.root.                 3600000      A     127.0.1.1
 EOF
 
-# 엔진별 설정을 WORK로 실체화(경로 치환). PDNS-R은 config-dir의 recursor.conf를 읽는다.
 sed "s|ROOTHINTS|$ROOTHINTS|g" "$SRC/pdns-recursor.conf" >"$WORK/recursor.conf"
 sed -e "s|ROOTHINTS|$ROOTHINTS|g" -e "s|BENCHDIR|$WORK|g" "$SRC/named-recurse.conf" >"$WORK/named-recurse.conf"
 sed "s|ROOTHINTS|$ROOTHINTS|g" "$SRC/unbound-recurse.conf" >"$WORK/unbound-recurse.conf"
 cp "$SRC/onetdns-recurse.toml" "$WORK/onetdns-recurse.toml"
 
-# 3계층 권한 서버를 각각 CPU 0에 시작(위임 추적을 실제로 강제).
 taskset -c 0 "$BIN" --config "$H/authority-root.toml" --no-web --no-supervisor >"$WORK/recurse-root.log" 2>&1 &
 RPID=$!
 taskset -c 0 "$BIN" --config "$H/authority-tld.toml" --no-web --no-supervisor >"$WORK/recurse-tld.log" 2>&1 &
@@ -83,8 +76,7 @@ measure() { # $1=이름 $2..=대상 시작 커맨드(포트 5300). 회차마다 
     if ! kill -0 "$TPID" 2>/dev/null; then
       echo "  시작 실패:"; tail -n 3 "$WORK/target.log"; return 1
     fi
-    # 떠 있다고 해석하는 것은 아니다. 해석에 실패해도 dnsperf는 QPS를 보고하므로
-    # (SERVFAIL이 오히려 빠르다) 회차마다 한 이름을 직접 물어 정답을 확인한다.
+    # dnsperf reports QPS even when every query fails, so check one answer first.
     probe=$(dig +time=3 +tries=1 @127.0.0.1 -p 5300 "$PROBE" A 2>/dev/null || true)
     if ! printf '%s\n' "$probe" | grep -q "status: NOERROR" ||
        ! printf '%s\n' "$probe" | grep -q "^$PROBE"; then

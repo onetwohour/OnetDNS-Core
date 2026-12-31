@@ -1,7 +1,4 @@
-//! Columns a character takes in a terminal, counted as `wcwidth` counts them: two for East Asian
-//! wide and fullwidth characters, none for marks drawn over the character before, one otherwise.
-//! Marks of scripts missing from `ZERO` count one column; the console clears each row before it
-//! draws it, so a row that ends short leaves nothing behind.
+//! Counts as `wcwidth` does. Marks missing from `ZERO` count one column.
 
 use std::cmp::Ordering;
 
@@ -130,8 +127,7 @@ const WIDE: &[(u32, u32)] = &[
     (0x30000, 0x3FFFD),
 ];
 
-/// Combining marks, joiners and variation selectors of the common scripts and of emoji, and the
-/// Hangul vowels and finals that join the consonant before them.
+/// Combining marks, joiners, variation selectors, and Hangul vowels and finals.
 const ZERO: &[(u32, u32)] = &[
     (0x0300, 0x036F),
     (0x0483, 0x0489),

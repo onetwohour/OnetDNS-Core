@@ -2,9 +2,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
 
-/// `doh1.example.com.` from the RFC 9463 example, 18 bytes.
+/// `doh1.example.com.` from the RFC 9463 example.
 const ADN: &[u8] = b"\x04doh1\x07example\x03com\x00";
-/// alpn h2, port 443, dohpath `/q{?dns}`; 25 bytes.
+/// alpn h2, port 443, dohpath `/q{?dns}`.
 const DOH_PARAMS: &[u8] = b"\x00\x01\x00\x03\x02h2\x00\x03\x00\x02\x01\xbb\x00\x07\x00\x08/q{?dns}";
 /// alpn dot, port 853.
 const DOT_PARAMS: &[u8] = b"\x00\x01\x00\x04\x03dot\x00\x03\x00\x02\x03\x55";
@@ -79,7 +79,6 @@ fn an_announced_address_needs_a_listener_that_takes_it() {
     let here = |_| true;
     let any4 = Source::new(&config("listen_doh = [\"0.0.0.0:443\"]")).unwrap();
     assert!(any4.instances_where(&[lan6], here).unwrap().is_empty());
-    // Another server in the list need not run the service.
     let only_lan4 = |addr| addr == IpAddr::V4(lan4);
     assert_eq!(
         any4.instances_where(&[lan4, other4], only_lan4).unwrap()[0].addrs,
@@ -123,7 +122,6 @@ fn ddr_endpoints_follow_the_configured_encrypted_listeners() {
     cfg.listen_dot = vec!["127.0.0.1:853".parse().unwrap()];
     let endpoints = ddr_endpoints_from(&cfg);
 
-    // A port served on several addresses is advertised once, with those addresses for DNR.
     let doh: Vec<_> = endpoints.iter().filter(|e| e.alpn == ["h2"]).collect();
     assert_eq!(doh.len(), 2);
     assert_eq!(doh[0].port, 443);
@@ -163,11 +161,10 @@ fn ddr_endpoints_follow_the_configured_encrypted_listeners() {
         "지원 폭이 넓은 전송을 먼저 권합니다"
     );
 
-    // DNSCrypt has no ALPN for SVCB, so it is not advertised.
+    // DNSCrypt has no ALPN for SVCB.
     cfg.listen_dnscrypt = vec!["127.0.0.1:5443".parse().unwrap()];
     assert_eq!(ddr_endpoints_from(&cfg).len(), endpoints.len());
 
-    // The gateway answers on the DoH listeners, so only their records carry ohttp.
     cfg.ohttp_gateway = true;
     cfg.listen_doh3 = vec!["127.0.0.1:443".parse().unwrap()];
     for endpoint in ddr_endpoints_from(&cfg) {

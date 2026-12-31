@@ -1,5 +1,3 @@
-//! The engine in use, and the wire fast-path gate that changes with it.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -7,10 +5,8 @@ use onetdns_core::SnapshotCell;
 
 use super::BlockEngine;
 
-/// Atomically swapped engine handle that holds the fast-path gate with it.
 pub struct SharedFilter {
     swap: SnapshotCell<BlockEngine>,
-    /// Kept apart so it can be read without loading the engine.
     wire_blocked: AtomicBool,
 }
 
@@ -31,7 +27,6 @@ impl SharedFilter {
         }
     }
 
-    /// Whether this engine closes the wire fast path.
     fn blocks_wire(engine: &BlockEngine) -> bool {
         !engine.is_trivially_allow() || engine.has_rpz_ns() || engine.has_rpz_ip()
     }
@@ -40,9 +35,7 @@ impl SharedFilter {
         self.swap.load()
     }
 
-    /// Updates the fast-path gate in the same step; updated apart, there would be a window where
-    /// the new engine blocks while the gate is still open. Calls must not overlap, or one engine's
-    /// gate could stay with the other.
+    /// In one step, or the new engine would block while the gate is still open.
     pub fn store(&self, engine: Arc<BlockEngine>) {
         let wire_blocked = Self::blocks_wire(&engine);
         if wire_blocked {

@@ -1,10 +1,4 @@
-//! Storage form for the UDP fast path. A cache hit neither parses the query nor rebuilds the
-//! response: the stored response bytes go out with only the query ID, the name's case, and the
-//! remaining TTLs patched.
-//!
-//! Usable only when the response does not depend on the request, client, or time; a feature that
-//! makes it depend must add itself to the fast-path conditions. The scan accepts only queries whose
-//! answer can be reused as is; any room for a different answer sends the query to the normal path.
+//! A feature that makes a response depend on more must close the wire lane.
 
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ptr::NonNull;
@@ -13,15 +7,11 @@ use std::sync::atomic::{fence, AtomicU32, Ordering};
 use onetdns_core::Uptime;
 use onetdns_proto::{Message, RecordType, Writer, EDNS_PADDING};
 
-/// Longest cache key the wire lane handles without allocating. Longer valid queries take the
-/// structured path.
 const INLINE_KEY_CAPACITY: usize = super::key::INLINE_REQUEST_KEY_CAPACITY;
 
 pub struct ScannedQuery<'a> {
-    /// Echoed in the response.
     pub id: [u8; 2],
 
-    /// As received, for echoing the original case.
     pub qname: &'a [u8],
     pub qtype: u16,
     pub rd: bool,
@@ -31,15 +21,13 @@ pub struct ScannedQuery<'a> {
 }
 
 #[derive(Clone, Copy)]
-/// From the query's OPT, to decide whether the fast path may take the query. Options or DO mean the
-/// response has something to carry, so the structured path must take it.
+/// Options or DO mean the structured path must take the query.
 pub struct ScannedEdns {
     pub udp_payload: u16,
     pub dnssec_ok: bool,
     pub has_options: bool,
 }
 
-/// Fixed-size, so building a key does not allocate.
 struct KeyBuf {
     bytes: [u8; INLINE_KEY_CAPACITY],
     len: usize,
@@ -60,8 +48,7 @@ impl KeyBuf {
         self.len += 1;
     }
 
-    /// Takes the length as a const so the copy unrolls; a slice length is known only at run time,
-    /// and even two bytes would cost a memcpy call.
+    /// A const length lets the copy unroll; a slice would cost a memcpy call.
     #[inline(always)]
     fn push_array<const N: usize>(&mut self, value: [u8; N]) {
         let end = self.len + N;
@@ -80,22 +67,12 @@ impl ScannedQuery<'_> {
         self.key.as_slice()
     }
 
-    /// Lowercased.
     pub fn canonical_qname(&self) -> &[u8] {
         &self.key.as_slice()[3..3 + self.qname.len()]
     }
 }
 
-/// Builds the key from the query packet without parsing. The name goes into the key lowercased, and
-/// the original spelling is kept to echo back; every flag that can change the response goes into
-/// the key.
-///
-/// Rejects anything that leaves room for a different response: several questions, special types,
-/// EDNS options with content, trailing bytes. Missing one would give one query another's answer.
-///
-/// Never accepts a query the structured cache makes no key for; otherwise this path would serve a
-/// stored answer to a query the normal path resolves without the cache. Accepting less is fine,
-/// since those queries just take the normal path. None when this path cannot answer the query.
+/// Must reject every query the structured cache makes no key for.
 #[expect(clippy::too_many_lines)]
 pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
     #[cfg(test)]
@@ -110,7 +87,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
         return None;
     }
 
-    // RA and RCODE mean nothing in a query, but the structured key rejects them, so this does too.
+    // Meaningless in a query, but the structured key rejects them.
     if flags3 & 0x80 != 0 || flags3 & 0x40 != 0 || flags3 & 0x0F != 0 {
         return None;
     }
@@ -122,9 +99,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
         return None;
     }
 
-    // The name is written lowercased straight into the key, without a scratch array; copying
-    // through one would zero a 255-byte array and move the name again on every query. The key's
-    // prefix (version, semantic flags) is fixed before the name, so the order can change.
+    // Straight into the key: a scratch array would move the name twice.
     let rd = flags2 & 0x01 != 0;
     let ad = flags3 & 0x20 != 0;
     let cd = flags3 & 0x10 != 0;
@@ -133,9 +108,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
     key.push(1);
     key.push_array(semantic_flags.to_be_bytes());
     let name_start = key.len;
-    // After QTYPE and QCLASS come the EDNS tag and, with EDNS, payload, DO, and option count.
-    // Reserving that tail and the root label before writing the name keeps the pushes below in
-    // bounds in release builds too.
+    // Reserves the tail, so the pushes below stay in bounds in release builds.
     let key_suffix_len = if arcount == 1 { 11 } else { 5 };
 
     let mut pos = 12usize;
@@ -188,8 +161,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
         let udp_payload = u16::from_be_bytes([*packet.get(pos + 3)?, *packet.get(pos + 4)?]);
         let ext = packet.get(pos + 5..pos + 9)?;
 
-        // The first byte is the upper 8 bits of RCODE. The parser merges it into the header RCODE,
-        // so the structured key rejects it when nonzero.
+        // The parser merges the first byte into RCODE, which the structured key rejects.
         if ext[0] != 0 || ext[1] != 0 {
             return None;
         }
@@ -225,10 +197,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
     key.push_array(qclass.to_be_bytes());
     match edns {
         Some((payload, do_bit, _)) => {
-            // Must match the structured cache key byte for byte; otherwise promotion would never
-            // find the slot, so queries of that shape would never take this lane and would do the
-            // work twice going in and out. Only version 0 passes above, and neither side counts
-            // padding as a meaningful option, so the option count is always 0.
+            // Must match the structured key byte for byte, or promotion never finds the slot.
             key.push(1);
             key.push_array(payload.to_be_bytes());
             key.push(0);
@@ -254,16 +223,13 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
 }
 
 #[repr(C)]
-/// Header of one block holding the response bytes, TTL table, and logged answers together, so a cache
-/// entry is one allocation.
+/// Followed in the same block by the response bytes, the TTL table and logged answers.
 struct WireAllocation {
     inserted: Uptime,
 
-    /// Filter and config generation at storage.
     filter_tag: u64,
 
     refs: AtomicU32,
-    /// Length of what follows the header.
     storage_len: u32,
 
     lifetime_secs: u32,
@@ -273,8 +239,7 @@ struct WireAllocation {
     ttl_count: u16,
 }
 
-/// Owner of a block. Counted by hand instead of Arc: with no weak owners one counter is enough, and
-/// the header and contents share one allocation.
+/// Counted by hand: an Arc would add a weak count nothing uses.
 pub(crate) struct WireEntry(NonNull<WireAllocation>);
 
 // SAFETY: Contents never change after construction, and the count is atomic.
@@ -284,8 +249,7 @@ unsafe impl Send for WireEntry {}
 unsafe impl Sync for WireEntry {}
 
 impl Clone for WireEntry {
-    /// Aborts if the count grows near overflow; wrapping would free a live block and corrupt
-    /// memory.
+    /// Aborts near overflow, as wrapping would free a live block.
     fn clone(&self) -> Self {
         const MAX_REFCOUNT: u32 = i32::MAX as u32;
         let previous = self.header().refs.fetch_add(1, Ordering::Relaxed);
@@ -297,8 +261,7 @@ impl Clone for WireEntry {
 }
 
 impl Drop for WireEntry {
-    /// Release on each decrement and an Acquire fence on the last, so every other owner's accesses
-    /// happen before the free.
+    /// Release on each and Acquire on the last, so all other accesses happen before the free.
     fn drop(&mut self) {
         if self.header().refs.fetch_sub(1, Ordering::Release) != 1 {
             return;
@@ -308,8 +271,7 @@ impl Drop for WireEntry {
         let layout = wire_allocation_layout(storage_len)
             .expect("The wire cache allocation layout was validated when it was created");
 
-        // SAFETY: The last owner is gone, so nothing else reaches the block, and `layout` is the
-        // one it was allocated with.
+        // SAFETY: the last owner is gone, and `layout` is the one it was allocated with.
         unsafe {
             std::ptr::drop_in_place(self.0.as_ptr());
             dealloc(self.0.as_ptr().cast(), layout);
@@ -358,7 +320,6 @@ impl WireEntry {
         unsafe { self.0.as_ref() }
     }
 
-    /// Bytes its block takes.
     pub(crate) fn footprint(&self) -> usize {
         std::mem::size_of::<WireAllocation>() + self.header().storage_len as usize
     }
@@ -370,8 +331,7 @@ impl WireEntry {
         unsafe { std::slice::from_raw_parts(self.storage_ptr(), len) }
     }
 
-    /// Only with a single owner: changing a shared block would change it under another thread's
-    /// read. Asserts the count is 1.
+    /// Another thread may be reading a shared block.
     fn storage_mut_unique(&mut self) -> &mut [u8] {
         assert_eq!(
             self.header().refs.load(Ordering::Acquire),
@@ -406,12 +366,10 @@ impl WireEntry {
         self.header().wire_len as usize + usize::from(self.header().ttl_count) * 8
     }
 
-    /// Where each TTL sits in the response bytes.
     fn ttl_metadata(&self) -> &[u8] {
         &self.storage()[self.header().wire_len as usize..self.ttl_metadata_end()]
     }
 
-    /// The answers field of the query log, as given when stored.
     pub(crate) fn log_answers(&self) -> &[u8] {
         &self.storage()[self.ttl_metadata_end()..]
     }
@@ -425,7 +383,6 @@ impl WireEntry {
         elapsed_secs >= self.header().lifetime_secs
     }
 
-    /// None once expired.
     pub(crate) fn remaining_lifetime(&self, now: Uptime) -> Option<u32> {
         let header = self.header();
         let elapsed = self.elapsed_secs(now);
@@ -433,13 +390,11 @@ impl WireEntry {
         (remaining > 0).then_some(remaining)
     }
 
-    /// A stored answer from another generation is not used: after a blocklist update, serving the
-    /// old generation's allowed answers would delay every new block.
     pub(crate) fn matches_filter(&self, filter_tag: u64) -> bool {
         self.header().filter_tag == filter_tag
     }
 
-    /// Never below 1: a client given 0 does not cache, and its next query comes right back.
+    /// Never below 1: a client given 0 does not cache and asks again at once.
     fn age_ttls(&self, elapsed: u32, wire: &mut [u8]) {
         if elapsed == 0 {
             return;
@@ -458,13 +413,10 @@ impl WireEntry {
         Message::parse(&wire).ok()
     }
 
-    /// What `emit_at_age` writes.
     pub(crate) fn wire_len(&self) -> usize {
         self.wire().len()
     }
 
-    /// Patches only the query ID, the name's original spelling, and the TTLs. Names are not
-    /// recompressed, so the length stays the same.
     pub(crate) fn emit_at_age(
         &self,
         query: &ScannedQuery<'_>,
@@ -493,7 +445,6 @@ fn wire_allocation_layout(storage_len: usize) -> Option<Layout> {
 
 #[derive(Clone, Copy)]
 pub struct WireEntryFactory {
-    /// A nonzero floor disables this path.
     min_ttl: u32,
     max_ttl: u32,
 }
@@ -503,11 +454,7 @@ impl WireEntryFactory {
         Self { min_ttl, max_ttl }
     }
 
-    /// Records each TTL position and original value in a table, so emitting patches only those
-    /// positions without parsing.
-    ///
-    /// Truncated, error, and zero-TTL responses are not stored. A configured TTL floor disables
-    /// this path entirely, since raising TTLs changes the response.
+    /// None when a TTL floor is configured, since raising TTLs changes the response.
     pub(crate) fn prepare(
         &self,
         response_wire: &[u8],
@@ -565,7 +512,6 @@ impl WireEntryFactory {
         )
     }
 
-    /// For fixed configured addresses, whose TTL does not age, so there is no TTL table.
     pub(crate) fn prepare_fixed(
         &self,
         response_wire: &[u8],
@@ -598,14 +544,12 @@ impl WireEntryFactory {
     }
 }
 
-/// Whole and NOERROR.
 pub(crate) fn keepable(response_wire: &[u8]) -> bool {
     matches!(response_wire, [_, _, high, low, _, _, _, _, _, _, _, _, ..]
         if high & 0x02 == 0 && low & 0x0f == 0)
 }
 
-/// The entry lives only as long as its shortest TTL, since no expired record may go out. Returns
-/// the TTL positions with their original values, and the shortest TTL; None on malformed input.
+/// The shortest TTL ends the entry, as no expired record may go out.
 fn walk_response(wire: &[u8]) -> Option<(Vec<(u32, u32)>, u32)> {
     let qdcount = u16::from_be_bytes([*wire.get(4)?, *wire.get(5)?]);
     let ancount = u16::from_be_bytes([*wire.get(6)?, *wire.get(7)?]);
@@ -650,7 +594,6 @@ fn walk_response(wire: &[u8]) -> Option<(Vec<(u32, u32)>, u32)> {
     Some((ttl_offsets, min_ttl))
 }
 
-/// Where the first record begins.
 pub(crate) fn skip_questions(wire: &[u8]) -> Option<usize> {
     let count = u16::from_be_bytes([*wire.get(4)?, *wire.get(5)?]);
     (0..count).try_fold(12, |pos, _| Some(skip_name(wire, pos)? + 4))
@@ -660,7 +603,6 @@ pub(crate) struct WireRecord<'a> {
     pub rtype: RecordType,
     pub ttl: u32,
     pub rdata: &'a [u8],
-    /// Where the next record begins.
     pub end: usize,
 }
 

@@ -1,5 +1,3 @@
-//! Zone transfers (AXFR and IXFR) and the messages they are sent in.
-
 use std::sync::atomic::AtomicU64;
 
 use onetdns_control::Action;
@@ -18,7 +16,6 @@ use crate::native::response::{base_response, error_resp, finalize};
 use crate::native::NativeServer;
 
 impl NativeServer {
-    /// Sends the pre-encoded zone transfer as is, instead of encoding the zone each time.
     pub(crate) fn handle_cached_axfr_wire(
         &self,
         request: &Message,
@@ -38,7 +35,7 @@ impl NativeServer {
             return None;
         }
         let features = self.features.load();
-        // dnstap needs one entry per envelope, which pre-built bytes cannot provide.
+        // dnstap needs one entry per envelope.
         if features.dnstap.is_some() {
             return None;
         }
@@ -48,7 +45,6 @@ impl NativeServer {
         {
             return None;
         }
-        // An EDNS version this server does not speak gets BADVERS on the Message path.
         let opt = negotiate_edns(request, features.edns_buffer)
             .ok()?
             .map(|edns| {
@@ -92,7 +88,7 @@ impl NativeServer {
                     return None;
                 }
                 target.copy_from_slice(question_wire);
-                // RFC 5936: the first message answers the request's OPT, and TSIG then signs it.
+                // RFC 5936: the first message answers the request's OPT.
                 if let Some(opt) = &opt {
                     opt.encode(out);
                     let additionals = u16::from_be_bytes([out.buf[10], out.buf[11]]) + 1;
@@ -105,8 +101,7 @@ impl NativeServer {
                     Some(question.qtype),
                 );
             }
-            // Each message is signed when it goes out: a long transfer would carry a start time
-            // its last messages arrive too late for.
+            // As each goes out: a time set at the start would be too old for the last ones.
             if let Some((key, request_tsig)) = &tsig_ctx {
                 let mac = if index == 0 {
                     onetdns_dnssec::tsig::sign_response_wire(out, key, unix_now(), request_tsig)
@@ -129,8 +124,6 @@ impl NativeServer {
         Some(true)
     }
 
-    /// The client must be in `xfr_allow` and pass TSIG: a full transfer hands out every name in
-    /// the zone at once. `edns` is the OPT the answer carries.
     pub(crate) fn handle_axfr(
         &self,
         request: &Message,
@@ -188,7 +181,6 @@ impl NativeServer {
             return emit(reply.single(ResponseCode(9), None, false)).then_some(());
         };
 
-        // AXFR carries no serial; an IXFR without one is malformed.
         let ixfr_serial = if qtype == ApRt(251) {
             let Some(serial) = ixfr_client_serial(request, qname) else {
                 return emit(reply.single(ResponseCode::FormErr, None, false)).then_some(());
@@ -198,8 +190,7 @@ impl NativeServer {
             None
         };
 
-        // RFC 1995: an IXFR client at the zone's serial or past it gets the SOA alone. Only one
-        // behind it has changes to fetch, and over UDP it is told to retry over TCP.
+        // RFC 1995: a client at or past the serial gets the SOA alone.
         let behind = |serial: u32| crate::zones::serial_gt(zone.soa().serial, serial);
 
         if !ctx.transport.supports_xfr() {
@@ -239,7 +230,7 @@ impl NativeServer {
     }
 }
 
-/// The serial an IXFR client has: the SOA it puts in the authority section (RFC 1995).
+/// RFC 1995 puts it in the authority section.
 fn ixfr_client_serial(request: &Message, qname: &ApName) -> Option<u32> {
     match request.authorities.as_slice() {
         [record]
@@ -258,8 +249,7 @@ fn ixfr_client_serial(request: &Message, qname: &ApName) -> Option<u32> {
 
 const XFR_CHUNK_BUDGET: usize = onetdns_authority::XFR_CHUNK_BUDGET;
 
-/// What every message of one transfer answer shares: the request it answers, the OPT its first
-/// message carries (RFC 5936) and the TSIG that signs each message in turn.
+/// RFC 5936: only the first message carries the OPT.
 struct XfrReply<'a> {
     request: &'a Message,
     recursion_available: bool,
@@ -268,7 +258,6 @@ struct XfrReply<'a> {
 }
 
 impl XfrReply<'_> {
-    /// A message of the answer, unsigned. Only the first repeats the question and carries the OPT.
     fn message(&self, answers: Vec<ApRecord>, first: bool) -> Message {
         let mut message = base_response(self.request);
         message.header.authoritative = true;
@@ -281,7 +270,6 @@ impl XfrReply<'_> {
         finalize(message, self.edns.clone())
     }
 
-    /// The whole answer in one message.
     fn single(&self, rcode: ResponseCode, answer: Option<ApRecord>, truncated: bool) -> Message {
         let mut response = self.message(answer.into_iter().collect(), true);
         response.header.rcode = rcode.0;
@@ -298,8 +286,7 @@ impl XfrReply<'_> {
         response
     }
 
-    /// The answer in messages of up to `XFR_CHUNK_BUDGET` bytes, each built once the one before was
-    /// taken. False when `emit` stops taking them.
+    /// False when `emit` stops taking them.
     fn stream<I>(&self, records: I, emit: &mut dyn FnMut(Message) -> bool) -> bool
     where
         I: IntoIterator<Item = ApRecord>,

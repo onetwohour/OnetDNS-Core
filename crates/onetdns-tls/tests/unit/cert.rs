@@ -69,7 +69,6 @@ fn certificate_verify_roundtrip() {
 }
 
 #[test]
-/// A valid signature under a scheme that is not allowed is still illegal_parameter.
 fn tls13_certificate_verify_requires_a_requested_non_pkcs1_scheme() {
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
     use p256::pkcs8::DecodePrivateKey;

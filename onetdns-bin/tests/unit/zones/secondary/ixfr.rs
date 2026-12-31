@@ -235,9 +235,6 @@ fn ixfr_client_handles_unchanged_and_full_fallback() {
 }
 
 #[test]
-/// Each change finds its record by `Record::canonical_key`: a delete matches without regard to
-/// case, a record added in one section can be deleted in a later one, adding a record the zone
-/// holds changes only its TTL, and a record deleted once cannot be deleted again.
 fn ixfr_changes_find_their_records_by_key() {
     use onetdns_proto::{Name, RData, Record, RecordType, Soa};
     let current = onetdns_authority::parse_zone(

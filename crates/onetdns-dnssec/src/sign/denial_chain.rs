@@ -1,25 +1,19 @@
-//! The NSEC or NSEC3 chain that proves which names and types a signed zone does not have.
-
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Nsec3Params {
-    /// Each iteration adds validator CPU, so keep it small.
     pub iterations: u16,
     pub salt: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DenialMode {
-    /// Simple, but exposes every name in the zone.
     #[default]
     Nsec,
-    /// Hides names behind hashes at a higher validation cost.
     Nsec3(Nsec3Params),
 }
 
-/// The last name's next wraps to the first, which covers names past the end. Each NSEC lists NSEC
-/// and RRSIG, which exist at its owner; omitting them would prove NODATA for those types.
+/// NSEC and RRSIG exist at each owner; leaving them out would prove NODATA for them.
 pub(super) fn build_nsec_chain(ordered: &[(Name, Vec<u16>)], ttl: u32) -> Vec<Record> {
     let n = ordered.len();
     let mut nsecs = Vec::with_capacity(n);
@@ -57,8 +51,7 @@ pub(super) fn nsec3param_record(apex: &Name, p: &Nsec3Params, ttl: u32) -> Recor
     }
 }
 
-/// Sorted by hash; colliding hashes merge, since two NSEC3s at one owner are ambiguous. The apex
-/// lists NSEC3PARAM.
+/// Two NSEC3 at one owner are ambiguous, so colliding hashes merge.
 pub(super) fn build_nsec3_chain(
     apex: &Name,
     ordered: &[(Name, Vec<u16>)],
@@ -118,8 +111,6 @@ pub(super) fn build_nsec3_chain(
     out
 }
 
-/// Canonical form: windows in order, trailing zero octets trimmed, empty windows omitted. The
-/// parser accepts only this form.
 fn type_bitmap(types: &[u16]) -> Vec<u8> {
     use std::collections::BTreeMap;
     let mut windows: BTreeMap<u8, [u8; 32]> = BTreeMap::new();

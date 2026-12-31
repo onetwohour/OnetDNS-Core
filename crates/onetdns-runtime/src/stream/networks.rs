@@ -1,26 +1,18 @@
-//! Which connection closes for a new one when the process may open no more: one of the network that
-//! has the most. They take turns, and those in use are passed over.
-
 use std::collections::hash_map::{Entry, HashMap};
 use std::net::IpAddr;
 
 use onetdns_core::admission::{client_network, Lack, Socket};
 
-/// The connections of one loop, by the network each came from. Those with a socket of their own and
-/// those without make two networks, as only the first give a descriptor back.
+/// Two networks for each address block, as only connections over TCP free a descriptor.
 #[derive(Default)]
 pub(super) struct Networks {
     numbers: HashMap<(IpAddr, Socket), u32>,
     networks: Vec<Network>,
     free: Vec<u32>,
-    /// The number of the network each connection came from.
     of: Vec<u32>,
-    /// The connections of a network in the order they may close.
     connections: Rings,
-    /// The networks with as many connections as one another, in the order they may lose one.
     peers: Rings,
-    /// For each kind of socket, whose turn it is among the networks with one connection, with two,
-    /// and so on. The last has a network.
+    /// By kind of socket, then by how many connections a network has.
     ranks: [Vec<Option<u32>>; 2],
 }
 
@@ -28,12 +20,10 @@ pub(super) struct Network {
     pub address: IpAddr,
     pub count: u32,
     socket: Socket,
-    /// Whose turn it is among its connections.
     turn: Option<u32>,
 }
 
 impl Networks {
-    /// It is the last of its network to have its turn.
     pub(super) fn add(&mut self, connection: u32, client: IpAddr, socket: Socket) {
         let address = client_network(client);
         let number = match self.numbers.entry((address, socket)) {
@@ -69,13 +59,11 @@ impl Networks {
         }
     }
 
-    /// The network `connection` came from.
     pub(super) fn network(&self, connection: u32) -> &Network {
         &self.networks[self.of[connection as usize] as usize]
     }
 
-    /// The connection to close next for what is lacking. `used` tells whether one was used since it
-    /// was last asked about, and its turn passes if so.
+    /// `used` tells whether one was used since it was last asked about.
     pub(super) fn next_to_close(
         &mut self,
         lack: Lack,
@@ -117,7 +105,6 @@ impl Networks {
     }
 }
 
-/// Puts `value` at `at`, which is at most one past the end.
 fn put<T>(values: &mut Vec<T>, at: u32, value: T) {
     match values.get_mut(at as usize) {
         Some(place) => *place = value,
@@ -125,8 +112,6 @@ fn put<T>(values: &mut Vec<T>, at: u32, value: T) {
     }
 }
 
-/// Disjoint rings of numbers. Whoever keeps one keeps the number whose turn it is, and joins and
-/// leaves it through that.
 #[derive(Default)]
 struct Rings(Vec<Link>);
 
@@ -140,7 +125,6 @@ impl Rings {
         self.0[member as usize].after
     }
 
-    /// Its turn comes after those of all others in the ring.
     fn join(&mut self, turn: &mut Option<u32>, member: u32) {
         let after = *turn.get_or_insert(member);
         let before = if after == member {

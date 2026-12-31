@@ -1,6 +1,3 @@
-//! How one zone answers a query: referrals, CNAME and DNAME chains, wildcards and negative
-//! answers.
-
 use onetdns_proto::alias::MAX_ALIASES;
 use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{Name, RData, Record, RecordType};
@@ -14,41 +11,30 @@ pub(super) enum Found<'a> {
     Nothing,
 }
 
-/// How ANY is answered at a name with data.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnyAnswer {
     Every,
-    /// RFC 8482's synthesized HINFO in place of the records, unless the name holds a CNAME, which
-    /// must be answered.
+    /// RFC 8482.
     Hinfo,
 }
 
-/// Where an in-zone CNAME chase stopped. Each ending answers differently: RFC 6604 sets the rcode
-/// from the last step of the chain, so absence and NODATA cannot merge, and both need a negative
-/// SOA to be cached.
+/// RFC 6604: the last step of the chain sets the rcode.
 enum ChaseEnd {
-    /// Found the requested type, with records for the additional section.
     Answered(Vec<Record>),
     NoSuchName,
     NoData,
     Delegated(Name),
-    /// The client continues resolution.
     OutOfZone,
-    /// A DNAME rewrote the name past 255 octets: YXDOMAIN.
     TooLong,
 }
 
-/// The layer above turns this into a DNS message.
 #[derive(Debug, Default, PartialEq)]
 pub struct Response {
     pub rcode: u8,
 
-    /// Off for referrals.
     pub authoritative: bool,
     pub answers: Vec<Record>,
-    /// SOA for negative answers, NS for referrals.
     pub authority: Vec<Record>,
-    /// Glue addresses.
     pub additional: Vec<Record>,
 }
 
@@ -105,8 +91,7 @@ impl Zone {
         }
     }
 
-    /// The TTL is the smaller of the SOA's TTL and its minimum field, which sets how long the
-    /// negative answer is cached; it must not be cached longer.
+    /// RFC 2308: the lower of the SOA's TTL and its MINIMUM.
     fn negative_soa_record(&self) -> Record {
         Record::new(
             self.origin.clone(),
@@ -115,16 +100,10 @@ impl Zone {
         )
     }
 
-    /// Checks in order: delegation, exact owner, DNAME, wildcard, then absence. Checking delegation
-    /// later would make this server answer names in a child zone itself. Referrals have the
-    /// authoritative bit off.
     pub fn query(&self, qname: &Name, qtype: RecordType) -> Response {
         self.lookup(qname, qtype, AnyAnswer::Every)
     }
 
-    /// ANY as RFC 8482 lets a server shorten it: a name with data but no CNAME gets a synthesized
-    /// HINFO instead of its records, so the work does not grow with them. Every other answer is the
-    /// one `query` gives ANY, which keeps the rcode and the negative SOA.
     pub fn query_minimal_any(&self, qname: &Name) -> Response {
         self.lookup(qname, RecordType::ANY, AnyAnswer::Hinfo)
     }
@@ -174,8 +153,6 @@ impl Zone {
         delegation.map(|labels| qname.suffix(labels))
     }
 
-    /// Authoritative bit off: the data belongs to the child zone, not this server. DS goes along
-    /// when present, so the client can validate the child's signatures.
     fn referral(&self, deleg: Name) -> Response {
         let recs = self.owner(&deleg).unwrap_or_default();
         let ns = self.of_type(recs, RecordType::NS, &deleg);
@@ -246,11 +223,7 @@ impl Zone {
         self.negative(0)
     }
 
-    /// Follows the alias chain within the zone from `target`, where the caller's alias led.
-    /// RFC 1034 restarts resolution at the new name on a CNAME, so empty non-terminals and
-    /// wildcards follow the same rules as real names. A resolver follows [`MAX_ALIASES`] in one
-    /// answer, so the chase stops before one more, which also ends a loop. Each step is appended
-    /// to `answers`; the caller sets rcode and authority from the returned end.
+    /// RFC 1034: a CNAME restarts the lookup at its target.
     fn chase_cname(&self, target: &Name, qtype: RecordType, answers: &mut Vec<Record>) -> ChaseEnd {
         let mut cur = target.clone();
         for followed in 1..=MAX_ALIASES {
@@ -292,8 +265,6 @@ impl Zone {
         ChaseEnd::OutOfZone
     }
 
-    /// RFC 6604 requires the rcode to come from the final query cycle, so CNAMEs already in
-    /// `answers` stay and only the last cycle's outcome sets rcode and authority.
     fn cname_response(&self, answers: Vec<Record>, end: ChaseEnd) -> Response {
         let (rcode, authority, additional) = match end {
             ChaseEnd::Answered(additional) => (0, Vec::new(), additional),
@@ -325,8 +296,7 @@ impl Zone {
         self.cname_response(answers, end)
     }
 
-    /// Addresses of names the answer points at (NS, MX, SRV, SVCB, HTTPS) go in the additional
-    /// section, each target once. A root SVCB target means the record's own owner name.
+    /// A root SVCB target means the record's own owner.
     fn target_glue(&self, recs: &[Record]) -> Vec<Record> {
         let mut out = Vec::new();
         let mut seen_targets = std::collections::HashSet::new();
@@ -360,7 +330,6 @@ impl Zone {
         out
     }
 
-    /// Only for names in this zone.
     fn glue(&self, name: &Name) -> Vec<Record> {
         let mut out = Vec::new();
         if let Some(recs) = self.owner(name) {

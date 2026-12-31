@@ -1,5 +1,3 @@
-//! The sorted tree a zone keeps its NSEC or NSEC3 proofs in.
-
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -10,23 +8,18 @@ use super::proof::Proof;
 /// A node splits in two past twice this many entries.
 const FANOUT: usize = 32;
 
-/// Proofs in sorted order. Versions of a zone share every node a write leaves alone: a write copies
-/// only the path from the root to one leaf. Removal frees empty nodes but merges none, and a branch
-/// left with one child gives way to it, so leaves may sit at different depths.
+/// A write copies only the path from the root to one leaf.
 #[derive(Clone, Default)]
 pub(super) struct ProofTree {
     root: Option<Subtree>,
 }
 
-/// A node with what a search, a purge, or an eviction needs to know about it without going in.
 #[derive(Clone)]
 struct Subtree {
     node: Node,
-    /// The last proof in it; searches are routed by it.
     last: Arc<Proof>,
-    /// Records and signatures in it, expired ones included until they are dropped.
+    /// Expired ones included until they are dropped.
     records: usize,
-    /// No proof in it expires before this.
     next_expiry: Uptime,
 }
 
@@ -41,7 +34,6 @@ impl ProofTree {
         self.root.as_ref().map_or(0, |root| root.records)
     }
 
-    /// No proof held expires before this.
     pub(super) fn next_expiry(&self) -> Option<Uptime> {
         self.root.as_ref().map(|root| root.next_expiry)
     }
@@ -50,7 +42,6 @@ impl ProofTree {
         self.root.is_none()
     }
 
-    /// The proof equal to the target; `order` compares a proof with it.
     pub(super) fn exact(&self, order: impl Fn(&Proof) -> Ordering) -> Option<&Proof> {
         let mut node = &self.root.as_ref()?.node;
         loop {
@@ -65,10 +56,9 @@ impl ProofTree {
         }
     }
 
-    /// The last proof before the target, or the last of all when none is: denial chains wrap.
+    /// Denial chains wrap, so the last of all when none is before.
     pub(super) fn before(&self, order: impl Fn(&Proof) -> Ordering) -> Option<&Proof> {
         let root = self.root.as_ref()?;
-        // The last proof left of the path so far, or the last of all while none is.
         let mut before: &Proof = &root.last;
         let mut node = &root.node;
         loop {
@@ -88,8 +78,6 @@ impl ProofTree {
         }
     }
 
-    /// Puts `proof` in order, in place of an equal one; `order` compares a proof with it. Expired
-    /// proofs in the leaf it lands in go as well.
     pub(super) fn put(
         &mut self,
         proof: Arc<Proof>,
@@ -106,7 +94,6 @@ impl ProofTree {
         };
     }
 
-    /// Drops every proof that expires by `deadline`.
     pub(super) fn drop_expiring(&mut self, deadline: Uptime) {
         if self.next_expiry().is_some_and(|next| next <= deadline) {
             self.root = self
@@ -116,14 +103,12 @@ impl ProofTree {
         }
     }
 
-    /// Drops the proof that expires first.
     pub(super) fn drop_next_expiring(&mut self) {
         self.root = self.root.as_ref().and_then(Subtree::without_next_expiring);
     }
 }
 
 impl Subtree {
-    /// None for no proofs.
     fn leaf(proofs: Vec<Arc<Proof>>) -> Option<Self> {
         Some(Subtree {
             last: proofs.last()?.clone(),
@@ -133,7 +118,6 @@ impl Subtree {
         })
     }
 
-    /// None for no children; a lone child stands in for its branch.
     fn branch(mut children: Vec<Subtree>) -> Option<Self> {
         if children.len() == 1 {
             return children.pop();
@@ -146,8 +130,6 @@ impl Subtree {
         })
     }
 
-    /// This subtree with `proof` in place of an equal one: one subtree, or two once it outgrows a
-    /// node. Expired proofs in the leaf it lands in go as well.
     fn put(
         &self,
         proof: Arc<Proof>,
@@ -174,7 +156,6 @@ impl Subtree {
         }
     }
 
-    /// This subtree without the proofs that expire by `deadline`; None once none is left.
     fn without_expiring(&self, deadline: Uptime) -> Option<Self> {
         if self.next_expiry > deadline {
             return Some(self.clone());
@@ -196,7 +177,6 @@ impl Subtree {
         }
     }
 
-    /// This subtree without the proof that expires first; None once none is left.
     fn without_next_expiring(&self) -> Option<Self> {
         match &self.node {
             Node::Leaf(proofs) => {
@@ -226,14 +206,12 @@ impl Subtree {
     }
 }
 
-/// The child that holds the target if any does: the first not wholly before it, else the last.
 fn route(children: &[Subtree], order: &impl Fn(&Proof) -> Ordering) -> usize {
     children
         .partition_point(|child| order(&child.last) == Ordering::Less)
         .min(children.len() - 1)
 }
 
-/// `entries` as one node, or as two halves once they are more than a node holds.
 fn halves<T>(mut entries: Vec<T>, node: fn(Vec<T>) -> Option<Subtree>) -> [Option<Subtree>; 2] {
     let upper = (entries.len() > 2 * FANOUT).then(|| entries.split_off(entries.len() / 2));
     [node(entries), upper.and_then(node)]

@@ -1,5 +1,3 @@
-//! Asking a built engine for a verdict, which the tests of several modules share.
-
 use std::alloc::System;
 
 use onetdns_core::test_alloc::Counting;

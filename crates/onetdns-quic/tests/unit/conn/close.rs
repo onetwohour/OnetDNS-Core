@@ -17,8 +17,6 @@ use crate::frame;
 use crate::params::TransportParams;
 
 #[test]
-/// Without it the peer waits until its idle deadline. RFC 9250 has DoQ send CONNECTION_CLOSE on
-/// protocol violations, which needs a way to send it.
 fn closing_tells_the_peer_why() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -50,15 +48,11 @@ fn closing_tells_the_peer_why() {
     assert_eq!(peer.frame_type, None, "응용 계층 종료여야 합니다");
     assert_eq!(peer.reason, b"malformed DNS message");
 
-    // A second call sends nothing more.
     server.close(0x2, "again");
     assert!(server.take_datagram().is_none());
 }
 
 #[test]
-/// Under the same conditions as other frames, the close would go silent exactly when it
-/// matters: when the window is full because the peer got no replies, which is when the peer
-/// waits until its deadline.
 fn closing_is_not_held_back_by_the_congestion_window() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -75,8 +69,7 @@ fn closing_is_not_held_back_by_the_congestion_window() {
     pump(&mut client, &mut server);
     assert!(server.is_handshake_complete());
 
-    // Sets a full window directly: traffic would hit stream flow control before reaching this
-    // condition.
+    // Set directly: traffic would hit stream flow control before reaching this.
     server.bytes_in_flight = server.cwnd;
     assert!(
         !server.can_send_new(),
@@ -134,8 +127,6 @@ fn peer_connection_close_detail_is_retained() {
 }
 
 #[test]
-/// Dropping silently would leave the peer waiting until its idle deadline. RFC 9001 sends the
-/// TLS alert plus 0x100 in CONNECTION_CLOSE.
 fn tls_rejection_reaches_the_peer_as_a_crypto_error() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -182,9 +173,6 @@ fn tls_rejection_reaches_the_peer_as_a_crypto_error() {
 }
 
 #[test]
-/// The server does not know which keys the client has, and the client drops its Initial keys
-/// after sending a Handshake packet, so a close only in Initial would never reach it. Other
-/// pending output must not go out with it.
 fn closing_before_confirmation_uses_every_space_with_keys() {
     let ca = rcgen::generate_simple_self_signed(vec!["client.example".to_string()]).unwrap();
     let mut cfg = (*server_cfg(vec![b"doq".to_vec()])).clone();
@@ -223,8 +211,6 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
         client.spaces.get(INITIAL).is_none(),
         "클라이언트가 Initial 키를 버리지 않아 이 테스트가 재려던 것을 측정하지 못했습니다"
     );
-    // Whether the server still has Initial keys depends on how many datagrams the client's
-    // reply took, so the expectation comes from the keys the server actually holds.
     let expected: Vec<&str> = [
         (INITIAL, "Initial"),
         (HANDSHAKE, "Handshake"),
@@ -269,9 +255,6 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
 }
 
 #[test]
-/// Initial packets travel before the peer is authenticated; RFC 9000 replaces an application
-/// close there with APPLICATION_ERROR and an empty reason. Staying silent for lack of 1-RTT
-/// keys would leave the peer waiting until its idle deadline.
 fn closing_before_the_handshake_conceals_the_application_reason() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -314,8 +297,6 @@ fn closing_before_the_handshake_conceals_the_application_reason() {
 }
 
 #[test]
-/// A lost close datagram leaves the peer sending. RFC 9000's closing state answers such packets
-/// with the close, here only when the received count is a power of two.
 fn closing_endpoint_repeats_its_close_to_late_packets() {
     let (mut client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
@@ -340,7 +321,6 @@ fn closing_endpoint_repeats_its_close_to_late_packets() {
 }
 
 #[test]
-/// A caller that keeps only the period of a closed connection still tells the peer.
 fn a_close_period_taken_at_once_still_sends_the_close() {
     let (mut client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
@@ -366,8 +346,6 @@ fn a_close_period_taken_at_once_still_sends_the_close() {
 }
 
 #[test]
-/// Replies are sent without decryption, so without the cap small spoofed packets could use the
-/// connection as an amplifier.
 fn closing_replies_stay_within_three_times_the_received_bytes() {
     let (_client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
@@ -375,7 +353,6 @@ fn closing_replies_stay_within_three_times_the_received_bytes() {
     let mut close = Vec::new();
     assert!(period.next_datagram(&mut close));
     let third = close.len().div_ceil(3);
-    // Only the first, second, fourth and eighth may draw a reply.
     let answered = [third - 1, 1, 0, 0, third, 0, 0, 0].map(|len| {
         period.answer(len);
         period.next_datagram(&mut Vec::new())
@@ -385,8 +362,6 @@ fn closing_replies_stay_within_three_times_the_received_bytes() {
 }
 
 #[test]
-/// RFC 9000's draining state; pending output goes too. Answering a close could make both sides
-/// answer each other's close forever.
 fn draining_endpoint_sends_nothing() {
     let (mut client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
@@ -409,9 +384,6 @@ fn draining_endpoint_sends_nothing() {
 }
 
 #[test]
-/// During the period the connection must stay, so late packets are not taken for a new
-/// connection; after it, reporting it as droppable keeps closed connections from holding
-/// resources.
 fn close_period_ends_after_three_probe_timeouts() {
     let (mut client, mut server) = established_doq_pair();
     server.set_now(1_000);
@@ -441,9 +413,6 @@ fn close_period_ends_after_three_probe_timeouts() {
     assert!(client.is_terminated());
 }
 
-/// The client has finished the handshake; the server has not confirmed it. The server holds
-/// Handshake and 1-RTT keys and can coalesce both packets in one datagram, and the client can
-/// decrypt both. Returns the client and the server.
 fn unconfirmed_pair() -> (Connection, Connection) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -474,8 +443,6 @@ fn unconfirmed_pair() -> (Connection, Connection) {
 }
 
 #[test]
-/// Closing ends every stream, so stream data after it would hand a finished connection's data
-/// to the application. The close after it carries the real reason the Handshake copy hid.
 fn only_the_close_is_read_from_packets_coalesced_after_a_close() {
     let (mut client, mut server) = unconfirmed_pair();
     let concealed = Frame::ConnectionClose {
@@ -519,9 +486,6 @@ fn only_the_close_is_read_from_packets_coalesced_after_a_close() {
 }
 
 #[test]
-/// The closing side puts the close in both Handshake and 1-RTT packets and hides the code and
-/// reason in the Handshake copy. Keeping only the Handshake copy, which decrypts first, would
-/// show every application reason as APPLICATION_ERROR.
 fn application_close_before_confirmation_keeps_its_reason() {
     let (mut client, mut server) = unconfirmed_pair();
     server.close(0x2, "application detail");
@@ -543,8 +507,6 @@ fn application_close_before_confirmation_keeps_its_reason() {
 }
 
 #[test]
-/// RFC 9000 forbids an application close in those packets and has the receiver treat it as a
-/// protocol violation; a transport close is still accepted.
 fn application_close_in_handshake_packets_is_a_protocol_violation() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -578,8 +540,6 @@ fn application_close_in_handshake_packets_is_a_protocol_violation() {
     assert!(server.is_closed());
 }
 
-/// The transport error code the client gets when the server rejects this payload sent in a
-/// 1-RTT packet.
 fn transport_code_for(payload: &[u8]) -> u64 {
     let (mut client, mut server) = established_doq_pair();
     let datagram = forge_packet(&mut client, APP, payload);
@@ -596,7 +556,6 @@ fn transport_code_for(payload: &[u8]) -> u64 {
 }
 
 #[test]
-/// One code for everything would not tell the peer what it sent wrong.
 #[expect(clippy::too_many_lines)]
 fn peer_errors_reach_the_peer_with_their_transport_codes() {
     let count_frame = |frame_type: u64, count: u64| {
@@ -722,8 +681,6 @@ fn peer_errors_reach_the_peer_with_their_transport_codes() {
 }
 
 #[test]
-/// Before confirmation the same reason goes in each space with send keys, and the client's
-/// Initial also carries the Retry token, so an untruncated reason would exceed the limit.
 fn close_datagrams_stay_within_the_datagram_limit() {
     let long_reason = "x".repeat(4 * MAX_DATAGRAM);
 
@@ -768,8 +725,6 @@ fn close_datagrams_stay_within_the_datagram_limit() {
 }
 
 #[test]
-/// When padding pushes the Initial's length value to 64 or more, the field grows by a byte;
-/// without padding that much less, the datagram would be 1201 bytes.
 fn short_client_close_is_padded_to_exactly_the_minimum() {
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
@@ -785,7 +740,6 @@ fn short_client_close_is_padded_to_exactly_the_minimum() {
 }
 
 #[test]
-/// The truncated reason must still be UTF-8.
 fn close_reason_is_cut_on_a_character_boundary() {
     let server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),

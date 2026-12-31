@@ -1,6 +1,4 @@
-//! The install path and the update files beside it. Every file the swap uses lives in the install
-//! path's directory, since only a rename within one file system is atomic. The file names are part
-//! of the update contract.
+//! Every file sits beside the install path: only a rename within a file system is atomic.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -11,12 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::record::Record;
 
-/// Set by the Linux supervisor for its child, so a process that receives it is a supervised child:
-/// the parent handles the update record and the trial, and the child does not. After a swap the
-/// child's current_exe ends in " (deleted)", so it uses the path the parent chose at start.
-///
-/// Empty when the parent could not determine the install path, which still marks the process as a
-/// child.
+/// Set for the supervisor's child. Empty when the parent could not tell the install path.
 pub(crate) const INSTALL_PATH_ENV: &str = "ONETDNS_SUPERVISOR_INSTALL_PATH";
 const LOCK_RETRY: Duration = Duration::from_millis(50);
 #[cfg(windows)]
@@ -27,14 +20,11 @@ const RENAME_PATIENCE: Duration = Duration::from_secs(5);
 static LOCATED: OnceLock<Located> = OnceLock::new();
 
 struct Located {
-    /// Err says why it could not be determined.
     install: Result<Install, String>,
     supervised: bool,
 }
 
-/// Called by main before any other thread starts. current_exe answers differently once the running
-/// file is replaced, so the path is fixed once at start; clearing the environment variable also
-/// needs no other threads running.
+/// Call before any other thread starts and before the running file can be replaced.
 pub(crate) fn init() {
     LOCATED.get_or_init(locate);
 }
@@ -78,13 +68,12 @@ fn locate() -> Located {
 pub(crate) struct Install {
     path: PathBuf,
     dir: PathBuf,
-    /// Prefix of the sibling names; on Windows, the name without .exe.
     stem: OsString,
-    /// Appended back to executable siblings: .exe on Windows, empty elsewhere.
+    /// .exe on Windows, empty elsewhere.
     extension: OsString,
 }
 
-/// `windows`: use Windows naming, where a file must end in .exe to run.
+/// `windows`: a file must end in .exe to run.
 fn split_name(name: &OsStr, windows: bool) -> (OsString, OsString) {
     if windows {
         let text = name.to_string_lossy();
@@ -99,8 +88,7 @@ fn split_name(name: &OsStr, windows: bool) -> (OsString, OsString) {
 }
 
 impl Install {
-    /// Refuses a Linux path ending in " (deleted)", which points at an executable already swapped
-    /// out.
+    /// Refuses a Linux path ending in " (deleted)": that executable was already swapped out.
     pub(crate) fn at(path: PathBuf) -> Result<Self, String> {
         if cfg!(target_os = "linux") && path.to_string_lossy().ends_with(" (deleted)") {
             return Err(
@@ -133,7 +121,6 @@ impl Install {
         &self.dir
     }
 
-    /// `executable` appends the extension back.
     fn sibling(&self, suffix: &str, executable: bool) -> PathBuf {
         let mut name = self.stem.clone();
         name.push(".");
@@ -144,12 +131,10 @@ impl Install {
         self.dir.join(name)
     }
 
-    /// The downloaded new executable, awaiting its checks.
     pub(crate) fn staged(&self) -> PathBuf {
         self.sibling("new", true)
     }
 
-    /// For rollback.
     pub(crate) fn previous(&self) -> PathBuf {
         self.sibling("previous", true)
     }
@@ -159,8 +144,7 @@ impl Install {
         self.sibling("failed", true)
     }
 
-    /// Where a Windows swap moves a .previous that a process still runs, such as a supervisor that
-    /// stays the version it started as.
+    /// Where a Windows swap moves a .previous that a process still runs.
     pub(crate) fn retired(&self) -> PathBuf {
         self.sibling("retired", true)
     }
@@ -169,12 +153,10 @@ impl Install {
         self.sibling("update", false)
     }
 
-    /// Serializes applying and record handling.
     fn lock_path(&self) -> PathBuf {
         self.sibling("update.lock", false)
     }
 
-    /// Without them, startup has nothing to handle.
     pub(crate) fn has_update_files(&self) -> bool {
         [
             self.record_path(),
@@ -186,9 +168,7 @@ impl Install {
         .any(|path| path.exists())
     }
 
-    /// Waits up to `wait` while another process holds it. The lock file is really created, so
-    /// failing to create it means this process cannot write the install directory. The OS releases
-    /// the lock when the process dies.
+    /// Failing to create the file means this process cannot write the install directory.
     pub(crate) fn lock(&self, wait: Duration) -> Result<UpdateLock, LockError> {
         let path = self.lock_path();
         let deadline = Instant::now() + wait;
@@ -221,8 +201,7 @@ impl Install {
         remove_if_present(&self.record_path())
     }
 
-    /// After privileges drop, the install directory may not allow new files, so a trial commit
-    /// overwrites through a handle opened in advance.
+    /// After privileges drop, the install directory may not allow new files.
     pub(crate) fn open_record_for_update(&self, _lock: &UpdateLock) -> io::Result<File> {
         OpenOptions::new()
             .read(true)
@@ -239,12 +218,7 @@ impl Install {
         }
     }
 
-    /// Writes the new executable to .new with the previous executable's owner, group, and mode
-    /// bits. Refuses when that is not possible, or when the previous file has setuid, setgid, or
-    /// file capabilities, since an update cannot reproduce such install steps. On Windows the file
-    /// takes the directory's inherited ACL.
-    ///
-    /// Leaves no .new that does not read back as `sha256`.
+    /// Refuses setuid, setgid and file capabilities, which an update cannot reproduce.
     pub(crate) fn stage(
         &self,
         lock: &UpdateLock,
@@ -284,11 +258,7 @@ impl Install {
         ))
     }
 
-    /// Running processes keep the old image. Unix hard-links the install path to .previous and
-    /// renames .new over it, so the install path is never missing. Windows cannot delete a running
-    /// file but can rename it, so it renames twice; the install path is missing in between, so a
-    /// failed second rename undoes the first. The earlier .previous waits as .retired until .new is
-    /// in place, and a failed swap puts it back, so the record it pairs with stays usable.
+    /// Windows can rename a running file but not delete it, so a swap there renames twice.
     pub(crate) fn swap(&self, _lock: &UpdateLock) -> io::Result<()> {
         let (previous, retired) = (self.previous(), self.retired());
         let kept = match remove_if_present(&retired) {
@@ -348,8 +318,7 @@ impl Install {
         Ok(())
     }
 
-    /// Skipped when .previous is missing or its hash is not `from_sha256`. Windows moves the
-    /// running install file to .failed, then .previous to the install path.
+    /// Skipped when .previous is missing or its hash is not `from_sha256`.
     pub(crate) fn restore_previous(
         &self,
         _lock: &UpdateLock,
@@ -404,10 +373,7 @@ impl Install {
         })
     }
 
-    /// The first step of an operator-requested rollback: .new becomes a twin of .previous, a hard
-    /// link on Unix, whose swap links anyway, and a copy on Windows, whose swap only renames.
-    /// .previous stays until the swap replaces it, so a process that stops before then loses no
-    /// version.
+    /// .previous stays until the swap replaces it, so a process that stops loses no version.
     pub(crate) fn stage_previous(&self, _lock: &UpdateLock) -> io::Result<()> {
         let staged = self.staged();
         remove_if_present(&staged)?;
@@ -421,8 +387,7 @@ impl Install {
         }
     }
 
-    /// After a failed rollback: .new goes back to .previous if the swap got as far as removing it,
-    /// and is removed otherwise.
+    /// The swap may have got as far as removing .previous.
     pub(crate) fn unstage_previous(&self, lock: &UpdateLock) {
         let previous = self.previous();
         if previous.exists() {
@@ -474,8 +439,7 @@ fn is_denied(error: &io::Error) -> bool {
     )
 }
 
-/// Windows refuses to rename a file another process holds open without delete sharing, as a virus
-/// scanner does for a moment after an executable is written or started.
+/// A virus scanner may hold a new executable open for a moment, which refuses a rename.
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -506,7 +470,7 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-/// So a rename survives a power loss. The rename stands either way, so a failure only warns.
+/// So a rename survives a power loss. The rename stands either way, so it only warns.
 fn sync_dir(dir: &Path) {
     if let Err(error) = File::open(dir).and_then(|file| file.sync_all()) {
         onetdns_core::warn!(event = "update.dir_sync_failed", path = %dir.display(), %error, "Could not flush the install directory; a power loss now may undo the last rename in it");
@@ -529,9 +493,7 @@ pub(crate) fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// Writes through the handle opened before privileges dropped. A power loss mid-write breaks the
-/// record, but the next start removes a broken record as stale, so it never disagrees with the
-/// executables.
+/// A power loss mid-write breaks the record, which the next start removes as stale.
 pub(crate) fn overwrite(file: &mut File, text: &str) -> io::Result<()> {
     file.rewind()?;
     file.write_all(text.as_bytes())?;
@@ -539,7 +501,6 @@ pub(crate) fn overwrite(file: &mut File, text: &str) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Carried from the previous executable to the new one.
 struct InstalledAttributes {
     #[cfg(unix)]
     uid: u32,
@@ -587,7 +548,6 @@ impl InstalledAttributes {
         }
     }
 
-    /// Fails when the owner cannot be set.
     fn apply(&self, file: &File) -> io::Result<()> {
         #[cfg(unix)]
         {

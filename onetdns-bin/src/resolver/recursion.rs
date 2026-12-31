@@ -1,5 +1,3 @@
-//! Sets up recursion: root servers and detection of DNS interception on the path.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,8 +5,7 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_core::signal::Signal;
 
-/// Built in, the roots of one family: IPv4 unless it is off or IPv6 is preferred, so a host whose
-/// IPv6 path is broken does not wait on IPv6 roots.
+/// One family, so a host with a broken IPv6 path does not wait on IPv6 roots.
 pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
     if cfg.root_hints.is_empty() {
         let ip6 = cfg.do_ip6 && (!cfg.do_ip4 || cfg.prefer_ip6);
@@ -24,8 +21,7 @@ pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
     }
 }
 
-/// One per process: UDP 53 interception is a property of the host network and does not change on
-/// reload, and a per-recursor value would be lost by the recursor a reload builds.
+/// One a process: interception is a property of the host's network.
 fn authority_tcp_switch() -> Arc<std::sync::atomic::AtomicBool> {
     static SWITCH: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> =
         std::sync::OnceLock::new();
@@ -38,10 +34,7 @@ pub(crate) fn new_recursor(roots: Vec<SocketAddr>, timeout: Duration) -> onetdns
     onetdns_recurse::Recursor::new(roots, timeout).with_authority_tcp(authority_tcp_switch())
 }
 
-/// Roots answer non-recursive queries with referrals only, so an address answer means something on
-/// the path answered instead. Some networks get no UDP answer from any root. Either way the same
-/// root is asked over TCP, and a referral switches authority queries to TCP. If TCP is intercepted
-/// too, recursion cannot work, and only a warning is logged.
+/// Roots answer with referrals only, so an address means something on the path answered.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn detect_dns53_interception(
     roots: Vec<SocketAddr>,
@@ -53,7 +46,7 @@ pub(crate) fn detect_dns53_interception(
     if roots.is_empty() || PROBED.swap(true, Ordering::Relaxed) {
         return None;
     }
-    // RFC 1035 puts the shortest retransmission interval at 2 to 5 s; the probe waits the least.
+    // RFC 1035 puts the shortest retransmission interval at 2 to 5 s.
     let probe_timeout = timeout.min(Duration::from_secs(2));
     match std::thread::Builder::new()
         .name("dns53-hijack-probe".into())

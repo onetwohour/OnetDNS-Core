@@ -4,8 +4,6 @@ use std::os::fd::FromRawFd;
 
 use super::AsSocket;
 
-/// Ends the wait of a thread that watches its socket. An eventfd: one descriptor, and no wake is
-/// lost, since the count it keeps is readable until `clear`.
 pub struct Waker(File);
 
 impl Waker {
@@ -17,7 +15,6 @@ impl Waker {
         Ok(Self(unsafe { File::from_raw_fd(fd) }))
     }
 
-    /// Readable once woken, until `clear`.
     pub fn socket(&self) -> &impl AsSocket {
         &self.0
     }

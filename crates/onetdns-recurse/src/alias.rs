@@ -1,5 +1,3 @@
-//! CNAME and DNAME: following an alias and rewriting the name under a DNAME.
-
 use onetdns_proto::alias::{next_alias, Alias};
 use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType};
 
@@ -13,8 +11,7 @@ pub(crate) struct AliasHop {
     pub(crate) records: Vec<Record>,
 }
 
-/// DNAME takes precedence over CNAME. An alias is followed whatever the rcode, as NXDOMAIN speaks
-/// for the name the chain ends at.
+/// Whatever the rcode: NXDOMAIN speaks for the name the chain ends at.
 pub(crate) fn alias_hop(resp: &Message, qname: &Name, qtype: RecordType) -> Option<AliasHop> {
     if let Some((dname_record, target, synthetic_cname)) = dname_rewrite(resp, qname) {
         let owner = dname_record.name.clone();
@@ -39,7 +36,6 @@ pub(crate) fn alias_hop(resp: &Message, qname: &Name, qtype: RecordType) -> Opti
     })
 }
 
-/// Validation needs both.
 pub(crate) fn alias_rrset_records(
     response: &Message,
     owner: &Name,
@@ -64,12 +60,10 @@ pub(crate) fn cname_target(resp: &Message, qname: &Name) -> Option<Name> {
     }
 }
 
-/// The answers lead `owner` one way at most.
 pub(crate) fn cname_owner_is_valid(resp: &Message, owner: &Name) -> bool {
     next_alias(owner, DnsClass::IN, &resp.answers).is_ok()
 }
 
-/// The DNAME over `qname`, the name it substitutes, and the CNAME a server synthesizes from it.
 pub(crate) fn dname_rewrite(resp: &Message, qname: &Name) -> Option<(Record, Name, Record)> {
     let Ok(Some(Alias::Dname { record, target })) = next_alias(qname, DnsClass::IN, &resp.answers)
     else {

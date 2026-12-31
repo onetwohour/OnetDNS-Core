@@ -32,7 +32,6 @@ fn unknown_or_cut_sequences_drop_without_eating_keys() {
 }
 
 #[test]
-/// A read can end inside a sequence; the next one brings the rest.
 fn a_sequence_split_across_reads_is_one_key() {
     let input = b"\x1b[5~\x1bOA";
     for cut in 1..input.len() {

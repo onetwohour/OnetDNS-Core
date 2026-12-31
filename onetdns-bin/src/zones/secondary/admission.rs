@@ -1,5 +1,3 @@
-//! Transfers received without a thread.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,13 +11,11 @@ use super::xfr::{encode_xfr_request, PreparedXfrIo, XfrFrame};
 use super::SecondaryRefreshJob;
 use crate::zones::tsig::TsigKeys;
 
-/// Without a byte from the peer for this long, the transfer is cut.
 const SECONDARY_XFR_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Throughput a transfer must keep to extend its total deadline.
 const SECONDARY_XFR_MIN_PROGRESS_BYTES_PER_SEC: u64 = 16 * 1024;
 
-/// Grows only with response bytes actually received, so a peer dripping bytes cannot stretch it.
+/// Grows only with bytes received, so a peer dripping bytes cannot stretch it.
 struct XfrProgressDeadline {
     started: Instant,
     /// Allowed even without progress, for connecting and sending the request.
@@ -62,12 +58,10 @@ impl XfrProgressDeadline {
     }
 }
 
-/// Connections in progress at once; more than the parsers, since waiting on the network takes no
-/// thread.
+/// More than the parsers, since waiting on the network takes no thread.
 pub(super) const SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT: usize = 64;
 
-/// Frames one connection finishes in a round, so the connections share the task. A frame holds at
-/// most 64 KiB, so this also bounds the bytes.
+/// A frame holds at most 64 KiB, so this also bounds the bytes.
 const SECONDARY_XFR_FRAMES_PER_POLL: usize = 4;
 
 enum SecondaryXfrBoundary {
@@ -91,8 +85,7 @@ enum SecondaryXfrAdmissionState {
     ReadingMessage { bytes: Vec<u8>, offset: usize },
 }
 
-/// Transfer received without a thread from connect to the closing SOA. Slow peers holding transfer
-/// workers would keep healthy zones from refreshing, so only complete transfers reach the parser.
+/// Slow peers holding workers would keep healthy zones from refreshing.
 struct PendingSecondaryXfrAdmission {
     job: SecondaryRefreshJob,
     remote_serial: Option<u32>,
@@ -105,12 +98,10 @@ struct PendingSecondaryXfrAdmission {
     share: Share,
     boundary: SecondaryXfrBoundary,
     progress_deadline: XfrProgressDeadline,
-    /// Since the last progress.
     idle_deadline: Instant,
     state: SecondaryXfrAdmissionState,
 }
 
-/// Received through the closing SOA, ready for verification and zone building.
 pub(super) struct PreparedSecondaryXfr {
     pub(super) job: SecondaryRefreshJob,
     pub(super) remote_serial: Option<u32>,
@@ -121,12 +112,10 @@ pub(super) struct PreparedSecondaryXfr {
 #[derive(Default)]
 pub(super) struct SecondaryXfrAdmission {
     pending: Vec<PendingSecondaryXfrAdmission>,
-    /// Which connections `poll` advances, so a round costs one call for those with nothing to do.
     ready: PollSet,
 }
 
 impl PendingSecondaryXfrAdmission {
-    /// The socket, watched for what the next step waits on.
     fn watched(&self) -> (&dyn AsSocket, Interest) {
         let interest = match self.state {
             SecondaryXfrAdmissionState::Connecting | SecondaryXfrAdmissionState::Writing { .. } => {
@@ -138,15 +127,13 @@ impl PendingSecondaryXfrAdmission {
         (&self.stream, interest)
     }
 
-    /// When the transfer is cut unless bytes come first.
     fn wake_at(&self) -> Instant {
         self.progress_deadline
             .deadline()
             .map_or(self.idle_deadline, |total| total.min(self.idle_deadline))
     }
 
-    /// Advances a bounded amount; true when done. False leaves the next step waiting on the socket,
-    /// for the connect to finish, room to write, or bytes to read.
+    /// Advances a bounded amount; true when done.
     #[expect(clippy::too_many_lines)]
     fn advance(&mut self) -> Result<bool, String> {
         use std::io::{Read, Write};
@@ -322,14 +309,12 @@ impl SecondaryXfrAdmission {
         self.pending.len()
     }
 
-    /// Each connection's socket, watched for what its next step waits on.
     pub(super) fn watched(&self) -> impl Iterator<Item = (&dyn AsSocket, Interest)> {
         self.pending
             .iter()
             .map(PendingSecondaryXfrAdmission::watched)
     }
 
-    /// When the first connection is cut unless bytes come first.
     pub(super) fn wake_at(&self) -> Option<Instant> {
         self.pending
             .iter()
@@ -410,15 +395,13 @@ impl SecondaryXfrAdmission {
             share: budget::share(),
             boundary,
             progress_deadline: XfrProgressDeadline::new(now, timeout),
-            // Connecting has no bytes to credit, so the base total time applies; after connecting,
-            // each read or write moves a short no-progress deadline.
+            // Connecting has no bytes to credit, so the base total time applies.
             idle_deadline: now + timeout,
             state: SecondaryXfrAdmissionState::Connecting,
         });
         Ok(())
     }
 
-    /// Cuts the connections past a deadline and gives each ready one a fair share of work.
     pub(super) fn poll(
         &mut self,
     ) -> (
@@ -428,7 +411,7 @@ impl SecondaryXfrAdmission {
         let now = Instant::now();
         let mut ready = Vec::new();
         let mut failed = Vec::new();
-        // If the check fails, every connection is tried; one with nothing to do costs only a call.
+        // If the check fails, every connection is tried; one with nothing to do costs a call.
         let checked = !self.pending.is_empty()
             && self
                 .ready
@@ -442,8 +425,7 @@ impl SecondaryXfrAdmission {
         let mut index = self.pending.len();
         while index > 0 {
             index -= 1;
-            // Removal swaps in only the last connection, which is already done, so the indexes
-            // below still match the check.
+            // Swaps in the last connection, already done, so the indexes below stay right.
             let result = if self.pending[index].progress_deadline.expired(now) {
                 Err("XFR transfer exceeded its total time limit".to_string())
             } else if now >= self.pending[index].idle_deadline {

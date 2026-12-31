@@ -5,12 +5,11 @@ use std::time::Duration;
 
 use super::{poll, watch, AsSocket, Entry, Handle, Interest, Ready, FAILED};
 
-/// Waits on sockets it lists to the OS at each wait, as WSAPoll remembers none. Each wait reports a
-/// socket until it is read or written.
+/// WSAPoll remembers no sockets.
 #[derive(Default)]
 pub struct Poller(Rc<RefCell<List>>);
 
-/// WSAPoll looks at every entry, so one that goes leaves no hole: the last takes its place.
+/// WSAPoll looks at every entry, so the last takes the place of one that goes.
 #[derive(Default)]
 struct List {
     entries: Vec<Entry>,
@@ -18,7 +17,7 @@ struct List {
 }
 
 struct Slot {
-    /// Of the entry at the slot's index. Those past the entries wait to be used again.
+    /// Of the entry at the slot's index; those past the entries wait to be used again.
     owner: Owner,
     /// Where the owner numbered by the slot's index is.
     place: usize,
@@ -31,7 +30,6 @@ struct Owner {
 }
 
 impl List {
-    /// Returns the number of the entry's owner.
     fn enter(&mut self, entry: Entry, tag: u32) -> usize {
         let place = self.entries.len();
         self.entries.push(entry);
@@ -61,7 +59,6 @@ impl Poller {
         Ok(Self::default())
     }
 
-    /// Replaces `ready` with the sockets that are ready.
     pub fn wait(&self, ready: &mut Vec<Ready>, timeout: Option<Duration>) -> io::Result<()> {
         ready.clear();
         let List { entries, slots } = &mut *self.0.borrow_mut();
@@ -79,11 +76,10 @@ impl Poller {
     }
 }
 
-/// What a poller watches one owner's socket for, until it drops.
 #[derive(Default)]
 pub struct Watch(Option<Watched>);
 
-/// Not known by its socket's number, which the OS may give to another before the entry goes.
+/// Not by its handle, which the OS may give to another before the entry goes.
 struct Watched {
     list: Rc<RefCell<List>>,
     owner: usize,
@@ -111,7 +107,7 @@ impl Watch {
         Ok(())
     }
 
-    /// Takes out a socket that stays open. The caller passes it to show that it still is.
+    /// The caller passes the socket to show that it is still open.
     pub fn end(&mut self, _: &Poller, _: &(impl AsSocket + ?Sized)) -> io::Result<()> {
         self.0 = None;
         Ok(())

@@ -1,10 +1,6 @@
-//! The settings editor's copy in four languages: group names, each key's label and description,
-//! and the labels of enum values.
-
 /// Same order as the per-language arrays.
 pub(super) const LANGUAGES: [&str; 4] = ["ko", "en", "ja", "zh"];
 
-/// Order: ko, en, ja, zh.
 pub(super) fn group_i18n(group: &str) -> [&'static str; 4] {
     match group {
         "general" => ["일반", "General", "一般", "常规"],
@@ -61,7 +57,6 @@ pub(super) struct FieldCopy {
     pub(super) description_zh: &'static str,
 }
 
-/// One row per field.
 pub(super) static FIELD_COPY: &[FieldCopy] = &[
     FieldCopy {
         key: "mode",
@@ -3207,30 +3202,25 @@ pub(super) fn field_copy(key: &str) -> &'static FieldCopy {
         .unwrap_or_else(|| panic!("setting {key} has no localized copy"))
 }
 
-/// Shared by several fields.
 const FORWARD_LABELS: [&str; 4] = [
     "업스트림 DNS 서버로 전달",
     "Forward to upstream DNS",
     "上位 DNS サーバーへ転送",
     "转发到上游 DNS",
 ];
-/// Shared by several fields.
 const RECURSE_LABELS: [&str; 4] = [
     "직접 재귀 조회",
     "Resolve recursively",
     "直接再帰解決",
     "直接递归解析",
 ];
-/// Shared by several fields.
 const DISABLED_LABELS: [&str; 4] = ["사용 안 함", "Disabled", "使用しない", "不使用"];
-/// Shared by several fields.
 const PREFER_HYBRID_LABELS: [&str; 4] = [
     "하이브리드 우선",
     "Prefer hybrid",
     "ハイブリッドを優先",
     "优先使用混合",
 ];
-/// Shared by several fields.
 const REQUIRE_HYBRID_LABELS: [&str; 4] = [
     "하이브리드만 허용",
     "Require hybrid",
@@ -3238,7 +3228,6 @@ const REQUIRE_HYBRID_LABELS: [&str; 4] = [
     "仅允许混合",
 ];
 
-/// One row per value of an enum key: the key, the value, and its labels in ko, en, ja, zh.
 pub(super) static ENUM_LABELS: &[(&str, &str, [&str; 4])] = &[
     (
         "mode",

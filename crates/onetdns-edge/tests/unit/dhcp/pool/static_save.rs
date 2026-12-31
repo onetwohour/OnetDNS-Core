@@ -1,10 +1,6 @@
-//! Static assignment changes whose file cannot be written.
-
 use super::*;
 
 #[test]
-/// A client could get an assignment a restart forgets. One set aside for other settings stays in
-/// the file.
 fn a_change_that_cannot_be_saved_is_undone() {
     let dir = ScratchDir::new();
     let folder = dir.join("static");

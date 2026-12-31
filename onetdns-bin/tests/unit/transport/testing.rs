@@ -1,5 +1,3 @@
-//! A listener for one encrypted protocol, and clients for it.
-
 use std::borrow::Borrow;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -32,14 +30,12 @@ use crate::testing::{upstream_answering, WAIT};
 
 pub(super) const ANSWER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(9, 9, 9, 9);
 
-/// Held by each test that causes or counts errors of an open connection: every listener of the
-/// process counts them together.
+/// Every listener of the process counts these errors together.
 pub(super) fn counting() -> MutexGuard<'static, ()> {
     static COUNTING: Mutex<()> = Mutex::new(());
     COUNTING.lock_recover()
 }
 
-/// Blocks `blocked.test` and forwards the rest to `upstream`.
 pub(super) fn handler_with(acl: IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
     let engine = build_from_str("||blocked.test^\n", "", BlockResponse::NxDomain);
     Arc::new(NativeServer::new(
@@ -80,8 +76,6 @@ pub(super) fn tls_service<P: Protocol>(
     TlsService::new(tls, protocol(handler))
 }
 
-/// Takes as many queries as it has room for, and answers each with the query itself unless the
-/// answer is to come later.
 #[derive(Default)]
 pub(super) struct Taking {
     pub room: AtomicUsize,
@@ -123,7 +117,6 @@ impl Lane for TakingLane<'_> {
     }
 }
 
-/// A session of `protocol` whose queries go to `lane`.
 pub(super) fn session_with<P: Protocol>(
     tls: ServerConfig,
     protocol: impl FnOnce(Arc<NativeServer>) -> P,
@@ -132,7 +125,6 @@ pub(super) fn session_with<P: Protocol>(
     TestSession::open(&tls_service(tls, protocol, handler()), lane).unwrap()
 }
 
-/// Answers as its lane does, and tells what the loop holds whenever a round ends.
 struct Weighed {
     lane: Taking,
     held: Arc<AtomicIsize>,
@@ -152,8 +144,6 @@ impl Handler for Weighed {
     }
 }
 
-/// The memory a loop holds for each connection to `service` that `rest` has left with nothing to
-/// do.
 pub(super) fn memory_per_connection<C>(
     service: impl Service,
     rest: impl Fn(TcpStream) -> C,
@@ -199,8 +189,7 @@ pub(super) fn memory_per_connection<C>(
     (weigh() - before) as usize / clients.len()
 }
 
-/// What the traffic secrets of a suite with SHA-384 take over those with SHA-256, which these
-/// clients come to use.
+/// What the traffic secrets of a SHA-384 suite take over those with SHA-256.
 pub(super) const LONGER_SECRETS: usize = 2 * (48 - 32);
 
 pub(super) fn listen_to(service: impl Service, handler: Arc<dyn Handler>) -> StreamListener {
@@ -245,7 +234,6 @@ pub(super) fn listen_quic(
     one_loop(handler).listen_udp(vec![socket], service).unwrap()
 }
 
-/// Has sent nothing yet.
 pub(super) fn quic_client(alpn: &[u8], cid: &[u8], config: ClientConfig) -> Connection {
     let config = ClientConfig {
         alpn: vec![alpn.to_vec()],
@@ -258,7 +246,6 @@ pub(super) fn quic_client(alpn: &[u8], cid: &[u8], config: ClientConfig) -> Conn
     Connection::new_client(config, b"SERVERID", cid, transport).unwrap()
 }
 
-/// What a stream carries to POST `query` to `path`.
 pub(super) fn h3_post(path: &str, query: &[u8]) -> Vec<u8> {
     let length = query.len().to_string();
     let headers: [(&[u8], &[u8]); 6] = [
@@ -277,7 +264,6 @@ pub(super) fn h3_post(path: &str, query: &[u8]) -> Vec<u8> {
     request
 }
 
-/// The `:status` and the DNS answer of a whole response stream.
 pub(super) fn h3_response(stream: &[u8]) -> (String, Option<Message>) {
     let mut status = String::new();
     let mut answer = None;
@@ -300,7 +286,6 @@ pub(super) fn h3_response(stream: &[u8]) -> (String, Option<Message>) {
     (status, answer)
 }
 
-/// A connection and its socket.
 pub(super) struct QuicClient {
     pub conn: Connection,
     socket: UdpSocket,
@@ -316,14 +301,12 @@ impl QuicClient {
         }
     }
 
-    /// Sends what there is to send, and takes the next datagram that comes within `wait`.
     pub(super) fn hears(&mut self, wait: Duration) -> bool {
         let now = self.start.elapsed().as_millis() as u64;
         self.conn.set_now(now);
         self.conn.on_timeout(now);
         let mut datagram = Vec::new();
         while self.conn.next_datagram(&mut datagram) {
-            // A server that has stopped may have closed its socket.
             let _ = self.socket.send(&datagram);
         }
         // A socket receive timeout on Windows can drop a datagram that arrives as it fires.
@@ -338,7 +321,6 @@ impl QuicClient {
         received.is_ok()
     }
 
-    /// Goes on until `find` finds something.
     pub(super) fn until<T>(&mut self, mut find: impl FnMut(&mut Connection) -> Option<T>) -> T {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -364,7 +346,6 @@ pub(super) fn listen<P: Protocol>(
     listen_with(certificate(), protocol, handler)
 }
 
-/// Skips certificate verification.
 pub(super) fn client_config() -> ClientConfig {
     ClientConfig {
         server_name: "dns.test".into(),
@@ -423,7 +404,6 @@ impl TlsClient {
         Ok(self.received.drain(..count).collect())
     }
 
-    /// The next message behind its length.
     pub(super) fn message(&mut self) -> Result<Message, TlsError> {
         let len = self.take(2)?;
         let wire = self.take(usize::from(u16::from_be_bytes([len[0], len[1]])))?;
@@ -437,7 +417,6 @@ impl TlsClient {
         answer
     }
 
-    /// The records that carry `data`, for the test to send in its own way.
     pub(super) fn sealed(&mut self, data: &[u8]) -> Vec<u8> {
         let mut records = Vec::new();
         self.tls.seal(data, &mut records).unwrap();
@@ -448,7 +427,6 @@ impl TlsClient {
         self.stream.write_all(records).unwrap();
     }
 
-    /// Nothing more came before the server closed, and it said so first.
     pub(super) fn assert_closed_with_notice(&mut self) {
         assert_eq!(
             self.take(self.received.len() + 1),

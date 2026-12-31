@@ -1,5 +1,3 @@
-//! The store of answers and recent failures, and what it takes to be stored.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,24 +13,21 @@ use super::table::{Found, Table, Writer};
 use super::ttl::cache_dnssec_ttl_cap;
 use crate::native::ResolveOutcome;
 
-/// The least time RFC 9520 lets a resolver remember a failure.
+/// RFC 9520.
 const FAILURE_CACHE_MIN_TTL: Duration = Duration::from_secs(1);
-/// RFC 9520 remembers a resolution failure no longer than five minutes.
+/// RFC 9520.
 const FAILURE_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
 
-/// How long to remember a failure: a repeat of one remembered for `previous` doubles it, since
-/// retrying a dead upstream at a fixed interval costs more (RFC 9520).
+/// RFC 9520: each repeat doubles it.
 pub(crate) fn failure_ttl(previous: Option<Duration>) -> Duration {
     previous.map_or(FAILURE_CACHE_MIN_TTL, |ttl| {
         ttl.saturating_mul(2).min(FAILURE_CACHE_MAX_TTL)
     })
 }
 
-/// What an entry of a cache holding answers may hold on average: the largest answer one datagram
-/// brings. Most answers are far smaller, so such a cache still counts answers.
+/// The largest answer one datagram brings, so most caches still count answers.
 pub(crate) const ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
 
-/// What a slot is charged against its shard's budget, key and entry together.
 pub(super) fn slot_bytes(key: &[u8], entry: &Entry) -> usize {
     key.len() + entry.footprint()
 }
@@ -43,19 +38,14 @@ struct FailureEntry {
     ttl: Duration,
 }
 
-/// Cache generation taken before resolution starts. Every store takes one, so an answer returning
-/// after a clear carries an old generation and is not stored. Obtained outside this module only
-/// through `epoch`.
+/// Taken before resolving, so an answer that returns after a clear is not stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CacheEpoch(u64);
 
-/// The response cache plus recent failures.
 pub(super) struct NativeCache {
     table: Table,
     failures: Sharded<BoundedMap<FailureKey, FailureEntry>>,
-    /// Bumped on every clear. `clear` bumps it before emptying anything, and stores recheck it
-    /// under the target lock, so an answer from a resolution started before a clear does not
-    /// survive it.
+    /// Bumped before anything is emptied; stores recheck it under the target's lock.
     epoch: AtomicU64,
     min_ttl: u32,
     max_ttl: u32,
@@ -83,12 +73,9 @@ impl NativeCache {
         }
     }
 
-    /// Caps outgoing TTLs like the stored copy. A miss sends the upstream response as is; capping
-    /// only the stored copy would give the first client a TTL beyond the config, and since that
-    /// client is often a downstream cache, `max_ttl` would bound nothing. Only lowers TTLs, never
-    /// raises them.
+    /// The first client would otherwise get a TTL beyond the config.
     pub(super) fn clamp_outgoing_ttls(&self, request: &Message, response: &mut Message) {
-        // NXDOMAIN, or NODATA proven by an SOA; an empty answer section alone may be a referral.
+        // NODATA needs an SOA; an empty answer section alone may be a referral.
         let negative = response.header.rcode == ResponseCode::NXDomain.0
             || (response.header.rcode == ResponseCode::NoError.0
                 && !answers_question(request, &response.answers)
@@ -110,27 +97,20 @@ impl NativeCache {
         }
     }
 
-    /// Reads without a lock other threads share. The entry stays readable while the result lives.
     pub(super) fn find(&self, key: &[u8]) -> Option<Found<'_, Entry>> {
         self.table.find(key)
     }
 
-    /// Changes `key`'s entry under its shard's lock. This thread must hold no `Found`.
     pub(super) fn write<R>(&self, key: &[u8], write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
         self.table.write(key, write)
     }
 
-    /// Removes `key`'s entry if it has run out by `now`. A read that finds an expired entry calls
-    /// this once the read has ended, so the entry does not hold its share of the budget until
-    /// eviction reaches it.
     pub(super) fn remove_expired(&self, key: &[u8], now: Uptime) {
         self.table.write(key, |shard| {
             shard.remove_if(|entry| entry.remaining_lifetime(now).is_none());
         });
     }
 
-    /// The stored answer, as a response to `request`, with the name server rule stored with it.
-    /// TTLs are aged by the time elapsed, and records that ran out are dropped.
     pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<ResolveOutcome> {
         let now = Uptime::now();
         let entry = self.table.find(key)?;
@@ -176,8 +156,7 @@ impl NativeCache {
         })
     }
 
-    /// Must be taken before reading any state that decides the answer; taken after, an answer built
-    /// from pre-clear state would be stored under the post-clear generation.
+    /// Take it before reading any state that decides the answer.
     pub(crate) fn epoch(&self) -> CacheEpoch {
         CacheEpoch(self.epoch.load(Ordering::Acquire))
     }
@@ -187,14 +166,7 @@ impl NativeCache {
         self.epoch.load(Ordering::Acquire) == epoch.0
     }
 
-    /// Stores only when what was asked is in the answer, and a negative answer only with an
-    /// authority record covering it; otherwise an injected unrelated answer would stay in the
-    /// cache. The lifetime is the response's shortest TTL clamped to the configured bounds, and
-    /// never past the signature expiry. `rule` is the name server rule the resolution met.
-    ///
-    /// `epoch` is taken before the resolution that built `response` started. `kept`: the answer
-    /// comes from the shared cache, which applied the minimum TTLs when it stored it, so applying
-    /// them again would keep it past its expiry there.
+    /// `kept`: from the shared cache, which has already applied the minimum TTLs.
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
@@ -305,7 +277,6 @@ impl NativeCache {
         });
     }
 
-    /// SERVFAIL for `request` while its last resolution failed recently.
     pub(super) fn failure(&self, key: &[u8], request: &Message) -> Option<Message> {
         let hash = self.failures.hash(key);
         let expiry = self
@@ -316,10 +287,7 @@ impl NativeCache {
         (Uptime::now() < expiry).then(|| servfail(request))
     }
 
-    /// A failure still remembered came from the same try, or one alongside it: no query asks
-    /// upstream while it holds, so it is not a repeat.
-    ///
-    /// `epoch` is taken before the failed resolution started.
+    /// One still remembered came from the same try, so it is not a repeat.
     pub(super) fn remember_failure(&self, epoch: CacheEpoch, key: FailureKey) {
         let now = Uptime::now();
         let mut failures = self.failures.lock(key.as_slice());
@@ -346,9 +314,7 @@ impl NativeCache {
         self.failures.lock(key).pop(key);
     }
 
-    /// Returns how many were removed. Change any state that affects answers before calling this;
-    /// otherwise a resolution taking the new generation reads the old state, and its answer lands
-    /// in the emptied cache.
+    /// Change what affects answers first, or old ones land in the emptied cache.
     pub(super) fn clear(&self) -> usize {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let mut n = self.table.clear();

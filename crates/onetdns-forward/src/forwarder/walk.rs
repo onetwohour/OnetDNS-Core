@@ -1,7 +1,3 @@
-//! One query's way through a forwarder's upstreams: which to ask next, how long each try may take,
-//! and what each answer means. The blocking path and the reactor both drive a `Walk`, so they ask
-//! the same upstreams in the same order and settle on the same answer.
-
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,12 +11,12 @@ use crate::stats::UpstreamStat;
 use crate::upstream::Upstream;
 use crate::ForwardError;
 
-/// Which upstream is asked at each position.
 enum Order {
-    /// `(start + position) % len`.
-    Rotated { start: usize, len: usize },
-    /// Best rank first. Most queries end at the best, so only it is found up front; the others are
-    /// ranked once the walk gets past it.
+    Rotated {
+        start: usize,
+        len: usize,
+    },
+    /// Most queries end at the best, so the others are ranked only once the walk passes it.
     Ranked {
         len: usize,
         best: usize,
@@ -30,11 +26,10 @@ enum Order {
 }
 
 impl Order {
-    /// Orders upstreams by latency average and consecutive failures. Failing upstreams sink but are
-    /// never excluded, so they keep a chance to show recovery.
+    /// Failing upstreams sink but stay in, so they can show recovery.
     fn ranked(forwarder: &Forwarder) -> Self {
         let stats = &forwarder.stats[..];
-        // The shared counter is written only while some upstream still lacks samples.
+        // The shared counter is written only while some upstream lacks samples.
         let probe_start = if stats.iter().any(|stat| stat.unmeasured()) {
             forwarder.rr.fetch_add(1, Ordering::Relaxed)
         } else {
@@ -71,8 +66,7 @@ impl Order {
                     let best = *best;
                     rest.reserve_exact(*len - 1);
                     rest.extend(ranks(forwarder, *probe_start).filter(|&(_, index)| index != best));
-                    // Ranks are read once each: they change under other queries, and a sort
-                    // comparing values that move may panic.
+                    // Read once each: a sort that compares values as they move may panic.
                     rest.sort_unstable_by(by_rank);
                 }
                 rest[position - 1].1
@@ -92,16 +86,13 @@ fn by_rank(a: &(f64, usize), b: &(f64, usize)) -> std::cmp::Ordering {
 
 pub(crate) struct Walk {
     order: Order,
-    /// Positions handed out so far.
     taken: usize,
     deadline: std::time::Instant,
     best: Option<Best>,
-    /// What the walk fails with when no upstream answers: `Busy` once an upstream went unasked,
-    /// since the others failing then proves nothing about the name, else the latest failure.
+    /// `Busy` once an upstream went unasked: the others failing then proves nothing.
     failure: ForwardError,
 }
 
-/// The best answer so far that was not final.
 struct Best {
     class: RespClass,
     answer: Message,
@@ -109,7 +100,6 @@ struct Best {
 }
 
 impl Walk {
-    /// Starts at the upstream the forwarder's strategy picks. The forwarder has at least one.
     pub(crate) fn start(forwarder: &Forwarder) -> Self {
         let len = forwarder.upstreams.len();
         let rotated = |step: usize| Order::Rotated {
@@ -131,14 +121,10 @@ impl Walk {
         }
     }
 
-    /// Upstreams not yet asked.
     pub(crate) fn left(&self) -> usize {
         self.order.len() - self.taken
     }
 
-    /// The positions of the next `count` upstreams to ask at once, and how long their tries may
-    /// take: the time left, split evenly across the batches of `batch` it takes to ask every
-    /// upstream left. None once every upstream was asked or no time is left.
     pub(crate) fn take(&mut self, count: usize, batch: usize) -> Option<(Range<usize>, Duration)> {
         let left = self.left();
         let timeout = attempt_timeout(self.deadline, left.div_ceil(batch.max(1)))?;
@@ -147,13 +133,10 @@ impl Walk {
         Some((positions, timeout))
     }
 
-    /// The upstream asked at `position`.
     pub(crate) fn upstream(&mut self, forwarder: &Forwarder, position: usize) -> usize {
         self.order.at(forwarder, position)
     }
 
-    /// Takes `upstream`'s result. Some once it is the final answer, which ends the walk; other
-    /// answers are kept in case no upstream does better.
     pub(crate) fn settle(
         &mut self,
         forwarder: &Forwarder,
@@ -172,7 +155,6 @@ impl Walk {
         self.choose(upstream, result)
     }
 
-    /// Takes `upstream`'s result once [`account`] has counted it.
     pub(crate) fn choose(
         &mut self,
         upstream: usize,
@@ -202,7 +184,6 @@ impl Walk {
         None
     }
 
-    /// The best answer that was not final and the upstream that gave it, or the walk's failure.
     pub(crate) fn finish(self) -> Result<(Message, usize), ForwardError> {
         self.best
             .map(|best| (best.answer, best.upstream))
@@ -210,9 +191,7 @@ impl Walk {
     }
 }
 
-/// Puts the client's ID back on `upstream`'s answer, classes it and counts it in `stat`. Only a
-/// final answer counts as success: counting referrals or empty answers would keep an upstream that
-/// cannot answer at the top. Not asking for want of a socket says nothing about the upstream.
+/// Counting referrals as success would keep an upstream that cannot answer on top.
 pub(crate) fn account(
     upstream: &Upstream,
     stat: &UpstreamStat,

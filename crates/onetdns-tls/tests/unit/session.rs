@@ -44,7 +44,6 @@ fn tampered_or_foreign_ticket_rejected() {
 }
 
 #[test]
-/// AES-GCM protects nothing once a key seals twice with one nonce.
 fn each_ticket_has_its_own_nonce() {
     let ticketer = Ticketer::new();
     let [first, second] = [(); 2].map(|()| ticketer.seal(&sample_state()).unwrap());
@@ -107,7 +106,6 @@ fn obfuscated_age_wraps() {
 }
 
 #[test]
-/// Even when the server states a longer lifetime.
 fn ticket_freshness_never_exceeds_seven_days() {
     let mut session = TlsSession {
         server_name: "dns.example".to_string(),

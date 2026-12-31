@@ -1,23 +1,16 @@
-//! Authoritative zone store: builds it, watches what it was built from and swaps changed zones, and
-//! applies zone edits from the management API.
-
 mod api;
 mod build;
 mod catalog;
 mod edit;
 mod keeper;
 mod ledger;
-/// NOTIFY to secondaries.
 pub(crate) mod notify;
-/// Secondary zone transfers and refresh.
 pub(crate) mod secondary;
-/// Zone signing keys and ZSK rollover.
 pub(crate) mod signing;
 mod sources;
 #[cfg(test)]
 #[path = "../tests/unit/zones/testing.rs"]
 pub(crate) mod testing;
-/// TSIG keys from the config.
 pub(crate) mod tsig;
 mod watch;
 mod window;
@@ -52,14 +45,12 @@ use notify::{start_notify_dispatcher, NotifySender};
 use secondary::{ParkedRefresh, StagedRefresh};
 use signing::{load_zone_signer, SharedZoneSigners, ZoneSigningCtx};
 
-/// RFC 1982 serial arithmetic: serials wrap, so a plain comparison is wrong.
+/// RFC 1982: serials wrap, so a plain comparison is wrong.
 pub(crate) fn serial_gt(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
 }
 
-/// `_held` is from the locked [`ZoneLedger`], taken only as proof. Every path that changes a zone
-/// must read, compute, and swap under this lock; swapping outside it would let a dynamic update
-/// overwrite a change that arrived between its read and its swap.
+/// Every path that changes a zone must read, compute and swap under this lock.
 pub(crate) fn swap_zone(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     _held: &mut ZoneJournalMap,
@@ -68,12 +59,10 @@ pub(crate) fn swap_zone(
     store.update(|current| current.with_changes(&[], vec![zone]));
 }
 
-/// The IXFR journals, keyed by the zone name's wire form.
+/// Keyed by the zone name's wire form.
 pub(crate) type ZoneJournalMap = std::collections::HashMap<Vec<u8>, native::ZoneJournal>;
 
-/// Serves `next`, built over what is served now. A zone keeps its IXFR journal only if it keeps its
-/// serial and was read from the same text under the same default origin; otherwise the journal ends
-/// at content no longer served. Returns what [`moved_zones`] does.
+/// A journal is dropped when it would end at content no longer served.
 fn replace_zone_store(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
@@ -95,8 +84,6 @@ fn replace_zone_store(
     moved
 }
 
-/// The zones of `next` that `current` lacks or holds under another serial, with their serial: those
-/// a NOTIFY is worth sending for. Warns of the ones secondaries will not take.
 fn moved_zones<'z>(
     current: &onetdns_authority::ZoneStore,
     next: impl Iterator<Item = &'z onetdns_authority::Zone>,
@@ -114,8 +101,7 @@ fn moved_zones<'z>(
     moved
 }
 
-/// `new` replaces `old`. Secondaries take a zone only under a higher serial, so they never take a
-/// change made without one, nor anything under a serial lower than `old`'s.
+/// Secondaries take a zone only under a higher serial.
 fn warn_on_stale_serial(old: &onetdns_authority::Zone, new: &onetdns_authority::Zone) {
     let (was, now) = (old.soa().serial, new.soa().serial);
     let zone = new.origin().to_ascii_lower();
@@ -141,14 +127,11 @@ fn warn_on_stale_serial(old: &onetdns_authority::Zone, new: &onetdns_authority::
     }
 }
 
-/// Rebuilds the zone store from the config: after a key roll, or after a zone file the config names
-/// changed. It runs under the config write lock, so it and a config apply replace the store in turn.
+/// Runs under the config write lock, so it and a config apply take turns.
 pub(crate) type StoreReload =
     Arc<dyn Fn(&ConfigWriteGuard<'_>) -> Result<(), String> + Send + Sync>;
 
-/// Authoritative zone state for one generation. Hot apply, the management API, re-signing, and the
-/// zone watch change the same store and signing keys. Every field is a shared handle, so clones
-/// point at the same state.
+/// Every field is a shared handle, so clones point at the same state.
 #[derive(Clone)]
 pub(crate) struct ZoneState {
     pub(crate) store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
@@ -160,8 +143,7 @@ pub(crate) struct ZoneState {
 }
 
 impl ZoneState {
-    /// Reads the signing keys and the zone sources and builds the store. Every zone is queued for
-    /// NOTIFY, so secondaries do not miss changes made while the server was down.
+    /// Queues NOTIFY for every zone, as secondaries may have missed changes while it was down.
     pub(crate) fn start(
         cfg: &Config,
         config_path: Option<&std::path::Path>,
@@ -201,12 +183,7 @@ impl ZoneState {
         Ok(state)
     }
 
-    /// Returns a function that rebuilds the signing keys and store from the whole config and swaps
-    /// them, since signing, TSIG, and ZONEMD policy exist only on the config build path. The zone
-    /// sources are not read: the zone watch does that.
-    ///
-    /// `native_hot_state` also swaps the query handler's authority settings; before the handler
-    /// exists, only the store is swapped.
+    /// Does not read the zone sources: the zone watch does that.
     pub(crate) fn reload_from_config(
         &self,
         runtime_cfg: &Arc<onetdns_core::SnapshotCell<Config>>,
@@ -236,11 +213,7 @@ impl ZoneState {
         })
     }
 
-    /// Builds `cfg`, with `signers` as the keys it signs with, over the zones served now.
-    ///
-    /// The ledger stays locked from here until the build is served: what changed a zone meanwhile
-    /// is not in the build and would be lost. A caller that let go of it builds again unless the
-    /// [`Basis`] is still the same.
+    /// The ledger stays locked until the build is served, or changes meanwhile would be lost.
     pub(crate) fn build(
         &self,
         ledger: &ZoneLedger,
@@ -267,8 +240,6 @@ impl ZoneState {
         )
     }
 
-    /// Serves `saved`, with `signers` as the keys that signed it, and runs the sources it was built
-    /// from. Returns what [`moved_zones`] does.
     pub(crate) fn install(
         &self,
         ledger: &mut ZoneLedger,
@@ -283,8 +254,7 @@ impl ZoneState {
         replace_zone_store(&self.store, &mut ledger.journals, Arc::new(saved.store))
     }
 
-    /// Builds `cfg` over the zones served now, saves the zone files that changes, serves the result
-    /// and queues NOTIFY. Nothing changes when it fails.
+    /// Nothing changes when it fails.
     fn rebuild(
         &self,
         ledger: &mut ZoneLedger,
@@ -302,11 +272,7 @@ impl ZoneState {
         Ok(())
     }
 
-    /// Returns the task that restarts zone exchange with other servers on a new config: secondary
-    /// refresh, which also follows catalogs, and upkeep of the catalog this server publishes. The
-    /// start first stops the running tasks, waiting for a transfer in progress. The new refresh
-    /// keeps the times of the zones the stopped one tracked, and stops serving the transferred zones
-    /// the new config no longer keeps.
+    /// The start first stops the running tasks, waiting for a transfer in progress.
     pub(crate) fn transfer_restart(
         &self,
         jobs: Arc<JobGroup>,

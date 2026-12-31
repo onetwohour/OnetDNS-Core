@@ -6,7 +6,6 @@ use crate::loader::build_from_str;
 use crate::loader::testing::verdict;
 
 #[test]
-/// Counting them as errors would make the report useless.
 fn network_modifiers_classified_not_applicable() {
     let text = "\
 ||ads.example.com^$third-party
@@ -120,8 +119,6 @@ fn badfilter_disables_rule() {
 }
 
 #[test]
-/// A badfilter rule names one rule by its text; removing every rule for the name took out
-/// important, typed, and allow rules that the list author meant to keep.
 fn badfilter_cancels_only_the_rule_written_the_same_way() {
     let rules = "\
 ||imp.example^$important
@@ -224,8 +221,6 @@ fn rewrites_to(verdict: FilterVerdict, ip: &str) -> bool {
 }
 
 #[test]
-/// An allow rule with `$dnsrewrite` lifts the `$dnsrewrite` rules with its value for the names
-/// it covers, and never answers by itself.
 fn allow_dnsrewrite_lifts_rules_with_its_value() {
     let eng = build_from_str(
         "||example.com^$dnsrewrite=192.0.2.1\n||sub.example.com^$dnsrewrite=192.0.2.2\n",
@@ -459,7 +454,6 @@ fn regex_dnstype_blocks_only_listed() {
     assert!(matches!(q(RecordType::A), FilterVerdict::Allow));
 }
 
-/// Every registered type and the TYPE form can be named; a name left unread would drop the rule.
 #[test]
 fn dnstype_reads_every_registered_type() {
     let eng = build_from_str(
@@ -605,9 +599,6 @@ fn dnsrewrite_nodata_is_empty_noerror() {
 }
 
 #[test]
-/// The value is case-insensitive like the other response codes. If rule validation rejected it,
-/// the dashboard could not add the rule; if badfilter could not remove it, a rule in a
-/// subscribed list could not be turned off.
 fn dnsrewrite_noresponse_drops_names_and_patterns() {
     let rules = "\
 ||quiet.example^$dnsrewrite=NORESPONSE
@@ -635,7 +626,6 @@ fn dnsrewrite_noresponse_drops_names_and_patterns() {
 }
 
 #[test]
-/// A `$client` rule does not block other clients.
 fn client_modifier_skipped() {
     let eng = build_from_str(
         "||x.example.com^$client=10.0.0.0/8\n",

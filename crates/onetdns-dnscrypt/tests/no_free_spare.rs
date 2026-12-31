@@ -1,5 +1,4 @@
-//! A DNSCrypt listener with every extra worker place taken. Taking them all leaves none for
-//! anything else in the process, so this binary holds only this test.
+//! A binary of its own, as this test takes every extra worker place in the process.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,7 +10,6 @@ use onetdns_dnscrypt::client::{Certificate, Session};
 use onetdns_dnscrypt::server::{self, Handler, Local};
 use onetdns_dnscrypt::Provider;
 
-/// Leaves every query to `resolve`, which answers it with the query itself flagged as a response.
 struct Echo;
 
 impl Handler for Echo {
@@ -69,7 +67,6 @@ fn with_no_spare_free_the_reader_resolves_the_query_itself() {
     stop.raise();
     let answer = answer.expect("빈 예비 워커가 없을 때 리더가 직접 풀지 않았습니다");
     assert_eq!(&answer[..3], &[0x00, 0x09, 0x81]);
-    // Woken so the reader sees the signal now rather than at its next receive timeout.
     client.send(&[0]).unwrap();
     serving.join().unwrap().unwrap();
 }

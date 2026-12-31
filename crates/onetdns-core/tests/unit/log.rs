@@ -4,10 +4,8 @@ use super::{
 };
 use std::sync::atomic::AtomicU64;
 
-/// Set in a child this module's tests start: the number of lines it logs.
 const CHILD_LINES: &str = "ONETDNS_LOG_TEST_CHILD_LINES";
 
-/// The body the log macros build from these arguments.
 macro_rules! body {
     ($($rest:tt)+) => {{
         let mut body = String::new();
@@ -32,8 +30,6 @@ fn a_config_without_a_level_returns_to_the_startup_one() {
 }
 
 #[test]
-/// The supervisor and its workers share one stderr pipe; a line written in pieces would
-/// interleave with another process's line.
 fn lines_from_processes_sharing_stderr_stay_whole() {
     use std::io::Read as _;
     let exe = std::env::current_exe().unwrap();

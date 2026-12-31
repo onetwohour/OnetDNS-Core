@@ -27,7 +27,6 @@ fn repeated_failures_are_counted_and_diagnostics_are_not_mutations() {
             "{path}는 아무것도 바꾸지 않습니다"
         );
     }
-    // Control: a real change stays a change.
     assert!(is_state_changing_request("POST", "/v1/block"));
     assert!(is_state_changing_request("DELETE", "/v1/tokens"));
 }

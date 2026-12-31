@@ -175,7 +175,6 @@ fn ecdsa_p384_roundtrip_verifies_and_tamper_fails() {
     );
 }
 
-/// Signs with `rsa::testsign`, which is not constant time and is for tests only.
 fn rsa_test_key_pair() -> onetdns_core::rsa::testsign::TestRsaKey {
     let private_der = crate::tsig::b64_decode(include_str!(
         "../../../../testdata/rsa_test_private_key_2048.pk8.b64"
@@ -233,7 +232,6 @@ fn rfc3110_public_key_parser_rejects_noncanonical_encodings() {
 }
 
 #[test]
-/// org, nl and other zones still sign with 1024-bit ZSKs.
 fn a_1024_bit_modulus_is_the_smallest_accepted() {
     let key = |modulus_bytes: usize| {
         let mut key = vec![3, 1, 0, 1];
@@ -546,10 +544,7 @@ fn rrsig_time_window() {
 }
 
 #[test]
-/// org, nl and other zones still sign with 1024-bit ZSKs; a 2048-bit floor would make them all
-/// bogus.
 fn rfc3110_accepts_the_1024_bit_keys_real_zones_still_use() {
-    // Exponent 65537 and an odd modulus with a nonzero first byte.
     let key_with_modulus_bytes = |bytes: usize| {
         let mut raw = vec![3u8, 1, 0, 1];
         raw.extend(std::iter::repeat_n(0xabu8, bytes - 1));
@@ -565,7 +560,6 @@ fn rfc3110_accepts_the_1024_bit_keys_real_zones_still_use() {
         assert_eq!(n.len(), bytes);
     }
 
-    // Below 1024 bits is still rejected, so this test fails if the length check is removed.
     for bytes in [64usize, 96, 127] {
         assert!(
             parse_rfc3110(&key_with_modulus_bytes(bytes)).is_none(),

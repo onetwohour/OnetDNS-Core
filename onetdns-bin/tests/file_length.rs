@@ -1,6 +1,3 @@
-//! A file longer than `LIMIT` lines usually holds more than one responsibility, so it fails here.
-//! Dictionaries in `DATA` grow with what they list and have no limit.
-
 mod common;
 
 use common::{collect, read, rel, root};
@@ -8,7 +5,7 @@ use std::collections::BTreeMap;
 
 const LIMIT: usize = 1500;
 
-/// Dictionaries: the settings editor's copy and the dashboard's strings.
+/// Dictionaries grow with what they list, so they have no limit.
 const DATA: &[&str] = &[
     "crates/onetdns-config/src/schema/copy.rs",
     "crates/onetdns-control/dashboard/i18n/en.js",
@@ -22,9 +19,7 @@ const EXTENSIONS: &[&str] = &["html", "js", "ps1", "py", "rs", "sh"];
 
 #[derive(Debug, PartialEq)]
 enum Breach {
-    /// Longer than the limit and not in `DATA`.
     Long(usize),
-    /// In `DATA` but not found.
     Gone,
 }
 

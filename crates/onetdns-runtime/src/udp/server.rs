@@ -15,10 +15,8 @@ pub struct UdpConfig {
     /// Zero derives the count from the cores.
     pub workers: usize,
 
-    /// Keeps cache locality but stops the scheduler from moving workers.
     pub pin_cores: bool,
 
-    /// How often workers check for shutdown and reload: responsiveness against idle wake-ups.
     /// Windows workers do not wake on it; see `onetdns_core::udp::shared_read_timeout`.
     pub poll_interval: Duration,
 
@@ -37,21 +35,17 @@ impl Default for UdpConfig {
     }
 }
 
-/// Stops and joins its workers when dropped.
 pub struct UdpServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
-    /// The queues of the readers, which own the spares they started.
     queues: Vec<Arc<Fallbacks>>,
-    /// DRAIN_LIMIT after the stop, for every queue.
     drain_until: Arc<OnceLock<Instant>>,
     sockets: Vec<UdpSocket>,
 }
 
 impl UdpServer {
-    /// Each socket gets a worker even beyond `cfg.workers`: a reuseport group keeps routing
-    /// datagrams to a socket nobody reads.
+    /// Every socket gets a worker: a reuseport group sends datagrams to unread ones too.
     pub fn serve<H: Handler>(
         sockets: Vec<UdpSocket>,
         handler: &Arc<H>,
@@ -103,7 +97,6 @@ impl UdpServer {
         self.addr
     }
 
-    /// Duplicates, which stay open after this server stops.
     pub fn sockets(&self) -> io::Result<Vec<UdpSocket>> {
         self.sockets.iter().map(UdpSocket::try_clone).collect()
     }
@@ -124,8 +117,6 @@ impl UdpServer {
         }
     }
 
-    /// Returns once no worker reads the sockets. One still busy at the drain deadline finishes its
-    /// query without them.
     pub fn stop_reading(&mut self) {
         self.signal_stop();
         if self.waits_for_datagrams() && wake_readers(self.addr, || self.readers()).is_err() {
@@ -143,7 +134,7 @@ impl UdpServer {
         self.sockets.clear();
     }
 
-    /// Whether the workers must be sent a datagram to stop: on Windows they read without a timeout.
+    /// On Windows they read without a timeout.
     fn waits_for_datagrams(&self) -> bool {
         shared_read_timeout(Duration::ZERO).is_none()
     }
@@ -159,8 +150,6 @@ impl Drop for UdpServer {
     }
 }
 
-/// Leaves those not done by `until` to end on their own. Returns how many ended outside a
-/// request boundary.
 fn joined_by(threads: Vec<JoinHandle<()>>, until: Instant) -> usize {
     while Instant::now() < until && !threads.iter().all(JoinHandle::is_finished) {
         std::thread::sleep(Duration::from_millis(10));

@@ -1,5 +1,3 @@
-//! Reading a response: its head into memory, then its body as it is asked for.
-
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 
@@ -13,14 +11,11 @@ use super::{is_raised, valid_header_name, HttpError};
 
 pub struct Resp {
     pub status: u16,
-    /// The final response's head as received; `header` reads its fields.
     head: Buffer,
     pub body: Body,
 }
 
 impl Resp {
-    /// Reads up to the final response's body, skipping interim responses. `share` pays for what the
-    /// response takes in memory.
     pub(super) fn read(
         mut stream: Box<dyn BufRead>,
         stop: Option<Arc<Signal>>,
@@ -37,7 +32,6 @@ impl Resp {
         }
     }
 
-    /// The first field with this name, matched case-insensitively.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.head
             .split(|&byte| byte == b'\n')
@@ -84,8 +78,6 @@ impl Resp {
         Ok(Paid::new(json, share))
     }
 
-    /// Parses the elements of the JSON array in the body one at a time, so that a long array takes
-    /// no more memory than its largest element. What follows the array is not read.
     pub fn for_each_json(self, mut each: impl FnMut(&Json)) -> Result<(), HttpError> {
         let (mut element, mut bytes) = (self.head, self.body.bytes());
         element.consume(element.len());
@@ -129,7 +121,6 @@ impl Resp {
         Err(HttpError::Protocol("Body is not a whole JSON array".into()))
     }
 
-    /// The response that arrives whole as `raw` before the server closes.
     #[cfg(any(test, feature = "resp-test-parse"))]
     pub fn parsed(raw: &[u8]) -> Resp {
         let stream = Box::new(io::Cursor::new(raw.to_vec()));
@@ -138,7 +129,6 @@ impl Resp {
     }
 }
 
-/// A body without its framing, read from the connection as it is asked for.
 pub struct Body {
     stream: Box<dyn BufRead>,
     left: Left,
@@ -147,15 +137,12 @@ pub struct Body {
 
 enum Left {
     Bytes(u64),
-    /// Chunks, the next one's size line first.
     ChunkSize,
-    /// Bytes of a chunk, then the CRLF that ends it and more chunks.
     Chunk(u64),
     UntilClose,
 }
 
 impl Body {
-    /// What the connection has next; nothing once the server has closed it.
     fn receive(&mut self) -> io::Result<&[u8]> {
         let stop = &self.stop;
         self.stream.fill_buf().map_err(|error| {
@@ -173,8 +160,6 @@ impl Body {
         Ok(byte)
     }
 
-    /// Reads the line that gives the next chunk's size, without its extensions. A chunk of size 0
-    /// ends the body; the trailers after it are not read.
     fn next_chunk(&mut self) -> io::Result<u64> {
         let mut size = None;
         let mut byte = self.byte()?;
@@ -203,7 +188,6 @@ impl Body {
 }
 
 impl BufRead for Body {
-    /// Nothing once the body has ended.
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         let left = match self.left {
             Left::UntilClose => return self.receive(),
@@ -254,8 +238,6 @@ fn ended_early() -> io::Error {
     protocol("The connection closed before the response ended")
 }
 
-/// Parses `text` and says what the value holds, which the share that pays for `text` then pays for
-/// too.
 fn parse_json(text: &Buffer) -> Result<(Json, usize), HttpError> {
     let share = text.share();
     let text = std::str::from_utf8(text)
@@ -269,8 +251,7 @@ fn parse_json(text: &Buffer) -> Result<(Json, usize), HttpError> {
     Ok((json, held))
 }
 
-/// Appends a head to `head`, with the empty line that ends it. A bare LF is refused: a middlebox
-/// may not take it for the end of a line.
+/// A middlebox may not take a bare LF for the end of a line.
 fn read_head(stream: &mut impl BufRead, head: &mut Buffer) -> Result<(), HttpError> {
     let mut line = 0;
     loop {
@@ -298,8 +279,7 @@ fn read_head(stream: &mut impl BufRead, head: &mut Buffer) -> Result<(), HttpErr
     }
 }
 
-/// The status of a final response and its body; `None` for an interim one, which is refused with
-/// framing headers: honoring them would split one response in two.
+/// An interim response with framing headers would split one response in two.
 fn parse_head(head: &[u8]) -> Result<Option<(u16, Left)>, HttpError> {
     let head = head.strip_suffix(b"\r\n\r\n").unwrap_or_default();
     let mut lines = head.split(|&byte| byte == b'\n');
@@ -326,8 +306,7 @@ fn parse_head(head: &[u8]) -> Result<Option<(u16, Left)>, HttpError> {
     Ok(None)
 }
 
-/// Rejects Content-Length together with chunked encoding, and conflicting lengths: devices
-/// disagree on which to trust and split the response differently.
+/// Devices disagree on which of two lengths to trust and split the response differently.
 fn body_framing<'a>(
     status: u16,
     fields: impl Iterator<Item = Result<(&'a str, &'a str), HttpError>>,

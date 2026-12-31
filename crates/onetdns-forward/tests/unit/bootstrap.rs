@@ -4,7 +4,6 @@ use std::net::Ipv4Addr;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 #[test]
-/// Otherwise it would connect to an address someone slipped in.
 fn bootstrap_accepts_only_the_queried_cname_chain() {
     let start = Name::from_str("resolver.example").unwrap();
     let target = Name::from_str("edge.example").unwrap();
@@ -95,8 +94,6 @@ fn bootstrap_rejects_conflicting_alias_data() {
     );
 }
 
-/// Answers `n<i>.example` with the aliases from it to `n<i + per>`, or to `n<end>` and its
-/// address.
 fn alias_server(per: usize, end: usize) -> SocketAddr {
     let link = |index: usize| Name::from_str(&format!("n{index}.example")).unwrap();
     onetdns_core::test_sockets::udp_server(([127, 0, 0, 1], 0), move |request| {
@@ -121,7 +118,6 @@ fn alias_server(per: usize, end: usize) -> SocketAddr {
 }
 
 #[test]
-/// Each response stays within the limit, so only one count over the chain catches it.
 fn the_alias_limit_covers_the_chain_across_responses() {
     let resolve = |end| {
         resolve_via(

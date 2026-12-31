@@ -1,5 +1,3 @@
-//! The management server, as each transport that carries it sees it.
-
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +17,6 @@ use super::http::{answer, overloaded, too_large, ConnInfo, Outcome, Response};
 use super::live::Dashboards;
 use super::AppState;
 
-/// Answers with one configuration. The next one gets a server of its own.
 pub struct ControlServer {
     pub(super) state: AppState,
     pub(super) dashboards: Dashboards,
@@ -35,7 +32,6 @@ impl ControlServer {
         })
     }
 
-    /// `local_port` is where the client connected to. `https` when it did so over TLS.
     pub fn connect(
         self: &Arc<Self>,
         peer: SocketAddr,
@@ -50,8 +46,7 @@ impl ControlServer {
         ControlConnection::new(self.clone(), conn)
     }
 
-    /// Another server takes its place, so its dashboards close and connect to that one. Requests
-    /// that still reach it are answered.
+    /// Another server takes its place, so its dashboards close and connect to that one.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.state.stats.arrived.advance();
@@ -61,12 +56,10 @@ impl ControlServer {
         self.retired.load(Ordering::Acquire)
     }
 
-    /// What pays for a request from its first byte until it is answered.
     pub fn requests(&self) -> &Arc<Budget> {
         &self.state.requests
     }
 
-    /// `received` holds the whole request.
     pub(super) fn respond(&self, received: Buffer, conn: ConnInfo) -> Outcome {
         catch_request(|| answer(received, conn, &self.state)).unwrap_or_else(|_| {
             Outcome::Response(Response::new(
@@ -78,8 +71,6 @@ impl ControlServer {
         })
     }
 
-    /// The HTTP/1.1 response to an HTTP/2 request in the form of an HTTP/1.1 one. HTTP/2 has no
-    /// Upgrade, so none leads to a WebSocket.
     pub fn answer(&self, request: Buffer, peer: SocketAddr, local_port: u16) -> Vec<u8> {
         let conn = ConnInfo {
             peer,
@@ -92,27 +83,21 @@ impl ControlServer {
         }
     }
 
-    /// The response to an HTTP/2 request too large for `requests` even when no other request holds
-    /// any; its body has at least `bytes`. It is recorded as an HTTP/1.1 one would be.
     pub fn too_large(&self, bytes: usize, peer: SocketAddr) -> Vec<u8> {
         too_large(Some(peer), bytes).response().into_bytes()
     }
 
-    /// The response to an HTTP/2 request `requests` cannot hold while other requests hold the
-    /// rest. It is recorded as an HTTP/1.1 one would be.
     pub fn overloaded(&self, peer: SocketAddr) -> Vec<u8> {
         overloaded(Some(peer)).response().into_bytes()
     }
 }
 
-/// Management connections over plain TCP.
 pub struct PlainControl {
     server: Arc<ControlServer>,
     port: u16,
 }
 
 impl PlainControl {
-    /// `port` is the listener's.
     pub fn new(server: Arc<ControlServer>, port: u16) -> Self {
         Self { server, port }
     }
@@ -123,7 +108,6 @@ impl Service for PlainControl {
         "control"
     }
 
-    /// A connection carries one request, and that is to begin at once.
     fn idle_timeout(&self) -> Duration {
         MESSAGE_DEADLINE
     }
@@ -133,9 +117,7 @@ impl Service for PlainControl {
     }
 }
 
-/// The loop for the management listeners. It and the memory their connections take are apart from
-/// those of the DNS listeners, so neither a flood of queries nor of connections there keeps anyone
-/// off this API.
+/// Apart from the DNS listeners', so a flood there keeps no one off this API.
 pub fn control_streams() -> io::Result<Streams> {
     let config = StreamConfig {
         loops: 1,
@@ -145,7 +127,6 @@ pub fn control_streams() -> io::Result<Streams> {
     Streams::start(Arc::new(NoQueries), &config)
 }
 
-/// Management connections ask no DNS queries.
 struct NoQueries;
 
 impl Handler for NoQueries {

@@ -1,8 +1,3 @@
-//! Sockets that wait on another host, each on a port of its own: toward the servers queries are
-//! forwarded to, the authorities recursion asks and the targets DNSCrypt queries are relayed to,
-//! and those of TFTP transfers. Outside input decides how many there are, so each holds one of
-//! `limit` places, and whoever holds many keeps no more than it leaves for the others.
-
 mod room;
 mod sockets;
 
@@ -23,15 +18,12 @@ static OPEN: Places = Places::new();
 
 static CLOSE_IDLE: OnceLock<fn() -> bool> = OnceLock::new();
 
-/// How many the process may hold now: one for each port the system can give them, within what
-/// connections to its listeners leave of the descriptors.
 pub fn limit() -> usize {
     let descriptors = admission::descriptors_beside(admission::sockets());
     crate::udp::ephemeral_ports().min(descriptors)
 }
 
-/// How many more may open now. An owner that holds no more than this always leaves some for the
-/// others, however many owners there are.
+/// An owner that holds no more than this always leaves some for the others.
 pub fn left() -> usize {
     OPEN.left(limit())
 }
@@ -40,33 +32,27 @@ pub(crate) fn open() -> usize {
     OPEN.held()
 }
 
-/// Has `close_idle` called when a socket cannot open for want of a place, to close one kept only
-/// for later queries. It returns false when there is none. The first call decides.
+/// The first call decides.
 pub fn on_shortage(close_idle: fn() -> bool) {
     let _ = CLOSE_IDLE.set(close_idle);
 }
 
-/// A UDP socket for queries to leave from `source`, on a random port.
 pub fn udp(source: SocketAddr) -> io::Result<Socket<UdpSocket>> {
     Socket::open(|| crate::udp::outgoing(source))
 }
 
-/// A UDP socket at a listener's `addr` for one of its peers, on a random port.
 pub fn udp_at(addr: IpAddr) -> io::Result<Socket<UdpSocket>> {
     Socket::open(|| crate::listen::udp(SocketAddr::new(addr, 0)))
 }
 
-/// A UDP socket connected to `target`, on a random port.
 pub fn udp_to(target: SocketAddr) -> io::Result<Socket<UdpSocket>> {
     Socket::open(|| crate::udp::connect(target))
 }
 
-/// Starts connecting to `addr`, as `crate::tcp::start_connect` does.
 pub fn start_connect(addr: SocketAddr, source: SocketAddr) -> io::Result<Socket<TcpStream>> {
     Socket::open(|| crate::tcp::start_connect(addr, source))
 }
 
-/// A socket toward an upstream server, holding its place until it closes.
 #[derive(Debug)]
 pub struct Socket<S> {
     socket: S,
@@ -74,9 +60,7 @@ pub struct Socket<S> {
 }
 
 impl<S> Socket<S> {
-    /// Runs `open` in a free place, closing idle sockets while it takes that. It fails with
-    /// `QuotaExceeded` when no place is free, opening nothing, and when the host has no socket to
-    /// give: either way no server was asked.
+    /// `QuotaExceeded` means no server was asked.
     fn open(open: impl Fn() -> io::Result<S>) -> io::Result<Self> {
         loop {
             match Self::open_in(&OPEN, limit(), &open) {
@@ -105,10 +89,8 @@ impl<S> Socket<S> {
     }
 }
 
-/// A socket that failed makes way for its replacement even when no other place is free. It closes
-/// only after the replacement opened, as [`crate::poll::Watch::follow`] needs.
+/// Closes after the replacement opened, as `Watch::follow` needs.
 impl Socket<TcpStream> {
-    /// Starts connecting to `addr` in this socket's place.
     pub fn reconnect(&mut self, addr: SocketAddr, source: SocketAddr) -> io::Result<()> {
         self.socket = opened(|| crate::tcp::start_connect(addr, source))?;
         Ok(())
@@ -116,7 +98,6 @@ impl Socket<TcpStream> {
 }
 
 impl Socket<UdpSocket> {
-    /// Moves to a new socket and with it to a new port, in this one's place.
     pub fn reopen(&mut self, source: SocketAddr) -> io::Result<()> {
         self.socket = opened(|| crate::udp::outgoing(source))?;
         Ok(())
@@ -127,7 +108,6 @@ fn is_shortage(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::QuotaExceeded
 }
 
-/// Runs `open`, telling a host out of sockets apart as `QuotaExceeded`.
 fn opened<S>(open: impl FnOnce() -> io::Result<S>) -> io::Result<S> {
     open().map_err(|error| {
         if host_out_of_sockets(&error) {
@@ -138,8 +118,6 @@ fn opened<S>(open: impl FnOnce() -> io::Result<S>) -> io::Result<S> {
     })
 }
 
-/// Out of descriptors, in the process or the system, or of kernel memory for socket buffers: the
-/// host had no socket to give, which says nothing about the server it was meant for.
 pub fn host_out_of_sockets(error: &io::Error) -> bool {
     #[cfg(unix)]
     const CODES: [i32; 3] = [libc::EMFILE, libc::ENFILE, libc::ENOBUFS];

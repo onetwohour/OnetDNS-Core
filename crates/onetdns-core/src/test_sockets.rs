@@ -1,7 +1,3 @@
-//! Loopback sockets for tests, with deadlines. Tests exchange real bytes with the code under test,
-//! and without a deadline a defect that leaves both ends waiting hangs the test until the CI time
-//! limit, with nothing to say which test or why.
-
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
@@ -16,25 +12,19 @@ use onetdns_proto::Message;
 use crate::poll::{any_ready, AsSocket, Interest, Waker};
 use crate::upstream;
 
-/// Past it, a stalled peer fails the test instead of hanging it. It outlasts the slowest exchange
-/// the tests make: a password check in a debug build on a busy machine.
+/// Outlasts a password check in a debug build on a busy machine.
 const DEADLINE: Duration = Duration::from_secs(60);
 
-/// A connection whose reads and writes fail past `DEADLINE`. A test that needs a shorter one sets
-/// it again on the returned socket.
 pub fn deadline_connect(addr: impl ToSocketAddrs) -> TcpStream {
     arm(TcpStream::connect(addr).expect("connecting to the test peer"))
 }
 
-/// The next connection, armed like `deadline_connect`'s. Panics when none comes within `DEADLINE`,
-/// as when the peer failed before it connected.
 pub fn deadline_accept(listener: &TcpListener) -> TcpStream {
     let waiting = crate::poll::readable(listener, DEADLINE).expect("waiting for the test peer");
     assert!(waiting, "the test peer did not connect");
     arm(listener.accept().expect("accepting the test peer").0)
 }
 
-/// Whether `waker` is woken in time. Clears it.
 pub fn woken(waker: &Waker, within: Duration) -> bool {
     let watched = [(waker.socket() as &dyn AsSocket, Interest::Read)];
     let woken = any_ready(watched, within).expect("waiting on the waker");
@@ -42,8 +32,6 @@ pub fn woken(waker: &Waker, within: Duration) -> bool {
     woken
 }
 
-/// A loopback peer for one connection: it sends `response` once the request starts arriving, and
-/// reads the rest until the caller closes.
 pub fn answer_once(response: &'static [u8]) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("binding the test peer");
     let addr = listener.local_addr().expect("the test peer's address");
@@ -58,8 +46,7 @@ pub fn answer_once(response: &'static [u8]) -> SocketAddr {
     addr
 }
 
-/// A DNS server over UDP, silent where `respond` gives None. A query sent again gets the answer it
-/// had, so `respond` sees each query once.
+/// A query sent again gets the answer it had, so `respond` sees each query once.
 pub fn udp_server<A: Into<Option<Message>>>(
     at: impl Into<SocketAddr>,
     respond: impl Fn(&Message) -> A + Send + 'static,
@@ -87,10 +74,9 @@ pub fn udp_server<A: Into<Option<Message>>>(
     addr
 }
 
-/// A TCP listener and a UDP socket on one loopback port, below the ranges systems assign ports
-/// from, so a server can bind it once they are dropped.
+/// Below the ranges systems assign ports from.
 pub fn tcp_udp_pair() -> (TcpListener, UdpSocket, SocketAddr) {
-    // Odd, to try each of the 16,384 ports before one again; large, to step over reserved blocks.
+    // Odd, to try each of the 16,384 ports before one again; large, to skip reserved blocks.
     const STRIDE: u16 = 10_125;
     static NEXT: LazyLock<AtomicU16> =
         LazyLock::new(|| AtomicU16::new(u16::from_ne_bytes(crate::random_array())));
@@ -111,12 +97,10 @@ pub fn tcp_udp_pair() -> (TcpListener, UdpSocket, SocketAddr) {
     panic!("no loopback port is free for both TCP and UDP");
 }
 
-/// The address of a `tcp_udp_pair`, released for a server to bind.
 pub fn free_addr() -> SocketAddr {
     tcp_udp_pair().2
 }
 
-/// Lowers the soft descriptor limit to 128 at most, so that 64 sockets take every upstream place.
 /// The process reads the limit once, at its first upstream socket.
 #[cfg(unix)]
 pub fn lower_descriptor_limit() {
@@ -132,8 +116,6 @@ pub fn lower_descriptor_limit() {
     }
 }
 
-/// For the tests of a process that take every upstream place: they run one at a time, with few
-/// places to take.
 #[cfg(unix)]
 pub fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
@@ -142,7 +124,6 @@ pub fn alone() -> MutexGuard<'static, ()> {
     alone
 }
 
-/// Takes every place left for an upstream socket.
 pub fn every_upstream_place() -> Vec<upstream::Socket<UdpSocket>> {
     let source = (Ipv4Addr::UNSPECIFIED, 0).into();
     let mut held = Vec::new();
@@ -155,14 +136,12 @@ pub fn every_upstream_place() -> Vec<upstream::Socket<UdpSocket>> {
     }
 }
 
-/// Interrupts whatever `waiter` waits for every 10 ms, until it ends or `limit` passes.
 #[cfg(unix)]
 pub fn interrupt<T>(waiter: &std::thread::JoinHandle<T>, limit: Duration) {
     use std::os::unix::thread::JoinHandleExt;
 
     extern "C" fn ignore(_: libc::c_int) {}
-    // SAFETY: a handler that does nothing, for a signal no other test sends. Without SA_RESTART,
-    // whatever the thread waits for fails with EINTR when it runs.
+    // SAFETY: an empty handler. Without SA_RESTART the waiting call fails with EINTR.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = ignore as *const () as libc::sighandler_t;

@@ -2,7 +2,6 @@ use onetdns_core::test_alloc;
 
 use super::*;
 
-/// Checks that the share pays for exactly what the connection keeps of requests and answers.
 fn assert_paid(conn: &H2) {
     let streams: usize = conn.streams.stages().map(Stage::held).sum();
     let block = conn.continued.as_ref();
@@ -10,14 +9,12 @@ fn assert_paid(conn: &H2) {
     assert_eq!(conn.paid.held(), held, "몫이 연결이 쥔 버퍼와 어긋났습니다");
 }
 
-/// Sends `body` as the whole request on a new stream `sid` and returns the frames that answered.
 fn request(conn: &mut H2, sid: u32, body: &[u8]) -> Frames {
     let block = doh_post_header_block();
     drive(conn, frame_type::HEADERS, flags::END_HEADERS, sid, &block);
     drive(conn, frame_type::DATA, flags::END_STREAM, sid, body)
 }
 
-/// As `drive`, on a listener that `web` shares.
 fn drive_beside(
     web: &FixedWeb,
     conn: &mut H2,
@@ -112,7 +109,6 @@ fn the_share_follows_the_streams() {
         tail,
     );
     assert_paid(&conn);
-    // Past the largest DNS message on the fourth frame.
     for _ in 0..4 {
         drive(&mut conn, frame_type::DATA, 0, 7, &[0; DEFAULT_MAX_FRAME]);
         assert_paid(&conn);
@@ -226,7 +222,6 @@ fn request_bodies_are_bounded_by_their_type_and_paid_for() {
     assert_paid(&conn);
 }
 
-/// Repeats the dynamic table entry it adds, to decode far larger than sent.
 fn bulky_header_block(copies: usize) -> Vec<u8> {
     let mut block = doh_post_header_block();
     block.push(0x40);
@@ -242,8 +237,6 @@ fn bulky_header_block(copies: usize) -> Vec<u8> {
 const BULKY_FIELD: usize = 4000;
 
 #[test]
-/// The part of a list past the largest DNS message is paid for until the request is answered or
-/// kept, and no thread keeps such a list.
 fn a_large_header_list_is_paid_for_while_it_is_used() {
     let copies = 2 * MAX_DNS_MESSAGE / BULKY_FIELD;
     let block = bulky_header_block(copies);
@@ -262,7 +255,6 @@ fn a_large_header_list_is_paid_for_while_it_is_used() {
 }
 
 #[test]
-/// The refused list still updates the HPACK table.
 fn header_lists_the_share_cannot_pay_for_are_refused() {
     let mut conn = driven_within(16 * 1024);
     let refused = drive(
@@ -310,7 +302,6 @@ fn answers_the_share_cannot_hold_are_cancelled() {
     assert_eq!(resets_in(&frames_in(&out)), [(3, error_code::CANCEL)]);
 }
 
-/// Answers every query with the same bytes, and allocates nothing.
 struct Canned;
 
 impl Site for Canned {
@@ -339,8 +330,6 @@ impl Site for Canned {
 }
 
 #[test]
-/// Most clients send a query in one HEADERS and one DATA frame. The first one makes the stream's
-/// entry in the table and this thread's header list.
 fn a_query_sent_in_two_frames_allocates_nothing() {
     let mut conn = driven_within(0);
     let mut input = frame::PREFACE.to_vec();
@@ -376,7 +365,6 @@ fn a_query_sent_in_two_frames_allocates_nothing() {
 }
 
 #[test]
-/// Three streams and three resets leave spare room in both tables.
 fn a_connection_holds_what_it_says() {
     let web = fixed_web(Vec::new());
     // A line that adds an entry to the HPACK table.
@@ -396,7 +384,6 @@ fn a_connection_holds_what_it_says() {
             drive(conn, frame_type::DATA, 0, sid, b"late");
         }
     };
-    // Makes this thread's header list.
     fill(&mut driven());
     let mut conn = driven();
     let kept = test_alloc::kept(|| fill(&mut conn));

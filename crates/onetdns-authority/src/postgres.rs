@@ -1,8 +1,3 @@
-//! Zone backend that speaks the PostgreSQL wire protocol. It authenticates with SCRAM-SHA-256
-//! only and checks the server's signature, so the password never goes out in cleartext and, with a
-//! password set, nothing else passes as the server. Server bytes are untrusted: until
-//! AuthenticationOk, messages are held to the lengths libpq accepts, and the parsers never panic.
-
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -25,21 +20,19 @@ const URL: UrlForm = UrlForm {
     database: "postgres",
 };
 
-/// A lower count is a server forcing a weak hash.
+/// A server that asks for less forces a weak hash.
 const MIN_SCRAM_ITERATIONS: u32 = 4096;
 /// Keeps a server from burning this host's CPU.
 const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
 
-/// The longest authentication request libpq accepts before AuthenticationOk, length field included.
+/// The longest authentication request libpq accepts, length field included.
 const AUTH_REQUEST_LEN: usize = 2000;
-/// The longest error libpq accepts then (`MAX_ERRLEN`).
+/// libpq's `MAX_ERRLEN`.
 const AUTH_ERROR_LEN: usize = 30_000;
 
 const UNVERIFIED_SERVER: &str = "The PostgreSQL server let this connection in without checking the password, so it may be another program on that port. Remove the password from zones_postgres, or have the server authenticate this user with scram-sha-256";
 
-/// Reads zones from a PostgreSQL table, one `(origin, zone)` row per zone.
 pub struct PostgresZoneSource {
-    /// Loopback only.
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -49,8 +42,7 @@ pub struct PostgresZoneSource {
     rows: RowCache,
 }
 
-/// `sha256` needs PostgreSQL 11; an older server falls back to reading the whole table. Origins go
-/// in as hex, so no quoting rule or `standard_conforming_strings` setting is involved.
+/// `sha256` needs PostgreSQL 11. Hex needs no quoting rule.
 const DIALECT: Dialect = Dialect {
     digest: "encode(sha256(convert_to(zone, 'UTF8')), 'hex')",
     literal: |sql, text| {
@@ -99,7 +91,6 @@ impl ZoneSource for PostgresZoneSource {
         self.rows.poll(&source, &mut conn, &DIALECT, &self.table)
     }
 
-    /// Leaves out the password.
     fn describe(&self) -> String {
         format!("postgres({}:{}/{})", self.host, self.port, self.database)
     }
@@ -112,7 +103,6 @@ struct PgConn {
 }
 
 impl PgConn {
-    /// Loopback only: there is no TLS, so zone data would cross the network in the clear.
     fn connect(host: &str, port: u16, timeout: Duration) -> Result<PgConn, String> {
         let deadline = Instant::now() + timeout;
         let addr = crate::endpoint::loopback_socket_addr(host, port, "PostgreSQL")?;
@@ -124,8 +114,7 @@ impl PgConn {
         })
     }
 
-    /// `tag` 0 sends the untagged startup message. The length field counts its own four bytes and
-    /// is a signed 32-bit integer.
+    /// The length counts its own four bytes; the startup message has no tag.
     fn send(&mut self, tag: u8, body: &[u8]) -> Result<(), String> {
         let wire_len = body
             .len()
@@ -168,9 +157,6 @@ impl PgConn {
         Ok(tag)
     }
 
-    /// One authentication request before AuthenticationOk: its code and the data after it. Only
-    /// requests and an error fit this phase, at the lengths libpq accepts, so a program that took
-    /// the port cannot make this side allocate more before the server proves the password.
     fn recv_auth(&mut self) -> Result<(u32, Vec<u8>), String> {
         let (tag, body_len) = self.recv_header()?;
         let limit = match tag {
@@ -222,10 +208,7 @@ impl PgConn {
         }
     }
 
-    /// Refuses cleartext and MD5 authentication: the first hands the password to whatever
-    /// answers on the port, the second rests on a hash with practical collisions. With a password
-    /// set, the server must prove through SCRAM that it knows it; one that lets the connection in
-    /// without asking could be any program that took the port while the database was down.
+    /// With a password set the server must prove it too: any program could have taken the port.
     fn authenticate(&mut self, user: &str, password: &str) -> Result<(), String> {
         let mut verified = password.is_empty();
         loop {
@@ -253,9 +236,7 @@ impl PgConn {
         }
     }
 
-    /// Checks that the server's nonce extends ours, which stops replay, and verifies the server's
-    /// signature so nothing else can pass as the server. The iteration count is capped; the
-    /// message length limit bounds the rest.
+    /// A nonce that does not extend this side's could be a replay.
     fn scram(&mut self, user: &str, password: &str, mechs: &[u8]) -> Result<(), String> {
         let mech_list = String::from_utf8_lossy(mechs);
         if !mech_list.contains("SCRAM-SHA-256") {
@@ -333,8 +314,6 @@ impl PgConn {
 }
 
 impl sql::Query for PgConn {
-    /// Reads up to ReadyForQuery even after an error, so the next query on this connection starts
-    /// clean.
     fn rows(
         &mut self,
         sql: &str,
@@ -362,9 +341,7 @@ impl sql::Query for PgConn {
     }
 }
 
-/// Column lengths are signed: -1 is NULL, which an unsigned read turns into a huge length. A
-/// database in SQL_ASCII sends bytes as they are stored, so a value that is not UTF-8 is refused
-/// instead of being changed into something else.
+/// -1 is NULL. SQL_ASCII sends bytes as stored, so text that is not UTF-8 is refused.
 fn parse_data_row(body: &[u8]) -> Result<[Option<&str>; 2], String> {
     if body.len() < 2 {
         return Err("DataRow is too short".into());
@@ -402,7 +379,6 @@ fn parse_data_row(body: &[u8]) -> Result<[Option<&str>; 2], String> {
     Ok([column()?, column()?])
 }
 
-/// Only the human-readable message field.
 fn error_text(body: &[u8]) -> String {
     let mut pos = 0;
     while pos < body.len() && body[pos] != 0 {
@@ -421,7 +397,6 @@ fn error_text(body: &[u8]) -> String {
     "The server returned an error without a reason".to_string()
 }
 
-/// Returns the nonce, salt and iteration count; the count must lie within the SCRAM bounds.
 fn parse_server_first(s: &str) -> Result<(String, String, u32), String> {
     let mut r = None;
     let mut salt = None;
@@ -449,7 +424,7 @@ fn parse_server_first(s: &str) -> Result<(String, String, u32), String> {
     ))
 }
 
-/// Replaces `=` before `,`; the other order would escape the `=` in `=2C` again.
+/// `=` first, or the `=` of `=2C` would be escaped again.
 fn saslprep(s: &str) -> String {
     s.replace('=', "=3D").replace(',', "=2C")
 }
@@ -467,8 +442,7 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
-/// One output block is enough: SCRAM uses only the hash length. The caller range-checks the
-/// iteration count.
+/// SCRAM uses one hash length, which is one block.
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
     let mut block = salt.to_vec();
     block.extend_from_slice(&1u32.to_be_bytes());
@@ -510,7 +484,6 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-/// `None` on a character outside the alphabet.
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u8> {
         match c {

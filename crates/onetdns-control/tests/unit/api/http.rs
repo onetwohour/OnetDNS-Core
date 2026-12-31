@@ -12,7 +12,6 @@ use crate::api::testing::{
 use crate::api::Controls;
 
 #[test]
-/// A client gets the time of one message for each piece, so none is longer than the largest.
 fn a_response_goes_out_in_pieces_and_whole() {
     for body in [0, 1, MAX_DNS_WIRE_LEN, 3 * MAX_DNS_WIRE_LEN + 7] {
         let body: Vec<u8> = (0..body).map(|at| at as u8).collect();
@@ -38,7 +37,6 @@ fn a_response_goes_out_in_pieces_and_whole() {
 }
 
 #[test]
-/// Ambiguous body framing is what request smuggling exploits.
 fn ambiguous_http_syntax_is_rejected() {
     for request in [
         b"GET\t/v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
@@ -55,7 +53,6 @@ fn ambiguous_http_syntax_is_rejected() {
 }
 
 #[test]
-/// The audit log keeps the method, so one the API does not know would let anyone fill it.
 fn an_unknown_method_is_not_implemented() {
     let response = raw_control_request(b"TRACE /v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(
@@ -65,7 +62,6 @@ fn an_unknown_method_is_not_implemented() {
 }
 
 #[test]
-/// Only the memory for requests bounds a head.
 fn a_head_is_read_until_it_outgrows_the_memory_for_requests() {
     let status = |request: &[u8]| {
         let response = raw_control_request(request);
@@ -83,7 +79,6 @@ fn a_head_is_read_until_it_outgrows_the_memory_for_requests() {
         status(b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n"),
         "긴 헤드를 받지 않았습니다"
     );
-    // Its fields are copied out, so a head that fits only alone is too large.
     let mut wide = b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
     wide.resize(TEST_REQUEST_BYTES * 2 / 5, b'a');
     wide.extend_from_slice(b"\r\n\r\n");
@@ -149,8 +144,6 @@ fn repeated_cookie_header_fields_are_accepted_by_http_parser() {
 }
 
 #[test]
-/// These rejections happen before the audit path; uncounted, attacks would show in neither the
-/// log nor the dashboard.
 fn pre_auth_rejections_are_recorded() {
     let before_host = control_error_count("host_not_loopback");
     let before_origin = control_error_count("cross_origin");
@@ -161,7 +154,6 @@ fn pre_auth_rejections_are_recorded() {
     let _ = raw_control_request(
         b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n\r\n",
     );
-    // The head counts too, so a body as long as all the memory for requests is too large.
     let oversized = format!(
         "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\n\
          Content-Length: {TEST_REQUEST_BYTES}\r\n\r\n"
@@ -289,7 +281,6 @@ fn signing_out_ends_every_session_cookie() {
 }
 
 #[test]
-/// A screen left open keeps polling; were that activity, it would stay signed in for a day.
 fn only_requests_a_person_makes_restart_the_idle_time() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
@@ -307,8 +298,7 @@ fn only_requests_a_person_makes_restart_the_idle_time() {
         )
     };
     let signed_in = st.auth.idle_expiry_ms(&session).unwrap();
-    // Sessions are timed by a clock that moves in coarse ticks on Windows; a request within the
-    // tick of the sign-in could not move the idle time.
+    // Clocks move in coarse ticks on Windows, so a request may share the sign-in's.
     let millis = || onetdns_core::uptime().as_millis();
     let read_at = millis();
     while millis() == read_at {
@@ -331,14 +321,12 @@ fn only_requests_a_person_makes_restart_the_idle_time() {
     );
 }
 
-/// `request` in a buffer just its length, paid for by a share of `budget`.
 fn paid(budget: &Arc<Budget>, request: &[u8]) -> Buffer {
     let mut received = Buffer::new(Share::new(budget.clone()));
     assert!(received.extend(request, request.len()));
     received
 }
 
-/// The test server's state with `bytes` of memory for requests.
 fn state_with(bytes: usize) -> AppState {
     AppState {
         requests: Arc::new(Budget::new(bytes)),
@@ -347,7 +335,6 @@ fn state_with(bytes: usize) -> AppState {
 }
 
 #[test]
-/// The dashboard stream has no body and stays open for hours, so it keeps only its head.
 fn a_request_without_a_body_keeps_only_its_head() {
     let st = test_state("adm", "ro");
     let request = b"GET /v1/dashboard/ws HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -368,8 +355,6 @@ fn a_request_without_a_body_keeps_only_its_head() {
 }
 
 #[test]
-/// A JSON body's share also pays for the most its parse can hold. A body the memory for
-/// requests cannot hold even alone is too large; one it cannot hold beside the others waits.
 fn a_json_body_pays_for_its_parse() {
     let body = r#"{"username":"alice","password":"s3cret-passphrase"}"#;
     let request = format!(
@@ -419,9 +404,6 @@ fn a_json_body_pays_for_its_parse() {
 }
 
 #[test]
-/// A config fragment's share also pays for the most its parse can hold, whichever of its types
-/// it comes as. A zone's text pays only for itself: what its parse builds is the zone, which
-/// the zone budget counts.
 fn a_config_fragment_pays_for_its_parse() {
     let body = "cache_size = 4096\n";
     let parse: fn(&str) -> usize = |text| 7 * text.len();
@@ -464,7 +446,6 @@ fn a_config_fragment_pays_for_its_parse() {
 }
 
 #[test]
-/// Too big for now waits, too big ever is not sent, and a change's response goes out anyway.
 fn a_response_is_paid_for_like_a_request() {
     let st = state_with(1000);
     let Ok(Some(paid)) = pay_for_response(&st, "GET", "/v1/backup", 1000, None) else {
@@ -496,7 +477,6 @@ fn a_response_is_paid_for_like_a_request() {
 }
 
 #[test]
-/// A built-in page costs only its head; a built body pays for itself too.
 fn a_response_pays_for_the_memory_it_holds() {
     let budget = 32 * 1024;
     let st = AppState {
@@ -530,7 +510,6 @@ fn a_request_lets_go_of_its_memory_before_its_response() {
          Authorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
     const LIMIT: usize = 64 * 1024;
     let head = Response::new("200 OK", "application/json", "", vec![b'x'; LIMIT / 2]).head;
-    // Only the head's fields stay paid for while the response goes out.
     let room = LIMIT - head_fields(REQUEST.len() - 2) - head.len();
     let st = AppState {
         requests: Arc::new(Budget::new(LIMIT)),

@@ -7,7 +7,6 @@ fn n(text: &str) -> Name {
     Name::from_str(text).unwrap()
 }
 
-/// In the order `catalog_members` promises.
 fn sorted(texts: &[&str]) -> Vec<Name> {
     let mut names: Vec<Name> = texts.iter().map(|text| n(text)).collect();
     names.sort();
@@ -24,7 +23,6 @@ fn txt(owner: &str, strings: &[&[u8]]) -> Record {
 }
 
 #[test]
-/// Values earlier releases published; a consumer resets every member whose ID changes.
 fn catalog_member_ids_are_pinned() {
     assert_eq!(catalog_member_id(&n("example.com.")), "m48f6f9c480b4e2ac");
     assert_eq!(catalog_member_id(&n("Example.COM")), "m48f6f9c480b4e2ac");
@@ -37,7 +35,6 @@ fn catalog_member_ids_are_pinned() {
 }
 
 #[test]
-/// A label holding a dot makes a different zone; read as text, it would bring in the other one.
 fn catalog_producer_consumer_roundtrip() {
     let origin = n("catalog.example");
     let members = sorted(&["a.example", "b.test", r"a\.b.test", "a.b.test"]);
@@ -53,7 +50,6 @@ fn catalog_producer_consumer_roundtrip() {
 }
 
 #[test]
-/// A zone named like the catalog is not its own member.
 fn the_published_catalog_lists_every_other_zone() {
     let store = ["b.test", "a.test", "catalog.test"]
         .into_iter()
@@ -117,8 +113,6 @@ fn the_catalog_serial_rises_only_when_the_members_change() {
 }
 
 #[test]
-/// A config apply builds the catalog of the new config and may then fail. A serial spent on it
-/// would have consumers transfer the old catalog again once it is built next.
 fn a_catalog_that_is_not_served_takes_no_serial() {
     const T: u64 = 1_700_000_000;
     let dir = ScratchDir::new();
@@ -151,7 +145,6 @@ fn a_restart_continues_from_the_saved_catalog_serial() {
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("OnetDNS.toml");
     let state = dir.join("OnetDNS.toml.catalog.state");
-    // Each run opens the saved serial afresh, as a restart does.
     let restarted = |store: &onetdns_authority::ZoneStore, now| {
         published_serial(store, &CatalogSerials::beside(Some(&config)), now)
     };
@@ -178,8 +171,6 @@ fn a_restart_continues_from_the_saved_catalog_serial() {
 }
 
 #[test]
-/// A serial whose save failed is saved once the disk takes it again, though the catalog stays
-/// the same, so a restart whose clock went back still issues one above it.
 fn a_catalog_serial_that_could_not_be_saved_is_saved_later() {
     const T: u64 = 1_700_000_000;
     let scratch = ScratchDir::new();
@@ -212,7 +203,6 @@ fn publisher(zones: &ZoneState) -> CatalogPublisher {
     }
 }
 
-/// The members and serial of the catalog `zones` serves.
 fn served(zones: &ZoneState) -> (Vec<Name>, u32) {
     let store = zones.store.load();
     let catalog = store.zone_exact(&n("catalog.test")).unwrap();
@@ -221,8 +211,6 @@ fn served(zones: &ZoneState) -> (Vec<Name>, u32) {
 }
 
 #[test]
-/// Zones also arrive and leave while serving, through source watchers, transfers and followed
-/// catalogs; a catalog built only with the store would list them after the next config change.
 fn the_publisher_follows_zones_that_come_and_go() {
     let serials = CatalogSerials::beside(None);
     let only_a = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
@@ -281,8 +269,6 @@ fn the_publisher_follows_zones_that_come_and_go() {
 }
 
 #[test]
-/// A zone a source or transfer put at the catalog's name is not this server's to replace, and a
-/// catalog a config rebuild published meanwhile is newer than the store this build started from.
 fn the_publisher_replaces_only_its_own_current_catalog() {
     let foreign = serving(
         [tiny_zone("a.test", 1), tiny_zone("catalog.test", 1)]
@@ -339,8 +325,6 @@ fn the_publisher_replaces_only_its_own_current_catalog() {
 }
 
 #[test]
-/// Building the catalog sorts every origin, so a check that finds the same origins must not
-/// build it again.
 fn the_publisher_rebuilds_only_after_origins_move() {
     let serials = CatalogSerials::beside(None);
     let only_a = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
@@ -392,7 +376,6 @@ fn catalog_members_extracts_ptr_under_zones() {
 }
 
 #[test]
-/// RFC 9432 forbids using such a catalog; picking one of the PTRs would guess at the zone.
 fn a_member_node_with_two_ptrs_breaks_the_catalog() {
     let recs = vec![
         txt("version.catalog.example", &[b"2"]),
@@ -403,8 +386,6 @@ fn a_member_node_with_two_ptrs_breaks_the_catalog() {
 }
 
 #[test]
-/// RFC 9432 forbids using a catalog whose schema the consumer does not know; read as version 2,
-/// another schema could configure zones its producer never meant to list.
 fn a_catalog_needs_exactly_one_version_this_server_reads() {
     let members = |versions: Vec<Record>| {
         let mut recs = versions;

@@ -7,7 +7,6 @@ use crate::metrics::testing::{push_event, wait_collected};
 use crate::metrics::{channel, QueryEvent};
 
 #[test]
-/// A record held back during a round wakes the collector when the round ends, not before.
 fn a_held_wakeup_is_sent_on_release() {
     let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -45,7 +44,6 @@ fn a_held_wakeup_is_sent_on_release() {
 }
 
 #[test]
-/// What the records carry reaches the query log, and the client is masked before it is kept.
 fn records_reach_the_log_with_their_fields() {
     let (recorder, stats) = channel(
         64,
@@ -93,8 +91,6 @@ fn records_reach_the_log_with_their_fields() {
 }
 
 #[test]
-/// Headless deployments have neither a management listener nor files, so nothing collected here
-/// can be read.
 fn nothing_is_collected_when_nobody_can_read_it() {
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("unread.example").unwrap();
@@ -128,8 +124,7 @@ fn nothing_is_collected_when_nobody_can_read_it() {
         "볼 곳이 없는데 질의 기록을 남겼습니다"
     );
 
-    // Control: once there is a reader, the same calls must be recorded. Without this, the
-    // assertion above would pass even with a completely broken recorder.
+    // Without this, the assertion above would pass with a broken recorder too.
     recorder.set_collecting(true);
     hit();
     assert_eq!(
@@ -235,9 +230,6 @@ fn reconfigure_trims_recent_log_immediately() {
 }
 
 #[test]
-/// Values that only go into the query log are not built while it is off; if that optimization
-/// emptied the stats too, the top lists would be empty. With it on, the values must actually be
-/// carried.
 fn querylog_off_still_counts_stats_and_on_carries_detail() {
     let name = Name::from_str("gated.example.").unwrap();
     let shot = |querylog: bool| {
@@ -298,7 +290,6 @@ fn querylog_off_still_counts_stats_and_on_carries_detail() {
 }
 
 #[test]
-/// With an empty ignore list, the lock is never taken.
 fn ignored_active_flag_gates_stat_counting() {
     let (rec, _stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
     let total = || rec.metrics().snapshot().total;
@@ -328,9 +319,6 @@ fn ignored_active_flag_gates_stat_counting() {
 }
 
 #[test]
-/// Cache lookups count with the record of the request they belong to, so the hit rate covers the
-/// queries the totals count. Those a nested request leaves without a record count with the outer
-/// one, and none count outside a request or for one that made no record.
 fn cache_lookups_count_with_their_request() {
     let (rec, _stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
     rec.reconfigure(true, None, vec!["ignored.test".to_string()], 100, 0, 0);
@@ -407,8 +395,6 @@ fn request_timer_measures_and_restores() {
 }
 
 #[test]
-/// A query, its latency and its cache lookups enter the totals in one shard update, so a graph
-/// sample taken at any moment holds all of them or none.
 fn a_sample_never_splits_a_query_from_its_latency() {
     const QUERIES: u64 = 20_000;
     let (rec, _stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
@@ -451,7 +437,6 @@ fn a_sample_never_splits_a_query_from_its_latency() {
 }
 
 #[test]
-/// The totals add the latency the query log shows for the same query.
 fn the_totals_add_the_latency_the_log_shows() {
     let (rec, stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("timed.test").unwrap();
@@ -483,8 +468,6 @@ fn the_totals_add_the_latency_the_log_shows() {
 }
 
 #[test]
-/// The kept record reaches the shard only when the guard drops, so it is collected after the
-/// records pushed meanwhile.
 fn a_pending_response_gives_its_size_to_the_record_made_before_it() {
     let opts = RecorderOpts {
         querylog: true,

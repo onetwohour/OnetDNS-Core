@@ -1,8 +1,4 @@
-//! Generates the endpoint section of docs/API.md from the OpenAPI document and
-//! compares. openapi_json is the truth for endpoints and their descriptions, and Role::allows for
-//! who may call them. Between the two marker comments, API.md is generated from these; outside
-//! them, people write it. Changing the spec or access rules without updating API.md fails this
-//! test; rerun with ONETDNS_WRITE_API_DOC set to rewrite the section.
+//! Run with ONETDNS_WRITE_API_DOC set to rewrite the endpoint section of docs/API.md.
 
 use onetdns_core::json::{self, Json};
 
@@ -15,14 +11,11 @@ const DOC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/API.md");
 const WRITE_ENV: &str = "ONETDNS_WRITE_API_DOC";
 
 struct Operation<'a> {
-    /// Uppercase.
     method: String,
-    /// Path template.
     path: &'a str,
     spec: &'a Json,
 }
 
-/// Empty when missing or not an array.
 fn items(value: Option<&Json>) -> &[Json] {
     value.and_then(Json::as_array).unwrap_or(&[])
 }
@@ -31,14 +24,13 @@ fn text<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Json::as_str)
 }
 
-/// GitHub reads angle brackets as HTML tags and drops them, and a vertical bar splits table cells.
+/// GitHub drops angle brackets as HTML tags, and a vertical bar splits table cells.
 fn prose(raw: &str) -> String {
     raw.replace('|', "\\|")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// Compact JSON goes in as code, anything else as prose.
 fn response_text(raw: &str) -> String {
     let shaped = raw.starts_with(['{', '['])
         && !raw.contains(char::is_whitespace)
@@ -50,7 +42,6 @@ fn response_text(raw: &str) -> String {
     }
 }
 
-/// Strings without quotes, integers without a decimal point.
 fn literal(value: &Json) -> String {
     match value {
         Json::Str(text) => text.clone(),
@@ -60,7 +51,6 @@ fn literal(value: &Json) -> String {
     }
 }
 
-/// Appends allowed values and minimum length when present.
 fn type_name(schema: &Json) -> String {
     let options = items(schema.get("oneOf"));
     if !options.is_empty() {
@@ -92,7 +82,6 @@ fn type_name(schema: &Json) -> String {
     name
 }
 
-/// Anyone for operations with empty security; otherwise Role::allows decides.
 fn access(operation: &Operation) -> &'static str {
     let public = operation
         .spec
@@ -108,7 +97,6 @@ fn access(operation: &Operation) -> &'static str {
     }
 }
 
-/// Fails unless the operation has exactly one tag.
 fn tag_of<'a>(operation: &Operation<'a>) -> &'a str {
     match items(operation.spec.get("tags")) {
         [Json::Str(tag)] => tag,
@@ -119,7 +107,6 @@ fn tag_of<'a>(operation: &Operation<'a>) -> &'a str {
     }
 }
 
-/// A description column only when some parameter has a description.
 fn render_parameters(out: &mut String, parameters: &[Json]) {
     let described = parameters
         .iter()
@@ -148,7 +135,6 @@ fn render_parameters(out: &mut String, parameters: &[Json]) {
     out.push('\n');
 }
 
-/// An object with fields becomes a table, anything else one line.
 fn render_body(out: &mut String, body: &Json) {
     for (media, content) in fields(body.get("content")) {
         let schema = content.get("schema").unwrap_or(&Json::Null);
@@ -188,7 +174,6 @@ fn render_body(out: &mut String, body: &Json) {
     }
 }
 
-/// Summary and access are in the table at the head of the section.
 fn render_operation(out: &mut String, operation: &Operation) {
     out.push_str(&format!(
         "#### `{} {}`\n\n",
@@ -214,9 +199,6 @@ fn render_operation(out: &mut String, operation: &Operation) {
     out.push('\n');
 }
 
-/// One section per tag in spec order, each with a list table and per-operation details. Operations
-/// with no tag or several, undeclared tags, and unused tags fail; allowing any would let an
-/// operation drop out of the document silently.
 fn render() -> String {
     let spec = json::parse(openapi_json()).expect("OpenAPI 문서를 읽지 못했습니다");
     let operations: Vec<Operation> = fields(spec.get("paths"))

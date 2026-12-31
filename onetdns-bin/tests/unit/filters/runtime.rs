@@ -6,7 +6,6 @@ use crate::filters::sources::Source;
 
 const URL: &str = "https://lists.example/ads.txt";
 
-/// The state a server with this config file starts with; no list server can be reached.
 fn started(dir: &ScratchDir, config: &str) -> (FilterState, ServiceCleanup) {
     let cfg = Config::from_toml_str(config).unwrap();
     let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg));
@@ -35,7 +34,6 @@ fn blocks(state: &FilterState, name: &str) -> bool {
 }
 
 #[test]
-/// A list server decides what is in the copy, so a bad one must not keep DNS from starting.
 fn the_server_starts_without_a_list_whose_copy_is_unusable() {
     let dir = ScratchDir::new();
     let config = format!("blocklist_urls = [\"{URL}\"]\nblock_rules = [\"||own.example^\"]\n");

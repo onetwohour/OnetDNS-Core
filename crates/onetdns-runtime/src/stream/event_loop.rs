@@ -1,6 +1,3 @@
-//! One loop: a thread that takes in connections, reads what their clients ask and sends the
-//! answers.
-
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
@@ -33,8 +30,7 @@ const INBOX: u32 = u32::MAX;
 /// Set in the tags of `sources`, next to their number. Other tags are slots.
 const SOURCE: u32 = WAITER >> 1;
 
-/// What the loop reads at once, and what one TCP connection may bring in a round, so a client that
-/// sends much waits its turn.
+/// Also what one TCP connection may bring in a round, so others get their turn.
 pub(super) const READ_BYTES: usize = 16 << 10;
 
 pub(super) struct Setup {
@@ -44,7 +40,6 @@ pub(super) struct Setup {
     pub connections: Arc<ConnectionLimiter>,
 }
 
-/// Lets nobody wait for a loop that has ended, or that panicked.
 struct Ended<'a> {
     inbox: &'a Inbox,
     fallbacks: &'a Fallbacks,
@@ -102,8 +97,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
     while serving.turn(&mut engine) {}
 }
 
-/// Its flags keep it from entering `waiting`, `shaking` or `answered` twice, also for its next
-/// connection.
+/// The flags outlive a connection, so none enters a queue twice.
 #[derive(Default)]
 struct Slot {
     connection: Option<Box<Connection>>,
@@ -120,24 +114,19 @@ struct Loop<'a> {
     sources: Vec<Option<Source>>,
     slots: Vec<Slot>,
     free: Vec<u32>,
-    /// The slots of the connections over UDP.
     routes: HashMap<Route, u32>,
     networks: Networks,
     timers: Timers,
     waiting: VecDeque<u32>,
-    /// Whose handshake goes on, one a round: its public key operations take longer than anything
-    /// else the loop does.
+    /// One a round: public key operations take longer than anything else here.
     shaking: VecDeque<u32>,
     answered: Vec<u32>,
     events: Vec<Event>,
     ready: Vec<Ready>,
     generation: u32,
     dealt: usize,
-    /// When to watch the sources again after one failed.
     accept_at: Option<Instant>,
-    /// Whether some source may be over.
     stopping: bool,
-    /// Whether more listeners may come.
     open: bool,
 }
 
@@ -167,7 +156,6 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// False once the loop has nothing left to do.
     fn turn(&mut self, engine: &mut Engine<'a>) -> bool {
         let mut ready = std::mem::take(&mut self.ready);
         let patience = self.patience(engine);
@@ -341,9 +329,7 @@ impl<'a> Loop<'a> {
         Ok(())
     }
 
-    /// Every client loses what the receive buffer has no room for, so it is emptied before the
-    /// handshake that ends the round. No more is read than it holds, or a flood would hold up the
-    /// rest.
+    /// Emptied before the handshake that ends the round, as what overflows is lost.
     fn read(&mut self, endpoint: &Rc<Endpoint>, engine: &mut Engine<'a>) -> io::Result<()> {
         for _ in 0..endpoint.batches {
             if self.read_batch(endpoint, engine)? < endpoint.batch() {
@@ -448,7 +434,6 @@ impl<'a> Loop<'a> {
         Some(tag)
     }
 
-    /// A place for a connection from `client`, and whether another has closed for it.
     fn find_place(
         &mut self,
         listener: &Listener,
@@ -466,7 +451,6 @@ impl<'a> Loop<'a> {
         found
     }
 
-    /// The place of a connection that closes for a new one. None when this loop has none to give.
     fn replace_one(&mut self, lack: Lack, socket: Socket) -> Option<ConnectionGuard> {
         let place = self.close_next(lack)?.pass_on(socket)?;
         // The memory that connections borrowed goes back a place at a time.
@@ -497,7 +481,6 @@ impl<'a> Loop<'a> {
         place.ok()
     }
 
-    /// Closes it without a word.
     fn forget(&mut self, slot: u32) {
         if let Some(connection) = self.slots[slot as usize].connection.take() {
             self.vacate(slot, connection.route());
@@ -595,7 +578,6 @@ impl<'a> Loop<'a> {
         place.connection = Some(connection);
     }
 
-    /// What `act` adds leaves at the end of the round, along with what other answers add.
     fn touch(&mut self, tag: Tag, act: impl FnOnce(&mut Connection, &Context<'a>) -> bool) {
         let place = &mut self.slots[tag.slot as usize];
         let connection = place.connection.as_mut();
@@ -630,7 +612,6 @@ impl<'a> Loop<'a> {
         self.answered = answered;
     }
 
-    /// Each connection that waits gets one place in turn.
     fn let_in(&mut self, engine: &mut Engine<'a>) {
         for _ in 0..self.waiting.len() {
             if !engine.lane.has_room() {

@@ -1,6 +1,3 @@
-//! Error counts per transport and stage, exported as metrics. Stage names are fixed strings; keys
-//! taken from the peer would grow without bound.
-
 use std::cell::RefCell;
 use std::fmt;
 use std::net::SocketAddr;
@@ -8,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use onetdns_core::Counter;
 
-/// Transport and stage.
+/// Fixed names only: keys taken from the peer would grow without bound.
 type Key = (&'static str, &'static str);
 
-/// Locked only when a thread meets a key for the first time and when the counts are read.
+/// Locked only when a thread meets a key for the first time and when counts are read.
 static COUNTERS: Mutex<Vec<(Key, Arc<Counter>)>> = Mutex::new(Vec::new());
 
 thread_local! {
@@ -30,7 +27,7 @@ fn registered(key: Key) -> Arc<Counter> {
     counter
 }
 
-/// Logs when this thread's count reaches a power of two, with the total over all threads.
+/// Logs at powers of two.
 pub fn record_error(
     transport: &'static str,
     stage: &'static str,

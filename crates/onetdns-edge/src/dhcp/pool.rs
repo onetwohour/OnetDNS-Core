@@ -1,6 +1,3 @@
-//! The address pool: leases, offers not yet confirmed, declined addresses and static
-//! assignments.
-
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -35,19 +32,15 @@ fn lease_expiry(now: u64, lease: u32) -> u64 {
     }
 }
 
-/// How long an offered address is kept for the client.
 pub(crate) const OFFER_SECS: u64 = 60;
 
-/// The most leases the dynamic range holds at once: its addresses.
 fn range_len(cfg: &DhcpConfig) -> usize {
     usize::try_from(u32::from(cfg.range_end).saturating_sub(u32::from(cfg.range_start)))
         .unwrap_or(usize::MAX)
         .saturating_add(1)
 }
 
-/// The most one lease, offer or declined address holds. A lease holds the most: its slots in the
-/// lease table, the identity and hostname its client chose, and what it adds to the name, holder
-/// and address tables.
+/// A lease holds the most of the three.
 const ENTRY_BYTES: usize = map_entry_bytes::<(ClientIdentity, Lease)>()
     + ClientIdentity::MAX_HEAP
     + MAX_HOSTNAME
@@ -55,14 +48,10 @@ const ENTRY_BYTES: usize = map_entry_bytes::<(ClientIdentity, Lease)>()
     + LeaseHolders::LEASE_BYTES
     + AddressUse::ADDRESS_BYTES;
 
-/// How many leases, offers and declined addresses clients may make the pool keep: DHCPv4's half of
-/// the DHCP share.
 fn dynamic_cap() -> usize {
     Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
 }
 
-/// Writes pending lease changes without holding the pool lock during the write. Whether the file
-/// holds every lease decided so far, as it does when there is none.
 pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) -> bool {
     use onetdns_core::MutexExt;
     let save = {
@@ -76,15 +65,13 @@ pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) -> bool {
     save.write()
 }
 
-/// The writes a save stages under the pool lock, for the caller to make after releasing it.
 pub(crate) struct Save {
     pub(super) leases: Option<StagedWrite>,
     ended: Option<StagedWrite>,
 }
 
 impl Save {
-    /// Whether the lease file holds what was staged. The records of leases that ended early do
-    /// not hold back an answer: the lease file says which addresses are out without them.
+    /// A failed write of the ended leases holds no answer back.
     fn write(self) -> bool {
         let saved = self.leases.is_none_or(|save| write_leases(&save));
         if let Some(save) = self.ended {
@@ -94,13 +81,10 @@ impl Save {
     }
 }
 
-/// The lease table. Changes go through these methods so the name index, the holders and the lease
-/// file follow them.
 struct Leases {
     map: HashMap<ClientIdentity, Lease>,
     names: LeaseNameIndex,
     holders: Arc<SnapshotCell<LeaseHolders>>,
-    /// Whether an address changed hands since `holders` was last replaced.
     moved: bool,
     departed: Departed,
     ended: Ended,
@@ -143,14 +127,12 @@ impl Leases {
         leases
     }
 
-    /// Ends the leases read from the lease file that the records read beside it outrank.
     fn settle_records(&mut self) {
         for identity in self.ended.settle(&self.map) {
             self.remove(&identity);
         }
     }
 
-    /// A client that keeps its identity under a new hardware address leaves the old one behind.
     fn insert(&mut self, identity: ClientIdentity, lease: Lease) -> Option<Lease> {
         if let Some(log) = &mut self.log {
             log.note(|text, clocks| push_lease_line(text, clocks, &identity, &lease));
@@ -177,21 +159,17 @@ impl Leases {
         Some(lease)
     }
 
-    /// Removes a lease before its time; the record of `end` outranks older copies of it.
     fn end(&mut self, identity: &ClientIdentity, end: End) -> Option<Lease> {
         let lease = self.remove(identity)?;
         self.ended.note(identity.clone(), end);
         Some(lease)
     }
 
-    /// Keeps the records of ended leases and departed devices to the `room` live state leaves,
-    /// records first.
     fn fit(&mut self, room: usize) {
         self.ended.fit(room);
         self.departed.fit(room.saturating_sub(self.ended.len()));
     }
 
-    /// Takes the index lock once, for the removed leases only, and returns them.
     fn retain(
         &mut self,
         mut keep: impl FnMut(&ClientIdentity, &Lease) -> bool,
@@ -220,7 +198,6 @@ impl Leases {
         removed
     }
 
-    /// Takes `map` in place of the leases, keeping the name index and the holders others follow.
     fn take(&mut self, map: HashMap<ClientIdentity, Lease>) {
         let old = std::mem::replace(&mut self.map, map);
         let mut names = self.names.write();
@@ -263,26 +240,21 @@ pub struct ReservationInfo {
     pub hostname: Option<String>,
 }
 
-/// Leases, plus offers not yet confirmed and declined addresses: an offered address must not go
-/// to another client before the offer expires.
 pub struct LeasePool {
     start: u32,
     end: u32,
     lease_secs: u32,
     leases: Leases,
-    /// Live leases the last check against the settings removed. The next reconfigure looks at
-    /// them again, so going back to the settings before, as a failed reload does, brings them back.
+    /// Kept so that a failed reload can bring them back.
     set_aside: Vec<(ClientIdentity, Lease)>,
 
-    /// Offered but not yet confirmed: address, transaction ID, expiry.
+    /// Address, transaction ID and expiry.
     offers: HashMap<ClientIdentity, (u32, u32, u64)>,
 
-    /// Addresses a client reported in use, held back until the given time.
     declined: HashMap<u32, u64>,
 
     reservations: HashMap<ClientIdentity, (u32, Option<String>)>,
-    /// In the static file but not applied: the current subnet cannot use the address, or another
-    /// assignment claims it too. Kept so the file keeps them and settings that fit bring them back.
+    /// Kept so the file keeps them and settings that fit bring them back.
     unapplied: HashMap<ClientIdentity, (u32, Option<String>)>,
     reserved_names: NameMap<ClientIdentity>,
     address_use: AddressUse,
@@ -291,20 +263,13 @@ pub struct LeasePool {
     subnet_mask: u32,
     server_ip: u32,
     router: u32,
-    /// Whether the exhausted-range warning was logged, so it is not repeated per request.
     exhausted: bool,
-    /// How many leases, offers and declines clients may make the pool keep. Static assignments come
-    /// from the operator and do not count.
     cap: usize,
-    /// Whether reaching `cap` was logged.
     dynamic_limited: bool,
-    /// Earliest expiry among leases, offers, declines and records of ended leases.
     next_expiry: u64,
-    /// Whether peers may hold copies of this pool's bindings.
     shared: bool,
 }
 
-/// The static assignments and their file, from [`LeasePool::kept_reservations`].
 pub struct KeptReservations {
     applied: HashMap<ClientIdentity, (u32, Option<String>)>,
     unapplied: HashMap<ClientIdentity, (u32, Option<String>)>,
@@ -312,8 +277,6 @@ pub struct KeptReservations {
 }
 
 impl LeasePool {
-    /// Rechecks what it reads against the current config: an address from an old range reaches
-    /// nothing.
     pub fn new(cfg: &DhcpConfig) -> Self {
         let (leases, log) = cfg.lease_file.clone().map(load_leases).unzip();
         let ended = Ended::load(cfg.lease_file.as_deref().map(ended_file));
@@ -364,11 +327,7 @@ impl LeasePool {
         pool
     }
 
-    /// Keeps the leases across a service restart: a new pool would hand out addresses already in
-    /// use. Reads a new static assignment file if it exists, else the returned save writes the
-    /// current assignments to it; the same file is read again if people edited it. On failure the
-    /// settings are unchanged; the lease file cannot move before the lent one is read, as the
-    /// leases another process saved there would be lost.
+    /// Another process may have saved leases to a lent file, so it is read before it moves.
     pub fn reconfigure(&mut self, cfg: &DhcpConfig) -> Result<ReservationSave, String> {
         let lease_file_moves =
             self.leases.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref();
@@ -410,7 +369,6 @@ impl LeasePool {
         Ok(self.stage_reservations())
     }
 
-    /// The static assignments, for [`LeasePool::restore_reservations`].
     pub fn kept_reservations(&self) -> KeptReservations {
         KeptReservations {
             applied: self.reservations.clone(),
@@ -419,8 +377,6 @@ impl LeasePool {
         }
     }
 
-    /// Undoes a [`LeasePool::reconfigure`] that moved to another static file, as the new file's
-    /// assignments replaced the kept ones. Without a move the file holds every change since.
     pub fn restore_reservations(&mut self, kept: KeptReservations) {
         let path = self.static_persist.as_deref().map(OrderedFile::path);
         if path == kept.file.as_deref().map(OrderedFile::path) {
@@ -433,8 +389,6 @@ impl LeasePool {
         self.rebuild_indexes();
     }
 
-    /// Lets another process serve from the lease file, and the ended lease file beside it, until
-    /// [`LeasePool::take_lease_file`].
     pub fn lend_lease_file(&mut self) {
         if let Some(log) = self.leases.log.as_mut() {
             log.lend();
@@ -442,11 +396,7 @@ impl LeasePool {
         self.leases.ended.lend();
     }
 
-    /// Reads a lent lease file again in place of the leases in memory, which it keeps when the
-    /// file is gone; either way the next save writes the file whole. False while the file cannot
-    /// be read or holds no whole lease table: until then the pool must answer no client, as its
-    /// leases may give out addresses another process leased, and it saves nothing over them. The
-    /// ended lease file is read with it.
+    /// Until the file is read no client is answered: its leases may be in use.
     #[must_use]
     pub fn take_lease_file(&mut self) -> bool {
         let Some(log) = self.leases.log.as_mut().filter(|log| log.lent()) else {
@@ -479,8 +429,6 @@ impl LeasePool {
         true
     }
 
-    /// Puts back the leases the last check set aside, unless their client or address has taken
-    /// another lease since; the check that follows decides on them again.
     fn take_back_set_aside(&mut self) {
         let held: HashSet<u32> = self.leases.values().map(|lease| lease.ip).collect();
         for (identity, lease) in std::mem::take(&mut self.set_aside) {
@@ -490,7 +438,6 @@ impl LeasePool {
         }
     }
 
-    /// Keeps dynamic state under `cap` and logs reaching and leaving it once each.
     fn under_cap(&mut self, entries: usize) -> bool {
         if entries < self.cap {
             if std::mem::replace(&mut self.dynamic_limited, false) {
@@ -515,8 +462,6 @@ impl LeasePool {
         }
     }
 
-    /// Leases, offers and declines share one budget for remote input; records of ended leases and
-    /// departed devices keep only the room these leave.
     fn dynamic_entries(&self) -> usize {
         self.leases
             .len()
@@ -524,8 +469,6 @@ impl LeasePool {
             .saturating_add(self.declined.len())
     }
 
-    /// Reserves one dynamic slot, not counting the entries this transition removes; records give it
-    /// up first.
     fn admit_dynamic_after_removing(&mut self, removing: usize) -> bool {
         let entries = self.dynamic_entries().saturating_sub(removing);
         if !self.under_cap(entries) {
@@ -536,8 +479,6 @@ impl LeasePool {
         true
     }
 
-    /// A client that keeps its identity under a new hardware address leaves the old one departed
-    /// without freeing room for it.
     fn put_lease(&mut self, identity: &ClientIdentity, lease: Lease) -> Option<Lease> {
         let old = self.leases.insert(identity.clone(), lease);
         self.fit_records();
@@ -549,8 +490,7 @@ impl LeasePool {
         self.leases.fit(room);
     }
 
-    /// From the first exchange with a peer, a lease that ends early leaves a record, which
-    /// outranks the copies peers may hold that would otherwise bring it back.
+    /// Copies that peers hold could bring back a lease that ended early.
     pub fn share(&mut self) {
         self.shared = true;
     }
@@ -571,8 +511,7 @@ impl LeasePool {
         Some(lease)
     }
 
-    /// The stamp of a change to the binding of `identity` now: the wall clock, but after every
-    /// version it replaces, so a change made after a peer's outranks it whatever the clocks say.
+    /// After every version it replaces, whatever the clocks of the peers say.
     fn next_change(&self, identity: &ClientIdentity) -> u64 {
         let lease = self.leases.get(identity).map(|lease| lease.changed);
         let end = self.leases.ended.get(identity).map(|end| end.changed);
@@ -582,7 +521,6 @@ impl LeasePool {
             .max(unix_now_ms())
     }
 
-    /// How many of this client's leases, offers and static assignments point at `ip`.
     fn own_address_references(&self, identity: &ClientIdentity, ip: u32) -> u32 {
         u32::from(
             self.leases
@@ -601,7 +539,6 @@ impl LeasePool {
         ))
     }
 
-    /// Expects the caller to have cleaned up expired state.
     fn address_used_by_other_inner(&self, identity: &ClientIdentity, ip: u32) -> bool {
         self.address_use.references(ip) > self.own_address_references(identity, ip)
     }
@@ -618,20 +555,15 @@ impl LeasePool {
             .is_some_and(|lease| lease.ip == ip)
     }
 
-    /// Whether this server may confirm `ip` for the client: its static address, or for a client
-    /// without one an address in the dynamic range, and no other client holds it.
     pub(super) fn grantable(&mut self, identity: &ClientIdentity, ip: u32) -> bool {
         self.cleanup_expired(uptime().as_secs());
         self.grantable_inner(identity, ip)
     }
 
-    /// Expects the caller to have cleaned up expired state.
     fn grantable_inner(&self, identity: &ClientIdentity, ip: u32) -> bool {
         self.gives(identity, ip) && !self.address_used_by_other_inner(identity, ip)
     }
 
-    /// Whether the settings give `ip` to the client: its static address, or for a client without
-    /// one an address in the dynamic range.
     fn gives(&self, identity: &ClientIdentity, ip: u32) -> bool {
         match self.reservations.get(identity) {
             Some((reserved, _)) => *reserved == ip,
@@ -687,7 +619,6 @@ impl LeasePool {
             .unwrap_or(u64::MAX);
     }
 
-    /// Constant time until the earliest expiry; then sweeps expired state once.
     fn cleanup_expired(&mut self, now: u64) {
         if now < self.next_expiry {
             return;
@@ -729,8 +660,7 @@ impl LeasePool {
         self.address_use.shrink_if_sparse();
     }
 
-    /// Refuses addresses outside the subnet, the network and broadcast addresses, and the server
-    /// and gateway addresses: the client could not talk, or would disturb the whole network.
+    /// The client could not talk, or would disturb the whole network.
     fn validate_reservation_ip(&self, ip: u32) -> Result<(), String> {
         let net = self.server_ip & self.subnet_mask;
         let bcast = net | !self.subnet_mask;
@@ -755,9 +685,6 @@ impl LeasePool {
         Ok(())
     }
 
-    /// Applies the static assignments that fit the current settings and sets the rest aside, then
-    /// sets aside leases outside the subnet, on a service address or on another client's static
-    /// address.
     fn revalidate_loaded_state(&mut self) {
         let now = uptime().as_secs();
         let applied = std::mem::take(&mut self.reservations);
@@ -797,8 +724,7 @@ impl LeasePool {
         let net = server_ip & mask;
         let bcast = net | !mask;
         let mut lease_ips = HashSet::new();
-        // A lease keeps its address until it ends, whether or not the settings would give it now:
-        // its client still uses it. Renewing it is up to `grantable`.
+        // A lease keeps its address until it ends, since its client still uses it.
         let removed = self.leases.retain(|identity, lease| {
             let reserved_by_other = reservation_owners
                 .get(&lease.ip)
@@ -818,8 +744,6 @@ impl LeasePool {
             .collect();
     }
 
-    /// Keeps `ip` for the client for an offer's time: its lease on `ip` while that lasts, and an
-    /// offer of its own past that, given room.
     pub(super) fn offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
         let now = uptime().as_secs();
         self.cleanup_expired(now);
@@ -853,8 +777,7 @@ impl LeasePool {
         true
     }
 
-    /// Both the transaction ID and the address must match; otherwise this server would confirm an
-    /// address another server offered.
+    /// Another address or transaction means the offer was another server's.
     pub(super) fn consume_offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
         let now = uptime().as_secs();
         self.cleanup_expired(now);
@@ -870,7 +793,7 @@ impl LeasePool {
         valid
     }
 
-    /// Only the address's holder can decline it; otherwise a few messages would empty the range.
+    /// Only the holder may decline, or a few messages would empty the range.
     pub(crate) fn decline(&mut self, identity: &ClientIdentity, ip: u32) {
         let now = uptime().as_secs();
         self.cleanup_expired(now);
@@ -906,9 +829,7 @@ impl LeasePool {
         self.fit_records();
     }
 
-    /// The static address, else the address already held, else the first free one; offered and
-    /// declined addresses are skipped. Only what [`LeasePool::grantable`] allows: the request that
-    /// follows an offer of anything else gets a NAK.
+    /// Only what `grantable` allows, as the request after any other offer gets a NAK.
     pub(crate) fn allocate(&mut self, identity: &ClientIdentity) -> Option<u32> {
         let now = uptime().as_secs();
         self.cleanup_expired(now);
@@ -932,7 +853,6 @@ impl LeasePool {
         {
             return Some(ip);
         }
-        // Like `hold_offer`: a new offer takes the place of the one held.
         if !self.offers.contains_key(identity) && !self.admit_dynamic_after_removing(0) {
             return None;
         }
@@ -956,7 +876,7 @@ impl LeasePool {
         self.reservations.get(identity).map(|(ip, _)| *ip)
     }
 
-    /// Set-aside assignments count too: two claims on one address would set both aside.
+    /// Set-aside assignments count: two claims on one address set both aside.
     pub(crate) fn is_reserved_by_other(&self, ip: u32, identity: &ClientIdentity) -> bool {
         self.reservations
             .iter()
@@ -964,8 +884,6 @@ impl LeasePool {
             .any(|(owner, (reserved, _))| *reserved == ip && owner != identity)
     }
 
-    /// Takes in what people wrote to the static file since this pool last read or wrote it, so a
-    /// save does not write over it. Whether the assignments changed; they still need revalidating.
     fn take_static_edits(&mut self) -> Result<bool, String> {
         let Some(file) = &self.static_persist else {
             return Ok(false);
@@ -982,9 +900,7 @@ impl LeasePool {
         Ok(true)
     }
 
-    /// Another client's lease on that address stays until [`LeasePool::reclaim_reserved_address`],
-    /// which comes after the returned save. Goes on top of edits to the static file, like
-    /// `remove_reservation`.
+    /// Another client's lease on the address stays until `reclaim_reserved_address`.
     pub fn add_reservation(
         &mut self,
         identity: ClientIdentity,
@@ -1044,8 +960,7 @@ impl LeasePool {
         }
     }
 
-    /// Writes `save` under the pool lock, so no client gets a change before it is saved. When the
-    /// write fails, the change it was staged for is undone.
+    /// Under the pool lock, so no client gets a change before it is saved.
     pub fn write_or_undo(&mut self, mut save: ReservationSave) -> Result<(), String> {
         let undo = save.undo.take();
         let written = save.write();
@@ -1063,9 +978,7 @@ impl LeasePool {
         written
     }
 
-    /// Ends other clients' leases on the address assigned to `identity`, which until then it cannot
-    /// get. Only once the assignment is saved: a restart forgets an unsaved one, not the leases it
-    /// ended.
+    /// Only once the assignment is saved, as a restart forgets an unsaved one.
     pub fn reclaim_reserved_address(&mut self, identity: &ClientIdentity) {
         let Some(&(ip, _)) = self.reservations.get(identity) else {
             return;
@@ -1086,7 +999,6 @@ impl LeasePool {
         }
     }
 
-    /// None when `identity` has no assignment; an error when the static file cannot be read.
     pub fn remove_reservation(
         &mut self,
         identity: &ClientIdentity,
@@ -1126,8 +1038,7 @@ impl LeasePool {
         out
     }
 
-    /// Lease names become DNS names, so a client cannot take one another client holds or an
-    /// operator reserved, nor one that other hosts look up to configure a proxy or a tunnel.
+    /// Lease names become DNS names, and hosts look some of them up for a proxy or a tunnel.
     fn client_may_use(&self, identity: &ClientIdentity, name: &str, now: u64) -> bool {
         const DISCOVERY_NAMES: [&str; 2] = ["wpad", "isatap"];
         if DISCOVERY_NAMES
@@ -1201,7 +1112,6 @@ impl LeasePool {
         true
     }
 
-    /// Gives `identity` the lease in place of its offer and any lease it held.
     fn hold(&mut self, identity: &ClientIdentity, lease: Lease) {
         if let Some((offer_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(offer_ip);
@@ -1218,7 +1128,6 @@ impl LeasePool {
         self.next_expiry = self.next_expiry.min(expiry);
     }
 
-    /// Ends the lease only when the client holds that address.
     pub fn release(&mut self, identity: &ClientIdentity, ip: u32) {
         if self
             .leases
@@ -1237,7 +1146,6 @@ impl LeasePool {
         self.leases.values().filter(|l| l.expiry > now).count()
     }
 
-    /// Follows every lease change, including across `reconfigure`.
     pub fn names(&self) -> LeaseNameIndex {
         self.leases.names.clone()
     }
@@ -1246,8 +1154,6 @@ impl LeasePool {
         Arc::clone(&self.leases.holders)
     }
 
-    /// The name the last lease of the made-up address `mac` had and the Unix second it ended, until
-    /// `mac` takes a lease again or the pool forgets it.
     pub fn departed(&self, mac: [u8; 6]) -> Option<(String, u64)> {
         let (name, at) = self.leases.departed.get(mac)?;
         let clocks = Clocks::now();
@@ -1255,7 +1161,6 @@ impl LeasePool {
         Some((name.to_owned(), clocks.wall.saturating_sub(ago)))
     }
 
-    /// Live leases, by address. The dashboard shows them.
     pub fn snapshot(&self) -> Vec<LeaseInfo> {
         let clocks = Clocks::now();
         let mut out: Vec<LeaseInfo> = self
@@ -1274,10 +1179,7 @@ impl LeasePool {
         out
     }
 
-    /// The file writes for the changes since the last call. The caller writes them after
-    /// releasing the pool lock and before answering the clients those changes are for. The holders
-    /// are replaced first, so DNS knows a device by its new address before the device hears of it,
-    /// and stops naming it once the lease ends.
+    /// Written after the pool lock is released and before the clients are answered.
     pub(crate) fn take_save(&mut self) -> Save {
         self.cleanup_expired(uptime().as_secs());
         self.leases.publish_holders();
@@ -1293,12 +1195,10 @@ impl LeasePool {
         }
     }
 
-    /// Writes pending changes while the caller holds the pool.
     pub(crate) fn save(&mut self) {
         self.take_save().write();
     }
 
-    /// Called under the pool lock, like `take_save`, so concurrent saves land in order.
     fn stage_reservations(&self) -> ReservationSave {
         let write = self.static_persist.as_ref().map(|file| {
             file.replace(reservation_file_text(

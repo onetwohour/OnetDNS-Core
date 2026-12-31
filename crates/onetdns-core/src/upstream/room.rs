@@ -1,12 +1,9 @@
-//! Memory for exchanges that wait on another host.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::admission;
 use crate::memory::{queue_room, Holder};
 
-/// The most an exchange takes while it waits: 4 KiB in this process, and the 3 KiB Linux keeps for
-/// a watched UDP socket.
+/// 4 KiB in this process, and the 3 KiB Linux keeps for a watched UDP socket.
 pub const EXCHANGE_BYTES: usize = 7 << 10;
 
 static EXCHANGES: Pool = Pool::new(|| {
@@ -14,12 +11,10 @@ static EXCHANGES: Pool = Pool::new(|| {
     Holder::Exchanges.with_lent(Holder::OpenConnections, connections) / EXCHANGE_BYTES
 });
 
-/// Bytes that rooms keep for exchanges.
 pub(crate) fn bytes() -> usize {
     EXCHANGES.taken.load(Ordering::Relaxed) * EXCHANGE_BYTES
 }
 
-/// The exchanges there is memory for, handed out to rooms.
 #[derive(Debug)]
 pub struct Pool {
     whole: fn() -> usize,
@@ -35,8 +30,7 @@ impl Pool {
     }
 }
 
-/// One owner's part of a pool, never more than it leaves for the others. It grows by doubling, so
-/// few exchanges touch the count that every owner shares.
+/// Grows by doubling, so few exchanges touch the count that every owner shares.
 #[derive(Debug)]
 pub struct Room {
     pool: &'static Pool,
@@ -61,7 +55,6 @@ impl Room {
         }
     }
 
-    /// Whether `exchanges` fit, once it has grown for them if it may.
     pub fn fits(&self, exchanges: usize) -> bool {
         let mine = self.exchanges.load(Ordering::Relaxed);
         exchanges <= mine || self.grow(mine, exchanges)
@@ -94,7 +87,6 @@ impl Room {
         false
     }
 
-    /// Gives back what a peak left, by the rule queues shrink by.
     pub fn shrink(&self, exchanges: usize) {
         let mine = self.exchanges.load(Ordering::Relaxed);
         let Some(room) = queue_room(exchanges, mine) else {

@@ -1,7 +1,3 @@
-//! TLS record framing: the byte stream is split into records, each tagged with a type and a length.
-//!
-//! Lengths are capped; otherwise one length field could hold this side's memory.
-
 use crate::TlsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,15 +22,13 @@ pub const LEGACY_VERSION: u16 = 0x0303;
 
 pub(crate) const HEADER_LEN: usize = 5;
 
-/// The header of a record whose fragment is `len` bytes long.
 pub(crate) fn header(content_type: ContentType, len: usize) -> [u8; HEADER_LEN] {
     let [version_high, version_low] = LEGACY_VERSION.to_be_bytes();
     let [len_high, len_low] = (len as u16).to_be_bytes();
     [content_type.0, version_high, version_low, len_high, len_low]
 }
 
-/// How long the fragment behind `header` is. What is no TLS, such as a plain HTTP request, fails
-/// here rather than hold its connection until a fragment comes.
+/// What is no TLS fails here rather than hold its connection.
 pub(crate) fn fragment_len(header: [u8; HEADER_LEN]) -> Result<usize, TlsError> {
     let [content_type, _, _, high, low] = header;
     if !(ContentType::ChangeCipherSpec.0..=ContentType::ApplicationData.0).contains(&content_type) {
@@ -47,7 +41,6 @@ pub(crate) fn fragment_len(header: [u8; HEADER_LEN]) -> Result<usize, TlsError> 
     Ok(len)
 }
 
-/// A record in the buffer it arrived in, which opening it decrypts in place.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TlsRecord<'a> {
     pub content_type: ContentType,
@@ -65,8 +58,7 @@ impl<'a> TlsRecord<'a> {
         }
     }
 
-    /// The record at the front of `buf`, and how many bytes it takes. None when the record is
-    /// incomplete; that means wait, not an error.
+    /// None means wait, not an error.
     pub fn parse(buf: &'a mut [u8]) -> Result<Option<(Self, usize)>, TlsError> {
         let Some((&mut header, rest)) = buf.split_first_chunk_mut() else {
             return Ok(None);
@@ -82,8 +74,7 @@ impl<'a> TlsRecord<'a> {
 #[derive(Default)]
 pub struct RecordReader {
     buf: Vec<u8>,
-    /// Bytes at the front of `buf` already returned as records. They are dropped when more bytes
-    /// come, so a read of many small records moves the buffer once rather than once per record.
+    /// Dropped when more bytes come, so many small records move the buffer once.
     consumed: usize,
 }
 
@@ -106,7 +97,6 @@ impl RecordReader {
         Ok(Some(record))
     }
 
-    /// Gives back the buffer. False when part of a record waits in it.
     pub fn release(&mut self) -> bool {
         let done = self.consumed == self.buf.len();
         if done {

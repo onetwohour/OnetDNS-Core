@@ -1,7 +1,3 @@
-//! Datagrams on their way from a socket to its worker and back. On Linux recvmmsg and sendmmsg move
-//! several per system call, so the calls per query fall as the load grows; elsewhere each datagram
-//! takes its own.
-
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::LazyLock;
@@ -25,16 +21,12 @@ static RECV_BATCHES: LazyLock<Counter> = LazyLock::new(Counter::default);
 
 static RECV_DATAGRAMS: LazyLock<Counter> = LazyLock::new(Counter::default);
 
-/// The batches received on Linux and the datagrams in them. An average near 1 means batching saves
-/// no system calls.
 pub fn recv_batch_counters() -> (u64, u64) {
     (RECV_BATCHES.total(), RECV_DATAGRAMS.total())
 }
 
-/// The buffers and headers a worker reuses from one batch to the next.
 #[cfg(target_os = "linux")]
 pub(super) struct Batch {
-    /// `SLOT` bytes for each of `incoming`.
     packets: Vec<u8>,
     sources: Vec<libc::sockaddr_storage>,
     incoming: Vec<libc::mmsghdr>,
@@ -89,14 +81,11 @@ impl Batch {
         batch
     }
 
-    /// Waits for a datagram as long as the socket's receive timeout lets it, and takes those that
-    /// came with it. Returns how many.
     pub(super) fn wait(&mut self, sock: &UdpSocket) -> usize {
         self.receive(sock, libc::MSG_WAITFORONE)
     }
 
-    /// Takes what has come without waiting. The socket stays blocking: its mode is shared by every
-    /// handle to it, including the synchronous readers' and that of a process it was handed to.
+    /// The socket stays blocking: its mode is shared by every handle to it.
     pub(super) fn take(&mut self, sock: &UdpSocket) -> usize {
         self.receive(sock, libc::MSG_DONTWAIT)
     }
@@ -118,8 +107,6 @@ impl Batch {
         self.received
     }
 
-    /// Hands each datagram taken to `answer`, and sends its source what `answer` left in the writer
-    /// where it returns true.
     pub(super) fn answer(
         &mut self,
         sock: &UdpSocket,
@@ -149,10 +136,8 @@ impl Batch {
     }
 }
 
-/// The buffers a worker reuses from one batch to the next.
 #[cfg(not(target_os = "linux"))]
 pub(super) struct Batch {
-    /// `SLOT` bytes for each datagram.
     packets: Vec<u8>,
     received: Vec<(usize, SocketAddr)>,
     writer: Writer,
@@ -168,8 +153,7 @@ impl Batch {
         }
     }
 
-    /// Waits for a datagram as long as the socket's receive timeout lets it. Returns how many came.
-    /// A stopping server wakes a Windows socket, which has no timeout, with a datagram of its own.
+    /// A Windows socket has no timeout; a stopping server sends it a datagram.
     pub(super) fn wait(&mut self, sock: &UdpSocket) -> usize {
         self.received.clear();
         match sock.recv_from(&mut self.packets[..SLOT]) {
@@ -179,8 +163,7 @@ impl Batch {
         self.received.len()
     }
 
-    /// Takes what has come without waiting. The socket stays blocking: its mode is shared by every
-    /// handle to it, including the synchronous readers' and that of a process it was handed to.
+    /// The socket stays blocking: its mode is shared by every handle to it.
     #[cfg(unix)]
     pub(super) fn take(&mut self, sock: &UdpSocket) -> usize {
         self.received.clear();
@@ -196,8 +179,6 @@ impl Batch {
         self.received.len()
     }
 
-    /// Hands each datagram taken to `answer`, and sends its source what `answer` left in the writer
-    /// where it returns true.
     pub(super) fn answer(
         &mut self,
         sock: &UdpSocket,
@@ -213,9 +194,7 @@ impl Batch {
 
 const RECV_ERROR_PAUSE: Duration = Duration::from_millis(10);
 
-/// Logs a receive that failed rather than ended without a datagram. An ICMP report about an
-/// earlier answer ends with that call; any other error may repeat on every call, as on a socket
-/// closed under the loop, so this pauses.
+/// An error other than an ICMP report may repeat on every call, so this pauses.
 pub(super) fn recv_failed(error: &io::Error) {
     if matches!(
         error.kind(),
@@ -236,14 +215,13 @@ pub(super) fn recv_failed(error: &io::Error) {
     }
 }
 
-/// Waits for room in a full send buffer: an answer dropped there costs the client a timeout.
+/// An answer dropped for a full send buffer costs the client a timeout.
 pub(super) fn send_or_record(sock: &UdpSocket, wire: &[u8], dst: SocketAddr) {
     if let Err(error) = sock.send_to(wire, dst) {
         record_send_error(dst, wire.len(), &error);
     }
 }
 
-/// An unreachable client sending many queries repeats this, so only some are logged.
 fn record_send_error(dst: SocketAddr, bytes: usize, error: &io::Error) {
     static FAILURES: LazyLock<Counter> = LazyLock::new(Counter::default);
     if let Some(count) = FAILURES.sampled() {

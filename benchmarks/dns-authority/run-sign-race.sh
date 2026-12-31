@@ -1,6 +1,5 @@
 #!/bin/bash
-# onetdns(알고리즘 13·15)와 Knot 3.3.4를 같은 축으로 측정한다:
-# 프로세스 시작부터 서명된 응답이 나올 때까지의 벽시계.
+# Wall time from the start of the process to the first signed answer.
 set -u
 OWNERS="${1:-100000}"
 W="$HOME/signrace"

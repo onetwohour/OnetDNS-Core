@@ -1,6 +1,3 @@
-//! Authoritative requests: the fast path for plain queries, zone transfers, NOTIFY and UPDATE,
-//! with TSIG checks and the zone change journal.
-
 mod journal;
 mod notify;
 mod tsig;
@@ -24,15 +21,12 @@ use crate::native::{records_resp, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_L
 use crate::resolver::layers::authority_message;
 
 impl NativeServer {
-    /// Whether a loaded zone covers `qname`, so the standard lookup can tell whether it exists.
     pub(crate) fn serves_zone_for(&self, qname: &ApName) -> bool {
         self.authority_wire_path
             .as_ref()
             .is_some_and(|store| store.load().zone_for(qname).is_some())
     }
 
-    /// The answer to a minimal ANY, without the chain: the covering zone's, which keeps its rcode and
-    /// negative SOA, or the synthesized HINFO when no zone covers the name.
     pub(crate) fn minimal_any_answer(&self, request: &Message) -> Message {
         let qname = &request.questions[0].name;
         self.authority_wire_path
@@ -42,9 +36,7 @@ impl NativeServer {
             .unwrap_or_else(|| records_resp(request, vec![ApRecord::rfc8482_hinfo(qname.clone())]))
     }
 
-    /// Answers plain authoritative queries without building a message. Anything that could change
-    /// the response goes the normal way: delegations, signing requests, extra options, and features
-    /// that must record the query.
+    /// Anything that could change the response goes the normal way.
     pub(crate) fn authority_wire_dispatch(
         &self,
         packet: &WirePacket,
@@ -66,10 +58,7 @@ impl NativeServer {
         if !matches!(scanned.qtype, 1 | 28) {
             return Wire::Fallback;
         }
-        // Takes only a bare query or one with an empty OPT. Options or DO need content in the
-        // response, and an advertised size below this server's limit needs the truncation ladder,
-        // so those go the structured way. Queries taken here are always below the large-query
-        // limit, so that check is skipped.
+        // An advertised size below this server's limit needs the truncation ladder.
         let bare_len = 12 + scanned.qname.len() + 4;
         let has_opt = match &scanned.edns {
             None => {
@@ -92,8 +81,7 @@ impl NativeServer {
         if self.filter.wire_blocked() {
             return Wire::Fallback;
         }
-        // After every content-based filter, so declined queries pay no load. The path conditions,
-        // DDR check and EDNS size all see this set, and the cache path reuses it.
+        // After every filter on content, so declined queries pay no load.
         let features = packet.features();
         if !features.lanes.authority
             || self.safe_search.load(Ordering::Acquire)
@@ -132,8 +120,7 @@ impl NativeServer {
         {
             return Wire::Fallback;
         }
-        // Without EDNS, UDP is capped at 512 bytes (RFC 1035). This path has no truncation ladder,
-        // so a larger answer goes the structured way. TCP has no such cap.
+        // RFC 1035 caps UDP at 512 bytes without EDNS, and this path cannot truncate.
         if edns.is_none()
             && ctx.transport == RtTransport::Do53Udp
             && out.buf.len() > onetdns_runtime::NON_EDNS_UDP_MAX
@@ -142,9 +129,7 @@ impl NativeServer {
             return Wire::Fallback;
         }
         if self.rate_limiters.is_active() {
-            // The limiter came on after the check above, so no client was built. Go the normal way
-            // rather than skip the limit; handing a fast-path query to the general path is always
-            // correct.
+            // The limiter came on after the check above.
             let Some(client) = client.as_ref() else {
                 out.clear();
                 return Wire::Fallback;
@@ -158,9 +143,6 @@ impl NativeServer {
         Wire::Respond
     }
 
-    /// Records a fast-path answer in the metrics, reading the rcode from the wire just written so
-    /// it matches the structured path. `client` is reused when access control or a limiter already
-    /// built it.
     fn record_authority_wire(
         &self,
         ctx: &RequestCtx,

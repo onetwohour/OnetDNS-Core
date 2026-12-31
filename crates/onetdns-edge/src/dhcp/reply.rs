@@ -1,5 +1,3 @@
-//! What each client message does to the pool, and the reply it gets.
-
 use std::net::Ipv4Addr;
 
 use super::message::{
@@ -11,13 +9,12 @@ use super::message::{
 use super::pool::LeasePool;
 use super::DhcpConfig;
 
-/// Datagram every client takes (RFC 2131); a larger one only when option 57 asks for it.
+/// RFC 2131: every client takes this much.
 const MIN_REPLY_DATAGRAM: usize = 576;
-/// Keeps a reply in one Ethernet frame whatever option 57 claims.
+/// One Ethernet frame, whatever option 57 claims.
 const MAX_REPLY_DATAGRAM: usize = 1500;
 const IPV4_UDP_HEADERS: usize = 20 + 8;
 
-/// What a client asked for, settled before any state changes.
 enum ClientAction {
     Discover,
     Request { target: Ipv4Addr, selecting: bool },
@@ -25,7 +22,7 @@ enum ClientAction {
     Release { target: Ipv4Addr },
 }
 
-/// `Some(None)` when absent, `None` when present but not 4 bytes.
+/// `Some(None)` when absent, `None` when malformed.
 fn optional_ipv4_option(req: &DhcpMessage, code: u8) -> Option<Option<Ipv4Addr>> {
     match req.option(code) {
         Some(raw) => Some(Some(opt_ipv4(raw)?)),
@@ -33,7 +30,7 @@ fn optional_ipv4_option(req: &DhcpMessage, code: u8) -> Option<Option<Ipv4Addr>>
     }
 }
 
-/// Checks the RFC 2131 field combination for each client state before any state changes.
+/// RFC 2131.
 fn classify_client_action(req: &DhcpMessage, server_ip: Ipv4Addr) -> Option<ClientAction> {
     if req.flags & !BROADCAST_FLAG != 0
         || req.yiaddr != Ipv4Addr::UNSPECIFIED
@@ -90,8 +87,6 @@ fn classify_client_action(req: &DhcpMessage, server_ip: Ipv4Addr) -> Option<Clie
     }
 }
 
-/// Stays out of requests for another server, and refuses addresses another client holds or has
-/// reserved; confirming them puts two clients on one address.
 pub fn handle(req: &DhcpMessage, pool: &mut LeasePool, cfg: &DhcpConfig) -> Option<DhcpMessage> {
     let identity = req.client_identity();
     match classify_client_action(req, cfg.server_ip)? {
@@ -132,11 +127,7 @@ pub fn handle(req: &DhcpMessage, pool: &mut LeasePool, cfg: &DhcpConfig) -> Opti
                     Some(build_reply(req, NAK, Ipv4Addr::UNSPECIFIED, cfg))
                 }
             } else {
-                // A client unknown here that asks for an address on this subnet but outside
-                // this pool got it from another server. RFC 2131 says not to answer clients
-                // without a record; a NAK would make it drop that address. Addresses in this
-                // pool are ours to refuse, and one off the subnet means the client moved
-                // networks: both get a NAK.
+                // RFC 2131: silence for a client that got its address from another server.
                 let outside_pool = !pool.in_dynamic_range(want_u);
                 if !selecting
                     && outside_pool
@@ -171,7 +162,6 @@ fn in_served_subnet(ip: Ipv4Addr, cfg: &DhcpConfig) -> bool {
     u32::from(ip) & mask == u32::from(cfg.server_ip) & mask
 }
 
-/// Refusals carry no configuration values.
 pub(super) fn build_reply(
     req: &DhcpMessage,
     mtype: u8,
@@ -232,8 +222,6 @@ pub(super) fn build_reply(
     }
 }
 
-/// Longest DHCP message the client takes: the option 57 datagram size, kept within 576 and 1500
-/// bytes, less the IP and UDP headers.
 fn reply_capacity(req: &DhcpMessage) -> usize {
     let asked = req
         .option(OPT_MAX_MESSAGE_SIZE)
@@ -242,8 +230,7 @@ fn reply_capacity(req: &DhcpMessage) -> usize {
     asked.clamp(MIN_REPLY_DATAGRAM, MAX_REPLY_DATAGRAM) - IPV4_UDP_HEADERS
 }
 
-/// Adds the DNR instances that fit in `capacity`, in priority order, as RFC 3396 fragments of
-/// option 162.
+/// RFC 3396 fragments of option 162.
 fn push_dnr(options: &mut Vec<(u8, Vec<u8>)>, instances: &[Vec<u8>], capacity: usize) {
     let used = FIXED_LEN
         + MAGIC.len()

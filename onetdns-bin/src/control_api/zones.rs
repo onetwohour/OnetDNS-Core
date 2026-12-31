@@ -1,5 +1,3 @@
-//! Management API: authoritative zones and their records.
-
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_control::ChangeError;
 use onetdns_core::json::{self, Json};
@@ -9,7 +7,7 @@ use onetdns_proto::{Name, Record, RecordType};
 use super::ControlDeps;
 use crate::zones::{zone_record_json, zone_records_without_closing_soa, Keeper, ZoneApplyResult};
 
-/// In origin order: the store keeps none, and the dashboard lists zones as given.
+/// By origin: the store keeps no order.
 fn zones_json(store: &ZoneStore) -> String {
     let mut zones: Vec<(String, &Zone)> = store
         .zones()
@@ -33,7 +31,6 @@ fn zones_json(store: &ZoneStore) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// Every record as JSON, the SOA first.
 fn record_items(zone: &Zone) -> Vec<String> {
     zone_records_without_closing_soa(zone)
         .iter()
@@ -48,7 +45,6 @@ fn zone_at<'s>(store: &'s ZoneStore, origin: &str) -> Result<&'s Zone, String> {
         .ok_or_else(|| format!("DNS zone not found: {origin}"))
 }
 
-/// The fields every answer to a zone change has.
 fn applied_fields(applied: &ZoneApplyResult) -> String {
     format!(
         "\"origin\":{},\"serial\":{},\"records\":{},\"changed\":{},\"persisted\":{},\"signed\":{}",
@@ -61,8 +57,7 @@ fn applied_fields(applied: &ZoneApplyResult) -> String {
     )
 }
 
-/// The owner, type and value a record delete names. A value that is not text is an error: left out,
-/// it would have every record of the type deleted.
+/// Left out, a value that is not text would delete every record of the type.
 fn named_record(body: &Json) -> Result<(&str, &str, Option<&str>), ChangeError> {
     let text = |key: &str| body.get(key).and_then(Json::as_str);
     let value = match body.get("value") {
@@ -147,9 +142,6 @@ impl ControlDeps {
     }
 }
 
-/// What the zone shows validators: every DNSKEY it publishes, a key published ahead of a rollover
-/// with `signing` false, whether the signatures over its SOA and DNSKEY records verify now, and the
-/// DS for the parent. `managed` when this server signs it.
 fn dnssec_json(zone: &Zone, managed: bool) -> String {
     let origin = zone.origin();
     let at_apex = |rtype| zone.query(origin, rtype).answers;

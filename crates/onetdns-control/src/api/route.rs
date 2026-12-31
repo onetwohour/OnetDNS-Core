@@ -1,5 +1,3 @@
-//! Sends a request to its endpoint once the caller may use it.
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -17,18 +15,15 @@ use super::stats::{
 use super::{ApiResponse, AppState};
 use crate::metrics::GraphRange;
 
-/// Pending ACME HTTP-01 challenge responses by token.
 static ACME_HTTP01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-/// Serializes state-changing requests.
 static CONTROL_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-/// A handler exempt from the request-level lock takes this around its own save.
+/// A handler exempt from the request lock takes this around its own save.
 pub fn control_mutation_lock() -> &'static Mutex<()> {
     CONTROL_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Some POSTs, such as validation and dry runs, change nothing, so they do not wait for changes.
 pub(super) fn is_state_changing_request(method: &str, path: &str) -> bool {
     match method {
         "PUT" | "PATCH" | "DELETE" => true,
@@ -50,12 +45,7 @@ pub(super) fn is_state_changing_request(method: &str, path: &str) -> bool {
     }
 }
 
-/// Requests not locked here also skip cluster consensus. Cluster proposals are exempt because
-/// consensus orders them itself, and locking would make proposals block each other. Self-update
-/// is exempt: it changes no config and only starts a job on this node, and the updater runs
-/// those one at a time. Adding a blocklist is exempt so its download does not block every other
-/// change; the handler locks and routes through the cluster around the save itself. Refreshing
-/// one list changes no config either, and only one job at a time may fetch a list.
+/// Requests not locked here also skip cluster consensus.
 fn requires_control_mutation_lock(method: &str, path: &str) -> bool {
     is_state_changing_request(method, path)
         && path != "/v1/cluster/propose"
@@ -84,7 +74,7 @@ pub fn clear_acme_http01(token: &str) {
 #[cfg(feature = "dashboard")]
 const JAVASCRIPT: &str = "application/javascript; charset=utf-8";
 
-/// The dashboard's logic as one script. base.js comes first, since the others extend its classes.
+/// base.js comes first, since the others extend its classes.
 #[cfg(feature = "dashboard")]
 const APP: &str = concat!(
     include_str!("../../dashboard/app/base.js"),
@@ -117,9 +107,7 @@ const APP: &str = concat!(
     include_str!("../../dashboard/app/component.js"),
 );
 
-/// Served before authentication: the dashboard page and every file it loads, since the login
-/// screen is part of the page, and the tab icon. Browsers request the icon on their own, and a 401
-/// would make admins read their own browser's requests as break-in attempts.
+/// Unauthenticated: browsers request the icon on their own, and a 401 reads as a break-in.
 #[cfg(feature = "dashboard")]
 const PAGE_FILES: &[(&str, &str, &[u8])] = &[
     (
@@ -183,9 +171,6 @@ const PAGE_FILES: &[(&str, &str, &[u8])] = &[
     ),
 ];
 
-/// Public answers first, then authentication and the read-only filter, then the endpoint groups
-/// map each path to its callback. A new path must also go into the OpenAPI document; a test
-/// enforces they match.
 pub(super) fn route(
     method: &str,
     target: &str,
@@ -265,8 +250,6 @@ pub(super) fn route(
     out
 }
 
-/// What anyone may ask for: the dashboard's files, ACME challenges, health, the API description,
-/// and whether the caller is signed in.
 fn public_route(
     method: &str,
     path: &str,
@@ -312,7 +295,6 @@ fn public_route(
     }
 }
 
-/// A request already authenticated and authorized, as the endpoints see it.
 struct Request<'a> {
     method: &'a str,
     path: &'a str,
@@ -323,12 +305,10 @@ struct Request<'a> {
     st: &'a AppState,
 }
 
-/// What `route` sends back. A body built into the binary is sent from where it is.
 pub(super) struct Answer {
     pub(super) status: &'static str,
     pub(super) ctype: &'static str,
     pub(super) body: Cow<'static, [u8]>,
-    /// The `ETag` of the config file the body shows.
     pub(super) etag: Option<String>,
 }
 
@@ -353,7 +333,6 @@ impl From<ApiResponse> for Answer {
     }
 }
 
-/// Runs with the change lock held when the request takes it.
 fn respond(r: &Request) -> Answer {
     if let Some(refusal) = refuse_precondition(r) {
         return refusal.into();
@@ -385,9 +364,7 @@ fn respond(r: &Request) -> Answer {
     }
 }
 
-/// A change whose `If-Match` names another state of the config file gets 412. The tags are compared
-/// under the change lock, so no other change made through this API lands between the comparison
-/// and the change. A change that saves outside that lock cannot be made conditional.
+/// Under the change lock, so no other change lands between the check and this one.
 fn refuse_precondition(r: &Request) -> Option<ApiResponse> {
     let condition = r.caller.if_match.as_ref()?;
     if !is_state_changing_request(r.method, r.path) {
@@ -407,8 +384,7 @@ fn refuse_precondition(r: &Request) -> Option<ApiResponse> {
     })
 }
 
-/// The caller writes the audit record, since cluster consensus can turn the result into a failure
-/// and the record must show the final response.
+/// The caller audits, as cluster consensus can still turn the result into a failure.
 fn route_dispatch(r: &Request) -> ApiResponse {
     monitoring_route(r)
         .or_else(|| settings_route(r))
@@ -418,7 +394,6 @@ fn route_dispatch(r: &Request) -> ApiResponse {
         .unwrap_or_else(not_found)
 }
 
-/// Statistics, the query log, the audit log, jobs, and what is listening.
 fn monitoring_route(r: &Request) -> Option<ApiResponse> {
     let st = r.st;
     if r.method == "GET" {
@@ -463,7 +438,6 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
     })
 }
 
-/// `GET /v1/stats/history/{range}`, for the ranges the dashboard offers.
 fn stats_history(range: &str, st: &AppState) -> ApiResponse {
     match range.parse().ok().and_then(GraphRange::of) {
         Some(range) => ok_json(stats_history_json(st, range)),
@@ -471,7 +445,6 @@ fn stats_history(range: &str, st: &AppState) -> ApiResponse {
     }
 }
 
-/// `GET /v1/jobs/{id}`.
 fn job(id: &str, st: &AppState) -> ApiResponse {
     match id.parse::<u64>() {
         Ok(id) => lookup_resp((st.controls.job_get)(id)),
@@ -479,7 +452,6 @@ fn job(id: &str, st: &AppState) -> ApiResponse {
     }
 }
 
-/// The config and its backups, access tokens and passwords, and TLS.
 fn settings_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     Some(match (r.method, r.path) {
@@ -518,8 +490,6 @@ fn settings_route(r: &Request) -> Option<ApiResponse> {
     })
 }
 
-/// `POST /v1/password`: the signed-in user's own password, once the current one passes the checks
-/// a sign-in does.
 fn change_password(r: &Request) -> ApiResponse {
     let auth = &r.st.auth;
     let Some(name) = auth.session_name(r.session) else {
@@ -566,7 +536,6 @@ fn change_password(r: &Request) -> ApiResponse {
     }
 }
 
-/// Lists, rules, subscriptions, clients, services, and what filtering would answer.
 fn filtering_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     let apply = r.caller.filter_apply;
@@ -633,7 +602,6 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
     })
 }
 
-/// Upstreams, the cache, test queries, and zones.
 fn resolution_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     if let Some(rest) = r.path.strip_prefix("/v1/zones/").filter(|o| !o.is_empty()) {
@@ -656,7 +624,6 @@ fn resolution_route(r: &Request) -> Option<ApiResponse> {
     })
 }
 
-/// `/v1/zones/{origin}`, and its `/dnssec` and `/records`.
 fn zone_route(r: &Request, rest: &str) -> ApiResponse {
     let controls = &r.st.controls;
     if let Some(origin) = rest.strip_suffix("/dnssec").filter(|o| !o.is_empty()) {
@@ -680,8 +647,6 @@ fn zone_route(r: &Request, rest: &str) -> ApiResponse {
     }
 }
 
-/// The host (network adapters, firewall, boot service, DNS client), updates, the cluster, and
-/// DHCP.
 fn system_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     Some(match (r.method, r.path) {
@@ -732,7 +697,6 @@ fn json_error(status: &'static str, error: &str) -> ApiResponse {
     )
 }
 
-/// The callback's JSON, or its error answered with `failed`.
 fn answer(r: Result<String, String>, failed: &'static str) -> ApiResponse {
     match r {
         Ok(body) => ok_json(body),
@@ -744,8 +708,7 @@ pub(super) fn result_resp(r: Result<String, String>) -> ApiResponse {
     answer(r, "400 Bad Request")
 }
 
-/// Refuses a JSON body holding a field its endpoint does not list: whoever sent it expects
-/// something this version does not do.
+/// Whoever sent it expects something this version does not do.
 pub(super) fn refuse_unlisted_field(method: &str, path: &str, body: &str) -> Option<ApiResponse> {
     let field = unlisted_field(method, path, body)?;
     Some(result_resp(Err(format!(
@@ -753,12 +716,10 @@ pub(super) fn refuse_unlisted_field(method: &str, path: &str, body: &str) -> Opt
     ))))
 }
 
-/// For a request naming something that may not exist; failures are 404.
 fn lookup_resp(r: Result<String, String>) -> ApiResponse {
     answer(r, "404 Not Found")
 }
 
-/// For a valid request the current state cannot carry out; failures are 409.
 fn conflict_resp(r: Result<String, String>) -> ApiResponse {
     answer(r, "409 Conflict")
 }
@@ -801,7 +762,6 @@ fn method_not_allowed() -> ApiResponse {
     )
 }
 
-/// The version the operator confirmed, from an update apply request.
 fn update_version(body: &str) -> Result<String, String> {
     json::parse(body)
         .ok()
@@ -818,7 +778,6 @@ fn update_version(body: &str) -> Result<String, String> {
         })
 }
 
-/// Reads and validates the upstream address in the body.
 fn upstream_field(body: &str) -> Result<String, String> {
     let json =
         json::parse(body).map_err(|error| format!("Could not parse JSON request body: {error}"))?;

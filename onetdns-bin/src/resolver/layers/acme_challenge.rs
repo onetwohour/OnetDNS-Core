@@ -1,5 +1,3 @@
-//! Answers _acme-challenge TXT queries for ACME DNS-01 validation.
-
 use std::sync::Arc;
 
 use onetdns_proto::{Message, RData, Record, RecordType};
@@ -22,7 +20,6 @@ impl Resolver for AcmeChallengeLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// Once issuance is done nothing is pending, and the query passes through.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if let Some(q) = req.questions.first() {
             let challenge = (q.name.labels().next())
@@ -32,8 +29,7 @@ impl Resolver for AcmeChallengeLayer {
                     let rec = Record::new(q.name.clone(), 0, RData::Txt(vec![txt.into_bytes()]));
                     let mut response =
                         answer_message(req.header.id, q.name.clone(), RecordType::TXT, vec![rec]);
-                    // The CA's validating resolver discards a non-authoritative answer from the
-                    // server the name is delegated to.
+                    // A CA's resolver discards a non-authoritative answer from the delegate.
                     response.header.authoritative = true;
                     return ResolveOutcome::Response(response);
                 }

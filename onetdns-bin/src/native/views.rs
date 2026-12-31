@@ -1,5 +1,3 @@
-//! Addresses a view gives the clients it serves for the names it lists.
-
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{ClientIds, ClientInfo, IpNet, NetIndex};
@@ -7,7 +5,6 @@ use onetdns_core::{ClientIds, ClientInfo, IpNet, NetIndex};
 use super::GatePresence;
 
 #[derive(Clone, Default)]
-/// Names answered differently for chosen clients.
 pub struct NativeView {
     pub nets: Vec<IpNet>,
     pub ids: ClientIds,
@@ -16,11 +13,9 @@ pub struct NativeView {
     pub local_aaaa: Vec<(Vec<u8>, Ipv6Addr)>,
 }
 
-/// Views indexed by name. A query gets the address of the first view, in configured order, that
-/// lists its name and serves its client, so it never scans every view or name.
+/// Indexed by name, so a query never scans the views.
 #[derive(Default)]
 pub struct Views {
-    /// Who each view serves, by view position.
     serves: Box<[(NetIndex, ClientIds)]>,
     a: Names<Ipv4Addr>,
     aaaa: Names<Ipv6Addr>,
@@ -67,14 +62,12 @@ impl Views {
 }
 
 impl GatePresence for Views {
-    // A view that lists no names answers nothing.
     fn gate_present(&self) -> bool {
         !(self.a.is_empty() && self.aaaa.is_empty())
     }
 }
 
-/// Names with the view that lists each, sorted by name and then view, so a lookup meets the views
-/// of one name in configured order.
+/// Sorted by name, then by view in configured order.
 struct Names<T>(Box<[(Box<[u8]>, usize, T)]>);
 
 impl<T> Default for Names<T> {

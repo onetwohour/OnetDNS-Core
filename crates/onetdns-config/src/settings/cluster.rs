@@ -1,5 +1,3 @@
-//! Cluster keys: peers and Raft.
-
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
@@ -8,7 +6,6 @@ use onetdns_core::from_hex_array;
 use super::load::ConfigError;
 use crate::keys::Config;
 
-/// Another Raft node, as a `cluster_raft_peers` entry names it.
 pub struct RaftPeer {
     pub id: u64,
     pub address: SocketAddr,
@@ -63,7 +60,6 @@ impl Config {
             })
     }
 
-    /// The address Raft listens on when it is on.
     pub fn raft_addr(&self) -> Option<SocketAddr> {
         self.cluster_raft.then(|| self.raft_listen().ok()).flatten()
     }
@@ -75,9 +71,7 @@ impl Config {
             .collect()
     }
 
-    /// This node's Raft signing seed and, during a key change, the one the other nodes move to. A
-    /// next key equal to the current one leaves nothing pending, so the current key can take its
-    /// value before the next one is removed.
+    /// A next key equal to the current one is allowed, so the swap needs no third step.
     pub fn raft_node_seeds(&self) -> Result<([u8; 32], Option<[u8; 32]>), ConfigError> {
         let Some(seed) = from_hex_array(self.cluster_raft_node_key.trim()) else {
             return Err(ConfigError::Invalid(

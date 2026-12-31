@@ -1,11 +1,8 @@
-//! What a cache slot holds: a parsed answer, or the answer already encoded.
-
 use std::sync::Arc;
 
 use onetdns_core::{FilterVerdict, Uptime};
 use onetdns_proto::Record;
 
-/// Sections are sized exactly; spare capacity would cost memory in every entry.
 pub(super) struct StructuredEntry {
     pub(super) answers: Box<[Record]>,
     pub(super) authorities: Box<[Record]>,
@@ -17,16 +14,13 @@ pub(super) struct StructuredEntry {
     pub(super) authentic: bool,
 }
 
-/// An answer whose resolution met a name server an RPZ rule names, kept with the rule so the
-/// response policy applies it to each client it applies to. The fast paths skip the response
-/// policy, so they never take it.
+/// The fast paths skip the response policy, so they never take one of these.
 pub(super) struct NsRuleEntry {
     pub(super) answer: StructuredEntry,
     pub(super) rule: FilterVerdict,
 }
 
-/// Marks a slot answered by a configured fixed address. Without it, promotion could not tell
-/// another layer's answer apart and would turn it into a fixed-TTL entry.
+/// Without it promotion would take another layer's answer for a fixed one.
 pub(super) struct LocalWireMarker;
 
 impl StructuredEntry {
@@ -60,10 +54,8 @@ pub(super) enum Entry {
 
     Wire(super::wire::WireEntry),
 
-    /// Bytes whose TTLs never age.
     LocalWire(super::wire::WireEntry),
 
-    /// A fixed address answered; not promoted yet.
     LocalWireMarker(Arc<LocalWireMarker>),
 }
 
@@ -98,7 +90,6 @@ impl Entry {
         }
     }
 
-    /// Bytes the slot holds besides its key.
     pub(super) fn footprint(&self) -> usize {
         match self {
             Self::Structured(entry) => entry.footprint(),
@@ -112,7 +103,7 @@ impl Entry {
         }
     }
 
-    /// Checked right before promotion, so an entry replaced meanwhile is not overwritten.
+    /// Checked right before promotion, so a newer entry is not overwritten.
     pub(super) fn same_allocation(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Structured(left), Self::Structured(right)) => Arc::ptr_eq(left, right),

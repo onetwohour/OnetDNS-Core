@@ -25,9 +25,7 @@ fn strict_cookies_without_tcp_are_flagged() {
 }
 
 #[test]
-/// Dropping to root would change nothing.
 fn privilege_drop_configuration_requires_non_root_user_and_group() {
-    // Values wrong in themselves are refused: an empty name or root is no one to drop to.
     for text in [
         "run_as_user = \"\"\n",
         "run_as_user = \"root\"\n",
@@ -41,7 +39,6 @@ fn privilege_drop_configuration_requires_non_root_user_and_group() {
             "값이 틀렸으면 거절: {text:?}"
         );
     }
-    // A missing pair is advised, not refused.
     assert!(saved_with_advisory("run_as_group = \"dns\"\n"));
     Config::from_toml_str("run_as_user = \"dns\"\nrun_as_group = \"dns\"\n")
         .expect("비-root 사용자/그룹은 허용");
@@ -55,7 +52,6 @@ fn privilege_drop_configuration_requires_non_root_user_and_group() {
 }
 
 #[test]
-/// An open resolver is an amplification tool, but rate limits are the operator's choice.
 fn public_mode_without_rate_limit_is_accepted_with_warning() {
     let e = Config::from_toml_str(
         "mode = \"public\"\nlisten = [\"0.0.0.0:53\"]\nrate_limit_per_sec = 0\nrate_limit_burst = 0\n",
@@ -70,8 +66,6 @@ fn public_mode_without_rate_limit_is_accepted_with_warning() {
 }
 
 #[test]
-/// Unreachable from other hosts it cannot amplify; warning anyway would make the warning
-/// indistinguishable from real risk and get it ignored.
 fn public_mode_bound_to_loopback_only_warns_about_nothing() {
     let cfg = Config::from_toml_str(
         "mode = \"public\"
@@ -88,8 +82,6 @@ rate_limit_burst = 0
 }
 
 #[test]
-/// Bound to a public address with an empty allow list, even a Personal config with no mode is
-/// an open resolver; narrowing sources with an allow list is not, even when reachable.
 fn open_resolver_warning_follows_real_exposure_not_mode() {
     let open = Config::from_toml_str(
         "listen = [\"0.0.0.0:53\"]\nacl_allow = []\nrate_limit_per_sec = 0\nrate_limit_burst = 0\n",
@@ -113,7 +105,6 @@ fn open_resolver_warning_follows_real_exposure_not_mode() {
 }
 
 #[test]
-/// That is what public mode is for.
 fn public_mode_rate_limited_open_acl_is_ok() {
     Config::from_toml_str(
         "mode = \"public\"\nlisten = [\"0.0.0.0:53\"]\nrate_limit_per_sec = 100\nrate_limit_burst = 200\n",
@@ -139,7 +130,6 @@ fn personal_mode_without_acl_materializes_trusted_networks() {
 }
 
 #[test]
-/// Filling it would overturn the operator's intent.
 fn explicit_empty_acl_remains_unrestricted() {
     let cfg = Config::from_toml_str("mode = \"personal\"\nacl_allow = []\n").unwrap();
     assert!(cfg.acl_allow.is_empty());
@@ -175,7 +165,6 @@ fn acl_drop_reads_networks_and_rejects_invalid_ones() {
 }
 
 #[test]
-/// Reading a typo as deny would leave the operator believing clients are dropped.
 fn acl_unlisted_reads_values_and_rejects_others() {
     assert_eq!(Config::default().acl_unlisted, AclUnlisted::Deny);
     assert_eq!(
@@ -200,8 +189,6 @@ fn acl_unlisted_reads_values_and_rejects_others() {
 }
 
 #[test]
-/// Without an allow list every client is accepted, so nothing is hidden; staying silent would
-/// hide that probes still get answers.
 fn acl_unlisted_drop_without_allow_list_is_advised() {
     let mentions = |cfg: &Config| {
         cfg.advisories()
@@ -221,7 +208,6 @@ fn acl_unlisted_drop_without_allow_list_is_advised() {
 }
 
 #[test]
-/// A MAC address allows no client, but a release took one there, so the config still loads.
 fn a_mac_address_in_the_allow_list_is_advised() {
     let advised = |toml: &str| {
         Config::from_toml_str(toml)
@@ -261,8 +247,6 @@ fn mac_addresses_anywhere_turn_on_mac_lookup() {
 const TOKEN_ID: &str = "token:e0d4e7c8b47e1e3af0e3dbc0e7d60b2e0e3bc5d1cf5a0e5b4ad7d12c2b2b3f15";
 
 #[test]
-/// The error names where the ID is, never what it is: someone who wrote the token itself there
-/// would otherwise see it in the log.
 fn a_malformed_token_identity_is_refused_wherever_it_is_listed() {
     let raw = "token:000102030405060708090a0b0c0d0e0f";
     for (toml, place) in [

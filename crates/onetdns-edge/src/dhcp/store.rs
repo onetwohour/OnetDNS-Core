@@ -1,5 +1,3 @@
-//! The lease, ended lease and static assignment files: their formats, and reading and writing them.
-
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -12,15 +10,12 @@ use super::Lease;
 use crate::lease_log::{corrupted, read_complete, LeaseLog};
 use crate::ordered_file::{OrderedFile, StagedWrite};
 
-/// A file that does not start with its header is not read. A header changes only for a change a
-/// reader must not skip; options come and go under the same header.
+/// Changes only for a change that a reader must not skip.
 const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V3\n";
 pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V2\n";
-/// A file of its own, which releases before it do not read: a line they cannot skip in the lease
-/// file would make them refuse it.
+/// A file of its own: releases without it would refuse a lease file with such lines.
 const ENDED_HEADER: &str = "ONETDNS-DHCP4-ENDED-V1\n";
 const HOSTNAME: &str = "hostname";
-/// [`Lease::changed`](super::Lease); a lease saved without it orders by its expiry.
 const CHANGED: &str = "changed";
 
 pub(super) fn write_leases(save: &StagedWrite) -> bool {
@@ -40,7 +35,7 @@ pub(super) fn lease_file_text(clocks: Clocks, leases: &HashMap<ClientIdentity, L
     text
 }
 
-/// The expiry goes out in wall-clock seconds, the clock that outlives a restart.
+/// Wall-clock seconds, the clock that outlives a restart.
 pub(super) fn push_lease_line(
     text: &mut String,
     clocks: Clocks,
@@ -59,21 +54,17 @@ pub(super) fn push_lease_line(
     push_hostname(text, lease.hostname.as_deref());
 }
 
-/// The identity alone: the client holds no lease, or in the ended lease file, no record.
 pub(super) fn push_removal_line(text: &mut String, identity: &ClientIdentity) {
     identity.push_text(text);
     text.push('\n');
 }
 
-/// Where the records of leases that ended early are saved for `lease_file`.
 pub fn ended_file(lease_file: &Path) -> PathBuf {
     let mut name = lease_file.as_os_str().to_owned();
     name.push(".ended");
     name.into()
 }
 
-/// A failure leaves the records to the file as it was: they keep peers' copies out, and the lease
-/// file still holds every lease.
 pub(super) fn write_ended(save: &StagedWrite) {
     if let Err(error) = save.write() {
         onetdns_core::warn!(event = "dhcp4.ended_save_failed", path = ?save.path(), %error, "Could not save the records of DHCP leases that ended early");
@@ -89,7 +80,7 @@ pub(super) fn ended_file_text(clocks: Clocks, records: &HashMap<ClientIdentity, 
     text
 }
 
-/// `identity changed until`, with the time the lease would have ended in wall-clock seconds.
+/// `identity changed until`, the last in wall-clock seconds.
 pub(super) fn push_end_line(
     text: &mut String,
     clocks: Clocks,
@@ -101,8 +92,6 @@ pub(super) fn push_end_line(
     let _ = writeln!(text, " {} {}", end.changed, clocks.wall_of(end.until));
 }
 
-/// Replays the ended lease file as [`read_leases`] does the lease file, and drops the records that
-/// lapsed. Fails on a malformed line. `None` when the file is missing.
 pub(super) fn read_ended(path: &Path) -> std::io::Result<Option<HashMap<ClientIdentity, End>>> {
     let Some(bytes) = read_complete(path)? else {
         return Ok(None);
@@ -138,7 +127,6 @@ pub(super) fn read_ended(path: &Path) -> std::io::Result<Option<HashMap<ClientId
     Ok(Some(out))
 }
 
-// Ends a line with its hostname option, if it has one.
 fn push_hostname(text: &mut String, hostname: Option<&str>) {
     if let Some(hostname) = hostname {
         text.push(' ');
@@ -149,7 +137,6 @@ fn push_hostname(text: &mut String, hostname: Option<&str>) {
     text.push('\n');
 }
 
-/// The hostname among the options after a line's fixed values; None when an option is malformed.
 fn read_hostname<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<Option<String>> {
     let [hostname] = state_line::options(tokens, [HOSTNAME])?;
     hostname_of(hostname)
@@ -162,7 +149,6 @@ fn hostname_of(option: Option<&str>) -> Option<Option<String>> {
     }
 }
 
-/// The hostname and change of a lease line; None when an option is malformed.
 fn read_lease_options<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<(Option<String>, u64)> {
     let [hostname, changed] = state_line::options(tokens, [HOSTNAME, CHANGED])?;
     let changed = match changed {
@@ -172,7 +158,6 @@ fn read_lease_options<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<(Opti
     Some((hostname_of(hostname)?, changed))
 }
 
-/// One line per assignment, by address, so saving does not reorder the file an operator edits.
 pub(super) fn reservation_file_text<'a>(
     reservations: impl IntoIterator<Item = (&'a ClientIdentity, &'a (u32, Option<String>))>,
 ) -> String {
@@ -186,15 +171,12 @@ pub(super) fn reservation_file_text<'a>(
     text
 }
 
-/// Static assignment file contents staged under the pool lock.
 #[must_use = "a change to the static assignments is not saved until this is written"]
 pub struct ReservationSave {
     pub(super) write: Option<StagedWrite>,
-    /// What the change replaced, for [`LeasePool::write_or_undo`](super::LeasePool::write_or_undo).
     pub(super) undo: Option<Assignments>,
 }
 
-/// One client's static assignments before a change.
 pub(super) struct Assignments {
     pub(super) identity: ClientIdentity,
     pub(super) applied: Option<(u32, Option<String>)>,
@@ -214,7 +196,6 @@ impl ReservationSave {
         })
     }
 
-    /// `write` for a change no request waits on, so a failure is logged.
     pub fn write_or_warn(self) {
         if let Err(error) = self.write() {
             onetdns_core::warn!(event = "dhcp4.static_save_failed", %error, "Could not save DHCP static leases");
@@ -222,8 +203,7 @@ impl ReservationSave {
     }
 }
 
-/// Fails on any malformed line instead of skipping it: operators edit this file, and saving an
-/// empty table over it would erase their assignments. A missing file reads as empty.
+/// Fails on a malformed line: saving over a skipped one would erase an assignment.
 pub fn read_reservations(
     path: &std::path::Path,
 ) -> Result<HashMap<ClientIdentity, (u32, Option<String>)>, String> {
@@ -233,8 +213,7 @@ pub fn read_reservations(
     }
 }
 
-/// What people wrote to the static assignment file since this process last read or wrote it. A
-/// missing file is no edit: the next save writes the assignments the pool holds back to it.
+/// A missing file is no edit.
 pub(super) fn read_edited_reservations(
     file: &OrderedFile,
 ) -> Result<Option<HashMap<ClientIdentity, (u32, Option<String>)>>, String> {
@@ -252,7 +231,6 @@ pub(super) fn read_edited_reservations(
     Ok(Some(reservations))
 }
 
-/// `None` when the file is missing.
 fn read_reservation_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
     let shown = path.display();
     match onetdns_core::fs::read_regular(path) {
@@ -308,8 +286,7 @@ fn parse_reservations(
     Ok(out)
 }
 
-/// [`read_leases`] and the log that writes them. A file it cannot read is left as it is until it
-/// can be read, and no client is answered meanwhile: the leases in it may be in use.
+/// Until the file is read no client is answered: its leases may be in use.
 pub(super) fn load_leases(path: PathBuf) -> (HashMap<ClientIdentity, Lease>, LeaseLog) {
     match read_leases(&path) {
         Ok(leases) => (leases.unwrap_or_default(), LeaseLog::new(path)),
@@ -320,10 +297,7 @@ pub(super) fn load_leases(path: PathBuf) -> (HashMap<ClientIdentity, Lease>, Lea
     }
 }
 
-/// Replays the file: each line says what one client holds now, a lease or, with the identity
-/// alone, nothing. Fails on a malformed line, or on a line giving an address another client holds:
-/// a partial read loses which addresses are out, and the same address goes to two clients. `None`
-/// when the file is missing.
+/// A partial read would give one address to two clients.
 pub(super) fn read_leases(
     path: &std::path::Path,
 ) -> std::io::Result<Option<HashMap<ClientIdentity, Lease>>> {

@@ -1,15 +1,9 @@
-//! The zone's records read back out: in AXFR order, as transfer messages, or by type.
-
 use onetdns_proto::{Message, Name, Record, RecordType, Writer};
 
 use super::Zone;
 
-/// Bytes per zone transfer message, kept under the TCP message limit.
 pub const XFR_CHUNK_BUDGET: usize = 60_000;
 
-/// Transfers send the same bytes many times, so each message is encoded once as a template, and the
-/// sender writes in the request's ID, the RD and RA flags, and the name's spelling. Only the first
-/// message keeps the question section.
 fn encode_axfr_template(origin: &Name, answers: Vec<Record>, first: bool) -> Option<Box<[u8]>> {
     let mut message = Message::query(0, origin.clone(), RecordType(252));
     message.header.response = true;
@@ -39,7 +33,6 @@ impl Zone {
         self.axfr_records_iter().collect()
     }
 
-    /// Starts and ends with SOA, as transfers require.
     pub fn axfr_records_iter(&self) -> impl Iterator<Item = Record> + '_ {
         let soa = self.soa_record();
         std::iter::once(soa.clone())
@@ -63,9 +56,7 @@ impl Zone {
             .as_deref()
     }
 
-    /// Splits transfer records into messages within the budget, measuring each record with a trial
-    /// encoding. Name compression only makes the real size smaller, so the estimate never exceeds
-    /// the message limit.
+    /// Compression only makes a message smaller than the sum of its records.
     fn build_axfr_wire_templates(&self) -> Option<Box<[Box<[u8]>]>> {
         let mut templates: Vec<Box<[u8]>> = Vec::new();
         let encode = |answers, first| {
@@ -91,7 +82,6 @@ impl Zone {
         Some(templates.into_boxed_slice())
     }
 
-    /// For signing and diagnostics.
     pub fn records_of_type(&self, rtype: RecordType) -> Vec<Record> {
         self.all_records()
             .filter(|record| record.rtype == rtype)

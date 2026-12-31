@@ -1,7 +1,3 @@
-//! Cache keys: every request byte that can change the response. The ID, name case, and empty
-//! padding cannot, so they are removed. A key holding less would give one query another's answer;
-//! one holding more would miss.
-
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
@@ -12,7 +8,6 @@ use crate::native::MAX_LARGE_QUERY_BYTES;
 pub(crate) const INLINE_REQUEST_KEY_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// An owned normalized request; also the cache and failure key.
 pub(crate) struct FlightKey {
     normalized_wire: Box<[u8]>,
 }
@@ -28,7 +23,6 @@ impl FlightKey {
 }
 
 impl Borrow<[u8]> for FlightKey {
-    /// Lets lookups use the bytes without building a key.
     fn borrow(&self) -> &[u8] {
         self.as_slice()
     }
@@ -41,8 +35,7 @@ impl Hash for FlightKey {
     }
 }
 
-/// A key being built: on the stack up to the inline capacity, on the heap past it. Most lookups end
-/// here and never need an owned key.
+/// On the stack up to the inline capacity.
 pub(crate) enum NormalizedRequestKey {
     Inline {
         bytes: [u8; INLINE_REQUEST_KEY_CAPACITY],
@@ -93,7 +86,6 @@ impl NormalizedRequestKey {
         }
     }
 
-    /// Call only when storing.
     pub(crate) fn into_owned(self) -> FlightKey {
         let normalized_wire = match self {
             Self::Inline { bytes, len } => bytes[..len].into(),
@@ -102,7 +94,6 @@ impl NormalizedRequestKey {
         FlightKey { normalized_wire }
     }
 
-    /// None for a request that cannot be cached.
     #[expect(clippy::too_many_lines)]
     pub(crate) fn from_request(request: &Message) -> Option<Self> {
         if request.header.response

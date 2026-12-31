@@ -8,8 +8,6 @@ use crate::parse::parse_zone;
 use crate::testing::{n, zone};
 
 #[test]
-/// OPT in a zone would go out in answers and transfers, where clients read it as the message's
-/// EDNS; meta types only ever describe a message.
 fn a_zone_refuses_meta_types_and_keeps_private_use_data() {
     let head = "$ORIGIN meta.test.\n@ 3600 IN SOA ns admin 1 3600 600 86400 300\n@ 3600 IN NS ns\n";
     for line in [
@@ -66,9 +64,6 @@ fn a_set_of_types_has_one_bitmap() {
 }
 
 #[test]
-/// Kept duplicates inflate answers, and in signed zones the signed set differs from the sent
-/// set. Records differing only in TTL are not duplicates but get their TTLs aligned, so they
-/// are checked too.
 fn a_loaded_zone_keeps_only_one_of_two_identical_records() {
     let zone = crate::parse::parse_zone(
         concat!(
@@ -127,7 +122,6 @@ fn a_loaded_zone_keeps_only_one_of_two_identical_records() {
 }
 
 #[test]
-/// Checked with both A and TXT, since the rule must hold for any type.
 fn a_loaded_zone_obeys_the_ttl_rules() {
     let zone = crate::parse::parse_zone(
         concat!(
@@ -168,8 +162,7 @@ fn a_loaded_zone_obeys_the_ttl_rules() {
     );
 }
 
-/// Every address differs: repeated values would be removed by RFC 2181 duplicate suppression
-/// first, never reach the limit, and the test would measure nothing.
+/// Every address differs, or duplicate suppression would keep the limit out of reach.
 #[test]
 fn rejects_owner_rrsets_that_cannot_fit_a_dns_message() {
     let mut records = zone().axfr_records();
@@ -186,8 +179,6 @@ fn rejects_owner_rrsets_that_cannot_fit_a_dns_message() {
 }
 
 #[test]
-/// A transfer's ends are compared as the transfer compares them, so the closing SOA may spell the
-/// names it holds in another case.
 fn the_closing_soa_may_spell_its_names_in_another_case() {
     let closing = |change: fn(&mut Soa)| {
         let mut records = zone().axfr_records();
@@ -285,7 +276,6 @@ fn nsec3_record(owner: &str, iterations: u16, salt: &[u8]) -> Record {
 }
 
 #[test]
-/// Inconsistent parameters would break denial proofs.
 fn presigned_zone_rejects_unsafe_or_inconsistent_nsec3() {
     let valid = nsec3_record("00000000000000000000000000000000.example.com", 0, b"salt");
     let mut records = zone().axfr_records();

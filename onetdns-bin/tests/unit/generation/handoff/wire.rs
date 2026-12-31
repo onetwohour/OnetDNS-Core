@@ -41,7 +41,6 @@ fn sockets_frame() -> Frame {
 }
 
 #[test]
-/// A change to these bytes is a change to the handoff protocol.
 fn the_messages_read_and_write_fixed_bytes() {
     for (kind, message) in [
         (2, FromSuccessor::Request),
@@ -107,7 +106,6 @@ fn the_messages_read_and_write_fixed_bytes() {
 }
 
 #[test]
-/// The releases on both sides of an update differ, so each must read the other's states.
 fn a_release_reads_the_states_an_older_or_a_later_one_carries() {
     let read = |payload: &str| {
         let Ok(FromPredecessor::Released(carried)) =
@@ -135,8 +133,6 @@ fn a_release_reads_the_states_an_older_or_a_later_one_carries() {
 }
 
 #[test]
-/// A release adds values at the end of a message and sockets in new roles, so the number
-/// changes only for what a reader must not skip.
 fn a_release_skips_what_a_later_one_adds_to_a_message() {
     assert_eq!(
         FromSuccessor::decode(frame(READY, "01 00000001 aa  00", Vec::new())).unwrap(),
@@ -234,7 +230,6 @@ fn a_frame_there_is_no_memory_for_is_refused_by_its_header() {
 }
 
 #[test]
-/// A frame the peer sent before closing is read after the close too.
 fn a_frame_sent_before_the_peer_closed_still_arrives() {
     let (a, b) = stream_pair();
     let mut sent = Frame::new(RELEASED);
@@ -252,8 +247,6 @@ fn a_frame_sent_before_the_peer_closed_still_arrives() {
 }
 
 #[test]
-/// Sockets beyond what one sendmsg may carry still arrive with their frame, and the next frame
-/// keeps its own.
 fn many_descriptors_arrive_with_their_frame() {
     let (a, b) = stream_pair();
     let sockets: Vec<UdpSocket> = (0..300)

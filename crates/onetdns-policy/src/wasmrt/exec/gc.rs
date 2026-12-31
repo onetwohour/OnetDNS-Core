@@ -1,6 +1,3 @@
-//! GC objects: the struct and array heap, the instructions that make and read objects, and
-//! reference tests.
-
 use super::memory::{oob_memory, oob_table, span};
 use super::{InstData, Store};
 use crate::wasmrt::op::{Cast, Extend, Op};
@@ -14,7 +11,6 @@ pub(super) struct StructObj {
 }
 
 enum ArrayData {
-    /// Elements of a numeric or vector type, little-endian, `size` bytes each.
     Num(Vec<u8>),
     Ref(Vec<Ref>),
 }
@@ -155,7 +151,6 @@ impl Store {
         Ok(())
     }
 
-    /// Charges the heap for `n` elements of `storage` before they are allocated.
     fn reserve_array(&mut self, storage: StorageType, n: u64) -> Result<(), Error> {
         let elem = match storage.unpacked() {
             ValType::Ref(_) => std::mem::size_of::<Ref>() as u64,
@@ -199,8 +194,6 @@ impl Store {
         }
     }
 
-    /// The instructions that allocate or read GC objects, shared by bodies and constant
-    /// expressions.
     #[expect(clippy::too_many_lines, reason = "one arm per GC opcode")]
     pub(super) fn gc_op(&mut self, inst: &InstData, op: &Op) -> Result<(), Error> {
         let types = &inst.module.types;

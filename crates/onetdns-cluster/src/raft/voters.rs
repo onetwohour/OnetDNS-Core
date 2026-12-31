@@ -1,12 +1,8 @@
-//! The voters: this node and its peers. Each node's config lists them, outside the log, and a node
-//! refuses to start with voters more than one node away from those it last started with. Old and
-//! new majorities overlap only if every node takes the same change before the next one. No node can
-//! check that, so configs that disagree can still elect two leaders in one term.
+//! Majorities overlap only when one node changes at a time; no node can check the others.
 
 use super::{NodeId, RaftNode};
 
 impl RaftNode {
-    /// This node and its peers, ascending.
     pub fn voters(&self) -> Vec<NodeId> {
         let mut voters: Vec<NodeId> = self
             .peers
@@ -18,7 +14,6 @@ impl RaftNode {
         voters
     }
 
-    /// On the leader, the last entry `peer`'s log is known to share.
     pub fn matched(&self, peer: NodeId) -> Option<u64> {
         self.peer(peer)
             .filter(|_| self.is_leader())
@@ -26,8 +21,6 @@ impl RaftNode {
     }
 }
 
-/// Whether the voters left once `removed` goes still have a majority among those `up` says are
-/// running, so the cluster keeps committing.
 pub(crate) fn majority_without(
     voters: &[NodeId],
     removed: NodeId,
@@ -53,7 +46,6 @@ pub(super) fn check_voter_change(recorded: &[NodeId], voters: &[NodeId]) -> Resu
     ))
 }
 
-/// The nodes of `from` that `set` lacks.
 fn missing_from(set: &[NodeId], from: &[NodeId]) -> Vec<NodeId> {
     from.iter()
         .copied()

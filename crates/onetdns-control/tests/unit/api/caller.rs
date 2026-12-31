@@ -146,8 +146,6 @@ fn a_public_origin_is_accepted_only_through_a_trusted_proxy() {
 }
 
 #[test]
-/// A listener on `[::]` sees an IPv4 proxy as `::ffff:a.b.c.d`, and a proxy listening the same
-/// way may write its clients so; both must still match IPv4 networks.
 fn mapped_ipv4_addresses_match_ipv4_networks() {
     let policy = ProxyPolicy {
         allow: vec!["198.51.100.0/24".parse().unwrap()],

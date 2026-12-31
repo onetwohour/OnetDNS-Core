@@ -9,7 +9,7 @@ fn array<const N: usize>(text: &str) -> [u8; N] {
     hex(text).try_into().unwrap()
 }
 
-// RFC 9180 test vectors, appendix A.1.1: base mode of this suite.
+// RFC 9180 appendix A.1.1.
 const INFO: &str = "4f6465206f6e2061204772656369616e2055726e";
 const IKM_E: &str = "7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234";
 const PK_EM: &str = "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431";
@@ -157,7 +157,7 @@ fn a_failed_open_leaves_the_sequence_where_it_was() {
 
 #[test]
 fn low_order_and_malformed_public_keys_are_refused() {
-    // The all-zero point is of low order: any private key gives the all-zero shared secret.
+    // The all-zero point is of low order: any private key gives the all-zero secret.
     assert_eq!(
         setup_sender(&[0u8; 32], b"").err(),
         Some(HpkeError::InvalidKey)

@@ -1,6 +1,3 @@
-//! Root trust anchors: the file they are read from, the RFC 5011 job that keeps them current, and
-//! the RFC 8145 signal that reports them.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -14,15 +11,11 @@ use onetdns_proto::{Name, Record};
 use super::{JobSignals, RecursivePlan};
 use crate::error::{BoxResult, Context};
 
-/// What an anchor file holds.
 pub(crate) struct AnchorFile {
     pub(crate) anchors: Vec<Ds>,
-    /// The RFC 5011 state; None when the file holds DS or DNSKEY records.
     pub(crate) state: Option<AnchorManager>,
 }
 
-/// Reads the state RFC 5011 updates save, or root DS and DNSKEY records in zone file format.
-/// Fails when the file cannot be read or has no root key this server can validate with.
 pub(crate) fn read_anchor_file(path: &Path) -> BoxResult<AnchorFile> {
     let text = read_regular_text(path).with_context(|| {
         format!(
@@ -68,8 +61,7 @@ fn parse_anchor_file(path: &Path, text: &str) -> BoxResult<AnchorFile> {
     Ok(file)
 }
 
-/// DNSKEY records become SHA-256 DS records. Revoked keys, keys that are not zone keys and
-/// unsupported algorithms or digests are left out; records of other types are ignored.
+/// Leaves out revoked keys, non-zone keys and unsupported algorithms or digests.
 fn record_anchors(text: &str) -> Result<Vec<Ds>, String> {
     let root = Name::root();
     let mut anchors = Vec::new();
@@ -89,9 +81,7 @@ fn record_anchors(text: &str) -> Result<Vec<Ds>, String> {
     Ok(anchors)
 }
 
-/// The anchor file when configured, the built-in anchors otherwise. Reread on every chain build; a
-/// value kept from the first build would keep validating with old keys after the anchor file
-/// changes.
+/// Reread on every build, or old keys would go on validating after the file changes.
 pub(crate) fn forward_trust_anchors(anchor_file: Option<&Path>) -> BoxResult<Vec<Ds>> {
     match anchor_file {
         Some(path) => read_anchor_file(path).map(|file| file.anchors),
@@ -99,9 +89,7 @@ pub(crate) fn forward_trust_anchors(anchor_file: Option<&Path>) -> BoxResult<Vec
     }
 }
 
-/// The anchors recursion starts from: the configured file, or the state RFC 5011 updates saved
-/// before. None means the built-in anchors. A saved state that cannot be read fails like a
-/// configured file; only one not written yet is skipped.
+/// None means the built-in anchors. A saved state that cannot be read is an error.
 pub(crate) fn starting_anchors(plan: &RecursivePlan) -> BoxResult<Option<AnchorFile>> {
     match plan.dnssec_anchor_file.as_deref() {
         Some(path) => read_anchor_file(path).map(Some),
@@ -110,7 +98,6 @@ pub(crate) fn starting_anchors(plan: &RecursivePlan) -> BoxResult<Option<AnchorF
     }
 }
 
-/// The state RFC 5011 updates saved at `path`; None when none was saved yet.
 fn read_saved_anchors(path: &Path) -> BoxResult<Option<AnchorFile>> {
     match read_regular_text(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -126,17 +113,14 @@ fn read_saved_anchors(path: &Path) -> BoxResult<Option<AnchorFile>> {
     }
 }
 
-/// RFC 5011 updates of the anchors recursion validates with.
 pub(crate) struct Rfc5011 {
     pub(crate) file: PathBuf,
-    /// None until the first look starts it from the anchors in use.
     pub(crate) state: Option<AnchorManager>,
     pub(crate) anchors: Arc<SnapshotCell<Vec<Ds>>>,
     pub(crate) fetcher: onetdns_recurse::Recursor,
 }
 
 impl Rfc5011 {
-    /// Looks at the root DNSKEY set as often as RFC 5011 asks, once the chain is installed.
     pub(crate) fn spawn(mut self, signals: JobSignals) -> std::io::Result<JoinHandle<()>> {
         std::thread::Builder::new()
             .name("rfc5011".into())
@@ -170,8 +154,7 @@ impl Rfc5011 {
             })
     }
 
-    /// Takes in one look at the root DNSKEY set: saves the state, then publishes the anchors if
-    /// they changed. False when the set was not taken in.
+    /// False when the set was not taken in.
     fn observe(&mut self, keys: &[Record], sigs: &[Rrsig], now: u64, signals: &JobSignals) -> bool {
         let mut next = match &self.state {
             Some(state) => state.clone(),
@@ -230,8 +213,7 @@ impl Rfc5011 {
     }
 }
 
-/// The first label of the RFC 8145 signal query name. `anchors` are the root anchors validation
-/// actually uses; None when there are none.
+/// RFC 8145.
 fn ta_signal_label(anchors: &[Ds]) -> Option<String> {
     let mut tags: Vec<u16> = anchors.iter().map(|anchor| anchor.key_tag).collect();
     tags.sort_unstable();
@@ -248,9 +230,7 @@ fn ta_signal_label(anchors: &[Ds]) -> Option<String> {
     ))
 }
 
-/// Signals daily, once the chain is installed. `anchors` is the resolver's anchor store, holding
-/// anchors from the config file or updated by RFC 5011; signaling these, not the built-in ones,
-/// reports the real state.
+/// The anchors in use, or the signal would report a wrong state.
 pub(crate) fn spawn_ta_signaling(
     plan: RecursivePlan,
     anchors: Arc<SnapshotCell<Vec<Ds>>>,
@@ -277,7 +257,6 @@ pub(crate) fn spawn_ta_signaling(
                                 }
                             }
                         }
-                        // The label is the only part that can be wrong: one DNS label is too short.
                         Err(_) => {
                             onetdns_core::warn!(event = "dnssec.ta_signal_too_long", anchors = current.len(), "The trust anchors' key tags do not fit in one DNS label; sent no RFC 8145 signal");
                         }

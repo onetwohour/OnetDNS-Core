@@ -4,7 +4,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use sha2::{Digest, Sha256};
 
 #[test]
-/// On Windows, only the executable siblings end in .exe.
 fn sibling_names_follow_the_contract() {
     let dir = PathBuf::from("dir");
     let names = |name: &str, windows: bool| {
@@ -122,7 +121,6 @@ fn a_binary_record_reads_as_empty() {
 }
 
 #[test]
-/// No tail of the old record is left.
 fn overwrite_replaces_the_whole_record() {
     let scratch = ScratchDir::new();
     let path = scratch.join("record");
@@ -161,12 +159,10 @@ fn a_staged_executable_must_match_the_manifest() {
     install.stage(&lock, &b"new"[..], &expected).expect(".new");
 }
 
-/// A process actually running from the install path. The swap only means something against a
-/// running image: Windows cannot delete a running file, and Unix cannot write one.
+/// Windows cannot delete a running file, and Unix cannot write one.
 struct Running(std::process::Child);
 
 impl Running {
-    /// If it exited, the swap did not touch a running file.
     fn assert_alive(&mut self) {
         assert!(
             self.0.try_wait().expect("자식 프로세스 상태").is_none(),
@@ -182,7 +178,6 @@ impl Drop for Running {
     }
 }
 
-/// Copies this test binary to the install path and runs, as a child, a test that only waits.
 fn run_copy_of_this_binary(install: &Install) -> Running {
     std::fs::copy(
         std::env::current_exe().expect("테스트 바이너리"),
@@ -199,9 +194,7 @@ fn run_copy_of_this_binary(install: &Install) -> Running {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // Linux refuses to exec while a child another test thread spawned holds an inherited write
-    // handle to the fresh copy, so this uses the retry the update uses to start a new
-    // executable.
+    // Linux refuses to exec while another child holds a write handle to the copy.
     let child = crate::update::apply::spawn(&mut command).expect("설치 경로의 실행");
     std::thread::sleep(Duration::from_millis(300));
     Running(child)
@@ -209,16 +202,11 @@ fn run_copy_of_this_binary(install: &Install) -> Running {
 
 #[test]
 #[ignore = "맞바꾸기 테스트가 자식 프로세스로 실행한다"]
-/// Does not end until the parent test closes stdin. A fixed sleep could end first where the
-/// parent takes longer, hashing a large test binary several times. The OS closes the pipe if
-/// the parent dies, so nothing is left behind.
 fn waits_while_a_test_swaps_its_executable() {
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
 }
 
 #[test]
-/// After the swap, the install path holds the new file and .previous the old one; after the
-/// revert, the install path holds the old file again. A changed .previous is not restored.
 fn running_executable_swaps_and_reverts() {
     let scratch = ScratchDir::new();
     let install = install_in(&scratch);
@@ -247,9 +235,6 @@ fn running_executable_swaps_and_reverts() {
 }
 
 #[test]
-/// A Windows supervisor stays the version it started as, so its image is .previous after one
-/// update and still running at the next. That swap moves it aside, and a start after it ended
-/// removes it. Unix deletes a running file, so it moves nothing.
 fn a_running_previous_does_not_stop_the_next_swap() {
     let scratch = ScratchDir::new();
     let install = install_in(&scratch);
@@ -291,7 +276,6 @@ fn the_previous_version_stays_in_place_while_a_rollback_is_staged() {
     let lock = install.lock(Duration::ZERO).expect("잠금");
     install.stage_previous(&lock).expect(".new");
     assert_eq!(std::fs::read(install.staged()).expect(".new"), b"previous");
-    // What the next start does after a stop during the preflight.
     install.remove_leftovers(&lock);
     assert_eq!(
         std::fs::read(install.previous()).expect(".previous"),

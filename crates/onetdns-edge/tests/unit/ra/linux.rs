@@ -15,7 +15,6 @@ fn advertisements_begin_with_the_announcement_and_go_out_every_interval() {
     };
     let (shutdown, announce) = (Signal::default(), Signal::default());
     let sent = AtomicUsize::new(0);
-    // The scope waits for the thread, so it stops before anything is checked.
     let (early, late, took) = std::thread::scope(|scope| {
         scope.spawn(|| {
             run(&socket, &cfg, &shutdown, &announce, || {

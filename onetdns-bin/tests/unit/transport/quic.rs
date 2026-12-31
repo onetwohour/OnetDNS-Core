@@ -15,16 +15,13 @@ use crate::transport::testing::{
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4433);
 
-/// More than any of these connections comes to hold.
 const PLENTY: usize = 16 << 20;
 
-/// The socket of the service that has the connections.
 const SOCKET: usize = 1;
 
 /// Longer than either side may hold an acknowledgment back.
 const ROUND: Duration = Duration::from_millis(30);
 
-/// A client of a service without a socket. The test stands in for the loop.
 struct Link<P: Protocol> {
     service: QuicService<P>,
     client: Connection,
@@ -33,14 +30,10 @@ struct Link<P: Protocol> {
     lane: Arc<Taking>,
     next: Next,
     start: Instant,
-    /// What the session and its queries may hold past what every connection may.
     memory: usize,
-    /// How many queries the client has sent, and how many of them the server and the client have
-    /// had an answer for.
     asked: u32,
     answered: u32,
     done: u32,
-    /// What a query that waits for its answer holds.
     charge: usize,
 }
 
@@ -95,7 +88,6 @@ impl<P: Protocol> Link<P> {
         &mut *self.session.as_mut().expect("연결이 없습니다").1
     }
 
-    /// How many queries wait for their answers.
     fn waiting(&self) -> u32 {
         if !self.lane.later {
             return 0;
@@ -151,7 +143,6 @@ impl<P: Protocol> Link<P> {
         }
     }
 
-    /// Takes what the client sends.
     fn client_sent(&mut self) -> Vec<Vec<u8>> {
         let now = (self.queries.now() - self.start).as_millis() as u64;
         self.client.set_now(now);
@@ -169,7 +160,6 @@ impl<P: Protocol> Link<P> {
         }
     }
 
-    /// Takes what the session sends.
     fn sent(&mut self) -> Vec<Vec<u8>> {
         let now = self.queries.now();
         let next = || {
@@ -180,7 +170,6 @@ impl<P: Protocol> Link<P> {
         std::iter::from_fn(next).collect()
     }
 
-    /// Ends a round.
     fn settle(&mut self) {
         if self.session.is_none() || self.next == Next::Handshake {
             return;
@@ -218,7 +207,6 @@ impl<P: Protocol> Link<P> {
         self
     }
 
-    /// Answers the queries that wait, each with `wire`.
     fn answer(&mut self, wire: &[u8]) {
         while self.waiting() > 0 {
             let stream = self.answered;
@@ -238,7 +226,6 @@ impl Link<Doq> {
         Self::new(service, doq_client(), lane, memory).met()
     }
 
-    /// Asks `query` on as many streams as `times`.
     fn ask(&mut self, query: &[u8], times: u32) {
         for _ in 0..times {
             let stream = u64::from(self.asked) * 4;
@@ -248,7 +235,6 @@ impl Link<Doq> {
         self.charge = QUERY_BYTES + query.len();
     }
 
-    /// Goes on until every query has its answer of `bytes`.
     fn finish(&mut self, bytes: usize) {
         for _ in 0..1_000 {
             self.exchange();
@@ -284,8 +270,6 @@ fn first_datagram(client: &mut Connection) -> Vec<u8> {
 }
 
 #[test]
-/// RFC 9000 has a server drop an Initial datagram smaller than its minimum, so a small spoofed
-/// packet cannot draw a larger Retry.
 fn an_initial_below_the_minimum_gets_no_retry() {
     let service = doq_service(&ResetKey::generate());
     let initial = first_datagram(&mut doq_client());
@@ -322,8 +306,6 @@ fn a_retry_token_lasts_as_long_as_an_idle_connection() {
 }
 
 #[test]
-/// A client of a connection from before a restart learns at once that it is gone, instead of
-/// waiting for its idle timeout. A reset made with another key is not accepted.
 fn restarted_listener_resets_a_connection_it_does_not_have() {
     let key = ResetKey::generate();
     let mut link = Link::new(doq_service(&key), doq_client(), taking(false), PLENTY).met();
@@ -353,7 +335,6 @@ fn only_a_short_header_draws_a_reset() {
 }
 
 #[test]
-/// msquic clients connect this way; rejecting their Initial times out the handshake.
 fn doq_answers_client_with_zero_length_connection_id() {
     let client = quic_client(b"doq", b"", client_config());
     let service = doq_service(&ResetKey::generate());
@@ -416,7 +397,6 @@ fn a_query_without_room_in_the_lane_waits_ahead_of_the_rest() {
 }
 
 #[test]
-/// Otherwise a lost response is never sent.
 fn doq_server_pto_retransmits_without_new_client_packets() {
     let mut link = Link::doq(taking(false), PLENTY);
     link.ask(&busy_query(), 1);
@@ -432,8 +412,6 @@ fn doq_server_pto_retransmits_without_new_client_packets() {
 }
 
 #[test]
-/// A stopping listener closes a connection once its last answer is acknowledged, not once the
-/// answer is sent: the close would take an answer the network lost with it.
 fn a_connection_is_idle_once_its_last_answer_is_acknowledged() {
     let mut link = Link::doq(taking(false), PLENTY);
     link.exchange();
@@ -447,10 +425,6 @@ fn a_connection_is_idle_once_its_last_answer_is_acknowledged() {
 }
 
 #[test]
-/// A connection is first allowed as many streams as it has room for once it holds what it opens
-/// with, each with a query and an answer as large as a DNS message can be and the packets that
-/// carry the answer, and at least one. It may send a query that large on each of them, and never
-/// less than one DoQ stream can carry.
 fn a_connection_is_first_allowed_what_it_has_room_for() {
     let stream = Connection::PEER_STREAM_BYTES
         + QUERY_BYTES
@@ -458,8 +432,6 @@ fn a_connection_is_first_allowed_what_it_has_room_for() {
         + Connection::sent_packets_bytes(MAX_DNS_WIRE_LEN);
     let one = doq::MAX_STREAM_BYTES as u64;
     let queries = |streams: u64| streams * MAX_DNS_WIRE_LEN as u64;
-    // DoQ carries everything on bidirectional streams, so the peer may open no other. A byte less
-    // than three streams' worth allows two, so no part of a stream may go uncounted.
     for (room, first) in [
         (stream - 1, (1, one, 0)),
         (3 * stream - 1, (2, queries(2), 0)),
@@ -478,8 +450,6 @@ fn a_connection_is_first_allowed_what_it_has_room_for() {
 }
 
 #[test]
-/// The streams a connection is allowed follow what it has room for, so a peer can have more
-/// queries waiting for answers than it was first allowed.
 fn a_peer_with_room_gets_more_streams_than_it_was_first_allowed() {
     let mut link = Link::doq(taking(true), PLENTY);
     link.ask(&busy_query(), 1);
@@ -494,10 +464,6 @@ fn a_peer_with_room_gets_more_streams_than_it_was_first_allowed() {
 }
 
 #[test]
-/// A peer that keeps busy every stream it is allowed waits for streams instead of running its
-/// connection past its memory: with answers far larger than a stream's own state, many streams to
-/// the memory or so few that what is kept besides them is one answer, and with answers so small
-/// that a stream's own state is most of what it holds.
 fn a_busy_peer_waits_for_streams_instead_of_overrunning_the_budget() {
     for (answer, memory, queries) in [
         (60 << 10, 240 << 10, 16),
@@ -512,11 +478,8 @@ fn a_busy_peer_waits_for_streams_instead_of_overrunning_the_budget() {
 }
 
 #[test]
-/// A peer whose queries all wait on a slow upstream is held to the streams that what they hold
-/// leaves room for, instead of being closed as the memory fills.
 fn a_peer_waiting_for_answers_is_held_to_its_room() {
     let mut link = Link::doq(taking(true), 64 << 10);
-    // An answer first, so streams are sized by the messages the connection has had.
     link.ask(&busy_query(), 1);
     link.finish(100);
     link.ask(&busy_query(), 511);
@@ -527,7 +490,6 @@ fn a_peer_waiting_for_answers_is_held_to_its_room() {
     link.finish(100);
 }
 
-/// A query padded to the largest DNS message.
 fn largest_query() -> Vec<u8> {
     let mut query = onetdns_proto::Message::parse(&busy_query()).unwrap();
     let opt = onetdns_proto::Edns::default().try_to_record().unwrap();
@@ -539,9 +501,6 @@ fn largest_query() -> Vec<u8> {
 }
 
 #[test]
-/// What a peer's taken queries held comes back to it, so it may send more query bytes than it was
-/// first allowed. Its window then follows queries far smaller than a DNS message can be, yet a
-/// query as large as that still gets through.
 fn a_peer_sends_past_its_first_window_and_then_its_largest_query() {
     let mut link = Link::doq(taking(true), 256 << 10);
     link.ask(&busy_query(), 1);
@@ -559,11 +518,7 @@ fn a_peer_sends_past_its_first_window_and_then_its_largest_query() {
 }
 
 #[test]
-/// A peer that sends all but the last byte of each request before any last byte leaves more data
-/// unfinished than one request may carry, yet each request still finishes.
 fn requests_held_back_by_their_last_byte_still_finish() {
-    // Both requests fit whole however their buffers grow, and there is room for only one stream
-    // of the largest kind when the connection opens, so its first window is one request.
     let mut link = Link::doq(taking(true), 320 << 10);
     link.ask(&busy_query(), 1);
     link.finish(100);
@@ -589,14 +544,10 @@ fn requests_held_back_by_their_last_byte_still_finish() {
 }
 
 #[test]
-/// A peer whose requests never end may always send one request more than it left unfinished, so
-/// their data grows until the memory is full, and then its connection is closed with excessive
-/// load.
 fn unfinished_requests_fill_the_budget_and_then_close() {
     let mut link = Link::doq(taking(true), 256 << 10);
     link.ask(&busy_query(), 1);
     link.finish(100);
-    // Each length prefix asks for more than follows, and together they are more than the memory.
     let unfinished = [0xff; 4096];
     for index in 0..2 * link.memory / unfinished.len() {
         let id = (u64::from(link.asked) + index as u64) * 4;
@@ -612,8 +563,6 @@ fn unfinished_requests_fill_the_budget_and_then_close() {
 }
 
 #[test]
-/// Answers a peer does not read wait on its connection, which counts them as held. No fixed size
-/// closes the connection and loses them.
 fn answers_a_peer_does_not_read_wait_on_its_connection() {
     let mut link = Link::doq(taking(true), PLENTY);
     link.ask(&busy_query(), 32);
@@ -646,7 +595,6 @@ fn an_idle_peer_may_always_ask_once_more() {
     }
 }
 
-/// Sends `request` on two streams, leaves the first unanswered and answers the second.
 fn leaves_one_unanswered<P: Protocol>(mut link: Link<P>, request: &[u8], error: u64) {
     for stream in [0, 4] {
         link.client.send_stream(stream, request, true).unwrap();
@@ -692,7 +640,6 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
 }
 
 #[test]
-/// RFC 9250 makes it fatal to the connection. What cannot be read is for the server to answer.
 fn a_doq_query_that_breaks_the_rules_closes_its_connection() {
     let mut nonzero = busy_query();
     nonzero[1] = 1;
@@ -716,7 +663,6 @@ fn a_doq_query_that_breaks_the_rules_closes_its_connection() {
     }
 }
 
-/// The error a client of `link` gets when the server closes for `why`.
 fn closed_with<P: Protocol>(mut link: Link<P>, why: Ending) -> Option<(u64, Option<u64>)> {
     let now = link.queries.now();
     link.session().close(why, now);
@@ -725,8 +671,7 @@ fn closed_with<P: Protocol>(mut link: Link<P>, why: Ending) -> Option<(u64, Opti
 }
 
 #[test]
-/// DoQ codes are from RFC 9250, DoH3 codes from RFC 9114; both are application closes, so no
-/// frame type.
+/// DoQ codes are from RFC 9250, DoH3 codes from RFC 9114.
 fn abandoned_connections_report_rfc_error_codes() {
     for (why, doq, h3) in [
         (Ending::Stopped, 0x0, 0x100),
@@ -740,7 +685,6 @@ fn abandoned_connections_report_rfc_error_codes() {
 }
 
 #[test]
-/// A client that lost the first close learns of it only from the answer to its next packet.
 fn closed_connection_stays_until_its_closing_period_ends() {
     let mut link = Link::doq(taking(true), PLENTY);
     link.ask(&busy_query(), 1);
@@ -810,7 +754,6 @@ fn a_session_goes_by_the_time_of_each_call() {
 }
 
 #[test]
-/// The client sets the round trip that the period follows by when it acknowledges.
 fn a_closing_period_is_no_longer_than_an_idle_connection_is_kept() {
     let mut link = Link::doq(taking(false), PLENTY);
     link.ask(&busy_query(), 1);
@@ -861,11 +804,8 @@ fn a_query_without_room_is_held_until_the_connection_closes() {
 }
 
 #[test]
-/// A peer that opens the streams it was first allowed, leaves each request unfinished and goes
-/// quiet loses the connection at the idle deadline.
 fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     let mut link = Link::doq(taking(true), PLENTY);
-    // The length prefix asks for far more than follows.
     let unfinished = [0xff; 512];
     let params = link.client.peer_transport_params().unwrap();
     let streams = params.initial_max_streams_bidi;
@@ -889,8 +829,6 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
 }
 
 #[test]
-/// A byte of a request can stand for a header line many times as long. What the list takes beyond a
-/// DNS message fits in the room alone, but not beside the request.
 fn the_header_list_of_a_request_has_the_room_of_its_connection() {
     let plain = h3_post("/dns-query", &busy_query());
     let mut request = Vec::new();
@@ -936,7 +874,6 @@ fn a_stopping_doh3_connection_refuses_new_requests() {
 }
 
 #[test]
-/// GOAWAY needs a stream the client has allowed, which it does as the handshake completes.
 fn a_doh3_connection_stopped_in_its_handshake_closes() {
     let client = quic_client(b"h3", b"CLIENTID", client_config());
     let mut link = Link::new(doh3_service(), client, taking(false), PLENTY);
@@ -951,8 +888,6 @@ fn a_doh3_connection_stopped_in_its_handshake_closes() {
     assert!(link.client.is_closed());
 }
 
-/// How often the server allocates to answer `request` at once on a connection that has had one,
-/// and whose answer the client acknowledged by itself if `rested`, or else with the new request.
 fn allocations_for<P: Protocol>(mut link: Link<P>, request: &[u8], rested: bool) -> u64 {
     link.client.send_stream(0, request, true).unwrap();
     link.exchange();
@@ -978,10 +913,6 @@ fn allocations_for<P: Protocol>(mut link: Link<P>, request: &[u8], rested: bool)
 }
 
 #[test]
-/// The query and the answer, which goes out in the buffer that waits for its acknowledgment. Over
-/// DoH3 the query is read from its request into a buffer of its own. A connection that has rested
-/// gave back its queues of data received, streams to send and packets sent, and makes them again;
-/// over DoH3 the control stream keeps the table of streams.
 fn a_query_answered_at_once_allocates_its_messages_alone() {
     let query = busy_query();
     for (rested, expected) in [(false, (2, 3)), (true, (2 + 5, 3 + 4))] {
@@ -993,8 +924,6 @@ fn a_query_answered_at_once_allocates_its_messages_alone() {
     }
 }
 
-/// Compares what the session gives back when it goes, `rounds` after it had `request` eight times,
-/// with what it was charged, its place and what it returns past that.
 fn assert_charged<P: Protocol>(mut link: Link<P>, request: &[u8], rounds: usize) -> usize {
     for index in 0..8 {
         let client = &mut link.client;

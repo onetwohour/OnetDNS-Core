@@ -1,8 +1,3 @@
-//! Record types and RDATA: per-type parsing, validation, and encoding. Unknown types keep their raw
-//! bytes in RData::Unknown and are relayed as is. Obsolete types that hold names keep their bytes
-//! too, with any compressed name written out whole: a pointer copied into another message would
-//! aim at the wrong place there.
-
 mod canonical;
 pub mod obsolete;
 mod ttl;
@@ -14,8 +9,6 @@ use crate::wire::{Reader, Writer};
 use crate::ProtoError;
 pub use ttl::{normalize_ttls, MAX_TTL};
 
-/// A newtype rather than an enum, so unknown types are carried as values and caching and relaying
-/// need no code change for each new type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecordType(pub u16);
 
@@ -48,7 +41,6 @@ impl RecordType {
     pub const CAA: RecordType = RecordType(257);
     pub const ANY: RecordType = RecordType(255);
 
-    /// The registered mnemonic, or "UNKNOWN".
     pub fn name(self) -> &'static str {
         match MNEMONICS.binary_search_by_key(&self.0, |&(code, _)| code) {
             Ok(at) => MNEMONICS[at].1,
@@ -56,8 +48,6 @@ impl RecordType {
         }
     }
 
-    /// The registered mnemonic, or the RFC 3597 `TYPEnnn` form, which [`RecordType::from_name`]
-    /// reads back.
     pub fn text(self) -> std::borrow::Cow<'static, str> {
         match MNEMONICS.binary_search_by_key(&self.0, |&(code, _)| code) {
             Ok(at) => MNEMONICS[at].1.into(),
@@ -65,7 +55,6 @@ impl RecordType {
         }
     }
 
-    /// A registered mnemonic in any case, or the RFC 3597 `TYPEnnn` form.
     pub fn from_name(text: &str) -> Option<RecordType> {
         let number = text
             .get(..4)
@@ -81,7 +70,6 @@ impl RecordType {
             .map(|&(code, _)| RecordType(code))
     }
 
-    /// An RFC 6895 data type: not OPT, a query or meta type, or a reserved number.
     pub fn is_data(self) -> bool {
         !matches!(self.0, 0 | 41 | 128..=255 | 0xF000..=0xFEFF | 0xFFFF)
     }
@@ -186,8 +174,7 @@ const MNEMONICS: [(u16, &str); 95] = [
     (32769, "DLV"),
 ];
 
-/// OPT uses this field for the UDP payload size, and UPDATE (RFC 2136) uses 254 and 255 as
-/// operators.
+/// OPT keeps its UDP payload size here; UPDATE uses 254 and 255 as operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DnsClass(pub u16);
 
@@ -196,11 +183,7 @@ impl DnsClass {
     pub const IN: DnsClass = DnsClass(1);
 }
 
-/// Size directly sets cache cost: the largest variant prices every cached record, so rare large
-/// variants are boxed (SOA, NAPTR). A test pins the size.
-///
-/// record_type() always matches the variant; the message encoder compares it with each record's
-/// TYPE field and refuses to encode on a mismatch.
+/// The largest variant prices every cached record, so rare large ones are boxed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub enum RData {
@@ -218,16 +201,13 @@ pub enum RData {
 
     Soa(Box<Soa>),
     Srv {
-        /// Lower is tried first.
         priority: u16,
-        /// Share among records of equal priority.
         weight: u16,
         port: u16,
         target: Name,
     },
 
     Caa {
-        /// Holds the critical bit: whether this entry must be understood.
         flags: u8,
         tag: Box<[u8]>,
         value: Box<[u8]>,
@@ -255,24 +235,20 @@ pub enum RData {
     },
 
     Svcb {
-        /// 0 means AliasMode, which hands off to another name.
         priority: u16,
         target: Name,
         params: Box<[(u16, Box<[u8]>)]>,
     },
 
     Https {
-        /// 0 means AliasMode, which hands off to another name.
         priority: u16,
         target: Name,
         params: Box<[(u16, Box<[u8]>)]>,
     },
 
-    /// A type this server does not interpret; the bytes are relayed as is.
     Unknown(u16, Vec<u8>),
 }
 
-/// NAPTR RDATA (RFC 3403); boxed in RData because of its size.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Naptr {
     pub order: u16,
@@ -283,8 +259,7 @@ pub struct Naptr {
     pub replacement: Name,
 }
 
-/// Compare `serial` with RFC 1982 serial arithmetic; a plain comparison would keep a wrapped serial
-/// newest forever.
+/// `serial` wraps, so it compares as RFC 1982 says.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Soa {
     pub mname: Name,
@@ -296,13 +271,11 @@ pub struct Soa {
     pub minimum: u32,
 }
 
-/// Length-prefixed character-string, at most 255 octets.
 fn read_char_string(r: &mut Reader) -> Result<Vec<u8>, ProtoError> {
     let n = r.u8()? as usize;
     Ok(r.bytes(n)?.to_vec())
 }
 
-/// Longer than 255 octets fails the encoding instead of truncating.
 fn write_char_string(w: &mut Writer, s: &[u8]) {
     let Ok(n) = u8::try_from(s.len()) else {
         w.fail("DNS character string exceeds 255 bytes");
@@ -312,9 +285,7 @@ fn write_char_string(w: &mut Writer, s: &[u8]) {
     w.push_bytes(s);
 }
 
-/// SVCB/HTTPS parameter syntax (RFC 9460). Keys must be strictly increasing and 65535 is reserved;
-/// the ordering also lets the mandatory self-reference check use binary search. Priority 0 is
-/// AliasMode, where parameters have no defined meaning, so only the order is checked.
+/// RFC 9460: keys strictly increase, 65535 is reserved, and AliasMode ignores parameters.
 fn validate_svcb_params(priority: u16, params: &[(u16, Box<[u8]>)]) -> Result<(), ProtoError> {
     if params.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
         return Err(ProtoError::Message(
@@ -397,8 +368,6 @@ impl RData {
         Self::Soa(Box::new(soa))
     }
 
-    /// What its allocations take from the heap. Character strings cost their `Vec` header each,
-    /// which a TXT record of empty strings has many of.
     pub fn heap_bytes(&self) -> usize {
         use crate::heap_block as block;
         use std::mem::size_of;
@@ -438,7 +407,6 @@ impl RData {
         }
     }
 
-    /// The encoder checks this against the TYPE field.
     pub fn record_type(&self) -> RecordType {
         match self {
             RData::A(_) => RecordType::A,
@@ -462,8 +430,6 @@ impl RData {
         }
     }
 
-    /// Checks internal RDATA constraints before encoding; only SVCB/HTTPS have any. Keeps
-    /// hand-built values from going out in a form the parser would refuse.
     pub fn validate(&self) -> Result<(), ProtoError> {
         match self {
             RData::Svcb {
@@ -476,19 +442,10 @@ impl RData {
         }
     }
 
-    /// `rdlen` is the declared RDATA length. Variable-length tails (CAA value, TLSA data) are sized
-    /// from it, and checked_sub catches one shorter than the fixed part. The caller
-    /// (Record::parse_inner) has already narrowed Reader::limit to the end of the RDATA, so name
-    /// parsing cannot read past its own record.
-    ///
-    /// Unknown types are kept as Unknown.
     pub fn parse(rtype: RecordType, r: &mut Reader, rdlen: usize) -> Result<RData, ProtoError> {
         Self::parse_with(rtype, r, rdlen, Name::parse)
     }
 
-    /// RDATA outside any message, such as the RFC 3597 generic form in a zone file. A compression
-    /// pointer has nothing to point into there, so names may not use one, and the bytes must end
-    /// where the RDATA does.
     pub fn from_uncompressed_wire(rtype: RecordType, bytes: &[u8]) -> Result<RData, ProtoError> {
         let mut r = Reader::new(bytes);
         let rdata = Self::parse_with(rtype, &mut r, bytes.len(), Name::parse_uncompressed)?;
@@ -498,7 +455,6 @@ impl RData {
         Ok(rdata)
     }
 
-    /// `name` reads every domain name in the RDATA.
     #[expect(clippy::too_many_lines)]
     fn parse_with(
         rtype: RecordType,
@@ -637,10 +593,7 @@ impl RData {
         })
     }
 
-    /// Writes the RDATA body; the caller backpatches the length. Only types defined in RFC 1035 may
-    /// compress names in RDATA. RFC 3597 forbids it elsewhere because a pointer means something
-    /// only inside its message, so a party copying the RDATA whole would produce names pointing at
-    /// the wrong place. SRV, NAPTR, DNAME, SVCB, and HTTPS fall under this.
+    /// RFC 3597: only the types of RFC 1035 may compress names in their RDATA.
     #[expect(clippy::too_many_lines)]
     pub fn encode(&self, w: &mut Writer) {
         match self {
@@ -763,8 +716,6 @@ impl RData {
     }
 }
 
-/// `rtype` must equal `rdata.record_type()`; the message encoder checks this and refuses mismatched
-/// records.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Record {
     pub name: Name,
@@ -775,7 +726,6 @@ pub struct Record {
 }
 
 impl Record {
-    /// An IN-class record whose type comes from the RDATA, so the two cannot disagree.
     pub fn new(name: Name, ttl: u32, rdata: RData) -> Self {
         Self {
             rtype: rdata.record_type(),
@@ -786,8 +736,6 @@ impl Record {
         }
     }
 
-    /// The HINFO RFC 8482 answers an ANY query with in place of the name's records: CPU "RFC8482",
-    /// OS empty. HINFO has no structured RDATA here, so it is built as wire bytes.
     pub fn rfc8482_hinfo(name: Name) -> Self {
         const TTL: u32 = 3600;
         const CPU: &[u8] = b"RFC8482";
@@ -798,35 +746,24 @@ impl Record {
         Self::new(name, TTL, RData::Unknown(13, wire))
     }
 
-    /// Bytes the record holds in memory, itself and its allocations. Caches charge an answer the
-    /// sum, so one of thousands of records counts for what it holds. A name shared with another
-    /// record is counted in each.
     pub fn footprint(&self) -> usize {
         std::mem::size_of::<Record>() + self.name.heap_bytes() + self.rdata.heap_bytes()
     }
 
-    /// Empty RDATA is accepted only where the type allows it.
     pub fn parse(r: &mut Reader) -> Result<Record, ProtoError> {
         Self::parse_inner(r, None)
     }
 
-    /// Prerequisite-section records of UPDATE. Classes NONE (254) and ANY (255) only ask whether a
-    /// name exists, so an empty RDATA is normal there.
+    /// RFC 2136: classes NONE and ANY ask whether a name exists, with empty RDATA.
     pub(crate) fn parse_update_empty(r: &mut Reader) -> Result<Record, ProtoError> {
         Self::parse_inner(r, Some(&[254, 255]))
     }
 
-    /// Update-section records. Class ANY (255) is a delete, so an empty RDATA is normal; NONE must
-    /// carry the data to delete and is not accepted empty.
+    /// RFC 2136: class ANY deletes with empty RDATA; NONE names the data to delete.
     pub(crate) fn parse_update_operation(r: &mut Reader) -> Result<Record, ProtoError> {
         Self::parse_inner(r, Some(&[255]))
     }
 
-    /// Narrows Reader::limit to the declared end while reading the RDATA, then restores it, so name
-    /// parsing cannot cross the record boundary. Afterwards the cursor must sit exactly at that
-    /// end, which refuses records whose declared length disagrees with what was consumed.
-    /// `empty_rdata_classes` lists the classes allowed an empty RDATA; only UPDATE sections pass
-    /// any.
     fn parse_inner(
         r: &mut Reader,
         empty_rdata_classes: Option<&[u16]>,
@@ -868,9 +805,7 @@ impl Record {
         self.encode_with_ttl(w, self.ttl);
     }
 
-    /// Writes the record with another TTL field value. Only for OPT, whose TTL field carries
-    /// extended rcode, version, and DO; the extended rcode merged into the header goes back into
-    /// this field.
+    /// OPT keeps the extended rcode in its TTL field.
     pub(crate) fn encode_with_ttl(&self, w: &mut Writer, ttl: u32) {
         self.name.encode(w);
         w.push_u16(self.rtype.0);

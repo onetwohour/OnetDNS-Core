@@ -1,7 +1,3 @@
-//! Handing a running generation over to its successor: the listening sockets, carried without
-//! closing them so the queries queued on a socket are answered by whoever serves it next, the
-//! channel between the two, and the order in which the successor takes over.
-
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -22,7 +18,6 @@ use crate::transport::{ListenerSet, TicketKeys, TlsSlots};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod wire;
 
-/// What a listening socket serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SocketRole {
     Do53,
@@ -31,7 +26,6 @@ pub(crate) enum SocketRole {
     Doq,
     Doh3,
     Dnscrypt,
-    /// The dashboard and management API, plain or HTTPS; the address tells them apart.
     Control,
 }
 
@@ -41,15 +35,10 @@ pub(crate) enum ListeningSocket {
     Tcp(TcpListener),
 }
 
-/// Sockets that are open but not served, keyed by role and bound address, and the keys clients hold
-/// on to. A listener opening an address takes its sockets and keys from here before it binds.
-///
-/// Port 0 never matches: the configured address then differs from the bound one, and the listener
-/// binds a new socket.
+/// Port 0 never matches: the configured address differs from the bound one.
 #[derive(Default)]
 pub(crate) struct SocketPool {
     entries: Vec<(SocketRole, SocketAddr, ListeningSocket)>,
-    /// The resolver key each DNSCrypt address answered with.
     dnscrypt_keys: Vec<(SocketAddr, Zeroizing<[u8; 32]>)>,
     tickets: TicketKeys,
 }
@@ -105,7 +94,6 @@ impl SocketPool {
         Ok(())
     }
 
-    /// Every UDP socket for `role` at `addr`; several when they form a reuseport group.
     pub(crate) fn take_udp(&mut self, role: SocketRole, addr: SocketAddr) -> Vec<UdpSocket> {
         self.take(role, addr, |socket| match socket {
             ListeningSocket::Udp(socket) => Ok(socket),
@@ -113,7 +101,6 @@ impl SocketPool {
         })
     }
 
-    /// Every TCP socket for `role` at `addr`; several when they form a reuseport group.
     pub(crate) fn take_tcp(&mut self, role: SocketRole, addr: SocketAddr) -> Vec<TcpListener> {
         self.take(role, addr, |socket| match socket {
             ListeningSocket::Tcp(socket) => Ok(socket),
@@ -147,7 +134,6 @@ impl SocketPool {
         self.entries.is_empty()
     }
 
-    /// Role and address of each socket, for logs.
     pub(crate) fn describe(&self) -> String {
         let mut names: Vec<String> = self
             .entries
@@ -165,50 +151,34 @@ impl SocketPool {
     }
 }
 
-/// Sent by the running generation to its successor.
 #[derive(Debug)]
 pub(crate) enum FromPredecessor {
-    /// Duplicates of the listening sockets, with the keys clients hold on to. The QUIC sockets are
-    /// no longer read on this side.
+    /// The QUIC sockets are no longer read on this side.
     Sockets(SocketPool),
-    /// Nothing that only one process may run is running on this side any more.
     Released(Carried),
 }
 
-/// What the predecessor counted, handed over once it has stopped serving.
 #[derive(Debug, Default)]
 pub(crate) struct Carried {
-    /// `Recorder::export_state`; None when the predecessor could not export it.
     pub(crate) stats: Option<Vec<u8>>,
-    /// The upstream statistics in their file format; None without a forwarding resolver.
     pub(crate) upstreams: Option<String>,
-    /// `Auth::export_sessions`.
     pub(crate) sessions: Option<Vec<u8>>,
-    /// `JobRegistry::export`.
     pub(crate) jobs: Option<String>,
-    /// `Auth::export_password_guesses`.
     pub(crate) guesses: Option<Vec<u8>>,
 }
 
-/// Sent by the successor to the running generation.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FromSuccessor {
-    /// Everything is built; asks for the sockets.
     Request,
-    /// Reads the sockets it was given.
     Reading,
-    /// Runs everything; the predecessor may end.
     Ready,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LinkError {
-    /// The other side dropped its end.
     Gone,
     TimedOut,
-    /// The waiting side was told to stop.
     Aborted,
-    /// The other side sent something this process cannot read.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Unreadable,
 }
@@ -228,7 +198,6 @@ impl std::fmt::Display for LinkError {
 /// How often a wait checks whether to give up.
 const LINK_POLL: Duration = Duration::from_millis(200);
 
-/// One end of the channel between a running generation and its successor.
 pub(crate) struct Link<Out, In> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     stream: wire::Stream,
@@ -240,9 +209,7 @@ pub(crate) struct Link<Out, In> {
     rx: mpsc::Receiver<In>,
 }
 
-/// Held by the running generation.
 pub(crate) type SuccessorLink = Link<FromPredecessor, FromSuccessor>;
-/// Held by the successor.
 pub(crate) type PredecessorLink = Link<FromSuccessor, FromPredecessor>;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -251,7 +218,6 @@ impl<Out, In> Link<Out, In> {
         self.tx.send(message).map_err(|_| LinkError::Gone)
     }
 
-    /// The next message, waiting until `deadline` or until `abort` returns true.
     pub(crate) fn recv(
         &self,
         deadline: Instant,
@@ -274,15 +240,12 @@ impl<Out, In> Link<Out, In> {
     }
 }
 
-/// The handoff links of this process, kept across its generations.
 #[derive(Default)]
 pub(crate) struct Links {
-    /// Set when this process starts as a successor; its first generation takes it.
     pub(crate) predecessor: Mutex<Option<PredecessorLink>>,
     successor: Mutex<Offer>,
 }
 
-/// A successor that asks to take over, and what its arrival raises.
 #[derive(Default)]
 struct Offer {
     link: Option<SuccessorLink>,
@@ -290,7 +253,6 @@ struct Offer {
 }
 
 impl Links {
-    /// For a successor that asks to take over: the running generation wakes and takes it.
     pub(crate) fn offer(&self, link: SuccessorLink) {
         let mut offer = self.successor.lock_recover();
         offer.link = Some(link);
@@ -304,7 +266,6 @@ impl Links {
         Some(link)
     }
 
-    /// Raised while a successor waits to be taken.
     pub(crate) fn offered(&self) -> Arc<Signal> {
         self.successor.lock_recover().made.clone()
     }
@@ -312,26 +273,19 @@ impl Links {
 
 type RestartSlot = Arc<Mutex<Option<RestartHook>>>;
 
-/// What only one process may run: edge services, DHCP lease sync, secondary zone refresh, catalog
-/// publishing, ZSK rollover, the singleton jobs, the management API and Raft. A generation that
-/// starts fresh runs each part as it installs it; a successor installs them all first and runs them
-/// once its predecessor has released its own.
+/// A successor installs all of these first and runs them once released.
 pub(crate) struct Exclusive {
     slots: Vec<RestartSlot>,
     deferred: bool,
     jobs: GenerationJobs,
-    /// What a take back could not start again, for [`Exclusive::retry`].
     stalled: Mutex<Option<Stalled>>,
 }
 
-/// What a take back waits before it tries what did not start again. The wait then doubles.
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 
-/// Parts that did not start again, and when to try them next.
 struct Stalled {
     parts: Vec<RestartSlot>,
     due: Instant,
-    /// How long the try at `due` waits.
     wait: Duration,
 }
 
@@ -349,7 +303,6 @@ impl Exclusive {
         self.deferred
     }
 
-    /// `install_restart`, except that a successor only stores the hook.
     pub(crate) fn install(
         &mut self,
         slot: &RestartSlot,
@@ -364,8 +317,6 @@ impl Exclusive {
         install_restart(slot, hook, cfg)
     }
 
-    /// [`Self::install`] for a restart that hot apply stages: it goes into `slot`, and runs from
-    /// there, with the slot locked as [`install_restart`] keeps it.
     pub(crate) fn install_staged(
         &mut self,
         slot: &Arc<Mutex<Option<StagedRestart>>>,
@@ -383,15 +334,13 @@ impl Exclusive {
         self.install(&Arc::default(), run, cfg)
     }
 
-    /// For a part whose first start differs from its restart: stores the restart, and returns
-    /// whether the caller starts the part now.
+    /// Returns whether the caller starts the part now.
     pub(crate) fn install_restart_only(&mut self, slot: &RestartSlot, hook: RestartHook) -> bool {
         self.slots.push(slot.clone());
         *slot.lock_recover() = Some(hook);
         !self.deferred
     }
 
-    /// Runs every hook in the order installed.
     fn start(&self, cfg: &Config) -> Result<(), String> {
         for slot in &self.slots {
             run_restart(slot, cfg)?;
@@ -399,8 +348,7 @@ impl Exclusive {
         Ok(())
     }
 
-    /// Starts every part again after a release, each on its own, so one that fails keeps no other
-    /// down. [`Exclusive::retry`] tries those that fail again.
+    /// Each on its own, so one that fails keeps no other down.
     fn restart(&self, cfg: &Config) {
         let parts: Vec<RestartSlot> = self
             .slots
@@ -416,10 +364,7 @@ impl Exclusive {
         });
     }
 
-    /// Tries again, once their wait is over, the parts [`Exclusive::restart`] could not start.
-    /// Returns when to try next. Each try that leaves one down doubles the wait, so it stays about
-    /// as long as they have been down. A config change being applied, which restarts parts itself,
-    /// puts the try off by the same wait.
+    /// The wait doubles, so it stays about as long as they have been down.
     pub(crate) fn retry(&self, runtime: &SnapshotCell<Config>) -> Option<Instant> {
         let mut stalled = self.stalled.lock_recover();
         let waiting = stalled.as_mut()?;
@@ -448,8 +393,6 @@ impl Exclusive {
         None
     }
 
-    /// Stops all of it and waits for its threads, so none still writes a file or holds a port when
-    /// the successor starts its own.
     fn release(&self, cfg: &Config) {
         for group in [
             &self.jobs.edge,
@@ -468,8 +411,7 @@ impl Exclusive {
     }
 }
 
-/// Saving statistics and the query log is exclusive too: two processes would overwrite each other's
-/// files. A successor starts without it and turns it on once it has added its predecessor's counts.
+/// Two processes would overwrite each other's files.
 pub(crate) fn persistence_restart(
     stats: Stats,
     config_path: Option<std::path::PathBuf>,
@@ -481,13 +423,11 @@ pub(crate) fn persistence_restart(
     })
 }
 
-/// Runs the hook with its slot locked, as `install_restart` does.
 fn run_restart(slot: &RestartSlot, cfg: &Config) -> Result<(), String> {
     let hook = slot.lock_recover();
     hook.as_ref().map_or(Ok(()), |hook| hook(cfg))
 }
 
-/// Whether the part in `slot` started again; says why when it did not.
 fn restarted(slot: &RestartSlot, cfg: &Config) -> bool {
     let started = run_restart(slot, cfg);
     if let Err(error) = &started {
@@ -496,12 +436,9 @@ fn restarted(slot: &RestartSlot, cfg: &Config) -> bool {
     started.is_ok()
 }
 
-/// What a generation hands to its successor, or takes from its predecessor.
 pub(crate) struct Handoff {
     pub(crate) listeners: Arc<ListenerSet>,
-    /// Matches the listeners to the config.
     pub(crate) listeners_slot: RestartSlot,
-    /// The listeners the dashboard shows.
     pub(crate) registry: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     pub(crate) exclusive: Exclusive,
     pub(crate) recorder: Recorder,
@@ -511,15 +448,12 @@ pub(crate) struct Handoff {
     pub(crate) jobs: Arc<crate::control_api::JobRegistry>,
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
-    /// What the forwarding resolver was seeded with from the saved upstream statistics.
     pub(crate) upstream_seed: Vec<onetdns_forward::UpstreamStatReport>,
     pub(crate) upstream_stats_path: Option<std::path::PathBuf>,
     pub(crate) config_path: Option<std::path::PathBuf>,
 }
 
 impl Handoff {
-    /// Serves the predecessor's sockets, then starts the exclusive part once the predecessor has
-    /// released its own. If the predecessor ends first, opens the listening addresses itself.
     pub(crate) fn take_over(
         &self,
         link: &PredecessorLink,
@@ -564,10 +498,7 @@ impl Handoff {
         self.exclusive.start(cfg)
     }
 
-    /// Hands the sockets and the exclusive part to the successor at the other end of `link`. True
-    /// when this generation ends: the successor runs everything, or the supervisor says it does.
-    /// Otherwise this generation takes back what it handed over and goes on. The exclusive part
-    /// comes back only once the supervisor says so, as the successor may run it already.
+    /// After a failure the exclusive part returns only once the supervisor says so.
     pub(crate) fn hand_over(
         &self,
         link: &SuccessorLink,
@@ -602,7 +533,6 @@ impl Handoff {
         ends
     }
 
-    /// What this generation handed over. When the handoff failed, it reads its sockets again.
     fn give_all(&self, link: &SuccessorLink, cfg: &Config, abort: &dyn Fn() -> bool) -> Given {
         let nothing = Given::Failed { released: false };
         if let Err(error) = expect(link, FromSuccessor::Request, abort) {
@@ -616,8 +546,7 @@ impl Handoff {
                 return nothing;
             }
         };
-        // On Windows a socket read on both sides cannot be stopped reliably, so every listener here
-        // stops before the successor reads, and the drain counts from then.
+        // On Windows a socket read on both sides cannot be stopped reliably.
         let mut stopped = None;
         if cfg!(windows) {
             stopped = Some(Instant::now());
@@ -659,9 +588,7 @@ impl Handoff {
         expect(link, FromSuccessor::Ready, abort)
     }
 
-    /// Waits, at most until `until`, for the connections this generation accepted to end, so the
-    /// statistics it hands over count what they answered. Fails as soon as the successor ends, so
-    /// this generation serves again without waiting the drain out.
+    /// Fails as soon as the successor ends, so this generation serves again at once.
     fn wait_for_drain(
         &self,
         link: &SuccessorLink,
@@ -676,9 +603,6 @@ impl Handoff {
         }
     }
 
-    /// Exports the statistics, which counts everything still queued and gives the stats file up
-    /// with that last state, then closes the query log store and the audit log. Saving resumes
-    /// with the exclusive part if the handoff fails.
     fn carry_out(&self) -> Carried {
         let upstreams = self.forward_stats.lock_recover().as_ref().map(|forward| {
             crate::resolver::upstream::stats::upstream_stats_json(&forward.snapshot())
@@ -705,8 +629,6 @@ impl Handoff {
         carried
     }
 
-    /// Adds the predecessor's statistics to what this process counted, or the saved ones when it
-    /// handed over none this process can read.
     fn carry_in(&self, carried: Carried, cfg: &Config) {
         self.carry_stats_in(carried.stats, cfg);
         self.carry_upstreams_in(carried.upstreams);
@@ -729,9 +651,7 @@ impl Handoff {
         }
     }
 
-    /// This process was seeded from the saved upstream statistics, so it adds only what the
-    /// predecessor observed after they were saved. The predecessor saves once more as it releases,
-    /// so the file stands in for statistics it could not hand over.
+    /// Seeded from the saved statistics, so only what came after them is added.
     fn carry_upstreams_in(&self, handed: Option<String>) {
         let Some(forward) = self.forward_stats.lock_recover().clone() else {
             return;
@@ -755,7 +675,6 @@ impl Handoff {
         ));
     }
 
-    /// Sign-ins live only in memory; without the predecessor's, users sign in again.
     fn carry_sessions_in(&self, handed: Option<Vec<u8>>) {
         let Some(state) = handed else {
             return;
@@ -765,7 +684,6 @@ impl Handoff {
         }
     }
 
-    /// The dashboard follows a job by its ID, also across the switch.
     fn carry_jobs_in(&self, handed: Option<String>) {
         let Some(state) = handed else {
             return;
@@ -775,8 +693,7 @@ impl Handoff {
         }
     }
 
-    /// Without the predecessor's tally, a locked password opens and wrong passwords count from
-    /// zero. A release that did not hand it over leaves it so.
+    /// Without the tally a locked password would open again.
     fn carry_guesses_in(&self, handed: Option<Vec<u8>>) {
         let Some(state) = handed else {
             return;
@@ -786,9 +703,7 @@ impl Handoff {
         }
     }
 
-    /// One pool to hand over and one to keep, so this generation can serve again if the successor
-    /// fails. Only the handed one carries the ticket keys: this generation's TLS slots outlive its
-    /// listeners.
+    /// Only the handed pool carries the ticket keys; the TLS slots here keep theirs.
     fn export(&self) -> std::io::Result<(SocketPool, SocketPool)> {
         let kept = self.listeners.export()?;
         let mut handed = self.listeners.export()?;
@@ -799,7 +714,6 @@ impl Handoff {
         Ok((kept, handed))
     }
 
-    /// Serves again from the sockets kept back.
     fn take_back(&self, kept: SocketPool, cfg: &Config) {
         let closed = self.listeners.take_all();
         self.registry.lock_recover().clear();
@@ -812,12 +726,12 @@ impl Handoff {
     }
 }
 
-/// What [`Handoff::give_all`] handed over.
 enum Given {
-    /// Everything: the successor runs it. The pool is kept back in case it stops.
     All(SocketPool),
-    /// The handoff failed; the exclusive part left this process if `released`.
-    Failed { released: bool },
+    /// The exclusive part left this process if `released`.
+    Failed {
+        released: bool,
+    },
 }
 
 const OUT_OF_ORDER: &str = "The other process sent its handoff messages out of order";

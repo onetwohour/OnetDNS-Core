@@ -99,8 +99,6 @@ fn tampered_packet_fails() {
 }
 
 #[test]
-/// No key is tried on a packet too short for the header protection sample, so RFC 9001 does
-/// not count it as failing authentication.
 fn packet_too_short_for_the_sample_is_malformed() {
     let secret = [0x77u8; 32];
     let keys = Suite::INITIAL.keys(&secret);
@@ -186,7 +184,6 @@ fn short_packet_roundtrip() {
 }
 
 #[test]
-/// The Key Phase bit picks the key: a flipped bit opens only under the next phase's key.
 fn flipped_key_phase_opens_with_the_next_key() {
     let secret = [0x77u8; 32];
     let receiver = Suite::INITIAL.keys(&secret);
@@ -207,8 +204,6 @@ fn flipped_key_phase_opens_with_the_next_key() {
 }
 
 #[test]
-/// Long and short headers reserve different bits next to the packet number length and the Key
-/// Phase bit, and the builders leave them clear.
 fn reserved_bits_are_reported_once_the_packet_opens() {
     let (client, _) = initial_keys();
     let long = |bits| {
@@ -248,8 +243,6 @@ fn reserved_bits_are_reported_once_the_packet_opens() {
 }
 
 #[test]
-/// RFC 9001 samples 16 bytes from 4 past the packet number start, so a payload that would end
-/// before that is padded with PADDING frames.
 fn short_payload_is_padded_for_the_sample() {
     let secret = [0x5au8; 32];
     let keys = Suite::INITIAL.keys(&secret);
@@ -261,7 +254,6 @@ fn short_payload_is_padded_for_the_sample() {
 }
 
 #[test]
-/// The shape a server sends to a client using zero-length connection IDs.
 fn short_packet_with_zero_length_dcid_roundtrips() {
     let secret = [0x5au8; 32];
     let keys = Suite::INITIAL.keys(&secret);

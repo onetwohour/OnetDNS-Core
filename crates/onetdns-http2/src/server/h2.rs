@@ -1,6 +1,3 @@
-//! HTTP/2 connections (RFC 9113): frames, flow control, stream and buffer limits, and graceful
-//! shutdown.
-
 mod requests;
 mod streams;
 
@@ -31,53 +28,38 @@ use crate::hpack::{self, Decoder};
 use crate::wire::{payload_len, strip_headers, strip_padding};
 use crate::{valid_trailer_field, H2Error};
 
-/// The highest stream ID, named by the GOAWAY that announces a shutdown before the last stream is
-/// known.
+/// Named by the GOAWAY sent before the last stream is known.
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
-/// Sent with that GOAWAY. Its acknowledgement comes after every stream the client opened before it
-/// read the GOAWAY.
+/// Its ACK comes after every stream opened before the client read the GOAWAY.
 const DRAIN_PING: [u8; 8] = *b"draining";
 
-/// Whether the connection goes on to the next frame, or what it needs first.
 type Flow = Result<ControlFlow<Need>, H2Error>;
 
 const GO_ON: Flow = Ok(ControlFlow::Continue(()));
 
-/// The requests a connection serves and the state it keeps between frames.
 pub struct H2 {
     pace: Pace,
-    /// Bytes that moved since `pace` was last told.
     moved: usize,
-    /// A request ended since then, unless it was refused.
     ended: bool,
-    /// The client's preface has come.
     greeted: bool,
     settings_seen: bool,
-    /// The listener has stopped.
     stopping: bool,
-    /// Takes no more streams, and owes the client no GOAWAY that says so: either side has sent one,
-    /// or the connection ends without.
     parted: bool,
     dec: Decoder,
-    /// Pays for what `streams` keep of requests and answers, and for the block in `continued`.
     paid: Share,
     streams: Streams,
-    /// The stream whose query waits for room.
     stalled: Option<u32>,
     continued: Option<Continued>,
     resets: ResetStreams,
     last_client_stream: u32,
-    /// How much DATA came since the last WINDOW_UPDATE for the connection.
     received: u32,
     send_window: i32,
     peer_initial_window: i32,
     peer_max_frame: usize,
 }
 
-/// A header block that CONTINUATION frames have yet to finish.
 struct Continued {
     stream: u32,
-    /// Whether nothing follows it on its stream.
     ended: bool,
     block: Vec<u8>,
 }
@@ -112,18 +94,14 @@ impl H2 {
         }
     }
 
-    /// When what the client has begun to send, or is to take, must be whole.
     pub fn deadline(&self) -> Option<Instant> {
         self.pace.by()
     }
 
-    /// The memory it holds beside what the budget for DoH requests pays for.
     pub fn held(&self) -> usize {
         self.dec.retained_bytes() + self.streams.held() + self.resets.held()
     }
 
-    /// Returns how much of `input` it used. The connection ends on an error too, once `out` has
-    /// gone.
     pub fn receive(
         &mut self,
         input: &[u8],
@@ -148,8 +126,6 @@ impl H2 {
         Ok((used, need))
     }
 
-    /// The answer to a request the site said would come later, empty to end that request alone,
-    /// unanswered. False once the connection carries no more.
     pub fn answer(
         &mut self,
         id: u32,
@@ -174,10 +150,7 @@ impl H2 {
         !self.is_over()
     }
 
-    /// Starts the graceful shutdown of RFC 9113: a GOAWAY naming the highest stream ID and a PING.
-    /// Streams the client opened before it read that GOAWAY arrive before the PING acknowledgement,
-    /// and are taken. The acknowledgement brings a second GOAWAY naming the last stream taken;
-    /// later streams are refused, and the connection ends once the streams it took are answered.
+    /// RFC 9113: GOAWAY with the highest ID, a PING, then the GOAWAY with the last stream.
     pub fn stop(&mut self, out: &mut Vec<u8>) {
         self.stopping = true;
         if self.greeted && !self.parted {
@@ -186,14 +159,12 @@ impl H2 {
         }
     }
 
-    /// Tells the client which requests were not taken, so it can send them elsewhere.
     pub fn close(&mut self, out: &mut Vec<u8>) {
         if self.greeted && !self.parted {
             self.part(out, error_code::NO_ERROR);
         }
     }
 
-    /// Whether something the client is to send or take is unfinished.
     fn waits(&self) -> bool {
         self.continued.is_some() || self.streams.wait_for_client()
     }
@@ -330,8 +301,7 @@ impl H2 {
         GO_ON
     }
 
-    /// A new initial window moves every stream's send window by the difference. A window past
-    /// `i32::MAX` is FLOW_CONTROL_ERROR.
+    /// RFC 9113: moves every stream's window by the difference.
     fn apply_settings(&mut self, payload: &[u8]) -> Result<(), H2Error> {
         for setting in payload.chunks_exact(6) {
             let id = u16::from_be_bytes([setting[0], setting[1]]);
@@ -385,13 +355,13 @@ impl H2 {
         Ok(())
     }
 
-    /// Only HEADERS and PRIORITY may name a stream the client has not opened (RFC 9113).
+    /// RFC 9113: only HEADERS and PRIORITY may name an unopened stream.
     fn opened(&self, id: u32) -> Result<(), H2Error> {
         let opened = id & 1 == 1 && id <= self.last_client_stream;
         opened.then_some(()).ok_or(H2Error::Protocol)
     }
 
-    /// A block on a stream already opened carries its trailers, which end it (RFC 9113).
+    /// RFC 9113: a block on an open stream carries its trailers.
     fn headers(
         &mut self,
         site: &mut impl Site,
@@ -416,8 +386,6 @@ impl H2 {
         self.continue_block(site, out, begun, block, false)
     }
 
-    /// Collects a header block sent in several frames; one the share cannot pay for ends the
-    /// connection.
     fn continue_block(
         &mut self,
         site: &mut impl Site,
@@ -441,7 +409,7 @@ impl H2 {
         flow
     }
 
-    /// Opens a stream or ends one, or refuses one and still decodes its block.
+    /// A refused block is decoded too, as the table is shared by the connection.
     fn header_block(
         &mut self,
         site: &mut impl Site,
@@ -486,7 +454,6 @@ impl H2 {
         })
     }
 
-    /// Answers the request with these headers, or keeps what it takes to answer the whole of it.
     fn request(
         &mut self,
         site: &mut impl Site,
@@ -531,7 +498,6 @@ impl H2 {
         GO_ON
     }
 
-    /// Keeps request body and gives the receive window back, or asks the request it ends.
     fn data(
         &mut self,
         site: &mut impl Site,
@@ -564,8 +530,6 @@ impl H2 {
         GO_ON
     }
 
-    /// Answers the request on stream `id`, ended by the last of its body or by trailers that earn
-    /// it a status. If the stream no longer receives, that was a closed stream's frame.
     fn finish(
         &mut self,
         site: &mut impl Site,
@@ -592,13 +556,11 @@ impl H2 {
         }
     }
 
-    /// Waits until the site has room for the request on stream `id`, which has ended.
     fn stall(&mut self, id: u32) -> Flow {
         self.stalled = Some(id);
         Ok(ControlFlow::Break(Need::Room))
     }
 
-    /// Sends the site's answer to a request that has ended, or waits for it.
     fn settle(&mut self, out: &mut Vec<u8>, stream: Stream, reply: Reply<'_>) -> Flow {
         self.ended = true;
         let response = match reply {
@@ -619,8 +581,6 @@ impl H2 {
         GO_ON
     }
 
-    /// Answers a request the site is not asked. One that has not ended is stopped after the
-    /// response.
     fn refuse(
         &mut self,
         out: &mut Vec<u8>,
@@ -632,14 +592,12 @@ impl H2 {
         GO_ON
     }
 
-    /// Resets a stream there is no room for, so the client may send its request again.
     fn turn_away(&mut self, out: &mut Vec<u8>, id: u32) -> Flow {
         self.close_stream(id);
         self.resets.send(out, id, error_code::REFUSED_STREAM);
         GO_ON
     }
 
-    /// `request_open`: the request has not ended, and the response stops it once sent.
     fn respond(
         &mut self,
         out: &mut Vec<u8>,
@@ -649,8 +607,7 @@ impl H2 {
     ) {
         match response {
             AppResponse::Status(status) => {
-                // A 405 must list the accepted methods, or the client cannot know what to retry
-                // with.
+                // RFC 9110: a 405 lists the accepted methods.
                 let allow =
                     (status == STATUS_METHOD_NOT_ALLOWED).then_some(("allow", ALLOWED_METHODS));
                 let (fields, body) = (allow.into_iter(), Cow::Borrowed(&[][..]));
@@ -673,8 +630,6 @@ impl H2 {
         }
     }
 
-    /// Sends the headers and as much of `body` as the windows allow. The share pays for the rest to
-    /// wait, or the stream is cancelled.
     fn reply<'f>(
         &mut self,
         out: &mut Vec<u8>,
@@ -735,7 +690,6 @@ impl H2 {
         }
     }
 
-    /// Sends waiting responses as far as the windows allow.
     fn flush(&mut self, out: &mut Vec<u8>) {
         let start = out.len();
         let (window, max_frame) = (&mut self.send_window, self.peer_max_frame);
@@ -754,14 +708,12 @@ impl H2 {
         self.moved += out.len() - start;
     }
 
-    /// Drops what is left of a stream.
     fn close_stream(&mut self, id: u32) {
         if let Some(stage) = self.streams.close(id) {
             self.paid.resize(stage.held(), 0);
         }
     }
 
-    /// A frame on a stream that no longer receives: it may end the request, follow a reset, or err.
     fn closed_stream_frame(&mut self, out: &mut Vec<u8>, id: u32, ended: bool) {
         match self.streams.get_mut(id) {
             Some((_, Stage::Sending(response))) if response.request_open => {
@@ -776,9 +728,7 @@ impl H2 {
     }
 }
 
-/// Counts DATA of `len` bytes, padding included, and returns its credit on stream `id`, or on the
-/// connection when it is 0, once half the window is used, so the client always has at least half
-/// to send in.
+/// At half, so the client always has at least half the window to send in.
 fn return_credit(out: &mut Vec<u8>, id: u32, received: &mut u32, len: u32) {
     *received += len;
     if *received >= INITIAL_WINDOW as u32 / 2 {
@@ -793,7 +743,6 @@ fn return_credit(out: &mut Vec<u8>, id: u32, received: &mut u32, len: u32) {
     }
 }
 
-/// Sends as much of `body`, the rest of a response, as both windows allow and returns how much.
 fn send_data(
     out: &mut Vec<u8>,
     stream: &mut Stream,

@@ -2,8 +2,6 @@ use super::*;
 use crate::compact::testing::compact;
 
 #[test]
-/// The prefilter may let an absent name through but must never stop a present one, at any
-/// label boundary.
 fn prefilter_passes_every_entry_and_its_subdomains() {
     let fillers: Vec<String> = (0..PREFILTER_MIN_NAMES)
         .map(|n| format!("filler{n}.test"))

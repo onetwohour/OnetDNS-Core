@@ -1,8 +1,3 @@
-//! The node's durable state: a state file, and a WAL of the changes since it. The WAL names the
-//! state file it follows by hash, so one left from an older state file is never replayed. A later
-//! release adds values after the fixed fields of the state file and of each WAL frame
-//! (`skip_later_values`) instead of changing them.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,7 +10,6 @@ use super::{follows, LogEntry, NodeId, RaftNode, Snapshot, MAX_SNAPSHOT_BYTES};
 /// The last byte versions the fixed fields.
 const STATE_MAGIC: &[u8; 12] = b"ONETRAFT\0\0\0\x01";
 
-/// The state file's later value that lists the voters, this node included, in ascending order.
 const VOTERS: u64 = 1;
 
 const WAL_MAGIC: &[u8; 12] = b"ONETRAFTWAL1";
@@ -28,20 +22,16 @@ const WAL_HEADER_LEN: usize = WAL_MAGIC.len() + DIGEST_LEN;
 /// Term, vote, commit index, applied index and boot counter.
 const PROGRESS_LEN: usize = 8 + (1 + 8) + 8 + 8 + 8;
 
-/// A shorter frame body is truncated.
 const MIN_WAL_FRAME_BODY: usize = PROGRESS_LEN + 8 + 4;
 
-/// What a state file takes beside its snapshot data and entries.
 pub(super) const STATE_OVERHEAD: usize =
     STATE_MAGIC.len() + PROGRESS_LEN + (8 + 8 + 4) + 4 + DIGEST_LEN;
 
-/// Past this the WAL folds into the state file.
 const MAX_WAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// The writer refuses more, so a damaged file cannot force a larger allocation.
 pub(super) const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
-/// State that must survive a restart.
 #[derive(Default)]
 pub(super) struct StableState {
     pub(super) current_term: u64,
@@ -49,32 +39,26 @@ pub(super) struct StableState {
     pub(super) commit_index: u64,
     pub(super) last_applied: u64,
 
-    /// Grows on every start; the transport's replay window builds on it.
     pub(super) boot_counter: u64,
     pub(super) snapshot: Option<Snapshot>,
     pub(super) log: Vec<LogEntry>,
 
-    /// The voters when the state file was written; a file older than the list has none.
     pub(super) voters: Option<Vec<NodeId>>,
 }
 
 pub(super) struct LoadedState {
     pub(super) state: StableState,
-    /// Hash of the state file body.
     pub(super) base_digest: Option<[u8; DIGEST_LEN]>,
 
-    /// WAL length that produced this state.
     pub(super) wal_len: u64,
 }
 
 impl RaftNode {
-    /// Whether the state file still fits with `entry` in the log, the voters' list included.
     pub(super) fn log_has_room(&self, entry: &LogEntry) -> bool {
         let voters = 8 + 4 + 8 * (self.peers.len() + 1);
         self.log.has_room(entry, self.cfg.max_entry_bytes, voters)
     }
 
-    /// On failure also stops the node: one that cannot keep its state must not take part.
     pub(super) fn persist(&mut self) -> Result<(), String> {
         let Some(path) = self.storage_path.clone() else {
             return Ok(());
@@ -86,9 +70,6 @@ impl RaftNode {
         })
     }
 
-    /// Appends the change to the WAL, or rewrites the whole state file once the WAL is over budget
-    /// or the snapshot changed. Rewriting the full log every time would cost in proportion to its
-    /// length.
     fn persist_at(&mut self, path: &Path) -> Result<(), String> {
         let frame = match self.base_digest {
             Some(_) if !self.rewrite_state => Some(self.encode_wal_frame()?),
@@ -110,8 +91,7 @@ impl RaftNode {
         Ok(())
     }
 
-    /// Cuts the file back to the known length first, dropping a half frame left by a crash before
-    /// fsync.
+    /// A crash before fsync may have left half a frame at the end.
     fn append_wal_frame(&mut self, path: &Path, frame: &[u8]) -> Result<(), String> {
         let wal = wal_path(path);
         if self.wal_file.is_none() {
@@ -160,8 +140,7 @@ impl RaftNode {
         Ok(())
     }
 
-    /// The transport's replay window keys on this number; it must never go back across restarts,
-    /// or frames from an old session would be accepted again.
+    /// The replay window builds on this number, so it never goes back.
     pub fn next_boot_session(&mut self) -> Result<u64, String> {
         let next = self
             .boot_counter
@@ -173,7 +152,6 @@ impl RaftNode {
         Ok(next)
     }
 
-    /// Returns the hash of what it wrote, for the WAL to name.
     fn store_state(&self, path: &Path) -> Result<[u8; DIGEST_LEN], String> {
         let mut bytes = self.encode_state()?;
         let digest: [u8; DIGEST_LEN] = Sha256::digest(&bytes).into();
@@ -185,7 +163,6 @@ impl RaftNode {
         Ok(digest)
     }
 
-    /// Refuses what `decode_state` would not read back.
     fn encode_state(&self) -> Result<Vec<u8>, String> {
         let snapshot = self.snapshot.as_ref();
         if !consistent(
@@ -213,7 +190,6 @@ impl RaftNode {
         Ok(out)
     }
 
-    /// Only the entries that are not on disk yet go into the frame.
     fn encode_wal_frame(&self) -> Result<Vec<u8>, String> {
         let kept = self.log.durable();
         let entries = &self.log[kept..];
@@ -242,7 +218,6 @@ impl RaftNode {
 }
 
 impl StableState {
-    /// Reads what `put_progress` wrote.
     fn read_progress(body: &mut Reader) -> Option<Self> {
         Some(Self {
             current_term: body.u64()?,
@@ -274,8 +249,6 @@ impl StableState {
     }
 }
 
-/// Whether a node can go on from these: the log follows the snapshot, what is applied is committed,
-/// and what is committed is there.
 fn consistent(
     commit_index: u64,
     last_applied: u64,
@@ -294,8 +267,6 @@ fn consistent(
         && commit_index <= base.saturating_add(log.len() as u64)
 }
 
-/// Treats the file as untrusted: a damaged or edited one cannot force a huge allocation or a
-/// panic.
 fn decode_state(
     bytes: &[u8],
     max_entry_bytes: usize,
@@ -330,7 +301,6 @@ fn decode_state(
     Ok((state, *digest))
 }
 
-/// What `RaftNode::voters` gives: at least one, ascending, and none zero.
 fn read_voters(bytes: &[u8]) -> Option<Vec<NodeId>> {
     let mut reader = Reader::new(bytes);
     let mut voters = Vec::with_capacity(bytes.len() / 8);
@@ -350,7 +320,6 @@ fn wal_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.wal"))
 }
 
-/// Called in order while restoring.
 fn apply_wal_frame(
     state: &mut StableState,
     body: &[u8],
@@ -398,8 +367,6 @@ fn apply_wal_frame(
     Ok(())
 }
 
-/// Stops at a frame a crash cut short or left unwritten; the caller cuts off what follows the
-/// returned length. Damage anywhere else is an error. A WAL of another state file is ignored.
 fn load_wal(
     path: &Path,
     base_digest: &[u8; DIGEST_LEN],
@@ -483,8 +450,6 @@ fn reset_wal(path: &Path, base_digest: &[u8; DIGEST_LEN]) -> Result<(), String> 
     write_state_file_atomic(path, &[WAL_MAGIC.as_slice(), base_digest].concat())
 }
 
-/// The state file is private: writing it in place could leave a half-written file that keeps the
-/// node from starting.
 fn write_state_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {

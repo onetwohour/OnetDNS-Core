@@ -1,20 +1,16 @@
-//! The RFC 2181 TTL rules: the ceiling, and one TTL for each RRset.
-
 use std::collections::HashMap;
 
 use super::{RData, Record, RecordType};
 
-/// TTL ceiling from RFC 2181; larger values count as 0.
+/// RFC 2181: a larger TTL counts as 0.
 pub const MAX_TTL: u32 = 0x7fff_ffff;
 
-/// Meta types whose TTL field means something else: OPT carries extended rcode and DO, and TSIG and
-/// TKEY fix it at 0.
+/// OPT keeps the extended rcode and DO in its TTL field; TSIG and TKEY fix it at 0.
 fn ttl_field_is_not_a_lifetime(rtype: RecordType) -> bool {
     matches!(rtype.0, 41 | 249 | 250)
 }
 
-/// RRSIGs covering different types are different RRsets, each sharing the TTL of the RRset it
-/// covers, so the type covered, the first 2 bytes, tells them apart.
+/// RRSIGs covering different types are different RRsets.
 fn covered_type(record: &Record) -> u16 {
     match &record.rdata {
         RData::Unknown(_, raw) if record.rtype == RecordType::RRSIG && raw.len() >= 2 => {
@@ -24,7 +20,6 @@ fn covered_type(record: &Record) -> u16 {
     }
 }
 
-/// Key identifying an RRset. The owner name compares case-insensitively.
 fn rrset_key(record: &Record) -> (Vec<u8>, u16, u16, u16) {
     let covered = covered_type(record);
     (
@@ -42,7 +37,6 @@ fn same_rrset(a: &Record, b: &Record) -> bool {
         && a.name.eq_ignore_case(&b.name)
 }
 
-/// The next run of adjacent records of one RRset from `*from` on, meta records skipped.
 fn next_run(records: &[Record], from: &mut usize) -> Option<std::ops::Range<usize>> {
     loop {
         let start = *from;
@@ -55,12 +49,6 @@ fn next_run(records: &[Record], from: &mut usize) -> Option<std::ops::Range<usiz
     }
 }
 
-/// Applies the RFC 2181 TTL rules to one section. A TTL with the high bit set counts as 0 in full.
-/// All TTLs in an RRset must be equal and a server must not send them differing, so each RRset
-/// takes its smallest value. Values only go down, so the result never tells a client to keep data
-/// longer than the upstream said.
-///
-/// Different sections are different RRsets; the caller calls this per section.
 pub fn normalize_ttls(records: &mut [Record]) {
     for record in records.iter_mut() {
         if !ttl_field_is_not_a_lifetime(record.rtype) && record.ttl > MAX_TTL {
@@ -68,8 +56,7 @@ pub fn normalize_ttls(records: &mut [Record]) {
         }
     }
 
-    // An RRset usually arrives as adjacent records, and lowering each run of them needs no memory.
-    // The runs are grouped by key only when there are several, in case one RRset is split.
+    // An RRset usually arrives as adjacent records, and lowering a run needs no memory.
     let (mut runs, mut from) = (0, 0);
     while let Some(run) = next_run(records, &mut from) {
         let run = &mut records[run];

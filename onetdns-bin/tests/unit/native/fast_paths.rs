@@ -1,11 +1,6 @@
-//! The wire lane and the response cache, whose answers must match the normal path.
-
 use super::*;
 
 #[test]
-/// Both bits mean nothing in a query. Left in, they would split the cache key, so such queries
-/// would always go upstream, and an answer the upstream gave because of the bits could land under
-/// the normal key.
 fn ra_and_rcode_query_bits_share_the_normal_cache() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -563,7 +558,6 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
 }
 
 #[test]
-/// Mistaking it would stop its TTLs from aging.
 fn outer_override_is_not_mislabeled_as_local_wire() {
     let ttl = Arc::new(AtomicU32::new(17));
     let addresses = Arc::new(
@@ -623,7 +617,6 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
 }
 
 #[test]
-/// Otherwise answers would depend on whether the cache hit.
 fn wire_fast_path_answers_match_the_normal_path() {
     use onetdns_runtime::WireDisposition;
 
@@ -746,7 +739,6 @@ fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
 }
 
 #[test]
-/// Splitting it would store the same answer twice.
 fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
     use onetdns_runtime::WireDisposition;
 
@@ -868,8 +860,6 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
     );
 }
 
-/// What a client gets for `name` over UDP: from the wire path when it answers, else from the normal
-/// path the transport hands the query to.
 fn udp_answer(server: &NativeServer, name: &str, ctx: &RequestCtx) -> Message {
     use onetdns_runtime::WireDisposition;
 
@@ -986,9 +976,6 @@ fn a_wire_hit_applies_the_alias_rules_of_the_client_it_reaches() {
 }
 
 #[test]
-/// TCP has no such limit, so it must answer there. This path has no truncation ladder: without
-/// falling back, a datagram past the RFC 1035 size goes out, and the client sees no TC, so it never
-/// retries over TCP.
 fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     let mut zone_text = String::from(
         "$ORIGIN wide.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n",
@@ -1048,8 +1035,6 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
 }
 
 #[test]
-/// If the fast path kept answering, the hidden name would be answered until the stored answer
-/// expires. Falling back or dropping are both fine, as long as nothing goes out.
 fn wire_fast_path_stops_answering_a_cached_name_that_gets_noresponse() {
     use onetdns_runtime::WireDisposition;
 
@@ -1139,8 +1124,6 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
 }
 
 #[test]
-/// The fast path writes the block straight from the query bytes; the message, its EDNS, and the
-/// query log entry must be what the normal path produces for the same query.
 #[expect(clippy::too_many_lines)]
 fn wire_lane_block_answers_match_the_normal_path() {
     use onetdns_runtime::WireDisposition;
@@ -1253,8 +1236,6 @@ fn wire_lane_block_answers_match_the_normal_path() {
 }
 
 #[test]
-/// A UDP reader answers through this what waits on no upstream, and leaves a miss unresolved for a
-/// spare.
 fn the_local_wire_path_answers_what_needs_no_upstream() {
     use onetdns_runtime::WireDisposition;
 
@@ -1308,9 +1289,6 @@ fn the_local_wire_path_answers_what_needs_no_upstream() {
 }
 
 #[test]
-/// A wire entry carries the tag of the engine that judged it, and a hit does not redo the CNAME
-/// check. The allocator can build a later engine in a freed one's memory, so a tag taken from the
-/// address would let entries the old engine judged hit under the new one.
 fn an_engine_built_in_freed_memory_gets_its_own_wire_tag() {
     let features = NativeFeatures::default();
     let first = Arc::new(onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain));
@@ -1326,8 +1304,6 @@ fn an_engine_built_in_freed_memory_gets_its_own_wire_tag() {
     );
 }
 
-/// Answers `ok.example` A from the wire cache once warmed, beside an unrelated authority zone when
-/// `beside_zone` is set.
 fn cached_wire_server(beside_zone: bool) -> NativeServer {
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::new(
@@ -1363,8 +1339,6 @@ fn ok_example_wire() -> Vec<u8> {
 }
 
 #[test]
-/// The authority path declines a name outside its zones and the cache path takes it. The cache path
-/// must reuse the scan and the feature set the authority path made, on a miss and on a hit.
 fn a_query_beside_an_authority_zone_is_scanned_once() {
     let server = cached_wire_server(true);
     let packet = ok_example_wire();

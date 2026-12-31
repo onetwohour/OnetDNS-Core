@@ -103,7 +103,6 @@ fn the_thread_ends_with_its_last_probe_and_starts_again_for_the_next() {
         assert!(wait_until(PROBE_TIMEOUT, || encryption
             .route(dot.ip())
             .is_some()));
-        // Probes of the tests beside this one may still run.
         assert!(
             wait_until(Duration::from_secs(60), || QUEUE
                 .lock_recover()

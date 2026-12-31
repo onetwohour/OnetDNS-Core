@@ -1,7 +1,3 @@
-//! Turns configured upstreams into connect targets and the forwarders that ask them. An upstream
-//! that points back at this server is rejected, since queries would loop.
-
-/// Saving and restoring upstream statistics.
 pub(crate) mod stats;
 
 use std::net::{IpAddr, SocketAddr};
@@ -13,22 +9,17 @@ use onetdns_forward::{Endpoint, Socks5Proxy, Transport, Upstream};
 
 use crate::native;
 
-/// How a forwarder reaches its upstreams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamRoute {
-    /// Host names are resolved through `bootstrap` when the URL is read, each lookup given
-    /// `timeout`.
     Direct {
         bootstrap: Vec<IpAddr>,
         timeout: Duration,
     },
-    /// The proxy is given host names as written, so this server never looks them up. Only DoT and
-    /// DoH can use it.
+    /// The proxy gets host names as written, so this server never looks them up.
     Socks5(Arc<Socks5Proxy>),
 }
 
 impl UpstreamRoute {
-    /// The route of stub zones, which never take the proxy. A lookup waits as long as a query.
     pub fn direct(cfg: &Config) -> Self {
         UpstreamRoute::Direct {
             bootstrap: cfg.bootstrap.clone(),
@@ -36,7 +27,6 @@ impl UpstreamRoute {
         }
     }
 
-    /// The route of the default, fallback, and client forwarders.
     pub fn forwarding(cfg: &Config) -> Self {
         let Some(addr) = cfg.upstream_proxy else {
             return Self::direct(cfg);
@@ -51,9 +41,7 @@ impl UpstreamRoute {
     }
 }
 
-/// Hostname upstreams are checked after resolving; the URL alone would miss this server hidden
-/// behind a name. An Oblivious DoH target is checked like the proxy: a query relayed to this
-/// server would come back to the same upstream.
+/// After resolving, as a name can hide this server.
 pub fn ensure_not_listener(
     upstreams: &[Upstream],
     listeners: &[SocketAddr],
@@ -82,7 +70,7 @@ pub fn ensure_not_listener(
     Ok(())
 }
 
-/// A listener on the unspecified address also answers at every address of this machine.
+/// A listener on the unspecified address answers at every address of this machine.
 pub(crate) fn points_at_listener(target: SocketAddr, listeners: &[SocketAddr]) -> bool {
     listeners.iter().any(|listener| {
         onetdns_config::dns_endpoint_conflicts(*listener, target)
@@ -93,7 +81,6 @@ pub(crate) fn points_at_listener(target: SocketAddr, listeners: &[SocketAddr]) -
     })
 }
 
-/// Loopback, unspecified, or assigned to this machine.
 pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     if ip.is_loopback() || ip.is_unspecified() {
@@ -104,7 +91,6 @@ pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
         .is_ok_and(|local| local.ip() == ip)
 }
 
-/// Plain servers cannot use a proxy route; validation refuses them with one.
 pub fn native_upstreams(plain: &[IpAddr], urls: &[String], route: &UpstreamRoute) -> Vec<Upstream> {
     let mut out: Vec<Upstream> = match route {
         UpstreamRoute::Direct { .. } => plain
@@ -139,7 +125,6 @@ pub fn servers_to_upstreams(servers: &[String], route: &UpstreamRoute) -> Vec<Up
     out
 }
 
-/// Hostnames need bootstrap servers: the upstream's, and an ODoH target's or OHTTP gateway's.
 pub fn url_uses_hostname(url: &str) -> bool {
     if url.trim().starts_with("sdns://") {
         return false;
@@ -158,7 +143,7 @@ pub fn url_uses_hostname(url: &str) -> bool {
                 .is_some_and(|(host, _)| is_name(host))
 }
 
-/// An upstream URL before its host is resolved. A URL without a scheme is plain DNS.
+/// Without a scheme it is plain DNS.
 pub(crate) struct UpstreamUrl<'a> {
     pub(crate) scheme: String,
     pub(crate) host: &'a str,
@@ -173,8 +158,6 @@ impl UpstreamUrl<'_> {
     }
 }
 
-/// None for an unknown scheme, a malformed URL, a hostname without bootstrap servers, or a scheme
-/// the route cannot carry.
 fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
     let url = url.trim();
     if url.starts_with("sdns://") {
@@ -275,7 +258,6 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
     }
 }
 
-/// Splits `host[:port]` or `[v6][:port]`; `None` for a port that is malformed or 0.
 pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
     let port = |raw: &str| raw.parse::<u16>().ok().filter(|port| *port != 0);
     if let Some(bracketed) = authority.strip_prefix('[') {
@@ -291,7 +273,6 @@ pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-/// None for a malformed URL. The scheme is lowercased but not checked.
 pub(crate) fn parse_upstream_url(url: &str) -> Option<UpstreamUrl<'_>> {
     let url = url.trim();
     if url.is_empty() || url.chars().any(char::is_control) {
@@ -336,8 +317,7 @@ fn resolve_host(host: &str, bootstrap: &[IpAddr], timeout: Duration) -> Option<I
     resolved
 }
 
-/// Never asks this server: it cannot answer during startup, and resolving its own upstreams through
-/// itself is circular.
+/// Never asks this server, which would be circular.
 pub fn resolve_host_via_bootstrap(
     host: &str,
     bootstrap: &[IpAddr],
@@ -363,7 +343,6 @@ pub(crate) fn dns_listeners(cfg: &Config) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// An upstream pointing at this server's listeners would loop queries forever.
 fn ensure_upstreams_not_self(
     cfg: &Config,
     upstreams: &[Upstream],
@@ -387,8 +366,7 @@ pub(crate) fn ensure_resolution_sources_not_self(cfg: &Config) -> Result<(), Str
     Ok(())
 }
 
-/// One route per routing profile, in list order, so a client takes its upstreams from the profile
-/// its policy comes from.
+/// In list order, so a client's upstreams and policy come from one profile.
 pub(crate) fn build_client_upstream_routes(
     cfg: &Config,
     timeout: Duration,
@@ -427,7 +405,6 @@ pub(crate) fn build_client_upstream_routes(
     Ok(routes)
 }
 
-/// Upstreams `previous` also counts keep their stats.
 pub(crate) fn build_forward_backend(
     cfg: &Config,
     previous: Option<&onetdns_forward::ForwardStats>,

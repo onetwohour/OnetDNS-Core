@@ -1,5 +1,3 @@
-//! The resolver layer: answers from the cache, and one upstream query for identical misses.
-
 use std::sync::Arc;
 
 use onetdns_core::flight::{FlightTable, Joined};
@@ -15,12 +13,10 @@ thread_local! {
     static SHARED_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The shared cache served the answer the chain returns on this thread.
 pub(crate) fn note_shared_hit() {
     SHARED_HIT.set(true);
 }
 
-/// Caches answers and coalesces identical queries.
 pub struct CacheLayer {
     inner: Arc<dyn Resolver>,
     cache: CacheHandle,
@@ -48,7 +44,6 @@ impl CacheLayer {
                 positive: true,
             },
             recorder: None,
-            // A leader that panics fails its followers as a failed resolution would.
             flights: FlightTable::new(|| ResolveOutcome::Failure(ResolveFailure::Permanent(None))),
         }
     }
@@ -63,9 +58,7 @@ impl CacheLayer {
         self
     }
 
-    /// Remembers failures only, so a dead upstream is not asked on every query. Successful answers
-    /// are not stored, so their TTLs are left alone; capping them would send every answer through
-    /// this layer with its short cap.
+    /// Stores no answers: this layer's short cap would lower their TTLs.
     pub fn failure_guard(inner: Arc<dyn Resolver>, capacity: usize) -> Self {
         Self::new(inner, capacity.max(1), 1, 0, 1, 0, 1).with_positive_cache(false)
     }
@@ -83,8 +76,7 @@ impl CacheLayer {
         hit
     }
 
-    /// Looks once more, since a flight that ended meanwhile may have stored the answer, then
-    /// fetches one.
+    /// A flight that ended meanwhile may have stored the answer.
     fn lead(&self, key: &FlightKey, req: &Message) -> ResolveOutcome {
         if let Some(hit) = self.stored(key.as_slice(), req) {
             return hit;
@@ -96,7 +88,6 @@ impl CacheLayer {
         outcome
     }
 
-    /// Resolves with `resolve` and stores what came back. `epoch` is taken before.
     fn fetch(
         &self,
         epoch: CacheEpoch,
@@ -111,9 +102,7 @@ impl CacheLayer {
         outcome
     }
 
-    /// Shares one resolution among identical requests: the first leads with `lead` and the rest
-    /// wait for it as long as it takes, which the leader's own deadline bounds. A thread that
-    /// already leads the same request asks upstream itself, since waiting on itself would deadlock.
+    /// A thread already leading the request asks itself, as waiting would deadlock.
     fn coalesce(
         &self,
         key: FlightKey,
@@ -150,7 +139,6 @@ impl Resolver for CacheLayer {
         crate::resolver::layers::outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// Checks the cache, and on a miss sends one query upstream for all that ask at once.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if req.questions.is_empty() {
             return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
@@ -164,9 +152,7 @@ impl Resolver for CacheLayer {
         self.coalesce(key.into_owned(), req, |key| self.lead(key, req))
     }
 
-    /// Queries that find the answer expired meanwhile wait for this one, so no second answer is
-    /// stored for this one to overwrite. A failure is not remembered: the stored answer still
-    /// stands, and once it expires a query should ask again.
+    /// A failure is not remembered: the stored answer still stands.
     fn refresh(&self, req: &Message) -> ResolveOutcome {
         let Some(key) = FlightKey::from_request(req) else {
             return self.inner.refresh(req);

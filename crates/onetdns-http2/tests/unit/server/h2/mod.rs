@@ -127,7 +127,6 @@ fn doh_get_roundtrip() {
 }
 
 #[test]
-/// Only servers may push. The SETTINGS say so and give the limits the client is held to.
 fn server_rejects_client_push_promise() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -173,7 +172,6 @@ fn server_rejects_client_push_promise() {
     assert!(matches!(server.join().unwrap(), Err(H2Error::Protocol)));
 }
 
-/// Frames the server sends until it closes the connection.
 fn frames_until_close(client: &mut TcpStream) -> Vec<(frame::FrameHeader, Vec<u8>)> {
     let mut frames = Vec::new();
     while let Ok(frame) = read_frame(client) {
@@ -182,7 +180,6 @@ fn frames_until_close(client: &mut TcpStream) -> Vec<(frame::FrameHeader, Vec<u8
     frames
 }
 
-/// The last stream each GOAWAY named, in order.
 fn goaway_last_streams(frames: &[(frame::FrameHeader, Vec<u8>)]) -> Vec<u32> {
     frames
         .iter()
@@ -194,7 +191,6 @@ fn goaway_last_streams(frames: &[(frame::FrameHeader, Vec<u8>)]) -> Vec<u32> {
         .collect()
 }
 
-/// Reads up to the server's drain PING, which follows its first GOAWAY.
 fn frames_until_drain_ping(client: &mut TcpStream) -> Vec<(frame::FrameHeader, Vec<u8>)> {
     let mut frames = Vec::new();
     loop {
@@ -210,10 +206,6 @@ fn frames_until_drain_ping(client: &mut TcpStream) -> Vec<(frame::FrameHeader, V
 }
 
 #[test]
-/// Streams the client opened before it acknowledged the drain PING are answered, including one
-/// open when draining starts. One opened after is refused, so the client knows it was not
-/// processed. The refused stream's header block continues in a second frame, which must not
-/// break the connection.
 fn draining_announces_goaway_and_finishes_streams_it_took() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -240,7 +232,6 @@ fn draining_announces_goaway_and_finishes_streams_it_took() {
     )
     .unwrap();
     draining.store(true, Ordering::Release);
-    // Moves the server past a frame boundary, where it sees `draining`.
     send_frame(&mut client, frame_type::PING, 0, 0, &[1; 8]).unwrap();
     send_frame(
         &mut client,
@@ -293,8 +284,6 @@ fn draining_announces_goaway_and_finishes_streams_it_took() {
 }
 
 #[test]
-/// A connection accepted just before the listener stopped gets its first request answered:
-/// the client sent it before it could read any GOAWAY.
 fn a_connection_accepted_while_draining_answers_its_first_request() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -314,7 +303,6 @@ fn a_connection_accepted_while_draining_answers_its_first_request() {
 }
 
 #[test]
-/// An idle connection that times out while draining says GOAWAY before it closes.
 fn idle_connection_ends_with_goaway_while_draining() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -339,7 +327,6 @@ fn idle_connection_ends_with_goaway_while_draining() {
 }
 
 #[test]
-/// A reset stream that kept its budget would refuse normal queries after enough cycles.
 fn rapid_reset_cycles_do_not_leak_the_stream_budget() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -405,9 +392,6 @@ where
 }
 
 #[test]
-/// DATA after the request's END_STREAM resets the stream. Its answer, still waiting for window,
-/// must go with it: sending DATA on a stream this side reset breaks RFC 9113, and the waiting
-/// answer would keep its place in the stream and response budgets.
 fn stream_reset_for_late_data_drops_its_pending_answer() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect_with(addr, &initial_window(0));
@@ -469,8 +453,6 @@ fn a_reset_streams_partial_body_does_not_reach_the_next_request() {
 }
 
 #[test]
-/// RFC 9113 lets a request end on a trailer block, whole or continued, and the requests after it
-/// still need the HPACK table in step.
 fn a_request_that_ends_on_trailers_is_answered() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect(addr);
@@ -515,7 +497,6 @@ fn a_request_that_ends_on_trailers_is_answered() {
 }
 
 #[test]
-/// Trailers with pseudo-headers or connection fields get 400, and the HPACK table stays in step.
 fn a_request_with_malformed_trailers_is_answered_400() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect(addr);
@@ -557,7 +538,6 @@ fn a_request_with_malformed_trailers_is_answered_400() {
 }
 
 #[test]
-/// Frames already on the way to a refused stream are ignored, not reset again (RFC 9113).
 fn frames_sent_before_a_reset_arrived_are_ignored() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect(addr);
@@ -580,12 +560,10 @@ fn frames_sent_before_a_reset_arrived_are_ignored() {
     let _ = server.join().unwrap();
 }
 
-/// Answers each query with itself.
 fn echo() -> impl Site {
     TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
 }
 
-/// A connection run frame by frame.
 fn driven() -> H2 {
     driven_within(usize::MAX)
 }
@@ -604,10 +582,8 @@ fn hand(conn: &mut H2, out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload
     conn.frame(&mut echo(), out, h, payload)
 }
 
-/// The type, stream and payload of each.
 type Frames = Vec<(u8, u32, Vec<u8>)>;
 
-/// Hands `conn` one frame and returns the frames it wrote.
 fn drive(conn: &mut H2, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Frames {
     let mut out = Vec::new();
     let flow = hand(conn, &mut out, kind, flags, sid, payload);
@@ -615,7 +591,6 @@ fn drive(conn: &mut H2, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Frames
     frames_in(&out)
 }
 
-/// A stream whose client takes `send_window` bytes of a response.
 fn stream(id: u32, send_window: i32) -> Stream {
     Stream {
         id,
@@ -636,7 +611,6 @@ fn frames_in(out: &[u8]) -> Frames {
     frames
 }
 
-/// The WINDOW_UPDATE frames among `frames`: stream and increment.
 fn window_updates(frames: &[(u8, u32, Vec<u8>)]) -> Vec<(u32, u32)> {
     frames
         .iter()
@@ -652,7 +626,6 @@ fn data_on(frames: &Frames, sid: u32) -> Vec<u8> {
     data.flat_map(|(.., payload)| payload.clone()).collect()
 }
 
-/// The RST_STREAM frames among `frames`: stream and code.
 fn resets_in(frames: &Frames) -> Vec<(u32, u32)> {
     let resets = frames
         .iter()
@@ -663,7 +636,6 @@ fn resets_in(frames: &Frames) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// The status of the first response among `frames`.
 fn status_in(frames: &Frames) -> Option<String> {
     let (.., block) = frames
         .iter()
@@ -674,17 +646,13 @@ fn status_in(frames: &Frames) -> Option<String> {
 }
 
 #[test]
-/// The client cannot have sent frames on more streams reset before it read their RST_STREAM than
-/// it may have open at once, so that many are remembered, and no more memory is kept.
 fn reset_streams_are_remembered_up_to_the_stream_limit() {
     let mut conn = driven();
     let ended = flags::END_HEADERS | flags::END_STREAM;
     let block = doh_post_header_block();
     let closed = error_code::STREAM_CLOSED.to_be_bytes().to_vec();
-    // Two more than are remembered, so the first two are forgotten.
     let streams: Vec<u32> = (0..MAX_H2_STREAMS as u32 + 2).map(|i| 2 * i + 1).collect();
     for &sid in &streams {
-        // An empty POST is answered 400, and DATA after its END_STREAM resets the stream.
         drive(&mut conn, frame_type::HEADERS, ended, sid, &block);
         let frames = drive(&mut conn, frame_type::DATA, 0, sid, b"late");
         assert_eq!(frames, [(frame_type::RST_STREAM, sid, closed.clone())]);
@@ -707,7 +675,6 @@ fn reset_streams_are_remembered_up_to_the_stream_limit() {
 }
 
 #[test]
-/// A trailer block on a stream that has ended is a closed stream's frame, as DATA is.
 fn trailers_on_an_ended_stream_reset_it() {
     let mut conn = driven();
     let ended = flags::END_HEADERS | flags::END_STREAM;
@@ -727,8 +694,6 @@ fn trailers_on_an_ended_stream_reset_it() {
 }
 
 #[test]
-/// It comes back in one WINDOW_UPDATE once half the window is spent, on the connection and on a
-/// stream still sending, padding included. A stream that has ended needs none.
 fn receive_credit_comes_back_when_the_client_needs_it() {
     let mut conn = driven();
     let block = doh_post_header_block();
@@ -762,7 +727,6 @@ fn a_frame_on_a_stream_never_opened_ends_the_connection() {
         (frame_type::RST_STREAM, &one),
         (frame_type::WINDOW_UPDATE, &one),
     ] {
-        // One the client may still open, and one only a server could.
         for sid in [5, 2] {
             let mut conn = driven();
             let block = doh_post_header_block();
@@ -807,7 +771,6 @@ fn stream_cap_refuses_until_a_stream_closes() {
 }
 
 #[test]
-/// An answer waiting for window keeps its stream slot until it is sent.
 fn answers_waiting_for_window_hold_their_stream_slots() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect_with(addr, &initial_window(0));
@@ -841,7 +804,6 @@ fn answers_waiting_for_window_hold_their_stream_slots() {
 }
 
 #[test]
-/// A request error keeps its 4xx on HTTP/2 as on HTTP/1.1; a 5xx would make the client resend.
 fn doh_body_rejections_are_client_errors_not_server_errors() {
     let mut output = Vec::new();
     let response = AppResponse::Status(STATUS_BAD_REQUEST);
@@ -858,8 +820,6 @@ fn doh_body_rejections_are_client_errors_not_server_errors() {
 }
 
 #[test]
-/// A response without a body is whole once its HEADERS go out. If its request is still arriving,
-/// RST_STREAM NO_ERROR then stops it (RFC 9113); a request that ended is left alone.
 fn a_bodiless_response_stops_a_request_still_arriving() {
     for request_open in [true, false] {
         for response in [
@@ -895,7 +855,7 @@ fn a_bodiless_response_stops_a_request_still_arriving() {
 }
 
 #[test]
-/// RFC 8484 requires explicit freshness no longer than the minimum TTL of the answer section.
+/// RFC 8484.
 fn doh_responses_declare_their_freshness() {
     let mut conn = driven();
     for (max_age, cache_control) in [

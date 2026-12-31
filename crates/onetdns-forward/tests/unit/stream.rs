@@ -11,10 +11,8 @@ use crate::testing::tls::server_config;
 use crate::testing::tls_first_read_recorder;
 
 const LIMIT: Duration = Duration::from_secs(10);
-/// How long a socket that takes no more stays that way before it counts as full.
 const SETTLES: Duration = Duration::from_millis(100);
 
-/// A server that hands its first connection, after TLS under `config` if any, to `serve`.
 fn server(
     config: Option<ServerConfig>,
     serve: impl FnOnce(&mut dyn ReadWrite) + Send + 'static,
@@ -50,7 +48,6 @@ fn connect(addr: SocketAddr, tls: Option<ClientConfig>) -> Stream {
     Stream::connect(addr, outgoing_bind(addr), tls).unwrap()
 }
 
-/// Waits for what the stream waits for, then drives it. Returns whether the server was heard.
 fn turn(stream: &mut Stream, got: &mut Vec<u8>) -> Result<bool, ForwardError> {
     assert!(any_ready([stream.polled()], LIMIT).unwrap());
     stream.drive(&mut |data| {
@@ -59,7 +56,6 @@ fn turn(stream: &mut Stream, got: &mut Vec<u8>) -> Result<bool, ForwardError> {
     })
 }
 
-/// Drives the stream at once, though what it waits for has not come.
 fn turn_idle(stream: &mut Stream) -> Result<bool, ForwardError> {
     stream.drive(&mut |_| panic!("쓸 것이 남았는데 읽었습니다"))
 }
@@ -77,16 +73,13 @@ fn connected(addr: SocketAddr, tls: Option<ClientConfig>) -> Stream {
     stream
 }
 
-/// Every transport a stream runs over: the server's side and this one's.
 fn sides() -> [(Option<ServerConfig>, Option<ClientConfig>); 2] {
     let (config, trust) = server_config(b"dot");
     [(None, None), (Some(config), Some(client_config(&trust)))]
 }
 
-/// Sends until the sockets hold no more, with some of it waiting here, and returns what it sent.
 fn sent_until_full(stream: &mut Stream) -> Vec<u8> {
     let mut sent = Vec::new();
-    // The system may still move bytes on for a while.
     while stream.polled().1 == Interest::Read || any_ready([stream.polled()], SETTLES).unwrap() {
         assert!(sent.len() < 1 << 28, "소켓이 끝없이 받습니다");
         let from = sent.len();
@@ -97,7 +90,6 @@ fn sent_until_full(stream: &mut Stream) -> Vec<u8> {
 }
 
 #[test]
-/// The server reads nothing until the sockets hold no more, so the rest waits here.
 fn bytes_arrive_whole_however_much_the_socket_takes_at_once() {
     const FIRST: &[u8] = b"first";
     for (config, tls) in sides() {
@@ -210,7 +202,6 @@ fn a_stream_is_up_once_the_server_has_done_its_part() {
     }
 }
 
-/// What the server at `addr` reads first after the handshake.
 fn first_read(reads: &Receiver<Result<Vec<u8>, TlsError>>) -> Result<Vec<u8>, TlsError> {
     reads
         .recv_timeout(LIMIT)
@@ -267,7 +258,6 @@ fn a_server_that_breaks_the_handshake_is_told_why_it_is_given_up() {
     let (_, trust) = server_config(b"dot");
     let (heard, hears) = channel();
     let addr = server(None, move |stream| {
-        // A record longer than any may be.
         stream.write_all(&[22, 3, 3, 0xff, 0xff]).unwrap();
         let mut said = Vec::new();
         stream.read_to_end(&mut said).unwrap();

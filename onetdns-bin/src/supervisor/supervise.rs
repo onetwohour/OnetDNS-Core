@@ -1,6 +1,3 @@
-//! The supervisor's side: starts the worker, starts it again when it exits abnormally, judges an
-//! update on trial, and links a successor to the worker it takes over from.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -22,41 +19,32 @@ use crate::update::trial::{Startup, Trial, WAIT_REPORT_INTERVAL};
 const RESTARTS_ENV: &str = "ONETDNS_SUPERVISOR_RESTARTS";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-/// A successor that has not introduced itself by then is stopped.
 const HELLO_WAIT: Duration = Duration::from_secs(30);
-/// How long the previous worker may take to end once its successor runs everything.
 const END_GRACE: Duration = Duration::from_secs(30);
 
-/// How to start a worker; the platform adds its end of the channel.
 pub(super) struct WorkerCommand<'a> {
     pub(super) image: &'a Path,
-    /// `argv[0]`, the name ps and service managers show.
+    /// The name ps and service managers show.
     pub(super) program: &'a Path,
     pub(super) args: Vec<OsString>,
     pub(super) env: Vec<(&'static str, OsString)>,
 }
 
-/// A worker process and the supervisor's end of its channel.
 pub(super) struct Worker {
     pub(super) process: Process,
     pub(super) channel: Stream,
     reader: FrameReader,
-    /// Cleared once the worker closes its end.
     open: bool,
-    /// Its hello, until the supervisor answers it.
     hello: Option<Hello>,
     answered: bool,
     ready: bool,
-    /// Asked for a successor; cleared when the supervisor takes up the request.
     wants_successor: bool,
-    /// Started to take over; once it runs everything, this supervisor execs its version.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     follow: bool,
     started: Instant,
 }
 
 impl Worker {
-    /// A worker that has not introduced itself yet.
     fn new(process: Process, channel: Stream) -> Self {
         Worker {
             process,
@@ -73,7 +61,6 @@ impl Worker {
         }
     }
 
-    /// Handles what the worker sent. Fails when it broke the protocol; the caller then ends it.
     fn poll(&mut self) -> Result<(), String> {
         while self.open {
             match self.reader.read(&self.channel) {
@@ -102,8 +89,6 @@ impl Worker {
         Err(format!("It sent message kind {} out of turn", frame.kind))
     }
 
-    /// Lets a worker that does not take over run on its own. Returns the hello of one that speaks
-    /// another handoff protocol, left unanswered.
     fn answer_run(&mut self) -> Result<Option<Hello>, String> {
         let Some(hello) = self.hello.take() else {
             return Ok(None);
@@ -133,7 +118,6 @@ impl Worker {
     }
 }
 
-/// Starts `image` as a worker.
 fn spawn_worker(
     image: &Path,
     program: &Path,
@@ -171,31 +155,23 @@ fn spawn_worker(
     Ok(Worker::new(process, channel))
 }
 
-/// A worker started from the install path to take over from the current one.
 struct Successor {
     worker: Worker,
-    /// Set from its introduction until it is ready: its version is on trial, and the current
-    /// worker holds the link to it.
     trial: Option<Trial>,
 }
 
 enum Failure {
-    /// Not known to have exited, so it is stopped.
     Refused(String),
-    /// Exited and reaped.
     Exited(String),
-    /// Its trial ran out.
     Expired,
 }
 
-/// The current worker was told to end because its successor runs everything.
 struct Ending {
     deadline: Instant,
     killed: bool,
 }
 
 impl Ending {
-    /// Kills the current worker once its time to end has run out.
     fn kill_late(&mut self, current: &Worker) {
         if !self.killed && Instant::now() >= self.deadline {
             onetdns_core::warn!(
@@ -237,7 +213,6 @@ impl Successor {
         })
     }
 
-    /// Moves it along once; ending the current worker once it is ready.
     fn step(&mut self, current: &Worker, ending: &mut Option<Ending>) -> Option<Failure> {
         let worker = &mut self.worker;
         if let Err(error) = worker.poll() {
@@ -275,8 +250,7 @@ impl Successor {
         if ending.is_some() {
             return None;
         }
-        // Checked after the channel: a ready it sent before it exited must not end the running
-        // version.
+        // After the channel: a ready sent before an exit must not end the running version.
         match worker.process.try_wait() {
             Ok(None) => {}
             Ok(Some(status)) => {
@@ -324,10 +298,7 @@ impl Successor {
             .then_some(Failure::Expired)
     }
 
-    /// Stops it unless it exited. Without a trial it took nothing over, and the current worker
-    /// restarts the way it does without a successor. Otherwise the update is put back, and the
-    /// current worker is told to serve on once the new version is known to have ended. Returns the
-    /// trial and reason of an update it could not put back.
+    /// Returns an update it could not put back.
     fn give_up(self, current: Option<&Worker>, failure: Failure) -> Option<(Trial, String)> {
         let Successor { worker, trial } = self;
         let ended = matches!(failure, Failure::Exited(_)) || kill_child(&worker, None);
@@ -355,8 +326,6 @@ impl Successor {
     }
 }
 
-/// Gives the successor its end of a new link to take over through, and the current worker its end
-/// to hand over through.
 fn link(successor: &Worker, current: &Worker) -> std::io::Result<()> {
     let (handing, taking) = wire::pair()?;
     wire::send(
@@ -398,7 +367,6 @@ fn terminate_child(child: &Worker, console: Option<&ChildConsole>) {
     kill_child(child, console);
 }
 
-/// Whether it was reaped.
 fn kill_child(child: &Worker, console: Option<&ChildConsole>) -> bool {
     child.process.kill();
     match child.process.wait() {
@@ -415,8 +383,7 @@ fn kill_child(child: &Worker, console: Option<&ChildConsole>) -> bool {
     }
 }
 
-/// Puts the version an update swapped in on trial before its first worker starts, as the supervisor
-/// of the previous version: a worker that fails before it says hello is reverted too.
+/// Before the first worker starts, so one that fails before its hello is reverted too.
 fn trial_after_update() -> Option<Trial> {
     match crate::update::trial::for_installed() {
         Ok(trial) => Some(trial),
@@ -427,7 +394,6 @@ fn trial_after_update() -> Option<Trial> {
     }
 }
 
-/// Gives the workers the path of the config file a start reads.
 pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     let config_path = crate::config::auto::start_config(config_path, no_web)?;
     match supervise(
@@ -442,9 +408,7 @@ pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     }
 }
 
-/// Run by the Windows service, which creates no config file: without `--config` it runs on
-/// defaults. `starting` is called while the update record is handled and `ready` once a worker is
-/// ready, so the service can report both to the service manager.
+/// Creates no config file: without `--config` it runs on defaults.
 #[cfg(windows)]
 pub fn run_service(
     config_path: Option<PathBuf>,
@@ -455,19 +419,12 @@ pub fn run_service(
     supervise(config_path, false, stop, starting, Some(ready))
 }
 
-/// How supervising ended.
 pub enum Ended {
     Stopped,
-    /// The installed version has to supervise in this supervisor's place: a worker started from
-    /// the install path speaks another handoff protocol, this supervisor could not exec the
-    /// version its worker runs, or the update on trial was put back after supervising failed.
+    /// The installed version has to supervise in its place.
     Superseded,
 }
 
-/// Supervises workers until `stop` is raised. Also settles updates: a new version that exits before
-/// ready or misses its deadline is reverted, a child's update exit starts the swapped executable,
-/// and a successor that took over is handed to the supervisor of its own version where the platform
-/// can exec one.
 fn supervise(
     config_path: Option<PathBuf>,
     no_web: bool,
@@ -506,8 +463,6 @@ fn supervise(
     }
 }
 
-/// A supervisor that fails while an update is on trial puts it back, and the restored version
-/// supervises in its place.
 fn put_back(
     trial: Option<Trial>,
     error: Box<dyn std::error::Error + Send + Sync>,
@@ -519,44 +474,32 @@ fn put_back(
     }
 }
 
-/// What the supervisor carries from one worker to the next.
 struct Supervisor {
     config_path: Option<PathBuf>,
     no_web: bool,
     stop: Arc<Signal>,
     program: PathBuf,
     console: Option<ChildConsole>,
-    /// Called once, when a worker is first ready.
     ready: Option<Box<dyn FnOnce()>>,
-    /// The version the workers run is on trial.
     trial: Option<Trial>,
-    /// An update whose version no longer runs, with why it goes back: putting it back failed, so it
-    /// is tried again each time its deadline passes. It keeps the update lock meanwhile, so no
-    /// other update replaces the version it restores.
+    /// Keeps the update lock, so nothing replaces the version it restores.
     unreverted: Option<(Trial, String)>,
     policy: RestartPolicy,
     restarts: u64,
-    /// The user to drop to once a worker is ready; taken when the supervisor drops to it.
     #[cfg(target_os = "linux")]
     run_as: Option<(String, Option<String>)>,
-    /// This supervisor could not exec the version its worker runs; it gives way to the installed
-    /// version before it starts another worker, which it would start from its own older image.
+    /// Gives way to the installed version before it starts another worker.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     behind: bool,
 }
 
-/// How watching one worker ended.
 enum Watched {
-    /// `stop` was raised and the workers are stopped.
     Stopped,
-    /// The worker spoke another handoff protocol and was killed.
     Superseded,
-    /// The worker was stopped to put the previous version back; the next one starts at once.
     Reverted,
     Exited(Exit),
 }
 
-/// What the restart policy weighs of an exited worker.
 struct Exit {
     status: ExitStatus,
     ready: bool,
@@ -564,7 +507,6 @@ struct Exit {
 }
 
 impl Supervisor {
-    /// `adopted` when it takes over a worker another supervisor handed down.
     fn new(
         config_path: Option<PathBuf>,
         no_web: bool,
@@ -606,7 +548,6 @@ impl Supervisor {
         })
     }
 
-    /// `starting` is called while no worker has been ready yet.
     fn run(&mut self, mut next: Option<Worker>, starting: &mut dyn FnMut()) -> BoxResult<Ended> {
         loop {
             if self.stop.is_raised() {
@@ -650,7 +591,6 @@ impl Supervisor {
         Ok(child)
     }
 
-    /// Watches `child`, and the successor that takes over from it, until it ends.
     fn watch(&mut self, mut child: Worker, starting: &mut dyn FnMut()) -> BoxResult<Watched> {
         let mut successor: Option<Successor> = None;
         let mut ending: Option<Ending> = None;
@@ -744,7 +684,6 @@ impl Supervisor {
         }
     }
 
-    /// Reports readiness to the caller once, and confirms the update on trial.
     fn settle_ready(&mut self) {
         if let Some(ready) = self.ready.take() {
             ready();
@@ -754,8 +693,6 @@ impl Supervisor {
         }
     }
 
-    /// Puts back the updates whose deadline passed. True when it put back the version the workers
-    /// run and stopped `child`, so the restored version starts next.
     fn revert_due(&mut self, child: &Worker) -> BoxResult<bool> {
         if let Some((trial, reason)) = self.unreverted.take_if(|(trial, _)| trial.expired()) {
             self.keep_unreverted(trial.revert(&reason).err().map(|trial| (trial, reason)));
@@ -772,15 +709,12 @@ impl Supervisor {
         Ok(true)
     }
 
-    /// Holds an update `left` that could not be put back, to try again.
     fn keep_unreverted(&mut self, left: Option<(Trial, String)>) {
         if left.is_some() {
             self.unreverted = left;
         }
     }
 
-    /// Drops to `run_as` once a worker is ready. Failing that, or losing the right to start the
-    /// worker again, stops the service.
     #[cfg(target_os = "linux")]
     fn drop_privileges(&mut self, child: &Worker) -> BoxResult<()> {
         let Some((user, group)) = self.run_as.take() else {
@@ -809,7 +743,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Hands a successor that took over to the supervisor of its own version.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn hand_down(&mut self, child: &mut Worker) {
         if !child.follow {
@@ -825,7 +758,6 @@ impl Supervisor {
         self.behind = true;
     }
 
-    /// Starts the installed version beside `child` to take over, or tells `child` why it cannot.
     fn start_successor(&self, child: &Worker) -> Option<Successor> {
         match Successor::start(
             &self.program,
@@ -843,8 +775,6 @@ impl Supervisor {
         }
     }
 
-    /// Settles an update the exit decides, or applies the restart policy. False when a stop
-    /// arrived.
     fn after_exit(&mut self, exit: Exit) -> BoxResult<bool> {
         let Exit {
             status,

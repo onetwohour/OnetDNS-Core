@@ -1,7 +1,4 @@
-//! One query of the log as bytes: a fixed header that searches and totals read in place, the name
-//! in uncompressed wire form, then tagged fields. Readers skip tags they do not know, so a field can
-//! be added without a new format or rewriting saved logs. A record holding a value only a later
-//! version knows, such as a new action, is kept and masked like any other but not shown.
+//! Readers skip tags they do not know, so adding a field changes no saved log.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -15,11 +12,8 @@ use crate::metrics::{Action, AnonymizePrefixes};
 pub(crate) const HEADER_LEN: usize = 40;
 /// Tagged fields that would grow a record past this are left out.
 pub(crate) const MAX_RECORD: usize = 2048;
-/// Text fields keep at most this many bytes, cut at a character boundary.
 const MAX_TEXT: usize = 512;
-/// Answers listed one by one; the rest are only counted.
 const MAX_LISTED: usize = 5;
-/// The longest answers field the wire cache keeps.
 const MAX_ANSWERS: usize = 1024;
 
 const LEN: usize = 0;
@@ -37,28 +31,19 @@ const CLIENT: usize = 24;
 const RCODE_NONE: u16 = 0xFFFF;
 const RCODE_DROPPED: u16 = 0xFFFE;
 
-/// Bits of a record's flags word.
 pub mod flag {
-    /// Counted in the top lists.
     pub const STAT: u16 = 1;
-    /// Answered from the cache.
     pub const CACHE_HIT: u16 = 1 << 1;
-    /// The response carried AD.
     pub const SECURE: u16 = 1 << 2;
-    /// The response had TC set, or the transport sent only part of it.
     pub const TRUNCATED: u16 = 1 << 3;
-    /// The client proved who it is with a certificate or a token.
     pub const AUTHENTICATED: u16 = 1 << 4;
-    /// The query carried OPT.
     pub const EDNS: u16 = 1 << 5;
     pub const DO: u16 = 1 << 6;
     pub const CD: u16 = 1 << 7;
     pub const RD: u16 = 1 << 8;
-    /// The response had AA set.
     pub const AUTHORITATIVE: u16 = 1 << 9;
 }
 
-/// Flags as the API names them; [`flag::STAT`] is internal.
 pub(crate) const FLAG_NAMES: [(u16, &str); 9] = [
     (flag::CACHE_HIT, "cache_hit"),
     (flag::SECURE, "secure"),
@@ -71,27 +56,23 @@ pub(crate) const FLAG_NAMES: [(u16, &str); 9] = [
     (flag::AUTHORITATIVE, "authoritative"),
 ];
 
-/// Tags of the fields after the name. Numbers are stored; never reuse one.
+/// These numbers are stored; never reuse one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Tag {
     Reason = 1,
     Stage = 2,
     Detail = 3,
-    /// u16 count of the answer section, then up to five answers, each a u16 type, a u16 length
-    /// and what the log shows of its data; see [`write_answer_data`].
+    /// A u16 count, then up to five answers, each a u16 type, a u16 length and its data.
     Answers = 4,
     Upstream = 5,
     Rule = 6,
     List = 7,
     ClientId = 8,
-    /// u16, bytes of the response the client got.
     ResponseSize = 9,
-    /// The answers as text, in records read from a log saved before answers were kept as data.
+    /// In records of logs saved before answers were kept as data.
     AnswersText = 10,
-    /// The name of the client entry the client matched.
     Profile = 11,
-    /// One byte, the [`ClientSource::code`] of what matched [`Tag::Profile`].
     ProfileBy = 12,
 }
 
@@ -113,14 +94,11 @@ impl Tag {
     }
 }
 
-/// What the client got back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rcode {
-    /// The log shows an empty rcode.
     #[default]
     None,
     Code(u16),
-    /// No response was sent.
     Dropped,
 }
 
@@ -149,7 +127,6 @@ impl Rcode {
         }
     }
 
-    /// Reads back what [`Rcode::name`] wrote; text it never writes reads as [`Rcode::None`].
     pub(crate) fn from_name(name: &str) -> Rcode {
         match name {
             "DROPPED" => Rcode::Dropped,
@@ -197,19 +174,15 @@ pub fn rcode_name(code: u16) -> Cow<'static, str> {
     }
 }
 
-/// The answer section of the response.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Answers<'a> {
     #[default]
     None,
-    /// From [`encode_answers`], as the wire cache keeps it.
     Encoded(&'a [u8]),
     Records(&'a [Record]),
-    /// Already text, as logs saved before answers were kept as data have them.
     Text(&'a str),
 }
 
-/// What a query's record holds besides the fields every query has.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EventDiag<'a> {
     pub rcode: Rcode,
@@ -218,15 +191,11 @@ pub struct EventDiag<'a> {
     pub detail: &'a str,
     pub answers: Answers<'a>,
     pub upstream: &'a str,
-    /// Empty when the rule belongs to no list.
     pub rule: &'a str,
     pub list: &'a str,
     pub client_id: &'a str,
-    /// The client entry's name and what matched it.
     pub profile: Option<(&'a str, ClientSource)>,
-    /// Bits from [`flag`].
     pub flags: u16,
-    /// 0 when unknown.
     pub response_size: u16,
 }
 
@@ -236,14 +205,12 @@ pub(crate) struct Entry<'a> {
     pub(crate) transport: Transport,
     pub(crate) action: Action,
     pub(crate) client: IpAddr,
-    /// Uncompressed wire form.
     pub(crate) qname: Option<&'a [u8]>,
     pub(crate) qtype: Option<RecordType>,
     pub(crate) stat: bool,
     pub(crate) diag: &'a EventDiag<'a>,
 }
 
-/// Appends one record to `out`.
 pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     let start = out.len();
     let name = entry
@@ -280,8 +247,7 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out.extend_from_slice(name);
 
     let diag = entry.diag;
-    // Who asked goes before the fields the cap cuts, and a policy whole or not at all: a cut name
-    // could be another entry's.
+    // Before the fields the cap cuts: a cut policy name could be another entry's.
     put_text(out, start, Tag::ClientId, diag.client_id);
     if let Some((policy, by)) = diag.profile {
         if 3 + policy.len() + 4 <= room(out, start) {
@@ -329,14 +295,12 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out[start + LEN..start + LEN + 2].copy_from_slice(&len.to_le_bytes());
 }
 
-/// The messages that went out for one query, as their headers tell.
 #[derive(Debug, Default)]
 pub(crate) struct Delivery {
     bytes: usize,
     truncated: bool,
     answered: bool,
-    /// The first header rcode other than NOERROR. A header holds only the low four bits of an
-    /// extended rcode.
+    /// A header holds only the low four bits of an extended rcode.
     rcode: u8,
 }
 
@@ -353,16 +317,12 @@ impl Delivery {
         }
     }
 
-    /// Nothing more goes out. With part of the response sent, the client has it truncated.
     pub(crate) fn cut(&mut self) {
         self.truncated |= self.bytes > 0;
     }
 }
 
-/// Completes `record`, the only record in it, encoded before the response was, so that it shows
-/// what the client got. A response the transport cut or replaced lost its answers, a replaced one
-/// its rcode too, and a query that got nothing shows as dropped. A full record goes without the
-/// size.
+/// `record` must hold one record only.
 pub(crate) fn add_response(record: &mut Vec<u8>, sent: &Delivery) {
     let rcode = match Rcode::from_bits(u16::from_le_bytes([record[RCODE], record[RCODE + 1]])) {
         _ if sent.bytes == 0 => Rcode::Dropped,
@@ -389,7 +349,6 @@ pub(crate) fn add_response(record: &mut Vec<u8>, sent: &Delivery) {
     record[LEN..LEN + 2].copy_from_slice(&len.to_le_bytes());
 }
 
-/// Where the field with `tag` lies in `record`, from its tag to the end of its value.
 fn field_span(record: &[u8], tag: Tag) -> Option<std::ops::Range<usize>> {
     let mut at = HEADER_LEN + record[NAME_LEN] as usize;
     while at + 3 <= record.len() {
@@ -412,7 +371,6 @@ fn profile_by(value: &[u8]) -> Option<ClientSource> {
     }
 }
 
-/// Bytes a field value may still take in the record starting at `start`, after its tag and length.
 fn room(out: &[u8], start: usize) -> usize {
     MAX_RECORD.saturating_sub(out.len() - start)
 }
@@ -431,12 +389,10 @@ fn put_text(out: &mut Vec<u8>, start: usize, tag: Tag, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
-/// The answers field of a record, for keeping beside a cached response.
 pub fn encode_answers(out: &mut Vec<u8>, records: &[Record]) {
     append_answers(out, records, MAX_ANSWERS);
 }
 
-/// Appends the answers field, `limit` bytes at most; answers that would pass it are only counted.
 fn append_answers(out: &mut Vec<u8>, records: &[Record], limit: usize) {
     let start = out.len();
     let total = u16::try_from(records.len()).unwrap_or(u16::MAX);
@@ -455,9 +411,7 @@ fn append_answers(out: &mut Vec<u8>, records: &[Record], limit: usize) {
     }
 }
 
-/// The bytes [`write_rdata_brief`] would format, so the worker formats nothing: the address
-/// octets, the name in wire form, numbers big-endian before a name, or the first TXT string cut to
-/// 255 bytes. Other types keep none.
+/// Raw, so the worker formats nothing.
 fn write_answer_data(out: &mut Vec<u8>, rdata: &RData) {
     match rdata {
         RData::A(ip) => out.extend_from_slice(&ip.octets()),
@@ -493,7 +447,6 @@ fn write_answer_data(out: &mut Vec<u8>, rdata: &RData) {
     }
 }
 
-/// The answers in `value`, a field [`valid_answers`] accepted.
 fn answers(value: &[u8]) -> impl Iterator<Item = (RecordType, &[u8])> {
     let mut at = 2;
     std::iter::from_fn(move || {
@@ -544,8 +497,6 @@ fn valid_answer_data(rtype: RecordType, data: &[u8]) -> bool {
     }
 }
 
-/// Up to five answers as `TYPE value`, joined by ` · `, then how many more there were; the same
-/// text [`write_rdata_summary`] gives.
 fn write_answers_text(out: &mut impl fmt::Write, value: &[u8]) -> fmt::Result {
     let total = usize::from(u16::from_le_bytes([value[0], value[1]]));
     let mut listed = 0;
@@ -566,7 +517,6 @@ fn write_answers_text(out: &mut impl fmt::Write, value: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// As [`write_rdata_brief`] writes it, from what [`write_answer_data`] kept.
 fn write_answer_brief(out: &mut impl fmt::Write, rtype: RecordType, data: &[u8]) -> fmt::Result {
     match rtype {
         RecordType::A => {
@@ -612,7 +562,6 @@ fn write_answer_brief(out: &mut impl fmt::Write, rtype: RecordType, data: &[u8])
     }
 }
 
-/// The labels of a wire name, up to the root or to where the bytes run out.
 fn wire_labels(wire: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = wire;
     std::iter::from_fn(move || {
@@ -623,7 +572,6 @@ fn wire_labels(wire: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// Lower case, escaped, without the final dot; the root is a dot.
 fn write_name<'a>(
     out: &mut impl fmt::Write,
     labels: impl Iterator<Item = &'a [u8]>,
@@ -646,7 +594,6 @@ pub(crate) fn cut(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-/// Appends text up to a byte budget, cutting at a character boundary.
 pub struct Capped<'a> {
     out: &'a mut Vec<u8>,
     left: usize,
@@ -665,7 +612,6 @@ impl fmt::Write for Capped<'_> {
     }
 }
 
-/// Up to five answers as `TYPE value`, joined by ` · `, then how many more there were.
 pub fn write_rdata_summary<'a>(
     out: &mut impl fmt::Write,
     records: impl ExactSizeIterator<Item = (RecordType, &'a RData)>,
@@ -685,7 +631,6 @@ pub fn write_rdata_summary<'a>(
     Ok(())
 }
 
-/// A space and the part of the data a log reader needs; nothing for types it does not show.
 fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData) -> fmt::Result {
     match rdata {
         RData::A(ip) => write!(out, " {ip}"),
@@ -735,8 +680,7 @@ fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData) -> fmt::Result {
     }
 }
 
-/// Length bytes of 1 to 63 followed by that many bytes, ending with the root label, 255 bytes at
-/// most.
+/// At most 255 bytes.
 pub(crate) fn valid_wire_name(wire: &[u8]) -> bool {
     if wire.is_empty() || wire.len() > 255 {
         return false;
@@ -754,12 +698,10 @@ pub(crate) fn valid_wire_name(wire: &[u8]) -> bool {
     false
 }
 
-/// A record cut out by its length, whatever it holds.
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a>(&'a [u8]);
 
 impl<'a> Frame<'a> {
-    /// The record at the start of `bytes`, if its length fits.
     pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         let len = u16::from_le_bytes(bytes.get(LEN..LEN + 2)?.try_into().ok()?) as usize;
         if !(HEADER_LEN..=MAX_RECORD).contains(&len) {
@@ -776,7 +718,6 @@ impl<'a> Frame<'a> {
         u64::from_le_bytes(self.0[TS..TS + 8].try_into().unwrap_or_default())
     }
 
-    /// The record, if all of it is well formed and this version knows its values.
     pub(crate) fn view(self) -> Option<RecordView<'a>> {
         let (record, len) = (self.0, self.0.len());
         if record[ACTION] as usize >= Action::ALL.len()
@@ -815,13 +756,10 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// A record checked when it was read, so its accessors cannot fail.
 #[derive(Clone, Copy)]
 pub(crate) struct RecordView<'a>(&'a [u8]);
 
 impl<'a> RecordView<'a> {
-    /// The record at the start of `bytes`, if all of it is well formed and this version knows its
-    /// values.
     pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         Frame::parse(bytes)?.view()
     }
@@ -846,7 +784,6 @@ impl<'a> RecordView<'a> {
         u32::from_le_bytes(self.0[LATENCY..LATENCY + 4].try_into().unwrap_or_default())
     }
 
-    /// None for a query that had no question.
     pub(crate) fn qtype(&self) -> Option<RecordType> {
         let qtype = u16::from_le_bytes([self.0[QTYPE], self.0[QTYPE + 1]]);
         (qtype != 0).then_some(RecordType(qtype))
@@ -870,7 +807,6 @@ impl<'a> RecordView<'a> {
         }
     }
 
-    /// Empty for a query that had no question.
     pub(crate) fn name_wire(&self) -> &'a [u8] {
         &self.0[HEADER_LEN..HEADER_LEN + self.0[NAME_LEN] as usize]
     }
@@ -884,7 +820,6 @@ impl<'a> RecordView<'a> {
         }
     }
 
-    /// The name's wire form in lower case, as the top lists key it.
     pub(crate) fn lower_name_wire<'b>(&self, out: &'b mut [u8; 255]) -> Option<&'b [u8]> {
         let wire = self.name_wire();
         if wire.is_empty() {
@@ -902,7 +837,6 @@ impl<'a> RecordView<'a> {
         field_span(self.0, tag).map(|span| &self.0[span.start + 3..span.end])
     }
 
-    /// Bit `n` for each tag `n` below 32 the record has.
     pub(crate) fn tag_mask(&self) -> u32 {
         let mut mask = 0;
         let mut at = HEADER_LEN + self.0[NAME_LEN] as usize;
@@ -915,8 +849,6 @@ impl<'a> RecordView<'a> {
         mask
     }
 
-    /// Where the answer came from; cache hits carry a flag instead and read as `cache`, as the
-    /// log has always shown them.
     pub(crate) fn upstream(&self) -> &'a str {
         match self.text(Tag::Upstream) {
             "" if self.flags() & flag::CACHE_HIT != 0 => "cache",
@@ -924,7 +856,6 @@ impl<'a> RecordView<'a> {
         }
     }
 
-    /// Replaces `out` with the answers as text, empty when the record has none.
     pub(crate) fn answers_text(&self, out: &mut Vec<u8>) {
         out.clear();
         if let Some(value) = self.field(Tag::Answers) {
@@ -932,14 +863,12 @@ impl<'a> RecordView<'a> {
                 out,
                 left: MAX_TEXT * 4,
             };
-            // A full sink ends the text early, which keeps what fitted.
             let _ = write_answers_text(&mut sink, value);
         } else if let Some(text) = self.field(Tag::AnswersText) {
             out.extend_from_slice(text);
         }
     }
 
-    /// Empty when the record has no such field.
     pub(crate) fn text(&self, tag: Tag) -> &'a str {
         self.field(tag)
             .and_then(|value| std::str::from_utf8(value).ok())
@@ -950,7 +879,6 @@ impl<'a> RecordView<'a> {
         self.field(Tag::ProfileBy).and_then(profile_by)
     }
 
-    /// 0 when unknown.
     pub(crate) fn response_size(&self) -> u16 {
         self.field(Tag::ResponseSize)
             .and_then(|value| value.try_into().ok())
@@ -959,8 +887,7 @@ impl<'a> RecordView<'a> {
     }
 }
 
-/// Masks the client of the record at the start of `bytes` in place, whatever else the record
-/// holds. An address of a family this version does not know is cleared.
+/// An address of a family this version does not know is cleared.
 pub(crate) fn mask_client(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
     let Some(family) = Frame::parse(bytes).map(|frame| frame.0[FAMILY]) else {
         return;
@@ -980,8 +907,6 @@ pub(crate) fn mask_client(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
     }
 }
 
-/// Replaces `out` with the query name as the dashboard shows it, in lower case, for matching search
-/// text. Empty for a query without a question.
 pub(crate) fn name_text(wire: &[u8], out: &mut Vec<u8>) {
     out.clear();
     if !wire.is_empty() {

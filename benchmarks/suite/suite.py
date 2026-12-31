@@ -29,37 +29,24 @@ from scenarios import MIX, SCENARIOS, Scenario
 
 PORTS = {"udp": engines.PORT, "tcp": engines.PORT, "dot": engines.DOT_PORT, "doh": engines.DOH_PORT,
          "doq": engines.DOT_PORT, "doh3": engines.DOH_PORT}
-# Where `cargo build --release --manifest-path tools/dnsload/Cargo.toml` puts the generator.
 DNSLOAD = Path(__file__).resolve().parents[2] / "tools/dnsload/target/release/onetdns-dnsload"
-# The delegation hierarchy each role recurses through; forwarding needs none.
 HIERARCHY = {"recurse": "plain", "validate": "dnssec"}
 QTYPE_A, QTYPE_SOA = 1, 6
-# Legs run long enough that the generator's start and drain stay a few percent of them; a fixed
-# rate runs until its p99 rests on 30 queries above it.
+# A fixed rate runs until its p99 rests on 30 queries above it.
 SECONDS = 10
 SAMPLES = 3_000
-# A closed loop keeps this many queries in flight. Four cores answering a million queries a
-# second over loopback's 30 µs round trips need 30 by Little's law; this is four times that, and
-# well under the 220 or so small datagrams a socket's default receive buffer holds, so an engine
-# that reads them all from one socket drops none.
+# Four times what Little's law asks at 1M qps and 30 us; a socket buffer holds 220.
 CLOSED_LOOP = 128
-# A dnsload thread sends UDP about as fast as a core of the fastest engine answers, so two for
-# each core leave none waiting on the generator; more would only take the host's CPU time from
-# it. Any other transport costs a generator thread far more, so it gets every generator CPU.
+# A thread sends UDP about as fast as a core of the fastest engine answers.
 THREADS_PER_CORE = 2
-# The generators give up on a query after this many seconds, dnsperf's default; a fixed rate
-# keeps that much in flight so it does not stall behind lost queries.
+# dnsperf's default.
 TIMEOUT = 5
 # A dnsload thread tells its queries apart by their 16-bit ID.
 IDS_PER_THREAD = 1 << 16
-# The realistic mix: the warm pass, and the measured list, which repeats at high rates.
 MIX_WARM, MIX_MEASURE = 500_000, 1_000_000
-# A warm pass ends when its list does; this only stops one an engine stalled.
+# Only stops a pass that an engine stalled.
 WARM_SECONDS = 300
-# An idle engine is watched this long before its memory is read, so work it started in the
-# background has finished.
 IDLE_SECONDS = 10
-# An engine may take this long to answer, a million-rule list and a signed hierarchy loaded.
 READY_SECONDS = 600
 
 
@@ -265,9 +252,7 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
         transport=transport, upstream=scenario.upstream, defaults=scenario.defaults)
     process = None
     try:
-        # Only the measured load crosses the scenario's network. Under its delay, an engine slow
-        # to warm would stop at the warm pass's time limit and be measured with a colder cache
-        # than the others.
+        # Under the network's delay, a slow engine would be measured with a colder cache.
         ctx.network.condition(0, 0)
         environment = {**os.environ, **engine.environment(work, setup)}
         argv = engine.launch(work, setup)
@@ -428,8 +413,6 @@ def main() -> None:
                                   "transport": transport, "cores": cores, "rate": rate}
                         if key(record) in done:
                             continue
-                        # A forwarding leg leaves a running hierarchy idle rather than restart it
-                        # for the next recursion leg.
                         world.require(HIERARCHY.get(scenario.role, world.hierarchy))
                         record |= {"rtt_ms": scenario.rtt_ms, "loss": scenario.loss,
                                    "upstream": scenario.upstream,

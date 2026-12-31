@@ -16,7 +16,6 @@ use crate::testing::tls::{dot_upstream, server_config, Script};
 use crate::testing::{answer_for, query, spawn_tcp_answerer, AfterAnswer};
 
 const PATIENCE: Duration = Duration::from_secs(30);
-/// Far less than a query may take, and more than a new connection on loopback does.
 const SOON: Duration = Duration::from_secs(10);
 const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
 
@@ -29,7 +28,6 @@ fn ask(server: SocketAddr) -> Result<Message, ForwardError> {
     ask_over(Path::to(server, None), PATIENCE)
 }
 
-/// The answer to the query that comes in on `stream`.
 fn framed_answer(stream: &mut impl Read) -> Vec<u8> {
     let mut len = [0; 2];
     stream.read_exact(&mut len).unwrap();
@@ -39,7 +37,6 @@ fn framed_answer(stream: &mut impl Read) -> Vec<u8> {
     framed(&answer.try_encode().unwrap()).unwrap()
 }
 
-/// A server that hands its first connection, with the answer to the query on it, to `serve`.
 fn scripted(serve: impl FnOnce(TcpStream, Vec<u8>) + Send + 'static) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -51,7 +48,6 @@ fn scripted(serve: impl FnOnce(TcpStream, Vec<u8>) + Send + 'static) -> SocketAd
     addr
 }
 
-/// `scripted` over DoT; `serve` gets the connection taken apart.
 fn scripted_dot(
     serve: impl FnOnce(TlsConnection, TcpStream, Vec<u8>) + Send + 'static,
 ) -> SocketAddr {
@@ -69,7 +65,6 @@ fn scripted_dot(
     addr
 }
 
-/// Drives the exchange as a loop that polls many does, until `enough` or its end.
 fn driven_until(
     exchange: &mut ConnectionExchange,
     poller: &Poller,
@@ -112,8 +107,6 @@ fn an_answered_exchange_keeps_its_connection_for_the_next() {
 }
 
 #[test]
-/// Authoritative servers may close idle connections within seconds; if a closed kept connection
-/// failed the query or waited for the timeout, reuse would do harm.
 fn a_kept_connection_the_server_closed_costs_the_query_nothing() {
     let (server, accepted) = spawn_tcp_answerer(AfterAnswer::Close);
     for _ in 0..3 {
@@ -125,7 +118,6 @@ fn a_kept_connection_the_server_closed_costs_the_query_nothing() {
 }
 
 #[test]
-/// Some authoritative servers acknowledge a second query on a connection but never answer it.
 fn connections_a_server_leaves_unanswered_are_given_up_and_kept_no_more() {
     let (server, accepted) = spawn_tcp_answerer(AfterAnswer::Ignore);
     ask(server).expect("첫 질의");
@@ -197,7 +189,6 @@ fn a_query_with_no_time_left_says_nothing_about_the_kept_connection() {
 #[test]
 fn an_answer_with_another_id_is_refused() {
     let server = scripted(|mut stream, mut answer| {
-        // The ID comes behind the length.
         answer[2] ^= 1;
         stream.write_all(&answer).unwrap();
     });
@@ -261,7 +252,6 @@ fn a_connection_without_its_answer_is_not_kept() {
 }
 
 #[test]
-/// The next query would read what is left as its own answer.
 fn a_connection_with_more_than_the_answer_is_not_kept() {
     for more in [0, 1, 2, usize::MAX] {
         let (sent, all_sent) = channel();
@@ -280,11 +270,8 @@ fn a_connection_with_more_than_the_answer_is_not_kept() {
     }
 }
 
-/// Whether a DoT connection takes another query after its answer, when `more` comes in a record
-/// behind it.
 fn reusable_after(more: fn(&mut TlsConnection, &[u8], &mut Vec<u8>)) -> bool {
     let server = scripted_dot(move |mut tls, mut socket, answer| {
-        // In one write, so that they arrive together.
         let mut bytes = Vec::new();
         tls.seal(&answer, &mut bytes).unwrap();
         more(&mut tls, &answer, &mut bytes);
@@ -326,7 +313,6 @@ fn a_kept_connection_with_half_a_record_takes_no_query() {
         tls.seal(&answer, &mut bytes).unwrap();
         socket.write_all(&bytes).unwrap();
         gone.recv().unwrap();
-        // The start of a record header.
         socket.write_all(&[23, 3, 3]).unwrap();
         let _ = gone.recv();
     });
@@ -407,7 +393,6 @@ fn an_exchange_that_waits_takes_no_more_than_it_weighs() {
             );
             exchange
         };
-        // The first leaves behind what the thread keeps.
         drop(waiting());
         let takes = size_of::<ConnectionExchange>() + test_alloc::kept(waiting);
         assert!(
@@ -433,7 +418,6 @@ fn handshakes_stop_where_their_memory_does() {
 }
 
 #[test]
-/// The pool counts a connection as this much here and as much in the kernel.
 fn a_connection_at_rest_takes_no_more_than_the_pool_counts() {
     let (tcp, _) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
     let dot = dot_upstream(ANSWER, Script::Each);

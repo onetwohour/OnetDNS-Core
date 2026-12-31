@@ -2,7 +2,6 @@ use super::*;
 use std::str::FromStr;
 
 #[test]
-/// Each parameter lands in its condition, and an empty value counts as not given.
 fn search_parameters_become_conditions() {
     let params = format!(
         "q=Ads+Net&domain=Example.COM&client=192.0.2.0%2F24&action=blocked,denied&transport={}\

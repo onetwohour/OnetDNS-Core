@@ -18,7 +18,6 @@ pub(crate) use script::{seen, Finish, Script};
 
 pub(crate) const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
-/// A server whose `workers` workers all read one loopback socket, and a client for it.
 pub(crate) fn server<H: Handler>(
     handler: Arc<H>,
     workers: usize,
@@ -68,7 +67,6 @@ pub(crate) fn query_wire(id: u16, name: &str) -> Vec<u8> {
     query.try_encode().unwrap()
 }
 
-/// A header that announces two questions, in front of one.
 pub(crate) fn unparsable(id: u16) -> Vec<u8> {
     let mut packet = vec![0u8; 12];
     packet[0..2].copy_from_slice(&id.to_be_bytes());
@@ -84,7 +82,6 @@ pub(crate) fn framed(packet: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// The PROXY header of a client at 192.0.2.7:5300, with `tlvs` bytes after the addresses.
 pub(crate) fn v2_ipv4(tlvs: usize) -> Vec<u8> {
     let mut header = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
     header.extend_from_slice(&[0x21, 0x11]);
@@ -133,7 +130,6 @@ impl Handler for EchoA {
     }
 }
 
-/// FORMERR for what cannot be parsed, NOERROR for the rest.
 pub(crate) struct FormErr;
 
 impl Handler for FormErr {
@@ -150,8 +146,6 @@ impl Handler for FormErr {
     }
 }
 
-/// Waits on `slow.example` until `open` is called, as on an upstream, and answers the rest at
-/// once. Its lane leaves `slow.example` to the synchronous path and answers the rest.
 #[derive(Default)]
 pub(crate) struct SlowFallback {
     open: Mutex<bool>,
