@@ -15,6 +15,26 @@ fn records_are_given_in_canonical_order_each_once() {
 }
 
 #[test]
+fn transfer_messages_are_full_and_leave_room_for_what_is_added() {
+    let mut records = zone().axfr_records();
+    let soa = records.pop().unwrap();
+    records.extend((0..300u16).map(|index| Record {
+        name: n(&format!("r{index}.example.com")),
+        rdata: onetdns_proto::RData::Unknown(65280, vec![0; 1000]),
+        rtype: RecordType(65280),
+        ..soa.clone()
+    }));
+    records.push(soa);
+    let zone = Zone::from_records(records).unwrap();
+    let templates = zone.axfr_wire_templates().unwrap();
+    let room = MAX_DNS_WIRE_LEN - OPT - TSIG_ROOM;
+    assert!(templates.len() > 2);
+    assert!(templates.iter().all(|message| message.len() <= room));
+    let full = &templates[..templates.len() - 1];
+    assert!(full.iter().all(|message| message.len() > room - 4000));
+}
+
+#[test]
 fn from_records_roundtrips_axfr() {
     let axfr = zone().axfr_records();
     let z2 = Zone::from_records(axfr).unwrap();

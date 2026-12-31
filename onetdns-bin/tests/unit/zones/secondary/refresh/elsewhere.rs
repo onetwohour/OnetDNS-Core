@@ -22,10 +22,10 @@ fn a_name_another_source_serves_is_not_asked_or_held() {
         (None, None),
         "다른 원본이 둔 영역으로 만료 시각을 잡았습니다"
     );
-    refresh.start_due_probes(uptime().as_secs());
+    refresh.start_due(uptime().as_secs());
     assert_eq!(
-        refresh.prober.len(),
-        0,
+        (refresh.prober.len(), refresh.schedule.waiting_at(primary)),
+        (0, 0),
         "다른 원본이 제공하는 이름을 primary에 물었습니다"
     );
     assert_eq!(

@@ -1,4 +1,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Instant;
+
+use onetdns_core::signal::Signal;
+use onetdns_core::tcp::{DeadlineTcp, SUSPECT_AFTER};
 
 pub(super) struct UrlForm {
     pub(super) schemes: [&'static str; 2],
@@ -84,6 +89,19 @@ pub(super) fn split_host_port(authority: &str, default_port: u16) -> Option<(Str
         return (!host.is_empty() && port != 0).then_some((host.to_string(), port));
     }
     (!authority.is_empty()).then_some((authority.to_string(), default_port))
+}
+
+pub(super) fn connect(
+    host: &str,
+    port: u16,
+    backend: &str,
+    stop: Option<Arc<Signal>>,
+) -> Result<DeadlineTcp, String> {
+    let addr = loopback_socket_addr(host, port, backend)?;
+    let mut stream = DeadlineTcp::connect(addr, Instant::now() + SUSPECT_AFTER, stop)
+        .map_err(|error| error.to_string())?;
+    stream.set_deadline(None);
+    Ok(stream.silent_for(SUSPECT_AFTER))
 }
 
 /// Only loopback, since there is no TLS, and no names, since this server may resolve them.

@@ -14,7 +14,7 @@ fn build_over(
     store: &ZoneStore,
     signed_with: &Keys,
 ) -> Result<ZoneBuild, String> {
-    let sources = read_sources(config, &[])?
+    let sources = read_sources(config, &[], &Arc::default())?
         .iter()
         .map(|source| {
             let given = source.zones(&Default::default(), store);

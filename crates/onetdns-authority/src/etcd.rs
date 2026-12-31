@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use onetdns_core::json::Json;
 use onetdns_core::memory::Paid;
+use onetdns_core::signal::Signal;
+use onetdns_core::tcp::SUSPECT_AFTER;
 use onetdns_tls::TrustStore;
 use sha2::{Digest, Sha256};
 
@@ -13,7 +14,6 @@ use crate::budget::{budget, no_room, share};
 use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTHENTICATE: &str = "/v3/auth/authenticate";
 
 pub struct EtcdZoneSource {
@@ -32,6 +32,7 @@ pub struct EtcdZoneSource {
 
     seen: Option<Revisions>,
     held: HeldZones<String>,
+    stop: Option<Arc<Signal>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -61,6 +62,7 @@ impl EtcdZoneSource {
             token: None,
             seen: None,
             held: HeldZones::default(),
+            stop: None,
         }
     }
 
@@ -84,6 +86,11 @@ impl EtcdZoneSource {
 
     pub fn with_resolver(mut self, resolver: onetdns_http::HostResolver) -> Self {
         self.resolver = Some(resolver);
+        self
+    }
+
+    pub fn stop_on(mut self, stop: Arc<Signal>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
@@ -166,7 +173,8 @@ impl EtcdZoneSource {
 
     /// A redirect is an error: `check` judged the endpoint, not where it leads.
     fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<Paid<Json>, HttpError> {
-        let mut req = onetdns_http::post(url, Some(HTTP_TIMEOUT))
+        let mut req = onetdns_http::post(url, None)
+            .silent_for(SUSPECT_AFTER)
             .budget(budget().clone())
             .header("Content-Type", "application/json")
             .body_string(body)
@@ -179,6 +187,9 @@ impl EtcdZoneSource {
         }
         if let Some(resolver) = &self.resolver {
             req = req.resolver(resolver.clone());
+        }
+        if let Some(stop) = &self.stop {
+            req = req.stop_on(stop.clone());
         }
         let resp = req.call()?;
         match resp.status {

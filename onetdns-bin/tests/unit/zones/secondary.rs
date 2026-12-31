@@ -19,7 +19,7 @@ fn secondary_scheduler_key_matches_notify_name_canonical_form() {
 
 #[test]
 fn soa_timers_stand_but_no_zone_is_asked_twice_within_the_soa_timeout() {
-    let floor = SOA_TIMEOUT.as_secs();
+    let floor = MIN_CHECK_SECS;
     assert_eq!(
         (refresh_delay(0), retry_delay(0)),
         (floor, floor),

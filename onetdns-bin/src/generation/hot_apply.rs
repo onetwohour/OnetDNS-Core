@@ -584,7 +584,7 @@ impl HotApplyDeps {
         let notify_targets = NotifyTargets::from_config(&next.notify, &settings.tsig_keys)?;
         // A source may take seconds to answer, which zone changes do not wait for.
         let running = zones.ledger.lock_recover().running();
-        let sources = read_sources(next, &running)?;
+        let sources = read_sources(next, &running, &zones.shutdown)?;
         let ledger = zones.ledger.lock_recover();
         let build = zones.build(
             &ledger,

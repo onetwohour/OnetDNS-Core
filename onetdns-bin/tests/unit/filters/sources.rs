@@ -216,6 +216,11 @@ fn lists_are_due_without_a_copy_and_together_once_one_is_a_period_old() {
             "주기가 없으면 오래된 목록도 다시 받지 않아야 합니다"
         );
     }
+    let _claim = store.claim(&sources[1]);
+    assert!(
+        store.due(&sources, Some(HOUR)).is_empty(),
+        "받는 중인 목록이 방금 받은 목록을 다시 받게 했습니다"
+    );
 }
 
 #[test]
@@ -251,7 +256,8 @@ fn a_failed_download_is_shown_until_one_works() {
     let source = Source::blocklist(URL);
     let claim = store.claim(&source).unwrap();
     let stop = Arc::<Signal>::default();
-    assert!(claim.refresh(&FilterBuilds::default(), &stop).is_err());
+    let refresh = || claim.refresh(&FilterBuilds::default(), None, &stop);
+    assert!(refresh().is_err());
     let status = store.status(&source);
     assert!(status.error.is_some() && status.saved.is_none());
 
@@ -260,7 +266,7 @@ fn a_failed_download_is_shown_until_one_works() {
     assert!(status.error.is_none() && status.saved.is_some());
 
     stop.raise();
-    assert!(claim.refresh(&FilterBuilds::default(), &stop).is_err());
+    assert!(refresh().is_err());
     assert!(
         store.status(&source).error.is_none(),
         "멈춘 갱신을 실패로 기록했습니다"

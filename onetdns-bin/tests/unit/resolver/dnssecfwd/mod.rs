@@ -117,7 +117,7 @@ impl SignedTree {
         let zones = vec![
             (
                 Name::root(),
-                sign_zone(&[ns("com"), ds("com", &com)], &root, now),
+                sign_zone(&[soa_record("."), ns("com"), ds("com", &com)], &root, now),
             ),
             (
                 name("com"),

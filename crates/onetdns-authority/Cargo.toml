@@ -13,6 +13,7 @@ onetdns-http.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 onetdns-core = { workspace = true, features = ["fuzz", "test-alloc", "test-scratch", "test-sockets"] }

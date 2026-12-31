@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_authority::budget;
 use onetdns_core::memory::{map_entry_bytes, queue_room, tree_bytes, Share};
+use onetdns_core::poll::{Interest, Poller, Watch};
 use onetdns_core::{shrink_if_sparse, unix_now};
 use onetdns_dnssec::tsig::TsigKey;
 
@@ -109,6 +110,7 @@ impl Queries {
 pub(super) struct SecondarySoaProber {
     ipv4: Option<UdpSocket>,
     ipv6: Option<UdpSocket>,
+    watches: [Watch; 2],
     timeout: Duration,
     queries: Queries,
 }
@@ -132,6 +134,7 @@ impl SecondarySoaProber {
         Ok(Self {
             ipv4,
             ipv6,
+            watches: Default::default(),
             timeout,
             queries: Queries {
                 pending: HashMap::new(),
@@ -143,13 +146,17 @@ impl SecondarySoaProber {
         })
     }
 
-    /// None while no query is out, or a late answer would keep them ready.
-    pub(super) fn sockets(&self) -> impl Iterator<Item = &UdpSocket> {
-        let asking = !self.queries.pending.is_empty();
-        [&self.ipv4, &self.ipv6]
-            .into_iter()
-            .flatten()
-            .filter(move |_| asking)
+    /// Not while no query is out, or a late answer would keep them ready.
+    pub(super) fn watch(&mut self, poller: &Poller, tags: [u32; 2]) -> std::io::Result<()> {
+        let sockets = [&self.ipv4, &self.ipv6];
+        for ((socket, watch), tag) in sockets.into_iter().zip(&mut self.watches).zip(tags) {
+            match socket {
+                None => {}
+                Some(socket) if self.queries.pending.is_empty() => watch.end(poller, socket)?,
+                Some(socket) => watch.follow(poller, socket, Interest::Read, tag)?,
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn wake_at(&self) -> Option<Instant> {

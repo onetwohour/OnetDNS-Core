@@ -140,6 +140,7 @@ pub(crate) struct ZoneState {
     pub(crate) notify: NotifySender,
     pub(crate) catalog_serials: Arc<CatalogSerials>,
     pub(crate) parked_refresh: Arc<ParkedRefresh>,
+    pub(crate) shutdown: Arc<Signal>,
 }
 
 impl ZoneState {
@@ -173,8 +174,9 @@ impl ZoneState {
             notify,
             catalog_serials: Arc::new(CatalogSerials::beside(config_path)),
             parked_refresh: Arc::default(),
+            shutdown: shutdown.clone(),
         };
-        read_sources(cfg, &[])
+        read_sources(cfg, &[], shutdown)
             .and_then(|sources| {
                 let mut ledger = state.ledger.lock_recover();
                 state.rebuild(&mut ledger, cfg, tsig_keys, Arc::new(signers), &sources)

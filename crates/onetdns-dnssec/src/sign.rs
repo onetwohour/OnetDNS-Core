@@ -122,7 +122,7 @@ fn soa_ttls(records: &[Record]) -> (u32, u32) {
             RData::Soa(s) => Some((r.ttl, r.ttl.min(s.minimum))),
             _ => None,
         })
-        .unwrap_or((300, 300))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

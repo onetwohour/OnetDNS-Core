@@ -9,6 +9,7 @@ use onetdns_authority::{
 };
 use onetdns_config::{redact_url_credentials, Config};
 use onetdns_core::fs::read_regular;
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_proto::Name;
 use zeroize::Zeroizing;
@@ -29,8 +30,10 @@ struct SourceSpec<'c> {
     name: Arc<str>,
     /// Differs when the name, how the source is reached, or what it may give does.
     key: String,
-    open: Box<dyn Fn() -> Opened + 'c>,
+    open: Box<Open<'c>>,
 }
+
+type Open<'c> = dyn Fn(&Arc<Signal>) -> Opened + 'c;
 
 impl<'c> SourceSpec<'c> {
     /// `access` is what the name leaves out of how the source is reached.
@@ -39,7 +42,7 @@ impl<'c> SourceSpec<'c> {
         setting: &'static str,
         name: String,
         access: &str,
-        open: impl Fn() -> Opened + 'c,
+        open: impl Fn(&Arc<Signal>) -> Opened + 'c,
     ) -> Self {
         let zonemd = ZonemdPolicy::of(cfg);
         let identity = Zeroizing::new(format!(
@@ -54,8 +57,8 @@ impl<'c> SourceSpec<'c> {
         }
     }
 
-    fn open(&self) -> Opened {
-        (self.open)().map_err(|error| format!("{}: {error}", self.setting))
+    fn open(&self, stop: &Arc<Signal>) -> Opened {
+        (self.open)(stop).map_err(|error| format!("{}: {error}", self.setting))
     }
 }
 
@@ -72,7 +75,7 @@ fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
             "zones_dir",
             dir_source_name(dir),
             "",
-            move || Ok(Box::new(DirZoneSource::new(dir))),
+            move |_| Ok(Box::new(DirZoneSource::new(dir))),
         ));
     }
     if let Some(db) = &cfg.zones_db {
@@ -82,7 +85,7 @@ fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
             "zones_db",
             format!("sqlite:{}:{table}", db.display()),
             "",
-            move || Ok(Box::new(SqliteZoneSource::with_table(db, table))),
+            move |_| Ok(Box::new(SqliteZoneSource::with_table(db, table))),
         ));
     }
     if let Some(endpoint) = &cfg.zones_etcd {
@@ -98,7 +101,7 @@ fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
             "zones_etcd",
             format!("etcd:{endpoint}:{}", cfg.zones_etcd_prefix),
             &access,
-            move || etcd_source(cfg, endpoint),
+            move |stop| etcd_source(cfg, endpoint, stop),
         ));
     }
     let table = &cfg.zones_sql_table;
@@ -108,8 +111,8 @@ fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
             "zones_postgres",
             format!("postgres:{}:{table}", redact_url_credentials(url)),
             url,
-            move || match PostgresZoneSource::from_url(url, table) {
-                Some(source) => Ok(Box::new(source)),
+            move |stop| match PostgresZoneSource::from_url(url, table) {
+                Some(source) => Ok(Box::new(source.stop_on(stop.clone()))),
                 None => Err(NOT_A_DATABASE_URL.into()),
             },
         ));
@@ -120,8 +123,8 @@ fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
             "zones_mysql",
             format!("mysql:{}:{table}", redact_url_credentials(url)),
             url,
-            move || match MysqlZoneSource::from_url(url, table) {
-                Some(source) => Ok(Box::new(source)),
+            move |stop| match MysqlZoneSource::from_url(url, table) {
+                Some(source) => Ok(Box::new(source.stop_on(stop.clone()))),
                 None => Err(NOT_A_DATABASE_URL.into()),
             },
         ));
@@ -132,7 +135,7 @@ fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
             "zones_lmdb",
             format!("lmdb:{}", path.display()),
             "",
-            move || Ok(Box::new(LmdbZoneSource::new(path))),
+            move |_| Ok(Box::new(LmdbZoneSource::new(path))),
         ));
     }
     specs
@@ -140,8 +143,9 @@ fn source_specs(cfg: &Config) -> Vec<SourceSpec<'_>> {
 
 const NOT_A_DATABASE_URL: &str = "Could not parse the connection string";
 
-fn etcd_source(cfg: &Config, endpoint: &str) -> Opened {
-    let mut source = EtcdZoneSource::new(endpoint, cfg.zones_etcd_prefix.clone());
+fn etcd_source(cfg: &Config, endpoint: &str, stop: &Arc<Signal>) -> Opened {
+    let mut source =
+        EtcdZoneSource::new(endpoint, cfg.zones_etcd_prefix.clone()).stop_on(stop.clone());
     let host = source.endpoint_host()?;
     let named = !host.eq_ignore_ascii_case("localhost") && host.parse::<IpAddr>().is_err();
     if named && cfg.bootstrap.is_empty() {
@@ -173,7 +177,7 @@ pub(crate) fn source_keys(cfg: &Config) -> Vec<String> {
 /// Told without reaching them.
 pub(crate) fn check_sources(cfg: &Config) -> Result<(), String> {
     for spec in source_specs(cfg) {
-        spec.open()?
+        spec.open(&Arc::default())?
             .check()
             .map_err(|error| format!("{}: {error}", spec.setting))?;
     }
@@ -213,20 +217,22 @@ enum Given {
 pub(crate) fn read_sources(
     cfg: &Config,
     running: &[Arc<RunningSource>],
+    stop: &Arc<Signal>,
 ) -> Result<Vec<SourceRead>, String> {
-    read_specs(source_specs(cfg), ZonemdPolicy::of(cfg), running)
+    read_specs(source_specs(cfg), ZonemdPolicy::of(cfg), running, stop)
 }
 
 fn read_specs(
     specs: Vec<SourceSpec<'_>>,
     zonemd: ZonemdPolicy,
     running: &[Arc<RunningSource>],
+    stop: &Arc<Signal>,
 ) -> Result<Vec<SourceRead>, String> {
     let read = |spec: SourceSpec<'_>| {
         if let Some(running) = running.iter().find(|running| running.key == spec.key) {
             return Ok(SourceRead::same(running.clone()));
         }
-        let mut source = spec.open()?;
+        let mut source = spec.open(stop)?;
         let given = match source.poll() {
             Ok(read) => Given::checked(&read.unwrap_or_default(), &spec.name, zonemd),
             Err(error) => {
@@ -337,6 +343,7 @@ impl RunningSource {
                     onetdns_core::info!(event = "authority.zones_reloaded_source", source = %self.name, zones = read.len(), changed, "Replaced running DNS zones with the source's current contents");
                 }
             }
+            Err(_) if zones.shutdown.is_raised() => {}
             Err(error) => {
                 watch.failures = watch.failures.saturating_add(1);
                 if worth_logging(watch.failures) {

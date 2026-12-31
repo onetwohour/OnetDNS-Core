@@ -14,6 +14,12 @@ pub const DRAIN_IDLE: Duration = Duration::from_secs(1);
 
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
+/// RFC 9293 suspects a path after three retransmissions; RFC 6298 starts at one second and doubles.
+pub const SUSPECT_AFTER: Duration = Duration::from_secs(1 + 2 + 4 + 8);
+
+/// RFC 9293 gives a silent connection at least this long.
+pub const GIVE_UP_AFTER: Duration = Duration::from_secs(100);
+
 pub fn time_left(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
@@ -134,6 +140,7 @@ pub struct DeadlineTcp<S = TcpStream> {
     stream: S,
     /// Without one, waits as long as the peer takes.
     deadline: Option<Instant>,
+    silence: Option<Duration>,
     stop: Option<Arc<Signal>>,
 }
 
@@ -150,6 +157,7 @@ impl DeadlineTcp {
         let connecting = Self {
             stream: start_connect(addr, source)?,
             deadline: deadline.into(),
+            silence: None,
             stop,
         };
         connecting.connected()
@@ -162,6 +170,7 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         Ok(Self {
             stream,
             deadline: deadline.into(),
+            silence: None,
             stop: None,
         })
     }
@@ -170,6 +179,7 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         let connecting = Self {
             stream,
             deadline: deadline.into(),
+            silence: None,
             stop: None,
         };
         connecting.connected()
@@ -189,28 +199,25 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         self
     }
 
-    pub fn set_deadline(&mut self, deadline: impl Into<Option<Instant>>) {
-        self.deadline = deadline.into();
+    pub fn silent_for(mut self, limit: impl Into<Option<Duration>>) -> Self {
+        self.silence = limit.into();
+        self
     }
 
-    pub fn off_the_clock<T>(&mut self, work: impl FnOnce() -> T) -> T {
-        let started = Instant::now();
-        let done = work();
-        if let Some(deadline) = &mut self.deadline {
-            *deadline += started.elapsed();
-        }
-        done
+    pub fn set_deadline(&mut self, deadline: impl Into<Option<Instant>>) {
+        self.deadline = deadline.into();
     }
 
     pub fn get_ref(&self) -> &S {
         &self.stream
     }
 
-    fn left(&self) -> io::Result<Duration> {
+    fn left(&self, silent: Option<Instant>) -> io::Result<Duration> {
         if self.stop.as_ref().is_some_and(|stop| stop.is_raised()) {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        self.deadline.map_or(Ok(Duration::MAX), time_left)
+        let end = self.deadline.into_iter().chain(silent).min();
+        end.map_or(Ok(Duration::MAX), time_left)
     }
 
     fn wait(&self, interest: Interest) -> io::Result<()> {
@@ -219,8 +226,14 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
             Some(stop) => Some((stop.socket()?, Interest::Read)),
             None => None,
         };
-        while !any_ready([Some(stream), stop].into_iter().flatten(), self.left()?)? {}
-        self.left().map(drop)
+        let silent = self
+            .silence
+            .and_then(|limit| Instant::now().checked_add(limit));
+        while !any_ready(
+            [Some(stream), stop].into_iter().flatten(),
+            self.left(silent)?,
+        )? {}
+        self.left(None).map(drop)
     }
 
     fn once_ready(
@@ -229,7 +242,7 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         mut call: impl FnMut(&TcpStream) -> io::Result<usize>,
     ) -> io::Result<usize> {
         loop {
-            self.left()?;
+            self.left(None)?;
             match call(self.stream.borrow()) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait(interest)?,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

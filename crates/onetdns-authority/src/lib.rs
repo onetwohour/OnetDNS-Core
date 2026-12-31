@@ -24,7 +24,6 @@ mod wire;
 pub use etcd::EtcdZoneSource;
 pub use lmdb::LmdbZoneSource;
 pub use mysql::MysqlZoneSource;
-pub(crate) use onetdns_core::tcp::DeadlineTcp;
 pub use parse::{parse_added_records, parse_name, parse_rdata_text, parse_records, parse_zone};
 pub use postgres::PostgresZoneSource;
 pub use query::Response;
@@ -32,7 +31,7 @@ pub use source::{DirZoneSource, ZoneSource};
 pub use sqlite::SqliteZoneSource;
 pub use store::ZoneStore;
 pub use text::{rdata_text, record_to_master_line};
-pub use transfer::XFR_CHUNK_BUDGET;
+pub use transfer::{TSIG_ROOM, XFR_CHUNK_BUDGET};
 pub use wire::SimpleRequest;
 
 use std::net::Ipv6Addr;

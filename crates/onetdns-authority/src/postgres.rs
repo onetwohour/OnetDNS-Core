@@ -1,15 +1,19 @@
 use std::io::{Read, Write};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use hmac::{Mac, SimpleHmac};
 use onetdns_core::memory::Share;
+use onetdns_core::signal::Signal;
+use onetdns_core::tcp::{DeadlineTcp, SUSPECT_AFTER};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::budget::{no_room, share};
 use crate::endpoint::{DbUrl, UrlForm};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
-use crate::{DeadlineTcp, ZoneStore};
+use crate::ZoneStore;
 
 type HmacSha256 = SimpleHmac<Sha256>;
 
@@ -20,10 +24,8 @@ const URL: UrlForm = UrlForm {
     database: "postgres",
 };
 
-/// A server that asks for less forces a weak hash.
+/// RFC 7677 has servers ask for at least this.
 const MIN_SCRAM_ITERATIONS: u32 = 4096;
-/// Keeps a server from burning this host's CPU.
-const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
 
 /// The longest authentication request libpq accepts, length field included.
 const AUTH_REQUEST_LEN: usize = 2000;
@@ -40,6 +42,15 @@ pub struct PostgresZoneSource {
     pub database: String,
     pub table: String,
     rows: RowCache,
+    salted: Option<SaltedPassword>,
+    stop: Option<Arc<Signal>>,
+}
+
+/// RFC 5802 lets a client keep it while the salt and the count stay.
+struct SaltedPassword {
+    salt: Vec<u8>,
+    iterations: u32,
+    hash: Zeroizing<[u8; 32]>,
 }
 
 /// `sha256` needs PostgreSQL 11. Hex needs no quoting rule.
@@ -69,13 +80,22 @@ impl PostgresZoneSource {
             database,
             table: table.to_string(),
             rows: RowCache::default(),
+            salted: None,
+            stop: None,
         })
     }
 
-    fn connect(&self) -> Result<PgConn, String> {
-        let mut conn = PgConn::connect(&self.host, self.port, Duration::from_secs(10))?;
-        conn.startup(&self.user, &self.database, &self.password)?;
-        Ok(conn)
+    pub fn stop_on(mut self, stop: Arc<Signal>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn connect(&mut self) -> Result<PgConn, String> {
+        let mut conn = PgConn::connect(&self.host, self.port, self.stop.clone())?;
+        conn.salted = self.salted.take();
+        let started = conn.startup(&self.user, &self.database, &self.password);
+        self.salted = conn.salted.take();
+        started.map(|()| conn)
     }
 }
 
@@ -100,17 +120,18 @@ struct PgConn {
     stream: DeadlineTcp,
     body: Vec<u8>,
     share: Share,
+    salted: Option<SaltedPassword>,
+    stop: Option<Arc<Signal>>,
 }
 
 impl PgConn {
-    fn connect(host: &str, port: u16, timeout: Duration) -> Result<PgConn, String> {
-        let deadline = Instant::now() + timeout;
-        let addr = crate::endpoint::loopback_socket_addr(host, port, "PostgreSQL")?;
-        let stream = DeadlineTcp::connect(addr, deadline, None).map_err(|e| e.to_string())?;
+    fn connect(host: &str, port: u16, stop: Option<Arc<Signal>>) -> Result<PgConn, String> {
         Ok(PgConn {
-            stream,
+            stream: crate::endpoint::connect(host, port, "PostgreSQL", stop.clone())?,
             body: Vec::new(),
             share: share(),
+            salted: None,
+            stop,
         })
     }
 
@@ -269,8 +290,8 @@ impl PgConn {
             return Err("The SCRAM password salt is empty".into());
         }
 
-        let salted = pbkdf2_sha256(password.as_bytes(), &salt, i);
-        let client_key = hmac_sha256(&salted, b"Client Key");
+        let salted = self.salted_password(password, salt, i)?;
+        let client_key = hmac_sha256(&salted[..], b"Client Key");
         let stored_key = sha256(&client_key);
         let client_final_bare = format!("c=biws,r={r}");
         let auth_message = format!("{client_first_bare},{server_first},{client_final_bare}");
@@ -302,7 +323,7 @@ impl PgConn {
             }
         }
         let verifier = verifier.ok_or("SASLFinal response has no server signature")?;
-        let server_key = hmac_sha256(&salted, b"Server Key");
+        let server_key = hmac_sha256(&salted[..], b"Server Key");
         let server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
         if b64_decode(verifier).as_deref() != Some(&server_sig[..]) {
             return Err(
@@ -310,6 +331,36 @@ impl PgConn {
             );
         }
         Ok(())
+    }
+
+    /// Any program may have taken the port, so its count gets no more time than its silence would.
+    fn salted_password(
+        &mut self,
+        password: &str,
+        salt: Vec<u8>,
+        iterations: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
+        let kept = self
+            .salted
+            .take()
+            .filter(|kept| kept.salt == salt && kept.iterations == iterations);
+        let hash = match kept {
+            Some(kept) => kept.hash,
+            None => {
+                let until = Instant::now() + SUSPECT_AFTER;
+                let stopped = || self.stop.as_ref().is_some_and(|stop| stop.is_raised());
+                let give_up = || Instant::now() >= until || stopped();
+                pbkdf2_sha256(password.as_bytes(), &salt, iterations, give_up).ok_or_else(|| {
+                    format!("The PostgreSQL server asks for {iterations} SCRAM iterations, more than this machine computes in {} seconds", SUSPECT_AFTER.as_secs())
+                })?
+            }
+        };
+        self.salted = Some(SaltedPassword {
+            salt,
+            iterations,
+            hash: hash.clone(),
+        });
+        Ok(hash)
     }
 }
 
@@ -327,11 +378,9 @@ impl sql::Query for PgConn {
         loop {
             match self.recv()? {
                 b'D' if result.is_ok() => {
-                    let row = &self.body;
-                    result = self.stream.off_the_clock(|| {
-                        let [origin, zone] = parse_data_row(row)?.map(Option::unwrap_or_default);
-                        each(origin, zone)
-                    });
+                    result = parse_data_row(&self.body)
+                        .map(|row| row.map(Option::unwrap_or_default))
+                        .and_then(|[origin, zone]| each(origin, zone));
                 }
                 b'E' => result = Err(format!("Query error: {}", error_text(&self.body))),
                 b'Z' => return result,
@@ -416,8 +465,8 @@ fn parse_server_first(s: &str) -> Result<(String, String, u32), String> {
         {
             let iterations = iter
                 .ok_or("The first PostgreSQL SCRAM server response has no iteration count (i)")?;
-            if !(MIN_SCRAM_ITERATIONS..=MAX_SCRAM_ITERATIONS).contains(&iterations) {
-                return Err("SCRAM iteration count is out of range".into());
+            if iterations < MIN_SCRAM_ITERATIONS {
+                return Err(format!("The PostgreSQL server asks for {iterations} SCRAM iterations, but {MIN_SCRAM_ITERATIONS} is the least a password may be hashed with"));
             }
             iterations
         },
@@ -442,19 +491,34 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
-/// SCRAM uses one hash length, which is one block.
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
-    let mut block = salt.to_vec();
-    block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &block);
-    let mut t = u;
-    for _ in 1..iters {
-        u = hmac_sha256(password, &u);
-        for k in 0..32 {
-            t[k] ^= u[k];
+/// SCRAM uses one hash length, which is one block. None once `give_up` says so.
+fn pbkdf2_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iters: u32,
+    give_up: impl Fn() -> bool,
+) -> Option<Zeroizing<[u8; 32]>> {
+    let keyed = <HmacSha256 as Mac>::new_from_slice(password)
+        .expect("The HMAC key length matches the algorithm requirement");
+    let hash = |parts: [&[u8]; 2]| -> [u8; 32] {
+        let mut mac = keyed.clone();
+        for part in parts {
+            mac.update(part);
+        }
+        mac.finalize().into_bytes().into()
+    };
+    let mut u = Zeroizing::new(hash([salt, &1u32.to_be_bytes()]));
+    let mut t = u.clone();
+    for done in 1..iters {
+        if done % MIN_SCRAM_ITERATIONS == 0 && give_up() {
+            return None;
+        }
+        *u = hash([&u[..], &[]]);
+        for (sum, byte) in t.iter_mut().zip(u.iter()) {
+            *sum ^= byte;
         }
     }
-    t
+    Some(t)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

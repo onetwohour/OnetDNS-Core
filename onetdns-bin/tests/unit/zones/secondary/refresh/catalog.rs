@@ -4,7 +4,7 @@ use onetdns_core::memory::{Budget, Share};
 #[test]
 fn members_that_leave_take_their_queries_and_transfers_with_them() {
     let (_listener, _udp, silent) = tcp_udp_pair();
-    let (serving, server) = axfr_test_server(true, false);
+    let (serving, server) = axfr_test_server(true);
     let mut refresh = refresh_for(
         vec![
             catalog_entry("silent.catalog.test", silent),
@@ -21,15 +21,15 @@ fn members_that_leave_take_their_queries_and_transfers_with_them() {
     refresh.prober.start(asked);
     for origin in ["fetched.test", "received.test"] {
         let job = take(&mut refresh, origin);
-        refresh.schedule.wait(job, Some(1));
+        refresh.wait_for_transfer(job, Some(1));
     }
-    refresh.admit_waiting();
+    refresh.start_transfers();
     receive(&mut refresh, 1);
     server.join().unwrap();
     let in_flight = |refresh: &Refresh| {
         (
             refresh.prober.len(),
-            refresh.admission.len(),
+            refresh.transfers.len(),
             refresh.prepared.len(),
         )
     };
@@ -46,7 +46,7 @@ fn members_that_leave_take_their_queries_and_transfers_with_them() {
 
 #[test]
 fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
-    let (primary, server) = axfr_test_server(true, false);
+    let (primary, server) = axfr_test_server(true);
     let catalog = catalog_entry("catalog.test", primary);
     let prepared = prepared_xfr_io(primary, build_axfr_query(&zone_name("catalog.test")));
     let outcome =
@@ -82,7 +82,7 @@ fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
     refresh.sync(&mut job, &refresh.store.load());
     assert_eq!(
         (job.current_serial, job.refresh, job.retry),
-        (Some(1), 3600, 600)
+        (Some(1), Some(3600), Some(600))
     );
 
     let before = uptime().as_secs();

@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use onetdns_config::Config;
 use onetdns_core::signal::Signal;
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::workers::{Closures, Pool};
+use onetdns_core::{MutexExt, SnapshotCell, Uptime};
 use onetdns_filter::{BlockEngine, SharedFilter};
 
 use super::build::{build_filter, service_blocking_paused, BuiltFilter};
@@ -25,6 +27,21 @@ pub(crate) fn blocklist_cache_dir(config_path: Option<&Path>) -> Option<PathBuf>
 
 /// A list added to the config is fetched up to this late.
 const REFRESH_TICK: Duration = Duration::from_secs(5);
+
+fn fetch_threads() -> Arc<Pool<Closures>> {
+    Pool::new("filter-fetch", Closures, usize::MAX)
+}
+
+fn run_on(threads: &Arc<Pool<Closures>>, fetch: impl FnOnce() + Send + 'static) {
+    if let Err(refused) = threads.submit(Box::new(fetch)) {
+        refused.into_inner()();
+    }
+}
+
+/// A download is not worth finishing once the next copy is due.
+fn refresh_period(cfg: &Config) -> Option<Duration> {
+    (cfg.list_refresh_secs > 0).then(|| Duration::from_secs(cfg.list_refresh_secs))
+}
 
 #[derive(Clone)]
 pub(crate) struct FilterState {
@@ -142,66 +159,108 @@ impl FilterState {
         let stop = stop.clone();
         std::thread::Builder::new()
             .name("filter-refresh".into())
-            .spawn(move || loop {
-                state.refresh_due(&stop);
-                if stop.sleep(REFRESH_TICK) {
-                    break;
+            .spawn(move || {
+                let threads = fetch_threads();
+                loop {
+                    state.refresh_due(&threads, &stop);
+                    if stop.sleep(REFRESH_TICK) {
+                        break;
+                    }
                 }
+                threads.close(None);
             })
             .with_context(|| "Could not start the filter list refresh thread")
     }
 
-    fn refresh_due(&self, stop: &Arc<Signal>) {
+    fn refresh_due(&self, threads: &Arc<Pool<Closures>>, stop: &Arc<Signal>) {
         self.sources
             .drop_unconfigured(&self.builds, &self.runtime_cfg);
         let cfg = self.runtime_cfg.load();
         let active = sources::active(&cfg);
         self.sources.adopt(&active);
-        let period =
-            (cfg.list_refresh_secs > 0).then(|| Duration::from_secs(cfg.list_refresh_secs));
-        let mut changed = false;
-        for source in self.sources.due(&active, period) {
-            if stop.is_raised() {
-                break;
-            }
+        for source in self.sources.due(&active, refresh_period(&cfg)) {
             // A list that another job is fetching needs no second download.
-            if let Some(claim) = self.sources.claim(&source) {
-                changed |= claim.refresh(&self.builds, stop) == Ok(true);
-            }
+            let Some(claim) = self.sources.claim(&source) else {
+                continue;
+            };
+            let (state, stop) = (self.clone(), stop.clone());
+            run_on(threads, move || {
+                if state.fetch(&claim, &stop) == Ok(true) {
+                    state.deferred_rebuild.request();
+                }
+            });
         }
         // Nodes that block no service make no request.
-        if service_catalog::in_use(&cfg) && !stop.is_raised() {
-            changed |= self.catalog.lock_recover().run_if_due(
-                self.sources.resolver(),
-                self.sources.dir(),
-                stop,
-            );
-        }
-        if changed {
-            self.deferred_rebuild.request();
+        if service_catalog::in_use(&cfg) && self.catalog_due() {
+            let (state, stop) = (self.clone(), stop.clone());
+            run_on(threads, move || {
+                let mut catalog = state.catalog.lock_recover();
+                if catalog.run_if_due(state.sources.resolver(), state.sources.dir(), &stop) {
+                    state.deferred_rebuild.request();
+                }
+            });
         }
     }
 
-    pub(crate) fn refresh(&self, claims: Vec<Claim>) -> Result<(), String> {
-        let stop = self.refresh_stop();
-        let total = claims.len();
-        let mut errors = Vec::new();
-        let mut changed = false;
-        for claim in claims {
-            match claim.refresh(&self.builds, &stop) {
-                Ok(new_rules) => changed |= new_rules,
-                Err(error) => errors.push(error),
-            }
+    fn catalog_due(&self) -> bool {
+        match self.catalog.try_lock() {
+            Ok(catalog) => catalog.due(Uptime::now()),
+            Err(TryLockError::Poisoned(catalog)) => catalog.get_ref().due(Uptime::now()),
+            Err(TryLockError::WouldBlock) => false,
         }
-        if changed {
+    }
+
+    pub(crate) fn fetch(&self, claim: &Claim, stop: &Arc<Signal>) -> Result<bool, String> {
+        let within = refresh_period(&self.runtime_cfg.load());
+        claim.refresh(&self.builds, within, stop)
+    }
+
+    pub(crate) fn refresh(&self, claims: Vec<Claim>) -> Result<(), String> {
+        let total = claims.len();
+        let threads = fetch_threads();
+        let (done, results) = std::sync::mpsc::channel();
+        for claim in claims {
+            let (state, stop, done) = (self.clone(), self.refresh_stop(), done.clone());
+            run_on(&threads, move || {
+                let _ = done.send(state.fetch(&claim, &stop));
+            });
+        }
+        drop(done);
+        let fetched = self.collect(&results);
+        threads.close(None);
+        if fetched.contains(&Ok(true)) {
             // After a failure the worker tries again.
             self.rebuild()
                 .inspect_err(|_| self.deferred_rebuild.request())?;
         }
-        match errors.len() {
-            0 => Ok(()),
-            1 if total == 1 => Err(errors.remove(0)),
-            failed => Err(format!("Lists that could not be updated: {failed}/{total}")),
+        let failed = total - fetched.iter().filter(|result| result.is_ok()).count();
+        match fetched.into_iter().next() {
+            _ if failed == 0 => Ok(()),
+            Some(only) if total == 1 => only.map(drop),
+            _ => Err(format!("Lists that could not be updated: {failed}/{total}")),
+        }
+    }
+
+    fn collect(&self, results: &Receiver<Result<bool, String>>) -> Vec<Result<bool, String>> {
+        let mut fetched = Vec::new();
+        let mut unapplied = false;
+        loop {
+            let next = if unapplied {
+                results.recv_timeout(PACE.settle)
+            } else {
+                results.recv().map_err(RecvTimeoutError::from)
+            };
+            match next {
+                Ok(result) => {
+                    unapplied |= result == Ok(true);
+                    fetched.push(result);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.deferred_rebuild.request();
+                    unapplied = false;
+                }
+                Err(RecvTimeoutError::Disconnected) => return fetched,
+            }
         }
     }
 

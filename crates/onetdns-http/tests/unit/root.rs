@@ -126,6 +126,42 @@ fn slow_drip_response_cannot_reset_request_deadline() {
 }
 
 #[test]
+fn a_server_is_waited_for_until_it_falls_silent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limit = Duration::from_millis(600);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        for sent in [&b"hello"[..], b"hel"] {
+            let mut stream = deadline_accept(&listener);
+            let _ = stream.read(&mut [0u8; 1024]);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .unwrap();
+            for byte in sent {
+                thread::sleep(limit / 4);
+                stream.write_all(&[*byte]).unwrap();
+            }
+            if sent.len() < 5 {
+                let _ = done_rx.recv();
+            }
+        }
+    });
+    let started = Instant::now();
+    let fetch = || {
+        get(&format!("http://{addr}/"), None)
+            .silent_for(limit)
+            .call()
+            .and_then(Resp::into_text)
+    };
+    assert_eq!(*fetch().unwrap(), "hello");
+    assert!(started.elapsed() > limit);
+    assert!(matches!(fetch(), Err(HttpError::Io(_))));
+    drop(done_tx);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_stalled_download_ends_once_the_stop_is_raised() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -179,16 +215,14 @@ fn custom_resolver_bypasses_system_dns() {
     });
     let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let calls_for_resolver = calls.clone();
-    let resolver: HostResolver = Arc::new(move |host, _| {
+    let resolver: HostResolver = Arc::new(move |host, within| {
+        assert_eq!(within, SUSPECT_AFTER);
         assert_eq!(host, "updates.test");
         calls_for_resolver.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(vec!["127.0.0.1".parse().unwrap()])
     });
     let url = format!("http://updates.test:{}/list.txt", addr.port());
-    let response = get(&url, Some(Duration::from_secs(5)))
-        .resolver(resolver)
-        .call()
-        .unwrap();
+    let response = get(&url, None).resolver(resolver).call().unwrap();
     assert_eq!(*response.into_text().unwrap(), "ok");
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

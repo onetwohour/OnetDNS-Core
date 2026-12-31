@@ -4,7 +4,7 @@ use crate::zones::secondary::testing::{axfr_fetch, axfr_test_server};
 
 #[test]
 fn axfr_rejects_transfer_without_closing_soa() {
-    let (address, server) = axfr_test_server(false, false);
+    let (address, server) = axfr_test_server(false);
     let origin = onetdns_proto::Name::from_str("example.test").unwrap();
     let error = axfr_fetch(address, &origin, Duration::from_secs(1)).unwrap_err();
     assert!(
@@ -58,7 +58,7 @@ fn an_axfr_ends_at_a_closing_soa_equal_to_the_opening_one_with_nothing_after_it(
 
 #[test]
 fn axfr_accepts_matching_opening_and_closing_soa() {
-    let (address, server) = axfr_test_server(true, false);
+    let (address, server) = axfr_test_server(true);
     let origin = onetdns_proto::Name::from_str("example.test").unwrap();
     let records = axfr_fetch(address, &origin, Duration::from_secs(1)).unwrap();
     assert_eq!(records.len(), 3);

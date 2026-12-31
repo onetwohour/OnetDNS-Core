@@ -7,13 +7,14 @@ use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes, tree_bytes, Share
 use onetdns_core::shrink_if_sparse;
 use onetdns_proto::{Name, Soa};
 
-use crate::zones::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
+use crate::zones::secondary::{
+    SecondaryRefreshJob, XferEntry, XferRole, MAX_UNHELD_RETRY_SECS, MIN_CHECK_SECS,
+};
 
 #[derive(Clone, Copy)]
 enum Stage {
     /// Listed in `Schedule::due`.
     Idle(u64),
-    /// Under this key in `Schedule::waiting`.
     Waiting(WaitKey),
     Out,
 }
@@ -49,6 +50,8 @@ pub(super) struct Tracked {
     pub(super) notify_at: u64,
     /// Doubles with each check a NOTIFY asked for that found nothing new.
     notify_wait: u64,
+    /// Doubles with each failed check while nothing is held, whose SOA would say when.
+    unheld_retry: u64,
     pub(super) listed: Option<Box<Listed>>,
 }
 
@@ -90,6 +93,13 @@ impl Tracked {
     }
 }
 
+#[derive(Default)]
+struct Primary {
+    zones: usize,
+    /// With the serial it told, if it was asked and the answer held one.
+    waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, Option<u32>)>,
+}
+
 /// Kept in order, so a round touches only the zones due, not every one listed.
 #[derive(Default)]
 pub(super) struct Schedule {
@@ -97,9 +107,7 @@ pub(super) struct Schedule {
     due: BTreeMap<(u64, u64), Arc<XferEntry>>,
     /// Apart from checks, so a zone whose checks cannot finish still expires on time.
     expiring: BTreeMap<(u64, u64), Arc<XferEntry>>,
-    /// With the primary's serial, unless its answer was cut short.
-    waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, Option<u32>)>,
-    primaries: HashMap<SocketAddr, usize>,
+    primaries: HashMap<SocketAddr, Primary>,
     arrivals: u64,
 }
 
@@ -122,10 +130,12 @@ impl Schedule {
             urgent: false,
             notify_at: 0,
             notify_wait: 0,
+            unheld_retry: 0,
             listed: None,
         };
         zone.expire_at(&mut self.expiring, expires);
-        *self.primaries.entry(entry.primary_addr()).or_default() += 1;
+        let primary = self.primaries.entry(entry.primary_addr()).or_default();
+        primary.zones += 1;
         self.zones
             .entry(entry.name.clone())
             .insert_entry(zone)
@@ -136,8 +146,20 @@ impl Schedule {
         self.zones.len()
     }
 
+    pub(super) fn primaries(&self) -> usize {
+        self.primaries.len()
+    }
+
     pub(super) fn zones_at(&self, primary: SocketAddr) -> usize {
-        self.primaries.get(&primary).copied().unwrap_or(0)
+        self.primaries
+            .get(&primary)
+            .map_or(0, |primary| primary.zones)
+    }
+
+    pub(super) fn waiting_at(&self, primary: SocketAddr) -> usize {
+        self.primaries
+            .get(&primary)
+            .map_or(0, |primary| primary.waiting.len())
     }
 
     pub(super) fn current(&self, job: &SecondaryRefreshJob) -> Option<&Tracked> {
@@ -224,18 +246,15 @@ impl Schedule {
         self.arrivals += 1;
         let key = (lane, self.arrivals);
         zone.stage = Stage::Waiting(key);
-        self.waiting.insert(key, (job, remote_serial));
+        let primary = self.primaries.entry(job.entry.primary_addr()).or_default();
+        primary.waiting.insert(key, (job, remote_serial));
     }
 
     pub(super) fn pop_waiting(
         &mut self,
-        background: bool,
+        primary: SocketAddr,
     ) -> Option<(SecondaryRefreshJob, Option<u32>)> {
-        let (&(lane, _), _) = self.waiting.first_key_value()?;
-        if lane == Lane::Background && !background {
-            return None;
-        }
-        let (_, waiting) = self.waiting.pop_first()?;
+        let (_, waiting) = self.primaries.get_mut(&primary)?.waiting.pop_first()?;
         self.zones.get_mut(&waiting.0.entry.name)?.stage = Stage::Out;
         Some(waiting)
     }
@@ -256,12 +275,13 @@ impl Schedule {
                 }
             }
             Stage::Waiting(key) if key.0 == Lane::Background => {
-                if let Some((mut job, remote_serial)) = self.waiting.remove(&key) {
+                let primary = self.primaries.entry(zone.entry.primary_addr()).or_default();
+                if let Some((mut job, remote_serial)) = primary.waiting.remove(&key) {
                     job.priority = true;
                     self.arrivals += 1;
                     let key = (Lane::Priority, self.arrivals);
                     zone.stage = Stage::Waiting(key);
-                    self.waiting.insert(key, (job, remote_serial));
+                    primary.waiting.insert(key, (job, remote_serial));
                 }
             }
             Stage::Waiting(_) | Stage::Out => {}
@@ -273,7 +293,7 @@ impl Schedule {
         job: &SecondaryRefreshJob,
         now: u64,
         checked: Checked,
-        delay: u64,
+        delay: Option<u64>,
         expire: Option<u64>,
     ) {
         let Some(zone) = self
@@ -283,6 +303,11 @@ impl Schedule {
         else {
             return;
         };
+        zone.unheld_retry = match delay {
+            Some(_) => 0,
+            None => (2 * zone.unheld_retry).clamp(MIN_CHECK_SECS, MAX_UNHELD_RETRY_SECS),
+        };
+        let delay = delay.unwrap_or(zone.unheld_retry);
         zone.notify_wait = if job.notified && checked != Checked::Updated {
             zone.notify_wait.saturating_mul(2).max(1).min(delay)
         } else {
@@ -343,17 +368,14 @@ impl Schedule {
                 if let Some(at) = zone.expires {
                     self.expiring.remove(&(at, zone.arrival));
                 }
-                if let Some(count) = self.primaries.get_mut(&zone.entry.primary_addr()) {
-                    *count -= 1;
+                if let Some(primary) = self.primaries.get_mut(&zone.entry.primary_addr()) {
+                    if let Stage::Waiting(key) = zone.stage {
+                        primary.waiting.remove(&key);
+                    }
+                    primary.zones -= 1;
                 }
-                match zone.stage {
-                    Stage::Idle(at) => {
-                        self.due.remove(&(at, zone.arrival));
-                    }
-                    Stage::Waiting(key) => {
-                        self.waiting.remove(&key);
-                    }
-                    Stage::Out => {}
+                if let Stage::Idle(at) = zone.stage {
+                    self.due.remove(&(at, zone.arrival));
                 }
                 Some(zone.entry)
             })

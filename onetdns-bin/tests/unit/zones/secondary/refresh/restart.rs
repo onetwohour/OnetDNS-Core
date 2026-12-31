@@ -137,12 +137,12 @@ fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
         let job = take(&mut stopped, origin);
         stopped
             .schedule
-            .finish(&job, checked, Checked::Unchanged, 3_600, Some(7_200));
+            .finish(&job, checked, Checked::Unchanged, Some(3_600), Some(7_200));
     }
     let job = take(&mut stopped, "catalog.test");
     stopped
         .schedule
-        .finish(&job, checked, Checked::Unchanged, 3_600, None);
+        .finish(&job, checked, Checked::Unchanged, Some(3_600), None);
     stopped.park();
 
     let next = start(entries(), &zones, policy);
@@ -207,7 +207,7 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
         &job,
         uptime().as_secs(),
         Checked::Failed,
-        3_600,
+        Some(3_600),
         Some(86_400),
     );
     let clocks = Clocks::now();

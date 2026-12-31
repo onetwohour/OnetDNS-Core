@@ -7,9 +7,16 @@ use crate::filters::sources::Source;
 const URL: &str = "https://lists.example/ads.txt";
 
 fn started(dir: &ScratchDir, config: &str) -> (FilterState, ServiceCleanup) {
+    started_with(dir, config, Arc::new(|_, _| Ok(Vec::new())))
+}
+
+fn started_with(
+    dir: &ScratchDir,
+    config: &str,
+    resolver: onetdns_http::HostResolver,
+) -> (FilterState, ServiceCleanup) {
     let cfg = Config::from_toml_str(config).unwrap();
     let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg));
-    let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
     let shutdown = Arc::<Signal>::default();
     let cleanup = ServiceCleanup::new(shutdown.clone());
     let path = dir.join("OnetDNS.toml");
@@ -99,6 +106,72 @@ fn a_refresh_started_outside_the_jobs_stops_with_them() {
     );
     stop.raise();
     job.join().unwrap();
+    cleanup.shutdown_and_join();
+}
+
+#[test]
+fn a_server_that_does_not_answer_holds_back_no_other_list() {
+    const LISTS: [&str; 2] = [
+        "https://slow.example/ads.txt",
+        "https://quick.example/ads.txt",
+    ];
+    let dir = ScratchDir::new();
+    let release = Arc::<Signal>::default();
+    let held = release.clone();
+    let config = format!("blocklist_urls = {LISTS:?}\nlist_refresh_secs = 5\n");
+    let (filters, cleanup) = started_with(
+        &dir,
+        &config,
+        Arc::new(move |host, within| {
+            assert!(within <= Duration::from_secs(5));
+            if host == "slow.example" {
+                onetdns_core::signal::wait_any(&[&held]);
+            }
+            Err("no such host".to_string())
+        }),
+    );
+    let [slow, quick] = LISTS.map(Source::blocklist);
+    let failed = |source: &Source| filters.sources.status(source).error.is_some();
+    let stop = Arc::<Signal>::default();
+    let job = filters.spawn_refresh(&stop).unwrap();
+    crate::testing::wait_until("다른 목록을 받으려고 하지 않았습니다", || failed(&quick));
+    assert!(!failed(&slow));
+    release.raise();
+    crate::testing::wait_until("기다리던 목록이 끝나지 않았습니다", || {
+        failed(&slow)
+    });
+    stop.raise();
+    job.join().unwrap();
+
+    let claims = [&slow, &quick].map(|source| filters.sources.claim(source).unwrap());
+    let error = filters.refresh(claims.into()).unwrap_err();
+    assert!(error.ends_with("2/2"), "{error}");
+    let claim = filters.sources.claim(&quick).unwrap();
+    let error = filters.refresh(vec![claim]).unwrap_err();
+    assert!(!error.ends_with("1/1"), "{error}");
+    cleanup.shutdown_and_join();
+}
+
+#[test]
+fn rules_that_came_are_applied_while_another_list_is_awaited() {
+    let dir = ScratchDir::new();
+    let (filters, cleanup) = started(&dir, "");
+    let filters = FilterState {
+        deferred_rebuild: Arc::default(),
+        ..filters
+    };
+    let (done, results) = std::sync::mpsc::channel();
+    let collecting = {
+        let filters = filters.clone();
+        std::thread::spawn(move || filters.collect(&results))
+    };
+    done.send(Ok(true)).unwrap();
+    crate::testing::wait_until("받은 규칙을 적용하지 않았습니다", || {
+        let status = filters.deferred_rebuild.status_json();
+        status.contains("\"pending\":true")
+    });
+    drop(done);
+    assert_eq!(collecting.join().unwrap(), [Ok(true)]);
     cleanup.shutdown_and_join();
 }
 

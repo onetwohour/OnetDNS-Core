@@ -1,14 +1,25 @@
 use super::*;
 use crate::zones::secondary::testing::{catalog_entry, zone_name};
 
+const PRIMARY: &str = "192.0.2.53:53";
+
 impl Schedule {
     pub(crate) fn waiting(&self) -> usize {
-        self.waiting.len()
+        self.primaries
+            .values()
+            .map(|primary| primary.waiting.len())
+            .sum()
     }
 }
 
+fn next_waiting(schedule: &mut Schedule) -> Option<SecondaryRefreshJob> {
+    schedule
+        .pop_waiting(PRIMARY.parse().unwrap())
+        .map(|(job, _)| job)
+}
+
 fn catalog_member(origin: &str) -> Arc<XferEntry> {
-    let catalog = catalog_entry("catalog.test", "192.0.2.53:53".parse().unwrap());
+    let catalog = catalog_entry("catalog.test", PRIMARY.parse().unwrap());
     Arc::new(catalog.member(zone_name(origin)))
 }
 
@@ -51,7 +62,7 @@ fn due_zones_leave_in_check_order_once_until_their_job_returns() {
         "작업이 나가 있는 영역은 다시 꺼내지 않습니다"
     );
 
-    schedule.finish(&early, 1_000, Checked::Unchanged, 60, None);
+    schedule.finish(&early, 1_000, Checked::Unchanged, Some(60), None);
     assert_eq!(origin_of(schedule.pop_due(1_059)), None);
     assert_eq!(
         origin_of(schedule.pop_due(1_060)).as_deref(),
@@ -71,18 +82,14 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
         let job = schedule.pop_due(0).unwrap();
         schedule.wait(job, Some(2));
     }
-    assert!(
-        schedule.pop_waiting(false).is_none(),
-        "일반 차선의 전송은 우선 차선에 남겨 둔 자리를 쓰지 않습니다"
-    );
-
     schedule.kick(&zone_name("notified.test"), 10);
-    let (notified, _) = schedule
-        .pop_waiting(false)
-        .expect("NOTIFY를 받은 전송은 우선 차선으로 옮겨 갑니다");
-    assert!(notified.entry.name == zone_name("notified.test") && notified.priority);
+    let notified = next_waiting(&mut schedule).unwrap();
+    assert!(
+        notified.entry.name == zone_name("notified.test") && notified.priority,
+        "NOTIFY를 받은 전송은 먼저 기다리던 전송보다 앞서 갑니다"
+    );
     assert_eq!(
-        origin_of(schedule.pop_waiting(true).map(|(job, _)| job)).as_deref(),
+        origin_of(next_waiting(&mut schedule)).as_deref(),
         Some("queued.test")
     );
 
@@ -95,7 +102,7 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
     );
     schedule.wait(probed, Some(3));
     assert_eq!(
-        origin_of(schedule.pop_waiting(false).map(|(job, _)| job)).as_deref(),
+        origin_of(next_waiting(&mut schedule)).as_deref(),
         Some("probed.test")
     );
 
@@ -106,12 +113,12 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
     assert!(idle.entry.name == zone_name("idle.test") && idle.priority);
 
     schedule.kick(&zone_name("idle.test"), 20);
-    schedule.finish(&idle, 30, Checked::Updated, 3_600, None);
+    schedule.finish(&idle, 30, Checked::Updated, Some(3_600), None);
     let again = schedule.pop_due(30).expect(
         "작업이 새 영역을 받아 오는 사이에 NOTIFY가 오면, 작업이 돌아오자마자 다시 확인합니다",
     );
     assert!(again.entry.name == zone_name("idle.test") && again.priority);
-    schedule.finish(&again, 40, Checked::Unchanged, 3_600, None);
+    schedule.finish(&again, 40, Checked::Unchanged, Some(3_600), None);
     assert!(
         schedule.pop_due(3_639).is_none(),
         "다시 확인한 뒤에는 평소 주기로 돌아갑니다"
@@ -129,7 +136,7 @@ fn notify_checks_that_find_nothing_back_off_to_the_regular_delay() {
         if let Some(job) = schedule.pop_due(now) {
             checked_at.push(now);
             schedule.kick(&name, now);
-            schedule.finish(&job, now, Checked::Unchanged, 3_600, None);
+            schedule.finish(&job, now, Checked::Unchanged, Some(3_600), None);
         }
     }
     assert_eq!(
@@ -139,14 +146,34 @@ fn notify_checks_that_find_nothing_back_off_to_the_regular_delay() {
     );
 
     let job = schedule.pop_due(11_295).unwrap();
-    schedule.finish(&job, 11_295, Checked::Unchanged, 3_600, None);
+    schedule.finish(&job, 11_295, Checked::Unchanged, Some(3_600), None);
     let quiet = schedule.pop_due(14_895).unwrap();
     assert!(!quiet.notified);
-    schedule.finish(&quiet, 14_895, Checked::Unchanged, 3_600, None);
+    schedule.finish(&quiet, 14_895, Checked::Unchanged, Some(3_600), None);
     schedule.kick(&name, 14_896);
     assert!(
         schedule.pop_due(14_896).is_some(),
         "NOTIFY 없이 지난 확인 뒤에는 NOTIFY를 받으면 다시 바로 확인합니다"
+    );
+}
+
+#[test]
+fn a_zone_not_held_is_asked_for_less_often_while_it_cannot_be_had() {
+    let mut schedule = Schedule::default();
+    schedule.add(catalog_member("absent.test"), 0, None);
+    let mut now = 0;
+    let mut waits = Vec::new();
+    for delay in [None, None, None, None, None, None, Some(3_600), None] {
+        let job = schedule.pop_due(now).unwrap();
+        schedule.finish(&job, now, Checked::Failed, delay, None);
+        let next = schedule.wake_at().unwrap();
+        waits.push(next - now);
+        now = next;
+    }
+    assert_eq!(
+        waits,
+        [15, 30, 60, 120, 240, 300, 3_600, 15],
+        "SOA가 있으면 그 SOA의 시간을 따르고, 없으면 두 배씩 늘려 기다립니다"
     );
 }
 
@@ -169,12 +196,12 @@ fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
     let gone = schedule.remove_members(&zone_name("catalog.test"), &staying);
     assert_eq!(gone.len(), 3, "목록에 남은 구성원만 그대로 둡니다");
     assert_eq!(
-        schedule.zones_at("192.0.2.53:53".parse().unwrap()),
+        schedule.zones_at(PRIMARY.parse().unwrap()),
         2,
         "빠진 구성원은 프라이머리가 맡은 영역 수에서도 빠집니다"
     );
     assert_eq!(
-        origin_of(schedule.pop_waiting(true).map(|(job, _)| job)).as_deref(),
+        origin_of(next_waiting(&mut schedule)).as_deref(),
         Some("waits.test"),
         "빠진 구성원의 전송은 대기열에서도 빠집니다"
     );
@@ -194,7 +221,7 @@ fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
         !schedule.is_current(&out),
         "다시 들어온 구성원은 빠지기 전에 만든 작업을 받지 않습니다"
     );
-    schedule.finish(&out, 0, Checked::Unchanged, 0, None);
+    schedule.finish(&out, 0, Checked::Unchanged, Some(0), None);
     assert_eq!(
         origin_of(schedule.pop_due(99)),
         None,
@@ -213,9 +240,9 @@ fn a_held_zone_expires_on_time_while_its_check_is_out() {
     schedule.add(catalog_member("held.test"), 0, Some(700));
     schedule.add(catalog_member("new.test"), 10_000, None);
     let held = schedule.pop_due(0).unwrap();
-    schedule.finish(&held, 200, Checked::Unchanged, 300, Some(600));
+    schedule.finish(&held, 200, Checked::Unchanged, Some(300), Some(600));
     let held = schedule.pop_due(500).unwrap();
-    schedule.finish(&held, 600, Checked::Failed, 60, Some(600));
+    schedule.finish(&held, 600, Checked::Failed, Some(60), Some(600));
     let _out = schedule.pop_due(660).unwrap();
 
     assert_eq!(

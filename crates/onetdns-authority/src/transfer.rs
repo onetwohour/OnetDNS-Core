@@ -1,8 +1,17 @@
+use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{Message, Name, Record, RecordType, Writer};
 
 use super::Zone;
 
-pub const XFR_CHUNK_BUDGET: usize = 60_000;
+const HEADER: usize = 12;
+const QUESTION: usize = MAX_NAME_LEN + 4;
+/// Without options.
+const OPT: usize = 11;
+/// RFC 8945: the key name, a record's fixed fields, `hmac-sha256.`, the fixed data, the MAC.
+pub const TSIG_ROOM: usize = MAX_NAME_LEN + 10 + 13 + 16 + 32;
+
+pub const XFR_CHUNK_BUDGET: usize = MAX_DNS_WIRE_LEN - HEADER - QUESTION - OPT - TSIG_ROOM;
 
 fn encode_axfr_template(origin: &Name, answers: Vec<Record>, first: bool) -> Option<Box<[u8]>> {
     let mut message = Message::query(0, origin.clone(), RecordType(252));

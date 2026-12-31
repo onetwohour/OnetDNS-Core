@@ -159,8 +159,7 @@ fn fake_ca(
     let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
     let url = format!("{base}/directory");
     let key = AccountKey::generate();
-    let timeout = Duration::from_secs(5);
-    let client = AcmeClient::new(key, &url, timeout, resolver, Arc::default()).unwrap();
+    let client = AcmeClient::new(key, &url, resolver, Arc::default()).unwrap();
     (client, base, seen)
 }
 

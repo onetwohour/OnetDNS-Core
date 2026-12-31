@@ -1,8 +1,8 @@
-mod admission;
 mod axfr;
 mod cache;
 mod ixfr;
 mod probe;
+mod receive;
 mod refresh;
 #[cfg(test)]
 #[path = "../../tests/unit/zones/secondary/testing.rs"]
@@ -28,12 +28,11 @@ pub(crate) fn is_member(zone: &onetdns_authority::Zone) -> bool {
         .is_some_and(|source| source.starts_with(MEMBER_SOURCE))
 }
 
-/// RFC 6298's initial timeout and three resends, after which RFC 1122 has TCP warn.
-const SOA_TIMEOUT: std::time::Duration =
-    super::window::INITIAL_TIMEOUT.saturating_mul(1 + 2 + 4 + 8);
-
 /// A refresh or retry of 0 would otherwise draw a query every round.
-const MIN_CHECK_SECS: u64 = SOA_TIMEOUT.as_secs();
+const MIN_CHECK_SECS: u64 = onetdns_core::tcp::SUSPECT_AFTER.as_secs();
+
+/// RFC 2308 lets nobody hold a failure against a server for longer.
+const MAX_UNHELD_RETRY_SECS: u64 = 5 * 60;
 
 fn refresh_delay(refresh: u64) -> u64 {
     refresh.max(MIN_CHECK_SECS)
@@ -117,8 +116,8 @@ impl XferEntry {
 struct SecondaryRefreshJob {
     entry: Arc<XferEntry>,
     current_serial: Option<u32>,
-    refresh: u64,
-    retry: u64,
+    refresh: Option<u64>,
+    retry: Option<u64>,
     /// Set by NOTIFY, and while the zone is not held.
     priority: bool,
     notified: bool,
@@ -130,8 +129,8 @@ impl SecondaryRefreshJob {
         SecondaryRefreshJob {
             entry,
             current_serial: None,
-            refresh: 300,
-            retry: 60,
+            refresh: None,
+            retry: None,
             priority: notified,
             notified,
             force_axfr: false,

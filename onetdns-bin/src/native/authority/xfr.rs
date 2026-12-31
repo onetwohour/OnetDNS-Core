@@ -1,11 +1,13 @@
 use std::sync::atomic::AtomicU64;
 
+use onetdns_authority::{TSIG_ROOM, XFR_CHUNK_BUDGET};
 use onetdns_control::Action;
 use onetdns_core::log::sampled;
 use onetdns_core::{unix_now, AclDecision, MutexExt, RateLimiter};
+use onetdns_dnssec::tsig;
 use onetdns_filter::FilterClient;
 use onetdns_proto::{
-    DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord,
+    DnsClass, Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
@@ -14,6 +16,15 @@ use super::tsig::TsigContext;
 use crate::native::query::negotiate_edns;
 use crate::native::response::{base_response, error_resp, finalize};
 use crate::native::NativeServer;
+
+const _: () = assert!(TSIG_ROOM == tsig::MAX_REQUEST_TSIG_LEN);
+
+fn note_unsigned(zone: &ApName, error: &ProtoError) {
+    static UNSIGNED: AtomicU64 = AtomicU64::new(0);
+    if let Some(count) = sampled(&UNSIGNED) {
+        onetdns_core::warn!(event = "xfr.record_too_long", zone = %zone.to_ascii_lower(), %error, count = count, "Ended a zone transfer at a record that leaves no room for the TSIG signature");
+    }
+}
 
 impl NativeServer {
     pub(crate) fn handle_cached_axfr_wire(
@@ -52,7 +63,7 @@ impl NativeServer {
                     .expect("Response EDNS limited internally can always be encoded")
             });
 
-        let tsig_ctx = if onetdns_dnssec::tsig::contains_tsig(request) {
+        let tsig_ctx = if tsig::contains_tsig(request) {
             match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required, false) {
                 Ok(Some(context)) => Some(context),
                 Ok(None) | Err(_) => return None,
@@ -70,7 +81,7 @@ impl NativeServer {
         let question_wire = question.name.as_uncompressed_wire();
         let recursion_available = features.recursion_available(request.header.opcode);
         let filter = self.filter.load();
-        let mut previous_mac = None;
+        let mut previous_mac: Option<Vec<u8>> = None;
         for (index, template) in templates.iter().enumerate() {
             out.clear();
             out.push_bytes(template);
@@ -103,19 +114,19 @@ impl NativeServer {
             }
             // As each goes out: a time set at the start would be too old for the last ones.
             if let Some((key, request_tsig)) = &tsig_ctx {
-                let mac = if index == 0 {
-                    onetdns_dnssec::tsig::sign_response_wire(out, key, unix_now(), request_tsig)
-                } else {
-                    onetdns_dnssec::tsig::sign_response_wire_subsequent(
-                        out,
-                        key,
-                        unix_now(),
-                        previous_mac.as_deref().unwrap_or(&[]),
-                        request_tsig,
-                    )
+                let mac = match &previous_mac {
+                    None => tsig::sign_response_wire(out, key, unix_now(), request_tsig),
+                    Some(mac) => {
+                        tsig::sign_response_wire_subsequent(out, key, unix_now(), mac, request_tsig)
+                    }
+                };
+                match mac {
+                    Ok(mac) => previous_mac = Some(mac),
+                    Err(error) => {
+                        note_unsigned(&question.name, &error);
+                        return Some(false);
+                    }
                 }
-                .expect("A 60 KiB AXFR wire template leaves room for TSIG");
-                previous_mac = Some(mac);
             }
             if !emit(&out.buf) {
                 return Some(false);
@@ -247,8 +258,6 @@ fn ixfr_client_serial(request: &Message, qname: &ApName) -> Option<u32> {
     }
 }
 
-const XFR_CHUNK_BUDGET: usize = onetdns_authority::XFR_CHUNK_BUDGET;
-
 /// RFC 5936: only the first message carries the OPT.
 struct XfrReply<'a> {
     request: &'a Message,
@@ -275,13 +284,8 @@ impl XfrReply<'_> {
         response.header.rcode = rcode.0;
         response.header.truncated = truncated;
         if let Some((key, request_tsig)) = &self.tsig {
-            onetdns_dnssec::tsig::sign_response_message(
-                &mut response,
-                key,
-                unix_now(),
-                request_tsig,
-            )
-            .expect("A size-limited single XFR response can be encoded before TSIG signing");
+            tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
+                .expect("A size-limited single XFR response can be encoded before TSIG signing");
         }
         response
     }
@@ -293,8 +297,18 @@ impl XfrReply<'_> {
     {
         let mut chunk = Vec::new();
         let mut size = 0usize;
-        let mut index = 0usize;
-        let mut prev_mac = None;
+        let mut first = true;
+        let mut mac = None;
+        let mut send = |answers| {
+            let sent = self.envelope(answers, std::mem::take(&mut first), &mut mac);
+            match sent {
+                Ok(message) => emit(message),
+                Err(error) => {
+                    note_unsigned(&self.request.questions[0].name, &error);
+                    false
+                }
+            }
+        };
 
         let mut estimate_writer = onetdns_proto::Writer::new();
         for r in records {
@@ -302,46 +316,31 @@ impl XfrReply<'_> {
             r.encode(&mut estimate_writer);
             let est = estimate_writer.buf.len();
             if size + est > XFR_CHUNK_BUDGET && !chunk.is_empty() {
-                let message = self.envelope(std::mem::take(&mut chunk), index, &mut prev_mac);
-                if !emit(message) {
+                if !send(std::mem::take(&mut chunk)) {
                     return false;
                 }
-                index += 1;
                 size = 0;
             }
             size += est;
             chunk.push(r);
         }
-        emit(self.envelope(chunk, index, &mut prev_mac))
+        send(chunk)
     }
 
     fn envelope(
         &self,
         answers: Vec<ApRecord>,
-        index: usize,
-        prev_mac: &mut Option<Vec<u8>>,
-    ) -> Message {
-        let mut message = self.message(answers, index == 0);
-        if let Some((key, request_tsig)) = &self.tsig {
-            let mac = if index == 0 {
-                onetdns_dnssec::tsig::sign_response_message(
-                    &mut message,
-                    key,
-                    unix_now(),
-                    request_tsig,
-                )
-            } else {
-                onetdns_dnssec::tsig::sign_response_subsequent(
-                    &mut message,
-                    key,
-                    unix_now(),
-                    prev_mac.as_deref().unwrap_or(&[]),
-                    request_tsig,
-                )
-            }
-            .expect("An XFR message capped at 16 KiB always encodes before TSIG signing");
-            *prev_mac = Some(mac);
+        first: bool,
+        last_mac: &mut Option<Vec<u8>>,
+    ) -> Result<Message, ProtoError> {
+        let mut message = self.message(answers, first);
+        if let Some((key, request)) = &self.tsig {
+            let now = unix_now();
+            *last_mac = Some(match last_mac.as_deref() {
+                None => tsig::sign_response_message(&mut message, key, now, request)?,
+                Some(mac) => tsig::sign_response_subsequent(&mut message, key, now, mac, request)?,
+            });
         }
-        message
+        Ok(message)
     }
 }

@@ -1,13 +1,13 @@
-use std::cell::RefCell;
 use std::io;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{poll, watch, AsSocket, Entry, Handle, Interest, Ready, FAILED};
+use crate::MutexExt;
 
 /// WSAPoll remembers no sockets.
 #[derive(Default)]
-pub struct Poller(Rc<RefCell<List>>);
+pub struct Poller(Arc<Mutex<List>>);
 
 /// WSAPoll looks at every entry, so the last takes the place of one that goes.
 #[derive(Default)]
@@ -61,7 +61,7 @@ impl Poller {
 
     pub fn wait(&self, ready: &mut Vec<Ready>, timeout: Option<Duration>) -> io::Result<()> {
         ready.clear();
-        let List { entries, slots } = &mut *self.0.borrow_mut();
+        let List { entries, slots } = &mut *self.0.lock_recover();
         poll(entries, timeout.unwrap_or(Duration::MAX))?;
         let watched = entries.iter().zip(slots.iter());
         ready.extend(
@@ -81,7 +81,7 @@ pub struct Watch(Option<Watched>);
 
 /// Not by its handle, which the OS may give to another before the entry goes.
 struct Watched {
-    list: Rc<RefCell<List>>,
+    list: Arc<Mutex<List>>,
     owner: usize,
 }
 
@@ -95,12 +95,12 @@ impl Watch {
     ) -> io::Result<()> {
         let entry = watch(socket, interest);
         if let Some(Watched { list, owner }) = &self.0 {
-            let list = &mut *list.borrow_mut();
+            let list = &mut *list.lock_recover();
             let place = list.slots[*owner].place;
             list.entries[place] = entry;
             list.slots[place].owner.tag = tag;
         } else {
-            let owner = poller.0.borrow_mut().enter(entry, tag);
+            let owner = poller.0.lock_recover().enter(entry, tag);
             let list = poller.0.clone();
             self.0 = Some(Watched { list, owner });
         }
@@ -116,6 +116,6 @@ impl Watch {
 
 impl Drop for Watched {
     fn drop(&mut self) {
-        self.list.borrow_mut().leave(self.owner);
+        self.list.lock_recover().leave(self.owner);
     }
 }

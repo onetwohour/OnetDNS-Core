@@ -364,7 +364,6 @@ pub struct AcmeClient {
     dir: Directory,
     nonce: Option<String>,
     account_url: Option<String>,
-    timeout: Duration,
     resolver: onetdns_http::HostResolver,
     stop: Arc<Signal>,
 }
@@ -373,11 +372,10 @@ impl AcmeClient {
     pub fn new(
         key: AccountKey,
         directory_url: &str,
-        timeout: Duration,
         resolver: onetdns_http::HostResolver,
         stop: Arc<Signal>,
     ) -> Result<Self, String> {
-        let directory = onetdns_http::get(directory_url, Some(timeout))
+        let directory = onetdns_http::get(directory_url, None)
             .resolver(resolver.clone())
             .stop_on(stop.clone())
             .call()
@@ -395,7 +393,6 @@ impl AcmeClient {
             dir,
             nonce: None,
             account_url: None,
-            timeout,
             resolver,
             stop,
         })
@@ -405,7 +402,7 @@ impl AcmeClient {
         if let Some(n) = self.nonce.take() {
             return Ok(n);
         }
-        let resp = onetdns_http::get(&self.dir.new_nonce, Some(self.timeout))
+        let resp = onetdns_http::get(&self.dir.new_nonce, None)
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
             .call()
@@ -421,7 +418,7 @@ impl AcmeClient {
             self.account_url.as_deref()
         };
         let body = self.key.jws(url, payload, &nonce, kid);
-        let resp = onetdns_http::post(url, Some(self.timeout))
+        let resp = onetdns_http::post(url, None)
             .header("Content-Type", "application/jose+json")
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
@@ -697,7 +694,6 @@ pub struct IssueResult {
 
 pub fn run_issue(
     p: IssueParams,
-    timeout: Duration,
     resolver: onetdns_http::HostResolver,
     stop: Arc<Signal>,
 ) -> Result<IssueResult, String> {
@@ -709,7 +705,7 @@ pub fn run_issue(
     };
     let account_key_pem = account_key.to_pkcs8_pem();
 
-    let mut client = AcmeClient::new(account_key, &p.directory_url, timeout, resolver, stop)?;
+    let mut client = AcmeClient::new(account_key, &p.directory_url, resolver, stop)?;
     let account_url = client.register_account(p.contact.as_deref())?;
 
     if p.account_only {

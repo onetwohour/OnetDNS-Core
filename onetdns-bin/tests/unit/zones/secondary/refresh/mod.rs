@@ -13,6 +13,7 @@ use crate::zones::secondary::axfr::build_axfr_query;
 use crate::zones::secondary::ixfr::build_ixfr_query;
 use crate::zones::secondary::testing::{
     answer_soa, axfr_test_server, catalog_entry, soa_query, soa_test_server, zone_entry, zone_name,
+    Receiving,
 };
 use crate::zones::secondary::xfr::{encode_xfr_request, XfrFrame};
 
@@ -52,7 +53,7 @@ fn xfr_throttled_record_server(
 }
 
 #[test]
-fn axfr_progress_extends_the_total_deadline() {
+fn a_transfer_goes_on_for_as_long_as_bytes_keep_coming() {
     use onetdns_proto::{Name, RData, Record, Soa};
 
     let origin = Name::from_str("progress-xfr.test").unwrap();
@@ -95,43 +96,24 @@ fn axfr_progress_extends_the_total_deadline() {
         Arc::new(zone_entry(&origin.to_ascii_lower(), address)),
         true,
     );
-    let mut admission = SecondaryXfrAdmission::default();
-    admission
-        .start(
-            job,
-            Some(1),
-            None,
-            &Default::default(),
-            Duration::from_millis(400),
-        )
-        .map_err(|error| error.1.clone())
-        .unwrap();
+    let silence = Duration::from_millis(400);
+    let mut receiving = Receiving::new(silence);
+    receiving.start(job, None).unwrap();
     let started = std::time::Instant::now();
-    let prepared = loop {
-        let (mut ready, failed) = admission.poll();
-        if let Some((_, error)) = failed.into_iter().next() {
-            panic!("진전 중인 XFR가 실패했습니다: {error}");
-        }
-        if let Some(ready) = ready.pop() {
-            break ready;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "진전 중인 XFR가 끝나지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(2));
+    let Ended::Received(prepared) = receiving.next() else {
+        panic!("바이트가 계속 오는 전송이 끊겼습니다");
     };
     server.join().unwrap();
     assert!(
-        started.elapsed() > Duration::from_millis(400),
-        "전송이 기본 시간 안에 끝나 진전 연장을 증명하지 못했습니다"
+        started.elapsed() > silence,
+        "전송이 너무 빨리 끝나 시간 제한이 늘어나는지 알 수 없습니다"
     );
     let PreparedSecondaryXfr {
         job,
         remote_serial,
         current,
         io,
-    } = prepared;
+    } = *prepared;
     let outcome = run_prepared_secondary_transfer(
         &job.entry,
         current.as_ref(),
@@ -139,7 +121,7 @@ fn axfr_progress_extends_the_total_deadline() {
         &Default::default(),
         io,
     )
-    .expect("실제 바이트가 충분히 들어오면 전체 데드라인이 진전에 비례해야 합니다");
+    .unwrap();
     assert!(matches!(
         outcome,
         SecondaryXferOutcome::Zone(zone, SecondaryXferKind::Axfr)
@@ -275,10 +257,6 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
         server.join().unwrap();
     }
     fast_server.join().unwrap();
-
-    assert_eq!(secondary_refresh_parallelism(0), 1);
-    assert_eq!(secondary_refresh_parallelism(2), 2);
-    assert_eq!(secondary_refresh_parallelism(usize::MAX), 4);
 }
 
 #[test]
@@ -591,11 +569,11 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
 }
 
 #[test]
-fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
+fn primaries_that_stall_after_the_first_message_hold_back_no_other() {
     let mut config = Config::default();
     let mut zones = Vec::new();
     let mut servers = Vec::new();
-    let stalled = SECONDARY_REFRESH_MAX_IN_FLIGHT * 2;
+    let stalled = 8;
     let (stalled_tx, stalled_rx) = std::sync::mpsc::channel();
     for index in 0..stalled {
         let origin = format!("frame-stall-{index}.secondary.test");
@@ -635,7 +613,6 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
     let store = zones.store.clone();
     let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(native::NotifyKick::default());
-    let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
@@ -665,14 +642,10 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "첫 frame 뒤 멈춘 8개 원본이 정상 영역의 parser 진입을 막았습니다"
+            "첫 메시지 뒤에 멈춘 프라이머리들이 다른 영역의 전송을 막았습니다"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "정상 영역은 stalled 원본의 2초 idle timeout 전에 수렴해야 합니다"
-    );
 
     shutdown.raise();
     coordinator.join().unwrap();
@@ -801,7 +774,7 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
         observed
             .iter()
             .all(|(_, at)| at.duration_since(started) < Duration::from_millis(750)),
-        "8개 TCP 무응답 원본 뒤의 정상 원본까지 즉시 admission되어야 합니다"
+        "답하지 않는 프라이머리가 여덟 개 있어도 다른 프라이머리에 바로 물어야 합니다"
     );
     let fast_name = onetdns_proto::Name::from_str(fast_origin).unwrap();
     let deadline = started + Duration::from_millis(750);
@@ -964,10 +937,11 @@ fn receive(refresh: &mut Refresh, count: usize) {
             std::time::Instant::now() < limit,
             "전송이 끝나지 않았습니다"
         );
+        let step = Some(Duration::from_millis(2));
+        refresh.poller.wait(&mut refresh.ready, step).unwrap();
         let mut done = Vec::new();
-        refresh.collect_admissions(&mut done);
+        refresh.collect_transfers(&mut done);
         assert!(done.is_empty());
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1015,7 +989,7 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
         refresh.schedule.add(Arc::new(idle), u64::MAX, None);
     }
 
-    refresh.start_due_probes(uptime().as_secs());
+    refresh.start_due(uptime().as_secs());
     let mut done = Vec::new();
     refresh.collect_probes(&mut done);
     // An answer at once would measure a round trip too short to widen any window.
@@ -1044,7 +1018,7 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
 }
 
 #[test]
-fn a_zone_not_held_yet_is_asked_first() {
+fn a_zone_not_held_yet_is_transferred_without_asking() {
     let (_listener, _udp, primary) = tcp_udp_pair();
     let held = transferred(soa_zone("held.test", 7, [900, 120, 604_800]));
     let zones = onetdns_authority::ZoneStore::from_iter([held]);
@@ -1056,107 +1030,80 @@ fn a_zone_not_held_yet_is_asked_first() {
         zones,
         Duration::ZERO,
     );
-    refresh.start_due_probes(uptime().as_secs());
-    let mut asked = Vec::new();
+    refresh.start_due(uptime().as_secs());
+    let told = |job: &SecondaryRefreshJob| {
+        let name = job.entry.name.to_ascii_lower();
+        (name, job.current_serial, job.refresh, job.priority)
+    };
+    let (new, remote_serial) = refresh.schedule.pop_waiting(primary).unwrap();
+    assert_eq!(
+        (told(&new), remote_serial),
+        (("new.test".to_string(), None, None, true), None),
+        "견줄 시리얼이 없으므로 묻지 않고 우선 차선에서 받습니다"
+    );
+    assert!(refresh.schedule.pop_waiting(primary).is_none());
+
     let limit = std::time::Instant::now() + Duration::from_secs(5);
-    while asked.len() < 2 {
+    let asked = loop {
         assert!(
             std::time::Instant::now() < limit,
             "질의가 끝나지 않았습니다"
         );
-        asked.extend(
-            refresh
-                .prober
-                .poll(&Default::default(), |_| 2)
-                .into_iter()
-                .map(|probe| {
-                    let job = probe.job;
-                    (
-                        job.entry.name.to_ascii_lower(),
-                        job.current_serial,
-                        job.refresh,
-                        job.priority,
-                    )
-                }),
-        );
+        let asked = refresh.prober.poll(&Default::default(), |_| 2);
+        if !asked.is_empty() {
+            break asked;
+        }
         std::thread::sleep(Duration::from_millis(2));
-    }
+    };
+    let asked: Vec<_> = asked.iter().map(|probe| told(&probe.job)).collect();
     assert_eq!(
         asked,
-        [
-            ("new.test".to_string(), None, 300, true),
-            ("held.test".to_string(), Some(7), 900, false)
-        ],
-        "받아 둔 영역은 그 SOA로 묻고, 아직 받지 못한 영역은 우선 차선으로 먼저 묻습니다"
+        [("held.test".to_string(), Some(7), Some(900), false)]
     );
 }
 
 #[test]
-fn background_transfers_leave_the_last_connection_to_the_priority_lane() {
-    let (_listener, _udp, primary) = tcp_udp_pair();
+fn the_transfers_of_each_primary_wait_in_a_line_of_their_own() {
+    let primaries = [tcp_udp_pair(), tcp_udp_pair()];
+    let entries = primaries
+        .iter()
+        .enumerate()
+        .flat_map(|(at, (.., address))| {
+            (0..3).map(move |zone| zone_entry(&format!("z{zone}.p{at}.test"), *address))
+        });
     let mut refresh = refresh_for(
-        vec![catalog_entry("catalog.test", primary)],
+        entries.collect(),
         onetdns_authority::ZoneStore::new(),
         Duration::from_secs(60),
     );
-    let members: Vec<String> = (0..SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT)
-        .map(|index| format!("m{index:02}.test"))
-        .collect();
-    let members: Vec<&str> = members.iter().map(String::as_str).collect();
-    catalog_refreshed(&mut refresh, "catalog.test", 1, &members);
-    let now = uptime().as_secs();
-    while let Some(job) = refresh.schedule.pop_due(now) {
-        refresh.schedule.wait(job, Some(1));
+    while let Some(job) = refresh.schedule.pop_due(uptime().as_secs()) {
+        refresh.wait_for_transfer(job, Some(1));
     }
-
-    let load = |refresh: &Refresh| (refresh.admission.len(), refresh.schedule.waiting());
-    refresh.admit_waiting();
+    refresh.start_transfers();
     assert_eq!(
-        load(&refresh),
-        (SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT - 1, 1),
-        "일반 차선의 전송은 마지막 연결 하나를 우선 차선에 남겨 둡니다"
+        (refresh.transfers.len(), refresh.schedule.waiting()),
+        (2, 4),
+        "답하지 않은 프라이머리에는 하나만 묻고, 다른 프라이머리는 그 때문에 기다리지 않습니다"
     );
-    refresh
-        .schedule
-        .kick(&zone_name(members[members.len() - 1]), now);
-    refresh.admit_waiting();
-    assert_eq!(
-        load(&refresh),
-        (SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT, 0),
-        "NOTIFY를 받은 전송은 남겨 둔 연결로 바로 시작합니다"
-    );
+    refresh.start_transfers();
+    assert_eq!(refresh.schedule.waiting(), 4);
 }
 
 #[test]
-fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
-    let (primary, server) = axfr_test_server(true, false);
+fn an_unchanged_zone_that_expired_meanwhile_is_transferred_whole() {
+    let primary = PRIMARY.parse().unwrap();
     let mut refresh = refresh_for(
-        vec![zone_entry("raced.test", primary)],
+        vec![zone_entry("expired.test", primary)],
         onetdns_authority::ZoneStore::new(),
         Duration::from_secs(60),
     );
-    let job = take(&mut refresh, "raced.test");
-    refresh.schedule.wait(job, Some(1));
-    refresh.admit_waiting();
-    receive(&mut refresh, 1);
-    server.join().unwrap();
-
-    let newer = transferred(soa_zone("raced.test", 5, [300, 60, 86_400]));
-    swap_zone(
-        &refresh.store,
-        &mut refresh.ledger.lock_recover().journals,
-        newer,
+    refreshed(
+        &mut refresh,
+        "expired.test",
+        Ok(SecondaryXferOutcome::UpToDate),
     );
-    refresh.start_parsers();
-    assert!(
-        refresh.active.is_empty() && refresh.prepared.is_empty(),
-        "받는 사이에 더 새 영역이 들어오면 받은 전송을 풀지 않습니다"
-    );
-    let name = onetdns_proto::Name::from_str("raced.test").unwrap();
-    assert_eq!(
-        refresh.store.load().zone_exact(&name).unwrap().soa().serial,
-        5
-    );
+    let (job, remote_serial) = refresh.schedule.pop_waiting(primary).unwrap();
+    assert_eq!((job.current_serial, remote_serial), (None, None));
 }
 
 #[test]
@@ -1259,11 +1206,7 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
 
     let mut done = Vec::new();
     let limit = std::time::Instant::now() + Duration::from_secs(5);
-    while refresh.schedule.waiting() == 0 {
-        assert!(
-            done.is_empty(),
-            "만료한 뒤에 돌아온 답은 serial 이 같아도 영역을 다시 받게 합니다"
-        );
+    while done.is_empty() {
         assert!(
             std::time::Instant::now() < limit,
             "SOA 답이 오지 않았습니다"
@@ -1272,6 +1215,14 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
         std::thread::sleep(Duration::from_millis(2));
     }
     server.join().unwrap();
+    for (job, result) in done {
+        refresh.complete(job, result);
+    }
+    assert_eq!(
+        refresh.schedule.waiting(),
+        1,
+        "만료한 뒤에 돌아온 답은 serial 이 같아도 영역을 다시 받게 합니다"
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::memory::{Budget, Holder, Share};
 use onetdns_core::signal::Signal;
-use onetdns_core::tcp::{time_left, DeadlineTcp};
+use onetdns_core::tcp::{time_left, DeadlineTcp, GIVE_UP_AFTER, SUSPECT_AFTER};
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
 
 pub use response::{Body, Resp};
@@ -75,6 +75,7 @@ pub struct Req {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     timeout: Option<Duration>,
+    silence: Option<Duration>,
     deny_private_targets: bool,
     resolver: Option<HostResolver>,
     stop: Option<Arc<Signal>>,
@@ -91,6 +92,7 @@ impl Req {
             headers: Vec::new(),
             body: Vec::new(),
             timeout,
+            silence: Some(GIVE_UP_AFTER),
             deny_private_targets: false,
             resolver: None,
             stop: None,
@@ -102,6 +104,11 @@ impl Req {
 
     pub fn header(mut self, k: &str, v: &str) -> Self {
         self.headers.push((k.to_string(), v.to_string()));
+        self
+    }
+
+    pub fn silent_for(mut self, limit: impl Into<Option<Duration>>) -> Self {
+        self.silence = limit.into();
         self
     }
 
@@ -232,8 +239,9 @@ fn exchange(req: &Req, url: &Url, mut tcp: DeadlineTcp) -> Result<Resp, HttpErro
 fn connect(url: &Url, req: &Req, deadline: Option<Instant>) -> Result<DeadlineTcp, HttpError> {
     let (host, port) = (&url.host, url.port);
     let remaining = deadline
-        .map_or(Ok(Duration::MAX), time_left)
-        .map_err(|_| HttpError::Connect(format!("{host}: the request took longer than allowed")))?;
+        .map_or(Ok(SUSPECT_AFTER), time_left)
+        .map_err(|_| HttpError::Connect(format!("{host}: the request took longer than allowed")))?
+        .min(SUSPECT_AFTER);
     let lookup_host = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = if let Ok(ip) = lookup_host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
@@ -258,12 +266,13 @@ fn connect(url: &Url, req: &Req, deadline: Option<Instant>) -> Result<DeadlineTc
             "Refusing a private, loopback, or special-purpose address: {host}"
         )));
     }
-    connect_first(&addrs, deadline, &req.stop).map_err(|last| {
+    let tcp = connect_first(&addrs, deadline, &req.stop).map_err(|last| {
         HttpError::Connect(
             last.map(|e| e.to_string())
                 .unwrap_or_else(|| format!("Could not connect to {host}")),
         )
-    })
+    })?;
+    Ok(tcp.silent_for(req.silence))
 }
 
 fn connect_first(
@@ -273,15 +282,15 @@ fn connect_first(
 ) -> Result<DeadlineTcp, Option<io::Error>> {
     let mut last = None;
     for (index, addr) in addrs.iter().enumerate() {
-        let mut attempt = None;
+        let mut wait = SUSPECT_AFTER;
         if let Some(deadline) = deadline {
             let Ok(left) = time_left(deadline) else {
                 break;
             };
             let tries_left = u32::try_from(addrs.len() - index).unwrap_or(u32::MAX);
-            attempt = Some(Instant::now() + left / tries_left);
+            wait = wait.min(left / tries_left);
         }
-        match DeadlineTcp::connect(*addr, attempt, stop.clone()) {
+        match DeadlineTcp::connect(*addr, Instant::now() + wait, stop.clone()) {
             Ok(mut tcp) => {
                 tcp.set_deadline(deadline);
                 return Ok(tcp);

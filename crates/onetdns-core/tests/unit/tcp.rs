@@ -53,17 +53,33 @@ fn connect_uses_the_configured_source_address() {
 }
 
 #[test]
-fn work_off_the_clock_leaves_the_deadline_as_far_away() {
+fn a_peer_is_waited_for_until_it_falls_silent() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stream = DeadlineTcp::connect(listener.local_addr().unwrap(), deadline, None).unwrap();
-    let pause = Duration::from_millis(50);
-    stream.off_the_clock(|| std::thread::sleep(pause));
-    let moved = stream.deadline.unwrap() - deadline;
-    // The clock behind a Windows sleep ticks every 16 ms.
-    assert!(moved >= pause - Duration::from_millis(16), "{moved:?}");
-    stream.set_deadline(None);
-    assert_eq!(stream.off_the_clock(|| 7), 7);
+    let limit = Duration::from_millis(600);
+    let stream = DeadlineTcp::connect(listener.local_addr().unwrap(), None, None).unwrap();
+    let mut stream = stream.silent_for(limit);
+    let mut peer = crate::test_sockets::deadline_accept(&listener);
+    let sender = std::thread::spawn(move || {
+        for _ in 0..8 {
+            std::thread::sleep(limit / 6);
+            peer.write_all(b"x").unwrap();
+        }
+        peer
+    });
+    let started = Instant::now();
+    stream.read_exact(&mut [0u8; 8]).unwrap();
+    assert!(started.elapsed() > limit);
+    let _peer = sender.join().unwrap();
+    let silent = Instant::now();
+    let error = stream.read(&mut [0u8; 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(silent.elapsed() >= limit);
+
+    let cut = Instant::now();
+    stream.set_deadline(cut + limit / 6);
+    let error = stream.read(&mut [0u8; 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(cut.elapsed() < limit);
 }
 
 #[test]

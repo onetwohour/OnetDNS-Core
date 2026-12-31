@@ -386,9 +386,20 @@ fn the_prober_asks_to_be_woken_only_for_work_it_has() {
     let quiet = silent.local_addr().unwrap();
     let mut prober =
         SecondarySoaProber::new(&[zone_entry("a.test", quiet)], Duration::from_secs(60)).unwrap();
+    let poller = onetdns_core::poll::Poller::new().unwrap();
+    let late = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let woken = |prober: &mut SecondarySoaProber, wait| {
+        let port = prober.ipv4.as_ref().unwrap().local_addr().unwrap().port();
+        late.send_to(b"late", ("127.0.0.1", port)).unwrap();
+        prober.watch(&poller, [1, 2]).unwrap();
+        let mut ready = Vec::new();
+        poller.wait(&mut ready, Some(wait)).unwrap();
+        ready.iter().map(|ready| ready.tag).collect::<Vec<_>>()
+    };
+    let soon = Duration::from_millis(50);
     assert_eq!(
-        (prober.sockets().count(), prober.wake_at()),
-        (0, None),
+        (woken(&mut prober, soon), prober.wake_at()),
+        (vec![], None),
         "할 일이 없으면 지켜볼 소켓도 깨울 시각도 없어야 합니다"
     );
 
@@ -401,8 +412,8 @@ fn the_prober_asks_to_be_woken_only_for_work_it_has() {
     let sent = Instant::now();
     assert!(prober.poll(&Default::default(), |_| 2).is_empty());
     assert_eq!(
-        prober.sockets().count(),
-        1,
+        woken(&mut prober, Duration::from_secs(5)),
+        [1],
         "질의가 나가 있으면 답이 올 소켓을 지켜봐야 합니다"
     );
     assert!(
@@ -424,8 +435,8 @@ fn the_prober_asks_to_be_woken_only_for_work_it_has() {
     prober.retain(|_| false);
     assert!(prober.poll(&Default::default(), |_| 2).is_empty());
     assert_eq!(
-        (prober.sockets().count(), prober.wake_at()),
-        (0, None),
+        (woken(&mut prober, soon), prober.wake_at()),
+        (vec![], None),
         "질의가 모두 빠지면 다시 아무것도 기다리지 않아야 합니다"
     );
 }

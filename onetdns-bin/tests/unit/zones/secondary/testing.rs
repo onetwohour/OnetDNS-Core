@@ -1,10 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::poll::{Poller, Ready};
 use onetdns_core::test_sockets::deadline_accept;
 
-use crate::zones::secondary::admission::SecondaryXfrAdmission;
 use crate::zones::secondary::axfr::axfr_fetch_prepared;
+use crate::zones::secondary::receive::{Ended, Transfers};
 use crate::zones::secondary::xfr::PreparedXfrIo;
 use crate::zones::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
 
@@ -37,38 +38,60 @@ pub(super) fn admitted_xfr(
     current: Option<onetdns_authority::Zone>,
     timeout: Duration,
 ) -> Result<PreparedXfrIo, String> {
-    received(started_xfr(address, origin, current, timeout)?)
-}
-
-pub(super) fn started_xfr(
-    address: std::net::SocketAddr,
-    origin: &str,
-    current: Option<onetdns_authority::Zone>,
-    timeout: Duration,
-) -> Result<SecondaryXfrAdmission, String> {
-    let mut admission = SecondaryXfrAdmission::default();
+    let mut receiving = Receiving::new(timeout);
     let job = SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true);
-    admission
-        .start(job, Some(1), current, &Default::default(), timeout)
-        .map_err(|error| error.1.clone())?;
-    Ok(admission)
+    receiving.start(job, current)?;
+    match receiving.next() {
+        Ended::Received(transfer) => Ok(transfer.io),
+        Ended::TurnedAway(..) => panic!("혼자 묻는 전송은 기다리지 않습니다"),
+        Ended::Failed(_, error) => Err(error),
+    }
 }
 
-pub(super) fn received(mut admission: SecondaryXfrAdmission) -> Result<PreparedXfrIo, String> {
-    let limit = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let (mut ready, failed) = admission.poll();
-        if let Some((_, error)) = failed.into_iter().next() {
-            return Err(error);
+pub(super) struct Receiving {
+    pub(super) transfers: Transfers,
+    poller: Poller,
+    pub(super) ready: Vec<Ready>,
+}
+
+impl Receiving {
+    pub(super) fn new(silence: Duration) -> Self {
+        Self {
+            transfers: Transfers::new(silence),
+            poller: Poller::new().unwrap(),
+            ready: Vec::new(),
         }
-        if let Some(ready) = ready.pop() {
-            return Ok(ready.io);
+    }
+
+    pub(super) fn start(
+        &mut self,
+        job: SecondaryRefreshJob,
+        current: Option<onetdns_authority::Zone>,
+    ) -> Result<(), String> {
+        self.transfers
+            .start(&self.poller, job, Some(1), current, &Default::default())
+            .map_err(|failed| failed.1)
+    }
+
+    pub(super) fn poll(&mut self) -> Vec<Ended> {
+        self.poller
+            .wait(&mut self.ready, Some(Duration::from_millis(2)))
+            .unwrap();
+        self.transfers
+            .poll(&self.poller, &self.ready, std::time::Instant::now())
+    }
+
+    pub(super) fn next(&mut self) -> Ended {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(ended) = self.poll().pop() {
+                return ended;
+            }
+            assert!(
+                std::time::Instant::now() < limit,
+                "전송이 끝나지 않았습니다"
+            );
         }
-        assert!(
-            std::time::Instant::now() < limit,
-            "전송이 끝나지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -112,7 +135,6 @@ pub(super) fn axfr_fetch(
 /// The client giving up first resets this end, so socket errors are not failures.
 pub(super) fn axfr_test_server(
     complete: bool,
-    slow: bool,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -157,17 +179,7 @@ pub(super) fn axfr_test_server(
             }
             let wire = response.try_encode().unwrap();
             stream.write_all(&(wire.len() as u16).to_be_bytes())?;
-            if slow {
-                for byte in wire {
-                    if stream.write_all(&[byte]).is_err() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-            } else {
-                stream.write_all(&wire)?;
-            }
-            Ok(())
+            stream.write_all(&wire)
         })();
     });
     (address, server)

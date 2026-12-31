@@ -590,7 +590,7 @@ pub(crate) fn acme_issue(
         account_key_pem,
         account_only: request.account_only,
     };
-    let res = acme::run_issue(params, Duration::from_secs(20), resolver, stop)?;
+    let res = acme::run_issue(params, resolver, stop)?;
 
     if let Some(path) = &files.account_key {
         if !path.exists() {

@@ -1,24 +1,22 @@
 use super::*;
 
 #[test]
-fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
+fn no_transfer_starts_while_received_ones_wait_for_a_parser() {
     let (_listener, _udp, primary) = tcp_udp_pair();
     let mut refresh = refresh_for(
         vec![catalog_entry("catalog.test", primary)],
         onetdns_authority::ZoneStore::new(),
         Duration::from_secs(60),
     );
-    let members: Vec<String> = (0..=SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT)
-        .map(|index| format!("m{index:02}.test"))
-        .collect();
-    let members: Vec<&str> = members.iter().map(String::as_str).collect();
+    refresh.cores = 1;
+    let members = ["m0.test", "m1.test", "m2.test", "m3.test"];
     catalog_refreshed(&mut refresh, "catalog.test", 1, &members);
     let now = uptime().as_secs();
     while let Some(job) = refresh.schedule.pop_due(now) {
-        refresh.schedule.wait(job, Some(1));
+        refresh.wait_for_transfer(job, Some(1));
     }
-    while refresh.prepared.len() < SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT {
-        let (job, remote_serial) = refresh.schedule.pop_waiting(true).unwrap();
+    while refresh.prepared.len() < 3 {
+        let (job, remote_serial) = refresh.schedule.pop_waiting(primary).unwrap();
         let query = build_axfr_query(&job.entry.name);
         refresh.prepared.push_back(PreparedSecondaryXfr {
             job,
@@ -32,17 +30,62 @@ fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
             },
         });
     }
-    assert_eq!(
-        (refresh.admission.len(), refresh.schedule.waiting()),
-        (0, 1)
-    );
+    let load = |refresh: &Refresh| {
+        (
+            refresh.prepared.len(),
+            refresh.transfers.len(),
+            refresh.schedule.waiting(),
+        )
+    };
 
-    refresh.round(&native::NotifyKick::default());
+    refresh.start_parsers();
+    refresh.start_transfers();
     assert_eq!(
-        (refresh.admission.len(), refresh.schedule.waiting()),
-        (1, 0),
-        "파서가 전송을 가져가 비운 연결 자리는 같은 회차에 기다리던 전송이 써야 합니다"
+        load(&refresh),
+        (2, 0, 1),
+        "받은 전송이 파서를 기다리는 동안 새 전송을 시작했습니다"
     );
+    let deadline = Instant::now() + crate::testing::WAIT;
+    while !refresh.prepared.is_empty() {
+        assert!(Instant::now() < deadline, "파서가 끝나지 않았습니다");
+        refresh.round(&native::NotifyKick::default());
+    }
+    assert_eq!(
+        load(&refresh),
+        (0, 1, 0),
+        "파서가 받은 전송을 가져가면 같은 회차에 기다리던 전송을 시작합니다"
+    );
+}
+
+#[test]
+fn the_last_parser_is_left_to_the_priority_lane() {
+    let (_listener, _udp, primary) = tcp_udp_pair();
+    let mut refresh = refresh_for(
+        vec![zone_entry("parsed.test", primary)],
+        onetdns_authority::ZoneStore::new(),
+        Duration::from_secs(60),
+    );
+    refresh.cores = 1;
+    refresh.parsing = 1;
+    let mut job = refresh.schedule.pop_due(uptime().as_secs()).unwrap();
+    job.priority = false;
+    let query = build_axfr_query(&job.entry.name);
+    refresh.prepared.push_back(PreparedSecondaryXfr {
+        job,
+        remote_serial: Some(1),
+        current: None,
+        io: PreparedXfrIo {
+            query,
+            request_mac: None,
+            messages: Vec::new(),
+            share: budget::share(),
+        },
+    });
+    refresh.start_parsers();
+    assert_eq!((refresh.prepared.len(), refresh.parsing), (1, 1));
+    refresh.prepared[0].job.priority = true;
+    refresh.start_parsers();
+    assert_eq!((refresh.prepared.len(), refresh.parsing), (0, 2));
 }
 
 /// Well under the longest wait, so a wait this short was ended by a wake.
@@ -115,9 +158,30 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
 }
 
 #[test]
+fn a_transfer_left_unanswered_ends_on_time() {
+    let (_listener, _udp, silent) = tcp_udp_pair();
+    let mut refresh = refresh_for(
+        vec![zone_entry("unanswered.test", silent)],
+        onetdns_authority::ZoneStore::new(),
+        Duration::from_millis(100),
+    );
+    let job = take(&mut refresh, "unanswered.test");
+    refresh.wait_for_transfer(job, None);
+    refresh.start_transfers();
+    let started = Instant::now();
+    let mut done = Vec::new();
+    while done.is_empty() {
+        refresh.wait(&Signal::default());
+        refresh.collect_transfers(&mut done);
+        let slept = started.elapsed();
+        assert!(slept < Duration::from_secs(5), "{slept:?}");
+    }
+}
+
+#[test]
 fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
     let (answering, soa_server) = soa_test_server(1, Duration::from_millis(50), None);
-    let (primary, axfr_server) = axfr_test_server(true, false);
+    let (primary, axfr_server) = axfr_test_server(true);
     let held = transferred(soa_zone("asked.test", 1, [86_400, 3_600, 604_800]));
     let mut refresh = refresh_for(
         vec![
@@ -147,9 +211,9 @@ fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
     );
     done.clear();
 
-    refresh.schedule.wait(moved, Some(1));
-    refresh.admit_waiting();
-    assert_eq!(refresh.admission.len(), 1);
+    refresh.wait_for_transfer(moved, Some(1));
+    refresh.start_transfers();
+    assert_eq!(refresh.transfers.len(), 1);
     let slept = waited(&mut refresh);
     assert!(
         slept < PROMPT,
@@ -159,15 +223,15 @@ fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
     axfr_server.join().unwrap();
 
     refresh.start_parsers();
-    assert_eq!(refresh.active.len(), 1);
+    assert_eq!(refresh.parsing, 1);
     let slept = waited(&mut refresh);
     assert!(
         slept < PROMPT,
         "파서가 끝나면 작업을 바로 깨워야 합니다: {slept:?}"
     );
-    refresh.reap_parsers(&mut done);
-    assert!(
-        refresh.active.is_empty() && done.len() == 1,
+    assert_eq!(
+        refresh.parsed.try_iter().count(),
+        1,
         "깨어난 회차에 끝난 파서의 결과를 거둬야 합니다"
     );
 }

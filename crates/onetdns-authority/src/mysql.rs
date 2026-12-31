@@ -1,7 +1,9 @@
 use std::io::{Read, Write};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use onetdns_core::memory::Share;
+use onetdns_core::signal::Signal;
+use onetdns_core::tcp::DeadlineTcp;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
@@ -9,7 +11,7 @@ use crate::budget::{no_room, share};
 use crate::endpoint::{DbUrl, UrlForm};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
-use crate::{DeadlineTcp, ZoneStore};
+use crate::ZoneStore;
 
 const URL: UrlForm = UrlForm {
     schemes: ["mysql", "mariadb"],
@@ -35,6 +37,7 @@ pub struct MysqlZoneSource {
     pub database: String,
     pub table: String,
     rows: RowCache,
+    stop: Option<Arc<Signal>>,
 }
 
 /// `X'..'` compares as bytes whatever the collation or `NO_BACKSLASH_ESCAPES`.
@@ -64,11 +67,17 @@ impl MysqlZoneSource {
             database,
             table: table.to_string(),
             rows: RowCache::default(),
+            stop: None,
         })
     }
 
+    pub fn stop_on(mut self, stop: Arc<Signal>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
     fn connect(&self) -> Result<MyConn, String> {
-        let mut conn = MyConn::connect(&self.host, self.port, Duration::from_secs(10))?;
+        let mut conn = MyConn::connect(&self.host, self.port, self.stop.clone())?;
         conn.handshake(&self.user, &self.password, &self.database)?;
         Ok(conn)
     }
@@ -100,12 +109,9 @@ struct MyConn {
 }
 
 impl MyConn {
-    fn connect(host: &str, port: u16, timeout: Duration) -> Result<MyConn, String> {
-        let deadline = Instant::now() + timeout;
-        let addr = crate::endpoint::loopback_socket_addr(host, port, "MySQL")?;
-        let stream = DeadlineTcp::connect(addr, deadline, None).map_err(|e| e.to_string())?;
+    fn connect(host: &str, port: u16, stop: Option<Arc<Signal>>) -> Result<MyConn, String> {
         Ok(MyConn {
-            stream,
+            stream: crate::endpoint::connect(host, port, "MySQL", stop)?,
             seq: 0,
             payload: Vec::new(),
             share: share(),
@@ -238,11 +244,9 @@ impl sql::Query for MyConn {
                 return Err(err_packet(&self.payload));
             }
             if result.is_ok() {
-                let row = &self.payload;
-                result = self.stream.off_the_clock(|| {
-                    let [origin, zone] = parse_text_row(row)?.map(Option::unwrap_or_default);
-                    each(origin, zone)
-                });
+                result = parse_text_row(&self.payload)
+                    .map(|row| row.map(Option::unwrap_or_default))
+                    .and_then(|[origin, zone]| each(origin, zone));
             }
             self.read_packet()?;
         }

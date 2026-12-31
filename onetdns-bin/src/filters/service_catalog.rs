@@ -13,7 +13,6 @@ use super::sources::Failure;
 const CATALOG_URL: &str =
     "https://raw.githubusercontent.com/onetwohour/OnetDNS-Core/main/crates/onetdns-filter/services.json";
 const CACHE_FILE: &str = "services.json";
-const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(super) fn in_use(cfg: &Config) -> bool {
@@ -31,7 +30,7 @@ pub(super) struct CatalogRefresh {
 }
 
 impl CatalogRefresh {
-    fn due(&self, now: Uptime) -> bool {
+    pub(super) fn due(&self, now: Uptime) -> bool {
         match (&self.failure, self.fetched_at) {
             (Some(failure), _) => failure.retry_due(now, Some(CHECK_INTERVAL)),
             (None, Some(at)) => now.saturating_duration_since(at) >= CHECK_INTERVAL,
@@ -98,7 +97,7 @@ fn fetch(
     stop: &Arc<Signal>,
 ) -> Result<bool, String> {
     let failed = |error: HttpError| format!("Could not download the service catalog: {error}");
-    let response = onetdns_http::get(CATALOG_URL, Some(FETCH_TIMEOUT))
+    let response = onetdns_http::get(CATALOG_URL, Some(CHECK_INTERVAL))
         .resolver(resolver.clone())
         .deny_private_targets()
         .stop_on(stop.clone())

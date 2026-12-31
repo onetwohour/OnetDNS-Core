@@ -3,7 +3,6 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
 
 use onetdns_config::UpdateChannel;
 use onetdns_core::fs::unnamed_copy;
@@ -15,8 +14,6 @@ use super::version::Version;
 const RELEASES_API: &str = "https://api.github.com/repos/onetwohour/OnetDNS-Core/releases";
 const DOWNLOAD_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases/download";
 const RELEASE_PAGE_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases/tag";
-const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
-const EXECUTABLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Release {
@@ -47,7 +44,7 @@ pub(crate) fn check(
     keys: &TrustedKeys,
     resolver: &HostResolver,
 ) -> Result<Finding, String> {
-    let listing = fetch(RELEASES_API, SMALL_TIMEOUT, resolver)?
+    let listing = fetch(RELEASES_API, resolver)?
         .ok_or_else(|| "GitHub did not find the OnetDNS release list".to_string())?;
     let newest = newest_candidate(listing, current, channel)
         .map_err(|error| format!("Could not read the GitHub release list: {error}"))?;
@@ -56,7 +53,7 @@ pub(crate) fn check(
     };
     let version = candidate.to_string();
     let url = asset_url(&version, manifest::MANIFEST_FILE);
-    let manifest = match fetch(&url, SMALL_TIMEOUT, resolver)? {
+    let manifest = match fetch(&url, resolver)? {
         Some(response) => Some(response.into_bytes().map_err(|error| failed(&url, error))?),
         None => None,
     };
@@ -64,7 +61,7 @@ pub(crate) fn check(
     if manifest.is_some() {
         for scheme in keys.schemes() {
             let url = asset_url(&version, scheme.file());
-            if let Some(response) = fetch(&url, SMALL_TIMEOUT, resolver)? {
+            if let Some(response) = fetch(&url, resolver)? {
                 // One byte over the length is enough to refuse a longer one.
                 let mut body = response.body.take(scheme.signature_len() as u64 + 1);
                 let mut signature = Vec::new();
@@ -84,7 +81,7 @@ pub(crate) fn download(
     resolver: &HostResolver,
 ) -> Result<File, String> {
     let url = asset_url(&release.version, &release.asset.file);
-    let response = fetch(&url, EXECUTABLE_TIMEOUT, resolver)?.ok_or_else(|| {
+    let response = fetch(&url, resolver)?.ok_or_else(|| {
         format!(
             "The update manifest of version {} lists {}, but the release does not have that file",
             release.version, release.asset.file
@@ -100,8 +97,8 @@ fn asset_url(version: &str, file: &str) -> String {
 }
 
 /// None for a 404. Never connects to internal addresses, redirects included.
-fn fetch(url: &str, timeout: Duration, resolver: &HostResolver) -> Result<Option<Resp>, String> {
-    let response = onetdns_http::get(url, Some(timeout))
+fn fetch(url: &str, resolver: &HostResolver) -> Result<Option<Resp>, String> {
+    let response = onetdns_http::get(url, None)
         .resolver(resolver.clone())
         .deny_private_targets()
         .call()

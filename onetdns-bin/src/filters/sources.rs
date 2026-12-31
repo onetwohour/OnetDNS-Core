@@ -19,9 +19,6 @@ use super::builds::{BuildTurn, FilterBuilds};
 
 pub(crate) const LIST_REFRESH_BUSY: &str = "A blocklist update is already running";
 
-/// A list of tens of megabytes takes this long on a slow line.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     Blocklist,
@@ -346,7 +343,7 @@ impl SourceStore {
             sources
                 .iter()
                 .filter_map(|source| entries.get(source))
-                .any(|entry| entry.outdated(period))
+                .any(|entry| !entry.claimed && entry.outdated(period))
         });
         sources
             .iter()
@@ -390,10 +387,10 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
-    fn fetch(&self, stop: &Arc<Signal>) -> Result<Download, String> {
+    fn fetch(&self, within: Option<Duration>, stop: &Arc<Signal>) -> Result<Download, String> {
         let sent = self.validators();
         let response = sent
-            .apply(onetdns_http::get(&self.source.url, Some(DOWNLOAD_TIMEOUT)))
+            .apply(onetdns_http::get(&self.source.url, within))
             .resolver(self.store.resolver.clone())
             .deny_private_targets()
             .stop_on(stop.clone())
@@ -503,10 +500,11 @@ impl Claim {
     pub(crate) fn refresh(
         &self,
         builds: &FilterBuilds,
+        within: Option<Duration>,
         stop: &Arc<Signal>,
     ) -> Result<bool, String> {
         let result = self
-            .fetch(stop)
+            .fetch(within, stop)
             .and_then(|download| self.commit(&builds.idle_turn(), download));
         match &result {
             Err(error) if !stop.is_raised() => self.fail(error),

@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::Arc;
+use std::time::Duration;
 
 use onetdns_core::memory::Budget;
 
@@ -49,7 +49,7 @@ fn a_message_is_paid_for_before_its_body_is_read() {
         socket.write_all(&[b'D', 0x7f, 0xff, 0xff, 0xff]).unwrap();
         let _ = socket.read(&mut [0; 1]);
     });
-    let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(10)).unwrap();
+    let mut conn = PgConn::connect("127.0.0.1", port, None).unwrap();
     let budget = Arc::new(Budget::new(10));
     conn.share = Share::new(budget.clone());
     assert_eq!(conn.recv(), Ok(b'N'));
@@ -92,8 +92,8 @@ fn a_row_value_that_is_not_utf8_is_refused() {
 #[test]
 fn pbkdf2_rfc7677_vector() {
     let salt = b64_decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
-    let salted = pbkdf2_sha256(b"pencil", &salt, 4096);
-    let client_key = hmac_sha256(&salted, b"Client Key");
+    let salted = pbkdf2_sha256(b"pencil", &salt, 4096, || true).unwrap();
+    let client_key = hmac_sha256(&salted[..], b"Client Key");
     let stored_key = sha256(&client_key);
     let auth_message = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
     let client_sig = hmac_sha256(&stored_key, auth_message.as_bytes());
@@ -108,12 +108,88 @@ fn pbkdf2_rfc7677_vector() {
         "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
     );
 
-    let server_key = hmac_sha256(&salted, b"Server Key");
+    let server_key = hmac_sha256(&salted[..], b"Server Key");
     let server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
     assert_eq!(
         b64_encode(&server_sig),
         "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
     );
+}
+
+#[test]
+fn a_salted_password_is_kept_while_the_salt_and_the_count_stay() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut conn = PgConn::connect("127.0.0.1", port, None).unwrap();
+    let mut salted = |password: &str, salt: &[u8], count| {
+        let hash = conn.salted_password(password, salt.to_vec(), count);
+        hash.map(|hash| *hash)
+    };
+    let first = salted("pencil", b"salt", 4096).unwrap();
+    assert_eq!(salted("eraser", b"salt", 4096).unwrap(), first);
+    let other = salted("pencil", b"other", 4096).unwrap();
+    assert_ne!(other, first);
+    assert_ne!(salted("pencil", b"other", 4097).unwrap(), other);
+    let stop = Arc::new(Signal::default());
+    conn.stop = Some(stop.clone());
+    stop.raise();
+    let error = conn.salted_password("pencil", b"salt".to_vec(), u32::MAX);
+    assert!(error.unwrap_err().contains("4294967295 SCRAM iterations"));
+}
+
+fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn read_message(socket: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut head = [0u8; 5];
+    socket.read_exact(&mut head).unwrap();
+    let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+    let mut body = vec![0; length as usize - 4];
+    socket.read_exact(&mut body).unwrap();
+    body
+}
+
+#[test]
+fn the_next_connection_uses_the_salted_password_of_the_last() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let mut socket = onetdns_core::test_sockets::deadline_accept(&listener);
+            let mut length = [0u8; 4];
+            socket.read_exact(&mut length).unwrap();
+            let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
+            socket.read_exact(&mut startup).unwrap();
+            let offer = [&10u32.to_be_bytes()[..], b"SCRAM-SHA-256\0\0"].concat();
+            socket.write_all(&message(b'R', &offer)).unwrap();
+            let first = String::from_utf8(read_message(&mut socket)).unwrap();
+            let (_, nonce) = first.split_once("r=").unwrap();
+            let salt = format!("r={nonce}x,s=c2FsdA==,i=4096");
+            let ask = [&11u32.to_be_bytes()[..], salt.as_bytes()].concat();
+            socket.write_all(&message(b'R', &ask)).unwrap();
+            read_message(&mut socket);
+        }
+    });
+    let url = format!("postgres://dns:pencil@127.0.0.1:{port}/zones");
+    let mut source = PostgresZoneSource::from_url(&url, "zones").unwrap();
+    assert!(source.connect().is_err());
+    let hash = source.salted.as_ref().unwrap().hash.clone();
+    source.password = "eraser".to_string().into();
+    assert!(source.connect().is_err());
+    assert_eq!(source.salted.unwrap().hash, hash);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_that_asks_for_too_few_iterations_is_refused() {
+    let first = |count: u32| parse_server_first(&format!("r=abc,s=c2FsdA==,i={count}"));
+    assert!(first(MIN_SCRAM_ITERATIONS - 1).is_err());
+    assert!(first(MIN_SCRAM_ITERATIONS).is_ok());
+    assert!(first(u32::MAX).is_ok());
 }
 
 #[test]
@@ -147,7 +223,7 @@ fn startup_server(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
 #[test]
 fn the_password_never_goes_out_in_cleartext() {
     let (port, server) = startup_server(vec![b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
-    let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+    let mut conn = PgConn::connect("127.0.0.1", port, None).unwrap();
     assert!(conn.startup("dns", "zones", "s3cret-pw").is_err());
     drop(conn);
     let received = server.join().unwrap();
@@ -167,7 +243,7 @@ fn with_a_password_the_server_must_prove_it_knows_it() {
         ([AUTHENTICATED, READY].concat(), "", true),
     ] {
         let (port, server) = startup_server(reply.clone());
-        let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        let mut conn = PgConn::connect("127.0.0.1", port, None).unwrap();
         let result = conn.startup("dns", "zones", password);
         drop(conn);
         server.join().unwrap();
@@ -203,7 +279,7 @@ fn authentication_messages_are_held_to_the_lengths_libpq_accepts() {
         (header(b'S', 4), "Expected an authentication request"),
     ] {
         let (port, server) = startup_server(reply);
-        let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        let mut conn = PgConn::connect("127.0.0.1", port, None).unwrap();
         let error = conn.startup("dns", "zones", "s3cret-pw").unwrap_err();
         drop(conn);
         server.join().unwrap();
@@ -223,24 +299,11 @@ fn a_failed_query_leaves_the_connection_ready_for_the_next() {
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let message = |tag: u8, body: &[u8]| {
-            let mut out = vec![tag];
-            out.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
-            out.extend_from_slice(body);
-            out
-        };
-        let read_query = |socket: &mut std::net::TcpStream| {
-            let mut head = [0u8; 5];
-            socket.read_exact(&mut head).unwrap();
-            let mut body =
-                vec![0; u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4];
-            socket.read_exact(&mut body).unwrap();
-        };
-        read_query(&mut socket);
+        read_message(&mut socket);
         let mut reply = message(b'E', b"SERROR\0Mfunction sha256 does not exist\0\0");
         reply.extend(message(b'Z', b"I"));
         socket.write_all(&reply).unwrap();
-        read_query(&mut socket);
+        read_message(&mut socket);
         let mut row = vec![0u8, 2];
         for value in [&b"a.test"[..], b"zone"] {
             row.extend_from_slice(&(value.len() as i32).to_be_bytes());
@@ -251,7 +314,7 @@ fn a_failed_query_leaves_the_connection_ready_for_the_next() {
         reply.extend(message(b'Z', b"I"));
         socket.write_all(&reply).unwrap();
     });
-    let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+    let mut conn = PgConn::connect("127.0.0.1", port, None).unwrap();
     assert!(rows(&mut conn).is_err());
     assert_eq!(
         rows(&mut conn).unwrap(),

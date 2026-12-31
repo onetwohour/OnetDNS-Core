@@ -240,7 +240,7 @@ impl ControlDeps {
     }
 
     fn add_list(&self, request: &NewSubscription, claim: Claim, body: &str) -> ApiResponse {
-        if let Err(error) = claim.refresh(&self.filters.builds, &self.filters.refresh_stop()) {
+        if let Err(error) = self.filters.fetch(&claim, &self.filters.refresh_stop()) {
             return error_response("400 Bad Request", &error);
         }
         let apply = if request.background {
@@ -306,7 +306,7 @@ impl ControlDeps {
         let mut download = enabled.then(|| self.claim_missing(url)).flatten();
         if apply == FilterApply::Wait {
             if let Some(claim) = download.take() {
-                let _ = claim.refresh(&self.filters.builds, &self.filters.refresh_stop());
+                let _ = self.filters.fetch(&claim, &self.filters.refresh_stop());
             }
         }
         let result = self.edit_filter(apply, |cfg| set_enabled(cfg, url, enabled))?;

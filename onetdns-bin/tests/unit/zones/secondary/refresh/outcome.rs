@@ -113,7 +113,10 @@ fn changes_that_do_not_fit_the_copy_held_ask_for_a_full_transfer() {
         Duration::from_secs(1),
     );
     refreshed(&mut refresh, "drift.test", Ok(outcome));
-    let (job, remote_serial) = refresh.schedule.pop_waiting(true).unwrap();
+    let (job, remote_serial) = refresh
+        .schedule
+        .pop_waiting(PRIMARY.parse().unwrap())
+        .unwrap();
     assert!(
         job.force_axfr && remote_serial == Some(11),
         "다음 전송은 같은 serial 을 노리는 AXFR 입니다"

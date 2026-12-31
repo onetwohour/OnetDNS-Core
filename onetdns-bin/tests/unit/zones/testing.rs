@@ -43,6 +43,7 @@ pub(super) fn serving(
         notify: super::notify::NotifySender::queue_only(),
         catalog_serials: Arc::new(catalog_serials),
         parked_refresh: Arc::default(),
+        shutdown: Arc::default(),
     }
 }
 
@@ -54,7 +55,7 @@ pub(super) fn started(cfg: &Config) -> ZoneState {
 
 pub(super) fn applied(zones: &ZoneState, cfg: &Config) -> Result<(), String> {
     let running = zones.ledger.lock_recover().running();
-    built_from(zones, cfg, &read_sources(cfg, &running)?)
+    built_from(zones, cfg, &read_sources(cfg, &running, &zones.shutdown)?)
 }
 
 pub(super) fn built_from(

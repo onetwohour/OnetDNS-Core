@@ -1,28 +1,31 @@
 mod schedule;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
-use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::poll::{Interest, Poller, Ready, Waker, Watch, WAITER};
 use onetdns_core::signal::{Signal, RESUME_LAG};
+use onetdns_core::tcp::SUSPECT_AFTER;
+use onetdns_core::workers::{Pool, Work};
 use onetdns_core::{unix_now, uptime, Clocks, MutexExt, SnapshotCell};
 use onetdns_proto::{Name, RData, Soa};
+use onetdns_runtime::worker_count;
 
-use super::admission::{
-    PreparedSecondaryXfr, SecondaryXfrAdmission, SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
-};
 use super::axfr::axfr_fetch_prepared;
 use super::cache::{last_checked, mark_secondary_refresh, save_secondary_cache};
 use super::ixfr::{ixfr_fetch_prepared, IxfrFetchResult};
 use super::probe::{SecondarySoaProbeResult, SecondarySoaProber};
+use super::receive::{Ended, PreparedSecondaryXfr, Transfers};
 use super::xfr::{PreparedXfrIo, XfrError};
 use super::{
     is_transferred, refresh_delay, retry_delay, served_for, SecondaryRefreshJob, XferEntry,
-    XferRole, SOA_TIMEOUT,
+    XferRole,
 };
 use crate::native;
 use crate::threads::ReadyThread;
@@ -34,9 +37,9 @@ use crate::zones::{
 };
 use schedule::{Checked, Listed, Schedule};
 
-const SECONDARY_REFRESH_MAX_IN_FLIGHT: usize = 4;
-
-const SECONDARY_XFER_STACK_BYTES: usize = 1024 * 1024;
+const WOKEN: u32 = WAITER;
+const STOPPED: u32 = WAITER | 1;
+const SOA_ANSWERS: [u32; 2] = [WAITER | 2, WAITER | 3];
 
 #[derive(Clone, Copy)]
 enum SecondaryXferKind {
@@ -62,19 +65,41 @@ enum SecondaryXferOutcome {
     ServedElsewhere,
 }
 
-struct ActiveSecondaryXfer {
-    job: SecondaryRefreshJob,
-    handle: std::thread::JoinHandle<()>,
-    /// Sent before the parser wakes the task.
-    result: Receiver<Result<SecondaryXferOutcome, String>>,
-}
-
-const PARSER_PANICKED: &str = "The secondary zone transfer task panicked";
-
 type Done = (SecondaryRefreshJob, Result<SecondaryXferOutcome, String>);
 
-fn secondary_refresh_parallelism(entries: usize) -> usize {
-    entries.clamp(1, SECONDARY_REFRESH_MAX_IN_FLIGHT)
+struct Parser {
+    tsig_keys: Arc<TsigKeys>,
+    done: Sender<Done>,
+    waker: Arc<Waker>,
+}
+
+impl Work for Parser {
+    type Job = PreparedSecondaryXfr;
+    type Local = ();
+
+    fn local(&self) {}
+
+    fn run(&self, (): &mut (), transfer: PreparedSecondaryXfr) {
+        let PreparedSecondaryXfr {
+            job,
+            remote_serial,
+            current,
+            io,
+        } = transfer;
+        let parsed = catch_unwind(AssertUnwindSafe(|| {
+            run_prepared_secondary_transfer(
+                &job.entry,
+                current.as_ref(),
+                remote_serial,
+                &self.tsig_keys,
+                io,
+            )
+        }));
+        let result =
+            parsed.unwrap_or_else(|_| Err("The secondary zone transfer task panicked".to_string()));
+        let _ = self.done.send((job, result));
+        self.waker.wake();
+    }
 }
 
 fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
@@ -272,17 +297,21 @@ struct Refresh {
     notify: NotifySender,
     zonemd: ZonemdPolicy,
     tsig_keys: Arc<TsigKeys>,
-    timeout: Duration,
     schedule: Schedule,
     state_clocks: Clocks,
     prober: SecondarySoaProber,
-    admission: SecondaryXfrAdmission,
+    transfers: Transfers,
     /// Received through the closing SOA, waiting for a parser.
     prepared: VecDeque<PreparedSecondaryXfr>,
-    active: Vec<ActiveSecondaryXfer>,
+    parsers: Arc<Pool<Parser>>,
+    cores: usize,
+    parsing: usize,
+    parsed: Receiver<Done>,
     parked: Arc<ParkedRefresh>,
     waker: Arc<Waker>,
-    waiting: PollSet,
+    poller: Poller,
+    watches: [Watch; 2],
+    ready: Vec<Ready>,
     wait_failures: u64,
     /// Zones whose file changed, with the uptime second of their last good check.
     relocated: Vec<(Name, i64)>,
@@ -296,6 +325,7 @@ pub(crate) struct StagedRefresh {
     timeout: Duration,
     prober: SecondarySoaProber,
     waker: Arc<Waker>,
+    poller: Poller,
     thread: ReadyThread,
 }
 
@@ -305,7 +335,7 @@ impl StagedRefresh {
             configured_entries(cfg),
             ZonemdPolicy::of(cfg),
             tsig_keys,
-            SOA_TIMEOUT,
+            SUSPECT_AFTER,
         )
     }
 
@@ -318,6 +348,7 @@ impl StagedRefresh {
         Ok(Self {
             prober: SecondarySoaProber::new(&entries, timeout)?,
             waker: Arc::new(Waker::new()?),
+            poller: Poller::new()?,
             thread: ReadyThread::spawn("secondary-refresh")?,
             entries,
             zonemd,
@@ -372,22 +403,33 @@ impl StagedRefresh {
             }
             schedule
         };
+        let tsig_keys = Arc::new(self.tsig_keys);
+        let (done, parsed) = mpsc::channel();
+        let parser = Parser {
+            tsig_keys: tsig_keys.clone(),
+            done,
+            waker: self.waker.clone(),
+        };
         let refresh = Refresh {
             store: zones.store.clone(),
             ledger: zones.ledger.clone(),
             notify: zones.notify.clone(),
             zonemd,
-            tsig_keys: Arc::new(self.tsig_keys),
-            timeout: self.timeout,
+            tsig_keys,
             schedule,
             state_clocks,
             prober: self.prober,
-            admission: SecondaryXfrAdmission::default(),
+            transfers: Transfers::new(self.timeout),
             prepared: VecDeque::new(),
-            active: Vec::new(),
+            parsers: Pool::new("secondary-xfer", parser, usize::MAX),
+            cores: worker_count(0),
+            parsing: 0,
+            parsed,
             parked: zones.parked_refresh.clone(),
             waker: self.waker,
-            waiting: PollSet::default(),
+            poller: self.poller,
+            watches: Default::default(),
+            ready: Vec::new(),
             wait_failures: 0,
             relocated,
         };
@@ -412,18 +454,14 @@ impl Refresh {
         onetdns_core::info!(
             event = "authority.secondary_refresh_started",
             zones = self.schedule.len(),
-            parser_max_in_flight = secondary_refresh_parallelism(self.schedule.len()),
-            admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
-            "Started secondary zone refresh with bounded parallelism"
+            "Started secondary zone refresh"
         );
         self.save_relocated();
         while !shutdown.is_raised() {
             self.round(kick);
             self.wait(shutdown);
         }
-        for transfer in std::mem::take(&mut self.active) {
-            let _ = transfer.handle.join();
-        }
+        self.parsers.abandon(None);
         self.park();
     }
 
@@ -437,16 +475,16 @@ impl Refresh {
         }
         let mut done = Vec::new();
         self.expire(now);
-        self.start_due_probes(now);
+        self.start_due(now);
         self.collect_probes(&mut done);
-        self.collect_admissions(&mut done);
-        self.reap_parsers(&mut done);
+        self.collect_transfers(&mut done);
+        let parsed = self.parsed.try_iter().inspect(|_| self.parsing -= 1);
+        done.extend(parsed);
         for (job, result) in done {
             self.complete(job, result);
         }
-        // Parsers first, so the transfers they take make room for connections this round.
         self.start_parsers();
-        self.admit_waiting();
+        self.start_transfers();
     }
 
     /// A restart takes the zone's age from that file and the wall clock it finds.
@@ -501,10 +539,8 @@ impl Refresh {
             (held, held.map(Zone::soa))
         };
         job.current_serial = soa.map(|soa| soa.serial);
-        if let Some(soa) = soa {
-            job.refresh = u64::from(soa.refresh);
-            job.retry = u64::from(soa.retry);
-        }
+        job.refresh = soa.map(|soa| soa.refresh.into());
+        job.retry = soa.map(|soa| soa.retry.into());
         job.priority |= job.current_serial.is_none();
         held
     }
@@ -534,50 +570,41 @@ impl Refresh {
         remove_zones(&self.store, &mut ledger, &self.notify, &names);
     }
 
-    /// Reads the serial held again, as the zone may have expired meanwhile.
     fn collect_probes(&mut self, done: &mut Vec<Done>) {
-        let store = self.store.load();
         let answers = self
             .prober
             .poll(&self.tsig_keys, |primary| self.schedule.zones_at(primary));
-        for SecondarySoaProbeResult { mut job, result } in answers {
+        for SecondarySoaProbeResult { job, result } in answers {
             match result {
-                Ok(remote_serial) => {
-                    self.sync(&mut job, &store);
-                    if secondary_needs_transfer(&job, remote_serial) {
-                        self.schedule.wait(job, remote_serial);
-                    } else {
-                        done.push((job, Ok(SecondaryXferOutcome::UpToDate)));
-                    }
+                Ok(remote_serial) if secondary_needs_transfer(&job, remote_serial) => {
+                    self.wait_for_transfer(job, remote_serial);
                 }
+                Ok(_) => done.push((job, Ok(SecondaryXferOutcome::UpToDate))),
                 Err(error) => done.push((job, Err(error))),
             }
         }
     }
 
-    fn collect_admissions(&mut self, done: &mut Vec<Done>) {
-        let (received, failed) = self.admission.poll();
-        self.prepared.extend(received);
-        done.extend(failed.into_iter().map(|(job, error)| (job, Err(error))));
+    fn wait_for_transfer(&mut self, job: SecondaryRefreshJob, remote_serial: Option<u32>) {
+        self.transfers.touch(job.entry.primary_addr());
+        self.schedule.wait(job, remote_serial);
     }
 
-    fn reap_parsers(&mut self, done: &mut Vec<Done>) {
-        let mut index = self.active.len();
-        while index > 0 {
-            index -= 1;
-            let result = match self.active[index].result.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => continue,
-                Err(TryRecvError::Disconnected) => Err(PARSER_PANICKED.to_string()),
-            };
-            let finished = self.active.swap_remove(index);
-            // Past its result the parser only rings, so this returns at once.
-            let _ = finished.handle.join();
-            done.push((finished.job, result));
+    fn collect_transfers(&mut self, done: &mut Vec<Done>) {
+        let ended = self
+            .transfers
+            .poll(&self.poller, &self.ready, Instant::now());
+        for transfer in ended {
+            match transfer {
+                Ended::Received(transfer) => self.prepared.push_back(*transfer),
+                Ended::TurnedAway(job, remote_serial) => self.schedule.wait(job, remote_serial),
+                Ended::Failed(job, error) => done.push((job, Err(error))),
+            }
         }
     }
 
-    fn start_due_probes(&mut self, now: u64) {
+    /// A zone not held has no serial to compare, so it is transferred without asking.
+    fn start_due(&mut self, now: u64) {
         let store = self.store.load();
         let mut elsewhere = Vec::new();
         while let Some(mut job) = self.schedule.pop_due(now) {
@@ -586,7 +613,11 @@ impl Refresh {
                 continue;
             }
             self.sync(&mut job, &store);
-            self.prober.start(job);
+            if job.current_serial.is_some() {
+                self.prober.start(job);
+            } else {
+                self.wait_for_transfer(job, None);
+            }
         }
         drop(store);
         for job in elsewhere {
@@ -594,107 +625,72 @@ impl Refresh {
         }
     }
 
-    /// The last one is for the priority lane, so stalled transfers cannot hold back a NOTIFY.
-    fn admit_waiting(&mut self) {
-        loop {
-            let load = self.admission.len() + self.prepared.len();
-            if load >= SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT {
-                break;
-            }
-            let background = load < SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT - 1;
-            let Some((mut job, remote_serial)) = self.schedule.pop_waiting(background) else {
-                break;
-            };
-            let current = self.sync(&mut job, &self.store.load()).cloned();
-            if !secondary_needs_transfer(&job, remote_serial) {
-                self.complete(job, Ok(SecondaryXferOutcome::UpToDate));
-                continue;
-            }
-            if let Err(error) =
-                self.admission
-                    .start(job, remote_serial, current, &self.tsig_keys, self.timeout)
-            {
-                let (job, error) = *error;
-                self.complete(job, Err(error));
+    /// Not while the parsers are behind, or what waits for them would fill the memory.
+    fn start_transfers(&mut self) {
+        if self.prepared.len() >= self.cores {
+            return;
+        }
+        let primaries = self.schedule.primaries();
+        for primary in self.transfers.take_touched() {
+            let waiting = self.schedule.waiting_at(primary);
+            let mut room = self.transfers.room(primary, waiting, primaries);
+            while room > 0 {
+                let Some((mut job, remote_serial)) = self.schedule.pop_waiting(primary) else {
+                    break;
+                };
+                let current = self.sync(&mut job, &self.store.load()).cloned();
+                let started = self.transfers.start(
+                    &self.poller,
+                    job,
+                    remote_serial,
+                    current,
+                    &self.tsig_keys,
+                );
+                if let Err(failed) = started {
+                    let (job, error) = *failed;
+                    self.complete(job, Err(error));
+                }
+                room -= 1;
             }
         }
     }
 
-    /// The last one is kept for the priority lane.
+    /// One more than the cores for the priority lane, so no long parse holds back a NOTIFY.
     fn start_parsers(&mut self) {
-        let max_active = secondary_refresh_parallelism(self.schedule.len());
-        let background_limit = if max_active > 1 { max_active - 1 } else { 1 };
-        while self.active.len() < max_active {
+        while self.parsing <= self.cores {
             let first = self
                 .prepared
                 .iter()
                 .position(|transfer| self.schedule.goes_first(&transfer.job));
-            let background = (self.active.len() < background_limit).then_some(0);
+            let background = (self.parsing < self.cores).then_some(0);
             let Some(transfer) = first
                 .or(background)
                 .and_then(|index| self.prepared.remove(index))
             else {
                 break;
             };
-            let mut job = transfer.job;
-            let received_on = job.current_serial;
-            self.sync(&mut job, &self.store.load());
-            if job.current_serial != received_on {
-                if secondary_needs_transfer(&job, transfer.remote_serial) {
-                    self.schedule.wait(job, transfer.remote_serial);
-                } else {
-                    self.complete(job, Ok(SecondaryXferOutcome::UpToDate));
-                }
-                continue;
-            }
-            let task_entry = job.entry.clone();
-            let task_keys = self.tsig_keys.clone();
-            let waker = self.waker.clone();
-            let (report, result) = mpsc::sync_channel(1);
-            let handle = std::thread::Builder::new()
-                .name("secondary-xfer".into())
-                .stack_size(SECONDARY_XFER_STACK_BYTES)
-                .spawn(move || {
-                    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_prepared_secondary_transfer(
-                            &task_entry,
-                            transfer.current.as_ref(),
-                            transfer.remote_serial,
-                            &task_keys,
-                            transfer.io,
-                        )
-                    }));
-                    let _ = report.send(parsed.unwrap_or_else(|_| Err(PARSER_PANICKED.into())));
-                    waker.wake();
-                });
-            match handle {
-                Ok(handle) => self.active.push(ActiveSecondaryXfer {
-                    job,
-                    handle,
-                    result,
-                }),
-                Err(error) => {
-                    let entry = job.entry.clone();
-                    self.complete(
-                        job,
-                        Err(format!(
-                            "Could not start the secondary DNS zone transfer task: {error}"
-                        )),
-                    );
-                    onetdns_core::warn!(event = "authority.secondary_worker_spawn_failed", origin = %entry.name.to_ascii_lower(), %error, "Could not start the secondary zone transfer task");
-                    break;
+            match self.parsers.submit(transfer) {
+                Ok(()) => self.parsing += 1,
+                Err(refused) => {
+                    let error = "Could not start a thread to read the zone transfer".into();
+                    self.complete(refused.into_inner().job, Err(error));
                 }
             }
         }
     }
 
+    fn watch(&mut self, shutdown: &Signal) -> std::io::Result<()> {
+        let [woken, stopped] = &mut self.watches;
+        let read = Interest::Read;
+        woken.follow(&self.poller, self.waker.socket(), read, WOKEN)?;
+        stopped.follow(&self.poller, shutdown.socket()?, read, STOPPED)?;
+        self.prober.watch(&self.poller, SOA_ANSWERS)
+    }
+
     fn wait(&mut self, shutdown: &Signal) {
-        let Ok(stop) = shutdown.socket() else {
-            return;
-        };
         let now = Instant::now();
         let since_boot = uptime();
-        let timers = [self.prober.wake_at(), self.admission.wake_at()]
+        let timers = [self.prober.wake_at(), self.transfers.wake_at()]
             .into_iter()
             .flatten()
             .map(|at| at.saturating_duration_since(now));
@@ -703,19 +699,17 @@ impl Refresh {
             .wake_at()
             .map(|at| Duration::from_secs(at).saturating_sub(since_boot));
         let timeout = timers.chain(schedule).fold(RESUME_LAG, Duration::min);
-        let probes = self.prober.sockets().map(|socket| socket as &dyn AsSocket);
-        let watched = [self.waker.socket() as &dyn AsSocket, stop]
-            .into_iter()
-            .chain(probes)
-            .map(|socket| (socket, Interest::Read))
-            .chain(self.admission.watched());
-        match self.waiting.wait(watched, timeout) {
-            Ok(()) if self.waiting.ready(0) => self.waker.clear(),
+        let waited = self
+            .watch(shutdown)
+            .and_then(|()| self.poller.wait(&mut self.ready, Some(timeout)));
+        match waited {
+            Ok(()) if self.ready.iter().any(|event| event.tag == WOKEN) => self.waker.clear(),
             Ok(()) => {}
             Err(error) => {
+                std::thread::sleep(timeout.min(ACCEPT_RETRY));
                 self.wait_failures += 1;
                 if self.wait_failures.is_power_of_two() {
-                    onetdns_core::warn!(event = "authority.secondary_refresh_wait_failed", %error, failures = self.wait_failures, "Could not wait on the secondary zone refresh sockets; checking them on a timer instead");
+                    onetdns_core::warn!(event = "authority.secondary_refresh_wait_failed", %error, failures = self.wait_failures, "Could not wait on the secondary zone refresh sockets; retrying");
                 }
             }
         }
@@ -743,16 +737,23 @@ impl Refresh {
                     onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
                 }
                 job.force_axfr = true;
-                self.schedule.wait(job, remote_serial);
+                self.wait_for_transfer(job, remote_serial);
                 return;
             }
-            Ok(SecondaryXferOutcome::UpToDate) => Checked::Unchanged,
+            Ok(SecondaryXferOutcome::UpToDate) => {
+                self.sync(&mut job, &self.store.load());
+                if job.current_serial.is_none() {
+                    self.wait_for_transfer(job, None);
+                    return;
+                }
+                Checked::Unchanged
+            }
             Ok(SecondaryXferOutcome::Zone(zone, _)) if !zonemd_ok(&zone, self.zonemd) => {
                 onetdns_core::warn!(event = "authority.secondary_zonemd_rejected", origin = %job.entry.name.to_ascii_lower(), serial = zone.soa().serial, "Transferred secondary zone failed ZONEMD verification and was not applied; retrying next refresh");
                 Checked::Failed
             }
             Ok(SecondaryXferOutcome::Zone(zone, kind)) => {
-                let zone_refresh = u64::from(zone.soa().refresh);
+                let zone_refresh = Some(zone.soa().refresh.into());
                 let checked = self.install(&job, *zone, kind);
                 if checked == Checked::Updated {
                     refresh = zone_refresh;
@@ -760,7 +761,7 @@ impl Refresh {
                 checked
             }
             Ok(SecondaryXferOutcome::Catalog { soa, members }) => {
-                let catalog_refresh = u64::from(soa.refresh);
+                let catalog_refresh = Some(soa.refresh.into());
                 let checked = self.apply_catalog(&job, soa, members, now);
                 if checked == Checked::Updated {
                     refresh = catalog_refresh;
@@ -788,9 +789,9 @@ impl Refresh {
             }
         }
         let delay = if checked == Checked::Failed {
-            retry_delay(job.retry)
+            job.retry.map(retry_delay)
         } else {
-            refresh_delay(refresh)
+            refresh.map(refresh_delay)
         };
         let expire = held_expire(&self.store.load(), &job.entry);
         self.schedule.finish(&job, now, checked, delay, expire);
@@ -875,7 +876,7 @@ impl Refresh {
             self.drop_held(&gone);
             let schedule = &self.schedule;
             self.prober.retain(|job| schedule.is_current(job));
-            self.admission.retain(|job| schedule.is_current(job));
+            self.transfers.retain(|job| schedule.is_current(job));
             self.prepared
                 .retain(|transfer| schedule.is_current(&transfer.job));
             onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner.to_ascii_lower(), member = %first.name.to_ascii_lower(), count = gone.len(), "Removed DNS zones that left the catalog");

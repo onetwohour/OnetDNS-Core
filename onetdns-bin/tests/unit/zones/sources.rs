@@ -44,7 +44,7 @@ fn spec(name: &str, key: &str, script: &Arc<Script>) -> SourceSpec<'static> {
         setting: "script",
         name: name.into(),
         key: key.into(),
-        open: Box::new(move || Ok(Box::new(Scripted(script.clone())))),
+        open: Box::new(move |_| Ok(Box::new(Scripted(script.clone())))),
     }
 }
 
@@ -57,7 +57,7 @@ fn started_with<'s>(
         .into_iter()
         .map(|(name, script)| spec(name, name, script))
         .collect();
-    let read = read_specs(specs, ZonemdPolicy::of(cfg), &[]).unwrap();
+    let read = read_specs(specs, ZonemdPolicy::of(cfg), &[], &zones.shutdown).unwrap();
     built_from(&zones, cfg, &read).unwrap();
     zones
 }
@@ -93,12 +93,57 @@ fn an_etcd_source_named_by_host_is_made_without_resolving_the_name() {
         ..Config::default()
     };
     assert!(
-        source_specs(&cfg)[0].open().is_ok(),
+        source_specs(&cfg)[0].open(&Arc::default()).is_ok(),
         "이름으로 적은 etcd 원본을 이름을 풀어야 만들었습니다"
     );
     assert_eq!(check_sources(&cfg), Ok(()));
     cfg.bootstrap.clear();
     assert!(check_sources(&cfg).unwrap_err().starts_with("zones_etcd: "));
+}
+
+#[test]
+fn a_stop_ends_a_read_from_a_server_that_does_not_answer() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = silent.local_addr().unwrap();
+    let cfg = Config {
+        zones_etcd: Some(format!("http://{at}")),
+        zones_postgres: Some(format!("postgres://dns@{at}/zones").into()),
+        zones_mysql: Some(format!("mysql://dns@{at}/zones").into()),
+        ..Config::default()
+    };
+    let stop = Arc::<Signal>::default();
+    let mut sources: Vec<_> = source_specs(&cfg)
+        .iter()
+        .map(|spec| spec.open(&stop).unwrap())
+        .collect();
+    assert_eq!(sources.len(), 3);
+    stop.raise();
+    for source in &mut sources {
+        let started = std::time::Instant::now();
+        assert!(source.poll().is_err());
+        let took = started.elapsed();
+        assert!(
+            took < onetdns_core::tcp::SUSPECT_AFTER,
+            "{}: {took:?}",
+            source.describe()
+        );
+    }
+}
+
+#[test]
+fn a_read_the_stop_ended_is_no_failure_of_the_source() {
+    let script = Script::giving([tiny_zone("kept.test", 1)]);
+    let zones = started_with(&Config::default(), [("script", &script)]);
+    *script.given.lock_recover() = Err("gone".into());
+    let failures = || {
+        refresh(&zones, "script");
+        let running = zones.ledger.lock_recover().running();
+        let watch = running[0].watch.lock_recover();
+        watch.failures
+    };
+    assert_eq!(failures(), 1);
+    zones.shutdown.raise();
+    assert_eq!(failures(), 1);
 }
 
 #[test]
@@ -324,6 +369,7 @@ fn a_source_the_config_dropped_changes_nothing_when_it_answers_late() {
         vec![spec("script", "reopened", &script)],
         ZonemdPolicy::of(&cfg),
         &[retired.clone()],
+        &zones.shutdown,
     );
     built_from(&zones, &cfg, &read.unwrap()).unwrap();
     script.now_gives([]);
@@ -347,7 +393,7 @@ fn a_rebuild_reads_no_running_source() {
     reload(&config_write_lock().lock()).unwrap();
     let cfg = Config::default();
     let named = vec![spec("script", "script", &script)];
-    let read = read_specs(named, ZonemdPolicy::of(&cfg), &running).unwrap();
+    let read = read_specs(named, ZonemdPolicy::of(&cfg), &running, &zones.shutdown).unwrap();
     built_from(&zones, &cfg, &read).unwrap();
     assert_eq!(script.reads.load(Ordering::SeqCst), 1);
     let after = zones.ledger.lock_recover().running();
@@ -427,6 +473,7 @@ fn a_zone_that_fails_zonemd_leaves_the_copy_held_served() {
             vec![spec("script", key, &script)],
             ZonemdPolicy::of(cfg),
             &[],
+            &zones.shutdown,
         );
         built_from(&zones, cfg, &read.unwrap()).unwrap();
     };
@@ -568,7 +615,7 @@ fn a_removed_zone_gives_its_name_to_the_source_that_has_it() {
         ..Config::default()
     };
     let specs = vec![spec("script", "script", &script)];
-    let read = read_specs(specs, ZonemdPolicy::of(&cfg), &[]).unwrap();
+    let read = read_specs(specs, ZonemdPolicy::of(&cfg), &[], &zones.shutdown).unwrap();
     built_from(&zones, &cfg, &read).unwrap();
     assert_eq!(
         served(&zones, "both.test"),

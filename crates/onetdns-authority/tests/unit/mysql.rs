@@ -87,7 +87,7 @@ fn a_result_without_exactly_two_columns_is_refused() {
         }
     });
     let query = || {
-        let mut conn = MyConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        let mut conn = MyConn::connect("127.0.0.1", port, None).unwrap();
         rows(&mut conn)
     };
     for ncols in [1, 3] {
@@ -114,7 +114,7 @@ fn a_payload_continues_across_packets_and_is_paid_for_before_it_is_read() {
         socket.write_all(&[200, 0, 0, 0]).unwrap();
         let _ = socket.read(&mut [0; 1]);
     });
-    let connect = || MyConn::connect("127.0.0.1", port, Duration::from_secs(10)).unwrap();
+    let connect = || MyConn::connect("127.0.0.1", port, None).unwrap();
     let mut whole = connect();
     whole.read_packet().unwrap();
     assert_eq!(whole.payload.len(), MAX_PACKET_PAYLOAD + 3);
@@ -153,7 +153,7 @@ fn a_row_the_caller_refuses_leaves_the_connection_ready_for_the_next_query() {
             }
         }
     });
-    let mut conn = MyConn::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+    let mut conn = MyConn::connect("127.0.0.1", port, None).unwrap();
     let mut given = 0;
     let refused = conn.rows("SELECT 1", &mut |_, _| {
         given += 1;
