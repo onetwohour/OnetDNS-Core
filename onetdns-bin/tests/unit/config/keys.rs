@@ -26,7 +26,6 @@ fn lane_blockers_are_pinned() {
             "cache_size",
             "min_ttl",
             "cache_enabled",
-            "prefetch",
             "rrset_roundrobin",
             "edns_padding_block",
             "ecs_mode",

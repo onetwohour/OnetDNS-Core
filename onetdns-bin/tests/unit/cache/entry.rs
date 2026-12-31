@@ -2,12 +2,13 @@ use super::*;
 use std::time::Duration;
 
 use crate::cache::answer::age_records;
-use crate::cache::testing::rec;
+use crate::cache::testing::{address, query, rec, OLD};
+use crate::cache::wire::WireEntryFactory;
 
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn cache_entry_fixed_overhead_stays_small() {
-    use crate::cache::FlightKey;
+    use crate::cache::key::FlightKey;
 
     assert_eq!(
         std::mem::size_of::<Entry>(),
@@ -24,6 +25,15 @@ fn cache_entry_fixed_overhead_stays_small() {
         64,
         "구조화 캐시 payload가 불변 answers의 16B owner보다 넓어졌습니다"
     );
+}
+
+#[test]
+fn a_wire_entry_keeps_the_ttls_it_came_with() {
+    let answer = address(&query("kept.example"), 300, OLD).try_encode();
+    let wire =
+        WireEntryFactory::new(0, 86_400).prepare(&answer.unwrap(), 0, &[], Uptime::now(), 300);
+    let [answers, ..] = Entry::Wire(wire.unwrap()).stored_sections().unwrap();
+    assert_eq!(answers[0].ttl, 300);
 }
 
 #[test]
@@ -57,7 +67,7 @@ fn bench_structured_entry_hit() {
     fn packed_hit(entry: &Arc<StructuredEntry>, now: Uptime) -> usize {
         let entry = Arc::clone(std::hint::black_box(entry));
         let elapsed = entry.elapsed_secs(now);
-        if entry.is_expired_at(elapsed) {
+        if elapsed >= entry.lifetime_secs {
             return 0;
         }
         let mut answers = entry.answers.to_vec();

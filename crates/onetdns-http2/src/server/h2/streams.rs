@@ -10,9 +10,8 @@ pub(super) const MAX_H2_STREAMS: usize = 100;
 pub(super) const INITIAL_WINDOW: i32 = 65_535;
 
 /// In the order of their IDs, which is the order clients open them in.
-#[derive(Default)]
-pub(super) struct Streams {
-    open: Vec<(Stream, Stage)>,
+pub(super) struct Streams<E> {
+    open: Vec<(Stream, Stage<E>)>,
     asked: usize,
     /// Counted, or opening and resetting streams could give the site any number at once.
     abandoned: usize,
@@ -25,16 +24,10 @@ pub(super) struct Stream {
     pub received: u32,
 }
 
-pub(super) enum Stage {
+pub(super) enum Stage<E> {
     Receiving(Arriving),
-    Asked(Awaited),
+    Asked(E),
     Sending(Outgoing),
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Awaited {
-    Dns,
-    Http,
 }
 
 pub(super) struct Outgoing {
@@ -50,7 +43,7 @@ impl Stream {
     }
 }
 
-impl Stage {
+impl<E> Stage<E> {
     pub(super) fn held(&self) -> usize {
         match self {
             Stage::Receiving(request) => request.held(),
@@ -60,7 +53,17 @@ impl Stage {
     }
 }
 
-impl Streams {
+impl<E> Default for Streams<E> {
+    fn default() -> Self {
+        Self {
+            open: Vec::new(),
+            asked: 0,
+            abandoned: 0,
+        }
+    }
+}
+
+impl<E> Streams<E> {
     pub(super) fn concurrent(&self) -> usize {
         self.open.len() + self.abandoned
     }
@@ -74,10 +77,10 @@ impl Streams {
     }
 
     pub(super) fn held(&self) -> usize {
-        self.open.capacity() * size_of::<(Stream, Stage)>()
+        self.open.capacity() * size_of::<(Stream, Stage<E>)>()
     }
 
-    pub(super) fn insert(&mut self, stream: Stream, stage: Stage) {
+    pub(super) fn insert(&mut self, stream: Stream, stage: Stage<E>) {
         self.asked += usize::from(matches!(stage, Stage::Asked(_)));
         let at = self.open.partition_point(|(open, _)| open.id < stream.id);
         let len = self.open.len() + 1;
@@ -91,7 +94,7 @@ impl Streams {
             .ok()
     }
 
-    pub(super) fn get_mut(&mut self, id: u32) -> Option<&mut (Stream, Stage)> {
+    pub(super) fn get_mut(&mut self, id: u32) -> Option<&mut (Stream, Stage<E>)> {
         let at = self.at(id)?;
         Some(&mut self.open[at])
     }
@@ -102,18 +105,21 @@ impl Streams {
             .map(|(stream, _)| &mut stream.send_window)
     }
 
-    pub(super) fn take_asked(&mut self, id: u32) -> Option<(Stream, Awaited)> {
-        let Some(&mut (stream, Stage::Asked(awaited))) = self.get_mut(id) else {
+    pub(super) fn take_asked(&mut self, id: u32) -> Option<(Stream, E)> {
+        let asked = |(_, stage): &mut (Stream, Stage<E>)| matches!(stage, Stage::Asked(_));
+        if !self.get_mut(id).is_some_and(asked) {
             self.abandoned = self.abandoned.saturating_sub(1);
             return None;
+        }
+        let (stream, Stage::Asked(envelope)) = self.remove(id)? else {
+            return None;
         };
-        self.remove(id);
         self.asked -= 1;
-        Some((stream, awaited))
+        Some((stream, envelope))
     }
 
-    pub(super) fn close(&mut self, id: u32) -> Option<Stage> {
-        let stage = self.remove(id)?;
+    pub(super) fn close(&mut self, id: u32) -> Option<Stage<E>> {
+        let (_, stage) = self.remove(id)?;
         if matches!(stage, Stage::Asked(_)) {
             self.asked -= 1;
             self.abandoned += 1;
@@ -121,11 +127,11 @@ impl Streams {
         Some(stage)
     }
 
-    fn remove(&mut self, id: u32) -> Option<Stage> {
+    fn remove(&mut self, id: u32) -> Option<(Stream, Stage<E>)> {
         let at = self.at(id)?;
-        let (_, stage) = self.open.remove(at);
+        let removed = self.open.remove(at);
         self.shrink();
-        Some(stage)
+        Some(removed)
     }
 
     fn shrink(&mut self) {

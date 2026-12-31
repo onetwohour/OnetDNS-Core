@@ -3,11 +3,6 @@ use super::*;
 #[test]
 fn rejects_cache_time_values_that_overflow_runtime_or_wire_ranges() {
     assert!(Config::from_toml_str("max_ttl = 4294967296\n").is_err());
-
-    let mut config = Config::default();
-    config.prefetch = true;
-    config.prefetch_interval_secs = 0;
-    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -17,8 +12,6 @@ fn cache_settings_accept_whatever_their_types_and_the_map_hold() {
         serve_expired_client_timeout_ms: u64::MAX,
         cache_size: MAX_CAPACITY,
         cache_shards: usize::MAX,
-        prefetch: true,
-        prefetch_interval_secs: u64::MAX,
         ..Config::default()
     };
     assert!(config.validate().is_ok());

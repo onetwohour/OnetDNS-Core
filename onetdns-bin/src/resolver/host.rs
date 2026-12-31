@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_config::{BackendKind, Config};
+use onetdns_core::poll::Poller;
+use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::MutexExt;
+use onetdns_proto::{Message, Name, RData, RecordType};
 
 use super::chain::{Backend, Cached, Recursive};
 use super::recursion::{new_recursor, recursor_roots};
 use super::upstream;
-use crate::native;
+use crate::native::{self, Alone, Cx, LaneNet, QueryLog};
 
 pub(crate) fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let source = match cfg.backend {
@@ -17,27 +20,22 @@ pub(crate) fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolve
         BackendKind::Recurse => "The built-in recursive resolver",
         BackendKind::Split => "Split resolution",
     };
-    let backend = configured_backend(cfg).map(|backend| Arc::new(backend.into()));
+    let backend = configured_backend(cfg).map(HostLookup::through);
     cached_host_resolver(cfg.max_ttl, move |host, timeout| {
         let backend = backend
             .as_ref()
             .map_err(|error| format!("Cannot look up {host}: {error}"))?;
-        resolve_host_addresses(backend, host, source, timeout)
+        backend.addresses(host, source, timeout)
     })
 }
 
 /// Asking the upstream under check would connect to it again.
 pub(crate) fn revocation_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let servers = revocation_dns_servers(cfg);
-    let recursion = Arc::new(Backend::Recurse(recursive_backend(cfg)).into());
+    let recursion = HostLookup::through(Backend::Recurse(recursive_backend(cfg)));
     cached_host_resolver(cfg.max_ttl, move |host, timeout| {
         if servers.is_empty() {
-            return resolve_host_addresses(
-                &recursion,
-                host,
-                "The built-in recursive resolver",
-                timeout,
-            );
+            return recursion.addresses(host, "The built-in recursive resolver", timeout);
         }
         resolve_via_servers(host, &servers, timeout)
     })
@@ -110,74 +108,79 @@ fn recursive_backend(cfg: &Config) -> Recursive {
 /// RFC 8305's Resolution Delay.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
-fn resolve_host_addresses(
-    resolver: &Arc<Cached>,
-    host: &str,
-    source: &str,
-    timeout: Duration,
-) -> Result<(Vec<IpAddr>, u32), String> {
-    let name = onetdns_proto::Name::from_str(host)
-        .map_err(|_| format!("Invalid host name in the URL: {host}"))?;
-    // `Duration::MAX` overflows to no deadline: the backend's timeout ends each lookup.
-    let mut wait_until = std::time::Instant::now().checked_add(timeout);
-    let qtypes = [
-        onetdns_proto::RecordType::A,
-        onetdns_proto::RecordType::AAAA,
-    ];
-    let (sender, responses) = std::sync::mpsc::channel();
-    for qtype in qtypes {
-        let query = onetdns_proto::Message::query(0, name.clone(), qtype);
-        let resolver = Arc::clone(resolver);
-        let sender = sender.clone();
-        std::thread::Builder::new()
-            .name("host-lookup".into())
-            .spawn(move || {
-                let _ = sender.send(resolver.resolve_here(&query).into_response());
-            })
-            .map_err(|error| format!("Cannot look up {host}: {error}"))?;
-    }
-    drop(sender);
-    let mut addresses = Vec::new();
-    let mut ttl: Option<u32> = None;
-    let mut timed_out = false;
-    for _ in qtypes {
-        if !addresses.is_empty() {
-            let delay = std::time::Instant::now() + RESOLUTION_DELAY;
-            wait_until = Some(wait_until.map_or(delay, |until| until.min(delay)));
+struct HostLookup {
+    resolver: Arc<Cached>,
+    blocking: Arc<Pool<Closures>>,
+}
+
+impl HostLookup {
+    fn through(backend: Backend) -> Self {
+        Self {
+            resolver: Arc::new(backend.into()),
+            blocking: Pool::new("host-lookup", Closures, usize::MAX),
         }
-        let response = match wait_until {
-            Some(until) => onetdns_core::tcp::time_left(until)
-                .ok()
-                .and_then(|left| responses.recv_timeout(left).ok()),
-            None => responses.recv().ok(),
+    }
+
+    fn addresses(
+        &self,
+        host: &str,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<(Vec<IpAddr>, u32), String> {
+        let name =
+            Name::from_str(host).map_err(|_| format!("Invalid host name in the URL: {host}"))?;
+        let poller = Poller::new().map_err(|error| format!("Cannot look up {host}: {error}"))?;
+        let net = LaneNet::new(&poller, &self.blocking);
+        let log = QueryLog::off();
+        let cx = Cx {
+            net: &net,
+            log: &log,
         };
-        let Some(response) = response else {
-            timed_out = true;
-            break;
-        };
-        let Some(response) = response else {
-            continue;
-        };
-        // The aliases count too: a changed alias leads elsewhere.
-        for answer in response.answers {
-            ttl = Some(ttl.map_or(answer.ttl, |current| current.min(answer.ttl)));
-            let address = match answer.rdata {
-                onetdns_proto::RData::A(ip) => IpAddr::V4(ip),
-                onetdns_proto::RData::Aaaa(ip) => IpAddr::V6(ip),
-                _ => continue,
+        let queries =
+            [RecordType::A, RecordType::AAAA].map(|qtype| Message::query(0, name.clone(), qtype));
+        let mut lookups = Alone::new(&net);
+        for query in &queries {
+            lookups.ask(self.resolver.resolve(&cx, query));
+        }
+        // `Duration::MAX` overflows to no deadline: the backend's timeout ends each lookup.
+        let mut wait_until = Instant::now().checked_add(timeout);
+        let mut addresses = Vec::new();
+        let mut ttl: Option<u32> = None;
+        let mut timed_out = false;
+        for _ in &queries {
+            if !addresses.is_empty() {
+                let delay = Instant::now() + RESOLUTION_DELAY;
+                wait_until = Some(wait_until.map_or(delay, |until| until.min(delay)));
+            }
+            let Some(outcome) = lookups.next(wait_until) else {
+                timed_out = true;
+                break;
             };
-            addresses.push(address);
+            let Some(response) = outcome.into_response() else {
+                continue;
+            };
+            // The aliases count too: a changed alias leads elsewhere.
+            for answer in response.answers {
+                ttl = Some(ttl.map_or(answer.ttl, |current| current.min(answer.ttl)));
+                let address = match answer.rdata {
+                    RData::A(ip) => IpAddr::V4(ip),
+                    RData::Aaaa(ip) => IpAddr::V6(ip),
+                    _ => continue,
+                };
+                addresses.push(address);
+            }
         }
+        addresses.sort();
+        addresses.dedup();
+        if addresses.is_empty() {
+            return Err(if timed_out {
+                format!("{source} did not answer in time: {host}")
+            } else {
+                format!("{source} could not resolve the host name: {host}")
+            });
+        }
+        Ok((addresses, ttl.unwrap_or(0)))
     }
-    addresses.sort();
-    addresses.dedup();
-    if addresses.is_empty() && timed_out {
-        return Err(format!("{source} did not answer in time: {host}"));
-    }
-    if addresses.is_empty() {
-        return Err(format!("{source} could not resolve the host name: {host}"));
-    }
-    Ok((addresses, ttl.unwrap_or(0)))
 }
 
 type HostEntry = (onetdns_core::Uptime, Duration, Result<Vec<IpAddr>, String>);

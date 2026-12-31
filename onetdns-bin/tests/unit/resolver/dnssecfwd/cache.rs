@@ -1,6 +1,5 @@
 use super::*;
-use crate::native::finish_now;
-use crate::resolver::testing::over;
+use crate::resolver::testing::{over, wait};
 
 impl SignedTree {
     fn verdict_at(&self, layer: &ForwardValidateLayer, response: &Message, now: u32) -> Verdict {
@@ -11,7 +10,7 @@ impl SignedTree {
             now,
             budget: layer.budget(),
         };
-        finish_now(validation.verdict_for(response))
+        wait(async |_| validation.verdict_for(response).await)
     }
 
     fn chain_at(&self, layer: &ForwardValidateLayer, to: &str, now: u32) -> Option<ChainVerdict> {
@@ -22,7 +21,7 @@ impl SignedTree {
             now,
             budget: layer.budget(),
         };
-        finish_now(validation.chain_to(&name(to)))
+        wait(async |_| validation.chain_to(&name(to)).await)
     }
 }
 

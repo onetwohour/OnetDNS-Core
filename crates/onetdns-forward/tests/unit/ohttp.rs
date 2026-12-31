@@ -19,14 +19,14 @@ fn the_rfc_example_decapsulates_and_encapsulates() {
         key.keys,
         hex("0029 01 0020 31e1f05a740102115220e9af918f738674aec95f54db6e04eb705aae8e798155 0004 0001 0001")
     );
-    let opened = key.open_request(&hex(VECTOR_REQUEST)).unwrap();
+    let nonce = hex("c789e7151fcba46158ca84b04464910d").try_into().unwrap();
+    let (request, response) = key.open_with(nonce, &hex(VECTOR_REQUEST)).unwrap();
     assert_eq!(
-        opened.request(),
+        *request,
         hex("00034745540568747470730b6578616d706c652e636f6d012f")
     );
-    let nonce = hex("c789e7151fcba46158ca84b04464910d").try_into().unwrap();
     assert_eq!(
-        opened.seal_response_with(nonce, &hex("0140c8")).unwrap(),
+        response.seal(&hex("0140c8")),
         hex("c789e7151fcba46158ca84b04464910d86f9013e404feea014e7be4a441f234f857fbd")
     );
 }
@@ -71,9 +71,9 @@ fn a_client_round_trip_carries_the_response() {
     let key = GatewayKey::new(PrivateKey::generate());
     let config = KeyConfig::from_keys(key.keys()).unwrap();
     let (encapsulated, pending) = config.encapsulate(b"request").unwrap();
-    let opened = key.open_request(&encapsulated).unwrap();
-    assert_eq!(opened.request(), b"request");
-    let response = opened.seal_response(b"response").unwrap();
+    let (request, response) = key.open_request(&encapsulated).unwrap();
+    assert_eq!(*request, b"request");
+    let response = response.seal(b"response");
     assert_eq!(*pending.open_response(&response).unwrap(), b"response");
     assert!(pending
         .open_response(&response[..RESPONSE_NONCE_LEN - 1])
@@ -122,7 +122,7 @@ mod client {
     use std::thread;
 
     use onetdns_core::{MutexExt, Uptime};
-    use onetdns_http2::{bhttp, DohAnswer, GatewayReply, ObliviousHttp, ObliviousReply};
+    use onetdns_http2::{bhttp, AppResponse, HttpReply, Oblivious, TestServer};
     use onetdns_proto::{Name, RData, Record, RecordType};
     use onetdns_tls::{server_handshake, TlsStream};
 
@@ -138,24 +138,35 @@ mod client {
         authorities: Mutex<Vec<Vec<u8>>>,
     }
 
-    impl ObliviousHttp for RelayAndGateway {
-        fn keys(&self) -> Option<Vec<u8>> {
-            self.key_fetches.fetch_add(1, Ordering::Relaxed);
-            Some(self.key.lock_recover().keys().to_vec())
+    impl RelayAndGateway {
+        fn serve(&self, request: Oblivious<'_>) -> AppResponse<'static> {
+            AppResponse::Http(match request {
+                Oblivious::OhttpKeys => {
+                    self.key_fetches.fetch_add(1, Ordering::Relaxed);
+                    HttpReply::ohttp_keys(self.key.lock_recover().keys().to_vec())
+                }
+                Oblivious::Ohttp(message) => return self.answer(message),
+                Oblivious::OhttpRelayed {
+                    path: b"/relay",
+                    message,
+                } => self.relay(message),
+                _ => return AppResponse::Status("404"),
+            })
         }
 
-        fn answer(&self, encapsulated: &[u8]) -> Option<GatewayReply> {
-            let Ok(opened) = self.key.lock_recover().open_request(encapsulated) else {
-                return Some(GatewayReply::Status("422"));
+        fn answer(&self, encapsulated: &[u8]) -> AppResponse<'static> {
+            let opened = self.key.lock_recover().open_request(encapsulated);
+            let Ok((request, key)) = opened else {
+                return AppResponse::Status("422");
             };
             if let Ok(bhttp::Message {
                 control: bhttp::Control::Request { authority, .. },
                 ..
-            }) = bhttp::Message::decode(opened.request())
+            }) = bhttp::Message::decode(&request)
             {
                 self.authorities.lock_recover().push(authority);
             }
-            let query = bhttp::doh_query(opened.request(), "/dns-query").unwrap();
+            let query = bhttp::doh_query(&request, "/dns-query").unwrap();
             let request = Message::parse(&query).unwrap();
             let mut answer = Message::default();
             answer.header.id = request.header.id;
@@ -167,17 +178,11 @@ mod client {
                 RData::A(Ipv4Addr::new(192, 0, 2, 7)),
             ));
             let body = answer.try_encode().unwrap();
-            let response = bhttp::doh_response(Ok(DohAnswer { body, max_age: 60 }));
-            Some(GatewayReply::Response(
-                opened.seal_response(&response).unwrap(),
-            ))
+            let sealed = key.seal(&bhttp::doh_response(Ok((&body, 60))));
+            AppResponse::Http(HttpReply::sealed(ObliviousMedia::Ohttp, sealed))
         }
 
-        fn relays(&self, path: &[u8]) -> bool {
-            path == b"/relay"
-        }
-
-        fn relay(&self, _: &[u8], encapsulated: &[u8]) -> ObliviousReply {
+        fn relay(&self, encapsulated: &[u8]) -> HttpReply {
             self.relayed.fetch_add(1, Ordering::Relaxed);
             match self.relay.send(
                 self.addr,
@@ -187,12 +192,9 @@ mod client {
                 ObliviousMedia::Ohttp,
                 Duration::from_secs(5),
             ) {
-                Ok(Relayed::Message(message)) => ObliviousReply::Message(message),
-                Ok(Relayed::Status(status)) => ObliviousReply::TargetStatus(status),
-                Err(error) => ObliviousReply::ProxyError {
-                    status: "502",
-                    error: error.proxy_status(),
-                },
+                Ok(Relayed::Message(message)) => HttpReply::sealed(ObliviousMedia::Ohttp, message),
+                Ok(Relayed::Status(status)) => HttpReply::received_status(status),
+                Err(error) => HttpReply::proxy_error("502", error.proxy_status()),
             }
         }
     }
@@ -219,8 +221,8 @@ mod client {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);
-                    let _ = onetdns_http2::TestServer::new("/dns-query", |_, _| Err("404"))
-                        .ohttp_by(Some(&*server as &dyn ObliviousHttp))
+                    let _ = TestServer::new("/dns-query", |_, _| Err("404"))
+                        .oblivious_by(&|request| server.serve(request))
                         .h2(&mut stream);
                 });
             }

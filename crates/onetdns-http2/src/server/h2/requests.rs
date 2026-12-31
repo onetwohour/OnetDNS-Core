@@ -73,7 +73,7 @@ impl Arriving {
         stream: u32,
         last: &[u8],
         paid: &Share,
-    ) -> Option<Reply<'s>> {
+    ) -> Option<Reply<'s, S::Envelope>> {
         match self {
             Arriving::Doh(request) => request.ask(site, stream, last, paid),
             Arriving::Web(request) => {
@@ -104,9 +104,9 @@ impl DohRequest {
         stream: u32,
         last: &[u8],
         paid: &Share,
-    ) -> Option<Reply<'s>> {
+    ) -> Option<Reply<'s, S::Envelope>> {
         if let Err(status) = self.content.check(self.body().len() + last.len(), true) {
-            return Some(Reply::Status(status));
+            return Some(Reply::status(status));
         }
         // Copied only behind a body that came before it, or to wait for room.
         let whole = self.body().is_empty();

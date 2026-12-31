@@ -15,13 +15,12 @@ mod testing;
 pub use client::{H2Client, H2Connection, H2Response, ObliviousMedia};
 pub use fields::Fields;
 pub use server::{
-    DohAnswer, DohCacheControl, Errand, GatewayReply, Need, Oblivious, ObliviousHttp,
-    ObliviousReply, Refusal, Reply, Request, Site, Web, H1, H2, MAX_ODOH_MESSAGE,
-    ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE,
-    OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
+    AppResponse, DohCacheControl, HttpReply, Need, Oblivious, Refusal, Reply, Request, Site, Web,
+    H1, H2, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
+    OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
 #[cfg(any(test, feature = "test-server"))]
-pub use server::{TestServer, TestWeb};
+pub use server::{DohAnswer, TestServer, TestWeb};
 
 /// A CR or LF in a value could make headers or split the response.
 pub fn valid_header_field(name: &[u8], value: &[u8]) -> bool {

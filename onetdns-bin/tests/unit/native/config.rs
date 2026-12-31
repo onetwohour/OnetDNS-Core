@@ -527,7 +527,6 @@ fn hot_settings_that_break_a_lane_close_that_lane() {
         ("cache_enabled", |c| c.cache_enabled = false),
         ("cache_size", |c| c.cache_size = 0),
         ("min_ttl", |c| c.min_ttl = 60),
-        ("prefetch", |c| c.prefetch = true),
         ("ecs_mode", |c| c.ecs_mode = EcsMode::Strip),
         ("dns64_prefix", |c| {
             c.dns64_prefix = Some("64:ff9b::/96".to_string())

@@ -2,13 +2,14 @@ use std::collections::hash_map::RandomState;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use onetdns_core::{BoundedMap, Hashed, MutexExt, Prehashed, Readers, Reading};
 
 use super::entry::Entry;
 use super::key::{CacheKey, KeyRef};
+use super::marks::Marks;
 
 pub(super) struct Table {
     shards: Box<[Shard]>,
@@ -32,12 +33,11 @@ struct State {
 /// Linear probing, at most half full. A read racing a removal may miss a present key.
 struct Cells(Box<[AtomicPtr<Slot>]>);
 
-struct Slot {
+pub(super) struct Slot {
     key: CacheKey,
-    entry: Entry,
+    pub(super) entry: Entry,
     digest: u32,
-    /// Written only while unset, so hits leave the entry's cache line shared.
-    used: AtomicBool,
+    pub(super) marks: Marks,
 }
 
 /// Owns nothing: a slot that leaves the order is retired, not dropped.
@@ -101,14 +101,14 @@ impl Table {
         &self.shards[(key.hash_value() >> 32) as usize & self.mask]
     }
 
-    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Entry>> {
+    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Slot>> {
         let shard = self.shard(key);
         let reading = self.readers.enter();
         // SAFETY: `reading` keeps this slot allocated until the `Found` drops.
         let slot = unsafe { (*shard.cells.load(Ordering::Acquire)).find(key) }?;
-        slot.mark_used();
+        slot.marks.mark_used();
         Some(Found {
-            value: &slot.entry,
+            value: slot,
             _reading: reading,
         })
     }
@@ -305,21 +305,6 @@ impl Slot {
     fn bytes(&self) -> usize {
         self.key.as_slice().len() + self.entry.footprint()
     }
-
-    fn mark_used(&self) {
-        if !self.used.load(Ordering::Relaxed) {
-            self.used.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// A read racing this may lose its mark, which costs the entry one round at most.
-    fn take_used(&self) -> bool {
-        let used = self.used.load(Ordering::Relaxed);
-        if used {
-            self.used.store(false, Ordering::Relaxed);
-        }
-        used
-    }
 }
 
 impl SlotRef {
@@ -415,18 +400,18 @@ impl Writer<'_> {
         unsafe { self.cells().find(self.key) }
     }
 
-    pub(super) fn get(&self) -> Option<&Entry> {
+    pub(super) fn get(&self) -> Option<&Slot> {
         let slot = self.slot()?;
-        slot.mark_used();
-        Some(&slot.entry)
+        slot.marks.mark_used();
+        Some(slot)
     }
 
-    pub(super) fn put(&mut self, entry: Entry) {
+    pub(super) fn put(&mut self, entry: Entry, marks: Marks) {
         let new = SlotRef::new(Slot {
             key: (*self.key.key()).into(),
             entry,
             digest: digest(self.key),
-            used: AtomicBool::new(false),
+            marks,
         });
         let bytes = new.slot().bytes();
         let fresh = new.0;
@@ -439,7 +424,7 @@ impl Writer<'_> {
             new,
             (),
             bytes,
-            |held, ()| held.slot().take_used(),
+            |held, ()| held.slot().marks.take_used(),
             |gone, ()| {
                 // SAFETY: as in `cells`.
                 let cells = unsafe { &*cells.load(Ordering::Relaxed) };
@@ -464,11 +449,11 @@ impl Writer<'_> {
         }
     }
 
-    pub(super) fn remove_if(&mut self, remove: impl FnOnce(&Entry) -> bool) {
+    pub(super) fn remove_if(&mut self, remove: impl FnOnce(&Slot) -> bool) {
         let Some(slot) = self.slot() else {
             return;
         };
-        if !remove(&slot.entry) {
+        if !remove(slot) {
             return;
         }
         let slot = NonNull::from(slot);

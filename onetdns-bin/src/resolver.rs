@@ -21,7 +21,7 @@ use crate::threads::{track_service_thread, JobGroup};
 use crate::{cache, cache::redis, native, tls_material};
 pub(crate) use anchors::read_anchor_file;
 use anchors::{forward_trust_anchors, spawn_ta_signaling, starting_anchors, Rfc5011};
-use chain::{Backend, Cached, Chain, Recursive, Source, Stored};
+use chain::{Backend, Cached, Chain, Recursive, Source};
 use onetdns_edge::dhcp;
 use recursion::{detect_dns53_interception, new_recursor, recursor_roots};
 
@@ -49,8 +49,6 @@ pub(crate) struct ChainPlan {
     serve_expired_client_timeout_ms: u64,
     serve_stale_refresh: bool,
     prefetch: bool,
-    prefetch_interval_secs: u64,
-    prefetch_min_hits: u32,
     prefetch_ttl_pct: u32,
     local_a: Vec<(String, Ipv4Addr)>,
     local_aaaa: Vec<(String, Ipv6Addr)>,
@@ -266,8 +264,6 @@ impl ChainPlan {
             serve_expired_client_timeout_ms: cfg.serve_expired_client_timeout_ms,
             serve_stale_refresh: cfg.serve_stale_refresh,
             prefetch: cfg.prefetch,
-            prefetch_interval_secs: cfg.prefetch_interval_secs,
-            prefetch_min_hits: cfg.prefetch_min_hits,
             prefetch_ttl_pct: cfg.prefetch_ttl_pct,
             local_a: cfg.local_a.clone(),
             local_aaaa: cfg.local_aaaa.clone(),
@@ -410,8 +406,6 @@ fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBas
         serve_expired_client_timeout_ms: _,
         serve_stale_refresh: _,
         prefetch: _,
-        prefetch_interval_secs: _,
-        prefetch_min_hits: _,
         prefetch_ttl_pct: _,
         local_a: _,
         local_aaaa: _,
@@ -1001,7 +995,6 @@ pub(crate) struct ChainLayers {
     pub(crate) health_checks: Arc<layers::HealthChecks>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,
-    pub(crate) shutdown: Arc<Signal>,
     pub(crate) zone_store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 
@@ -1019,10 +1012,6 @@ impl ChainLayers {
         let cached = Arc::new(Cached {
             cache: Some(cache),
             source: self.source(plan, backend, kind, shared_cache)?,
-        });
-        let stored = Arc::new(Stored {
-            stale: self.stale_answers(plan, &cached, &answers),
-            cached,
         });
         let ipset = plan.ipset.as_ref().map(|ipset| {
             let (v4, v6) = (ipset.name_v4.clone(), ipset.name_v6.clone());
@@ -1049,8 +1038,7 @@ impl ChainLayers {
             } else {
                 None
             },
-            prefetch: self.prefetch(plan, &stored, &answers),
-            stored,
+            cached,
         })
     }
 
@@ -1124,52 +1112,6 @@ impl ChainLayers {
                 self.block_ttl.clone(),
             )),
             backend,
-        })
-    }
-
-    fn stale_answers(
-        &self,
-        plan: &ChainPlan,
-        cached: &Arc<Cached>,
-        answers: &cache::CacheHandle,
-    ) -> Option<layers::ServeStaleLayer> {
-        if plan.serve_stale_secs == 0 {
-            return None;
-        }
-        let below = cached.clone();
-        let layer = layers::ServeStaleLayer::new(
-            move |req| below.resolve_here(req),
-            answers.clone(),
-            Duration::from_secs(plan.serve_stale_secs),
-            plan.cache_size,
-            plan.min_ttl,
-            plan.max_ttl,
-            plan.serve_expired_reply_ttl,
-            plan.serve_expired_ttl_reset,
-            (plan.serve_expired_client_timeout_ms > 0)
-                .then(|| Duration::from_millis(plan.serve_expired_client_timeout_ms)),
-            plan.serve_stale_refresh,
-        );
-        Some(layer.with_shutdown(self.shutdown.clone()))
-    }
-
-    fn prefetch(
-        &self,
-        plan: &ChainPlan,
-        stored: &Arc<Stored>,
-        answers: &cache::CacheHandle,
-    ) -> Option<layers::PrefetchLayer> {
-        plan.prefetch.then(|| {
-            let below = stored.clone();
-            layers::PrefetchLayer::with_policy(
-                move |req| below.refresh_here(req),
-                answers.clone(),
-                Duration::from_secs(plan.prefetch_interval_secs),
-                plan.cache_size,
-                plan.prefetch_min_hits,
-                plan.prefetch_ttl_pct,
-                self.shutdown.clone(),
-            )
         })
     }
 
@@ -1258,6 +1200,24 @@ fn response_cache(plan: &ChainPlan) -> cache::CacheLayer {
         plan.neg_max_ttl,
     )
     .with_positive_cache(positive)
+    .with_renewal(
+        plan.prefetch.then_some(plan.prefetch_ttl_pct),
+        stale_rules(plan),
+    )
+}
+
+fn stale_rules(plan: &ChainPlan) -> Option<cache::StaleRules> {
+    let patience = match plan.serve_expired_client_timeout_ms {
+        _ if plan.serve_stale_refresh => Some(0),
+        0 => None,
+        timeout => Some(timeout),
+    };
+    (plan.serve_stale_secs > 0).then(|| cache::StaleRules {
+        window_secs: plan.serve_stale_secs,
+        reply_ttl: plan.serve_expired_reply_ttl,
+        failures_restart_window: plan.serve_expired_ttl_reset,
+        patience: patience.map(Duration::from_millis),
+    })
 }
 
 /// Shares recursion's anchors, so RFC 5011 updates apply at once.

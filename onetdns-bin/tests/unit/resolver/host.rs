@@ -14,7 +14,7 @@ fn the_host_cache_drops_what_expired_when_it_stores() {
     remember(
         &mut cache,
         "old".into(),
-        (now - minute, minute / 2, Ok(Vec::new())),
+        (crate::testing::ago(minute), minute / 2, Ok(Vec::new())),
     );
     remember(&mut cache, "fresh".into(), (now, minute, Ok(Vec::new())));
     assert_eq!(
@@ -48,6 +48,10 @@ fn a_host_that_keeps_failing_is_asked_less_often() {
     );
 }
 
+fn over(resolver: impl native::backend::Resolver + 'static) -> HostLookup {
+    HostLookup::through(Backend::One(native::Base::Blocking(Arc::new(resolver))))
+}
+
 struct ShortAlias;
 
 impl native::backend::Resolver for ShortAlias {
@@ -74,9 +78,10 @@ impl native::backend::Resolver for ShortAlias {
 
 #[test]
 fn a_host_behind_an_alias_is_kept_no_longer_than_the_alias() {
-    let resolver = Arc::new(Backend::One(native::Base::Blocking(Arc::new(ShortAlias))).into());
-    let (addresses, ttl) =
-        resolve_host_addresses(&resolver, "alias.example", "test", Duration::from_secs(5)).unwrap();
+    let lookup = over(ShortAlias);
+    let (addresses, ttl) = lookup
+        .addresses("alias.example", "test", Duration::from_secs(5))
+        .unwrap();
     assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))]);
     assert_eq!(ttl, 5, "별칭이 바뀐 뒤에도 옛 주소를 쓰게 됩니다");
 }
@@ -105,14 +110,28 @@ impl native::backend::Resolver for SlowAaaa {
 
 #[test]
 fn addresses_at_hand_do_not_wait_for_the_other_family() {
-    let resolver = Arc::new(Backend::One(native::Base::Blocking(Arc::new(SlowAaaa))).into());
+    let lookup = over(SlowAaaa);
     let started = std::time::Instant::now();
-    let (addresses, _) =
-        resolve_host_addresses(&resolver, "slow.example", "test", AAAA_DELAY * 2).unwrap();
+    let (addresses, _) = lookup
+        .addresses("slow.example", "test", AAAA_DELAY * 2)
+        .unwrap();
     assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8))]);
     assert!(
         started.elapsed() < AAAA_DELAY,
         "AAAA를 기다리느라 연결할 시간을 다 썼습니다"
+    );
+}
+
+#[test]
+fn the_wait_for_the_other_family_ends_with_the_time_there_was() {
+    let lookup = over(SlowAaaa);
+    crate::testing::wait_until(
+        "주어진 시간을 넘겨 다른 주소를 기다립니다",
+        || {
+            let started = std::time::Instant::now();
+            let found = lookup.addresses("slow.example", "test", RESOLUTION_DELAY / 2);
+            found.is_ok() && started.elapsed() < RESOLUTION_DELAY
+        },
     );
 }
 

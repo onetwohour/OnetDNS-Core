@@ -207,7 +207,8 @@ fn resolve_probe(
     };
     let started = std::time::Instant::now();
     let response = handler
-        .handle(&request, &ctx)
+        .ask(&request, &ctx)
+        .map_err(|error| format!("Could not ask this server: {error}"))?
         .ok_or("This server dropped the query without answering")?;
     let elapsed_ms = started.elapsed().as_millis();
 

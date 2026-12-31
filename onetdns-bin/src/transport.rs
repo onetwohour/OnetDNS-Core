@@ -6,8 +6,7 @@ pub(crate) mod doh;
 mod doh3;
 mod doq;
 mod dot;
-pub(crate) mod odoh;
-mod ohttp;
+pub(crate) mod oblivious;
 mod plain;
 mod quic;
 #[cfg(test)]
@@ -23,6 +22,7 @@ use onetdns_config::Config;
 use onetdns_core::fs::{read_regular, read_regular_text};
 use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
+use onetdns_forward::odoh::{Relay, TargetKey};
 use onetdns_forward::ohttp::GatewayKey;
 use onetdns_runtime::stream::{StreamConfig, StreamListener, Streams};
 use onetdns_runtime::{bind_tcp, bind_udp, worker_count};
@@ -32,8 +32,8 @@ use crate::atomic_file::atomic_write_private;
 use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native;
 use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
-use odoh::{ObliviousDoh, OdohProxy, OdohTarget};
-use ohttp::OhttpRelays;
+use oblivious::relay::{Destination, Forwarder, TargetLookup};
+use oblivious::ObliviousDoh;
 use plain::PlainListener;
 use quic::QuicService;
 use tls::TlsService;
@@ -67,10 +67,8 @@ fn load_or_create_hpke_key(
     Ok(onetdns_tls::hpke::PrivateKey::from_bytes(&seed))
 }
 
-fn load_or_create_odoh_target(
-    config_path: Option<&std::path::Path>,
-) -> Result<Arc<OdohTarget>, String> {
-    let target = OdohTarget::new(load_or_create_hpke_key(
+fn load_or_create_odoh_target(config_path: Option<&std::path::Path>) -> Result<TargetKey, String> {
+    let target = TargetKey::new(load_or_create_hpke_key(
         config_path,
         "odoh-target.key",
         "Oblivious DoH target",
@@ -79,7 +77,7 @@ fn load_or_create_odoh_target(
         public_key = %onetdns_core::to_hex(&target.public_key()),
         "Loaded the Oblivious DoH target key"
     );
-    Ok(Arc::new(target))
+    Ok(target)
 }
 
 fn load_or_create_ohttp_gateway(
@@ -100,7 +98,7 @@ fn load_or_create_ohttp_gateway(
 fn open_oblivious(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
-    lookup: &odoh::TargetLookup,
+    lookup: &TargetLookup,
 ) -> Result<Option<Arc<ObliviousDoh>>, String> {
     let target = if cfg.odoh_target {
         Some(load_or_create_odoh_target(config_path)?)
@@ -112,29 +110,23 @@ fn open_oblivious(
     } else {
         None
     };
-    let proxy = (!cfg.odoh_proxy_targets.is_empty()).then(|| {
-        OdohProxy::new(
-            &cfg.odoh_proxy_targets,
-            lookup.clone(),
-            onetdns_forward::odoh::Relay::default(),
-        )
-    });
-    let ohttp_relays = (!cfg.ohttp_relays.is_empty()).then(|| {
-        OhttpRelays::new(
-            &cfg.ohttp_relays,
-            lookup.clone(),
-            onetdns_forward::odoh::Relay::default(),
-        )
-    });
-    let serves = target.is_some() || proxy.is_some() || gateway.is_some() || ohttp_relays.is_some();
-    Ok(serves.then(|| {
-        Arc::new(ObliviousDoh {
-            target,
-            proxy,
-            gateway,
-            ohttp_relays,
-        })
-    }))
+    let odoh_targets = cfg.odoh_proxy_targets.iter();
+    let ohttp_relays = cfg.ohttp_relays.iter();
+    let service = ObliviousDoh {
+        target,
+        gateway,
+        odoh_targets: odoh_targets
+            .filter_map(|url| Destination::new(url))
+            .collect(),
+        ohttp_relays: ohttp_relays
+            .filter_map(|relay| Some((relay.path.clone(), Destination::new(&relay.gateway)?)))
+            .collect(),
+        forwarder: Arc::new(Forwarder {
+            lookup: lookup.clone(),
+            relay: Relay::default(),
+        }),
+    };
+    Ok(service.serves().then(|| Arc::new(service)))
 }
 
 fn doh_listener_variant(cfg: &Config) -> String {
@@ -812,7 +804,7 @@ pub(crate) fn reconcile_listeners(
     tls: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
-    lookup: &odoh::TargetLookup,
+    lookup: &TargetLookup,
 ) -> Result<(), String> {
     let workers = worker_count(cfg.workers);
     free_taken_ports(cfg, set, registry);
@@ -884,7 +876,7 @@ fn reconcile_encrypted(
     tls: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
-    lookup: &odoh::TargetLookup,
+    lookup: &TargetLookup,
 ) -> Result<(), String> {
     const NEED_TLS: &str = "Encrypted DNS needs queries to be forwarded to upstream servers or resolved recursively, plus an ECDSA P-256 or ML-DSA certificate and private key";
     let self_signed_file = crate::tls_material::self_signed_file(config_path);

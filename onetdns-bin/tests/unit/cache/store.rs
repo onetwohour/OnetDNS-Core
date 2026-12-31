@@ -3,6 +3,57 @@ use onetdns_proto::{Name, RData};
 
 use crate::cache::key::CacheKey;
 use crate::cache::testing::{rec, rrsig, soa};
+use crate::native::ResolveFailure;
+
+#[test]
+fn each_answer_says_when_to_ask_for_it_again() {
+    let request = Message::query(1, Name::from_str("due.example").unwrap(), RecordType::A);
+    let alias = |ttl| {
+        let target = RData::Cname(Name::from_str("none.example").unwrap());
+        Record::new(request.questions[0].name.clone(), ttl, target)
+    };
+    let (none, name) = (Vec::new(), "due.example");
+    let nxdomain = ResponseCode::NXDomain.0;
+    let end = |minimum| vec![soa("example", 3600, minimum)];
+    let ruled = Some(&FilterVerdict::Drop);
+    let answers = [
+        ("address", 0, vec![rec(name, 100)], none.clone(), None, 90),
+        ("one second", 0, vec![rec(name, 1)], none.clone(), None, 1),
+        (
+            "two addresses",
+            0,
+            vec![rec(name, 100), rec(name, 50)],
+            none.clone(),
+            None,
+            45,
+        ),
+        ("alias of nothing", 0, vec![alias(120)], end(5), None, 4),
+        ("no such name", nxdomain, none.clone(), end(100), None, 100),
+        ("no data", 0, none.clone(), end(100), None, 100),
+        (
+            "name server rule",
+            0,
+            vec![rec(name, 100)],
+            none,
+            ruled,
+            100,
+        ),
+    ];
+    for (case, rcode, records, authorities, rule, due) in answers {
+        for pct in [Some(90), None] {
+            let mut cache = NativeCache::new(16, 1, 0, 86_400, 0, 86_400);
+            cache.prefetch_pct = pct;
+            let sections = [records.clone(), authorities.clone(), Vec::new()];
+            let answer = reply(&request, rcode, false, sections);
+            let key = CacheKey::from_request(&request).unwrap();
+            let key = cache.hashed(key.as_slice());
+            cache.store(cache.epoch(), key, &request, &answer, rule, false);
+            let lifetime = cache.find(key).unwrap().entry.lifetime_secs();
+            let due = if pct.is_some() { due } else { lifetime };
+            assert_eq!(cache.due(&request), due, "{case}, prefetch={pct:?}");
+        }
+    }
+}
 
 impl NativeCache {
     pub(crate) fn len(&self) -> usize {
@@ -11,48 +62,51 @@ impl NativeCache {
 
     pub(crate) fn failure(&self, request: &Message) -> Option<(Uptime, Duration)> {
         let key = CacheKey::from_request(request).unwrap();
-        match *self.find(self.hashed(key.as_slice()))? {
+        match self.find(self.hashed(key.as_slice()))?.entry {
             Entry::Failure { until, secs } => Some((until, Duration::from_secs(secs.into()))),
             _ => None,
         }
     }
 
-    fn fail(&self, request: &Message) {
+    fn lose(&self, request: &Message) {
         let key = CacheKey::from_request(request).unwrap();
         self.remember_failure(self.epoch(), self.hashed(key.as_slice()));
     }
 
     fn end_failure(&self, request: &Message) {
         let key = CacheKey::from_request(request).unwrap();
-        self.write(self.hashed(key.as_slice()), |slot| {
-            let Some(&Entry::Failure { secs, .. }) = slot.get() else {
+        self.write(self.hashed(key.as_slice()), |writer| {
+            let Some(&Entry::Failure { secs, .. }) = writer.get().map(|slot| &slot.entry) else {
                 panic!("끝낼 실패가 없습니다");
             };
-            let until = Uptime::now() - Duration::from_secs(1);
-            slot.put(Entry::Failure { until, secs });
+            let until = crate::testing::ago(Duration::from_secs(1));
+            writer.put(Entry::Failure { until, secs }, Marks::default());
         });
     }
-}
 
-fn backdate(cache: &NativeCache, request: &Message, secs: u64) {
-    let key = CacheKey::from_request(request).unwrap();
-    // The read ends before the write, which may wait for every read, this thread's too.
-    let entry = {
-        let found = cache.find(cache.hashed(key.as_slice())).unwrap();
-        let Entry::Structured(stored) = &*found else {
-            panic!("직접 삽입한 응답은 구조화 항목이어야 합니다");
-        };
-        Entry::Structured(Arc::new(StructuredEntry {
-            answers: stored.answers.clone(),
-            authorities: stored.authorities.clone(),
-            additionals: stored.additionals.clone(),
-            inserted: Uptime::now() - Duration::from_secs(secs),
-            lifetime_secs: stored.lifetime_secs,
-            rcode: stored.rcode,
-            authentic: stored.authentic,
-        }))
-    };
-    cache.write(cache.hashed(key.as_slice()), |slot| slot.put(entry));
+    pub(crate) fn backdate(&self, request: &Message, age: Duration) {
+        let key = CacheKey::from_request(request).unwrap();
+        self.write(self.hashed(key.as_slice()), |writer| {
+            let slot = writer.get().expect("넣어 둔 답");
+            let aged = |stored: &StructuredEntry| StructuredEntry {
+                answers: stored.answers.clone(),
+                authorities: stored.authorities.clone(),
+                additionals: stored.additionals.clone(),
+                inserted: crate::testing::ago(age),
+                ..*stored
+            };
+            let entry = match &slot.entry {
+                Entry::Structured(stored) => Entry::Structured(Arc::new(aged(stored))),
+                Entry::NsRule(stored) => Entry::NsRule(Arc::new(NsRuleEntry {
+                    answer: aged(&stored.answer),
+                    rule: stored.rule.clone(),
+                })),
+                _ => panic!("직접 삽입한 응답은 구조화 항목이어야 합니다"),
+            };
+            let marks = slot.marks.at_age(0, u32::MAX);
+            writer.put(entry, marks);
+        });
+    }
 }
 
 #[test]
@@ -309,7 +363,7 @@ fn failures_are_remembered_for_as_many_questions_as_answers() {
         })
         .collect();
     for request in &requests {
-        cache.fail(request);
+        cache.lose(request);
     }
     let answered = |request: &&Message| cache.get(request).is_some();
     let remembered = requests.iter().filter(answered).count();
@@ -325,7 +379,7 @@ fn a_failure_reported_while_remembered_is_not_a_repeat() {
     let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
     let request = Message::query(9, Name::from_str("joined.test").unwrap(), RecordType::A);
     for _ in 0..7 {
-        cache.fail(&request);
+        cache.lose(&request);
     }
     let (until, ttl) = cache.failure(&request).unwrap();
     assert_eq!(ttl, FAILURE_CACHE_MIN_TTL);
@@ -340,14 +394,14 @@ fn repeated_failures_increase_backoff_after_expiry() {
         Name::from_str("backoff.failure.test").unwrap(),
         RecordType::A,
     );
-    cache.fail(&request);
+    cache.lose(&request);
     assert_eq!(cache.failure(&request).unwrap().1, FAILURE_CACHE_MIN_TTL);
     let answer = cache.get(&request).unwrap();
     assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
     cache.end_failure(&request);
     assert!(cache.get(&request).is_none());
 
-    cache.fail(&request);
+    cache.lose(&request);
     let (until, ttl) = cache.failure(&request).unwrap();
     assert_eq!(ttl, FAILURE_CACHE_MIN_TTL * 2);
     assert!(until > Uptime::now() + FAILURE_CACHE_MIN_TTL);
@@ -363,12 +417,12 @@ fn a_failure_takes_the_place_of_an_answer_only_once_it_expires() {
     response.answers.push(rec("stored.test", 60));
     let key = CacheKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
-    assert!(cache.store(cache.epoch(), key, &request, &response, None, false));
-    cache.fail(&request);
+    cache.store(cache.epoch(), key, &request, &response, None, false);
+    cache.lose(&request);
     assert_eq!(cache.get(&request).unwrap().answers.len(), 1);
 
-    backdate(&cache, &request, 61);
-    cache.fail(&request);
+    cache.backdate(&request, Duration::from_secs(61));
+    cache.lose(&request);
     let answer = cache.get(&request).unwrap();
     assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
 }
@@ -378,13 +432,13 @@ fn a_failure_that_keeps_coming_back_is_remembered_for_five_minutes() {
     let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
     let request = Message::query(9, Name::from_str("dead.test").unwrap(), RecordType::A);
     for _ in 0..u8::MAX {
-        cache.fail(&request);
+        cache.lose(&request);
         cache.end_failure(&request);
     }
-    cache.fail(&request);
+    cache.lose(&request);
     let (expiry, _) = cache.failure(&request).unwrap();
     assert!(
-        expiry > Uptime::now() + FAILURE_CACHE_MAX_TTL - Duration::from_secs(1),
+        expiry + Duration::from_secs(1) > Uptime::now() + FAILURE_CACHE_MAX_TTL,
         "되풀이되는 실패를 RFC 9520 의 상한인 5분보다 짧게 기억합니다"
     );
     assert!(expiry <= Uptime::now() + FAILURE_CACHE_MAX_TTL);
@@ -409,7 +463,7 @@ fn failures_together_hold_no_more_than_the_answers_may() {
     };
     let requests: Vec<Message> = (0..CAPACITY * 4).map(request).collect();
     for request in &requests {
-        cache.fail(request);
+        cache.lose(request);
     }
     let held: usize = cache.table.charged()[0].iter().sum();
     assert!(
@@ -479,7 +533,7 @@ fn cached_sections_age_independently_without_extending_glue() {
         false,
     );
 
-    backdate(&c, &request, 2);
+    c.backdate(&request, Duration::from_secs(2));
 
     let Message {
         answers,
@@ -489,6 +543,36 @@ fn cached_sections_age_independently_without_extending_glue() {
     assert_eq!(answers.len(), 1);
     assert!(answers[0].ttl <= 98);
     assert!(additionals.is_empty(), "만료된 glue를 연장해서는 안 됨");
+}
+
+#[test]
+fn a_renewal_that_could_not_be_asked_does_not_count_as_a_failure() {
+    let cache = NativeCache::new(16, 1, 0, 86_400, 0, 86_400);
+    let request = Message::query(1, Name::from_str("busy.example").unwrap(), RecordType::A);
+    cache.put(&request, 0, &[rec("busy.example", 300)], &[], &[], false);
+    let key = CacheKey::from_request(&request).unwrap();
+    let key = cache.hashed(key.as_slice());
+    let wait = |failure| {
+        cache.fail(cache.epoch(), key, &ResolveOutcome::Failure(failure));
+        let slot = cache.find(key).unwrap();
+        let age = slot.entry.elapsed_secs(Uptime::now());
+        slot.marks.due().saturating_sub(age)
+    };
+    for _ in 0..3 {
+        assert!(wait(ResolveFailure::Busy) <= 1);
+    }
+    assert!(wait(ResolveFailure::TransportExhausted) <= 1);
+    assert!(wait(ResolveFailure::TransportExhausted) <= 2);
+}
+
+#[test]
+fn an_answer_stored_meanwhile_is_not_removed_as_expired() {
+    let cache = NativeCache::new(16, 1, 0, 86_400, 0, 86_400);
+    let request = Message::query(1, Name::from_str("new.example").unwrap(), RecordType::A);
+    cache.put(&request, 0, &[rec("new.example", 300)], &[], &[], false);
+    let key = CacheKey::from_request(&request).unwrap();
+    cache.remove_over(cache.hashed(key.as_slice()), Uptime::now());
+    assert!(cache.get(&request).is_some());
 }
 
 #[test]
@@ -507,7 +591,7 @@ fn an_expired_answer_is_removed_instead_of_served() {
         &[],
         false,
     );
-    backdate(&c, &request, 2);
+    c.backdate(&request, Duration::from_secs(2));
 
     assert!(c.get(&request).is_none(), "수명이 다한 응답을 내보냈습니다");
     assert_eq!(c.len(), 0, "수명이 다한 항목이 남았습니다");

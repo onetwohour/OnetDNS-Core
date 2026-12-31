@@ -10,11 +10,6 @@ impl Config {
                 "The minimum TTL cannot be greater than the maximum TTL".into(),
             ));
         }
-        if self.prefetch && self.prefetch_interval_secs == 0 {
-            return Err(ConfigError::Invalid(
-                "With prefetch on, set `prefetch_interval_secs` to at least 1 second".into(),
-            ));
-        }
         let response_cache_available =
             self.cache_enabled && self.max_ttl > 0 && self.cache_size > 0;
         if self.prefetch && !response_cache_available {

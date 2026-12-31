@@ -15,7 +15,7 @@ impl CacheHandle {
 
     pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<WireEntry> {
         let key = NormalizedRequestKey::from_request(request)?;
-        match &*self.cache.find(self.hashed(key.as_slice()))? {
+        match &self.cache.find(self.hashed(key.as_slice()))?.entry {
             Entry::Wire(wire) | Entry::LocalWire(wire) => Some(wire.clone()),
             _ => None,
         }
@@ -31,7 +31,7 @@ impl CacheHandle {
             return false;
         };
         self.cache.write(self.hashed(key.as_slice()), |slot| {
-            slot.put(Entry::LocalWire(wire));
+            slot.put(Entry::LocalWire(wire), Marks::default());
         });
         true
     }
@@ -167,10 +167,6 @@ fn wire_lookup_uses_filter_generation_without_a_second_lru() {
     assert!(handle
         .wire_get(scanned.key(), 7, now + Duration::from_secs(5))
         .is_none());
-    assert!(
-        native.get(&request).is_none(),
-        "만료 항목은 캐시 맵에서 지워야 합니다"
-    );
 }
 
 #[test]
@@ -277,7 +273,7 @@ fn promoted_wire_answers_age_on_the_structured_path() {
     response.header.response = true;
     response.header.recursion_available = true;
     response.answers.push(answer);
-    let inserted = now - Duration::from_secs(30);
+    let inserted = crate::testing::ago(Duration::from_secs(30));
     let wire = crate::cache::wire::WireEntryFactory::new(0, 86_400)
         .prepare(
             &response.try_encode().unwrap(),
@@ -299,6 +295,40 @@ fn promoted_wire_answers_age_on_the_structured_path() {
         answers[0].ttl <= 270,
         "승격한 바이트도 지난 시간만큼 TTL을 줄여야 합니다: {answers:?}"
     );
+}
+
+#[test]
+fn the_wire_of_an_answer_leaves_it_to_be_asked_for_again() {
+    for (prefetch_pct, ends) in [(Some(90), 30), (None, 40)] {
+        let mut native = NativeCache::new(16, 1, 0, 86_400, 0, 60);
+        native.prefetch_pct = prefetch_pct;
+        let handle = CacheHandle {
+            cache: Arc::new(native),
+            positive: true,
+        };
+        let request = Message::query(1, Name::from_str("due.example").unwrap(), RecordType::A);
+        let mut answer = answered(&request);
+        answer.answers[0].ttl = 100;
+        let wire = answer.try_encode().unwrap();
+        handle.keep(
+            handle.epoch(),
+            &request,
+            &mut ResolveOutcome::Response(answer),
+        );
+        handle.backdate(&request, Duration::from_secs(60));
+        let key = NormalizedRequestKey::from_request(&request).unwrap();
+        let factory = WireEntryFactory::new(0, 86_400);
+        handle.store_wire(&factory, handle.wire_stamp(7), key.as_slice(), &wire, None);
+        let hit = |secs| {
+            let now = Uptime::now() + Duration::from_secs(secs);
+            handle.wire_get(key.as_slice(), 7, now).is_some()
+        };
+        assert_eq!(
+            [hit(ends - 2), hit(ends)],
+            [true, false],
+            "{prefetch_pct:?}"
+        );
+    }
 }
 
 #[test]

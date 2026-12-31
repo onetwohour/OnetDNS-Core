@@ -379,15 +379,8 @@ impl WireEntry {
         u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX)
     }
 
-    pub(crate) fn is_expired_at(&self, elapsed_secs: u32) -> bool {
-        elapsed_secs >= self.header().lifetime_secs
-    }
-
-    pub(crate) fn remaining_lifetime(&self, now: Uptime) -> Option<u32> {
-        let header = self.header();
-        let elapsed = self.elapsed_secs(now);
-        let remaining = header.lifetime_secs.saturating_sub(elapsed);
-        (remaining > 0).then_some(remaining)
+    pub(crate) fn lifetime_secs(&self) -> u32 {
+        self.header().lifetime_secs
     }
 
     pub(crate) fn matches_filter(&self, filter_tag: u64) -> bool {

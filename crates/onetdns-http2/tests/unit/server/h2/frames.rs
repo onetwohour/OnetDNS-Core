@@ -1,6 +1,6 @@
 use super::*;
 
-fn waiting() -> H2 {
+fn waiting() -> H2<()> {
     let mut conn = driven();
     let block = doh_post_header_block();
     drive(

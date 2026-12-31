@@ -9,12 +9,11 @@ use super::dnssecfwd::ForwardValidateLayer;
 use super::layers::{
     AcmeChallengeLayer, AggressiveNsecLayer, AuthorityLayer, BelowNxdomainLayer, CacheDbLayer,
     DdrLayer, DhcpDnsLayer, DynamicRecordLayer, EcsLayer, FallbackLayer, Found, IpsetLayer,
-    LocalAddressLayer, LocalOnlyLayer, NameRateLimitLayer, PrefetchLayer, Route, ServeStaleLayer,
-    SplitRoutes, StubLayer,
+    LocalAddressLayer, LocalOnlyLayer, NameRateLimitLayer, Route, SplitRoutes, StubLayer,
 };
-use crate::cache::{retarget, CacheHandle, CacheLayer, Turn};
+use crate::cache::{CacheHandle, CacheLayer, Lead, Turn};
 use crate::native::{
-    aside, finish_now, strip_dnssec_unless_requested, Base, Cx, ForwardSlot, QueryLog, Recursion,
+    aside, strip_dnssec_unless_requested, Base, Cx, ForwardSlot, LaneNet, QueryLog, Recursion,
     ResolveFailure, ResolveOutcome,
 };
 
@@ -29,13 +28,6 @@ pub struct Chain {
     pub(super) stubs: Option<StubLayer>,
     pub(super) name_rate: Option<NameRateLimitLayer>,
     pub(super) local_address: Option<LocalAddressLayer>,
-    pub(super) prefetch: Option<PrefetchLayer>,
-    pub(super) stored: Arc<Stored>,
-}
-
-#[derive(Default)]
-pub(crate) struct Stored {
-    pub(super) stale: Option<ServeStaleLayer>,
     pub(super) cached: Arc<Cached>,
 }
 
@@ -111,10 +103,7 @@ impl Chain {
         {
             return watched(ResolveOutcome::Response(answer));
         }
-        let outcome = self.stored.resolve(cx, req).await;
-        if let Some(prefetch) = &self.prefetch {
-            prefetch.watch(req, &outcome);
-        }
+        let outcome = self.cached.resolve(cx, req).await;
         if let (Some(limit), ResolveOutcome::Failure(ResolveFailure::Full)) =
             (&self.name_rate, &outcome)
         {
@@ -124,44 +113,38 @@ impl Chain {
     }
 }
 
-impl Stored {
-    async fn resolve(&self, cx: &Cx<'_, '_>, req: &Message) -> ResolveOutcome {
-        let Some(stale) = &self.stale else {
-            return self.cached.resolve(cx, req).await;
-        };
-        if let Some(outcome) = aside(|| stale.find(cx, req)).await {
-            return outcome;
-        }
-        let epoch = stale.epoch();
-        let outcome = self.cached.resolve(cx, req).await;
-        stale.settle(cx, epoch, req, outcome)
-    }
-}
-
 impl Cached {
-    pub(crate) async fn resolve(&self, cx: &Cx<'_, '_>, req: &Message) -> ResolveOutcome {
-        let turn = match &self.cache {
-            Some(cache) => match cache.turn(cx, req, || self.source.backend.admit(cx, req)) {
-                ControlFlow::Continue(turn) => turn,
-                ControlFlow::Break(outcome) => return outcome,
-            },
-            None if self.source.backend.admit(cx, req) => Turn::Alone,
-            None => return ResolveOutcome::Failure(ResolveFailure::Full),
+    pub(crate) async fn resolve(
+        self: &Arc<Self>,
+        cx: &Cx<'_, '_>,
+        req: &Message,
+    ) -> ResolveOutcome {
+        let Some(cache) = &self.cache else {
+            if !self.source.backend.admit(cx, req) {
+                return ResolveOutcome::Failure(ResolveFailure::Full);
+            }
+            return self.source.resolve(cx, req, true).await.outcome;
         };
-        if let Turn::Follow(follower) = &turn {
-            let outcome = cx.net.land(follower).await;
-            return outcome.map_answer(|response| retarget(response, req));
-        }
-        let found = self.source.resolve(cx, req).await;
-        match turn {
-            Turn::Lead(lead) => lead.finish(cx, req, found),
-            Turn::Alone | Turn::Follow(_) => found.outcome,
+        let admit = || self.source.backend.admit(cx, req);
+        let renew = |lead| cx.net.renew(Renewal::new(self, req, lead));
+        let lead = match cache.turn(cx, req, admit, renew) {
+            ControlFlow::Break(outcome) => return outcome,
+            ControlFlow::Continue(Turn::Follow(follower)) => {
+                return cache.land(cx, &follower, req).await;
+            }
+            ControlFlow::Continue(Turn::Lead(lead)) => Some(lead),
+            ControlFlow::Continue(Turn::Alone) => None,
+        };
+        let found = self.source.resolve(cx, req, true).await;
+        match lead {
+            Some(lead) => cache.finish(lead, req, found),
+            None => found.outcome,
         }
     }
 }
 
 impl Source {
-    async fn resolve(&self, cx: &Cx<'_, '_>, req: &Message) -> Found {
+    async fn resolve(&self, cx: &Cx<'_, '_>, req: &Message, may_share: bool) -> Found {
         let mut asked = None;
         if let Some(ecs) = &self.ecs {
             let Some(marked) = ecs.with_subnet(req) else {
@@ -171,12 +154,14 @@ impl Source {
         }
         let req = asked.as_deref().unwrap_or(req);
         let mut missed = None;
-        if let Some(shared) = &self.shared {
-            let namespace = shared.namespace();
-            if let Some(answer) = aside(|| shared.find(cx, &namespace, req)).await {
-                return Found::shared(answer);
+        if let Some(cache) = &self.shared {
+            let namespace = cache.namespace();
+            if may_share {
+                if let Some(answer) = aside(|| cache.find(cx, &namespace, req)).await {
+                    return Found::shared(answer);
+                }
             }
-            missed = Some((shared, namespace, Instant::now()));
+            missed = Some((cache, namespace, Instant::now()));
         }
         let outcome = if let Some(validation) = &self.validation {
             let below = async |req: &Message| self.unvalidated(cx, req).await;
@@ -184,8 +169,8 @@ impl Source {
         } else {
             self.unvalidated(cx, req).await
         };
-        if let Some((shared, namespace, started)) = missed {
-            shared.keep(&namespace, req, &outcome, started.elapsed());
+        if let Some((cache, namespace, started)) = missed {
+            cache.keep(&namespace, req, &outcome, started.elapsed());
         }
         Found::here(outcome)
     }
@@ -236,6 +221,38 @@ impl Recursive {
     }
 }
 // layer-order:end
+
+pub(crate) struct Renewal {
+    cached: Arc<Cached>,
+    request: Message,
+    lead: Lead<'static>,
+}
+
+impl Renewal {
+    pub(super) fn new(cached: &Arc<Cached>, request: &Message, lead: Lead<'static>) -> Self {
+        Self {
+            cached: cached.clone(),
+            request: request.clone(),
+            lead,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.request.footprint()
+    }
+
+    pub(crate) async fn run(self, net: &LaneNet<'_>) {
+        let Cached { cache, source } = &*self.cached;
+        let Some(cache) = cache else {
+            return;
+        };
+        let request = &self.request;
+        let log = QueryLog::off();
+        let cx = Cx { net, log: &log };
+        let found = source.resolve(&cx, request, false).await;
+        cache.finish(self.lead, request, found);
+    }
+}
 
 enum Way<'a> {
     Forward(Snapshot<Option<Base>>),
@@ -312,28 +329,11 @@ impl From<Arc<Recursion>> for Recursive {
 
 impl Chain {
     pub(crate) fn cache(&self) -> Option<&CacheHandle> {
-        self.stored.cached.cache.as_ref().map(CacheLayer::handle)
+        self.cached.cache.as_ref().map(CacheLayer::handle)
     }
 
     pub(crate) fn recursion(&self) -> Option<&Arc<Recursion>> {
-        self.stored.cached.source.backend.recursion()
-    }
-}
-
-impl Stored {
-    pub(super) fn refresh_here(&self, req: &Message) -> ResolveOutcome {
-        let log = QueryLog::off();
-        let cx = Cx {
-            refresh: true,
-            ..Cx::caller(&log)
-        };
-        finish_now(self.resolve(&cx, req))
-    }
-}
-
-impl Cached {
-    pub(super) fn resolve_here(&self, req: &Message) -> ResolveOutcome {
-        finish_now(self.resolve(&Cx::caller(&QueryLog::off()), req))
+        self.cached.source.backend.recursion()
     }
 }
 

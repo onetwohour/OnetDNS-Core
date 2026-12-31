@@ -2,11 +2,11 @@ use super::*;
 
 mod client {
     use super::*;
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
-    use onetdns_http2::{GatewayReply, Oblivious, ObliviousHttp, ObliviousReply};
+    use onetdns_http2::{AppResponse, HttpReply, Oblivious, TestServer};
     use onetdns_proto::{Name, RData, Record, RecordType};
     use onetdns_tls::{server_handshake, TlsStream};
 
@@ -20,20 +20,31 @@ mod client {
         relayed_to: Mutex<Vec<(String, String)>>,
     }
 
-    impl Oblivious for ProxyAndTarget {
-        fn configs(&self) -> Option<Vec<u8>> {
-            self.config_fetches.fetch_add(1, Ordering::Relaxed);
-            Some(self.key.lock_recover().configs())
+    impl ProxyAndTarget {
+        fn serve(&self, request: Oblivious<'_>) -> AppResponse<'static> {
+            AppResponse::Http(match request {
+                Oblivious::OdohConfigs => {
+                    self.config_fetches.fetch_add(1, Ordering::Relaxed);
+                    HttpReply::odoh_configs(self.key.lock_recover().configs())
+                }
+                Oblivious::Odoh(message) => return self.target(message),
+                Oblivious::OdohProxied {
+                    host,
+                    path,
+                    message,
+                } => self.proxy(host, path, message),
+                _ => return AppResponse::Status("404"),
+            })
         }
 
-        fn target(&self, message: &[u8]) -> ObliviousReply {
+        fn target(&self, message: &[u8]) -> AppResponse<'static> {
             let key = self.key.lock_recover();
-            let opened = match key.open_query(message) {
+            let (query, response) = match key.open_query(message) {
                 Ok(opened) => opened,
-                Err(OdohError::UnknownKey) => return ObliviousReply::Status("401"),
-                Err(_) => return ObliviousReply::Status("400"),
+                Err(OdohError::UnknownKey) => return AppResponse::Status("401"),
+                Err(_) => return AppResponse::Status("400"),
             };
-            let request = Message::parse(opened.dns()).unwrap();
+            let request = Message::parse(&query).unwrap();
             let mut answer = Message::default();
             answer.header.id = request.header.id;
             answer.header.response = true;
@@ -43,29 +54,21 @@ mod client {
                 60,
                 RData::A(Ipv4Addr::new(192, 0, 2, 7)),
             ));
-            let sealed = opened.seal_response(&answer.try_encode().unwrap());
-            ObliviousReply::Message(sealed.unwrap())
+            let sealed = response.seal(&answer.try_encode().unwrap()).unwrap();
+            AppResponse::Http(HttpReply::sealed(ObliviousMedia::Odoh, sealed))
         }
 
-        fn proxy(&self, host: &str, path: &str, message: &[u8]) -> ObliviousReply {
-            self.relayed_to
-                .lock_recover()
-                .push((host.to_string(), path.to_string()));
+        fn proxy(&self, host: String, path: String, message: &[u8]) -> HttpReply {
+            let media = ObliviousMedia::Odoh;
             let timeout = Duration::from_secs(5);
-            match self.relay.send(
-                self.addr,
-                "dns.test",
-                path,
-                message,
-                ObliviousMedia::Odoh,
-                timeout,
-            ) {
-                Ok(Relayed::Message(message)) => ObliviousReply::Message(message),
-                Ok(Relayed::Status(status)) => ObliviousReply::TargetStatus(status),
-                Err(error) => ObliviousReply::ProxyError {
-                    status: "502",
-                    error: error.proxy_status(),
-                },
+            let relayed = self
+                .relay
+                .send(self.addr, "dns.test", &path, message, media, timeout);
+            self.relayed_to.lock_recover().push((host, path));
+            match relayed {
+                Ok(Relayed::Message(message)) => HttpReply::sealed(media, message),
+                Ok(Relayed::Status(status)) => HttpReply::received_status(status),
+                Err(error) => HttpReply::proxy_error("502", error.proxy_status()),
             }
         }
     }
@@ -91,8 +94,8 @@ mod client {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);
-                    let _ = onetdns_http2::TestServer::new("/dns-query", |_, _| Err("404"))
-                        .oblivious_by(Some(&*server as &dyn Oblivious))
+                    let _ = TestServer::new("/dns-query", |_, _| Err("404"))
+                        .oblivious_by(&|request| server.serve(request))
                         .h2(&mut stream);
                 });
             }
@@ -155,52 +158,22 @@ mod client {
         assert_eq!(server.relayed_to.lock_recover().len(), 4);
     }
 
-    struct AnswersOnce {
-        answered: AtomicBool,
-        requests: Arc<AtomicUsize>,
-    }
-
-    impl AnswersOnce {
-        fn reply(&self, message: &[u8]) -> ObliviousReply {
-            self.requests.fetch_add(1, Ordering::Relaxed);
-            if self.answered.swap(true, Ordering::Relaxed) {
-                ObliviousReply::Drop
-            } else {
-                ObliviousReply::Message(message.iter().rev().copied().collect())
-            }
+    fn answer_once(
+        answered: &AtomicBool,
+        connection: &TcpStream,
+        request: Oblivious<'_>,
+    ) -> AppResponse<'static> {
+        let (media, message) = match request {
+            Oblivious::Odoh(message) => (ObliviousMedia::Odoh, message),
+            Oblivious::OhttpRelayed { message, .. } => (ObliviousMedia::Ohttp, message),
+            other => unreachable!("{other:?}"),
+        };
+        if answered.swap(true, Ordering::Relaxed) {
+            connection.shutdown(Shutdown::Both).unwrap();
+            return AppResponse::Reset;
         }
-    }
-
-    impl Oblivious for AnswersOnce {
-        fn configs(&self) -> Option<Vec<u8>> {
-            None
-        }
-
-        fn target(&self, message: &[u8]) -> ObliviousReply {
-            self.reply(message)
-        }
-
-        fn proxy(&self, _: &str, _: &str, _: &[u8]) -> ObliviousReply {
-            unreachable!("not a proxy")
-        }
-    }
-
-    impl ObliviousHttp for AnswersOnce {
-        fn keys(&self) -> Option<Vec<u8>> {
-            None
-        }
-
-        fn answer(&self, _: &[u8]) -> Option<GatewayReply> {
-            None
-        }
-
-        fn relays(&self, path: &[u8]) -> bool {
-            path == b"/relay"
-        }
-
-        fn relay(&self, _: &[u8], encapsulated: &[u8]) -> ObliviousReply {
-            self.reply(encapsulated)
-        }
+        let reversed = message.iter().rev().copied().collect();
+        AppResponse::Http(HttpReply::sealed(media, reversed))
     }
 
     fn serve_answering_once() -> (SocketAddr, Arc<TrustStore>, Arc<AtomicUsize>) {
@@ -213,19 +186,19 @@ mod client {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut tcp) = stream else { continue };
+                let connection = tcp.try_clone().unwrap();
                 let (tls, requests) = (tls.clone(), counted.clone());
                 thread::spawn(move || {
                     let Ok(conn) = server_handshake(&mut tcp, tls) else {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);
-                    let upstream = AnswersOnce {
-                        answered: AtomicBool::new(false),
-                        requests,
-                    };
-                    let _ = onetdns_http2::TestServer::new("/dns-query", |_, _| Err("404"))
-                        .oblivious_by(Some(&upstream))
-                        .ohttp_by(Some(&upstream))
+                    let answered = AtomicBool::new(false);
+                    let _ = TestServer::new("/dns-query", |_, _| Err("404"))
+                        .oblivious_by(&|request| {
+                            requests.fetch_add(1, Ordering::Relaxed);
+                            answer_once(&answered, &connection, request)
+                        })
                         .h2(&mut stream);
                 });
             }
@@ -355,6 +328,22 @@ fn relay_reports_a_target_it_cannot_reach() {
     );
 }
 
+#[test]
+fn a_target_silent_or_gone_in_the_handshake_is_no_tls_error() {
+    let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = target.local_addr().unwrap();
+    let send = |timeout| {
+        let media = ObliviousMedia::Ohttp;
+        Relay::default().send(addr, "odoh.test", "/q", b"sealed", media, timeout)
+    };
+    let silent = send(Duration::from_millis(100));
+    assert_eq!(silent, Err(RelayError::ConnectionTimeout));
+    let hang_up = std::thread::spawn(move || [(); 2].map(|()| drop(target.accept())));
+    let gone = send(Duration::from_secs(10));
+    assert_eq!(gone, Err(RelayError::ConnectionTerminated));
+    hang_up.join().unwrap();
+}
+
 fn cache_keys(name: &str, addr: SocketAddr, refresh_at: Uptime) -> ConfigKey {
     let trust = TrustStore::system().clone();
     let scope = crate::trust::tls_cache_scope(&trust);
@@ -429,10 +418,10 @@ fn a_query_and_its_response_round_trip() {
     let (message, pending) = config.seal_query(query).unwrap();
     assert_eq!(message[0], QUERY);
 
-    let opened = target.open_query(&message).unwrap();
-    assert_eq!(opened.dns(), query);
+    let (opened, key) = target.open_query(&message).unwrap();
+    assert_eq!(*opened, query);
     let response = b"response bytes standing in for a DNS answer";
-    let sealed = opened.seal_response(response).unwrap();
+    let sealed = key.seal(response).unwrap();
     assert_eq!(sealed[0], RESPONSE);
     assert_eq!(pending.open_response(&sealed).unwrap(), response);
 }
@@ -456,11 +445,9 @@ fn plaintexts_are_padded_to_the_rfc_8467_blocks() {
 fn padding_never_outgrows_the_length_field() {
     let target = target();
     let largest = vec![1; usize::from(u16::MAX) - 4 - N_T];
-    let opened_query = {
-        let (message, _) = client_config(&target).seal_query(&[1; 20]).unwrap();
-        target.open_query(&message).unwrap()
-    };
-    let sealed = opened_query.seal_response(&largest).unwrap();
+    let (message, _) = client_config(&target).seal_query(&[1; 20]).unwrap();
+    let (_, key) = target.open_query(&message).unwrap();
+    let sealed = key.seal(&largest).unwrap();
     assert_eq!(
         sealed.len(),
         1 + 2 + RESPONSE_NONCE_LEN + 2 + usize::from(u16::MAX)
@@ -581,11 +568,8 @@ fn tampering_and_wrong_types_are_rejected() {
         Err(OdohError::Malformed)
     ));
 
-    let response = target
-        .open_query(&message)
-        .unwrap()
-        .seal_response(&[2; 30])
-        .unwrap();
+    let (_, key) = target.open_query(&message).unwrap();
+    let response = key.seal(&[2; 30]).unwrap();
     let mut bad_response = response.clone();
     bad_response[5] ^= 1;
     assert_eq!(
@@ -617,16 +601,10 @@ fn each_response_draws_a_fresh_nonce() {
     let target = target();
     let config = client_config(&target);
     let (message, pending) = config.seal_query(&[1; 20]).unwrap();
-    let first = target
-        .open_query(&message)
-        .unwrap()
-        .seal_response(&[3; 10])
-        .unwrap();
-    let second = target
-        .open_query(&message)
-        .unwrap()
-        .seal_response(&[3; 10])
-        .unwrap();
+    let [first, second] = [(); 2].map(|()| {
+        let (_, key) = target.open_query(&message).unwrap();
+        key.seal(&[3; 10]).unwrap()
+    });
     assert_ne!(first, second);
     assert_eq!(pending.open_response(&first).unwrap(), vec![3; 10]);
     assert_eq!(pending.open_response(&second).unwrap(), vec![3; 10]);

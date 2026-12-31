@@ -36,12 +36,13 @@ use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources
 use crate::threads::ServiceCleanup;
 use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::dnscrypt::{reconcile_dnscrypt, DnscryptIdentitySlot};
+use crate::transport::oblivious::relay::TargetLookup;
 use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots};
 use crate::zones::signing::rollover_restart;
 use crate::zones::{spawn_zone_watch, ZoneState};
 use crate::{
-    cache, control_api, filters, native, os::mac, supervisor, tls_material, transport::doh,
-    transport::odoh, tui, update, zones::tsig,
+    cache, control_api, filters, native, os::mac, supervisor, tls_material, transport::doh, tui,
+    update, zones::tsig,
 };
 use handler::{build_native_server, NativeDeps};
 use hot_apply::slot_host_resolver;
@@ -887,7 +888,7 @@ impl Generation {
         let path = self.config_path.clone();
         let tracker = self.service_cleanup.tracker();
         let identity = self.slots.dnscrypt_identity.clone();
-        let lookup = odoh::TargetLookup {
+        let lookup = TargetLookup {
             runtime_cfg: self.runtime_cfg.clone(),
             resolver: slot_host_resolver(&parts.blocklist_resolver_slot),
         };

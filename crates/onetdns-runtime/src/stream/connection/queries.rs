@@ -131,6 +131,11 @@ impl Queries<'_> {
         self.turn.handshake
     }
 
+    /// For one public key operation where the same input may ask for many.
+    pub fn take_handshake(&mut self) -> bool {
+        std::mem::take(&mut self.turn.handshake)
+    }
+
     pub fn begin(&mut self) {
         self.used.last = self.now.instant;
     }

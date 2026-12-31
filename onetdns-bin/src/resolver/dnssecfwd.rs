@@ -237,7 +237,9 @@ impl ForwardValidateLayer {
         set_dnssec_ok(&mut upstream);
 
         let (response, rule) = match below(&upstream).await {
-            ResolveOutcome::Response(response) => (response, None),
+            ResolveOutcome::Response(response) | ResolveOutcome::Stale(response) => {
+                (response, None)
+            }
             ResolveOutcome::NsRule(response, rule) => (response, Some(rule)),
             failure @ ResolveOutcome::Failure(_) => return failure,
         };

@@ -1,5 +1,5 @@
 const GROUP_ORDER = ['general','network','listen','security','upstream','recursion','query','policy','cache','filtering','dnssec','tls','acme','authority','dhcp','cluster','control','other'];
-const QUICK_NUMBERS = ['cache_size','min_ttl','max_ttl','neg_min_ttl','neg_max_ttl','query_timeout_secs','max_inflight','edns_buffer_size','cache_shards','serve_stale_secs','serve_expired_reply_ttl','prefetch_interval_secs','prefetch_min_hits','prefetch_ttl_pct','blocked_response_ttl'];
+const QUICK_NUMBERS = ['cache_size','min_ttl','max_ttl','neg_min_ttl','neg_max_ttl','query_timeout_secs','max_inflight','edns_buffer_size','cache_shards','serve_stale_secs','serve_expired_reply_ttl','prefetch_ttl_pct','blocked_response_ttl'];
 const QUICK_SWITCHES = ['cache_enabled','prefetch','serve_stale_refresh','sharded_cache','rrset_roundrobin','aggressive_nsec','dnssec_strict','deny_any','minimal_responses','harden_below_nxdomain','rebind_protection','hide_identity','hide_version','track_rule_hits'];
 const UNIT_NAMES = {ms:'밀리초',s:'초',seconds:'초',m:'분',h:'시간',d:'일',B:'바이트',bytes:'바이트',entries:'항목',hits:'적중',threads:'스레드',qps:'초당 건수'};
 // Left out of the full list but kept in the search, which says where each is changed.

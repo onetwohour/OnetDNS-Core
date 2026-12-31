@@ -1,20 +1,20 @@
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use onetdns_core::workers::{Closures, Pool};
 use onetdns_proto::Message;
 
-use super::chain::{Backend, Cached, Chain, Recursive, Stored};
+use super::chain::{Backend, Cached, Chain, Recursive, Renewal};
 use super::dnssecfwd::ForwardValidateLayer;
 use super::layers::{
     AcmeChallengeLayer, AggressiveNsecLayer, AuthorityLayer, BelowNxdomainLayer, CacheDbLayer,
     DdrLayer, DhcpDnsLayer, DynamicRecordLayer, EcsLayer, FallbackLayer, IpsetLayer,
-    LocalAddressLayer, LocalOnlyLayer, NameRateLimitLayer, PrefetchLayer, ServeStaleLayer,
-    SplitRoutes, StubLayer,
+    LocalAddressLayer, LocalOnlyLayer, NameRateLimitLayer, SplitRoutes, StubLayer,
 };
 use crate::cache::CacheLayer;
 use crate::native::backend::Resolver;
-use crate::native::{finish_now, Base, Cx, ForwardSlot, QueryLog, ResolveOutcome};
+use crate::native::{alone, Base, Cx, ForwardSlot, LaneNet, QueryLog, ResolveOutcome};
 
 impl<R: Resolver + 'static> From<Arc<R>> for Chain {
     fn from(resolver: Arc<R>) -> Self {
@@ -40,18 +40,22 @@ impl From<Base> for Chain {
 impl From<Backend> for Chain {
     fn from(backend: Backend) -> Self {
         Chain {
-            stored: Arc::new(Stored {
-                stale: None,
-                cached: Arc::new(backend.into()),
-            }),
+            cached: Arc::new(backend.into()),
             ..Chain::default()
         }
     }
 }
 
+pub(crate) fn wait<T>(query: impl AsyncFnOnce(&LaneNet<'_>) -> T) -> T {
+    static BLOCKING: LazyLock<Arc<Pool<Closures>>> =
+        LazyLock::new(|| Pool::new("test-blocking", Closures, usize::MAX));
+    alone(&BLOCKING, query).unwrap()
+}
+
 impl Chain {
     pub(crate) fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        finish_now(self.resolve(&Cx::caller(&QueryLog::off()), request))
+        let log = QueryLog::off();
+        wait(async |net| self.resolve(&Cx { net, log: &log }, request).await)
     }
 
     pub(crate) fn resolving(&self) -> usize {
@@ -63,7 +67,7 @@ impl Chain {
     }
 
     fn cache_layer(&self) -> &CacheLayer {
-        let cache = self.stored.cached.cache.as_ref();
+        let cache = self.cached.cache.as_ref();
         cache.expect("캐시가 있는 체인")
     }
 }
@@ -112,31 +116,11 @@ pub(crate) fn split_over(
     split.into()
 }
 
-pub(crate) type Ask = Box<dyn Fn(&Message) -> ResolveOutcome + Send + Sync>;
-
-pub(crate) fn stale_over(
-    below: impl Into<Chain>,
-    layer: impl FnOnce(Ask) -> ServeStaleLayer,
-) -> Over<ServeStaleLayer> {
-    let chain = below.into();
-    let cached = chain.stored.cached.clone();
-    let layer = layer(Box::new(move |request| cached.resolve_here(request)));
-    over(chain, layer)
-}
-
-pub(crate) fn prefetch_over(
-    below: impl Into<Chain>,
-    layer: impl FnOnce(Ask) -> PrefetchLayer,
-) -> Over<PrefetchLayer> {
-    let chain = below.into();
-    let stored = chain.stored.clone();
-    let layer = layer(Box::new(move |request| stored.refresh_here(request)));
-    over(chain, layer)
-}
-
 impl<L> Over<L> {
-    pub(crate) fn refresh(&self, request: &Message) -> ResolveOutcome {
-        self.chain.stored.refresh_here(request)
+    pub(crate) fn renew(&self, request: &Message) {
+        let lead = self.chain.cache_layer().lead(request);
+        let renewal = Renewal::new(&self.chain.cached, request, lead);
+        wait(async |net| renewal.run(net).await);
     }
 }
 
@@ -164,12 +148,8 @@ pub(crate) trait Placed: Sized {
     fn find(chain: &Chain) -> Option<&Self>;
 }
 
-fn stored(chain: &mut Chain) -> &mut Stored {
-    Arc::get_mut(&mut chain.stored).expect("아직 나누지 않은 체인")
-}
-
 fn cached(chain: &mut Chain) -> &mut Cached {
-    Arc::get_mut(&mut stored(chain).cached).expect("아직 나누지 않은 체인")
+    Arc::get_mut(&mut chain.cached).expect("아직 나누지 않은 체인")
 }
 
 fn recursive(chain: &mut Chain) -> &mut Recursive {
@@ -188,7 +168,7 @@ fn recursive(chain: &mut Chain) -> &mut Recursive {
 }
 
 fn recursion(chain: &Chain) -> Option<&Recursive> {
-    match &chain.stored.cached.source.backend {
+    match &chain.cached.source.backend {
         Backend::Recurse(recursive) => Some(recursive),
         _ => None,
     }
@@ -220,17 +200,14 @@ placed! {
     StubLayer: |c| &mut c.stubs, |c| c.stubs.as_ref();
     NameRateLimitLayer: |c| &mut c.name_rate, |c| c.name_rate.as_ref();
     LocalAddressLayer: |c| &mut c.local_address, |c| c.local_address.as_ref();
-    PrefetchLayer: |c| &mut c.prefetch, |c| c.prefetch.as_ref();
-    ServeStaleLayer: |c| &mut stored(c).stale, |c| c.stored.stale.as_ref();
-    CacheLayer: |c| &mut cached(c).cache, |c| c.stored.cached.cache.as_ref();
-    EcsLayer: |c| &mut cached(c).source.ecs, |c| c.stored.cached.source.ecs.as_ref();
-    CacheDbLayer: |c| &mut cached(c).source.shared, |c| c.stored.cached.source.shared.as_ref();
+    CacheLayer: |c| &mut cached(c).cache, |c| c.cached.cache.as_ref();
+    EcsLayer: |c| &mut cached(c).source.ecs, |c| c.cached.source.ecs.as_ref();
+    CacheDbLayer: |c| &mut cached(c).source.shared, |c| c.cached.source.shared.as_ref();
     ForwardValidateLayer: |c| &mut cached(c).source.validation,
-        |c| c.stored.cached.source.validation.as_ref();
-    FallbackLayer: |c| &mut cached(c).source.fallback,
-        |c| c.stored.cached.source.fallback.as_ref();
+        |c| c.cached.source.validation.as_ref();
+    FallbackLayer: |c| &mut cached(c).source.fallback, |c| c.cached.source.fallback.as_ref();
     LocalOnlyLayer: |c| &mut cached(c).source.local_only,
-        |c| c.stored.cached.source.local_only.as_ref();
+        |c| c.cached.source.local_only.as_ref();
     AggressiveNsecLayer: |c| &mut recursive(c).nsec, |c| recursion(c)?.nsec.as_ref();
     BelowNxdomainLayer: |c| &mut recursive(c).below_nx, |c| recursion(c)?.below_nx.as_ref();
 }

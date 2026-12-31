@@ -15,6 +15,7 @@ use crate::server::testing::{
     h2_connect, h2_connect_with, h2_exchange_on, initial_window, open_stream, request_block,
     resets, response_headers, spawn_shared, FixedWeb,
 };
+use crate::server::web::relayed;
 use crate::server::{DohAnswer, Request, TestServer, Web};
 use crate::testing::{read_frame, send_frame};
 
@@ -560,19 +561,26 @@ fn frames_sent_before_a_reset_arrived_are_ignored() {
     let _ = server.join().unwrap();
 }
 
-fn echo() -> impl Site {
+fn echo() -> impl Site<Envelope = ()> {
     TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
 }
 
-fn driven() -> H2 {
+fn driven() -> H2<()> {
     driven_within(usize::MAX)
 }
 
-fn driven_within(limit: usize) -> H2 {
+fn driven_within<E>(limit: usize) -> H2<E> {
     H2::paid_by(Share::new(Arc::new(Budget::new(limit))))
 }
 
-fn hand(conn: &mut H2, out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Flow {
+fn hand(
+    conn: &mut H2<()>,
+    out: &mut Vec<u8>,
+    kind: u8,
+    flags: u8,
+    sid: u32,
+    payload: &[u8],
+) -> Flow {
     let h = FrameHeader {
         length: payload.len() as u32,
         frame_type: kind,
@@ -584,7 +592,7 @@ fn hand(conn: &mut H2, out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload
 
 type Frames = Vec<(u8, u32, Vec<u8>)>;
 
-fn drive(conn: &mut H2, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Frames {
+fn drive(conn: &mut H2<()>, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Frames {
     let mut out = Vec::new();
     let flow = hand(conn, &mut out, kind, flags, sid, payload);
     assert!(flow.unwrap().is_continue());

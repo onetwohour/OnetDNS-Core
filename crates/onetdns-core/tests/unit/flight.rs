@@ -98,23 +98,24 @@ fn a_landing_leaves_a_ticket_for_each_follower_that_asked_for_one() {
 #[test]
 fn a_flight_handed_to_another_thread_is_followed_by_all_who_ask() {
     let table = Arc::new(table());
-    let (first, leader) = table.follow(KEY);
+    let follow = || table.follow(table.shards.hashed(KEY));
+    let (first, leader) = follow();
     let leader = leader.expect("처음 물은 쪽이 리더를 받아야 합니다");
-    let (second, none) = table.follow(KEY);
+    let (second, none) = follow();
     assert!(none.is_none(), "진행 중인 요청에 리더를 하나 더 냈습니다");
     assert_eq!(first.wait(Duration::from_millis(20)), None);
 
     let led = std::thread::spawn(move || leader.finish(&Ok(9)));
     assert_eq!(first.wait(Duration::from_secs(5)), Some(Ok(9)));
     led.join().unwrap();
-    assert_eq!(second.land(), Ok(9));
+    assert_eq!(second.landed(), Some(Ok(9)));
     assert_eq!(table.in_flight(), 0);
 
-    let (follower, leader) = table.follow(KEY);
+    let (follower, leader) = follow();
     drop(leader);
     assert_eq!(
-        follower.land(),
-        Err(()),
+        follower.landed(),
+        Some(Err(())),
         "결과 없이 끝난 요청을 기다리는 쪽이 풀려나야 합니다"
     );
 }

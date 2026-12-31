@@ -17,13 +17,14 @@ use onetdns_recurse::Recursor;
 use onetdns_runtime::{Transport, SERVER_UDP_MAX};
 use onetdns_security::{CookieKeeper, IpAcl};
 
+use crate::cache::testing::{address, keep, new_address, Upstream, OLD};
 use crate::cache::wire::WireEntryFactory;
-use crate::cache::{CacheHandle, CacheLayer};
+use crate::cache::{CacheHandle, CacheLayer, StaleRules};
 use crate::native::backend::Resolver;
 use crate::native::testing::*;
 use crate::native::{Base, CookiePolicy, OPT_COOKIE, OPT_NSID};
 use crate::resolver::chain::Chain;
-use crate::resolver::testing::over;
+use crate::resolver::testing::{over, wait};
 use crate::testing::answer_for;
 
 const SILENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5399);
@@ -400,6 +401,50 @@ fn a_query_costs_one_token_whichever_path_answers_it() {
 }
 
 #[test]
+fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
+    for (old, kept) in [(true, false), (false, true)] {
+        let rules = StaleRules {
+            window_secs: 60,
+            reply_ttl: 30,
+            failures_restart_window: false,
+            patience: Some(Duration::ZERO),
+        };
+        let layer = CacheLayer::new(64, 1, 0, 86_400, 0, 86_400).with_renewal(None, Some(rules));
+        let layer = over(Upstream::new(new_address), layer);
+        let cache = layer.handle().clone();
+        let request = q("moved.example");
+        let age = Duration::from_secs(if old { 11 } else { 1 });
+        keep(&layer, &request, address(&request, 10, OLD), age);
+        let wire = (WireEntryFactory::new(0, 86_400), cache.clone());
+        let server = server_over("", layer).with_wire_fast_path(Some(wire));
+
+        let features = server.features.load();
+        let stamp = cache.wire_stamp(features.wire_tag(&server.filter.load()));
+        let log = QueryLog::off();
+        let reply = wait(async |net| {
+            let cx = Cx { net, log: &log };
+            server.answer(&cx, &features, &request, &ctx()).await
+        });
+        cache.keep(cache.epoch(), &request, &mut new_address(&request));
+        let mut out = Writer::new();
+        let (transport, reply) = (Transport::Do53Udp, reply.unwrap());
+        server.write_reply(
+            &features,
+            &request,
+            transport,
+            &reply,
+            Some(stamp),
+            &mut out,
+        );
+        assert_eq!(
+            addresses(&Message::parse(&out.buf).unwrap()),
+            [IpAddr::V4(OLD)]
+        );
+        assert_eq!(on_wire(&server, &request), kept);
+    }
+}
+
+#[test]
 fn a_full_lane_keeps_nothing_of_the_query_and_has_room_once_one_ends() {
     let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
     let (recorder, stats) = querylog_recorder();
@@ -620,7 +665,7 @@ fn a_lane_records_what_a_blocking_caller_does() {
         let request = q(qname);
 
         let (server, blocking_stats) = parity_server_recording(authority, parity);
-        assert!(server.respond(&request, &ctx(), Instant::now()).is_some());
+        assert!(server.handle(&request, &ctx()).is_some());
         let blocking_events = drain_recent(&blocking_stats);
 
         let (server, lane_stats) = parity_server_recording(authority, parity);
@@ -1021,13 +1066,12 @@ fn a_panic_ends_its_query_alone() {
 fn a_panic_while_an_answer_is_written_sends_none_of_it() {
     let (poller, blocking) = (Poller::new().unwrap(), WorkerPool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
-    let mut work = Box::pin(Some(async {
+    let work = std::pin::pin!(async {
         net.out.borrow_mut().buf.push(0);
         panic!("crafted answer")
-    }));
-    assert!(run(&net, &mut work));
+    });
+    assert!(run(&net, work));
     assert!(net.out.borrow().buf.is_empty());
-    assert!(work.is_none());
 }
 
 #[test]
@@ -1208,7 +1252,7 @@ fn what_held_a_burst_of_queries_is_given_back_after_it() {
         start: |_: LaneQuery| std::future::ready(()),
         tasks: Vec::new(),
         free: Vec::new(),
-        waiting: 0,
+        waiting_queries: 0,
         spare: (0..BURST)
             .map(|_| Box::pin(None::<std::future::Ready<()>>))
             .collect(),

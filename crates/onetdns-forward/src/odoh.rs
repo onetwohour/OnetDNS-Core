@@ -7,7 +7,7 @@ use onetdns_core::{upstream, MutexExt, Uptime};
 use onetdns_http2::{H2Error, ObliviousMedia};
 use onetdns_proto::Message;
 use onetdns_tls::hpke::{
-    self, HpkeError, PrivateKey, ReceiverContext, SenderContext, N_ENC, N_H, N_K, N_N, N_PK, N_T,
+    self, HpkeError, PrivateKey, SenderContext, N_ENC, N_H, N_K, N_N, N_PK, N_T,
 };
 use onetdns_tls::{TlsError, TrustStore};
 use zeroize::Zeroizing;
@@ -91,7 +91,10 @@ impl TargetKey {
         self.config.public_key
     }
 
-    pub fn open_query(&self, message: &[u8]) -> Result<OpenedQuery, OdohError> {
+    pub fn open_query(
+        &self,
+        message: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, ResponseKey), OdohError> {
         let (key_id, encrypted) = parse_message(message, QUERY)?;
         if key_id != self.config.key_id {
             return Err(OdohError::UnknownKey);
@@ -101,35 +104,35 @@ impl TargetKey {
         }
         let (enc, ciphertext) = encrypted.split_at(N_ENC);
         let mut context = hpke::setup_receiver(enc, &self.secret, QUERY_INFO)?;
-        let plaintext = Zeroizing::new(context.open(&query_aad(key_id), ciphertext)?);
+        let mut plaintext = Zeroizing::new(context.open(&query_aad(key_id), ciphertext)?);
         let dns_len = plaintext_dns_len(&plaintext)?;
-        Ok(OpenedQuery {
-            context,
-            plaintext,
-            dns_len,
-        })
-    }
-}
-
-pub struct OpenedQuery {
-    context: ReceiverContext,
-    plaintext: Zeroizing<Vec<u8>>,
-    dns_len: usize,
-}
-
-impl OpenedQuery {
-    pub fn dns(&self) -> &[u8] {
-        &self.plaintext[2..2 + self.dns_len]
-    }
-
-    pub fn seal_response(self, dns: &[u8]) -> Result<Vec<u8>, OdohError> {
-        let nonce: [u8; RESPONSE_NONCE_LEN] = onetdns_core::rng::random_array();
+        let nonce = onetdns_core::rng::random_array();
         let mut secret = Zeroizing::new([0u8; N_K]);
-        self.context.export(b"odoh response", &mut *secret)?;
-        let (key, aead_nonce) = response_keys(&secret, &self.plaintext, &nonce)?;
+        context.export(b"odoh response", &mut *secret)?;
+        let (key, aead_nonce) = response_keys(&secret, &plaintext, &nonce)?;
+        plaintext.truncate(2 + dns_len);
+        plaintext.drain(..2);
+        let response = ResponseKey {
+            nonce,
+            key,
+            aead_nonce,
+        };
+        Ok((plaintext, response))
+    }
+}
+
+pub struct ResponseKey {
+    nonce: [u8; RESPONSE_NONCE_LEN],
+    key: Zeroizing<[u8; N_K]>,
+    aead_nonce: [u8; N_N],
+}
+
+impl ResponseKey {
+    pub fn seal(self, dns: &[u8]) -> Result<Vec<u8>, OdohError> {
         let plaintext = Zeroizing::new(padded_plaintext(dns, RESPONSE_PADDING_BLOCK, N_T)?);
-        let sealed = hpke::seal(&key, &aead_nonce, &response_aad(&nonce), &plaintext);
-        Ok(encode_message(RESPONSE, &nonce, &sealed))
+        let aad = response_aad(&self.nonce);
+        let sealed = hpke::seal(&self.key, &self.aead_nonce, &aad, &plaintext);
+        Ok(encode_message(RESPONSE, &self.nonce, &sealed))
     }
 }
 
@@ -489,7 +492,10 @@ impl Relay {
 
 fn relay_connect_error(error: ConnectError) -> RelayError {
     match error {
-        ConnectError::Tcp(ForwardError::Timeout) => RelayError::ConnectionTimeout,
+        ConnectError::Tcp(ForwardError::Timeout)
+        | ConnectError::Tls(TlsError::Io(std::io::ErrorKind::TimedOut)) => {
+            RelayError::ConnectionTimeout
+        }
         ConnectError::Tcp(_) => RelayError::ConnectionRefused,
         ConnectError::Tls(
             TlsError::BadCert
@@ -498,6 +504,7 @@ fn relay_connect_error(error: ConnectError) -> RelayError {
             | TlsError::CertificateUnknown,
         )
         | ConnectError::Revoked(_) => RelayError::TlsCertificate,
+        ConnectError::Tls(TlsError::Io(_) | TlsError::Eof) => RelayError::ConnectionTerminated,
         ConnectError::Tls(_) => RelayError::TlsProtocol,
         ConnectError::Preface => RelayError::HttpProtocol,
     }

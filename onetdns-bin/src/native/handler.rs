@@ -24,7 +24,7 @@ use crate::native::response::{
     block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
 };
 use crate::native::{
-    finish_now, Cx, NativeFeatureSwap, NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES,
+    alone, Cx, NativeFeatureSwap, NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES,
 };
 
 impl Handler for NativeServer {
@@ -180,43 +180,27 @@ impl NativeServer {
         }
     }
 
-    pub fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        let log = QueryLog::new(self.events(), Instant::now());
-        let wire = self.answer_here(&log, &self.features.load(), request, ctx)?;
-        Message::parse(&wire).ok()
-    }
-
-    /// For a query that came inside another message.
-    pub(crate) fn respond(
+    pub(crate) fn ask(
         &self,
         request: &Message,
         ctx: &RequestCtx,
-        received: Instant,
-    ) -> Option<Vec<u8>> {
-        let log = QueryLog::until_sent(self.events(), received);
+    ) -> std::io::Result<Option<Message>> {
+        let log = QueryLog::until_sent(self.events(), Instant::now());
         let features = self.features.load();
-        let wire = self.answer_here(&log, &features, request, ctx)?;
-        log.sent(&wire);
-        tap(&features, ctx, received, &wire);
-        Some(wire)
-    }
-
-    fn answer_here(
-        &self,
-        log: &QueryLog,
-        features: &NativeFeatures,
-        request: &Message,
-        ctx: &RequestCtx,
-    ) -> Option<Vec<u8>> {
-        let cx = Cx::caller(log);
-        let reply = if is_signed(request) {
-            finish_now(self.answer_signed(&cx, features, request, ctx))
-        } else {
-            finish_now(self.answer(&cx, features, request, ctx))
-        }?;
-        let mut out = Writer::new();
-        self.write_reply(features, request, ctx.transport, &reply, None, &mut out);
-        Some(out.buf)
+        let reply = alone(&self.blocking, async |net| {
+            let cx = Cx { net, log: &log };
+            if is_signed(request) {
+                self.answer_signed(&cx, &features, request, ctx).await
+            } else {
+                self.answer(&cx, &features, request, ctx).await
+            }
+        })?;
+        Ok(reply.and_then(|reply| {
+            let mut out = Writer::new();
+            self.write_reply(&features, request, ctx.transport, &reply, None, &mut out);
+            log.sent(&out.buf);
+            Message::parse(&out.buf).ok()
+        }))
     }
 
     pub(super) async fn answer_signed(
@@ -239,10 +223,6 @@ impl NativeServer {
             }
         };
         let mut reply = self.answer(cx, features, request, ctx).await?;
-        if signer.is_some() {
-            let records = &mut reply.message.additionals;
-            records.retain(|record| record.rtype != ApRt(250));
-        }
         reply.signer = signer;
         Some(reply)
     }

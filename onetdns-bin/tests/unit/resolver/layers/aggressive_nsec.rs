@@ -390,7 +390,7 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
 
     let key = zone_key("b.test");
     let mut entry = layer.zones.get(key.as_slice()).unwrap().entry.clone();
-    let past = Uptime::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let past = crate::testing::ago(Duration::from_secs(1));
     let nsec3 = nsec3_nodata_record("x.b.test", "b.test", &[]);
     let signature = rrsig_record(&nsec3);
     entry.put(

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Waker};
 use std::time::Instant;
 
 use onetdns_core::isolation::catch_request;
@@ -13,7 +13,7 @@ use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, RequestCtx, T
 
 use crate::cache::WireStamp;
 use crate::native::handler::{asks_transfer, is_signed, WirePacket};
-use crate::native::net::{aside, Cx, LaneNet, Net};
+use crate::native::net::{aside, Cx, LaneNet};
 use crate::native::observe::{tap, QueryLog};
 use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
@@ -21,18 +21,18 @@ struct ServerLane<'a, S, F> {
     server: &'a NativeServer,
     net: Rc<LaneNet<'a>>,
     start: S,
-    tasks: Vec<Option<Task<F>>>,
+    tasks: Vec<Option<Task<'a, F>>>,
     /// May still name slots cut off the end of `tasks`.
     free: Vec<usize>,
-    waiting: usize,
+    waiting_queries: usize,
     spare: Vec<Work<F>>,
 }
 
 type Work<F> = Pin<Box<Option<F>>>;
 
-struct Task<F> {
-    asker: Asker,
-    work: Work<F>,
+enum Task<'a, F> {
+    Query(Asker, Work<F>),
+    Renewal(Pin<Box<dyn Future<Output = ()> + 'a>>),
 }
 
 struct LaneQuery {
@@ -54,7 +54,7 @@ pub(super) fn open<'a>(server: &'a NativeServer, net: Rc<LaneNet<'a>>) -> impl L
         start: move |query| serve(server, &shared, query),
         tasks: Vec::new(),
         free: Vec::new(),
-        waiting: 0,
+        waiting_queries: 0,
         spare: Vec::new(),
     }
 }
@@ -75,9 +75,8 @@ fn serve<'a>(
         let (features, request) = (&*query.features, &query.request);
         let log = QueryLog::until_sent(server.events(), query.received);
         let cx = Cx {
-            net: Net::Lane(&net),
+            net: &net,
             log: &log,
-            refresh: false,
         };
         let reply = if query.raw.is_some() && is_signed(request) {
             aside(|| server.answer_signed(&cx, features, request, &ctx)).await
@@ -95,7 +94,7 @@ fn serve<'a>(
     }
 }
 
-impl<S, F> Lane for ServerLane<'_, S, F>
+impl<'a, S, F> Lane for ServerLane<'a, S, F>
 where
     S: Fn(LaneQuery) -> F,
     F: Future<Output = ()>,
@@ -139,19 +138,22 @@ where
         self.net.start(slot, now.instant, query.bytes());
         let mut work = self.spare.pop().unwrap_or_else(|| Box::pin(None));
         work.set(Some((self.start)(query)));
-        if !self.net.writing(out, || run(&self.net, &mut work)) {
-            self.tasks[slot] = Some(Task { asker, work });
-            self.waiting += 1;
-            return LaneDisposition::Submitted;
-        }
-        let refused = out.buf.is_empty() && self.net.refused();
-        self.spare.push(work);
-        self.release(slot);
-        if refused {
-            LaneDisposition::Full
+        let disposition = if !self.net.writing(out, || run_query(&self.net, &mut work)) {
+            self.tasks[slot] = Some(Task::Query(asker, work));
+            self.waiting_queries += 1;
+            LaneDisposition::Submitted
         } else {
-            LaneDisposition::Respond
-        }
+            let refused = out.buf.is_empty() && self.net.refused();
+            self.spare.push(work);
+            self.release(slot);
+            if refused {
+                LaneDisposition::Full
+            } else {
+                LaneDisposition::Respond
+            }
+        };
+        self.renew(now.instant);
+        disposition
     }
 
     fn has_room(&mut self) -> bool {
@@ -170,12 +172,13 @@ where
         sink: &mut dyn LaneSink,
     ) {
         let net = self.net.clone();
-        let busiest = self.waiting;
+        let busiest = self.waiting_queries;
         net.advance(ready, now);
         net.writing(out, || loop {
             while let Some(slot) = net.next_woken() {
                 self.resume(slot, sink);
             }
+            self.renew(now);
             if !net.send() {
                 break;
             }
@@ -185,7 +188,7 @@ where
     }
 }
 
-impl<S, F: Future<Output = ()>> ServerLane<'_, S, F> {
+impl<'a, S, F: Future<Output = ()>> ServerLane<'a, S, F> {
     fn slot(&mut self) -> usize {
         while let Some(slot) = self.free.pop() {
             if slot < self.tasks.len() {
@@ -197,20 +200,38 @@ impl<S, F: Future<Output = ()>> ServerLane<'_, S, F> {
     }
 
     fn resume(&mut self, slot: usize, sink: &mut dyn LaneSink) {
-        let Some(task) = self.tasks.get_mut(slot).and_then(Option::as_mut) else {
-            return;
+        let ended = match self.tasks.get_mut(slot).and_then(Option::as_mut) {
+            Some(Task::Query(asker, work)) => {
+                let limit = usize::from(asker.limit);
+                self.net.out.borrow_mut().limit_to(limit);
+                run_query(&self.net, work)
+            }
+            Some(Task::Renewal(work)) => run(&self.net, work.as_mut()),
+            None => false,
         };
-        let limit = usize::from(task.asker.limit);
-        self.net.out.borrow_mut().limit_to(limit);
-        if !run(&self.net, &mut task.work) {
+        if !ended {
             return;
         }
-        sink.answer(&task.asker, &mut self.net.out.borrow_mut().buf);
-        if let Some(task) = self.tasks[slot].take() {
-            self.spare.push(task.work);
+        if let Some(Task::Query(asker, work)) = self.tasks[slot].take() {
+            sink.answer(&asker, &mut self.net.out.borrow_mut().buf);
+            self.spare.push(work);
+            self.waiting_queries -= 1;
         }
-        self.waiting -= 1;
         self.release(slot);
+    }
+
+    fn renew(&mut self, now: Instant) {
+        while let Some(renewal) = self.net.next_renewal() {
+            let (slot, bytes) = (self.slot(), renewal.bytes());
+            let net = self.net.clone();
+            let mut work = Box::pin(async move { renewal.run(&net).await });
+            let first = || run(&self.net, work.as_mut());
+            if self.net.renewing(slot, now, bytes, first) {
+                self.release(slot);
+            } else {
+                self.tasks[slot] = Some(Task::Renewal(work));
+            }
+        }
     }
 
     fn release(&mut self, slot: usize) {
@@ -226,8 +247,9 @@ impl<S, F: Future<Output = ()>> ServerLane<'_, S, F> {
         if slots == 0 {
             self.free.clear();
         }
-        if let Some(room) = queue_room(busiest, self.waiting + self.spare.len()) {
-            self.spare.truncate(room.saturating_sub(self.waiting));
+        if let Some(room) = queue_room(busiest, self.waiting_queries + self.spare.len()) {
+            self.spare
+                .truncate(room.saturating_sub(self.waiting_queries));
         }
         shrink(&mut self.spare);
         shrink(&mut self.tasks);
@@ -236,20 +258,24 @@ impl<S, F: Future<Output = ()>> ServerLane<'_, S, F> {
     }
 }
 
-fn run<F: Future<Output = ()>>(net: &LaneNet<'_>, work: &mut Work<F>) -> bool {
-    net.out.borrow_mut().clear();
-    let polled = catch_request(|| {
-        let query = work.as_mut().as_pin_mut();
-        let query = query.expect("a slot keeps its query until it ends");
-        query.poll(&mut Context::from_waker(Waker::noop()))
-    });
-    match polled {
-        Ok(Poll::Pending) => return false,
-        Ok(Poll::Ready(())) => {}
-        Err(_) => net.out.borrow_mut().clear(),
+fn run_query<F: Future<Output = ()>>(net: &LaneNet<'_>, work: &mut Work<F>) -> bool {
+    let query = work.as_mut().as_pin_mut();
+    let ended = run(net, query.expect("a slot keeps its query until it ends"));
+    if ended {
+        work.set(None);
     }
-    work.set(None);
-    true
+    ended
+}
+
+fn run<F: Future<Output = ()> + ?Sized>(net: &LaneNet<'_>, work: Pin<&mut F>) -> bool {
+    net.out.borrow_mut().clear();
+    match catch_request(|| work.poll(&mut Context::from_waker(Waker::noop()))) {
+        Ok(polled) => polled.is_ready(),
+        Err(_) => {
+            net.out.borrow_mut().clear();
+            true
+        }
+    }
 }
 
 impl LaneQuery {

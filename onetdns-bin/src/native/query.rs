@@ -183,11 +183,17 @@ impl NativeServer {
             _ => resolved,
         };
         let resolved = self.pass_errors_on(cx, scope, resolved)?;
+        let stale = resolved.stale;
         let rewrite = match self.apply_response_policy(cx, scope, f, policy, resolved)? {
             Ok(response) => {
                 cx.log.final_answer(&scope.client, scope.request, &response);
                 let edns = scope.resp_edns.take();
-                return ControlFlow::Continue(Some(finalize_answer(response, edns)));
+                let answer = Some(finalize_answer(response, edns));
+                return if stale {
+                    ControlFlow::Break(answer)
+                } else {
+                    ControlFlow::Continue(answer)
+                };
             }
             Err(rewrite) => rewrite,
         };
@@ -513,6 +519,7 @@ impl NativeServer {
         outcome: ResolveOutcome,
     ) -> Stage<Resolved<'r>> {
         scope.count();
+        let stale = matches!(outcome, ResolveOutcome::Stale(_));
         let (mut response, nameserver) = match outcome.into_answer() {
             Ok(answer) => answer,
             Err(failure) => return ControlFlow::Break(self.fail(cx, scope, &failure)),
@@ -522,6 +529,7 @@ impl NativeServer {
             response,
             request,
             nameserver,
+            stale,
         })
     }
 
@@ -651,6 +659,7 @@ impl NativeServer {
             response: mut resp,
             request: resolve_req,
             nameserver,
+            ..
         } = resolved;
 
         if f.rebind_protection {
@@ -877,6 +886,7 @@ struct Resolved<'r> {
     response: Message,
     request: Cow<'r, Message>,
     nameserver: Option<FilterVerdict>,
+    stale: bool,
 }
 
 struct Rewrite {

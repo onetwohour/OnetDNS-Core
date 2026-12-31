@@ -5,10 +5,10 @@ use std::time::Duration;
 use onetdns_core::{FilterVerdict, Snapshot, SnapshotCell};
 use onetdns_filter::SharedFilter;
 use onetdns_forward::Forwarder;
-use onetdns_proto::{Message, Record as ApRecord, RecordType as ApRt};
-use onetdns_recurse::{RecurseError, Recursor, Resolved};
+use onetdns_proto::{Message, Record as ApRecord, RecordType as ApRt, ResponseCode};
+use onetdns_recurse::{Recursor, Resolved};
 
-use crate::native::net::{aside, Arrival, Cx, Net};
+use crate::native::net::{aside, Arrival, Cx};
 use crate::native::observe::AnsweredBy;
 use crate::native::response::answer_ips;
 
@@ -35,13 +35,15 @@ pub enum ResolveOutcome {
     Response(Message),
     /// Only the response policy, which knows the client, may hand it out.
     NsRule(Message, FilterVerdict),
+    /// Past its time, so nothing may store it again.
+    Stale(Message),
     Failure(ResolveFailure),
 }
 
 impl ResolveOutcome {
     pub(crate) fn into_answer(self) -> Result<(Message, Option<FilterVerdict>), ResolveFailure> {
         match self {
-            Self::Response(answer) => Ok((answer, None)),
+            Self::Response(answer) | Self::Stale(answer) => Ok((answer, None)),
             Self::NsRule(answer, rule) => Ok((answer, Some(rule))),
             Self::Failure(failure) => Err(failure),
         }
@@ -49,9 +51,21 @@ impl ResolveOutcome {
 
     pub(crate) fn answer_mut(&mut self) -> Option<(&mut Message, Option<&FilterVerdict>)> {
         match self {
-            Self::Response(answer) => Some((answer, None)),
+            Self::Response(answer) | Self::Stale(answer) => Some((answer, None)),
             Self::NsRule(answer, rule) => Some((answer, Some(rule))),
             Self::Failure(_) => None,
+        }
+    }
+
+    /// RFC 8767: no other response code ends the answer before it.
+    pub(crate) fn is_renewed(&self) -> bool {
+        match self {
+            Self::Response(answer) => {
+                let rcode = answer.header.rcode;
+                rcode == ResponseCode::NoError.0 || rcode == ResponseCode::NXDomain.0
+            }
+            Self::NsRule(..) => true,
+            Self::Stale(_) | Self::Failure(_) => false,
         }
     }
 
@@ -65,7 +79,7 @@ impl ResolveOutcome {
     /// Without a name server rule to apply, its answer must not go out.
     pub(crate) fn into_response(self) -> Option<Message> {
         match self {
-            Self::Response(answer) => Some(answer),
+            Self::Response(answer) | Self::Stale(answer) => Some(answer),
             Self::NsRule(..) | Self::Failure(_) => None,
         }
     }
@@ -160,11 +174,7 @@ impl Base {
             }
             return outcome;
         }
-        let arrived = match cx.net {
-            Net::Caller => self.ask_here(request),
-            Net::Lane(lane) => lane.ask(self, request).await,
-        };
-        match (self, arrived) {
+        match (self, cx.net.ask(self, request).await) {
             (Base::Forward(forwarder), Arrival::Forwarded(Ok((answer, upstream)))) => {
                 cx.log
                     .answered_by(|| AnsweredBy::upstream(forwarder.label(upstream)));
@@ -179,15 +189,6 @@ impl Base {
             (_, Arrival::Forwarded(Err(error))) => failed(forward_failure(&error)),
             (_, Arrival::Recursed(Err(error))) => failed(recurse_failure(&error)),
             _ => failed(ResolveFailure::Busy),
-        }
-    }
-
-    #[inline(never)]
-    fn ask_here(&self, request: &Message) -> Arrival {
-        match self {
-            Base::Forward(forwarder) => Arrival::Forwarded(forwarder.resolve_from(request)),
-            Base::Recurse(recursion) => Arrival::Recursed(recursion.resolve(request)),
-            Base::Blocking(_) => Arrival::Lost,
         }
     }
 }
@@ -283,13 +284,6 @@ pub struct Recursion {
 }
 
 impl Recursion {
-    fn resolve(&self, request: &Message) -> Result<Resolved, RecurseError> {
-        let question = &request.questions[0];
-        let unchecked = request.header.checking_disabled;
-        self.recursor
-            .resolve_query(&question.name, question.qtype, unchecked)
-    }
-
     /// With the DNSSEC records, whether the client asked for them or not.
     pub(crate) fn outcome(&self, request: &Message, mut found: Resolved) -> ResolveOutcome {
         let answer = std::mem::take(&mut found.message);

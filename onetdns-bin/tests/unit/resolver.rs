@@ -1,11 +1,12 @@
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::cache::testing::{address, keep, query, OLD};
+
 /// A forward base, as a recursive one would send probes to the roots.
 fn default_chain() -> DefaultChain {
     let block_ttl = Arc::new(AtomicU32::new(10));
     let local_ttl = Arc::new(AtomicU32::new(10));
-    let shutdown = Arc::<Signal>::default();
     DefaultChain {
         base: ResolverBase {
             forward_slot: native::ForwardSlot::default(),
@@ -16,7 +17,7 @@ fn default_chain() -> DefaultChain {
                 )),
                 local_ttl: local_ttl.clone(),
                 thread_tracker: Arc::default(),
-                shutdown: shutdown.clone(),
+                shutdown: Arc::default(),
             },
         },
         layers: ChainLayers {
@@ -25,7 +26,6 @@ fn default_chain() -> DefaultChain {
             health_checks: Arc::default(),
             local_ttl,
             local_only_names: Arc::new(layers::LocalOnlyNames::new(true, true, true)),
-            shutdown,
             zone_store: Arc::new(SnapshotCell::new(Arc::new(
                 onetdns_authority::ZoneStore::new(),
             ))),
@@ -40,6 +40,38 @@ fn forward_config() -> Config {
     cfg.backend = BackendKind::Forward;
     cfg.listen = vec!["127.0.0.1:5399".parse().unwrap()];
     cfg
+}
+
+#[test]
+fn an_answer_is_renewed_early_only_with_prefetch() {
+    let request = query("popular.example");
+    let due = |prefetch| {
+        let mut cfg = forward_config();
+        cfg.prefetch = prefetch;
+        let layer = response_cache(&ChainPlan::new(&cfg));
+        keep(
+            &layer,
+            &request,
+            address(&request, 100, OLD),
+            Duration::ZERO,
+        );
+        layer.handle().due(&request)
+    };
+    assert_eq!([false, true].map(due), [100, 90]);
+}
+
+#[test]
+fn an_expired_answer_waits_for_its_renewal_as_long_as_set() {
+    let patience = |refresh, timeout| {
+        let mut cfg = forward_config();
+        cfg.serve_stale_secs = 60;
+        cfg.serve_stale_refresh = refresh;
+        cfg.serve_expired_client_timeout_ms = timeout;
+        stale_rules(&ChainPlan::new(&cfg)).unwrap().patience
+    };
+    assert_eq!(patience(false, 0), None);
+    assert_eq!(patience(false, 1800), Some(Duration::from_millis(1800)));
+    assert_eq!(patience(true, 1800), Some(Duration::ZERO));
 }
 
 #[test]
@@ -329,13 +361,8 @@ fn split_local_answers_mark_the_cache_of_their_own_chain() {
         onetdns_proto::RecordType::A,
     );
     assert!(chain.resolve_outcome(&query).into_response().is_some());
-    let key = crate::cache::NormalizedRequestKey::from_request(&query).unwrap();
     assert!(
-        chain
-            .cache()
-            .unwrap()
-            .remaining_secs(key.as_slice())
-            .is_some(),
+        chain.cache().unwrap().remaining_secs(&query).is_some(),
         "로컬 주소 답이 이 체인의 캐시에 표시되지 않았습니다"
     );
 }

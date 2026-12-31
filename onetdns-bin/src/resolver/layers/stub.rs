@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use onetdns_proto::Message;
 
 use super::configured_name_key;
@@ -5,7 +7,7 @@ use crate::resolver::chain::Cached;
 use onetdns_proto::suffix_map::{SuffixMap, SuffixMapError};
 
 pub struct StubLayer {
-    stubs: SuffixMap<Cached>,
+    stubs: SuffixMap<Arc<Cached>>,
 }
 
 impl StubLayer {
@@ -15,7 +17,7 @@ impl StubLayer {
         for (suffix, backend) in stubs {
             let key = configured_name_key(&suffix)
                 .ok_or_else(|| format!("Invalid stub zone name: {suffix}"))?;
-            entries.push((key, backend));
+            entries.push((key, Arc::new(backend)));
             names.push(suffix);
         }
         let stubs = SuffixMap::new(entries).map_err(|error| match error {
@@ -28,7 +30,7 @@ impl StubLayer {
     }
 
     /// The longest suffix wins.
-    pub(crate) fn zone_of(&self, req: &Message) -> Option<&Cached> {
+    pub(crate) fn zone_of(&self, req: &Message) -> Option<&Arc<Cached>> {
         let name = &req.questions.first()?.name;
         self.stubs.longest(name.as_uncompressed_wire())
     }

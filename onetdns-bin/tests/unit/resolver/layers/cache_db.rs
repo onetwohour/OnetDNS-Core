@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use onetdns_core::poll::Poller;
+use onetdns_core::upstream::Pool;
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use onetdns_runtime::LaneDisposition;
 
@@ -312,6 +313,19 @@ fn a_lane_answers_from_the_shared_cache() {
 }
 
 #[test]
+fn a_full_lane_does_not_ask_the_shared_cache() {
+    static NONE_LEFT: Pool = Pool::new(|| 0);
+    let server = server_over("", offline("ctx"));
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    lane.net.limit_to(&NONE_LEFT);
+    let mut submit = |name| lane.submit(&query(name, RecordType::A));
+    assert_eq!(submit("one.example"), LaneDisposition::Submitted);
+    assert_eq!(submit("two.example"), LaneDisposition::Full);
+    lane.finish();
+}
+
+#[test]
 fn forged_value_is_rejected_and_replaced() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("bank.example", RecordType::A);
@@ -365,8 +379,7 @@ fn the_local_cache_keeps_a_shared_answer_no_longer_than_it_has_left() {
 
     assert!(local.resolve(&request).is_some());
     assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
-    let local_key = crate::cache::NormalizedRequestKey::from_request(&request).unwrap();
-    let left = local.handle().remaining_secs(local_key.as_slice()).unwrap();
+    let left = local.handle().remaining_secs(&request).unwrap();
     assert!(left <= 5, "공유 캐시에 남은 수명보다 오래 둡니다: {left}초");
 }
 
@@ -383,10 +396,7 @@ fn a_refresh_asks_past_the_shared_answer() {
     let ecs = over(shared, crate::resolver::layers::EcsLayer::strip());
     let local = over(ecs, crate::cache::CacheLayer::new(128, 1, 0, 3600, 0, 60));
 
-    assert!(matches!(
-        local.refresh(&request),
-        ResolveOutcome::Response(_)
-    ));
+    local.renew(&request);
     assert_eq!(
         inner.calls.load(Ordering::SeqCst),
         2,

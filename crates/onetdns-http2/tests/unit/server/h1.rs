@@ -8,7 +8,7 @@ use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_core::test_sockets::deadline_accept;
 
 use crate::server::testing::{answer, base64url_encode, h1_request};
-use crate::server::{DohAnswer, Request, TestServer, Web, MAX_DNS_MESSAGE};
+use crate::server::{DohAnswer, HttpReply, Request, TestServer, Web, MAX_DNS_MESSAGE};
 
 fn run_h1(get: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -430,12 +430,13 @@ fn a_head_split_across_reads_is_found() {
 
 struct Later {
     room: bool,
-    oblivious: bool,
     asked: usize,
     read: Cell<bool>,
 }
 
 impl Site for Later {
+    type Envelope = u32;
+
     fn doh_path(&self) -> &str {
         "/dns-query"
     }
@@ -445,38 +446,30 @@ impl Site for Later {
         None
     }
 
-    fn oblivious(&self) -> bool {
-        self.oblivious
-    }
-
     fn relays(&self, _: &[u8]) -> bool {
         false
     }
 
-    fn ask(&mut self, _: u32, request: Request<'_>) -> Reply<'_> {
+    fn ask(&mut self, _: u32, request: Request<'_>) -> Reply<'_, u32> {
         if !self.room {
             return Reply::Full;
         }
         self.asked += 1;
-        match request {
-            Request::Dns { query, .. } => {
-                assert_eq!(query, b"dns");
-                Reply::LaterDns
-            }
-            Request::Errand(errand) => {
-                assert!(errand.held() >= "/.well-known/odohconfigs".len());
-                Reply::LaterHttp
-            }
-            Request::Web(_) => Reply::LaterHttp,
+        if let Request::Dns { query, .. } = request {
+            assert_eq!(query, b"dns");
         }
+        Reply::Later(7)
     }
+}
+
+fn sealed<'w>(wire: &'w [u8]) -> impl FnOnce(u32) -> AppResponse<'w> {
+    move |max_age| AppResponse::Dns { wire, max_age }
 }
 
 impl Later {
     fn new() -> Self {
         Self {
             room: true,
-            oblivious: true,
             asked: 0,
             read: Cell::new(false),
         }
@@ -498,7 +491,7 @@ fn a_query_without_room_is_asked_again_and_answered_later() {
     site.room = true;
     assert_eq!(h1.receive(post, &mut site, now, &mut out), Need::End);
     assert_eq!((site.asked, out.len()), (1, 0));
-    h1.answer(b"answer", |_| 7, &mut out);
+    h1.answer(sealed(b"answer"), &mut out);
     let response = String::from_utf8(out).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.contains("max-age=7\r\n"), "{response}");
@@ -525,22 +518,18 @@ fn a_head_is_read_once_while_its_body_comes() {
 }
 
 #[test]
-fn an_errand_is_answered_as_it_comes() {
+fn an_http1_response_that_comes_later_keeps_its_status_and_fields() {
     let mut h1 = H1::default();
     let mut site = Later::new();
     let get = b"GET /.well-known/odohconfigs HTTP/1.1\r\nHost: dns.test\r\n\r\n";
     let mut out = Vec::new();
     let need = h1.receive(get, &mut site, Instant::now(), &mut out);
-    assert_eq!((need, site.asked), (Need::End, 1));
-    h1.answer(b"HTTP/1.1 404 Not Found\r\n\r\n", |_| 7, &mut out);
-    assert_eq!(out, b"HTTP/1.1 404 Not Found\r\n\r\n");
-
-    let mut plain = Later::new();
-    plain.oblivious = false;
-    out.clear();
-    H1::default().receive(get, &mut plain, Instant::now(), &mut out);
-    assert!(out.starts_with(b"HTTP/1.1 404 "));
-    assert_eq!(plain.asked, 0, "맡을 서비스가 없는 요청을 넘겼습니다");
+    assert_eq!((need, site.asked, out.len()), (Need::End, 1, 0));
+    let refused = AppResponse::Http(HttpReply::proxy_error("403", "denied")).into_http1();
+    h1.answer(|_| AppResponse::of_http1(&refused), &mut out);
+    assert_eq!(out, refused);
+    assert!(out.starts_with(b"HTTP/1.1 403 "));
+    h1.answer(|_| unreachable!("이미 답한 요청입니다"), &mut out);
 }
 
 #[test]
@@ -548,7 +537,7 @@ fn a_request_must_arrive_at_the_pace_of_a_dns_message() {
     let (mut h1, start) = (H1::default(), Instant::now());
     let mut site = Later::new();
     let mut out = Vec::new();
-    let mut receive = |h1: &mut H1, input: &[u8], now| {
+    let mut receive = |h1: &mut H1<u32>, input: &[u8], now| {
         assert_eq!(h1.receive(input, &mut site, now, &mut out), Need::Input);
         h1.deadline().map(|by| by - start)
     };

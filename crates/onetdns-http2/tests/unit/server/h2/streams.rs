@@ -6,8 +6,8 @@ use onetdns_core::memory::{Budget, Share};
 use super::*;
 use crate::server::Content;
 
-impl Streams {
-    pub(in crate::server::h2) fn stages(&self) -> impl Iterator<Item = &Stage> {
+impl<E> Streams<E> {
+    pub(in crate::server::h2) fn stages(&self) -> impl Iterator<Item = &Stage<E>> {
         self.open.iter().map(|(_, stage)| stage)
     }
 }
@@ -22,7 +22,7 @@ enum Kind {
 impl Kind {
     const ALL: [Kind; 3] = [Kind::Receiving, Kind::Asked, Kind::Sending];
 
-    fn of(stage: &Stage) -> Self {
+    fn of(stage: &Stage<()>) -> Self {
         match stage {
             Stage::Receiving(_) => Kind::Receiving,
             Stage::Asked(_) => Kind::Asked,
@@ -30,14 +30,14 @@ impl Kind {
         }
     }
 
-    fn stage(self) -> Stage {
+    fn stage(self) -> Stage<()> {
         match self {
             Kind::Receiving => {
                 let content = Content::of(b"GET", None, None).unwrap();
                 let paid = Share::new(Arc::new(Budget::new(0)));
                 Stage::Receiving(Arriving::doh(content, &[], &paid).unwrap())
             }
-            Kind::Asked => Stage::Asked(Awaited::Dns),
+            Kind::Asked => Stage::Asked(()),
             Kind::Sending => Stage::Sending(Outgoing {
                 body: Vec::new(),
                 offset: 0,
@@ -108,14 +108,14 @@ fn the_counts_follow_the_streams() {
 
 #[test]
 fn a_table_gives_back_the_room_of_a_peak() {
-    let entry = size_of::<(Stream, Stage)>();
+    let entry = size_of::<(Stream, Stage<()>)>();
     let ids = (0..MAX_H2_STREAMS as u32).map(|index| 2 * index + 1);
     let mut streams = Streams::default();
     for close in [
-        |streams: &mut Streams, id| {
+        |streams: &mut Streams<()>, id| {
             streams.close(id);
         },
-        |streams: &mut Streams, id| streams.retain_sending(|stream, _| stream.id != id),
+        |streams: &mut Streams<()>, id| streams.retain_sending(|stream, _| stream.id != id),
     ] {
         for id in ids.clone() {
             streams.insert(stream(id), Kind::Sending.stage());

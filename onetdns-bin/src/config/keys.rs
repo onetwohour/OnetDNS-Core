@@ -367,10 +367,8 @@ static KEYS: &[KeySpec] = &[
         Lanes::OPEN,
     ),
     key!(serve_stale_refresh, Hot(Chain), Shared, Lanes::OPEN),
-    key!(prefetch, Hot(Chain), Shared, wire(|c, _| c.prefetch)),
-    key!(prefetch_min_hits, Hot(Chain), Shared, Lanes::OPEN),
+    key!(prefetch, Hot(Chain), Shared, Lanes::OPEN),
     key!(prefetch_ttl_pct, Hot(Chain), Shared, Lanes::OPEN),
-    key!(prefetch_interval_secs, Hot(Chain), Shared, Lanes::OPEN),
     key!(
         rrset_roundrobin,
         Hot(Native),

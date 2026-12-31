@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
-use onetdns_core::MutexExt;
+use onetdns_core::{MutexExt, Uptime};
 use onetdns_proto::{Message, RData, Record};
 use onetdns_runtime::observe;
 
@@ -304,6 +304,11 @@ pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Ve
     let signed = question.len() + 13 + 72;
     assert!(n >= signed + 40, "the certificate is cut short");
     reply[signed..signed + 40].to_vec()
+}
+
+pub(crate) fn ago(age: Duration) -> Uptime {
+    let then = Uptime::now().checked_sub(age);
+    then.unwrap_or_else(|| panic!("컴퓨터가 켜진 지 {age:?}가 되지 않았습니다"))
 }
 
 pub(crate) const WAIT: Duration = Duration::from_secs(30);

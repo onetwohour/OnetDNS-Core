@@ -42,12 +42,12 @@ fn entry_age_keeps_ttl_boundaries_and_fails_closed() {
         "정확한 TTL 경계에서는 만료 초에 도달해야 합니다"
     );
     assert_eq!(
-        entry.elapsed_secs(inserted - Duration::from_nanos(1)),
+        entry.elapsed_secs(inserted.checked_sub(Duration::from_nanos(1)).unwrap()),
         0,
         "저장한 때보다 이른 시각을 넘겨도 수명을 늘리지 않습니다"
     );
     assert!(
-        entry.is_expired_at(entry.elapsed_secs(inserted + Duration::MAX)),
+        entry.elapsed_secs(inserted + Duration::MAX) >= entry.lifetime_secs(),
         "시계 범위를 넘긴 시각에서는 캐시를 만료해야 합니다"
     );
 }
@@ -302,7 +302,7 @@ fn structured_cache_lifetime_caps_shared_wire_entry() {
     assert_eq!(Message::parse(&out.buf).unwrap().answers[0].ttl, 1);
 
     assert!(
-        entry.is_expired_at(entry.elapsed_secs(now + Duration::from_secs(5))),
+        entry.elapsed_secs(now + Duration::from_secs(5)) >= entry.lifetime_secs(),
         "wire TTL이 길어도 DNSSEC 등을 반영한 구조화 캐시 수명을 넘으면 안 됩니다"
     );
 }
@@ -318,7 +318,7 @@ fn expiry_and_filter_generation_invalidate() {
         .unwrap();
     assert!(entry.matches_filter(1));
     assert!(
-        entry.is_expired_at(entry.elapsed_secs(t0 + Duration::from_secs(5))),
+        entry.elapsed_secs(t0 + Duration::from_secs(5)) >= entry.lifetime_secs(),
         "최소 TTL 경과 후 만료"
     );
 }

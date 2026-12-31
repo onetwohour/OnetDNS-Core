@@ -1,12 +1,13 @@
 use super::*;
 use crate::native::testing::{
-    big_zone_store, ctx, negative_soa_ttl, q, server, shared_filter, WireDisposition,
+    big_zone_store, ctx, negative_soa_ttl, q, server, server_over, shared_filter, WireDisposition,
 };
 use crate::resolver::testing::over;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use onetdns_core::{BlockResponse, SnapshotCell};
+use onetdns_dnssec::tsig;
 use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType,
     RecordType as ApRt, ResponseCode,
@@ -16,6 +17,41 @@ use onetdns_security::IpAcl;
 
 use crate::native::backend::Resolver;
 use crate::native::{NativeFeatures, NativeServer};
+
+#[test]
+fn a_tsig_of_the_upstream_reaches_no_client() {
+    struct Signs;
+    impl Resolver for Signs {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            let mut answer = base_response(request);
+            answer.header.recursion_available = false;
+            let signature = ApRData::Unknown(250, vec![0; 16]);
+            let signature = ApRecord::new(ApName::root(), 0, signature);
+            answer.additionals.push(signature);
+            Some(answer)
+        }
+    }
+    let key = tsig::TsigKey::new(ApName::from_str("k").unwrap(), vec![7; 32]).unwrap();
+    let server = server_over("", Arc::new(Signs)).with_tsig(vec![key.clone()], false);
+    let plain = server.handle(&q("a.example"), &ctx()).unwrap();
+    assert!(plain.additionals.is_empty());
+    assert!(
+        plain.header.recursion_available,
+        "서명된 응답으로 보고 그대로 보냈습니다"
+    );
+
+    let mut request = q("a.example");
+    let now = onetdns_core::unix_now();
+    let mac = tsig::sign_message(&mut request, &key, now, None).unwrap();
+    let raw = request.try_encode().unwrap();
+    let signed = RequestCtx {
+        raw: Some(&raw),
+        ..ctx()
+    };
+    let signed = server.handle(&request, &signed).unwrap();
+    assert_eq!(signed.additionals.len(), 1);
+    tsig::verify_message(&signed, &key, onetdns_core::unix_now(), Some(&mac)).unwrap();
+}
 
 #[test]
 fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
@@ -151,7 +187,6 @@ fn rcode_str_labels() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn axfr_tsig_signed_roundtrip_and_required_mode() {
-    use onetdns_dnssec::tsig;
     let zone_text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n";
     let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
     let zs = onetdns_authority::ZoneStore::from_iter([zone]);
@@ -366,7 +401,6 @@ fn axfr_tsig_signed_roundtrip_and_required_mode() {
 
 #[test]
 fn malformed_tsig_layout_cannot_fall_back_to_unsigned_axfr() {
-    use onetdns_dnssec::tsig;
     let zone_text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n";
     let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
     let zones = onetdns_authority::ZoneStore::from_iter([zone]);
@@ -407,7 +441,6 @@ fn malformed_tsig_layout_cannot_fall_back_to_unsigned_axfr() {
 
 #[test]
 fn axfr_multi_envelope_tsig_chain_verifies() {
-    use onetdns_dnssec::tsig;
     let store = big_zone_store(2000);
     let key = tsig::TsigKey::new(
         ApName::from_str("xfer-key").unwrap(),

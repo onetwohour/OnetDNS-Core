@@ -15,7 +15,7 @@ use crate::stream::inbox::{Event, Inbox};
 use crate::stream::spare::Spare;
 use crate::stream::{PlainDns, Service, MESSAGE_DEADLINE};
 use crate::testing::{
-    framed, query_wire, seen, v2_ipv4, wait_until, Commands, Finish, Script, LOOPBACK,
+    framed, query_wire, seen, v2_ipv4, wait_until, Commands, EchoA, Finish, Script, LOOPBACK,
 };
 use crate::Handler;
 
@@ -500,5 +500,16 @@ fn a_query_in_the_pool_takes_memory_until_it_is_answered() {
         assert!(driven.send(2));
         assert_eq!(other.room(), room);
         assert_eq!(driven.due(), Some(driven.at(2) + IDLE));
+    });
+}
+
+#[test]
+fn a_turn_for_handshakes_is_good_for_one() {
+    let mut queries = TestQueries::new(Arc::<EchoA>::default());
+    queries.with(|queries| {
+        assert!(queries.handshake());
+        assert!(queries.take_handshake());
+        assert!(!queries.handshake());
+        assert!(!queries.take_handshake());
     });
 }

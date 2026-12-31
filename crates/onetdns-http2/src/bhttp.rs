@@ -1,5 +1,5 @@
 use crate::server::{
-    get_dns_param, Content, DohAnswer, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
+    get_dns_param, Content, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
     STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
@@ -211,10 +211,10 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
     Ok(query)
 }
 
-pub fn doh_response(answer: Result<DohAnswer, &'static str>) -> Vec<u8> {
+pub fn doh_response(answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
     match answer {
-        Ok(answer) if answer.body.len() <= MAX_DNS_MESSAGE => {
-            let cache_control = DohCacheControl(answer.max_age).value();
+        Ok((wire, max_age)) if wire.len() <= MAX_DNS_MESSAGE => {
+            let cache_control = DohCacheControl(max_age).value();
             let fields: [(&[u8], &[u8]); 2] = [
                 (b"content-type", b"application/dns-message"),
                 (b"cache-control", cache_control.as_str().as_bytes()),
@@ -222,7 +222,7 @@ pub fn doh_response(answer: Result<DohAnswer, &'static str>) -> Vec<u8> {
             encode(
                 &Control::Response(200),
                 fields.into_iter(),
-                &answer.body,
+                wire,
                 RESPONSE_PADDING_BLOCK,
             )
         }

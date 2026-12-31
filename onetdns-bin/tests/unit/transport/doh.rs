@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_runtime::stream::{StreamListener, TestSession, MESSAGE_DEADLINE};
+use onetdns_runtime::Handler;
 use onetdns_tls::ServerConfig;
 
 use super::super::testing::{
@@ -105,11 +106,14 @@ use std::io::{Read, Write};
 
 use onetdns_core::BlockResponse;
 use onetdns_filter::{build_from_str, SharedFilter};
+use onetdns_forward::odoh::{PublicConfig, Relay, TargetKey};
+use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
 use onetdns_forward::Forwarder;
 use onetdns_http2::frame::{self, flags, frame_type, FrameHeader};
 use onetdns_http2::hpack;
-use onetdns_proto::{Name as ApName, RData as ApRData, RecordType};
+use onetdns_proto::{Message, Name as ApName, RData as ApRData, RecordType};
 use onetdns_security::IpAcl;
+use onetdns_tls::hpke::PrivateKey;
 use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustStore};
 
 use crate::generation::testing::QueryHandler;
@@ -338,14 +342,8 @@ fn https_post_path_h1(
 }
 
 fn odoh_target() -> Arc<ObliviousDoh> {
-    Arc::new(ObliviousDoh {
-        target: Some(Arc::new(crate::transport::odoh::OdohTarget::new(
-            onetdns_tls::hpke::PrivateKey::generate(),
-        ))),
-        proxy: None,
-        gateway: None,
-        ohttp_relays: None,
-    })
+    let key = TargetKey::new(PrivateKey::generate());
+    Arc::new(ObliviousDoh::target(key))
 }
 
 fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Vec<u8>) {
@@ -429,9 +427,6 @@ fn a_doh_connection_ends_with_close_notify() {
 
 #[test]
 fn odoh_queries_resolve_through_the_doh_listener() {
-    use onetdns_forward::odoh::PublicConfig;
-    use onetdns_tls::hpke::PrivateKey;
-
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let l = serve(tls, native_handler(), Some(odoh_target()));
 
@@ -466,7 +461,7 @@ fn odoh_queries_resolve_through_the_doh_listener() {
         onetdns_proto::ResponseCode::NXDomain.0
     );
 
-    let other_key = onetdns_forward::odoh::TargetKey::new(PrivateKey::generate());
+    let other_key = TargetKey::new(PrivateKey::generate());
     let stale = PublicConfig::from_configs(&other_key.configs()).unwrap();
     let query = Message::query(1, ApName::from_str("allowed.test").unwrap(), RecordType::A);
     let (message, _) = stale.seal_query(&query.try_encode().unwrap()).unwrap();
@@ -480,21 +475,11 @@ fn odoh_queries_resolve_through_the_doh_listener() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn ohttp_requests_resolve_through_the_doh_listener() {
-    use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
     use onetdns_http2::bhttp::{Control, Message as Bhttp};
-    use onetdns_tls::hpke::PrivateKey;
 
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let l = serve(
-        tls,
-        native_handler(),
-        Some(Arc::new(ObliviousDoh {
-            target: None,
-            proxy: None,
-            gateway: Some(GatewayKey::new(PrivateKey::generate())),
-            ohttp_relays: None,
-        })),
-    );
+    let gateway = ObliviousDoh::gateway(GatewayKey::new(PrivateKey::generate()));
+    let l = serve(tls, native_handler(), Some(Arc::new(gateway)));
 
     let get = b"GET /.well-known/ohttp-gateway HTTP/1.1\r\nHost: dns.test\r\nAccept: application/ohttp-keys\r\nConnection: close\r\n\r\n";
     let (head, keys) = https_h1(l.addr(), trust.clone(), get);
@@ -611,11 +596,7 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn odoh_proxy_relays_only_to_listed_targets() {
-    use onetdns_forward::odoh::{PublicConfig, Relay};
-    use onetdns_tls::hpke::PrivateKey;
-
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let target = serve(tls.clone(), native_handler(), Some(odoh_target()));
     let listed = format!("https://{}/dns-query#dns.test", target.addr());
@@ -623,16 +604,10 @@ fn odoh_proxy_relays_only_to_listed_targets() {
         serve(
             tls.clone(),
             native_handler_with(acl),
-            Some(Arc::new(ObliviousDoh {
-                target: None,
-                proxy: Some(crate::transport::odoh::OdohProxy::new(
-                    std::slice::from_ref(&listed),
-                    crate::transport::odoh::TargetLookup::fixed(onetdns_config::Config::default()),
-                    Relay::with_trust(trust.clone()),
-                )),
-                gateway: None,
-                ohttp_relays: None,
-            })),
+            Some(Arc::new(ObliviousDoh::proxy(
+                Relay::with_trust(trust.clone()),
+                &[&listed],
+            ))),
         )
     };
     let proxy = serve_proxy(Arc::new(IpAcl::allow_all()));
@@ -691,7 +666,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
     let (head, _, _) = send(proxy.addr(), &other_path, &config);
     assert!(head.starts_with("HTTP/1.1 403"), "{head}");
 
-    let other_key = onetdns_forward::odoh::TargetKey::new(PrivateKey::generate());
+    let other_key = TargetKey::new(PrivateKey::generate());
     let stale = PublicConfig::from_configs(&other_key.configs()).unwrap();
     let (head, _, _) = send(proxy.addr(), &relayed_path, &stale);
     assert!(head.starts_with("HTTP/1.1 401"), "{head}");
@@ -736,46 +711,25 @@ fn odoh_proxy_relays_only_to_listed_targets() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn ohttp_relay_passes_requests_to_its_gateway() {
-    use crate::transport::ohttp::OhttpRelays;
-    use onetdns_forward::odoh::Relay;
-    use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
     use onetdns_http2::bhttp::{Control, Message as Bhttp};
-    use onetdns_tls::hpke::PrivateKey;
 
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let key = GatewayKey::new(PrivateKey::generate());
     let keys = key.keys().to_vec();
-    let gateway = serve(
-        tls.clone(),
-        native_handler(),
-        Some(Arc::new(ObliviousDoh {
-            target: None,
-            proxy: None,
-            gateway: Some(key),
-            ohttp_relays: None,
-        })),
+    let service = Some(Arc::new(ObliviousDoh::gateway(key)));
+    let gateway = serve(tls.clone(), native_handler(), service);
+    let resource = format!(
+        "https://{}{}#dns.test",
+        gateway.addr(),
+        onetdns_http2::OHTTP_GATEWAY_PATH
     );
-    let resources = [onetdns_config::OhttpRelay {
-        path: "/relay".to_string(),
-        gateway: format!(
-            "https://{}{}#dns.test",
-            gateway.addr(),
-            onetdns_http2::OHTTP_GATEWAY_PATH
-        ),
-    }];
     let serve_relay = |acl: Arc<dyn onetdns_core::AccessControl>| {
         serve(
             tls.clone(),
             native_handler_with(acl),
             Some(Arc::new(ObliviousDoh {
-                target: None,
-                proxy: None,
-                gateway: None,
-                ohttp_relays: Some(OhttpRelays::new(
-                    &resources,
-                    crate::transport::odoh::TargetLookup::fixed(onetdns_config::Config::default()),
-                    Relay::with_trust(trust.clone()),
-                )),
+                ohttp_relays: vec![("/relay".into(), Destination::new(&resource).unwrap())],
+                ..ObliviousDoh::relaying_by(Relay::with_trust(trust.clone()))
             })),
         )
     };
@@ -1135,6 +1089,232 @@ fn an_http1_query_without_an_answer_ends_its_connection() {
     assert_eq!((session.next, session.out.len()), (Next::End, 0));
     assert_eq!(session.session.answer(0, b"", &mut session.out), None);
     assert!(session.out.is_empty());
+}
+
+fn target_session(lane: Arc<dyn Handler>) -> (TlsStream<TestSession>, PublicConfig) {
+    let key = TargetKey::new(PrivateKey::generate());
+    let config = PublicConfig::from_configs(&key.configs()).unwrap();
+    let service = Arc::new(ObliviousDoh::target(key));
+    let protocol = |handler| Doh {
+        oblivious: Some(service),
+        ..doh(handler)
+    };
+    let (tls, agreed) = agreed(b"h2");
+    let mut session = session_with(tls, protocol, lane);
+    let client = client_handshake(&mut session, agreed).unwrap();
+    (TlsStream::new(client, session), config)
+}
+
+fn sealed_requests(messages: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let block = hpack::encode_response(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "dns.test"),
+        (":path", "/dns-query"),
+        ("content-type", onetdns_http2::ODOH_MEDIA_TYPE),
+    ]);
+    let mut request = frame::PREFACE.to_vec();
+    frame::write_frame(&mut request, frame_type::SETTINGS, 0, 0, &[]);
+    for (sid, message) in messages {
+        let (head, data) = (flags::END_HEADERS, flags::END_STREAM);
+        frame::write_frame(&mut request, frame_type::HEADERS, head, *sid, &block);
+        frame::write_frame(&mut request, frame_type::DATA, data, *sid, message);
+    }
+    request
+}
+
+#[test]
+fn a_sealed_query_without_an_answer_ends_only_its_stream() {
+    let listed = vec!["127.0.0.0/8".parse().unwrap()];
+    let dropping = native_handler_with(Arc::new(IpAcl::allow_all().with_drop(listed)));
+    let later = Taking {
+        room: 1.into(),
+        later: true,
+    };
+    let lanes: [(Arc<dyn Handler>, bool); 2] = [(dropping, false), (Arc::new(later), true)];
+    for (lane, waits) in lanes {
+        let (mut s, config) = target_session(lane);
+        let query = crate::testing::query(7, "allowed.test");
+        let (message, _) = config.seal_query(&query).unwrap();
+        s.write_all(&sealed_requests(&[(1, message)])).unwrap();
+        let session = s.inner_mut();
+        assert_eq!(session.next, Next::Input);
+        if waits {
+            assert_eq!(session.session.answer(1, b"", &mut session.out), None);
+        }
+        let frames = std::iter::from_fn(|| read_frame(&mut s));
+        let told: Vec<_> = frames
+            .map(|(header, _)| (header.frame_type, header.stream_id))
+            .filter(|(kind, _)| ![frame_type::SETTINGS, frame_type::WINDOW_UPDATE].contains(kind))
+            .collect();
+        assert_eq!(told, [(frame_type::RST_STREAM, 1)], "waits: {waits}");
+    }
+}
+
+#[test]
+fn a_sealed_message_that_is_no_query_is_a_bad_request() {
+    let mut answer = crate::testing::query(7, "allowed.test");
+    answer[2] |= 0x80;
+    for sealed in [&[0; 11][..], &answer] {
+        let (mut s, config) = target_session(native_handler());
+        let (message, _) = config.seal_query(sealed).unwrap();
+        s.write_all(&sealed_requests(&[(1, message)])).unwrap();
+        let mut frames = std::iter::from_fn(|| read_frame(&mut s));
+        let (_, head) = frames
+            .find(|(header, _)| header.frame_type == frame_type::HEADERS)
+            .unwrap();
+        let mut fields = onetdns_http2::Fields::default();
+        let mut decoder = hpack::Decoder::new(4096);
+        decoder.decode(&head, &mut fields, |_| true).unwrap();
+        assert_eq!(fields.get(b":status"), Some(&b"400"[..]), "{sealed:?}");
+    }
+}
+
+#[test]
+fn a_transfer_behind_a_proxy_is_refused() {
+    let (mut s, config) = target_session(native_handler());
+    let zone = ApName::from_str("allowed.test").unwrap();
+    let transfer = Message::query(7, zone, RecordType(252));
+    let (message, pending) = config.seal_query(&transfer.try_encode().unwrap()).unwrap();
+    s.write_all(&sealed_requests(&[(1, message)])).unwrap();
+    let mut frames = std::iter::from_fn(|| read_frame(&mut s));
+    let (_, sealed) = frames
+        .find(|(header, _)| header.frame_type == frame_type::DATA)
+        .unwrap();
+    let answer = Message::parse(&pending.open_response(&sealed).unwrap()).unwrap();
+    assert_eq!((answer.header.id, answer.header.rcode), (7, 5));
+}
+
+#[test]
+fn relays_pass_admission_before_anything_is_sent() {
+    struct Throttled;
+    impl onetdns_core::RateLimiter for Throttled {
+        fn check(&self, _: &onetdns_core::ClientInfo) -> onetdns_core::RateDecision {
+            onetdns_core::RateDecision::Throttle
+        }
+
+        fn refund(&self, _: &onetdns_core::ClientInfo) {}
+    }
+
+    #[derive(Default)]
+    struct BlockedSince(std::sync::atomic::AtomicBool);
+    impl onetdns_core::AccessControl for BlockedSince {
+        fn check(&self, _: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
+            onetdns_core::AclDecision::Drop(onetdns_core::DropReason::DropList)
+        }
+
+        fn drops(&self, _: std::net::IpAddr) -> Option<onetdns_core::DropReason> {
+            let blocked = self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
+            blocked.then_some(onetdns_core::DropReason::DropList)
+        }
+    }
+
+    let here = vec!["127.0.0.0/8".parse().unwrap()];
+    let mut throttled = Arc::into_inner(native_handler()).unwrap();
+    throttled.rate_limiters = vec![Arc::new(Throttled)];
+    let denying = Arc::new(IpAcl::new(vec![], here, true));
+    for (handler, told) in [
+        (native_handler_with(Arc::new(BlockedSince::default())), None),
+        (native_handler_with(denying), Some("403")),
+        (Arc::new(throttled), Some("429")),
+    ] {
+        let proxy = ObliviousDoh::proxy(Relay::default(), &["https://odoh.example/q"]);
+        let protocol = |_| Doh {
+            oblivious: Some(Arc::new(proxy)),
+            ..doh(handler)
+        };
+        let (tls, agreed) = agreed(b"http/1.1");
+        let mut session = session_with(tls, protocol, Arc::new(Taking::default()));
+        let mut client = client_handshake(&mut session, agreed).unwrap();
+        session.out.clear();
+        let request = b"POST /dns-query?targethost=odoh.example&targetpath=/q HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/oblivious-dns-message\r\nContent-Length: 6\r\n\r\nsealed";
+        client.write_app(&mut session, request).unwrap();
+        assert_eq!(session.next, Next::End);
+        let status = (!session.out.is_empty()).then(|| {
+            let answer = client.read_app(&mut session).unwrap();
+            let answer = String::from_utf8(answer).unwrap();
+            answer.split(' ').nth(1).unwrap().to_string()
+        });
+        assert_eq!(status.as_deref(), told);
+        session.out.clear();
+        let relayed = b"HTTP/1.1 200 OK\r\n\r\n";
+        session.session.answer(0, relayed, &mut session.out);
+        assert!(session.out.is_empty(), "relayed anyway: {told:?}");
+    }
+}
+
+#[test]
+fn a_message_being_relayed_counts_against_its_connection() {
+    let proxy = ObliviousDoh::proxy(Relay::default(), &["https://127.0.0.1:1/q"]);
+    let protocol = |_| Doh {
+        oblivious: Some(Arc::new(proxy)),
+        ..doh(native_handler())
+    };
+    let (tls, agreed) = agreed(b"http/1.1");
+    let mut session = session_with(tls, protocol, Arc::new(Taking::default()));
+    let mut client = client_handshake(&mut session, agreed).unwrap();
+    let sealed = [0; 4096];
+    let head = format!(
+        "POST /dns-query?targethost=127.0.0.1:1&targetpath=/q HTTP/1.1\r\nHost: dns.test\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+        onetdns_http2::ODOH_MEDIA_TYPE,
+        sealed.len()
+    );
+    let request = [head.as_bytes(), &sealed].concat();
+    client.write_app(&mut session, &request).unwrap();
+    assert!(session.queries.in_flight() >= sealed.len());
+}
+
+#[test]
+fn each_sealed_query_is_opened_once_and_in_a_turn_of_its_own() {
+    let lane = Arc::new(Taking::default());
+    let (mut s, config) = target_session(lane.clone());
+    let query = crate::testing::query(7, "allowed.test");
+    let (messages, pending): (Vec<_>, Vec<_>) = [1, 3]
+        .map(|sid| {
+            let (message, pending) = config.seal_query(&query).unwrap();
+            ((sid, message), (sid, pending))
+        })
+        .into_iter()
+        .unzip();
+    let request = sealed_requests(&messages);
+
+    s.inner_mut().queries.turn = false;
+    s.write_all(&request).unwrap();
+    assert_eq!(s.inner_mut().next, Next::Handshake);
+    let sealed = s.inner_mut().session.held();
+    s.inner_mut().queries.turn = true;
+    assert_eq!(s.inner_mut().receive(b""), Next::Room);
+    let held = s.inner_mut().session.held();
+    assert!(held >= sealed + query.len());
+    s.inner_mut().queries.turn = false;
+    lane.room.store(2, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(s.inner_mut().receive(b""), Next::Handshake);
+    assert!(s.inner_mut().session.held() < held);
+    s.inner_mut().queries.turn = true;
+    assert_eq!(s.inner_mut().receive(b""), Next::Input);
+
+    let answers = std::iter::from_fn(|| read_frame(&mut s));
+    let answers = answers.filter(|(header, _)| header.frame_type == frame_type::DATA);
+    let answers: Vec<_> = answers.collect();
+    assert_eq!(answers.len(), 2);
+    for ((sid, pending), (header, sealed)) in pending.iter().zip(&answers) {
+        assert_eq!(header.stream_id, *sid);
+        assert_eq!(pending.open_response(sealed).unwrap(), query);
+    }
+}
+
+#[test]
+fn a_turn_opens_only_one_sealed_query() {
+    let lane = Arc::new(Taking::default());
+    lane.room.store(2, std::sync::atomic::Ordering::Relaxed);
+    let (mut s, config) = target_session(lane);
+    let query = crate::testing::query(7, "allowed.test");
+    let messages = [1, 3].map(|sid| (sid, config.seal_query(&query).unwrap().0));
+
+    s.inner_mut().queries.turn = true;
+    s.write_all(&sealed_requests(&messages)).unwrap();
+    assert_eq!(s.inner_mut().next, Next::Handshake);
+    assert_eq!(s.inner_mut().receive(b""), Next::Input);
 }
 
 #[test]

@@ -640,7 +640,7 @@ TTL placed on expired responses sent to clients.
 serve_expired_ttl_reset = false
 ```
 
-Each time an expired answer is served, the period during which it may still be served starts over.
+Each failed refresh of an expired answer starts the period during which it may still be served over.
 
 ### `serve_expired_client_timeout_ms`
 
@@ -681,22 +681,7 @@ Returns the expired response first and refreshes it in the background.
 prefetch = false
 ```
 
-Refreshes frequently used cache entries before they expire. Requires an enabled response cache with a nonzero TTL.
-
-### `prefetch_min_hits`
-
-**Type:** integer  
-**Default:** `1`
-
-**TOML:**
-
-```toml
-prefetch_min_hits = 1
-```
-
-Only cache entries used at least this many times are prefetched.
-
-**Unit:** hits.
+Refreshes a cached answer before it expires, when a client asks for it near the end of its TTL. Requires an enabled response cache with a nonzero TTL.
 
 ### `prefetch_ttl_pct`
 
@@ -709,24 +694,9 @@ Only cache entries used at least this many times are prefetched.
 prefetch_ttl_pct = 90
 ```
 
-Prefetches an entry once this percentage of its original TTL has elapsed; 90 refreshes it when 10% of the TTL remains. Values from 1 to 99 are accepted.
+Percentage of the original TTL after which a query refreshes the answer; 90 means the last 10% of the TTL. Values from 1 to 99 are accepted.
 
 **Unit:** %.
-
-### `prefetch_interval_secs`
-
-**Type:** integer, or a duration such as `"30s"` or `"1d"`  
-**Default:** `10`
-
-**TOML:**
-
-```toml
-prefetch_interval_secs = 10
-```
-
-Interval used to scan for entries that need prefetching.
-
-**Unit:** seconds.
 
 ### `rrset_roundrobin`
 

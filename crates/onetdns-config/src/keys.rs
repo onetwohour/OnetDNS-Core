@@ -75,9 +75,7 @@ keys! {
         serve_expired_client_timeout_ms: u64 = 0, meta: "ms";
         serve_stale_refresh: bool = false;
         prefetch: bool = false;
-        prefetch_min_hits: u32 = 1, meta: "hits";
         prefetch_ttl_pct: u32 = 90, meta: "%";
-        prefetch_interval_secs: u64 = 10, meta: "seconds";
         rrset_roundrobin: bool = false;
     }
     query {

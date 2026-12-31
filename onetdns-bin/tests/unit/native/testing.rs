@@ -128,6 +128,10 @@ pub(crate) enum WireDisposition {
 }
 
 impl NativeServer {
+    pub(crate) fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
+        self.ask(request, ctx).unwrap()
+    }
+
     pub(crate) fn handle_wire_local(
         &self,
         packet: &[u8],
@@ -160,9 +164,11 @@ impl NativeServer {
         let request = Message::parse(packet.bytes).unwrap();
         let features = packet.features();
         let log = QueryLog::until_sent(self.events(), now.instant);
-        let cx = Cx::caller(&log);
-        let reply = finish_now(self.answer(&cx, features, &request, ctx));
-        let reply = reply.expect("답을 받을 클라이언트의 질의");
+        let reply = alone(&self.blocking, async |net| {
+            let cx = Cx { net, log: &log };
+            self.answer(&cx, features, &request, ctx).await
+        });
+        let reply = reply.unwrap().expect("답을 받을 클라이언트의 질의");
         let transport = ctx.transport;
         log.sent(self.write_reply(features, &request, transport, &reply, Some(stamp), out));
         WireDisposition::Respond
@@ -310,7 +316,7 @@ impl<'a> TestLane<'a> {
         self.run_until(|lane| lane.out.waiting == 0);
     }
 
-    pub(super) fn run_until(&mut self, done: impl Fn(&Self) -> bool) {
+    pub(crate) fn run_until(&mut self, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut ready = Vec::new();
         loop {

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use onetdns_core::memory::Buffer;
 
-use super::{DohAnswer, Need, Oblivious, ObliviousHttp, Reply, Request, Site, Web, H1, H2};
+use super::{AppResponse, Need, Oblivious, Reply, Request, Site, Web, H1, H2};
 use crate::frame::{FrameHeader, FRAME_HEADER_LEN, PREFACE};
 use crate::H2Error;
 
@@ -14,11 +14,17 @@ pub trait TestWeb: Web {
     fn answer(&self, request: Buffer) -> Vec<u8>;
 }
 
+pub struct DohAnswer {
+    pub body: Vec<u8>,
+    pub max_age: u32,
+}
+
+pub type ObliviousService<'a> = &'a dyn Fn(Oblivious<'_>) -> AppResponse<'static>;
+
 pub struct TestServer<'a, H> {
     path: &'a str,
     handler: H,
-    oblivious: Option<&'a dyn Oblivious>,
-    ohttp: Option<&'a dyn ObliviousHttp>,
+    oblivious: Option<ObliviousService<'a>>,
     web: Option<&'a dyn TestWeb>,
     stopping: &'a AtomicBool,
     last: Vec<u8>,
@@ -34,20 +40,14 @@ where
             path,
             handler,
             oblivious: None,
-            ohttp: None,
             web: None,
             stopping: &NEVER,
             last: Vec::new(),
         }
     }
 
-    pub fn oblivious_by(mut self, oblivious: Option<&'a dyn Oblivious>) -> Self {
-        self.oblivious = oblivious;
-        self
-    }
-
-    pub fn ohttp_by(mut self, ohttp: Option<&'a dyn ObliviousHttp>) -> Self {
-        self.ohttp = ohttp;
+    pub fn oblivious_by(mut self, oblivious: ObliviousService<'a>) -> Self {
+        self.oblivious = Some(oblivious);
         self
     }
 
@@ -62,7 +62,7 @@ where
     }
 
     pub fn h2(mut self, stream: &mut (impl Read + Write)) -> Result<(), H2Error> {
-        let mut connection = H2::default();
+        let mut connection = H2::<()>::default();
         let (mut input, mut out) = (Vec::new(), Vec::new());
         let mut stopped = false;
         loop {
@@ -94,7 +94,7 @@ where
     }
 
     pub fn h1(mut self, stream: &mut (impl Read + Write)) -> Result<Option<Vec<u8>>, H2Error> {
-        let mut connection = H1::default();
+        let mut connection = H1::<()>::default();
         let (mut input, mut out) = (Vec::new(), Vec::new());
         loop {
             let need = connection.receive(&input, &mut self, Instant::now(), &mut out);
@@ -144,6 +144,8 @@ impl<H> Site for TestServer<'_, H>
 where
     H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
 {
+    type Envelope = ();
+
     fn doh_path(&self) -> &str {
         self.path
     }
@@ -152,32 +154,29 @@ where
         self.web.map(|web| web as &dyn Web)
     }
 
-    fn oblivious(&self) -> bool {
-        self.oblivious.is_some() || self.ohttp.is_some()
-    }
-
     fn relays(&self, path: &[u8]) -> bool {
-        self.ohttp.is_some_and(|ohttp| ohttp.relays(path))
+        self.oblivious.is_some() && path == b"/relay"
     }
 
-    fn ask(&mut self, _: u32, request: Request<'_>) -> Reply<'_> {
-        match request {
+    fn ask(&mut self, _: u32, request: Request<'_>) -> Reply<'_, ()> {
+        Reply::Now(match request {
             Request::Dns { query, token } => match (self.handler)(query, token) {
                 Ok(Some(DohAnswer { body, max_age })) => {
                     self.last = body;
                     let wire = &self.last;
-                    Reply::Dns { wire, max_age }
+                    AppResponse::Dns { wire, max_age }
                 }
-                Ok(None) => Reply::Silent,
-                Err(status) => Reply::Status(status),
+                Ok(None) => return Reply::Silent,
+                Err(status) => AppResponse::Status(status),
             },
-            Request::Errand(errand) => errand
-                .run(self.path, self.oblivious, self.ohttp)
-                .map_or(Reply::Silent, Reply::Http),
-            Request::Web(request) => self.web.map_or(Reply::Silent, |web| {
-                let response = web.answer(request);
-                Reply::Http(response)
-            }),
-        }
+            Request::Oblivious(request) => match self.oblivious {
+                Some(service) => service(request),
+                None => AppResponse::Status("415"),
+            },
+            Request::Web(request) => match self.web {
+                Some(web) => AppResponse::of_http1(&web.answer(request)),
+                None => return Reply::Silent,
+            },
+        })
     }
 }

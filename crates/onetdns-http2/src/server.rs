@@ -16,30 +16,50 @@ pub use h2::H2;
 pub use headers::valid_doh_request_headers;
 pub(crate) use headers::Content;
 pub use oblivious::{
-    GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH,
-    ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE,
-    OHTTP_RESPONSE_MEDIA_TYPE,
+    Oblivious, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
+    OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
-pub use site::{Errand, Need, Reply, Request, Site};
+pub use site::{Need, Reply, Request, Site};
 pub use target::{get_dns_param, match_doh_path};
 #[cfg(any(test, feature = "test-server"))]
-pub use test_server::{TestServer, TestWeb};
+pub use test_server::{DohAnswer, TestServer, TestWeb};
 pub use web::{Refusal, Web};
 
 use std::borrow::Cow;
 
 use onetdns_core::memory::Holder;
 
-enum AppResponse<'a> {
+use crate::ObliviousMedia;
+
+pub enum AppResponse<'a> {
     Status(&'static str),
-    Dns { wire: &'a [u8], max_age: u32 },
+    /// RFC 8484: `max_age` is at most the lowest TTL of the answer.
+    Dns {
+        wire: &'a [u8],
+        max_age: u32,
+    },
     Http(HttpReply),
+    /// Ends the request alone, unanswered.
     Reset,
+}
+
+impl AppResponse<'_> {
+    pub fn into_http1(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        h1::write_app_response(&mut out, self);
+        out
+    }
+}
+
+impl AppResponse<'static> {
+    pub fn of_http1(response: &[u8]) -> Self {
+        web::relayed(response)
+    }
 }
 
 type Field = (Cow<'static, str>, Cow<'static, str>);
 
-struct HttpReply {
+pub struct HttpReply {
     status: Cow<'static, str>,
     fields: Cow<'static, [Field]>,
     body: Vec<u8>,
@@ -54,9 +74,9 @@ impl HttpReply {
         }
     }
 
-    /// RFC 9230: ODoH messages must not be cached.
-    fn oblivious_message(body: Vec<u8>) -> Self {
-        const FIELDS: &[Field] = &[
+    pub fn sealed(media: ObliviousMedia, body: Vec<u8>) -> Self {
+        /// RFC 9230: ODoH messages must not be cached.
+        const ODOH: &[Field] = &[
             (
                 Cow::Borrowed("content-type"),
                 Cow::Borrowed(ODOH_MEDIA_TYPE),
@@ -66,15 +86,39 @@ impl HttpReply {
                 Cow::Borrowed("no-cache, no-store"),
             ),
         ];
-        Self::ok(FIELDS, body)
+        /// RFC 9458 allows only fields that say nothing about the encapsulated response.
+        const OHTTP: &[Field] = &[
+            (
+                Cow::Borrowed("content-type"),
+                Cow::Borrowed(OHTTP_RESPONSE_MEDIA_TYPE),
+            ),
+            (
+                Cow::Borrowed("cache-control"),
+                Cow::Borrowed("private, no-store"),
+            ),
+        ];
+        let fields = match media {
+            ObliviousMedia::Odoh => ODOH,
+            ObliviousMedia::Ohttp => OHTTP,
+        };
+        Self::ok(fields, body)
     }
 
-    fn odoh_configs(body: Vec<u8>) -> Self {
+    pub fn odoh_configs(body: Vec<u8>) -> Self {
         const FIELDS: &[Field] = &[(
             Cow::Borrowed("content-type"),
             Cow::Borrowed("application/octet-stream"),
         )];
         Self::ok(FIELDS, body)
+    }
+
+    pub fn received_status(status: u16) -> Self {
+        let line = status.to_string().into();
+        Self::proxy_status(line, format_args!("received-status={status}"))
+    }
+
+    pub fn proxy_error(status: &'static str, error: &'static str) -> Self {
+        Self::proxy_status(status.into(), format_args!("error={error}"))
     }
 
     /// RFC 9209.
@@ -89,22 +133,7 @@ impl HttpReply {
         }
     }
 
-    /// RFC 9458 allows only fields that say nothing about the encapsulated response.
-    fn ohttp_response(body: Vec<u8>) -> Self {
-        const FIELDS: &[Field] = &[
-            (
-                Cow::Borrowed("content-type"),
-                Cow::Borrowed(OHTTP_RESPONSE_MEDIA_TYPE),
-            ),
-            (
-                Cow::Borrowed("cache-control"),
-                Cow::Borrowed("private, no-store"),
-            ),
-        ];
-        Self::ok(FIELDS, body)
-    }
-
-    fn ohttp_keys(body: Vec<u8>) -> Self {
+    pub fn ohttp_keys(body: Vec<u8>) -> Self {
         const FIELDS: &[Field] = &[(
             Cow::Borrowed("content-type"),
             Cow::Borrowed(OHTTP_KEYS_MEDIA_TYPE),
@@ -147,12 +176,6 @@ impl Media {
             Media::OhttpRequest | Media::Other => Holder::DohRequests.bytes(),
         }
     }
-}
-
-/// RFC 8484: `max_age` is at most the lowest TTL of the answer.
-pub struct DohAnswer {
-    pub body: Vec<u8>,
-    pub max_age: u32,
 }
 
 /// Private, because the answer depends on who asks.

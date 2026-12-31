@@ -340,9 +340,6 @@ impl CacheDbLayer {
         namespace: &Namespace,
         req: &Message,
     ) -> Option<Message> {
-        if cx.refresh {
-            return None;
-        }
         let key = namespace.key(req)?;
         let redis = self.redis.clone();
         let asked = cx.net.offload(move || (redis.get(&key), key));

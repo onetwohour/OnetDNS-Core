@@ -7,13 +7,14 @@ use onetdns_proto::Message;
 use super::answer::retarget;
 use super::handle::CacheHandle;
 use super::key::{FlightKey, KeyRef, NormalizedRequestKey};
-use super::store::{CacheEpoch, NativeCache};
+use super::stale::StaleRules;
+use super::store::{CacheEpoch, NativeCache, Stored};
 use crate::native::{Cx, ResolveFailure, ResolveOutcome};
 use crate::resolver::layers::Found;
 
 pub struct CacheLayer {
     cache: CacheHandle,
-    flights: FlightTable<FlightKey, ResolveOutcome>,
+    flights: Arc<FlightTable<FlightKey, ResolveOutcome>>,
 }
 
 impl CacheLayer {
@@ -25,6 +26,7 @@ impl CacheLayer {
         neg_min: u32,
         neg_max: u32,
     ) -> Self {
+        let abandoned = || ResolveOutcome::Failure(ResolveFailure::Permanent(None));
         CacheLayer {
             cache: CacheHandle {
                 cache: Arc::new(NativeCache::new(
@@ -32,12 +34,23 @@ impl CacheLayer {
                 )),
                 positive: true,
             },
-            flights: FlightTable::new(|| ResolveOutcome::Failure(ResolveFailure::Permanent(None))),
+            flights: Arc::new(FlightTable::new(abandoned)),
         }
     }
 
     pub fn with_positive_cache(mut self, enabled: bool) -> Self {
         self.cache.positive = enabled;
+        self
+    }
+
+    pub(crate) fn with_renewal(
+        mut self,
+        prefetch_pct: Option<u32>,
+        stale: Option<StaleRules>,
+    ) -> Self {
+        let cache = Arc::get_mut(&mut self.cache.cache).expect("no handle is out yet");
+        cache.prefetch_pct = prefetch_pct;
+        cache.stale = stale;
         self
     }
 
@@ -54,18 +67,19 @@ impl CacheLayer {
         &self,
         cx: &Cx<'_, '_>,
         req: &Message,
-        admit: impl FnOnce() -> bool,
+        admit: impl Fn() -> bool,
+        renew: impl FnOnce(Lead<'static>),
     ) -> ControlFlow<ResolveOutcome, Turn<'_>> {
         let failed = |failure| ControlFlow::Break(ResolveOutcome::Failure(failure));
         if req.questions.is_empty() {
             return failed(ResolveFailure::Permanent(None));
         }
         let key = NormalizedRequestKey::from_request(req).map(|key| self.cache.hashed(key));
-        if let Some(hit) = key
+        if let Some(stored) = key
             .as_ref()
-            .and_then(|key| self.stored(cx, key.borrowed(), req))
+            .and_then(|key| self.stored(cx, key.borrowed(), req, &admit, renew))
         {
-            return ControlFlow::Break(hit);
+            return stored;
         }
         // Before the flight, or its other waiters would be refused too.
         if !admit() {
@@ -80,26 +94,99 @@ impl CacheLayer {
             Joined::Follower(follower) => return ControlFlow::Continue(Turn::Follow(follower)),
         };
         // A flight that ended meanwhile may have stored the answer.
-        if let Some(hit) = self.stored(cx, leader.key().borrowed(), req) {
+        if let Some(Stored::Hit(hit) | Stored::Due(hit)) =
+            self.cache.cache.look(leader.key().borrowed(), req)
+        {
+            cx.log.cache_lookup(true);
             leader.finish(&hit);
             return ControlFlow::Break(hit);
         }
         cx.log.cache_lookup(false);
         ControlFlow::Continue(Turn::Lead(Lead {
-            cache: &self.cache,
             epoch: self.cache.epoch(),
             leader,
         }))
     }
 
     #[inline]
-    fn stored(&self, cx: &Cx<'_, '_>, key: KeyRef<'_>, req: &Message) -> Option<ResolveOutcome> {
-        if cx.refresh {
-            return None;
-        }
-        let hit = self.cache.answer(key, req)?;
+    fn stored(
+        &self,
+        cx: &Cx<'_, '_>,
+        key: KeyRef<'_>,
+        req: &Message,
+        admit: &impl Fn() -> bool,
+        renew: impl FnOnce(Lead<'static>),
+    ) -> Option<ControlFlow<ResolveOutcome, Turn<'_>>> {
+        let hit = match self.cache.cache.look(key, req)? {
+            Stored::Hit(hit) => hit,
+            Stored::Due(hit) => {
+                self.renewed(key, renew);
+                hit
+            }
+            Stored::Overdue => {
+                let patience = self.cache.cache.stale?.patience?;
+                let renewed = self.renewed(key, renew);
+                if !patience.is_zero() && admit() {
+                    return Some(ControlFlow::Continue(Turn::Follow(renewed)));
+                }
+                ResolveOutcome::Stale(self.cache.cache.stale(key, req)?)
+            }
+        };
         cx.log.cache_lookup(true);
-        Some(hit)
+        Some(ControlFlow::Break(hit))
+    }
+
+    fn renewed(
+        &self,
+        key: KeyRef<'_>,
+        renew: impl FnOnce(Lead<'static>),
+    ) -> Follower<FlightKey, ResolveOutcome> {
+        let (renewed, leader) = self.flights.follow(key.map(FlightKey::from));
+        if let Some(leader) = leader {
+            let epoch = self.cache.epoch();
+            renew(Lead { epoch, leader });
+        }
+        renewed
+    }
+
+    pub(crate) async fn land(
+        &self,
+        cx: &Cx<'_, '_>,
+        follower: &Follower<FlightKey, ResolveOutcome>,
+        req: &Message,
+    ) -> ResolveOutcome {
+        let landed = match self.cache.cache.stale.and_then(|rules| rules.patience) {
+            Some(patience) => cx.net.land_within(follower, patience).await,
+            None => Some(cx.net.land(follower).await),
+        };
+        if !landed.as_ref().is_some_and(ResolveOutcome::is_renewed) {
+            if let Some(stale) = self.stale(req) {
+                cx.log.cache_lookup(true);
+                return ResolveOutcome::Stale(stale);
+            }
+        }
+        let landed = match landed {
+            Some(landed) => landed,
+            None => cx.net.land(follower).await,
+        };
+        landed.map_answer(|response| retarget(response, req))
+    }
+
+    fn stale(&self, req: &Message) -> Option<Message> {
+        let key = self.cache.hashed(NormalizedRequestKey::from_request(req)?);
+        self.cache.cache.stale(key.borrowed(), req)
+    }
+
+    pub(crate) fn finish(&self, lead: Lead<'_>, req: &Message, found: Found) -> ResolveOutcome {
+        let Lead { epoch, leader } = lead;
+        let Found {
+            mut outcome,
+            shared,
+        } = found;
+        let key = leader.key().borrowed();
+        self.cache.settle(epoch, key, req, &mut outcome, shared);
+        leader.finish(&outcome);
+        outcome.map_answer(|response| retarget(response, req))
     }
 }
 
@@ -110,23 +197,8 @@ pub(crate) enum Turn<'a> {
 }
 
 pub(crate) struct Lead<'a> {
-    cache: &'a CacheHandle,
     epoch: CacheEpoch,
     leader: FlightLeader<'a, FlightKey, ResolveOutcome>,
-}
-
-impl Lead<'_> {
-    pub(crate) fn finish(self, cx: &Cx<'_, '_>, req: &Message, mut found: Found) -> ResolveOutcome {
-        let (key, outcome) = (self.leader.key().borrowed(), &mut found.outcome);
-        self.cache
-            .store(self.epoch, key, req, outcome, found.shared);
-        // The failure of a refresh is not remembered: the stored answer still stands.
-        if !cx.refresh {
-            self.cache.remember(self.epoch, key, outcome);
-        }
-        self.leader.finish(outcome);
-        found.outcome.map_answer(|response| retarget(response, req))
-    }
 }
 
 #[cfg(test)]

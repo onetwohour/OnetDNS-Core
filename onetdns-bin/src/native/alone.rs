@@ -1,0 +1,102 @@
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::Instant;
+
+use onetdns_core::isolation::catch_request;
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::poll::Poller;
+use onetdns_core::workers::{Closures, Pool};
+
+use crate::native::net::LaneNet;
+
+/// Blocks the calling thread, so never for a lane: what it waits for may be its own work.
+pub(crate) struct Alone<'n, 'p, T> {
+    net: &'n LaneNet<'p>,
+    tasks: Vec<Option<Task<'n, T>>>,
+}
+
+type Task<'n, T> = Pin<Box<dyn Future<Output = Option<T>> + 'n>>;
+
+impl<'n, 'p, T: 'n> Alone<'n, 'p, T> {
+    pub(crate) fn new(net: &'n LaneNet<'p>) -> Self {
+        Self {
+            net,
+            tasks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ask(&mut self, query: impl Future<Output = T> + 'n) {
+        self.start(Box::pin(async move { Some(query.await) }));
+    }
+
+    fn start(&mut self, task: Task<'n, T>) {
+        self.net.wake(self.tasks.len());
+        self.tasks.push(Some(task));
+    }
+
+    pub(crate) fn next(&mut self, until: Option<Instant>) -> Option<T> {
+        let net = self.net;
+        let mut ready = Vec::new();
+        loop {
+            while let Some(slot) = net.next_woken() {
+                if let Some(answer) = self.resume(slot) {
+                    return Some(answer);
+                }
+            }
+            if let Some(renewal) = net.next_renewal() {
+                self.start(Box::pin(async move {
+                    renewal.run(net).await;
+                    None
+                }));
+                continue;
+            }
+            if net.send() {
+                continue;
+            }
+            let now = Instant::now();
+            let late = until.is_some_and(|until| now >= until);
+            if late || self.tasks.iter().all(Option::is_none) {
+                return None;
+            }
+            let wake = net.next_wake().into_iter().chain(until).min();
+            let patience = wake.map(|wake| wake.saturating_duration_since(now));
+            if net.poller().wait(&mut ready, patience).is_err() {
+                std::thread::sleep(ACCEPT_RETRY);
+            }
+            net.advance(&ready, Instant::now());
+        }
+    }
+
+    fn resume(&mut self, slot: usize) -> Option<T> {
+        let task = self.tasks.get_mut(slot)?;
+        let work = task.as_mut()?.as_mut();
+        let polled = catch_request(|| work.poll(&mut Context::from_waker(Waker::noop())));
+        let answer = match polled {
+            Ok(Poll::Pending) => return None,
+            Ok(Poll::Ready(answer)) => answer,
+            Err(_) => None,
+        };
+        *task = None;
+        self.net.end(slot);
+        answer
+    }
+}
+
+pub(crate) fn alone<T>(
+    blocking: &Arc<Pool<Closures>>,
+    query: impl AsyncFnOnce(&LaneNet<'_>) -> T,
+) -> io::Result<T> {
+    let poller = Poller::new()?;
+    let net = LaneNet::new(&poller, blocking);
+    let mut asked = Alone::new(&net);
+    asked.ask(query(&net));
+    let answer = asked.next(None);
+    answer.ok_or_else(|| io::Error::other("the query was lost"))
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/native/alone.rs"]
+mod tests;

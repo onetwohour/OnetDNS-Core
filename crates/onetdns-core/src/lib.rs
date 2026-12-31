@@ -208,14 +208,6 @@ impl std::ops::Add<std::time::Duration> for Uptime {
     }
 }
 
-impl std::ops::Sub<std::time::Duration> for Uptime {
-    type Output = Uptime;
-
-    fn sub(self, duration: std::time::Duration) -> Uptime {
-        self.checked_sub(duration).unwrap_or(Uptime(0))
-    }
-}
-
 /// `Instant` overflows on a wait too long, so that one is cut.
 pub fn instant_after(now: std::time::Instant, mut wait: std::time::Duration) -> std::time::Instant {
     loop {

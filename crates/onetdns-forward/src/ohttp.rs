@@ -5,9 +5,7 @@ use std::time::Duration;
 use onetdns_http2::bhttp::{Control, Message as Bhttp};
 use onetdns_http2::ObliviousMedia;
 use onetdns_proto::Message;
-use onetdns_tls::hpke::{
-    self, HpkeError, PrivateKey, ReceiverContext, SenderContext, N_ENC, N_K, N_N, N_PK, N_T,
-};
+use onetdns_tls::hpke::{self, HpkeError, PrivateKey, SenderContext, N_ENC, N_K, N_N, N_PK, N_T};
 use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
 
@@ -86,7 +84,18 @@ impl GatewayKey {
         &self.keys
     }
 
-    pub fn open_request(&self, encapsulated: &[u8]) -> Result<OpenedRequest, GatewayError> {
+    pub fn open_request(
+        &self,
+        encapsulated: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, ResponseKey), GatewayError> {
+        self.open_with(onetdns_core::rng::random_array(), encapsulated)
+    }
+
+    fn open_with(
+        &self,
+        nonce: [u8; RESPONSE_NONCE_LEN],
+        encapsulated: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, ResponseKey), GatewayError> {
         if encapsulated.len() < HEADER_LEN + N_ENC + N_T {
             return Err(GatewayError::Malformed);
         }
@@ -95,51 +104,40 @@ impl GatewayKey {
             return Err(GatewayError::UnknownKey);
         }
         let (enc, ciphertext) = rest.split_at(N_ENC);
-        let mut context = hpke::setup_receiver(enc, &self.secret, &request_info(&self.header))
-            .map_err(|_| GatewayError::Decrypt)?;
-        let request = Zeroizing::new(
-            context
-                .open(b"", ciphertext)
-                .map_err(|_| GatewayError::Decrypt)?,
-        );
-        let mut enc_bytes = [0u8; N_ENC];
-        enc_bytes.copy_from_slice(enc);
-        Ok(OpenedRequest {
-            context,
-            enc: enc_bytes,
-            request,
-        })
-    }
-}
-
-pub struct OpenedRequest {
-    context: ReceiverContext,
-    enc: [u8; N_ENC],
-    request: Zeroizing<Vec<u8>>,
-}
-
-impl OpenedRequest {
-    pub fn request(&self) -> &[u8] {
-        &self.request
+        self.decrypt(nonce, enc, ciphertext)
+            .map_err(|_| GatewayError::Decrypt)
     }
 
-    pub fn seal_response(self, response: &[u8]) -> Result<Vec<u8>, HpkeError> {
-        self.seal_response_with(onetdns_core::rng::random_array(), response)
-    }
-
-    fn seal_response_with(
-        self,
+    fn decrypt(
+        &self,
         nonce: [u8; RESPONSE_NONCE_LEN],
-        response: &[u8],
-    ) -> Result<Vec<u8>, HpkeError> {
+        enc: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, ResponseKey), HpkeError> {
+        let mut context = hpke::setup_receiver(enc, &self.secret, &request_info(&self.header))?;
+        let request = Zeroizing::new(context.open(b"", ciphertext)?);
         let mut secret = Zeroizing::new([0u8; RESPONSE_NONCE_LEN]);
-        self.context.export(RESPONSE_LABEL, &mut *secret)?;
-        let (key, aead_nonce) = response_key(&secret, &self.enc, &nonce)?;
-        let sealed = hpke::seal(&key, &aead_nonce, b"", response);
-        let mut out = Vec::with_capacity(RESPONSE_NONCE_LEN + sealed.len());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&sealed);
-        Ok(out)
+        context.export(RESPONSE_LABEL, &mut *secret)?;
+        let (key, aead_nonce) = response_key(&secret, enc, &nonce)?;
+        let response = ResponseKey {
+            nonce,
+            key,
+            aead_nonce,
+        };
+        Ok((request, response))
+    }
+}
+
+pub struct ResponseKey {
+    nonce: [u8; RESPONSE_NONCE_LEN],
+    key: Zeroizing<[u8; N_K]>,
+    aead_nonce: [u8; N_N],
+}
+
+impl ResponseKey {
+    pub fn seal(self, response: &[u8]) -> Vec<u8> {
+        let sealed = hpke::seal(&self.key, &self.aead_nonce, b"", response);
+        [&self.nonce[..], &sealed].concat()
     }
 }
 
@@ -232,10 +230,10 @@ fn request_info(header: &[u8; HEADER_LEN]) -> Vec<u8> {
 
 fn response_key(
     secret: &[u8; RESPONSE_NONCE_LEN],
-    enc: &[u8; N_ENC],
+    enc: &[u8],
     nonce: &[u8],
 ) -> Result<(Zeroizing<[u8; N_K]>, [u8; N_N]), HpkeError> {
-    let prk = hpke::extract(&[&enc[..], nonce].concat(), secret);
+    let prk = hpke::extract(&[enc, nonce].concat(), secret);
     let mut key = Zeroizing::new([0u8; N_K]);
     let mut aead_nonce = [0u8; N_N];
     hpke::expand(&prk, b"key", &mut *key)?;

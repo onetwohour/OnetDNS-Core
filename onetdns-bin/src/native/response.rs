@@ -4,6 +4,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
 use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, MatchStage, RewriteTarget};
+use onetdns_dnssec::tsig::TSIG_TYPE;
 use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
     Edns, Labels, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
@@ -184,7 +185,7 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
     if msg
         .additionals
         .last()
-        .is_some_and(|record| record.rtype.0 == onetdns_dnssec::tsig::TSIG_TYPE)
+        .is_some_and(|record| record.rtype == ApRt(TSIG_TYPE))
     {
         return Ok(());
     }
@@ -218,9 +219,9 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
 }
 
 pub(crate) fn finalize(mut msg: Message, edns: Option<Edns>) -> Message {
-    // RFC 6891. An OPT passed through would carry someone else's size and DO bit.
+    // RFC 6891 and RFC 8945: both belong to the exchange with the upstream alone.
     msg.additionals
-        .retain(|r| r.rtype != onetdns_proto::RecordType::OPT);
+        .retain(|record| !matches!(record.rtype, ApRt::OPT | ApRt(TSIG_TYPE)));
     if let Some(e) = edns {
         msg.additionals.push(
             e.try_to_record()

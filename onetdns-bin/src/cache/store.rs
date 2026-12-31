@@ -10,7 +10,9 @@ use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 use super::answer::{age_records, negative_soa_minimum, reply, servfail};
 use super::entry::{Entry, NsRuleEntry, StructuredEntry};
 use super::key::KeyRef;
-use super::table::{Found, Table, Writer};
+use super::marks::Marks;
+use super::stale::StaleRules;
+use super::table::{Found, Slot, Table, Writer};
 use super::ttl::cache_dnssec_ttl_cap;
 use crate::native::ResolveOutcome;
 
@@ -41,6 +43,14 @@ pub(super) struct NativeCache {
     max_ttl: u32,
     neg_min: u32,
     neg_max: u32,
+    pub(super) prefetch_pct: Option<u32>,
+    pub(super) stale: Option<StaleRules>,
+}
+
+pub(super) enum Stored {
+    Hit(ResolveOutcome),
+    Due(ResolveOutcome),
+    Overdue,
 }
 
 impl NativeCache {
@@ -59,6 +69,8 @@ impl NativeCache {
             max_ttl,
             neg_min,
             neg_max,
+            prefetch_pct: None,
+            stale: None,
         }
     }
 
@@ -90,7 +102,7 @@ impl NativeCache {
         self.table.hashed(key)
     }
 
-    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Entry>> {
+    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Slot>> {
         self.table.find(key)
     }
 
@@ -98,21 +110,40 @@ impl NativeCache {
         self.table.write(key, write)
     }
 
-    pub(super) fn remove_expired(&self, key: KeyRef<'_>, now: Uptime) {
+    fn remove_over(&self, key: KeyRef<'_>, now: Uptime) {
         self.table.write(key, |shard| {
-            shard.remove_if(|entry| entry.remaining_lifetime(now).is_none());
+            shard.remove_if(|slot| !self.lasts(slot, slot.entry.elapsed_secs(now)));
         });
     }
 
-    pub(super) fn answer(&self, key: KeyRef<'_>, request: &Message) -> Option<ResolveOutcome> {
+    pub(super) fn look(&self, key: KeyRef<'_>, request: &Message) -> Option<Stored> {
         let now = Uptime::now();
-        let entry = self.table.find(key)?;
-        let elapsed_secs = entry.elapsed_secs(now);
-        if entry.is_expired_at(elapsed_secs) {
-            drop(entry);
-            self.remove_expired(key, now);
+        let slot = self.table.find(key)?;
+        let age = slot.entry.elapsed_secs(now);
+        if !slot.entry.is_expired_at(age) {
+            let answer = Self::answer(&slot.entry, request, age, now)?;
+            let due = slot.marks.claim(age);
+            return Some(if due { Stored::Due } else { Stored::Hit }(answer));
+        }
+        if !self.lasts(&slot, age) {
+            drop(slot);
+            self.remove_over(key, now);
             return None;
         }
+        if age >= slot.marks.due() {
+            return Some(Stored::Overdue);
+        }
+        drop(slot);
+        let stale = self.stale(key, request)?;
+        Some(Stored::Hit(ResolveOutcome::Stale(stale)))
+    }
+
+    fn answer(
+        entry: &Entry,
+        request: &Message,
+        elapsed_secs: u32,
+        now: Uptime,
+    ) -> Option<ResolveOutcome> {
         let aged = |entry: &StructuredEntry| {
             let aged = |records: &[Record]| {
                 let mut records = records.to_vec();
@@ -126,7 +157,7 @@ impl NativeCache {
             ];
             reply(request, entry.rcode, entry.authentic, sections)
         };
-        Some(match &*entry {
+        Some(match entry {
             Entry::Structured(entry) => ResolveOutcome::Response(aged(entry)),
             Entry::NsRule(entry) => ResolveOutcome::NsRule(aged(&entry.answer), entry.rule.clone()),
             Entry::Wire(wire) | Entry::LocalWire(wire) => {
@@ -162,7 +193,6 @@ impl NativeCache {
         self.epoch.load(Ordering::Acquire) == epoch.0
     }
 
-    /// `kept`: from the shared cache, which has already applied the minimum TTLs.
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
@@ -170,9 +200,30 @@ impl NativeCache {
         request: &Message,
         response: &Message,
         rule: Option<&FilterVerdict>,
-        kept: bool,
-    ) -> bool {
-        let (min_ttl, neg_min) = if kept {
+        minimums_applied: bool,
+    ) {
+        match self.entry(request, response, rule, minimums_applied) {
+            Some((entry, marks)) => self.table.write(key, |slot| {
+                if self.is_current(epoch) {
+                    slot.put(entry, marks);
+                }
+            }),
+            // It still ends the answer before it.
+            None if self.table.find(key).is_some() => self.table.write(key, |slot| {
+                slot.remove_if(|_| self.is_current(epoch));
+            }),
+            None => {}
+        }
+    }
+
+    fn entry(
+        &self,
+        request: &Message,
+        response: &Message,
+        rule: Option<&FilterVerdict>,
+        minimums_applied: bool,
+    ) -> Option<(Entry, Marks)> {
+        let (min_ttl, neg_min) = if minimums_applied {
             (0, 0)
         } else {
             (self.min_ttl, self.neg_min)
@@ -180,11 +231,9 @@ impl NativeCache {
         let rcode = response.header.rcode;
         let nxdomain = rcode == ResponseCode::NXDomain.0;
         if rcode != ResponseCode::NoError.0 && !nxdomain {
-            return false;
+            return None;
         }
-        let Some(question) = request.questions.first() else {
-            return false;
-        };
+        let question = request.questions.first()?;
         let in_class = |records: &[Record]| -> Vec<Record> {
             records
                 .iter()
@@ -196,20 +245,14 @@ impl NativeCache {
         let mut authorities = in_class(&response.authorities);
         let mut additionals = in_class(&response.additionals);
         let authentic = response.header.authentic_data;
-        let Some(dnssec_cap) =
-            cache_dnssec_ttl_cap(authentic, &answers, &authorities, &additionals)
-        else {
-            return false;
-        };
+        let dnssec_cap = cache_dnssec_ttl_cap(authentic, &answers, &authorities, &additionals)?;
         let answered = answers_question(request, &answers);
         if nxdomain && answered {
-            return false;
+            return None;
         }
         let negative = nxdomain || !answered;
         let negative_ttl = if negative {
-            let Some(minimum) = negative_soa_minimum(request, &answers, &authorities) else {
-                return false;
-            };
+            let minimum = negative_soa_minimum(request, &answers, &authorities)?;
             Some(minimum.clamp(neg_min, self.neg_max))
         } else {
             None
@@ -226,7 +269,7 @@ impl NativeCache {
             .unwrap_or(0)
             .min(dnssec_cap);
         if ttl == 0 {
-            return false;
+            return None;
         }
         for record in &mut answers {
             record.ttl = record.ttl.clamp(min_ttl, self.max_ttl).min(dnssec_cap);
@@ -242,6 +285,10 @@ impl NativeCache {
         for record in authorities.iter_mut().chain(additionals.iter_mut()) {
             record.ttl = record.ttl.min(section_cap).min(dnssec_cap);
         }
+        let renewed = rule.is_none() && !nxdomain && !answers.is_empty();
+        let pct = self.prefetch_pct.filter(|_| renewed).unwrap_or(100);
+        let due = (u64::from(ttl) * u64::from(pct) / 100).max(1) as u32;
+        let stale_ok = self.stale.is_some() && rule.is_none() && !negative;
         let answer = StructuredEntry {
             rcode,
             answers: answers.into_boxed_slice(),
@@ -251,54 +298,70 @@ impl NativeCache {
             inserted: Uptime::now(),
             lifetime_secs: ttl,
         };
-        self.insert(
-            epoch,
-            key,
-            match rule {
-                Some(rule) => Entry::NsRule(Arc::new(NsRuleEntry {
-                    answer,
-                    rule: rule.clone(),
-                })),
-                None => Entry::Structured(Arc::new(answer)),
-            },
-        );
-        true
+        let entry = match rule {
+            Some(rule) => Entry::NsRule(Arc::new(NsRuleEntry {
+                answer,
+                rule: rule.clone(),
+            })),
+            None => Entry::Structured(Arc::new(answer)),
+        };
+        Some((entry, Marks::new(due, stale_ok)))
     }
 
-    fn insert(&self, epoch: CacheEpoch, key: KeyRef<'_>, entry: Entry) {
-        self.table.write(key, |slot| {
-            if self.is_current(epoch) {
-                slot.put(entry);
+    pub(super) fn fail(&self, epoch: CacheEpoch, key: KeyRef<'_>, outcome: &ResolveOutcome) {
+        let asked =
+            !matches!(outcome, ResolveOutcome::Failure(failure) if !failure.is_remembered());
+        if let Some(slot) = self.table.find(key) {
+            let age = slot.entry.elapsed_secs(Uptime::now());
+            if !slot.entry.is_failure() && self.lasts(&slot, age) {
+                if asked {
+                    slot.marks.back_off(age);
+                } else {
+                    slot.marks.put_off(age);
+                }
+                return;
             }
-        });
+        }
+        match outcome {
+            ResolveOutcome::Failure(_) if asked => self.remember_failure(epoch, key),
+            ResolveOutcome::Failure(_) => {}
+            _ => self.forget_failure(key),
+        }
     }
 
     /// One still remembered came from the same try, so it is not a repeat.
-    pub(super) fn remember_failure(&self, epoch: CacheEpoch, key: KeyRef<'_>) {
+    fn remember_failure(&self, epoch: CacheEpoch, key: KeyRef<'_>) {
         let now = Uptime::now();
-        self.table.write(key, |slot| {
-            let previous = match slot.get() {
-                Some(Entry::Failure { until, .. }) if now < *until => return,
-                Some(Entry::Failure { secs, .. }) => Some(Duration::from_secs(u64::from(*secs))),
-                Some(entry) if entry.remaining_lifetime(now).is_some() => return,
-                _ => None,
-            };
+        self.table.write(key, |writer| {
+            let mut previous = None;
+            if let Some(slot) = writer.get() {
+                match &slot.entry {
+                    Entry::Failure { until, .. } if now < *until => return,
+                    Entry::Failure { secs, .. } => {
+                        previous = Some(Duration::from_secs(u64::from(*secs)));
+                    }
+                    entry if self.lasts(slot, entry.elapsed_secs(now)) => return,
+                    _ => {}
+                }
+            }
             if self.is_current(epoch) {
                 let ttl = failure_ttl(previous);
-                slot.put(Entry::Failure {
+                let failure = Entry::Failure {
                     until: now + ttl,
                     secs: ttl.as_secs() as u16,
-                });
+                };
+                writer.put(failure, Marks::default());
             }
         });
     }
 
     pub(super) fn forget_failure(&self, key: KeyRef<'_>) {
-        let failed = |entry: &Entry| matches!(entry, Entry::Failure { .. });
         // The read ends here: a write that frees waits for it.
-        let known = self.find(key).is_some_and(|entry| failed(&entry));
+        let known = self.find(key).is_some_and(|slot| slot.entry.is_failure());
         if known {
-            self.table.write(key, |slot| slot.remove_if(failed));
+            self.table.write(key, |writer| {
+                writer.remove_if(|slot| slot.entry.is_failure())
+            });
         }
     }
 

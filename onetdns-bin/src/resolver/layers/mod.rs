@@ -14,8 +14,6 @@ mod ipset;
 mod local_address;
 mod local_only;
 mod name_rate_limit;
-mod prefetch;
-mod serve_stale;
 mod split;
 mod stub;
 #[cfg(test)]
@@ -40,8 +38,6 @@ pub(crate) use ipset::TrackedDomains;
 pub use local_address::{LocalAddressLayer, LocalAddressTable};
 pub use local_only::{LocalOnlyLayer, LocalOnlyNames};
 pub use name_rate_limit::NameRateLimitLayer;
-pub use prefetch::PrefetchLayer;
-pub use serve_stale::ServeStaleLayer;
 pub use split::{Route, SplitRoutes};
 pub use stub::StubLayer;
 

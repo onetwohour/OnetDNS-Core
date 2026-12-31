@@ -338,10 +338,7 @@ fn doh_requests_get_the_status_the_doh_listener_would_give() {
 
 #[test]
 fn doh_responses_are_padded_binary_http() {
-    let bytes = doh_response(Ok(DohAnswer {
-        body: b"answer".to_vec(),
-        max_age: 60,
-    }));
+    let bytes = doh_response(Ok((b"answer", 60)));
     assert_eq!(bytes.len(), RESPONSE_PADDING_BLOCK);
     let response = Message::decode(&bytes).unwrap();
     assert_eq!(response.control, Control::Response(200));
@@ -351,19 +348,13 @@ fn doh_responses_are_padded_binary_http() {
     );
     assert_eq!(response.content, b"answer");
 
-    let long = doh_response(Ok(DohAnswer {
-        body: vec![1; 1000],
-        max_age: 0,
-    }));
+    let long = doh_response(Ok((&[1; 1000], 0)));
     assert_eq!(long.len() % RESPONSE_PADDING_BLOCK, 0);
 
     let refused = Message::decode(&doh_response(Err("405"))).unwrap();
     assert_eq!(refused.control, Control::Response(405));
     assert_eq!(refused.fields, fields(&[("allow", ALLOWED_METHODS)]));
-    let too_long = doh_response(Ok(DohAnswer {
-        body: vec![0; MAX_DNS_MESSAGE + 1],
-        max_age: 0,
-    }));
+    let too_long = doh_response(Ok((&vec![0; MAX_DNS_MESSAGE + 1], 0)));
     assert_eq!(
         Message::decode(&too_long).unwrap().control,
         Control::Response(502)
@@ -372,11 +363,10 @@ fn doh_responses_are_padded_binary_http() {
 
 #[test]
 fn a_doh_response_is_one_buffer_of_its_padded_length() {
-    let answer = |body| Ok(DohAnswer { body, max_age: 60 });
     for len in [0, 6, 64, 1000, 20_000] {
-        let padded = doh_response(answer(vec![1; len])).len();
-        let body = vec![1; len];
-        let peak = onetdns_core::test_alloc::peak(|| doh_response(answer(body)));
+        let answer = vec![1; len];
+        let padded = doh_response(Ok((&answer, 60))).len();
+        let peak = onetdns_core::test_alloc::peak(|| doh_response(Ok((&answer, 60))));
         assert_eq!(peak, padded, "{len} 바이트 답");
     }
 }

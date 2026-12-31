@@ -12,112 +12,55 @@ use crate::server::testing::{
 use crate::server::TestServer;
 use crate::testing::{read_frame, send_frame};
 use crate::wire::{strip_headers, strip_padding};
-use crate::{Fields, H2Error, ObliviousMedia};
+use crate::{AppResponse, Fields, H2Error, HttpReply, ObliviousMedia};
 
-struct EchoTarget {
-    is_target: bool,
+fn reversed(media: ObliviousMedia, message: &[u8]) -> HttpReply {
+    HttpReply::sealed(media, message.iter().rev().copied().collect())
 }
 
-impl Oblivious for EchoTarget {
-    fn configs(&self) -> Option<Vec<u8>> {
-        self.is_target.then(|| b"configs".to_vec())
-    }
-
-    fn target(&self, message: &[u8]) -> ObliviousReply {
-        match message {
-            b"unknown" => ObliviousReply::Status("401"),
-            b"drop" => ObliviousReply::Drop,
-            b"unanswered" => ObliviousReply::Unanswered,
-            _ => ObliviousReply::Message(message.iter().rev().copied().collect()),
+fn echo(request: Oblivious<'_>) -> AppResponse<'static> {
+    AppResponse::Http(match request {
+        Oblivious::OdohConfigs => HttpReply::odoh_configs(b"configs".to_vec()),
+        Oblivious::OhttpKeys => HttpReply::ohttp_keys(b"keys".to_vec()),
+        Oblivious::Odoh(b"unknown") => return AppResponse::Status("401"),
+        Oblivious::Ohttp(b"unknown") => return AppResponse::Status("422"),
+        Oblivious::Odoh(b"unanswered") | Oblivious::Ohttp(b"unanswered") => {
+            return AppResponse::Reset
         }
-    }
-
-    fn proxy(&self, target_host: &str, target_path: &str, message: &[u8]) -> ObliviousReply {
-        match target_host {
-            "denied.example" => ObliviousReply::ProxyError {
-                status: "403",
-                error: "http_request_denied",
-            },
-            "down.example" => ObliviousReply::ProxyError {
-                status: "502",
-                error: "connection_refused",
-            },
-            "rotated.example" => ObliviousReply::TargetStatus(401),
+        Oblivious::Odoh(message) => reversed(ObliviousMedia::Odoh, message),
+        Oblivious::Ohttp(message) => reversed(ObliviousMedia::Ohttp, message),
+        Oblivious::OdohProxied {
+            host,
+            path,
+            message,
+        } => match &*host {
+            "denied.example" => HttpReply::proxy_error("403", "http_request_denied"),
+            "down.example" => HttpReply::proxy_error("502", "connection_refused"),
+            "rotated.example" => HttpReply::received_status(401),
             _ => {
-                let mut echoed = format!("{target_host} {target_path} ").into_bytes();
-                echoed.extend_from_slice(message);
-                ObliviousReply::Message(echoed)
+                let echoed = [format!("{host} {path} ").as_bytes(), message].concat();
+                HttpReply::sealed(ObliviousMedia::Odoh, echoed)
             }
-        }
-    }
+        },
+        Oblivious::OhttpRelayed {
+            path: b"/relay",
+            message,
+        } => match message {
+            b"refused" => HttpReply::received_status(503),
+            b"denied" => HttpReply::proxy_error("403", "http_request_denied"),
+            _ => reversed(ObliviousMedia::Ohttp, message),
+        },
+        Oblivious::OhttpRelayed { .. } => return AppResponse::Status("404"),
+    })
 }
 
-struct EchoGateway;
-
-impl ObliviousHttp for EchoGateway {
-    fn keys(&self) -> Option<Vec<u8>> {
-        Some(b"keys".to_vec())
-    }
-
-    fn answer(&self, encapsulated: &[u8]) -> Option<GatewayReply> {
-        Some(match encapsulated {
-            b"unknown" => GatewayReply::Status("422"),
-            b"unanswered" => GatewayReply::Unanswered,
-            _ => GatewayReply::Response(encapsulated.iter().rev().copied().collect()),
-        })
-    }
-
-    fn relays(&self, _: &[u8]) -> bool {
-        false
-    }
-
-    fn relay(&self, _: &[u8], _: &[u8]) -> ObliviousReply {
-        unreachable!("no relay resources")
-    }
-}
-
-struct EchoRelay;
-
-impl ObliviousHttp for EchoRelay {
-    fn keys(&self) -> Option<Vec<u8>> {
-        None
-    }
-
-    fn answer(&self, _: &[u8]) -> Option<GatewayReply> {
-        None
-    }
-
-    fn relays(&self, path: &[u8]) -> bool {
-        path == b"/relay"
-    }
-
-    fn relay(&self, path: &[u8], encapsulated: &[u8]) -> ObliviousReply {
-        assert_eq!(path, b"/relay");
-        match encapsulated {
-            b"refused" => ObliviousReply::TargetStatus(503),
-            b"denied" => ObliviousReply::ProxyError {
-                status: "403",
-                error: "http_request_denied",
-            },
-            _ => ObliviousReply::Message(encapsulated.iter().rev().copied().collect()),
-        }
-    }
-}
-
-type EchoOhttp = Option<&'static (dyn ObliviousHttp + Sync)>;
-
-fn h1_oblivious(raw: Vec<u8>, oblivious: Option<EchoTarget>) -> String {
-    h1_serve(raw, oblivious, None)
-}
-
-fn h1_serve(raw: Vec<u8>, oblivious: Option<EchoTarget>, ohttp: EchoOhttp) -> String {
+fn h1_serve(raw: Vec<u8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
         TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
-            .oblivious_by(oblivious.as_ref().map(|target| target as &dyn Oblivious))
-            .ohttp_by(ohttp.map(|ohttp| ohttp as &dyn ObliviousHttp))
+            .oblivious_by(&echo)
             .h1(&mut s)
             .ok();
     });
@@ -126,26 +69,19 @@ fn h1_serve(raw: Vec<u8>, oblivious: Option<EchoTarget>, ohttp: EchoOhttp) -> St
     response
 }
 
-fn h1_gateway_post(path: &str, content_type: &str, body: &[u8], ohttp: EchoOhttp) -> String {
+fn h1_post(path: &str, content_type: &str, body: &[u8]) -> String {
     let mut raw = format!(
         "POST {path} HTTP/1.1\r\nHost: dns.test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
     raw.extend_from_slice(body);
-    h1_serve(raw, None, ohttp)
+    h1_serve(raw)
 }
 
 #[test]
 fn h1_routes_encapsulated_requests_to_the_gateway() {
-    let post = |body: &[u8]| {
-        h1_gateway_post(
-            OHTTP_GATEWAY_PATH,
-            OHTTP_REQUEST_MEDIA_TYPE,
-            body,
-            Some(&EchoGateway),
-        )
-    };
+    let post = |body: &[u8]| h1_post(OHTTP_GATEWAY_PATH, OHTTP_REQUEST_MEDIA_TYPE, body);
     let response = post(b"abc");
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("\r\ncontent-type: message/ohttp-res\r\n"));
@@ -163,41 +99,25 @@ fn h1_routes_encapsulated_requests_to_the_gateway() {
 
     let get = format!("GET {OHTTP_GATEWAY_PATH} HTTP/1.1\r\nHost: dns.test\r\nAccept: application/ohttp-keys\r\n\r\n")
         .into_bytes();
-    let keys = h1_serve(get.clone(), None, Some(&EchoGateway));
+    let keys = h1_serve(get);
     assert!(keys.starts_with("HTTP/1.1 200 OK\r\n"), "{keys}");
     assert!(keys.contains("\r\ncontent-type: application/ohttp-keys\r\n"));
     assert!(keys.ends_with("\r\n\r\nkeys"), "{keys}");
-    let no_gateway = h1_serve(get, None, None);
-    assert!(no_gateway.starts_with("HTTP/1.1 404 "), "{no_gateway}");
 }
 
 #[test]
 fn h1_refuses_gateway_requests_it_cannot_serve() {
-    let at_doh_path = h1_gateway_post(
-        "/dns-query",
-        OHTTP_REQUEST_MEDIA_TYPE,
-        b"abc",
-        Some(&EchoGateway),
-    );
+    let at_doh_path = h1_post("/dns-query", OHTTP_REQUEST_MEDIA_TYPE, b"abc");
     assert!(at_doh_path.starts_with("HTTP/1.1 404 "), "{at_doh_path}");
-    let no_gateway = h1_gateway_post(OHTTP_GATEWAY_PATH, OHTTP_REQUEST_MEDIA_TYPE, b"abc", None);
-    assert!(no_gateway.starts_with("HTTP/1.1 415 "), "{no_gateway}");
-    let wrong_type = h1_gateway_post(OHTTP_GATEWAY_PATH, "text/plain", b"abc", Some(&EchoGateway));
+    let wrong_type = h1_post(OHTTP_GATEWAY_PATH, "text/plain", b"abc");
     assert!(wrong_type.starts_with("HTTP/1.1 415 "), "{wrong_type}");
-    let dns_query = h1_gateway_post(
-        OHTTP_GATEWAY_PATH,
-        "application/dns-message",
-        b"dns",
-        Some(&EchoGateway),
-    );
+    let dns_query = h1_post(OHTTP_GATEWAY_PATH, "application/dns-message", b"dns");
     assert!(dns_query.starts_with("HTTP/1.1 404 "), "{dns_query}");
 }
 
 #[test]
 fn h1_relays_encapsulated_requests_at_relay_paths() {
-    let post = |path, content_type, body: &[u8]| {
-        h1_gateway_post(path, content_type, body, Some(&EchoRelay))
-    };
+    let post = h1_post;
     let relayed = post("/relay", OHTTP_REQUEST_MEDIA_TYPE, b"abc");
     assert!(relayed.starts_with("HTTP/1.1 200 OK\r\n"), "{relayed}");
     assert!(relayed.contains("\r\ncontent-type: message/ohttp-res\r\n"));
@@ -214,46 +134,33 @@ fn h1_relays_encapsulated_requests_at_relay_paths() {
     assert!(elsewhere.starts_with("HTTP/1.1 404 "), "{elsewhere}");
     let dns = post("/relay", "application/dns-message", b"dns");
     assert!(dns.starts_with("HTTP/1.1 404 "), "{dns}");
-    let at_gateway = post(OHTTP_GATEWAY_PATH, OHTTP_REQUEST_MEDIA_TYPE, b"abc");
-    assert!(at_gateway.starts_with("HTTP/1.1 404 "), "{at_gateway}");
 }
 
-fn h1_oblivious_post(path: &str, body: &[u8], oblivious: Option<EchoTarget>) -> String {
-    let mut raw = format!(
-        "POST {path} HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/oblivious-dns-message\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    raw.extend_from_slice(body);
-    h1_oblivious(raw, oblivious)
+fn h1_oblivious_post(path: &str, body: &[u8]) -> String {
+    h1_post(path, ODOH_MEDIA_TYPE, body)
 }
-
-const TARGET: Option<EchoTarget> = Some(EchoTarget { is_target: true });
 
 #[test]
 fn h1_routes_oblivious_messages_to_the_target() {
-    let response = h1_oblivious_post("/dns-query", b"abc", TARGET);
+    let response = h1_oblivious_post("/dns-query", b"abc");
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("\r\ncontent-type: application/oblivious-dns-message\r\n"));
     assert!(response.contains("\r\ncache-control: no-cache, no-store\r\n"));
     assert!(response.ends_with("\r\n\r\ncba"), "{response}");
 
-    let unknown = h1_oblivious_post("/dns-query", b"unknown", TARGET);
+    let unknown = h1_oblivious_post("/dns-query", b"unknown");
     assert!(unknown.starts_with("HTTP/1.1 401 "), "{unknown}");
-    assert_eq!(h1_oblivious_post("/dns-query", b"drop", TARGET), "");
-    assert_eq!(h1_oblivious_post("/dns-query", b"unanswered", TARGET), "");
-    let empty = h1_oblivious_post("/dns-query", b"", TARGET);
+    assert_eq!(h1_oblivious_post("/dns-query", b"unanswered"), "");
+    let empty = h1_oblivious_post("/dns-query", b"");
     assert!(empty.starts_with("HTTP/1.1 400 "), "{empty}");
 }
 
 #[test]
 fn h1_refuses_oblivious_messages_it_cannot_serve() {
-    let with_token = h1_oblivious_post("/dns-query/0123abcd", b"abc", TARGET);
+    let with_token = h1_oblivious_post("/dns-query/0123abcd", b"abc");
     assert!(with_token.starts_with("HTTP/1.1 404 "), "{with_token}");
-    let other_path = h1_oblivious_post("/other", b"abc", TARGET);
+    let other_path = h1_oblivious_post("/other", b"abc");
     assert!(other_path.starts_with("HTTP/1.1 404 "), "{other_path}");
-    let no_service = h1_oblivious_post("/dns-query", b"abc", None);
-    assert!(no_service.starts_with("HTTP/1.1 415 "), "{no_service}");
 }
 
 #[test]
@@ -261,7 +168,6 @@ fn h1_routes_proxy_requests_by_their_variables() {
     let relayed = h1_oblivious_post(
         "/dns-query?targethost=odoh.example&targetpath=%2Fdns%2Dquery",
         b"abc",
-        TARGET,
     );
     assert!(relayed.starts_with("HTTP/1.1 200 OK\r\n"), "{relayed}");
     assert!(relayed.contains("\r\ncontent-type: application/oblivious-dns-message\r\n"));
@@ -271,26 +177,17 @@ fn h1_routes_proxy_requests_by_their_variables() {
         "{relayed}"
     );
 
-    let denied = h1_oblivious_post(
-        "/dns-query?targethost=denied.example&targetpath=/q",
-        b"abc",
-        TARGET,
-    );
+    let denied = h1_oblivious_post("/dns-query?targethost=denied.example&targetpath=/q", b"abc");
     assert!(denied.starts_with("HTTP/1.1 403 "), "{denied}");
     assert!(denied.contains("\r\nproxy-status: OnetDNS; error=http_request_denied\r\n"));
 
-    let down = h1_oblivious_post(
-        "/dns-query?targethost=down.example&targetpath=/q",
-        b"abc",
-        TARGET,
-    );
+    let down = h1_oblivious_post("/dns-query?targethost=down.example&targetpath=/q", b"abc");
     assert!(down.starts_with("HTTP/1.1 502 "), "{down}");
     assert!(down.contains("\r\nproxy-status: OnetDNS; error=connection_refused\r\n"));
 
     let rotated = h1_oblivious_post(
         "/dns-query?targethost=rotated.example&targetpath=/q",
         b"abc",
-        TARGET,
     );
     assert!(rotated.starts_with("HTTP/1.1 401 "), "{rotated}");
     assert!(rotated.contains("\r\nproxy-status: OnetDNS; received-status=401\r\n"));
@@ -308,7 +205,7 @@ fn malformed_proxy_variables_are_request_errors() {
         "targethost=odoh%20.example&targetpath=/q",
         "targethost=&targetpath=/q",
     ] {
-        let response = h1_oblivious_post(&format!("/dns-query?{query}"), b"abc", TARGET);
+        let response = h1_oblivious_post(&format!("/dns-query?{query}"), b"abc");
         assert!(response.starts_with("HTTP/1.1 400 "), "{query}: {response}");
         assert!(
             response.contains("\r\nproxy-status: OnetDNS; error=http_request_error\r\n"),
@@ -324,17 +221,12 @@ fn malformed_proxy_variables_are_request_errors() {
 }
 
 #[test]
-fn h1_serves_configs_only_on_a_target() {
+fn h1_serves_configs() {
     let get = b"GET /.well-known/odohconfigs HTTP/1.1\r\nHost: dns.test\r\n\r\n".to_vec();
-    let response = h1_oblivious(get.clone(), TARGET);
+    let response = h1_serve(get);
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("\r\ncontent-type: application/octet-stream\r\n"));
     assert!(response.ends_with("\r\n\r\nconfigs"), "{response}");
-
-    let not_target = h1_oblivious(get.clone(), Some(EchoTarget { is_target: false }));
-    assert!(not_target.starts_with("HTTP/1.1 404 "), "{not_target}");
-    let plain = h1_oblivious(get, None);
-    assert!(plain.starts_with("HTTP/1.1 404 "), "{plain}");
 }
 
 fn h2_request_on(
@@ -388,9 +280,8 @@ fn h2_serves_oblivious_messages_and_configs_beside_doh() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        let target = EchoTarget { is_target: true };
         TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
-            .oblivious_by(Some(&target))
+            .oblivious_by(&echo)
             .h2(&mut s)
             .ok();
     });
@@ -460,7 +351,7 @@ fn h2_relays_encapsulated_requests_beside_doh() {
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
         TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
-            .ohttp_by(Some(&EchoRelay))
+            .oblivious_by(&echo)
             .h2(&mut s)
             .ok();
     });
@@ -493,15 +384,6 @@ fn h2_relays_encapsulated_requests_beside_doh() {
     let elsewhere = post("/other", OHTTP_REQUEST_MEDIA_TYPE);
     let (headers, _) = h2_request_on(&mut client, 5, &elsewhere, b"abc");
     assert_eq!(headers.get(b":status"), Some(&b"404"[..]));
-    let keys = [
-        (":method", "GET"),
-        (":scheme", "https"),
-        (":authority", "dns.test"),
-        (":path", OHTTP_GATEWAY_PATH),
-    ];
-    let (headers, _) = h2_request_on(&mut client, 7, &keys, b"");
-    assert_eq!(headers.get(b":status"), Some(&b"404"[..]));
-
     assert_eq!(h2_exchange_on(&mut client, 9, b"dns"), b"dns");
     drop(client);
     server.join().unwrap();
@@ -514,7 +396,7 @@ fn h2_serves_the_gateway_beside_doh() {
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
         TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
-            .ohttp_by(Some(&EchoGateway))
+            .oblivious_by(&echo)
             .h2(&mut s)
             .ok();
     });
@@ -594,10 +476,8 @@ fn h2_client_fetches_configs_and_sends_oblivious_messages() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        let target = EchoTarget { is_target: true };
         TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
-            .oblivious_by(Some(&target))
-            .ohttp_by(Some(&EchoGateway))
+            .oblivious_by(&echo)
             .h2(&mut s)
             .ok();
     });

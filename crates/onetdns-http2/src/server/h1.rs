@@ -11,16 +11,27 @@ use super::{
     ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
 
-#[derive(Default)]
-pub struct H1 {
+pub struct H1<E> {
     pace: Pace,
     seen: usize,
     searched: usize,
     whole: usize,
-    dns: bool,
+    asked: Option<E>,
 }
 
-impl H1 {
+impl<E> Default for H1<E> {
+    fn default() -> Self {
+        Self {
+            pace: Pace::default(),
+            seen: 0,
+            searched: 0,
+            whole: 0,
+            asked: None,
+        }
+    }
+}
+
+impl<E> H1<E> {
     pub fn deadline(&self) -> Option<Instant> {
         self.pace.by()
     }
@@ -28,7 +39,7 @@ impl H1 {
     pub fn receive(
         &mut self,
         input: &[u8],
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         now: Instant,
         out: &mut Vec<u8>,
     ) -> Need {
@@ -51,11 +62,9 @@ impl H1 {
         }
     }
 
-    pub fn answer(&mut self, wire: &[u8], max_age: fn(&[u8]) -> u32, out: &mut Vec<u8>) {
-        if self.dns {
-            write_dns(out, wire, max_age(wire));
-        } else {
-            out.extend_from_slice(wire);
+    pub fn answer<'w>(&mut self, seal: impl FnOnce(E) -> AppResponse<'w>, out: &mut Vec<u8>) {
+        if let Some(envelope) = self.asked.take() {
+            write_app_response(out, seal(envelope));
         }
     }
 
@@ -63,7 +72,7 @@ impl H1 {
     fn read(
         &mut self,
         input: &[u8],
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
     ) -> Result<Need, &'static str> {
         const END: &[u8] = b"\r\n\r\n";
@@ -105,12 +114,10 @@ impl H1 {
             return Ok(Need::Input);
         }
         match ask(site, 0, target, content.media, received) {
-            Reply::Dns { wire, max_age } => write_dns(out, wire, max_age),
-            Reply::Status(status) => return Err(status),
-            Reply::Http(response) => out.extend_from_slice(&response),
-            Reply::LaterDns => self.dns = true,
+            Reply::Now(response) => write_app_response(out, response),
+            Reply::Later(envelope) => self.asked = Some(envelope),
             Reply::Full => return Ok(Need::Room),
-            Reply::LaterHttp | Reply::Silent => {}
+            Reply::Silent => {}
         }
         Ok(Need::End)
     }

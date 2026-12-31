@@ -10,11 +10,10 @@ use onetdns_core::pace::Pace;
 
 use self::requests::Arriving;
 use self::streams::{
-    Awaited, Outgoing, ResetStreams, Stage, Stream, Streams, INITIAL_WINDOW, MAX_H2_STREAMS,
+    Outgoing, ResetStreams, Stage, Stream, Streams, INITIAL_WINDOW, MAX_H2_STREAMS,
 };
 use super::headers::request_head;
 use super::site::{ask, ask_web, is_for_web, target_to_keep, Need, Reply, Site};
-use super::web::relayed;
 use super::{
     field_pairs, AppResponse, Content, DohCacheControl, StackStr, ALLOWED_METHODS, MAX_DNS_MESSAGE,
     STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
@@ -37,7 +36,7 @@ type Flow = Result<ControlFlow<Need>, H2Error>;
 
 const GO_ON: Flow = Ok(ControlFlow::Continue(()));
 
-pub struct H2 {
+pub struct H2<E> {
     pace: Pace,
     moved: usize,
     ended: bool,
@@ -47,7 +46,7 @@ pub struct H2 {
     parted: bool,
     dec: Decoder,
     paid: Share,
-    streams: Streams,
+    streams: Streams<E>,
     stalled: Option<u32>,
     continued: Option<Continued>,
     resets: ResetStreams,
@@ -64,13 +63,13 @@ struct Continued {
     block: Vec<u8>,
 }
 
-impl Default for H2 {
+impl<E> Default for H2<E> {
     fn default() -> Self {
         Self::paid_by(Share::new(Holder::DohRequests.budget().clone()))
     }
 }
 
-impl H2 {
+impl<E> H2<E> {
     fn paid_by(paid: Share) -> Self {
         Self {
             pace: Pace::default(),
@@ -105,7 +104,7 @@ impl H2 {
     pub fn receive(
         &mut self,
         input: &[u8],
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         now: Instant,
         out: &mut Vec<u8>,
     ) -> Result<(usize, Need), H2Error> {
@@ -126,23 +125,14 @@ impl H2 {
         Ok((used, need))
     }
 
-    pub fn answer(
+    pub fn answer<'w>(
         &mut self,
         id: u32,
-        wire: &[u8],
-        max_age: fn(&[u8]) -> u32,
+        seal: impl FnOnce(E) -> AppResponse<'w>,
         out: &mut Vec<u8>,
     ) -> bool {
-        if let Some((stream, awaited)) = self.streams.take_asked(id) {
-            let response = match awaited {
-                _ if wire.is_empty() => AppResponse::Reset,
-                Awaited::Http => relayed(wire),
-                Awaited::Dns => AppResponse::Dns {
-                    wire,
-                    max_age: max_age(wire),
-                },
-            };
-            self.respond(out, stream, response, false);
+        if let Some((stream, envelope)) = self.streams.take_asked(id) {
+            self.respond(out, stream, seal(envelope), false);
             if self.streams.wait_for_client() && self.pace.by().is_none() {
                 self.pace.begin(Instant::now());
             }
@@ -182,7 +172,7 @@ impl H2 {
         &mut self,
         input: &[u8],
         used: &mut usize,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
     ) -> Result<Need, H2Error> {
         if !self.greeted {
@@ -242,7 +232,7 @@ impl H2 {
 
     fn frame(
         &mut self,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
         h: FrameHeader,
         payload: &[u8],
@@ -364,7 +354,7 @@ impl H2 {
     /// RFC 9113: a block on an open stream carries its trailers.
     fn headers(
         &mut self,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
         h: FrameHeader,
         payload: &[u8],
@@ -388,7 +378,7 @@ impl H2 {
 
     fn continue_block(
         &mut self,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
         mut begun: Continued,
         more: &[u8],
@@ -412,7 +402,7 @@ impl H2 {
     /// A refused block is decoded too, as the table is shared by the connection.
     fn header_block(
         &mut self,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
         id: u32,
         ended: bool,
@@ -456,7 +446,7 @@ impl H2 {
 
     fn request(
         &mut self,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
         stream: Stream,
         ended: bool,
@@ -500,7 +490,7 @@ impl H2 {
 
     fn data(
         &mut self,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
         h: FrameHeader,
         payload: &[u8],
@@ -532,7 +522,7 @@ impl H2 {
 
     fn finish(
         &mut self,
-        site: &mut impl Site,
+        site: &mut impl Site<Envelope = E>,
         out: &mut Vec<u8>,
         id: u32,
         last: Result<&[u8], &'static str>,
@@ -544,7 +534,7 @@ impl H2 {
         let stream = *stream;
         let reply = match last {
             Ok(last) => request.ask(site, id, last, &self.paid),
-            Err(status) => Some(Reply::Status(status)),
+            Err(status) => Some(Reply::status(status)),
         };
         match reply {
             Some(Reply::Full) => self.stall(id),
@@ -561,23 +551,13 @@ impl H2 {
         Ok(ControlFlow::Break(Need::Room))
     }
 
-    fn settle(&mut self, out: &mut Vec<u8>, stream: Stream, reply: Reply<'_>) -> Flow {
+    fn settle(&mut self, out: &mut Vec<u8>, stream: Stream, reply: Reply<'_, E>) -> Flow {
         self.ended = true;
-        let response = match reply {
-            Reply::Status(status) => AppResponse::Status(status),
-            Reply::Dns { wire, max_age } => AppResponse::Dns { wire, max_age },
-            Reply::Http(response) if response.is_empty() => AppResponse::Reset,
-            Reply::Http(response) => relayed(&response),
-            Reply::LaterDns => return self.wait(stream, Awaited::Dns),
-            Reply::LaterHttp => return self.wait(stream, Awaited::Http),
+        match reply {
+            Reply::Now(response) => self.respond(out, stream, response, false),
+            Reply::Later(envelope) => self.streams.insert(stream, Stage::Asked(envelope)),
             Reply::Full | Reply::Silent => return Ok(ControlFlow::Break(Need::End)),
-        };
-        self.respond(out, stream, response, false);
-        GO_ON
-    }
-
-    fn wait(&mut self, stream: Stream, awaited: Awaited) -> Flow {
-        self.streams.insert(stream, Stage::Asked(awaited));
+        }
         GO_ON
     }
 

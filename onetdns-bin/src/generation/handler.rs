@@ -77,7 +77,7 @@ pub(super) fn build_native_server(
                 filter: filters.filter.clone(),
                 local_ttl: local_ttl.clone(),
                 thread_tracker: threads,
-                shutdown: shutdown.clone(),
+                shutdown,
             },
         },
         layers: resolver::ChainLayers {
@@ -86,7 +86,6 @@ pub(super) fn build_native_server(
             health_checks: Arc::default(),
             local_ttl: local_ttl.clone(),
             local_only_names: local_only_names.clone(),
-            shutdown,
             zone_store: zones.store.clone(),
         },
         cache_slot: cache_slot.clone(),

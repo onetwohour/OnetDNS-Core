@@ -1,8 +1,8 @@
 use std::cell::{OnceCell, RefCell};
 use std::future::{poll_fn, Future};
-use std::pin::{pin, Pin};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use onetdns_core::flight::Follower;
@@ -23,43 +23,15 @@ use onetdns_recurse::{RecurseError, Resolved};
 use crate::native::backend::{Base, Recursion, ResolveFailure, ResolveOutcome, Resolver};
 use crate::native::observe::{AnsweredBy, QueryLog};
 use crate::native::NativeFeatureSwap;
+use crate::resolver::chain::Renewal;
 
 /// No reactor counts this high, so none takes the event for its own.
 const MAIL: u32 = WAITER >> 2;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Net<'a, 'p> {
-    /// Every wait blocks the thread. A lane must not: what it waits for may be its own work.
-    Caller,
-    Lane(&'a LaneNet<'p>),
-}
-
-#[derive(Clone, Copy)]
 pub(crate) struct Cx<'a, 'p> {
-    pub(crate) net: Net<'a, 'p>,
+    pub(crate) net: &'a LaneNet<'p>,
     pub(crate) log: &'a QueryLog<'a>,
-    pub(crate) refresh: bool,
-}
-
-impl<'a> Cx<'a, 'static> {
-    pub(crate) fn caller(log: &'a QueryLog<'a>) -> Self {
-        Cx {
-            net: Net::Caller,
-            log,
-            refresh: false,
-        }
-    }
-}
-
-pub(crate) fn finish_now<T>(future: impl Future<Output = T>) -> T {
-    let mut future = pin!(future);
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        Poll::Ready(done) => done,
-        Poll::Pending => unreachable!("only a lane's queries wait without blocking"),
-    }
 }
 
 /// Keeps a wait that few queries take out of the state and the stack of all the others.
@@ -70,69 +42,11 @@ pub(crate) fn aside<'a, F: Future + 'a>(
     Box::pin(wait())
 }
 
-impl Net<'_, '_> {
-    /// None for a worker thread, which gets a copy of the query.
-    pub(crate) fn admit(&self, base: Option<&Base>) -> bool {
-        match self {
-            Net::Caller => true,
-            Net::Lane(lane) => lane.state.borrow_mut().admit(base),
-        }
-    }
-
-    pub(crate) async fn block(
-        &self,
-        resolver: &Arc<dyn Resolver>,
-        request: &Message,
-    ) -> (ResolveOutcome, Option<AnsweredBy>) {
-        match self {
-            Net::Caller => resolver.resolve_from(request),
-            Net::Lane(lane) => {
-                let (resolver, request) = (resolver.clone(), request.clone());
-                let asked = lane.offload(move || resolver.resolve_from(&request)).await;
-                asked.unwrap_or((ResolveOutcome::Failure(ResolveFailure::Busy), None))
-            }
-        }
-    }
-
-    pub(crate) async fn offload<T: Send + 'static>(
-        &self,
-        job: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
-        match self {
-            Net::Caller => Some(job()),
-            Net::Lane(lane) => lane.offload(job).await,
-        }
-    }
-
-    pub(crate) async fn land<K, V: Clone>(&self, follower: &Follower<K, V>) -> V {
-        match self {
-            Net::Caller => follower.land(),
-            Net::Lane(lane) => {
-                let landed = lane.land_by(follower, None).await;
-                landed.expect("without a deadline only the landing ends the wait")
-            }
-        }
-    }
-
-    pub(crate) async fn land_within<K, V: Clone>(
-        &self,
-        follower: &Follower<K, V>,
-        patience: Duration,
-    ) -> Option<V> {
-        match self {
-            Net::Caller => follower.wait(patience.saturating_sub(follower.started().elapsed())),
-            Net::Lane(lane) => {
-                let until = onetdns_core::instant_after(follower.started(), patience);
-                lane.land_by(follower, Some(until)).await
-            }
-        }
-    }
-}
-
 pub(crate) struct LaneNet<'p> {
     state: RefCell<State<'p>>,
     mail: OnceCell<(Arc<Mailbox>, Watch)>,
     blocking: &'p Arc<Pool<Closures>>,
+    renewals: RefCell<Vec<Renewal>>,
     pub(super) out: RefCell<Writer>,
 }
 
@@ -188,6 +102,12 @@ pub(super) enum Arrival {
 }
 
 impl Waits {
+    fn open(&mut self, slot: usize) {
+        if self.list.len() <= slot {
+            self.list.resize_with(slot + 1, Wait::default);
+        }
+    }
+
     fn ticket(&mut self, running: usize) -> u64 {
         self.turn = self.turn.wrapping_add(1);
         self.arrived = None;
@@ -380,7 +300,7 @@ impl<'p> State<'p> {
 }
 
 impl<'p> LaneNet<'p> {
-    pub(super) fn new(poller: &'p Poller, blocking: &'p Arc<Pool<Closures>>) -> Self {
+    pub(crate) fn new(poller: &'p Poller, blocking: &'p Arc<Pool<Closures>>) -> Self {
         Self {
             state: RefCell::new(State {
                 poller,
@@ -398,8 +318,13 @@ impl<'p> LaneNet<'p> {
             }),
             mail: OnceCell::new(),
             blocking,
+            renewals: RefCell::default(),
             out: RefCell::default(),
         }
+    }
+
+    pub(super) fn poller(&self) -> &'p Poller {
+        self.state.borrow().poller
     }
 
     pub(super) fn start(&self, slot: usize, now: Instant, bytes: usize) {
@@ -408,10 +333,41 @@ impl<'p> LaneNet<'p> {
         state.starting = true;
         state.running = slot;
         state.refused = None;
-        if state.waits.list.len() <= slot {
-            state.waits.list.resize_with(slot + 1, Wait::default);
-        }
+        state.waits.open(slot);
         state.waits.list[slot].own = bytes / EXCHANGE_BYTES;
+    }
+
+    pub(super) fn renewing(
+        &self,
+        slot: usize,
+        now: Instant,
+        bytes: usize,
+        run: impl FnOnce() -> bool,
+    ) -> bool {
+        let refused = self.state.borrow_mut().refused.take();
+        self.start(slot, now, bytes);
+        let ended = run();
+        self.state.borrow_mut().refused = refused;
+        ended
+    }
+
+    pub(super) fn wake(&self, slot: usize) {
+        let waits = &mut self.state.borrow_mut().waits;
+        waits.open(slot);
+        waits.time_out(slot);
+    }
+
+    pub(crate) fn renew(&self, renewal: Renewal) {
+        self.renewals.borrow_mut().push(renewal);
+    }
+
+    pub(super) fn next_renewal(&self) -> Option<Renewal> {
+        self.renewals.borrow_mut().pop()
+    }
+
+    /// None for a worker thread, which gets a copy of the query.
+    pub(crate) fn admit(&self, base: Option<&Base>) -> bool {
+        self.state.borrow_mut().admit(base)
     }
 
     pub(super) fn refused(&self) -> bool {
@@ -419,15 +375,9 @@ impl<'p> LaneNet<'p> {
     }
 
     pub(super) fn has_room(&self) -> bool {
-        let state = &mut *self.state.borrow_mut();
-        let Some(refused) = state.refused.take() else {
-            return true;
-        };
-        let fits = state.fits(refused.base.as_ref(), refused.exchanges);
-        if !fits {
-            state.refused = Some(refused);
-        }
-        fits
+        let state = self.state.borrow();
+        let fits = |refused: &Refused| state.fits(refused.base.as_ref(), refused.exchanges);
+        state.refused.as_ref().is_none_or(fits)
     }
 
     pub(super) fn end(&self, slot: usize) {
@@ -551,16 +501,25 @@ impl<'p> LaneNet<'p> {
         if self.mail.get().is_none() {
             let mailbox = Mailbox::new().ok()?;
             let mut watch = Watch::default();
-            let poller = self.state.borrow().poller;
             watch
-                .follow(poller, mailbox.socket(), Interest::Read, MAIL)
+                .follow(self.poller(), mailbox.socket(), Interest::Read, MAIL)
                 .ok()?;
             let _ = self.mail.set((Arc::new(mailbox), watch));
         }
         self.mail.get().map(|(mailbox, _)| mailbox)
     }
 
-    async fn offload<T: Send + 'static>(
+    pub(crate) async fn block(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        request: &Message,
+    ) -> (ResolveOutcome, Option<AnsweredBy>) {
+        let (resolver, request) = (resolver.clone(), request.clone());
+        let asked = self.offload(move || resolver.resolve_from(&request)).await;
+        asked.unwrap_or((ResolveOutcome::Failure(ResolveFailure::Busy), None))
+    }
+
+    pub(crate) async fn offload<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
@@ -582,6 +541,20 @@ impl<'p> LaneNet<'p> {
         while !matches!(self.arrival().await, Arrival::Mail) {}
         let result = result.lock_recover().take();
         result
+    }
+
+    pub(crate) async fn land<K, V: Clone>(&self, follower: &Follower<K, V>) -> V {
+        let landed = self.land_by(follower, None).await;
+        landed.expect("without a deadline only the landing ends the wait")
+    }
+
+    pub(crate) async fn land_within<K, V: Clone>(
+        &self,
+        follower: &Follower<K, V>,
+        patience: Duration,
+    ) -> Option<V> {
+        let until = onetdns_core::instant_after(follower.started(), patience);
+        self.land_by(follower, Some(until)).await
     }
 
     async fn land_by<K, V: Clone>(

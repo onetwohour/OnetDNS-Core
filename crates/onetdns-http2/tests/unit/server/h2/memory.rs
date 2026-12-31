@@ -2,14 +2,14 @@ use onetdns_core::test_alloc;
 
 use super::*;
 
-fn assert_paid(conn: &H2) {
+fn assert_paid(conn: &H2<()>) {
     let streams: usize = conn.streams.stages().map(Stage::held).sum();
     let block = conn.continued.as_ref();
     let held = streams + block.map_or(0, |begun| begun.block.capacity());
     assert_eq!(conn.paid.held(), held, "몫이 연결이 쥔 버퍼와 어긋났습니다");
 }
 
-fn request(conn: &mut H2, sid: u32, body: &[u8]) -> Frames {
+fn request(conn: &mut H2<()>, sid: u32, body: &[u8]) -> Frames {
     let block = doh_post_header_block();
     drive(conn, frame_type::HEADERS, flags::END_HEADERS, sid, &block);
     drive(conn, frame_type::DATA, flags::END_STREAM, sid, body)
@@ -17,7 +17,7 @@ fn request(conn: &mut H2, sid: u32, body: &[u8]) -> Frames {
 
 fn drive_beside(
     web: &FixedWeb,
-    conn: &mut H2,
+    conn: &mut H2<()>,
     kind: u8,
     flags: u8,
     sid: u32,
@@ -290,7 +290,7 @@ fn answers_the_share_cannot_hold_are_cancelled() {
         wire: &[1],
         max_age: 0,
     };
-    let mut conn = driven_within(0);
+    let mut conn = driven_within::<()>(0);
     let mut out = Vec::new();
     conn.respond(&mut out, stream(1, 1), answer(), false);
     let kinds: Vec<u8> = frames_in(&out).iter().map(|(kind, ..)| *kind).collect();
@@ -305,6 +305,8 @@ fn answers_the_share_cannot_hold_are_cancelled() {
 struct Canned;
 
 impl Site for Canned {
+    type Envelope = ();
+
     fn doh_path(&self) -> &str {
         "/dns-query"
     }
@@ -313,19 +315,15 @@ impl Site for Canned {
         None
     }
 
-    fn oblivious(&self) -> bool {
-        false
-    }
-
     fn relays(&self, _: &[u8]) -> bool {
         false
     }
 
-    fn ask(&mut self, _: u32, _: Request<'_>) -> Reply<'_> {
-        Reply::Dns {
+    fn ask(&mut self, _: u32, _: Request<'_>) -> Reply<'_, ()> {
+        Reply::Now(AppResponse::Dns {
             wire: QUERY,
             max_age: 0,
-        }
+        })
     }
 }
 
@@ -371,7 +369,7 @@ fn a_connection_holds_what_it_says() {
     let added = b"\x40\x01n\x05value";
     let query = [&doh_post_header_block()[..], added].concat();
     let page = [&request_block("POST", "/upload", &[])[..], added].concat();
-    let fill = |conn: &mut H2| {
+    let fill = |conn: &mut H2<()>| {
         let opening = flags::END_HEADERS;
         for sid in [1, 3] {
             drive(conn, frame_type::HEADERS, opening, sid, &query);
@@ -394,7 +392,7 @@ fn a_connection_holds_what_it_says() {
 fn a_page_request_is_paid_for_and_keeps_its_body_in_order() {
     let web = fixed_web(b"HTTP/1.1 200 OK\r\n\r\n".to_vec());
     let page = request_block("POST", "/upload", &[]);
-    let open = |conn: &mut H2| {
+    let open = |conn: &mut H2<()>| {
         let opening = flags::END_HEADERS;
         drive_beside(&web, conn, frame_type::HEADERS, opening, 1, &page)
     };

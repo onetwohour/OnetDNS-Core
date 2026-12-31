@@ -98,12 +98,14 @@ impl<K: Hash + Eq, V> FlightTable<K, V> {
         Joined::Leader(FlightLeader::of(TableRef::Borrowed(self), flight))
     }
 
-    pub fn follow(self: &Arc<Self>, key: K) -> (Follower<K, V>, Option<FlightLeader<'static, K, V>>)
+    pub fn follow(
+        self: &Arc<Self>,
+        key: Hashed<K>,
+    ) -> (Follower<K, V>, Option<FlightLeader<'static, K, V>>)
     where
         K: 'static,
         V: 'static,
     {
-        let key = self.shards.hashed(key);
         let mut flights = self.shards.lock_for(&key);
         if let Some(flight) = flights.get(&key) {
             return (Follower::of(&flight.0), None);
@@ -240,20 +242,6 @@ impl<K, V: Clone> Follower<K, V> {
             .wait_timeout_while(state, timeout, |state| state.result.is_none())
             .unwrap_or_else(PoisonError::into_inner);
         state.result.clone()
-    }
-
-    pub fn land(&self) -> V {
-        let mut state = self.flight.state.lock_recover();
-        loop {
-            if let Some(result) = &state.result {
-                return result.clone();
-            }
-            state = self
-                .flight
-                .landed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
     }
 }
 

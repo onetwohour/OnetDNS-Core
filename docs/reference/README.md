@@ -228,8 +228,6 @@ Top-level keys are indexed alphabetically below.
 [`prefer_ip4`](upstreams.md#prefer_ip4)
 [`prefer_ip6`](upstreams.md#prefer_ip6)
 [`prefetch`](core.md#prefetch)
-[`prefetch_interval_secs`](core.md#prefetch_interval_secs)
-[`prefetch_min_hits`](core.md#prefetch_min_hits)
 [`prefetch_ttl_pct`](core.md#prefetch_ttl_pct)
 [`proxy_protocol_ports`](core.md#proxy_protocol_ports)
 [`proxy_protocol_trusted`](core.md#proxy_protocol_trusted)

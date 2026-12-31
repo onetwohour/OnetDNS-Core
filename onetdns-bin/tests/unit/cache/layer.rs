@@ -6,12 +6,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use std::time::Duration;
 
+use onetdns_core::poll::Poller;
+use onetdns_core::upstream::Pool;
+use onetdns_core::workers::{self, Closures};
 use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
+use onetdns_runtime::LaneDisposition;
 
-use crate::cache::testing::{rec, soa};
-use crate::cache::FlightKey;
-use crate::native::MAX_LARGE_QUERY_BYTES;
+use crate::cache::key::FlightKey;
+use crate::cache::testing::*;
+use crate::native::testing::{server_over, TestLane};
+use crate::native::{Alone, LaneNet, NativeServer, QueryLog, MAX_LARGE_QUERY_BYTES};
+use crate::resolver::chain::Chain;
 
 impl CacheLayer {
     pub(crate) fn resolving(&self) -> usize {
@@ -21,6 +27,156 @@ impl CacheLayer {
     pub(crate) fn followed(&self) -> bool {
         self.flights.is_followed(|_| true)
     }
+
+    pub(crate) fn lead(&self, request: &Message) -> Lead<'static> {
+        let key = FlightKey::from_request(request).unwrap();
+        let (_, leader) = self.flights.follow(self.cache.hashed(key));
+        Lead {
+            epoch: self.cache.epoch(),
+            leader: leader.expect("아직 아무도 묻지 않은 이름"),
+        }
+    }
+
+    pub(crate) fn backdate(&self, request: &Message, age: Duration) {
+        self.cache.cache.backdate(request, age);
+    }
+}
+
+fn prefetching(upstream: Arc<Upstream>, request: &Message) -> (NativeServer, CacheHandle) {
+    let cache = CacheLayer::new(1024, 1, 0, 86_400, 0, 86_400);
+    let layer = over(upstream, cache.with_renewal(Some(90), None));
+    let cache = layer.handle().clone();
+    let old = address(request, 100, OLD);
+    keep(&layer, request, old, Duration::from_secs(60));
+    (server_over("", layer), cache)
+}
+
+#[test]
+fn an_answer_in_use_is_renewed_once_before_it_runs_out() {
+    let upstream = Upstream::slow(new_address, Duration::from_millis(100));
+    let request = query("popular.example");
+    let (server, cache) = prefetching(upstream.clone(), &request);
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+
+    assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+    assert_eq!(server.features.load().chain.resolving(), 0);
+    cache.backdate(&request, Duration::from_secs(90));
+    for _ in 0..3 {
+        assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+        assert_eq!(server.features.load().chain.resolving(), 1);
+    }
+    lane.run_until(|_| {
+        cache
+            .remaining_secs(&request)
+            .is_some_and(|left| left > 100)
+    });
+    assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+    let sent: Vec<_> = lane.out.sent.iter().flat_map(addresses).collect();
+    assert_eq!(sent, [OLD, OLD, OLD, OLD, NEW]);
+    assert_eq!(upstream.calls(), 1);
+}
+
+#[test]
+fn a_renewal_that_failed_is_tried_again_ever_later() {
+    let upstream = Upstream::new(no_answer);
+    let request = query("failing.example");
+    let (server, cache) = prefetching(upstream.clone(), &request);
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let mut due = cache.due(&request);
+    for (calls, wait) in [(1, 1), (2, 2), (3, 4)] {
+        for age in [due - 1, due] {
+            cache.backdate(&request, Duration::from_secs(age.into()));
+            assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+            lane.run_until(|_| server.features.load().chain.resolving() == 0);
+        }
+        assert_eq!(upstream.calls(), calls);
+        let next = cache.due(&request);
+        assert!(
+            next >= due + wait,
+            "{due}초의 실패 뒤 {next}초에 다시 묻습니다"
+        );
+        due = next;
+    }
+    assert!(lane.out.sent.iter().all(|sent| addresses(sent) == [OLD]));
+}
+
+#[test]
+fn a_new_answer_not_worth_keeping_still_ends_the_old_one() {
+    let passing = |request: &Message| ResolveOutcome::Response(address(request, 0, NEW));
+    let upstream = Upstream::new(passing);
+    let request = query("passing.example");
+    let (server, cache) = prefetching(upstream.clone(), &request);
+    cache.backdate(&request, Duration::from_secs(90));
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+    lane.run_until(|_| cache.remaining_secs(&request).is_none());
+    assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
+    lane.finish();
+    let sent: Vec<_> = lane.out.sent.iter().flat_map(addresses).collect();
+    assert_eq!(sent, [OLD, NEW]);
+}
+
+#[test]
+fn a_renewal_without_room_is_tried_again_a_second_later() {
+    static NONE_LEFT: Pool = Pool::new(|| 0);
+    static ENOUGH: Pool = Pool::new(|| 100);
+    let upstream = Upstream::slow(new_address, Duration::from_millis(200));
+    let request = query("popular.example");
+    let (server, cache) = prefetching(upstream.clone(), &request);
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    assert_eq!(
+        lane.submit(&query("other.example")),
+        LaneDisposition::Submitted
+    );
+    lane.net.limit_to(&NONE_LEFT);
+    let due = cache.due(&request);
+    cache.backdate(&request, Duration::from_secs(due.into()));
+    assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+    assert_eq!(
+        server.features.load().chain.resolving(),
+        1,
+        "묻지 못한 갱신이 남았습니다"
+    );
+    let next = cache.due(&request);
+    assert!((due + 1..=due + 2).contains(&next), "{next}");
+    lane.finish();
+    assert_eq!(upstream.calls(), 1);
+
+    lane.net.limit_to(&ENOUGH);
+    cache.backdate(&request, Duration::from_secs(next.into()));
+    assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+    lane.run_until(|_| {
+        cache
+            .remaining_secs(&request)
+            .is_some_and(|left| left > 100)
+    });
+    assert_eq!(upstream.calls(), 2);
+}
+
+#[test]
+fn a_query_asked_alone_leaves_its_renewal_to_the_next_wait() {
+    let request = query("popular.example");
+    let layer = about_to_expire(Upstream::new(new_address), &request);
+    let cache = layer.handle().clone();
+    let chain = Chain::from(layer);
+
+    let blocking = workers::Pool::new("test-blocking", Closures, usize::MAX);
+    let poller = Poller::new().unwrap();
+    let (net, log) = (LaneNet::new(&poller, &blocking), QueryLog::off());
+    let cx = Cx {
+        net: &net,
+        log: &log,
+    };
+    let mut asked = Alone::new(&net);
+    asked.ask(chain.resolve(&cx, &request));
+    let answer = asked.next(None).unwrap().into_response().unwrap();
+    assert_eq!(addresses(&answer), [OLD]);
+    assert!(asked.next(None).is_none());
+    assert!(cache.remaining_secs(&request) > Some(100));
 }
 
 struct AlwaysFails {
@@ -504,15 +660,12 @@ fn a_query_during_a_refresh_waits_for_its_answer() {
     let request = Message::query(9, Name::from_str("ahead.test").unwrap(), RecordType::A);
 
     std::thread::scope(|scope| {
-        let refresh = scope.spawn(|| layer.refresh(&request));
+        let renewal = scope.spawn(|| layer.renew(&request));
         crate::testing::wait_until("갱신이 업스트림에 묻지 않았습니다", || {
             calls.load(Ordering::SeqCst) == 1
         });
         assert_eq!(layer.resolve(&request).unwrap().answers.len(), 1);
-        assert!(matches!(
-            refresh.join().unwrap(),
-            ResolveOutcome::Response(_)
-        ));
+        renewal.join().unwrap();
     });
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -586,10 +739,7 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
         handle.remembers_failure(&request),
         "대조군이 무효입니다: 질의의 실패를 기억하지 않았습니다"
     );
-    assert!(matches!(
-        layer.refresh(&request),
-        ResolveOutcome::Response(_)
-    ));
+    layer.renew(&request);
     assert!(
         !handle.remembers_failure(&request),
         "새 답이 만료되면 복구 이전의 SERVFAIL 이 다시 나갑니다"
@@ -601,7 +751,13 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
         }),
         CacheLayer::new(64, 1, 0, 86_400, 0, 60),
     );
-    failing.refresh(&request);
+    keep(
+        &failing,
+        &request,
+        address(&request, 300, NEW),
+        Duration::ZERO,
+    );
+    failing.renew(&request);
     assert!(
         !failing.handle().remembers_failure(&request),
         "만료 전 갱신의 실패를 기억하면 만료 뒤의 질의가 다시 묻지 않습니다"

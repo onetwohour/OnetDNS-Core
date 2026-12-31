@@ -7,6 +7,8 @@ struct Lane {
 }
 
 impl Site for Lane {
+    type Envelope = u32;
+
     fn doh_path(&self) -> &str {
         "/dns-query"
     }
@@ -15,31 +17,23 @@ impl Site for Lane {
         None
     }
 
-    fn oblivious(&self) -> bool {
-        true
-    }
-
     fn relays(&self, _: &[u8]) -> bool {
         false
     }
 
-    fn ask(&mut self, stream: u32, request: Request<'_>) -> Reply<'_> {
-        match request {
-            Request::Dns { .. } if !self.room => Reply::Full,
-            Request::Dns { query, .. } => {
-                self.asked.push((stream, query.to_vec()));
-                Reply::LaterDns
-            }
-            Request::Errand(_) | Request::Web(_) => {
-                self.asked.push((stream, Vec::new()));
-                Reply::LaterHttp
-            }
-        }
+    fn ask(&mut self, stream: u32, request: Request<'_>) -> Reply<'_, u32> {
+        let query = match request {
+            Request::Dns { .. } if !self.room => return Reply::Full,
+            Request::Dns { query, .. } => query.to_vec(),
+            Request::Oblivious(_) | Request::Web(_) => Vec::new(),
+        };
+        self.asked.push((stream, query));
+        Reply::Later(stream)
     }
 }
 
 struct Client {
-    conn: H2,
+    conn: H2<u32>,
     lane: Lane,
     now: Instant,
     unread: Vec<u8>,
@@ -55,7 +49,7 @@ impl Client {
         Self::on(H2::default(), settings)
     }
 
-    fn on(conn: H2, settings: &[u8]) -> Self {
+    fn on(conn: H2<u32>, settings: &[u8]) -> Self {
         let mut client = Self {
             conn,
             lane: Lane {
@@ -98,8 +92,16 @@ impl Client {
     }
 
     fn answer(&mut self, sid: u32, wire: &[u8]) -> (Frames, bool) {
+        self.respond(sid, AppResponse::Dns { wire, max_age: 7 })
+    }
+
+    fn respond(&mut self, sid: u32, response: AppResponse<'_>) -> (Frames, bool) {
         self.out.clear();
-        let on = self.conn.answer(sid, wire, |_| 7, &mut self.out);
+        let seal = |asked| {
+            assert_eq!(asked, sid);
+            response
+        };
+        let on = self.conn.answer(sid, seal, &mut self.out);
         (frames_in(&self.out), on)
     }
 
@@ -141,7 +143,8 @@ fn an_errand_is_answered_in_the_http_it_brings() {
     let block = get_block("/.well-known/odohconfigs", &[]);
     client.frame(frame_type::HEADERS, whole, 1, &block);
     assert_eq!(client.lane.asked.len(), 1);
-    let (frames, _) = client.answer(1, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let http = relayed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let (frames, _) = client.respond(1, http);
     assert_eq!(data_on(&frames, 1), b"ok");
 }
 
@@ -150,7 +153,7 @@ fn an_empty_answer_ends_only_its_stream() {
     let mut client = Client::greeted();
     client.post(1, QUERY);
     client.post(3, QUERY);
-    let (frames, on) = client.answer(1, b"");
+    let (frames, on) = client.respond(1, AppResponse::Reset);
     assert_eq!(resets_in(&frames), [(1, error_code::CANCEL)]);
     assert!(on);
     assert_eq!(data_on(&client.answer(3, QUERY).0, 3), QUERY);
@@ -342,10 +345,11 @@ fn frames_split_anywhere_are_read_alike() {
 
 #[test]
 fn output_leaves_before_more_frames_are_read() {
-    let mut client = Client::greeted_with(&initial_window(i32::MAX as u32));
-    client.frame(frame_type::WINDOW_UPDATE, 0, 0, &(1u32 << 30).to_be_bytes());
-    let mut conn = client.conn;
-    let mut input = Vec::new();
+    let (mut conn, mut input) = (driven(), frame::PREFACE.to_vec());
+    let window = initial_window(i32::MAX as u32);
+    write_frame(&mut input, frame_type::SETTINGS, 0, 0, &window);
+    let more = (1u32 << 30).to_be_bytes();
+    write_frame(&mut input, frame_type::WINDOW_UPDATE, 0, 0, &more);
     for sid in [1, 3, 5] {
         let block = get_block("/dns-query?dns=AAAA", &[]);
         let whole = flags::END_HEADERS | flags::END_STREAM;

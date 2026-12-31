@@ -170,16 +170,14 @@ fn rewrite_log_names_the_rule_target() {
 fn structured_responses_log_the_size_that_went_out() {
     let (recorder, stats) = querylog_recorder();
     let s = server("||blocked.test^\n").with_recorder(Some(recorder));
-    let mut sizes = Vec::new();
-    for name in ["blocked.test", "other.test"] {
-        let wire = s.respond(&q(name), &ctx(), Instant::now());
-        sizes.push((name, wire.unwrap().len()));
-    }
     let poller = onetdns_core::poll::Poller::new().unwrap();
     let mut lane = TestLane::new(&s, &poller);
-    lane.submit(&q("lane.test"));
-    lane.finish();
-    sizes.push(("lane.test", lane.out.sent[0].try_encode().unwrap().len()));
+    let sizes = ["blocked.test", "other.test"].map(|name| {
+        lane.submit(&q(name));
+        lane.finish();
+        let sent = lane.out.sent.pop().unwrap();
+        (name, sent.try_encode().unwrap().len())
+    });
     for (name, size) in sizes {
         let event = wait_for_event(&stats, &format!("{name}."));
         assert_eq!(

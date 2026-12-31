@@ -1,5 +1,5 @@
 use super::*;
-use crate::native::NativeServer;
+use crate::native::{Alone, NativeServer};
 use std::net::SocketAddr;
 use std::sync::mpsc;
 
@@ -11,8 +11,10 @@ use onetdns_runtime::{LaneDisposition, RequestCtx, Transport};
 
 use crate::resolver::layers::FallbackLayer;
 
+use crate::cache::testing::{about_to_expire, address, new_address, Upstream as Answering, NEW};
 use crate::cache::CacheLayer;
 use crate::native::testing::*;
+use crate::resolver::chain::Chain;
 use crate::resolver::testing::over;
 
 static NONE_LEFT: Rooms = Rooms::new(|| 0);
@@ -41,8 +43,8 @@ fn bases() -> [Base; 2] {
     ]
 }
 
-fn dns64_over(base: Base) -> NativeServer {
-    let server = server_over("", base);
+fn dns64_over(chain: impl Into<Chain>) -> NativeServer {
+    let server = server_over("", chain);
     update_features(&server, |features| {
         features.dns64_prefix = Some([0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     });
@@ -210,9 +212,8 @@ fn a_query_that_waited_or_holds_room_or_is_alone_is_not_refused() {
     let net = LaneNet::new(&poller, &blocking);
     let log = QueryLog::off();
     let cx = Cx {
-        net: Net::Lane(&net),
+        net: &net,
         log: &log,
-        refresh: false,
     };
     let admitted = |exchanges| {
         let upstreams = vec![SocketAddr::from(([127, 0, 0, 1], 5399)); exchanges];
@@ -240,14 +241,37 @@ fn a_query_that_waited_or_holds_room_or_is_alone_is_not_refused() {
 }
 
 #[test]
+fn a_renewal_leaves_the_query_that_waits_for_room_as_it_is() {
+    let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
+    let net = LaneNet::new(&poller, &blocking);
+    let [_, base] = bases();
+    net.start(0, Instant::now(), 0);
+    assert!(net.admit(Some(&base)));
+    net.limit_to(&NONE_LEFT);
+    let admitted = || net.admit(Some(&base));
+    assert!(!net.renewing(1, Instant::now(), 0, admitted));
+    assert!(!net.refused(), "거절된 갱신의 자리를 기다립니다");
+    net.end(1);
+
+    net.start(1, Instant::now(), 0);
+    assert!(!admitted());
+    for run in [&admitted as &dyn Fn() -> bool, &|| true] {
+        net.renewing(2, Instant::now(), 0, run);
+        assert!(net.refused() && !net.has_room());
+        net.end(2);
+    }
+    net.end(0);
+    assert!(net.has_room());
+}
+
+#[test]
 fn a_query_takes_room_for_its_own_bytes_too() {
     let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
     let log = QueryLog::off();
     let cx = Cx {
-        net: Net::Lane(&net),
+        net: &net,
         log: &log,
-        refresh: false,
     };
     let forwarder = Forwarder::new(vec![([127, 0, 0, 1], 5399).into()], Duration::from_secs(1));
     let base = Base::from(forwarder);
@@ -311,6 +335,52 @@ fn a_long_query_keeps_no_more_than_the_room_it_took() {
         assert_eq!((kept > packet.len(), taken > 1), (keeps_all, keeps_all));
         assert!(kept < (taken + 1) * EXCHANGE_BYTES, "{kept} / {taken}");
     }
+}
+
+#[test]
+fn a_query_asked_alone_gives_its_room_back() {
+    let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
+    let net = LaneNet::new(&poller, &blocking);
+    let mut asked = Alone::new(&net);
+    asked.ask(async { (net.admit(None), net.state.borrow().held) });
+    assert_eq!(asked.next(None), Some((true, 1)));
+    assert_eq!(net.state.borrow().held, 0);
+}
+
+#[test]
+fn a_query_that_waited_renews_the_answer_it_then_meets() {
+    fn say(request: &Message) -> ResolveOutcome {
+        let mut answer = address(request, 300, NEW);
+        if request.questions[0].qtype == RecordType::AAAA {
+            answer.answers.clear();
+        }
+        ResolveOutcome::Response(answer)
+    }
+    let request = q("popular.example");
+    let layer = about_to_expire(Answering::new(say), &request);
+    let cache = layer.handle().clone();
+    let server = dns64_over(layer);
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let mut both = request.clone();
+    both.questions[0].qtype = RecordType::AAAA;
+    assert_eq!(lane.submit(&both), LaneDisposition::Submitted);
+    lane.run_until(|_| cache.remaining_secs(&request) > Some(100));
+}
+
+#[test]
+fn a_renewal_that_ends_at_once_gives_its_room_back() {
+    let request = q("popular.example");
+    let layer = about_to_expire(Answering::new(new_address), &request);
+    let cache = layer.handle().clone();
+    let due = cache.due(&request);
+    let server = server_over("", layer);
+    server.blocking.close(None);
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    assert_eq!(lane.submit(&request), LaneDisposition::Respond);
+    assert!(cache.due(&request) > due);
+    assert_eq!(lane.net.state.borrow().held, 0);
 }
 
 #[test]

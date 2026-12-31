@@ -7,18 +7,20 @@ use onetdns_control::{ControlConnection, ControlServer};
 use onetdns_core::memory::Budget;
 use onetdns_core::token::TokenIdentity;
 use onetdns_http2::{
-    DohAnswer, Errand, Need, Oblivious, ObliviousHttp, Refusal, Reply, Request, Site, Web, H1, H2,
+    AppResponse, Need, Oblivious, ObliviousMedia, Refusal, Reply, Request, Site, Web, H1, H2,
 };
-use onetdns_proto::{Message, RecordType};
-use onetdns_runtime::stream::{refusal, Asked, Next, Queries, Received, Session};
+use onetdns_proto::RecordType;
+use onetdns_runtime::stream::{refusal, Asked, Next, Promise, Queries, Received, Session};
 use onetdns_runtime::{observe, RequestCtx, Transport};
 use onetdns_tls::TlsConnection;
 
-use super::odoh::{ObliviousConn, ObliviousDoh};
-use super::ohttp::OhttpConn;
+use super::oblivious::relay::Destination;
+use super::oblivious::{
+    denied, refused_unless_query, AnswerKey, ObliviousDoh, Opened, Route, Sealed,
+};
 use super::tls::Protocol;
 use crate::cache::wire::{record_at, skip_questions};
-use crate::native::NativeServer;
+use crate::native::{NativeServer, RelayAdmission};
 
 #[derive(Clone)]
 pub(crate) struct DashboardSlot(
@@ -195,19 +197,48 @@ impl Protocol for Doh {
             certificate: tls.client_auth_identity().map(Box::from),
             dashboard: dashboard.and_then(|dashboard| dashboard.for_client(peer)),
         };
-        Http { client, version }
+        Http {
+            client,
+            version,
+            waiting: None,
+        }
     }
 }
 
 pub(super) struct Http {
     client: Client,
     version: Version,
+    waiting: Option<Box<(u32, Opened)>>,
 }
 
 enum Version {
-    H1(H1),
-    H2(Box<H2>),
+    H1(H1<Envelope>),
+    H2(Box<H2<Envelope>>),
     Web(Box<ControlConnection>),
+}
+
+enum Envelope {
+    Dns,
+    Http,
+    Sealed(Box<AnswerKey>),
+}
+
+impl Envelope {
+    fn seal(self, wire: &[u8], peer: SocketAddr) -> AppResponse<'_> {
+        match self {
+            _ if wire.is_empty() => AppResponse::Reset,
+            Envelope::Dns => dns_answer(wire),
+            Envelope::Http => AppResponse::of_http1(wire),
+            Envelope::Sealed(key) => key.seal(Ok(wire), peer),
+        }
+    }
+}
+
+fn dns_answer(wire: &[u8]) -> AppResponse<'_> {
+    AppResponse::Dns {
+        wire,
+        max_age: http_freshness_secs(wire),
+    }
 }
 
 impl Http {
@@ -236,8 +267,12 @@ impl Session for Http {
         out: &mut Vec<u8>,
     ) -> Received {
         let now = queries.now();
-        let client = &self.client;
-        let mut visit = Visit { client, queries };
+        let mut visit = Visit {
+            client: &self.client,
+            queries,
+            waiting: &mut self.waiting,
+            shakes: false,
+        };
         let received = match &mut self.version {
             Version::H1(h1) => {
                 let need = h1.receive(input, &mut visit, now, out);
@@ -248,11 +283,14 @@ impl Session for Http {
             Version::Web(web) => return web.receive(input, queries, out),
         };
         let (used, need) = received.unwrap_or_else(|error| {
-            client.record("http2_connection", format_args!("{error:?}"));
+            visit
+                .client
+                .record("http2_connection", format_args!("{error:?}"));
             (input.len(), Need::End)
         });
         let next = match need {
             Need::Input => Next::Input,
+            Need::Room if visit.shakes => Next::Handshake,
             Need::Room => Next::Room,
             Need::Output => Next::Output,
             Need::Web => return self.turn_to_web(input, queries, out),
@@ -262,17 +300,14 @@ impl Session for Http {
     }
 
     fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> Option<Next> {
+        let peer = self.client.peer;
+        let seal = |envelope: Envelope| envelope.seal(wire, peer);
         match &mut self.version {
             Version::H1(h1) => {
-                if !wire.is_empty() {
-                    h1.answer(wire, http_freshness_secs, out);
-                }
+                h1.answer(seal, out);
                 None
             }
-            Version::H2(h2) => {
-                let goes_on = h2.answer(stream, wire, http_freshness_secs, out);
-                (!goes_on).then_some(Next::End)
-            }
+            Version::H2(h2) => (!h2.answer(stream, seal, out)).then_some(Next::End),
             Version::Web(web) => web.answer(stream, wire, out),
         }
     }
@@ -286,11 +321,16 @@ impl Session for Http {
     }
 
     fn held(&self) -> usize {
-        match &self.version {
-            Version::H1(_) => 0,
-            Version::H2(h2) => h2.held(),
-            Version::Web(web) => web.held(),
-        }
+        let waiting = self.waiting.as_deref();
+        let waiting = waiting.map_or(0, |waiting| {
+            size_of_val(waiting) + waiting.1.query.capacity()
+        });
+        waiting
+            + match &self.version {
+                Version::H1(_) => 0,
+                Version::H2(h2) => h2.held(),
+                Version::Web(web) => web.held(),
+            }
     }
 
     fn stop(&mut self, out: &mut Vec<u8>) {
@@ -310,7 +350,6 @@ impl Session for Http {
     }
 }
 
-#[derive(Clone)]
 struct Client {
     doh: Arc<Doh>,
     peer: SocketAddr,
@@ -343,56 +382,18 @@ impl Client {
     ) -> Result<Option<TokenIdentity>, &'static str> {
         admit(&self.doh.handler, "doh", self.peer, query, token)
     }
-
-    fn resolve(&self, query: &[u8]) -> Result<Option<DohAnswer>, &'static str> {
-        self.admit(query, None)?;
-        let request = Message::parse(query).map_err(|error| {
-            self.record("dns_parse", error);
-            "400"
-        })?;
-        let ctx = self.ctx(Some(query), None);
-        let handler = &self.doh.handler;
-        let body = handler.respond(&request, &ctx, Instant::now());
-        Ok(body.map(|body| DohAnswer {
-            max_age: http_freshness_secs(&body),
-            body,
-        }))
-    }
-
-    fn run(&self, errand: &Errand) -> Option<Vec<u8>> {
-        let service = self.doh.oblivious.as_deref()?;
-        let resolve = |query: &[u8]| self.resolve(query);
-        let admit_relay = || self.doh.handler.admit_relay(&self.ctx(None, None));
-        let ohttp = OhttpConn {
-            gateway: service.gateway.as_ref(),
-            relays: service.ohttp_relays.as_ref(),
-            peer: self.peer,
-            doh_path: &self.doh.path,
-            resolve,
-            admit_relay,
-        };
-        let odoh = ObliviousConn {
-            service,
-            peer: self.peer,
-            resolve,
-            admit_relay,
-        };
-        let serves_ohttp = service.gateway.is_some() || service.ohttp_relays.is_some();
-        let serves_odoh = service.target.is_some() || service.proxy.is_some();
-        errand.run(
-            &self.doh.path,
-            serves_odoh.then_some(&odoh as &dyn Oblivious),
-            serves_ohttp.then_some(&ohttp as &dyn ObliviousHttp),
-        )
-    }
 }
 
 struct Visit<'a, 'q> {
     client: &'a Client,
     queries: &'a mut Queries<'q>,
+    waiting: &'a mut Option<Box<(u32, Opened)>>,
+    shakes: bool,
 }
 
 impl Site for Visit<'_, '_> {
+    type Envelope = Envelope;
+
     fn doh_path(&self) -> &str {
         &self.client.doh.path
     }
@@ -402,64 +403,127 @@ impl Site for Visit<'_, '_> {
         dashboard.map(|dashboard| dashboard as &dyn Web)
     }
 
-    fn oblivious(&self) -> bool {
-        self.client.doh.oblivious.is_some()
-    }
-
     fn relays(&self, path: &[u8]) -> bool {
         let service = self.client.doh.oblivious.as_ref();
-        service
-            .and_then(|service| service.ohttp_relays.as_ref()?.gateway(path))
-            .is_some()
+        service.is_some_and(|service| service.relays_to(path).is_some())
     }
 
-    fn ask(&mut self, stream: u32, request: Request<'_>) -> Reply<'_> {
-        let taken = match request {
-            Request::Dns { query, token } => return self.resolve(stream, query, token),
-            Request::Errand(errand) => {
-                let client = self.client.clone();
-                let held = errand.held();
-                self.queries.run(stream, held, move |promise| {
-                    if let Some(response) = client.run(&errand) {
-                        promise.keep(response);
-                    }
-                })
-            }
+    fn ask(&mut self, stream: u32, request: Request<'_>) -> Reply<'_, Envelope> {
+        match request {
+            Request::Dns { query, token } => self.resolve(stream, query, token),
+            Request::Oblivious(request) => self.route(stream, request),
             Request::Web(request) => {
                 let Some(dashboard) = self.client.dashboard.clone() else {
-                    return Reply::Status("404");
+                    return status("404");
                 };
-                self.queries.run(stream, 0, move |promise| {
+                self.leave(stream, 0, move || {
                     let Dashboard { web, peer, local } = dashboard;
-                    promise.keep(web.answer(request, peer, local.port()));
+                    web.answer(request, peer, local.port())
                 })
             }
-        };
-        if taken {
-            Reply::LaterHttp
-        } else {
-            Reply::Status("503")
         }
     }
 }
 
+fn status<'a>(status: &'static str) -> Reply<'a, Envelope> {
+    Reply::Now(AppResponse::Status(status))
+}
+
 impl Visit<'_, '_> {
-    fn resolve(&mut self, stream: u32, query: &[u8], token: Option<&str>) -> Reply<'_> {
+    fn leave(
+        &mut self,
+        stream: u32,
+        held: usize,
+        job: impl FnOnce() -> Vec<u8> + Send + 'static,
+    ) -> Reply<'_, Envelope> {
+        let job = move |promise: Promise| promise.keep(job());
+        if self.queries.run(stream, held, job) {
+            Reply::Later(Envelope::Http)
+        } else {
+            status("503")
+        }
+    }
+
+    fn resolve(&mut self, stream: u32, query: &[u8], token: Option<&str>) -> Reply<'_, Envelope> {
         let client = self.client;
         let token = match client.admit(query, token) {
             Ok(token) => token,
-            Err(status) => return Reply::Status(status),
+            Err(refused) => return status(refused),
         };
         let ctx = client.ctx(Some(query), token.as_ref());
         match self.queries.ask(stream, query, &ctx) {
-            Asked::Answer(wire) => Reply::Dns {
-                wire,
-                max_age: http_freshness_secs(wire),
-            },
-            Asked::Later => Reply::LaterDns,
+            Asked::Answer(wire) => Reply::Now(dns_answer(wire)),
+            Asked::Later => Reply::Later(Envelope::Dns),
             Asked::Full => Reply::Full,
             Asked::Silent => Reply::Silent,
         }
+    }
+
+    fn route(&mut self, stream: u32, request: Oblivious<'_>) -> Reply<'_, Envelope> {
+        let Some(service) = &self.client.doh.oblivious else {
+            return status(match request {
+                Oblivious::OdohConfigs | Oblivious::OhttpKeys => "404",
+                _ => "415",
+            });
+        };
+        match service.route(request) {
+            Route::Here(response) => Reply::Now(response),
+            Route::Open(sealed) => self.open(stream, sealed),
+            Route::Relay(to, media, message) => self.relay(stream, service, (to, media), message),
+        }
+    }
+
+    fn open(&mut self, stream: u32, sealed: Sealed<'_>) -> Reply<'_, Envelope> {
+        let (peer, path) = (self.client.peer, &self.client.doh.path);
+        let opened = match self.waiting.take().map(|waiting| *waiting) {
+            Some((of, opened)) if of == stream => opened,
+            _ if !self.queries.take_handshake() => {
+                self.shakes = true;
+                return Reply::Full;
+            }
+            _ => match sealed.open(path, peer) {
+                Ok(opened) => opened,
+                Err(refused) => return Reply::Now(refused),
+            },
+        };
+        let Opened { query, answer } = opened;
+        let refused = self.client.admit(&query, None).err().map(Err);
+        if let Some(refused) = refused.or_else(|| refused_unless_query(&query)) {
+            let refused = refused.as_deref().map_err(|status| *status);
+            return Reply::Now(answer.seal(refused, peer));
+        }
+        let ctx = self.client.ctx(Some(&query), None);
+        match self.queries.ask(stream, &query, &ctx) {
+            Asked::Answer(wire) => Reply::Now(answer.seal(Ok(wire), peer)),
+            Asked::Later => Reply::Later(Envelope::Sealed(Box::new(answer))),
+            Asked::Full => {
+                *self.waiting = Some(Box::new((stream, Opened { query, answer })));
+                Reply::Full
+            }
+            // The proxy's connection carries other clients' queries.
+            Asked::Silent => Reply::Now(AppResponse::Reset),
+        }
+    }
+
+    fn relay(
+        &mut self,
+        stream: u32,
+        service: &ObliviousDoh,
+        (to, media): (&Arc<Destination>, ObliviousMedia),
+        message: &[u8],
+    ) -> Reply<'_, Envelope> {
+        let client = self.client;
+        match client.doh.handler.admit_relay(&client.ctx(None, None)) {
+            RelayAdmission::Allow => {}
+            RelayAdmission::Drop => return Reply::Now(AppResponse::Reset),
+            RelayAdmission::Deny => return Reply::Now(denied()),
+            RelayAdmission::Throttle => return status("429"),
+        }
+        let (forwarder, to) = (service.forwarder.clone(), to.clone());
+        let message = message.to_vec();
+        self.leave(stream, message.len(), move || {
+            AppResponse::Http(forwarder.send(&to, media, &message)).into_http1()
+        })
     }
 }
 

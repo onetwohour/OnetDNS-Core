@@ -51,12 +51,12 @@ fn answer(index: usize) -> Arc<StructuredEntry> {
 
 fn put(table: &Table, index: usize, entry: Arc<StructuredEntry>) {
     table.write(table.hashed(key(index).as_slice()), |slot| {
-        slot.put(Entry::Structured(entry));
+        slot.put(Entry::Structured(entry), Marks::default());
     });
 }
 
 fn rcode(table: &Table, index: usize) -> Option<u16> {
-    match &*table.find(table.hashed(key(index).as_slice()))? {
+    match &table.find(table.hashed(key(index).as_slice()))?.entry {
         Entry::Structured(entry) => Some(entry.rcode),
         _ => None,
     }
@@ -130,12 +130,14 @@ fn keys_of_the_same_hash_keep_an_entry_each() {
         let shared = table.hashed(keys[0].as_slice());
         shared.map(|_| held.as_slice())
     });
-    table.write(one, |slot| slot.put(Entry::Structured(answer(1))));
+    let put =
+        |slot: &mut Writer<'_>, rcode| slot.put(Entry::Structured(answer(rcode)), Marks::default());
+    table.write(one, |slot| put(slot, 1));
     assert!(table.find(two).is_none(), "다른 키의 답을 찾았습니다");
-    table.write(two, |slot| slot.put(Entry::Structured(answer(2))));
+    table.write(two, |slot| put(slot, 2));
     for (key, rcode) in [(one, 1), (two, 2)] {
         assert!(
-            matches!(&*table.find(key).unwrap(), Entry::Structured(entry) if entry.rcode == rcode)
+            matches!(&table.find(key).unwrap().entry, Entry::Structured(entry) if entry.rcode == rcode)
         );
     }
 }

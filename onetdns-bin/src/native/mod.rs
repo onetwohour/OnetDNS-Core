@@ -15,6 +15,7 @@ use crate::cache::wire::WireEntryFactory;
 use crate::cache::CacheHandle;
 use crate::resolver::chain::Chain;
 
+mod alone;
 mod authority;
 pub(crate) mod backend;
 pub(crate) mod config;
@@ -26,12 +27,13 @@ mod query;
 mod response;
 mod views;
 
+pub(crate) use alone::{alone, Alone};
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use backend::{
     failure_diagnosis, note_dnssec_bogus, strip_dnssec_unless_requested, DNSSEC_BOGUS_TOTAL,
 };
 pub use backend::{Base, ForwardSlot, Recursion, ResolveFailure, ResolveOutcome};
-pub(crate) use net::{aside, finish_now, Cx};
+pub(crate) use net::{aside, Cx, LaneNet};
 pub(crate) use observe::{AnsweredBy, QueryLog};
 pub(crate) use query::RelayAdmission;
 use response::records_resp;
