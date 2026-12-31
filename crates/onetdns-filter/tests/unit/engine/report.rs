@@ -1,9 +1,10 @@
+use onetdns_core::test_alloc::kept;
 use onetdns_core::{BlockResponse, ClientInfo};
 use onetdns_proto::RecordType;
 
 use super::{RuleHits, RuleKind};
-use crate::engine::testing::{client, count, engine_with, name, rule_hits};
-use crate::engine::{ClientPolicy, EngineParts};
+use crate::engine::testing::{branching_names, client, count, engine_with, name, rule_hits};
+use crate::engine::{BlockEngine, ClientPolicy, EngineParts};
 
 #[test]
 fn counts_include_rules_limited_to_record_types() {
@@ -13,6 +14,79 @@ fn counts_include_rules_limited_to_record_types() {
         BlockResponse::NxDomain,
     );
     assert_eq!((eng.block_count(), eng.allow_count()), (3, 3));
+}
+
+#[test]
+fn rules_limited_to_record_types_count_their_hits() {
+    let lists = [
+        (
+            "ads.txt",
+            "||a.example^$dnstype=A\n||b.example^$dnstype=~MX\n",
+        ),
+        ("more.txt", "||b.example^$dnstype=MX\n"),
+    ];
+    let lists = lists.map(|(name, rules)| (name.to_string(), rules.to_string()));
+    let allow = "||ok.a.example^$dnstype=A\n";
+    let eng = crate::build_from_named(&lists, allow, BlockResponse::NxDomain);
+    let eng = eng.with_hit_tracking(true);
+    for asked in ["a.example.", "x.a.example.", "b.example.", "ok.a.example."] {
+        count(&eng, asked, client());
+    }
+    let hits = |rule: &str, kind, hits| RuleHits {
+        rule: rule.to_string(),
+        kind,
+        client: None,
+        hits,
+    };
+    assert_eq!(
+        eng.top_rule_hits(10),
+        [
+            hits("a.example", RuleKind::Block, 2),
+            hits("b.example", RuleKind::Block, 1),
+            hits("ok.a.example", RuleKind::Allow, 1),
+        ]
+    );
+    let stats = eng.source_stats().into_iter();
+    let stats: Vec<_> = stats
+        .map(|stat| (stat.source, stat.rules, stat.hits))
+        .collect();
+    assert_eq!(stats, [(Some("ads.txt".to_string()), 2, 3), (None, 1, 1)]);
+}
+
+#[test]
+fn the_names_of_every_rule_count_what_they_hold() {
+    let named = |rule: &str| {
+        let names = branching_names(1 << 10);
+        names
+            .map(|name| rule.replace("NAME", &format!("{name}.test")))
+            .collect::<Vec<_>>()
+    };
+    let with_rules = |block: &str, allow: &str| {
+        let [block, allow] = [block, allow].map(|rule| named(rule).join("\n"));
+        crate::build_from_str(&block, &allow, BlockResponse::NxDomain)
+    };
+    let with_client = |block: &str, allow: &str| {
+        let net = vec!["10.0.0.0/8".parse().unwrap()];
+        let policy = ClientPolicy::new(net, &named(block), &named(allow), false);
+        BlockEngine::empty(BlockResponse::NxDomain).with_clients(vec![policy])
+    };
+    type Build<'a> = &'a dyn Fn(&str, &str) -> BlockEngine;
+    let cases: [(Build, &str); 3] = [
+        (&with_rules, "||NAME^"),
+        (&with_rules, "||NAME^$dnstype=A"),
+        (&with_client, "NAME"),
+    ];
+    for (build, rule) in cases {
+        let empty = kept(|| build("", ""));
+        for (block, allow) in [(rule, ""), ("", rule), (rule, rule)] {
+            let counted = build(block, allow).domain_storage_bytes();
+            let kept = kept(|| build(block, allow)) - empty;
+            assert!(
+                kept.abs_diff(counted) < kept / 8,
+                "{block:?} {allow:?}: {counted} 바이트로 셌지만 {kept} 바이트를 쥡니다"
+            );
+        }
+    }
 }
 
 #[test]

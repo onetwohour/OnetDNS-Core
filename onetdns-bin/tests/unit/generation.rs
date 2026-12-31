@@ -130,9 +130,7 @@ fn the_loop_closes_the_dashboard_when_no_generation_follows_a_reload() {
     let text = format!(
         "listen = [\"{}\"]\nworkers = 1\nbackend = \"forward\"\n\
          upstream_urls = [\"udp://192.0.2.1:53\"]\ncontrol_listen = \"{control}\"\n\
-         control_token = \"hot-apply-test-token-0123456789\"\n\
-         [[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\n\
-         upstreams = [\"192.0.2.9\"]\n",
+         control_token = \"hot-apply-test-token-0123456789\"\n",
         free_addr()
     );
     std::fs::write(&path, &text).unwrap();
@@ -155,7 +153,8 @@ fn the_loop_closes_the_dashboard_when_no_generation_follows_a_reload() {
             let restart = move || {
                 std::thread::spawn(move || {
                     std::thread::spawn(move || {
-                        control_request(control, "POST", "/v1/config/apply", "min_ttl = 120\n")
+                        let restarting = "run_as_user = \"nobody\"\n";
+                        control_request(control, "POST", "/v1/config/apply", restarting)
                     });
                     std::thread::sleep(WAIT);
                     stop_late.raise();
@@ -590,16 +589,17 @@ fn a_change_that_restarts_into_a_broken_zone_file_is_refused() {
              backend = \"forward\"\n\
              upstream_urls = [\"udp://192.0.2.1:53\"]\n\
              control_listen = \"{control}\"\n\
-             control_token = \"hot-apply-test-token-0123456789\"\n\
-             [[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\n\
-             upstreams = [\"192.0.2.9\"]\n"
+             control_token = \"hot-apply-test-token-0123456789\"\n"
     );
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
     let server = Running::serving(cfg, None, Some(path.clone()), ServeShared::default());
     let before = std::fs::read_to_string(&path).unwrap();
 
-    let snippet = format!("min_ttl = 120\n{}", zone_entry(&root, "torn.test"));
+    let snippet = format!(
+        "run_as_user = \"nobody\"\n{}",
+        zone_entry(&root, "torn.test")
+    );
     let file = root.join("torn.test.zone");
     let whole = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
@@ -1013,7 +1013,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 }
 
 #[test]
-fn client_routes_make_chain_changes_announce_a_restart() {
+fn a_change_that_restarts_the_service_is_announced() {
     let dns = free_addr();
     let control = free_addr();
     let root = ScratchDir::new();
@@ -1025,9 +1025,7 @@ fn client_routes_make_chain_changes_announce_a_restart() {
              backend = \"forward\"\n\
              upstream_urls = [\"udp://192.0.2.1:53\"]\n\
              control_listen = \"{control}\"\n\
-             control_token = \"hot-apply-test-token-0123456789\"\n\
-             [[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\n\
-             upstreams = [\"192.0.2.9\"]\n"
+             control_token = \"hot-apply-test-token-0123456789\"\n"
     );
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
@@ -1053,68 +1051,108 @@ fn client_routes_make_chain_changes_announce_a_restart() {
     };
     let schema = control_request(control, "GET", "/v1/config/schema", "");
     let hot = keys(&schema, "hot_reload_keys");
-    let conditional = keys(&schema, "conditional_hot_reload_keys");
-    assert!(!hot.contains(&"min_ttl".to_string()), "{hot:?}");
-    assert!(
-        conditional.contains(&"min_ttl".to_string()),
-        "{conditional:?}"
-    );
+    assert!(!hot.contains(&"run_as_user".to_string()), "{hot:?}");
     assert!(hot.contains(&"block_rules".to_string()), "{hot:?}");
 
-    let preview = control_request(control, "POST", "/v1/config/diff", "min_ttl = 120\n");
-    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
-    assert!(preview.contains("\"restart_required\":true"), "{preview}");
-    let preview = control_request(
-        control,
-        "POST",
-        "/v1/config/diff",
-        "block_rules = [\"||blocked.test^\"]\n",
-    );
-    assert_eq!(keys(&preview, "hot_reload"), ["block_rules"]);
-    assert!(preview.contains("\"restart_required\":false"), "{preview}");
-
-    let preview = control_request(control, "POST", "/v1/config/set/diff", "{\"min_ttl\":120}");
-    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
-    assert!(preview.contains("\"restart_required\":true"), "{preview}");
-    let preview = control_request(
-        control,
-        "POST",
-        "/v1/config/set/diff",
-        "{\"block_rules\":[\"||blocked.test^\"]}",
-    );
-    assert_eq!(keys(&preview, "hot_reload"), ["block_rules"]);
-    assert!(preview.contains("\"restart_required\":false"), "{preview}");
-    let preview = control_request(control, "POST", "/v1/config/set/diff", "{\"min_ttl\":null}");
-    assert!(preview.contains("\"restart_required\":false"), "{preview}");
-    let rejected = control_request(control, "POST", "/v1/config/set/diff", "{\"no_such\":1}");
+    let post = |path: &str, body: &str| control_request(control, "POST", path, body);
+    let restarts = |response: &str| {
+        let restarts = response.contains("\"restart_required\":true");
+        assert!(restarts || response.contains("\"restart_required\":false"));
+        restarts
+    };
+    for (path, cold, hot) in [
+        (
+            "/v1/config/diff",
+            "run_as_user = \"nobody\"\n",
+            "block_rules = [\"||blocked.test^\"]\n",
+        ),
+        (
+            "/v1/config/set/diff",
+            "{\"run_as_user\":\"nobody\"}",
+            "{\"block_rules\":[\"||blocked.test^\"]}",
+        ),
+    ] {
+        let preview = post(path, cold);
+        assert_eq!(keys(&preview, "service_restart"), ["run_as_user"]);
+        assert!(restarts(&preview), "{preview}");
+        let preview = post(path, hot);
+        assert_eq!(keys(&preview, "hot_reload"), ["block_rules"]);
+        assert!(!restarts(&preview), "{preview}");
+    }
+    let set = "/v1/config/set/diff";
+    assert!(!restarts(&post(set, "{\"run_as_user\":null}")));
+    let rejected = post(set, "{\"no_such\":1}");
     assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
 
     let saved = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("min_ttl = 120\n{saved}")).unwrap();
+    std::fs::write(&path, format!("run_as_user = \"nobody\"\n{saved}")).unwrap();
     let status = control_request(control, "GET", "/v1/config/status", "");
-    assert_eq!(keys(&status, "changed_keys"), ["min_ttl"]);
-    assert_eq!(keys(&status, "service_restart"), ["min_ttl"]);
-    assert!(status.contains("\"restart_required\":true"), "{status}");
-    assert_eq!(keys(&status, "conditional_hot_reload_keys"), conditional);
-    let preview = control_request(control, "POST", "/v1/config/set/diff", "{\"min_ttl\":120}");
-    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
+    assert_eq!(keys(&status, "changed_keys"), ["run_as_user"]);
+    assert_eq!(keys(&status, "service_restart"), ["run_as_user"]);
+    assert!(restarts(&status), "{status}");
+    let preview = post(set, "{\"run_as_user\":\"nobody\"}");
+    assert_eq!(keys(&preview, "service_restart"), ["run_as_user"]);
     assert!(keys(&preview, "changed").is_empty(), "{preview}");
-    let preview = control_request(
-        control,
-        "POST",
-        "/v1/config/set/diff",
-        "{\"block_rules\":[\"||blocked.test^\"]}",
-    );
+    let preview = post(set, "{\"block_rules\":[\"||blocked.test^\"]}");
     assert_eq!(keys(&preview, "hot_reload"), ["block_rules"]);
-    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
-    assert!(preview.contains("\"restart_required\":true"), "{preview}");
+    assert_eq!(keys(&preview, "service_restart"), ["run_as_user"]);
+    assert!(restarts(&preview), "{preview}");
     std::fs::write(&path, saved).unwrap();
 
-    let applied = control_request(control, "POST", "/v1/config/apply", "min_ttl = 120\n");
+    let applied = post("/v1/config/apply", "run_as_user = \"nobody\"\n");
     assert!(
         applied.contains("\"mode\":\"service_restart\""),
         "{applied}"
     );
+
+    server.stop().unwrap();
+}
+
+#[test]
+fn client_upstreams_change_without_a_restart() {
+    use crate::testing::{ask_udp, upstream_answering};
+    use std::net::Ipv4Addr;
+
+    let answers = [1, 2, 3].map(|last| Ipv4Addr::new(192, 0, 2, last));
+    let [default, first, second] = answers.map(upstream_answering);
+    let (dns, control) = (free_addr(), free_addr());
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://{default}\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n"
+    );
+    let root = ScratchDir::new();
+    let path = root.join("OnetDNS.toml");
+    std::fs::write(&path, &text).unwrap();
+    let server = Running::serving(
+        Config::from_toml_str(&text).unwrap(),
+        None,
+        Some(path),
+        ServeShared::default(),
+    );
+    let routed = |upstream: &str| {
+        let clients = format!(
+            "clients = [{{ name = \"routed\", ids = [\"127.0.0.1\"], upstreams = [\"{upstream}\"] }}]\n"
+        );
+        control_request(control, "POST", "/v1/config/apply", &clients)
+    };
+    let asked = |id| ask_udp(dns, id, "routed.test");
+    assert_eq!(asked(1), Ok(answers[0]));
+    for (id, upstream, answer) in [(2, first, answers[1]), (3, second, answers[2])] {
+        let applied = routed(&format!("udp://{upstream}"));
+        assert!(applied.contains("\"mode\":\"hot_reload\""), "{applied}");
+        assert_eq!(asked(id), Ok(answer));
+    }
+    let refused = routed(&format!("udp://{dns}"));
+    assert!(refused.starts_with("HTTP/1.1 4"), "{refused}");
+    assert_eq!(asked(4), Ok(answers[2]));
+    let applied = control_request(control, "POST", "/v1/config/apply", "clients = []\n");
+    assert!(applied.contains("\"mode\":\"hot_reload\""), "{applied}");
+    assert_eq!(asked(5), Ok(answers[0]));
 
     server.stop().unwrap();
 }

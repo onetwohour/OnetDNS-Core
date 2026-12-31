@@ -173,10 +173,6 @@ fn config_status_detects_disk_runtime_divergence() {
     assert!(status.contains("cache_size"), "{status}");
     assert!(
         status.contains("\"service_restart\":[],\"restart_required\":false"),
-        "클라이언트 경로가 없으면 체인 설정은 무중단입니다: {status}"
-    );
-    assert!(
-        status.contains("\"conditional_hot_reload_keys\":[\"clients\"]"),
         "{status}"
     );
 

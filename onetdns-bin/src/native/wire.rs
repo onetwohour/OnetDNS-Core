@@ -144,8 +144,7 @@ impl NativeServer {
         }
 
         let key = asking.scanned.canonical_qname();
-        let route = self.client_upstreams.find(client);
-        let chain = route.unwrap_or(&features.chain);
+        let chain = features.chains.of(client);
         if chain.precedes_zones(key, asking.qtype) {
             return Err(checked);
         }
@@ -153,7 +152,7 @@ impl NativeServer {
         let zone = zones.as_deref();
         let zone = zone.and_then(|zones| zones.zone_answering_key(key, asking.qtype));
         match zone {
-            Some(zone) if asking.zone_answers(zone, chain, out) => {}
+            Some(zone) if asking.zone_answers(zone, out) => {}
             None if asking.cache_answers(chain, now, out) => {}
             _ => return Err(checked),
         }
@@ -277,7 +276,7 @@ impl NativeServer {
 }
 
 impl Asking<'_, '_> {
-    fn zone_answers(&self, zone: &Zone, chain: &Chain, out: &mut Writer) -> bool {
+    fn zone_answers(&self, zone: &Zone, out: &mut Writer) -> bool {
         let (features, filter) = (&self.under.features, &self.under.filter);
         if !features.wire.lanes.authority || filter.has_rpz_ip() {
             return false;
@@ -295,7 +294,7 @@ impl Asking<'_, '_> {
                 udp_payload: features.edns_buffer.0,
                 dnssec_ok: edns.dnssec_ok,
             }),
-            minimal: chain.minimal_responses,
+            minimal: features.chains.minimal_responses,
         };
         let longest = out.limit();
         out.limit_to(self.room);

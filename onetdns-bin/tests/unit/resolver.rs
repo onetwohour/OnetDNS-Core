@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::cache::testing::{address, keep, query, OLD};
 
 /// A forward base, as a recursive one would send probes to the roots.
-fn default_chain() -> DefaultChain {
+fn builder() -> ChainBuilder {
     let block_ttl = Arc::new(AtomicU32::new(10));
     let local_ttl = Arc::new(AtomicU32::new(10));
-    DefaultChain {
+    ChainBuilder {
         base: ResolverBase {
             forward_slot: native::ForwardSlot::default(),
             recurse: RecursiveBase {
@@ -40,6 +40,14 @@ fn forward_config() -> Config {
     cfg.backend = BackendKind::Forward;
     cfg.listen = vec!["127.0.0.1:5399".parse().unwrap()];
     cfg
+}
+
+fn client(net: &str, upstreams: &[&str]) -> onetdns_config::ClientConfig {
+    onetdns_config::ClientConfig {
+        ids: vec![net.parse().unwrap()],
+        upstreams: upstreams.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -75,41 +83,171 @@ fn an_expired_answer_waits_for_its_renewal_as_long_as_set() {
 }
 
 #[test]
-fn preparing_a_chain_leaves_the_running_one_alone() {
-    let chain = default_chain();
-    let cfg = forward_config();
-    let running = chain.install(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
-    let old_jobs = chain.recursor_jobs.restart();
+fn preparing_chains_leaves_the_running_ones_alone() {
+    let builder = builder();
+    let mut cfg = forward_config();
+    cfg.clients = vec![client("192.0.2.1/32", &["198.51.100.1"])];
+    let prepared = |cfg: &Config| builder.prepare(&ChainPlan::new(cfg));
+    let running = builder.install(prepared(&cfg).unwrap());
+    let old_jobs = builder.recursor_jobs.restart();
+    let refused = |broken: &Config| prepared(broken).err().expect("쓸 수 없는 업스트림");
 
     let mut broken = cfg.clone();
     broken.fallback_upstreams = vec!["127.0.0.1:5399".to_string()];
-    assert!(chain.prepare(&ChainPlan::new(&broken)).is_err());
+    assert!(refused(&broken).contains("fallback_upstreams"));
     broken.fallback_upstreams = vec!["tls://dns.example".to_string()];
     broken.bootstrap.clear();
-    assert!(
-        chain.prepare(&ChainPlan::new(&broken)).is_err(),
-        "예비 업스트림을 하나도 풀지 못했는데 적용됐습니다"
+    assert_eq!(
+        refused(&broken),
+        "None of the fallback upstream DNS servers could be resolved"
     );
-    drop(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
+    let mut broken = cfg.clone();
+    broken.clients = vec![
+        client("192.0.2.1/32", &[]),
+        client("192.0.2.2/32", &["invalid-upstream"]),
+    ];
+    assert_eq!(
+        refused(&broken),
+        "clients[1].upstreams has no usable DNS server"
+    );
+    broken.clients[1].upstreams = vec!["127.0.0.1:5399".to_string()];
+    assert!(refused(&broken).contains("clients[1].upstreams"));
+    drop(prepared(&cfg).unwrap());
 
-    let slot = chain.cache_slot.get().unwrap();
-    assert!(slot.ptr_eq(running.chain.cache().unwrap()));
+    let serves = |chains: &Chains| {
+        let (kept, own) = (builder.cache_slot.kept(), chains.caches());
+        kept.len() == 2 && kept.iter().zip(own).all(|(kept, own)| kept.ptr_eq(own))
+    };
+    assert!(serves(&running));
     assert!(!old_jobs.is_raised());
 
-    let installed = chain.install(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
-    let slot = chain.cache_slot.get().unwrap();
-    assert!(slot.ptr_eq(installed.chain.cache().unwrap()));
-    assert!(!slot.ptr_eq(running.chain.cache().unwrap()));
+    let installed = builder.install(prepared(&cfg).unwrap());
+    assert!(serves(&installed));
+    assert!(!serves(&running));
     assert!(old_jobs.is_raised());
 }
 
-fn shared_context(cfg: &Config, kind: &ChainBase) -> String {
+fn from<'a>(
+    source: &str,
+    client_id: Option<onetdns_core::ClientId<'a>>,
+) -> onetdns_core::ClientInfo<'a> {
+    onetdns_core::ClientInfo {
+        source_ip: source.parse().unwrap(),
+        client_id,
+        transport: onetdns_core::Transport::Do53Udp,
+        authenticated: false,
+    }
+}
+
+fn chains_for(clients: Vec<onetdns_config::ClientConfig>) -> Chains {
+    let mut cfg = forward_config();
+    cfg.clients = clients;
+    let builder = builder();
+    builder.install(builder.prepare(&ChainPlan::new(&cfg)).unwrap())
+}
+
+#[test]
+fn a_client_takes_its_upstreams_from_its_first_profile() {
+    let chains = chains_for(vec![
+        client("192.0.2.0/25", &[]),
+        client("192.0.2.0/24", &["198.51.100.53"]),
+    ]);
+    let mode = |source: &str| chains.of(&from(source, None)).mode();
+    assert_eq!(
+        ["192.0.2.1", "192.0.2.200", "198.51.100.1"].map(mode),
+        ["backend", "client_route", "backend"]
+    );
+}
+
+#[test]
+fn a_client_route_finds_its_device_by_the_mac_it_names() {
+    let mut tv = client("192.0.2.1/32", &["192.0.2.53"]);
+    tv.mac = vec!["AA-BB-CC-DD-EE-0F".to_string()];
+    let chains = chains_for(vec![tv]);
+    let mode = |last: u8| {
+        let mac = onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, last]);
+        let device = from("198.51.100.1", Some(onetdns_core::ClientId::Neighbor(mac)));
+        chains.of(&device).mode()
+    };
+    assert_eq!([0x0f, 0x10].map(mode), ["client_route", "backend"]);
+}
+
+#[test]
+fn clients_with_the_same_upstreams_share_a_chain() {
+    let chains = chains_for(vec![
+        client("192.0.2.1/32", &["198.51.100.1"]),
+        client("192.0.2.2/32", &["198.51.100.2"]),
+        client("192.0.2.3/32", &["198.51.100.1"]),
+    ]);
+    let chain = |source: &str| chains.of(&from(source, None));
+    assert!(std::ptr::eq(chain("192.0.2.1"), chain("192.0.2.3")));
+    assert!(!std::ptr::eq(chain("192.0.2.1"), chain("192.0.2.2")));
+    assert_eq!(chains.caches().count(), 3);
+}
+
+#[test]
+fn client_routes_answer_through_the_front_of_the_default_chain() {
+    let chains = chains_for(vec![client("192.0.2.1/32", &["198.51.100.1"])]);
+    let routed = chains.of(&from("192.0.2.1", None));
+    assert_eq!(routed.mode(), "client_route");
+    assert!(Arc::ptr_eq(&routed.front, &chains.default_chain().front));
+}
+
+#[test]
+fn installed_chains_minimize_answers_only_when_set() {
+    for minimal in [false, true] {
+        let mut cfg = forward_config();
+        cfg.minimal_responses = minimal;
+        let builder = builder();
+        let chains = builder.install(builder.prepare(&ChainPlan::new(&cfg)).unwrap());
+        assert_eq!(chains.minimal_responses, minimal);
+    }
+}
+
+#[test]
+fn only_what_routes_a_client_rebuilds_the_chains() {
+    let mut now = forward_config();
+    now.clients = vec![client("192.0.2.1/32", &["198.51.100.1"])];
+    let plan = ChainPlan::new(&now);
+    let rebuilds = |change: fn(&mut Config)| {
+        let mut next = now.clone();
+        change(&mut next);
+        ChainPlan::new(&next) != plan
+    };
+    assert!(!rebuilds(|cfg| cfg.clients[0].name = "phone".into()));
+    assert!(!rebuilds(|cfg| cfg.clients[0].disable_filtering = true));
+    assert!(!rebuilds(|cfg| cfg
+        .clients
+        .push(client("192.0.2.2/32", &[]))));
+    assert!(rebuilds(|cfg| cfg
+        .clients
+        .insert(0, client("192.0.2.2/32", &[]))));
+    assert!(rebuilds(|cfg| cfg.clients[0]
+        .ids
+        .push("192.0.2.2/32".parse().unwrap())));
+    assert!(rebuilds(|cfg| cfg.clients[0]
+        .mac
+        .push("00:11:22:33:44:55".into())));
+    assert!(rebuilds(
+        |cfg| cfg.clients[0].upstreams = vec!["198.51.100.2".into()]
+    ));
+    assert!(rebuilds(|cfg| cfg.query_timeout_secs += 1));
+    assert!(rebuilds(
+        |cfg| cfg.upstream_strategy = UpstreamStrategy::UserOrder
+    ));
+    assert!(rebuilds(|cfg| cfg.upstream_concurrency += 1));
+}
+
+fn shared_context(cfg: &Config) -> String {
     let plan = ChainPlan::new(cfg);
-    let cachedb = plan
-        .cachedb
-        .clone()
-        .expect("the shared cache is configured");
-    shared_cache_context(&plan, &cachedb, kind)
+    let cachedb = plan.cachedb.as_ref();
+    let cachedb = cachedb.expect("the shared cache is configured");
+    let kind = plan.client_upstreams.first();
+    shared_cache_context(
+        &plan,
+        cachedb,
+        kind.map_or(ChainBase::Planned, ChainBase::Route),
+    )
 }
 
 #[test]
@@ -117,7 +255,7 @@ fn the_shared_scope_follows_upstream_order_and_proxy() {
     let mut cfg = forward_config();
     cfg.cachedb_redis_host = Some("127.0.0.1".to_string());
     cfg.upstreams = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
-    let context = |cfg: &Config| shared_context(cfg, &ChainBase::Planned(None));
+    let context = shared_context;
     let mut reversed = cfg.clone();
     reversed.upstreams.reverse();
     assert_eq!(context(&cfg), context(&reversed));
@@ -149,7 +287,7 @@ fn external_cache_context_follows_the_resolution_context() {
     let mut base = forward_config();
     base.cachedb_redis_host = Some("127.0.0.1".to_string());
     base.upstreams = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
-    let context = |cfg: &Config| shared_context(cfg, &ChainBase::Planned(None));
+    let context = shared_context;
     let original = context(&base);
 
     let changes: Vec<(&str, fn(&mut Config))> = vec![
@@ -243,24 +381,24 @@ fn external_cache_context_follows_the_resolution_context() {
     split_case.split_forward = vec!["CORP.test.".into()];
     assert_eq!(context(&split), context(&split_case));
 
-    let route = |upstreams: &str| ChainBase::Route {
-        upstreams: upstreams.to_string(),
-        anchors: None,
+    let routed = |cfg: &Config, upstreams: &[&str]| {
+        let mut cfg = cfg.clone();
+        cfg.clients = vec![client("198.51.100.1/32", upstreams)];
+        context(&cfg)
     };
-    let route_a = shared_context(&base, &route("192.0.2.9"));
+    let route_a = routed(&base, &["192.0.2.9"]);
     assert_ne!(route_a, original, "client route");
-    assert_ne!(
-        route_a,
-        shared_context(&base, &route("192.0.2.10")),
-        "route upstreams"
-    );
+    assert_ne!(route_a, routed(&base, &["192.0.2.10"]), "route upstreams");
+    let pair = routed(&base, &["192.0.2.9", "192.0.2.10"]);
+    let reversed = routed(&base, &["192.0.2.10", "192.0.2.9", "192.0.2.10"]);
+    assert_eq!(pair, reversed, "route upstream order");
     let mut validating = recurse.clone();
     validating.dnssec = true;
     let mut stricter = validating.clone();
     stricter.dnssec_strict = !stricter.dnssec_strict;
     assert_ne!(
-        shared_context(&validating, &route("192.0.2.9")),
-        shared_context(&stricter, &route("192.0.2.9")),
+        routed(&validating, &["192.0.2.9"]),
+        routed(&stricter, &["192.0.2.9"]),
         "the recursive backend validates client route answers too"
     );
 
@@ -294,42 +432,37 @@ impl crate::resolver::testing::Resolver for CdRecorder {
     }
 }
 
-fn recorded(
-    layers: &ChainLayers,
-    cfg: &Config,
-    kind: &ChainBase,
-    shared: Option<&Arc<redis::RedisClient>>,
-) -> (Chain, Arc<CdRecorder>) {
+fn recorded(common: &Common<'_>, kind: ChainBase<'_>) -> (Chain, Arc<CdRecorder>) {
     let upstream = Arc::new(CdRecorder(Mutex::default()));
     let backend = Backend::One(upstream.clone().into());
-    let chain = layers.assemble(&ChainPlan::new(cfg), backend, kind, shared);
+    let chain = builder().layers.assemble(common, backend, kind);
     (chain.unwrap(), upstream)
 }
 
 #[test]
 fn validation_wraps_every_forwarding_base() {
-    let route = || ChainBase::Route {
-        upstreams: "192.0.2.9".to_string(),
-        anchors: None,
-    };
     let cases = [
-        (BackendKind::Forward, true, ChainBase::Planned(None), true),
-        (BackendKind::Split, true, ChainBase::Planned(None), true),
-        (BackendKind::Recurse, true, ChainBase::Planned(None), false),
-        (BackendKind::Recurse, true, route(), true),
-        (BackendKind::Forward, true, route(), true),
-        (BackendKind::Recurse, false, route(), false),
+        (BackendKind::Forward, true, false, true),
+        (BackendKind::Split, true, false, true),
+        (BackendKind::Recurse, true, false, false),
+        (BackendKind::Recurse, true, true, true),
+        (BackendKind::Forward, true, true, true),
+        (BackendKind::Recurse, false, true, false),
     ];
-    let chain = default_chain();
-    for (backend, dnssec, kind, validates) in cases {
+    let builder = builder();
+    for (backend, dnssec, route, validates) in cases {
         let mut cfg = forward_config();
         cfg.backend = backend;
         cfg.dnssec = dnssec;
-        let label = format!(
-            "{backend:?} dnssec={dnssec} route={}",
-            matches!(kind, ChainBase::Route { .. })
-        );
-        let (assembled, upstream) = recorded(&chain.layers, &cfg, &kind, None);
+        cfg.clients = vec![client("198.51.100.1/32", &["192.0.2.9"])];
+        let label = format!("{backend:?} dnssec={dnssec} route={route}");
+        let plan = ChainPlan::new(&cfg);
+        let kind = match route {
+            true => ChainBase::Route(&plan.client_upstreams[0]),
+            false => ChainBase::Planned,
+        };
+        let common = builder.layers.common(&plan, None).unwrap();
+        let (assembled, upstream) = recorded(&common, kind);
         let query = onetdns_proto::Message::query(
             7,
             onetdns_proto::Name::from_str("example.com.").unwrap(),
@@ -349,12 +482,9 @@ fn split_local_answers_mark_the_cache_of_their_own_chain() {
     let mut cfg = forward_config();
     cfg.backend = BackendKind::Split;
     cfg.local_a = vec![("router.lan".to_string(), "192.168.1.1".parse().unwrap())];
-    let (chain, _) = recorded(
-        &default_chain().layers,
-        &cfg,
-        &ChainBase::Planned(None),
-        None,
-    );
+    let plan = ChainPlan::new(&cfg);
+    let common = builder().layers.common(&plan, None).unwrap();
+    let (chain, _) = recorded(&common, ChainBase::Planned);
     let query = onetdns_proto::Message::query(
         7,
         onetdns_proto::Name::from_str("router.lan.").unwrap(),
@@ -368,36 +498,96 @@ fn split_local_answers_mark_the_cache_of_their_own_chain() {
 }
 
 #[test]
-fn routes_share_the_default_chain_shared_cache_client() {
-    let fake = crate::cache::redis::testing::FakeRedis::start(Default::default());
+fn local_addresses_answer_only_where_the_names_are_split() {
+    let mut cfg = forward_config();
+    cfg.backend = BackendKind::Split;
+    cfg.dnssec = false;
+    let host = "host.corp.example";
+    cfg.local_a = vec![(host.to_string(), "192.0.2.1".parse().unwrap())];
+    cfg.clients = vec![client("198.51.100.1/32", &["192.0.2.9"])];
+    let plan = ChainPlan::new(&cfg);
+    let common = builder().layers.common(&plan, None).unwrap();
+    let route = ChainBase::Route(&plan.client_upstreams[0]);
+    for (kind, asked) in [(ChainBase::Planned, 0), (route, 1)] {
+        let (chain, upstream) = recorded(&common, kind);
+        chain.resolve_outcome(&query(host));
+        assert_eq!(upstream.0.lock_recover().len(), asked);
+    }
+}
+
+struct Unreachable;
+
+impl crate::resolver::testing::Resolver for Unreachable {
+    fn resolve(&self, _: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
+        None
+    }
+}
+
+#[test]
+fn every_chain_asks_the_fallback_upstreams_when_its_own_fail() {
+    let answer = Ipv4Addr::new(192, 0, 2, 77);
+    let mut cfg = forward_config();
+    cfg.dnssec = false;
+    cfg.fallback_upstreams = vec![crate::testing::upstream_answering(answer).to_string()];
+    cfg.clients = vec![client("198.51.100.1/32", &["192.0.2.9"])];
+    let plan = ChainPlan::new(&cfg);
+    let common = builder().layers.common(&plan, None).unwrap();
+    let route = ChainBase::Route(&plan.client_upstreams[0]);
+    for kind in [ChainBase::Planned, route] {
+        let own = Backend::One(Arc::new(Unreachable).into());
+        let chain = builder().layers.assemble(&common, own, kind).unwrap();
+        let outcome = chain.resolve_outcome(&query("host.corp.example"));
+        let response = outcome.into_response().unwrap();
+        assert_eq!(response.answers[0].rdata, onetdns_proto::RData::A(answer));
+    }
+}
+
+fn with_shared_cache(redis: &crate::cache::redis::testing::FakeRedis) -> Config {
     let mut cfg = forward_config();
     cfg.cachedb_redis_host = Some("127.0.0.1".to_string());
-    cfg.cachedb_redis_port = fake.addr.port();
+    cfg.cachedb_redis_port = redis.addr.port();
     cfg.cachedb_redis_secret = "0123456789abcdef0123456789abcdef".into();
-    let plan = ChainPlan::new(&cfg);
-    let chain = default_chain();
-    let installed = chain.install(chain.prepare(&plan).unwrap());
-    let shared = installed
-        .shared_cache
-        .clone()
-        .expect("the plan uses the shared cache");
-    shared.wait_until_connected();
-    let kind = ChainBase::Route {
-        upstreams: "192.0.2.9".to_string(),
-        anchors: None,
-    };
-    let (route, _) = recorded(&chain.layers, &cfg, &kind, Some(&shared));
-    let query = |name: &str| {
-        onetdns_proto::Message::query(
-            7,
-            onetdns_proto::Name::from_str(name).unwrap(),
-            onetdns_proto::RecordType::A,
-        )
-    };
-    for (chain, name) in [
-        (&installed.chain, "default.example."),
-        (&route, "route.example."),
+    cfg.clients = vec![client("198.51.100.1/32", &["192.0.2.9"])];
+    cfg
+}
+
+#[test]
+fn every_chain_uses_the_anchors_that_recursion_updates() {
+    let fake = crate::cache::redis::testing::FakeRedis::start(Default::default());
+    for (backend, recursor) in [
+        (BackendKind::Recurse, true),
+        (BackendKind::Split, true),
+        (BackendKind::Forward, false),
     ] {
+        let mut cfg = with_shared_cache(&fake);
+        cfg.backend = backend;
+        cfg.dnssec = true;
+        let plan = ChainPlan::new(&cfg);
+        let updated: Option<TrustAnchors> =
+            recursor.then(|| Arc::new(SnapshotCell::from_pointee(Vec::new())));
+        let common = builder().layers.common(&plan, updated.clone()).unwrap();
+        let (anchors, _) = common.validation.clone().unwrap();
+        assert!(updated.is_none_or(|updated| Arc::ptr_eq(&updated, &anchors)));
+        let route = ChainBase::Route(&plan.client_upstreams[0]);
+        for kind in [ChainBase::Planned, route] {
+            let (chain, _) = recorded(&common, kind);
+            let shared = chain.cached.source.shared.as_ref().unwrap();
+            assert!(Arc::ptr_eq(shared.anchors().unwrap(), &anchors));
+        }
+    }
+}
+
+#[test]
+fn routes_share_the_default_chain_shared_cache_client() {
+    let fake = crate::cache::redis::testing::FakeRedis::start(Default::default());
+    let cfg = with_shared_cache(&fake);
+    let plan = ChainPlan::new(&cfg);
+    let common = builder().layers.common(&plan, None).unwrap();
+    let (_, shared) = common.shared_cache.clone().unwrap();
+    shared.wait_until_connected();
+    let (default, _) = recorded(&common, ChainBase::Planned);
+    let (route, _) = recorded(&common, ChainBase::Route(&plan.client_upstreams[0]));
+    for (chain, name) in [(&default, "default.example."), (&route, "route.example.")] {
         chain.resolve_outcome(&query(name));
     }
     shared.wait_for_writes();

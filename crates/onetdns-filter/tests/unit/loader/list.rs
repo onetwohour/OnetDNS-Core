@@ -220,17 +220,14 @@ fn describe(parts: EngineParts) -> Vec<String> {
         set("rewrite_nodata".into(), &parts.rewrite_nodata),
         set("rewrite_nxdomain".into(), &parts.rewrite_nxdomain),
     ];
-    for (rtype, typed) in &parts.typed_block {
-        out.push(set(format!("typed {rtype:?}"), typed));
-    }
-    for (types, typed) in &parts.typed_block_except {
-        out.push(set(format!("typed except {types:?}"), typed));
-    }
-    for (rtype, typed) in &parts.typed_allow {
-        out.push(set(format!("typed allow {rtype:?}"), typed));
-    }
-    for (types, typed) in &parts.typed_allow_except {
-        out.push(set(format!("typed allow except {types:?}"), typed));
+    for (label, names) in [("block", &parts.typed_block), ("allow", &parts.typed_allow)] {
+        for (name, types) in names.entries() {
+            let listed = types.listed.iter();
+            let listed = listed.map(|(rtype, id)| (rtype, id.map(source)));
+            let listed: Vec<_> = listed.collect();
+            let others = types.others.map(source);
+            out.push(format!("typed {label}: {name} {listed:?} {others:?}"));
+        }
     }
     let mut rewrites: Vec<_> = parts
         .rewrites
@@ -453,9 +450,11 @@ fn a_parsed_list_counts_what_it_holds() {
     ] {
         let kept = kept(|| parse_within(usize::MAX, &text).unwrap());
         let list = parse_within(usize::MAX, &text).unwrap().unwrap();
-        let (held, most_overhead) = (list.held(), 32 * (list.other_lines.len() + list.sets.len()));
+        let typed: usize = list.typed.iter().map(Vec::len).sum();
+        let blocks = list.other_lines.len() + list.sets.len() + typed;
+        let (held, most_overhead) = (list.held(), 32 * blocks);
         assert!(
-            held <= most * kept + most_overhead && held > kept - kept / 4,
+            held <= most * kept + most_overhead && held >= kept,
             "{held} 바이트로 셌지만 {kept} 바이트를 쥡니다"
         );
         let whole = peak(|| parse_within(usize::MAX, &text));
@@ -520,14 +519,24 @@ fn a_line_of_a_later_list_takes_only_the_room_the_lists_leave() {
             .other_lines
             .iter()
             .for_each(|line| parse_line(line, &mut acc, false));
-        let mut sets = SlotEdits::default();
-        for (slot, set) in list(front).sets {
-            sets.of(slot).append(set.added_by(0));
-        }
-        let before = sets.held() + acc.held() + list(front).report.held();
+        let mut names = NameRules::default();
+        list(front).added_by(0, &mut names);
+        let before = names.held() + acc.held() + list(front).report.held();
         let needed = long.len() * PARSED_PER_BYTE;
         assert_eq!(least, before + list(&long).held() + needed, "{front}");
     }
+}
+
+#[test]
+fn rules_of_the_config_for_record_types_stay_on_their_side() {
+    let block = ["||block.example^$dnstype=A"];
+    let allow = ["||allow.example^$dnstype=A"];
+    let combined = combine(Vec::new(), &block, &allow, usize::MAX, &|| false);
+    let (parts, _) = combined.unwrap().unwrap();
+    let sides = [parts.typed_block, parts.typed_allow];
+    let names = sides.map(|side| side.entries().into_iter().map(|(name, _)| name).collect());
+    let names: [Vec<String>; 2] = names;
+    assert_eq!(names, [["block.example"], ["allow.example"]]);
 }
 
 #[test]
@@ -549,20 +558,15 @@ fn combined_lists_count_every_set_and_rule() {
         combine(lists, &[], &[], room, &|| false).unwrap()
     };
     let (parts, held) = combined(usize::MAX).unwrap();
-    let sets = [
-        &parts.block,
-        &parts.block_important,
-        &parts.typed_block[0].1,
-    ];
+    let sets = [&parts.block, &parts.block_important];
     let sets: usize = sets.iter().map(|set| set.storage_bytes()).sum();
+    let sets = sets + parts.typed_block.storage_bytes();
     let mut acc = Accum::new();
     let rewrites = text.lines().filter(|line| line.contains("rewrite="));
     rewrites.for_each(|line| parse_line(line, &mut acc, false));
     let list = parse_within(usize::MAX, &text).unwrap().unwrap();
-    let mut empty = SlotEdits::default();
-    empty.of(Slot::Typed(RecordType::AAAA));
     let rules = acc.rules_held + list.report.held();
-    assert_eq!(held, sets + rules + empty.held());
+    assert_eq!(held, sets + rules);
     assert!(combined(held - 1).is_none());
 }
 
@@ -663,6 +667,22 @@ fn every_part_of_a_rule_counts_by_its_length() {
         (
             "@@/a/$dnsrewrite=a.b",
             format!("@@/a/$dnsrewrite={name}"),
+            12 * label.len(),
+        ),
+        (
+            "a.b$client=::1",
+            format!("{name}$client=::1"),
+            2 * 12 * label.len(),
+        ),
+        ("/a/$client=::1", format!("/{text}/$client=::1"), MORE),
+        (
+            "a.b$client=::1,dnstype=A",
+            format!("a.b$client=::1,dnstype={only}"),
+            types,
+        ),
+        (
+            "a.b$client=::1,dnsrewrite=a.b",
+            format!("a.b$client=::1,dnsrewrite={name}"),
             12 * label.len(),
         ),
         (

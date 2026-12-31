@@ -192,23 +192,6 @@ pub(super) fn decode_strings(r: &mut Decoder<impl Read>) -> Result<Vec<String>, 
     decode_vec(r, |r| r.string())
 }
 
-pub(super) fn encode_record_types(
-    w: &mut Encoder<'_>,
-    types: &[RecordType],
-) -> Result<(), CacheError> {
-    w.len(types.len())?;
-    for rtype in types {
-        w.u16(rtype.0);
-    }
-    Ok(())
-}
-
-pub(super) fn decode_record_types(
-    r: &mut Decoder<impl Read>,
-) -> Result<Vec<RecordType>, CacheError> {
-    decode_vec(r, |r| Ok(RecordType(r.u16()?)))
-}
-
 pub(super) fn encode_report(
     w: &mut Encoder<'_>,
     report: &FilterLoadReport,

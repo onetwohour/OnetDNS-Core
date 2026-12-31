@@ -136,8 +136,9 @@ fn a_named_target_is_looked_up_where_queries_are_resolved() {
     let server = server_over("", over(forwarding_to(upstream), cache));
     let found = |url: &str| {
         let to = Destination::new(url, ObliviousMedia::Odoh, TrustStore::system()).unwrap();
-        let chain = server.features.load().chain.clone();
-        alone(&server.blocking, async |net| to.find(net, &chain).await).unwrap()
+        let chains = server.features.load().chains.clone();
+        let chain = chains.default_chain();
+        alone(&server.blocking, async |net| to.find(net, chain).await).unwrap()
     };
     let lowest = Some("192.0.2.1:8443".parse().unwrap());
     assert_eq!(found("https://both.example:8443/q"), lowest);

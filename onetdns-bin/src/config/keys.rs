@@ -1,7 +1,6 @@
 //! `key!` takes all of it, so a new key without a row does not compile.
 
 use onetdns_config::Config;
-use onetdns_core::IpNet;
 
 /// Sorted by name; changed groups are handled in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,15 +49,9 @@ impl ApplyGroup {
     }
 }
 
-pub(crate) type Swappable = fn(&Config, &Config) -> bool;
-
 #[derive(Clone, Copy)]
 pub(crate) enum Reload {
     Hot(ApplyGroup),
-    /// The condition reads only other keys.
-    HotWhile(ApplyGroup, Swappable),
-    /// The condition reads this key's new value.
-    HotIf(ApplyGroup, Swappable),
     /// Dropped privileges cannot be raised, and only before threads start.
     NewGeneration,
 }
@@ -66,39 +59,10 @@ pub(crate) enum Reload {
 impl Reload {
     fn group(self) -> Option<ApplyGroup> {
         match self {
-            Reload::Hot(group) | Reload::HotWhile(group, _) | Reload::HotIf(group, _) => {
-                Some(group)
-            }
+            Reload::Hot(group) => Some(group),
             Reload::NewGeneration => None,
         }
     }
-}
-
-pub(crate) fn has_client_routes(cfg: &Config) -> bool {
-    !cfg.routing_clients().is_empty()
-}
-
-/// Client routes are built at generation start and never swapped.
-fn clients_swappable(previous: &Config, next: &Config) -> bool {
-    fn routes(cfg: &Config) -> Vec<(&[IpNet], &[String], &[String], &[String])> {
-        cfg.routing_clients()
-            .iter()
-            .map(|client| {
-                (
-                    &client.ids[..],
-                    &client.client_ids[..],
-                    &client.mac[..],
-                    &client.upstreams[..],
-                )
-            })
-            .collect()
-    }
-    routes(previous) == routes(next)
-}
-
-/// Client route forwarders copy these at generation start.
-fn without_client_routes(previous: &Config, next: &Config) -> bool {
-    !has_client_routes(previous) && !has_client_routes(next)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,12 +122,6 @@ pub(crate) fn is_hot(name: &str) -> bool {
     hot_group(name).is_some()
 }
 
-pub(crate) fn hot_keys() -> impl Iterator<Item = &'static str> {
-    KEYS.iter()
-        .filter(|spec| spec.reload.group().is_some())
-        .map(|spec| spec.key)
-}
-
 pub(crate) fn changed_keys<'a>(
     previous: &'a Config,
     next: &'a Config,
@@ -171,23 +129,6 @@ pub(crate) fn changed_keys<'a>(
     KEYS.iter()
         .filter(move |spec| (spec.changed)(previous, next))
         .map(|spec| spec.key)
-}
-
-pub(crate) fn swappable(name: &str, previous: &Config, next: &Config) -> bool {
-    spec(name).is_some_and(|spec| match spec.reload {
-        Reload::Hot(_) => true,
-        Reload::HotWhile(_, swappable) | Reload::HotIf(_, swappable) => swappable(previous, next),
-        Reload::NewGeneration => false,
-    })
-}
-
-/// `HotIf` reads the new value, so it always may.
-pub(crate) fn may_need_new_generation(name: &str, now: &Config) -> bool {
-    spec(name).is_some_and(|spec| match spec.reload {
-        Reload::Hot(_) => false,
-        Reload::HotWhile(_, swappable) => !swappable(now, now),
-        Reload::HotIf(..) | Reload::NewGeneration => true,
-    })
 }
 
 /// Lowercased: a key differing only in case must not pass as shared.
@@ -208,7 +149,7 @@ pub(crate) fn lane_open(lane: Lane, cfg: &Config) -> bool {
 }
 
 use ApplyGroup::*;
-use Reload::{Hot, HotIf, HotWhile, NewGeneration};
+use Reload::{Hot, NewGeneration};
 use Scope::{Node, Shared};
 
 /// In `onetdns_config::KEYS` order.
@@ -245,18 +186,8 @@ static KEYS: &[KeySpec] = &[
     key!(bootstrap, Hot(Chain), Shared, Lanes::OPEN),
     key!(root_hints, Hot(Chain), Shared, Lanes::OPEN),
     key!(fallback_upstreams, Hot(Chain), Shared, Lanes::OPEN),
-    key!(
-        upstream_strategy,
-        HotWhile(Forward, without_client_routes),
-        Shared,
-        Lanes::OPEN,
-    ),
-    key!(
-        upstream_concurrency,
-        HotWhile(Forward, without_client_routes),
-        Shared,
-        Lanes::OPEN,
-    ),
+    key!(upstream_strategy, Hot(Forward), Shared, Lanes::OPEN),
+    key!(upstream_concurrency, Hot(Forward), Shared, Lanes::OPEN),
     key!(
         upstream_tls_key_exchange,
         Hot(UpstreamTls),
@@ -265,24 +196,9 @@ static KEYS: &[KeySpec] = &[
     ),
     key!(query_source, Hot(QuerySource), Node, Lanes::OPEN),
     key!(query_source_v6, Hot(QuerySource), Node, Lanes::OPEN),
-    key!(
-        upstream_proxy,
-        HotWhile(Forward, without_client_routes),
-        Node,
-        Lanes::OPEN,
-    ),
-    key!(
-        upstream_proxy_username,
-        HotWhile(Forward, without_client_routes),
-        Node,
-        Lanes::OPEN,
-    ),
-    key!(
-        upstream_proxy_password,
-        HotWhile(Forward, without_client_routes),
-        Node,
-        Lanes::OPEN,
-    ),
+    key!(upstream_proxy, Hot(Forward), Node, Lanes::OPEN),
+    key!(upstream_proxy_username, Hot(Forward), Node, Lanes::OPEN),
+    key!(upstream_proxy_password, Hot(Forward), Node, Lanes::OPEN),
     key!(
         cache_size,
         Hot(Chain),
@@ -319,12 +235,7 @@ static KEYS: &[KeySpec] = &[
         Shared,
         closes(Lane::Authority, |c| c.rrset_roundrobin)
     ),
-    key!(
-        query_timeout_secs,
-        HotWhile(Forward, without_client_routes),
-        Shared,
-        Lanes::OPEN,
-    ),
+    key!(query_timeout_secs, Hot(Forward), Shared, Lanes::OPEN),
     key!(max_inflight, Hot(Native), Shared, Lanes::OPEN),
     key!(edns_buffer_size, Hot(Native), Shared, Lanes::OPEN),
     key!(edns_padding_block, Hot(Native), Shared, Lanes::OPEN),
@@ -594,12 +505,7 @@ static KEYS: &[KeySpec] = &[
         Lanes::OPEN,
     ),
     key!(users, Hot(ConsoleAccounts), Node, Lanes::OPEN),
-    key!(
-        clients,
-        HotIf(Filter, clients_swappable),
-        Shared,
-        Lanes::OPEN
-    ),
+    key!(clients, Hot(Filter), Shared, Lanes::OPEN),
     key!(log_level, Hot(Log), Node, Lanes::OPEN),
     key!(querylog, Hot(QueryLog), Shared, Lanes::OPEN),
     key!(querylog_size, Hot(QueryLog), Shared, Lanes::OPEN),

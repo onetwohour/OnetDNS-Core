@@ -1,5 +1,4 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::signal::Signal;
@@ -10,7 +9,6 @@ use crate::native::config::{
     build_authority_settings, build_native_features, build_views, evaluate_lane_gates,
     NativeHotState,
 };
-use crate::resolver::upstream::build_client_upstream_routes;
 use crate::threads::JobGroup;
 use crate::zones::ZoneState;
 use crate::{cache, filters, native, os::mac, resolver, resolver::layers};
@@ -18,7 +16,7 @@ use onetdns_edge::dhcp;
 
 pub(super) struct NativeDeps<'a> {
     pub(super) cfg: &'a Config,
-    pub(super) chain_restart: &'a Mutex<Option<Arc<resolver::DefaultChain>>>,
+    pub(super) chain_restart: &'a Mutex<Option<Arc<resolver::ChainBuilder>>>,
     pub(super) forward_slot: native::ForwardSlot,
     pub(super) filters: &'a filters::runtime::FilterState,
     pub(super) zones: &'a ZoneState,
@@ -34,7 +32,6 @@ pub(super) struct NativeDeps<'a> {
     pub(super) threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
-#[expect(clippy::too_many_lines)]
 pub(super) fn build_native_server(
     deps: NativeDeps<'_>,
 ) -> BoxResult<(Arc<native::NativeServer>, NativeHotState)> {
@@ -60,13 +57,10 @@ pub(super) fn build_native_server(
         cfg.bogus_priv,
         cfg.empty_zones,
     ));
-    let timeout = Duration::from_secs(cfg.query_timeout_secs);
     let block_ttl = Arc::new(std::sync::atomic::AtomicU32::new(cfg.blocked_response_ttl));
     let local_ttl = Arc::new(std::sync::atomic::AtomicU32::new(cfg.local_ttl));
 
-    let plan = resolver::ChainPlan::new(cfg);
-
-    let default_chain = Arc::new(resolver::DefaultChain {
+    let builder = Arc::new(resolver::ChainBuilder {
         base: resolver::ResolverBase {
             forward_slot: forward_slot.clone(),
             recurse: resolver::RecursiveBase {
@@ -85,32 +79,11 @@ pub(super) fn build_native_server(
             local_only_names: local_only_names.clone(),
             zone_store: zones.store.clone(),
         },
-        cache_slot: cache_slot.clone(),
+        cache_slot,
         recursor_jobs,
     });
-    let resolver::InstalledChain {
-        chain,
-        anchors: recursor_anchors,
-        shared_cache,
-        ..
-    } = default_chain.install(
-        default_chain
-            .prepare(&plan)
-            .map_err(|error| crate::anyhow!(error))?,
-    );
-
-    let client_upstreams = build_client_upstream_routes(cfg, timeout, |backend, upstreams| {
-        let kind = resolver::ChainBase::Route {
-            upstreams,
-            anchors: recursor_anchors.clone(),
-        };
-        let layers = &default_chain.layers;
-        layers.assemble(&plan, backend, &kind, shared_cache.as_ref())
-    })
-    .map_err(|e| crate::anyhow!(e))?;
-    let routes = client_upstreams.iter();
-    let route_caches = routes.filter_map(|route| route.chain.as_ref()?.cache().cloned());
-    cache_slot.set_routes(route_caches.collect());
+    let chains = builder.prepare(&resolver::ChainPlan::new(cfg));
+    let chains = builder.install(chains.map_err(|error| crate::anyhow!(error))?);
 
     let views = build_views(cfg).map_err(|error| crate::anyhow!(error))?;
 
@@ -125,13 +98,12 @@ pub(super) fn build_native_server(
     let mut features = build_native_features(cfg, None)?;
     features.wire.lanes = lane_gates;
     features.admission = admission;
-    features.chain = Arc::new(chain);
-    *chain_restart.lock_recover() = Some(default_chain);
+    features.chains = Arc::new(chains);
+    *chain_restart.lock_recover() = Some(builder);
 
     let mut native_server =
         native::NativeServer::new(filters.filter.clone(), features, cfg.blocked_response_ttl)
             .with_ttl_sources(block_ttl, local_ttl)
-            .with_client_upstreams(client_upstreams)
             .with_recorder(recorder)
             .with_mac_cache(mac_cache)
             .with_safe_search(filters.safe_search.clone())

@@ -24,6 +24,25 @@ fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
 }
 
 #[test]
+fn a_lease_file_of_another_format_is_not_read() {
+    let dir = ScratchDir::new();
+    let path = dir.join("lease6-format.txt");
+    let line = format!("010101 00000001 2001:db8::100 {}\n", unix_now() + 3_600);
+    let leases = |header: &str| {
+        std::fs::write(&path, format!("{header}{line}")).unwrap();
+        let leases = read_leases6(&path);
+        leases
+            .ok()
+            .map(|leases| leases.expect("파일이 있습니다").len())
+    };
+    assert_eq!(leases(LEASE_HEADER), Some(1));
+    assert_eq!(leases(""), None);
+    assert_eq!(leases(LEASE_HEADER.trim_end()), None);
+    assert_eq!(leases(&LEASE_HEADER[1..]), None);
+    assert_eq!(leases(&format!("{line}{LEASE_HEADER}")), None);
+}
+
+#[test]
 fn the_lease_file_replays_its_lines_in_order() {
     let dir = ScratchDir::new();
     let path = dir.join("lease6-replay.txt");

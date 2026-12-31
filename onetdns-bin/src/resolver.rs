@@ -14,7 +14,7 @@ use onetdns_config::{
     configured_name_key, BackendKind, Config, EcsMode, SplitTarget, UpstreamStrategy,
 };
 use onetdns_core::signal::{self, Signal};
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::{IpNet, MutexExt, SnapshotCell};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::suffix_map::SuffixSet;
 
@@ -23,8 +23,8 @@ use crate::native::config::ipset_layer_active;
 use crate::threads::{track_service_thread, JobGroup};
 use crate::{cache, cache::redis, native, tls_material};
 pub(crate) use anchors::read_anchor_file;
-use anchors::{forward_trust_anchors, spawn_ta_signaling, starting_anchors, Rfc5011};
-use chain::{Backend, Cached, Chain, Recursive, Source};
+use anchors::{forward_trust_anchors, spawn_ta_signaling, starting_anchors, Rfc5011, TrustAnchors};
+use chain::{Backend, Cached, Chain, Chains, Front, Recursive, Source};
 use onetdns_edge::dhcp;
 use recursion::{detect_dns53_interception, new_recursor, recursor_roots};
 
@@ -65,6 +65,10 @@ pub(crate) struct ChainPlan {
     acme_challenge: bool,
     ddr: Option<DdrPlan>,
     dynamic_records: Vec<onetdns_config::DynamicRecord>,
+    /// The upstreams that clients have of their own, each list once.
+    client_upstreams: Vec<ForwarderPlan>,
+    /// In the order of `clients`, so a client's upstreams and policy come from one profile.
+    routes: Vec<RoutePlan>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +129,14 @@ struct ForwarderPlan {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct RoutePlan {
+    nets: Vec<IpNet>,
+    ids: Vec<String>,
+    /// Without one the default chain answers, but no later profile takes the client.
+    upstreams: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct ValidationPlan {
     dnssec_strict: bool,
     val_permissive_mode: bool,
@@ -135,6 +147,37 @@ struct ValidationPlan {
     val_nsec3_max_iterations: u16,
     query_timeout_secs: u64,
     max_ttl: u32,
+}
+
+impl ValidationPlan {
+    fn anchors(&self) -> Result<TrustAnchors, String> {
+        let anchors = forward_trust_anchors(self.dnssec_anchor_file.as_deref())
+            .map_err(|error| error.to_string())?;
+        Ok(Arc::new(SnapshotCell::from_pointee(anchors)))
+    }
+
+    fn policy(&self) -> Result<dnssecfwd::ForwardValidationPolicy, String> {
+        let insecure_domains = self
+            .domain_insecure
+            .iter()
+            .map(|name| {
+                configured_name_key(name).ok_or_else(|| {
+                    format!("Invalid DNS name in the DNSSEC validation exceptions: {name}")
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(dnssecfwd::ForwardValidationPolicy {
+            strict: self.dnssec_strict,
+            permissive: self.val_permissive_mode,
+            ignore_cd: self.ignore_cd_flag,
+            insecure_domains: SuffixSet::new(insecure_domains)
+                .map_err(|_| "Too many DNS names in domain_insecure".to_string())?,
+            root_key_sentinel: self.root_key_sentinel,
+            nsec3_max_iterations: self.val_nsec3_max_iterations,
+            time_limit: Duration::from_secs(self.query_timeout_secs),
+            max_ttl: self.max_ttl,
+        })
+    }
 }
 
 /// Here to tell this server's answers apart in the shared cache.
@@ -211,6 +254,21 @@ impl ChainPlan {
             upstream_strategy: cfg.upstream_strategy,
             upstream_concurrency: cfg.upstream_concurrency,
         };
+        let mut client_upstreams = Vec::new();
+        let routes = cfg.routing_clients().iter().map(|client| RoutePlan {
+            nets: client.ids.clone(),
+            ids: client.matched_ids().map(String::from).collect(),
+            upstreams: (!client.upstreams.is_empty()).then(|| {
+                let route = upstream::UpstreamRoute::forwarding(cfg);
+                let plan = forwarder(&client.upstreams, route);
+                let known = client_upstreams.iter().position(|known| *known == plan);
+                known.unwrap_or_else(|| {
+                    client_upstreams.push(plan);
+                    client_upstreams.len() - 1
+                })
+            }),
+        });
+        let routes = routes.collect();
         Self {
             base,
             fallback: (!cfg.fallback_upstreams.is_empty()).then(|| {
@@ -295,101 +353,34 @@ impl ChainPlan {
                 endpoints: crate::transport::dnr::ddr_endpoints_from(cfg),
             }),
             dynamic_records: cfg.dynamic_records.clone(),
+            client_upstreams,
+            routes,
         }
     }
 
     pub(crate) fn is_split(&self) -> bool {
         matches!(self.base, BasePlan::Split { .. })
     }
-
-    /// Add a key here when `new` starts reading another group's.
-    pub(crate) fn other_group_inputs(&self) -> Vec<&'static str> {
-        let mut keys = vec![
-            "zones",
-            "zones_dir",
-            "zones_db",
-            "zones_postgres",
-            "zones_mysql",
-            "zones_lmdb",
-            "zones_etcd",
-            "secondary",
-            "catalog",
-        ];
-        if !matches!(self.base, BasePlan::Forward) || self.validation.is_some() {
-            keys.push("query_timeout_secs");
-        }
-        if self.fallback.is_some() || !self.stub_zones.is_empty() {
-            keys.extend([
-                "listen",
-                "listen_dot",
-                "listen_doh",
-                "listen_doq",
-                "listen_doh3",
-                "listen_dnscrypt",
-                "query_timeout_secs",
-                "upstream_strategy",
-                "upstream_concurrency",
-            ]);
-        }
-        if self.fallback.is_some() {
-            keys.extend([
-                "upstream_proxy",
-                "upstream_proxy_username",
-                "upstream_proxy_password",
-            ]);
-        }
-        if self.cachedb.is_some() {
-            keys.extend([
-                "upstreams",
-                "upstream_urls",
-                "domain_needed",
-                "bogus_priv",
-                "empty_zones",
-            ]);
-        }
-        if self.ddr.is_some() {
-            keys.extend([
-                "listen_doh",
-                "listen_doh3",
-                "listen_dot",
-                "listen_doq",
-                "doh_path",
-                "ohttp_gateway",
-            ]);
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        keys
-    }
 }
 
-pub(crate) enum ChainBase {
-    Planned(Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>),
-    Route {
-        upstreams: String,
-        /// The recursive resolver's, so RFC 5011 updates reach the routes too.
-        anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
-    },
+#[derive(Clone, Copy)]
+enum ChainBase<'a> {
+    Planned,
+    Route(&'a ForwarderPlan),
 }
 
-impl ChainBase {
-    fn recursor_anchors(&self) -> Option<&Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>> {
-        match self {
-            ChainBase::Planned(anchors) | ChainBase::Route { anchors, .. } => anchors.as_ref(),
-        }
-    }
-
+impl ChainBase<'_> {
     /// Recursion validates on its way down the delegations.
-    fn forwards(&self, plan: &ChainPlan) -> bool {
+    fn forwards(self, plan: &ChainPlan) -> bool {
         match self {
-            ChainBase::Planned(_) => !matches!(plan.base, BasePlan::Recurse(_)),
-            ChainBase::Route { .. } => true,
+            ChainBase::Planned => !matches!(plan.base, BasePlan::Recurse(_)),
+            ChainBase::Route(_) => true,
         }
     }
 }
 
 /// Destructured field by field, so a new field does not compile until decided here.
-fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBase) -> String {
+fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: ChainBase<'_>) -> String {
     let ChainPlan {
         base: planned,
         fallback,
@@ -424,6 +415,8 @@ fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBas
         acme_challenge: _,
         ddr: _,
         dynamic_records: _,
+        client_upstreams: _,
+        routes: _,
     } = plan;
     let CacheDbPlan {
         bootstrap: _,
@@ -445,15 +438,18 @@ fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBas
     let forward = || format!("forward{{upstreams={default_upstreams:?};{route}}}");
     let validation = validation.as_ref().filter(|_| base.forwards(plan));
     let base = match (base, planned) {
-        (ChainBase::Route { upstreams, .. }, _) => {
-            format!("route{{upstreams={upstreams:?};{route}}}")
+        (ChainBase::Route(upstreams), _) => {
+            let mut servers = upstreams.servers.clone();
+            servers.sort_unstable();
+            servers.dedup();
+            format!("route{{upstreams={:?};{route}}}", servers.join(","))
         }
-        (ChainBase::Planned(_), BasePlan::Forward) => forward(),
-        (ChainBase::Planned(_), BasePlan::Recurse(recurse)) => {
+        (ChainBase::Planned, BasePlan::Forward) => forward(),
+        (ChainBase::Planned, BasePlan::Recurse(recurse)) => {
             format!("recurse{{{}}}", recursion_context(recurse))
         }
         (
-            ChainBase::Planned(_),
+            ChainBase::Planned,
             BasePlan::Split {
                 recurse,
                 default,
@@ -786,7 +782,7 @@ impl JobSignals {
 struct PreparedBase<B> {
     base: B,
     jobs: PendingJobs,
-    anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
+    anchors: Option<TrustAnchors>,
 }
 
 pub(crate) struct RecursiveBase {
@@ -931,66 +927,60 @@ impl ResolverBase {
 }
 
 /// Preparing changes no state, and installing cannot fail.
-pub(crate) struct DefaultChain {
+pub(crate) struct ChainBuilder {
     pub(crate) base: ResolverBase,
     pub(crate) layers: ChainLayers,
     pub(crate) cache_slot: Arc<cache::CacheSlot>,
     pub(crate) recursor_jobs: Arc<JobGroup>,
 }
 
-pub(crate) struct PreparedChain {
-    chain: Chain,
-    anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
-    shared_cache: Option<Arc<redis::RedisClient>>,
+pub(crate) struct PreparedChains {
+    chains: Chains,
     jobs: PendingJobs,
 }
 
-pub(crate) struct InstalledChain {
-    pub(crate) chain: Chain,
-    pub(crate) anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
-    /// A client per route would multiply the cap on shared cache connections.
-    pub(crate) shared_cache: Option<Arc<redis::RedisClient>>,
+struct Common<'a> {
+    plan: &'a ChainPlan,
+    front: Arc<Front>,
+    validation: Option<(TrustAnchors, Arc<dnssecfwd::ForwardValidationPolicy>)>,
+    fallback: Option<Arc<onetdns_forward::Forwarder>>,
+    shared_cache: Option<(&'a CacheDbPlan, Arc<redis::RedisClient>)>,
 }
 
-impl DefaultChain {
-    pub(crate) fn prepare(&self, plan: &ChainPlan) -> Result<PreparedChain, String> {
+impl ChainBuilder {
+    pub(crate) fn prepare(&self, plan: &ChainPlan) -> Result<PreparedChains, String> {
         let PreparedBase {
             base,
             jobs,
             anchors,
         } = self.base.build(plan).map_err(|error| error.to_string())?;
-        let shared_cache = match &plan.cachedb {
-            Some(cachedb) => Some(Arc::new(cachedb.start_client()?)),
-            None => None,
-        };
-        let kind = ChainBase::Planned(anchors.clone());
-        let chain = self
-            .layers
-            .assemble(plan, base, &kind, shared_cache.as_ref())?;
-        Ok(PreparedChain {
-            chain,
-            anchors,
-            shared_cache,
-            jobs,
-        })
+        let layers = &self.layers;
+        let common = layers.common(plan, anchors)?;
+        let default = layers.assemble(&common, base, ChainBase::Planned)?;
+        let own = plan.client_upstreams.iter().enumerate();
+        let own = own.map(|(at, servers)| {
+            let client = plan
+                .routes
+                .iter()
+                .position(|route| route.upstreams == Some(at));
+            let label = format!("clients[{}].upstreams", client.unwrap_or_default());
+            let upstreams = servers.upstreams(&label)?;
+            if upstreams.is_empty() {
+                return Err(format!("{label} has no usable DNS server"));
+            }
+            let backend = Backend::One(servers.forwarder(upstreams).into());
+            layers.assemble(&common, backend, ChainBase::Route(servers))
+        });
+        let mut chains = Chains::new(default, own.collect::<Result<_, _>>()?, &plan.routes);
+        chains.minimal_responses = plan.minimal_responses;
+        Ok(PreparedChains { chains, jobs })
     }
 
-    pub(crate) fn install(&self, prepared: PreparedChain) -> InstalledChain {
-        let PreparedChain {
-            chain,
-            anchors,
-            shared_cache,
-            jobs,
-        } = prepared;
-        if let Some(cache) = chain.cache() {
-            self.cache_slot.set(cache.clone());
-        }
+    pub(crate) fn install(&self, prepared: PreparedChains) -> Chains {
+        let PreparedChains { chains, jobs } = prepared;
+        self.cache_slot.set(chains.caches().cloned().collect());
         jobs.adopt(&self.recursor_jobs);
-        InstalledChain {
-            chain,
-            anchors,
-            shared_cache,
-        }
+        chains
     }
 }
 
@@ -1005,27 +995,71 @@ pub(crate) struct ChainLayers {
 }
 
 impl ChainLayers {
-    pub(crate) fn assemble(
+    fn common<'a>(
         &self,
-        plan: &ChainPlan,
+        plan: &'a ChainPlan,
+        recursor_anchors: Option<TrustAnchors>,
+    ) -> Result<Common<'a>, String> {
+        let validation = plan.validation.as_ref().map(|validation| {
+            let policy = Arc::new(validation.policy()?);
+            // Recursion's own, so RFC 5011 updates apply at once.
+            let anchors = recursor_anchors.map_or_else(|| validation.anchors(), Ok)?;
+            Ok::<_, String>((anchors, policy))
+        });
+        let fallback = plan.fallback.as_ref().map(|fallback| {
+            let upstreams = fallback.upstreams("fallback_upstreams")?;
+            if upstreams.is_empty() {
+                return Err("None of the fallback upstream DNS servers could be resolved".into());
+            }
+            Ok::<_, String>(Arc::new(fallback.forwarder(upstreams)))
+        });
+        let shared_cache = plan.cachedb.as_ref().map(|cachedb| {
+            let redis = Arc::new(cachedb.start_client()?);
+            let addr = redis.server();
+            onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
+            Ok::<_, String>((cachedb, redis))
+        });
+        Ok(Common {
+            plan,
+            front: Arc::new(self.front(plan)?),
+            validation: validation.transpose()?,
+            fallback: fallback.transpose()?,
+            shared_cache: shared_cache.transpose()?,
+        })
+    }
+
+    fn assemble(
+        &self,
+        common: &Common<'_>,
         backend: Backend,
-        kind: &ChainBase,
-        shared_cache: Option<&Arc<redis::RedisClient>>,
+        kind: ChainBase<'_>,
     ) -> Result<Chain, String> {
-        let planned = matches!(kind, ChainBase::Planned(_));
+        let plan = common.plan;
         let cache = response_cache(plan);
         let answers = cache.handle().clone();
         let cached = Arc::new(Cached {
             cache: Some(cache),
-            source: self.source(plan, backend, kind, shared_cache)?,
+            source: self.source(common, backend, kind),
         });
+        Ok(Chain {
+            front: common.front.clone(),
+            local_address: match kind {
+                ChainBase::Planned if plan.is_split() => self.local_addresses(plan, &answers)?,
+                _ => None,
+            },
+            cached,
+            dedicated: matches!(kind, ChainBase::Route(_)),
+        })
+    }
+
+    fn front(&self, plan: &ChainPlan) -> Result<Front, String> {
         let ipset = plan.ipset.as_ref().map(|ipset| {
             let (v4, v6) = (ipset.name_v4.clone(), ipset.name_v6.clone());
             layers::IpsetLayer::new(v4, v6, &ipset.domains)
         });
-        Ok(Chain {
-            dynamic: self.dynamic_records(plan, planned)?,
-            ddr: self.designated_resolvers(plan, planned)?,
+        Ok(Front {
+            dynamic: self.dynamic_records(plan)?,
+            ddr: self.designated_resolvers(plan)?,
             acme: plan.acme_challenge.then_some(layers::AcmeChallengeLayer),
             authority: plan
                 .authority
@@ -1039,87 +1073,41 @@ impl ChainLayers {
                     plan.name_ratelimit_labels,
                 )
             }),
-            local_address: if planned && plan.is_split() {
-                self.local_addresses(plan, &answers)?
-            } else {
-                None
-            },
-            cached,
-            minimal_responses: plan.minimal_responses,
         })
     }
 
-    fn source(
-        &self,
-        plan: &ChainPlan,
-        backend: Backend,
-        kind: &ChainBase,
-        shared_cache: Option<&Arc<redis::RedisClient>>,
-    ) -> Result<Source, String> {
-        let mut anchors: Vec<_> = match kind {
-            ChainBase::Planned(recursor) => recursor.iter().cloned().collect(),
-            ChainBase::Route { .. } => Vec::new(),
-        };
-        let fallback = match &plan.fallback {
-            Some(fallback) => {
-                let upstreams = fallback.upstreams("fallback_upstreams")?;
-                if upstreams.is_empty() {
-                    return Err(
-                        "None of the fallback upstream DNS servers could be resolved".into(),
-                    );
-                }
-                let fallback = fallback.forwarder(upstreams);
-                Some(layers::FallbackLayer::new(fallback))
-            }
-            None => None,
-        };
-        // Above the fallback upstreams, so whichever answered is validated.
-        let validation = match plan.validation.as_ref().filter(|_| kind.forwards(plan)) {
-            Some(validation) => {
-                let (own, policy) = forward_validation(validation, kind)?;
-                if !anchors.iter().any(|known| Arc::ptr_eq(known, &own)) {
-                    anchors.push(own.clone());
-                }
-                Some(dnssecfwd::ForwardValidateLayer::new(own, policy))
-            }
-            None => None,
-        };
-        let shared = match &plan.cachedb {
-            Some(cachedb) => {
-                let redis = shared_cache
-                    .cloned()
-                    .ok_or("The shared cache client was not prepared for this chain")?;
-                if matches!(kind, ChainBase::Planned(_)) {
-                    let addr = redis.server();
-                    onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
-                }
-                let scope = layers::CacheDbScope {
-                    secret: cachedb.secret.clone(),
-                    context: shared_cache_context(plan, cachedb, kind),
-                    anchors,
-                };
-                let (expire, min_ttl, max_ttl) = (cachedb.expire_secs, plan.min_ttl, plan.max_ttl);
-                Some(layers::CacheDbLayer::new(
-                    redis, scope, expire, min_ttl, max_ttl,
-                ))
-            }
-            None => None,
-        };
-        Ok(Source {
+    fn source(&self, common: &Common<'_>, backend: Backend, kind: ChainBase<'_>) -> Source {
+        let plan = common.plan;
+        let validation = common.validation.as_ref();
+        let anchors = validation.map(|(anchors, _)| anchors.clone());
+        let validation = validation.filter(|_| kind.forwards(plan));
+        let shared = common.shared_cache.as_ref().map(|(cachedb, redis)| {
+            let scope = layers::CacheDbScope {
+                secret: cachedb.secret.clone(),
+                context: shared_cache_context(plan, cachedb, kind),
+                anchors,
+            };
+            let (expire, min_ttl, max_ttl) = (cachedb.expire_secs, plan.min_ttl, plan.max_ttl);
+            layers::CacheDbLayer::new(redis.clone(), scope, expire, min_ttl, max_ttl)
+        });
+        Source {
             ecs: match plan.ecs_mode {
                 EcsMode::Send => plan.ecs_custom_ip.map(layers::EcsLayer::new),
                 EcsMode::Strip => Some(layers::EcsLayer::strip()),
                 EcsMode::Off => None,
             },
             shared,
-            validation,
-            fallback,
+            // Above the fallback upstreams, so whichever answered is validated.
+            validation: validation.map(|(anchors, policy)| {
+                dnssecfwd::ForwardValidateLayer::new(anchors.clone(), policy.clone())
+            }),
+            fallback: common.fallback.clone().map(layers::FallbackLayer::new),
             local_only: Some(layers::LocalOnlyLayer::new(
                 self.local_only_names.clone(),
                 self.block_ttl.clone(),
             )),
             backend,
-        })
+        }
     }
 
     fn local_addresses(
@@ -1151,16 +1139,12 @@ impl ChainLayers {
         ))
     }
 
-    fn designated_resolvers(
-        &self,
-        plan: &ChainPlan,
-        report: bool,
-    ) -> Result<Option<layers::DdrLayer>, String> {
+    fn designated_resolvers(&self, plan: &ChainPlan) -> Result<Option<layers::DdrLayer>, String> {
         let Some(ddr) = &plan.ddr else {
             return Ok(None);
         };
         let layer = layers::DdrLayer::new(&ddr.name, &ddr.endpoints, self.local_ttl.clone())?;
-        if report && layer.is_some() {
+        if layer.is_some() {
             onetdns_core::info!(
                 event = "ddr.enabled",
                 name = %ddr.name,
@@ -1174,19 +1158,16 @@ impl ChainLayers {
     fn dynamic_records(
         &self,
         plan: &ChainPlan,
-        report: bool,
     ) -> Result<Option<layers::DynamicRecordLayer>, String> {
         let layer = layers::DynamicRecordLayer::new(&plan.dynamic_records, &self.health_checks)?;
         if layer.is_empty() {
             return Ok(None);
         }
-        if report {
-            onetdns_core::info!(
-                event = "dynamic_records.enabled",
-                count = plan.dynamic_records.len(),
-                "Dynamic DNS records are enabled"
-            );
-        }
+        onetdns_core::info!(
+            event = "dynamic_records.enabled",
+            count = plan.dynamic_records.len(),
+            "Dynamic DNS records are enabled"
+        );
         Ok(Some(layer))
     }
 }
@@ -1226,50 +1207,6 @@ fn stale_rules(plan: &ChainPlan) -> Option<cache::StaleRules> {
         failures_restart_window: plan.serve_expired_ttl_reset,
         patience: patience.map(Duration::from_millis),
     })
-}
-
-/// Shares recursion's anchors, so RFC 5011 updates apply at once.
-fn forward_validation(
-    validation: &ValidationPlan,
-    kind: &ChainBase,
-) -> Result<
-    (
-        Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
-        dnssecfwd::ForwardValidationPolicy,
-    ),
-    String,
-> {
-    let insecure_domains = validation
-        .domain_insecure
-        .iter()
-        .map(|name| {
-            configured_name_key(name).ok_or_else(|| {
-                format!("Invalid DNS name in the DNSSEC validation exceptions: {name}")
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let insecure_domains = SuffixSet::new(insecure_domains)
-        .map_err(|_| "Too many DNS names in domain_insecure".to_string())?;
-    let anchors = match kind.recursor_anchors() {
-        Some(recursor) => recursor.clone(),
-        None => Arc::new(SnapshotCell::new(Arc::new(
-            forward_trust_anchors(validation.dnssec_anchor_file.as_deref())
-                .map_err(|error| error.to_string())?,
-        ))),
-    };
-    Ok((
-        anchors,
-        dnssecfwd::ForwardValidationPolicy {
-            strict: validation.dnssec_strict,
-            permissive: validation.val_permissive_mode,
-            ignore_cd: validation.ignore_cd_flag,
-            insecure_domains,
-            root_key_sentinel: validation.root_key_sentinel,
-            nsec3_max_iterations: validation.val_nsec3_max_iterations,
-            time_limit: Duration::from_secs(validation.query_timeout_secs),
-            max_ttl: validation.max_ttl,
-        },
-    ))
 }
 
 fn stub_zones(plan: &ChainPlan) -> Result<Option<layers::StubLayer>, String> {

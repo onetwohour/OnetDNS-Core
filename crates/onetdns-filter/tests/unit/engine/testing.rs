@@ -1,10 +1,11 @@
 use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
 use onetdns_proto::{Name, RecordType};
 
-use crate::engine::{BlockEngine, EngineParts};
+use crate::engine::{BlockEngine, EngineParts, TypeSet, TypedNames};
 use crate::loader::RpzZones;
+use crate::names::{Edit, NameEdits};
 
-pub(super) fn client() -> ClientInfo<'static> {
+pub(crate) fn client() -> ClientInfo<'static> {
     ClientInfo {
         source_ip: "127.0.0.1".parse().unwrap(),
         client_id: None,
@@ -13,7 +14,7 @@ pub(super) fn client() -> ClientInfo<'static> {
     }
 }
 
-pub(super) fn name(s: &str) -> Name {
+pub(crate) fn name(s: &str) -> Name {
     Name::from_str(s).unwrap()
 }
 
@@ -27,6 +28,17 @@ pub(super) fn rpz_parts(zones: &[&str]) -> EngineParts {
     let mut parts = EngineParts::default();
     read.build(&mut parts, usize::MAX).unwrap();
     parts
+}
+
+pub(crate) fn typed_names<'a>(
+    rules: impl IntoIterator<Item = (TypeSet, &'a str, u32)>,
+) -> TypedNames {
+    let rules = rules.into_iter().map(|(types, name, source)| {
+        let mut edits = NameEdits::default();
+        edits.push(Edit::Add(source), name);
+        (types, edits)
+    });
+    TypedNames::build(rules, usize::MAX).unwrap()
 }
 
 pub(super) fn count(engine: &BlockEngine, asked: &str, client: ClientInfo) -> FilterVerdict {

@@ -3,8 +3,11 @@ use std::net::IpAddr;
 use onetdns_core::RewriteTarget;
 use onetdns_proto::{Name, RecordType};
 
-use super::place::{Accum, Kind, Placement, Slot};
-use crate::engine::{RegexAction, RewriteException, RewriteValue, TypeSet};
+use super::place::{Accum, Kind, Placement};
+use crate::engine::{
+    normalize_str, ClientAction, ClientCond, ClientRule, RegexAction, RewriteException,
+    RewriteValue, TypeSet,
+};
 use crate::regex::RegexSet;
 
 fn split_mods(s: &str) -> (&str, Vec<&str>) {
@@ -14,30 +17,31 @@ fn split_mods(s: &str) -> (&str, Vec<&str>) {
     }
 }
 
+#[derive(Default)]
 struct RuleMods<'a> {
     important: bool,
     badfilter: bool,
-    dnstypes: Vec<RecordType>,
-    dnstype_excluded: Vec<RecordType>,
+    types: Option<TypeSet>,
     /// `Some(None)` for `$dnsrewrite` without a value.
     dnsrewrite: Option<Option<&'a str>>,
-    client_conds: Vec<crate::engine::ClientCond>,
+    clients: Vec<ClientCond>,
     ctags: Vec<(bool, String)>,
     denyallow: Vec<String>,
 }
 
+impl RuleMods<'_> {
+    fn needs_client_rule(&self) -> bool {
+        !self.clients.is_empty()
+            || !self.ctags.is_empty()
+            || !self.denyallow.is_empty()
+            || self.types.is_some() && self.dnsrewrite.is_some()
+    }
+}
+
 /// Counted as not applicable, or real errors would drown in the report.
 fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleMods<'a>> {
-    let mut out = RuleMods {
-        important: false,
-        badfilter: false,
-        dnstypes: vec![],
-        dnstype_excluded: vec![],
-        dnsrewrite: None,
-        client_conds: vec![],
-        ctags: vec![],
-        denyallow: vec![],
-    };
+    let mut out = RuleMods::default();
+    let (mut types, mut excluded) = (Vec::new(), Vec::new());
     let mut dnstype_present = false;
     for m in mods {
         let m = m.trim();
@@ -54,10 +58,10 @@ fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleM
 
                 if let Some(rest) = t.strip_prefix('~') {
                     if let Some(rt) = RecordType::from_name(rest.trim()) {
-                        out.dnstype_excluded.push(rt);
+                        excluded.push(rt);
                     }
                 } else if let Some(rt) = RecordType::from_name(t) {
-                    out.dnstypes.push(rt);
+                    types.push(rt);
                 }
             }
         } else if m == "dnsrewrite" {
@@ -74,15 +78,13 @@ fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleM
                     continue;
                 }
 
-                match val.parse::<onetdns_core::IpNet>() {
-                    Ok(net) => out
-                        .client_conds
-                        .push(crate::engine::ClientCond::Net { negated, net }),
-                    Err(_) => out.client_conds.push(crate::engine::ClientCond::Id {
+                out.clients.push(match val.parse::<onetdns_core::IpNet>() {
+                    Ok(net) => ClientCond::Net { negated, net },
+                    Err(_) => ClientCond::Id {
                         negated,
                         id: onetdns_core::canonical_client_id(val),
-                    }),
-                }
+                    },
+                });
             }
         } else if let Some(v) = m.strip_prefix("ctag=") {
             for part in v.split('|') {
@@ -114,7 +116,11 @@ fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleM
         }
     }
 
-    if dnstype_present && out.dnstypes.is_empty() && out.dnstype_excluded.is_empty() {
+    if !excluded.is_empty() {
+        out.types = Some(TypeSet::except(excluded));
+    } else if !types.is_empty() {
+        out.types = Some(TypeSet::only(types));
+    } else if dnstype_present {
         onetdns_core::debug!(
             event = "filter.dnstype_rule_invalid",
             rule = line,
@@ -148,32 +154,45 @@ fn split_regex_rule(body: &str) -> Option<(&str, Vec<&str>)> {
     Some((pat, mods))
 }
 
-fn route_regex_rule(pat: &str, m: RuleMods, allow: bool, acc: &mut Accum) {
-    let RuleMods {
-        important,
-        badfilter,
-        dnstypes,
-        dnstype_excluded,
-        dnsrewrite,
-        client_conds,
-        ctags,
-        denyallow,
-    } = m;
+fn place_client_rule(
+    domain: String,
+    regex: Option<String>,
+    mods: RuleMods,
+    allow: bool,
+    acc: &mut Accum,
+) {
+    let action = match mods.dnsrewrite {
+        None if allow => ClientAction::Allow,
+        None => ClientAction::Block,
+        Some(_) if allow => {
+            acc.parts.report.rules_skipped += 1;
+            acc.rules_held += acc.parts.report.skip_unsupported("dnsrewrite");
+            return;
+        }
+        Some(value) => match value.and_then(parse_dnsrewrite) {
+            Some(value) => ClientAction::Rewrite(value),
+            None => return skip_invalid_pattern(acc),
+        },
+    };
+    let rule = ClientRule {
+        domain,
+        regex,
+        action,
+        types: mods.types,
+        clients: mods.clients,
+        ctags: mods.ctags,
+        denyallow: mods.denyallow,
+    };
+    acc.emit(Placement::Client(rule), mods.badfilter);
+}
 
-    if !client_conds.is_empty() || !ctags.is_empty() || !denyallow.is_empty() {
-        let rule = crate::engine::ClientRule {
-            domain: String::new(),
-            regex: Some(pat.to_string()),
-            allow,
-            clients: client_conds,
-            ctags,
-            denyallow,
-        };
-        acc.emit(Placement::Client(rule), badfilter);
-        return;
+fn route_regex_rule(pat: &str, mods: RuleMods, allow: bool, acc: &mut Accum) {
+    if mods.needs_client_rule() {
+        let regex = Some(pat.to_string());
+        return place_client_rule(String::new(), regex, mods, allow, acc);
     }
 
-    let action = if let Some(value) = dnsrewrite {
+    let action = if let Some(value) = mods.dnsrewrite {
         let value = value.map(parse_dnsrewrite);
         match value {
             Some(None) => None,
@@ -182,8 +201,7 @@ fn route_regex_rule(pat: &str, m: RuleMods, allow: bool, acc: &mut Accum) {
             value => Some(RegexAction::LiftRewrite(value.flatten())),
         }
     } else {
-        let types = type_set(dnstypes, dnstype_excluded);
-        Some(match (types, Kind::of(allow, important)) {
+        Some(match (mods.types, Kind::of(allow, mods.important)) {
             (Some(types), _) if allow => RegexAction::AllowTyped(types),
             (Some(types), _) => RegexAction::BlockTyped(types),
             (None, Kind::AllowImportant) => RegexAction::AllowImportant,
@@ -195,13 +213,12 @@ fn route_regex_rule(pat: &str, m: RuleMods, allow: bool, acc: &mut Accum) {
     match action {
         Some(action) => {
             let pattern = pat.to_string();
-            acc.emit(Placement::Regex { pattern, action }, badfilter);
+            acc.emit(Placement::Regex { pattern, action }, mods.badfilter);
         }
         None => skip_invalid_pattern(acc),
     }
 }
 
-#[expect(clippy::too_many_lines)]
 pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
     let line = line.trim();
     if !is_rule_line(line) {
@@ -230,45 +247,23 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
     }
 
     let (pattern, mods) = split_mods(body);
-    let Some(m) = parse_mods(&mods, acc, line) else {
+    let Some(mods) = parse_mods(&mods, acc, line) else {
         return;
     };
-    let RuleMods {
-        important,
-        badfilter,
-        dnstypes,
-        dnstype_excluded,
-        dnsrewrite,
-        client_conds,
-        ctags,
-        denyallow,
-    } = m;
 
-    if !client_conds.is_empty() || !ctags.is_empty() || !denyallow.is_empty() {
-        let domain = if pattern.trim().is_empty() || pattern.trim() == "*" {
-            String::new()
-        } else {
-            match extract_domain(pattern) {
-                Some(d) => crate::engine::normalize_str(&d),
-                None => {
-                    skip_invalid_pattern(acc);
-                    return;
-                }
-            }
+    if mods.needs_client_rule() {
+        let domain = match pattern.trim() {
+            "" | "*" => Some(String::new()),
+            _ => extract_domain(pattern).map(|domain| normalize_str(&domain)),
         };
-        let rule = crate::engine::ClientRule {
-            domain,
-            regex: None,
-            allow,
-            clients: client_conds,
-            ctags,
-            denyallow,
+        return match domain {
+            Some(domain) => place_client_rule(domain, None, mods, allow, acc),
+            None => skip_invalid_pattern(acc),
         };
-        acc.emit(Placement::Client(rule), badfilter);
-        return;
     }
 
-    if let Some(value) = dnsrewrite {
+    let badfilter = mods.badfilter;
+    if let Some(value) = mods.dnsrewrite {
         let placement =
             extract_domain(pattern).and_then(|domain| dnsrewrite_placement(domain, value, allow));
         match placement {
@@ -291,7 +286,7 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
                 // In an allow list the line only exempts the name.
                 let placement = if allow || is_unspecified_or_loopback(&ip) {
                     Placement::Domain {
-                        slot: Slot::Plain(Kind::of(allow, important)),
+                        kind: Kind::of(allow, mods.important),
                         domain,
                         exact: true,
                     }
@@ -316,44 +311,19 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
         }
     };
 
-    if let Some(types) = type_set(dnstypes, dnstype_excluded) {
-        for slot in typed_slots(allow, types) {
-            let placement = Placement::Domain {
-                slot,
-                domain: dom.clone(),
-                exact: false,
-            };
-            acc.emit(placement, badfilter);
-        }
-        return;
-    }
-
-    let placement = Placement::Domain {
-        slot: Slot::Plain(Kind::of(allow, important)),
-        domain: dom,
-        exact: false,
+    let placement = match mods.types {
+        Some(types) => Placement::Typed {
+            allow,
+            types,
+            domain: dom,
+        },
+        None => Placement::Domain {
+            kind: Kind::of(allow, mods.important),
+            domain: dom,
+            exact: false,
+        },
     };
     acc.emit(placement, badfilter);
-}
-
-fn type_set(mut types: Vec<RecordType>, mut excluded: Vec<RecordType>) -> Option<TypeSet> {
-    for list in [&mut types, &mut excluded] {
-        list.sort_unstable();
-        list.dedup();
-    }
-    if !excluded.is_empty() {
-        return Some(TypeSet::Except(excluded));
-    }
-    (!types.is_empty()).then_some(TypeSet::Only(types))
-}
-
-fn typed_slots(allow: bool, types: TypeSet) -> Vec<Slot> {
-    let slot = if allow { Slot::TypedAllow } else { Slot::Typed };
-    match types {
-        TypeSet::Except(types) if allow => vec![Slot::TypedAllowExcept(types)],
-        TypeSet::Except(types) => vec![Slot::TypedExcept(types)],
-        TypeSet::Only(types) => types.into_iter().map(slot).collect(),
-    }
 }
 
 pub(super) fn is_rule_line(line: &str) -> bool {
@@ -422,7 +392,7 @@ fn dnsrewrite_placement(domain: String, value: Option<&str>, allow: bool) -> Opt
             Some(value) => Some(parse_dnsrewrite(value)?),
             None => None,
         };
-        let domain = crate::engine::normalize_str(&domain);
+        let domain = normalize_str(&domain);
         return Some(Placement::RewriteException(RewriteException {
             domain,
             value,
@@ -442,7 +412,7 @@ fn dnsrewrite_placement(domain: String, value: Option<&str>, allow: bool) -> Opt
         RewriteValue::NoResponse => Kind::NoResponse,
     };
     Some(Placement::Domain {
-        slot: Slot::Plain(kind),
+        kind,
         domain,
         exact: false,
     })

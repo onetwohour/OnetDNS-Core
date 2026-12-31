@@ -115,6 +115,17 @@ impl DomainSet {
         self.domains.as_deref()?.domain(key)
     }
 
+    pub(super) fn find_domain_if<'a>(
+        &'a self,
+        key: &'a str,
+        takes: impl Fn(u32) -> bool,
+    ) -> Option<Matched<'a>> {
+        let domains = self.domains.as_deref()?;
+        let sources = domains.map.sources();
+        let takes = |index| sources.get(index).is_some_and(&takes);
+        Some(domains.matched(domains.map.find_domain_if(key, takes)?))
+    }
+
     pub(super) fn hit_entries(&self) -> impl Iterator<Item = (String, u64)> + '_ {
         self.halves().flat_map(|names| {
             let hits = (0..names.hits.len()).map(|index| (index, names.hits(index)));

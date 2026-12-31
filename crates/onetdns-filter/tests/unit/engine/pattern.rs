@@ -77,8 +77,8 @@ fn an_exception_lifts_the_rewrites_of_its_value_only() {
 
 #[test]
 fn types_are_matched_as_one_set() {
-    let only = TypeSet::Only(vec![RecordType::A, RecordType::TXT]);
-    let except = TypeSet::Except(vec![RecordType::A, RecordType::TXT]);
+    let types = || vec![RecordType::TXT, RecordType::A, RecordType::TXT];
+    let (only, except) = (TypeSet::only(types()), TypeSet::except(types()));
     for (rtype, listed) in [
         (RecordType::A, true),
         (RecordType::TXT, true),

@@ -11,19 +11,19 @@ fn layer_stack_order_is_pinned() {
     let (chain, _) = chain
         .split_once("// layer-order:end")
         .expect("계층 순서 구간의 끝 표시를 찾지 못했습니다");
+    let reads: Vec<&str> = chain.split('.').map(str::trim).collect();
     let mut seen = Vec::new();
-    for part in chain.split("self").skip(1) {
-        let Some(part) = part.trim_start().strip_prefix('.') else {
-            continue;
-        };
-        let end = part.find(|c: char| !c.is_alphanumeric() && c != '_');
-        let (name, rest) = part.split_at(end.unwrap_or(part.len()));
-        if !rest.starts_with('(') && !seen.contains(&name) {
+    for read in reads.windows(2) {
+        let layers = read[0].ends_with("self") || read[0].ends_with("front");
+        let end = read[1].find(|c: char| !c.is_alphanumeric() && c != '_');
+        let (name, rest) = read[1].split_at(end.unwrap_or(read[1].len()));
+        if layers && !rest.starts_with('(') && !seen.contains(&name) {
             seen.push(name);
         }
     }
 
     let expected = [
+        "front",
         "dynamic",
         "ddr",
         "acme",
@@ -57,7 +57,7 @@ fn layer_stack_order_is_pinned() {
 #[test]
 fn hot_apply_checks_before_it_changes_anything() {
     let guard = HOT_APPLY_RS
-        .find("if !service_restart_keys(&previous_cfg, next, &changed).is_empty() {")
+        .find("if !service_restart_keys(&changed).is_empty() {")
         .expect("교체 가능 여부 검사를 찾지 못했습니다");
     let first_apply = HOT_APPLY_RS
         .find("// hot-apply:begin")

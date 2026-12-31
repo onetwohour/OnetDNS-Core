@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, RewriteTarget};
+use onetdns_proto::RecordType;
 
 use super::codec::{
-    decode_name, decode_option, decode_rdata, decode_record_types, decode_strings, decode_vec,
-    encode_name, encode_option, encode_rdata, encode_record_types, encode_strings, encode_vec,
-    Decoder, Encoder,
+    decode_name, decode_option, decode_rdata, decode_strings, decode_vec, encode_name,
+    encode_option, encode_rdata, encode_strings, encode_vec, Decoder, Encoder,
 };
 use super::CacheError;
 use crate::engine::{
-    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule, Rewrite,
-    RewriteSet, RewriteValue, RpzIpRule, StaticZone, TypeSet,
+    ClientAction, ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule,
+    Rewrite, RewriteSet, RewriteValue, RpzIpRule, StaticZone, TypeSet,
 };
 
 pub(super) fn encode_regex_rule(w: &mut Encoder<'_>, rule: &RegexRule) -> Result<(), CacheError> {
@@ -67,22 +67,26 @@ pub(super) fn decode_regex_rule(r: &mut Decoder<impl Read>) -> Result<RegexRule,
     })
 }
 
-fn encode_type_set(w: &mut Encoder<'_>, types: &TypeSet) -> Result<(), CacheError> {
-    let (except, types) = match types {
-        TypeSet::Only(types) => (false, types),
-        TypeSet::Except(types) => (true, types),
-    };
-    w.u8(u8::from(except));
-    encode_record_types(w, types)
+pub(super) fn encode_type_set(w: &mut Encoder<'_>, types: &TypeSet) -> Result<(), CacheError> {
+    w.u8(u8::from(matches!(types, TypeSet::Except(_))));
+    encode_vec(w, types.listed(), |w, rtype| {
+        w.u16(rtype.0);
+        Ok(())
+    })
 }
 
-fn decode_type_set(r: &mut Decoder<impl Read>) -> Result<TypeSet, CacheError> {
+pub(super) fn decode_type_set(r: &mut Decoder<impl Read>) -> Result<TypeSet, CacheError> {
     let except = r.boolean()?;
-    let types = decode_record_types(r)?;
-    Ok(if except {
-        TypeSet::Except(types)
-    } else {
-        TypeSet::Only(types)
+    let types = decode_vec(r, |r| Ok(RecordType(r.u16()?)))?;
+    if types.is_empty() || !types.is_sorted_by(|earlier, later| earlier < later) {
+        return Err(CacheError::new(
+            "Invalid record type set in compiled filter cache",
+        ));
+    }
+    let types = types.into_boxed_slice();
+    Ok(match except {
+        true => TypeSet::Except(types),
+        false => TypeSet::Only(types),
     })
 }
 
@@ -271,7 +275,15 @@ pub(super) fn decode_local_zones(r: &mut Decoder<impl Read>) -> Result<LocalZone
 pub(super) fn encode_client_rule(w: &mut Encoder<'_>, rule: &ClientRule) -> Result<(), CacheError> {
     w.string(&rule.domain)?;
     encode_option(w, rule.regex.as_ref(), |w, value| w.string(value))?;
-    w.u8(u8::from(rule.allow));
+    match &rule.action {
+        ClientAction::Allow => w.u8(0),
+        ClientAction::Rewrite(value) => {
+            w.u8(1);
+            encode_rewrite_value(w, value)?;
+        }
+        ClientAction::Block => w.u8(2),
+    }
+    encode_option(w, rule.types.as_ref(), encode_type_set)?;
     encode_vec(w, &rule.clients, |w, condition| match condition {
         ClientCond::Net { negated, net } => {
             w.u8(0);
@@ -294,7 +306,17 @@ pub(super) fn encode_client_rule(w: &mut Encoder<'_>, rule: &ClientRule) -> Resu
 pub(super) fn decode_client_rule(r: &mut Decoder<impl Read>) -> Result<ClientRule, CacheError> {
     let domain = r.string()?;
     let regex = decode_option(r, |r| r.string())?;
-    let allow = r.boolean()?;
+    let action = match r.u8()? {
+        0 => ClientAction::Allow,
+        1 => ClientAction::Rewrite(decode_rewrite_value(r)?),
+        2 => ClientAction::Block,
+        _ => {
+            return Err(CacheError::new(
+                "Invalid client rule action in compiled filter cache",
+            ))
+        }
+    };
+    let types = decode_option(r, decode_type_set)?;
     let clients = decode_vec(r, |r| {
         let tag = r.u8()?;
         let negated = r.boolean()?;
@@ -320,7 +342,8 @@ pub(super) fn decode_client_rule(r: &mut Decoder<impl Read>) -> Result<ClientRul
     Ok(ClientRule {
         domain,
         regex,
-        allow,
+        action,
+        types,
         clients,
         ctags,
         denyallow,

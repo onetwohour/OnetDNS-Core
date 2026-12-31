@@ -126,12 +126,10 @@ impl BlockEngine {
                 *sum = sum.saturating_add(count);
             }
         };
-        let lists = [
-            (RuleKind::Block, p.block_sets()),
-            (RuleKind::Allow, p.allow_sets()),
-        ];
-        for (kind, sets) in lists {
-            for (rule, count) in sets.into_iter().flat_map(DomainSet::hit_entries) {
+        let block = p.block_sets().into_iter().map(|set| (RuleKind::Block, set));
+        let allow = p.allow_sets().into_iter().map(|set| (RuleKind::Allow, set));
+        for (kind, set) in block.chain(allow) {
+            for (rule, count) in set.hit_entries() {
                 add(None, kind, Cow::Owned(rule), count);
             }
         }
@@ -189,10 +187,8 @@ impl BlockEngine {
             e.0 += 1;
             e.1 += hits;
         };
-        for set in p.domain_sets() {
-            for (source, hits) in set.source_entries() {
-                count(source, hits);
-            }
+        for (source, hits) in p.listed() {
+            count(source, hits);
         }
         for hits in p.local_zones.rule_hits().chain(p.rpz_qnames.rule_hits()) {
             count(NO_SOURCE, hits);
@@ -235,16 +231,13 @@ impl BlockEngine {
     }
 
     pub fn domain_storage_bytes(&self) -> usize {
-        self.parts
-            .domain_sets()
-            .into_iter()
-            .chain([
-                self.parts.rpz_qnames.names(),
-                self.parts.rpz_nsdnames.names(),
-            ])
-            .chain(self.clients.rule_sets().map(|(_, _, set)| set))
-            .map(DomainSet::storage_bytes)
-            .sum()
+        let rpz = [
+            self.parts.rpz_qnames.names(),
+            self.parts.rpz_nsdnames.names(),
+        ];
+        let clients = self.clients.rule_sets().map(|(_, _, set)| set);
+        let sets = rpz.into_iter().chain(clients);
+        self.parts.name_bytes() + sets.map(DomainSet::storage_bytes).sum::<usize>()
     }
 
     pub fn allow_count(&self) -> usize {

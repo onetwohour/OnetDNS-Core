@@ -1,8 +1,10 @@
 use super::*;
 use onetdns_core::Transport;
 
-use crate::engine::testing::{client, count, engine_with, name, rule_hits};
-use crate::engine::{ClientCond, EngineParts, RpzIpRule, RuleHits, RuleKind, StaticZone};
+use crate::engine::testing::{client, count, engine_with, name, rule_hits, typed_names};
+use crate::engine::{
+    ClientCond, ClientRule, EngineParts, RpzIpRule, RuleHits, RuleKind, StaticZone, TypeSet,
+};
 
 #[test]
 fn most_specific_local_zone_wins_and_transparent_only_lifts_local_zones() {
@@ -205,7 +207,10 @@ fn rpz_client_ip_triggers_verdict() {
 fn client_rules_keep_list_order_across_domains() {
     let rule = |domain: &str, allow: bool, net: &str| ClientRule {
         domain: domain.into(),
-        allow,
+        action: match allow {
+            true => ClientAction::Allow,
+            false => ClientAction::Block,
+        },
         clients: vec![ClientCond::Net {
             negated: false,
             net: net.parse().unwrap(),
@@ -586,9 +591,8 @@ fn important_allow_beats_important_block() {
 #[test]
 fn dnstype_block_only_matching_type() {
     let mut parts = EngineParts::default();
-    let mut set = DomainSet::default();
-    set.add_suffix("noaaaa.example.com");
-    parts.typed_block.push((RecordType::AAAA, set));
+    let aaaa = TypeSet::only(vec![RecordType::AAAA]);
+    parts.typed_block = typed_names([(aaaa, "noaaaa.example.com", 0)]);
     let eng = engine_with(parts);
     assert!(matches!(
         eng.verdict(&name("noaaaa.example.com."), RecordType::AAAA, &client()),

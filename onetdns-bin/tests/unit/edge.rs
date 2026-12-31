@@ -1,7 +1,10 @@
 use super::*;
+use crate::config::keys::{changed_keys, hot_group, ApplyGroup};
 use crate::testing::written;
 use onetdns_core::test_scratch::ScratchDir;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use onetdns_config::Config;
 use testing::{lease_sync_pool, pool_saving_to};
@@ -363,12 +366,158 @@ fn a_stop_ends_the_tftp_server_waiting_for_a_request() {
     };
     let stop = Arc::<Signal>::default();
     let server = start_tftp(&cfg, &root.display().to_string(), stop.clone()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(50));
     stop.raise();
     crate::testing::wait_until(
         "멈춤 신호가 TFTP 서버를 깨우지 않았습니다",
         || server.is_finished(),
     );
+}
+
+#[cfg(unix)]
+fn first_block(server: std::net::SocketAddr) -> Vec<u8> {
+    let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    client.set_read_timeout(Some(crate::testing::WAIT)).unwrap();
+    client.send_to(b"\0\x01boot.img\0octet\0", server).unwrap();
+    let mut block = [0; 516];
+    let (length, from) = client
+        .recv_from(&mut block)
+        .expect("TFTP 가 답하지 않았습니다");
+    client.send_to(b"\0\x04\0\x01", from).unwrap();
+    block[..length].to_vec()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_service_stops_only_when_the_new_ones_can_be_built_and_frees_its_port_first() {
+    let root = ScratchDir::new();
+    std::fs::write(root.join("boot.img"), b"boot").unwrap();
+    let (tcp, udp, addr) = onetdns_core::test_sockets::tcp_udp_pair();
+    drop((tcp, udp));
+    let on = Config {
+        tftp_enable: true,
+        tftp_root: Some(root.display().to_string()),
+        tftp_listen: addr,
+        ..Config::default()
+    };
+    let services = JobGroup::default();
+    let (dhcp_slot, dhcp6_slot) = (Arc::default(), Arc::default());
+    let mac_cache = crate::os::mac::MacCache::default();
+    let reconcile = |cfg: &Config| {
+        reconcile_edge_services(
+            cfg,
+            &services,
+            &dhcp_slot,
+            &dhcp6_slot,
+            &mac_cache,
+            &Arc::default(),
+        )
+    };
+    let runs = |cfg: &Config| {
+        let keys = edge_service_keys(cfg);
+        let running = services.lock();
+        keys.iter().all(|key| running.contains(key))
+    };
+    reconcile(&on).unwrap();
+    assert_eq!(first_block(addr), b"\0\x03\0\x01boot");
+
+    let changed = Config {
+        tftp_writable: true,
+        ..on.clone()
+    };
+    let incomplete: [fn(&mut Config); 4] = [
+        |cfg| cfg.dhcp_enable = true,
+        |cfg| cfg.dhcp6_enable = true,
+        |cfg| cfg.ra_enable = true,
+        |cfg| cfg.tftp_root = None,
+    ];
+    for (number, leave_out) in incomplete.into_iter().enumerate() {
+        let mut incomplete = changed.clone();
+        leave_out(&mut incomplete);
+        assert!(reconcile(&incomplete).is_err(), "{number}");
+        assert!(
+            runs(&on),
+            "{number}: 새 설정을 만들지 못했는데 쓰던 서비스를 멈췄습니다"
+        );
+    }
+    assert_eq!(first_block(addr), b"\0\x03\0\x01boot");
+
+    reconcile(&changed).expect("같은 포트로 다시 열지 못했습니다");
+    assert!(runs(&changed) && !runs(&on));
+    assert_eq!(first_block(addr), b"\0\x03\0\x01boot");
+    services.retire_all();
+}
+
+#[test]
+fn a_service_has_ended_before_the_ones_that_replace_it_start() {
+    let services = JobGroup::default();
+    let (stop, ended) = (Arc::<Signal>::default(), Arc::<AtomicBool>::default());
+    let thread = {
+        let (stop, ended) = (stop.clone(), ended.clone());
+        std::thread::spawn(move || {
+            onetdns_core::signal::wait_any(&[&stop]);
+            std::thread::sleep(Duration::from_millis(100));
+            ended.store(true, Ordering::Release);
+        })
+    };
+    let key = "tftp:retired".to_string();
+    let mut running = services.lock();
+    running.keep(&key, thread);
+    running.register(key, stop);
+    drop(running);
+    let (dhcp_slot, dhcp6_slot) = (Arc::default(), Arc::default());
+    let macs = crate::os::mac::MacCache::default();
+    let nothing = Config::default();
+    let announce = Arc::default();
+    reconcile_edge_services(
+        &nothing,
+        &services,
+        &dhcp_slot,
+        &dhcp6_slot,
+        &macs,
+        &announce,
+    )
+    .unwrap();
+    assert!(ended.load(Ordering::Acquire));
+}
+
+#[test]
+fn every_edge_service_key_changes_an_edge_service_identity() {
+    let services = ["dhcp_enable", "dhcp6_enable", "tftp_enable", "ra_enable"];
+    let config = |key: &str, value: &str| {
+        let others = services.iter().filter(|service| **service != key);
+        let others: String = others.map(|on| format!("{on} = true\n")).collect();
+        Config::from_toml_str(&format!("{others}{key} = {value}\n"))
+    };
+    let previous = config("dhcp_enable", "true").unwrap();
+    let values = [
+        "true",
+        "false",
+        "1799",
+        "\"192.0.2.7\"",
+        "\"127.0.0.1:70\"",
+        "\"2001:db8::\"",
+        "\"2001:db8::/64\"",
+        "[\"192.0.2.7\"]",
+        "[\"2001:db8::7\"]",
+        "[\"192.0.2.0/24\"]",
+    ];
+    let keys = onetdns_config::KEYS.iter().map(|key| key.name);
+    let keys = keys.filter(|key| hot_group(key) == Some(ApplyGroup::EdgeServices));
+    let mut checked = 0;
+    for key in keys {
+        let mut configs = values.iter().filter_map(|value| config(key, value).ok());
+        let next = configs
+            .find(|next| changed_keys(&previous, next).any(|changed| changed == key))
+            .unwrap_or_else(|| panic!("{key} 를 바꿀 값이 없습니다"));
+        assert_ne!(
+            edge_service_keys(&previous),
+            edge_service_keys(&next),
+            "{key} 를 바꿔도 서비스가 다시 뜨지 않습니다"
+        );
+        checked += 1;
+    }
+    assert!(checked > services.len());
 }
 
 #[test]

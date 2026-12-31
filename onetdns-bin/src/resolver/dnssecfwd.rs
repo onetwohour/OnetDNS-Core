@@ -1,5 +1,6 @@
 //! Asks with CD set, or the upstream hides a broken signature behind SERVFAIL.
 
+use super::anchors::TrustAnchors;
 use crate::cache::BoundedReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome};
 use onetdns_dnssec::{Denial, Dnskey, VerificationBudget, ZoneKeys};
@@ -43,11 +44,11 @@ impl CachedChain {
 }
 
 pub struct ForwardValidateLayer {
-    anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
+    anchors: TrustAnchors,
     /// Read for every ancestor of every name validated, so reads take no lock.
     chains: BoundedReadMostly<CachedChain>,
     next_id: AtomicU16,
-    policy: ForwardValidationPolicy,
+    policy: Arc<ForwardValidationPolicy>,
     max_queries: usize,
 }
 
@@ -210,15 +211,12 @@ impl DsAnswer {
 }
 
 impl ForwardValidateLayer {
-    pub fn new(
-        anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
-        policy: ForwardValidationPolicy,
-    ) -> Self {
+    pub fn new(anchors: TrustAnchors, policy: impl Into<Arc<ForwardValidationPolicy>>) -> Self {
         ForwardValidateLayer {
             anchors,
             chains: BoundedReadMostly::new(chain_cache_entries()),
             next_id: AtomicU16::new(1),
-            policy,
+            policy: policy.into(),
             max_queries: MAX_CHAIN_QUERIES,
         }
     }

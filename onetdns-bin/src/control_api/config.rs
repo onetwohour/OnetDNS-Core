@@ -1,8 +1,7 @@
 use super::*;
 use crate::config::{
-    conditional_hot_reload_keys, config_changed_keys, config_status_json,
-    normalize_config_for_comparison, saved_config_etag, service_restart_keys, write_saved_config,
-    ConfigApplyMode, SavedText,
+    config_changed_keys, config_status_json, normalize_config_for_comparison, saved_config_etag,
+    service_restart_keys, write_saved_config, ConfigApplyMode, SavedText,
 };
 use onetdns_control::FilterApply;
 use onetdns_core::json::{Field, Json};
@@ -69,17 +68,12 @@ impl ControlDeps {
 
     pub(super) fn config_schema(&self, out: &mut dyn Write) -> fmt::Result {
         let keys = || onetdns_config::KEYS.iter().map(|key| key.name);
-        // The rule applying uses, or the dashboard would call a restarting key hot.
-        let conditional = conditional_hot_reload_keys(&self.runtime_cfg.load());
-        let hot = keys().filter(|key| keys::is_hot(key) && !conditional.contains(key));
-        let hot = strings(hot);
         write!(
             out,
-            "{{\"count\":{},\"keys\":{},\"hot_reload_keys\":{},\"conditional_hot_reload_keys\":{},\"fields\":{},\"note\":\"Settings in hot_reload_keys apply without restarting the DNS service. Settings in conditional_hot_reload_keys can restart it under the current configuration; for example, while a client has dedicated upstream DNS servers, a change that rebuilds the resolver chain restarts the service. /v1/config/diff and /v1/config/set/diff report what a specific change does.\"}}",
+            "{{\"count\":{},\"keys\":{},\"hot_reload_keys\":{},\"fields\":{},\"note\":\"Settings in hot_reload_keys apply without restarting the DNS service.\"}}",
             onetdns_config::KEYS.len(),
             strings(keys()),
-            hot,
-            strings(&conditional),
+            strings(keys().filter(|key| keys::is_hot(key))),
             onetdns_config::schema::Schema
         )
     }
@@ -199,7 +193,7 @@ fn change_report(active: &Config, current: &str, proposed: &str) -> Result<Strin
         .map_err(|e| format!("Could not parse the settings to change: {e}"))?;
     let proposed_cfg = normalize_config_for_comparison(active, &proposed_cfg);
     let effective = config_changed_keys(active, &proposed_cfg);
-    let restart = service_restart_keys(active, &proposed_cfg, &effective);
+    let restart = service_restart_keys(&effective);
     let hot = effective.iter().filter(|key| !restart.contains(key));
     Ok(format!(
         "{{\"added\":{},\"removed\":{},\"changed\":{},\"effective_changed\":{},\"hot_reload\":{},\"service_restart\":{},\"restart_required\":{}}}",

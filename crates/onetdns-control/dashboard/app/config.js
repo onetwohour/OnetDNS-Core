@@ -27,13 +27,13 @@ class Config extends Part {
   // cfgSaved is the config file, cfgApplied what runs.
   initial(){
     return {
-      mode:'personal',schema:[],schemaHot:[],schemaConditional:[],cfgSaved:null,cfgApplied:{},configTag:null,configDraft:{},typing:{},unitPick:{},
+      mode:'personal',schema:[],schemaHot:[],cfgSaved:null,cfgApplied:{},configTag:null,configDraft:{},typing:{},unitPick:{},
       configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},security:{ anonymize:false, querylog:false }
     };
   }
   start(){ this.app.every(5000,()=>this.loadConfigStatus()); }
   load(){ return [this.loadSchema(),this.loadConfigState()]; }
-  async loadSchema(){const r=await this.apiGet('/v1/config/schema');if(!(r.ok&&r.body&&Array.isArray(r.body.fields)))return false;this.setState({schema:r.body.fields,schemaHot:Array.isArray(r.body.hot_reload_keys)?r.body.hot_reload_keys:[],schemaConditional:Array.isArray(r.body.conditional_hot_reload_keys)?r.body.conditional_hot_reload_keys:[]});return true;}
+  async loadSchema(){const r=await this.apiGet('/v1/config/schema');if(!(r.ok&&r.body&&Array.isArray(r.body.fields)))return false;this.setState({schema:r.body.fields,schemaHot:Array.isArray(r.body.hot_reload_keys)?r.body.hot_reload_keys:[]});return true;}
   async loadConfigState(){
     const fresh=this.app.api.writeGuard('config');
     const [desiredResp,appliedResp,statusResp]=await Promise.all([
@@ -54,8 +54,7 @@ class Config extends Part {
       cfgSaved:sameSetting(s.cfgSaved,d)?s.cfgSaved:d,cfgApplied:sameSetting(s.cfgApplied,c)?s.cfgApplied:c,
       // A proxy that compresses marks the tag weak.
       configTag:(desiredResp.etag||'').replace(/^W\//,'')||null,
-      configDraft:draftLeft(s.configDraft,d),configStatus:status,
-      ...this.restartClassFrom(s,status)
+      configDraft:draftLeft(s.configDraft,d),configStatus:status
     }));
     this.app.openView().configRead();
     return true;
@@ -68,7 +67,6 @@ class Config extends Part {
       return;
     }
     const next=response.body, {configStatus:prev,configTag}=this.state;
-    this.setState(s=>this.restartClassFrom(s,next));
     const rewritten=!!configTag&&!!next.etag&&next.etag!==configTag;
     if(rewritten||['in_sync','error','start_error','changed_keys'].some(name=>!sameSetting(next[name],prev[name]))){
       await this.loadConfigState();
@@ -172,9 +170,7 @@ class Config extends Part {
     return null;
   }
   fieldText(fd,name){ const map=fd&&fd[name+'_i18n']; return (map&&map[this.state.lang])||(fd&&fd[name])||''; }
-  restartClassFrom(s,status){const conditional=status&&status.conditional_hot_reload_keys;if(!Array.isArray(conditional))return {};const all=[...(s.schemaHot||[]),...(s.schemaConditional||[])];return {schemaConditional:conditional,schemaHot:all.filter(key=>!conditional.includes(key))};}
   configLabels(keys){return (keys||[]).map(key=>{const fd=this.field(key);return (fd&&this.fieldText(fd,'label'))||key;});}
-  // Changes made together can restart the service though none of them would alone.
   confirmServiceRestart(keys){return this.askConfirm(this.t('이 설정을 적용하면 DNS 서비스를 다시 시작합니다. 계속하시겠습니까?'),this.configLabels(keys).join(', '));}
   // The next change is previewed once this one is in the write queue.
   async cset(obj,options){

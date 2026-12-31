@@ -582,6 +582,62 @@ fn listeners_that_fail_together_leave_no_entry() {
 }
 
 #[test]
+fn an_address_that_cannot_be_opened_leaves_the_listeners_in_use_alone() {
+    let dir = ScratchDir::new();
+    let (first, second) = (free_addr(), free_addr());
+    let (held_tcp, held_udp, held) = tcp_udp_pair();
+    let kinds: [(&str, fn(Vec<SocketAddr>) -> Config); 2] = [
+        ("do53-tcp", |listen| Config {
+            listen,
+            ..Config::default()
+        }),
+        ("dot", |listen_dot| Config {
+            listen: vec![],
+            listen_dot,
+            tls_self_signed_host: Some("dns.test".into()),
+            ..Config::default()
+        }),
+    ];
+    for (kind, on) in kinds {
+        let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 7));
+        let (tls, registry) = (Arc::default(), Arc::default());
+        let reconcile = |addrs: &[SocketAddr], workers| {
+            reconcile_listeners(
+                &Config {
+                    workers,
+                    ..on(addrs.to_vec())
+                },
+                &generation.set,
+                &generation.handler,
+                &tls,
+                &registry,
+                Some(&dir.join(CONFIG_FILE_NAME)),
+            )
+        };
+        let open = || {
+            let entries = registry.lock().unwrap();
+            let open = entries.iter().filter(|entry| entry.0 == kind);
+            open.map(|entry| entry.2.clone()).collect::<Vec<_>>()
+        };
+        reconcile(&[first], 1).unwrap();
+        assert!(reconcile(&[second, held], 1).is_err());
+        assert_eq!(open(), [first.to_string()], "{kind}");
+        assert!(
+            TcpStream::connect_timeout(&first, Duration::from_secs(2)).is_ok(),
+            "{kind}: 새 주소를 열기 전에 쓰던 주소를 닫았습니다"
+        );
+        reconcile(&[second], 1).unwrap();
+        assert_eq!(open(), [second.to_string()], "{kind}");
+        reconcile(&[second], 2).unwrap_or_else(|error| {
+            panic!("{kind}: 같은 주소를 다시 열지 못했습니다: {error}");
+        });
+        assert_eq!(open(), [second.to_string()], "{kind}");
+        generation.close();
+    }
+    drop((held_tcp, held_udp));
+}
+
+#[test]
 fn a_port_moves_between_protocols_in_one_change() {
     let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);

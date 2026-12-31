@@ -31,7 +31,15 @@ fn agree(trie: &Trie, names: &BTreeSet<Bytes>, asked: &[u8]) {
         let ends = (1..=asked.len()).rev().map(|len| (len, asked.len() - len));
         let mut ends = ends.filter(|&(_, start)| whole(start));
         let longest = ends.find_map(|(len, start)| Some((rank(&asked[..len])?, start)));
-        assert_eq!(trie.find_end(&name, whole), longest, "{asked:?}");
+        let taken = std::cell::RefCell::new(Vec::new());
+        let takes = |rank, start| {
+            taken.borrow_mut().push((rank, start));
+            whole(start)
+        };
+        assert_eq!(trie.find_end(&name, takes), longest, "{asked:?}");
+        let ends = (1..=asked.len()).map(|len| (&asked[..len], asked.len() - len));
+        let named = ends.filter_map(|(known, start)| Some((rank(known)?, start)));
+        assert_eq!(taken.into_inner(), named.collect::<Vec<_>>(), "{asked:?}");
     }
 }
 

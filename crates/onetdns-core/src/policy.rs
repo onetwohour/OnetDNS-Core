@@ -154,6 +154,7 @@ pub enum MatchStage {
     RpzNameserver,
 
     ClientRuleAllow,
+    ClientRuleRewrite,
     ClientRuleBlock,
 
     ImportantAllow,
@@ -189,6 +190,7 @@ impl MatchStage {
             MatchStage::RpzIp => "rpz-ip",
             MatchStage::RpzNameserver => "rpz-ns",
             MatchStage::ClientRuleAllow => "client-rule:allow",
+            MatchStage::ClientRuleRewrite => "client-rule:rewrite",
             MatchStage::ClientRuleBlock => "client-rule:block",
             MatchStage::ImportantAllow => "important:allow",
             MatchStage::NoResponse => "noresponse",

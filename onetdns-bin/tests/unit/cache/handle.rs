@@ -12,6 +12,12 @@ use crate::native::ResolveFailure;
 
 const FAILED: ResolveOutcome = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
 
+impl CacheSlot {
+    pub(crate) fn kept(&self) -> Vec<CacheHandle> {
+        self.0.lock_recover().clone()
+    }
+}
+
 impl CacheHandle {
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.cache, &other.cache)

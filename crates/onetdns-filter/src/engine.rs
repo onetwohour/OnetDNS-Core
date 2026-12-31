@@ -1,4 +1,5 @@
 mod client;
+mod client_rule;
 mod domain_set;
 mod local_zone;
 mod name;
@@ -10,26 +11,31 @@ mod rpz;
 #[cfg(test)]
 #[path = "../tests/unit/engine/testing.rs"]
 pub(crate) mod testing;
+mod typed;
 mod verdict;
 
-pub use client::{ClientCond, ClientPolicy, ClientRule, FilterClient};
+pub use client::{ClientPolicy, FilterClient};
+pub use client_rule::{ClientAction, ClientCond, ClientRule};
 pub(crate) use domain_set::SetEdits;
 pub use domain_set::{DomainSet, NO_SOURCE};
 pub use local_zone::{LocalZoneAction, LocalZoneSet, StaticAnswer, StaticZone};
 pub use name::{normalize_str, NameKey};
 pub(crate) use name::{separates, KEY_MAX};
 pub use parts::EngineParts;
-pub use pattern::{RegexAction, RegexRule, TypeSet};
+pub use pattern::{RegexAction, RegexRule};
 pub use report::{FilterLoadReport, RuleHits, RuleKind, SourceStat};
 pub(crate) use rewrite::Rewrite;
 pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
 pub use rpz::{RpzAction, RpzIpRule, RpzNames};
+pub(crate) use typed::TypeSources;
+pub use typed::{TypeSet, TypedNames};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use onetdns_core::{BlockResponse, NetIndex};
 
-use client::{ClientPolicies, ClientRuleIndex};
+use client::ClientPolicies;
+use client_rule::ClientRuleIndex;
 use pattern::Regexes;
 use rewrite::RewriteExceptions;
 
@@ -58,7 +64,8 @@ pub struct BlockEngine {
 
 impl BlockEngine {
     pub fn new(mut parts: EngineParts, default_block: BlockResponse) -> Self {
-        let has_verdict_rules = parts.domain_sets().iter().any(|set| !set.is_empty())
+        parts.client_rules.sort_by_key(ClientRule::rank);
+        let has_verdict_rules = parts.has_names()
             || !parts.regexes.is_empty()
             || !parts.rewrites.is_empty()
             || !parts.local_zones.is_empty()
@@ -101,10 +108,7 @@ impl BlockEngine {
     pub fn with_hit_tracking(mut self, on: bool) -> Self {
         self.track_hits = on;
         if on {
-            for set in self.parts.domain_sets_mut() {
-                set.enable_hits();
-            }
-            self.parts.rpz_qnames.enable_hits();
+            self.parts.enable_hits();
             self.clients.enable_hits();
         }
         self

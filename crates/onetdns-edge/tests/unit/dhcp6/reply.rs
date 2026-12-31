@@ -581,6 +581,61 @@ fn multiple_identity_associations_have_independent_lifecycles() {
 }
 
 #[test]
+fn an_ia_that_cannot_be_served_leaves_the_others_in_its_message_alone() {
+    let c = cfg();
+    let duid = b"one-of-two";
+    let (known, unknown) = ([0, 0, 0, 1], [0, 0, 0, 2]);
+    let ia_statuses = |message: &Message| -> Vec<([u8; 4], u16)> {
+        let ias = message.options.iter();
+        let ias = ias.filter(|(code, _)| *code == OPT_IA_NA);
+        ias.filter_map(|(_, ia)| {
+            let (_, status) = Options(&ia[12..])
+                .flatten()
+                .find(|(code, _)| *code == OPT_STATUS_CODE)?;
+            let status = u16::from_be_bytes(status.try_into().unwrap());
+            Some((ia[..4].try_into().unwrap(), status))
+        })
+        .collect()
+    };
+    for (msg_type, refused) in [
+        (REQUEST, STATUS_NO_ADDRS_AVAIL),
+        (RENEW, STATUS_NO_BINDING),
+        (REBIND, STATUS_NO_BINDING),
+        (RELEASE, STATUS_NO_BINDING),
+        (DECLINE, STATUS_NO_BINDING),
+    ] {
+        for known_first in [true, false] {
+            let mut pool = Lease6Pool::new(&c);
+            let address = match msg_type {
+                REQUEST => {
+                    let offered = answer(&solicit(duid, known), &mut pool, &c).unwrap();
+                    assigned_address(&offered)
+                }
+                _ => lease(duid, known, &mut pool, &c),
+            };
+            let mut request = match msg_type {
+                REBIND => to_every_server(msg_type, duid, known, address),
+                _ => about_address(msg_type, duid, known, address, &c),
+            };
+            let at = if known_first {
+                request.options.len()
+            } else {
+                1
+            };
+            request.options.insert(at, ia_na_option(unknown, address));
+
+            let reply = answer(&request, &mut pool, &c).unwrap();
+            let ends = matches!(msg_type, RELEASE | DECLINE);
+            let assigned = [(known, address)];
+            let assigned = if ends { &[][..] } else { &assigned };
+            assert_eq!(assigned_ias(&reply), assigned, "{msg_type}");
+            assert_eq!(ia_statuses(&reply), [(unknown, refused)], "{msg_type}");
+            assert_eq!(pool.active(), usize::from(!ends), "{msg_type}");
+        }
+    }
+}
+
+#[test]
 /// RFC 9915.
 fn solicit_with_server_id_is_discarded() {
     let c = cfg();

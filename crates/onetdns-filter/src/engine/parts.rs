@@ -1,12 +1,11 @@
-use onetdns_proto::RecordType;
-
-use super::client::ClientRule;
+use super::client_rule::ClientRule;
 use super::domain_set::DomainSet;
 use super::local_zone::LocalZoneSet;
 use super::pattern::RegexRule;
 use super::report::FilterLoadReport;
 use super::rewrite::{RewriteException, RewriteSet};
 use super::rpz::{RpzIpRule, RpzNames};
+use super::typed::TypedNames;
 
 #[derive(Default)]
 pub struct EngineParts {
@@ -24,13 +23,8 @@ pub struct EngineParts {
     pub rewrite_nodata: DomainSet,
     pub rewrite_nxdomain: DomainSet,
 
-    pub typed_block: Vec<(RecordType, DomainSet)>,
-
-    pub typed_block_except: Vec<(Vec<RecordType>, DomainSet)>,
-
-    pub typed_allow: Vec<(RecordType, DomainSet)>,
-
-    pub typed_allow_except: Vec<(Vec<RecordType>, DomainSet)>,
+    pub typed_block: TypedNames,
+    pub typed_allow: TypedNames,
 
     pub regexes: Vec<RegexRule>,
 
@@ -58,8 +52,8 @@ pub struct EngineParts {
 }
 
 impl EngineParts {
-    pub(super) fn block_sets(&self) -> Vec<&DomainSet> {
-        let mut sets = vec![
+    pub(super) fn block_sets(&self) -> [&DomainSet; 8] {
+        [
             &self.block,
             &self.block_important,
             &self.refuse,
@@ -67,27 +61,39 @@ impl EngineParts {
             &self.rewrite_refuse,
             &self.rewrite_nodata,
             &self.rewrite_nxdomain,
-        ];
-        sets.extend(self.typed_block.iter().map(|(_, set)| set));
-        sets.extend(self.typed_block_except.iter().map(|(_, set)| set));
-        sets
+            self.typed_block.names(),
+        ]
     }
 
-    pub(super) fn allow_sets(&self) -> Vec<&DomainSet> {
-        let mut sets = vec![&self.allow, &self.allow_important];
-        sets.extend(self.typed_allow.iter().map(|(_, set)| set));
-        sets.extend(self.typed_allow_except.iter().map(|(_, set)| set));
-        sets
+    pub(super) fn allow_sets(&self) -> [&DomainSet; 3] {
+        [&self.allow, &self.allow_important, self.typed_allow.names()]
     }
 
-    pub(super) fn domain_sets(&self) -> Vec<&DomainSet> {
-        let mut sets = self.block_sets();
-        sets.extend(self.allow_sets());
-        sets
+    pub(super) fn listed(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        let [block @ .., _] = self.block_sets();
+        let [allow @ .., _] = self.allow_sets();
+        let plain = block.into_iter().chain(allow);
+        let typed = [&self.typed_block, &self.typed_allow];
+        plain
+            .flat_map(DomainSet::source_entries)
+            .chain(typed.into_iter().flat_map(TypedNames::source_entries))
     }
 
-    pub(super) fn domain_sets_mut(&mut self) -> Vec<&mut DomainSet> {
-        let mut sets: Vec<&mut DomainSet> = vec![
+    pub(super) fn has_names(&self) -> bool {
+        let mut sets = self.block_sets().into_iter().chain(self.allow_sets());
+        sets.any(|set| !set.is_empty())
+    }
+
+    pub(super) fn name_bytes(&self) -> usize {
+        let [block @ .., _] = self.block_sets();
+        let [allow @ .., _] = self.allow_sets();
+        let plain = block.into_iter().chain(allow).map(DomainSet::storage_bytes);
+        let typed = [&self.typed_block, &self.typed_allow].map(TypedNames::storage_bytes);
+        plain.chain(typed).sum()
+    }
+
+    pub(super) fn enable_hits(&mut self) {
+        for set in [
             &mut self.block,
             &mut self.allow,
             &mut self.block_important,
@@ -97,12 +103,12 @@ impl EngineParts {
             &mut self.rewrite_refuse,
             &mut self.rewrite_nodata,
             &mut self.rewrite_nxdomain,
-        ];
-        sets.extend(self.typed_block.iter_mut().map(|(_, s)| s));
-        sets.extend(self.typed_block_except.iter_mut().map(|(_, s)| s));
-        sets.extend(self.typed_allow.iter_mut().map(|(_, s)| s));
-        sets.extend(self.typed_allow_except.iter_mut().map(|(_, s)| s));
-        sets
+        ] {
+            set.enable_hits();
+        }
+        self.typed_block.enable_hits();
+        self.typed_allow.enable_hits();
+        self.rpz_qnames.enable_hits();
     }
 }
 
@@ -115,7 +121,7 @@ impl std::fmt::Debug for EngineParts {
             .field("allow_important", &self.allow_important.len())
             .field("refuse", &self.refuse.len())
             .field("no_response", &self.no_response.len())
-            .field("typed_block", &self.typed_block.len())
+            .field("typed_block", &self.typed_block.names().len())
             .field("regexes", &self.regexes.len())
             .field("rewrites", &self.rewrites.len())
             .field("rewrite_exceptions", &self.rewrite_exceptions.len())

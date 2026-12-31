@@ -11,6 +11,9 @@ use onetdns_proto::{Name, Record};
 use super::{JobSignals, RecursivePlan};
 use crate::error::{BoxResult, Context};
 
+/// A handle, as RFC 5011 updates change the anchors at run time.
+pub(crate) type TrustAnchors = Arc<SnapshotCell<Vec<Ds>>>;
+
 pub(crate) struct AnchorFile {
     pub(crate) anchors: Vec<Ds>,
     pub(crate) state: Option<AnchorManager>,

@@ -8,9 +8,6 @@ use onetdns_config::{Config, UpstreamScheme, UpstreamStrategy};
 use onetdns_forward::odoh::proxy_request_path;
 use onetdns_forward::{Endpoint, HttpServer, HttpVersion, Socks5Proxy, Transport, Upstream};
 
-use super::chain::{Backend, Chain};
-use crate::native;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamRoute {
     Direct {
@@ -346,52 +343,6 @@ pub(crate) fn ensure_resolution_sources_not_self(cfg: &Config) -> Result<(), Str
         ensure_upstreams_not_self(cfg, &upstreams, label)?;
     }
     Ok(())
-}
-
-/// In list order, so a client's upstreams and policy come from one profile.
-pub(crate) fn build_client_upstream_routes(
-    cfg: &Config,
-    timeout: Duration,
-    chain: impl Fn(Backend, String) -> Result<Chain, String>,
-) -> Result<Vec<native::ClientUpstream>, String> {
-    let mut routes = Vec::new();
-    let route = UpstreamRoute::forwarding(cfg);
-    for c in cfg.routing_clients() {
-        let ids = c.matched_ids().map(String::from).collect();
-        let nets = c.ids.clone();
-        if c.upstreams.is_empty() {
-            routes.push(native::ClientUpstream {
-                nets,
-                ids,
-                chain: None,
-            });
-            continue;
-        }
-        let ups = servers_to_upstreams(&c.upstreams, &route);
-        if ups.is_empty() {
-            return Err(format!(
-                "Client '{}' has no usable dedicated upstream DNS servers",
-                c.name
-            ));
-        }
-        ensure_upstreams_not_self(
-            cfg,
-            &ups,
-            &format!("dedicated upstream DNS servers for client '{}'", c.name),
-        )?;
-        let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
-            .with_strategy(forward_strategy(cfg.upstream_strategy))
-            .with_parallel_limit(cfg.upstream_concurrency);
-        let mut upstreams = c.upstreams.clone();
-        upstreams.sort_unstable();
-        upstreams.dedup();
-        routes.push(native::ClientUpstream {
-            nets,
-            ids,
-            chain: Some(chain(Backend::One(fwd.into()), upstreams.join(","))?),
-        });
-    }
-    Ok(routes)
 }
 
 pub(crate) fn build_forward_backend(

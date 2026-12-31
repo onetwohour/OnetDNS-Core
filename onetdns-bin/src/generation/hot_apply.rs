@@ -21,10 +21,10 @@ use crate::native::config::{
     build_authority_settings, build_native_features, build_policy_engine, build_views,
     telemetry_consumed, NativeHotState,
 };
-use crate::resolver::chain::Chain;
+use crate::resolver::chain::Chains;
 use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
 use crate::resolver::upstream::build_forward_backend;
-use crate::resolver::PreparedChain;
+use crate::resolver::PreparedChains;
 use crate::threads::JobGroup;
 use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::{ListenerSet, PreparedTls, TicketKeys, TlsSlots};
@@ -131,7 +131,7 @@ pub(crate) struct HotApplyDeps {
 struct Prepared {
     native_state: Option<NativeHotState>,
     reopen: Reopen,
-    chain: Option<Arc<resolver::DefaultChain>>,
+    chains: Option<Arc<resolver::ChainBuilder>>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<BuiltFilter>,
     forward: Option<Arc<onetdns_forward::Forwarder>>,
@@ -257,7 +257,7 @@ struct PreparedAuthority {
 }
 
 struct Effects {
-    chain: Option<PreparedChain>,
+    chains: Option<PreparedChains>,
     notices: Vec<(onetdns_proto::Name, u32)>,
     announce: Arc<Signal>,
 }
@@ -380,7 +380,7 @@ impl HotApplyDeps {
         if changed.is_empty() {
             return Ok((true, changed));
         }
-        if !service_restart_keys(&previous_cfg, next, &changed).is_empty() {
+        if !service_restart_keys(&changed).is_empty() {
             check_zone_files(next)?;
             return Ok((false, changed));
         }
@@ -454,7 +454,7 @@ impl HotApplyDeps {
         let Some(raft) = changed_hook(groups, ApplyGroup::Cluster, raft_restart) else {
             return Ok(None);
         };
-        let Some(chain) = changed_hook(groups, ApplyGroup::Chain, chain_rebuild) else {
+        let Some(chains) = changed_hook(groups, ApplyGroup::Chain, chain_rebuild) else {
             return Ok(None);
         };
         // Changing `listen_doh` alone can start or stop sharing.
@@ -517,7 +517,7 @@ impl HotApplyDeps {
                 lease_sync,
                 rebind,
             },
-            chain,
+            chains,
             tls,
             filter,
             forward,
@@ -650,8 +650,8 @@ impl HotApplyDeps {
             );
         }
         // The chain reads the DHCP lease pool.
-        let chain = match &prepared.chain {
-            Some(chain) => Some(undo.check(chain.prepare(&resolver::ChainPlan::new(next)))?),
+        let chains = match &prepared.chains {
+            Some(builder) => Some(undo.check(builder.prepare(&resolver::ChainPlan::new(next)))?),
             None => None,
         };
         prepared.reopen.run(previous, next, &mut undo)?;
@@ -660,7 +660,7 @@ impl HotApplyDeps {
             None => Vec::new(),
         };
         Ok(Effects {
-            chain,
+            chains,
             notices,
             announce,
         })
@@ -713,7 +713,7 @@ impl HotApplyDeps {
     ) {
         let Prepared {
             native_state,
-            chain,
+            chains,
             tls,
             filter,
             forward,
@@ -751,11 +751,9 @@ impl HotApplyDeps {
         if filter_deferred {
             self.filters.deferred_rebuild.request();
         }
-        let chain = match (chain, effects.chain) {
-            (Some(chain), Some(prepared)) => Some(chain.install(prepared).chain),
-            _ => None,
-        };
-        self.publish_native(next, groups, changed, native_state, native, chain);
+        let chains = chains.zip(effects.chains);
+        let chains = chains.map(|(builder, prepared)| builder.install(prepared));
+        self.publish_native(next, groups, changed, native_state, native, chains);
     }
 
     /// None of this changes an answer, so its order against the publish does not matter.
@@ -863,7 +861,7 @@ impl HotApplyDeps {
         changed: &[String],
         state: Option<NativeHotState>,
         native: PreparedNative,
-        chain: Option<Chain>,
+        chains: Option<Chains>,
     ) {
         let Some(state) = state.or_else(|| self.native_hot_state.lock_recover().clone()) else {
             return;
@@ -897,8 +895,8 @@ impl HotApplyDeps {
             state.views.store(Arc::new(views));
         }
         let current = state.features.load();
-        let rechained = chain.is_some();
-        let features = current.reconfigured(next, groups, rebuilt, chain);
+        let rechained = chains.is_some();
+        let features = current.reconfigured(next, groups, rebuilt, chains);
         let lanes = features.wire.lanes;
         state.features.store(Arc::new(features));
         if let Some(listeners) = self.listeners.get().and_then(Weak::upgrade) {

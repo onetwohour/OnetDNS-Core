@@ -30,11 +30,17 @@ impl<T, const NOTE: usize> Default for KeySort<T, NOTE> {
         Self {
             runs: Vec::new(),
             runs_held: 0,
-            batch: Batch {
-                mark: None,
-                text: Vec::new(),
-                entries: Vec::new(),
-            },
+            batch: Batch::default(),
+        }
+    }
+}
+
+impl<T, const NOTE: usize> Default for Batch<T, NOTE> {
+    fn default() -> Self {
+        Self {
+            mark: None,
+            text: Vec::new(),
+            entries: Vec::new(),
         }
     }
 }
@@ -116,6 +122,16 @@ impl<T: Copy + PartialEq, const NOTE: usize> KeySort<T, NOTE> {
         later.close_batch();
         self.runs_held += later.runs_held;
         self.runs.append(&mut later.runs);
+    }
+
+    pub(crate) fn marked<U>(mut self, mark: impl Fn(T) -> U) -> KeySort<U, NOTE> {
+        self.close_batch();
+        let runs = self.runs.into_iter();
+        KeySort {
+            runs: runs.map(|(known, run)| (mark(known), run)).collect(),
+            runs_held: self.runs_held,
+            batch: Batch::default(),
+        }
     }
 
     pub(crate) fn held(&self) -> usize {

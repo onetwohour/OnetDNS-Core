@@ -89,13 +89,13 @@ pub(in crate::native::tests) fn serving(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
     );
-    let mut chain: Chain = over(authority, crate::resolver::layers::AcmeChallengeLayer).into();
-    chain.minimal_responses = minimal;
+    let mut chains = Chains::from(over(authority, crate::resolver::layers::AcmeChallengeLayer));
+    chains.minimal_responses = minimal;
     NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        chain,
+        chains,
         60,
     )
     .limited_by(limiters)

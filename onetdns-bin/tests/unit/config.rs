@@ -3,7 +3,7 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use onetdns_config::{Config, Kind, UpstreamStrategy};
+use onetdns_config::{Config, UpstreamStrategy};
 use onetdns_core::MutexExt;
 
 use crate::config::keys::ApplyGroup;
@@ -111,11 +111,8 @@ fn pending_non_hot_file_change_cannot_be_hidden_by_a_hot_edit() {
     proposed.run_as_user = Some("onetdns".to_string());
 
     let changed = config_changed_keys(&active, &proposed);
-    assert!(changed.contains(&"safe_search".to_string()));
-    assert!(changed.contains(&"run_as_user".to_string()));
-    assert!(changed
-        .iter()
-        .any(|key| !keys::swappable(key, &active, &proposed)));
+    assert_eq!(changed, ["run_as_user", "safe_search"]);
+    assert_eq!(service_restart_keys(&changed), ["run_as_user"]);
 }
 
 #[test]
@@ -322,7 +319,7 @@ fn only_configuration_keys_are_reported_as_changed() {
         let changed = config_changed_keys(&applied, &desired);
         assert_eq!(changed, [key], "{key} 하나만 바꿨습니다");
         assert!(
-            service_restart_keys(&applied, &desired, &changed).is_empty(),
+            service_restart_keys(&changed).is_empty(),
             "{key} 는 재시작 없이 바뀌어야 합니다"
         );
     }
@@ -342,7 +339,7 @@ fn a_secondary_primary_change_is_reported_by_its_key() {
     desired.secondary[0].primary = Some("192.0.2.2".parse().unwrap());
     let changed = config_changed_keys(&applied, &desired);
     assert_eq!(changed, ["secondary"]);
-    assert!(service_restart_keys(&applied, &desired, &changed).is_empty());
+    assert!(service_restart_keys(&changed).is_empty());
 
     desired.cache_size = applied.cache_size + 1;
     assert_eq!(
@@ -538,67 +535,6 @@ fn dnr_inputs_restart_the_edge_services() {
 }
 
 #[test]
-fn forward_upstream_change_is_hot_reload() {
-    let current =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
-    let proposed =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"8.8.8.8\"]\n").unwrap();
-    assert!(keys::swappable("upstreams", &current, &proposed));
-}
-
-#[test]
-fn forward_keys_follow_a_backend_switch_without_restart() {
-    let current = Config::from_toml_str(
-        "backend = \"recurse\"
-    upstreams = [\"1.1.1.1\"]
-    ",
-    )
-    .unwrap();
-    let proposed = Config::from_toml_str(
-        "backend = \"split\"
-    upstreams = [\"8.8.8.8\"]
-    ",
-    )
-    .unwrap();
-    assert!(keys::swappable("backend", &current, &proposed));
-    assert!(keys::swappable("upstreams", &current, &proposed));
-    assert!(!backend_uses_forward(current.backend));
-    assert!(backend_uses_forward(proposed.backend));
-}
-
-#[test]
-fn forward_runtime_tuning_is_hot_reload() {
-    let current =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
-    let proposed = Config::from_toml_str(
-        "backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\nupstream_concurrency = 4\nquery_timeout_secs = 2\n",
-    )
-    .unwrap();
-    assert!(keys::swappable("upstream_concurrency", &current, &proposed));
-    assert!(keys::swappable("query_timeout_secs", &current, &proposed));
-}
-
-#[test]
-fn client_specific_upstream_tuning_requires_service_restart() {
-    let current = Config::from_toml_str(
-        "backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n[[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"9.9.9.9\"]\n",
-    )
-    .unwrap();
-    let proposed = Config::from_toml_str(
-        "backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\nupstream_strategy = \"parallel\"\nupstream_concurrency = 4\nquery_timeout_secs = 2\n[[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"9.9.9.9\"]\n",
-    )
-    .unwrap();
-    for key in [
-        "upstream_strategy",
-        "upstream_concurrency",
-        "query_timeout_secs",
-    ] {
-        assert!(!keys::swappable(key, &current, &proposed));
-    }
-    assert!(keys::swappable("upstreams", &current, &proposed));
-}
-
-#[test]
 fn recursive_timeout_is_applied_by_rebuilding_the_chain() {
     let changed = ["query_timeout_secs".to_string()];
     for base in [
@@ -608,10 +544,6 @@ fn recursive_timeout_is_applied_by_rebuilding_the_chain() {
         let current = Config::from_toml_str(base).unwrap();
         let proposed = Config::from_toml_str(&format!("{base}query_timeout_secs = 2\n")).unwrap();
         assert!(
-            service_restart_keys(&current, &proposed, &changed).is_empty(),
-            "{base:?}: 질의 제한 시간만 바꿨는데 재시작합니다"
-        );
-        assert!(
             hot_reload_groups(&current, &proposed, &changed).contains(&ApplyGroup::Chain),
             "{base:?}: 체인을 다시 만들지 않으면 재귀 리졸버가 이전 제한 시간을 씁니다"
         );
@@ -619,256 +551,19 @@ fn recursive_timeout_is_applied_by_rebuilding_the_chain() {
 }
 
 #[test]
-fn backend_switch_keeps_forward_tuning_hot() {
-    let forward = "upstreams = [\"1.1.1.1\"]\nupstream_strategy = \"parallel\"\nupstream_concurrency = 4\nquery_timeout_secs = 2\n";
-    let changed: Vec<String> = [
-        "backend",
-        "upstream_strategy",
-        "upstream_concurrency",
-        "query_timeout_secs",
-    ]
-    .map(String::from)
-    .to_vec();
-    for (from, to) in [
-        ("recurse", "forward"),
-        ("forward", "split"),
-        ("split", "recurse"),
-    ] {
-        let current = Config::from_toml_str(&format!(
-            "backend = \"{from}\"\nupstreams = [\"1.1.1.1\"]\n"
-        ))
-        .unwrap();
-        let proposed = Config::from_toml_str(&format!("backend = \"{to}\"\n{forward}")).unwrap();
-        assert!(
-            service_restart_keys(&current, &proposed, &changed).is_empty(),
-            "{from} 에서 {to} 로 바꾸며 전달 세부 설정을 바꿨는데 재시작합니다"
-        );
-    }
-}
-
-#[test]
-fn client_policy_change_is_hot_reload_but_route_change_is_not() {
-    let current = Config::from_toml_str(
-        "[[clients]]
-    name = \"desktop\"
-    ids = [\"192.0.2.10/32\"]
-    disable_filtering = false
-    ",
-    )
-    .unwrap();
-    let policy_only = Config::from_toml_str(
-        "[[clients]]
-    name = \"desktop\"
-    ids = [\"192.0.2.10/32\"]
-    disable_filtering = true
-    ",
-    )
-    .unwrap();
-    assert!(keys::swappable("clients", &current, &policy_only));
-
-    let routed = Config::from_toml_str(
-        "[[clients]]
-    name = \"desktop\"
-    ids = [\"192.0.2.10/32\"]
-    upstreams = [\"1.1.1.1\"]
-    ",
-    )
-    .unwrap();
-    assert!(!keys::swappable("clients", &current, &routed));
-}
-
-#[test]
-fn a_profile_ahead_of_a_route_changes_routes() {
-    let current = Config::from_toml_str(CLIENT_ROUTE).unwrap();
-    let profile = "[[clients]]\nname = \"kids\"\nids = [\"192.0.2.0/25\"]\n";
-    let ahead = Config::from_toml_str(&format!("{profile}{CLIENT_ROUTE}")).unwrap();
-    assert!(
-        !keys::swappable("clients", &current, &ahead),
-        "경로 앞에 넣은 프로필은 경로를 바꾸므로 새 세대가 필요합니다"
-    );
-    let behind = Config::from_toml_str(&format!("{CLIENT_ROUTE}{profile}")).unwrap();
-    assert!(
-        keys::swappable("clients", &current, &behind),
-        "대조군이 무효입니다: 마지막 경로 뒤의 프로필은 경로를 바꾸지 않으므로 핫 리로드돼야 합니다"
-    );
-}
-
-#[test]
-fn the_first_mac_address_applies_without_a_restart() {
-    let current = Config::from_toml_str("").unwrap();
-    for (key, toml) in [
-        ("clients", "[[clients]]\nname = \"phone\"\nmac = [\"00:11:22:33:44:55\"]\n"),
-        (
-            "clients",
-            "[[clients]]\nname = \"phone\"\nclient_ids = [\"00-11-22-33-44-55\"]\n",
-        ),
-        (
-            "views",
-            "[[views]]\nname = \"home\"\nclients = [\"00:11:22:33:44:55\"]\nlocal_a = [[\"nas.home.example\", \"192.0.2.20\"]]\n",
-        ),
-        ("acl_deny_ids", "acl_deny_ids = [\"00:11:22:33:44:55\"]\n"),
-    ] {
-        let proposed = Config::from_toml_str(toml).unwrap();
-        assert!(proposed.matches_by_mac(), "{toml}");
-        assert!(
-            keys::swappable(key, &current, &proposed),
-            "{key} 에 처음 적은 MAC 주소는 재시작 없이 적용돼야 합니다"
-        );
-    }
-}
-
-const CLIENT_ROUTE: &str =
-    "[[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"9.9.9.9\"]\n";
-
-fn with_key(top: &str, key: &str, value: &str, tables: &str) -> String {
-    let prefix = format!("{key} =");
-    let mut text: String = top
-        .lines()
-        .filter(|line| !line.starts_with(&prefix))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    text.push_str(&format!("{key} = {value}\n{tables}"));
-    text
-}
-
-#[test]
-fn chain_changes_restart_while_client_routes_exist() {
-    let verdict = |top: &str, key: &str, value: &str, routed: bool| {
-        let tables = if routed { CLIENT_ROUTE } else { "" };
-        let current = Config::from_toml_str(&format!("{top}{tables}")).unwrap();
-        let proposed = Config::from_toml_str(&with_key(top, key, value, tables)).unwrap();
-        let changed = config_changed_keys(&current, &proposed);
-        assert_eq!(changed, vec![key.to_string()]);
-        service_restart_keys(&current, &proposed, &changed)
+fn a_client_change_rebuilds_the_chains_only_when_it_routes() {
+    let policy = "[[clients]]\nname = \"desktop\"\nids = [\"192.0.2.10/32\"]\n";
+    let groups = |line: &str| {
+        let current = Config::from_toml_str(policy).unwrap();
+        let next = Config::from_toml_str(&format!("{policy}{line}\n")).unwrap();
+        let changed = config_changed_keys(&current, &next);
+        assert_eq!(changed, ["clients"]);
+        hot_reload_groups(&current, &next, &changed)
     };
-    let forward = "backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n";
-    let shared = "backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\ncachedb_redis_host = \"127.0.0.1\"\ncachedb_redis_secret = \"0123456789abcdef0123456789abcdef\"\n";
-
-    assert_eq!(verdict(forward, "min_ttl", "120", true), ["min_ttl"]);
-    assert!(verdict(forward, "min_ttl", "120", false).is_empty());
-    assert_eq!(
-        verdict(forward, "dhcp_lease_secs", "7200", true),
-        ["dhcp_lease_secs"]
-    );
-    assert_eq!(
-        verdict(shared, "upstreams", "[\"8.8.8.8\"]", true),
-        ["upstreams"]
-    );
-    assert!(verdict(forward, "upstreams", "[\"8.8.8.8\"]", true).is_empty());
-    assert!(verdict(forward, "safe_search", "true", true).is_empty());
-}
-
-#[test]
-fn conditional_keys_follow_the_current_configuration() {
-    let forward = "backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n";
-    let plain = Config::from_toml_str(forward).unwrap();
-    assert_eq!(conditional_hot_reload_keys(&plain), ["clients"]);
-
-    let recurse = Config::from_toml_str("backend = \"recurse\"\n").unwrap();
-    assert_eq!(conditional_hot_reload_keys(&recurse), ["clients"]);
-
-    let routed = Config::from_toml_str(&format!("{forward}{CLIENT_ROUTE}")).unwrap();
-    let announced = conditional_hot_reload_keys(&routed);
-    for key in [
-        "clients",
-        "min_ttl",
-        "cache_size",
-        "dnssec",
-        "dhcp_lease_secs",
-        "zones",
-        "query_timeout_secs",
-        "upstream_strategy",
-    ] {
-        assert!(announced.contains(&key), "{key} must be announced");
-    }
-    for key in ["safe_search", "block_rules", "upstreams", "listen"] {
-        assert!(!announced.contains(&key), "{key} must stay hot");
-    }
-}
-
-#[test]
-fn every_key_that_changes_the_chain_plan_is_announced() {
-    let candidates = |kind: Kind| -> Vec<String> {
-        let quoted = |values: &[&str]| values.iter().map(|v| format!("\"{v}\"")).collect();
-        match kind {
-            Kind::Bool => vec!["true".into(), "false".into()],
-            Kind::Enum(values) => quoted(values),
-            Kind::Int => ["0", "1", "2", "3", "7", "60", "300", "4096"]
-                .map(String::from)
-                .to_vec(),
-            Kind::String => quoted(&[
-                "",
-                "x.example",
-                "192.0.2.7",
-                "127.0.0.1:5353",
-                "/x",
-                "https://x.example/dns-query",
-            ]),
-            Kind::Strings | Kind::Ints => [
-                "[]",
-                "[\"192.0.2.7\"]",
-                "[\"192.0.2.7:5353\"]",
-                "[\"127.0.0.1:5353\"]",
-                "[\"192.0.2.0/24\"]",
-                "[\"x.example\"]",
-                "[\"https://x.example/dns-query\"]",
-            ]
-            .map(String::from)
-            .to_vec(),
-            Kind::Table => Vec::new(),
-        }
-    };
-    let forward = "backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n";
-    let bases = [
-        (forward.to_string(), ""),
-        (
-            format!("{forward}fallback_upstreams = [\"192.0.2.2\"]\n"),
-            "",
-        ),
-        (
-            forward.to_string(),
-            "[[stub_zones]]\nsuffix = \"corp.test\"\nservers = [\"192.0.2.53\"]\n",
-        ),
-        (
-            format!("{forward}cachedb_redis_host = \"127.0.0.1\"\ncachedb_redis_secret = \"0123456789abcdef0123456789abcdef\"\n"),
-            "",
-        ),
-        (
-            format!("{forward}ddr_name = \"dns.example\"\nlisten_dot = [\"127.0.0.1:8853\"]\nlisten_doh = [\"127.0.0.1:8443\"]\n"),
-            "",
-        ),
-        (forward.to_string(), "[[zones]]\norigin = \"a.test\"\n"),
-        ("backend = \"recurse\"\ndnssec = true\n".to_string(), ""),
-        (
-            "backend = \"split\"\nupstreams = [\"192.0.2.1\"]\n".to_string(),
-            "",
-        ),
-    ];
-    let mut probed = 0;
-    for (top, tables) in bases {
-        let tables = format!("{tables}{CLIENT_ROUTE}");
-        let now = Config::from_toml_str(&format!("{top}{tables}")).unwrap();
-        let plan = resolver::ChainPlan::new(&now);
-        let announced = conditional_hot_reload_keys(&now);
-        for key in onetdns_config::KEYS {
-            if !keys::is_hot(key.name) || announced.contains(&key.name) {
-                continue;
-            }
-            for value in candidates(key.kind()) {
-                let text = with_key(&top, key.name, &value, &tables);
-                let Ok(probe) = Config::from_toml_str(&text) else {
-                    continue;
-                };
-                probed += 1;
-                assert!(
-                    resolver::ChainPlan::new(&probe) == plan,
-                    "{} = {value} changes the chain plan, but the dashboard is told it applies without a restart",
-                    key.name
-                );
-            }
-        }
-    }
-    assert!(probed > 500, "only {probed} probes parsed");
+    assert_eq!(groups("disable_filtering = true"), [ApplyGroup::Filter]);
+    let mut both = [ApplyGroup::Filter, ApplyGroup::Chain];
+    both.sort_unstable();
+    assert_eq!(groups("upstreams = [\"9.9.9.9\"]"), both);
 }
 
 #[test]

@@ -5,15 +5,16 @@ use onetdns_core::memory;
 use onetdns_proto::heap_block;
 
 use super::file::{open_validated_list_file, read_list, unreadable, RulesDigest};
-use super::place::{put, Accum, Slot, SlotEdits};
+use super::place::{Accum, Kind, NameRules};
 use super::rule::parse_line;
 use super::{checkpoint, ParsedListStore};
-use crate::engine::{EngineParts, FilterLoadReport, SetEdits, NO_SOURCE};
+use crate::engine::{EngineParts, FilterLoadReport, SetEdits, TypeSet, NO_SOURCE};
 use crate::names::{Edit, NameEdits, Run};
 
 /// Other rules stay text, since `$badfilter` and rewrites act across lists.
 pub struct ParsedList {
-    pub(crate) sets: Vec<(Slot, ListSet)>,
+    pub(crate) sets: Vec<(Kind, ListSet)>,
+    pub(crate) typed: [Vec<(TypeSet, Vec<Run>)>; 2],
     pub(crate) other_lines: Vec<String>,
     pub(crate) report: FilterLoadReport,
 }
@@ -30,11 +31,14 @@ fn may_parse(line: &str, room: usize, held: usize) -> bool {
     line.len() <= room.saturating_sub(held) / PARSED_PER_BYTE
 }
 
+fn runs_held(runs: &Vec<Run>) -> usize {
+    let text: usize = runs.iter().map(Run::held).sum();
+    text + runs.capacity() * size_of::<Run>()
+}
+
 impl ListSet {
     fn held(&self) -> usize {
-        let runs = self.exact.iter().chain(&self.domains);
-        let text: usize = runs.map(Run::held).sum();
-        text + (self.exact.capacity() + self.domains.capacity()) * size_of::<Run>()
+        runs_held(&self.exact) + runs_held(&self.domains)
     }
 
     fn added_by(self, source: u32) -> SetEdits {
@@ -70,28 +74,54 @@ impl ParsedList {
         if !fits || acc.held() + lines_held > room {
             return Ok(None);
         }
-        let sets = acc.sets.into_filled().map(|(slot, edits)| {
+        let NameRules { plain, typed, .. } = acc.sets;
+        let filled = Kind::ALL.into_iter().zip(plain);
+        let filled = filled.filter(|(_, edits)| edits.held() != 0);
+        let sets = filled.map(|(kind, edits)| {
             let exact = edits.exact.into_runs();
             let domains = edits.domains.into_runs();
-            (slot, ListSet { exact, domains })
+            (kind, ListSet { exact, domains })
+        });
+        let typed = typed.map(|rules| {
+            let rules = rules.into_iter();
+            let rules = rules.map(|(types, edits)| (types, edits.into_runs()));
+            rules.collect()
         });
         Ok(Some(Self {
             sets: sets.collect(),
+            typed,
             other_lines,
             report: acc.parts.report,
         }))
     }
 
     pub(super) fn held(&self) -> usize {
-        let sets = self.sets.iter();
-        let names: usize = sets.map(|(slot, set)| slot.heap_bytes() + set.held()).sum();
+        let names: usize = self.sets.iter().map(|(_, set)| set.held()).sum();
+        let typed = self.typed.iter().map(|rules| {
+            let names = rules.iter();
+            let names = names.map(|(types, runs)| types.heap_bytes() + runs_held(runs));
+            names.sum::<usize>() + rules.capacity() * size_of::<(TypeSet, Vec<Run>)>()
+        });
         let lines = self.other_lines.iter();
         let lines: usize = lines.map(|line| heap_block(line.capacity())).sum();
         names
+            + typed.sum::<usize>()
             + lines
             + self.report.held()
-            + self.sets.capacity() * size_of::<(Slot, ListSet)>()
+            + self.sets.capacity() * size_of::<(Kind, ListSet)>()
             + self.other_lines.capacity() * size_of::<String>()
+    }
+
+    fn added_by(self, source: u32, rules: &mut NameRules) {
+        for (kind, set) in self.sets {
+            rules.plain[kind as usize].append(set.added_by(source));
+        }
+        for (allow, typed) in [false, true].into_iter().zip(self.typed) {
+            for (types, runs) in typed {
+                let added = NameEdits::of_runs(runs, Edit::Add(source));
+                rules.typed(allow, types).append(added);
+            }
+        }
     }
 }
 
@@ -130,13 +160,13 @@ pub(super) fn combine(
     stop: &dyn Fn() -> bool,
 ) -> io::Result<Option<(EngineParts, usize)>> {
     let mut acc = Accum::new();
-    let mut sets = SlotEdits::default();
+    let mut names = NameRules::default();
     let mut unread: usize = lists.iter().map(|(_, _, list)| list.held()).sum();
-    for (name, allow, list) in lists {
+    for (name, allow, mut list) in lists {
         acc.register_source(name);
         // The list's report already counts these lines.
         let counted = std::mem::take(&mut acc.parts.report);
-        let held = unread + sets.held();
+        let held = unread + names.held();
         unread -= list.held();
         acc.rules_held += list.report.held();
         for line in &list.other_lines {
@@ -146,10 +176,8 @@ pub(super) fn combine(
             parse_line(line, &mut acc, allow);
         }
         acc.parts.report = counted;
-        acc.parts.report.absorb(list.report);
-        for (slot, set) in list.sets {
-            sets.of(slot).append(set.added_by(acc.cur_source));
-        }
+        acc.parts.report.absorb(std::mem::take(&mut list.report));
+        list.added_by(acc.cur_source, &mut names);
     }
     acc.cur_source = NO_SOURCE;
     for rule in extra_block {
@@ -159,22 +187,14 @@ pub(super) fn combine(
         parse_line(rule, &mut acc, true);
     }
     acc.apply_badfilter();
-    for (slot, own) in acc.sets.into_filled() {
-        sets.of(slot).append(own);
-    }
+    names.append(acc.sets);
 
     let mut parts = acc.parts;
-    let mut held = acc.rules_held + sets.held();
-    for (slot, edits) in sets.into_filled() {
-        checkpoint(stop)?;
-        held -= edits.held();
-        let Some(set) = edits.build(room.saturating_sub(held)) else {
-            return Ok(None);
-        };
-        held += set.storage_bytes();
-        put(&mut parts, slot, set);
-    }
-    Ok((held <= room).then_some((parts, held)))
+    let Some(left) = room.checked_sub(acc.rules_held) else {
+        return Ok(None);
+    };
+    let held = names.build(&mut parts, left, || checkpoint(stop))?;
+    Ok(held.map(|held| (parts, acc.rules_held + held)))
 }
 
 #[cfg(test)]

@@ -27,6 +27,10 @@ impl NameEdits {
         self.0.into_runs()
     }
 
+    pub(crate) fn numbered(self, number: u32) -> KeySort<(u32, Edit), 0> {
+        self.0.marked(|edit| (number, edit))
+    }
+
     pub(crate) fn append(&mut self, later: Self) {
         self.0.append(later.0);
     }

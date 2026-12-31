@@ -3,12 +3,13 @@ use crate::native::handler::asks_transfer;
 use crate::native::net::LaneNet;
 use crate::native::observe::QueryLog;
 use crate::native::response::base_response;
-use crate::resolver::testing::Resolver;
+use crate::resolver::chain::Chain;
 use crate::resolver::testing::{over, Over};
+use crate::resolver::testing::{ClientRoute, Resolver};
 use crate::testing::upstream_answering;
 use onetdns_config::Config;
 use onetdns_core::test_sockets::udp_server;
-use onetdns_core::{BlockResponse, RateDecision, RateLimiter};
+use onetdns_core::{BlockResponse, ClientInfo, RateDecision, RateLimiter};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;
 use onetdns_proto::Record as ApRecord;
@@ -31,10 +32,14 @@ pub(super) fn server(block_list: &str) -> NativeServer {
     server_over(block_list, forwarding_to(mock_upstream()))
 }
 
-pub(crate) fn server_over(block_list: &str, chain: impl Into<Chain>) -> NativeServer {
+pub(crate) fn server_over(block_list: &str, chains: impl Into<Chains>) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);
-    NativeServer::over(shared_filter(SnapshotCell::from_pointee(engine)), chain, 60)
-        .with_features(recursive())
+    NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        chains,
+        60,
+    )
+    .with_features(recursive())
 }
 
 pub(crate) fn forwarding_to(upstream: SocketAddr) -> Base {
@@ -45,8 +50,8 @@ pub(super) fn client_route(
     nets: Vec<IpNet>,
     ids: Vec<String>,
     chain: impl Into<Chain>,
-) -> ClientUpstream {
-    ClientUpstream {
+) -> ClientRoute {
+    ClientRoute {
         nets,
         ids,
         chain: Some(chain.into()),
@@ -70,7 +75,7 @@ pub(super) fn recursive() -> NativeFeatures {
 impl NativeServer {
     pub(crate) fn over(
         filter: Arc<SnapshotCell<BlockEngine>>,
-        chain: impl Into<Chain>,
+        chains: impl Into<Chains>,
         block_ttl: u32,
     ) -> Self {
         let features = NativeFeatures {
@@ -78,7 +83,7 @@ impl NativeServer {
                 acl: Arc::new(IpAcl::allow_all()),
                 limiters: vec![],
             },
-            chain: Arc::new(chain.into()),
+            chains: Arc::new(chains.into()),
             ..NativeFeatures::default()
         };
         Self::new(filter, features, block_ttl)
@@ -111,7 +116,7 @@ impl NativeServer {
         update_features(&self, |now| {
             *now = NativeFeatures {
                 admission: now.admission.clone(),
-                chain: now.chain.clone(),
+                chains: now.chains.clone(),
                 ..features
             };
         });

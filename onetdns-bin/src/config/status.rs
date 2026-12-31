@@ -6,10 +6,7 @@ use onetdns_config::Config;
 use onetdns_core::json::{escape, nullable, strings};
 use onetdns_core::{MutexExt, SecretString};
 
-use super::{
-    conditional_hot_reload_keys, config_changed_keys, normalize_config_for_comparison,
-    service_restart_keys,
-};
+use super::{config_changed_keys, normalize_config_for_comparison, service_restart_keys};
 use crate::generation::StartFailureSlot;
 
 /// One reader at a time, as nothing bounds the config each builds from the text.
@@ -88,7 +85,7 @@ fn config_changed_keys_for_status(
 ) -> (Vec<String>, Vec<String>) {
     let desired = normalize_config_for_comparison(runtime, desired);
     let changed = config_changed_keys(runtime, &desired);
-    let restart = service_restart_keys(runtime, &desired, &changed);
+    let restart = service_restart_keys(&changed);
     (changed, restart)
 }
 
@@ -134,8 +131,6 @@ pub(crate) fn config_status_json(
     failed: &StartFailureSlot,
     memo: &StatusMemo,
 ) -> String {
-    let conditional = conditional_hot_reload_keys(runtime);
-    let conditional = strings(&conditional);
     let mut start_error = None;
     let mut etag = None;
     let (source, outcome) = match path {
@@ -158,7 +153,7 @@ pub(crate) fn config_status_json(
     let etag = nullable(etag.map(escape));
     match outcome {
         Ok((changed, restart)) => format!(
-            "{{\"in_sync\":{},\"source\":\"{source}\",\"etag\":{etag},\"changed_keys\":{},\"service_restart\":{},\"restart_required\":{},\"conditional_hot_reload_keys\":{conditional},\"start_error\":{}}}",
+            "{{\"in_sync\":{},\"source\":\"{source}\",\"etag\":{etag},\"changed_keys\":{},\"service_restart\":{},\"restart_required\":{},\"start_error\":{}}}",
             changed.is_empty(),
             strings(&changed),
             strings(&restart),
@@ -166,7 +161,7 @@ pub(crate) fn config_status_json(
             nullable(start_error.map(escape))
         ),
         Err(error) => format!(
-            "{{\"in_sync\":false,\"source\":\"{source}\",\"etag\":{etag},\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"conditional_hot_reload_keys\":{conditional},\"start_error\":null}}",
+            "{{\"in_sync\":false,\"source\":\"{source}\",\"etag\":{etag},\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"start_error\":null}}",
             escape(&error)
         ),
     }

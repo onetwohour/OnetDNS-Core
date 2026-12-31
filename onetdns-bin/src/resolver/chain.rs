@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use onetdns_authority::ZoneStore;
-use onetdns_core::Snapshot;
+use onetdns_core::{ClientIndex, ClientInfo, Snapshot};
 use onetdns_proto::{Message, RecordType};
 
 use super::dnssecfwd::ForwardValidateLayer;
@@ -12,14 +12,62 @@ use super::layers::{
     DdrLayer, DhcpDnsLayer, DynamicRecordLayer, EcsLayer, FallbackLayer, Found, IpsetLayer,
     LocalAddressLayer, LocalOnlyLayer, NameRateLimitLayer, Route, SplitRoutes, StubLayer,
 };
+use super::RoutePlan;
 use crate::cache::{CacheHandle, CacheLayer, Lead, Turn};
 use crate::native::{
     aside, strip_dnssec_unless_requested, Base, Cx, ForwardSlot, LaneNet, QueryLog, Recursion,
     ResolveFailure, ResolveOutcome,
 };
 
+/// Swapped together, so a query never meets the routes of one config and the layers of another.
+#[derive(Default)]
+pub struct Chains {
+    default: Chain,
+    own: Vec<Chain>,
+    clients: ClientIndex,
+    routes: Vec<Option<usize>>,
+    pub(crate) minimal_responses: bool,
+}
+
+impl Chains {
+    pub(super) fn new(default: Chain, own: Vec<Chain>, routes: &[RoutePlan]) -> Self {
+        let clients = routes.iter().map(|route| (&route.nets[..], &route.ids));
+        Self {
+            default,
+            own,
+            clients: ClientIndex::new(clients),
+            routes: routes.iter().map(|route| route.upstreams).collect(),
+            minimal_responses: false,
+        }
+    }
+
+    pub(crate) fn of(&self, client: &ClientInfo) -> &Chain {
+        let route = self.clients.first(client);
+        let own = route.and_then(|at| *self.routes.get(at)?);
+        own.and_then(|at| self.own.get(at)).unwrap_or(&self.default)
+    }
+
+    pub(crate) fn default_chain(&self) -> &Chain {
+        &self.default
+    }
+
+    pub(crate) fn caches(&self) -> impl Iterator<Item = &CacheHandle> {
+        let all = std::iter::once(&self.default).chain(&self.own);
+        all.filter_map(Chain::cache)
+    }
+}
+
 #[derive(Default)]
 pub struct Chain {
+    pub(super) front: Arc<Front>,
+    pub(super) local_address: Option<LocalAddressLayer>,
+    pub(super) cached: Arc<Cached>,
+    pub(super) dedicated: bool,
+}
+
+/// One for every chain, so that a route adds no health checks, no limits and no connections.
+#[derive(Default)]
+pub(crate) struct Front {
     pub(super) dynamic: Option<DynamicRecordLayer>,
     pub(super) ddr: Option<DdrLayer>,
     pub(super) acme: Option<AcmeChallengeLayer>,
@@ -28,9 +76,6 @@ pub struct Chain {
     pub(super) dhcp: Option<DhcpDnsLayer>,
     pub(super) stubs: Option<StubLayer>,
     pub(super) name_rate: Option<NameRateLimitLayer>,
-    pub(super) local_address: Option<LocalAddressLayer>,
-    pub(super) cached: Arc<Cached>,
-    pub(crate) minimal_responses: bool,
 }
 
 #[derive(Default)]
@@ -72,31 +117,36 @@ pub(super) const NO_ANSWER: ResolveOutcome =
 // layer-order:begin
 impl Chain {
     pub(crate) async fn resolve(&self, cx: &Cx<'_, '_>, req: &Message) -> ResolveOutcome {
-        if let Some(outcome) = self.dynamic.as_ref().and_then(|layer| layer.answer(req)) {
+        let front = &*self.front;
+        if let Some(outcome) = front.dynamic.as_ref().and_then(|layer| layer.answer(req)) {
             return outcome;
         }
-        if let Some(answer) = self.ddr.as_ref().and_then(|layer| layer.answer(req)) {
+        if let Some(answer) = front.ddr.as_ref().and_then(|layer| layer.answer(req)) {
             return ResolveOutcome::Response(answer);
         }
-        if let Some(answer) = self.acme.as_ref().and_then(|layer| layer.answer(req)) {
+        if let Some(answer) = front.acme.as_ref().and_then(|layer| layer.answer(req)) {
             return ResolveOutcome::Response(answer);
         }
-        if let Some(answer) = self.authority.as_ref().and_then(|layer| layer.answer(req)) {
+        if let Some(answer) = front.authority.as_ref().and_then(|layer| layer.answer(req)) {
             return ResolveOutcome::Response(answer);
         }
         let watched = |outcome: ResolveOutcome| {
-            if let Some(ipset) = &self.ipset {
+            if let Some(ipset) = &front.ipset {
                 ipset.watch(req, &outcome);
             }
             outcome
         };
-        if let Some(answer) = self.dhcp.as_ref().and_then(|layer| layer.answer(req)) {
+        if let Some(answer) = front.dhcp.as_ref().and_then(|layer| layer.answer(req)) {
             return watched(ResolveOutcome::Response(answer));
         }
-        if let Some(zone) = self.stubs.as_ref().and_then(|layer| layer.zone_of(req)) {
+        if let Some(zone) = front.stubs.as_ref().and_then(|layer| layer.zone_of(req)) {
             return watched(zone.resolve(cx, req).await);
         }
-        if let Some(refusal) = self.name_rate.as_ref().and_then(|limit| limit.refusal(req)) {
+        if let Some(refusal) = front
+            .name_rate
+            .as_ref()
+            .and_then(|limit| limit.refusal(req))
+        {
             return ResolveOutcome::Response(refusal);
         }
         if let Some(answer) = self
@@ -108,7 +158,7 @@ impl Chain {
         }
         let outcome = self.cached.resolve(cx, req).await;
         if let (Some(limit), ResolveOutcome::Failure(ResolveFailure::Full)) =
-            (&self.name_rate, &outcome)
+            (&front.name_rate, &outcome)
         {
             limit.refund(req);
         }
@@ -226,16 +276,26 @@ impl Recursive {
 // layer-order:end
 
 impl Chain {
+    pub(crate) fn mode(&self) -> &str {
+        if self.dedicated {
+            "client_route"
+        } else {
+            "backend"
+        }
+    }
+
     pub(crate) fn precedes_zones(&self, key: &[u8], qtype: RecordType) -> bool {
-        self.dynamic
+        let front = &*self.front;
+        front
+            .dynamic
             .as_ref()
             .is_some_and(|dynamic| dynamic.takes(key, qtype))
-            || self.ddr.as_ref().is_some_and(|ddr| ddr.takes(key))
-            || self.acme.is_some() && AcmeChallengeLayer::takes(key, qtype)
+            || front.ddr.as_ref().is_some_and(|ddr| ddr.takes(key))
+            || front.acme.is_some() && AcmeChallengeLayer::takes(key, qtype)
     }
 
     pub(crate) fn zones(&self) -> Option<Snapshot<ZoneStore>> {
-        self.authority.as_ref().map(AuthorityLayer::zones)
+        self.front.authority.as_ref().map(AuthorityLayer::zones)
     }
 }
 

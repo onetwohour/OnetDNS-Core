@@ -289,34 +289,23 @@ fn resolver_failure_carries_diagnostic_ede() {
 #[test]
 fn per_client_upstream_match_prefers_specific_resolver() {
     let default = mock_upstream();
-    let specific = mock_upstream();
-    let s = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-            "",
-            "",
-            BlockResponse::NxDomain,
-        ))),
-        Base::from(Forwarder::new(vec![default], Duration::from_secs(2))),
-        60,
-    )
-    .with_client_upstreams(vec![client_route(
+    let specific = upstream_answering(Ipv4Addr::new(192, 0, 2, 9));
+    let route = client_route(
         vec!["127.0.0.1/32".parse().unwrap()],
         vec![],
-        Base::from(Forwarder::new(vec![specific], Duration::from_secs(2))),
-    )]);
-    update_features(&s, |features| features.rrset_roundrobin = false);
+        forwarding_to(specific),
+    );
+    let s = server_over("", routed(forwarding_to(default), vec![route]));
     let resp = s.handle(&q("client-route.test"), &ctx()).unwrap();
     assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
-    assert_eq!(resp.answers.len(), 1);
+    let answers: Vec<_> = resp.answers.iter().map(|answer| &answer.rdata).collect();
+    assert_eq!(answers, [&ApRData::A(Ipv4Addr::new(192, 0, 2, 9))]);
 }
 
 #[test]
 fn a_client_upstream_route_matches_its_clients_by_id_however_the_ids_were_written() {
-    let s = server("").with_client_upstreams(vec![client_route(
-        vec![],
-        vec!["MTLS:04AB".to_string()],
-        Arc::new(FixedAnswer),
-    )]);
+    let route = client_route(vec![], vec!["MTLS:04AB".to_string()], Arc::new(FixedAnswer));
+    let s = server_over("", routed(forwarding_to(mock_upstream()), vec![route]));
     let poller = onetdns_core::poll::Poller::new().unwrap();
     let answer = |name: &str, auth_identity: Option<&str>| {
         let ctx = RequestCtx {
@@ -366,11 +355,12 @@ fn the_first_client_upstream_route_a_client_matches_takes_it() {
             Arc::new(Gives(Ipv4Addr::new(192, 0, 2, last))),
         )
     };
-    let s = server("").with_client_upstreams(vec![
+    let routes = vec![
         route(&[], &["MTLS:04AB"], 1),
         route(&["127.0.0.0/8"], &[], 2),
         route(&["127.0.0.1/32"], &[], 3),
-    ]);
+    ];
+    let s = server_over("", routed(Arc::new(FixedAnswer), routes));
     let answer = |name: &str, auth_identity: Option<&str>| {
         let ctx = RequestCtx {
             transport: RtTransport::DoT,
@@ -396,8 +386,8 @@ fn the_first_client_upstream_route_a_client_matches_takes_it() {
 
 #[test]
 fn a_profile_without_upstreams_keeps_its_clients_on_the_servers_upstreams() {
-    let s = server("").with_client_upstreams(vec![
-        ClientUpstream {
+    let routes = vec![
+        ClientRoute {
             nets: vec!["127.0.0.1/32".parse().unwrap()],
             ids: vec![],
             chain: None,
@@ -407,7 +397,8 @@ fn a_profile_without_upstreams_keeps_its_clients_on_the_servers_upstreams() {
             vec![],
             Arc::new(FixedAnswer),
         ),
-    ]);
+    ];
+    let s = server_over("", routed(forwarding_to(mock_upstream()), routes));
     let answer = |name: &str, src: &str| {
         let ctx = RequestCtx {
             src: src.parse().unwrap(),

@@ -7,7 +7,8 @@ use onetdns_core::{
 };
 use onetdns_proto::{Labels, Name, RecordType};
 
-use super::client::{rule_key, ClientPolicy, ClientRule, FilterClient};
+use super::client::{ClientPolicy, FilterClient};
+use super::client_rule::{rule_key, ClientAction};
 use super::domain_set::{DomainSet, Matched, NO_SOURCE};
 use super::local_zone::{LocalZoneAction, LocalZoneEntry, StaticAnswer};
 use super::name::NameKey;
@@ -188,32 +189,32 @@ impl BlockEngine {
         if rules.is_empty() {
             return None;
         }
-        let key = q.key;
-        let tags: &[String] = q.policy.map(|pol| pol.tags()).unwrap_or(&[]);
+        let tags = q.policy.map_or(&[][..], ClientPolicy::tags);
+        let applies = |at: &usize| {
+            let rule = &rules[*at];
+            rule.applies(q.key, q.qtype, q.client, tags)
+                && !matches!(&rule.action, ClientAction::Rewrite(value)
+                    if self.lifted(q, |lifted| lifted == value))
+        };
         let first_client_rule = self.parts.regexes.len();
         let by_regex = self.regex_matches(q).iter();
-        let by_regex = by_regex.filter_map(|&at| (at as usize).checked_sub(first_client_rule));
-        // The first allowing rule in list order wins, then the first blocking one.
-        let (mut allow, mut block) = (None, None);
-        for i in self.client_rule_index.candidates(key).chain(by_regex) {
-            let r: &ClientRule = &rules[i];
-            let first = if r.allow { &mut allow } else { &mut block };
-            if first.is_none_or(|first| i < first) && r.applies(key, q.client, tags) {
-                *first = Some(i);
-            }
+        let mut by_regex = by_regex.filter_map(|&at| (at as usize).checked_sub(first_client_rule));
+        let mut first = by_regex.find(applies);
+        for places in self.client_rule_index.candidates(q.client, q.key) {
+            let places = places.iter().map(|&at| at as usize);
+            let mut before = places.take_while(|at| first.is_none_or(|first| *at < first));
+            first = before.find(applies).or(first);
         }
-        if let Some(i) = allow {
-            return Some((
-                FilterVerdict::Allow,
-                MatchStage::ClientRuleAllow,
-                rule_key(&rules[i]).map(|rule| unlisted(rule, None)),
-            ));
-        }
-        let i = block?;
+        let rule = &rules[first?];
+        let stage = match rule.action {
+            ClientAction::Allow => MatchStage::ClientRuleAllow,
+            ClientAction::Rewrite(_) => MatchStage::ClientRuleRewrite,
+            ClientAction::Block => MatchStage::ClientRuleBlock,
+        };
         Some((
-            FilterVerdict::Block(self.default_block),
-            MatchStage::ClientRuleBlock,
-            rule_key(&rules[i]).map(|rule| unlisted(rule, None)),
+            rule.action.verdict(self.default_block),
+            stage,
+            rule_key(rule).map(|rule| unlisted(rule, None)),
         ))
     }
 
@@ -369,19 +370,8 @@ impl BlockEngine {
     fn typed_allow<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let qtype = q.qtype;
         let allowed = |stage, m| Some((FilterVerdict::Allow, stage, Some(m)));
-        for (excluded, set) in &self.parts.typed_allow_except {
-            if !excluded.contains(&qtype) {
-                if let Some(m) = set.find(q.key) {
-                    return allowed(MatchStage::Allow, m);
-                }
-            }
-        }
-        for (t, set) in &self.parts.typed_allow {
-            if *t == qtype {
-                if let Some(m) = set.find(q.key) {
-                    return allowed(MatchStage::Allow, m);
-                }
-            }
+        if let Some(m) = self.parts.typed_allow.find(q.key, qtype) {
+            return allowed(MatchStage::Allow, m);
         }
         let applies = |action: &RegexAction| matches!(action, RegexAction::AllowTyped(types) if types.contains(qtype));
         allowed(MatchStage::RegexAllow, self.regex(q, applies)?)
@@ -413,29 +403,16 @@ impl BlockEngine {
 
     fn typed_block<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let qtype = q.qtype;
-        let blocked = |m| {
-            Some((
-                FilterVerdict::Block(self.default_block),
-                MatchStage::TypedBlock,
-                Some(m),
-            ))
-        };
-        for (excluded, set) in &self.parts.typed_block_except {
-            if !excluded.contains(&qtype) {
-                if let Some(m) = set.find(q.key) {
-                    return blocked(m);
-                }
-            }
-        }
-        for (t, set) in &self.parts.typed_block {
-            if *t == qtype {
-                if let Some(m) = set.find(q.key) {
-                    return blocked(m);
-                }
-            }
-        }
         let applies = |action: &RegexAction| matches!(action, RegexAction::BlockTyped(types) if types.contains(qtype));
-        blocked(self.regex(q, applies)?)
+        let names = &self.parts.typed_block;
+        let m = names
+            .find(q.key, qtype)
+            .or_else(|| self.regex(q, applies))?;
+        Some((
+            FilterVerdict::Block(self.default_block),
+            MatchStage::TypedBlock,
+            Some(m),
+        ))
     }
 
     fn local_zone<'a>(&'a self, q: &Query<'a, '_>) -> Option<(Matched<'a>, &'a LocalZoneAction)> {

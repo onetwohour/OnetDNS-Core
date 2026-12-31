@@ -96,6 +96,24 @@ fn measure_list(list: &str, misses: &str, cl: &ClientInfo) {
     }
 }
 
+fn measure_conditions(names: &[Name], cl: &ClientInfo) {
+    let kinds: [(&str, fn(usize) -> String); 2] = [
+        ("$dnstype 유형 집합", |i| {
+            format!("||t{i}.example^$dnstype=~TYPE{}\n", 256 + i)
+        }),
+        ("다른 클라이언트의 규칙", |i| {
+            format!("*$client=10.0.{}.{}\n", i / 256, i % 256)
+        }),
+    ];
+    for (kind, rule) in kinds {
+        for n in [1, 1_000] {
+            let rules: String = (0..n).map(rule).collect();
+            let engine = build_from_str(&rules, "", BlockResponse::NxDomain);
+            measure(&format!("verdict({n} {kind})"), &engine, names, cl);
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 fn main() {
     let cl = client();
@@ -131,6 +149,7 @@ fn main() {
     measure("verdict(100k 서픽스)", &domains, &names, &cl);
     measure("verdict(32 정규식)", &regexes, &names, &cl);
     measure("verdict(100k 서픽스 + 32 정규식)", &combined, &names, &cl);
+    measure_conditions(&names, &cl);
 
     for n in [0usize, 10_000] {
         let exceptions: String = (0..n)

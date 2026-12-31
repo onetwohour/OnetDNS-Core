@@ -6,17 +6,18 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::MutexExt;
+use onetdns_core::{IpNet, MutexExt};
 use onetdns_forward::{Forwarder, Upstream};
 use onetdns_proto::Message;
 
-use super::chain::{Backend, Cached, Chain, Recursive, Renewal, NO_ANSWER};
+use super::chain::{Backend, Cached, Chain, Chains, Front, Recursive, Renewal, NO_ANSWER};
 use super::dnssecfwd::ForwardValidateLayer;
 use super::layers::{
     AcmeChallengeLayer, AggressiveNsecLayer, AuthorityLayer, BelowNxdomainLayer, CacheDbLayer,
     DdrLayer, DhcpDnsLayer, DynamicRecordLayer, EcsLayer, FallbackLayer, IpsetLayer,
     LocalAddressLayer, LocalOnlyLayer, NameRateLimitLayer, SplitRoutes, StubLayer,
 };
+use super::RoutePlan;
 use crate::cache::CacheLayer;
 use crate::native::{alone, Base, Cx, ForwardSlot, LaneNet, QueryLog, ResolveOutcome};
 
@@ -79,6 +80,35 @@ impl From<Backend> for Chain {
             ..Chain::default()
         }
     }
+}
+
+impl<C: Into<Chain>> From<C> for Chains {
+    fn from(default: C) -> Self {
+        Chains::new(default.into(), Vec::new(), &[])
+    }
+}
+
+pub(crate) struct ClientRoute {
+    pub(crate) nets: Vec<IpNet>,
+    pub(crate) ids: Vec<String>,
+    pub(crate) chain: Option<Chain>,
+}
+
+pub(crate) fn routed(default: impl Into<Chain>, routes: Vec<ClientRoute>) -> Chains {
+    let mut own = Vec::new();
+    let plans: Vec<_> = routes
+        .into_iter()
+        .map(|route| RoutePlan {
+            nets: route.nets,
+            ids: route.ids,
+            upstreams: route.chain.map(|mut chain| {
+                chain.dedicated = true;
+                own.push(chain);
+                own.len() - 1
+            }),
+        })
+        .collect();
+    Chains::new(default.into(), own, &plans)
 }
 
 pub(crate) fn wait<T>(query: impl AsyncFnOnce(&LaneNet<'_>) -> T) -> T {
@@ -216,6 +246,10 @@ pub(crate) trait Placed: Sized {
     fn find(chain: &Chain) -> Option<&Self>;
 }
 
+fn front(chain: &mut Chain) -> &mut Front {
+    Arc::get_mut(&mut chain.front).expect("아직 나누지 않은 체인")
+}
+
 fn cached(chain: &mut Chain) -> &mut Cached {
     Arc::get_mut(&mut chain.cached).expect("아직 나누지 않은 체인")
 }
@@ -259,14 +293,14 @@ macro_rules! placed {
 }
 
 placed! {
-    DynamicRecordLayer: |c| &mut c.dynamic, |c| c.dynamic.as_ref();
-    DdrLayer: |c| &mut c.ddr, |c| c.ddr.as_ref();
-    AcmeChallengeLayer: |c| &mut c.acme, |c| c.acme.as_ref();
-    AuthorityLayer: |c| &mut c.authority, |c| c.authority.as_ref();
-    IpsetLayer: |c| &mut c.ipset, |c| c.ipset.as_ref();
-    DhcpDnsLayer: |c| &mut c.dhcp, |c| c.dhcp.as_ref();
-    StubLayer: |c| &mut c.stubs, |c| c.stubs.as_ref();
-    NameRateLimitLayer: |c| &mut c.name_rate, |c| c.name_rate.as_ref();
+    DynamicRecordLayer: |c| &mut front(c).dynamic, |c| c.front.dynamic.as_ref();
+    DdrLayer: |c| &mut front(c).ddr, |c| c.front.ddr.as_ref();
+    AcmeChallengeLayer: |c| &mut front(c).acme, |c| c.front.acme.as_ref();
+    AuthorityLayer: |c| &mut front(c).authority, |c| c.front.authority.as_ref();
+    IpsetLayer: |c| &mut front(c).ipset, |c| c.front.ipset.as_ref();
+    DhcpDnsLayer: |c| &mut front(c).dhcp, |c| c.front.dhcp.as_ref();
+    StubLayer: |c| &mut front(c).stubs, |c| c.front.stubs.as_ref();
+    NameRateLimitLayer: |c| &mut front(c).name_rate, |c| c.front.name_rate.as_ref();
     LocalAddressLayer: |c| &mut c.local_address, |c| c.local_address.as_ref();
     CacheLayer: |c| &mut cached(c).cache, |c| c.cached.cache.as_ref();
     EcsLayer: |c| &mut cached(c).source.ecs, |c| c.cached.source.ecs.as_ref();

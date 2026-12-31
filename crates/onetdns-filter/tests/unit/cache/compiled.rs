@@ -6,9 +6,10 @@ use onetdns_proto::{Name, RData};
 use sha2::{Digest, Sha256};
 
 use crate::cache::seal::tag_of;
+use crate::engine::testing::typed_names;
 use crate::engine::{
-    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule, RewriteValue,
-    RpzIpRule, StaticZone, TypeSet,
+    ClientAction, ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule,
+    RewriteValue, RpzIpRule, StaticZone, TypeSet,
 };
 
 fn client() -> ClientInfo<'static> {
@@ -41,9 +42,8 @@ fn engine_cache_roundtrip_preserves_domain_and_typed_verdicts() {
     let mut parts = EngineParts::default();
     parts.block.add_suffix_src("blocked.example", 0);
     parts.allow.add_exact_src("ok.blocked.example", 1);
-    let mut typed = DomainSet::default();
-    typed.add_suffix("typed.example");
-    parts.typed_block.push((RecordType::AAAA, typed));
+    let aaaa = TypeSet::only(vec![RecordType::AAAA]);
+    parts.typed_block = typed_names([(aaaa, "typed.example", 0)]);
     let safe = RegexRule::new("^safe\\.", RegexAction::Allow);
     parts.regexes.push(safe);
     parts.sources = vec!["block.txt".into(), "allow.txt".into()];
@@ -266,7 +266,7 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     );
     parts.client_rules.push(ClientRule {
         domain: "clients.example".into(),
-        allow: true,
+        types: Some(TypeSet::except(vec![RecordType::TXT])),
         clients: vec![ClientCond::Net {
             negated: false,
             net: "127.0.0.0/8".parse().unwrap(),
@@ -275,6 +275,20 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
         denyallow: vec!["deny.clients.example".into()],
         ..ClientRule::default()
     });
+    for action in [
+        ClientAction::Allow,
+        ClientAction::Rewrite(RewriteValue::Refused),
+    ] {
+        let clients = vec![ClientCond::Id {
+            negated: true,
+            id: "tv".into(),
+        }];
+        parts.client_rules.push(ClientRule {
+            action,
+            clients,
+            ..ClientRule::default()
+        });
+    }
     parts.rpz_client_ip.push(RpzIpRule::new(
         "127.0.0.0/8".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::Refused),
@@ -297,10 +311,10 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     for action in [
         RegexAction::Block,
         RegexAction::BlockImportant,
-        RegexAction::BlockTyped(TypeSet::Only(vec![RecordType::MX, RecordType::TXT])),
+        RegexAction::BlockTyped(TypeSet::only(vec![RecordType::MX, RecordType::TXT])),
         RegexAction::Allow,
         RegexAction::AllowImportant,
-        RegexAction::AllowTyped(TypeSet::Except(vec![RecordType::A])),
+        RegexAction::AllowTyped(TypeSet::except(vec![RecordType::A])),
         RegexAction::Rewrite(RewriteValue::Answer(alias.clone())),
         RegexAction::Rewrite(RewriteValue::NxDomain),
         RegexAction::LiftRewrite(None),
@@ -312,12 +326,10 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
             ..RegexRule::new(r"^alias\.", action)
         });
     }
-    let mut txt = DomainSet::default();
-    txt.add_suffix("txt.example");
-    parts.typed_allow.push((RecordType::TXT, txt));
-    let mut not_a = DomainSet::default();
-    not_a.add_exact("not-a.example");
-    parts.typed_allow_except.push((vec![RecordType::A], not_a));
+    parts.typed_allow = typed_names([
+        (TypeSet::only(vec![RecordType::TXT]), "txt.example", 0),
+        (TypeSet::except(vec![RecordType::A]), "not-a.example", 1),
+    ]);
     for (zone, action) in [
         ("corp.example", LocalZoneAction::Deny),
         ("api.corp.example", LocalZoneAction::Transparent),
@@ -359,10 +371,10 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     assert_eq!(rules(&restored), rules(&parts));
     assert_eq!(restored.rewrite_exceptions, parts.rewrite_exceptions);
     assert_eq!(restored.rewrite_nxdomain.len(), 1);
-    assert_eq!(restored.typed_allow.len(), 1);
-    assert_eq!(restored.typed_allow_except.len(), 1);
+    assert_eq!(restored.typed_allow.entries(), parts.typed_allow.entries());
+    assert_eq!(restored.typed_allow.entries().len(), 2);
     assert_eq!(restored.regexes, parts.regexes);
-    assert_eq!(restored.client_rules.len(), 1);
+    assert_eq!(restored.client_rules, parts.client_rules);
     assert_eq!(restored.rpz_client_ip.len(), 1);
     assert_eq!(restored.report.unsupported_modifier.get("foo"), Some(&2));
     // Static zones are a hash map, so Debug order varies.
@@ -410,6 +422,27 @@ fn reseal(body: &[u8], fingerprint: [u8; 32]) -> Vec<u8> {
 }
 
 #[test]
+fn a_sealed_name_with_record_types_out_of_order_is_rejected() {
+    let (a, mx) = (RecordType::A, RecordType::MX);
+    for (types, whole) in [([a, mx], true), ([mx, a], false), ([a, a], false)] {
+        let sources = TypeSources {
+            listed: types.map(|rtype| (rtype, Some(0))).into(),
+            others: None,
+        };
+        let names = NameMap::of([("x.test", 0)]);
+        let parts = EngineParts {
+            typed_block: TypedNames::new(names, [sources].into()).unwrap(),
+            ..EngineParts::default()
+        };
+        assert_eq!(
+            read(&written(&parts, [1; 32]), [1; 32]).is_ok(),
+            whole,
+            "{types:?}"
+        );
+    }
+}
+
+#[test]
 fn a_sealed_cache_with_bytes_left_over_is_rejected() {
     let written = written(&EngineParts::default(), [1; 32]);
     let body = &written[HEADER_BYTES..];
@@ -434,16 +467,17 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
             RegexAction::Rewrite(RewriteValue::Answer(alias)),
         ),
     ];
-    let mut typed = DomainSet::default();
-    typed.add_suffix("typed.example");
-    parts.typed_block.push((RecordType::AAAA, typed));
+    parts.typed_block = typed_names([
+        (TypeSet::only(vec![RecordType::AAAA]), "typed.example", 0),
+        (TypeSet::except(vec![RecordType::A]), "typed.example", 1),
+    ]);
     parts.rewrites.add_exact(
         "rewrite.example",
         RewriteTarget::ip("192.0.2.1".parse::<std::net::IpAddr>().unwrap()),
     );
     parts.client_rules.push(ClientRule {
         domain: "clients.example".into(),
-        allow: true,
+        action: ClientAction::Allow,
         clients: vec![ClientCond::Net {
             negated: false,
             net: "127.0.0.0/8".parse().unwrap(),

@@ -57,7 +57,7 @@ fn policy_zone(zone: &str) -> BlockEngine {
 }
 
 fn resolutions(server: &NativeServer) -> usize {
-    server.features.load().chain.resolving()
+    server.features.load().chains.default_chain().resolving()
 }
 
 fn with_options(mut request: Message, options: &[(u16, &[u8])]) -> Message {
@@ -979,11 +979,11 @@ fn a_replaced_chain_answers_its_queries_and_goes() {
     let replace = || {
         let filter = server.filter.clone();
         let (chain, cache) = recursing_from(spawn_parity_authority(), filter);
-        update_features(&server, |features| features.chain = Arc::new(chain));
+        update_features(&server, |features| features.chains = Arc::new(chain.into()));
         cache
     };
 
-    let old_chain = Arc::downgrade(&server.features.load().chain);
+    let old_chain = Arc::downgrade(&server.features.load().chains);
     let mut secured = q("old.");
     let mut edns = Edns::default();
     edns.dnssec_ok = true;

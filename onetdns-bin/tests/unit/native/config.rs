@@ -355,14 +355,14 @@ fn a_changed_config_replaces_the_features_it_names() {
     let native = running.reconfigured(&next, &[ApplyGroup::Native], Some(rebuilt), None);
     assert!(native.rrset_roundrobin && !native.wire.lanes.authority && native.wire.lanes.wire);
     assert_eq!(native.wire.epoch, 8);
-    assert!(Arc::ptr_eq(&native.chain, &running.chain));
+    assert!(Arc::ptr_eq(&native.chains, &running.chains));
     assert!(Arc::ptr_eq(&native.admission.acl, &running.admission.acl));
 
-    let chain = Some(Chain::default());
-    let acl = running.reconfigured(&next, &[ApplyGroup::Acl], None, chain);
+    let chains = Some(Chains::default());
+    let acl = running.reconfigured(&next, &[ApplyGroup::Acl], None, chains);
     assert!(!acl.rrset_roundrobin && !acl.wire.lanes.authority);
     assert_eq!(acl.wire.epoch, 7);
-    assert!(!Arc::ptr_eq(&acl.chain, &running.chain));
+    assert!(!Arc::ptr_eq(&acl.chains, &running.chains));
     assert!(!Arc::ptr_eq(&acl.admission.acl, &running.admission.acl));
 }
 

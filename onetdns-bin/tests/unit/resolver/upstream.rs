@@ -1,9 +1,5 @@
 use super::*;
 
-fn client_routes(cfg: &Config) -> Result<Vec<native::ClientUpstream>, String> {
-    build_client_upstream_routes(cfg, Duration::from_secs(1), |backend, _| Ok(backend.into()))
-}
-
 const DIRECT: UpstreamRoute = UpstreamRoute::Direct {
     bootstrap: Vec::new(),
     timeout: Duration::from_secs(1),
@@ -455,82 +451,4 @@ fn proxy_route_passes_host_names_to_the_proxy() {
     }
     assert!(native_upstreams(&["192.0.2.1".parse().unwrap()], &[], &route).is_empty());
     assert!(servers_to_upstreams(&["192.0.2.1".to_string()], &route).is_empty());
-}
-
-#[test]
-fn invalid_client_route_cannot_leak_to_default_upstream() {
-    let mut cfg = Config::default();
-    cfg.clients.push(onetdns_config::ClientConfig {
-        name: "restricted".to_string(),
-        ids: vec!["192.0.2.1/32".parse().unwrap()],
-        upstreams: vec!["invalid-upstream".to_string()],
-        ..Default::default()
-    });
-    assert!(client_routes(&cfg).is_err());
-}
-
-#[test]
-fn a_client_route_finds_its_device_by_the_mac_it_names() {
-    use onetdns_core::mac::MacText;
-    use onetdns_core::{ClientId, ClientInfo};
-
-    let mut cfg = Config::default();
-    cfg.clients.push(onetdns_config::ClientConfig {
-        name: "tv".to_string(),
-        mac: vec!["AA-BB-CC-DD-EE-0F".to_string()],
-        upstreams: vec!["192.0.2.53".to_string()],
-        ..Default::default()
-    });
-    let routes = native::ClientRoutes::new(client_routes(&cfg).unwrap());
-    let device = |mac: [u8; 6]| ClientInfo {
-        source_ip: "198.51.100.1".parse().unwrap(),
-        client_id: Some(ClientId::Neighbor(MacText::new(mac))),
-        transport: onetdns_core::Transport::Do53Udp,
-        authenticated: false,
-    };
-    assert!(
-        routes
-            .find(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]))
-            .is_some(),
-        "프로필에 적은 MAC 의 장치는 그 프로필의 업스트림으로 가야 합니다"
-    );
-    assert!(
-        routes
-            .find(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10]))
-            .is_none(),
-        "대조군이 무효입니다: 다른 장치는 그 프로필의 업스트림으로 가지 않아야 합니다"
-    );
-}
-
-#[test]
-fn a_client_takes_its_upstreams_from_its_first_profile() {
-    use onetdns_core::{ClientInfo, Transport};
-
-    let mut cfg = Config::default();
-    cfg.clients.push(onetdns_config::ClientConfig {
-        name: "kids".to_string(),
-        ids: vec!["192.0.2.0/25".parse().unwrap()],
-        ..Default::default()
-    });
-    cfg.clients.push(onetdns_config::ClientConfig {
-        name: "lan".to_string(),
-        ids: vec!["192.0.2.0/24".parse().unwrap()],
-        upstreams: vec!["198.51.100.53".to_string()],
-        ..Default::default()
-    });
-    let routes = native::ClientRoutes::new(client_routes(&cfg).unwrap());
-    let from = |ip: &str| ClientInfo {
-        source_ip: ip.parse().unwrap(),
-        client_id: None,
-        transport: Transport::Do53Udp,
-        authenticated: false,
-    };
-    assert!(
-        routes.find(&from("192.0.2.1")).is_none(),
-        "업스트림이 없는 첫 프로필의 클라이언트는 서버의 업스트림을 써야 합니다"
-    );
-    assert!(
-        routes.find(&from("192.0.2.200")).is_some(),
-        "대조군이 무효입니다: 뒤 프로필에만 맞는 클라이언트는 그 프로필의 업스트림으로 가야 합니다"
-    );
 }

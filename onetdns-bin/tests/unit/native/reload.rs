@@ -2,7 +2,6 @@ use super::*;
 use crate::cache::CacheLayer;
 use crate::resolver::chain::Backend;
 use crate::resolver::testing::over;
-use crate::testing::upstream_answering;
 
 #[test]
 fn gated_swap_tracks_emptiness() {
@@ -129,10 +128,10 @@ fn a_new_chain_applies_the_new_ttl_policy() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     for longest in [7, 31] {
         let layer = CacheLayer::new(16, 1, 0, longest, 0, longest);
-        let chain = over(Arc::new(FixedAnswer), layer).into();
+        let chain = over(Arc::new(FixedAnswer), layer);
         update_features(&server, |features| {
             features.wire.epoch += 1;
-            features.chain = Arc::new(chain);
+            features.chains = Arc::new(chain.into());
         });
         for _ in 0..2 {
             output.clear();

@@ -587,6 +587,31 @@ fn a_static_alias_answers_its_target_as_a_query_for_it_would() {
 }
 
 #[test]
+fn an_alias_from_a_rule_with_conditions_answers_like_one_without() {
+    let rules = "||plain.test^$dnsrewrite=target.test\n\
+         ||typed.test^$dnsrewrite=target.test,dnstype=A\n\
+         ||chain.test^$dnsrewrite=typed.test,client=127.0.0.0/8\n\
+         ||target.test^$dnsrewrite=192.0.2.10,dnstype=A\n";
+    let s = server(rules);
+    let answers = |asked: &str| {
+        let response = s.handle(&q(asked), &ctx()).unwrap();
+        let answers = response.answers.into_iter();
+        let answers = answers.map(|record| match record.rdata {
+            ApRData::A(ip) => ip.to_string(),
+            ApRData::Cname(name) => name.to_string(),
+            other => format!("{other:?}"),
+        });
+        answers.collect::<Vec<_>>()
+    };
+    assert_eq!(answers("plain.test"), ["target.test.", "192.0.2.10"]);
+    assert_eq!(answers("typed.test"), ["target.test.", "192.0.2.10"]);
+    assert_eq!(
+        answers("chain.test"),
+        ["typed.test.", "target.test.", "192.0.2.10"]
+    );
+}
+
+#[test]
 fn safe_search_cname_uses_local_ttl() {
     let s = server("");
     s.local_ttl.store(41, Ordering::Release);

@@ -73,50 +73,9 @@ pub(crate) fn backend_uses_forward(backend: BackendKind) -> bool {
     matches!(backend, BackendKind::Forward | BackendKind::Split)
 }
 
-fn rebuilds_chain(key: &str, plan_inputs: &[&str]) -> bool {
-    plan_inputs.contains(&key) || key_groups(&[key.to_string()]).contains(&ApplyGroup::Chain)
-}
-
-/// Client routes are built once per generation, so with them a chain change restarts.
-pub(crate) fn service_restart_keys(
-    current: &Config,
-    proposed: &Config,
-    changed: &[String],
-) -> Vec<String> {
-    let mut restart: Vec<String> = changed
-        .iter()
-        .filter(|key| !keys::swappable(key, current, proposed))
-        .cloned()
-        .collect();
-    let routes = keys::has_client_routes(current) || keys::has_client_routes(proposed);
-    if routes && hot_reload_groups(current, proposed, changed).contains(&ApplyGroup::Chain) {
-        let mut inputs = resolver::ChainPlan::new(current).other_group_inputs();
-        inputs.extend(resolver::ChainPlan::new(proposed).other_group_inputs());
-        let rebuilding: Vec<String> = changed
-            .iter()
-            .filter(|key| rebuilds_chain(key, &inputs))
-            .cloned()
-            .collect();
-        restart.extend(if rebuilding.is_empty() {
-            changed.to_vec()
-        } else {
-            rebuilding
-        });
-        restart.sort();
-        restart.dedup();
-    }
-    restart
-}
-
-/// Keys like `clients`, whose effect depends on the new value, are always included.
-pub(crate) fn conditional_hot_reload_keys(now: &Config) -> Vec<&'static str> {
-    let routes = keys::has_client_routes(now);
-    let inputs = resolver::ChainPlan::new(now).other_group_inputs();
-    keys::hot_keys()
-        .filter(|key| {
-            keys::may_need_new_generation(key, now) || (routes && rebuilds_chain(key, &inputs))
-        })
-        .collect()
+pub(crate) fn service_restart_keys(changed: &[String]) -> Vec<String> {
+    let restarting = changed.iter().filter(|key| !keys::is_hot(key));
+    restarting.cloned().collect()
 }
 
 pub(crate) type RestartHook = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
@@ -130,7 +89,7 @@ pub(crate) type StagedRestart = Arc<dyn Fn(&Config) -> Result<Start, String> + S
 /// Hot apply is built before the tasks, so the slots start empty.
 #[derive(Clone, Default)]
 pub(crate) struct RestartHooks {
-    pub(crate) chain: Arc<Mutex<Option<Arc<resolver::DefaultChain>>>>,
+    pub(crate) chain: Arc<Mutex<Option<Arc<resolver::ChainBuilder>>>>,
     pub(crate) control: Arc<Mutex<Option<RestartHook>>>,
     pub(crate) zone_transfer: Arc<Mutex<Option<StagedRestart>>>,
     pub(crate) lease_sync: Arc<Mutex<Option<RestartHook>>>,

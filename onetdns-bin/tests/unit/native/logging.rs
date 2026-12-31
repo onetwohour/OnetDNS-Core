@@ -34,13 +34,13 @@ fn filter_noresponse_answers_nothing_and_logs_the_drop() {
 #[test]
 fn a_failure_on_a_client_route_is_logged_as_that_route() {
     let (recorder, stats) = querylog_recorder();
-    let s = server("")
-        .with_client_upstreams(vec![client_route(
-            vec!["127.0.0.1/32".parse().unwrap()],
-            vec![],
-            Arc::new(FixedRcode(ResponseCode::ServFail.0)),
-        )])
-        .with_recorder(Some(recorder));
+    let route = client_route(
+        vec!["127.0.0.1/32".parse().unwrap()],
+        vec![],
+        Arc::new(FixedRcode(ResponseCode::ServFail.0)),
+    );
+    let s =
+        server_over("", routed(Arc::new(FixedAnswer), vec![route])).with_recorder(Some(recorder));
     let response = s.handle(&q("route-fail.test"), &ctx()).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::ServFail.0);
     let event = wait_for_event(&stats, "route-fail.test.");
@@ -213,7 +213,7 @@ fn dnstap_logs_the_response_as_it_went_out() {
     let path = dir.join("tap.fstrm");
     let s = server("||cut.test^$dnsrewrite=192.0.2.7\n||blocked.test^\n");
     update_features(&s, |features| {
-        features.chain = Arc::new(fixed_answer_cache().into());
+        features.chains = Arc::new(fixed_answer_cache().into());
         features.dnstap = Some(Arc::new(
             onetdns_control::DnstapWriter::create(&path, "test").unwrap(),
         ));

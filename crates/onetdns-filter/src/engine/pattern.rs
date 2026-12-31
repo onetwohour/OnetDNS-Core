@@ -1,12 +1,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use onetdns_core::memory::queue_entry_bytes;
-use onetdns_proto::{heap_block, RecordType};
+use onetdns_proto::heap_block;
 
-use super::client::ClientRule;
+use super::client_rule::ClientRule;
 use super::domain_set::NO_SOURCE;
 use super::report::RuleKind;
 use super::rewrite::RewriteValue;
+use super::typed::TypeSet;
 use crate::regex::RegexSet;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,10 +47,7 @@ pub enum RegexAction {
 impl RegexAction {
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::BlockTyped(TypeSet::Only(types) | TypeSet::Except(types))
-            | Self::AllowTyped(TypeSet::Only(types) | TypeSet::Except(types)) => {
-                heap_block(size_of_val(&**types))
-            }
+            Self::BlockTyped(types) | Self::AllowTyped(types) => types.heap_bytes(),
             Self::Rewrite(value) | Self::LiftRewrite(Some(value)) => value.heap_bytes(),
             _ => 0,
         }
@@ -62,21 +60,6 @@ impl RegexAction {
             Self::Rewrite(RewriteValue::Answer(_)) => Some(RuleKind::Rewrite),
             Self::Rewrite(_) => Some(RuleKind::Block),
             Self::LiftRewrite(_) => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TypeSet {
-    Only(Vec<RecordType>),
-    Except(Vec<RecordType>),
-}
-
-impl TypeSet {
-    pub(super) fn contains(&self, qtype: RecordType) -> bool {
-        match self {
-            Self::Only(types) => types.contains(&qtype),
-            Self::Except(types) => !types.contains(&qtype),
         }
     }
 }

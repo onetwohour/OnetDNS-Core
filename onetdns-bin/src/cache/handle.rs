@@ -17,32 +17,15 @@ pub struct CacheHandle {
 }
 
 #[derive(Default)]
-pub(crate) struct CacheSlot {
-    default: Mutex<Option<CacheHandle>>,
-    routes: Mutex<Vec<CacheHandle>>,
-}
+pub(crate) struct CacheSlot(Mutex<Vec<CacheHandle>>);
 
 impl CacheSlot {
-    pub(crate) fn get(&self) -> Option<CacheHandle> {
-        self.default.lock_recover().clone()
-    }
-
-    pub(crate) fn set(&self, cache: CacheHandle) {
-        *self.default.lock_recover() = Some(cache);
-    }
-
-    pub(crate) fn set_routes(&self, caches: Vec<CacheHandle>) {
-        *self.routes.lock_recover() = caches;
+    pub(crate) fn set(&self, caches: Vec<CacheHandle>) {
+        *self.0.lock_recover() = caches;
     }
 
     pub(crate) fn clear(&self) -> usize {
-        let routes: usize = self
-            .routes
-            .lock_recover()
-            .iter()
-            .map(CacheHandle::clear)
-            .sum();
-        routes + self.get().map_or(0, |cache| cache.clear())
+        self.0.lock_recover().iter().map(CacheHandle::clear).sum()
     }
 }
 

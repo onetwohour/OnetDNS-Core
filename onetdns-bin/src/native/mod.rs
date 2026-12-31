@@ -6,14 +6,14 @@ use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::{ClientIndex, ClientInfo, IpNet, NetIndex, SnapshotCell};
+use onetdns_core::{IpNet, NetIndex, SnapshotCell};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::suffix_map::SuffixSet;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt};
 use onetdns_security::CookieKeeper;
 
 use crate::cache::wire::EMPTY_OPT_LEN;
-use crate::resolver::chain::Chain;
+use crate::resolver::chain::Chains;
 
 mod admission;
 mod alone;
@@ -161,7 +161,7 @@ pub struct NativeFeatures {
 
     pub(crate) admission: Admission,
     pub(crate) relays: Arc<Relays>,
-    pub(crate) chain: Arc<Chain>,
+    pub(crate) chains: Arc<Chains>,
     pub(crate) wire: wire::Gates,
 }
 
@@ -306,30 +306,6 @@ pub(crate) fn is_empty_zone(name: &ApName) -> bool {
         .any(|z| s == *z || s.ends_with(&format!(".{z}")))
 }
 
-pub struct ClientUpstream {
-    pub nets: Vec<IpNet>,
-    pub ids: Vec<String>,
-    /// Without one the default chain answers, but no later profile takes the client.
-    pub chain: Option<Chain>,
-}
-
-#[derive(Default)]
-pub struct ClientRoutes {
-    list: Vec<ClientUpstream>,
-    index: ClientIndex,
-}
-
-impl ClientRoutes {
-    pub fn new(list: Vec<ClientUpstream>) -> Self {
-        let index = ClientIndex::new(list.iter().map(|route| (route.nets.as_slice(), &route.ids)));
-        Self { list, index }
-    }
-
-    pub(crate) fn find(&self, client: &ClientInfo) -> Option<&Chain> {
-        self.list.get(self.index.first(client)?)?.chain.as_ref()
-    }
-}
-
 pub trait GatePresence {
     fn gate_present(&self) -> bool;
 }
@@ -389,7 +365,6 @@ impl<T: GatePresence> GatedSwap<T> {
 
 pub struct NativeServer {
     pub filter: Arc<SnapshotCell<BlockEngine>>,
-    pub client_upstreams: ClientRoutes,
 
     pub block_ttl: Arc<AtomicU32>,
     pub local_ttl: Arc<AtomicU32>,
@@ -443,7 +418,6 @@ impl NativeServer {
     ) -> Self {
         NativeServer {
             filter,
-            client_upstreams: ClientRoutes::default(),
             block_ttl: Arc::new(AtomicU32::new(block_ttl)),
             local_ttl: Arc::new(AtomicU32::new(300)),
             features: Arc::new(SnapshotCell::from_pointee(features)),
@@ -512,11 +486,6 @@ impl NativeServer {
         self.recorder.as_ref().filter(|r| r.collecting())
     }
 
-    pub fn with_client_upstreams(mut self, client_upstreams: Vec<ClientUpstream>) -> Self {
-        self.client_upstreams = ClientRoutes::new(client_upstreams);
-        self
-    }
-
     /// The simulation must read this slot, not a copy.
     pub fn with_policy(mut self, policy: Arc<GatedSwap<onetdns_policy::PolicyEngine>>) -> Self {
         self.policy = policy;
@@ -546,14 +515,6 @@ impl NativeServer {
     pub fn with_update_notify(mut self, notify: Arc<dyn Fn(&ApName, u32) + Send + Sync>) -> Self {
         self.update_notify = Some(notify);
         self
-    }
-
-    fn resolver_mode(&self, client: &ClientInfo) -> &'static str {
-        if self.client_upstreams.find(client).is_some() {
-            "client_route"
-        } else {
-            "backend"
-        }
     }
 }
 

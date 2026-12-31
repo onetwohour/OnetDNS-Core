@@ -142,7 +142,7 @@ impl Destination {
             ObliviousMedia::Odoh => "odoh",
             ObliviousMedia::Ohttp => "ohttp",
         };
-        let Some(addr) = self.find(net, &features.chain).await else {
+        let Some(addr) = self.find(net, features.chains.default_chain()).await else {
             let host = &self.host;
             record_error(
                 protocol,

@@ -417,7 +417,7 @@ fn waits_for_a_socket() {
     let mut lane = TestLane::new(&server, &poller);
     assert_eq!(lane.submit(&q("dead.")), LaneDisposition::Submitted);
     update_features(&server, |features| {
-        features.chain = Arc::new(within(300).into());
+        features.chains = Arc::new(within(300).into());
     });
     let taken = short_of_a_second_socket(&mut lane);
     let answer = answer_of_the_waiting(&mut lane);
@@ -499,7 +499,7 @@ fn a_blocking_caller_gets_the_answer_a_lane_waits_for() {
     std::thread::scope(|scope| {
         let caller = scope.spawn(|| server.handle(&q("ok.example"), &ctx()));
         crate::testing::wait_until("부르는 쪽의 합류", || {
-            server.features.load().chain.followed()
+            server.features.load().chains.default_chain().followed()
         });
         opened.send(()).unwrap();
         lane.finish();

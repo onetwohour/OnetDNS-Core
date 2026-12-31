@@ -69,8 +69,7 @@ class SettingsView extends View {
     return this.picker('cfgenum_'+fd.key,label,value??'',options,option=>this.stage(fd.key,option===''?null:option));
   }
   unitName(unit){ return this.t(UNIT_NAMES[unit]||String(unit||'')); }
-  schemaApplyMode(key){ if((this.state.schemaHot||[]).includes(key))return 'hot';if((this.state.schemaConditional||[]).includes(key))return 'conditional';return 'restart'; }
-  schemaApplyMeta(key){ return this.schemaApplyMode(key)==='hot'?{label:'',color:''}:{label:this.t('서비스 다시 시작'),color:'var(--block)'}; }
+  schemaApplyMeta(key){ return (this.state.schemaHot||[]).includes(key)?{label:'',color:''}:{label:this.t('서비스 다시 시작'),color:'var(--block)'}; }
   settingHelp(fd){
     const localized=this.app.config.fieldText(fd,'description');
     return localized||this.t('이 설정에 대한 설명이 없습니다.');

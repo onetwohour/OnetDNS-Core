@@ -328,7 +328,7 @@ def check_setting_boxes_stage_what_they_stand_for(logic: str) -> None:
         f"""
   const app = {{
     state: {{
-      schema: {json.dumps(schema)}, schemaHot: [], schemaConditional: [], lang: 'ko', configStatus: {{}},
+      schema: {json.dumps(schema)}, schemaHot: [], lang: 'ko', configStatus: {{}},
       cfgSaved: {json.dumps(saved)}, configDraft: {{}}, typing: {{}}, unitPick: {{}},
     }},
     setState(patch) {{ Object.assign(this.state, typeof patch === 'function' ? patch(this.state) : patch); }},
@@ -365,7 +365,7 @@ def check_an_apply_keeps_later_edits(logic: str) -> None:
         """
   const server = { saved: { port: 1, host: 'a', size: 5 } };
   const app = {
-    state: { schema: [], schemaHot: [], schemaConditional: [], lang: 'ko', typing: {}, unitPick: {}, configStatus: {},
+    state: { schema: [], schemaHot: [], lang: 'ko', typing: {}, unitPick: {}, configStatus: {},
       cfgSaved: { ...server.saved }, cfgApplied: {}, configDraft: { port: 2, host: 'b' } },
     setState(patch) { Object.assign(this.state, typeof patch === 'function' ? patch(this.state) : patch); },
     language: { t: (text) => text, tr: (text) => text },
@@ -450,20 +450,12 @@ def check_cluster_proposals_follow_the_schema(logic: str) -> None:
 def check_restart_verdict_is_confirmed(logic: str) -> None:
     """Every way of applying settings must confirm whenever the server says it restarts.
 
-    The per-setting classification from /v1/config/schema assumes one setting
-    changes under the configuration the page loaded with. The server judges the
-    actual change: with clients that have their own upstream servers, a change that
-    rebuilds the resolver chain restarts the service, and those routes may have been
-    added after the page loaded. So the raw editor asks /v1/config/diff, a settings
-    form asks /v1/config/set/diff with the body it is about to send, and applying
-    the saved file reads /v1/config/status right before it reloads. This runs the
-    shipped handlers against a server verdict that says the change restarts while
-    the classification calls the changed setting hot, and checks that the user is
-    asked before anything is applied, and is not asked when the verdict is hot.
-    It also runs both readers of /v1/config/status, the five-second poll and the
-    full reload, and checks that the classification the status carries
-    re-partitions the settings, so the restart badges follow the current
-    configuration.
+    The server judges the actual change, so the raw editor asks /v1/config/diff, a
+    settings form asks /v1/config/set/diff with the body it is about to send, and
+    applying the saved file reads /v1/config/status right before it reloads. This
+    runs the shipped handlers against a server verdict that says the change restarts
+    while /v1/config/schema calls the changed setting hot, and checks that the user
+    is asked before anything is applied, and is not asked when the verdict is hot.
     """
     got = run_logic(
         logic,
@@ -472,7 +464,7 @@ def check_restart_verdict_is_confirmed(logic: str) -> None:
     const record = { asked: 0, calls: [] };
     const answer = (otherwise) => (path) => { record.calls.push(path); return Promise.resolve(server[path] || { ok: true, body: otherwise }); };
     const app = {
-      state: { forms: { config: 'min_ttl = 120' }, schema: [], schemaHot: ['min_ttl'], schemaConditional: [], configDraft: {}, ...state },
+      state: { forms: { config: 'min_ttl = 120' }, schema: [], schemaHot: ['min_ttl'], configDraft: {}, ...state },
       setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); },
       language: { t: (text) => text, tr: (text) => text },
       toasts: { show() {} },
@@ -504,37 +496,20 @@ def check_restart_verdict_is_confirmed(logic: str) -> None:
     await app.config.applyDiskConfig();
     return { asked: record.asked, applied: record.calls.includes('/v1/config/reload') };
   }
-  const loaded = { schemaHot: ['min_ttl', 'block_rules'], schemaConditional: ['clients'] };
-  const status = { ok: true, body: { in_sync: true, changed_keys: [], conditional_hot_reload_keys: ['clients', 'min_ttl'] } };
-  async function read(reader, state) {
-    const { app } = host({ '/v1/config/status': status }, { ...loaded, ...state });
-    await app.config[reader]();
-    return { schemaConditional: app.state.schemaConditional, schemaHot: app.state.schemaHot };
-  }
-  const { config } = host({}, loaded).app;
   return {
     raw: [await raw(true), await raw(false)],
     form: [await form(verdict(true)), await form(verdict(false)), await form({ ok: false, body: { error: 'unknown key' } })],
     disk: [await disk(true), await disk(false)],
-    classified: config.restartClassFrom(loaded, status.body),
-    unclassified: config.restartClassFrom(loaded, { in_sync: true }),
-    polled: await read('loadConfigStatus', { loggedIn: true, configStatus: status.body }),
-    reloaded: await read('loadConfigState'),
   };
 """,
     )
 
     asked_and_stopped = {"asked": 1, "applied": False}
     applied_quietly = {"asked": 0, "applied": True}
-    partitioned = {"schemaConditional": ["clients", "min_ttl"], "schemaHot": ["block_rules"]}
     want = {
         "raw": [asked_and_stopped, applied_quietly],
         "form": [asked_and_stopped, applied_quietly, {"asked": 0, "applied": False}],
         "disk": [asked_and_stopped, applied_quietly],
-        "classified": partitioned,
-        "unclassified": {},
-        "polled": partitioned,
-        "reloaded": partitioned,
     }
     if got != want:
         fail(
@@ -544,8 +519,7 @@ def check_restart_verdict_is_confirmed(logic: str) -> None:
             + json.dumps(want)
             + ". When the server says the change restarts the service, the user must"
             " be asked before anything is applied, even if the classification calls"
-            " every changed setting hot; a preview that fails must not apply; and the"
-            " classification in the config status must re-partition the settings."
+            " every changed setting hot; and a preview that fails must not apply."
         )
 
 

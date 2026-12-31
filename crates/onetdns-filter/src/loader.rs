@@ -12,7 +12,7 @@ mod testing;
 pub use file::{check_rpz_file, max_list_bytes, read_list};
 pub(crate) use list::ListSet;
 pub use list::ParsedList;
-pub(crate) use place::{Kind, Slot};
+pub(crate) use place::Kind;
 pub use rpz::parse_rpz_text;
 pub(crate) use rpz::RpzZones;
 pub use rule::validate_rule;

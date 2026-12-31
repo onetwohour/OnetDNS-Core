@@ -221,7 +221,7 @@ impl NativeServer {
         let (reason, class, ede) = failure_diagnosis(failure);
         let question = Some((scope.qname, scope.qtype));
         cx.log.failure(&scope.client, question, reason, "resolver", || {
-            let mode = self.resolver_mode(&scope.client);
+            let mode = scope.chain.mode();
             format!("The DNS query was handled but no response was produced. backend={mode}, query class={class}")
         });
         scope.reply(
@@ -248,14 +248,13 @@ impl NativeServer {
         }
 
         let question = &request.questions[0];
-        let route = self.client_upstreams.find(&client);
         let mut scope = QueryScope {
             request,
             limiters: &f.admission.limiters,
             edns_buffer: f.edns_buffer,
             block_ttl: self.block_ttl.load(Ordering::Acquire),
             client,
-            chain: route.unwrap_or(&f.chain),
+            chain: f.chains.of(&client),
             resp_edns: None,
             qname: &question.name,
             qtype: question.qtype,
@@ -476,7 +475,7 @@ impl NativeServer {
                 "UPSTREAM_SERVFAIL",
                 "upstream",
                 || {
-                    let mode = self.resolver_mode(&scope.client);
+                    let mode = scope.chain.mode();
                     format!(
                         "The DNS handling path returned a server error response. backend={mode}"
                     )

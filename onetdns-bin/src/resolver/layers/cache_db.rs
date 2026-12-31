@@ -14,6 +14,7 @@ use sha2::Sha256;
 use super::cap_message_ttls;
 use crate::cache::redis::RedisClient;
 use crate::native::{AnsweredBy, Cx, ResolveOutcome};
+use crate::resolver::anchors::TrustAnchors;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -48,22 +49,20 @@ pub struct CacheDbScope {
     /// Never sent to Redis.
     pub secret: SecretString,
     pub context: String,
-    /// Handles, as RFC 5011 updates change the anchors at run time.
-    pub anchors: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
+    pub anchors: Option<TrustAnchors>,
 }
 
 pub(crate) struct Namespace {
-    anchors: Vec<Arc<Vec<Ds>>>,
+    anchors: Option<Arc<Vec<Ds>>>,
     prefix: Vec<u8>,
 }
 
 impl Namespace {
-    fn is_current(&self, handles: &[Arc<SnapshotCell<Vec<Ds>>>]) -> bool {
-        self.anchors.len() == handles.len()
-            && handles
-                .iter()
-                .zip(&self.anchors)
-                .all(|(handle, anchors)| Arc::ptr_eq(handle.load().as_arc(), anchors))
+    fn is_current(&self, handle: Option<&TrustAnchors>) -> bool {
+        match (handle, &self.anchors) {
+            (Some(handle), Some(anchors)) => Arc::ptr_eq(handle.load().as_arc(), anchors),
+            (handle, anchors) => handle.is_none() && anchors.is_none(),
+        }
     }
 
     fn key(&self, request: &Message) -> Option<Vec<u8>> {
@@ -82,17 +81,13 @@ fn update_field(mac: &mut HmacSha256, field: &[u8]) {
 }
 
 /// Sorted, so servers listing the same anchors in another order share answers.
-fn derive_namespace(
-    keyed: &HmacSha256,
-    context: &str,
-    handles: &[Arc<SnapshotCell<Vec<Ds>>>],
-) -> Namespace {
-    let anchors: Vec<Arc<Vec<Ds>>> = handles.iter().map(|handle| handle.load_full()).collect();
+fn derive_namespace(keyed: &HmacSha256, context: &str, handle: Option<&TrustAnchors>) -> Namespace {
+    let anchors = handle.map(|handle| handle.load_full());
     let mut mac = keyed.clone();
     mac.update(NAMESPACE_LABEL);
     update_field(&mut mac, context.as_bytes());
-    mac.update(&(anchors.len() as u64).to_be_bytes());
-    for set in &anchors {
+    mac.update(&u64::from(anchors.is_some()).to_be_bytes());
+    if let Some(set) = &anchors {
         let mut sorted: Vec<&Ds> = set.iter().collect();
         sorted.sort_by(|a, b| {
             (a.key_tag, a.algorithm, a.digest_type, &a.digest).cmp(&(
@@ -125,7 +120,7 @@ pub struct CacheDbLayer {
     max_ttl: u32,
     keyed: HmacSha256,
     context: String,
-    anchors: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
+    anchors: Option<TrustAnchors>,
     namespace: SnapshotCell<Namespace>,
     rejected: AtomicU64,
 }
@@ -145,7 +140,7 @@ impl CacheDbLayer {
         } = scope;
         let keyed =
             HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-        let namespace = SnapshotCell::new(Arc::new(derive_namespace(&keyed, &context, &anchors)));
+        let namespace = derive_namespace(&keyed, &context, anchors.as_ref());
         CacheDbLayer {
             redis,
             expire_secs,
@@ -154,17 +149,18 @@ impl CacheDbLayer {
             keyed,
             context,
             anchors,
-            namespace,
+            namespace: SnapshotCell::from_pointee(namespace),
             rejected: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn namespace(&self) -> Snapshot<Namespace> {
         let memo = self.namespace.load();
-        if memo.is_current(&self.anchors) {
+        let anchors = self.anchors.as_ref();
+        if memo.is_current(anchors) {
             return memo;
         }
-        let fresh = Arc::new(derive_namespace(&self.keyed, &self.context, &self.anchors));
+        let fresh = Arc::new(derive_namespace(&self.keyed, &self.context, anchors));
         self.namespace.store(fresh.clone());
         fresh.into()
     }
@@ -361,7 +357,7 @@ impl CacheDbLayer {
         let ResolveOutcome::Response(resp) = outcome else {
             return;
         };
-        if !namespace.is_current(&self.anchors) {
+        if !namespace.is_current(self.anchors.as_ref()) {
             return;
         }
         if let Some(key) = namespace.key(req) {

@@ -13,8 +13,10 @@ mod zones;
 
 use super::*;
 use crate::native::response::base_response;
-use crate::resolver::testing::Resolver;
-use onetdns_core::{BlockResponse, MutexExt, RateDecision, RewriteTarget};
+use crate::resolver::chain::Chain;
+use crate::resolver::testing::{routed, ClientRoute, Resolver};
+use crate::testing::upstream_answering;
+use onetdns_core::{BlockResponse, ClientInfo, MutexExt, RateDecision, RewriteTarget};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;
 use onetdns_proto::Record as ApRecord;

@@ -212,17 +212,17 @@ impl Trie {
         (self.names != 0 && walk.on_a_name()).then_some(walk.rank)
     }
 
-    /// The longest name that ends `name` where `whole` allows, and where in `name` it starts.
+    /// The longest name that ends `name` and that `takes` its rank and where it starts.
     #[inline]
     pub(super) fn find_end(
         &self,
         name: &[u8],
-        whole: impl Fn(usize) -> bool,
+        takes: impl Fn(usize, usize) -> bool,
     ) -> Option<(usize, usize)> {
         let mut walk = self.walk(name);
         let mut found = None;
         while walk.step().is_some() {
-            if walk.on_a_name() && whole(walk.rest.len()) {
+            if walk.on_a_name() && takes(walk.rank, walk.rest.len()) {
                 found = Some((walk.rank, walk.rest.len()));
             }
         }

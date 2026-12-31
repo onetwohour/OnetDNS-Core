@@ -203,7 +203,7 @@ pub(crate) fn explain_query(
         .filter(|(suffix, _)| name.ends_with_ignore_case(suffix))
         .max_by_key(|(suffix, _)| suffix.num_labels())
         .map(|(_, zone)| zone);
-    // As `ClientRoutes` picks them.
+    // As `Chains` picks them.
     let routing = cfg.routing_clients();
     let profile_upstreams = onetdns_core::ClientIndex::new(
         routing

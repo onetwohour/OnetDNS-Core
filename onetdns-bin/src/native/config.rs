@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::config::keys::ApplyGroup;
 use crate::error::BoxResult;
-use crate::resolver::chain::Chain;
+use crate::resolver::chain::Chains;
 use crate::zones::signing::ZoneSigners;
 use crate::{config::keys, native, resolver::layers, zones::tsig, PRODUCT_NAME};
 
@@ -131,7 +131,7 @@ impl native::NativeFeatures {
         next: &Config,
         groups: &[ApplyGroup],
         rebuilt: Option<Self>,
-        chain: Option<Chain>,
+        chains: Option<Chains>,
     ) -> Self {
         let answers_change = groups.iter().any(|group| {
             matches!(
@@ -145,7 +145,7 @@ impl native::NativeFeatures {
             )
         });
         let mut features = rebuilt.unwrap_or_else(|| self.clone());
-        features.chain = chain.map_or_else(|| self.chain.clone(), Arc::new);
+        features.chains = chains.map_or_else(|| self.chains.clone(), Arc::new);
         features.admission = self.admission.changed(next, groups);
         features.wire.lanes = evaluate_lane_gates(next);
         features.wire.epoch = self.wire.epoch.wrapping_add(answers_change.into());
@@ -492,7 +492,7 @@ pub(crate) fn build_native_features(
         },
         admission: native::Admission::default(),
         relays: Arc::new(native::Relays::new(cfg, TrustStore::system)),
-        chain: Arc::default(),
+        chains: Arc::default(),
     })
 }
 

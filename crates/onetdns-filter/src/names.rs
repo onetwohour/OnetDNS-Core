@@ -86,15 +86,25 @@ impl NameMap {
         self.found(name, self.trie.find(name.as_bytes())?)
     }
 
-    /// At label boundaries, or evil-example.com would match a rule for example.com.
     #[inline]
     pub(crate) fn find_domain<'a>(&self, name: &'a str) -> Option<Found<'a>> {
+        self.find_domain_if(name, |_| true)
+    }
+
+    /// At label boundaries, or evil-example.com would match a rule for example.com.
+    #[inline]
+    pub(crate) fn find_domain_if<'a>(
+        &self,
+        name: &'a str,
+        takes: impl Fn(usize) -> bool,
+    ) -> Option<Found<'a>> {
         let bytes = name.as_bytes();
         if !self.prefilter.may_contain_suffix(bytes) {
             return None;
         }
         let whole = |start| start == 0 || crate::engine::separates(bytes, start - 1);
-        let (index, start) = self.trie.find_end(bytes, whole)?;
+        let takes = |index, start| whole(start) && takes(index);
+        let (index, start) = self.trie.find_end(bytes, takes)?;
         self.found(name.get(start..)?, index)
     }
 

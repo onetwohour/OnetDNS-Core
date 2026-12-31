@@ -317,6 +317,44 @@ fn dashboards_leave_a_listener_that_serves_them_no_more() {
     assert_eq!(close_code(open), 1001, "서비스가 멈출 때");
 }
 
+#[test]
+fn doh_joins_and_leaves_the_address_of_the_dashboard_in_one_change() {
+    let (dashboard, elsewhere, control) = (free_addr(), free_addr(), free_addr());
+    let root = ScratchDir::new();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{}\"]\nworkers = 1\nbackend = \"forward\"\n\
+         upstream_urls = [\"udp://192.0.2.1:53\"]\nlisten_doh = [\"{elsewhere}\"]\n\
+         tls_self_signed_host = \"admin.example.com\"\ncontrol_listen = \"{control}\"\n\
+         control_listen_https = \"{dashboard}\"\n\
+         control_public_origins = [\"https://admin.example.com\"]\n\
+         control_token = \"hot-apply-test-token-0123456789\"\n",
+        free_addr()
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+    let generation = Running::serving(cfg, None, Some(path), ServeShared::default());
+
+    let get = |path| {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: admin.example.com\r\n\r\n");
+        let answer = https_answer(dashboard, &request);
+        answer.lines().next().unwrap_or_default().to_string()
+    };
+    for (doh, status) in [
+        (dashboard, "HTTP/1.1 400"),
+        (elsewhere, "HTTP/1.1 401"),
+        (dashboard, "HTTP/1.1 400"),
+    ] {
+        let change = format!("listen_doh = [\"{doh}\"]\n");
+        let applied = control_request(control, "POST", "/v1/config/apply", &change);
+        assert!(applied.starts_with("HTTP/1.1 200"), "{change}{applied}");
+        assert_eq!(get("/v1/auth"), "HTTP/1.1 200 OK", "{change}");
+        let answer = get("/dns-query");
+        assert!(answer.starts_with(status), "{change}{answer}");
+    }
+    generation.stop().unwrap();
+}
+
 const SEVERAL_ENTRIES: &str = r#"
 blocklist_urls = ["https://a.invalid/", "https://b.invalid/"]
 disabled_blocklist_urls = ["https://a.invalid/", "https://b.invalid/"]

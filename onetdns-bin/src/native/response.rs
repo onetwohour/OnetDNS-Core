@@ -85,7 +85,10 @@ impl NativeServer {
             }
             let local = scope.client.verdict_with_rule(&name, qtype, &mut key);
             let denial = match (local.stage, local.verdict) {
-                (MatchStage::Rewrite, FilterVerdict::Rewrite(next)) => {
+                (
+                    MatchStage::Rewrite | MatchStage::ClientRuleRewrite,
+                    FilterVerdict::Rewrite(next),
+                ) => {
                     target = Cow::Owned(next);
                     continue;
                 }
@@ -186,7 +189,7 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
     }
     msg.header.recursion_available = f.recursion_available(msg.header.opcode);
     // An alias ending in no data or a referral leaves the SOA or NS the client needs.
-    if f.chain.minimal_responses
+    if f.chains.minimal_responses
         && msg.header.rcode == ResponseCode::NoError.0
         && onetdns_proto::alias::answers_question(request, &msg.answers)
     {

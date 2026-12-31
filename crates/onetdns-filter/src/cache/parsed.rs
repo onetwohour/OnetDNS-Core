@@ -1,20 +1,20 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use onetdns_proto::RecordType;
-
 use super::codec::{
-    decode_record_types, decode_report, decode_strings, decode_vec, encode_record_types,
-    encode_report, encode_strings, encode_vec, Decoder, Encoder,
+    decode_report, decode_strings, decode_vec, encode_report, encode_strings, encode_vec, Decoder,
+    Encoder,
 };
+use super::rules::{decode_type_set, encode_type_set};
 use super::seal::{open_sealed, seal, PayloadStream, HEADER_BYTES};
 use super::{CacheError, CacheWriteError};
-use crate::loader::{Kind, ListSet, ParsedList, Slot};
+use crate::engine::TypeSet;
+use crate::loader::{Kind, ListSet, ParsedList};
 use crate::names::Run;
 
 const LIST_MAGIC: &[u8; 8] = b"ONETLST\0";
 
 /// Edit along with the layout, like `LAYOUT` of the compiled file.
-const LIST_LAYOUT: &str = "report|other_lines|sets:slot(plain:kind|typed:type|typed_except:types|typed_allow:type|typed_allow_except:types),exact,domains|runs:(pieces:bytes((shared,added,text)*)*)*";
+const LIST_LAYOUT: &str = "report|other_lines|sets:kind,exact,domains|typed(types,names):block,allow|runs:(pieces:bytes((shared,added,text)*)*)*";
 
 pub fn write_parsed_list(
     list: &ParsedList,
@@ -51,10 +51,16 @@ fn encode_parsed_list(w: &mut Encoder<'_>, list: &ParsedList) -> Result<(), Cach
     encode_report(w, &list.report)?;
     encode_strings(w, &list.other_lines)?;
     w.len(list.sets.len())?;
-    for (slot, set) in &list.sets {
-        encode_slot(w, slot)?;
+    for (kind, set) in &list.sets {
+        w.u8(*kind as u8);
         encode_runs(w, &set.exact)?;
         encode_runs(w, &set.domains)?;
+    }
+    for rules in &list.typed {
+        encode_vec(w, rules, |w, (types, names)| {
+            encode_type_set(w, types)?;
+            encode_runs(w, names)
+        })?;
     }
     Ok(())
 }
@@ -63,78 +69,44 @@ fn decode_list_payload(r: &mut Decoder<impl Read>) -> Result<ParsedList, CacheEr
     let report = decode_report(r)?;
     let other_lines = decode_strings(r)?;
     let set_count = r.count(1)?;
-    let mut sets: Vec<(Slot, ListSet)> = Vec::new();
+    let mut sets: Vec<(Kind, ListSet)> = Vec::new();
     for _ in 0..set_count {
-        let slot = decode_slot(r)?;
-        if sets.last().is_some_and(|(last, _)| *last >= slot) {
-            return Err(CacheError::new(
-                "Compiled filter cache has domain sets out of order",
-            ));
-        }
+        let kind = Kind::ALL.get(usize::from(r.u8()?));
+        let kind = *kind.ok_or(CacheError::new(
+            "Invalid domain set kind in compiled filter cache",
+        ))?;
+        in_order(&sets, &kind)?;
         let exact = decode_runs(r)?;
         let domains = decode_runs(r)?;
-        sets.push((slot, ListSet { exact, domains }));
+        sets.push((kind, ListSet { exact, domains }));
     }
+    let typed = [decode_typed_rules(r)?, decode_typed_rules(r)?];
     Ok(ParsedList {
         sets,
+        typed,
         other_lines,
         report,
     })
 }
 
-const SLOT_TYPED: u8 = 0x80;
-const SLOT_TYPED_EXCEPT: u8 = 0x81;
-const SLOT_TYPED_ALLOW: u8 = 0x82;
-const SLOT_TYPED_ALLOW_EXCEPT: u8 = 0x83;
-
-fn encode_slot(w: &mut Encoder<'_>, slot: &Slot) -> Result<(), CacheError> {
-    match slot {
-        Slot::Plain(kind) => w.u8(*kind as u8),
-        Slot::Typed(rtype) => {
-            w.u8(SLOT_TYPED);
-            w.u16(rtype.0);
-        }
-        Slot::TypedExcept(types) => {
-            w.u8(SLOT_TYPED_EXCEPT);
-            encode_record_types(w, types)?;
-        }
-        Slot::TypedAllow(rtype) => {
-            w.u8(SLOT_TYPED_ALLOW);
-            w.u16(rtype.0);
-        }
-        Slot::TypedAllowExcept(types) => {
-            w.u8(SLOT_TYPED_ALLOW_EXCEPT);
-            encode_record_types(w, types)?;
-        }
+fn in_order<K: Ord, V>(known: &[(K, V)], next: &K) -> Result<(), CacheError> {
+    if known.last().is_some_and(|(last, _)| last >= next) {
+        return Err(CacheError::new(
+            "Compiled filter cache has domain sets out of order",
+        ));
     }
     Ok(())
 }
 
-fn decode_slot(r: &mut Decoder<impl Read>) -> Result<Slot, CacheError> {
-    let tag = r.u8()?;
-    if let Some(kind) = Kind::ALL.get(usize::from(tag)) {
-        return Ok(Slot::Plain(*kind));
+fn decode_typed_rules(r: &mut Decoder<impl Read>) -> Result<Vec<(TypeSet, Vec<Run>)>, CacheError> {
+    let count = r.count(1)?;
+    let mut rules = Vec::new();
+    for _ in 0..count {
+        let types = decode_type_set(r)?;
+        in_order(&rules, &types)?;
+        rules.push((types, decode_runs(r)?));
     }
-    match tag {
-        SLOT_TYPED => Ok(Slot::Typed(RecordType(r.u16()?))),
-        SLOT_TYPED_ALLOW => Ok(Slot::TypedAllow(RecordType(r.u16()?))),
-        SLOT_TYPED_EXCEPT | SLOT_TYPED_ALLOW_EXCEPT => {
-            let types = decode_record_types(r)?;
-            if types.is_empty() || !types.windows(2).all(|pair| pair[0] < pair[1]) {
-                return Err(CacheError::new(
-                    "Invalid record type set in compiled filter cache",
-                ));
-            }
-            Ok(if tag == SLOT_TYPED_EXCEPT {
-                Slot::TypedExcept(types)
-            } else {
-                Slot::TypedAllowExcept(types)
-            })
-        }
-        _ => Err(CacheError::new(
-            "Invalid domain set kind in compiled filter cache",
-        )),
-    }
+    Ok(rules)
 }
 
 fn encode_runs(w: &mut Encoder<'_>, runs: &[Run]) -> Result<(), CacheError> {

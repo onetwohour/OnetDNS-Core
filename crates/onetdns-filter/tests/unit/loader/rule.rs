@@ -1,7 +1,8 @@
 use super::*;
-use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
+use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, MatchStage, Transport};
 
-use crate::engine::{BlockEngine, Rewrite};
+use crate::engine::testing::{client, name};
+use crate::engine::{BlockEngine, ClientPolicy, Rewrite};
 use crate::loader::build_from_str;
 use crate::loader::testing::verdict;
 
@@ -22,6 +23,38 @@ fn network_modifiers_classified_not_applicable() {
     assert_eq!(r.unsupported_modifier.get("app"), Some(&1));
     assert_eq!(r.rules_applied(), 1, "good.example.com만 적용");
     assert!(r.to_json().contains("\"not_applicable\":3"));
+}
+
+#[test]
+fn a_rule_that_excludes_a_type_takes_every_other_type() {
+    let eng = build_from_str("||a.test^$dnstype=MX|~A", "", BlockResponse::NxDomain);
+    let blocked = |rtype| {
+        let verdict = eng.verdict(&name("a.test"), rtype, &client());
+        verdict == FilterVerdict::Block(BlockResponse::NxDomain)
+    };
+    let types = [RecordType::A, RecordType::MX, RecordType::TXT];
+    assert_eq!(types.map(blocked), [false, true, true]);
+}
+
+#[test]
+fn a_client_rule_without_a_domain_takes_every_name() {
+    for rule in ["$client=192.0.2.1", "*$client=192.0.2.1"] {
+        let eng = build_from_str(rule, "", BlockResponse::NxDomain);
+        let blocked = |address: &str| {
+            let source_ip = address.parse().unwrap();
+            let client = ClientInfo {
+                source_ip,
+                ..client()
+            };
+            let verdict = eng.verdict(&name("a.test"), RecordType::A, &client);
+            verdict == FilterVerdict::Block(BlockResponse::NxDomain)
+        };
+        assert_eq!(
+            ["192.0.2.1", "192.0.2.2"].map(blocked),
+            [true, false],
+            "{rule}"
+        );
+    }
 }
 
 #[test]
@@ -120,25 +153,210 @@ fn badfilter_disables_rule() {
 
 #[test]
 fn a_type_named_twice_counts_once() {
-    let mut acc = Accum::new();
-    parse_line("||typed.example^$dnstype=AAAA|A|AAAA", &mut acc, false);
-    let typed = acc.into_parts().typed_block;
-    let types: Vec<RecordType> = typed.iter().map(|(rtype, _)| *rtype).collect();
-    assert_eq!(types, [RecordType::A, RecordType::AAAA]);
-    let slots = |rule| {
+    let placed = |rule| {
         let mut acc = Accum::new();
         parse_line(rule, &mut acc, false);
-        let sets = acc.sets.into_filled();
-        let sets = sets.map(|(slot, edits)| (slot, edits.held()));
-        (sets.collect::<Vec<_>>(), acc.parts.regexes)
+        let [block, _] = acc.sets.typed;
+        let names = block
+            .into_iter()
+            .map(|(types, edits)| (types, edits.held()));
+        (names.collect::<Vec<_>>(), acc.parts.regexes)
     };
+    let types = TypeSet::only(vec![RecordType::A, RecordType::AAAA]);
+    let [(typed, _)] = &placed("||typed.example^$dnstype=AAAA|A|AAAA").0[..] else {
+        panic!("규칙 하나가 이름 집합 하나에 들어가지 않았습니다");
+    };
+    assert_eq!(*typed, types);
     for (twice, once) in [
         ("a.b$dnstype=A|MX|A", "a.b$dnstype=A|MX"),
         ("a.b$dnstype=~A|~MX|~A", "a.b$dnstype=~A|~MX"),
         ("/a/$dnstype=A|MX|A", "/a/$dnstype=A|MX"),
     ] {
-        assert!(slots(twice) == slots(once), "{twice}");
+        assert!(placed(twice) == placed(once), "{twice}");
     }
+}
+
+#[test]
+fn a_rule_with_conditions_of_two_kinds_applies_only_where_both_hold() {
+    let engine = build_from_str(
+        "||one.test^$client=10.0.0.0/8,dnstype=AAAA|MX\n\
+         ||two.test^$ctag=kids,dnstype=~A\n\
+         ||three.test^$denyallow=ok.three.test,dnstype=TXT\n\
+         /^four\\./$client=10.0.0.0/8,dnstype=AAAA\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    let policy = ClientPolicy::with_options(
+        vec!["10.7.0.0/16".parse().unwrap()],
+        vec![],
+        vec!["kids".into()],
+        &[],
+        &[],
+        false,
+        None,
+    );
+    let engine = engine.with_clients(vec![policy]);
+    let blocked = |asked: &str, qtype, address: &str| {
+        let client = ClientInfo {
+            source_ip: address.parse().unwrap(),
+            ..client()
+        };
+        let verdict = engine.verdict(&name(asked), qtype, &client);
+        matches!(verdict, FilterVerdict::Block(_))
+    };
+    let (a, aaaa, txt) = (RecordType::A, RecordType::AAAA, RecordType::TXT);
+    for (asked, qtype, address, expected) in [
+        ("x.one.test.", aaaa, "10.1.1.1", true),
+        ("x.one.test.", a, "10.1.1.1", false),
+        ("x.one.test.", aaaa, "192.0.2.1", false),
+        ("two.test.", aaaa, "10.7.1.1", true),
+        ("two.test.", a, "10.7.1.1", false),
+        ("two.test.", aaaa, "10.1.1.1", false),
+        ("three.test.", txt, "10.1.1.1", true),
+        ("three.test.", a, "10.1.1.1", false),
+        ("ok.three.test.", txt, "10.1.1.1", false),
+        ("four.test.", aaaa, "10.1.1.1", true),
+        ("four.test.", a, "10.1.1.1", false),
+        ("four.test.", aaaa, "192.0.2.1", false),
+    ] {
+        assert_eq!(
+            blocked(asked, qtype, address),
+            expected,
+            "{asked} {qtype:?} {address}"
+        );
+    }
+}
+
+#[test]
+fn a_rewrite_with_conditions_rewrites_only_where_they_hold() {
+    let engine = build_from_str(
+        "||one.test^$dnsrewrite=192.0.2.1,client=10.0.0.0/8\n\
+         ||one.test^$client=10.0.0.0/8\n\
+         ||two.test^$dnsrewrite=192.0.2.2,dnstype=A\n\
+         ||codes.test^$dnsrewrite=REFUSED,dnstype=A\n\
+         ||codes.test^$dnsrewrite=NODATA,dnstype=MX\n\
+         ||codes.test^$dnsrewrite=NORESPONSE,dnstype=TXT\n\
+         ||codes.test^$dnsrewrite=NXDOMAIN,dnstype=AAAA\n\
+         /^four\\./$dnsrewrite=192.0.2.4,dnstype=A\n\
+         ||lifted.test^$dnsrewrite=192.0.2.5,client=10.0.0.0/8\n\
+         @@||lifted.test^$dnsrewrite=192.0.2.5\n\
+         ||lifted.test^$dnsrewrite=192.0.2.6,client=10.0.0.0/8\n",
+        "",
+        BlockResponse::ZeroIp,
+    );
+    let explain = |asked: &str, qtype, address: &str| {
+        let client = ClientInfo {
+            source_ip: address.parse().unwrap(),
+            ..client()
+        };
+        let found = engine.explain(&name(asked), qtype, &client);
+        (found.stage, found.verdict)
+    };
+    let ip = |text: &str| {
+        let target = RewriteTarget::ip(text.parse::<IpAddr>().unwrap());
+        (
+            MatchStage::ClientRuleRewrite,
+            FilterVerdict::Rewrite(target),
+        )
+    };
+    let code = |verdict| (MatchStage::ClientRuleRewrite, verdict);
+    let allowed = (MatchStage::DefaultAllow, FilterVerdict::Allow);
+    let (a, aaaa) = (RecordType::A, RecordType::AAAA);
+    for (asked, qtype, address, expected) in [
+        ("x.one.test.", a, "10.1.1.1", ip("192.0.2.1")),
+        ("x.one.test.", a, "192.0.2.9", allowed.clone()),
+        ("two.test.", a, "10.1.1.1", ip("192.0.2.2")),
+        ("two.test.", aaaa, "10.1.1.1", allowed.clone()),
+        (
+            "codes.test.",
+            a,
+            "10.1.1.1",
+            code(FilterVerdict::Block(BlockResponse::Refused)),
+        ),
+        (
+            "codes.test.",
+            RecordType::MX,
+            "10.1.1.1",
+            code(FilterVerdict::Block(BlockResponse::NoData)),
+        ),
+        (
+            "codes.test.",
+            RecordType::TXT,
+            "10.1.1.1",
+            code(FilterVerdict::Drop),
+        ),
+        (
+            "codes.test.",
+            aaaa,
+            "10.1.1.1",
+            code(FilterVerdict::Block(BlockResponse::ZeroIp)),
+        ),
+        ("codes.test.", RecordType::NS, "10.1.1.1", allowed.clone()),
+        ("four.test.", a, "10.1.1.1", ip("192.0.2.4")),
+        ("four.test.", aaaa, "10.1.1.1", allowed),
+        ("lifted.test.", a, "10.1.1.1", ip("192.0.2.6")),
+    ] {
+        assert_eq!(
+            explain(asked, qtype, address),
+            expected,
+            "{asked} {qtype:?}"
+        );
+    }
+}
+
+#[test]
+fn a_condition_that_would_be_lost_leaves_the_rule_out() {
+    for (rule, reason) in [
+        (
+            "@@||a.test^$dnsrewrite,client=tv",
+            "Unsupported modifier: $dnsrewrite",
+        ),
+        (
+            "@@/^a/$dnsrewrite=192.0.2.1,dnstype=A",
+            "Unsupported modifier: $dnsrewrite",
+        ),
+        (
+            "||a.test^$dnsrewrite,client=tv",
+            "Not a valid domain or rule pattern",
+        ),
+        (
+            "||a.test^$dnsrewrite=?,dnstype=A",
+            "Not a valid domain or rule pattern",
+        ),
+        ("||?^$client=tv", "Not a valid domain or rule pattern"),
+    ] {
+        assert_eq!(
+            validate_rule(rule, false),
+            Err(reason.to_string()),
+            "{rule}"
+        );
+        let mut acc = Accum::new();
+        parse_line(rule, &mut acc, false);
+        assert_eq!(acc.parts.report.rules_skipped, 1, "{rule}");
+        assert!(acc.into_parts().client_rules.is_empty(), "{rule}");
+    }
+    assert_eq!(validate_rule("*$client=tv,dnstype=A", false), Ok(()));
+}
+
+#[test]
+fn badfilter_cancels_a_type_rule_only_with_the_same_types() {
+    let types_of = |text: &str| {
+        let mut acc = Accum::new();
+        text.lines()
+            .for_each(|line| parse_line(line, &mut acc, false));
+        let names = acc.into_parts().typed_block.entries().into_iter();
+        names.map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    let rule = "||a.test^$dnstype=A|MX\n";
+    assert_eq!(
+        types_of(&[rule, "||a.test^$dnstype=MX,badfilter"].concat()),
+        ["a.test"]
+    );
+    assert_eq!(
+        types_of(&[rule, "||a.test^$dnstype=~A|~MX,badfilter"].concat()),
+        ["a.test"]
+    );
+    assert!(types_of(&[rule, "||a.test^$dnstype=MX|A,badfilter"].concat()).is_empty());
 }
 
 #[test]

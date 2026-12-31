@@ -3,7 +3,7 @@ use crate::native::testing::{
     big_zone_store, ctx, fixed_answer_cache, negative_soa_ttl, q, server, server_over,
     shared_filter, update_features, TestLane, WireDisposition,
 };
-use crate::resolver::chain::Chain;
+use crate::resolver::chain::Chains;
 use crate::resolver::testing::over;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -569,10 +569,10 @@ fn axfr_multi_envelope_tsig_chain_verifies() {
 }
 
 fn minimal_responses() -> NativeFeatures {
-    let mut chain = Chain::default();
-    chain.minimal_responses = true;
+    let mut chains = Chains::default();
+    chains.minimal_responses = true;
     NativeFeatures {
-        chain: Arc::new(chain),
+        chains: Arc::new(chains),
         ..NativeFeatures::default()
     }
 }
@@ -620,7 +620,7 @@ fn postprocess_minimal_responses_and_padding() {
     msg2.additionals
         .push(Edns::default().try_to_record().unwrap());
     let plain = Message::query(9, ApName::from_str("x.test").unwrap(), RecordType::A);
-    f.chain = Arc::default();
+    f.chains = Arc::default();
     let before = msg2.try_encode().unwrap().len();
     postprocess(&f, &mut msg2, &plain);
     assert_eq!(

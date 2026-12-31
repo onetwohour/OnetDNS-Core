@@ -18,6 +18,12 @@ use crate::resolver::layers::answer_message;
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 const OFFLINE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
 
+impl CacheDbLayer {
+    pub(crate) fn anchors(&self) -> Option<&TrustAnchors> {
+        self.anchors.as_ref()
+    }
+}
+
 fn ds(key_tag: u16) -> Ds {
     Ds {
         key_tag,
@@ -27,8 +33,8 @@ fn ds(key_tag: u16) -> Ds {
     }
 }
 
-fn anchors(set: Vec<Ds>) -> Arc<SnapshotCell<Vec<Ds>>> {
-    Arc::new(SnapshotCell::new(Arc::new(set)))
+fn anchors(set: Vec<Ds>) -> TrustAnchors {
+    Arc::new(SnapshotCell::from_pointee(set))
 }
 
 fn cachedb_layer(
@@ -36,16 +42,16 @@ fn cachedb_layer(
     redis: SocketAddr,
     secret: &str,
     context: &str,
-    handles: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
+    anchors: Option<TrustAnchors>,
 ) -> Over<CacheDbLayer> {
-    over(inner, cachedb(redis, secret, context, handles))
+    over(inner, cachedb(redis, secret, context, anchors))
 }
 
 fn cachedb(
     redis: SocketAddr,
     secret: &str,
     context: &str,
-    handles: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
+    anchors: Option<TrustAnchors>,
 ) -> CacheDbLayer {
     let client = RedisClient::start(RedisOptions {
         server: redis.into(),
@@ -61,7 +67,7 @@ fn cachedb(
         CacheDbScope {
             secret: secret.into(),
             context: context.to_string(),
-            anchors: handles,
+            anchors,
         },
         60,
         0,
@@ -70,7 +76,7 @@ fn cachedb(
 }
 
 fn offline(context: &str) -> Over<CacheDbLayer> {
-    cachedb_layer(EmptyMock::new(false), OFFLINE, SECRET, context, Vec::new())
+    cachedb_layer(EmptyMock::new(false), OFFLINE, SECRET, context, None)
 }
 
 fn key_of(layer: &CacheDbLayer, request: &Message) -> Vec<u8> {
@@ -107,7 +113,7 @@ fn cachedb_key_separates_contexts_secrets_and_anchors() {
                 OFFLINE,
                 secret,
                 context,
-                vec![anchors(set)],
+                Some(anchors(set)),
             ),
             &request,
         )
@@ -196,7 +202,7 @@ fn cachedb_envelope_binds_key_time_and_response() {
         SocketAddr::from(([127, 0, 0, 1], 1)),
         "fedcba9876543210fedcba9876543210",
         "ctx",
-        Vec::new(),
+        None,
     );
     assert!(stranger.open(&key, &sealed).is_none(), "different secret");
 }
@@ -273,7 +279,7 @@ fn peer_with_the_same_scope_serves_the_shared_answer() {
         fake.addr,
         SECRET,
         "ctx",
-        vec![anchors(vec![ds(1)])],
+        Some(anchors(vec![ds(1)])),
     );
     assert!(writer.resolve(&request).is_some());
     writer.redis.wait_for_writes();
@@ -285,7 +291,7 @@ fn peer_with_the_same_scope_serves_the_shared_answer() {
         fake.addr,
         SECRET,
         "ctx",
-        vec![anchors(vec![ds(1)])],
+        Some(anchors(vec![ds(1)])),
     );
     let answer = reader.resolve(&request).unwrap();
     assert_eq!(first_a(&answer), Ipv4Addr::new(60, 60, 60, 60));
@@ -295,7 +301,7 @@ fn peer_with_the_same_scope_serves_the_shared_answer() {
 #[test]
 fn a_lane_answers_from_the_shared_cache() {
     let fake = FakeRedis::start(Behavior::default());
-    let shared = || cachedb(fake.addr, SECRET, "ctx", Vec::new());
+    let shared = || cachedb(fake.addr, SECRET, "ctx", None);
     let request = query("shared.example", RecordType::A);
     let inner = Mock::new(60, 0);
     let writer = over(inner.clone(), shared());
@@ -329,7 +335,7 @@ fn forged_value_is_rejected_and_replaced() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("bank.example", RecordType::A);
     let inner = Mock::new(60, 0);
-    let honest = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", Vec::new());
+    let honest = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", None);
     let key = key_of(&honest, &request);
 
     let q = request.questions[0].clone();
@@ -367,7 +373,7 @@ fn the_local_cache_keeps_a_shared_answer_no_longer_than_it_has_left() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("aged.example", RecordType::A);
     let inner = Mock::new(60, 0);
-    let shared = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", Vec::new());
+    let shared = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", None);
     let key = key_of(&shared, &request);
     let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
     fake.insert(key.clone(), shared.seal(&key, now() - 55, &wire));
@@ -387,7 +393,7 @@ fn a_refresh_asks_past_the_shared_answer() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("refresh.example", RecordType::A);
     let inner = Mock::new(200, 0);
-    let shared = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", Vec::new());
+    let shared = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", None);
     let key = key_of(&shared, &request);
     let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
     fake.insert(key.clone(), shared.seal(&key, now(), &wire));
@@ -416,7 +422,7 @@ fn a_lowered_expiry_holds_for_values_stored_before() {
     let inner = Mock::new(200, 0);
     let lowered = CacheDbLayer {
         expire_secs: 30,
-        ..cachedb(fake.addr, SECRET, "ctx", Vec::new())
+        ..cachedb(fake.addr, SECRET, "ctx", None)
     };
     let layer = over(inner.clone(), lowered);
     let key = key_of(&layer, &request);
@@ -440,7 +446,7 @@ fn an_unusable_value_is_left_to_expire() {
         fake.addr,
         SECRET,
         "ctx",
-        Vec::new(),
+        None,
     );
     let key = key_of(&layer, &request);
     fake.insert(key.clone(), b"not an envelope".to_vec());
@@ -459,7 +465,7 @@ fn an_unusable_value_is_left_to_expire() {
 fn genuine_value_moved_to_another_context_is_rejected() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("moved.example", RecordType::A);
-    let unvalidated = cachedb_layer(Mock::new(60, 0), fake.addr, SECRET, "forward", Vec::new());
+    let unvalidated = cachedb_layer(Mock::new(60, 0), fake.addr, SECRET, "forward", None);
     assert!(unvalidated.resolve(&request).is_some());
     unvalidated.redis.wait_for_writes();
     let source = key_of(&unvalidated, &request);
@@ -470,7 +476,7 @@ fn genuine_value_moved_to_another_context_is_rejected() {
         fake.addr,
         SECRET,
         "forward;dnssec=strict",
-        Vec::new(),
+        None,
     );
     let target = key_of(&strict, &request);
     assert_ne!(source, target);
@@ -485,7 +491,7 @@ fn genuine_value_moved_to_another_context_is_rejected() {
 #[test]
 fn a_resolved_answer_sets_how_long_a_lookup_may_take() {
     let fake = FakeRedis::start(Behavior::default());
-    let layer = cachedb_layer(Mock::new(60, 0), fake.addr, SECRET, "ctx", Vec::new());
+    let layer = cachedb_layer(Mock::new(60, 0), fake.addr, SECRET, "ctx", None);
     let before = layer.redis.patience();
     assert!(layer
         .resolve(&query("timed.example", RecordType::A))
@@ -504,7 +510,7 @@ fn anchor_update_moves_to_a_new_namespace() {
         fake.addr,
         SECRET,
         "ctx",
-        vec![handle.clone()],
+        Some(handle.clone()),
     );
     assert!(layer.resolve(&request).is_some());
     layer.redis.wait_for_writes();
@@ -545,7 +551,7 @@ fn anchor_change_during_resolution_skips_the_store() {
         handle: handle.clone(),
         inner: Mock::new(60, 0),
     });
-    let layer = cachedb_layer(inner, fake.addr, SECRET, "ctx", vec![handle]);
+    let layer = cachedb_layer(inner, fake.addr, SECRET, "ctx", Some(handle));
     assert!(layer
         .resolve(&query("racing.example", RecordType::A))
         .is_some());
@@ -558,7 +564,7 @@ fn anchor_change_during_resolution_skips_the_store() {
 fn cachedb_does_not_store_an_oversized_response() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("large.cache.example", RecordType(65280));
-    let layer = cachedb(fake.addr, SECRET, "ctx", Vec::new());
+    let layer = cachedb(fake.addr, SECRET, "ctx", None);
     for (bytes, kept) in [(65_500, 0), (65_000, 1)] {
         let name = request.questions[0].name.clone();
         let data = RData::Unknown(65280, vec![0; bytes]);
@@ -575,7 +581,7 @@ fn cachedb_does_not_store_an_oversized_response() {
 fn cachedb_does_not_share_an_answer_with_a_nameserver_rule() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("ruled.cache.example", RecordType::A);
-    let layer = cachedb(fake.addr, SECRET, "ctx", Vec::new());
+    let layer = cachedb(fake.addr, SECRET, "ctx", None);
     let answer = || Mock::new(80, 0).resolve(&request).unwrap();
     let rule = onetdns_core::FilterVerdict::Drop;
     let keep = |outcome| {

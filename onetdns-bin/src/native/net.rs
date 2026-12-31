@@ -441,7 +441,7 @@ impl<'p> LaneNet<'p> {
         let recursing = &mut self.state.borrow_mut().recursing;
         if recursing.iter().any(|running| running.asked == 0) {
             let features = features.load();
-            let configured = features.chain.recursion();
+            let configured = features.chains.default_chain().recursion();
             recursing.retain(|running| {
                 running.asked > 0
                     || configured.is_some_and(|now| Arc::ptr_eq(now, &running.recursion))

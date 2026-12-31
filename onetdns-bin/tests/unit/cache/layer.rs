@@ -60,11 +60,11 @@ fn an_answer_in_use_is_renewed_once_before_it_runs_out() {
     let mut lane = TestLane::new(&server, &poller);
 
     assert_eq!(lane.submit(&request), LaneDisposition::Respond);
-    assert_eq!(server.features.load().chain.resolving(), 0);
+    assert_eq!(server.features.load().chains.default_chain().resolving(), 0);
     cache.backdate(&request, Duration::from_secs(90));
     for _ in 0..3 {
         assert_eq!(lane.submit(&request), LaneDisposition::Respond);
-        assert_eq!(server.features.load().chain.resolving(), 1);
+        assert_eq!(server.features.load().chains.default_chain().resolving(), 1);
     }
     lane.run_until(|_| {
         cache
@@ -89,7 +89,7 @@ fn a_renewal_that_failed_is_tried_again_ever_later() {
         for age in [due - 1, due] {
             cache.backdate(&request, Duration::from_secs(age.into()));
             assert_eq!(lane.submit(&request), LaneDisposition::Respond);
-            lane.run_until(|_| server.features.load().chain.resolving() == 0);
+            lane.run_until(|_| server.features.load().chains.default_chain().resolving() == 0);
         }
         assert_eq!(upstream.calls(), calls);
         let next = cache.due(&request);
@@ -137,7 +137,7 @@ fn a_renewal_without_room_is_tried_again_a_second_later() {
     cache.backdate(&request, Duration::from_secs(due.into()));
     assert_eq!(lane.submit(&request), LaneDisposition::Respond);
     assert_eq!(
-        server.features.load().chain.resolving(),
+        server.features.load().chains.default_chain().resolving(),
         1,
         "묻지 못한 갱신이 남았습니다"
     );
