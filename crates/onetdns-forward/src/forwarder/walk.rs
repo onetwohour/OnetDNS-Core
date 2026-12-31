@@ -1,12 +1,12 @@
 use std::ops::Range;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_proto::Message;
 
 use super::{Forwarder, Strategy};
 use crate::classify::{observe_non_final, response_class, RespClass};
-use crate::deadline::{attempt_timeout, deadline_after};
+use crate::deadline::attempt_timeout;
 use crate::stats::Waited;
 use crate::ForwardError;
 
@@ -86,8 +86,8 @@ fn by_rank(a: &(f64, usize), b: &(f64, usize)) -> std::cmp::Ordering {
 pub(crate) struct Walk {
     order: Order,
     taken: usize,
-    deadline: std::time::Instant,
-    best: Option<Best>,
+    deadline: Instant,
+    best: Option<Box<Best>>,
     /// `Busy` once an upstream went unasked: the others failing then proves nothing.
     failure: ForwardError,
 }
@@ -99,7 +99,7 @@ struct Best {
 }
 
 impl Walk {
-    pub(crate) fn start(forwarder: &Forwarder) -> Self {
+    pub(crate) fn start(forwarder: &Forwarder, now: Instant) -> Self {
         let len = forwarder.upstreams.len();
         let order = match forwarder.strategy {
             Strategy::RoundRobin => Order::Rotated {
@@ -116,7 +116,7 @@ impl Walk {
         Walk {
             order,
             taken: 0,
-            deadline: deadline_after(forwarder.timeout),
+            deadline: onetdns_core::instant_after(now, forwarder.timeout),
             best: None,
             failure: ForwardError::Timeout,
         }
@@ -126,9 +126,14 @@ impl Walk {
         self.order.len() - self.taken
     }
 
-    pub(crate) fn take(&mut self, count: usize, batch: usize) -> Option<(Range<usize>, Duration)> {
+    pub(crate) fn take(
+        &mut self,
+        count: usize,
+        batch: usize,
+        now: Instant,
+    ) -> Option<(Range<usize>, Duration)> {
         let left = self.left();
-        let timeout = attempt_timeout(self.deadline, left.div_ceil(batch.max(1)))?;
+        let timeout = attempt_timeout(self.deadline, left.div_ceil(batch.max(1)), now)?;
         let positions = self.taken..self.taken + count.clamp(1, left);
         self.taken = positions.end;
         Some((positions, timeout))
@@ -151,11 +156,11 @@ impl Walk {
                     .as_ref()
                     .is_none_or(|best| class.outranks(best.class))
                 {
-                    self.best = Some(Best {
+                    self.best = Some(Box::new(Best {
                         class,
                         answer,
                         upstream,
-                    });
+                    }));
                 }
             }
             Err(error) => {

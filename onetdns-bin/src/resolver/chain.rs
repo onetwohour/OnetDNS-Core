@@ -140,7 +140,7 @@ impl Cached {
         };
         let found = self.source.resolve(cx, req, true).await;
         match lead {
-            Some(lead) => cache.finish(lead, req, found),
+            Some(lead) => cache.finish(lead, req, found, cx.net.now().uptime),
             None => found.outcome,
         }
     }
@@ -267,7 +267,7 @@ impl Renewal {
         let log = QueryLog::off();
         let cx = Cx { net, log: &log };
         let found = source.resolve(&cx, request, false).await;
-        cache.finish(self.lead, request, found);
+        cache.finish(self.lead, request, found, net.now().uptime);
     }
 }
 

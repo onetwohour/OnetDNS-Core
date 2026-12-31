@@ -167,15 +167,9 @@ impl Lane for Taken<'_> {
         (busy && self.script.side.is_none()).then(|| self.driven + TICK)
     }
 
-    fn advance(
-        &mut self,
-        ready: &[Ready],
-        now: Instant,
-        _out: &mut Writer,
-        sink: &mut dyn LaneSink,
-    ) {
+    fn advance(&mut self, ready: &[Ready], now: Now, _out: &mut Writer, sink: &mut dyn LaneSink) {
         self.script.rounds.fetch_add(1, Ordering::SeqCst);
-        self.driven = now;
+        self.driven = now.instant;
         self.fresh = false;
         assert!(
             !self.script.crash.swap(false, Ordering::SeqCst),

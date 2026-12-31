@@ -30,6 +30,7 @@ pub(super) struct Content<'a> {
     pub(super) key: KeyRef<'a>,
     pub(super) wire: &'a [u8],
     pub(super) ede: &'a [u8],
+    pub(super) inserted: Uptime,
     pub(super) lifetime_secs: u32,
     pub(super) marks: Marks,
 }
@@ -79,7 +80,7 @@ impl Entry {
         let head = Head {
             place: UnsafeCell::default(),
             vouched: AtomicU64::new(0),
-            inserted: Uptime::now(),
+            inserted: content.inserted,
             digest: content.key.hash_value() as Digest,
             marks: content.marks,
             id: 0,

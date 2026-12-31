@@ -30,7 +30,7 @@ impl CacheLayer {
 
     pub(crate) fn lead(&self, request: &Message) -> Lead<'static> {
         let key = FlightKey::from_request(request).unwrap();
-        let (_, leader) = self.flights.follow(self.cache.hashed(key));
+        let (_, leader) = self.flights.follow(self.cache.hashed(key), Instant::now());
         Lead {
             epoch: self.cache.epoch(),
             leader: leader.expect("아직 아무도 묻지 않은 이름"),

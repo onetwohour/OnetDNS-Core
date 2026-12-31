@@ -2,12 +2,10 @@
 
 use std::time::Duration;
 
-use onetdns_core::Uptime;
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType};
 
 use super::entry::Entry;
-use super::key::KeyRef;
-use super::store::{parse, NativeCache};
+use super::store::{parse, Asked, NativeCache};
 
 #[derive(Clone, Copy)]
 pub(crate) struct StaleRules {
@@ -36,13 +34,13 @@ impl NativeCache {
         self.overtime(entry).is_some_and(|overtime| over < overtime)
     }
 
-    pub(super) fn stale(&self, key: KeyRef<'_>, request: &Message) -> Option<Message> {
-        let entry = self.find(key)?;
-        let age = entry.age(Uptime::now());
+    pub(super) fn stale(&self, asked: Asked<'_>) -> Option<Message> {
+        let entry = self.find(asked.key)?;
+        let age = entry.age(asked.now);
         if !entry.is_expired_at(age) || !self.lasts(&entry, age) {
             return None;
         }
-        let mut stale = parse(&entry, request, 0)?;
+        let mut stale = parse(&entry, asked.request, 0)?;
         drop(entry);
         stale.header.authentic_data = false;
         stale

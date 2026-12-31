@@ -7,9 +7,9 @@ use onetdns_core::Uptime;
 use onetdns_proto::{Message, Name, RData, Record, RecordType, ResponseCode, Soa};
 
 use super::handle::CacheHandle;
-use super::key::{FlightKey, NormalizedRequestKey};
+use super::key::{FlightKey, KeyRef, NormalizedRequestKey};
 use super::layer::CacheLayer;
-use super::store::{CacheEpoch, NativeCache, Stored, TtlBounds};
+use super::store::{Asked, CacheEpoch, NativeCache, Stored, TtlBounds};
 use crate::native::{Base, ResolveOutcome};
 use crate::resolver::testing::Resolver;
 use crate::resolver::testing::{over, Over};
@@ -158,6 +158,13 @@ pub(crate) fn addresses(answer: &Message) -> Vec<Ipv4Addr> {
     answer.answers.iter().filter_map(address).collect()
 }
 
+impl<'a> Asked<'a> {
+    pub(super) fn now(key: KeyRef<'a>, request: &'a Message) -> Self {
+        let now = Uptime::now();
+        Self { key, request, now }
+    }
+}
+
 impl CacheHandle {
     pub(crate) fn empty() -> Self {
         let layer = CacheLayer::new(16, 1, 0, 86_400, 0, 60);
@@ -171,7 +178,8 @@ impl CacheHandle {
         outcome: ResolveOutcome,
     ) -> ResolveOutcome {
         let key = FlightKey::from_request(request).unwrap();
-        self.settle(epoch, self.hashed(key.as_slice()), request, outcome, false)
+        let asked = Asked::now(self.hashed(key.as_slice()), request);
+        self.settle(epoch, asked, outcome, false)
     }
 
     pub(crate) fn stored_outcome(&self, request: &Message) -> Option<ResolveOutcome> {
@@ -220,7 +228,7 @@ impl NativeCache {
 
     fn outcome(&self, request: &Message) -> Option<ResolveOutcome> {
         let key = NormalizedRequestKey::from_request(request)?;
-        match self.look(self.hashed(key.as_slice()), request)? {
+        match self.look(Asked::now(self.hashed(key.as_slice()), request))? {
             Stored::Hit(outcome) | Stored::Due(outcome) => Some(outcome),
             Stored::Overdue => None,
         }
@@ -240,7 +248,7 @@ impl NativeCache {
         };
         let sections = [answers.to_vec(), authorities.to_vec(), additionals.to_vec()];
         let mut response = reply(request, rcode, authentic, sections);
-        let key = self.hashed(key.as_slice());
-        self.store(self.epoch(), key, request, &mut response, None, false);
+        let asked = Asked::now(self.hashed(key.as_slice()), request);
+        self.store(self.epoch(), asked, &mut response, None, false);
     }
 }

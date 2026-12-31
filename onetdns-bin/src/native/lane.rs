@@ -168,7 +168,7 @@ where
             passed,
         };
         let slot = self.slot();
-        self.net.start(slot, now.instant, query.bytes());
+        self.net.start(slot, now, query.bytes());
         let mut work = self.spare.pop().unwrap_or_else(|| Box::pin(None));
         work.set(Some((self.start)(query)));
         let disposition = if !self.net.writing(out, || run_query(&self.net, &mut work)) {
@@ -185,7 +185,7 @@ where
                 LaneDisposition::Respond
             }
         };
-        self.renew(now.instant);
+        self.renew(now);
         disposition
     }
 
@@ -207,7 +207,7 @@ where
             }
         };
         let slot = self.slot();
-        self.net.start(slot, now.instant, asked.message.len());
+        self.net.start(slot, now, asked.message.len());
         if !self.net.admit(None) {
             self.release(slot);
             return LaneDisposition::Full;
@@ -233,7 +233,7 @@ where
             self.waiting += 1;
             LaneDisposition::Submitted
         };
-        self.renew(now.instant);
+        self.renew(now);
         disposition
     }
 
@@ -245,13 +245,7 @@ where
         self.net.next_wake()
     }
 
-    fn advance(
-        &mut self,
-        ready: &[Ready],
-        now: Instant,
-        out: &mut Writer,
-        sink: &mut dyn LaneSink,
-    ) {
+    fn advance(&mut self, ready: &[Ready], now: Now, out: &mut Writer, sink: &mut dyn LaneSink) {
         let net = self.net.clone();
         let busiest = self.waiting;
         net.advance(ready, now);
@@ -304,7 +298,7 @@ impl<'a, S, F: Future<Output = ()>> ServerLane<'a, S, F> {
         self.release(slot);
     }
 
-    fn renew(&mut self, now: Instant) {
+    fn renew(&mut self, now: Now) {
         while let Some(renewal) = self.net.next_renewal() {
             let (slot, bytes) = (self.slot(), renewal.bytes());
             let net = self.net.clone();

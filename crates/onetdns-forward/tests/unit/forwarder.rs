@@ -355,7 +355,7 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
         vec!["192.0.2.1:53".parse().unwrap()],
         Duration::from_secs(2),
     );
-    let mut walk = Walk::start(&forwarder);
+    let mut walk = Walk::start(&forwarder, Instant::now());
     forwarder.fail(&mut walk, 0, ForwardError::Busy);
     let stat = &forwarder.stats[0];
     assert!(
@@ -379,7 +379,7 @@ fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
         (ForwardError::Busy, ForwardError::Timeout),
         (ForwardError::Timeout, ForwardError::Busy),
     ] {
-        let mut walk = Walk::start(&forwarder);
+        let mut walk = Walk::start(&forwarder, Instant::now());
         for (upstream, error) in [first, second].into_iter().enumerate() {
             forwarder.fail(&mut walk, upstream, error);
         }
@@ -400,7 +400,7 @@ fn a_ranked_walk_asks_the_fastest_first_and_the_rest_by_rank() {
     for (index, ms) in [(0, 40), (1, 10), (2, 30), (3, 20)] {
         forwarder.record_upstream_result(index, Duration::from_millis(ms), true);
     }
-    let mut walk = Walk::start(&forwarder);
+    let mut walk = Walk::start(&forwarder, Instant::now());
     let order: Vec<_> = (0..4)
         .map(|position| walk.upstream(&forwarder, position))
         .collect();
@@ -419,7 +419,7 @@ fn a_limited_parallel_batch_asks_the_fastest_and_leaves_out_a_failing_one() {
         forwarder.record_upstream_result(index, Duration::from_millis(ms), success);
     }
     for _ in 0..4 {
-        let mut walk = Walk::start(&forwarder);
+        let mut walk = Walk::start(&forwarder, Instant::now());
         let batch = [0, 1].map(|position| walk.upstream(&forwarder, position));
         assert_eq!(
             batch,

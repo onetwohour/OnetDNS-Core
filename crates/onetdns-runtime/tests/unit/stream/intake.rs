@@ -356,7 +356,7 @@ mod room {
             None
         }
 
-        fn advance(&mut self, _: &[Ready], _: Instant, _: &mut Writer, _: &mut dyn LaneSink) {}
+        fn advance(&mut self, _: &[Ready], _: Now, _: &mut Writer, _: &mut dyn LaneSink) {}
     }
 
     #[test]

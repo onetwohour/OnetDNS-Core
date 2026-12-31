@@ -181,7 +181,7 @@ impl<'a> Loop<'a> {
         if woken {
             self.take_events(engine);
         }
-        let now = self.cx.now.instant;
+        let now = self.cx.now;
         let (lane, writer) = (&mut engine.lane, &mut engine.writer);
         // Upstream replies are outside input, so a panic one raises ends only this pass.
         let _ = catch_request(|| lane.advance(&ready, now, writer, &mut Sink(self)));
@@ -194,7 +194,7 @@ impl<'a> Loop<'a> {
         self.cx.outgoing.flush();
         self.shake_one(engine);
         self.cx.outgoing.flush();
-        if self.accept_at.is_some_and(|at| at <= now) {
+        if self.accept_at.is_some_and(|at| at <= now.instant) {
             self.accept_again();
         }
         if self.stopping {

@@ -55,6 +55,13 @@ pub(super) struct NativeCache {
     pub(super) stale: Option<StaleRules>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Asked<'a> {
+    pub(super) key: KeyRef<'a>,
+    pub(super) request: &'a Message,
+    pub(super) now: Uptime,
+}
+
 pub(super) enum Stored {
     Hit(ResolveOutcome),
     Due(ResolveOutcome),
@@ -89,8 +96,8 @@ impl NativeCache {
         self.table.find_again(ticket)
     }
 
-    pub(super) fn look(&self, key: KeyRef<'_>, request: &Message) -> Option<Stored> {
-        let now = Uptime::now();
+    pub(super) fn look(&self, asked: Asked<'_>) -> Option<Stored> {
+        let Asked { key, request, now } = asked;
         let entry = self.table.find(key)?;
         let age = entry.age(now);
         if entry.is_failure() {
@@ -116,7 +123,7 @@ impl NativeCache {
             return Some(Stored::Overdue);
         }
         drop(entry);
-        let stale = self.stale(key, request)?;
+        let stale = self.stale(asked)?;
         Some(Stored::Hit(ResolveOutcome::Stale(stale)))
     }
 
@@ -138,12 +145,12 @@ impl NativeCache {
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
-        key: KeyRef<'_>,
-        request: &Message,
+        asked: Asked<'_>,
         response: &mut Message,
         rule: Option<&FilterVerdict>,
         minimums_applied: bool,
     ) -> Option<Ticket> {
+        let Asked { key, request, now } = asked;
         let rcode = response.header.rcode;
         let nxdomain = rcode == ResponseCode::NXDomain.0;
         let decided = nxdomain || rcode == ResponseCode::NoError.0;
@@ -173,6 +180,7 @@ impl NativeCache {
                     key,
                     wire,
                     ede,
+                    inserted: now,
                     lifetime_secs,
                     marks: Marks::new(due, stale_ok),
                 })
@@ -253,6 +261,7 @@ impl NativeCache {
                 key,
                 wire,
                 ede,
+                inserted: Uptime::now(),
                 lifetime_secs: u32::MAX,
                 marks: Marks::default(),
             })?;
@@ -261,13 +270,14 @@ impl NativeCache {
         })
     }
 
-    pub(super) fn fail(&self, epoch: CacheEpoch, key: KeyRef<'_>, outcome: &ResolveOutcome) {
-        let asked =
+    pub(super) fn fail(&self, epoch: CacheEpoch, asked: Asked<'_>, outcome: &ResolveOutcome) {
+        let Asked { key, now, .. } = asked;
+        let tried =
             !matches!(outcome, ResolveOutcome::Failure(failure) if !failure.is_remembered());
         if let Some(entry) = self.table.find(key) {
-            let age = entry.age(Uptime::now());
+            let age = entry.age(now);
             if !entry.is_failure() && self.lasts(&entry, age) {
-                if asked {
+                if tried {
                     entry.marks().back_off(age);
                 } else {
                     entry.marks().put_off(age);
@@ -276,15 +286,14 @@ impl NativeCache {
             }
         }
         match outcome {
-            ResolveOutcome::Failure(_) if asked => self.remember_failure(epoch, key),
+            ResolveOutcome::Failure(_) if tried => self.remember_failure(epoch, key, now),
             ResolveOutcome::Failure(_) => {}
             _ => self.forget_failure(key),
         }
     }
 
     /// One still remembered came from the same try, so it is not a repeat.
-    fn remember_failure(&self, epoch: CacheEpoch, key: KeyRef<'_>) {
-        let now = Uptime::now();
+    fn remember_failure(&self, epoch: CacheEpoch, key: KeyRef<'_>, now: Uptime) {
         self.table.put(key, |known| {
             let mut previous = None;
             if let Some(known) = known {
@@ -306,6 +315,7 @@ impl NativeCache {
                 key,
                 wire,
                 ede: &[],
+                inserted: now,
                 lifetime_secs: failure_ttl(previous).as_secs() as u32,
                 marks: Marks::default(),
             })

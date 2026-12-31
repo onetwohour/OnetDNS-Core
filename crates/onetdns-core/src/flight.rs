@@ -55,7 +55,7 @@ struct State<V> {
 }
 
 impl<K, V> Flight<K, V> {
-    fn new(key: Hashed<K>) -> Self {
+    fn new(key: Hashed<K>, started: Instant) -> Self {
         Self {
             key,
             state: Mutex::new(State {
@@ -63,7 +63,7 @@ impl<K, V> Flight<K, V> {
                 notify: Vec::new(),
             }),
             followers: AtomicUsize::new(0),
-            started: Instant::now(),
+            started,
         }
     }
 }
@@ -85,17 +85,13 @@ impl<K: Hash + Eq, V> FlightTable<K, V> {
         self.shards.hashed(key)
     }
 
-    pub fn join(&self, key: K) -> Joined<'_, K, V> {
-        self.join_hashed(self.hashed(key))
-    }
-
     /// A thread that leads must not block on a follower of the same key.
-    pub fn join_hashed(&self, key: Hashed<K>) -> Joined<'_, K, V> {
+    pub fn join(&self, key: Hashed<K>, now: Instant) -> Joined<'_, K, V> {
         let mut flights = self.shards.lock_for(&key);
         if let Some(flight) = flights.get(&key) {
             return Joined::Follower(Follower::of(&flight.0));
         }
-        let flight = Arc::new(Flight::new(key));
+        let flight = Arc::new(Flight::new(key, now));
         flights.insert(InFlight(flight.clone()));
         Joined::Leader(FlightLeader::of(TableRef::Borrowed(self), flight))
     }
@@ -103,6 +99,7 @@ impl<K: Hash + Eq, V> FlightTable<K, V> {
     pub fn follow(
         self: &Arc<Self>,
         key: Hashed<K>,
+        now: Instant,
     ) -> (Follower<K, V>, Option<FlightLeader<'static, K, V>>)
     where
         K: 'static,
@@ -112,7 +109,7 @@ impl<K: Hash + Eq, V> FlightTable<K, V> {
         if let Some(flight) = flights.get(&key) {
             return (Follower::of(&flight.0), None);
         }
-        let flight = Arc::new(Flight::new(key));
+        let flight = Arc::new(Flight::new(key, now));
         flights.insert(InFlight(flight.clone()));
         let follower = Follower::of(&flight);
         let table = TableRef::Shared(self.clone());

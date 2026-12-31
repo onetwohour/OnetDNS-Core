@@ -12,8 +12,8 @@ use onetdns_core::poll::{handle, Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, Udp, UdpSockets};
 use onetdns_core::{Hashed, HashedMap};
-use onetdns_proto::name::Caseless;
-use onetdns_proto::{DnsClass, Message, Question, RecordType};
+use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::{Message, Question};
 
 use crate::connect::outgoing_bind;
 use crate::deadline::Resend;
@@ -55,7 +55,7 @@ pub struct ForwardReactor<'a> {
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     late: Vec<usize>,
-    asking: HashedMap<Key, usize>,
+    asking: HashedMap<(), usize>,
     hasher: RandomState,
     timers: Timers,
     pub done: Vec<Completion>,
@@ -68,26 +68,36 @@ struct Sockets<'a> {
     keys: Keys<'a>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
-    name: Caseless,
-    qtype: RecordType,
-    qclass: DnsClass,
-    recursion_desired: bool,
-    checking_disabled: bool,
-    dnssec_ok: bool,
+struct Wanted<'a> {
+    question: &'a Question,
+    flags: [bool; 3],
 }
 
-impl Key {
-    fn of(request: &Message, question: &Question) -> Self {
-        Key {
-            name: Caseless(question.name.clone()),
-            qtype: question.qtype,
-            qclass: question.qclass,
-            recursion_desired: request.header.recursion_desired,
-            checking_disabled: request.header.checking_disabled,
-            dnssec_ok: request.dnssec_ok(),
-        }
+impl<'a> Wanted<'a> {
+    fn of(request: &'a Message) -> Option<Self> {
+        let [question] = &request.questions[..] else {
+            return None;
+        };
+        let header = &request.header;
+        let flags = [
+            header.recursion_desired,
+            header.checking_disabled,
+            request.dnssec_ok(),
+        ];
+        Some(Wanted { question, flags })
+    }
+
+    fn hashed(&self, hasher: &RandomState) -> Hashed<()> {
+        const FIXED: usize = 7;
+        let mut key = [0; FIXED + MAX_NAME_LEN];
+        let (fixed, name) = key.split_at_mut(FIXED);
+        let question = self.question;
+        fixed[..2].copy_from_slice(&question.qtype.0.to_be_bytes());
+        fixed[2..4].copy_from_slice(&question.qclass.0.to_be_bytes());
+        fixed[4..].copy_from_slice(&self.flags.map(u8::from));
+        let name = question.name.canonical_key_into(name);
+        let len = FIXED + name.expect("no name is longer").len();
+        Hashed::by_bytes(hasher, &key[..len]).map(drop)
     }
 }
 
@@ -127,7 +137,7 @@ struct Exchange {
 
 struct Waiting {
     walk: Walk,
-    key: Hashed<Key>,
+    hash: Hashed<()>,
     first: Token,
     joined: Vec<Token>,
 }
@@ -135,6 +145,7 @@ struct Waiting {
 struct Ask {
     forwarder: Arc<Forwarder>,
     question: Question,
+    flags: [bool; 3],
     query: UpstreamQuery,
     slot: usize,
 }
@@ -228,15 +239,15 @@ impl<'a> ForwardReactor<'a> {
         if forwarder.upstreams().is_empty() {
             return Submit::Rejected;
         }
-        let [question] = &request.questions[..] else {
+        let Some(wanted) = Wanted::of(request) else {
             return Submit::Rejected;
         };
-        let key = Hashed::by(&self.hasher, Key::of(request, question));
+        let hash = wanted.hashed(&self.hasher);
         if let Some(exchange) = self
             .asking
-            .get(&key)
+            .get(&hash)
             .and_then(|&slot| self.slots[slot].as_mut()?.as_query_mut())
-            .filter(|exchange| Arc::ptr_eq(&exchange.ask.forwarder, forwarder))
+            .filter(|exchange| exchange.ask.serves(forwarder, &wanted))
             .and_then(|exchange| exchange.waiting.as_mut())
         {
             exchange.joined.push(token);
@@ -253,13 +264,14 @@ impl<'a> ForwardReactor<'a> {
         let mut exchange = Exchange {
             ask: Ask {
                 forwarder: forwarder.clone(),
-                question: question.clone(),
+                question: wanted.question.clone(),
+                flags: wanted.flags,
                 query,
                 slot,
             },
             waiting: Some(Waiting {
-                walk: Walk::start(forwarder),
-                key: key.clone(),
+                walk: Walk::start(forwarder, now),
+                hash,
                 first: token,
                 joined: Vec::new(),
             }),
@@ -269,7 +281,7 @@ impl<'a> ForwardReactor<'a> {
         let wake_by = asked.then(|| exchange.wake_by());
         self.slots[slot] = Some(Slot::Query(Box::new(exchange)));
         if let Some(wake_by) = wake_by {
-            self.asking.insert(key, slot);
+            self.asking.insert(hash, slot);
             self.timers.arm(slot, wake_by);
         } else {
             self.finish(slot, None);
@@ -440,7 +452,7 @@ impl<'a> ForwardReactor<'a> {
             return;
         };
         if let Some(waiting) = exchange.waiting.take() {
-            if let Entry::Occupied(asking) = self.asking.entry(waiting.key) {
+            if let Entry::Occupied(asking) = self.asking.entry(waiting.hash) {
                 if *asking.get() == slot {
                     asking.remove();
                 }
@@ -504,7 +516,7 @@ impl Exchange {
         };
         let forwarder = &self.ask.forwarder;
         let batch = forwarder.batch();
-        while let Some((positions, timeout)) = walk.take(batch, batch) {
+        while let Some((positions, timeout)) = walk.take(batch, batch, now) {
             let deadline = now.checked_add(timeout).unwrap_or(now);
             for position in positions {
                 let upstream = walk.upstream(forwarder, position);
@@ -532,6 +544,14 @@ impl Exchange {
 }
 
 impl Ask {
+    fn serves(&self, forwarder: &Arc<Forwarder>, wanted: &Wanted) -> bool {
+        let (own, asked) = (&self.question, wanted.question);
+        Arc::ptr_eq(&self.forwarder, forwarder)
+            && self.flags == wanted.flags
+            && (own.qtype, own.qclass) == (asked.qtype, asked.qclass)
+            && own.name.eq_ignore_case(&asked.name)
+    }
+
     fn destination(&self, upstream: usize) -> Destination<'_> {
         let forwarder = &self.forwarder;
         Destination {

@@ -47,7 +47,8 @@ fn each_answer_says_when_to_ask_for_it_again() {
             let mut answer = reply(&request, rcode, false, sections);
             let key = FlightKey::from_request(&request).unwrap();
             let key = cache.hashed(key.as_slice());
-            cache.store(cache.epoch(), key, &request, &mut answer, rule, false);
+            let asked = Asked::now(key, &request);
+            cache.store(cache.epoch(), asked, &mut answer, rule, false);
             let lifetime = cache.find(key).unwrap().lifetime_secs();
             let due = if pct.is_some() { due } else { lifetime };
             assert_eq!(cache.due(&request), due, "{case}, prefetch={pct:?}");
@@ -72,7 +73,8 @@ impl NativeCache {
     fn lose(&self, request: &Message) {
         let key = FlightKey::from_request(request).unwrap();
         let lost = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
-        self.fail(self.epoch(), self.hashed(key.as_slice()), &lost);
+        let asked = Asked::now(self.hashed(key.as_slice()), request);
+        self.fail(self.epoch(), asked, &lost);
     }
 
     fn end_failure(&self, request: &Message) {
@@ -400,7 +402,8 @@ fn a_failure_takes_the_place_of_an_answer_only_once_it_expires() {
     response.answers.push(rec("stored.test", 60));
     let key = FlightKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
-    cache.store(cache.epoch(), key, &request, &mut response, None, false);
+    let asked = Asked::now(key, &request);
+    cache.store(cache.epoch(), asked, &mut response, None, false);
     cache.lose(&request);
     assert_eq!(cache.get(&request).unwrap().answers.len(), 1);
 
@@ -476,7 +479,8 @@ fn an_answer_from_the_shared_cache_is_not_raised_to_the_minimum_again() {
     for (sections, minimum) in [(positive, 60), (negative, 30)] {
         for (raised_before, lifetime) in [(true, 5), (false, minimum)] {
             let mut response = reply(&request, 0, false, sections.clone());
-            let kept = c.store(c.epoch(), key, &request, &mut response, None, raised_before);
+            let asked = Asked::now(key, &request);
+            let kept = c.store(c.epoch(), asked, &mut response, None, raised_before);
             let entry = c.find_again(kept.unwrap()).unwrap();
             assert_eq!(entry.lifetime_secs(), lifetime, "{sections:?}");
         }
@@ -517,7 +521,8 @@ fn a_denial_goes_out_with_its_own_cap_and_the_opt_as_it_was() {
     response.additionals.push(opt.clone());
     let key = FlightKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
-    cache.store(cache.epoch(), key, &request, &mut response, None, false);
+    let asked = Asked::now(key, &request);
+    cache.store(cache.epoch(), asked, &mut response, None, false);
     assert_eq!(response.authorities[0].ttl, 60);
     assert_eq!(response.additionals[0].ttl, opt.ttl);
 }
@@ -592,7 +597,8 @@ fn a_renewal_that_could_not_be_asked_does_not_count_as_a_failure() {
     let key = FlightKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
     let wait = |failure| {
-        cache.fail(cache.epoch(), key, &ResolveOutcome::Failure(failure));
+        let asked = Asked::now(key, &request);
+        cache.fail(cache.epoch(), asked, &ResolveOutcome::Failure(failure));
         let entry = cache.find(key).unwrap();
         let age = entry.age(Uptime::now());
         entry.marks().due().saturating_sub(age)

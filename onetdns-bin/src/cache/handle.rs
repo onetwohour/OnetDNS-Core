@@ -5,7 +5,7 @@ use onetdns_core::{FilterVerdict, Hashed, MutexExt, Uptime};
 use onetdns_proto::{Message, Writer};
 
 use super::key::{KeyRef, NormalizedRequestKey};
-use super::store::{CacheEpoch, NativeCache};
+use super::store::{Asked, CacheEpoch, NativeCache};
 use super::table::{Found, Ticket};
 use super::wire::{count_additional, push_opt, ScannedEdns, ScannedQuery, EMPTY_OPT_LEN};
 use crate::native::{retarget, ResolveOutcome};
@@ -140,24 +140,23 @@ impl CacheHandle {
     pub(super) fn settle(
         &self,
         epoch: CacheEpoch,
-        key: KeyRef<'_>,
-        request: &Message,
+        asked: Asked<'_>,
         outcome: ResolveOutcome,
         minimums_applied: bool,
     ) -> ResolveOutcome {
         let cache = &self.cache;
-        let outcome = outcome.map_answer(|response| retarget(response, request));
+        let outcome = outcome.map_answer(|response| retarget(response, asked.request));
         if !outcome.is_renewed() {
-            cache.fail(epoch, key, &outcome);
-            let stale = cache.stale(key, request);
+            cache.fail(epoch, asked, &outcome);
+            let stale = cache.stale(asked);
             return stale.map_or(outcome, ResolveOutcome::Stale);
         }
         if !self.positive {
-            cache.forget_failure(key);
+            cache.forget_failure(asked.key);
             return outcome;
         }
         let store = |response: &mut Message, rule: Option<&FilterVerdict>| {
-            cache.store(epoch, key, request, response, rule, minimums_applied)
+            cache.store(epoch, asked, response, rule, minimums_applied)
         };
         match outcome {
             ResolveOutcome::Response(mut response) => match store(&mut response, None) {

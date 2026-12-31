@@ -541,9 +541,9 @@ fn a_generation_that_ends_frees_what_it_built() {
     };
     server.stop().unwrap();
     drop(shared);
-    assert!(
-        built.upgrade().is_none(),
-        "끝난 세대가 만든 상태는 남지 않아야 합니다"
+    crate::testing::wait_until(
+        "끝난 세대가 만든 상태는 남지 않아야 합니다",
+        || built.strong_count() == 0,
     );
 }
 

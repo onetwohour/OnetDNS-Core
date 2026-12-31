@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicUsize;
 
 use onetdns_core::test_alloc;
 use onetdns_core::test_threads::spawn;
+use onetdns_core::Uptime;
 
 use crate::cache::entry::{Content, Kind};
 use crate::cache::key::{FlightKey, NormalizedRequestKey};
@@ -67,6 +68,7 @@ fn entry(key: KeyRef<'_>, wire: &[u8], lifetime_secs: u32) -> Option<Box<Entry>>
         key,
         wire,
         ede: &[],
+        inserted: Uptime::now(),
         lifetime_secs,
         marks: Marks::default(),
     })

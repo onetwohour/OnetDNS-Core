@@ -335,12 +335,13 @@ impl<'a> TestLane<'a> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut ready = Vec::new();
         loop {
-            let now = Instant::now();
+            let now = Now::read();
             self.lane
                 .advance(&ready, now, &mut self.writer, &mut self.out);
             if done(self) {
                 return;
             }
+            let now = now.instant;
             assert!(now < deadline, "레인이 5초 안에 질의를 끝내지 않았습니다");
             let wake = self.lane.next_wake().unwrap_or(deadline).min(deadline);
             let timeout = wake.saturating_duration_since(now);

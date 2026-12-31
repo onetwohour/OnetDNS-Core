@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onetdns_core::test_sockets::udp_server;
-use onetdns_proto::ResponseCode;
+use onetdns_proto::{DnsClass, Edns, RecordType, ResponseCode};
 
 use crate::deadline::INITIAL_RTO;
 use crate::forwarder::Strategy;
@@ -210,34 +210,38 @@ fn identical_queries_ask_upstream_once() {
     }
 }
 
+const DIFFERENCES: [(&str, fn(&mut Message)); 6] = [
+    ("이름", |request| {
+        request.questions[0].name = query("other.test").questions[0].name.clone();
+    }),
+    ("형", |request| {
+        request.questions[0].qtype = RecordType::AAAA
+    }),
+    ("클래스", |request| {
+        request.questions[0].qclass = DnsClass(3)
+    }),
+    ("RD", |request| request.header.recursion_desired = false),
+    ("CD", |request| request.header.checking_disabled = true),
+    ("DO", |request| {
+        let edns = Edns {
+            dnssec_ok: true,
+            ..Edns::default()
+        };
+        request.additionals.push(edns.try_to_record().unwrap());
+    }),
+];
+
 #[test]
 fn only_the_same_question_is_asked_once() {
-    use onetdns_proto::{DnsClass, Edns};
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let upstream = Upstream::udp(silent.local_addr().unwrap());
     let forwarder = forwarder(vec![upstream], Strategy::Sequential);
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
     let mut submit = |request: &Message| reactor.submit(&forwarder, request, 1, Instant::now());
-    let another: [(&str, fn(&mut Message)); 6] = [
-        ("같은 질문", |_| {}),
-        ("형", |request| {
-            request.questions[0].qtype = RecordType::AAAA
-        }),
-        ("클래스", |request| {
-            request.questions[0].qclass = DnsClass(3)
-        }),
-        ("RD", |request| request.header.recursion_desired = false),
-        ("CD", |request| request.header.checking_disabled = true),
-        ("DO", |request| {
-            let edns = Edns {
-                dnssec_ok: true,
-                ..Edns::default()
-            };
-            request.additionals.push(edns.try_to_record().unwrap());
-        }),
-    ];
-    for (what, change) in another {
+    assert!(matches!(submit(&query("merge.test")), Submit::Accepted));
+    assert!(matches!(submit(&query("MERGE.test")), Submit::Merged));
+    for (what, change) in DIFFERENCES {
         let mut request = query("merge.test");
         change(&mut request);
         assert!(matches!(submit(&request), Submit::Accepted), "{what}");
@@ -246,6 +250,34 @@ fn only_the_same_question_is_asked_once() {
     let mut twice = query("merge.test");
     twice.questions.push(twice.questions[0].clone());
     assert!(matches!(submit(&twice), Submit::Rejected));
+}
+
+#[test]
+fn questions_that_only_share_a_hash_are_asked_apart() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let upstream = Upstream::udp(silent.local_addr().unwrap());
+    let forwarder = forwarder(vec![upstream], Strategy::Sequential);
+    let poller = Poller::new().unwrap();
+    for (what, change) in DIFFERENCES {
+        let mut reactor = ForwardReactor::new(&poller);
+        let one = query("merge.test");
+        assert!(matches!(
+            reactor.submit(&forwarder, &one, 1, Instant::now()),
+            Submit::Accepted
+        ));
+        let slot = *reactor.asking.values().next().unwrap();
+        let mut other = one;
+        change(&mut other);
+        let hash = Wanted::of(&other).unwrap().hashed(&reactor.hasher);
+        reactor.asking.insert(hash, slot);
+        assert!(
+            matches!(
+                reactor.submit(&forwarder, &other, 2, Instant::now()),
+                Submit::Accepted
+            ),
+            "{what}: 해시만 같은 다른 질의에 합쳤습니다"
+        );
+    }
 }
 
 #[test]
@@ -287,6 +319,7 @@ fn a_servfail_moves_on_to_the_next_upstream() {
         done.iter().map(answer).collect::<Vec<_>>(),
         [(7, Some(Ipv4Addr::new(10, 0, 0, 3)), 1)]
     );
+    assert!(reactor.asking.is_empty());
     let stats = forwarder.stats();
     assert_eq!((stats[0].ok, stats[0].fail), (0, 1));
     assert_eq!((stats[1].ok, stats[1].fail), (1, 0));

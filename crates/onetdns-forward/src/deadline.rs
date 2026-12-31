@@ -1,7 +1,11 @@
 use std::time::{Duration, Instant};
 
-pub(crate) fn attempt_timeout(deadline: Instant, attempts_left: usize) -> Option<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+pub(crate) fn attempt_timeout(
+    deadline: Instant,
+    attempts_left: usize,
+    now: Instant,
+) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(now);
     if remaining.is_zero() || attempts_left == 0 {
         return None;
     }

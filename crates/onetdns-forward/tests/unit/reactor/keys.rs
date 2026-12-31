@@ -7,7 +7,7 @@ use onetdns_core::MutexExt;
 use onetdns_tls::TrustStore;
 
 use crate::forwarder::{Strategy, UpstreamQuery};
-use crate::reactor::{Completion, ForwardReactor, Io, Slot};
+use crate::reactor::{Completion, ForwardReactor, Io, Slot, Wanted};
 use crate::sealed::{Keeper, Sealed};
 use crate::testing::reactor::{answer, run};
 use crate::testing::sealing::{landed, KeyServer, ANSWER};
@@ -201,6 +201,7 @@ fn a_renewal_takes_the_place_of_one_of_the_same_key_only() {
         Ask {
             forwarder: Arc::new(sealing(&server, &[])),
             question: request.questions[0].clone(),
+            flags: Wanted::of(&request).unwrap().flags,
             query: UpstreamQuery::of(&request).unwrap(),
             slot: 0,
         }

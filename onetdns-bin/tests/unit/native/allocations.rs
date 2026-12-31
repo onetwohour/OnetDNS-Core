@@ -125,7 +125,7 @@ fn a_busy_lane_reuses_what_held_its_queries() {
                 .wait(&mut ready, Some(Duration::from_secs(1)))
                 .unwrap();
             let before = test_alloc::allocations();
-            lane.advance(&ready, Instant::now(), &mut writer, &mut sent);
+            lane.advance(&ready, Now::read(), &mut writer, &mut sent);
             allocations += test_alloc::allocations() - before;
         }
         assert_eq!(sent.0, WAITING);
@@ -222,7 +222,7 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
             let submitted =
                 lane.submit(packet, &ctx, Tag::default(), now.instant, now, &mut writer);
             if submitted == LaneDisposition::Submitted {
-                lane.advance(&[], now.instant, &mut writer, &mut sent);
+                lane.advance(&[], now, &mut writer, &mut sent);
             } else {
                 sent.0 += usize::from(!writer.buf.is_empty());
             }
@@ -232,7 +232,7 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
                 let timeout = wake.saturating_duration_since(Instant::now());
                 poller.wait(&mut ready, Some(timeout)).unwrap();
                 lane.begin_round();
-                lane.advance(&ready, Instant::now(), &mut writer, &mut sent);
+                lane.advance(&ready, Now::read(), &mut writer, &mut sent);
                 lane.end_round();
             }
             let allocations = test_alloc::allocations() - before;

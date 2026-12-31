@@ -10,15 +10,19 @@ fn table() -> Table {
     FlightTable::new(|| Err(()))
 }
 
+fn join<V>(table: &FlightTable<u16, V>, key: u16) -> Joined<'_, u16, V> {
+    table.join(table.hashed(key), Instant::now())
+}
+
 fn lead(table: &Table) -> FlightLeader<'_, u16, Answer> {
-    match table.join(KEY) {
+    match join(table, KEY) {
         Joined::Leader(leader) => leader,
         Joined::Follower(_) => panic!("첫 요청은 리더여야 합니다"),
     }
 }
 
 fn follow(table: &Table) -> Follower<u16, Answer> {
-    match table.join(KEY) {
+    match join(table, KEY) {
         Joined::Follower(follower) => follower,
         Joined::Leader(_) => panic!("진행 중인 같은 요청은 팔로워여야 합니다"),
     }
@@ -44,7 +48,7 @@ fn a_result_nobody_waits_for_is_not_copied() {
         }
     }
     let table = FlightTable::new(|| Uncopied);
-    let Joined::Leader(leader) = table.join(KEY) else {
+    let Joined::Leader(leader) = join(&table, KEY) else {
         panic!("첫 요청은 리더여야 합니다");
     };
     leader.finish(&Uncopied);
@@ -80,7 +84,7 @@ fn a_landing_leaves_a_ticket_for_each_follower_that_asked_for_one() {
 #[test]
 fn a_flight_handed_to_another_thread_is_followed_by_all_who_ask() {
     let table = Arc::new(table());
-    let follow = || table.follow(table.shards.hashed(KEY));
+    let follow = || table.follow(table.hashed(KEY), Instant::now());
     let (first, leader) = follow();
     let leader = leader.expect("처음 물은 쪽이 리더를 받아야 합니다");
     let (second, none) = follow();
@@ -105,24 +109,28 @@ fn a_flight_handed_to_another_thread_is_followed_by_all_who_ask() {
 #[test]
 fn followers_waiting_for_one_age_give_up_together() {
     let table = table();
-    let _leader = lead(&table);
-    std::thread::sleep(Duration::from_millis(300));
-    let (early, late) = (follow(&table), follow(&table));
-    assert!(late.started().elapsed() >= Duration::from_millis(300));
-    assert_eq!(early.started(), late.started());
+    let begun = Instant::now();
+    let join = |after| table.join(table.hashed(KEY), begun + Duration::from_secs(after));
+    let _leader = join(0);
+    for after in [1, 2] {
+        let Joined::Follower(follower) = join(after) else {
+            panic!("진행 중인 같은 요청은 팔로워여야 합니다");
+        };
+        assert_eq!(follower.started(), begun);
+    }
 }
 
 #[test]
 fn a_new_key_leads_however_many_flights_are_in_the_air() {
     let table = table();
     let leaders: Vec<_> = (0..=u16::MAX)
-        .map(|key| match table.join(key) {
+        .map(|key| match join(&table, key) {
             Joined::Leader(leader) => leader,
             Joined::Follower(_) => panic!("새 키의 요청은 리더여야 합니다"),
         })
         .collect();
     assert!(
-        matches!(table.join(0), Joined::Follower(_)),
+        matches!(join(&table, 0), Joined::Follower(_)),
         "진행 중인 요청에는 합류시켜야 합니다"
     );
     assert_eq!(table.in_flight(), leaders.len());

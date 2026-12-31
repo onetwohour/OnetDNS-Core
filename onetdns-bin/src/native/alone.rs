@@ -9,6 +9,7 @@ use onetdns_core::isolation::catch_request;
 use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::poll::Poller;
 use onetdns_core::workers::{Closures, Pool};
+use onetdns_runtime::Now;
 
 use crate::native::net::LaneNet;
 
@@ -66,7 +67,7 @@ impl<'n, 'p, T: 'n> Alone<'n, 'p, T> {
             if net.poller().wait(&mut ready, patience).is_err() {
                 std::thread::sleep(ACCEPT_RETRY);
             }
-            net.advance(&ready, Instant::now());
+            net.advance(&ready, Now::read());
         }
     }
 

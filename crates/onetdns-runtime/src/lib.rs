@@ -193,7 +193,7 @@ pub trait Lane {
     fn advance(
         &mut self,
         _ready: &[Ready],
-        _now: Instant,
+        _now: Now,
         _out: &mut Writer,
         _sink: &mut dyn LaneSink,
     ) {

@@ -154,7 +154,7 @@ impl<S: Sealing> Sealer for Keeper<S> {
     fn fetch(self: Arc<Self>, trust: &Arc<TrustStore>, timeout: Duration) -> KeyWait {
         let scope = tls_cache_scope(trust);
         let key = (Arc::as_ptr(&self) as usize, scope);
-        let (wait, leader) = FETCHES.follow(FETCHES.hashed(key));
+        let (wait, leader) = FETCHES.follow(FETCHES.hashed(key), Instant::now());
         let Some(leader) = leader else {
             return wait;
         };

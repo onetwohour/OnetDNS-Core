@@ -21,6 +21,7 @@ use onetdns_forward::ForwardError;
 use onetdns_proto::{Message, Writer};
 use onetdns_recurse::reactor::{Reactor, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Resolved};
+use onetdns_runtime::Now;
 
 use crate::native::backend::{Base, Recursion};
 use crate::native::observe::QueryLog;
@@ -54,7 +55,7 @@ pub(crate) struct LaneNet<'p> {
 
 struct State<'p> {
     poller: &'p Poller,
-    now: Instant,
+    now: Now,
     /// Until its first wait, the lane still holds the packet and can take it back.
     starting: bool,
     running: usize,
@@ -198,7 +199,7 @@ impl<'p> State<'p> {
     ) -> Option<Submit> {
         let ticket = self.waits.ticket(self.running);
         self.submitted = true;
-        let submit = || submit(&mut self.forward, ticket, self.now);
+        let submit = || submit(&mut self.forward, ticket, self.now.instant);
         let submitted = self.waits.outlive(submit);
         if submitted.is_none() {
             self.forward = ForwardReactor::new(self.poller);
@@ -230,7 +231,7 @@ impl<'p> State<'p> {
         let submitted = self.waits.outlive(|| {
             let (name, qtype) = (question.name.clone(), question.qtype);
             let reactor = &mut running.reactor;
-            reactor.submit(recursor, name, qtype, validate, ticket, self.now)
+            reactor.submit(recursor, name, qtype, validate, ticket, self.now.instant)
         });
         let submitted = match submitted {
             Some(SubmitOutcome::Full) => return Some(Submit::Full),
@@ -247,7 +248,7 @@ impl<'p> State<'p> {
 
     fn drive(&mut self, ready: &[Ready]) {
         self.submitted = false;
-        let now = self.now;
+        let now = self.now.instant;
         let forwarded = self.waits.outlive(|| self.forward.advance(ready, now));
         if forwarded.is_none() {
             self.forward = ForwardReactor::new(self.poller);
@@ -297,7 +298,7 @@ impl<'p> State<'p> {
     }
 
     fn reached(&mut self, at: Instant) -> Poll<()> {
-        if self.now >= at {
+        if self.now.instant >= at {
             return Poll::Ready(());
         }
         self.timers.arm(self.running, at);
@@ -310,7 +311,7 @@ impl<'p> LaneNet<'p> {
         Self {
             state: RefCell::new(State {
                 poller,
-                now: Instant::now(),
+                now: Now::read(),
                 starting: false,
                 running: 0,
                 waits: Waits::default(),
@@ -333,7 +334,7 @@ impl<'p> LaneNet<'p> {
         self.state.borrow().poller
     }
 
-    pub(super) fn start(&self, slot: usize, now: Instant, bytes: usize) {
+    pub(super) fn start(&self, slot: usize, now: Now, bytes: usize) {
         let state = &mut *self.state.borrow_mut();
         state.now = now;
         state.starting = true;
@@ -346,7 +347,7 @@ impl<'p> LaneNet<'p> {
     pub(super) fn renewing(
         &self,
         slot: usize,
-        now: Instant,
+        now: Now,
         bytes: usize,
         run: impl FnOnce() -> bool,
     ) -> bool {
@@ -403,7 +404,7 @@ impl<'p> LaneNet<'p> {
         state.room.shrink(state.held);
     }
 
-    pub(super) fn advance(&self, ready: &[Ready], now: Instant) {
+    pub(super) fn advance(&self, ready: &[Ready], now: Now) {
         let state = &mut *self.state.borrow_mut();
         state.now = now;
         state.drive(ready);
@@ -415,7 +416,7 @@ impl<'p> LaneNet<'p> {
             let mail = tickets.into_iter().map(|at| (at, Some(Arrival::Mail)));
             state.waits.woken.extend(mail);
         }
-        while let Some(slot) = state.timers.due(now) {
+        while let Some(slot) = state.timers.due(now.instant) {
             state.waits.time_out(slot);
         }
     }
@@ -462,11 +463,11 @@ impl<'p> LaneNet<'p> {
             .filter_map(|running| running.reactor.next_wake())
             .chain(state.forward.next_wake())
             .chain(state.timers.next_due())
-            .chain(state.submitted.then_some(state.now))
+            .chain(state.submitted.then_some(state.now.instant))
             .min()
     }
 
-    fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Now {
         self.state.borrow().now
     }
 
@@ -478,7 +479,7 @@ impl<'p> LaneNet<'p> {
     }
 
     async fn pause(&self, give_up: Instant) -> bool {
-        let again = self.now() + ACCEPT_RETRY;
+        let again = self.now().instant + ACCEPT_RETRY;
         if again > give_up {
             return false;
         }
@@ -487,7 +488,7 @@ impl<'p> LaneNet<'p> {
     }
 
     pub(super) async fn ask(&self, base: &Base, request: &Message) -> Arrival {
-        let give_up = onetdns_core::instant_after(self.now(), base.timeout());
+        let give_up = onetdns_core::instant_after(self.now().instant, base.timeout());
         let mut lost = false;
         loop {
             let submit = |state: &mut State<'p>| state.submit(base, request);
@@ -504,7 +505,7 @@ impl<'p> LaneNet<'p> {
 
     /// Lost to a panic, it is not sent again: the server may have seen it.
     pub(super) async fn relay(&self, request: &Arc<RelayRequest>) -> Result<Relayed, RelayError> {
-        let give_up = onetdns_core::instant_after(self.now(), request.timeout);
+        let give_up = onetdns_core::instant_after(self.now().instant, request.timeout);
         let submit = |state: &mut State<'p>| {
             state.forward(|reactor, ticket, now| reactor.relay(request, ticket, now))
         };
@@ -600,7 +601,9 @@ impl<'p> LaneNet<'p> {
                 }
             }
             if !told {
-                state.timers.arm(state.running, state.now + ACCEPT_RETRY);
+                state
+                    .timers
+                    .arm(state.running, state.now.instant + ACCEPT_RETRY);
             }
             Poll::Pending
         })

@@ -16,10 +16,10 @@ impl Entry {
             key,
             wire: self.wire(),
             ede: self.ede(),
+            inserted: crate::testing::ago(age),
             lifetime_secs: self.lifetime_secs(),
             marks: self.marks().copy(),
         })?;
-        copy.head.inserted = crate::testing::ago(age);
         copy.head.vouched = AtomicU64::new(self.head.vouched.load(Ordering::Relaxed));
         Some(copy)
     }
@@ -49,6 +49,7 @@ fn entry(request: &Message, kind: Kind<'_>, ede: &[u8]) -> Box<Entry> {
         key: hashed(&key),
         wire: &wire_of(request, 300),
         ede,
+        inserted: Uptime::now(),
         lifetime_secs: 300,
         marks: Marks::default(),
     };
@@ -173,6 +174,7 @@ fn a_copy_has_the_client_s_id_and_spelling_and_the_ttls_that_are_left() {
         key: hashed(&key_of(&request)),
         wire: &answer.try_encode().unwrap(),
         ede: &[],
+        inserted: Uptime::now(),
         lifetime_secs: 300,
         marks: Marks::default(),
     });
@@ -205,6 +207,7 @@ fn an_answer_longer_than_a_message_is_not_held() {
             key: hashed(&key),
             wire: &vec![0; wire],
             ede: &vec![0; ede],
+            inserted: Uptime::now(),
             lifetime_secs: 300,
             marks: Marks::default(),
         };

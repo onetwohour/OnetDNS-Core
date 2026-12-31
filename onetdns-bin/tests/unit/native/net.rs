@@ -100,7 +100,7 @@ fn a_query_taken_after_the_advance_is_not_left_waiting() {
 fn an_answer_to_an_earlier_ticket_does_not_count() {
     let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
-    net.start(0, Instant::now(), 0);
+    net.start(0, Now::read(), 0);
     let mut state = net.state.borrow_mut();
     let earlier = state.waits.ticket(0);
     let ticket = state.waits.ticket(0);
@@ -123,7 +123,7 @@ fn an_answer_to_an_earlier_ticket_does_not_count() {
 fn a_panic_in_a_reactor_wakes_whoever_waits() {
     let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
-    net.start(1, Instant::now(), 0);
+    net.start(1, Now::read(), 0);
     let mut state = net.state.borrow_mut();
     assert_eq!(state.waits.outlive(|| 7), Some(7));
     assert_eq!(state.next_woken(), None);
@@ -196,20 +196,20 @@ fn a_query_that_waited_or_holds_room_or_is_alone_is_not_refused() {
         let base = forwarder.with_strategy(Strategy::Parallel).into();
         cx.net.admit(Some(&base))
     };
-    net.start(0, Instant::now(), 0);
+    net.start(0, Now::read(), 0);
     assert!(admitted(1));
     net.limit_to(&NONE_LEFT);
     assert!(admitted(2), "자리를 쥔 질의를 물렸습니다");
     assert_eq!(net.state.borrow().held, 2);
 
-    net.start(1, Instant::now(), 0);
+    net.start(1, Now::read(), 0);
     assert!(!admitted(1) && net.refused() && !net.has_room());
     net.end(0);
     assert!(net.has_room(), "혼자 남은 질의도 받지 않습니다");
-    net.start(0, Instant::now(), 0);
+    net.start(0, Now::read(), 0);
     assert!(admitted(9), "하나뿐인 질의를 물렸습니다");
 
-    net.start(1, Instant::now(), 0);
+    net.start(1, Now::read(), 0);
     net.lose_reactors();
     assert_eq!(net.next_woken(), Some(1));
     assert!(admitted(1), "기다렸던 질의를 물렸습니다");
@@ -220,18 +220,18 @@ fn a_renewal_leaves_the_query_that_waits_for_room_as_it_is() {
     let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
     let [_, base] = bases();
-    net.start(0, Instant::now(), 0);
+    net.start(0, Now::read(), 0);
     assert!(net.admit(Some(&base)));
     net.limit_to(&NONE_LEFT);
     let admitted = || net.admit(Some(&base));
-    assert!(!net.renewing(1, Instant::now(), 0, admitted));
+    assert!(!net.renewing(1, Now::read(), 0, admitted));
     assert!(!net.refused(), "거절된 갱신의 자리를 기다립니다");
     net.end(1);
 
-    net.start(1, Instant::now(), 0);
+    net.start(1, Now::read(), 0);
     assert!(!admitted());
     for run in [&admitted as &dyn Fn() -> bool, &|| true] {
-        net.renewing(2, Instant::now(), 0, run);
+        net.renewing(2, Now::read(), 0, run);
         assert!(net.refused() && !net.has_room());
         net.end(2);
     }
@@ -256,15 +256,15 @@ fn a_query_takes_room_for_its_own_bytes_too() {
         (3 * EXCHANGE_BYTES, 4, 7),
     ] {
         for (base, held) in [(Some(&base), asking), (None, copied)] {
-            net.start(0, Instant::now(), bytes);
+            net.start(0, Now::read(), bytes);
             assert!(cx.net.admit(base));
             assert_eq!(net.state.borrow().held, held, "{bytes} 바이트");
             net.end(0);
         }
     }
-    net.start(0, Instant::now(), 0);
+    net.start(0, Now::read(), 0);
     assert!(cx.net.admit(Some(&base)));
-    net.start(1, Instant::now(), EXCHANGE_BYTES);
+    net.start(1, Now::read(), EXCHANGE_BYTES);
     static SMALL: Rooms = Rooms::new(|| 7);
     net.limit_to(&SMALL);
     assert!(!cx.net.admit(None), "질의의 사본이 들어갈 자리가 없습니다");
