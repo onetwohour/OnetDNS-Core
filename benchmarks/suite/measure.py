@@ -214,11 +214,12 @@ def command(load: Load, port: int, threads: int, dnsload: Path) -> list[str]:
 
 
 @contextlib.contextmanager
-def resting(flows: int, queries: Path, transport: str, port: int, cpus: str, dnsload: Path):
+def resting(flows: int, queries: Path, transport: str, port: int, sending: list[str],
+            dnsload: Path):
     """Inside, `flows` connections have each asked and rest: their client is stopped."""
     load = Load(queries, transport, rate=flows // OPENING_SECONDS, seconds=3 * OPENING_SECONDS,
                 outstanding=flows, flows=flows)
-    argv = ["taskset", "-c", cpus, *command(load, port, 1, dnsload)]
+    argv = [*sending, *command(load, port, 1, dnsload)]
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True) as process:
         time.sleep(2 * OPENING_SECONDS)
@@ -242,11 +243,12 @@ def rest_bytes(flows: int, server: int, *client) -> float:
             return (own_bytes(process_tree(server)) - before) / flows
 
 
-def run(load: Load, port: int, cpus: str, threads: int, dnsload: Path, server: int,
+def run(load: Load, port: int, sending: list[str], threads: int, dnsload: Path, server: int,
         upstream: list[int]) -> Result:
-    """Sends `load` to the server on `port` from `threads` threads on `cpus`, and charges the
-    processes under `server` and `upstream` for the CPU time they spent meanwhile."""
-    argv = ["taskset", "-c", cpus, *command(load, port, threads, dnsload)]
+    """Sends `load` to the server on `port` from `threads` threads of a generator started under
+    `sending`, and charges the processes under `server` and `upstream` for the CPU time they
+    spent meanwhile."""
+    argv = [*sending, *command(load, port, threads, dnsload)]
     servers = process_tree(server)
     upstreams = [pid for root in upstream for pid in process_tree(root)]
     before = cpu_seconds(servers), cpu_seconds(upstreams)
@@ -256,7 +258,8 @@ def run(load: Load, port: int, cpus: str, threads: int, dnsload: Path, server: i
     servers = process_tree(server)
     if done.returncode != 0:
         raise RuntimeError(
-            f"{Path(argv[3]).name} failed: {(done.stderr or done.stdout).strip()[-500:]}")
+            f"{Path(argv[len(sending)]).name} failed: "
+            f"{(done.stderr or done.stdout).strip()[-500:]}")
     result = parse(done.stdout)
     result.wall_seconds = wall
     result.cpu_seconds = cpu_seconds(servers) - before[0]

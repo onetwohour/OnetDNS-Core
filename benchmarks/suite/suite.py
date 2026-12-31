@@ -15,6 +15,7 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -56,6 +57,12 @@ class Cpus:
     server: list[int]
     generator: list[int]
 
+    def sending(self) -> list[str]:
+        """What the generator starts under. It never sleeps, so where it shares a core with the
+        upstream servers, they go first."""
+        idle = ["chrt", "--idle", "0"] if self.generator == self.world else []
+        return [*idle, "taskset", "-c", cpu_list(self.generator)]
+
 
 def cpu_list(cpus: list[int]) -> str:
     return ",".join(map(str, cpus))
@@ -74,12 +81,15 @@ def layout(cores: int) -> Cpus:
     """Whole physical cores, as the kernel groups CPUs into them: enough for two CPUs for the
     upstream servers and this program, then for the most any scenario gives an engine, and the
     rest for the generator. No two share a core's execution units; an engine given fewer CPUs
-    than its cores have leaves the others idle."""
+    than its cores have leaves the others idle. On a host too small for that, one core is for
+    both the upstream servers and the generator, and an engine gets at most the others."""
     physical: dict[int, list[int]] = {}
     for cpu in sorted(os.sched_getaffinity(0)):
         siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
         physical.setdefault(min(cpu_set(siblings.read_text())) if siblings.exists() else cpu,
                             []).append(cpu)
+    if len(physical) < 2:
+        raise SystemExit("needs a core for the engine and another for everything else")
     left = list(physical.values())
 
     def take(count: int) -> list[int]:
@@ -91,8 +101,9 @@ def layout(cores: int) -> Cpus:
     world, server = take(2), take(cores)
     generator = [cpu for core in left for cpu in core]
     if len(world) < 2 or len(server) < cores or not generator:
-        raise SystemExit(f"needs two cores' worth of CPUs, {cores} more, and one for the "
-                         f"generator, each on cores of their own; has {len(physical)} cores")
+        left = list(physical.values())
+        world = generator = left.pop(0)
+        server = take(cores)
     return Cpus(world, server, generator)
 
 
@@ -231,7 +242,7 @@ def generate(ctx: Context, load: measure.Load, port: int, process: subprocess.Po
         threads = min(len(ctx.cpus.generator), THREADS_PER_CORE * cores)
     else:
         threads = len(ctx.cpus.generator)
-    return measure.run(load, port, cpu_list(ctx.cpus.generator), threads, ctx.dnsload,
+    return measure.run(load, port, ctx.cpus.sending(), threads, ctx.dnsload,
                        process.pid, ctx.world.pids())
 
 
@@ -269,7 +280,7 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
         if scenario.resting:
             record["rest_bytes"] = measure.rest_bytes(
                 scenario.resting, process.pid, queries(ctx, scenario, setup), transport,
-                PORTS[transport], cpu_list(ctx.cpus.generator), ctx.dnsload)
+                PORTS[transport], ctx.cpus.sending(), ctx.dnsload)
             return
         if rate == 0:
             time.sleep(IDLE_SECONDS)
@@ -384,6 +395,9 @@ def main() -> None:
         shutil.rmtree(args.work / "layers", ignore_errors=True)
         sandbox.install(args.root.resolve(), args.work / "layers")
     cpus = layout(max(cores for scenario in args.scenarios for cores in scenario.cores))
+    if any(cores > len(cpus.server) for scenario in args.scenarios for cores in scenario.cores):
+        print(f"suite: skips every leg that gives an engine more than {len(cpus.server)} CPUs, "
+              "the most this host can", file=sys.stderr)
     os.sched_setaffinity(0, cpus.world)
     data = fixtures.Fixtures(args.work / "fixtures", Path(__file__).resolve().parent.parent,
                              args.authority, args.dnssec_fixtures, len(cpus.world))
@@ -408,6 +422,8 @@ def main() -> None:
             for scenario in args.scenarios:
                 for engine in order:
                     for transport, cores, rate in legs(scenario, engine):
+                        if cores > len(cpus.server):
+                            continue
                         record = {"round": round_, "scenario": scenario.name,
                                   "engine": engine.label, "kind": engine.kind,
                                   "transport": transport, "cores": cores, "rate": rate}
