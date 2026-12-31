@@ -5,8 +5,6 @@ use onetdns_core::RewriteTarget;
 use super::domain_set::NO_SOURCE;
 use super::hits::HitCount;
 use super::name::{normalize_str, suffixes};
-use super::pattern::compile_isolated;
-use crate::regex::Regex;
 
 #[derive(Debug)]
 pub(crate) struct Rewrite {
@@ -132,48 +130,28 @@ pub enum RewriteValue {
 #[derive(Debug, Clone, PartialEq)]
 /// `None` lifts every `$dnsrewrite` rule for the names it covers.
 pub struct RewriteException {
-    pub pattern: String,
-    pub regex: bool,
+    pub domain: String,
     pub value: Option<RewriteValue>,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct RewriteExceptions {
-    names: HashMap<Box<str>, Vec<Option<RewriteValue>>>,
-    regexes: Vec<(Regex, Option<RewriteValue>)>,
-}
+pub(super) struct RewriteExceptions(HashMap<Box<str>, Vec<Option<RewriteValue>>>);
 
 impl RewriteExceptions {
     pub(super) fn new(exceptions: &[RewriteException]) -> Self {
         let mut index = Self::default();
         for exception in exceptions {
-            let value = exception.value.clone();
-            if !exception.regex {
-                index
-                    .names
-                    .entry(exception.pattern.as_str().into())
-                    .or_default()
-                    .push(value);
-            } else if let Some(regex) = compile_isolated(&exception.pattern) {
-                index.regexes.push((regex, value));
-            }
+            let values = index.0.entry(exception.domain.as_str().into());
+            values.or_default().push(exception.value.clone());
         }
         index
     }
 
-    pub(super) fn lift(&self, key: &str, is_value: impl Fn(&RewriteValue) -> bool) -> bool {
-        let lifts = |value: &Option<RewriteValue>| value.as_ref().is_none_or(&is_value);
-        let by_name = || {
-            suffixes(key).any(|name| {
-                self.names
-                    .get(name)
-                    .is_some_and(|values| values.iter().any(lifts))
+    pub(super) fn any(&self, key: &str, lifts: impl Fn(&Option<RewriteValue>) -> bool) -> bool {
+        !self.0.is_empty()
+            && suffixes(key).any(|name| {
+                let values = self.0.get(name);
+                values.is_some_and(|values| values.iter().any(&lifts))
             })
-        };
-        (!self.names.is_empty() && by_name())
-            || self
-                .regexes
-                .iter()
-                .any(|(regex, value)| lifts(value) && regex.is_match(key))
     }
 }

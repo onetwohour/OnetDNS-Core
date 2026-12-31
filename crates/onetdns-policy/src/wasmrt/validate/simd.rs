@@ -1,5 +1,5 @@
 use super::Compiler;
-use crate::wasmrt::op::{ConstValue, Op};
+use crate::wasmrt::op::Op;
 use crate::wasmrt::types::ValType;
 use crate::wasmrt::Error;
 
@@ -70,7 +70,7 @@ impl Compiler<'_, '_, '_> {
             0x0c => {
                 let v = self.r.v128()?;
                 self.push(V128);
-                self.emit(Op::Const(ConstValue::V128(v)));
+                self.emit(Op::V128(Box::new(v)));
             }
             0x0d => {
                 let mut lanes = [0u8; 16];

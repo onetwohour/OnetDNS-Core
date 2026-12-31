@@ -11,7 +11,7 @@ use super::sources::{Kind, ListCopy};
 use crate::atomic_file::atomic_write_with;
 
 /// Bump when rule parsing changes meaning.
-const FILTER_PARSE_FORMAT: &[u8] = b"onetdns-compiled-filter-input-v4";
+const FILTER_PARSE_FORMAT: &[u8] = b"onetdns-compiled-filter-input-v5";
 
 /// Must cover everything the engine is built from.
 pub(super) fn compiled_filter_fingerprint(

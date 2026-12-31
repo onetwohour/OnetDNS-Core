@@ -1,11 +1,16 @@
 use std::net::{IpAddr, Ipv4Addr};
 
+use onetdns_proto::Name;
+
 mod rules;
+#[cfg(test)]
+#[path = "../tests/unit/testing.rs"]
+mod testing;
 mod wasm;
 pub mod wasmrt;
 
 pub use rules::{Rule, RuleEngine, TimeWindow};
-pub use wasm::{FailureMode, PluginMetricsSnapshot, WasmPolicy};
+pub use wasm::{FailureMode, PluginMetrics, WasmPolicy};
 
 /// Plugins read these numbers, so they never change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,7 +42,7 @@ impl QueryTransport {
 pub struct PolicyInput<'a> {
     pub client: IpAddr,
 
-    pub qname: &'a str,
+    pub qname: &'a Name,
     pub qtype: u16,
 
     pub unix_time: u64,
@@ -49,11 +54,11 @@ pub struct PolicyInput<'a> {
     pub authenticated: bool,
 }
 
-pub struct ResponseInput<'a> {
-    pub qname: &'a str,
+pub struct ResponseInput<'a, A> {
+    pub qname: &'a Name,
     pub qtype: u16,
     pub rcode: u16,
-    pub addrs: &'a [IpAddr],
+    pub addrs: A,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,19 +79,6 @@ pub enum Action {
     Refuse,
 
     Rewrite(Ipv4Addr),
-}
-
-impl Action {
-    /// An unknown code is a plugin's bug, not consent.
-    fn from_code(code: i32) -> Result<Action, String> {
-        match code {
-            0 => Ok(Action::Continue),
-            1 => Ok(Action::Allow),
-            2 => Ok(Action::Block),
-            3 => Ok(Action::Refuse),
-            other => Err(format!("Unknown policy return code: {other}")),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -118,7 +110,7 @@ impl PolicyEngine {
         self.plugins.len()
     }
 
-    pub fn plugin_metrics(&self) -> Vec<(String, PluginMetricsSnapshot)> {
+    pub fn plugin_metrics(&self) -> Vec<(String, PluginMetrics)> {
         self.plugins
             .iter()
             .map(|p| (p.name().to_string(), p.metrics()))
@@ -154,7 +146,10 @@ impl PolicyEngine {
         self.plugins.iter().any(WasmPolicy::has_response_hook)
     }
 
-    pub fn evaluate_response(&self, input: &ResponseInput) -> ResponseVerdict {
+    pub fn evaluate_response(
+        &self,
+        input: &ResponseInput<impl Iterator<Item = IpAddr> + Clone>,
+    ) -> ResponseVerdict {
         for p in &self.plugins {
             match p.evaluate_response(input) {
                 ResponseVerdict::Pass => {}

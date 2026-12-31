@@ -96,7 +96,7 @@ impl ControlDeps {
                     m.error_total,
                     m.timeout_total,
                     m.block_total,
-                    m.latency_us_total
+                    m.latency_ns_total / 1_000
                 )
             })
             .collect();

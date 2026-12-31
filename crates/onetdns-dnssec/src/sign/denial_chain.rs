@@ -58,7 +58,7 @@ pub(super) fn build_nsec3_chain(
     p: &Nsec3Params,
     ttl: u32,
 ) -> Vec<Record> {
-    let mut nodes: Vec<(Vec<u8>, Vec<u16>)> = ordered
+    let mut nodes: Vec<(crate::Nsec3Hash, Vec<u16>)> = ordered
         .iter()
         .map(|(name, types)| {
             let mut t = types.clone();

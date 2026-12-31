@@ -10,9 +10,8 @@ use super::codec::{
 };
 use super::rules::{
     decode_client_rule, decode_local_zones, decode_regex_rule, decode_rewrite_set,
-    decode_rewrite_target, decode_rewrite_value, decode_rpz_ip, decode_verdict, encode_client_rule,
-    encode_local_zones, encode_regex_rule, encode_rewrite_set, encode_rewrite_target,
-    encode_rewrite_value, encode_rpz_ip, encode_verdict,
+    decode_rewrite_value, decode_rpz_ip, decode_verdict, encode_client_rule, encode_local_zones,
+    encode_regex_rule, encode_rewrite_set, encode_rewrite_value, encode_rpz_ip, encode_verdict,
 };
 use super::seal::{open_sealed, seal, unseal, PayloadStream, HEADER_BYTES};
 use super::{CacheError, CacheWriteError};
@@ -22,7 +21,7 @@ use crate::engine::{DomainSet, EngineParts, RewriteException, RpzNameRule, RpzQn
 pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
 
 /// Its hash is in the header: edit it along with the layout, and older files are rebuilt.
-const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets(pattern,source):block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_rewrites(target,pattern,source)|regex_typed(types,pattern,source):block,allow,block_except,allow_except|rewrites(target,source):exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|rpz_nsdname:zone,name,subdomains,verdict|rpz_zones|sources";
+const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regexes:pattern,source,action(block,block_important,block_typed,allow,allow_important,allow_typed,rewrite,lift_rewrite),types(only,except)|rewrites(target,source):exact,suffix,rules(name,targets)|rewrite_exceptions:domain,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|rpz_nsdname:zone,name,subdomains,verdict|rpz_zones|sources";
 
 pub fn encode_engine_cache(
     parts: &mut EngineParts,
@@ -175,51 +174,11 @@ fn encode_domain_sets_streaming<W: Write>(
 }
 
 fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheError> {
-    for rules in [
-        &parts.regex_block,
-        &parts.regex_allow,
-        &parts.regex_block_important,
-        &parts.regex_allow_important,
-        &parts.regex_refuse,
-        &parts.regex_nodata,
-        &parts.regex_no_response,
-        &parts.regex_nxdomain,
-    ] {
-        encode_vec(w, rules, encode_regex_rule)?;
-    }
-    encode_vec(w, &parts.regex_rewrites, |w, (target, rule)| {
-        encode_rewrite_target(w, target)?;
-        encode_regex_rule(w, rule)
-    })?;
-    for family in [&parts.regex_typed_block, &parts.regex_typed_allow] {
-        encode_vec(w, family, |w, (rtype, rule)| {
-            w.u16(rtype.0);
-            encode_regex_rule(w, rule)
-        })?;
-    }
-    for family in [
-        &parts.regex_typed_block_except,
-        &parts.regex_typed_allow_except,
-    ] {
-        encode_vec(w, family, |w, (types, rule)| {
-            encode_record_types(w, types)?;
-            encode_regex_rule(w, rule)
-        })?;
-    }
+    encode_vec(w, &parts.regexes, encode_regex_rule)?;
     encode_rewrite_set(w, &parts.rewrites)?;
     encode_vec(w, &parts.rewrite_exceptions, |w, exception| {
-        w.string(&exception.pattern)?;
-        w.u8(u8::from(exception.regex));
-        match &exception.value {
-            None => {
-                w.u8(0);
-                Ok(())
-            }
-            Some(value) => {
-                w.u8(1);
-                encode_rewrite_value(w, value)
-            }
-        }
+        w.string(&exception.domain)?;
+        encode_option(w, exception.value.as_ref(), encode_rewrite_value)
     })?;
     encode_local_zones(w, &parts.local_zones)?;
     encode_vec(w, &parts.client_rules, encode_client_rule)?;
@@ -242,7 +201,6 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
     encode_strings(w, &parts.sources)
 }
 
-#[expect(clippy::too_many_lines)]
 fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheError> {
     let block = decode_domain_set(r)?;
     let allow = decode_domain_set(r)?;
@@ -261,40 +219,12 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
         decode_vec(r, |r| Ok((decode_record_types(r)?, decode_domain_set(r)?)))?;
     let typed_allow_except =
         decode_vec(r, |r| Ok((decode_record_types(r)?, decode_domain_set(r)?)))?;
-    let regex_block = decode_vec(r, decode_regex_rule)?;
-    let regex_allow = decode_vec(r, decode_regex_rule)?;
-    let regex_block_important = decode_vec(r, decode_regex_rule)?;
-    let regex_allow_important = decode_vec(r, decode_regex_rule)?;
-    let regex_refuse = decode_vec(r, decode_regex_rule)?;
-    let regex_nodata = decode_vec(r, decode_regex_rule)?;
-    let regex_no_response = decode_vec(r, decode_regex_rule)?;
-    let regex_nxdomain = decode_vec(r, decode_regex_rule)?;
-    let regex_rewrites = decode_vec(r, |r| {
-        Ok((decode_rewrite_target(r)?, decode_regex_rule(r)?))
-    })?;
-    let regex_typed_block = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_regex_rule(r)?)))?;
-    let regex_typed_allow = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_regex_rule(r)?)))?;
-    let regex_typed_block_except =
-        decode_vec(r, |r| Ok((decode_record_types(r)?, decode_regex_rule(r)?)))?;
-    let regex_typed_allow_except =
-        decode_vec(r, |r| Ok((decode_record_types(r)?, decode_regex_rule(r)?)))?;
+    let regexes = decode_vec(r, decode_regex_rule)?;
     let rewrites = decode_rewrite_set(r)?;
     let rewrite_exceptions = decode_vec(r, |r| {
-        let pattern = r.string()?;
-        let regex = r.boolean()?;
-        let value = match r.u8()? {
-            0 => None,
-            1 => Some(decode_rewrite_value(r)?),
-            _ => {
-                return Err(CacheError::new(
-                    "Invalid rewrite exception in compiled filter cache",
-                ))
-            }
-        };
         Ok(RewriteException {
-            pattern,
-            regex,
-            value,
+            domain: r.string()?,
+            value: decode_option(r, decode_rewrite_value)?,
         })
     })?;
     let local_zones = decode_local_zones(r)?;
@@ -336,19 +266,7 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
         typed_block_except,
         typed_allow,
         typed_allow_except,
-        regex_block,
-        regex_allow,
-        regex_block_important,
-        regex_allow_important,
-        regex_refuse,
-        regex_nodata,
-        regex_no_response,
-        regex_nxdomain,
-        regex_rewrites,
-        regex_typed_block,
-        regex_typed_block_except,
-        regex_typed_allow,
-        regex_typed_allow_except,
+        regexes,
         rewrites,
         rewrite_exceptions,
         local_zones,

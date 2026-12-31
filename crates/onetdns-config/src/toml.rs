@@ -56,7 +56,7 @@ struct Parser<'a> {
 }
 
 type PResult<T> = Result<T, String>;
-/// Nesting may not overflow the stack.
+/// The largest power of two whose recursion fits in a quarter of the smallest stack, 1 MiB.
 const MAX_NESTING: usize = 64;
 const EXCERPT_BYTES: usize = 40;
 

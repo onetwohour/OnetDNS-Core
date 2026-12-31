@@ -12,9 +12,8 @@ mod validate;
 mod value;
 
 use std::fmt;
-use std::sync::Arc;
 
-pub use exec::{Extern, HostFunc, Limits, Store};
+pub use exec::{Call, Extern, Guest, HostFunc, Image, Store};
 pub use module::{Export, ExportKind, GlobalType, Import, ImportKind, MemType, Module, TableType};
 pub use types::{FuncType, HeapType, RefType, ValType};
 pub use value::{Ref, Value};
@@ -38,7 +37,6 @@ pub enum ErrorKind {
     Limit,
     Link,
     Trap,
-    Exhausted,
     Exception,
     OutOfFuel,
 }
@@ -77,10 +75,6 @@ impl Error {
         Self::new(ErrorKind::Trap, message)
     }
 
-    pub(crate) fn exhausted() -> Self {
-        Self::new(ErrorKind::Exhausted, "call stack exhausted")
-    }
-
     pub(crate) fn exception() -> Self {
         Self::new(ErrorKind::Exception, "uncaught exception")
     }
@@ -105,105 +99,3 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-fn policy_limits(fuel: u64, mem_limit: usize) -> Limits {
-    Limits {
-        fuel,
-        memory_bytes: mem_limit as u64,
-        table_elems: 65_536,
-        gc_bytes: mem_limit as u64,
-        call_depth: 1_000,
-        stack_slots: 65_536,
-    }
-}
-
-#[derive(Default)]
-pub struct InstanceState {
-    store: Option<Store>,
-}
-
-impl InstanceState {
-    pub fn memory_capacity(&self) -> usize {
-        self.store.as_ref().map_or(0, Store::memory_capacity)
-    }
-}
-
-pub struct Instance {
-    store: Store,
-    instance: u32,
-}
-
-impl Instance {
-    pub fn instantiate(
-        module: &Arc<Module>,
-        fuel: u64,
-        mem_limit: usize,
-    ) -> Result<Instance, String> {
-        Self::instantiate_with(module, fuel, mem_limit, InstanceState::default())
-    }
-
-    pub fn instantiate_with(
-        module: &Arc<Module>,
-        fuel: u64,
-        mem_limit: usize,
-        state: InstanceState,
-    ) -> Result<Instance, String> {
-        if !module.imports().is_empty() {
-            return Err("WASM imports are not supported".into());
-        }
-        let limits = policy_limits(fuel, mem_limit);
-        let mut store = match state.store {
-            Some(mut store) => {
-                store.reset(limits);
-                store
-            }
-            None => Store::new(limits),
-        };
-        let instance = store.instantiate(module, &[]).map_err(|e| e.to_string())?;
-        Ok(Instance { store, instance })
-    }
-
-    pub fn call_export(&mut self, name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
-        let Some(Extern::Func(f)) = self.store.export(self.instance, name) else {
-            return Err(format!("WASM export {name} is not a function"));
-        };
-        self.store.invoke(f, &args).map_err(|e| e.to_string())
-    }
-
-    fn memory(&self) -> Result<u32, String> {
-        self.store
-            .instance_memory(self.instance, 0)
-            .ok_or_else(|| "WASM module has no memory".to_string())
-    }
-
-    pub fn write_mem(&mut self, addr: usize, bytes: &[u8]) -> Result<(), String> {
-        let m = self.memory()?;
-        let mem = self.store.memory_mut(m);
-        let end = addr
-            .checked_add(bytes.len())
-            .filter(|end| *end <= mem.len())
-            .ok_or("WASM memory write out of bounds")?;
-        mem[addr..end].copy_from_slice(bytes);
-        Ok(())
-    }
-
-    pub fn read_mem(&self, addr: usize, len: usize) -> Result<Vec<u8>, String> {
-        let m = self.memory()?;
-        let mem = self.store.memory(m);
-        let end = addr
-            .checked_add(len)
-            .filter(|end| *end <= mem.len())
-            .ok_or("WASM memory read out of bounds")?;
-        Ok(mem[addr..end].to_vec())
-    }
-
-    pub fn fuel_remaining(&self) -> u64 {
-        self.store.fuel_remaining()
-    }
-
-    pub fn into_state(self) -> InstanceState {
-        InstanceState {
-            store: Some(self.store),
-        }
-    }
-}

@@ -515,8 +515,11 @@ fn noresponse_sits_between_important_allow_and_important_block() {
     parts.refuse.add_suffix("quiet.test");
     parts.allow.add_exact("ok.quiet.test");
     parts.allow_important.add_exact("vip.quiet.test");
-    parts.regex_no_response.push("^scan[0-9]+\\.test$".into());
-    parts.regex_block_important.push("[0-9]+\\.test$".into());
+    let drop = RegexAction::Rewrite(RewriteValue::NoResponse);
+    parts.regexes = vec![
+        RegexRule::new("[0-9]+\\.test$", RegexAction::BlockImportant),
+        RegexRule::new("^scan[0-9]+\\.test$", drop),
+    ];
     parts.block_important.add_exact("loud.test");
     parts.refuse.add_exact("refused.test");
     let eng = engine_with(parts);
@@ -621,7 +624,7 @@ fn dnstype_block_only_matching_type() {
 #[test]
 fn regex_block_matches() {
     let mut parts = EngineParts::default();
-    parts.regex_block.push(r"^ads?\d*\.".into());
+    parts.regexes = vec![RegexRule::new(r"^ads?\d*\.", RegexAction::Block)];
     let eng = engine_with(parts);
     assert!(matches!(
         eng.verdict(&name("ad3.example.com."), RecordType::A, &client()),

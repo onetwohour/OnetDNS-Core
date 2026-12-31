@@ -1,4 +1,3 @@
-use onetdns_core::RewriteTarget;
 use onetdns_proto::RecordType;
 
 use super::client::ClientRule;
@@ -33,24 +32,7 @@ pub struct EngineParts {
 
     pub typed_allow_except: Vec<(Vec<RecordType>, DomainSet)>,
 
-    pub regex_block: Vec<RegexRule>,
-    pub regex_allow: Vec<RegexRule>,
-
-    pub regex_block_important: Vec<RegexRule>,
-    pub regex_allow_important: Vec<RegexRule>,
-
-    pub regex_refuse: Vec<RegexRule>,
-    pub regex_nodata: Vec<RegexRule>,
-    pub regex_no_response: Vec<RegexRule>,
-    pub regex_nxdomain: Vec<RegexRule>,
-
-    pub regex_rewrites: Vec<(RewriteTarget, RegexRule)>,
-
-    pub regex_typed_block: Vec<(RecordType, RegexRule)>,
-    pub regex_typed_block_except: Vec<(Vec<RecordType>, RegexRule)>,
-
-    pub regex_typed_allow: Vec<(RecordType, RegexRule)>,
-    pub regex_typed_allow_except: Vec<(Vec<RecordType>, RegexRule)>,
+    pub regexes: Vec<RegexRule>,
 
     pub rewrites: RewriteSet,
 
@@ -144,8 +126,7 @@ impl std::fmt::Debug for EngineParts {
             .field("refuse", &self.refuse.len())
             .field("no_response", &self.no_response.len())
             .field("typed_block", &self.typed_block.len())
-            .field("regex_block", &self.regex_block.len())
-            .field("regex_allow", &self.regex_allow.len())
+            .field("regexes", &self.regexes.len())
             .field("rewrites", &self.rewrites.len())
             .field("rewrite_exceptions", &self.rewrite_exceptions.len())
             .field("local_zones", &self.local_zones.len())

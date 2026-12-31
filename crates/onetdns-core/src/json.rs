@@ -127,7 +127,7 @@ struct P<'a> {
     keys: Vec<usize>,
 }
 
-/// The parser is recursive, so this keeps it from overflowing the stack.
+/// The largest power of two whose recursion fits in a quarter of the smallest stack, 1 MiB.
 const MAX_JSON_DEPTH: usize = 128;
 
 impl<'a> P<'a> {

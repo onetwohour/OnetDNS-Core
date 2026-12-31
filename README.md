@@ -38,7 +38,7 @@ OnetDNS receives queries over UDP/TCP, DoT, DoH, DoH3, DoQ, and DNSCrypt. It app
 
 With 2M rules, OnetDNS uses approximately **50–80 MiB RSS** at rest, peaking around **300 MiB** during filter reloads.
 
-Regex-heavy lists and high-concurrency encrypted DNS traffic may require additional CPU resources.
+High-concurrency encrypted DNS traffic may require additional CPU resources.
 
 ## Quick start
 

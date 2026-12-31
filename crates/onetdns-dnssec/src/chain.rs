@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use onetdns_proto::{Name, Record, RecordType};
 
 use crate::nsec::{nsec_covering_record, unique_records, Nsec};
-use crate::nsec3::{Nsec3HashBudget, Nsec3Ref, ValidatedNsec3Set};
+use crate::nsec3::{Nsec3Ref, ValidatedNsec3Set};
 use crate::records::{digest, ds_digest_input, Dnskey, Ds, Rrsig};
 use crate::response::rrsigs_over;
 use crate::verify::{
@@ -424,8 +424,11 @@ pub fn classify_ds_absence(
     let Some(prepared) = ValidatedNsec3Set::new(evidence.nsec3, child) else {
         return DsAbsence::Unproven;
     };
-    let mut hashes = Nsec3HashBudget::default();
-    if let Some(record) = prepared.matching_record(child, &mut hashes) {
+    let mut hashes = prepared.hashes(child);
+    let Some(hash) = hashes.ancestor(child.num_labels()) else {
+        return DsAbsence::Unproven;
+    };
+    if let Some(record) = prepared.matching(&hash) {
         let Some(parsed) = Nsec3Ref::from_record(record) else {
             return DsAbsence::Unproven;
         };
@@ -446,18 +449,15 @@ pub fn classify_ds_absence(
         }
         return DsAbsence::Unproven;
     }
-    let Some((encloser, encloser_record)) = prepared.closest_encloser_record(child, &mut hashes)
-    else {
+    let Some((labels, encloser)) = prepared.closest_encloser(&mut hashes) else {
         return DsAbsence::Unproven;
     };
-    let next_closer = child.suffix(encloser.num_labels() + 1);
-    let Some((covering, opt_out)) =
-        prepared.covering_record_with_opt_out_status(&next_closer, &mut hashes)
-    else {
+    let next_closer = hashes.ancestor(labels + 1);
+    let Some((covering, opt_out)) = next_closer.and_then(|hash| prepared.covering(&hash)) else {
         return DsAbsence::Unproven;
     };
     if !denial_proof_valid(
-        &unique_records([encloser_record, covering]),
+        &unique_records([encloser, covering]),
         evidence.rrsigs,
         parent_keys,
         parent_zone,

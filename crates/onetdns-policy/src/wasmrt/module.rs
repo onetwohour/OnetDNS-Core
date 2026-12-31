@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+
+use onetdns_core::memory;
 
 use super::op::{Code, Op};
 use super::reader::Reader;
@@ -24,8 +25,6 @@ const MAX_PARAMS: u32 = 1_000;
 const MAX_RESULTS: u32 = 1_000;
 const MAX_FIELDS: u32 = 10_000;
 const MAX_BODY_BYTES: usize = 7_654_321;
-/// An op takes tens of bytes, so this caps decoding memory.
-const MAX_OPS: usize = 1 << 21;
 
 pub(crate) const PAGE: u64 = 65_536;
 const MAX_PAGES32: u64 = 1 << 16;
@@ -106,7 +105,7 @@ pub(crate) struct Elem {
 
 #[derive(Debug)]
 pub(crate) struct Data {
-    pub bytes: Arc<[u8]>,
+    pub bytes: Box<[u8]>,
     pub mode: Mode,
 }
 
@@ -344,6 +343,7 @@ struct Builder {
     refs: Vec<bool>,
     data_count: Option<u32>,
     code_seen: bool,
+    room: usize,
 }
 
 impl Builder {
@@ -367,7 +367,8 @@ impl Builder {
         expected: ValType,
         globals: usize,
     ) -> Result<Code, Error> {
-        let code = validate::constant(&self.ctx(), r, expected, globals)?;
+        let code = validate::constant(&self.ctx(), r, expected, globals, self.room)?;
+        self.room -= code.bytes;
         if self.refs.len() < self.m.funcs.len() {
             self.refs.resize(self.m.funcs.len(), false);
         }
@@ -682,7 +683,6 @@ impl Builder {
             ));
         }
         let elem_types: Vec<RefType> = self.m.elems.iter().map(|e| e.ty).collect();
-        let mut budget = MAX_OPS;
         for i in 0..defined {
             let size = r.u32()? as usize;
             if size > MAX_BODY_BYTES {
@@ -692,8 +692,8 @@ impl Builder {
             let ty = self.m.funcs[self.m.imported.funcs as usize + i];
             let mut ctx = self.ctx();
             ctx.elems = &elem_types;
-            let code = validate::function(&ctx, ty, body, budget)?;
-            budget -= code.ops.len();
+            let code = validate::function(&ctx, ty, body, self.room)?;
+            self.room -= code.bytes;
             self.m.code.push(code);
         }
         Ok(())
@@ -725,7 +725,7 @@ impl Builder {
                 _ => return Err(Error::malformed("malformed data segment kind")),
             };
             let len = r.u32()? as usize;
-            let bytes: Arc<[u8]> = r.bytes(len)?.into();
+            let bytes = r.bytes(len)?.into();
             self.m.datas.push(Data { bytes, mode });
         }
         Ok(())
@@ -734,6 +734,10 @@ impl Builder {
 
 impl Module {
     pub fn parse(bytes: &[u8]) -> Result<Module, Error> {
+        Self::parse_within(bytes, memory::configured())
+    }
+
+    pub(crate) fn parse_within(bytes: &[u8], room: usize) -> Result<Module, Error> {
         let mut r = Reader::new(bytes);
         if r.bytes(4).ok() != Some(b"\0asm".as_slice()) {
             return Err(Error::malformed("magic header not detected"));
@@ -762,6 +766,7 @@ impl Module {
             refs: Vec::new(),
             data_count: None,
             code_seen: false,
+            room,
         };
         let mut data_seen = false;
         let mut last_rank = 0;

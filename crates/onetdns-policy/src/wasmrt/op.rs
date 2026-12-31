@@ -1,4 +1,4 @@
-use super::types::{HeapType, ValType};
+use super::types::{HeapType, TypeInfo, ValType};
 
 /// `keep` values on top survive; the stack below is cut to `height` above the frame base.
 #[derive(Clone, Copy, Debug)]
@@ -12,6 +12,7 @@ pub(crate) struct Target {
 pub(crate) struct Cast {
     pub nullable: bool,
     pub heap: HeapType,
+    pub def: Option<&'static TypeInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,11 +27,14 @@ pub(crate) enum Op {
     Unreachable,
     Br(Target),
     BrIf(Target),
-    BrTable(Box<[Target]>),
+    BrTable {
+        first: u32,
+        last: u32,
+    },
     BrOnNull(Target),
     BrOnNonNull(Target),
-    BrOnCast(Target, Cast),
-    BrOnCastFail(Target, Cast),
+    BrOnCast(Box<(Target, Cast)>),
+    BrOnCastFail(Box<(Target, Cast)>),
     If(u32),
     Jump(u32),
     Return,
@@ -104,7 +108,11 @@ pub(crate) enum Op {
         src: u32,
     },
     MemoryFill(u32),
-    Const(ConstValue),
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+    V128(Box<u128>),
     /// The opcode, or 0xfc00 plus the saturating conversion's.
     Num(u16),
     Simd(u16),
@@ -115,8 +123,8 @@ pub(crate) enum Op {
     RefFunc(u32),
     RefEq,
     RefAsNonNull,
-    RefTest(Cast),
-    RefCast(Cast),
+    RefTest(Box<Cast>),
+    RefCast(Box<Cast>),
     RefI31,
     I31Get(Extend),
     AnyConvertExtern,
@@ -155,13 +163,18 @@ pub(crate) enum Op {
     ArrayInitElem(u32),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ConstValue {
-    I32(i32),
-    I64(i64),
-    F32(u32),
-    F64(u64),
-    V128(u128),
+impl Op {
+    pub fn bytes(&self) -> usize {
+        let boxed = match self {
+            Op::BrTable { first, last } => (last - first + 1) as usize * size_of::<Target>(),
+            Op::BrOnCast(to) | Op::BrOnCastFail(to) => size_of_val(&**to),
+            Op::RefTest(cast) | Op::RefCast(cast) => size_of_val(&**cast),
+            Op::V128(v) => size_of_val(&**v),
+            Op::Shuffle(lanes) => size_of_val(&**lanes),
+            _ => 0,
+        };
+        size_of_val(self) + boxed
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,8 +201,9 @@ pub(crate) struct TryRegion {
 
 #[derive(Debug)]
 pub(crate) struct Code {
-    pub locals: Box<[ValType]>,
+    pub locals: Box<[(u32, ValType)]>,
     pub ops: Box<[Op]>,
+    pub targets: Box<[Target]>,
     pub regions: Box<[TryRegion]>,
-    pub max_height: u32,
+    pub bytes: usize,
 }

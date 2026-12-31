@@ -8,7 +8,8 @@ use onetdns_core::IpNet;
 use super::authority::validate_update_policy_values;
 use super::entries::{garr, listed_domain, LocalZoneKind, WhenDown};
 use super::formats::{
-    parse_hhmm, valid_client_id, valid_qtype, validate_optional_time_pair, TOKEN_IDENTITY_HINT,
+    configured_suffix, parse_hhmm, valid_client_id, valid_qtype, validate_optional_time_pair,
+    TOKEN_IDENTITY_HINT,
 };
 use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
@@ -184,7 +185,9 @@ fn check_policy(entry: &Entry) -> Result<(), ConfigError> {
         )));
     }
     entry.parsed::<IpNet>("clients", "CIDR", true)?;
-    entry.strings("suffixes", true)?;
+    entry.each("suffixes", "a domain name", true, |raw| {
+        configured_suffix(raw).is_some()
+    })?;
     let qtypes = entry.array("qtypes", true)?.unwrap_or_default();
     for (item, value) in qtypes.iter().enumerate() {
         let Some(raw) = value.as_str() else {

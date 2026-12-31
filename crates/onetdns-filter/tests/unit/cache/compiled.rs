@@ -7,8 +7,8 @@ use sha2::Digest;
 
 use crate::cache::seal::tag_of;
 use crate::engine::{
-    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexRule, RewriteValue, RpzIpRule,
-    StaticZone,
+    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule, RewriteValue,
+    RpzIpRule, StaticZone, TypeSet,
 };
 
 fn client() -> ClientInfo<'static> {
@@ -34,7 +34,8 @@ fn engine_cache_roundtrip_preserves_domain_and_typed_verdicts() {
     let mut typed = DomainSet::default();
     typed.add_suffix("typed.example");
     parts.typed_block.push((RecordType::AAAA, typed));
-    parts.regex_allow.push("^safe\\.".into());
+    let safe = RegexRule::new("^safe\\.", RegexAction::Allow);
+    parts.regexes.push(safe);
     parts.sources = vec!["block.txt".into(), "allow.txt".into()];
     parts.report.rules_total = 3;
 
@@ -58,7 +59,8 @@ fn engine_cache_roundtrip_preserves_domain_and_typed_verdicts() {
 fn engine_cache_roundtrip_keeps_noresponse_rules() {
     let mut parts = EngineParts::default();
     parts.no_response.add_suffix_src("quiet.example", 0);
-    parts.regex_no_response.push("^scan[0-9]+\\.".into());
+    let drop = RegexAction::Rewrite(RewriteValue::NoResponse);
+    parts.regexes = vec![RegexRule::new("^scan[0-9]+\\.", drop)];
     parts.rpz_ip.push(RpzIpRule::new(
         "192.0.2.0/24".parse().unwrap(),
         FilterVerdict::Drop,
@@ -199,9 +201,12 @@ fn streaming_cache_is_byte_identical_to_the_in_memory_encoder() {
         parts
             .typed_block_except
             .push((vec![RecordType::A, RecordType::AAAA], typed_except));
-        parts.regex_block.push("^ads[0-9]+\\.".into());
         parts.no_response.add_suffix_src("quiet.example", 7);
-        parts.regex_no_response.push("^scan[0-9]+\\.".into());
+        let drop = RegexAction::Rewrite(RewriteValue::NoResponse);
+        parts.regexes = vec![
+            RegexRule::new("^ads[0-9]+\\.", RegexAction::Block),
+            RegexRule::new("^scan[0-9]+\\.", drop),
+        ];
         crate::parse_rpz_text(
             "rpz.example CNAME .\n*.rpz.example A 192.0.2.9\n",
             &mut parts,
@@ -293,7 +298,8 @@ fn engine_cache_file_reader_restores_and_rejects_like_the_slice_decoder() {
     let mut parts = EngineParts::default();
     parts.block.add_suffix_src("blocked.example", 0);
     parts.allow.add_exact_src("ok.blocked.example", 1);
-    parts.regex_allow.push("^safe\\.".into());
+    let safe = RegexRule::new("^safe\\.", RegexAction::Allow);
+    parts.regexes.push(safe);
     parts.sources = vec!["block.txt".into(), "allow.txt".into()];
     let fingerprint = [3; 32];
     let encoded = encode_engine_cache(&mut parts, fingerprint).unwrap();
@@ -330,10 +336,6 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
         "rewrite.example",
         RewriteTarget::ip("192.0.2.1".parse::<std::net::IpAddr>().unwrap()),
     );
-    parts.regex_rewrites.push((
-        RewriteTarget::cname(Name::from_str("target.example").unwrap()),
-        "^alias\\.".into(),
-    ));
     parts.client_rules.push(ClientRule {
         domain: "clients.example".into(),
         allow: true,
@@ -359,32 +361,38 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     parts
         .rewrites
         .add_rule_src("rule.example", ip("192.0.2.3"), 0);
-    parts.rewrite_exceptions.push(RewriteException {
-        pattern: "rule.example".into(),
-        regex: false,
-        value: None,
-    });
-    parts.rewrite_exceptions.push(RewriteException {
-        pattern: r"^nx\.".into(),
-        regex: true,
-        value: Some(RewriteValue::Answer(ip("192.0.2.3"))),
-    });
+    for value in [None, Some(RewriteValue::Answer(ip("192.0.2.3")))] {
+        parts.rewrite_exceptions.push(RewriteException {
+            domain: "rule.example".into(),
+            value,
+        });
+    }
     parts.rewrite_nxdomain.add_suffix("nx.example");
-    parts.regex_nxdomain.push(r"^nx[0-9]\.".into());
+    let alias = RewriteTarget::cname(Name::from_str("target.example").unwrap());
+    for action in [
+        RegexAction::Block,
+        RegexAction::BlockImportant,
+        RegexAction::BlockTyped(TypeSet::Only(vec![RecordType::MX, RecordType::TXT])),
+        RegexAction::Allow,
+        RegexAction::AllowImportant,
+        RegexAction::AllowTyped(TypeSet::Except(vec![RecordType::A])),
+        RegexAction::Rewrite(RewriteValue::Answer(alias.clone())),
+        RegexAction::Rewrite(RewriteValue::NxDomain),
+        RegexAction::LiftRewrite(None),
+        RegexAction::LiftRewrite(Some(RewriteValue::Answer(alias))),
+    ] {
+        let source = parts.regexes.len() as u32;
+        parts.regexes.push(RegexRule {
+            source,
+            ..RegexRule::new(r"^alias\.", action)
+        });
+    }
     let mut txt = DomainSet::default();
     txt.add_suffix("txt.example");
     parts.typed_allow.push((RecordType::TXT, txt));
     let mut not_a = DomainSet::default();
     not_a.add_exact("not-a.example");
     parts.typed_allow_except.push((vec![RecordType::A], not_a));
-    let mx = RegexRule {
-        pattern: r"^mx\.".into(),
-        source: 0,
-    };
-    parts.regex_typed_allow.push((RecordType::MX, mx));
-    parts
-        .regex_typed_allow_except
-        .push((vec![RecordType::A], r"^na\.".into()));
     for (zone, action) in [
         ("corp.example", LocalZoneAction::Deny),
         ("api.corp.example", LocalZoneAction::Transparent),
@@ -426,15 +434,9 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     assert_eq!(rules(&restored), rules(&parts));
     assert_eq!(restored.rewrite_exceptions, parts.rewrite_exceptions);
     assert_eq!(restored.rewrite_nxdomain.len(), 1);
-    assert_eq!(restored.regex_nxdomain, parts.regex_nxdomain);
     assert_eq!(restored.typed_allow.len(), 1);
     assert_eq!(restored.typed_allow_except.len(), 1);
-    assert_eq!(restored.regex_typed_allow, parts.regex_typed_allow);
-    assert_eq!(
-        restored.regex_typed_allow_except,
-        parts.regex_typed_allow_except
-    );
-    assert_eq!(restored.regex_rewrites.len(), 1);
+    assert_eq!(restored.regexes, parts.regexes);
     assert_eq!(restored.client_rules.len(), 1);
     assert_eq!(restored.rpz_client_ip.len(), 1);
     assert_eq!(restored.rpz_nsdname.len(), 1);
@@ -489,8 +491,15 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
     parts.block.add_suffix_src("blocked.example", 0);
     parts.block.add_exact_src("exact.blocked.example", 1);
     parts.allow.add_exact_src("ok.blocked.example", 1);
-    parts.regex_block.push("^ad[0-9]+\\.".into());
-    parts.regex_allow.push("^safe\\.".into());
+    let alias = RewriteTarget::cname(Name::from_str("target.example").unwrap());
+    parts.regexes = vec![
+        RegexRule::new("^ad[0-9]+\\.", RegexAction::Block),
+        RegexRule::new("^safe\\.", RegexAction::Allow),
+        RegexRule::new(
+            "^alias\\.",
+            RegexAction::Rewrite(RewriteValue::Answer(alias)),
+        ),
+    ];
     let mut typed = DomainSet::default();
     typed.add_suffix("typed.example");
     parts.typed_block.push((RecordType::AAAA, typed));
@@ -498,10 +507,6 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
         "rewrite.example",
         RewriteTarget::ip("192.0.2.1".parse::<std::net::IpAddr>().unwrap()),
     );
-    parts.regex_rewrites.push((
-        RewriteTarget::cname(Name::from_str("target.example").unwrap()),
-        "^alias\\.".into(),
-    ));
     parts.client_rules.push(ClientRule {
         domain: "clients.example".into(),
         allow: true,

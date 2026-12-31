@@ -693,10 +693,11 @@ fn safe_search_cname_uses_local_ttl() {
 
 #[test]
 fn query_policy_block_uses_blocked_response_ttl() {
-    let rules = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
-        onetdns_policy::Action::Block,
-    )
-    .with_suffixes(&["policy-block.test".to_string()])]);
+    let rules = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
+        suffixes: vec![ApName::from_str("policy-block.test").unwrap()],
+        ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
+    }])
+    .unwrap();
     let s = server("").with_policy(Arc::new(GatedSwap::from_pointee(
         onetdns_policy::PolicyEngine::new(rules, vec![]),
     )));
@@ -708,11 +709,26 @@ fn query_policy_block_uses_blocked_response_ttl() {
 }
 
 #[test]
+fn a_name_that_is_not_text_is_still_judged_by_policy() {
+    let rules = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
+        suffixes: vec![ApName::from_str("policy-block.test").unwrap()],
+        ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
+    }])
+    .unwrap();
+    let s = server("").with_policy(Arc::new(GatedSwap::from_pointee(
+        onetdns_policy::PolicyEngine::new(rules, vec![]),
+    )));
+    let response = s.handle(&q("\\255.policy-block.test"), &ctx()).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NXDomain.0);
+}
+
+#[test]
 fn query_policy_block_answers_with_the_configured_block_response() {
-    let rules = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
-        onetdns_policy::Action::Block,
-    )
-    .with_suffixes(&["policy-block.test".to_string()])]);
+    let rules = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
+        suffixes: vec![ApName::from_str("policy-block.test").unwrap()],
+        ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
+    }])
+    .unwrap();
     let s = server("").with_policy(Arc::new(GatedSwap::from_pointee(
         onetdns_policy::PolicyEngine::new(rules, vec![]),
     )));
@@ -948,7 +964,7 @@ fn response_hook_verdict_blocks_final_answer() {
     let wasm = wat::parse_str(HOOK_WAT).unwrap();
     let plugin = onetdns_policy::WasmPolicy::from_wasm(&wasm).unwrap();
     let engine =
-        onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![plugin]);
+        onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![plugin]);
     let s = server("");
     s.policy.store(Arc::new(engine));
 

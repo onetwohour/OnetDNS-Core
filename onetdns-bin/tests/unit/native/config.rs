@@ -56,13 +56,15 @@ fn policy_time_window_day_names_match_the_local_weekday_fold() {
         &Some("02:00".to_string()),
     )
     .expect("금요일 밤 구간을 읽지 못했습니다");
-    let engine = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
-        onetdns_policy::Action::Block,
-    )
-    .with_window(window)]);
+    let engine = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
+        window: Some(window),
+        ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
+    }])
+    .unwrap();
+    let qname = onetdns_proto::Name::from_str("x.example").unwrap();
     let at = |minute_of_week: u32| onetdns_policy::PolicyInput {
         client: "192.0.2.1".parse().unwrap(),
-        qname: "x.example",
+        qname: &qname,
         qtype: 1,
         unix_time: 0,
         local_minute_of_week: minute_of_week,

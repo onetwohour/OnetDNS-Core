@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use onetdns_core::fuzz::Rng;
+use onetdns_core::test_alloc::{held, peak};
+
 use super::*;
 
 const HEADER: &[u8] = b"\0asm\x01\0\0\0";
@@ -51,12 +54,17 @@ fn run(wat: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
 }
 
 fn call(module: &Arc<Module>, args: &[Value]) -> Result<Vec<Value>, Error> {
-    let mut store = Store::new(policy_limits(1_000_000, 2 << 20));
-    let inst = store.instantiate(module, &[])?;
-    let Some(Extern::Func(f)) = store.export(inst, "f") else {
-        panic!("f 함수 export 가 없습니다");
+    let image = Image::new(module, 1_000_000)?;
+    let mut guest = image.guest();
+    let mut call = image.call(&mut guest, 1_000_000)?;
+    call.invoke(func(&image, "f"), args).map(<[Value]>::to_vec)
+}
+
+fn func(image: &Image, name: &str) -> u32 {
+    let Some(Extern::Func(func)) = image.export(name) else {
+        panic!("{name} 함수 export 가 없습니다");
     };
-    store.invoke(f, args)
+    func
 }
 
 fn kind(bytes: &[u8]) -> Option<ErrorKind> {
@@ -189,14 +197,23 @@ fn a_type_with_two_supertypes_is_rejected() {
 }
 
 #[test]
-fn translated_op_count_is_bounded_per_module() {
-    let body: Vec<u8> = [0x41, 0, 0x1a].repeat(600_000);
-    assert!(Module::parse(&module_with_bodies(&[body.clone()])).is_ok());
+fn a_translated_module_stays_within_its_memory() {
+    let body: Vec<u8> = [0x41, 0, 0x1a].repeat(10_000);
+    let one = module_with_bodies(&[body.clone()]);
+    let two = module_with_bodies(&[body.clone(), body]);
+    let room = 2 * 20_000 * std::mem::size_of::<op::Op>() * 3 / 4;
+    assert!(Module::parse_within(&one, room).is_ok());
     assert_eq!(
-        kind(&module_with_bodies(&[body.clone(), body])),
+        Module::parse_within(&two, room).err().map(|e| e.kind()),
         Some(ErrorKind::Limit),
-        "함수 둘의 합이 상한을 넘습니다"
+        "함수 둘의 합이 메모리를 넘습니다"
     );
+    assert!(Module::parse(&two).is_ok());
+}
+
+#[test]
+fn an_instruction_is_two_words() {
+    assert_eq!(std::mem::size_of::<op::Op>(), 16);
 }
 
 #[test]
@@ -230,29 +247,178 @@ fn locals_per_function_are_bounded() {
 #[test]
 fn imports_are_rejected() {
     let module = parse(r#"(module (import "env" "f" (func)))"#);
-    let err = Instance::instantiate(&module, 1_000, 2 << 20).err();
-    assert_eq!(err.as_deref(), Some("WASM imports are not supported"));
+    let err = Image::new(&module, 1_000).err().unwrap();
+    assert_eq!(err.kind(), ErrorKind::Link);
+    assert_eq!(err.message(), "WASM imports are not supported");
 }
 
 #[test]
-fn value_stack_is_bounded() {
-    let mut wat = String::from("(module (func (export \"f\")");
-    wat.push_str(&" i32.const 0".repeat(70_000));
-    wat.push_str(&" drop".repeat(70_000));
-    wat.push_str("))");
-    assert_eq!(run(&wat, &[]).unwrap_err().kind(), ErrorKind::Exhausted);
+fn a_call_holds_no_more_memory_than_its_fuel_pays_for() {
+    const FUEL: u64 = 100_000;
+    let wats = [
+        r#"(module (func $f (export "f") (call $f)))"#,
+        r#"(module (func $f (export "f") (local i64 i64 i64 i64 i64 i64 i64) (call $f)))"#,
+        r#"(module (func $f (export "f") (param i64) (result i64)
+            (i64.const 1) (i64.const 2) (i64.const 3) (call $f) (drop) (drop)))"#,
+        r#"(module (type $s (struct)) (func (export "f")
+            (loop $l (drop (struct.new_default $s)) (br $l))))"#,
+        r#"(module (type $s (struct (field i64 i64 i64))) (func (export "f")
+            (loop $l (drop (struct.new_default $s)) (br $l))))"#,
+        r#"(module (type $a (array i8)) (func (export "f")
+            (loop $l (drop (array.new_default $a (i32.const 63))) (br $l))))"#,
+        r#"(module (type $a (array funcref)) (func (export "f")
+            (loop $l (drop (array.new_default $a (i32.const 1000))) (br $l))))"#,
+        r#"(module (memory 0) (func (export "f")
+            (loop $l (drop (memory.grow (i32.const 1))) (br $l))))"#,
+        r#"(module (memory 100) (func (export "f") (local i32)
+            (loop $l (i32.store (local.get 0) (i32.const 1))
+              (local.set 0 (i32.add (local.get 0) (i32.const 4096))) (br $l))))"#,
+        r#"(module (table 1 funcref) (func (export "f")
+            (loop $l (drop (table.grow (ref.null func) (i32.const 100))) (br $l))))"#,
+        r#"(module (tag $e (param i64)) (func (export "f")
+            (loop $l (block $h (result i64)
+              (try_table (catch $e $h) (throw $e (i64.const 1))) (unreachable)) (drop) (br $l))))"#,
+    ];
+    for wat in wats {
+        let image = Image::new(&parse(wat), FUEL).unwrap();
+        let f = func(&image, "f");
+        let mut guest = image.guest();
+        let mut call = image.call(&mut guest, FUEL).unwrap();
+        let args: &[Value] = if wat.contains("(param i64) (result") {
+            &[Value::I64(0)]
+        } else {
+            &[]
+        };
+        let held = peak(|| {
+            let failed = call.invoke(f, args).unwrap_err().kind();
+            assert_eq!(failed, ErrorKind::OutOfFuel, "{wat}");
+        });
+        assert!(
+            held <= FUEL as usize * crate::wasm::BYTES_PER_FUEL,
+            "{held} 바이트를 쥐었습니다: {wat}"
+        );
+    }
 }
 
 #[test]
-fn call_depth_is_bounded() {
-    let wat = r#"(module (func $f (export "f") (call $f)))"#;
-    assert_eq!(run(wat, &[]).unwrap_err().kind(), ErrorKind::Exhausted);
-    let tail = r#"(module (func $f (export "f") (return_call $f)))"#;
-    assert_eq!(
-        run(tail, &[]).unwrap_err().kind(),
-        ErrorKind::OutOfFuel,
-        "꼬리 호출은 깊어지지 않습니다"
+fn a_guest_holds_no_more_after_many_calls() {
+    let module = parse(
+        r#"(module (type $s (struct (field i64 i64))) (type $a (array i8)) (memory 4)
+            (func (export "f")
+              (i32.store (i32.const 5000) (i32.const 1))
+              (i32.store (i32.const 9000) (i32.const 1))
+              (drop (array.new_default $a (i32.const 100)))
+              (drop (struct.new_default $s))))"#,
     );
+    let image = Image::new(&module, 1_000).unwrap();
+    let mut guest = image.guest();
+    let mut run = |times| {
+        for _ in 0..times {
+            let mut call = image.call(&mut guest, 1_000).unwrap();
+            call.invoke(func(&image, "f"), &[]).unwrap();
+        }
+        held()
+    };
+    assert_eq!(run(1), run(100));
+}
+
+#[test]
+fn an_instruction_pays_for_every_byte_it_touches() {
+    const N: usize = 60_000;
+    let regions = "(try_table (nop))".repeat(1_000);
+    let twice = |types: &str, setup: &str, work: &str| {
+        format!(
+            r#"(module {types} (func (export "f") (local $a (ref null $a)) {setup} {work} {work}))"#
+        )
+    };
+    let array = "(local.set $a (array.new_default $a (i32.const 60000)))";
+    let bytes = "(type $a (array (mut i8)))";
+    let cases = [
+        (
+            twice(
+                &format!("{bytes} (memory 1)"),
+                "",
+                "(memory.fill (i32.const 0) (i32.const 1) (i32.const 60000))",
+            ),
+            3 * N,
+        ),
+        (
+            twice(
+                &format!("{bytes} (memory 2)"),
+                "",
+                "(memory.copy (i32.const 0) (i32.const 65536) (i32.const 60000))",
+            ),
+            3 * N,
+        ),
+        (
+            twice(
+                bytes,
+                array,
+                "(array.fill $a (local.get $a) (i32.const 0) (i32.const 1) (i32.const 60000))",
+            ),
+            3 * N,
+        ),
+        (
+            twice(
+                bytes,
+                array,
+                "(array.copy $a $a (local.get $a) (i32.const 0) (local.get $a) (i32.const 0) (i32.const 60000))",
+            ),
+            3 * N,
+        ),
+        (
+            r#"(module (table 60000 funcref) (func (export "f")
+                (table.set (i32.const 0) (ref.null func))))"#
+                .into(),
+            N,
+        ),
+        (
+            format!(
+                r#"(module (tag $e) (func (export "f")
+                    (block $skip (br $skip) {regions})
+                    (block $h (try_table (catch $e $h) (throw $e)))))"#
+            ),
+            1_000 * size_of::<crate::wasmrt::op::TryRegion>(),
+        ),
+    ];
+    for (wat, touched) in cases {
+        let image = Image::new(&parse(&wat), 1_000_000).unwrap();
+        let mut guest = image.guest();
+        let mut call = image.call(&mut guest, 1_000_000).unwrap();
+        call.invoke(func(&image, "f"), &[]).unwrap();
+        let paid = 1_000_000 - call.fuel();
+        assert!(
+            paid >= touched as u64 / 64,
+            "{touched} 바이트에 {paid}: {}",
+            &wat[..wat.len().min(200)]
+        );
+    }
+}
+
+#[test]
+fn a_table_jump_takes_its_target_or_the_default() {
+    let wat = r#"(module (func (export "f") (param i32) (result i32)
+        (block $d (block $c (block $b (block $a
+          (br_table $a $b $c $d (local.get 0)))
+          (return (i32.const 10))) (return (i32.const 11))) (return (i32.const 12)))
+        (i32.const 13)))"#;
+    for (index, target) in [(0, 10), (1, 11), (2, 12), (3, 13), (4, 13), (-1, 13)] {
+        let taken = run(wat, &[Value::I32(index)]).unwrap();
+        assert_eq!(taken, [Value::I32(target)], "{index}");
+    }
+}
+
+#[test]
+fn a_tail_call_goes_no_deeper() {
+    let tail = parse(r#"(module (func $f (export "f") (return_call $f)))"#);
+    let image = Image::new(&tail, 0).unwrap();
+    let mut guest = image.guest();
+    let mut call = image.call(&mut guest, 1_000_000).unwrap();
+    let held = peak(|| {
+        let failed = call.invoke(func(&image, "f"), &[]).unwrap_err().kind();
+        assert_eq!(failed, ErrorKind::OutOfFuel);
+    });
+    assert!(held < 4096, "꼬리 호출이 {held} 바이트를 쥐었습니다");
 }
 
 #[test]
@@ -262,18 +428,14 @@ fn fuel_runs_out_in_an_endless_loop() {
 }
 
 #[test]
-fn guest_allocations_stay_within_the_limits() {
-    let gc = r#"(module (type $a (array (mut i8)))
-        (func (export "f") (loop $l (drop (array.new_default $a (i32.const 65536))) (br $l))))"#;
-    assert_eq!(run(gc, &[]).unwrap_err().kind(), ErrorKind::Limit, "GC 힙");
-
-    let grow = r#"(module (memory 1) (func (export "f") (result i32)
-        (drop (memory.grow (i32.const 31)))
+fn growing_past_a_limit_answers_minus_one() {
+    let grow = r#"(module (memory 1 2) (func (export "f") (result i32)
+        (drop (memory.grow (i32.const 1)))
         (memory.grow (i32.const 1))))"#;
     assert_eq!(
         run(grow, &[]).unwrap(),
         vec![Value::I32(-1)],
-        "선형 메모리 2 MiB"
+        "모듈이 적은 최댓값"
     );
 
     let grow64 = r#"(module (memory i64 0) (func (export "f") (result i64)
@@ -285,64 +447,203 @@ fn guest_allocations_stay_within_the_limits() {
     );
 
     let table = r#"(module (table 1 funcref) (func (export "f") (result i32)
-        (table.grow (ref.null func) (i32.const 65536))))"#;
+        (table.grow (ref.null func) (i32.const -1))))"#;
     assert_eq!(
         run(table, &[]).unwrap(),
         vec![Value::I32(-1)],
-        "테이블 원소"
+        "표의 크기는 32비트를 넘지 않습니다"
     );
 }
 
 #[test]
-fn growing_pays_fuel_for_what_it_zeroes() {
+fn a_grow_the_fuel_cannot_pay_for_answers_minus_one() {
     let module = parse(
-        r#"(module (memory 0) (table 0 funcref) (func (export "f") (result i32)
-        (drop (table.grow (ref.null func) (i32.const 6400)))
-        (memory.grow (i32.const 2))))"#,
+        r#"(module (memory 0) (table 0 funcref)
+            (func (export "memory") (result i32) (memory.grow (i32.const 256)))
+            (func (export "table") (result i32)
+              (table.grow (ref.null func) (i32.const 64000))))"#,
     );
-    let grow = |fuel| {
-        let mut store = Store::new(policy_limits(fuel, 2 << 20));
-        let inst = store.instantiate(&module, &[]).unwrap();
-        let Some(Extern::Func(f)) = store.export(inst, "f") else {
-            panic!("f 함수 export 가 없습니다");
+    let image = Image::new(&module, 0).unwrap();
+    for name in ["memory", "table"] {
+        let grow = |fuel| {
+            let mut guest = image.guest();
+            let mut call = image.call(&mut guest, fuel).unwrap();
+            let grown = call.invoke(func(&image, name), &[]).unwrap()[0];
+            (grown, fuel - call.fuel())
         };
-        (store.invoke(f, &[]), store.fuel_remaining())
-    };
-    let (result, left) = grow(1_000_000);
-    assert_eq!(result.unwrap(), vec![Value::I32(0)]);
-    assert!(
-        1_000_000 - left >= 2 * 65_536 / 64 + 6_400 / 64,
-        "늘린 만큼 채운 0에 fuel 을 매겨야 합니다"
-    );
-    assert_eq!(
-        grow(1_000).0.unwrap_err().kind(),
-        ErrorKind::OutOfFuel,
-        "fuel 이 모자라면 -1 이 아니라 trap 이어야 합니다"
-    );
-
-    let refused = r#"(module (memory 0) (func (export "f") (result i32)
-        (memory.grow (i32.const 33))))"#;
-    let mut store = Store::new(policy_limits(10, 2 << 20));
-    let inst = store.instantiate(&parse(refused), &[]).unwrap();
-    let Some(Extern::Func(f)) = store.export(inst, "f") else {
-        panic!("f 함수 export 가 없습니다");
-    };
-    assert_eq!(
-        store.invoke(f, &[]).unwrap(),
-        vec![Value::I32(-1)],
-        "한도가 거절한 grow 는 fuel 과 무관하게 -1 입니다"
-    );
+        let (grown, paid) = grow(1_000_000);
+        assert_eq!(grown, Value::I32(0), "{name}");
+        assert_eq!(grow(paid).0, Value::I32(0), "{name}");
+        let (refused, spent) = grow(paid / 2);
+        assert_eq!(refused, Value::I32(-1), "{name}");
+        assert!(spent < 10, "{name}: 거절한 grow 는 값을 치르지 않습니다");
+    }
 }
 
 #[test]
-fn a_reused_store_starts_from_zeroed_memory() {
-    let module = parse(r#"(module (memory (export "memory") 1))"#);
-    let mut first = Instance::instantiate(&module, 1_000, 2 << 20).unwrap();
-    first.write_mem(1000, &[0xaa; 16]).unwrap();
-    let state = first.into_state();
-    assert!(state.memory_capacity() >= 65_536);
-    let second = Instance::instantiate_with(&module, 1_000, 2 << 20, state).unwrap();
-    assert_eq!(second.read_mem(1000, 16).unwrap(), vec![0; 16]);
+fn a_call_leaves_nothing_for_the_next_one() {
+    let module = parse(
+        r#"(module
+          (type $s (struct (field (mut i32))))
+          (memory (export "memory") 1) (memory 1 5)
+          (global $g (mut i32) (i32.const 5))
+          (global $kept (mut (ref null $s)) (struct.new $s (i32.const 7)))
+          (table $t 2 4 funcref)
+          (data $d "\2a") (elem $e func $one)
+          (func $one (result i32) (i32.const 1))
+          (func (export "f") (result i32)
+            (local $seen i32)
+            (local.set $seen (global.get $g))
+            (local.set $seen (i32.add (i32.mul (local.get $seen) (i32.const 10))
+                                      (i32.load8_u (i32.const 5000))))
+            (local.set $seen (i32.add (i32.mul (local.get $seen) (i32.const 10))
+                                      (memory.size 1)))
+            (local.set $seen (i32.add (i32.mul (local.get $seen) (i32.const 10))
+                                      (struct.get $s 0 (global.get $kept))))
+            (local.set $seen (i32.add (i32.mul (local.get $seen) (i32.const 10))
+                                      (ref.is_null (table.get $t (i32.const 1)))))
+            (local.set $seen (i32.add (i32.mul (local.get $seen) (i32.const 10))
+                                      (table.size $t)))
+            (memory.init $d (i32.const 5000) (i32.const 0) (i32.const 1))
+            (data.drop $d)
+            (table.init $t $e (i32.const 1) (i32.const 0) (i32.const 1))
+            (elem.drop $e)
+            (global.set $g (i32.const 6))
+            (struct.set $s 0 (global.get $kept) (i32.const 8))
+            (drop (memory.grow 1 (i32.const 1)))
+            (i32.store 1 (i32.const 65536) (i32.const 1))
+            (drop (table.grow $t (ref.null func) (i32.const 1)))
+            (local.get $seen)))"#,
+    );
+    let image = Image::new(&module, 1_000).unwrap();
+    let mut guest = image.guest();
+    for _ in 0..3 {
+        let mut call = image.call(&mut guest, 10_000).unwrap();
+        let seen = call.invoke(func(&image, "f"), &[]).unwrap();
+        assert_eq!(seen, [Value::I32(501_712)]);
+    }
+    for fuel in 0..200 {
+        let _ = image
+            .call(&mut guest, fuel)
+            .and_then(|mut call| call.invoke(func(&image, "f"), &[]).map(|_| ()));
+        let mut call = image.call(&mut guest, 10_000).unwrap();
+        let seen = call.invoke(func(&image, "f"), &[]).unwrap();
+        assert_eq!(
+            seen,
+            [Value::I32(501_712)],
+            "fuel {fuel} 에서 멈춘 호출이 상태를 남겼습니다"
+        );
+    }
+}
+
+const MEMORY_CALLS: &str = r#"(module (memory (export "memory") 2 2)
+  (data (i32.const 4090) "0123456789abcdef")
+  (data $passive "the quick brown fox jumps over the lazy dog")
+  (func (export "fill") (param i32 i32 i32)
+    (memory.fill (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "copy") (param i32 i32 i32)
+    (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "init") (param i32 i32 i32)
+    (memory.init $passive (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "store") (param i32 i64)
+    (i64.store (local.get 0) (local.get 1)))
+  (func (export "store16") (param i32 i32)
+    (i32.store16 (local.get 0) (local.get 1)))
+  (func (export "load") (param i32) (result i64)
+    (i64.load (local.get 0)))
+  (func (export "load8") (param i32) (result i32)
+    (i32.load8_s (local.get 0))))"#;
+
+#[test]
+fn paged_memory_behaves_like_flat_memory() {
+    const SIZE: usize = 2 * 65_536;
+    let module = parse(MEMORY_CALLS);
+    let passive = b"the quick brown fox jumps over the lazy dog";
+    let mut start = vec![0u8; SIZE];
+    start[4090..4106].copy_from_slice(b"0123456789abcdef");
+    let image = Image::new(&module, 10_000).unwrap();
+    let mut guest = image.guest();
+    let mut rng = Rng::new(4096);
+    let near = |rng: &mut Rng| match rng.below(8) {
+        0 => rng.below(SIZE + 20),
+        _ => (rng.below(5) * 4096 + SIZE * rng.below(2) + 20).saturating_sub(rng.below(40)),
+    };
+    for round in 0..200 {
+        let mut flat = start.clone();
+        let mut call = image.call(&mut guest, 10_000_000).unwrap();
+        for _ in 0..40 {
+            let (d, s) = (near(&mut rng), near(&mut rng));
+            let n = [0, 1, 9, 4096, 9000][rng.below(5)];
+            let at = |n: usize| Value::I32(n as i32);
+            let fits = |from: usize, n: usize, len: usize| from + n <= len;
+            let word = rng.next_u64();
+            let mut answer = None;
+            let (name, args, ok) = match rng.below(7) {
+                0 => (
+                    "fill",
+                    vec![at(d), at(word as u8 as usize), at(n)],
+                    fits(d, n, SIZE),
+                ),
+                1 => (
+                    "copy",
+                    vec![at(d), at(s), at(n)],
+                    fits(d, n, SIZE) && fits(s, n, SIZE),
+                ),
+                2 => {
+                    let (from, n) = (rng.below(50), rng.below(50));
+                    let ok = fits(from, n, passive.len()) && fits(d, n, SIZE);
+                    if ok {
+                        flat[d..d + n].copy_from_slice(&passive[from..from + n]);
+                    }
+                    ("init", vec![at(d), at(from), at(n)], ok)
+                }
+                3 => (
+                    "store",
+                    vec![at(d), Value::I64(word as i64)],
+                    fits(d, 8, SIZE),
+                ),
+                4 => (
+                    "store16",
+                    vec![at(d), Value::I32(word as i32)],
+                    fits(d, 2, SIZE),
+                ),
+                5 => {
+                    let ok = fits(d, 8, SIZE);
+                    answer = ok.then(|| {
+                        Value::I64(i64::from_le_bytes(flat[d..d + 8].try_into().unwrap()))
+                    });
+                    ("load", vec![at(d)], ok)
+                }
+                _ => {
+                    answer = flat.get(d).map(|byte| Value::I32(i32::from(*byte as i8)));
+                    ("load8", vec![at(d)], fits(d, 1, SIZE))
+                }
+            };
+            match name {
+                "fill" if ok => flat[d..d + n].fill(word as u8),
+                "copy" if ok => flat.copy_within(s..s + n, d),
+                "store" if ok => flat[d..d + 8].copy_from_slice(&word.to_le_bytes()),
+                "store16" if ok => {
+                    flat[d..d + 2].copy_from_slice(&(word as u16).to_le_bytes());
+                }
+                _ => {}
+            }
+            match call.invoke(func(&image, name), &args) {
+                Ok(results) => {
+                    assert!(ok, "{name} {args:?} 가 범위를 벗어났는데 통과했습니다");
+                    assert_eq!(results.first().copied(), answer, "{name} {args:?}");
+                }
+                Err(error) => {
+                    assert!(!ok, "{name} {args:?}: {error}");
+                    assert_eq!(error.kind(), ErrorKind::Trap);
+                }
+            }
+        }
+        for at in (0..SIZE).step_by(4096) {
+            let page = call.read::<4096>(0, at as u64).unwrap();
+            assert!(page[..] == flat[at..at + 4096], "{round}: {at} 의 페이지");
+        }
+    }
 }
 
 #[test]
@@ -396,6 +697,5 @@ fn call_indirect_reads_the_table_index_as_leb128() {
     wasm.extend_from_slice(&[10, 15, 2, 4, 0, 0x41, 7, 0x0b]);
     wasm.extend_from_slice(&[8, 0, 0x41, 0, 0x11, 0, 0x80, 0, 0x0b]);
     let module = Arc::new(Module::parse(&wasm).expect("두 바이트 테이블 번호도 0 입니다"));
-    let mut inst = Instance::instantiate(&module, 10_000, 1 << 20).unwrap();
-    assert_eq!(inst.call_export("f", vec![]).unwrap(), vec![Value::I32(7)]);
+    assert_eq!(call(&module, &[]).unwrap(), vec![Value::I32(7)]);
 }

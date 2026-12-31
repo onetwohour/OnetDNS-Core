@@ -5,7 +5,7 @@ mod table;
 pub mod engine;
 pub mod loader;
 pub mod presets;
-pub mod regex;
+mod regex;
 pub mod safesearch;
 pub mod services;
 

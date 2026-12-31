@@ -2,6 +2,28 @@ use crate::keys::Config;
 use crate::settings::entries::{UpdatePolicyRule, WhenDown};
 
 #[test]
+fn policy_suffixes_are_domain_names() {
+    let load = |suffix: &str| {
+        Config::from_toml_str(&format!(
+            "[[policy]]\naction = \"block\"\nsuffixes = [\"{suffix}\"]\n"
+        ))
+    };
+    for valid in [
+        "ads.example",
+        ".ads.example",
+        "ads.example.",
+        ".",
+        "광고.example",
+    ] {
+        assert!(load(valid).is_ok(), "{valid}");
+    }
+    let long_label = "a".repeat(64);
+    for invalid in ["", "ads..example", long_label.as_str()] {
+        assert!(load(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn update_policy_rejects_fail_open_inputs() {
     let canonical = r#"
 [[tsig_keys]]

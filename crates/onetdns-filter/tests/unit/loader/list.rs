@@ -253,22 +253,7 @@ fn describe(parts: EngineParts) -> Vec<String> {
         "rewrite exceptions: {:?}",
         parts.rewrite_exceptions
     ));
-    out.push(format!(
-        "regex: {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-        parts.regex_block,
-        parts.regex_allow,
-        parts.regex_block_important,
-        parts.regex_allow_important,
-        parts.regex_refuse,
-        parts.regex_nodata,
-        parts.regex_no_response,
-        parts.regex_nxdomain,
-        parts.regex_rewrites,
-        parts.regex_typed_block,
-        parts.regex_typed_block_except,
-        parts.regex_typed_allow,
-        parts.regex_typed_allow_except,
-    ));
+    out.push(format!("regexes: {:?}", parts.regexes));
     out.push(format!("clients: {:?}", parts.client_rules));
     out.push(format!("sources: {:?}", parts.sources));
 

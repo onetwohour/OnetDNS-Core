@@ -7,6 +7,11 @@ pub fn configured_name_key(raw: &str) -> Option<Vec<u8>> {
         .map(|name| name.canonical_key())
 }
 
+pub fn configured_suffix(raw: &str) -> Option<onetdns_proto::Name> {
+    let name = Some(raw.trim()).filter(|name| !name.is_empty())?;
+    onetdns_proto::Name::from_str(name.trim_start_matches('.')).ok()
+}
+
 pub(super) fn valid_qtype(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_uppercase().as_str(),

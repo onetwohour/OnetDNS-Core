@@ -95,6 +95,19 @@ fn rejects_excessive_depth_and_duplicate_keys() {
 }
 
 #[test]
+fn the_deepest_value_takes_a_quarter_of_the_smallest_stack_at_most() {
+    let deepest = "{\"a\":".repeat(MAX_JSON_DEPTH) + "1" + &"}".repeat(MAX_JSON_DEPTH);
+    let run = move || {
+        let value = parse(&deepest).unwrap();
+        assert_eq!(value.clone(), value);
+        assert_eq!(value.to_text(), deepest);
+        assert!(!format!("{value:?}").is_empty());
+    };
+    let thread = std::thread::Builder::new().stack_size((1 << 20) / 4);
+    thread.spawn(run).unwrap().join().unwrap();
+}
+
+#[test]
 fn brackets_in_a_string_cost_what_other_text_costs() {
     let text = |byte: &str| format!("[\"{}\"]", byte.repeat(1000));
     assert_eq!(memory_bound(&text("[")), memory_bound(&text("a")));

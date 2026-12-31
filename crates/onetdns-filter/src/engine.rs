@@ -20,7 +20,7 @@ pub use local_zone::{LocalZoneAction, LocalZoneSet, StaticAnswer, StaticZone};
 pub(crate) use name::separates;
 pub use name::{normalize_str, NameKey};
 pub use parts::EngineParts;
-pub use pattern::RegexRule;
+pub use pattern::{RegexAction, RegexRule, TypeSet};
 pub use report::{FilterLoadReport, RuleHits, RuleKind, SourceStat};
 pub(crate) use rewrite::Rewrite;
 pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
@@ -29,12 +29,10 @@ pub use shared::SharedFilter;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use onetdns_core::{BlockResponse, NetIndex, RewriteTarget};
-use onetdns_proto::RecordType;
+use onetdns_core::{BlockResponse, NetIndex};
 
-use crate::regex::Regex;
 use client::{ClientPolicies, ClientRuleIndex};
-use pattern::{build_regexes, compile_isolated, compile_with, CompiledRegex, RegexMatcher};
+use pattern::Regexes;
 use rewrite::RewriteExceptions;
 use rpz::NsdnameIndex;
 
@@ -47,24 +45,8 @@ pub struct BlockEngine {
 
     has_verdict_rules: bool,
 
-    regex_block: RegexMatcher,
-    regex_allow: RegexMatcher,
-    regex_block_important: RegexMatcher,
-    regex_allow_important: RegexMatcher,
-    regex_refuse: RegexMatcher,
-    regex_nodata: RegexMatcher,
-    regex_no_response: RegexMatcher,
-    regex_nxdomain: RegexMatcher,
-
-    regex_rewrites: Vec<(RewriteTarget, CompiledRegex)>,
-    regex_typed: Vec<(RecordType, CompiledRegex)>,
-    regex_typed_except: Vec<(Vec<RecordType>, CompiledRegex)>,
-    regex_typed_allow: Vec<(RecordType, CompiledRegex)>,
-    regex_typed_allow_except: Vec<(Vec<RecordType>, CompiledRegex)>,
-
+    regexes: Regexes,
     rewrite_exceptions: RewriteExceptions,
-
-    client_rule_regex: Vec<Option<Regex>>,
     client_rule_index: ClientRuleIndex,
 
     rpz_client_ip_nets: NetIndex,
@@ -82,41 +64,16 @@ impl BlockEngine {
     pub fn new(mut parts: EngineParts, default_block: BlockResponse) -> Self {
         parts.finalize_domain_sets();
         let has_verdict_rules = parts.domain_sets().iter().any(|set| !set.is_empty())
-            || !parts.regex_block.is_empty()
-            || !parts.regex_allow.is_empty()
-            || !parts.regex_block_important.is_empty()
-            || !parts.regex_allow_important.is_empty()
-            || !parts.regex_refuse.is_empty()
-            || !parts.regex_nodata.is_empty()
-            || !parts.regex_no_response.is_empty()
-            || !parts.regex_nxdomain.is_empty()
-            || !parts.regex_rewrites.is_empty()
-            || !parts.regex_typed_block.is_empty()
-            || !parts.regex_typed_block_except.is_empty()
+            || !parts.regexes.is_empty()
             || !parts.rewrites.is_empty()
             || !parts.local_zones.is_empty()
             || !parts.client_rules.is_empty()
             || !parts.rpz_qnames.is_empty()
             || !parts.rpz_client_ip.is_empty();
-        let regex_block = build_regexes(&parts.regex_block);
-        let regex_allow = build_regexes(&parts.regex_allow);
-        let regex_block_important = build_regexes(&parts.regex_block_important);
-        let regex_allow_important = build_regexes(&parts.regex_allow_important);
-        let regex_refuse = build_regexes(&parts.regex_refuse);
-        let regex_nodata = build_regexes(&parts.regex_nodata);
-        let regex_no_response = build_regexes(&parts.regex_no_response);
-        let regex_nxdomain = build_regexes(&parts.regex_nxdomain);
-        let regex_rewrites = compile_with(&parts.regex_rewrites);
-        let regex_typed = compile_with(&parts.regex_typed_block);
-        let regex_typed_except = compile_with(&parts.regex_typed_block_except);
-        let regex_typed_allow = compile_with(&parts.regex_typed_allow);
-        let regex_typed_allow_except = compile_with(&parts.regex_typed_allow_except);
+        let regexes = Regexes::new(&parts.regexes, &parts.client_rules);
+        parts.report.rules_skipped += regexes.refused();
+        parts.report.invalid_regex += regexes.refused();
         let rewrite_exceptions = RewriteExceptions::new(&parts.rewrite_exceptions);
-        let client_rule_regex = parts
-            .client_rules
-            .iter()
-            .map(|r| r.regex.as_deref().and_then(compile_isolated))
-            .collect();
         let client_rule_index = ClientRuleIndex::new(&parts.client_rules);
         let rpz_client_ip_nets = rpz::net_index(&parts.rpz_client_ip);
         let rpz_ip_nets = rpz::net_index(&parts.rpz_ip);
@@ -127,21 +84,8 @@ impl BlockEngine {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             parts,
             has_verdict_rules,
-            regex_block,
-            regex_allow,
-            regex_block_important,
-            regex_allow_important,
-            regex_refuse,
-            regex_nodata,
-            regex_no_response,
-            regex_nxdomain,
-            regex_rewrites,
-            regex_typed,
-            regex_typed_except,
-            regex_typed_allow,
-            regex_typed_allow_except,
+            regexes,
             rewrite_exceptions,
-            client_rule_regex,
             client_rule_index,
             rpz_client_ip_nets,
             rpz_ip_nets,

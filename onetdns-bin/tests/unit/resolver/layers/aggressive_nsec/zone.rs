@@ -81,9 +81,7 @@ fn aggressive_nsec3_candidate_lookup_has_a_total_hash_budget() {
                 RData::Unknown(RecordType::NSEC3.0, rdata),
             )
         };
-        let root_hash: [u8; 20] = onetdns_dnssec::nsec3_hash(&root, &[], iterations)
-            .try_into()
-            .unwrap();
+        let root_hash = onetdns_dnssec::nsec3_hash(&root, &[], iterations);
         let mut zone = NsecZoneEntry::default();
         for record in [
             nsec3_record(root_hash, [0xff; 20]),
@@ -97,15 +95,9 @@ fn aggressive_nsec3_candidate_lookup_has_a_total_hash_budget() {
         zone
     };
 
-    let within_budget = build_zone(62);
+    assert!(build_zone(0).nsec3_candidates(&qname, 0).is_some());
     assert!(
-        !within_budget.denial_candidates(&qname).1.is_empty(),
-        "130×63=8,190 SHA 라운드는 후보를 반환해야 한다"
-    );
-
-    let over_budget = build_zone(63);
-    assert!(
-        over_budget.denial_candidates(&qname).1.is_empty(),
-        "후보 탐색도 8,192 SHA 라운드 뒤 다음 이름 해시 전에 닫혀야 한다"
+        build_zone(150).nsec3_candidates(&qname, 0).is_none(),
+        "후보 탐색이 증명 하나에 허용한 해시보다 많이 계산했습니다"
     );
 }

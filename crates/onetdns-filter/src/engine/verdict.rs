@@ -11,7 +11,7 @@ use super::client::{rule_key, ClientPolicy, ClientRule, FilterClient};
 use super::domain_set::{DomainSet, NO_SOURCE};
 use super::local_zone::{LocalZoneAction, StaticAnswer};
 use super::name::NameKey;
-use super::pattern::{CompiledRegex, RegexMatcher};
+use super::pattern::{RegexAction, RegexRule};
 use super::rewrite::RewriteValue;
 use super::rpz::RpzTrigger;
 use super::BlockEngine;
@@ -55,20 +55,6 @@ impl<'a> Matched<'a> {
     }
 }
 
-fn applied<'a>(rule: &'a CompiledRegex, q: &Query) -> Matched<'a> {
-    if q.count {
-        rule.hits.record();
-    }
-    Matched {
-        rule: &rule.pattern,
-        source: rule.source,
-    }
-}
-
-fn regex<'a>(regexes: &'a RegexMatcher, q: &Query) -> Option<Matched<'a>> {
-    regexes.find(q.key).map(|rule| applied(rule, q))
-}
-
 type Classified<'a> = (FilterVerdict, MatchStage, Option<Matched<'a>>);
 
 struct Query<'a, 'c> {
@@ -78,6 +64,7 @@ struct Query<'a, 'c> {
     policy: Option<&'a ClientPolicy>,
     count: bool,
     local_zone: OnceCell<Option<(&'a str, &'a LocalZoneAction)>>,
+    regexes: OnceCell<Vec<u32>>,
 }
 
 impl<'e> FilterClient<'e, '_> {
@@ -200,6 +187,7 @@ impl BlockEngine {
             policy,
             count,
             local_zone: OnceCell::new(),
+            regexes: OnceCell::new(),
         };
         let early = self
             .client_policy(&q)
@@ -256,21 +244,15 @@ impl BlockEngine {
         }
         let key = q.key;
         let tags: &[String] = q.policy.map(|pol| pol.tags()).unwrap_or(&[]);
-        let applies = |i: usize, r: &ClientRule| {
-            if r.regex.is_some() {
-                match self.client_rule_regex.get(i).and_then(|o| o.as_ref()) {
-                    Some(re) if re.is_match(key) => {}
-                    _ => return false,
-                }
-            }
-            r.applies(key, q.client, tags)
-        };
+        let first_client_rule = self.parts.regexes.len();
+        let by_regex = self.regex_matches(q).iter();
+        let by_regex = by_regex.filter_map(|&at| (at as usize).checked_sub(first_client_rule));
         // The first allowing rule in list order wins, then the first blocking one.
         let (mut allow, mut block) = (None, None);
-        for i in self.client_rule_index.candidates(key) {
-            let r = &rules[i];
+        for i in self.client_rule_index.candidates(key).chain(by_regex) {
+            let r: &ClientRule = &rules[i];
             let first = if r.allow { &mut allow } else { &mut block };
-            if first.is_none_or(|first| i < first) && applies(i, r) {
+            if first.is_none_or(|first| i < first) && r.applies(key, q.client, tags) {
                 *first = Some(i);
             }
         }
@@ -292,7 +274,7 @@ impl BlockEngine {
     fn important_allow<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let m = self
             .lookup(&self.parts.allow_important, q)
-            .or_else(|| regex(&self.regex_allow_important, q))?;
+            .or_else(|| self.regex(q, |action| *action == RegexAction::AllowImportant))?;
         Some((FilterVerdict::Allow, MatchStage::ImportantAllow, Some(m)))
     }
 
@@ -306,14 +288,14 @@ impl BlockEngine {
         }
         let m = self
             .coded(&self.parts.no_response, q, RewriteValue::NoResponse)
-            .or_else(|| self.coded_regex(&self.regex_no_response, q, RewriteValue::NoResponse))?;
+            .or_else(|| self.coded_regex(q, RewriteValue::NoResponse))?;
         Some((FilterVerdict::Drop, MatchStage::NoResponse, Some(m)))
     }
 
     fn important_block<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let m = self
             .lookup(&self.parts.block_important, q)
-            .or_else(|| regex(&self.regex_block_important, q))?;
+            .or_else(|| self.regex(q, |action| *action == RegexAction::BlockImportant))?;
         Some((
             FilterVerdict::Block(self.default_block),
             MatchStage::ImportantBlock,
@@ -341,7 +323,7 @@ impl BlockEngine {
         }
         if let Some(m) = self
             .coded(&self.parts.rewrite_refuse, q, RewriteValue::Refused)
-            .or_else(|| self.coded_regex(&self.regex_refuse, q, RewriteValue::Refused))
+            .or_else(|| self.coded_regex(q, RewriteValue::Refused))
         {
             return refused(m);
         }
@@ -362,7 +344,7 @@ impl BlockEngine {
         }
         let m = self
             .coded(&self.parts.rewrite_nodata, q, RewriteValue::NoData)
-            .or_else(|| self.coded_regex(&self.regex_nodata, q, RewriteValue::NoData))?;
+            .or_else(|| self.coded_regex(q, RewriteValue::NoData))?;
         Some((
             FilterVerdict::Block(BlockResponse::NoData),
             MatchStage::NoData,
@@ -376,10 +358,8 @@ impl BlockEngine {
         rpz: Option<&RpzTrigger<'a>>,
     ) -> Option<Classified<'a>> {
         let key = q.key;
-        let answer_lifted = |t: &RewriteTarget| {
-            self.rewrite_exceptions
-                .lift(key, |v| matches!(v, RewriteValue::Answer(a) if a == t))
-        };
+        let answer_lifted =
+            |t: &RewriteTarget| self.lifted(q, |v| matches!(v, RewriteValue::Answer(a) if a == t));
         if let Some((name, rewrite)) = self.parts.rewrites.get(key, answer_lifted) {
             if q.count {
                 rewrite.hits.record();
@@ -414,14 +394,18 @@ impl BlockEngine {
             }
             _ => {}
         }
-        let (t, rule) = self
-            .regex_rewrites
-            .iter()
-            .find(|(t, rule)| rule.regex.is_match(key) && !answer_lifted(t))?;
+        let mut target = None;
+        let m = self.regex(q, |action| match action {
+            RegexAction::Rewrite(RewriteValue::Answer(t)) if !answer_lifted(t) => {
+                target = Some(t.clone());
+                true
+            }
+            _ => false,
+        })?;
         Some((
-            FilterVerdict::Rewrite(t.clone()),
+            FilterVerdict::Rewrite(target?),
             MatchStage::Rewrite,
-            Some(applied(rule, q)),
+            Some(m),
         ))
     }
 
@@ -436,12 +420,12 @@ impl BlockEngine {
         if let Some(found) = self.rpz_at(q, rpz, MatchStage::Allow) {
             return Some(found);
         }
-        let m = regex(&self.regex_allow, q)?;
+        let m = self.regex(q, |action| *action == RegexAction::Allow)?;
         Some((FilterVerdict::Allow, MatchStage::RegexAllow, Some(m)))
     }
 
     fn typed_allow<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
-        let (key, qtype) = (q.key, q.qtype);
+        let qtype = q.qtype;
         let allowed = |stage, m| Some((FilterVerdict::Allow, stage, Some(m)));
         for (excluded, set) in &self.parts.typed_allow_except {
             if !excluded.contains(&qtype) {
@@ -457,17 +441,8 @@ impl BlockEngine {
                 }
             }
         }
-        for (excluded, rule) in &self.regex_typed_allow_except {
-            if !excluded.contains(&qtype) && rule.regex.is_match(key) {
-                return allowed(MatchStage::RegexAllow, applied(rule, q));
-            }
-        }
-        for (t, rule) in &self.regex_typed_allow {
-            if *t == qtype && rule.regex.is_match(key) {
-                return allowed(MatchStage::RegexAllow, applied(rule, q));
-            }
-        }
-        None
+        let applies = |action: &RegexAction| matches!(action, RegexAction::AllowTyped(types) if types.contains(qtype));
+        allowed(MatchStage::RegexAllow, self.regex(q, applies)?)
     }
 
     fn block<'a>(
@@ -489,15 +464,14 @@ impl BlockEngine {
             self.local_zone_hit(q, zone);
             return blocked(MatchStage::Block, Matched::unlisted(zone));
         }
-        if let Some(m) = regex(&self.regex_block, q) {
-            return blocked(MatchStage::RegexBlock, m);
-        }
-        let m = self.coded_regex(&self.regex_nxdomain, q, RewriteValue::NxDomain)?;
+        let m = self
+            .regex(q, |action| *action == RegexAction::Block)
+            .or_else(|| self.coded_regex(q, RewriteValue::NxDomain))?;
         blocked(MatchStage::RegexBlock, m)
     }
 
     fn typed_block<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
-        let (key, qtype) = (q.key, q.qtype);
+        let qtype = q.qtype;
         let blocked = |m| {
             Some((
                 FilterVerdict::Block(self.default_block),
@@ -519,17 +493,8 @@ impl BlockEngine {
                 }
             }
         }
-        for (excluded, rule) in &self.regex_typed_except {
-            if !excluded.contains(&qtype) && rule.regex.is_match(key) {
-                return blocked(applied(rule, q));
-            }
-        }
-        for (t, rule) in &self.regex_typed {
-            if *t == qtype && rule.regex.is_match(key) {
-                return blocked(applied(rule, q));
-            }
-        }
-        None
+        let applies = |action: &RegexAction| matches!(action, RegexAction::BlockTyped(types) if types.contains(qtype));
+        blocked(self.regex(q, applies)?)
     }
 
     fn local_zone<'a>(&'a self, q: &Query<'a, '_>) -> Option<(&'a str, &'a LocalZoneAction)> {
@@ -580,7 +545,7 @@ impl BlockEngine {
         code: RewriteValue,
     ) -> Option<Matched<'a>> {
         let (rule, source) = set.find(q.key, false)?;
-        if self.rewrite_exceptions.lift(q.key, |v| *v == code) {
+        if self.lifted(q, |v| *v == code) {
             return None;
         }
         if q.count {
@@ -589,17 +554,45 @@ impl BlockEngine {
         Some(Matched { rule, source })
     }
 
-    fn coded_regex<'a>(
-        &'a self,
-        regexes: &'a RegexMatcher,
+    fn coded_regex(&self, q: &Query, code: RewriteValue) -> Option<Matched<'_>> {
+        self.regex(q, |action| match action {
+            RegexAction::Rewrite(value) => *value == code && !self.lifted(q, |v| *v == code),
+            _ => false,
+        })
+    }
+
+    fn lifted(&self, q: &Query, is_value: impl Fn(&RewriteValue) -> bool) -> bool {
+        let lifts = |value: &Option<RewriteValue>| value.as_ref().is_none_or(&is_value);
+        self.rewrite_exceptions.any(q.key, lifts)
+            || self.matched(q).any(|(_, rule)| match &rule.action {
+                RegexAction::LiftRewrite(value) => lifts(value),
+                _ => false,
+            })
+    }
+
+    fn regex_matches<'q>(&self, q: &'q Query) -> &'q [u32] {
+        q.regexes.get_or_init(|| self.regexes.matches(q.key))
+    }
+
+    fn matched<'a>(&'a self, q: &'a Query) -> impl Iterator<Item = (usize, &'a RegexRule)> {
+        let numbers = self.regex_matches(q).iter().map(|&at| at as usize);
+        numbers.map_while(|at| Some((at, self.parts.regexes.get(at)?)))
+    }
+
+    fn regex(
+        &self,
         q: &Query,
-        code: RewriteValue,
-    ) -> Option<Matched<'a>> {
-        let rule = regexes.find(q.key)?;
-        if self.rewrite_exceptions.lift(q.key, |v| *v == code) {
-            return None;
+        mut applies: impl FnMut(&RegexAction) -> bool,
+    ) -> Option<Matched<'_>> {
+        let (at, _) = self.matched(q).find(|(_, rule)| applies(&rule.action))?;
+        if q.count {
+            self.regexes.record_hit(at);
         }
-        Some(applied(rule, q))
+        let rule = &self.parts.regexes[at];
+        Some(Matched {
+            rule: &rule.pattern,
+            source: rule.source,
+        })
     }
 
     #[inline]

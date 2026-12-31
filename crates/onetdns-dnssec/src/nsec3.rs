@@ -1,4 +1,5 @@
-use onetdns_proto::{Name, RData, Reader, Record, RecordType};
+use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::{Name, RData, Reader, Record, RecordType, ResponseCode};
 
 use crate::nsec::{
     cuts_off_below, lacks_type, parse_type_bitmaps, type_bitmap_has, type_bitmaps_valid,
@@ -8,47 +9,81 @@ use crate::nsec::{
 /// What BIND, Unbound, PowerDNS and Knot allow.
 pub const MAX_NSEC3_ITERATIONS: u16 = 150;
 
-/// SHA-1 calls one proof may spend: a deep name multiplies the iterations.
-const MAX_NSEC3_HASH_ROUNDS: usize = 8_192;
+/// Denying the deepest names in use, IPv6 reverse names, hashes 34 ancestors and a wildcard.
+const MAX_NSEC3_BLOCKS: usize = 35 * (2 + MAX_NSEC3_ITERATIONS as usize);
 
-#[derive(Default)]
-pub struct Nsec3HashBudget {
-    used: usize,
-}
-
-impl Nsec3HashBudget {
-    pub fn hash(&mut self, name: &Name, salt: &[u8], iterations: u16) -> Option<Vec<u8>> {
-        let rounds = usize::from(iterations) + 1;
-        let next = self.used.checked_add(rounds)?;
-        if next > MAX_NSEC3_HASH_ROUNDS {
-            return None;
-        }
-        self.used = next;
-        Some(nsec3_hash(name, salt, iterations))
-    }
-}
+pub type Nsec3Hash = [u8; 20];
 
 /// RFC 5155: SHA1(name || salt), then SHA1(previous || salt) `iterations` more times.
-pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Vec<u8> {
+pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Nsec3Hash {
+    let mut wire = Vec::with_capacity(MAX_NAME_LEN);
+    name.push_canonical_key(&mut wire);
+    hash_wire(&[], &wire, salt, iterations)
+}
+
+fn hash_wire(label: &[u8], name: &[u8], salt: &[u8], iterations: u16) -> Nsec3Hash {
     #[cfg(test)]
     tests::HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
     use sha1::{Digest, Sha1};
-    let mut wire = Vec::new();
-    name.push_canonical_key(&mut wire);
-    let mut hash: [u8; 20] = Sha1::new()
-        .chain_update(&wire)
-        .chain_update(salt)
-        .finalize()
-        .into();
+    let first = Sha1::new().chain_update(label).chain_update(name);
+    let mut hash: Nsec3Hash = first.chain_update(salt).finalize().into();
     for _ in 0..iterations {
-        hash = Sha1::new()
-            .chain_update(hash)
-            .chain_update(salt)
-            .finalize()
-            .into();
+        let next = Sha1::new().chain_update(hash).chain_update(salt);
+        hash = next.finalize().into();
     }
-    hash.to_vec()
+    hash
 }
+
+pub struct Nsec3Hashes<'a> {
+    name: &'a Name,
+    wire: Vec<u8>,
+    salt: &'a [u8],
+    iterations: u16,
+    blocks_left: usize,
+    kept: Vec<(&'static [u8], usize, Nsec3Hash)>,
+}
+
+impl<'a> Nsec3Hashes<'a> {
+    pub fn new(name: &'a Name, salt: &'a [u8], iterations: u16) -> Self {
+        let mut wire = Vec::with_capacity(MAX_NAME_LEN);
+        name.push_canonical_key(&mut wire);
+        Self {
+            name,
+            wire,
+            salt,
+            iterations,
+            blocks_left: MAX_NSEC3_BLOCKS,
+            kept: Vec::new(),
+        }
+    }
+
+    pub fn ancestor(&mut self, labels: usize) -> Option<Nsec3Hash> {
+        self.hash(b"", labels)
+    }
+
+    pub fn wildcard(&mut self, labels: usize) -> Option<Nsec3Hash> {
+        self.hash(b"\x01*", labels)
+    }
+
+    fn hash(&mut self, label: &'static [u8], ancestor: usize) -> Option<Nsec3Hash> {
+        let mut kept = self.kept.iter();
+        if let Some(&(_, _, hash)) = kept.find(|kept| (kept.0, kept.1) == (label, ancestor)) {
+            return Some(hash);
+        }
+        let above = self.name.num_labels().saturating_sub(ancestor);
+        let labels = self.name.labels().take(above);
+        let name = &self.wire[labels.map(|label| label.len() + 1).sum()..];
+        let blocks = |len: usize| (len + self.salt.len() + SHA1_PADDING).div_ceil(64);
+        let spent = blocks(label.len() + name.len())
+            + usize::from(self.iterations) * blocks(size_of::<Nsec3Hash>());
+        self.blocks_left = self.blocks_left.checked_sub(spent)?;
+        let hash = hash_wire(label, name, self.salt, self.iterations);
+        self.kept.push((label, ancestor, hash));
+        Some(hash)
+    }
+}
+
+const SHA1_PADDING: usize = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nsec3 {
@@ -138,9 +173,13 @@ impl<'a> Nsec3Ref<'a> {
     pub(crate) fn has_type(self, rtype: u16) -> bool {
         type_bitmap_has(self.type_bitmap, rtype)
     }
+
+    fn opt_out(self) -> bool {
+        self.flags & 1 != 0
+    }
 }
 
-pub(crate) fn nsec3_owner_hash(rec: &Record) -> Option<[u8; 20]> {
+pub(crate) fn nsec3_owner_hash(rec: &Record) -> Option<Nsec3Hash> {
     onetdns_core::from_base32hex_array(rec.name.labels().first()?)
 }
 
@@ -171,30 +210,14 @@ pub fn nsec3_max_iterations(nsec3_records: &[Record]) -> u16 {
 struct ValidatedNsec3Record<'a> {
     source: &'a Record,
     parsed: Nsec3Ref<'a>,
-    owner: [u8; 20],
+    owner: Nsec3Hash,
 }
 
 pub(crate) struct ValidatedNsec3Set<'a> {
+    zone_labels: usize,
+    salt: &'a [u8],
+    iterations: u16,
     records: Vec<ValidatedNsec3Record<'a>>,
-}
-
-enum Nsec3NodataSelection<'a> {
-    Exact(&'a Record),
-    Expanded([&'a Record; 3]),
-}
-
-struct Nsec3NameSelection<'a> {
-    records: [&'a Record; 3],
-    relies_on_opt_out: bool,
-}
-
-impl Nsec3NodataSelection<'_> {
-    fn into_records(self) -> Vec<Record> {
-        match self {
-            Self::Exact(record) => vec![record.clone()],
-            Self::Expanded(records) => unique_records(records),
-        }
-    }
 }
 
 impl<'a> ValidatedNsec3Set<'a> {
@@ -239,153 +262,113 @@ impl<'a> ValidatedNsec3Set<'a> {
                 owner,
             });
         }
-        (!prepared.is_empty()).then_some(Self { records: prepared })
+        let (iterations, salt, zone) = expected?;
+        Some(Self {
+            zone_labels: zone.num_labels(),
+            salt,
+            iterations,
+            records: prepared,
+        })
     }
 
-    fn query_hash(&self, name: &Name, budget: &mut Nsec3HashBudget) -> Option<Vec<u8>> {
-        let params = &self.records[0].parsed;
-        budget.hash(name, params.salt, params.iterations)
+    pub(crate) fn hashes<'n>(&self, qname: &'n Name) -> Nsec3Hashes<'n>
+    where
+        'a: 'n,
+    {
+        Nsec3Hashes::new(qname, self.salt, self.iterations)
     }
 
-    fn record_lacking_type(
-        &self,
-        name: &Name,
-        qtype: u16,
-        budget: &mut Nsec3HashBudget,
-    ) -> Option<&'a Record> {
-        let query_hash = self.query_hash(name, budget)?;
-        self.records
-            .iter()
-            .find(|record| {
-                record.owner == query_hash.as_slice()
-                    && lacks_type(|rtype| record.parsed.has_type(rtype), name, qtype)
-            })
+    fn at(&self, hash: &Nsec3Hash) -> Option<&ValidatedNsec3Record<'a>> {
+        self.records.iter().find(|record| record.owner == *hash)
+    }
+
+    pub(crate) fn matching(&self, hash: &Nsec3Hash) -> Option<&'a Record> {
+        self.at(hash).map(|record| record.source)
+    }
+
+    fn lacking(&self, hash: &Nsec3Hash, name: &Name, qtype: u16) -> Option<&'a Record> {
+        self.at(hash)
+            .filter(|record| lacks_type(|rtype| record.parsed.has_type(rtype), name, qtype))
             .map(|record| record.source)
     }
 
-    pub(crate) fn matching_record(
-        &self,
-        name: &Name,
-        budget: &mut Nsec3HashBudget,
-    ) -> Option<&'a Record> {
-        self.matching(name, budget).map(|record| record.source)
-    }
-
-    fn matching(
-        &self,
-        name: &Name,
-        budget: &mut Nsec3HashBudget,
-    ) -> Option<&ValidatedNsec3Record<'a>> {
-        let query_hash = self.query_hash(name, budget)?;
-        self.records
-            .iter()
-            .find(|record| record.owner == query_hash.as_slice())
-    }
-
-    fn encloser(&self, name: &Name, budget: &mut Nsec3HashBudget) -> Option<&'a Record> {
-        self.matching(name, budget)
+    fn encloser(&self, hash: &Nsec3Hash) -> Option<&'a Record> {
+        self.at(hash)
             .filter(|record| !cuts_off_below(|rtype| record.parsed.has_type(rtype)))
             .map(|record| record.source)
     }
 
-    fn covering_record(&self, name: &Name, budget: &mut Nsec3HashBudget) -> Option<&'a Record> {
-        let query_hash = self.query_hash(name, budget)?;
+    pub(crate) fn covering(&self, hash: &Nsec3Hash) -> Option<(&'a Record, bool)> {
+        let covers = |record: &&ValidatedNsec3Record| {
+            hash_covers(&record.owner, record.parsed.next_hashed, hash)
+        };
+        let mut covering = self.records.iter().filter(covers).peekable();
+        let first = covering.peek()?.source;
+        Some((first, covering.all(|record| record.parsed.opt_out())))
+    }
+
+    fn covering_with_opt_out(&self, hash: &Nsec3Hash) -> Option<&'a Record> {
         self.records
             .iter()
-            .find(|record| hash_covers(&record.owner, record.parsed.next_hashed, &query_hash))
+            .filter(|record| record.parsed.opt_out())
+            .find(|record| hash_covers(&record.owner, record.parsed.next_hashed, hash))
             .map(|record| record.source)
     }
 
-    pub(crate) fn covering_record_with_opt_out_status(
-        &self,
-        name: &Name,
-        budget: &mut Nsec3HashBudget,
-    ) -> Option<(&'a Record, bool)> {
-        let query_hash = self.query_hash(name, budget)?;
-        let mut first = None;
-        let mut only_opt_out = true;
-        for record in &self.records {
-            if !hash_covers(&record.owner, record.parsed.next_hashed, &query_hash) {
-                continue;
-            }
-            first.get_or_insert(record.source);
-            only_opt_out &= record.parsed.flags & 1 != 0;
-        }
-        Some((first?, only_opt_out))
-    }
-
-    pub(crate) fn closest_encloser_record(
-        &self,
-        qname: &Name,
-        budget: &mut Nsec3HashBudget,
-    ) -> Option<(Name, &'a Record)> {
-        for labels in (0..qname.num_labels()).rev() {
-            let candidate = qname.suffix(labels);
-            if let Some(record) = self.matching(&candidate, budget) {
-                return (!cuts_off_below(|rtype| record.parsed.has_type(rtype)))
-                    .then_some((candidate, record.source));
+    pub(crate) fn closest_encloser(&self, hashes: &mut Nsec3Hashes) -> Option<(usize, &'a Record)> {
+        for labels in (self.zone_labels..hashes.name.num_labels()).rev() {
+            let hash = hashes.ancestor(labels)?;
+            if self.at(&hash).is_some() {
+                return Some((labels, self.encloser(&hash)?));
             }
         }
         None
     }
 
-    fn covering_record_unless_matched(
-        &self,
-        name: &Name,
-        budget: &mut Nsec3HashBudget,
-    ) -> Option<&'a Record> {
-        let query_hash = self.query_hash(name, budget)?;
-        let mut covering = None;
-        for record in &self.records {
-            if record.owner == query_hash.as_slice() {
-                return None;
-            }
-            if covering.is_none()
-                && hash_covers(&record.owner, record.parsed.next_hashed, &query_hash)
-            {
-                covering = Some(record.source);
-            }
+    fn nodata(&self, qtype: u16, hashes: &mut Nsec3Hashes) -> Option<Vec<Record>> {
+        let qname = hashes.name;
+        let hash = hashes.ancestor(qname.num_labels())?;
+        if self.at(&hash).is_some() {
+            return Some(vec![self.lacking(&hash, qname, qtype)?.clone()]);
         }
-        covering
+        let (labels, encloser) = self.closest_encloser(hashes)?;
+        let (next_closer, _) = self.covering(&hashes.ancestor(labels + 1)?)?;
+        let wildcard = wildcard_name(&qname.suffix(labels))?;
+        let wildcard = self.lacking(&hashes.wildcard(labels)?, &wildcard, qtype)?;
+        Some(unique_records([encloser, next_closer, wildcard]))
     }
 
-    fn covering_record_with_opt_out(
-        &self,
-        name: &Name,
-        budget: &mut Nsec3HashBudget,
-    ) -> Option<&'a Record> {
-        let query_hash = self.query_hash(name, budget)?;
-        self.records
-            .iter()
-            .find(|record| {
-                record.parsed.flags & 1 != 0
-                    && hash_covers(&record.owner, record.parsed.next_hashed, &query_hash)
-            })
-            .map(|record| record.source)
-    }
-
-    fn denial_relies_on_opt_out(&self, name: &Name, budget: &mut Nsec3HashBudget) -> Option<bool> {
-        let query_hash = self.query_hash(name, budget)?;
-        let mut covered = false;
-        for record in &self.records {
-            if !hash_covers(&record.owner, record.parsed.next_hashed, &query_hash) {
-                continue;
-            }
-            covered = true;
-            if record.parsed.flags & 1 == 0 {
-                return Some(false);
-            }
+    fn nonexistence(&self, hashes: &mut Nsec3Hashes) -> Option<(Vec<Record>, bool)> {
+        let (labels, encloser) = self.closest_encloser(hashes)?;
+        let (next_closer, opt_out) = self.covering(&hashes.ancestor(labels + 1)?)?;
+        let wildcard = hashes.wildcard(labels)?;
+        if self.at(&wildcard).is_some() {
+            return None;
         }
-        Some(covered)
+        let (wildcard, _) = self.covering(&wildcard)?;
+        let proof = unique_records([encloser, next_closer, wildcard]);
+        Some((proof, opt_out))
     }
 }
 
+pub fn nsec3_denial(
+    nsec3_records: &[Record],
+    qtype: u16,
+    hashes: &mut Nsec3Hashes,
+) -> Option<(ResponseCode, Vec<Record>)> {
+    let prepared = ValidatedNsec3Set::new(nsec3_records, hashes.name)?;
+    if (prepared.salt, prepared.iterations) != (hashes.salt, hashes.iterations) {
+        return None;
+    }
+    if let Some(proof) = prepared.nodata(qtype, hashes) {
+        return Some((ResponseCode::NoError, proof));
+    }
+    let (proof, opt_out) = prepared.nonexistence(hashes)?;
+    (!opt_out).then_some((ResponseCode::NXDomain, proof))
+}
+
 pub fn prove_nodata_nsec3(nsec3_records: &[Record], qname: &Name, qtype: u16) -> bool {
-    let Some(prepared) = ValidatedNsec3Set::new(nsec3_records, qname) else {
-        return false;
-    };
-    let mut budget = Nsec3HashBudget::default();
-    nsec3_nodata_selection(&prepared, qname, qtype, &mut budget).is_some()
+    nsec3_nodata_proof(nsec3_records, qname, qtype).is_some()
 }
 
 pub fn nsec3_nodata_proof(
@@ -394,30 +377,7 @@ pub fn nsec3_nodata_proof(
     qtype: u16,
 ) -> Option<Vec<Record>> {
     let prepared = ValidatedNsec3Set::new(nsec3_records, qname)?;
-    let mut budget = Nsec3HashBudget::default();
-    Some(nsec3_nodata_selection(&prepared, qname, qtype, &mut budget)?.into_records())
-}
-
-fn nsec3_nodata_selection<'a>(
-    prepared: &ValidatedNsec3Set<'a>,
-    qname: &Name,
-    qtype: u16,
-    budget: &mut Nsec3HashBudget,
-) -> Option<Nsec3NodataSelection<'a>> {
-    if let Some(exact) = prepared.record_lacking_type(qname, qtype, budget) {
-        return Some(Nsec3NodataSelection::Exact(exact));
-    }
-
-    let (ce, ce_record) = prepared.closest_encloser_record(qname, budget)?;
-    let next_closer = qname.suffix(ce.num_labels() + 1);
-    let next_record = prepared.covering_record(&next_closer, budget)?;
-    let wildcard = wildcard_name(&ce)?;
-    let wildcard_record = prepared.record_lacking_type(&wildcard, qtype, budget)?;
-    Some(Nsec3NodataSelection::Expanded([
-        ce_record,
-        next_record,
-        wildcard_record,
-    ]))
+    prepared.nodata(qtype, &mut prepared.hashes(qname))
 }
 
 /// An opt-out interval may hold unsigned delegations, so it proves a DS absent.
@@ -427,31 +387,20 @@ pub fn prove_ds_absence_nsec3(nsec3_records: &[Record], child_zone: &Name) -> bo
 
 pub fn nsec3_ds_absence_proof(nsec3_records: &[Record], child_zone: &Name) -> Option<Vec<Record>> {
     let prepared = ValidatedNsec3Set::new(nsec3_records, child_zone)?;
-    let mut budget = Nsec3HashBudget::default();
-    if let Some(proof) =
-        nsec3_nodata_selection(&prepared, child_zone, RecordType::DS.0, &mut budget)
-    {
-        return Some(proof.into_records());
-    }
-    let (ce, ce_record) = prepared.closest_encloser_record(child_zone, &mut budget)?;
-    let next_closer = child_zone.suffix(ce.num_labels() + 1);
-    let next_record = prepared.covering_record_with_opt_out(&next_closer, &mut budget)?;
-    Some(unique_records([ce_record, next_record]))
+    let mut hashes = prepared.hashes(child_zone);
+    prepared.nodata(RecordType::DS.0, &mut hashes).or_else(|| {
+        let (labels, encloser) = prepared.closest_encloser(&mut hashes)?;
+        let next_closer = prepared.covering_with_opt_out(&hashes.ancestor(labels + 1)?)?;
+        Some(unique_records([encloser, next_closer]))
+    })
 }
 
 pub fn prove_name_nonexistent_nsec3(nsec3_records: &[Record], qname: &Name) -> bool {
-    let Some(prepared) = ValidatedNsec3Set::new(nsec3_records, qname) else {
-        return false;
-    };
-    let mut budget = Nsec3HashBudget::default();
-    nsec3_name_nonexistent_selection(&prepared, qname, &mut budget).is_some()
+    nsec3_name_nonexistent_proof(nsec3_records, qname).is_some()
 }
 
 pub fn nsec3_name_nonexistent_proof(nsec3_records: &[Record], qname: &Name) -> Option<Vec<Record>> {
-    let prepared = ValidatedNsec3Set::new(nsec3_records, qname)?;
-    let mut budget = Nsec3HashBudget::default();
-    let selection = nsec3_name_nonexistent_selection(&prepared, qname, &mut budget)?;
-    Some(unique_records(selection.records))
+    Some(nsec3_name_nonexistent_proof_status(nsec3_records, qname)?.0)
 }
 
 pub fn nsec3_name_nonexistent_proof_status(
@@ -459,29 +408,7 @@ pub fn nsec3_name_nonexistent_proof_status(
     qname: &Name,
 ) -> Option<(Vec<Record>, bool)> {
     let prepared = ValidatedNsec3Set::new(nsec3_records, qname)?;
-    let mut budget = Nsec3HashBudget::default();
-    let selection = nsec3_name_nonexistent_selection(&prepared, qname, &mut budget)?;
-    Some((
-        unique_records(selection.records),
-        selection.relies_on_opt_out,
-    ))
-}
-
-fn nsec3_name_nonexistent_selection<'a>(
-    prepared: &ValidatedNsec3Set<'a>,
-    qname: &Name,
-    budget: &mut Nsec3HashBudget,
-) -> Option<Nsec3NameSelection<'a>> {
-    let (ce, ce_record) = prepared.closest_encloser_record(qname, budget)?;
-    let next_closer = qname.suffix(ce.num_labels() + 1);
-    let (next_record, relies_on_opt_out) =
-        prepared.covering_record_with_opt_out_status(&next_closer, budget)?;
-    let wildcard = wildcard_name(&ce)?;
-    let wildcard_record = prepared.covering_record_unless_matched(&wildcard, budget)?;
-    Some(Nsec3NameSelection {
-        records: [ce_record, next_record, wildcard_record],
-        relies_on_opt_out,
-    })
+    prepared.nonexistence(&mut prepared.hashes(qname))
 }
 
 pub fn prove_wildcard_expansion_nsec3(
@@ -489,15 +416,7 @@ pub fn prove_wildcard_expansion_nsec3(
     qname: &Name,
     closest_encloser_labels: usize,
 ) -> bool {
-    if closest_encloser_labels >= qname.num_labels() {
-        return false;
-    }
-    let Some(prepared) = ValidatedNsec3Set::new(nsec3_records, qname) else {
-        return false;
-    };
-    let mut budget = Nsec3HashBudget::default();
-    nsec3_wildcard_expansion_selection(&prepared, qname, closest_encloser_labels, &mut budget)
-        .is_some()
+    nsec3_wildcard_expansion_proof(nsec3_records, qname, closest_encloser_labels).is_some()
 }
 
 pub fn nsec3_wildcard_expansion_proof(
@@ -509,41 +428,10 @@ pub fn nsec3_wildcard_expansion_proof(
         return None;
     }
     let prepared = ValidatedNsec3Set::new(nsec3_records, qname)?;
-    let mut budget = Nsec3HashBudget::default();
-    Some(unique_records(nsec3_wildcard_expansion_selection(
-        &prepared,
-        qname,
-        closest_encloser_labels,
-        &mut budget,
-    )?))
-}
-
-fn nsec3_wildcard_expansion_selection<'a>(
-    prepared: &ValidatedNsec3Set<'a>,
-    qname: &Name,
-    closest_encloser_labels: usize,
-    budget: &mut Nsec3HashBudget,
-) -> Option<[&'a Record; 2]> {
-    let closest_encloser = qname.suffix(closest_encloser_labels);
-    let next_closer = qname.suffix(closest_encloser_labels + 1);
-    let closest_record = prepared.encloser(&closest_encloser, budget)?;
-    let next_record = prepared.covering_record(&next_closer, budget)?;
-    Some([closest_record, next_record])
-}
-
-/// An opt-out proof says only that the name, if present, is unsigned.
-pub fn nsec3_denial_relies_on_opt_out(nsec3_records: &[Record], qname: &Name) -> bool {
-    let Some(prepared) = ValidatedNsec3Set::new(nsec3_records, qname) else {
-        return false;
-    };
-    let mut budget = Nsec3HashBudget::default();
-    let Some((ce, _)) = prepared.closest_encloser_record(qname, &mut budget) else {
-        return false;
-    };
-    let next_closer = qname.suffix(ce.num_labels() + 1);
-    prepared
-        .denial_relies_on_opt_out(&next_closer, &mut budget)
-        .unwrap_or(false)
+    let mut hashes = prepared.hashes(qname);
+    let encloser = prepared.encloser(&hashes.ancestor(closest_encloser_labels)?)?;
+    let (next_closer, _) = prepared.covering(&hashes.ancestor(closest_encloser_labels + 1)?)?;
+    Some(unique_records([encloser, next_closer]))
 }
 
 #[cfg(test)]

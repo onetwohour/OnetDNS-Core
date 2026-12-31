@@ -88,64 +88,52 @@ impl NsecZoneEntry {
         onetdns_dnssec::hash_covers(&proof.hash, &nsec3.next_hashed, hash).then_some(proof)
     }
 
-    fn denial_candidates(&self, qname: &Name) -> (Vec<&Proof>, Vec<&Proof>) {
-        let mut nsecs = Vec::with_capacity(5);
-        Self::push(&mut nsecs, self.nsec_exact(qname));
-        if let Some((closest, proof)) = (0..qname.num_labels()).rev().find_map(|labels| {
+    fn nsec_candidates(&self, qname: &Name, apex: usize) -> Vec<&Proof> {
+        let mut proofs = Vec::with_capacity(5);
+        Self::push(&mut proofs, self.nsec_exact(qname));
+        if let Some((closest, proof)) = (apex..qname.num_labels()).rev().find_map(|labels| {
             let candidate = qname.suffix(labels);
             self.nsec_exact(&candidate).map(|proof| (candidate, proof))
         }) {
-            Self::push(&mut nsecs, Some(proof));
+            Self::push(&mut proofs, Some(proof));
             let next_closer = qname.suffix(closest.num_labels() + 1);
-            Self::push(&mut nsecs, self.nsec_covering(&next_closer));
+            Self::push(&mut proofs, self.nsec_covering(&next_closer));
             if let Some(wildcard) = wildcard_name(&closest) {
-                Self::push(&mut nsecs, self.nsec_exact(&wildcard));
-                Self::push(&mut nsecs, self.nsec_covering(&wildcard));
+                Self::push(&mut proofs, self.nsec_exact(&wildcard));
+                Self::push(&mut proofs, self.nsec_covering(&wildcard));
             }
         }
+        proofs
+    }
 
-        let mut nsec3s = Vec::with_capacity(5);
-        let Some((_, iterations, salt)) = self
-            .nsec3_parameters
-            .as_ref()
-            .filter(|(_, iterations, _)| *iterations <= onetdns_dnssec::MAX_NSEC3_ITERATIONS)
-            .filter(|_| !self.nsec3.is_empty())
-        else {
-            return (nsecs, nsec3s);
-        };
-        let (salt, iterations) = (salt.as_slice(), *iterations);
-        let mut hash_budget = onetdns_dnssec::Nsec3HashBudget::default();
-        let Some(qhash) = hash_budget.hash(qname, salt, iterations) else {
-            return (nsecs, Vec::new());
-        };
-        Self::push(&mut nsec3s, self.nsec3_exact(&qhash));
-        let mut closest_match = None;
-        for labels in (0..qname.num_labels()).rev() {
-            let candidate = qname.suffix(labels);
-            let Some(hash) = hash_budget.hash(&candidate, salt, iterations) else {
-                return (nsecs, Vec::new());
-            };
-            if let Some(proof) = self.nsec3_exact(&hash) {
-                closest_match = Some((candidate, proof));
-                break;
-            }
+    fn nsec3_candidates<'a>(
+        &'a self,
+        qname: &'a Name,
+        apex: usize,
+    ) -> Option<(Vec<&'a Proof>, onetdns_dnssec::Nsec3Hashes<'a>)> {
+        let (_, iterations, salt) = self.nsec3_parameters.as_ref()?;
+        if self.nsec3.is_empty() {
+            return None;
         }
-        if let Some((closest, proof)) = closest_match {
-            Self::push(&mut nsec3s, Some(proof));
-            let next_closer = qname.suffix(closest.num_labels() + 1);
-            let Some(next_hash) = hash_budget.hash(&next_closer, salt, iterations) else {
-                return (nsecs, Vec::new());
-            };
-            Self::push(&mut nsec3s, self.nsec3_covering(&next_hash));
-            if let Some(wildcard) = wildcard_name(&closest) {
-                let Some(wildcard_hash) = hash_budget.hash(&wildcard, salt, iterations) else {
-                    return (nsecs, Vec::new());
-                };
-                Self::push(&mut nsec3s, self.nsec3_exact(&wildcard_hash));
-                Self::push(&mut nsec3s, self.nsec3_covering(&wildcard_hash));
-            }
+        let mut hashes = onetdns_dnssec::Nsec3Hashes::new(qname, salt, *iterations);
+        let labels = qname.num_labels();
+        if let Some(exact) = self.nsec3_exact(&hashes.ancestor(labels)?) {
+            return Some((vec![exact], hashes));
         }
-        (nsecs, nsec3s)
+        for encloser in (apex..labels).rev() {
+            let Some(proof) = self.nsec3_exact(&hashes.ancestor(encloser)?) else {
+                continue;
+            };
+            let next_closer = hashes.ancestor(encloser + 1)?;
+            let wildcard = hashes.wildcard(encloser)?;
+            let mut proofs = Vec::with_capacity(4);
+            Self::push(&mut proofs, Some(proof));
+            Self::push(&mut proofs, self.nsec3_covering(&next_closer));
+            Self::push(&mut proofs, self.nsec3_exact(&wildcard));
+            Self::push(&mut proofs, self.nsec3_covering(&wildcard));
+            return Some((proofs, hashes));
+        }
+        None
     }
 
     fn push<'a>(proofs: &mut Vec<&'a Proof>, proof: Option<&'a Proof>) {
@@ -181,40 +169,36 @@ impl NsecZone {
             self.used.store(true, Ordering::Relaxed);
         }
         let zone = &self.entry;
-        let (nsec_proofs, nsec3_proofs) = zone.denial_candidates(qname);
-        let nsecs: Vec<Record> = nsec_proofs
-            .iter()
-            .flat_map(|proof| aged(&proof.records, now))
-            .collect();
-        let nsec3s: Vec<Record> = nsec3_proofs
-            .iter()
-            .flat_map(|proof| aged(&proof.records, now))
-            .collect();
         let soa_proof = zone.soa.as_deref()?;
         let soa = aged(&soa_proof.records, now).next()?;
-        let (rcode, denial) = onetdns_dnssec::nsec_name_nonexistent_proof(&nsecs, qname)
-            .map(|proof| (ResponseCode::NXDomain.0, proof))
+        let apex = soa_proof.owner.num_labels();
+        let records = |proofs: &[&Proof]| -> Vec<Record> {
+            let records = proofs.iter().flat_map(|proof| aged(&proof.records, now));
+            records.collect()
+        };
+        let mut proofs = zone.nsec_candidates(qname, apex);
+        let nsecs = records(&proofs);
+        let nsec_denial = onetdns_dnssec::nsec_name_nonexistent_proof(&nsecs, qname)
+            .map(|proof| (ResponseCode::NXDomain, proof))
             .or_else(|| {
                 onetdns_dnssec::nsec_nodata_proof(&nsecs, qname, qtype.0)
-                    .map(|proof| (ResponseCode::NoError.0, proof))
-            })
-            .or_else(|| {
-                onetdns_dnssec::nsec3_nodata_proof(&nsec3s, qname, qtype.0)
-                    .map(|proof| (ResponseCode::NoError.0, proof))
-            })
-            .or_else(|| {
-                let (proof, relies_on_opt_out) =
-                    onetdns_dnssec::nsec3_name_nonexistent_proof_status(&nsec3s, qname)?;
-                (!relies_on_opt_out).then_some((ResponseCode::NXDomain.0, proof))
-            })?;
+                    .map(|proof| (ResponseCode::NoError, proof))
+            });
+        let (rcode, denial) = match nsec_denial {
+            Some(denial) => denial,
+            None => {
+                let (nsec3_proofs, mut hashes) = zone.nsec3_candidates(qname, apex)?;
+                proofs = nsec3_proofs;
+                onetdns_dnssec::nsec3_denial(&records(&proofs), qtype.0, &mut hashes)?
+            }
+        };
         let mut proof = Vec::with_capacity(1 + denial.len());
         proof.push(soa);
         proof.extend(denial);
         let mut signatures = Vec::with_capacity(proof.len());
         for covered in &proof {
             let rrset = std::iter::once(soa_proof)
-                .chain(nsec_proofs.iter().copied())
-                .chain(nsec3_proofs.iter().copied())
+                .chain(proofs.iter().copied())
                 .find(|rrset| {
                     rrset.rtype == covered.rtype && rrset.owner.eq_ignore_case(&covered.name)
                 })?;
@@ -224,7 +208,7 @@ impl NsecZone {
                 return None;
             }
         }
-        Some((rcode, proof, signatures))
+        Some((rcode.0, proof, signatures))
     }
 }
 

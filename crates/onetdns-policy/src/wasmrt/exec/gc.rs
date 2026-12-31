@@ -1,24 +1,41 @@
-use super::memory::{oob_memory, oob_table, span};
-use super::{InstData, Store};
+use std::ops::Range;
+
+use super::memory::{oob_memory, span};
+use super::table::oob_table;
+use super::{units_for, InstData, Linked, Settled, State};
 use crate::wasmrt::op::{Cast, Extend, Op};
-use crate::wasmrt::types::{HeapType, StorageType, TypeInfo, Types, ValType};
+use crate::wasmrt::types::{HeapType, StorageType, TypeInfo, ValType};
 use crate::wasmrt::value::{Ref, Value};
 use crate::wasmrt::Error;
 
-pub(super) struct StructObj {
+#[derive(Clone, Copy)]
+struct StructObj {
     ty: &'static TypeInfo,
-    fields: Box<[Value]>,
+    at: usize,
 }
 
-enum ArrayData {
-    Num(Vec<u8>),
-    Ref(Vec<Ref>),
+#[derive(Clone, Copy)]
+struct ArrayObj {
+    ty: &'static TypeInfo,
+    at: usize,
+    len: usize,
 }
 
-pub(super) struct ArrayObj {
-    ty: &'static TypeInfo,
-    storage: StorageType,
-    data: ArrayData,
+#[derive(Clone, Copy)]
+pub(super) struct ExnObj {
+    pub(super) tag: u32,
+    pub(super) at: usize,
+    pub(super) len: usize,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Objects {
+    structs: Vec<StructObj>,
+    arrays: Vec<ArrayObj>,
+    pub(super) exns: Vec<ExnObj>,
+    pub(super) values: Vec<Value>,
+    refs: Vec<Ref>,
+    bytes: Vec<u8>,
 }
 
 fn oob_array() -> Error {
@@ -46,67 +63,108 @@ fn unpack(storage: StorageType, v: Value, ext: Extend) -> Value {
     })
 }
 
-fn default_field(storage: StorageType) -> Value {
-    Value::default_for(storage.unpacked())
+fn write_num(v: Value, out: &mut [u8]) {
+    let le = match v {
+        Value::I32(x) => u128::from(x as u32),
+        Value::I64(x) => u128::from(x as u64),
+        Value::F32(x) => u128::from(x),
+        Value::F64(x) => u128::from(x),
+        Value::V128(x) => x,
+        Value::Ref(_) => unreachable!("references live in reference arrays"),
+    };
+    out.copy_from_slice(&le.to_le_bytes()[..out.len()]);
 }
 
-fn write_num(storage: StorageType, v: Value, out: &mut [u8]) {
-    match (storage, v) {
-        (StorageType::I8, Value::I32(x)) => out[0] = x as u8,
-        (StorageType::I16, Value::I32(x)) => out.copy_from_slice(&(x as u16).to_le_bytes()),
-        (_, Value::I32(x)) => out.copy_from_slice(&x.to_le_bytes()),
-        (_, Value::I64(x)) => out.copy_from_slice(&x.to_le_bytes()),
-        (_, Value::F32(x)) => out.copy_from_slice(&x.to_le_bytes()),
-        (_, Value::F64(x)) => out.copy_from_slice(&x.to_le_bytes()),
-        (_, Value::V128(x)) => out.copy_from_slice(&x.to_le_bytes()),
-        (_, Value::Ref(_)) => unreachable!("references live in reference arrays"),
+fn read_num(storage: StorageType, bytes: &[u8]) -> Value {
+    let mut le = [0; 16];
+    le[..bytes.len()].copy_from_slice(bytes);
+    let raw = u128::from_le_bytes(le);
+    match storage.unpacked() {
+        ValType::I32 => Value::I32(raw as i32),
+        ValType::I64 => Value::I64(raw as i64),
+        ValType::F32 => Value::F32(raw as u32),
+        ValType::F64 => Value::F64(raw as u64),
+        ValType::V128 => Value::V128(raw),
+        ValType::Ref(_) => unreachable!("references live in reference arrays"),
     }
 }
 
-fn read_num(storage: StorageType, b: &[u8]) -> Value {
-    match storage {
-        StorageType::I8 => Value::I32(i32::from(b[0])),
-        StorageType::I16 => Value::I32(i32::from(u16::from_le_bytes([b[0], b[1]]))),
-        StorageType::Val(ValType::I32) => Value::I32(i32::from_le_bytes(b.try_into().expect("4"))),
-        StorageType::Val(ValType::F32) => Value::F32(u32::from_le_bytes(b.try_into().expect("4"))),
-        StorageType::Val(ValType::I64) => Value::I64(i64::from_le_bytes(b.try_into().expect("8"))),
-        StorageType::Val(ValType::F64) => Value::F64(u64::from_le_bytes(b.try_into().expect("8"))),
-        StorageType::Val(ValType::V128) => {
-            Value::V128(u128::from_le_bytes(b.try_into().expect("16")))
-        }
-        StorageType::Val(ValType::Ref(_)) => unreachable!("references live in reference arrays"),
+fn fill(out: &mut [u8], one: &[u8]) {
+    let mut done = one.len().min(out.len());
+    out[..done].copy_from_slice(&one[..done]);
+    while done < out.len() {
+        let more = done.min(out.len() - done);
+        out.copy_within(..more, done);
+        done += more;
     }
 }
 
 impl ArrayObj {
-    fn len(&self) -> usize {
-        match &self.data {
-            ArrayData::Num(b) => b.len() / self.storage.size(),
-            ArrayData::Ref(r) => r.len(),
-        }
+    fn storage(&self) -> StorageType {
+        self.ty.element().expect("array type").storage
     }
 
-    fn get(&self, i: usize) -> Value {
-        match &self.data {
-            ArrayData::Num(b) => {
-                let size = self.storage.size();
-                read_num(self.storage, &b[i * size..(i + 1) * size])
-            }
-            ArrayData::Ref(r) => Value::Ref(r[i]),
-        }
+    fn holds_refs(&self) -> bool {
+        matches!(self.storage(), StorageType::Val(ValType::Ref(_)))
     }
 
-    fn set(&mut self, i: usize, v: Value) {
-        let size = self.storage.size();
-        match &mut self.data {
-            ArrayData::Num(b) => write_num(self.storage, v, &mut b[i * size..(i + 1) * size]),
-            ArrayData::Ref(r) => r[i] = v.reference(),
-        }
+    fn part(&self, start: usize, len: usize) -> Result<Range<usize>, Error> {
+        let part = span(start, len, self.len).ok_or_else(oob_array)?;
+        let size = if self.holds_refs() {
+            1
+        } else {
+            self.storage().size()
+        };
+        Ok(self.at + part.start * size..self.at + part.end * size)
     }
 }
 
-impl Store {
-    pub(super) fn ref_test(&self, r: Ref, cast: &Cast, inst: &InstData) -> bool {
+impl Objects {
+    pub(super) fn units(&self) -> u64 {
+        units_for::<StructObj>(self.structs.len())
+            + units_for::<ArrayObj>(self.arrays.len())
+            + units_for::<ExnObj>(self.exns.len())
+            + units_for::<Value>(self.values.len())
+            + units_for::<Ref>(self.refs.len())
+            + units_for::<u8>(self.bytes.len())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.structs.clear();
+        self.arrays.clear();
+        self.exns.clear();
+        self.values.clear();
+        self.refs.clear();
+        self.bytes.clear();
+    }
+
+    fn fill(&mut self, array: ArrayObj, part: Range<usize>, v: Value) {
+        if let Value::Ref(r) = v {
+            self.refs[part].fill(r);
+            return;
+        }
+        let mut one = [0; 16];
+        let one = &mut one[..array.storage().size()];
+        write_num(v, one);
+        fill(&mut self.bytes[part], one);
+    }
+}
+
+pub(super) fn find<'a>(
+    settled: &'a Settled,
+    heap: &'a Objects,
+    number: u32,
+    count: fn(&Objects) -> usize,
+) -> (&'a Objects, usize) {
+    let number = number as usize;
+    match number.checked_sub(count(&settled.objects)) {
+        Some(own) => (heap, own),
+        None => (&settled.objects, number),
+    }
+}
+
+impl State {
+    pub(super) fn ref_test(&self, linked: &Linked, r: Ref, cast: &Cast) -> bool {
         use HeapType as H;
         if r.is_null() {
             return cast.nullable;
@@ -127,266 +185,271 @@ impl Store {
                 Ref::Extern(_) | Ref::ExternI31(_) | Ref::ExternStruct(_) | Ref::ExternArray(_)
             ),
             H::None | H::NoFunc | H::NoExtern | H::NoExn | H::Rec(_) => false,
-            H::Def(id) => {
-                let target = inst.module.types.get(id);
-                match r {
-                    Ref::Struct(s) => self.structs[s as usize].ty.is_sub_of(target),
-                    Ref::Array(a) => self.arrays[a as usize].ty.is_sub_of(target),
-                    Ref::Func(f) => self.funcs[f as usize].ty.is_sub_of(target),
-                    _ => false,
-                }
+            H::Def(_) => {
+                let target = cast.def.expect("a defined type");
+                self.type_of(linked, r)
+                    .is_some_and(|ty| ty.is_sub_of(target))
             }
         }
     }
 
-    fn alloc_array(&mut self, info: &'static TypeInfo, data: ArrayData) -> Result<(), Error> {
-        let storage = info.element().expect("array type").storage;
-        let idx = u32::try_from(self.arrays.len()).map_err(|_| Error::limit("too many arrays"))?;
-        self.arrays.push(ArrayObj {
-            ty: info,
-            storage,
-            data,
-        });
-        self.stack.push(Value::Ref(Ref::Array(idx)));
+    fn type_of(&self, linked: &Linked, r: Ref) -> Option<&'static TypeInfo> {
+        match r {
+            Ref::Struct(s) => {
+                let (objects, s) = find(&self.settled, &self.heap, s, |o| o.structs.len());
+                Some(objects.structs[s].ty)
+            }
+            Ref::Array(a) => Some(self.array(a).1.ty),
+            Ref::Func(f) => Some(linked.funcs[f as usize].ty),
+            _ => None,
+        }
+    }
+
+    fn array(&self, a: u32) -> (&Objects, ArrayObj) {
+        let (objects, a) = find(&self.settled, &self.heap, a, |o| o.arrays.len());
+        (objects, objects.arrays[a])
+    }
+
+    fn among(&mut self, number: u32, count: fn(&Objects) -> usize) -> Result<&mut Objects, Error> {
+        if (number as usize) < count(&self.settled.objects) {
+            return Ok(&mut self.settled_mut()?.objects);
+        }
+        Ok(&mut self.heap)
+    }
+
+    fn number(&self, count: fn(&Objects) -> usize) -> Result<u32, Error> {
+        u32::try_from(count(&self.settled.objects) + count(&self.heap))
+            .map_err(|_| Error::limit("too many GC objects"))
+    }
+
+    pub(super) fn new_exception(&mut self, linked: &Linked, tag: u32) -> Result<u32, Error> {
+        let ty = linked.tags[tag as usize].func().expect("function type");
+        let len = ty.params.len();
+        self.charge_for::<Value>(len)?;
+        let number = self.number(|o| o.exns.len())?;
+        let at = self.heap.values.len();
+        let args = self.stack.len() - len;
+        self.heap.values.extend(self.stack.drain(args..));
+        self.heap.exns.push(ExnObj { tag, at, len });
+        Ok(number)
+    }
+
+    fn new_struct(&mut self, ty: &'static TypeInfo, given: bool) -> Result<(), Error> {
+        let fields = ty.fields().expect("struct type");
+        self.charge_for::<Value>(fields.len())?;
+        let number = self.number(|o| o.structs.len())?;
+        let at = self.heap.values.len();
+        if given {
+            let args = self.stack.len() - fields.len();
+            let args = self.stack.drain(args..).zip(fields);
+            let packed = args.map(|(v, field)| pack(field.storage, v));
+            self.heap.values.extend(packed);
+        } else {
+            let zeros = fields.iter().map(|field| field.storage.unpacked());
+            self.heap.values.extend(zeros.map(Value::default_for));
+        }
+        self.heap.structs.push(StructObj { ty, at });
+        self.stack.push(Value::Ref(Ref::Struct(number)));
         Ok(())
     }
 
-    fn reserve_array(&mut self, storage: StorageType, n: u64) -> Result<(), Error> {
-        let elem = match storage.unpacked() {
-            ValType::Ref(_) => std::mem::size_of::<Ref>() as u64,
-            _ => storage.size() as u64,
-        };
-        let bytes = n
-            .checked_mul(elem)
-            .ok_or_else(|| Error::limit("WASM GC heap limit exceeded"))?;
-        self.charge_gc(bytes.saturating_add(32))?;
-        self.charge_fuel(bytes / 64)
+    fn new_array(&mut self, ty: &'static TypeInfo, len: usize) -> Result<(Ref, ArrayObj), Error> {
+        let number = self.number(|o| o.arrays.len())?;
+        let mut array = ArrayObj { ty, at: 0, len };
+        if array.holds_refs() {
+            self.charge_for::<Ref>(len)?;
+            array.at = self.heap.refs.len();
+            self.heap.refs.resize(array.at + len, Ref::Null);
+        } else {
+            let size = len.checked_mul(array.storage().size());
+            let size = size.ok_or_else(Error::out_of_fuel)?;
+            self.charge_for::<u8>(size)?;
+            array.at = self.heap.bytes.len();
+            self.heap.bytes.resize(array.at + size, 0);
+        }
+        self.heap.arrays.push(array);
+        Ok((Ref::Array(number), array))
     }
 
-    fn array_filled(&mut self, info: &'static TypeInfo, v: Value, n: u64) -> Result<(), Error> {
-        let storage = info.element().expect("array type").storage;
-        self.reserve_array(storage, n)?;
-        let data = match v {
-            Value::Ref(r) => ArrayData::Ref(vec![r; n as usize]),
-            v => {
-                let size = storage.size();
-                let mut one = [0u8; 16];
-                write_num(storage, v, &mut one[..size]);
-                ArrayData::Num(one[..size].repeat(n as usize))
-            }
-        };
-        self.alloc_array(info, data)
-    }
-
-    fn struct_ref(&mut self) -> Result<usize, Error> {
+    fn pop_struct(&mut self) -> Result<u32, Error> {
         match self.pop_ref() {
-            Ref::Struct(s) => Ok(s as usize),
+            Ref::Struct(s) => Ok(s),
             Ref::Null => Err(Error::trap("null structure reference")),
             other => unreachable!("validated struct operand {other:?}"),
         }
     }
 
-    fn array_ref(&mut self) -> Result<usize, Error> {
+    fn pop_array(&mut self) -> Result<u32, Error> {
         match self.pop_ref() {
-            Ref::Array(a) => Ok(a as usize),
+            Ref::Array(a) => Ok(a),
             Ref::Null => Err(Error::trap("null array reference")),
             other => unreachable!("validated array operand {other:?}"),
         }
     }
 
+    fn write_array(&mut self, a: u32, start: usize, len: usize, v: Value) -> Result<(), Error> {
+        let array = self.array(a).1;
+        let part = array.part(start, len)?;
+        match v {
+            Value::Ref(_) => self.charge_for::<Ref>(part.len())?,
+            _ => self.charge_for::<u8>(part.len())?,
+        }
+        self.among(a, |o| o.arrays.len())?.fill(array, part, v);
+        Ok(())
+    }
+
+    fn copy_array(
+        &mut self,
+        (dst, d): (u32, usize),
+        (src, s): (u32, usize),
+        n: usize,
+    ) -> Result<(), Error> {
+        let array = self.array(src).1;
+        let from = array.part(s, n)?;
+        let to = self.array(dst).1.part(d, n)?;
+        if array.holds_refs() {
+            self.charge_for::<Ref>(n)?;
+            let refs = self.array(src).0.refs[from].to_vec();
+            self.among(dst, |o| o.arrays.len())?.refs[to].copy_from_slice(&refs);
+        } else {
+            self.charge_for::<u8>(from.len())?;
+            let bytes = self.array(src).0.bytes[from].to_vec();
+            self.among(dst, |o| o.arrays.len())?.bytes[to].copy_from_slice(&bytes);
+        }
+        Ok(())
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per GC opcode")]
-    pub(super) fn gc_op(&mut self, inst: &InstData, op: &Op) -> Result<(), Error> {
+    pub(super) fn gc_op(&mut self, linked: &Linked, inst: &InstData, op: &Op) -> Result<(), Error> {
         let types = &inst.module.types;
         match op {
-            Op::StructNew(ty) | Op::StructNewDefault(ty) => {
-                let info = types.info(*ty)?;
-                let fields = info.fields().expect("struct type");
-                self.charge_gc(16 + 16 * fields.len() as u64)?;
-                let values: Box<[Value]> = if matches!(op, Op::StructNew(_)) {
-                    let at = self.stack.len() - fields.len();
-                    let vals = self
-                        .stack
-                        .drain(at..)
-                        .zip(fields.iter())
-                        .map(|(v, f)| pack(f.storage, v))
-                        .collect();
-                    vals
-                } else {
-                    fields.iter().map(|f| default_field(f.storage)).collect()
-                };
-                let idx = u32::try_from(self.structs.len())
-                    .map_err(|_| Error::limit("too many structs"))?;
-                self.structs.push(StructObj {
-                    ty: info,
-                    fields: values,
-                });
-                self.stack.push(Value::Ref(Ref::Struct(idx)));
-            }
+            Op::StructNew(ty) => self.new_struct(types.info(*ty)?, true)?,
+            Op::StructNewDefault(ty) => self.new_struct(types.info(*ty)?, false)?,
             Op::StructGet { ty, field, ext } => {
-                let s = self.struct_ref()?;
-                let storage =
-                    types.info(*ty)?.fields().expect("struct type")[*field as usize].storage;
-                let v = self.structs[s].fields[*field as usize];
+                let s = self.pop_struct()?;
+                let field = *field as usize;
+                let storage = types.info(*ty)?.fields().expect("struct type")[field].storage;
+                let (objects, s) = find(&self.settled, &self.heap, s, |o| o.structs.len());
+                let v = objects.values[objects.structs[s].at + field];
                 self.stack.push(unpack(storage, v, *ext));
             }
             Op::StructSet { ty, field } => {
                 let v = self.pop();
-                let s = self.struct_ref()?;
-                let storage =
-                    types.info(*ty)?.fields().expect("struct type")[*field as usize].storage;
-                self.structs[s].fields[*field as usize] = pack(storage, v);
+                let s = self.pop_struct()?;
+                let field = *field as usize;
+                let storage = types.info(*ty)?.fields().expect("struct type")[field].storage;
+                let (objects, i) = find(&self.settled, &self.heap, s, |o| o.structs.len());
+                let at = objects.structs[i].at + field;
+                self.among(s, |o| o.structs.len())?.values[at] = pack(storage, v);
             }
             Op::ArrayNew(ty) => {
-                let n = u64::from(self.pop().i32() as u32);
+                let n = self.pop_len();
                 let v = self.pop();
-                self.array_filled(types.info(*ty)?, v, n)?;
+                let (r, array) = self.new_array(types.info(*ty)?, n)?;
+                self.heap.fill(array, array.part(0, n)?, v);
+                self.stack.push(Value::Ref(r));
             }
             Op::ArrayNewDefault(ty) => {
-                let n = u64::from(self.pop().i32() as u32);
-                let info = types.info(*ty)?;
-                let v = default_field(info.element().expect("array type").storage);
-                self.array_filled(info, v, n)?;
+                let n = self.pop_len();
+                let (r, _) = self.new_array(types.info(*ty)?, n)?;
+                self.stack.push(Value::Ref(r));
             }
             Op::ArrayNewFixed { ty, len } => {
-                let info = types.info(*ty)?;
-                let storage = info.element().expect("array type").storage;
-                self.reserve_array(storage, u64::from(*len))?;
-                let at = self.stack.len() - *len as usize;
-                let data = match storage.unpacked() {
-                    ValType::Ref(_) => {
-                        ArrayData::Ref(self.stack.drain(at..).map(Value::reference).collect())
-                    }
-                    _ => {
-                        let size = storage.size();
-                        let mut bytes = vec![0u8; size * *len as usize];
-                        for (chunk, v) in bytes.chunks_mut(size).zip(self.stack.drain(at..)) {
-                            write_num(storage, pack(storage, v), chunk);
-                        }
-                        ArrayData::Num(bytes)
-                    }
-                };
-                self.alloc_array(info, data)?;
+                let n = *len as usize;
+                let (r, array) = self.new_array(types.info(*ty)?, n)?;
+                let first = self.stack.len() - n;
+                for (i, v) in self.stack.drain(first..).enumerate() {
+                    self.heap.fill(array, array.part(i, 1)?, v);
+                }
+                self.stack.push(Value::Ref(r));
             }
             Op::ArrayNewData { ty, data } => {
-                let n = u64::from(self.pop().i32() as u32);
-                let s = u64::from(self.pop().i32() as u32);
+                let n = self.pop_len();
+                let s = self.pop_len();
                 let info = types.info(*ty)?;
-                let storage = info.element().expect("array type").storage;
-                let bytes = self.datas[inst.datas[*data as usize] as usize].clone();
-                let len = n
-                    .checked_mul(storage.size() as u64)
-                    .ok_or_else(oob_memory)?;
-                let src = span(s, len, bytes.len()).ok_or_else(oob_memory)?;
-                self.reserve_array(storage, n)?;
-                self.alloc_array(info, ArrayData::Num(bytes[src].to_vec()))?;
+                let size = info.element().expect("array type").storage.size();
+                let bytes = self.segment(inst, *data);
+                let len = n.checked_mul(size).ok_or_else(oob_memory)?;
+                let from = span(s, len, bytes.len()).ok_or_else(oob_memory)?;
+                let (r, array) = self.new_array(info, n)?;
+                self.heap.bytes[array.part(0, n)?].copy_from_slice(&bytes[from]);
+                self.stack.push(Value::Ref(r));
             }
             Op::ArrayNewElem { ty, elem } => {
-                let n = u64::from(self.pop().i32() as u32);
-                let s = u64::from(self.pop().i32() as u32);
-                let info = types.info(*ty)?;
-                let e = inst.elems[*elem as usize] as usize;
-                let src = span(s, n, self.elems[e].len()).ok_or_else(oob_table)?;
-                self.reserve_array(info.element().expect("array type").storage, n)?;
-                let refs = self.elems[e][src].to_vec();
-                self.alloc_array(info, ArrayData::Ref(refs))?;
+                let n = self.pop_len();
+                let s = self.pop_len();
+                let refs = self.elem_segment(linked, inst, *elem);
+                let from = span(s, n, refs.len()).ok_or_else(oob_table)?;
+                let (r, array) = self.new_array(types.info(*ty)?, n)?;
+                self.heap.refs[array.part(0, n)?].copy_from_slice(&refs[from]);
+                self.stack.push(Value::Ref(r));
             }
             Op::ArrayGet(ext) => {
-                let i = self.pop().i32() as u32 as usize;
-                let a = self.array_ref()?;
-                let arr = &self.arrays[a];
-                if i >= arr.len() {
-                    return Err(oob_array());
-                }
-                let v = unpack(arr.storage, arr.get(i), *ext);
+                let i = self.pop_len();
+                let a = self.pop_array()?;
+                let (objects, array) = self.array(a);
+                let part = array.part(i, 1)?;
+                let v = if array.holds_refs() {
+                    Value::Ref(objects.refs[part.start])
+                } else {
+                    let storage = array.storage();
+                    unpack(storage, read_num(storage, &objects.bytes[part]), *ext)
+                };
                 self.stack.push(v);
             }
             Op::ArraySet => {
                 let v = self.pop();
-                let i = self.pop().i32() as u32 as usize;
-                let a = self.array_ref()?;
-                let arr = &mut self.arrays[a];
-                if i >= arr.len() {
-                    return Err(oob_array());
-                }
-                let v = pack(arr.storage, v);
-                arr.set(i, v);
+                let i = self.pop_len();
+                let a = self.pop_array()?;
+                self.write_array(a, i, 1, v)?;
             }
             Op::ArrayLen => {
-                let a = self.array_ref()?;
-                let n = self.arrays[a].len();
-                self.stack.push(Value::I32(n as i32));
+                let a = self.pop_array()?;
+                let len = self.array(a).1.len;
+                self.stack.push(Value::I32(len as i32));
             }
             Op::ArrayFill => {
-                let n = u64::from(self.pop().i32() as u32);
+                let n = self.pop_len();
                 let v = self.pop();
-                let d = u64::from(self.pop().i32() as u32);
-                let a = self.array_ref()?;
-                let range = span(d, n, self.arrays[a].len()).ok_or_else(oob_array)?;
-                self.charge_fuel(n / 64)?;
-                let arr = &mut self.arrays[a];
-                let v = pack(arr.storage, v);
-                for i in range {
-                    arr.set(i, v);
-                }
+                let d = self.pop_len();
+                let a = self.pop_array()?;
+                self.write_array(a, d, n, v)?;
             }
             Op::ArrayCopy => {
-                let n = u64::from(self.pop().i32() as u32);
-                let s = u64::from(self.pop().i32() as u32);
-                let src = self.array_ref()?;
-                let d = u64::from(self.pop().i32() as u32);
-                let dst = self.array_ref()?;
-                let sr = span(s, n, self.arrays[src].len()).ok_or_else(oob_array)?;
-                let dr = span(d, n, self.arrays[dst].len()).ok_or_else(oob_array)?;
-                self.charge_fuel(n / 64)?;
-                match &self.arrays[src].data {
-                    ArrayData::Num(b) => {
-                        let size = self.arrays[src].storage.size();
-                        let part = b[sr.start * size..sr.end * size].to_vec();
-                        if let ArrayData::Num(out) = &mut self.arrays[dst].data {
-                            out[dr.start * size..dr.end * size].copy_from_slice(&part);
-                        }
-                    }
-                    ArrayData::Ref(r) => {
-                        let part = r[sr].to_vec();
-                        if let ArrayData::Ref(out) = &mut self.arrays[dst].data {
-                            out[dr].copy_from_slice(&part);
-                        }
-                    }
-                }
+                let n = self.pop_len();
+                let s = self.pop_len();
+                let src = self.pop_array()?;
+                let d = self.pop_len();
+                let dst = self.pop_array()?;
+                self.copy_array((dst, d), (src, s), n)?;
             }
             Op::ArrayInitData(data) => {
-                let n = u64::from(self.pop().i32() as u32);
-                let s = u64::from(self.pop().i32() as u32);
-                let d = u64::from(self.pop().i32() as u32);
-                let a = self.array_ref()?;
-                let dr = span(d, n, self.arrays[a].len()).ok_or_else(oob_array)?;
-                let size = self.arrays[a].storage.size();
-                let bytes = self.datas[inst.datas[*data as usize] as usize].clone();
-                let len = n.checked_mul(size as u64).ok_or_else(oob_memory)?;
-                let sr = span(s, len, bytes.len()).ok_or_else(oob_memory)?;
-                self.charge_fuel(len / 64)?;
-                if let ArrayData::Num(out) = &mut self.arrays[a].data {
-                    out[dr.start * size..dr.end * size].copy_from_slice(&bytes[sr]);
-                }
+                let n = self.pop_len();
+                let s = self.pop_len();
+                let d = self.pop_len();
+                let a = self.pop_array()?;
+                let to = self.array(a).1.part(d, n)?;
+                let bytes = self.segment(inst, *data);
+                let from = span(s, to.len(), bytes.len()).ok_or_else(oob_memory)?;
+                self.charge_for::<u8>(to.len())?;
+                let objects = self.among(a, |o| o.arrays.len())?;
+                objects.bytes[to].copy_from_slice(&bytes[from]);
             }
             Op::ArrayInitElem(elem) => {
-                let n = u64::from(self.pop().i32() as u32);
-                let s = u64::from(self.pop().i32() as u32);
-                let d = u64::from(self.pop().i32() as u32);
-                let a = self.array_ref()?;
-                let dr = span(d, n, self.arrays[a].len()).ok_or_else(oob_array)?;
-                let e = inst.elems[*elem as usize] as usize;
-                let sr = span(s, n, self.elems[e].len()).ok_or_else(oob_table)?;
-                self.charge_fuel(n / 64)?;
-                let (elems, arrays) = (&self.elems, &mut self.arrays);
-                if let ArrayData::Ref(out) = &mut arrays[a].data {
-                    out[dr].copy_from_slice(&elems[e][sr]);
-                }
+                let n = self.pop_len();
+                let s = self.pop_len();
+                let d = self.pop_len();
+                let a = self.pop_array()?;
+                let to = self.array(a).1.part(d, n)?;
+                let refs = self.elem_segment(linked, inst, *elem);
+                let from = span(s, n, refs.len()).ok_or_else(oob_table)?;
+                self.charge_for::<Ref>(n)?;
+                let objects = self.among(a, |o| o.arrays.len())?;
+                objects.refs[to].copy_from_slice(&refs[from]);
             }
             Op::RefI31 => {
-                let v = self.pop().i32();
-                self.stack
-                    .push(Value::Ref(Ref::I31(v as u32 & 0x7fff_ffff)));
+                let v = self.pop().i32() as u32 & 0x7fff_ffff;
+                self.stack.push(Value::Ref(Ref::I31(v)));
             }
             Op::I31Get(ext) => {
                 let v = match self.pop_ref() {

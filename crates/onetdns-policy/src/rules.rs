@@ -1,4 +1,9 @@
-use std::net::IpAddr;
+use std::collections::HashMap;
+
+use onetdns_core::{IpNet, NetIndex};
+use onetdns_proto::name::parent_canonical_key;
+use onetdns_proto::suffix_map::SuffixMap;
+use onetdns_proto::Name;
 
 use crate::{Action, PolicyInput};
 
@@ -28,138 +33,161 @@ impl TimeWindow {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Cidr {
-    base: IpAddr,
-    prefix: u8,
-}
-
-impl Cidr {
-    fn parse(s: &str) -> Option<Cidr> {
-        let (ip_s, pfx) = match s.split_once('/') {
-            Some((a, b)) => (a, b.parse::<u8>().ok()?),
-            None => (s, u8::MAX),
-        };
-        let base: IpAddr = ip_s.trim().parse().ok()?;
-        let max = if base.is_ipv4() { 32 } else { 128 };
-        let prefix = if pfx == u8::MAX { max } else { pfx };
-        if prefix > max {
-            return None;
-        }
-        Some(Cidr { base, prefix })
-    }
-
-    fn contains(&self, ip: IpAddr) -> bool {
-        match (self.base, ip) {
-            (IpAddr::V4(b), IpAddr::V4(x)) => mask_match(&b.octets(), &x.octets(), self.prefix),
-            (IpAddr::V6(b), IpAddr::V6(x)) => mask_match(&b.octets(), &x.octets(), self.prefix),
-            _ => false,
-        }
-    }
-}
-
-fn mask_match(a: &[u8], b: &[u8], prefix: u8) -> bool {
-    let full = (prefix / 8) as usize;
-    if a[..full] != b[..full] {
-        return false;
-    }
-    let rem = prefix % 8;
-    if rem == 0 {
-        return true;
-    }
-    let mask = 0xffu8 << (8 - rem);
-    (a[full] & mask) == (b[full] & mask)
-}
-
-fn suffix_match(qname: &str, suffix: &str) -> bool {
-    let s = suffix.trim_matches('.');
-    if s.is_empty() {
-        return true;
-    }
-    qname == s
-        || (qname.len() > s.len()
-            && qname.ends_with(s)
-            && qname.as_bytes()[qname.len() - s.len() - 1] == b'.')
-}
-
 #[derive(Debug, Clone)]
 pub struct Rule {
-    clients: Vec<Cidr>,
-    suffixes: Vec<String>,
-    qtypes: Vec<u16>,
-    window: Option<TimeWindow>,
-    action: Action,
+    pub action: Action,
+    pub clients: Vec<IpNet>,
+    pub suffixes: Vec<Name>,
+    pub qtypes: Vec<u16>,
+    pub window: Option<TimeWindow>,
 }
 
 impl Rule {
     pub fn new(action: Action) -> Self {
         Rule {
-            clients: vec![],
-            suffixes: vec![],
-            qtypes: vec![],
-            window: None,
             action,
+            clients: Vec::new(),
+            suffixes: Vec::new(),
+            qtypes: Vec::new(),
+            window: None,
         }
     }
-    pub fn with_clients(mut self, cidrs: &[String]) -> Self {
-        self.clients = cidrs.iter().filter_map(|c| Cidr::parse(c)).collect();
-        self
-    }
-    pub fn with_suffixes(mut self, suffixes: &[String]) -> Self {
-        self.suffixes = suffixes
-            .iter()
-            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
-            .collect();
-        self
-    }
-    pub fn with_qtypes(mut self, qtypes: &[u16]) -> Self {
-        self.qtypes = qtypes.to_vec();
-        self
-    }
-    pub fn with_window(mut self, w: TimeWindow) -> Self {
-        self.window = Some(w);
-        self
-    }
+}
 
-    fn matches(&self, input: &PolicyInput) -> bool {
-        if !self.clients.is_empty() && !self.clients.iter().any(|c| c.contains(input.client)) {
-            return false;
-        }
-        if !self.suffixes.is_empty() && !self.suffixes.iter().any(|s| suffix_match(input.qname, s))
-        {
-            return false;
-        }
-        if !self.qtypes.is_empty() && !self.qtypes.contains(&input.qtype) {
-            return false;
-        }
-        if let Some(w) = &self.window {
-            if !w.contains(input.local_minute_of_week) {
-                return false;
-            }
-        }
-        true
+struct Checks {
+    action: Action,
+    clients: Option<NetIndex>,
+    qtypes: Vec<u16>,
+    window: Option<TimeWindow>,
+}
+
+impl Checks {
+    fn pass(&self, input: &PolicyInput) -> bool {
+        let clients = self.clients.as_ref();
+        clients.is_none_or(|nets| nets.contains(&input.client))
+            && (self.qtypes.is_empty() || self.qtypes.contains(&input.qtype))
+            && self
+                .window
+                .is_none_or(|window| window.contains(input.local_minute_of_week))
     }
+}
+
+struct Node {
+    rules: Vec<u32>,
+    wider: Option<u32>,
 }
 
 #[derive(Default)]
 pub struct RuleEngine {
-    rules: Vec<Rule>,
+    rules: Vec<Checks>,
+    names: Option<SuffixMap<u32>>,
+    by_name: Vec<Node>,
+    nets: NetIndex,
+    by_net: Vec<Node>,
+    anywhere: Vec<u32>,
 }
 
 impl RuleEngine {
-    pub fn new(rules: Vec<Rule>) -> Self {
-        RuleEngine { rules }
+    pub fn new(rules: Vec<Rule>) -> Result<Self, String> {
+        let mut engine = RuleEngine::default();
+        let mut names: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
+        let mut nets: HashMap<IpNet, Vec<u32>> = HashMap::new();
+        for (number, rule) in (0..).zip(rules) {
+            for suffix in &rule.suffixes {
+                let rules = names.entry(suffix.canonical_key()).or_default();
+                rules.push(number);
+            }
+            let mut clients = (!rule.clients.is_empty()).then(|| NetIndex::new(&rule.clients));
+            if rule.suffixes.is_empty() {
+                if clients.take().is_none() {
+                    engine.anywhere.push(number);
+                }
+                for net in &rule.clients {
+                    nets.entry(*net).or_default().push(number);
+                }
+            }
+            engine.rules.push(Checks {
+                action: rule.action,
+                clients,
+                qtypes: rule.qtypes,
+                window: rule.window,
+            });
+        }
+        engine.index_names(names)?;
+        engine.index_nets(nets);
+        Ok(engine)
     }
+
+    fn index_names(&mut self, names: HashMap<Vec<u8>, Vec<u32>>) -> Result<(), String> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let (keys, rules): (Vec<_>, Vec<_>) = names.into_iter().unzip();
+        let index = SuffixMap::new(keys.iter().cloned().zip(0..).collect())
+            .map_err(|_| "Too many names in policy rules")?;
+        let wider = |key: &Vec<u8>| index.longest(parent_canonical_key(key)?).copied();
+        let nodes = keys.iter().zip(rules).map(|(key, rules)| Node {
+            rules,
+            wider: wider(key),
+        });
+        self.by_name = nodes.collect();
+        self.names = Some(index);
+        Ok(())
+    }
+
+    fn index_nets(&mut self, nets: HashMap<IpNet, Vec<u32>>) {
+        let (keys, rules): (Vec<_>, Vec<_>) = nets.into_iter().unzip();
+        let numbers: HashMap<IpNet, u32> = keys.iter().copied().zip(0..).collect();
+        let wider = |net: &IpNet| {
+            let mut shorter = (0..net.prefix_len()).rev();
+            shorter
+                .find_map(|prefix| numbers.get(&IpNet::new(net.network(), prefix)?))
+                .copied()
+        };
+        let nodes = keys.iter().zip(rules).map(|(net, rules)| Node {
+            rules,
+            wider: wider(net),
+        });
+        self.by_net = nodes.collect();
+        self.nets = NetIndex::new(&keys);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
+
     pub fn evaluate(&self, input: &PolicyInput) -> Action {
-        for r in &self.rules {
-            if r.matches(input) {
-                return r.action;
-            }
+        let mut first = self.rules.len();
+        self.look(&self.anywhere, input, &mut first);
+        let qname = input.qname.as_uncompressed_wire();
+        let name = self.names.as_ref().and_then(|names| names.longest(qname));
+        self.climb(&self.by_name, name.copied(), input, &mut first);
+        let net = self.nets.longest(&input.client);
+        self.climb(
+            &self.by_net,
+            net.map(|(_, at)| at as u32),
+            input,
+            &mut first,
+        );
+        self.rules
+            .get(first)
+            .map_or(Action::Continue, |rule| rule.action)
+    }
+
+    fn climb(&self, nodes: &[Node], from: Option<u32>, input: &PolicyInput, first: &mut usize) {
+        let mut at = from;
+        while let Some(node) = at.map(|at| &nodes[at as usize]) {
+            self.look(&node.rules, input, first);
+            at = node.wider;
         }
-        Action::Continue
+    }
+
+    fn look(&self, rules: &[u32], input: &PolicyInput, first: &mut usize) {
+        let earlier = rules.iter().map(|number| *number as usize);
+        let mut earlier = earlier.take_while(|number| number < first);
+        if let Some(number) = earlier.find(|number| self.rules[*number].pass(input)) {
+            *first = number;
+        }
     }
 }
 

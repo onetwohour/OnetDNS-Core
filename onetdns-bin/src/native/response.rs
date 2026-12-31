@@ -332,7 +332,7 @@ pub(crate) fn rdata_ip(rd: &ApRData) -> Option<IpAddr> {
     }
 }
 
-pub(crate) fn answer_ips(answers: &[ApRecord]) -> impl Iterator<Item = IpAddr> + '_ {
+pub(crate) fn answer_ips(answers: &[ApRecord]) -> impl Iterator<Item = IpAddr> + Clone + '_ {
     answers.iter().filter_map(|record| rdata_ip(&record.rdata))
 }
 

@@ -1,99 +1,127 @@
+use onetdns_proto::RecordType;
+
+use super::client::ClientRule;
 use super::domain_set::NO_SOURCE;
 use super::hits::HitCount;
-use crate::regex::{Regex, RegexSet};
+use super::report::RuleKind;
+use super::rewrite::RewriteValue;
+use crate::regex::RegexSet;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegexRule {
     pub pattern: String,
+    pub action: RegexAction,
     pub source: u32,
 }
 
-impl From<&str> for RegexRule {
-    fn from(pattern: &str) -> Self {
+impl RegexRule {
+    pub fn new(pattern: &str, action: RegexAction) -> Self {
         Self {
             pattern: pattern.to_string(),
+            action,
             source: NO_SOURCE,
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RegexAction {
+    Block,
+    BlockImportant,
+    BlockTyped(TypeSet),
+    Allow,
+    AllowImportant,
+    AllowTyped(TypeSet),
+    Rewrite(RewriteValue),
+    LiftRewrite(Option<RewriteValue>),
+}
+
+impl RegexAction {
+    fn kind(&self) -> Option<RuleKind> {
+        match self {
+            Self::Block | Self::BlockImportant | Self::BlockTyped(_) => Some(RuleKind::Block),
+            Self::Allow | Self::AllowImportant | Self::AllowTyped(_) => Some(RuleKind::Allow),
+            Self::Rewrite(RewriteValue::Answer(_)) => Some(RuleKind::Rewrite),
+            Self::Rewrite(_) => Some(RuleKind::Block),
+            Self::LiftRewrite(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeSet {
+    Only(Vec<RecordType>),
+    Except(Vec<RecordType>),
+}
+
+impl TypeSet {
+    pub(super) fn contains(&self, qtype: RecordType) -> bool {
+        match self {
+            Self::Only(types) => types.contains(&qtype),
+            Self::Except(types) => !types.contains(&qtype),
+        }
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct CompiledRegex {
-    pub(super) pattern: String,
-    pub(super) source: u32,
-    pub(super) regex: Regex,
-    pub(super) hits: HitCount,
+pub(super) struct Regexes {
+    set: RegexSet,
+    refused: Vec<u32>,
+    hits: Box<[HitCount]>,
 }
 
-impl CompiledRegex {
-    fn new(rule: &RegexRule) -> Option<Self> {
-        Some(Self {
-            pattern: rule.pattern.clone(),
-            source: rule.source,
-            regex: compile_isolated(&rule.pattern)?,
-            hits: HitCount::default(),
-        })
-    }
-}
-
-#[derive(Debug, Default)]
-pub(super) struct RegexMatcher {
-    chunks: Vec<(RegexSet, Vec<CompiledRegex>)>,
-    individual: Vec<CompiledRegex>,
-}
-
-impl RegexMatcher {
-    pub(super) fn find(&self, text: &str) -> Option<&CompiledRegex> {
-        for (set, members) in &self.chunks {
-            if set.is_match(text) {
-                if let Some(rule) = members.iter().find(|rule| rule.regex.is_match(text)) {
-                    return Some(rule);
-                }
-            }
+impl Regexes {
+    pub(super) fn new(rules: &[RegexRule], client_rules: &[ClientRule]) -> Self {
+        let clients = client_rules.iter().map(|rule| rule.regex.as_deref());
+        let patterns = rules.iter().map(|rule| Some(rule.pattern.as_str()));
+        let patterns = patterns.chain(clients).zip(0..);
+        let patterns = patterns.filter_map(|(pattern, number)| Some((pattern?, number)));
+        let mut refused = Vec::new();
+        let set = RegexSet::new(patterns.collect(), |pattern, number, error| {
+            onetdns_core::debug!(event = "filter.regex_rule_invalid", pattern, %error, "Excluded a regex rule");
+            refused.push(number);
+        });
+        if !refused.is_empty() {
+            let count = refused.len();
+            onetdns_core::warn!(
+                event = "filter.regex_rules_skipped",
+                count,
+                "Excluded regex rules that are invalid or too large"
+            );
         }
-        self.individual
+        refused.sort_unstable();
+        Self {
+            set,
+            refused,
+            hits: rules.iter().map(|_| HitCount::default()).collect(),
+        }
+    }
+
+    pub(super) fn refused(&self) -> u64 {
+        self.refused.len() as u64
+    }
+
+    pub(super) fn matches(&self, key: &str) -> Vec<u32> {
+        self.set.matches(key)
+    }
+
+    pub(super) fn record_hit(&self, number: usize) {
+        self.hits[number].record();
+    }
+
+    pub(super) fn in_use<'a>(
+        &'a self,
+        rules: &'a [RegexRule],
+    ) -> impl Iterator<Item = (RuleKind, &'a RegexRule, u64)> {
+        rules
             .iter()
-            .find(|rule| rule.regex.is_match(text))
-    }
-
-    pub(super) fn rules(&self) -> impl Iterator<Item = &CompiledRegex> {
-        let bundled = self.chunks.iter().flat_map(|(_, members)| members);
-        bundled.chain(&self.individual)
+            .zip(&self.hits)
+            .zip(0..)
+            .filter(|(_, number)| self.refused.binary_search(number).is_err())
+            .filter_map(|((rule, hits), _)| Some((rule.action.kind()?, rule, hits.get())))
     }
 }
 
-pub(super) fn compile_isolated(pattern: &str) -> Option<Regex> {
-    match Regex::new(pattern) {
-        Ok(re) => Some(re),
-        Err(error) => {
-            onetdns_core::warn!(event = "filter.regex_rule_skipped", pattern, error = %error, "Excluded one problematic regex rule");
-            None
-        }
-    }
-}
-
-pub(super) fn build_regexes(rules: &[RegexRule]) -> RegexMatcher {
-    const SET_CHUNK: usize = 32;
-    let mut compiled: Vec<CompiledRegex> = rules.iter().filter_map(CompiledRegex::new).collect();
-
-    let mut matcher = RegexMatcher::default();
-    while !compiled.is_empty() {
-        let rest = compiled.split_off(SET_CHUNK.min(compiled.len()));
-        let chunk = std::mem::replace(&mut compiled, rest);
-        match RegexSet::new(chunk.iter().map(|rule| rule.pattern.as_str())) {
-            Ok(set) => matcher.chunks.push((set, chunk)),
-            Err(error) => {
-                onetdns_core::warn!(event = "filter.regex_bundle_split", error = %error, "Combined regex exceeds its size limit; checking this rule bundle rule by rule");
-                matcher.individual.extend(chunk);
-            }
-        }
-    }
-    matcher
-}
-
-pub(super) fn compile_with<T: Clone>(rules: &[(T, RegexRule)]) -> Vec<(T, CompiledRegex)> {
-    rules
-        .iter()
-        .filter_map(|(with, rule)| Some((with.clone(), CompiledRegex::new(rule)?)))
-        .collect()
-}
+#[cfg(test)]
+#[path = "../../tests/unit/engine/pattern.rs"]
+mod tests;

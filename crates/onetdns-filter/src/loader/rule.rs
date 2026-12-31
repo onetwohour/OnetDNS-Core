@@ -4,8 +4,8 @@ use onetdns_core::RewriteTarget;
 use onetdns_proto::{Name, RecordType};
 
 use super::place::{Accum, Kind, Placement, Slot};
-use crate::engine::{RewriteException, RewriteValue};
-use crate::regex::Regex;
+use crate::engine::{RegexAction, RewriteException, RewriteValue, TypeSet};
+use crate::regex::RegexSet;
 
 fn split_mods(s: &str) -> (&str, Vec<&str>) {
     match s.find('$') {
@@ -177,25 +177,32 @@ fn route_regex_rule(pat: &str, m: RuleMods, allow: bool, acc: &mut Accum) {
         return;
     }
 
-    let pattern = pat.to_string();
-    if let Some(value) = dnsrewrite {
-        match dnsrewrite_placement(pattern, true, value, allow) {
-            Some(placement) => acc.emit(placement, badfilter),
-            None => skip_invalid_pattern(acc),
+    let action = if let Some(value) = dnsrewrite {
+        let value = value.map(parse_dnsrewrite);
+        match value {
+            Some(None) => None,
+            Some(Some(value)) if !allow => Some(RegexAction::Rewrite(value)),
+            None if !allow => None,
+            value => Some(RegexAction::LiftRewrite(value.flatten())),
         }
-        return;
-    }
-
-    if let Some(slots) = typed_slots(allow, dnstypes, dnstype_excluded) {
-        for slot in slots {
-            let pattern = pattern.clone();
-            acc.emit(Placement::Regex { slot, pattern }, badfilter);
+    } else {
+        let types = type_set(dnstypes, dnstype_excluded);
+        Some(match (types, Kind::of(allow, important)) {
+            (Some(types), _) if allow => RegexAction::AllowTyped(types),
+            (Some(types), _) => RegexAction::BlockTyped(types),
+            (None, Kind::AllowImportant) => RegexAction::AllowImportant,
+            (None, Kind::Allow) => RegexAction::Allow,
+            (None, Kind::BlockImportant) => RegexAction::BlockImportant,
+            (None, _) => RegexAction::Block,
+        })
+    };
+    match action {
+        Some(action) => {
+            let pattern = pat.to_string();
+            acc.emit(Placement::Regex { pattern, action }, badfilter);
         }
-        return;
+        None => skip_invalid_pattern(acc),
     }
-
-    let slot = Slot::Plain(Kind::of(allow, important));
-    acc.emit(Placement::Regex { slot, pattern }, badfilter);
 }
 
 #[expect(clippy::too_many_lines)]
@@ -219,12 +226,6 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
             acc.parts.report.invalid_regex += 1;
             return;
         };
-        if let Err(error) = Regex::new(pat) {
-            onetdns_core::debug!(event = "filter.regex_rule_invalid", pat, %error, "Could not compile a regex rule; excluded it");
-            acc.parts.report.rules_skipped += 1;
-            acc.parts.report.invalid_regex += 1;
-            return;
-        }
         let Some(m) = parse_mods(&mods, acc, line) else {
             return;
         };
@@ -272,8 +273,8 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
     }
 
     if let Some(value) = dnsrewrite {
-        let placement = extract_domain(pattern)
-            .and_then(|domain| dnsrewrite_placement(domain, false, value, allow));
+        let placement =
+            extract_domain(pattern).and_then(|domain| dnsrewrite_placement(domain, value, allow));
         match placement {
             Some(placement) => acc.emit(placement, badfilter),
             None => skip_invalid_pattern(acc),
@@ -337,6 +338,17 @@ pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
         exact: false,
     };
     acc.emit(placement, badfilter);
+}
+
+fn type_set(mut types: Vec<RecordType>, mut excluded: Vec<RecordType>) -> Option<TypeSet> {
+    for list in [&mut types, &mut excluded] {
+        list.sort_by_key(|rtype| rtype.0);
+        list.dedup();
+    }
+    if !excluded.is_empty() {
+        return Some(TypeSet::Except(excluded));
+    }
+    (!types.is_empty()).then_some(TypeSet::Only(types))
 }
 
 fn typed_slots(
@@ -430,35 +442,22 @@ fn is_network_modifier(key: &str) -> bool {
     )
 }
 
-fn dnsrewrite_placement(
-    pattern: String,
-    regex: bool,
-    value: Option<&str>,
-    allow: bool,
-) -> Option<Placement> {
+fn dnsrewrite_placement(domain: String, value: Option<&str>, allow: bool) -> Option<Placement> {
     if allow {
         let value = match value {
             Some(value) => Some(parse_dnsrewrite(value)?),
             None => None,
         };
-        let pattern = if regex {
-            pattern
-        } else {
-            crate::engine::normalize_str(&pattern)
-        };
+        let domain = crate::engine::normalize_str(&domain);
         return Some(Placement::RewriteException(RewriteException {
-            pattern,
-            regex,
+            domain,
             value,
         }));
     }
     let kind = match parse_dnsrewrite(value?)? {
-        RewriteValue::Answer(target) if regex => {
-            return Some(Placement::RegexRewrite { pattern, target })
-        }
         RewriteValue::Answer(target) => {
             return Some(Placement::Rewrite {
-                domain: pattern,
+                domain,
                 exact: false,
                 target,
             })
@@ -468,15 +467,10 @@ fn dnsrewrite_placement(
         RewriteValue::NoData => Kind::Nodata,
         RewriteValue::NoResponse => Kind::NoResponse,
     };
-    let slot = Slot::Plain(kind);
-    Some(if regex {
-        Placement::Regex { slot, pattern }
-    } else {
-        Placement::Domain {
-            slot,
-            domain: pattern,
-            exact: false,
-        }
+    Some(Placement::Domain {
+        slot: Slot::Plain(kind),
+        domain,
+        exact: false,
     })
 }
 
@@ -544,9 +538,7 @@ pub fn validate_rule(line: &str, allow: bool) -> Result<(), String> {
         let Some((pat, _)) = split_regex_rule(body) else {
             return Err("Regex rule is missing its closing slash".to_string());
         };
-        if let Err(error) = Regex::new(pat) {
-            return Err(error.to_string());
-        }
+        RegexSet::check(pat).map_err(|error| error.to_string())?;
     }
 
     let mut acc = Accum::new();

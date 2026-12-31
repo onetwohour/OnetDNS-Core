@@ -265,7 +265,7 @@ const WASM3_SEED: &str = r#"(module
     (f64.add (f64.sqrt (local.get 1)) (f64.convert_i32_s (local.get 0)))))"#;
 
 fn run_wasm_exports(bytes: &[u8]) {
-    use onetdns_policy::wasmrt::{Extern, Limits, Module, Store, ValType, Value};
+    use onetdns_policy::wasmrt::{Extern, Module, Store, ValType, Value};
     let Ok(module) = Module::parse(bytes) else {
         return;
     };
@@ -273,14 +273,7 @@ fn run_wasm_exports(bytes: &[u8]) {
         return;
     }
     let module = std::sync::Arc::new(module);
-    let mut store = Store::new(Limits {
-        fuel: 2_000,
-        memory_bytes: 1 << 20,
-        table_elems: 1_024,
-        gc_bytes: 1 << 20,
-        call_depth: 100,
-        stack_slots: 4_096,
-    });
+    let mut store = Store::new(2_000);
     let Ok(inst) = store.instantiate(&module, &[]) else {
         return;
     };

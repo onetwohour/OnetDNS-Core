@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use onetdns_config::{AclUnlisted, BackendKind, BlockResponseKind, Config, EcsMode};
+use onetdns_config::{AclUnlisted, BackendKind, BlockResponseKind, Config, EcsMode, PolicyRule};
 use onetdns_core::fs::read_regular;
 use onetdns_core::{to_hex, AccessControl, BlockResponse, RateLimiter};
 use onetdns_security::{CookieKeeper, IpAcl, KeyedRateLimiter, SubnetRateLimiter};
@@ -308,38 +308,11 @@ pub(crate) fn runtime_rate_limiters(cfg: &Config) -> Vec<Arc<dyn RateLimiter>> {
 }
 
 pub(crate) fn build_policy_engine(cfg: &Config) -> Result<onetdns_policy::PolicyEngine, String> {
-    use onetdns_policy::{Action, Rule, RuleEngine, WasmPolicy};
-    let mut rules = Vec::new();
-    for (index, p) in cfg.policy.iter().enumerate() {
-        let action = match p.action.as_str() {
-            "block" => Action::Block,
-            "allow" => Action::Allow,
-            "refuse" => Action::Refuse,
-            "rewrite" => match p.rewrite.as_ref().and_then(|s| s.parse().ok()) {
-                Some(ip) => Action::Rewrite(ip),
-                None => {
-                    return Err(format!(
-                        "policy[{index}].rewrite needs a valid IPv4 address"
-                    ));
-                }
-            },
-            other => {
-                return Err(format!(
-                    "policy[{index}].action has a value that is not allowed: '{other}'"
-                ));
-            }
-        };
-        let mut rule = Rule::new(action)
-            .with_clients(&p.clients)
-            .with_suffixes(&p.suffixes)
-            .with_qtypes(&qtype_numbers(&p.qtypes));
-        if !p.days.is_empty() || p.start.is_some() || p.end.is_some() {
-            let window = parse_time_window(&p.days, &p.start, &p.end)
-                .ok_or_else(|| format!("policy[{index}] has an invalid day or time range"))?;
-            rule = rule.with_window(window);
-        }
-        rules.push(rule);
-    }
+    use onetdns_policy::{RuleEngine, WasmPolicy};
+    let rules = cfg.policy.iter().enumerate().map(|(index, entry)| {
+        policy_rule(entry).map_err(|error| format!("policy[{index}]{error}"))
+    });
+    let rules = RuleEngine::new(rules.collect::<Result<_, _>>()?)?;
 
     let mut plugins = Vec::new();
     let global_mode = onetdns_policy::FailureMode::parse(&cfg.wasm_fail_mode)
@@ -396,10 +369,45 @@ pub(crate) fn build_policy_engine(cfg: &Config) -> Result<onetdns_policy::Policy
             }
         }
     }
-    Ok(onetdns_policy::PolicyEngine::new(
-        RuleEngine::new(rules),
-        plugins,
-    ))
+    Ok(onetdns_policy::PolicyEngine::new(rules, plugins))
+}
+
+fn policy_rule(entry: &PolicyRule) -> Result<onetdns_policy::Rule, String> {
+    use onetdns_policy::Action;
+    let action = match entry.action.as_str() {
+        "block" => Action::Block,
+        "allow" => Action::Allow,
+        "refuse" => Action::Refuse,
+        "rewrite" => {
+            let address = entry.rewrite.as_ref().and_then(|raw| raw.parse().ok());
+            Action::Rewrite(address.ok_or(".rewrite needs a valid IPv4 address")?)
+        }
+        other => {
+            return Err(format!(
+                ".action has a value that is not allowed: '{other}'"
+            ))
+        }
+    };
+    let clients = entry.clients.iter().map(|raw| raw.parse());
+    let suffixes = entry.suffixes.iter();
+    let suffixes = suffixes.map(|raw| onetdns_config::configured_suffix(raw));
+    let window = if entry.days.is_empty() && entry.start.is_none() && entry.end.is_none() {
+        None
+    } else {
+        let window = parse_time_window(&entry.days, &entry.start, &entry.end);
+        Some(window.ok_or(" has an invalid day or time range")?)
+    };
+    Ok(onetdns_policy::Rule {
+        action,
+        clients: clients
+            .collect::<Result<_, _>>()
+            .map_err(|_| ".clients has an invalid network")?,
+        suffixes: suffixes
+            .collect::<Option<_>>()
+            .ok_or(".suffixes has an invalid DNS name")?,
+        qtypes: qtype_numbers(&entry.qtypes),
+        window,
+    })
 }
 
 pub(crate) fn stable_resource_id(namespace: &str, value: &str) -> String {

@@ -3,28 +3,88 @@ use std::collections::HashMap;
 use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, RewriteTarget};
 
 use super::codec::{
-    decode_name, decode_option, decode_rdata, decode_strings, decode_vec, encode_name,
-    encode_option, encode_rdata, encode_strings, encode_vec, Decoder, Encoder,
+    decode_name, decode_option, decode_rdata, decode_record_types, decode_strings, decode_vec,
+    encode_name, encode_option, encode_rdata, encode_record_types, encode_strings, encode_vec,
+    Decoder, Encoder,
 };
 use super::CacheError;
 use crate::compact::DecodeInput;
 use crate::engine::{
-    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexRule, Rewrite, RewriteSet,
-    RewriteValue, RpzIpRule, StaticZone,
+    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule, Rewrite,
+    RewriteSet, RewriteValue, RpzIpRule, StaticZone, TypeSet,
 };
 
 pub(super) fn encode_regex_rule(w: &mut Encoder<'_>, rule: &RegexRule) -> Result<(), CacheError> {
     w.string(&rule.pattern)?;
     w.u32(rule.source);
+    match &rule.action {
+        RegexAction::Block => w.u8(0),
+        RegexAction::BlockImportant => w.u8(1),
+        RegexAction::Allow => w.u8(2),
+        RegexAction::AllowImportant => w.u8(3),
+        RegexAction::BlockTyped(types) => {
+            w.u8(4);
+            encode_type_set(w, types)?;
+        }
+        RegexAction::AllowTyped(types) => {
+            w.u8(5);
+            encode_type_set(w, types)?;
+        }
+        RegexAction::Rewrite(value) => {
+            w.u8(6);
+            encode_rewrite_value(w, value)?;
+        }
+        RegexAction::LiftRewrite(value) => {
+            w.u8(7);
+            encode_option(w, value.as_ref(), encode_rewrite_value)?;
+        }
+    }
     Ok(())
 }
 
 pub(super) fn decode_regex_rule(
     r: &mut Decoder<impl DecodeInput>,
 ) -> Result<RegexRule, CacheError> {
+    let pattern = r.string()?;
+    let source = r.u32()?;
+    let action = match r.u8()? {
+        0 => RegexAction::Block,
+        1 => RegexAction::BlockImportant,
+        2 => RegexAction::Allow,
+        3 => RegexAction::AllowImportant,
+        4 => RegexAction::BlockTyped(decode_type_set(r)?),
+        5 => RegexAction::AllowTyped(decode_type_set(r)?),
+        6 => RegexAction::Rewrite(decode_rewrite_value(r)?),
+        7 => RegexAction::LiftRewrite(decode_option(r, decode_rewrite_value)?),
+        _ => {
+            return Err(CacheError::new(
+                "Invalid regex action in compiled filter cache",
+            ))
+        }
+    };
     Ok(RegexRule {
-        pattern: r.string()?,
-        source: r.u32()?,
+        pattern,
+        action,
+        source,
+    })
+}
+
+fn encode_type_set(w: &mut Encoder<'_>, types: &TypeSet) -> Result<(), CacheError> {
+    let (except, types) = match types {
+        TypeSet::Only(types) => (false, types),
+        TypeSet::Except(types) => (true, types),
+    };
+    w.u8(u8::from(except));
+    encode_record_types(w, types)
+}
+
+fn decode_type_set(r: &mut Decoder<impl DecodeInput>) -> Result<TypeSet, CacheError> {
+    let except = r.boolean()?;
+    let types = decode_record_types(r)?;
+    Ok(if except {
+        TypeSet::Except(types)
+    } else {
+        TypeSet::Only(types)
     })
 }
 

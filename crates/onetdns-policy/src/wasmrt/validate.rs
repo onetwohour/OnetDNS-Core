@@ -4,7 +4,7 @@ mod gc;
 mod simd;
 
 use super::module::{block_type, heap_type, val_type, GlobalType, MemType, TableType};
-use super::op::{Catch, CatchKind, Code, ConstValue, Op, Target, TryRegion};
+use super::op::{Catch, CatchKind, Code, Op, Target, TryRegion};
 use super::reader::Reader;
 use super::types::{
     self, CompType, FieldType, HeapType, RefType, TypeId, TypeInfo, Types, ValType,
@@ -44,6 +44,10 @@ impl TypeMap {
             .get(index as usize)
             .copied()
             .ok_or_else(|| Error::invalid("unknown type"))
+    }
+
+    pub(crate) fn def(&self, id: TypeId) -> Option<&'static TypeInfo> {
+        self.by_id.get(&id).copied()
     }
 
     pub(crate) fn heap(&self, index: u32) -> Result<HeapType, Error> {
@@ -136,7 +140,7 @@ enum Kind {
 #[derive(Clone, Copy)]
 enum Fixup {
     Op(usize),
-    Table(usize, usize),
+    Table(usize),
     Catch(usize, usize),
 }
 
@@ -165,11 +169,12 @@ struct Compiler<'c, 'r, 'd> {
     inits: Vec<bool>,
     set_locals: Vec<u32>,
     ops: Vec<Op>,
+    targets: Vec<Target>,
     regions: Vec<TryRegion>,
-    max_height: usize,
     constant: Option<ConstRules>,
     results: Box<[ValType]>,
-    budget: usize,
+    bytes: usize,
+    room: usize,
 }
 
 fn mismatch() -> Error {
@@ -184,7 +189,7 @@ fn ref_of(nullable: bool, heap: HeapType) -> ValType {
     ValType::Ref(RefType { nullable, heap })
 }
 
-pub(crate) fn function(ctx: &Ctx<'_>, ty: u32, body: &[u8], budget: usize) -> Result<Code, Error> {
+pub(crate) fn function(ctx: &Ctx<'_>, ty: u32, body: &[u8], room: usize) -> Result<Code, Error> {
     let func = ctx.types.func(ty)?.clone();
     let mut r = Reader::new(body);
     let mut locals: Vec<ValType> = func.params.to_vec();
@@ -198,16 +203,18 @@ pub(crate) fn function(ctx: &Ctx<'_>, ty: u32, body: &[u8], budget: usize) -> Re
         if total > u64::from(u32::MAX) {
             return Err(Error::malformed("too many locals"));
         }
-        decls.push((n, val_type(&mut r, &|i| ctx.types.heap(i))?));
+        let ty = val_type(&mut r, &|i| ctx.types.heap(i))?;
+        if n > 0 {
+            decls.push((n, ty));
+        }
     }
     if total as usize + func.params.len() > MAX_LOCALS {
         return Err(Error::limit("too many locals"));
     }
-    for (n, t) in decls {
-        locals.extend(std::iter::repeat_n(t, n as usize));
-        inits.extend(std::iter::repeat_n(t.is_defaultable(), n as usize));
+    for (n, t) in &decls {
+        locals.extend(std::iter::repeat_n(*t, *n as usize));
+        inits.extend(std::iter::repeat_n(t.is_defaultable(), *n as usize));
     }
-    let extra: Box<[ValType]> = locals[func.params.len()..].into();
     let mut c = Compiler {
         ctx,
         r: &mut r,
@@ -217,11 +224,12 @@ pub(crate) fn function(ctx: &Ctx<'_>, ty: u32, body: &[u8], budget: usize) -> Re
         inits,
         set_locals: Vec::new(),
         ops: Vec::new(),
+        targets: Vec::new(),
         regions: Vec::new(),
-        max_height: 0,
         constant: None,
         results: func.results.clone(),
-        budget,
+        bytes: size_of::<Code>() + size_of_val(&*decls),
+        room,
     };
     c.run(func.results.clone())?;
     if !c.r.done() {
@@ -229,12 +237,12 @@ pub(crate) fn function(ctx: &Ctx<'_>, ty: u32, body: &[u8], budget: usize) -> Re
             "section size mismatch: data after the function's end",
         ));
     }
-    let max_height = u32::try_from(c.max_height).map_err(|_| Error::limit("function too large"))?;
     Ok(Code {
-        locals: extra,
+        locals: decls.into(),
         ops: c.ops.into(),
+        targets: c.targets.into(),
         regions: c.regions.into(),
-        max_height,
+        bytes: c.bytes,
     })
 }
 
@@ -243,6 +251,7 @@ pub(crate) fn constant(
     r: &mut Reader<'_>,
     expected: ValType,
     globals: usize,
+    room: usize,
 ) -> Result<Code, Error> {
     let mut c = Compiler {
         ctx,
@@ -253,18 +262,20 @@ pub(crate) fn constant(
         inits: Vec::new(),
         set_locals: Vec::new(),
         ops: Vec::new(),
+        targets: Vec::new(),
         regions: Vec::new(),
-        max_height: 0,
         constant: Some(ConstRules { globals }),
         results: Box::new([expected]),
-        budget: usize::MAX,
+        bytes: size_of::<Code>(),
+        room,
     };
     c.run(Box::new([expected]))?;
     Ok(Code {
         locals: Box::new([]),
         ops: c.ops.into(),
+        targets: Box::new([]),
         regions: Box::new([]),
-        max_height: c.max_height as u32,
+        bytes: c.bytes,
     })
 }
 
@@ -274,8 +285,8 @@ impl<'c> Compiler<'c, '_, '_> {
         while !self.ctrls.is_empty() {
             let op = self.r.byte()?;
             self.instr(op)?;
-            if self.ops.len() > self.budget {
-                return Err(Error::limit("module has too many instructions"));
+            if self.bytes > self.room {
+                return Err(Error::limit("module does not fit in memory"));
             }
         }
         Ok(())
@@ -291,12 +302,10 @@ impl<'c> Compiler<'c, '_, '_> {
 
     fn push(&mut self, t: ValType) {
         self.vals.push(Some(t));
-        self.max_height = self.max_height.max(self.vals.len());
     }
 
     fn push_opt(&mut self, t: Option<ValType>) {
         self.vals.push(t);
-        self.max_height = self.max_height.max(self.vals.len());
     }
 
     fn pop(&mut self) -> Result<Option<ValType>, Error> {
@@ -416,26 +425,19 @@ impl<'c> Compiler<'c, '_, '_> {
     }
 
     fn emit(&mut self, op: Op) {
+        self.bytes += op.bytes();
         self.ops.push(op);
     }
 
     fn patch(&mut self, fixup: Fixup, pc: u32) {
         match fixup {
             Fixup::Op(i) => match &mut self.ops[i] {
-                Op::Br(t)
-                | Op::BrIf(t)
-                | Op::BrOnNull(t)
-                | Op::BrOnNonNull(t)
-                | Op::BrOnCast(t, _)
-                | Op::BrOnCastFail(t, _) => t.pc = pc,
+                Op::Br(t) | Op::BrIf(t) | Op::BrOnNull(t) | Op::BrOnNonNull(t) => t.pc = pc,
+                Op::BrOnCast(to) | Op::BrOnCastFail(to) => to.0.pc = pc,
                 Op::If(to) | Op::Jump(to) => *to = pc,
                 _ => unreachable!("only branches are patched"),
             },
-            Fixup::Table(i, slot) => {
-                if let Op::BrTable(ts) = &mut self.ops[i] {
-                    ts[slot].pc = pc;
-                }
-            }
+            Fixup::Table(slot) => self.targets[slot].pc = pc,
             Fixup::Catch(region, c) => self.regions[region].catches[c].target.pc = pc,
         }
     }
@@ -545,22 +547,22 @@ impl<'c> Compiler<'c, '_, '_> {
             0x41 => {
                 let v = self.r.s32()?;
                 self.push(I32);
-                self.emit(Op::Const(ConstValue::I32(v)));
+                self.emit(Op::I32(v));
             }
             0x42 => {
                 let v = self.r.s64()?;
                 self.push(I64);
-                self.emit(Op::Const(ConstValue::I64(v)));
+                self.emit(Op::I64(v));
             }
             0x43 => {
                 let v = self.r.f32()?;
                 self.push(F32);
-                self.emit(Op::Const(ConstValue::F32(v)));
+                self.emit(Op::F32(v));
             }
             0x44 => {
                 let v = self.r.f64()?;
                 self.push(F64);
-                self.emit(Op::Const(ConstValue::F64(v)));
+                self.emit(Op::F64(v));
             }
             0x45..=0xc4 => {
                 if self.constant.is_some() && !matches!(op, 0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e)
@@ -644,9 +646,8 @@ impl<'c> Compiler<'c, '_, '_> {
                 self.pop_expect(I32)?;
                 let default = *depths.last().expect("the default");
                 let arity = self.label_types(default)?.len();
-                let at = self.ops.len();
-                let mut targets = Vec::with_capacity(depths.len());
-                for (slot, depth) in depths.iter().enumerate() {
+                let first = self.targets.len();
+                for depth in &depths {
                     let types = self.label_types(*depth)?;
                     if types.len() != arity {
                         return Err(mismatch());
@@ -655,11 +656,15 @@ impl<'c> Compiler<'c, '_, '_> {
                     for t in popped {
                         self.push_opt(t);
                     }
-                    targets.push(self.target(*depth, Fixup::Table(at, slot))?);
+                    let target = self.target(*depth, Fixup::Table(self.targets.len()))?;
+                    self.targets.push(target);
                 }
                 let types = self.label_types(default)?;
                 self.pop_vals(&types)?;
-                self.emit(Op::BrTable(targets.into()));
+                self.emit(Op::BrTable {
+                    first: first as u32,
+                    last: self.targets.len() as u32 - 1,
+                });
                 self.unreachable();
             }
             0x0f => {
@@ -1078,6 +1083,7 @@ impl<'c> Compiler<'c, '_, '_> {
             let target = self.target(depth, Fixup::Catch(region, c))?;
             catches.push(Catch { kind, target });
         }
+        self.bytes += size_of::<TryRegion>() + size_of_val(&*catches);
         self.regions[region].catches = catches.into();
         self.pop_vals(&params)?;
         self.push_ctrl(Kind::TryTable, params, results);

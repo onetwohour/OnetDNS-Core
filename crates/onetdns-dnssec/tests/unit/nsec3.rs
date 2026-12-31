@@ -84,37 +84,118 @@ fn nsec3_exact_match_hash_cost_is_independent_of_record_count() {
     );
 }
 
-#[test]
-fn nsec3_total_hash_round_budget_is_fail_closed() {
-    let qname = Name::from_labels((0..127).map(|_| vec![b'a']).collect()).unwrap();
-    let root = Name::from_labels(Vec::new()).unwrap();
-    let records = |iterations| {
-        let root_hash = nsec3_hash(&root, &[], iterations);
-        [
-            nsec3_record(&root_hash, "", &[], iterations, &[0xff; 20], &[2, 6]),
-            nsec3_record(&[0; 20], "", &[], iterations, &[0xff; 20], &[46]),
-        ]
+fn denial_of(zone: &str, salt: &[u8], iterations: u16) -> Vec<Record> {
+    let encloser = Name::from_str(zone).unwrap();
+    let wildcard = Name::from_str(&format!("*.{zone}")).unwrap();
+    let hash = |name| nsec3_hash(name, salt, iterations);
+    let record = |owner: &[u8], types: &[u16]| {
+        nsec3_record(owner, zone, salt, iterations, &[0xff; 20], types)
     };
+    vec![
+        record(&hash(&encloser), &[2, 6]),
+        record(&hash(&wildcard), &[RecordType::TXT.0]),
+        record(&[0; 20], &[46]),
+    ]
+}
 
-    let within_budget = records(62);
+fn hash_calls<T>(run: impl FnOnce() -> T) -> (T, usize) {
     HASH_CALLS.with(|calls| calls.set(0));
-    assert!(nsec3_name_nonexistent_proof(&within_budget, &qname).is_some());
-    HASH_CALLS.with(|calls| {
-        assert_eq!(
-            calls.get(),
-            129,
-            "127개 closest 후보와 next·wildcard를 각각 한 번 해시한다"
-        )
-    });
+    let result = run();
+    (result, HASH_CALLS.with(std::cell::Cell::get))
+}
 
-    let over_budget = records(63);
-    HASH_CALLS.with(|calls| calls.set(0));
-    assert!(
-        nsec3_name_nonexistent_proof(&over_budget, &qname).is_none(),
-        "129×64 SHA-1은 8,192회 예산 다음 연산에서 닫혀야 한다"
+#[test]
+fn a_proof_may_cost_what_the_deepest_names_in_use_take_and_no_more() {
+    let reverse = Name::from_str(&("0.".repeat(32) + "ip6.arpa")).unwrap();
+    let nodata = |records: &[Record], name: &Name| {
+        hash_calls(|| nsec3_nodata_proof(records, name, RecordType::A.0).is_some())
+    };
+    let deepest = denial_of("arpa", &[7; 35], MAX_NSEC3_ITERATIONS);
+    assert_eq!(
+        nodata(&deepest, &reverse),
+        (true, 35),
+        "이름과 조상과 와일드카드를 한 번씩 해시한다"
     );
-    HASH_CALLS.with(|calls| assert_eq!(calls.get(), 128));
 
+    let long_salt = denial_of("arpa", &[7; 36], MAX_NSEC3_ITERATIONS);
+    let (proven, calls) = nodata(&long_salt, &reverse);
+    assert!(!proven, "솔트가 길어 두 배가 된 비용이 묶이지 않았습니다");
+    assert_eq!(calls, 17);
+
+    let deep = Name::from_str(&("a.".repeat(124) + "arpa")).unwrap();
+    let (proven, calls) = nodata(&denial_of("arpa", &[], MAX_NSEC3_ITERATIONS), &deep);
+    assert!(!proven && calls < 36);
+    assert!(nodata(&denial_of("arpa", &[], 0), &deep).0);
+}
+
+#[test]
+fn a_denial_takes_the_hashes_already_computed_for_its_name() {
+    let name = Name::from_str("host.example").unwrap();
+    let records = denial_of("example", &[7], 3);
+    let mut hashes = Nsec3Hashes::new(&name, &[7], 3);
+    let (_, calls) = hash_calls(|| {
+        hashes.ancestor(2).unwrap();
+        hashes.ancestor(1).unwrap();
+        hashes.wildcard(1).unwrap()
+    });
+    assert_eq!(calls, 3);
+    let deny = |records: &[Record], qtype: RecordType, hashes: &mut Nsec3Hashes| {
+        hash_calls(|| nsec3_denial(records, qtype.0, hashes).map(|(rcode, _)| rcode))
+    };
+    assert_eq!(
+        deny(&records, RecordType::A, &mut hashes),
+        (Some(ResponseCode::NoError), 0)
+    );
+    assert_eq!(deny(&records, RecordType::TXT, &mut hashes), (None, 0));
+    let without_wildcard = [records[0].clone(), records[2].clone()];
+    assert_eq!(
+        deny(&without_wildcard, RecordType::TXT, &mut hashes),
+        (Some(ResponseCode::NXDomain), 0)
+    );
+
+    for (salt, iterations) in [(&[8], 3), (&[7], 4)] {
+        let mut other = Nsec3Hashes::new(&name, salt, iterations);
+        assert_eq!(
+            deny(&records, RecordType::A, &mut other),
+            (None, 0),
+            "다른 매개변수로 계산한 해시를 썼습니다"
+        );
+    }
+
+    let mut opt_out = without_wildcard;
+    for record in &mut opt_out {
+        if let RData::Unknown(_, raw) = &mut record.rdata {
+            raw[1] = 1;
+        }
+    }
+    assert_eq!(deny(&opt_out, RecordType::TXT, &mut hashes), (None, 0));
+}
+
+#[test]
+fn names_above_the_zone_are_not_hashed() {
+    let records = [nsec3_record(
+        &[0; 20],
+        "b.example",
+        &[],
+        0,
+        &[0xff; 20],
+        &[46],
+    )];
+    let name = Name::from_str("x.y.b.example").unwrap();
+    let (proven, calls) = hash_calls(|| prove_name_nonexistent_nsec3(&records, &name));
+    assert_eq!((proven, calls), (false, 2));
+}
+
+#[test]
+fn an_unproven_ds_does_not_hash_its_names_again() {
+    let name = Name::from_str("x.y.example").unwrap();
+    let records = denial_of("example", &[], 0);
+    let (proven, calls) = hash_calls(|| prove_ds_absence_nsec3(&records[..1], &name));
+    assert_eq!((proven, calls), (false, 4));
+}
+
+#[test]
+fn too_many_iterations_are_refused_before_any_hash() {
     let shallow = Name::from_str("host.example").unwrap();
     let too_many_iterations = nsec3_record(
         &nsec3_hash(&shallow, &[], MAX_NSEC3_ITERATIONS + 1),
@@ -160,8 +241,8 @@ fn nsec3_hash_rfc5155_vector() {
             12,
         );
         assert_eq!(
-            computed,
             onetdns_core::from_base32hex(hash.as_bytes()).unwrap(),
+            computed,
             "{name} 의 해시가 RFC 5155 부록과 다릅니다"
         );
     }
@@ -249,7 +330,7 @@ fn nsec3_nxdomain_covered_only_by_opt_out_is_not_authenticated_denial() {
     let ce = Name::from_str("example").unwrap();
     let ce_hash = nsec3_hash(&ce, salt, iter);
 
-    let mut ce_next = ce_hash.clone();
+    let mut ce_next = ce_hash;
     for byte in ce_next.iter_mut().rev() {
         if *byte == 0xff {
             *byte = 0;
@@ -265,10 +346,6 @@ fn nsec3_nxdomain_covered_only_by_opt_out_is_not_authenticated_denial() {
         &[ce_rec.clone(), wide.clone()],
         &qname
     ));
-    assert!(!nsec3_denial_relies_on_opt_out(
-        &[ce_rec.clone(), wide.clone()],
-        &qname
-    ));
     assert_eq!(
         nsec3_name_nonexistent_proof_status(&[ce_rec.clone(), wide.clone()], &qname)
             .map(|(_, relies)| relies),
@@ -279,27 +356,17 @@ fn nsec3_nxdomain_covered_only_by_opt_out_is_not_authenticated_denial() {
     if let RData::Unknown(_, raw) = &mut opt_out.rdata {
         raw[1] = 1;
     }
-    assert!(nsec3_denial_relies_on_opt_out(
-        &[ce_rec.clone(), opt_out.clone()],
-        &qname
-    ));
     assert_eq!(
         nsec3_name_nonexistent_proof_status(&[ce_rec.clone(), opt_out.clone()], &qname)
             .map(|(_, relies)| relies),
         Some(true)
     );
 
-    assert!(!nsec3_denial_relies_on_opt_out(
-        &[ce_rec.clone(), opt_out.clone(), wide.clone()],
-        &qname
-    ));
     assert_eq!(
         nsec3_name_nonexistent_proof_status(&[ce_rec.clone(), opt_out, wide], &qname)
             .map(|(_, relies)| relies),
         Some(false)
     );
-
-    assert!(!nsec3_denial_relies_on_opt_out(&[ce_rec], &qname));
 }
 
 #[test]

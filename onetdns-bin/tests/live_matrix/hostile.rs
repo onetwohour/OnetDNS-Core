@@ -135,10 +135,10 @@ const SLOW_IF_BACKTRACKING: &[&str] = &[
 ];
 
 fn rejected_regexes() -> Vec<String> {
-    let deep = format!("/{}e{}/", "(".repeat(201), ")".repeat(201));
-    let mut rules: Vec<String> = [
+    [
         r"/^(e{1000}){1000}$/",
-        r"/e{1001}/",
+        r"/e{100000000}/",
+        r"/e.{30}e/",
         r"/[/",
         r"/(/",
         r"/a)/",
@@ -148,11 +148,8 @@ fn rejected_regexes() -> Vec<String> {
         r"/(a)\1/",
         r"/(?<=a)b/",
     ]
-    .into_iter()
     .map(str::to_string)
-    .collect();
-    rules.push(deep);
-    rules
+    .into()
 }
 
 fn filter_report(control: u16, token: &str) -> String {
@@ -414,8 +411,10 @@ fn a_wasm_module_that_cannot_load_stops_a_closed_start_and_is_skipped_when_open(
         ),
         (
             "too-much-memory",
-            wat::parse_str(format!(r#"(module (memory (export "memory") 100){healthy_body})"#))
-                .unwrap(),
+            wat::parse_str(format!(
+                r#"(module (memory (export "memory") 1) (table 4294967295 funcref){healthy_body})"#
+            ))
+            .unwrap(),
         ),
         (
             "start-traps",

@@ -38,15 +38,10 @@ pub(crate) fn simulate_policy(
         Err(_) => return "{\"error\":\"qname is malformed\"}".to_string(),
     };
 
-    let Some(policy_qname) = native::normalized_text_name(&name) else {
-        return "{\"error\":\"Names that cannot be written in UTF-8 are excluded from policy evaluation\"}"
-            .to_string();
-    };
-
     let now = std::time::SystemTime::now();
     let pin = onetdns_policy::PolicyInput {
         client,
-        qname: &policy_qname,
+        qname: &name,
         qtype,
         unix_time: localtime::unix_seconds(now),
         local_minute_of_week: localtime::local_minute_of_week(now),
@@ -148,14 +143,10 @@ pub(crate) fn explain_query(
         authenticated: false,
     };
 
-    let Some(policy_qname) = native::normalized_text_name(&name) else {
-        return "{\"error\":\"Names that cannot be written in UTF-8 are excluded from policy evaluation\"}"
-            .to_string();
-    };
     let now = std::time::SystemTime::now();
     let pin = onetdns_policy::PolicyInput {
         client,
-        qname: &policy_qname,
+        qname: &name,
         qtype,
         unix_time: localtime::unix_seconds(now),
         local_minute_of_week: localtime::local_minute_of_week(now),

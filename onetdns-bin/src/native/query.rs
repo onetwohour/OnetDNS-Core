@@ -19,8 +19,8 @@ use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::native::observe::{note_dropped, note_rejection};
 use crate::native::response::{
-    base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
-    error_resp, finalize, finalize_answer, has_alias_answer, has_negative_soa,
+    answer_ips, base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text,
+    edns_error_resp, error_resp, finalize, finalize_answer, has_alias_answer, has_negative_soa,
     is_delegation_referral, normalize_recursive_response, policy_negative_resp, rdata_in_nets,
     rdata_ip, records_resp, share_aaaa_ttl, strip_private_records, synthesize_dns64, with_ede,
     CloakedBlock,
@@ -430,56 +430,53 @@ impl NativeServer {
 
         let mut policy_allow = false;
         if let Some(policy) = policy.filter(|policy| !policy.is_empty()) {
-            if let Some(qn) = normalized_text_name(qname) {
-                let now = SystemTime::now();
-                let pin = onetdns_policy::PolicyInput {
-                    client: scope.client.source_ip,
-                    qname: &qn,
-                    qtype: qtype.0,
-                    unix_time: crate::os::localtime::unix_seconds(now),
-                    local_minute_of_week: crate::os::localtime::local_minute_of_week(now),
-                    transport: policy_transport(scope.client.transport),
-                    client_id: scope.client.client_id.as_deref(),
-                    authenticated: scope.client.authenticated,
-                };
-                match policy.evaluate(&pin) {
-                    onetdns_policy::Action::Continue => {}
-                    onetdns_policy::Action::Allow => policy_allow = true,
-                    onetdns_policy::Action::Block => {
-                        let br = scope.client.engine().default_block();
-                        self.rec_rc(
-                            &scope.client,
-                            Action::Blocked,
-                            Some(qname),
-                            Some(qtype),
-                            block_rcode(&br, qtype),
-                        );
-                        return ControlFlow::Break(scope.reply(
-                            block_resp(request, qname, qtype, br, scope.block_ttl),
-                            Some((onetdns_proto::ede_code::BLOCKED, "blocked by policy")),
-                        ));
-                    }
-                    onetdns_policy::Action::Refuse => {
-                        self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
-                        return ControlFlow::Break(scope.reply(
-                            error_resp(request, ResponseCode::Refused),
-                            Some((onetdns_proto::ede_code::PROHIBITED, "refused by policy")),
-                        ));
-                    }
-                    onetdns_policy::Action::Rewrite(ip) => {
-                        let target = RewriteTarget::ip(ip.into());
-                        let response =
-                            self.rewrite_resp(request, qname, qtype, &target, &scope.client);
-                        self.rec_rewrite_response(
-                            &scope.client,
-                            qname,
-                            qtype,
-                            &target,
-                            &response,
-                            "policy",
-                        );
-                        return ControlFlow::Break(scope.reply(response, None));
-                    }
+            let now = SystemTime::now();
+            let pin = onetdns_policy::PolicyInput {
+                client: scope.client.source_ip,
+                qname,
+                qtype: qtype.0,
+                unix_time: crate::os::localtime::unix_seconds(now),
+                local_minute_of_week: crate::os::localtime::local_minute_of_week(now),
+                transport: policy_transport(scope.client.transport),
+                client_id: scope.client.client_id.as_deref(),
+                authenticated: scope.client.authenticated,
+            };
+            match policy.evaluate(&pin) {
+                onetdns_policy::Action::Continue => {}
+                onetdns_policy::Action::Allow => policy_allow = true,
+                onetdns_policy::Action::Block => {
+                    let br = scope.client.engine().default_block();
+                    self.rec_rc(
+                        &scope.client,
+                        Action::Blocked,
+                        Some(qname),
+                        Some(qtype),
+                        block_rcode(&br, qtype),
+                    );
+                    return ControlFlow::Break(scope.reply(
+                        block_resp(request, qname, qtype, br, scope.block_ttl),
+                        Some((onetdns_proto::ede_code::BLOCKED, "blocked by policy")),
+                    ));
+                }
+                onetdns_policy::Action::Refuse => {
+                    self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
+                    return ControlFlow::Break(scope.reply(
+                        error_resp(request, ResponseCode::Refused),
+                        Some((onetdns_proto::ede_code::PROHIBITED, "refused by policy")),
+                    ));
+                }
+                onetdns_policy::Action::Rewrite(ip) => {
+                    let target = RewriteTarget::ip(ip.into());
+                    let response = self.rewrite_resp(request, qname, qtype, &target, &scope.client);
+                    self.rec_rewrite_response(
+                        &scope.client,
+                        qname,
+                        qtype,
+                        &target,
+                        &response,
+                        "policy",
+                    );
+                    return ControlFlow::Break(scope.reply(response, None));
                 }
             }
         }
@@ -883,51 +880,40 @@ impl NativeServer {
         }
 
         if let Some(policy) = policy.filter(|policy| policy.has_response_hook()) {
-            if let Some(qn) = normalized_text_name(qname) {
-                let mut addrs: Vec<IpAddr> = Vec::new();
-                for record in &resp.answers {
-                    if let Some(ip) = rdata_ip(&record.rdata) {
-                        addrs.push(ip);
-                        if addrs.len() >= 16 {
-                            break;
-                        }
-                    }
+            let rin = onetdns_policy::ResponseInput {
+                qname,
+                qtype: qtype.0,
+                rcode: resp.header.rcode,
+                addrs: answer_ips(&resp.answers),
+            };
+            match policy.evaluate_response(&rin) {
+                onetdns_policy::ResponseVerdict::Pass => {}
+                onetdns_policy::ResponseVerdict::Block => {
+                    let br = scope.client.engine().default_block();
+                    self.rec_rc(
+                        &scope.client,
+                        Action::Blocked,
+                        Some(qname),
+                        Some(qtype),
+                        block_rcode(&br, qtype),
+                    );
+                    return ControlFlow::Break(scope.reply(
+                        block_resp(request, qname, qtype, br, scope.block_ttl),
+                        Some((
+                            onetdns_proto::ede_code::FILTERED,
+                            "blocked by response policy",
+                        )),
+                    ));
                 }
-                let rin = onetdns_policy::ResponseInput {
-                    qname: &qn,
-                    qtype: qtype.0,
-                    rcode: resp.header.rcode,
-                    addrs: &addrs,
-                };
-                match policy.evaluate_response(&rin) {
-                    onetdns_policy::ResponseVerdict::Pass => {}
-                    onetdns_policy::ResponseVerdict::Block => {
-                        let br = scope.client.engine().default_block();
-                        self.rec_rc(
-                            &scope.client,
-                            Action::Blocked,
-                            Some(qname),
-                            Some(qtype),
-                            block_rcode(&br, qtype),
-                        );
-                        return ControlFlow::Break(scope.reply(
-                            block_resp(request, qname, qtype, br, scope.block_ttl),
-                            Some((
-                                onetdns_proto::ede_code::FILTERED,
-                                "blocked by response policy",
-                            )),
-                        ));
-                    }
-                    onetdns_policy::ResponseVerdict::Refuse => {
-                        self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
-                        return ControlFlow::Break(scope.reply(
-                            error_resp(request, ResponseCode::Refused),
-                            Some((
-                                onetdns_proto::ede_code::PROHIBITED,
-                                "refused by response policy",
-                            )),
-                        ));
-                    }
+                onetdns_policy::ResponseVerdict::Refuse => {
+                    self.rec(&scope.client, Action::Refused, Some(qname), Some(qtype));
+                    return ControlFlow::Break(scope.reply(
+                        error_resp(request, ResponseCode::Refused),
+                        Some((
+                            onetdns_proto::ede_code::PROHIBITED,
+                            "refused by response policy",
+                        )),
+                    ));
                 }
             }
         }

@@ -1,19 +1,25 @@
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Instant;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use onetdns_core::snapshot::{slot_count, thread_slot};
+use onetdns_core::{memory, MutexExt};
+use onetdns_proto::name::write_lower_labels;
+use onetdns_proto::Name;
 
-use std::sync::{Arc, Mutex};
-
-use crate::wasmrt::{Instance, InstanceState, Module, ValType, Value};
+use crate::wasmrt::{Error, ErrorKind, Extern, Guest, Image, Module, ValType, Value};
 use crate::{Action, PolicyError, PolicyInput, ResponseInput, ResponseVerdict};
 
+/// About what one TLS handshake costs an event loop, which runs policies too.
 const FUEL_LIMIT: u64 = 50_000;
 
-const MEM_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// A unit of fuel fills at most 64 bytes, and a vector that grows holds three times its contents.
+pub(crate) const BYTES_PER_FUEL: usize = 3 * 64;
 
-const STATE_POOL_MAX: usize = 4;
+/// Plugins know the layout only by this number.
+const CONTEXT_VERSION: u16 = 1;
 
-const STATE_POOL_RETAIN_MEM_MAX: usize = 2 * 1024 * 1024;
+const CONTEXT_ADDRESS: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FailureMode {
@@ -32,14 +38,6 @@ impl FailureMode {
         }
     }
 
-    fn response_verdict(self) -> ResponseVerdict {
-        match self {
-            FailureMode::Open => ResponseVerdict::Pass,
-            FailureMode::ClosedBlock => ResponseVerdict::Block,
-            FailureMode::ClosedRefuse => ResponseVerdict::Refuse,
-        }
-    }
-
     pub fn parse(s: &str) -> Result<FailureMode, PolicyError> {
         let mode = match s {
             "closed-block" => FailureMode::ClosedBlock,
@@ -55,86 +53,83 @@ impl FailureMode {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PluginMetrics {
-    pub eval_total: AtomicU64,
-    pub error_total: AtomicU64,
-
-    pub timeout_total: AtomicU64,
-    pub block_total: AtomicU64,
-
-    pub latency_us_total: AtomicU64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PluginMetricsSnapshot {
     pub eval_total: u64,
     pub error_total: u64,
     pub timeout_total: u64,
     pub block_total: u64,
-    pub latency_us_total: u64,
+    pub latency_ns_total: u64,
 }
 
 pub struct WasmPolicy {
-    module: Arc<Module>,
+    image: Image,
+    memory: u32,
+    alloc: u32,
+    evaluate: u32,
+    on_response: Option<u32>,
     name: String,
     fail_mode: FailureMode,
+    seats: Box<[Seat]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Hook {
+    Query(u32),
+    Response(u32),
+}
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Seat(Mutex<Worker>);
+
+#[derive(Default)]
+struct Worker {
+    guest: Option<Guest>,
+    context: Vec<u8>,
     metrics: PluginMetrics,
-    state_pool: Mutex<Vec<InstanceState>>,
-    response_hook: bool,
 }
 
 impl WasmPolicy {
     /// Types are checked at load: a mismatch would trap only in a query.
     pub fn from_wasm(bytes: &[u8]) -> Result<Self, PolicyError> {
-        let module = Arc::new(Module::parse(bytes).map_err(|e| PolicyError::Wasm(e.to_string()))?);
-        if !module.has_memory_export("memory") {
+        let error = |error: Error| PolicyError::Wasm(error.to_string());
+        let module = Arc::new(Module::parse(bytes).map_err(error)?);
+        let fuel = memory::configured() / BYTES_PER_FUEL;
+        let image = Image::new(&module, fuel as u64).map_err(error)?;
+        let Some(Extern::Memory(memory)) = image.export("memory") else {
             return Err(PolicyError::Wasm(
                 "memory export is missing or invalid".into(),
             ));
-        }
-        let require_signature =
-            |name: &str, params: &[ValType], results: &[ValType]| -> Result<(), PolicyError> {
-                match module.func_export_signature(name) {
-                    Some((actual_params, actual_results))
-                        if actual_params == params && actual_results == results =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(PolicyError::Wasm(format!(
-                        "WASM function {name} does not match the current ABI"
-                    ))),
-                }
-            };
-        require_signature("alloc", &[ValType::I32], &[ValType::I32])?;
-        require_signature("evaluate", &[ValType::I32, ValType::I32], &[ValType::I32])?;
-        let response_hook = module.has_export("on_response");
-        if response_hook {
-            require_signature(
-                "on_response",
-                &[ValType::I32, ValType::I32],
-                &[ValType::I32],
-            )?;
-        }
-        Instance::instantiate_with(
-            &module,
-            FUEL_LIMIT,
-            MEM_LIMIT_BYTES,
-            InstanceState::default(),
-        )
-        .map_err(PolicyError::Wasm)?;
+        };
+        let function = |name: &str, params: &[ValType]| match image.export(name) {
+            Some(Extern::Func(func))
+                if module.func_export_signature(name) == Some((params, &[ValType::I32])) =>
+            {
+                Ok(func)
+            }
+            _ => Err(PolicyError::Wasm(format!(
+                "WASM function {name} does not match the current ABI"
+            ))),
+        };
+        let hook = [ValType::I32, ValType::I32];
         Ok(WasmPolicy {
-            module,
+            memory,
+            alloc: function("alloc", &[ValType::I32])?,
+            evaluate: function("evaluate", &hook)?,
+            on_response: match module.has_export("on_response") {
+                true => Some(function("on_response", &hook)?),
+                false => None,
+            },
+            image,
             name: "wasm".to_string(),
             fail_mode: FailureMode::ClosedRefuse,
-            metrics: PluginMetrics::default(),
-            state_pool: Mutex::new(Vec::new()),
-            response_hook,
+            seats: (0..slot_count()).map(|_| Seat::default()).collect(),
         })
     }
 
     pub fn has_response_hook(&self) -> bool {
-        self.response_hook
+        self.on_response.is_some()
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -151,232 +146,183 @@ impl WasmPolicy {
         &self.name
     }
 
-    pub fn metrics(&self) -> PluginMetricsSnapshot {
-        PluginMetricsSnapshot {
-            eval_total: self.metrics.eval_total.load(Ordering::Relaxed),
-            error_total: self.metrics.error_total.load(Ordering::Relaxed),
-            timeout_total: self.metrics.timeout_total.load(Ordering::Relaxed),
-            block_total: self.metrics.block_total.load(Ordering::Relaxed),
-            latency_us_total: self.metrics.latency_us_total.load(Ordering::Relaxed),
+    pub fn metrics(&self) -> PluginMetrics {
+        let mut total = PluginMetrics::default();
+        for seat in &self.seats {
+            let part = seat.0.lock_recover().metrics;
+            total.eval_total += part.eval_total;
+            total.error_total += part.error_total;
+            total.timeout_total += part.timeout_total;
+            total.block_total += part.block_total;
+            total.latency_ns_total += part.latency_ns_total;
         }
+        total
     }
 
     pub fn evaluate(&self, input: &PolicyInput) -> Action {
-        let start = std::time::Instant::now();
-        self.metrics.eval_total.fetch_add(1, Ordering::Relaxed);
-        let action = match self.try_eval(input) {
-            Ok(a) => a,
-            Err(error) => {
-                let count = self.metrics.error_total.fetch_add(1, Ordering::Relaxed) + 1;
-                let action = self.fail_mode.action();
-                if count.is_power_of_two() {
-                    onetdns_core::warn!(event = "policy.wasm_eval_failed", plugin = %self.name, count = count, fallback = ?action, %error, "Policy plugin could not evaluate the query; applied the failure mode");
-                }
-                action
-            }
+        let mut fuel = FUEL_LIMIT;
+        self.decide(Hook::Query(self.evaluate), &mut fuel, |context| {
+            write_query(context, input)
+        })
+    }
+
+    pub fn evaluate_response(
+        &self,
+        input: &ResponseInput<impl Iterator<Item = IpAddr> + Clone>,
+    ) -> ResponseVerdict {
+        let Some(on_response) = self.on_response else {
+            return ResponseVerdict::Pass;
         };
-        if matches!(action, Action::Block | Action::Refuse) {
-            self.metrics.block_total.fetch_add(1, Ordering::Relaxed);
+        let mut fuel = FUEL_LIMIT;
+        let mut addrs = input.addrs.clone().peekable();
+        loop {
+            let action = self.decide(Hook::Response(on_response), &mut fuel, |context| {
+                write_response(context, input, &mut addrs);
+                Ok(())
+            });
+            match action {
+                Action::Block => return ResponseVerdict::Block,
+                Action::Refuse => return ResponseVerdict::Refuse,
+                _ if addrs.peek().is_none() => return ResponseVerdict::Pass,
+                _ => {}
+            }
         }
-        self.metrics
-            .latency_us_total
-            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    fn decide(
+        &self,
+        hook: Hook,
+        fuel: &mut u64,
+        write: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+    ) -> Action {
+        let start = Instant::now();
+        let mut worker = self.worker();
+        worker.context.clear();
+        let decided = write(&mut worker.context).and_then(|()| self.run(&mut worker, hook, fuel));
+        let action = *decided.as_ref().unwrap_or(&self.fail_mode.action());
+        let metrics = &mut worker.metrics;
+        metrics.eval_total += 1;
+        metrics.block_total += u64::from(matches!(action, Action::Block | Action::Refuse));
+        metrics.latency_ns_total += start.elapsed().as_nanos() as u64;
+        if let Err(error) = decided {
+            metrics.error_total += 1;
+            metrics.timeout_total += u64::from(error.kind() == ErrorKind::OutOfFuel);
+            let sampled = metrics.error_total.is_power_of_two();
+            drop(worker);
+            if sampled {
+                let count = self.metrics().error_total;
+                onetdns_core::warn!(event = "policy.wasm_eval_failed", plugin = %self.name, hook = ?hook, count = count, fallback = ?action, %error, "Policy plugin could not decide; applied the failure mode");
+            }
+        }
         action
     }
 
-    fn try_eval(&self, input: &PolicyInput) -> Result<Action, String> {
-        let state = {
-            let mut pool = self.state_pool.lock().unwrap_or_else(|e| e.into_inner());
-            pool.pop().unwrap_or_default()
-        };
-        let mut inst =
-            Instance::instantiate_with(&self.module, FUEL_LIMIT, MEM_LIMIT_BYTES, state)?;
-        let result = Self::eval_in(&mut inst, input);
-        if result.is_err() && inst.fuel_remaining() == 0 {
-            self.metrics.timeout_total.fetch_add(1, Ordering::Relaxed);
-        }
-        let state = inst.into_state();
-        if state.memory_capacity() <= STATE_POOL_RETAIN_MEM_MAX {
-            let mut pool = self.state_pool.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < STATE_POOL_MAX {
-                pool.push(state);
+    fn worker(&self) -> MutexGuard<'_, Worker> {
+        let own = thread_slot(self.seats.len());
+        let free = (0..self.seats.len()).find_map(|step| {
+            let seat = &self.seats[(own + step) & (self.seats.len() - 1)];
+            match seat.0.try_lock() {
+                Ok(worker) => Some(worker),
+                Err(TryLockError::Poisoned(worker)) => Some(worker.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
             }
-        }
-        result
+        });
+        free.unwrap_or_else(|| self.seats[own].0.lock_recover())
     }
 
-    pub fn evaluate_response(&self, input: &ResponseInput) -> ResponseVerdict {
-        if !self.response_hook {
-            return ResponseVerdict::Pass;
-        }
-        let start = std::time::Instant::now();
-        self.metrics.eval_total.fetch_add(1, Ordering::Relaxed);
-        let verdict = match self.try_eval_response(input) {
-            Ok(v) => v,
-            Err(error) => {
-                let count = self.metrics.error_total.fetch_add(1, Ordering::Relaxed) + 1;
-                let verdict = self.fail_mode.response_verdict();
-                if count.is_power_of_two() {
-                    onetdns_core::warn!(event = "policy.wasm_response_eval_failed", plugin = %self.name, count = count, fallback = ?verdict, %error, "Policy plugin could not evaluate the response; applied the failure mode");
-                }
-                verdict
+    fn run(&self, worker: &mut Worker, hook: Hook, fuel: &mut u64) -> Result<Action, Error> {
+        let (Hook::Query(entry) | Hook::Response(entry)) = hook;
+        let context = &worker.context;
+        let guest = worker.guest.get_or_insert_with(|| self.image.guest());
+        let mut call = self.image.call(guest, *fuel)?;
+        let len = Value::I32(context.len() as i32);
+        let at = call.invoke(self.alloc, &[len])?[0];
+        let start = u64::from(at.i32() as u32);
+        call.write(self.memory, start, context)?;
+        let code = call.invoke(entry, &[at, len])?[0].i32();
+        *fuel = call.fuel();
+        Ok(match (code, hook) {
+            (0, _) => Action::Continue,
+            (1, Hook::Query(_)) => Action::Allow,
+            (2, _) => Action::Block,
+            (3, _) => Action::Refuse,
+            (4, Hook::Query(_)) => {
+                let address = call.read::<4>(self.memory, start + CONTEXT_ADDRESS)?;
+                Action::Rewrite(Ipv4Addr::from(address))
             }
-        };
-        if matches!(verdict, ResponseVerdict::Block | ResponseVerdict::Refuse) {
-            self.metrics.block_total.fetch_add(1, Ordering::Relaxed);
-        }
-        self.metrics
-            .latency_us_total
-            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
-        verdict
+            _ => return Err(Error::trap(format!("Unknown policy return code: {code}"))),
+        })
     }
+}
 
-    fn try_eval_response(&self, input: &ResponseInput) -> Result<ResponseVerdict, String> {
-        let state = {
-            let mut pool = self.state_pool.lock().unwrap_or_else(|e| e.into_inner());
-            pool.pop().unwrap_or_default()
-        };
-        let mut inst =
-            Instance::instantiate_with(&self.module, FUEL_LIMIT, MEM_LIMIT_BYTES, state)?;
-        let result = Self::eval_response_in(&mut inst, input);
-        if result.is_err() && inst.fuel_remaining() == 0 {
-            self.metrics.timeout_total.fetch_add(1, Ordering::Relaxed);
-        }
-        let state = inst.into_state();
-        if state.memory_capacity() <= STATE_POOL_RETAIN_MEM_MAX {
-            let mut pool = self.state_pool.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < STATE_POOL_MAX {
-                pool.push(state);
-            }
-        }
-        result
-    }
+fn write_name(context: &mut Vec<u8>, name: &Name) -> u16 {
+    struct Text<'a>(&'a mut Vec<u8>);
 
-    const RESP_CTX_MAX_ADDRS: usize = 16;
-
-    fn encode_response_context(input: &ResponseInput) -> Vec<u8> {
-        let qname = input.qname.as_bytes();
-        let qname = &qname[..qname.len().min(255)];
-        let addrs = &input.addrs[..input.addrs.len().min(Self::RESP_CTX_MAX_ADDRS)];
-        let mut ctx = Vec::with_capacity(10 + qname.len() + addrs.len() * 17);
-        ctx.extend_from_slice(&1u16.to_le_bytes());
-        ctx.extend_from_slice(&input.qtype.to_le_bytes());
-        ctx.extend_from_slice(&input.rcode.to_le_bytes());
-        ctx.push(addrs.len() as u8);
-        ctx.push(0);
-        ctx.extend_from_slice(&(qname.len() as u16).to_le_bytes());
-        ctx.extend_from_slice(qname);
-        for addr in addrs {
-            let mut bytes = [0u8; 16];
-            let family: u8 = match addr {
-                IpAddr::V4(a) => {
-                    bytes[..4].copy_from_slice(&a.octets());
-                    4
-                }
-                IpAddr::V6(a) => {
-                    bytes.copy_from_slice(&a.octets());
-                    6
-                }
-            };
-            ctx.push(family);
-            ctx.extend_from_slice(&bytes);
-        }
-        ctx
-    }
-
-    fn eval_response_in(
-        inst: &mut Instance,
-        input: &ResponseInput,
-    ) -> Result<ResponseVerdict, String> {
-        let ctx = Self::encode_response_context(input);
-        let ptr = match inst
-            .call_export("alloc", vec![Value::I32(ctx.len() as i32)])?
-            .first()
-        {
-            Some(Value::I32(v)) => *v,
-            _ => return Err("alloc must return i32".into()),
-        };
-        inst.write_mem(ptr as usize, &ctx)?;
-        let code = match inst
-            .call_export(
-                "on_response",
-                vec![Value::I32(ptr), Value::I32(ctx.len() as i32)],
-            )?
-            .first()
-        {
-            Some(Value::I32(v)) => *v,
-            _ => return Err("on_response must return i32".into()),
-        };
-        match code {
-            0 => Ok(ResponseVerdict::Pass),
-            2 => Ok(ResponseVerdict::Block),
-            3 => Ok(ResponseVerdict::Refuse),
-            other => Err(format!("Unknown response verdict code: {other}")),
+    impl std::fmt::Write for Text<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.extend_from_slice(s.as_bytes());
+            Ok(())
         }
     }
 
-    /// Plugins know the layout only by this number.
-    const CTX_VERSION: u16 = 1;
+    let start = context.len();
+    let _ = write_lower_labels(&mut Text(context), name.labels());
+    (context.len() - start) as u16
+}
 
-    const CTX_ADDR: usize = 8;
-
-    const CTX_HEADER_LEN: usize = 36;
-
-    fn encode_context(input: &PolicyInput) -> Vec<u8> {
-        let qname = input.qname.as_bytes();
-        let qname = &qname[..qname.len().min(255)];
-        let client_id = input.client_id.map(str::as_bytes).unwrap_or_default();
-        let client_id = &client_id[..client_id.len().min(255)];
-        let mut ctx = Vec::with_capacity(Self::CTX_HEADER_LEN + qname.len() + client_id.len());
-        ctx.extend_from_slice(&Self::CTX_VERSION.to_le_bytes());
-        ctx.extend_from_slice(&input.qtype.to_le_bytes());
-        ctx.push(input.transport.code());
-        ctx.push(u8::from(input.authenticated));
-        let mut addr = [0u8; 16];
-        let family: u8 = match input.client {
-            IpAddr::V4(a) => {
-                addr[..4].copy_from_slice(&a.octets());
-                4
-            }
-            IpAddr::V6(a) => {
-                addr.copy_from_slice(&a.octets());
-                6
-            }
-        };
-        ctx.push(family);
-        ctx.push(0);
-        ctx.extend_from_slice(&addr);
-        ctx.extend_from_slice(&input.unix_time.to_le_bytes());
-        ctx.extend_from_slice(&(qname.len() as u16).to_le_bytes());
-        ctx.extend_from_slice(&(client_id.len() as u16).to_le_bytes());
-        ctx.extend_from_slice(qname);
-        ctx.extend_from_slice(client_id);
-        ctx
+fn write_address(context: &mut Vec<u8>, address: IpAddr) {
+    let mut bytes = [0; 16];
+    match address {
+        IpAddr::V4(v4) => bytes[..4].copy_from_slice(&v4.octets()),
+        IpAddr::V6(v6) => bytes = v6.octets(),
     }
+    context.extend_from_slice(&bytes);
+}
 
-    /// One return value cannot carry an address, so a rewrite puts it in the context.
-    fn eval_in(inst: &mut Instance, input: &PolicyInput) -> Result<Action, String> {
-        let call_i32 = |inst: &mut Instance, name: &str, args: Vec<Value>| -> Result<i32, String> {
-            match inst.call_export(name, args)?.first() {
-                Some(Value::I32(v)) => Ok(*v),
-                _ => Err(format!("{name} must return i32")),
-            }
-        };
+fn family(address: IpAddr) -> u8 {
+    match address {
+        IpAddr::V4(_) => 4,
+        IpAddr::V6(_) => 6,
+    }
+}
 
-        let ctx = Self::encode_context(input);
-        let ptr = call_i32(inst, "alloc", vec![Value::I32(ctx.len() as i32)])?;
-        inst.write_mem(ptr as usize, &ctx)?;
-        let code = call_i32(
-            inst,
-            "evaluate",
-            vec![Value::I32(ptr), Value::I32(ctx.len() as i32)],
-        )?;
+fn write_query(context: &mut Vec<u8>, input: &PolicyInput) -> Result<(), Error> {
+    let client_id = input.client_id.unwrap_or_default().as_bytes();
+    let client_id_len = u16::try_from(client_id.len())
+        .map_err(|_| Error::trap("client identifier is too long for the plugin context"))?;
+    context.extend_from_slice(&CONTEXT_VERSION.to_le_bytes());
+    context.extend_from_slice(&input.qtype.to_le_bytes());
+    context.push(input.transport.code());
+    context.push(u8::from(input.authenticated));
+    context.push(family(input.client));
+    context.push(0);
+    write_address(context, input.client);
+    context.extend_from_slice(&input.unix_time.to_le_bytes());
+    let lengths = context.len();
+    context.extend_from_slice(&[0; 2]);
+    context.extend_from_slice(&client_id_len.to_le_bytes());
+    let qname_len = write_name(context, input.qname);
+    context[lengths..lengths + 2].copy_from_slice(&qname_len.to_le_bytes());
+    context.extend_from_slice(client_id);
+    Ok(())
+}
 
-        if code == 4 {
-            let ip = inst.read_mem(ptr as usize + Self::CTX_ADDR, 4)?;
-            return Ok(Action::Rewrite(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3])));
-        }
-        Action::from_code(code)
+fn write_response<A>(
+    context: &mut Vec<u8>,
+    input: &ResponseInput<A>,
+    addrs: &mut impl Iterator<Item = IpAddr>,
+) {
+    context.extend_from_slice(&CONTEXT_VERSION.to_le_bytes());
+    context.extend_from_slice(&input.qtype.to_le_bytes());
+    context.extend_from_slice(&input.rcode.to_le_bytes());
+    let counts = context.len();
+    context.extend_from_slice(&[0; 4]);
+    let qname_len = write_name(context, input.qname);
+    context[counts + 2..counts + 4].copy_from_slice(&qname_len.to_le_bytes());
+    for address in addrs.take(u8::MAX.into()) {
+        context[counts] += 1;
+        context.push(family(address));
+        write_address(context, address);
     }
 }
 

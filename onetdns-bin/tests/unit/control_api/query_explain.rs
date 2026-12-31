@@ -5,7 +5,7 @@ use onetdns_core::test_scratch::ScratchDir;
 #[test]
 fn explain_matches_block_response_and_local_zone() {
     let scratch = ScratchDir::new();
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let filter = |response| {
         onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
             "||ads.example^",
@@ -56,7 +56,7 @@ fn explain_matches_block_response_and_local_zone() {
 
 #[test]
 fn explain_names_the_upstreams_of_the_clients_profile() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
         "",
         "",
@@ -98,7 +98,7 @@ fn explain_names_the_upstreams_of_the_clients_profile() {
 
 #[test]
 fn explain_shows_aaaa_answered_before_the_policy() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
         "",
         "",
@@ -124,7 +124,7 @@ fn explain_shows_aaaa_answered_before_the_policy() {
 
 #[test]
 fn explain_sends_names_under_a_stub_zone_to_its_servers() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
         "",
         "",
@@ -204,7 +204,7 @@ fn explain_reports_noresponse_as_dropped() {
         )
     };
 
-    let open = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+    let open = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let (decision, rcode, stage, resolution) = ask(&open);
     assert_eq!(decision, "block");
     assert_eq!(rcode, "DROPPED");
@@ -218,10 +218,11 @@ fn explain_reports_noresponse_as_dropped() {
     );
 
     let allowing = onetdns_policy::PolicyEngine::new(
-        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
-            onetdns_policy::Action::Allow,
-        )
-        .with_suffixes(&["quiet.example".to_string()])]),
+        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
+            suffixes: vec![onetdns_proto::Name::from_str("quiet.example").unwrap()],
+            ..onetdns_policy::Rule::new(onetdns_policy::Action::Allow)
+        }])
+        .unwrap(),
         vec![],
     );
     let (decision, rcode, _, _) = ask(&allowing);
@@ -235,10 +236,11 @@ fn explain_reports_noresponse_as_dropped() {
 #[test]
 fn simulate_policy_normalizes_qname_like_live_path() {
     let policy = onetdns_policy::PolicyEngine::new(
-        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
-            onetdns_policy::Action::Block,
-        )
-        .with_suffixes(&["blocked.example".to_string()])]),
+        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
+            suffixes: vec![onetdns_proto::Name::from_str("blocked.example").unwrap()],
+            ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
+        }])
+        .unwrap(),
         vec![],
     );
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::BlockEngine::empty(
@@ -249,15 +251,21 @@ fn simulate_policy_normalizes_qname_like_live_path() {
         out.contains("\"policy\":\"block\""),
         "대소문자 섞인 입력도 실경로처럼 소문자 정규화 후 평가: {out}"
     );
+    let out = simulate_policy(&policy, &filter, "{\"qname\":\"\\\\255.blocked.example\"}");
+    assert!(
+        out.contains("\"policy\":\"block\""),
+        "UTF-8 이 아닌 이름도 정책을 거쳐야 합니다: {out}"
+    );
 }
 
 #[test]
 fn a_policy_block_is_explained_with_the_configured_block_response() {
     let policy = onetdns_policy::PolicyEngine::new(
-        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
-            onetdns_policy::Action::Block,
-        )
-        .with_suffixes(&["blocked.example".to_string()])]),
+        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
+            suffixes: vec![onetdns_proto::Name::from_str("blocked.example").unwrap()],
+            ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
+        }])
+        .unwrap(),
         vec![],
     );
     let cfg =
@@ -289,7 +297,7 @@ fn a_policy_block_is_explained_with_the_configured_block_response() {
 
 #[test]
 fn policy_previews_find_a_client_however_its_id_is_typed() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(
         onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain).with_clients(
             vec![onetdns_filter::ClientPolicy::with_options(
@@ -334,7 +342,7 @@ fn policy_previews_find_a_client_however_its_id_is_typed() {
 
 #[test]
 fn policy_previews_answer_only_for_the_address_asked_about() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::BlockEngine::empty(
         onetdns_core::BlockResponse::NxDomain,
     ));
@@ -375,7 +383,7 @@ fn policy_previews_give_the_client_id_to_policy_plugins() {
     let plugin =
         onetdns_policy::WasmPolicy::from_wasm(&wat::parse_str(BLOCK_WITH_ID).unwrap()).unwrap();
     let policy =
-        onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![plugin]);
+        onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![plugin]);
     let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::BlockEngine::empty(
         onetdns_core::BlockResponse::NxDomain,
     ));

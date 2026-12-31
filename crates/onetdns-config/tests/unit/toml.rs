@@ -91,8 +91,21 @@ fn separators_and_line_boundaries_are_strict() {
 
 #[test]
 fn excessive_nesting_is_rejected_without_stack_exhaustion() {
-    let nested = format!("x = {}0{}\n", "[".repeat(65), "]".repeat(65));
-    assert!(parse(&nested).is_err());
+    let nested = |open: &str, depth: usize| {
+        let close = if open == "[" { "]" } else { "}" };
+        format!("x = {}0{}\n", open.repeat(depth), close.repeat(depth))
+    };
+    for open in ["[", "{x="] {
+        assert!(parse(&nested(open, MAX_NESTING + 1)).is_err());
+        let deepest = nested(open, MAX_NESTING);
+        let run = move || {
+            let value = parse(&deepest).unwrap();
+            assert_eq!(value.clone(), value);
+            assert!(!format!("{value:?}").is_empty());
+        };
+        let thread = std::thread::Builder::new().stack_size((1 << 20) / 4);
+        thread.spawn(run).unwrap().join().unwrap();
+    }
 }
 
 #[test]

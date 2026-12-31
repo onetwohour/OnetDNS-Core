@@ -853,11 +853,10 @@ fn delegation_ns_and_glue_are_not_zone_signed() {
     let child_hash = crate::nsec3_hash(&child, &params.salt, params.iterations);
     let glue_hash = crate::nsec3_hash(&glue, &params.salt, params.iterations);
     let nested_hash = crate::nsec3_hash(&nested, &params.salt, params.iterations);
-    let hashes: Vec<Vec<u8>> = nsec3_signed
+    let hashes: Vec<crate::Nsec3Hash> = nsec3_signed
         .iter()
         .filter(|record| record.rtype == RecordType::NSEC3)
         .filter_map(crate::nsec3::nsec3_owner_hash)
-        .map(Vec::from)
         .collect();
     assert!(hashes.contains(&child_hash));
     assert!(!hashes.contains(&glue_hash));

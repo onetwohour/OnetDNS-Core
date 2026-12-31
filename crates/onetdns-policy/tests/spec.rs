@@ -4,9 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use onetdns_policy::wasmrt::{
-    func_type, ErrorKind, Extern, Limits, Module, Ref, Store, ValType, Value,
-};
+use onetdns_policy::wasmrt::{func_type, ErrorKind, Extern, Module, Ref, Store, ValType, Value};
 use wast::core::{NanPattern, V128Pattern, WastArgCore, WastRetCore};
 use wast::lexer::Lexer;
 use wast::parser::{self, ParseBuffer};
@@ -25,16 +23,7 @@ const SPECTEST: &str = r#"
 
 const DIRECTIVE_FUEL: u64 = 1 << 31;
 
-fn limits() -> Limits {
-    Limits {
-        fuel: DIRECTIVE_FUEL,
-        memory_bytes: 1 << 30,
-        table_elems: 1 << 24,
-        gc_bytes: 1 << 30,
-        call_depth: 50_000,
-        stack_slots: 4 << 20,
-    }
-}
+const EXHAUSTION_FUEL: u64 = 1 << 20;
 
 struct Runner {
     store: Store,
@@ -48,9 +37,17 @@ struct Runner {
 
 type Outcome<T> = Result<T, (ErrorKind, String)>;
 
+fn fails<T: std::fmt::Debug>(outcome: Outcome<T>, want: ErrorKind) -> Result<(), String> {
+    match outcome {
+        Err((kind, _)) if kind == want => Ok(()),
+        Err((kind, error)) => Err(format!("expected {want:?}, got {kind:?}: {error}")),
+        Ok(value) => Err(format!("expected {want:?}, got {value:?}")),
+    }
+}
+
 impl Runner {
     fn new() -> Runner {
-        let mut store = Store::new(limits());
+        let mut store = Store::new(DIRECTIVE_FUEL);
         let bytes = wat::parse_str(SPECTEST).expect("spectest 모듈을 만들지 못했습니다");
         let module = Arc::new(Module::parse(&bytes).expect("spectest 모듈이 검증되지 않습니다"));
         let inst = store
@@ -112,11 +109,7 @@ impl Runner {
     }
 
     fn rejected(bytes: &[u8], kind: ErrorKind) -> Result<(), String> {
-        match Self::compile(bytes) {
-            Ok(_) => Err("module was accepted".into()),
-            Err((k, _)) if k == kind => Ok(()),
-            Err((k, e)) => Err(format!("expected {kind:?}, got {k:?}: {e}")),
-        }
+        fails(Self::compile(bytes).map(drop), kind)
     }
 
     fn instance(&self, id: Option<wast::token::Id<'_>>) -> Result<u32, String> {
@@ -141,6 +134,7 @@ impl Runner {
         Ok(self
             .store
             .invoke(f, &args)
+            .map(<[Value]>::to_vec)
             .map_err(|e| (e.kind(), e.to_string())))
     }
 
@@ -217,13 +211,7 @@ impl Runner {
                 let bytes = encode_wat(&mut module)?;
                 let module = Self::compile(&bytes)
                     .map_err(|(_, e)| format!("module does not compile: {e}"))?;
-                match self.instantiate(&module) {
-                    Err((ErrorKind::Link, _)) => {}
-                    Err((kind, e)) => {
-                        return Err(format!("expected a link error, got {kind:?}: {e}"))
-                    }
-                    Ok(_) => return Err("module linked".into()),
-                }
+                fails(self.instantiate(&module), ErrorKind::Link)?;
             }
             WastDirective::Register { name, module, .. } => {
                 let inst = self.instance(module)?;
@@ -233,21 +221,16 @@ impl Runner {
                 self.invoke(&invoke)?
                     .map_err(|(k, e)| format!("call failed with {k:?}: {e}"))?;
             }
-            WastDirective::AssertTrap { mut exec, .. } => match self.execute(&mut exec)? {
-                Err((ErrorKind::Trap, _)) => {}
-                Err((kind, e)) => return Err(format!("expected a trap, got {kind:?}: {e}")),
-                Ok(v) => return Err(format!("expected a trap, got {v:?}")),
-            },
-            WastDirective::AssertExhaustion { call, .. } => match self.invoke(&call)? {
-                Err((ErrorKind::Exhausted, _)) => {}
-                Err((kind, e)) => return Err(format!("expected exhaustion, got {kind:?}: {e}")),
-                Ok(v) => return Err(format!("expected exhaustion, got {v:?}")),
-            },
-            WastDirective::AssertException { mut exec, .. } => match self.execute(&mut exec)? {
-                Err((ErrorKind::Exception, _)) => {}
-                Err((kind, e)) => return Err(format!("expected an exception, got {kind:?}: {e}")),
-                Ok(v) => return Err(format!("expected an exception, got {v:?}")),
-            },
+            WastDirective::AssertTrap { mut exec, .. } => {
+                fails(self.execute(&mut exec)?, ErrorKind::Trap)?;
+            }
+            WastDirective::AssertExhaustion { call, .. } => {
+                self.store.set_fuel(EXHAUSTION_FUEL);
+                fails(self.invoke(&call)?, ErrorKind::OutOfFuel)?;
+            }
+            WastDirective::AssertException { mut exec, .. } => {
+                fails(self.execute(&mut exec)?, ErrorKind::Exception)?;
+            }
             WastDirective::AssertReturn {
                 mut exec, results, ..
             } => {

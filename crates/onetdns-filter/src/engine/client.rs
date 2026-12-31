@@ -39,6 +39,9 @@ impl ClientRuleIndex {
         let mut index = Self::default();
         for (position, rule) in rules.iter().enumerate() {
             let position = u32::try_from(position).expect("client rules stay under 2^32");
+            if rule.regex.is_some() {
+                continue;
+            }
             if rule.domain.is_empty() {
                 index.any_domain.push(position);
             } else {

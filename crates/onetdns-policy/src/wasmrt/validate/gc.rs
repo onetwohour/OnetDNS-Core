@@ -10,7 +10,19 @@ const MAX_ARRAY_NEW_FIXED: u32 = 10_000;
 impl Compiler<'_, '_, '_> {
     fn cast_type(&mut self, nullable: bool) -> Result<Cast, Error> {
         let heap = self.heap_type()?;
-        Ok(Cast { nullable, heap })
+        Ok(self.cast(RefType { nullable, heap }))
+    }
+
+    fn cast(&self, to: RefType) -> Cast {
+        let def = match to.heap {
+            HeapType::Def(id) => self.types().def(id),
+            _ => None,
+        };
+        Cast {
+            nullable: to.nullable,
+            heap: to.heap,
+            def,
+        }
     }
 
     fn cast_operand(&mut self, to: Cast) -> Result<(), Error> {
@@ -253,10 +265,10 @@ impl Compiler<'_, '_, '_> {
                 self.cast_operand(to)?;
                 if sub <= 21 {
                     self.push(I32);
-                    self.emit(Op::RefTest(to));
+                    self.emit(Op::RefTest(Box::new(to)));
                 } else {
                     self.push(ref_of(to.nullable, to.heap));
-                    self.emit(Op::RefCast(to));
+                    self.emit(Op::RefCast(Box::new(to)));
                 }
             }
             24 | 25 => {
@@ -294,14 +306,11 @@ impl Compiler<'_, '_, '_> {
                 self.push(ValType::Ref(fallthrough));
                 let at = self.ops.len();
                 let target = self.target(depth, Fixup::Op(at))?;
-                let cast = Cast {
-                    nullable: rt2.nullable,
-                    heap: rt2.heap,
-                };
+                let to = Box::new((target, self.cast(rt2)));
                 self.emit(if sub == 24 {
-                    Op::BrOnCast(target, cast)
+                    Op::BrOnCast(to)
                 } else {
-                    Op::BrOnCastFail(target, cast)
+                    Op::BrOnCastFail(to)
                 });
             }
             _ => return Err(Error::malformed("illegal opcode")),

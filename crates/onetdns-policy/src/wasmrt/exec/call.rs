@@ -1,158 +1,171 @@
-use std::sync::Arc;
-
-use super::{Flow, Frame, FuncKind, HostFunc, InstData, Store};
-use crate::wasmrt::op::{CatchKind, Target};
-use crate::wasmrt::types;
+use super::gc::{find, ExnObj};
+use super::{Flow, Frame, FuncKind, InstData, Linked, State};
+use crate::wasmrt::op::{Catch, CatchKind, Code, Op, Target, TryRegion};
 use crate::wasmrt::value::{Ref, Value};
 use crate::wasmrt::Error;
 
-impl Store {
-    pub fn invoke(&mut self, func: u32, args: &[Value]) -> Result<Vec<Value>, Error> {
-        let ty = self.funcs[func as usize].ty.func().expect("function type");
+impl Linked {
+    pub(super) fn body(&self, func: u32) -> (&InstData, &Code) {
+        match &self.funcs[func as usize].kind {
+            FuncKind::Wasm { inst, index } => {
+                let inst = &self.instances[*inst as usize];
+                (inst, &inst.module.code[*index as usize])
+            }
+            FuncKind::Host(_) => unreachable!("a host function has no frame"),
+        }
+    }
+}
+
+impl State {
+    pub(super) fn invoke(
+        &mut self,
+        linked: &Linked,
+        func: u32,
+        args: &[Value],
+    ) -> Result<&[Value], Error> {
+        let ty = linked.funcs[func as usize]
+            .ty
+            .func()
+            .expect("function type");
         if args.len() != ty.params.len() {
             return Err(Error::trap("wrong number of arguments"));
         }
-        let sp = self.stack.len();
-        let depth = self.frames.len();
+        self.stack.clear();
+        self.frames.clear();
         self.stack.extend_from_slice(args);
-        match self.enter(func, depth) {
-            Ok(()) => Ok(self.stack.split_off(sp)),
-            Err(e) => {
-                self.stack.truncate(sp);
-                self.frames.truncate(depth);
-                Err(e)
+        match &linked.funcs[func as usize].kind {
+            FuncKind::Host(_) => self.call_host(linked, func)?,
+            FuncKind::Wasm { .. } => {
+                let frame = self.frame(linked, func)?;
+                self.run(linked, frame)?;
             }
         }
+        Ok(&self.stack)
     }
 
-    fn enter(&mut self, func: u32, depth: usize) -> Result<(), Error> {
-        let f = &self.funcs[func as usize];
-        let ty = f.ty.func().expect("function type");
-        match &f.kind {
-            FuncKind::Host(h) => {
-                let h = h.clone();
-                self.call_host(&h, ty.params.len())
-            }
-            FuncKind::Wasm { inst, index } => {
-                let (inst, index) = (inst.clone(), *index);
-                if self.frames.len() >= self.limits.call_depth {
-                    return Err(Error::exhausted());
-                }
-                let frame = self.frame(inst, index, ty)?;
-                self.run(frame, depth)
-            }
-        }
-    }
-
-    fn call_host(&mut self, h: &HostFunc, params: usize) -> Result<(), Error> {
+    fn call_host(&mut self, linked: &Linked, func: u32) -> Result<(), Error> {
+        let callee = &linked.funcs[func as usize];
+        let FuncKind::Host(host) = &callee.kind else {
+            unreachable!("not a host function");
+        };
+        let params = callee.ty.func().expect("function type").params.len();
         let at = self.stack.len() - params;
-        let results = h(&self.stack[at..])?;
+        let results = host(&self.stack[at..])?;
         self.stack.truncate(at);
         self.stack.extend_from_slice(&results);
         Ok(())
     }
 
-    fn frame(
-        &mut self,
-        inst: Arc<InstData>,
-        func: u32,
-        ty: &types::FuncType,
-    ) -> Result<Frame, Error> {
+    fn frame(&mut self, linked: &Linked, func: u32) -> Result<Frame, Error> {
+        let ty = linked.funcs[func as usize]
+            .ty
+            .func()
+            .expect("function type");
+        let (_, code) = linked.body(func);
         let base = self.stack.len() - ty.params.len();
-        {
-            let code = &inst.module.code[func as usize];
-            let need = self.stack.len() + code.locals.len() + code.max_height as usize;
-            if need > self.limits.stack_slots {
-                return Err(Error::exhausted());
-            }
-            self.stack
-                .extend(code.locals.iter().map(|t| Value::default_for(*t)));
+        for (count, ty) in code.locals.iter() {
+            let count = *count as usize;
+            self.charge_for::<Value>(count)?;
+            let end = self.stack.len() + count;
+            self.stack.resize(end, Value::default_for(*ty));
         }
         Ok(Frame {
-            inst,
             func,
             pc: 0,
-            base: base as u32,
             results: ty.results.len() as u32,
+            base,
         })
     }
 
-    pub(super) fn call(&mut self, func: u32, f: &mut Frame) -> Result<Flow, Error> {
-        let callee = &self.funcs[func as usize];
-        let ty = callee.ty.func().expect("function type");
-        match &callee.kind {
-            FuncKind::Host(h) => {
-                let h = h.clone();
-                self.call_host(&h, ty.params.len())?;
-                Ok(Flow::Next)
-            }
-            FuncKind::Wasm { inst, index } => {
-                let (inst, index) = (inst.clone(), *index);
-                if self.frames.len() + 1 >= self.limits.call_depth {
-                    return Err(Error::exhausted());
-                }
-                let frame = self.frame(inst, index, ty)?;
-                let caller = std::mem::replace(f, frame);
-                self.frames.push(caller);
-                Ok(Flow::Switch)
-            }
-        }
-    }
-
-    pub(super) fn tail_call(
+    pub(super) fn call(
         &mut self,
-        func: u32,
+        linked: &Linked,
+        inst: &InstData,
+        op: &Op,
         f: &mut Frame,
-        entry: usize,
     ) -> Result<Flow, Error> {
-        let callee = &self.funcs[func as usize];
-        let ty = callee.ty.func().expect("function type");
-        let n = ty.params.len();
-        let len = self.stack.len();
-        let base = f.base as usize;
-        let kind = match &callee.kind {
-            FuncKind::Host(h) => Err(h.clone()),
-            FuncKind::Wasm { inst, index } => Ok((inst.clone(), *index)),
+        let func = match op {
+            Op::Call(i) | Op::ReturnCall(i) => inst.funcs[*i as usize],
+            Op::CallIndirect { ty, table } | Op::ReturnCallIndirect { ty, table } => {
+                let i = self.pop_u64();
+                let func = match self.table_get(inst.tables[*table as usize], i) {
+                    None => return Err(Error::trap("undefined element")),
+                    Some(Ref::Null) => return Err(Error::trap("uninitialized element")),
+                    Some(Ref::Func(func)) => func,
+                    Some(other) => unreachable!("validated funcref table holds {other:?}"),
+                };
+                let want = inst.module.types.info(*ty)?;
+                if !linked.funcs[func as usize].ty.is_sub_of(want) {
+                    return Err(Error::trap("indirect call type mismatch"));
+                }
+                func
+            }
+            _ => match self.pop_ref() {
+                Ref::Func(func) => func,
+                Ref::Null => return Err(Error::trap("null function reference")),
+                other => unreachable!("validated function reference {other:?}"),
+            },
         };
-        self.stack.copy_within(len - n..len, base);
-        self.stack.truncate(base + n);
-        match kind {
-            Ok((inst, index)) => {
-                *f = self.frame(inst, index, ty)?;
-                Ok(Flow::Switch)
-            }
-            Err(h) => {
-                self.call_host(&h, n)?;
-                Ok(self.ret(f, entry))
-            }
+        let tail = matches!(
+            op,
+            Op::ReturnCall(_) | Op::ReturnCallIndirect { .. } | Op::ReturnCallRef
+        );
+        let callee = &linked.funcs[func as usize];
+        if tail {
+            let params = callee.ty.func().expect("function type").params.len();
+            self.keep_top(params, f.base)?;
         }
+        if matches!(callee.kind, FuncKind::Host(_)) {
+            self.call_host(linked, func)?;
+            return if tail { self.ret(f) } else { Ok(Flow::Next) };
+        }
+        let frame = self.frame(linked, func)?;
+        let caller = std::mem::replace(f, frame);
+        if !tail {
+            self.frames.push(caller);
+        }
+        Ok(Flow::Switch)
     }
 
-    pub(super) fn ret(&mut self, f: &mut Frame, entry: usize) -> Flow {
-        let n = f.results as usize;
+    fn keep_top(&mut self, keep: usize, to: usize) -> Result<(), Error> {
         let len = self.stack.len();
-        let base = f.base as usize;
-        self.stack.copy_within(len - n..len, base);
-        self.stack.truncate(base + n);
-        if self.frames.len() > entry {
-            *f = self.frames.pop().expect("a caller");
-            Flow::Switch
-        } else {
-            Flow::Done
+        if to + keep != len {
+            self.charge_for::<Value>(keep)?;
+            self.stack.copy_within(len - keep..len, to);
+            self.stack.truncate(to + keep);
         }
+        Ok(())
     }
 
-    pub(super) fn throw(&mut self, exn: u32, f: &mut Frame, entry: usize) -> Result<(), Error> {
+    pub(super) fn ret(&mut self, f: &mut Frame) -> Result<Flow, Error> {
+        self.keep_top(f.results as usize, f.base)?;
+        Ok(match self.frames.pop() {
+            Some(caller) => {
+                *f = caller;
+                Flow::Switch
+            }
+            None => Flow::Done,
+        })
+    }
+
+    pub(super) fn branch(&mut self, base: usize, t: &Target) -> Result<usize, Error> {
+        self.keep_top(t.keep as usize, base + t.height as usize)?;
+        Ok(t.pc as usize)
+    }
+
+    pub(super) fn throw(&mut self, linked: &Linked, exn: u32, f: &mut Frame) -> Result<(), Error> {
+        let (thrown, i) = find(&self.settled, &self.heap, exn, |o| o.exns.len());
+        let ExnObj { tag, at, len } = thrown.exns[i];
         loop {
-            let at = f.pc - 1;
-            let inst = f.inst.clone();
-            let code = &inst.module.code[f.func as usize];
+            let pc = f.pc - 1;
+            let (inst, code) = linked.body(f.func);
+            self.charge_for::<TryRegion>(code.regions.len())?;
             for region in code.regions.iter().rev() {
-                if region.start > at || at >= region.end {
+                if region.start > pc || pc >= region.end {
                     continue;
                 }
+                self.charge_for::<Catch>(region.catches.len())?;
                 for c in region.catches.iter() {
-                    let tag = self.exns[exn as usize].tag;
                     let (hit, values, with_ref) = match c.kind {
                         CatchKind::Tag(t) => (inst.tags[t as usize] == tag, true, false),
                         CatchKind::TagRef(t) => (inst.tags[t as usize] == tag, true, true),
@@ -162,11 +175,11 @@ impl Store {
                     if !hit {
                         continue;
                     }
-                    self.stack
-                        .truncate(f.base as usize + c.target.height as usize);
+                    self.stack.truncate(f.base + c.target.height as usize);
                     if values {
-                        let vals = &self.exns[exn as usize].values;
-                        self.stack.extend_from_slice(vals);
+                        self.charge_for::<Value>(len)?;
+                        let (thrown, _) = find(&self.settled, &self.heap, exn, |o| o.exns.len());
+                        self.stack.extend_from_slice(&thrown.values[at..at + len]);
                     }
                     if with_ref {
                         self.stack.push(Value::Ref(Ref::Exn(exn)));
@@ -175,22 +188,8 @@ impl Store {
                     return Ok(());
                 }
             }
-            self.stack.truncate(f.base as usize);
-            if self.frames.len() <= entry {
-                return Err(Error::exception());
-            }
-            *f = self.frames.pop().expect("a caller");
+            self.stack.truncate(f.base);
+            *f = self.frames.pop().ok_or_else(Error::exception)?;
         }
-    }
-
-    pub(super) fn branch(&mut self, base: usize, t: &Target) -> usize {
-        let keep = t.keep as usize;
-        let dst = base + t.height as usize;
-        let len = self.stack.len();
-        if dst + keep != len {
-            self.stack.copy_within(len - keep..len, dst);
-            self.stack.truncate(dst + keep);
-        }
-        t.pc as usize
     }
 }

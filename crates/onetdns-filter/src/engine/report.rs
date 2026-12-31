@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use super::domain_set::{DomainSet, NO_SOURCE};
-use super::pattern::{CompiledRegex, RegexMatcher};
+use super::pattern::RegexRule;
 use super::BlockEngine;
 
 #[derive(Debug, Default, Clone)]
@@ -118,8 +118,7 @@ impl BlockEngine {
                 rewrite.hits.get(),
             );
         }
-        for (kind, rule) in self.regex_rules() {
-            let count = rule.hits.get();
+        for (kind, rule, count) in self.regex_rules() {
             if count > 0 {
                 add(None, kind, Cow::Owned(format!("/{}/", rule.pattern)), count);
             }
@@ -149,31 +148,12 @@ impl BlockEngine {
             .collect()
     }
 
-    fn regex_rules(&self) -> impl Iterator<Item = (RuleKind, &CompiledRegex)> {
-        let block = [
-            &self.regex_block,
-            &self.regex_block_important,
-            &self.regex_refuse,
-            &self.regex_nodata,
-            &self.regex_no_response,
-            &self.regex_nxdomain,
-        ];
-        let block = block
-            .into_iter()
-            .flat_map(RegexMatcher::rules)
-            .chain(self.regex_typed.iter().map(|(_, rule)| rule))
-            .chain(self.regex_typed_except.iter().map(|(_, rule)| rule));
-        let allow = [&self.regex_allow, &self.regex_allow_important];
-        let allow = allow
-            .into_iter()
-            .flat_map(RegexMatcher::rules)
-            .chain(self.regex_typed_allow.iter().map(|(_, rule)| rule))
-            .chain(self.regex_typed_allow_except.iter().map(|(_, rule)| rule));
-        let rewrite = self.regex_rewrites.iter().map(|(_, rule)| rule);
-        block
-            .map(|rule| (RuleKind::Block, rule))
-            .chain(allow.map(|rule| (RuleKind::Allow, rule)))
-            .chain(rewrite.map(|rule| (RuleKind::Rewrite, rule)))
+    fn regex_rules(&self) -> impl Iterator<Item = (RuleKind, &RegexRule, u64)> {
+        self.regexes.in_use(&self.parts.regexes)
+    }
+
+    fn regex_count(&self, kind: RuleKind) -> usize {
+        self.regex_rules().filter(|rule| rule.0 == kind).count()
     }
 
     pub fn source_stats(&self) -> Vec<SourceStat> {
@@ -195,8 +175,8 @@ impl BlockEngine {
         for (_, rewrite) in p.rewrites.entries() {
             count(rewrite.source, rewrite.hits.get());
         }
-        for (_, rule) in self.regex_rules() {
-            count(rule.source, rule.hits.get());
+        for (_, rule, hits) in self.regex_rules() {
+            count(rule.source, hits);
         }
 
         let mut out: Vec<SourceStat> = agg
@@ -225,14 +205,7 @@ impl BlockEngine {
             .into_iter()
             .map(DomainSet::len)
             .sum::<usize>()
-            + p.regex_block.len()
-            + p.regex_block_important.len()
-            + p.regex_refuse.len()
-            + p.regex_nodata.len()
-            + p.regex_no_response.len()
-            + p.regex_nxdomain.len()
-            + p.regex_typed_block.len()
-            + p.regex_typed_block_except.len()
+            + self.regex_count(RuleKind::Block)
             + p.rpz_qnames.block_count()
     }
 
@@ -252,10 +225,7 @@ impl BlockEngine {
             .into_iter()
             .map(DomainSet::len)
             .sum::<usize>()
-            + p.regex_allow.len()
-            + p.regex_allow_important.len()
-            + p.regex_typed_allow.len()
-            + p.regex_typed_allow_except.len()
+            + self.regex_count(RuleKind::Allow)
             + p.rpz_qnames.allow_count()
     }
 

@@ -1,43 +1,13 @@
 use std::sync::Arc;
 
-use super::{
-    const_value, Extern, FuncInst, FuncKind, GlobalInst, InstData, MemInst, Store, TableInst,
-};
-use crate::wasmrt::module::{
-    ElemItems, ExportKind, ImportKind, MemType, Mode, Module, TableType, PAGE,
-};
+use super::{Extern, FuncInst, FuncKind, InstData, Linked, State, Store};
+use crate::wasmrt::module::{ElemItems, ExportKind, ImportKind, Mode, Module};
 use crate::wasmrt::op::{Code, Op};
 use crate::wasmrt::types;
 use crate::wasmrt::value::{Ref, Value};
 use crate::wasmrt::{num, Error};
 
 impl Store {
-    fn new_memory(&mut self, ty: MemType) -> Result<u32, Error> {
-        let bytes = ty
-            .min
-            .checked_mul(PAGE)
-            .filter(|b| self.mem_bytes.saturating_add(*b) <= self.limits.memory_bytes)
-            .ok_or_else(|| Error::limit("WASM memory limit exceeded"))?;
-        self.mem_bytes += bytes;
-        let mut data = self.spare.pop().unwrap_or_default();
-        data.clear();
-        data.resize(bytes as usize, 0);
-        self.mems.push(MemInst { ty, data });
-        Ok((self.mems.len() - 1) as u32)
-    }
-
-    fn new_table(&mut self, ty: TableType, init: Ref) -> Result<u32, Error> {
-        if self.table_elems.saturating_add(ty.min) > self.limits.table_elems {
-            return Err(Error::limit("WASM table limit exceeded"));
-        }
-        self.table_elems += ty.min;
-        self.tables.push(TableInst {
-            ty,
-            elems: vec![init; ty.min as usize],
-        });
-        Ok((self.tables.len() - 1) as u32)
-    }
-
     fn check_import(&self, module: &Module, kind: &ImportKind, ext: Extern) -> Result<(), Error> {
         let limits_match = |size: u64, max: Option<u64>, want_min: u64, want_max: Option<u64>| {
             size >= want_min
@@ -48,21 +18,21 @@ impl Store {
         };
         let ok = match (kind, ext) {
             (ImportKind::Func(t), Extern::Func(a)) => {
-                self.funcs[a as usize].ty.is_sub_of(module.types.info(*t)?)
+                let func = &self.linked.funcs[a as usize];
+                func.ty.is_sub_of(module.types.info(*t)?)
             }
             (ImportKind::Table(want), Extern::Table(a)) => {
-                let t = &self.tables[a as usize];
+                let t = &self.state.settled.tables[a as usize];
                 t.ty.elem == want.elem
                     && t.ty.is64 == want.is64
                     && limits_match(t.elems.len() as u64, t.ty.max, want.min, want.max)
             }
             (ImportKind::Memory(want), Extern::Memory(a)) => {
-                let m = &self.mems[a as usize];
-                m.ty.is64 == want.is64
-                    && limits_match(m.data.len() as u64 / PAGE, m.ty.max, want.min, want.max)
+                let m = &self.state.mems[a as usize];
+                m.ty.is64 == want.is64 && limits_match(m.units(), m.ty.max, want.min, want.max)
             }
             (ImportKind::Global(want), Extern::Global(a)) => {
-                let g = self.globals[a as usize].ty;
+                let g = self.linked.globals[a as usize];
                 g.mutable == want.mutable
                     && if g.mutable {
                         g.ty == want.ty
@@ -71,7 +41,7 @@ impl Store {
                     }
             }
             (ImportKind::Tag(t), Extern::Tag(a)) => {
-                self.tags[a as usize].id == module.types.info(*t)?.id
+                self.linked.tags[a as usize].id == module.types.info(*t)?.id
             }
             _ => false,
         };
@@ -84,15 +54,17 @@ impl Store {
 
     /// As specified, a trap leaves the writes before it in place.
     pub fn instantiate(&mut self, module: &Arc<Module>, imports: &[Extern]) -> Result<u32, Error> {
-        let inst = Arc::new(self.link(module, imports)?);
-        self.allocate(&inst)?;
-        self.instances.push(inst.clone());
-        let id = (self.instances.len() - 1) as u32;
-        self.run_segments(&inst)?;
+        let inst = self.link(module, imports)?;
+        let id = self.linked.instances.len();
+        self.allocate(id as u32, &inst)?;
+        self.linked.instances.push(inst);
+        let inst = &self.linked.instances[id];
+        self.state.run_segments(&self.linked, inst)?;
         if let Some(start) = module.start {
-            self.invoke(inst.funcs[start as usize], &[])?;
+            self.state
+                .invoke(&self.linked, inst.funcs[start as usize], &[])?;
         }
-        Ok(id)
+        Ok(id as u32)
     }
 
     fn link(&self, module: &Arc<Module>, imports: &[Extern]) -> Result<InstData, Error> {
@@ -114,14 +86,13 @@ impl Store {
                 Extern::Tag(a) => tags.push(a),
             }
         }
+        let (linked, state) = (&self.linked, &self.state);
         let next = |n: usize, count: usize| (n as u32..(n + count) as u32);
-        funcs.extend(next(self.funcs.len(), module.code.len()));
-        tables.extend(next(self.tables.len(), module.table_inits.len()));
-        mems.extend(next(self.mems.len(), module.mems.len() - mems.len()));
-        globals.extend(next(self.globals.len(), module.global_inits.len()));
-        tags.extend(next(self.tags.len(), module.tags.len() - tags.len()));
-        let elems: Box<[u32]> = next(self.elems.len(), module.elems.len()).collect();
-        let datas: Box<[u32]> = next(self.datas.len(), module.datas.len()).collect();
+        funcs.extend(next(linked.funcs.len(), module.code.len()));
+        tables.extend(next(state.settled.tables.len(), module.table_inits.len()));
+        mems.extend(next(state.mems.len(), module.mems.len() - mems.len()));
+        globals.extend(next(linked.globals.len(), module.global_inits.len()));
+        tags.extend(next(linked.tags.len(), module.tags.len() - tags.len()));
         let exports = module
             .exports
             .iter()
@@ -144,44 +115,44 @@ impl Store {
             mems: mems.into(),
             globals: globals.into(),
             tags: tags.into(),
-            elems,
-            datas,
+            elems: linked.elems.len(),
+            datas: state.settled.dropped_datas.len(),
             exports,
         })
     }
 
-    fn allocate(&mut self, inst: &Arc<InstData>) -> Result<(), Error> {
+    fn allocate(&mut self, id: u32, inst: &InstData) -> Result<(), Error> {
+        let Store { linked, state } = self;
         let module = &inst.module;
         let imported = module.imported;
-        for i in 0..module.code.len() {
-            let ty = module
-                .types
-                .info(module.funcs[imported.funcs as usize + i])?;
-            self.funcs.push(FuncInst {
-                ty,
+        for (index, ty) in module.funcs[imported.funcs as usize..].iter().enumerate() {
+            linked.funcs.push(FuncInst {
+                ty: module.types.info(*ty)?,
                 kind: FuncKind::Wasm {
-                    inst: inst.clone(),
-                    index: i as u32,
+                    inst: id,
+                    index: index as u32,
                 },
             });
         }
         for (i, init) in module.global_inits.iter().enumerate() {
-            let value = self.eval_const(inst, init)?;
-            let ty = module.globals[imported.globals as usize + i];
-            self.globals.push(GlobalInst { ty, value });
+            let value = state.eval_const(linked, inst, init)?;
+            state.globals.push(value);
+            linked
+                .globals
+                .push(module.globals[imported.globals as usize + i]);
         }
         for (i, init) in module.table_inits.iter().enumerate() {
             let value = match init {
-                Some(code) => self.eval_const(inst, code)?.reference(),
+                Some(code) => state.eval_const(linked, inst, code)?.reference(),
                 None => Ref::Null,
             };
-            self.new_table(module.tables[imported.tables as usize + i], value)?;
+            state.new_table(module.tables[imported.tables as usize + i], value)?;
         }
         for ty in &module.mems[imported.mems as usize..] {
-            self.new_memory(*ty)?;
+            state.new_memory(*ty)?;
         }
         for t in &module.tags[imported.tags as usize..] {
-            self.tags.push(module.types.info(*t)?);
+            linked.tags.push(module.types.info(*t)?);
         }
         for elem in &module.elems {
             let refs = match &elem.items {
@@ -191,49 +162,57 @@ impl Store {
                     .collect(),
                 ElemItems::Exprs(es) => es
                     .iter()
-                    .map(|e| Ok(self.eval_const(inst, e)?.reference()))
+                    .map(|e| Ok(state.eval_const(linked, inst, e)?.reference()))
                     .collect::<Result<_, Error>>()?,
             };
-            self.elems.push(refs);
+            linked.elems.push(refs);
         }
-        for data in &module.datas {
-            self.datas.push(data.bytes.clone());
-        }
+        let settled = state.settled_mut()?;
+        settled.dropped_elems.resize(linked.elems.len(), false);
+        let datas = settled.dropped_datas.len() + module.datas.len();
+        settled.dropped_datas.resize(datas, false);
         Ok(())
     }
+}
 
-    fn run_segments(&mut self, inst: &Arc<InstData>) -> Result<(), Error> {
+impl State {
+    fn run_segments(&mut self, linked: &Linked, inst: &InstData) -> Result<(), Error> {
         let module = &inst.module;
         for (i, elem) in module.elems.iter().enumerate() {
-            match &elem.mode {
-                Mode::Active { index, offset } => {
-                    let d = self.eval_const(inst, offset)?.address();
-                    let n = self.elems[inst.elems[i] as usize].len() as u64;
-                    self.table_init(inst.tables[*index as usize], inst.elems[i], d, 0, n)?;
-                    self.elems[inst.elems[i] as usize] = Vec::new();
-                }
-                Mode::Declarative => self.elems[inst.elems[i] as usize] = Vec::new(),
-                Mode::Passive => {}
+            if let Mode::Active { index, offset } = &elem.mode {
+                let d = self.eval_const(linked, inst, offset)?.address();
+                let refs = &linked.elems[inst.elems + i];
+                let table = inst.tables[*index as usize] as usize;
+                self.table_init(table, refs, (d, 0, refs.len()))?;
             }
+            self.settled_mut()?.dropped_elems[inst.elems + i] = !matches!(elem.mode, Mode::Passive);
         }
         for (i, data) in module.datas.iter().enumerate() {
             if let Mode::Active { index, offset } = &data.mode {
-                let d = self.eval_const(inst, offset)?.address();
-                let n = data.bytes.len() as u64;
-                self.memory_init(inst.mems[*index as usize], inst.datas[i], d, 0, n)?;
-                self.datas[inst.datas[i] as usize] = Arc::from([]);
+                let d = self.eval_const(linked, inst, offset)?.address();
+                let mem = inst.mems[*index as usize] as usize;
+                self.memory_init(linked, mem, &data.bytes, (d, 0, data.bytes.len()))?;
+                self.settled_mut()?.dropped_datas[inst.datas + i] = true;
             }
         }
         Ok(())
     }
 
-    fn eval_const(&mut self, inst: &Arc<InstData>, code: &Code) -> Result<Value, Error> {
-        let sp = self.stack.len();
+    fn eval_const(
+        &mut self,
+        linked: &Linked,
+        inst: &InstData,
+        code: &Code,
+    ) -> Result<Value, Error> {
         for op in code.ops.iter() {
             match op {
-                Op::Const(c) => self.stack.push(const_value(*c)),
+                Op::I32(v) => self.stack.push(Value::I32(*v)),
+                Op::I64(v) => self.stack.push(Value::I64(*v)),
+                Op::F32(v) => self.stack.push(Value::F32(*v)),
+                Op::F64(v) => self.stack.push(Value::F64(*v)),
+                Op::V128(v) => self.stack.push(Value::V128(**v)),
                 Op::GlobalGet(g) => {
-                    let v = self.globals[inst.globals[*g as usize] as usize].value;
+                    let v = self.globals[inst.globals[*g as usize] as usize];
                     self.stack.push(v);
                 }
                 Op::RefNull => self.stack.push(Value::Ref(Ref::Null)),
@@ -242,11 +221,9 @@ impl Store {
                     .push(Value::Ref(Ref::Func(inst.funcs[*f as usize]))),
                 Op::Num(n) => num::exec(*n, &mut self.stack)?,
                 Op::Return => break,
-                other => self.gc_op(inst, other)?,
+                other => self.gc_op(linked, inst, other)?,
             }
         }
-        let v = self.stack.pop().expect("validated constant");
-        debug_assert_eq!(self.stack.len(), sp);
-        Ok(v)
+        Ok(self.pop())
     }
 }

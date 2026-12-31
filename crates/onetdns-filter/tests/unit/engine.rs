@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_core::{ClientInfo, FilterEngine, FilterVerdict};
+use onetdns_proto::RecordType;
 
 use crate::engine::testing::{client, name};
 

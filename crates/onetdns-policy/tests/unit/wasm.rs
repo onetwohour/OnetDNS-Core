@@ -40,22 +40,18 @@ const POLICY_WAT: &str = r#"
                       (else (i32.const 0)))))))))
     "#;
 
-fn input<'a>(qname: &'a str, qtype: u16) -> PolicyInput<'a> {
-    PolicyInput {
-        client: "1.2.3.4".parse().unwrap(),
-        qname,
-        qtype,
-        unix_time: 0,
-        local_minute_of_week: 0,
-        transport: crate::QueryTransport::Do53Udp,
-        client_id: None,
-        authenticated: false,
-    }
+fn name(text: &str) -> &'static Name {
+    Box::leak(Box::new(Name::from_str(text).unwrap()))
 }
-fn input_ip<'a>(qname: &'a str, qtype: u16, ip: &str) -> PolicyInput<'a> {
+
+fn input(qname: &str, qtype: u16) -> PolicyInput<'static> {
+    input_ip(qname, qtype, "1.2.3.4")
+}
+
+fn input_ip(qname: &str, qtype: u16, ip: &str) -> PolicyInput<'static> {
     PolicyInput {
         client: ip.parse().unwrap(),
-        qname,
+        qname: name(qname),
         qtype,
         unix_time: 0,
         local_minute_of_week: 0,
@@ -118,10 +114,13 @@ fn representative_policy_fuel_usage_is_bounded() {
     ];
     let mut max_used = 0;
     for input in inputs {
-        let mut inst = Instance::instantiate(&p.module, 1_000, MEM_LIMIT_BYTES).unwrap();
-        WasmPolicy::eval_in(&mut inst, &input).unwrap();
-        max_used = max_used.max(1_000 - inst.fuel_remaining());
+        let mut fuel = FUEL_LIMIT;
+        p.decide(Hook::Query(p.evaluate), &mut fuel, |context| {
+            write_query(context, &input)
+        });
+        max_used = max_used.max(FUEL_LIMIT - fuel);
     }
+    assert_eq!(p.metrics().error_total, 0);
     assert!(max_used <= 256, "대표 정책 fuel 사용량: {max_used}");
 }
 
@@ -259,7 +258,7 @@ fn wasm_eval_reuses_module_without_state_leak() {
 }
 
 #[test]
-fn pooled_instance_reuse_resets_memory_and_data_segments() {
+fn every_call_starts_from_the_same_memory() {
     const STATEFUL_WAT: &str = r#"
             (module
               (memory (export "memory") 1)
@@ -438,7 +437,8 @@ fn incomplete_module_is_rejected_on_load() {
 fn impossible_initial_instance_is_rejected_on_load() {
     const TOO_LARGE: &str = r#"
             (module
-              (memory (export "memory") 33)
+              (memory (export "memory") 1)
+              (table 4294967295 funcref)
               (func (export "alloc") (param i32) (result i32) (i32.const 0))
               (func (export "evaluate") (param i32 i32) (result i32) (i32.const 0)))
         "#;
@@ -518,54 +518,228 @@ fn response_hook_blocks_private_answers() {
 
     let private = [std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))];
     let public = [std::net::IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))];
-    let block = p.evaluate_response(&crate::ResponseInput {
-        qname: "a.com",
-        qtype: 1,
-        rcode: 0,
-        addrs: &private,
-    });
+    let block = p.evaluate_response(&answered(&private));
     assert_eq!(block, crate::ResponseVerdict::Block, "사설 응답 → 차단");
-    let pass = p.evaluate_response(&crate::ResponseInput {
-        qname: "a.com",
-        qtype: 1,
-        rcode: 0,
-        addrs: &public,
-    });
+    let pass = p.evaluate_response(&answered(&public));
     assert_eq!(pass, crate::ResponseVerdict::Pass);
-    let empty = p.evaluate_response(&crate::ResponseInput {
-        qname: "a.com",
-        qtype: 1,
-        rcode: 0,
-        addrs: &[],
-    });
+    let empty = p.evaluate_response(&answered(&[]));
     assert_eq!(empty, crate::ResponseVerdict::Pass);
 
     let plain = WasmPolicy::from_wasm(&wat::parse_str(POLICY_WAT).unwrap()).unwrap();
     assert!(!plain.has_response_hook());
 
-    let engine = crate::PolicyEngine::new(crate::RuleEngine::new(vec![]), vec![p, plain]);
+    let engine = crate::PolicyEngine::new(crate::RuleEngine::default(), vec![p, plain]);
     assert!(engine.has_response_hook());
     assert_eq!(
-        engine.evaluate_response(&crate::ResponseInput {
-            qname: "a.com",
-            qtype: 1,
-            rcode: 0,
-            addrs: &private,
-        }),
+        engine.evaluate_response(&answered(&private)),
         crate::ResponseVerdict::Block
     );
+}
+
+fn answered(addrs: &[IpAddr]) -> ResponseInput<'static, impl Iterator<Item = IpAddr> + Clone + '_> {
+    ResponseInput {
+        qname: name("a.com"),
+        qtype: 1,
+        rcode: 0,
+        addrs: addrs.iter().copied(),
+    }
+}
+
+#[test]
+fn a_plugin_sees_every_address_of_an_answer() {
+    const FIND_WAT: &str = r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "evaluate") (param i32 i32) (result i32) (i32.const 0))
+          (func (export "on_response") (param $ptr i32) (param $len i32) (result i32)
+            (local $at i32) (local $left i32)
+            (local.set $left (i32.load8_u offset=6 (local.get $ptr)))
+            (local.set $at (i32.add (i32.add (local.get $ptr) (i32.const 10))
+                                    (i32.load16_u offset=8 (local.get $ptr))))
+            (loop $next
+              (if (local.get $left)
+                (then
+                  (if (i32.eq (i32.load8_u offset=1 (local.get $at)) (i32.const 10))
+                    (then (return (i32.const 2))))
+                  (local.set $at (i32.add (local.get $at) (i32.const 17)))
+                  (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+                  (br $next))))
+            (i32.const 0)))
+    "#;
+    let p = WasmPolicy::from_wasm(&wat::parse_str(FIND_WAT).unwrap()).unwrap();
+    let public = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    for private_at in [0, 1, 15, 16, 254, 255, 256, 509, 510, 600] {
+        let mut addrs = vec![public; 700];
+        assert_eq!(
+            p.evaluate_response(&answered(&addrs)),
+            crate::ResponseVerdict::Pass
+        );
+        addrs[private_at] = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(
+            p.evaluate_response(&answered(&addrs)),
+            crate::ResponseVerdict::Block,
+            "{private_at}번째 주소"
+        );
+    }
+    assert_eq!(p.metrics().error_total, 0);
+}
+
+#[test]
+fn an_answer_gets_the_fuel_of_one_call_however_many_it_takes() {
+    const SLOW_WAT: &str = r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "evaluate") (param i32 i32) (result i32) (i32.const 0))
+          (func (export "on_response") (param i32 i32) (result i32) (local $n i32)
+            (local.set $n (i32.const 5000))
+            (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+            (i32.const 0)))
+    "#;
+    let p = WasmPolicy::from_wasm(&wat::parse_str(SLOW_WAT).unwrap()).unwrap();
+    let addrs = [IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)); 5_000];
+    assert_eq!(
+        p.evaluate_response(&answered(&addrs[..1])),
+        crate::ResponseVerdict::Pass
+    );
+    assert_eq!(p.metrics().timeout_total, 0);
+    assert_eq!(
+        p.evaluate_response(&answered(&addrs)),
+        crate::ResponseVerdict::Refuse
+    );
+    assert_eq!(p.metrics().timeout_total, 1);
+}
+
+const LENGTHS_WAT: &str = r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "evaluate") (param $ptr i32) (param $len i32) (result i32)
+            (if (i32.ne (local.get $len)
+                        (i32.add (i32.const 36)
+                          (i32.add (i32.load16_u offset=32 (local.get $ptr))
+                                   (i32.load16_u offset=34 (local.get $ptr)))))
+              (then (return (i32.const 3))))
+            (if (i32.eq (i32.load8_u offset=36 (local.get $ptr)) (i32.const 92))
+              (then (return (i32.const 2))))
+            (if (i32.load16_u offset=34 (local.get $ptr))
+              (then (return (i32.const 1))))
+            (i32.const 0)))
+    "#;
+
+#[test]
+fn every_name_reaches_the_plugins_whole() {
+    let p = WasmPolicy::from_wasm(&wat::parse_str(LENGTHS_WAT).unwrap()).unwrap();
+    assert_eq!(p.evaluate(&input("a.com", 1)), Action::Continue);
+    assert_eq!(
+        p.evaluate(&input("\\255ads.com", 1)),
+        Action::Block,
+        "UTF-8 이 아닌 이름도 이스케이프한 글로 넘겨야 합니다"
+    );
+
+    let longest = format!("{0}.{0}.{0}.{1}", "\\255".repeat(63), "\\255".repeat(61));
+    assert_eq!(p.evaluate(&input(&longest, 1)), Action::Block);
+    assert_eq!(p.metrics().error_total, 0);
+}
+
+#[test]
+fn a_client_identifier_is_never_cut() {
+    let p = WasmPolicy::from_wasm(&wat::parse_str(LENGTHS_WAT).unwrap()).unwrap();
+    let with_id = |id: &'static str| PolicyInput {
+        client_id: Some(id),
+        ..input("a.com", 1)
+    };
+    let fits: &'static str = Box::leak("i".repeat(usize::from(u16::MAX)).into_boxed_str());
+    let too_long: &'static str = Box::leak("i".repeat(usize::from(u16::MAX) + 1).into_boxed_str());
+    assert_eq!(p.evaluate(&with_id(&fits[..300])), Action::Allow);
+    assert_eq!(p.metrics().error_total, 0);
+    assert_eq!(
+        p.evaluate(&with_id(too_long)),
+        Action::Refuse,
+        "자른 ID 를 넘기지 않고 실패로 처리해야 합니다"
+    );
+    assert_eq!(p.metrics().error_total, 1);
+}
+
+#[test]
+fn response_verdicts_only_a_query_can_have_are_errors() {
+    const ALLOW_WAT: &str = r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "evaluate") (param i32 i32) (result i32) (i32.const 1))
+          (func (export "on_response") (param i32 i32) (result i32) (i32.const 1)))
+    "#;
+    let p = WasmPolicy::from_wasm(&wat::parse_str(ALLOW_WAT).unwrap()).unwrap();
+    assert_eq!(p.evaluate(&input("a.com", 1)), Action::Allow);
+    assert_eq!(
+        p.evaluate_response(&answered(&[])),
+        crate::ResponseVerdict::Refuse
+    );
+    assert_eq!(p.metrics().error_total, 1);
+}
+
+#[test]
+fn queries_on_many_threads_share_one_plugin() {
+    let p = WasmPolicy::from_wasm(&wat::parse_str(POLICY_WAT).unwrap()).unwrap();
+    const THREADS: u64 = 16;
+    const EACH: u64 = 200;
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                for _ in 0..EACH / 2 {
+                    assert_eq!(p.evaluate(&input("x.com", 1)), Action::Block);
+                    assert_eq!(p.evaluate(&input("y.com", 1)), Action::Continue);
+                }
+            });
+        }
+    });
+    let metrics = p.metrics();
+    assert_eq!(metrics.eval_total, THREADS * EACH);
+    assert_eq!(metrics.block_total, THREADS * EACH / 2);
+    assert_eq!(metrics.error_total, 0);
+}
+
+#[test]
+fn a_query_takes_any_seat_that_is_free() {
+    let p = WasmPolicy::from_wasm(&wat::parse_str(POLICY_WAT).unwrap()).unwrap();
+    std::thread::scope(|scope| {
+        let (ask, asked) = std::sync::mpsc::channel::<()>();
+        let (done, answered) = std::sync::mpsc::channel();
+        let p = &p;
+        scope.spawn(move || {
+            while asked.recv().is_ok() {
+                done.send(p.evaluate(&input("x.com", 1))).unwrap();
+            }
+        });
+        for free in 0..p.seats.len() {
+            let taken: Vec<_> = (0..p.seats.len())
+                .filter(|&seat| seat != free)
+                .map(|seat| p.seats[seat].0.lock_recover())
+                .collect();
+            ask.send(()).unwrap();
+            let action = answered.recv_timeout(std::time::Duration::from_secs(10));
+            drop(taken);
+            assert_eq!(action, Ok(Action::Block), "{free}번 자리만 비었습니다");
+        }
+        drop(ask);
+    });
+}
+
+fn allowing(suffix: &str) -> crate::RuleEngine {
+    crate::RuleEngine::new(vec![crate::Rule {
+        suffixes: vec![name(suffix).clone()],
+        ..crate::Rule::new(Action::Allow)
+    }])
+    .unwrap()
 }
 
 #[test]
 fn rule_allow_does_not_bypass_plugin_block() {
     let wasm = wat::parse_str(POLICY_WAT).unwrap();
     let plugin = WasmPolicy::from_wasm(&wasm).unwrap();
-    let engine = crate::PolicyEngine::new(
-        crate::RuleEngine::new(vec![
-            crate::Rule::new(Action::Allow).with_suffixes(&["x.com".to_string()])
-        ]),
-        vec![plugin],
-    );
+    let engine = crate::PolicyEngine::new(allowing("x.com"), vec![plugin]);
     assert_eq!(
         engine.evaluate(&input("x.com", 1)),
         Action::Block,
@@ -579,9 +753,7 @@ fn rule_allow_does_not_bypass_plugin_block() {
 
     let wasm2 = wat::parse_str(POLICY_WAT).unwrap();
     let engine2 = crate::PolicyEngine::new(
-        crate::RuleEngine::new(vec![
-            crate::Rule::new(Action::Allow).with_suffixes(&["y.com".to_string()])
-        ]),
+        allowing("y.com"),
         vec![WasmPolicy::from_wasm(&wasm2).unwrap()],
     );
     assert_eq!(
