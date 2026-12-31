@@ -35,12 +35,14 @@ fn every_day_of_four_centuries_follows_the_one_before() {
         let date = civil_from_days(day);
         assert_eq!(days_from_civil(date), day);
         let (year, month, day) = previous;
-        let next = [
-            (year, month, day + 1),
-            (year, month + 1, 1),
-            (year + 1, 1, 1),
-        ];
-        assert!(next.contains(&date), "{previous:?} 다음이 {date:?}");
+        let leap = year % 4 == 0 && year % 100 != 0 || year % 400 == 0;
+        let next = match (month, day) {
+            (2, 28) if leap => (year, 2, 29),
+            (12, 31) => (year + 1, 1, 1),
+            (2, 28..) | (4 | 6 | 9 | 11, 30) | (_, 31) => (year, month + 1, 1),
+            _ => (year, month, day + 1),
+        };
+        assert_eq!(date, next, "{previous:?} 다음");
         previous = date;
     }
     assert_eq!(previous, (1999, 12, 31));

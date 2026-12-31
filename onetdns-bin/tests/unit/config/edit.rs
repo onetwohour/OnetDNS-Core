@@ -23,8 +23,10 @@ fn removing_an_unknown_token_id_fails_without_touching_the_config() {
 
     let (out, removed) = remove_token_by_id(&text, &token_id(&ro)).unwrap();
     assert_eq!(removed, 1);
-    assert!(out.contains(&admin));
-    assert!(!out.contains(&ro));
+    assert_eq!(
+        out,
+        format!("control_admin_tokens = [\"{admin}\"]\ncontrol_readonly_tokens = []\n")
+    );
 }
 
 #[test]
@@ -85,10 +87,10 @@ fn removing_a_key_leaves_the_rest_alone() {
     name = \"admin\"
     ";
     let out = remove_config_key(text, "control_listen").unwrap();
-    assert!(!out.contains("control_listen"), "지운 항목이 남았습니다");
-    assert!(out.contains("listen = "), "다른 항목이 함께 지워졌습니다");
-    assert!(out.contains("querylog = true"));
-    assert!(out.contains("[[users]]"), "테이블이 함께 지워졌습니다");
+    assert_eq!(
+        out,
+        text.replace("    control_listen = \"127.0.0.1:8553\"\n", "")
+    );
 
     let same = remove_config_key(&out, "control_listen").unwrap();
     assert_eq!(same, out);
@@ -138,10 +140,10 @@ fn deleting_a_key_skips_value_checks() {
 fn rewrite_config_kv_handles_bracket_in_string() {
     let text = "blocklist_urls = [\n  \"https://x/a]b.txt\",  # note ] here\n  \"https://x/c.txt\",\n]\nupstreams = [\"1.1.1.1\"]\n";
     let out = rewrite_config_kv(text, "blocklist_urls", "[\"https://new.txt\"]").unwrap();
-    assert!(out.contains("blocklist_urls = [\"https://new.txt\"]"));
-    assert!(!out.contains("a]b.txt"), "기존 배열 완전 제거");
-    assert!(!out.contains("c.txt"));
-    assert!(out.contains("upstreams = [\"1.1.1.1\"]"), "다른 키 보존");
+    assert_eq!(
+        out,
+        "blocklist_urls = [\"https://new.txt\"]\nupstreams = [\"1.1.1.1\"]\n"
+    );
 }
 
 #[test]
@@ -149,8 +151,10 @@ fn only_setting_names_are_written() {
     for key in ["cache_size = 1\nlisten", "cache size", ""] {
         assert!(rewrite_config_kv("", key, "1").is_err(), "{key:?}");
     }
-    let out = rewrite_config_kv("", "cache_size", "1").unwrap();
-    assert!(out.contains("cache_size = 1\n"), "{out:?}");
+    assert_eq!(
+        rewrite_config_kv("", "cache_size", "1").unwrap(),
+        "cache_size = 1\n"
+    );
 }
 
 #[test]
@@ -176,16 +180,15 @@ fn many_keys_edit_in_one_pass_as_one_at_a_time() {
 
     let set_then_removed = [("min_ttl", Some("1".to_string())), ("min_ttl", None)];
     let removed_then_set = [("min_ttl", None), ("min_ttl", Some("1".to_string()))];
-    assert!(!edit_config_keys(text, &set_then_removed)
-        .unwrap()
-        .contains("min_ttl"));
-    let set = edit_config_keys(text, &removed_then_set).unwrap();
     assert_eq!(
-        set.matches("min_ttl").count(),
-        1,
-        "나중 편집이 이겨야 합니다: {set}"
+        edit_config_keys(text, &set_then_removed).unwrap(),
+        text.replace("min_ttl = 5\n", "")
     );
-    assert!(set.contains("min_ttl = 1\n"), "{set}");
+    assert_eq!(
+        edit_config_keys(text, &removed_then_set).unwrap(),
+        text.replace("min_ttl = 5\n", "min_ttl = 1\n"),
+        "나중 편집이 이겨야 합니다"
+    );
 }
 
 #[test]
@@ -196,15 +199,10 @@ fn merge_config_snippet_preserves_unrelated_keys_and_comments() {
         "list_refresh_secs = 3600\nupstream_strategy = \"round_robin\"\n",
     )
     .unwrap();
-    assert!(
-        out.contains("control_token = \"0123456789abcdef01234567\""),
-        "토큰 보존: {out}"
+    assert_eq!(
+        out,
+        format!("{cur}list_refresh_secs = 3600\nupstream_strategy = \"round_robin\"\n")
     );
-    assert!(out.contains("# 헤더 주석"));
-    assert!(out.contains("cache_size = 8192"));
-    assert!(out.contains("upstreams = [\"1.1.1.1\", \"1.0.0.1\"]"));
-    assert!(out.contains("list_refresh_secs = 3600"));
-    assert!(out.contains("upstream_strategy = \"round_robin\""));
     Config::from_toml_str(&out).unwrap();
 }
 
@@ -216,11 +214,10 @@ fn merge_config_snippet_replaces_existing_and_multiline_arrays() {
         "blocklist_urls = [\n  \"https://c.txt\",\n]\ncache_size = 2048\n",
     )
     .unwrap();
-    assert!(out.contains("cache_size = 2048"));
-    assert!(!out.contains("cache_size = 1024"));
-    assert!(out.contains("https://c.txt"));
-    assert!(!out.contains("a.txt"), "기존 배열 완전 교체: {out}");
-    assert!(out.contains("min_ttl = 5"));
+    assert_eq!(
+        out,
+        "cache_size = 2048\nblocklist_urls = [\n  \"https://c.txt\",\n]\nmin_ttl = 5\n"
+    );
     Config::from_toml_str(&out).unwrap();
 }
 
@@ -228,14 +225,9 @@ fn merge_config_snippet_replaces_existing_and_multiline_arrays() {
 fn merge_config_snippet_replaces_table_blocks_by_root() {
     let cur =
         "cache_size = 8192\n[[clients]]\nname = \"old\"\nids = [\"10.0.0.1\"]\nupstreams = [\"9.9.9.9\"]\n";
-    let out = merge_config_snippet(
-        cur,
-        "[[clients]]\nname = \"new\"\nids = [\"10.0.0.2\"]\nupstreams = [\"8.8.8.8\"]\n",
-    )
-    .unwrap();
-    assert!(out.contains("cache_size = 8192"));
-    assert!(out.contains("10.0.0.2"));
-    assert!(!out.contains("10.0.0.1"), "기존 블록 전부 교체: {out}");
+    let new = "[[clients]]\nname = \"new\"\nids = [\"10.0.0.2\"]\nupstreams = [\"8.8.8.8\"]\n";
+    let out = merge_config_snippet(cur, new).unwrap();
+    assert_eq!(out, format!("cache_size = 8192\n{new}"));
     Config::from_toml_str(&out).unwrap();
 }
 
@@ -253,12 +245,7 @@ fn snippet_tables_replace_their_key_and_only_it() {
 
     let dotted = "[a]\nk = 1\n\n[\"a.b\"]\nk = 2\n";
     let out = merge_config_snippet(dotted, "[a]\nk = 3\n").unwrap();
-    assert!(
-        out.contains("[\"a.b\"]\nk = 2\n")
-            && out.contains("[a]\nk = 3\n")
-            && !out.contains("k = 1"),
-        "다른 표까지 바꿨습니다: {out}"
-    );
+    assert_eq!(out, "\n[\"a.b\"]\nk = 2\n[a]\nk = 3\n");
 }
 
 #[test]
@@ -281,24 +268,18 @@ fn copied_keys_come_back_as_they_were() {
     assert_eq!(value, "cache_size = 2048\nmin_ttl = 5\nclients = []\n");
 
     let tables = copy_config_keys(text, source, &["clients"]).unwrap();
-    let config = Config::from_toml_str(&tables).unwrap();
-    assert_eq!(
-        config.clients.len(),
-        1,
-        "블록을 되돌리지 않았습니다: {tables}"
-    );
-    assert!(!tables.contains("clients = []"), "{tables}");
-    assert!(tables.contains("cache_size = 2048") && tables.contains("min_ttl = 7"));
-
-    let back = copy_config_keys(&tables, text, &["clients"]).unwrap();
-    assert_eq!(Config::from_toml_str(&back).unwrap().clients.len(), 0);
-    assert!(!back.contains("[[clients]]"), "{back}");
+    Config::from_toml_str(&tables).unwrap();
+    let client = "[[clients]]\nname = \"old\"\nids = [\"10.0.0.1\"]\nupstreams = [\"9.9.9.9\"]\n";
+    assert_eq!(tables, format!("cache_size = 2048\nmin_ttl = 7\n{client}"));
+    assert_eq!(copy_config_keys(&tables, text, &["clients"]).unwrap(), text);
 
     let gone = copy_config_keys(text, source, &["upstreams"]).unwrap();
     assert_eq!(gone, text, "어느 쪽에도 없는 키가 글을 바꿨습니다");
     let inline = copy_config_keys(source, text, &["clients"]).unwrap();
-    assert!(inline.contains("# 주석") && inline.contains("clients = []"));
-    assert!(!inline.contains("[[clients]]"), "{inline}");
+    assert_eq!(
+        inline,
+        "cache_size = 1024\n# 주석\nmin_ttl = 5\nclients = []\n"
+    );
 
     let together = copy_config_keys(text, source, &["min_ttl", "clients", "upstreams"]);
     let one_by_one = copy_config_keys(&value, source, &["clients"]).unwrap();
@@ -321,23 +302,18 @@ fn upstream_key_classifies() {
 
 #[test]
 fn empty_array_replaces_the_last_table_entry() {
-    let current = "listen = [\"127.0.0.1:5300\"]\n\n[[notify]]\naddress = \"192.0.2.9:53\"\n";
-    let merged = merge_config_snippet(current, "notify = []\n").unwrap();
-    assert!(
-        Config::from_toml_str(&merged).unwrap().notify.is_empty(),
-        "{merged}"
+    let rest = "listen = [\"127.0.0.1:5300\"]\n\n";
+    let current = format!("{rest}[[notify]]\naddress = \"192.0.2.9:53\"\n");
+    let emptied = format!("{rest}notify = []\n");
+    assert_eq!(
+        merge_config_snippet(&current, "notify = []\n").unwrap(),
+        emptied
     );
-    let set = rewrite_config_kv(current, "notify", "[]").unwrap();
-    assert!(
-        Config::from_toml_str(&set).unwrap().notify.is_empty(),
-        "{set}"
+    assert_eq!(
+        rewrite_config_kv(&current, "notify", "[]").unwrap(),
+        emptied
     );
-    let removed = remove_config_key(current, "notify").unwrap();
-    assert!(
-        Config::from_toml_str(&removed).unwrap().notify.is_empty(),
-        "{removed}"
-    );
-    assert!(merged.contains("listen"), "{merged}");
+    assert_eq!(remove_config_key(&current, "notify").unwrap(), rest);
 }
 
 #[test]

@@ -672,8 +672,9 @@ def check_toast_is_never_painted_behind_an_overlay(page: str, logic: str) -> Non
     if not confirm or not match:
         fail("the confirmation dialog or .od-toasts no longer declares a z-index")
     toast, question = int(match.group(1)), int(confirm.group(1))
-    layers = [int(value) for value in re.findall(r"z-index:\s*(\d+)", page + logic)]
-    highest_other = max(value for value in layers if value not in (toast, question))
+    ranked = {match.span(1), confirm.span(1)}
+    layers = re.finditer(r"z-index:\s*(\d+)", page + logic)
+    highest_other = max(int(layer.group(1)) for layer in layers if layer.span(1) not in ranked)
     if not question > toast > highest_other:
         fail(
             "the layers are out of order: confirmation dialog "
