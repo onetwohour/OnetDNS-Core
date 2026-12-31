@@ -407,6 +407,8 @@ pub struct NativeServer {
 
     seen_signatures: Arc<std::sync::Mutex<authority::SeenSignatures>>,
 
+    updates: Arc<authority::WaitingUpdates>,
+
     pub update_notify: Option<Arc<dyn Fn(&ApName, u32) + Send + Sync>>,
 
     pub notify_kick: Arc<NotifyKick>,
@@ -455,6 +457,7 @@ impl NativeServer {
             xfr_store: None,
             authority: Arc::new(SnapshotCell::from_pointee(AuthoritySettings::default())),
             seen_signatures: Arc::new(std::sync::Mutex::new(authority::SeenSignatures::new())),
+            updates: Arc::default(),
             update_notify: None,
             notify_kick: Arc::new(NotifyKick::default()),
             ledger: Arc::default(),

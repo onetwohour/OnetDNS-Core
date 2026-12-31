@@ -40,7 +40,7 @@ impl Keeper {
     }
 }
 
-pub(super) fn named_in_config(cfg: &Config, origin: &Name) -> bool {
+pub(super) fn config_names(cfg: &Config) -> impl Iterator<Item = Name> + '_ {
     let files = cfg.zones.iter().map(|zone| &zone.origin);
     let transferred = cfg
         .secondary
@@ -50,5 +50,5 @@ pub(super) fn named_in_config(cfg: &Config, origin: &Name) -> bool {
     files
         .chain(transferred)
         .chain(&cfg.catalog_serve)
-        .any(|name| Name::from_str(name).is_ok_and(|name| name.eq_ignore_case(origin)))
+        .filter_map(|name| Name::from_str(name).ok())
 }

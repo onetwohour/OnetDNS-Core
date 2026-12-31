@@ -3,6 +3,7 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::zones::ledger::ZoneLedger;
 use crate::zones::read_sources;
 use crate::zones::testing::{kept_in, master_text, tiny_zone, tiny_zone_text};
 
@@ -12,12 +13,10 @@ fn build_over(
     store: &ZoneStore,
     signed_with: &ZoneSigners,
 ) -> Result<ZoneBuild, String> {
+    let basis = ZoneLedger::default().basis(Arc::new(store.clone()), Arc::default());
     let sources = read_sources(config, &[], &Arc::default())?
         .iter()
-        .map(|source| {
-            let given = source.zones(&Default::default(), store);
-            (source.running().clone(), given)
-        })
+        .map(|source| (source.running().clone(), source.zones(&basis)))
         .collect();
     let current = Served {
         store,

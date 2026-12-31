@@ -8,6 +8,7 @@ pub use journal::ZoneJournal;
 pub use notify::{NotifyKick, NotifySources};
 pub(crate) use tsig::{write_signed, SeenSignatures, TsigContext};
 pub use update::UpdateRule;
+pub(crate) use update::WaitingUpdates;
 pub(crate) use xfr::Transfer;
 
 use onetdns_control::Action;

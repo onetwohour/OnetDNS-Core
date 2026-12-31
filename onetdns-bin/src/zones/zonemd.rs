@@ -1,7 +1,8 @@
 //! RFC 8976.
 
 use onetdns_config::Config;
-use onetdns_proto::{Name, Record};
+use onetdns_dnssec::{verify_zonemd, ZonemdResult};
+use onetdns_proto::{Name, Record, RecordType};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ZonemdPolicy {
@@ -18,7 +19,11 @@ impl ZonemdPolicy {
     }
 
     /// A digest it has is brought up to date when the zone is saved.
-    pub(crate) fn misses_digest(self, records: &[Record], apex: &Name) -> bool {
+    pub(crate) fn misses_digest<'r>(
+        self,
+        records: impl IntoIterator<Item = &'r Record>,
+        apex: &Name,
+    ) -> bool {
         self.check && self.reject_absence && !onetdns_dnssec::has_zonemd(records, apex)
     }
 }
@@ -28,14 +33,20 @@ pub(crate) fn zonemd_ok(zone: &onetdns_authority::Zone, policy: ZonemdPolicy) ->
     if !policy.check {
         return true;
     }
-    let records: Vec<Record> = zone.all_records().collect();
-    let origin = zone.origin().to_ascii_lower();
-    match onetdns_dnssec::verify_zonemd(&records, zone.origin(), zone.soa().serial) {
-        onetdns_dnssec::ZonemdResult::Verified => {
+    let (apex, serial) = (zone.origin(), zone.soa().serial);
+    let origin = apex.to_ascii_lower();
+    let checked = match zone.rrset_ttl(apex, RecordType::ZONEMD) {
+        Some(_) => zone
+            .unpack(|_| false)
+            .map(|records| verify_zonemd(&records, apex, serial)),
+        None => Ok(ZonemdResult::Absent),
+    };
+    match checked {
+        Ok(ZonemdResult::Verified) => {
             onetdns_core::info!(event = "authority.zonemd_verified", origin = %origin, "ZONEMD verification passed");
             true
         }
-        onetdns_dnssec::ZonemdResult::Absent => {
+        Ok(ZonemdResult::Absent) => {
             if policy.reject_absence {
                 onetdns_core::error!(event = "authority.zonemd_missing_rejected", origin = %origin, "DNS zone rejected because it has no ZONEMD record, as configured");
                 false
@@ -44,8 +55,12 @@ pub(crate) fn zonemd_ok(zone: &onetdns_authority::Zone, policy: ZonemdPolicy) ->
                 true
             }
         }
-        other => {
+        Ok(other) => {
             onetdns_core::error!(event = "authority.zonemd_failed", origin = %origin, result = ?other, "ZONEMD verification failed; not serving the DNS zone");
+            false
+        }
+        Err(error) => {
+            onetdns_core::error!(event = "authority.zonemd_failed", origin = %origin, %error, "Could not verify ZONEMD; not serving the DNS zone");
             false
         }
     }

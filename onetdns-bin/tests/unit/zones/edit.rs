@@ -12,7 +12,10 @@ fn served_from(zones: impl IntoIterator<Item = Zone>) -> ZoneState {
 }
 
 fn apply(zones: &ZoneState, zone: &Zone) -> Result<ZoneApplyResult, ChangeError> {
-    zones.apply(&mut zones.ledger.lock_recover().journals, zone, "test")
+    let given = (zone.unpack(|_| false)?, zone.home().clone());
+    let (mut ledger, store) = (zones.ledger.lock_recover(), zones.store.load());
+    let served = store.zone_exact(zone.origin());
+    zones.apply(&mut ledger.journals, given, served, "test")
 }
 
 #[test]
@@ -138,13 +141,13 @@ fn a_zone_change_marks_only_a_zone_this_server_signed() {
         ("signed.test", None, true),
         ("signed.test", Some("dir:zones"), false),
     ] {
-        let zones = served_from([]);
-        zones.signers.store(signers.clone());
         let path = dir.join(format!("{origin}-{signed}.zone"));
         let mut zone = kept_in(tiny_zone(origin, 1), &path);
         if let Some(source) = source {
             zone = zone.with_source_name(source.into());
         }
+        let zones = served_from([zone.clone()]);
+        zones.signers.store(signers.clone());
         assert_eq!(apply(&zones, &zone).unwrap().signed, signed);
         let saved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -152,6 +155,16 @@ fn a_zone_change_marks_only_a_zone_this_server_signed() {
             signed,
             "{origin} {source:?}"
         );
+
+        let served = || zones.store.load().zones().next().unwrap().clone();
+        let new = onetdns_authority::parse_records("new IN A 192.0.2.2\n", origin).unwrap();
+        let grown = served().all_records().chain(new.into_records()).collect();
+        let grown = Zone::from_records(grown).unwrap();
+        let grown = grown.with_home(served().home().clone());
+        assert_eq!(apply(&zones, &grown).unwrap().signed, signed);
+        let new = Name::from_str(&format!("new.{origin}")).unwrap();
+        let signatures = served().rrset_ttl(&new, RecordType::RRSIG);
+        assert_eq!(signatures.is_some(), signed);
     }
 }
 
@@ -189,6 +202,10 @@ fn a_zone_signed_elsewhere_changes_only_whole_and_as_given() {
     assert_eq!(served().soa().serial, 10);
 
     let resigned = signed(11, "new IN A 192.0.2.2\n");
+    let digest = "@ IN ZONEMD 11 1 240 000102030405060708090a0b0c0d0e0f\n";
+    let digest = onetdns_authority::parse_records(digest, "ext.test").unwrap();
+    let resigned = resigned.all_records().chain(digest.into_records());
+    let resigned = Zone::from_records(resigned.collect()).unwrap();
     let given = resigned.axfr_records();
     assert_eq!(apply(&zones, &resigned).unwrap().serial, 11);
     let served = served().axfr_records();

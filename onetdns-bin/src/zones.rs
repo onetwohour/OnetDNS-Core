@@ -19,7 +19,7 @@ mod zonemd;
 pub(crate) use api::zone_record_json;
 pub(crate) use build::{check_zone_files, SavedZones, ZoneBuild};
 pub(crate) use catalog::{catalog_members, CatalogSerials};
-pub(crate) use edit::{change_zone, has_apex_dnskey, ZoneApplyResult};
+pub(crate) use edit::{change_zone, ZoneApplyResult};
 pub(crate) use keeper::Keeper;
 pub(crate) use ledger::{remove_zones, Basis, SharedLedger, ZoneLedger};
 pub(crate) use sources::{check_sources, read_sources, source_keys, SourceRead};
@@ -206,27 +206,30 @@ impl ZoneState {
         })
     }
 
-    /// The ledger stays locked until the build is served, or changes meanwhile would be lost.
+    pub(crate) fn basis(&self, ledger: &ZoneLedger) -> Basis {
+        ledger.basis(self.store.load_full(), self.signers.load_full())
+    }
+
+    /// Served only while the zones are as in `basis`, or changes meanwhile would be lost.
     pub(crate) fn build(
         &self,
-        ledger: &ZoneLedger,
+        basis: &Basis,
         cfg: &Config,
         tsig_keys: &tsig::TsigKeys,
         signers: &ZoneSigners,
         sources: &[SourceRead],
     ) -> Result<ZoneBuild, String> {
-        let store = self.store.load();
         let given = sources
             .iter()
-            .map(|source| (source.running().clone(), source.zones(ledger, &store)))
+            .map(|source| (source.running().clone(), source.zones(basis)))
             .collect();
         build_zone_store(
             cfg,
             tsig_keys,
             signers,
             Served {
-                store: &store,
-                signers: &self.signers.load(),
+                store: &basis.store,
+                signers: &basis.signers,
             },
             given,
             &self.catalog_serials,
@@ -256,8 +259,9 @@ impl ZoneState {
         signers: Arc<ZoneSigners>,
         sources: &[SourceRead],
     ) -> Result<(), String> {
+        let basis = self.basis(ledger);
         let saved = self
-            .build(ledger, cfg, tsig_keys, &signers, sources)?
+            .build(&basis, cfg, tsig_keys, &signers, sources)?
             .save()?;
         for (origin, serial) in self.install(ledger, saved, signers) {
             self.notify.enqueue(&origin, serial);

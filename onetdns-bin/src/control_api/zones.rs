@@ -48,7 +48,7 @@ fn zone_at<'s>(store: &'s ZoneStore, origin: &str) -> Result<&'s Zone, String> {
 fn applied_fields(applied: &ZoneApplyResult) -> String {
     format!(
         "\"origin\":{},\"serial\":{},\"records\":{},\"changed\":{},\"persisted\":{},\"signed\":{}",
-        json::escape(&applied.origin),
+        json::escape(&applied.origin.to_ascii_lower()),
         applied.serial,
         applied.records,
         applied.changed,
@@ -129,7 +129,7 @@ impl ControlDeps {
                 .delete_records(&self.runtime_cfg, origin, owner, rtype, value)?;
         Ok(format!(
             "{{\"deleted\":{deleted},\"origin\":{},\"serial\":{},\"persisted\":{}}}",
-            json::escape(&applied.origin),
+            json::escape(&applied.origin.to_ascii_lower()),
             applied.serial,
             applied.persisted
         ))

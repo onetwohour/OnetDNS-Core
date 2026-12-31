@@ -1,6 +1,6 @@
 use super::*;
 use onetdns_core::test_alloc::{kept, peak};
-use onetdns_proto::{Name, RData};
+use onetdns_proto::{Name, RData, RecordType};
 
 use crate::testing::n;
 use crate::{parse_records, Zone, ZoneStore};
@@ -43,6 +43,43 @@ fn records_that_expand_in_memory_stop_at_the_budget() {
     assert_eq!(budget.used(), records.len() * strings.footprint());
     drop(records);
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn records_pay_again_for_what_a_change_makes_of_them() {
+    let budget = Arc::new(Budget::new(1 << 20));
+    let footprint = |records: &[Record]| records.iter().map(Record::footprint).sum::<usize>();
+    let records = paid(&mixed(8), &budget).unwrap();
+    let spare = 5;
+    let fewer = records.map(|mut records| {
+        records.truncate(3);
+        records.shrink_to(records.len() + spare);
+        records
+    });
+    let fewer = fewer.unwrap();
+    let held = footprint(&fewer) + spare * size_of::<Record>();
+    assert_eq!((fewer.len(), budget.used()), (3, held));
+    let refused = fewer.map(|_| mixed(10_000)).unwrap_err();
+    assert!(refused.contains("memory"), "{refused}");
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn an_unpacked_zone_pays_for_its_records_without_growing_into_them() {
+    let records = mixed(40);
+    let zone = Zone::from_records(records.clone()).unwrap();
+    let proofs = |rtype| rtype == RecordType::NSEC;
+    let left = records.iter().filter(|record| !proofs(record.rtype));
+    let left = left.count();
+    assert!(left < records.len());
+    for (left_out, count) in [(proofs as fn(_) -> _, left), (|_| false, records.len())] {
+        let unpacked = zone.unpack(left_out).unwrap();
+        assert_eq!(unpacked.len(), count);
+        assert!(!unpacked.iter().any(|record| left_out(record.rtype)));
+        let held = unpacked.iter().map(Record::footprint).sum::<usize>();
+        let room = unpacked.records.capacity() - unpacked.len();
+        assert_eq!((unpacked.share.held(), room), (held, 0));
+    }
 }
 
 #[test]

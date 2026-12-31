@@ -14,7 +14,7 @@ use super::store::entry_bytes;
 use super::Zone;
 
 impl Zone {
-    pub(super) fn build(mut records: Records) -> Result<Zone, String> {
+    pub fn build(mut records: Records) -> Result<Zone, String> {
         records.shrink_to_fit();
         let Records { mut records, share } = records;
         let mut soas = records

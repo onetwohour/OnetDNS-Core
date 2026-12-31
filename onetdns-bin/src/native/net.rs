@@ -547,24 +547,28 @@ impl<'p> LaneNet<'p> {
         &self,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        let result = Arc::new(Mutex::new(None));
-        let done = Done {
-            result: result.clone(),
-            mailbox: self.mailbox()?.clone(),
-            ticket: {
-                let state = &mut *self.state.borrow_mut();
-                state.waits.ticket(state.running)
-            },
+        let ask = |reply: Reply<T>| {
+            let run = move || reply.send(job());
+            let _ = self.blocking.submit(Box::new(run));
         };
-        let run = move || {
-            let done = done;
-            let result = job();
-            *done.result.lock_recover() = Some(result);
+        self.answered(ask).await
+    }
+
+    pub(crate) async fn answered<T>(&self, ask: impl FnOnce(Reply<T>)) -> Option<T> {
+        let mailbox = self.mailbox()?.clone();
+        let answer = Arc::new(Mutex::new(None));
+        let ticket = {
+            let state = &mut *self.state.borrow_mut();
+            state.waits.ticket(state.running)
         };
-        self.blocking.submit(Box::new(run)).ok()?;
+        ask(Reply {
+            answer: answer.clone(),
+            mailbox,
+            ticket,
+        });
         while !matches!(self.arrival().await, Arrival::Mail) {}
-        let result = result.lock_recover().take();
-        result
+        let answer = answer.lock_recover().take();
+        answer
     }
 
     pub(crate) async fn land<K, V: Clone>(&self, follower: &Follower<K, V>) -> V {
@@ -611,13 +615,20 @@ impl<'p> LaneNet<'p> {
     }
 }
 
-struct Done<T> {
-    result: Arc<Mutex<Option<T>>>,
+/// Dropped unsent, it ends the wait without an answer.
+pub(crate) struct Reply<T> {
+    answer: Arc<Mutex<Option<T>>>,
     mailbox: Arc<Mailbox>,
     ticket: u64,
 }
 
-impl<T> Drop for Done<T> {
+impl<T> Reply<T> {
+    pub(crate) fn send(self, answer: T) {
+        *self.answer.lock_recover() = Some(answer);
+    }
+}
+
+impl<T> Drop for Reply<T> {
     fn drop(&mut self) {
         self.mailbox.post(self.ticket);
     }

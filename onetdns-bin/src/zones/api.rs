@@ -1,3 +1,4 @@
+use onetdns_authority::budget::Records;
 use onetdns_authority::source::ZoneHome;
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
@@ -5,10 +6,10 @@ use onetdns_control::ChangeError;
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_dnssec::sign::made_by_signing;
 use onetdns_proto::walk::WireRecord;
-use onetdns_proto::{Labels, Name, RData, RecordType};
+use onetdns_proto::{Labels, Name, RData, Record, RecordType};
 
 use super::edit::ensure_zone_file_unchanged;
-use super::keeper::{named_in_config, Keeper};
+use super::keeper::{config_names, Keeper};
 use super::sources::dir_source_name;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use super::{remove_zones, serial_gt, ZoneApplyResult, ZoneLedger, ZoneState};
@@ -95,7 +96,7 @@ fn home_for(cfg: &Config, origin: &Name, served: Option<&Zone>) -> Result<ZoneHo
         return Ok(home.clone());
     }
     let key = safe_zone_key(&origin.to_ascii_lower())?;
-    if named_in_config(cfg, origin) {
+    if config_names(cfg).any(|name| name.eq_ignore_case(origin)) {
         return Err(refused(
             "The configuration already uses this DNS zone name",
             &key,
@@ -148,17 +149,20 @@ impl ZoneState {
         given: &Zone,
         change: &str,
     ) -> Result<ZoneApplyResult, ChangeError> {
-        let signed = self.signer_of(given).is_some();
+        let signed = served.is_some_and(|served| self.signer_of(served).is_some());
         match served.filter(|served| changes_nothing(served, given, signed)) {
             Some(served) => Ok(ZoneApplyResult {
-                origin: served.origin().to_ascii_lower(),
+                origin: served.origin().clone(),
                 serial: served.soa().serial,
                 records: served.record_count() - 1,
                 changed: false,
                 persisted: served.home().file.is_some(),
                 signed,
             }),
-            None => self.apply(&mut ledger.journals, given, change),
+            None => {
+                let given = (given.unpack(|_| false)?, given.home().clone());
+                self.apply(&mut ledger.journals, given, served, change)
+            }
         }
     }
 
@@ -255,11 +259,13 @@ impl ZoneState {
             for record in added.iter() {
                 self.refuse_signing_type(served, record.rtype)?;
             }
-            let mut records: Vec<_> = served.all_records().collect();
-            records.extend(added.into_records());
-            let given = Zone::from_records(records)
-                .map_err(invalid)?
-                .with_home(home_for(cfg, &name, Some(served))?);
+            let mut records = self.unpack(served)?;
+            records.extend(added.into_records())?;
+            let given = Zone::build(records).map_err(invalid)?.with_home(home_for(
+                cfg,
+                &name,
+                Some(served),
+            )?);
             self.replace(ledger, Some(served), &given, "record add")
         })
     }
@@ -290,35 +296,43 @@ impl ZoneState {
         self.edit(runtime_cfg, |cfg, ledger, store| {
             let served = served(store, &name)?;
             self.refuse_signing_type(served, wanted)?;
-            let mut records: Vec<_> = served.all_records().collect();
-            let held = records.len();
-            records.retain(|record| {
+            let kept = |record: &Record| {
                 record.rtype != wanted
                     || !record.name.eq_ignore_case(&at)
                     || data
                         .as_ref()
                         .is_some_and(|data| record.rdata.canonical() != *data)
-            });
+            };
+            let records = self.unpack(served)?;
+            let held = records.len();
+            let records = records.map(|mut records| {
+                records.retain(kept);
+                records
+            })?;
             let deleted = held - records.len();
             if deleted == 0 {
                 return Err(ChangeError::Missing(format!(
                     "No matching DNS record: {owner} {rtype}"
                 )));
             }
-            if ZonemdPolicy::of(cfg).misses_digest(&records, &name) {
+            if ZonemdPolicy::of(cfg).misses_digest(records.iter(), &name) {
                 return Err(refused(
                     "The configuration requires a ZONEMD record, so a DNS zone cannot be left without one",
                     &name.to_ascii_lower(),
                 ));
             }
-            let given = Zone::from_records(records)
-                .map_err(|error| {
-                    ChangeError::Invalid(format!("Could not rebuild the DNS zone: {error}"))
-                })?
-                .with_home(home_for(cfg, &name, Some(served))?);
-            let applied = self.apply(&mut ledger.journals, &given, "record delete")?;
+            let given = (records, home_for(cfg, &name, Some(served))?);
+            let applied =
+                self.apply(&mut ledger.journals, given, Some(served), "record delete")?;
             Ok((deleted, applied))
         })
+    }
+
+    fn unpack(&self, served: &Zone) -> Result<Records, String> {
+        match self.signer_of(served) {
+            Some(_) => served.unpack(made_by_signing),
+            None => served.unpack(|_| false),
+        }
     }
 
     /// Signing drops these and makes its own, so an edit would be acknowledged and lost.

@@ -6,6 +6,7 @@ use onetdns_proto::Name;
 
 use super::notify::NotifySender;
 use super::secondary::is_member;
+use super::signing::ZoneSigners;
 use super::sources::RunningSource;
 use super::{moved_zones, Keeper, ZoneJournalMap};
 
@@ -20,29 +21,56 @@ pub(crate) struct ZoneLedger {
 }
 
 /// `waiting` holds zones whose name another zone has.
+#[derive(Clone)]
 pub(super) struct SourceEntry {
     pub(super) running: Arc<RunningSource>,
     pub(super) waiting: Arc<ZoneStore>,
 }
 
-/// Equal while neither the zones served nor those waiting changed.
-pub(crate) struct Basis(Vec<Arc<ZoneStore>>);
+impl SourceEntry {
+    fn given<'a>(&'a self, store: &'a ZoneStore) -> impl Iterator<Item = &'a Zone> {
+        store
+            .zones()
+            .filter(|zone| zone.source_name() == Some(self.running.name()))
+            .chain(self.waiting.zones())
+    }
+}
 
+pub(crate) struct Basis {
+    pub(super) store: Arc<ZoneStore>,
+    pub(super) signers: Arc<ZoneSigners>,
+    sources: Vec<SourceEntry>,
+}
+
+/// Equal while neither the zones served nor those waiting changed.
 impl PartialEq for Basis {
     fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self
-                .0
-                .iter()
-                .zip(&other.0)
-                .all(|(one, other)| Arc::ptr_eq(one, other))
+        Arc::ptr_eq(&self.store, &other.store)
+            && Arc::ptr_eq(&self.signers, &other.signers)
+            && self.waiting().eq(other.waiting())
+    }
+}
+
+impl Basis {
+    fn waiting(&self) -> impl Iterator<Item = *const ZoneStore> + '_ {
+        let sources = self.sources.iter();
+        sources.map(|source| Arc::as_ptr(&source.waiting))
+    }
+
+    pub(super) fn given_by(&self, source: &RunningSource) -> impl Iterator<Item = &Zone> {
+        let mut sources = self.sources.iter();
+        let entry = sources.find(|entry| entry.running.name() == source.name());
+        entry.into_iter().flat_map(|entry| entry.given(&self.store))
     }
 }
 
 impl ZoneLedger {
-    pub(crate) fn basis(&self, store: Arc<ZoneStore>) -> Basis {
-        let waiting = self.sources.iter().map(|source| source.waiting.clone());
-        Basis(std::iter::once(store).chain(waiting).collect())
+    pub(super) fn basis(&self, store: Arc<ZoneStore>, signers: Arc<ZoneSigners>) -> Basis {
+        Basis {
+            store,
+            signers,
+            sources: self.sources.clone(),
+        }
     }
 
     pub(crate) fn running(&self) -> Vec<Arc<RunningSource>> {
@@ -59,7 +87,7 @@ impl ZoneLedger {
             .position(|entry| Arc::ptr_eq(&entry.running, source))
     }
 
-    pub(super) fn place_named(&self, name: &str) -> Option<usize> {
+    fn place_named(&self, name: &str) -> Option<usize> {
         self.sources
             .iter()
             .position(|entry| entry.running.name() == name)
@@ -70,11 +98,7 @@ impl ZoneLedger {
         store: &'a ZoneStore,
         place: usize,
     ) -> impl Iterator<Item = &'a Zone> {
-        let source = &self.sources[place];
-        store
-            .zones()
-            .filter(|zone| zone.source_name() == Some(source.running.name()))
-            .chain(source.waiting.zones())
+        self.sources[place].given(store)
     }
 
     pub(super) fn given_at<'a>(

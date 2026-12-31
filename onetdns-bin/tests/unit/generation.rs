@@ -847,9 +847,9 @@ fn a_dynamic_update_while_a_change_applies_is_kept() {
         let mut ledger = zones.ledger.lock_recover();
         let store = zones.store.load();
         let held = store.zones().next().ok_or("no zone")?;
-        let mut updated: Vec<_> = held.all_records().collect();
+        let mut updated = held.unpack(|_| false)?;
         let added = onetdns_authority::parse_added_records("www IN A 192.0.2.9", held)?;
-        updated.extend(added.into_records());
+        updated.extend(added.into_records())?;
         let home = held.home().clone();
         let journals = &mut ledger.journals;
         change_zone(&zones.store, journals, updated, home, Some(held), None)

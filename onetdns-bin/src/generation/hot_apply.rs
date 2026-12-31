@@ -573,18 +573,17 @@ impl HotApplyDeps {
         let signers = Arc::new(ZoneSigners::load(&next.zones)?);
         let settings = build_authority_settings(next, signers)?;
         let notify_targets = NotifyTargets::from_config(&next.notify, &settings.tsig_keys)?;
-        // A source may take seconds to answer, which zone changes do not wait for.
+        // Reading and signing may take seconds, which zone changes do not wait for.
         let running = zones.ledger.lock_recover().running();
         let sources = read_sources(next, &running, &zones.shutdown)?;
-        let ledger = zones.ledger.lock_recover();
+        let basis = zones.basis(&zones.ledger.lock_recover());
         let build = zones.build(
-            &ledger,
+            &basis,
             next,
             &settings.tsig_keys,
             &settings.zone_signers,
             &sources,
         )?;
-        let basis = ledger.basis(zones.store.load_full());
         Ok(Some((
             PreparedAuthority {
                 settings,
@@ -681,12 +680,13 @@ impl HotApplyDeps {
         let zones = &self.zones;
         let native = self.native_hot_state.lock_recover().clone();
         let mut ledger = zones.ledger.lock_recover();
-        let build = if ledger.basis(zones.store.load_full()) == basis {
+        let now = zones.basis(&ledger);
+        let build = if now == basis {
             build
         } else {
             // A dynamic update, a transfer or a source changed a zone since.
             zones.build(
-                &ledger,
+                &now,
                 next,
                 &settings.tsig_keys,
                 &settings.zone_signers,

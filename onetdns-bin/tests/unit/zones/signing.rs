@@ -123,7 +123,7 @@ fn resigning_leaves_a_zone_the_keys_are_not_for() {
     let store = zones.store.load();
     let zone = store.zone_exact(&origin).unwrap();
     assert_eq!(zone.soa().serial, 1);
-    assert!(!crate::zones::has_apex_dnskey(&zone.axfr_records()));
+    assert!(!crate::zones::edit::has_apex_dnskey(&zone.axfr_records()));
 }
 
 #[test]

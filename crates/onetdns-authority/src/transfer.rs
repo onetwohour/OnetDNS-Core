@@ -3,21 +3,43 @@ use std::iter::once;
 use onetdns_proto::walk::WireRecord;
 use onetdns_proto::{Name, Record, RecordType};
 
+use super::budget::Records;
 use super::layout::{stored_rrset, StoredRecord};
 use super::Zone;
 
 impl Zone {
     pub fn all_records(&self) -> impl Iterator<Item = Record> + '_ {
-        self.records_except(|_| false)
+        self.records_except(|_| false, |_| false)
+    }
+
+    pub fn unpack(&self, left_out: fn(RecordType) -> bool) -> Result<Records, String> {
+        let mut records = Records::default();
+        records.reserve(self.count_except(left_out))?;
+        records.extend(self.records_except(|_| false, left_out))?;
+        Ok(records)
+    }
+
+    pub fn count_except(&self, left_out: fn(RecordType) -> bool) -> usize {
+        let kept = self
+            .records
+            .iter()
+            .filter(|record| !left_out(record.rtype()));
+        kept.count()
     }
 
     pub fn records_except<'a>(
         &'a self,
         skipped: impl Fn(&[u8]) -> bool + 'a,
+        left_out: fn(RecordType) -> bool,
     ) -> impl Iterator<Item = Record> + 'a {
         self.owners()
             .filter(move |(owner, _)| !skipped(owner))
-            .flat_map(|(owner, records)| self.materialized(owner, records))
+            .flat_map(move |(owner, records)| {
+                let kept = records
+                    .iter()
+                    .filter(move |record| !left_out(record.rtype()));
+                self.materialized(owner, kept)
+            })
     }
 
     pub fn records_at(&self, name: &Name) -> impl Iterator<Item = Record> + '_ {
@@ -28,11 +50,11 @@ impl Zone {
     pub(super) fn materialized<'a>(
         &'a self,
         owner: &[u8],
-        records: &'a [StoredRecord],
+        records: impl IntoIterator<Item = &'a StoredRecord> + 'a,
     ) -> impl Iterator<Item = Record> + 'a {
         let owner = Name::from_uncompressed_wire(owner);
         records
-            .iter()
+            .into_iter()
             .filter_map(move |record| self.at_name(record, owner.as_ref()?))
     }
 

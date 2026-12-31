@@ -1,16 +1,18 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use onetdns_authority::budget::Records;
 use onetdns_authority::source::{SourceDigest, ZoneHome};
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::{Config, ZoneConfig};
-use onetdns_core::memory::Paid;
-use onetdns_dnssec::sign::{Batch, Plan};
-use onetdns_proto::{Name, Record};
+use onetdns_core::memory::{Paid, Share};
+use onetdns_dnssec::sign::{made_by_signing, Batch, Plan};
+use onetdns_proto::Name;
 
 use super::catalog::{build_catalog, served_catalog, CatalogSerials, Issued};
 use super::edit::{bump_soa_serial_if_needed, save_zones, ZoneSave};
-use super::keeper::{named_in_config, Keeper};
+use super::keeper::{config_names, Keeper};
 use super::ledger::SourceEntry;
 use super::secondary::{is_member, is_transferred, load_secondary_cache};
 use super::signing::{ds_record_text, ZoneSigners, ZoneSigningCtx};
@@ -95,12 +97,13 @@ pub(crate) fn build_zone_store(
     sources: Vec<(Arc<RunningSource>, Vec<Zone>)>,
     catalog_serials: &CatalogSerials,
 ) -> Result<ZoneBuild, String> {
+    let named: HashSet<Vec<u8>> = config_names(cfg).map(|name| name.canonical_key()).collect();
     let (transferred, found): (Vec<&Zone>, Vec<&Zone>) = current
         .store
         .zones()
         .filter(|zone| match Keeper::of(zone) {
             Keeper::Primary => true,
-            Keeper::Memory => !named_in_config(cfg, zone.origin()),
+            Keeper::Memory => !named.contains(&zone.origin().canonical_key()),
             _ => false,
         })
         .partition(|zone| is_transferred(zone) && !is_member(zone));
@@ -259,7 +262,14 @@ struct ConfiguredZones<'a> {
     zones: Vec<Zone>,
     unsaved: Vec<Unsaved>,
     batch: Batch<'a>,
-    signing: Vec<(&'a ZoneSigningCtx, SourceDigest, ZoneHome)>,
+    signing: Vec<Signing<'a>>,
+}
+
+struct Signing<'a> {
+    ctx: &'a ZoneSigningCtx,
+    digest: SourceDigest,
+    home: ZoneHome,
+    share: Share,
 }
 
 impl<'a> ConfiguredZones<'a> {
@@ -295,10 +305,17 @@ impl<'a> ConfiguredZones<'a> {
         // Before signing computes the digest again.
         let zone = file.parse(self.zonemd)?;
         let (zone, unsaved) = match signer {
-            Some(ctx) => match plan_configured(&zone, ctx, held, file.marked) {
-                Some(plan) => {
+            Some(ctx) => match plan_configured(&zone, ctx, held, file.marked)
+                .map_err(|error| signing_failed(&file.origin, &error))?
+            {
+                Some((plan, share)) => {
                     self.batch.add(plan);
-                    self.signing.push((ctx, file.digest, file.home()));
+                    self.signing.push(Signing {
+                        ctx,
+                        digest: file.digest,
+                        home: file.home(),
+                        share,
+                    });
                     return if self.batch.is_full() {
                         self.sign()
                     } else {
@@ -335,12 +352,17 @@ impl<'a> ConfiguredZones<'a> {
 
     fn sign(&mut self) -> Result<(), String> {
         let signed = self.batch.sign();
-        for (records, (ctx, digest, home)) in signed.zip(std::mem::take(&mut self.signing)) {
+        for (records, signing) in signed.zip(std::mem::take(&mut self.signing)) {
+            let Signing {
+                ctx,
+                digest,
+                home,
+                share,
+            } = signing;
             let origin = &ctx.signer.owner;
-            let zone = Zone::from_records(records).map_err(|error| {
-                let origin = origin.to_ascii_lower();
-                format!("Could not sign DNS zone '{origin}': {error}")
-            })?;
+            let zone = Records::from_parts(records, share)
+                .and_then(Zone::build)
+                .map_err(|error| signing_failed(origin, &error))?;
             ctx.log_signed();
             self.unsaved.push(Unsaved {
                 origin: origin.clone(),
@@ -358,40 +380,46 @@ impl<'a> ConfiguredZones<'a> {
     }
 }
 
+fn signing_failed(origin: &Name, error: &str) -> String {
+    let origin = origin.to_ascii_lower();
+    format!("Could not sign DNS zone '{origin}': {error}")
+}
+
 fn plan_configured<'a>(
     zone: &Zone,
     ctx: &'a ZoneSigningCtx,
     held: Option<(&Zone, Option<&ZoneSigningCtx>)>,
     marked: bool,
-) -> Option<Plan<'a>> {
-    let mut records: Vec<Record> = zone.all_records().collect();
+) -> Result<Option<(Plan<'a>, Share)>, String> {
     let previous = match held {
         Some((held, signer)) => signer.map(|_| held),
         None => marked.then_some(zone),
     };
-    if held.is_none() && marked && ctx.plan(records.clone(), previous).is_unchanged() {
-        return None;
+    if held.is_none() && marked && ctx.is_up_to_date(zone)? {
+        return Ok(None);
     }
     // Secondaries hold the served serial, or the file's when no zone is served.
     let served = held.map_or(zone, |(held, _)| held).soa().serial;
+    let (mut records, share) = zone.unpack(made_by_signing)?.into_parts();
     bump_soa_serial_if_needed(&mut records, Some(served));
-    Some(ctx.plan(records, previous))
+    Ok(Some((ctx.plan(records, previous), share)))
 }
 
 /// Validating resolvers reject the zone while the parent still publishes the DS.
 fn unsign_configured(zone: Zone, served: Option<u32>) -> Result<Zone, String> {
-    let (signing, mut records): (Vec<_>, Vec<_>) = zone
-        .all_records()
-        .partition(|record| onetdns_dnssec::sign::made_by_signing(record.rtype));
-    bump_soa_serial_if_needed(&mut records, Some(served.unwrap_or(zone.soa().serial)));
-    onetdns_dnssec::refresh_zonemd(&mut records);
+    let at_apex: Vec<_> = zone.records_at(zone.origin()).collect();
+    let records = zone.unpack(made_by_signing)?.map(|mut records| {
+        bump_soa_serial_if_needed(&mut records, Some(served.unwrap_or(zone.soa().serial)));
+        onetdns_dnssec::refresh_zonemd(&mut records);
+        records
+    })?;
     onetdns_core::warn!(
         event = "dnssec.zone_unsigned",
         zone = %zone.origin().to_ascii_lower(),
-        ds = %requested_ds(&signing, zone.origin()).join(", "),
+        ds = %requested_ds(&at_apex, zone.origin()).join(", "),
         "Removed the DNSSEC records this server added to a zone it no longer signs; validating resolvers reject the zone while the parent zone publishes the DS record shown here"
     );
-    Zone::from_records(records)
+    Zone::build(records)
 }
 
 fn requested_ds(records: &[onetdns_proto::Record], origin: &Name) -> Vec<String> {

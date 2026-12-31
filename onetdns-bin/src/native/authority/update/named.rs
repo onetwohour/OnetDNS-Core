@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 
+use onetdns_authority::budget::Records;
 use onetdns_authority::Zone;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 pub(super) struct NamedRecords<'z> {
     zone: &'z Zone,
+    left_out: fn(RecordType) -> bool,
     owners: HashMap<Vec<u8>, Owner>,
 }
 
@@ -12,54 +14,71 @@ pub(super) struct NamedRecords<'z> {
 #[derive(Clone, Default)]
 pub(super) struct Owner(BTreeMap<u16, BTreeMap<Vec<u8>, Record>>);
 
+pub(super) struct Draft<'n, 'z> {
+    named: &'n mut NamedRecords<'z>,
+    owners: HashMap<Vec<u8>, Owner>,
+}
+
 impl<'z> NamedRecords<'z> {
-    /// Later lookups must use one of `names`.
-    pub(super) fn of<'a>(zone: &'z Zone, names: impl IntoIterator<Item = &'a Name>) -> Self {
-        let mut owners = HashMap::new();
-        for name in names {
-            owners.entry(name.canonical_key()).or_insert_with(|| {
-                let mut owner = Owner::default();
-                zone.records_at(name).for_each(|record| owner.add(record));
-                owner
-            });
-        }
-        Self { zone, owners }
-    }
-
-    pub(super) fn get(&self, name: &[u8]) -> Option<&Owner> {
-        self.owners.get(name)
-    }
-
-    pub(super) fn owner(&mut self, name: &Name) -> &mut Owner {
-        self.owners.entry(name.canonical_key()).or_default()
-    }
-
-    pub(super) fn drop_types(&mut self, drop: impl Fn(RecordType) -> bool) {
-        for owner in self.owners.values_mut() {
-            owner.0.retain(|&rtype, _| !drop(RecordType(rtype)));
+    pub(super) fn of(zone: &'z Zone, left_out: fn(RecordType) -> bool) -> Self {
+        Self {
+            zone,
+            left_out,
+            owners: HashMap::new(),
         }
     }
 
-    pub(super) fn changed_by(&mut self, change: impl FnOnce(&mut Self)) -> bool {
-        let before = self.owners.clone();
-        change(self);
-        // Owners are only ever added, so every name `before` holds is still here.
-        self.owners.iter().any(|(name, owner)| {
-            before
-                .get(name)
-                .map_or(!owner.is_empty(), |old| old.served() != owner.served())
+    pub(super) fn at(&mut self, name: &Name) -> &Owner {
+        self.owners.entry(name.canonical_key()).or_insert_with(|| {
+            let mut owner = Owner::default();
+            let records = self.zone.records_at(name);
+            let kept = records.filter(|record| !(self.left_out)(record.rtype));
+            kept.for_each(|record| owner.add(record));
+            owner
         })
     }
 
-    pub(super) fn into_records(self) -> Vec<Record> {
-        let Self { zone, owners } = self;
-        let untouched = zone.records_except(|owner| owners.contains_key(owner));
-        let mut records: Vec<Record> = Vec::with_capacity(zone.record_count());
-        records.extend(untouched);
-        for owner in owners.into_values() {
-            records.extend(owner.0.into_values().flat_map(BTreeMap::into_values));
+    pub(super) fn draft(&mut self) -> Draft<'_, 'z> {
+        Draft {
+            named: self,
+            owners: HashMap::new(),
         }
-        records
+    }
+
+    pub(super) fn into_records(self) -> Result<Records, String> {
+        let Self {
+            zone,
+            left_out,
+            owners,
+        } = self;
+        let mut records = Records::default();
+        let named: usize = owners.values().map(|owner| owner.records().count()).sum();
+        records.reserve(zone.count_except(left_out) + named)?;
+        records.extend(zone.records_except(|owner| owners.contains_key(owner), left_out))?;
+        for owner in owners.into_values() {
+            records.extend(owner.into_records())?;
+        }
+        Ok(records)
+    }
+}
+
+impl Draft<'_, '_> {
+    pub(super) fn owner(&mut self, name: &Name) -> &mut Owner {
+        let named = &mut *self.named;
+        self.owners
+            .entry(name.canonical_key())
+            .or_insert_with(|| named.at(name).clone())
+    }
+
+    pub(super) fn changes_something(&mut self) -> bool {
+        self.owners.values_mut().for_each(Owner::give_one_ttl);
+        let before = &self.named.owners;
+        let mut owners = self.owners.iter();
+        owners.any(|(name, owner)| !owner.entries().eq(before[name].entries()))
+    }
+
+    pub(super) fn accept(self) {
+        self.named.owners.extend(self.owners);
     }
 }
 
@@ -68,19 +87,26 @@ impl Owner {
         self.0.is_empty()
     }
 
-    /// With the TTL the zone build gives its set (RFC 2181).
-    fn served(&self) -> Vec<(Vec<u8>, u32)> {
-        let mut records: Vec<Record> = self
-            .0
-            .values()
-            .flat_map(BTreeMap::values)
-            .cloned()
-            .collect();
+    pub(super) fn records(&self) -> impl Iterator<Item = &Record> {
+        self.0.values().flat_map(BTreeMap::values)
+    }
+
+    fn into_records(self) -> impl Iterator<Item = Record> {
+        self.0.into_values().flat_map(BTreeMap::into_values)
+    }
+
+    /// As the zone build does for each set (RFC 2181).
+    fn give_one_ttl(&mut self) {
+        let mut records: Vec<Record> = std::mem::take(self).into_records().collect();
         onetdns_proto::normalize_ttls(&mut records);
-        records
-            .iter()
-            .map(|record| (record.canonical_key(), record.ttl))
-            .collect()
+        records.into_iter().for_each(|record| self.add(record));
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (u16, &[u8], u32)> {
+        self.0.iter().flat_map(|(&rtype, set)| {
+            set.iter()
+                .map(move |(rdata, record)| (rtype, &rdata[..], record.ttl))
+        })
     }
 
     pub(super) fn has(&self, rtype: RecordType) -> bool {

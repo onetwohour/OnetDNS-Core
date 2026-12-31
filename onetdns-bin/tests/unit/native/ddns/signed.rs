@@ -161,6 +161,33 @@ fn ddns_in_a_zone_it_signs_judges_a_name_by_its_data_alone() {
 }
 
 #[test]
+fn ddns_prerequisites_see_the_records_signing_made() {
+    let (_store, srv, _file) = signed_ddns_fixture();
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        auth_identity: None,
+    };
+    let answered = |class: u16, rtype: ApRt| {
+        let mut update = ddns_update_to("sig.test", vec![]);
+        update.answers.push(ApRecord {
+            name: ApName::from_str("keep.sig.test").unwrap(),
+            rtype,
+            class: DnsClass(class),
+            ttl: 0,
+            rdata: ApRData::Unknown(rtype.0, vec![]),
+        });
+        srv.handle(&update, &tcp).unwrap().header.rcode
+    };
+    for made in [ApRt::RRSIG, ApRt::NSEC] {
+        assert_eq!(answered(255, made), ResponseCode::NoError.0, "{made:?}");
+        assert_eq!(answered(254, made), 7, "있는 {made:?} 은 YXRRSET");
+    }
+    assert_eq!(answered(255, ApRt::NSEC3), 8, "없는 NSEC3 는 NXRRSET");
+}
+
+#[test]
 fn ddns_refuses_types_signing_makes_in_a_zone_it_signs() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),

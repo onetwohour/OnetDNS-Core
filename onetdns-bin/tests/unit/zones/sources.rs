@@ -556,7 +556,7 @@ fn a_build_is_out_of_date_once_a_zone_served_or_waiting_changed() {
     let first = Script::giving([tiny_zone("both.test", 1)]);
     let last = Script::giving([tiny_zone("both.test", 5)]);
     let zones = started_with(&Config::default(), [("first", &first), ("last", &last)]);
-    let basis = || zones.ledger.lock_recover().basis(zones.store.load_full());
+    let basis = || zones.basis(&zones.ledger.lock_recover());
     let built = basis();
     refresh(&zones, "first");
     refresh(&zones, "last");
@@ -567,7 +567,10 @@ fn a_build_is_out_of_date_once_a_zone_served_or_waiting_changed() {
     assert!(waiting != built, "기다리는 영역의 변경을 놓쳤습니다");
     last.now_gives([tiny_zone("both.test", 6)]);
     refresh(&zones, "last");
-    assert!(basis() != waiting, "답하는 영역의 변경을 놓쳤습니다");
+    let served = basis();
+    assert!(served != waiting, "답하는 영역의 변경을 놓쳤습니다");
+    zones.signers.store(Arc::default());
+    assert!(basis() != served, "서명하는 키의 변경을 놓쳤습니다");
 }
 
 #[test]

@@ -15,7 +15,7 @@ use onetdns_proto::Name;
 use zeroize::Zeroizing;
 
 use super::edit::ensure_zone_file_unchanged;
-use super::ledger::{replace_zones, ZoneLedger};
+use super::ledger::{replace_zones, Basis, ZoneLedger};
 use super::watch::worth_logging;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use super::ZoneState;
@@ -289,12 +289,9 @@ impl SourceRead {
         &self.running
     }
 
-    /// A copy in `store` stands in where this read failed or is older.
-    pub(super) fn zones(&self, ledger: &ZoneLedger, store: &ZoneStore) -> Vec<Zone> {
-        let held = ledger
-            .place_named(&self.running.name)
-            .into_iter()
-            .flat_map(|place| ledger.given_by(store, place));
+    /// A copy `basis` has stands in where this read failed or is older.
+    pub(super) fn zones(&self, basis: &Basis) -> Vec<Zone> {
+        let held = basis.given_by(&self.running);
         let passes = |held: &&Zone| zonemd_ok(held, self.running.zonemd);
         match &self.given {
             Given::Same => held.cloned().collect(),

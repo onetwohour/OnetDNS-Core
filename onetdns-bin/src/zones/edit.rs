@@ -1,12 +1,13 @@
 use std::path::Path;
 
+use onetdns_authority::budget::{self, Records};
 use onetdns_authority::source::{SourceDigest, ZoneHome};
-use onetdns_authority::{budget, Zone, ZoneStore};
+use onetdns_authority::{Zone, ZoneStore};
 use onetdns_control::ChangeError;
 use onetdns_core::fs::Staged;
 use onetdns_core::memory::Share;
 use onetdns_core::SnapshotCell;
-use onetdns_proto::{RData, Record, RecordType};
+use onetdns_proto::{Name, RData, Record, RecordType};
 
 use crate::atomic_file::{change_together, failed_at};
 
@@ -15,7 +16,7 @@ use super::signing::ZoneSigningCtx;
 use super::{serial_gt, swap_zone, ZoneJournalMap, ZoneState};
 
 pub(crate) struct ZoneApplyResult {
-    pub(crate) origin: String,
+    pub(crate) origin: Name,
     pub(crate) serial: u32,
     /// Other than the SOA.
     pub(crate) records: usize,
@@ -96,30 +97,37 @@ fn write_zone_text(
 
 /// A zone signed elsewhere is taken as given: moving its serial would break its signature.
 fn rebuild_zone(
-    mut recs: Vec<Record>,
+    recs: Records,
     replaced: Option<&Zone>,
     signer: Option<&ZoneSigningCtx>,
 ) -> Result<Zone, ChangeError> {
     let old_serial = replaced.map(|old| old.soa().serial);
-    if let Some(ctx) = signer {
-        bump_soa_serial_if_needed(&mut recs, old_serial);
-        recs = ctx.plan(recs, replaced).sign();
-    } else if has_apex_dnskey(&recs) {
+    let signed_elsewhere = signer.is_none() && has_apex_dnskey(&recs);
+    if signed_elsewhere {
         if let (Some(new), Some(old)) = (soa_serial(&recs), old_serial) {
             if !serial_gt(new, old) {
                 return Err(ChangeError::Refused(format!("This DNS zone is signed outside this server, which cannot sign a change to it. Sign the changed zone again and replace it whole, with an SOA serial past {old}")));
             }
         }
-    } else {
-        bump_soa_serial_if_needed(&mut recs, old_serial);
-        onetdns_dnssec::refresh_zonemd(&mut recs);
     }
-    Zone::from_records(recs)
+    let finished = recs.map(|mut recs| {
+        if signed_elsewhere {
+            return recs;
+        }
+        bump_soa_serial_if_needed(&mut recs, old_serial);
+        if let Some(ctx) = signer {
+            return ctx.plan(recs, replaced).sign();
+        }
+        onetdns_dnssec::refresh_zonemd(&mut recs);
+        recs
+    });
+    finished
+        .and_then(Zone::build)
         .map_err(|e| ChangeError::Invalid(format!("Could not rebuild the DNS zone: {e}")))
 }
 
 /// Then only whoever holds the zone's keys can change it.
-pub(crate) fn has_apex_dnskey(recs: &[Record]) -> bool {
+pub(super) fn has_apex_dnskey(recs: &[Record]) -> bool {
     let Some(apex) = recs
         .iter()
         .find(|record| record.rtype == RecordType::SOA)
@@ -142,7 +150,7 @@ fn soa_serial(recs: &[Record]) -> Option<u32> {
 pub(crate) fn change_zone(
     store: &SnapshotCell<ZoneStore>,
     journals: &mut ZoneJournalMap,
-    records: Vec<Record>,
+    records: Records,
     home: ZoneHome,
     replaced: Option<&Zone>,
     signer: Option<&ZoneSigningCtx>,
@@ -159,7 +167,7 @@ pub(crate) fn change_zone(
             zone = saved;
         }
     }
-    let (origin, serial) = (zone.origin().to_ascii_lower(), zone.soa().serial);
+    let (origin, serial) = (zone.origin().clone(), zone.soa().serial);
     let persisted = zone.home().file.is_some();
     let records = zone.record_count() - 1;
     swap_zone_journaled(store, journals, zone, replaced);
@@ -198,20 +206,15 @@ impl ZoneState {
     pub(super) fn apply(
         &self,
         journals: &mut ZoneJournalMap,
-        zone: &Zone,
+        (records, home): (Records, ZoneHome),
+        replaced: Option<&Zone>,
         change: &str,
     ) -> Result<ZoneApplyResult, ChangeError> {
-        let store = self.store.load();
-        let applied = change_zone(
-            &self.store,
-            journals,
-            zone.all_records().collect(),
-            zone.home().clone(),
-            store.zone_exact(zone.origin()),
-            self.signer_of(zone).as_ref(),
-        )?;
-        self.notify.enqueue(zone.origin(), applied.serial);
-        onetdns_core::info!(event = "authority.zone_hooks_applied", origin = %applied.origin, serial = applied.serial, source = %change, signed = applied.signed, persisted = applied.persisted, "Applied DNS zone change");
+        let signer = replaced.and_then(|zone| self.signer_of(zone));
+        let store = &self.store;
+        let applied = change_zone(store, journals, records, home, replaced, signer.as_ref())?;
+        self.notify.enqueue(&applied.origin, applied.serial);
+        onetdns_core::info!(event = "authority.zone_hooks_applied", origin = %applied.origin.to_ascii_lower(), serial = applied.serial, source = %change, signed = applied.signed, persisted = applied.persisted, "Applied DNS zone change");
         Ok(applied)
     }
 }

@@ -10,14 +10,15 @@ use std::time::Duration;
 
 use onetdns_authority::Zone;
 use onetdns_config::ZoneConfig;
+use onetdns_control::ChangeError;
 use onetdns_core::fs::{read_regular_text, sync_folders, Staged};
 use onetdns_core::signal::Signal;
 use onetdns_core::{parallel, MutexExt};
-use onetdns_dnssec::sign::{SignAlgorithm, SIGNATURES_PER_THREAD};
+use onetdns_dnssec::sign::{made_by_signing, SignAlgorithm, SIGNATURES_PER_THREAD};
 use onetdns_proto::Name;
 use zeroize::Zeroizing;
 
-use super::ZoneState;
+use super::{ZoneLedger, ZoneState};
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
     zc.dnssec_key.clone().unwrap_or_else(|| {
@@ -76,18 +77,32 @@ fn resign_zones(zones: &ZoneState) {
         let Some(ctx) = zones.signer_of(zone) else {
             continue;
         };
-        let records = zone.all_records().collect();
-        if ctx.plan(records, Some(zone)).is_unchanged() {
-            continue;
-        }
-        let resigned = zones.apply(&mut ledger.journals, zone, "dnssec resign");
+        let resigned = resign_zone(zones, &mut ledger, zone, &ctx);
         drop(ledger);
-        if let Err(error) = resigned {
-            onetdns_core::error!(event = "dnssec.resign_failed", zone = %origin.to_ascii_lower(), %error, "DNSSEC re-signing failed; keeping the existing signatures");
-        } else {
-            onetdns_core::info!(event = "dnssec.resigned", zone = %origin.to_ascii_lower(), "Re-signed RRSIGs and bumped the zone serial");
+        match resigned {
+            Ok(false) => {}
+            Ok(true) => {
+                onetdns_core::info!(event = "dnssec.resigned", zone = %origin.to_ascii_lower(), "Re-signed RRSIGs and bumped the zone serial");
+            }
+            Err(error) => {
+                onetdns_core::error!(event = "dnssec.resign_failed", zone = %origin.to_ascii_lower(), %error, "DNSSEC re-signing failed; keeping the existing signatures");
+            }
         }
     }
+}
+
+fn resign_zone(
+    zones: &ZoneState,
+    ledger: &mut ZoneLedger,
+    zone: &Zone,
+    ctx: &ZoneSigningCtx,
+) -> Result<bool, ChangeError> {
+    if ctx.is_up_to_date(zone)? {
+        return Ok(false);
+    }
+    let held = (zone.unpack(made_by_signing)?, zone.home().clone());
+    zones.apply(&mut ledger.journals, held, Some(zone), "dnssec resign")?;
+    Ok(true)
 }
 
 /// Key rolls and config changes swap this one handle.
@@ -136,6 +151,11 @@ pub(crate) struct ZoneSigningCtx {
 impl ZoneSigningCtx {
     pub(crate) fn signs_like(&self, other: &Self) -> bool {
         self.mode == other.mode && self.signer.dnskeys() == other.signer.dnskeys()
+    }
+
+    pub(super) fn is_up_to_date(&self, zone: &Zone) -> Result<bool, String> {
+        let (records, _share) = zone.unpack(made_by_signing)?.into_parts();
+        Ok(self.plan(records, Some(zone)).is_unchanged())
     }
 
     pub(crate) fn log_signed(&self) {

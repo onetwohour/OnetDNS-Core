@@ -108,10 +108,9 @@ fn computed(record: &Record, apex: &Name) -> Option<u8> {
         .map(|zonemd| zonemd.hash_alg)
 }
 
-pub fn has_zonemd(records: &[Record], apex: &Name) -> bool {
-    records
-        .iter()
-        .any(|record| computed(record, apex).is_some())
+pub fn has_zonemd<'r>(records: impl IntoIterator<Item = &'r Record>, apex: &Name) -> bool {
+    let mut records = records.into_iter();
+    records.any(|record| computed(record, apex).is_some())
 }
 
 /// One this server cannot compute is dropped: a validator that can would refuse the zone.

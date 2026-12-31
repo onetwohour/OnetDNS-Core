@@ -44,10 +44,13 @@ impl Records {
         }
     }
 
+    pub fn reserve(&mut self, more: usize) -> Result<(), String> {
+        let reserved = self.share.reserve(&mut self.records, more, usize::MAX);
+        reserved.then_some(()).ok_or_else(no_room)
+    }
+
     pub fn push(&mut self, record: Record) -> Result<(), String> {
-        if !self.share.reserve(&mut self.records, 1, usize::MAX) {
-            return Err(no_room());
-        }
+        self.reserve(1)?;
         pay(&self.share, record.footprint() - size_of::<Record>())?;
         self.records.push(record);
         Ok(())
@@ -59,6 +62,22 @@ impl Records {
 
     pub fn into_records(self) -> Vec<Record> {
         self.records
+    }
+
+    pub fn into_parts(self) -> (Vec<Record>, Share) {
+        (self.records, self.share)
+    }
+
+    pub fn from_parts(records: Vec<Record>, share: Share) -> Result<Self, String> {
+        let held = records.iter().map(Record::footprint).sum::<usize>();
+        let spare = records.capacity() - records.len();
+        let paid = share.resize(share.held(), held + spare * size_of::<Record>());
+        paid.then_some(Self { records, share }).ok_or_else(no_room)
+    }
+
+    pub fn map(self, change: impl FnOnce(Vec<Record>) -> Vec<Record>) -> Result<Self, String> {
+        let (records, share) = self.into_parts();
+        Self::from_parts(change(records), share)
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
@@ -73,11 +92,7 @@ impl TryFrom<Vec<Record>> for Records {
     type Error = String;
 
     fn try_from(records: Vec<Record>) -> Result<Self, String> {
-        let share = share();
-        let held = records.iter().map(Record::footprint).sum::<usize>();
-        let spare = records.capacity() - records.len();
-        pay(&share, held + spare * size_of::<Record>())?;
-        Ok(Self { records, share })
+        Self::from_parts(records, share())
     }
 }
 
