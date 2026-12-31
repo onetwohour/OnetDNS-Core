@@ -196,7 +196,7 @@ fn a_stream_is_up_once_the_server_has_done_its_part() {
             heard = turn(&mut stream, &mut got).unwrap();
         }
         assert!(heard && stream.is_up() && stream.tls().is_some() == secure);
-        assert_eq!(stream.socket().nodelay().unwrap(), secure);
+        assert!(stream.socket().nodelay().unwrap());
         assert_eq!(got, b"hi");
         drop(go);
     }

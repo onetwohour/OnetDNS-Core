@@ -7,7 +7,7 @@ use onetdns_proto::Message;
 use super::{Forwarder, Strategy};
 use crate::classify::{observe_non_final, response_class, RespClass};
 use crate::deadline::{attempt_timeout, deadline_after};
-use crate::stats::UpstreamStat;
+use crate::stats::{UpstreamStat, Waited};
 use crate::upstream::Upstream;
 use crate::ForwardError;
 
@@ -142,6 +142,7 @@ impl Walk {
         forwarder: &Forwarder,
         upstream: usize,
         elapsed: Duration,
+        waited: Waited,
         result: Result<Message, ForwardError>,
         request: &Message,
     ) -> Option<Message> {
@@ -149,6 +150,7 @@ impl Walk {
             &forwarder.upstreams[upstream],
             &forwarder.stats[upstream],
             elapsed,
+            waited,
             result,
             request,
         );
@@ -196,6 +198,7 @@ pub(crate) fn account(
     upstream: &Upstream,
     stat: &UpstreamStat,
     elapsed: Duration,
+    waited: Waited,
     result: Result<Message, ForwardError>,
     request: &Message,
 ) -> Result<(Message, RespClass), ForwardError> {
@@ -203,7 +206,7 @@ pub(crate) fn account(
         Ok(mut response) => {
             response.header.id = request.header.id;
             let class = response_class(request, &response);
-            stat.record(elapsed, class == RespClass::Final);
+            stat.record(elapsed, waited, class == RespClass::Final);
             if class != RespClass::Final {
                 observe_non_final(upstream, stat, class, request, &response);
             }
@@ -211,7 +214,7 @@ pub(crate) fn account(
         }
         Err(ForwardError::Busy) => Err(ForwardError::Busy),
         Err(error) => {
-            stat.record(elapsed, false);
+            stat.record(elapsed, Waited::Behind, false);
             Err(error)
         }
     }

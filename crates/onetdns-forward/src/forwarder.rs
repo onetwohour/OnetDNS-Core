@@ -140,11 +140,19 @@ impl Forwarder {
         self.timeout
     }
 
+    pub(crate) fn stat(&self, upstream: usize) -> &Arc<UpstreamStat> {
+        &self.stats[upstream]
+    }
+
     pub(crate) fn sockets(&self) -> usize {
-        let plain =
-            |upstream: &&Upstream| matches!(upstream.transport, Transport::Udp | Transport::Tcp);
-        self.batch()
-            .min(self.upstreams.iter().filter(plain).count())
+        let takes_one =
+            |(upstream, stat): &(&Upstream, &Arc<UpstreamStat>)| match upstream.transport {
+                Transport::Udp => true,
+                Transport::Tcp => !stat.keeps_answering(),
+                _ => false,
+            };
+        let upstreams = self.upstreams.iter().zip(&*self.stats);
+        self.batch().min(upstreams.filter(takes_one).count())
     }
 
     pub fn batch(&self) -> usize {
@@ -204,15 +212,20 @@ impl Forwarder {
         trust: &Arc<TrustStore>,
     ) -> Option<Message> {
         let started = Instant::now();
+        let asked = &self.upstreams[upstream];
+        let patience = self.stats[upstream].patience();
         let result = exchange_one(
-            &self.upstreams[upstream],
+            asked,
             &query.wire,
             query.id,
             request,
             timeout,
+            patience,
             trust,
         );
-        walk.settle(self, upstream, started.elapsed(), result, request)
+        let elapsed = started.elapsed();
+        let waited = asked.transport.waited(elapsed, patience);
+        walk.settle(self, upstream, elapsed, waited, result, request)
     }
 
     /// A fast "don't know" must not become the answer, so only a final one ends the walk.
@@ -247,18 +260,22 @@ impl Forwarder {
                         return;
                     }
                     let started = Instant::now();
+                    let patience = job_stats[index].patience();
                     let result = exchange_one(
                         &job_upstream,
                         &job_wire,
                         wire_id,
                         &job_request,
                         remaining,
+                        patience,
                         &job_trust,
                     );
+                    let elapsed = started.elapsed();
                     let result = account(
                         &job_upstream,
                         &job_stats[index],
-                        started.elapsed(),
+                        elapsed,
+                        job_upstream.transport.waited(elapsed, patience),
                         result,
                         &job_request,
                     );

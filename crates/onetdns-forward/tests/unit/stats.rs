@@ -155,10 +155,84 @@ fn stats_record_failures_on_unreachable_upstream() {
 fn an_unmeasured_upstream_ranks_first_however_many_there_are() {
     let upstreams = 1 << 20;
     let measured = UpstreamStat::default();
-    measured.record(Duration::ZERO, true);
+    measured.record(Duration::ZERO, Waited::Alone, true);
     let unmeasured = UpstreamStat::default();
     assert!(
         unmeasured.rank(upstreams - 1, upstreams, 0) < measured.rank(0, upstreams, 0),
         "측정하지 않은 상위 서버가 측정한 서버 뒤로 밀렸습니다"
     );
+}
+
+#[test]
+fn patience_is_twice_the_slowest_answer_of_late() {
+    let millis = Duration::from_millis;
+    let stat = UpstreamStat::default();
+    assert_eq!(stat.patience(), INITIAL_RTO);
+    stat.record(millis(400), Waited::Behind, true);
+    assert_eq!(stat.patience(), INITIAL_RTO, "줄을 선 시간을 세었습니다");
+    stat.record(Duration::ZERO, Waited::Alone, true);
+    assert_eq!(stat.patience(), MIN_PATIENCE);
+    for (elapsed, patience) in [(200, 400), (300, 600), (5, 590)] {
+        stat.record(millis(elapsed), Waited::Alone, true);
+        let off = stat.patience().abs_diff(millis(patience));
+        assert!(
+            off < millis(1),
+            "{elapsed} ms 답 뒤에 {:?}",
+            stat.patience()
+        );
+    }
+    let answers = (0..).take_while(|_| {
+        stat.record(millis(5), Waited::Alone, false);
+        stat.patience() > MIN_PATIENCE
+    });
+    assert_eq!(answers.count(), 112);
+    stat.record(Duration::MAX, Waited::Alone, true);
+    assert_eq!(stat.patience(), INITIAL_RTO);
+    stat.record(millis(5), Waited::Alone, true);
+    assert!(
+        stat.patience() < INITIAL_RTO,
+        "늦은 답 하나를 오래 기억합니다"
+    );
+    assert!(!stat.unmeasured());
+}
+
+#[test]
+fn a_query_sent_again_only_lengthens_the_wait_for_the_next_answer() {
+    let millis = Duration::from_millis;
+    let stat = UpstreamStat::default();
+    stat.record(millis(1_100), Waited::Resent, true);
+    assert_eq!(stat.patience(), INITIAL_RTO);
+    stat.record(millis(60), Waited::Alone, true);
+    stat.record(millis(180), Waited::Resent, true);
+    assert_eq!(stat.patience(), millis(360));
+    stat.record(millis(20), Waited::Behind, true);
+    assert_eq!(stat.patience(), millis(360), "줄을 선 답으로 정했습니다");
+    stat.record(millis(20), Waited::Alone, true);
+    let off = stat.patience().abs_diff(millis(120));
+    assert!(
+        off < millis(3),
+        "손실 하나로 {:?}까지 늘었습니다",
+        stat.patience()
+    );
+}
+
+#[test]
+fn a_server_that_answered_on_one_connection_twice_is_not_given_up_at_the_first_silence() {
+    let stat = UpstreamStat::default();
+    stat.note_second_answer();
+    assert!(stat.keeps_answering());
+    stat.note_no_second_answer();
+    assert!(!stat.keeps_answering() && !stat.answers_once());
+    stat.note_no_second_answer();
+    assert!(stat.answers_once());
+}
+
+#[test]
+fn a_carried_latency_leaves_the_slowest_answer() {
+    let stat = UpstreamStat::default();
+    stat.record(Duration::from_millis(200), Waited::Alone, true);
+    assert!(stat.carry(7.0, |_| true));
+    assert_eq!(stat.latency().ms, 7.0);
+    assert!(stat.latency().origin == Origin::Inherited);
+    assert_eq!(stat.patience(), Duration::from_millis(400));
 }

@@ -8,7 +8,14 @@ use crate::testing::{answer_for, answer_once, assert_port_free, query};
 
 fn ask(server: SocketAddr, request: &Message, timeout: Duration) -> Result<Message, ForwardError> {
     let wire = request.try_encode().unwrap();
-    udp_exchange(server, &wire, request.header.id, request, timeout)
+    udp_exchange(
+        server,
+        &wire,
+        request.header.id,
+        request,
+        timeout,
+        INITIAL_RTO,
+    )
 }
 
 #[test]

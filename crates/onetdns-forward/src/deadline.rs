@@ -17,11 +17,15 @@ pub(crate) fn deadline_after(timeout: Duration) -> Instant {
 /// RFC 6298, RFC 8961.
 pub(crate) const INITIAL_RTO: Duration = Duration::from_secs(1);
 
+/// Scheduling delay alone can exceed several times a near server's RTT.
+pub const MIN_PATIENCE: Duration = Duration::from_millis(100);
+
 /// RFC 8961: each wait is twice the one before.
 #[derive(Clone, Copy)]
 pub struct Resend {
     at: Instant,
     wait: Duration,
+    resent: bool,
 }
 
 impl Resend {
@@ -30,6 +34,7 @@ impl Resend {
         Self {
             at: onetdns_core::instant_after(now, wait),
             wait,
+            resent: false,
         }
     }
 
@@ -40,9 +45,16 @@ impl Resend {
     pub fn due(&mut self, now: Instant) -> bool {
         let due = self.at <= now;
         if due {
-            *self = Self::new(Some(self.wait.saturating_mul(2)), now);
+            *self = Self {
+                resent: true,
+                ..Self::new(Some(self.wait.saturating_mul(2)), now)
+            };
         }
         due
+    }
+
+    pub(crate) fn resent(&self) -> bool {
+        self.resent
     }
 }
 

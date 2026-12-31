@@ -8,6 +8,7 @@ use onetdns_tls::TrustStore;
 use crate::dnscrypt::DnscryptState;
 use crate::exchange::over_tcp;
 use crate::socks5::Socks5Proxy;
+use crate::stats::Waited;
 use crate::udp::udp_exchange;
 use crate::{dnscrypt, doh, dot, odoh, ohttp, quic, socks5, ForwardError};
 
@@ -57,6 +58,16 @@ pub enum Transport {
         target_name: String,
         target_addr: SocketAddr,
     },
+}
+
+impl Transport {
+    pub(crate) fn waited(&self, elapsed: Duration, patience: Duration) -> Waited {
+        match self {
+            Transport::Udp | Transport::Dnscrypt { .. } if elapsed < patience => Waited::Alone,
+            Transport::Udp | Transport::Dnscrypt { .. } => Waited::Resent,
+            _ => Waited::Behind,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -280,6 +291,7 @@ pub(crate) fn exchange_one(
     wire_id: u16,
     request: &Message,
     timeout: Duration,
+    patience: Duration,
     trust: &Arc<TrustStore>,
 ) -> Result<Message, ForwardError> {
     match (&up.transport, &up.endpoint) {
@@ -296,7 +308,7 @@ pub(crate) fn exchange_one(
             doh::exchange(endpoint, server_name, path, wire, request, timeout, trust)
         }
         (Transport::Udp, Endpoint::Direct(addr)) => {
-            udp_exchange(*addr, wire, wire_id, request, timeout)
+            udp_exchange(*addr, wire, wire_id, request, timeout, patience)
         }
         (Transport::Tcp, Endpoint::Direct(addr)) => {
             over_tcp(*addr, wire, wire_id, request, timeout)
@@ -329,6 +341,7 @@ pub(crate) fn exchange_one(
             wire_id,
             request,
             timeout,
+            patience,
         ),
         (
             Transport::Odoh {

@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::ResponseCode;
 
+use crate::deadline::INITIAL_RTO;
 use crate::forwarder::Strategy;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
 use crate::testing::reactor::{answer, forwarder, run};
 use crate::testing::{
-    answer_for, answer_once, assert_port_free, mock_udp, query, spawn_udp_tcp_upstream,
+    answer_for, answer_once, assert_port_free, mock_udp, query, spawn_tcp_answerer,
+    spawn_udp_tcp_upstream, AfterAnswer,
 };
 use crate::upstream::Upstream;
 use crate::Socks5Proxy;
@@ -361,6 +363,76 @@ fn a_silent_upstream_is_asked_again_until_its_time_is_over() {
 }
 
 #[test]
+fn a_lost_query_goes_out_again_by_what_the_upstream_took_before() {
+    let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let address = upstream.local_addr().unwrap();
+    let forwarder = forwarder(vec![Upstream::udp(address)], Strategy::Sequential);
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let receive = || {
+        let mut buffer = [0; 512];
+        let (n, from) = upstream.recv_from(&mut buffer).unwrap();
+        (Message::parse(&buffer[..n]).unwrap(), from)
+    };
+    let answered = |reactor: &mut ForwardReactor, now: Instant| {
+        let (request, from) = receive();
+        let reply = answer_for(&request, Ipv4Addr::new(10, 0, 0, 2));
+        upstream
+            .send_to(&reply.try_encode().unwrap(), from)
+            .unwrap();
+        let mut ready = Vec::new();
+        poller
+            .wait(&mut ready, Some(Duration::from_secs(5)))
+            .unwrap();
+        reactor.advance(&ready, now);
+        answer(&reactor.done.pop().expect("답이 와야 합니다")).0
+    };
+    let millis = Duration::from_millis;
+    let patience = || forwarder.stat(0).patience();
+
+    let now = Instant::now();
+    reactor.submit(&forwarder, &query("answered.test"), 1, now);
+    assert_eq!(answered(&mut reactor, now + millis(150)), 1);
+    assert_eq!(patience(), millis(300));
+
+    let now = now + millis(150);
+    reactor.submit(&forwarder, &query("lost.test"), 2, now);
+    assert_eq!(reactor.next_wake(), Some(now + millis(300)));
+    receive();
+    reactor.advance(&[], now + millis(300));
+    assert_eq!(answered(&mut reactor, now + millis(310)), 2);
+    assert_eq!(patience(), millis(620));
+
+    let now = now + millis(310);
+    reactor.submit(&forwarder, &query("next.test"), 3, now);
+    assert_eq!(answered(&mut reactor, now + millis(10)), 3);
+    assert!(patience() < millis(300), "손실 뒤에 {:?}", patience());
+}
+
+#[test]
+fn a_tcp_query_needs_a_socket_until_its_server_shares_one() {
+    let (upstream, _) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
+    let forwarder = forwarder(vec![Upstream::tcp(upstream)], Strategy::Sequential);
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    reactor.set_sockets(1);
+    for (round, fits) in [(0, false), (1, false), (2, true)] {
+        let now = Instant::now();
+        for (token, name) in [(1, "first.test"), (2, "second.test")] {
+            let submitted = reactor.submit(&forwarder, &query(name), token, now);
+            let taken = token == 1 || fits;
+            assert_eq!(matches!(submitted, Submit::Accepted), taken, "{round}회차");
+        }
+        let want = 1 + usize::from(fits);
+        let done = run(&poller, &mut reactor, want, Duration::from_secs(5));
+        assert_eq!(done.len(), want);
+    }
+}
+
+#[test]
 fn every_upstream_failing_gives_the_best_answer_like_the_blocking_path() {
     let upstreams = [empty, servfail, empty]
         .into_iter()
@@ -396,13 +468,19 @@ fn a_truncated_answer_is_asked_again_over_tcp() {
     let forwarder = forwarder(vec![Upstream::udp(upstream)], Strategy::Sequential);
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
-    reactor.submit(&forwarder, &query("truncated.test"), 1, Instant::now());
-
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(2));
+    for token in 0..2 {
+        reactor.submit(&forwarder, &query("truncated.test"), token, Instant::now());
+        let done = run(&poller, &mut reactor, 1, Duration::from_secs(2));
+        assert_eq!(
+            done.iter().map(answer).collect::<Vec<_>>(),
+            [(token, Some(Ipv4Addr::new(9, 9, 9, 9)), 0)],
+            "잘린 UDP 답 대신 TCP 로 다시 받은 답이 나가야 합니다"
+        );
+    }
     assert_eq!(
-        done.iter().map(answer).collect::<Vec<_>>(),
-        [(1, Some(Ipv4Addr::new(9, 9, 9, 9)), 0)],
-        "잘린 UDP 답 대신 TCP 로 다시 받은 답이 나가야 합니다"
+        forwarder.stat(0).patience(),
+        INITIAL_RTO,
+        "UDP 와 TCP 로 두 번 묻는 데 든 시간을 답 하나의 시간으로 셌습니다"
     );
 }
 
@@ -458,17 +536,21 @@ fn a_tcp_connection_is_watched_only_for_what_its_exchange_waits_for() {
         let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
         framed.extend(wire);
         stream.write_all(&framed).unwrap();
+        let _ = stream.read(&mut [0]);
     });
     let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
     reactor.submit(&forwarder, &query("tcp.test"), 1, Instant::now());
     let (mut ready, mut waits) = (Vec::new(), 0);
-    while reactor.done.is_empty() {
+    loop {
+        reactor.advance(&ready, Instant::now());
+        if !reactor.done.is_empty() {
+            break;
+        }
         let wake = reactor.next_wake().unwrap();
         let left = wake.saturating_duration_since(Instant::now());
         poller.wait(&mut ready, Some(left)).unwrap();
-        reactor.advance(&ready, Instant::now());
         waits += 1;
     }
     let (_, address, _) = answer(&reactor.done[0]);
@@ -477,7 +559,7 @@ fn a_tcp_connection_is_watched_only_for_what_its_exchange_waits_for() {
 
     let quiet = Duration::from_millis(100);
     poller.wait(&mut ready, Some(quiet)).unwrap();
-    assert!(ready.is_empty(), "답을 받은 뒤에도 연결을 지켜봅니다");
+    assert!(ready.is_empty(), "답을 받은 뒤에도 깨어납니다");
 }
 
 #[test]

@@ -30,7 +30,7 @@ mod upstream;
 
 pub use bootstrap::resolve_via_bootstrap;
 pub use connect::{outgoing_bind, set_query_source, trial_query_source, TrialSource};
-pub use deadline::Resend;
+pub use deadline::{Resend, MIN_PATIENCE};
 pub use exchange::ConnectionExchange;
 pub use forwarder::{Forwarder, Strategy};
 pub use onetdns_proto::Message;
@@ -168,8 +168,9 @@ pub(crate) fn note_upstream_connect_failure(
     error: &impl std::fmt::Display,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    /// dot, doh, doq, doh3, dnscrypt.
-    static COUNTS: [AtomicU64; 5] = [
+    /// dot, doh, doq, doh3, dnscrypt, tcp.
+    static COUNTS: [AtomicU64; 6] = [
+        AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -181,11 +182,12 @@ pub(crate) fn note_upstream_connect_failure(
         "doh" => 1,
         "doq" => 2,
         "dnscrypt" => 4,
+        "tcp" => 5,
         _ => 3,
     };
     let count = COUNTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
-        onetdns_core::warn!(event = "forward.upstream_connect_failed", transport = transport, addr = %addr, server_name = server_name, count = count, %error, "Could not connect to the encrypted upstream DNS server");
+        onetdns_core::warn!(event = "forward.upstream_connect_failed", transport = transport, addr = %addr, server_name = server_name, count = count, %error, "Could not connect to the upstream DNS server");
     }
 }
 

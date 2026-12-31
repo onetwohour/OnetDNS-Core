@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use onetdns_forward::Encryption;
+use onetdns_forward::{Encryption, MIN_PATIENCE};
 use onetdns_proto::{DnsClass, Edns, Header, Message, Name, Question, RecordType};
 
 use crate::trace::rtrace;
@@ -41,9 +41,6 @@ impl Rung {
         }
     }
 }
-
-/// Scheduling delay alone can exceed three times a near server's RTT.
-const MIN_SERVER_PATIENCE: Duration = Duration::from_millis(100);
 
 const TIMEOUT_SHARES: usize = 4;
 const MIN_SERVER_TIMEOUT: Duration = Duration::from_millis(300);
@@ -96,7 +93,7 @@ impl Recursor {
     /// RFC 6298: three times the first measurement.
     pub(crate) fn answers_within(&self, ip: IpAddr) -> Option<Duration> {
         let rtt = Duration::from_millis(u64::from(self.srtt(ip)?));
-        Some((rtt * 3).max(MIN_SERVER_PATIENCE))
+        Some((rtt * 3).max(MIN_PATIENCE))
     }
 
     pub(crate) fn server_patience(&self, ip: IpAddr) -> Duration {

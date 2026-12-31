@@ -1,20 +1,24 @@
-mod tls;
+mod stream;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use onetdns_core::instant_after;
 use onetdns_core::poll::{AsSocket, Interest, Pipe, Poller, Watch, WAITER};
+use onetdns_core::timers::Timers;
+use onetdns_core::upstream::left;
 use onetdns_proto::Message;
 
 use super::Ask;
 use crate::quic::{self, QuicConn};
 use crate::reply::Reply;
+use crate::stats::{UpstreamStat, Waited};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
 use crate::{note_upstream_connect_failure, ForwardError, Lost};
-use tls::TlsConn;
+use stream::StreamConn;
 
 /// The rest of the tag is the link's index; an exchange's is its slot.
 pub(super) const LINK: u32 = WAITER >> 1;
@@ -33,14 +37,18 @@ impl<'a> LinkServer<'a> {
             return None;
         };
         let (name, path, protocol) = match &upstream.transport {
-            Transport::Dot { server_name } => (server_name, "", Protocol::Dot),
-            Transport::Doh { server_name, path } => (server_name, path.as_str(), Protocol::Doh),
+            Transport::Udp | Transport::Tcp => ("", "", Protocol::Tcp),
+            Transport::Dot { server_name } => (server_name.as_str(), "", Protocol::Dot),
+            Transport::Doh { server_name, path } => {
+                (server_name.as_str(), path.as_str(), Protocol::Doh)
+            }
             Transport::Doq { server_name } => {
-                (server_name, "", Protocol::Quic(quic::Protocol::Doq))
+                let protocol = Protocol::Quic(quic::Protocol::Doq);
+                (server_name.as_str(), "", protocol)
             }
             Transport::Doh3 { server_name, path } => {
                 let protocol = Protocol::Quic(quic::Protocol::Doh3);
-                (server_name, path.as_str(), protocol)
+                (server_name.as_str(), path.as_str(), protocol)
             }
             _ => return None,
         };
@@ -55,6 +63,7 @@ impl<'a> LinkServer<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Protocol {
+    Tcp,
     Dot,
     Doh,
     Quic(quic::Protocol),
@@ -63,6 +72,7 @@ enum Protocol {
 impl Protocol {
     fn label(self) -> &'static str {
         match self {
+            Protocol::Tcp => "tcp",
             Protocol::Dot => "dot",
             Protocol::Doh => "doh",
             Protocol::Quic(quic) => quic.label(),
@@ -71,15 +81,16 @@ impl Protocol {
 
     fn name(self) -> &'static str {
         match self {
+            Protocol::Tcp => "TCP",
             Protocol::Dot => "DoT",
             Protocol::Doh => "DoH",
             Protocol::Quic(quic) => quic.name(),
         }
     }
 
-    /// The other protocols send queries with ID 0.
+    /// DoH and QUIC tell queries apart by stream and send them with ID 0.
     fn answer_id(self) -> Option<u16> {
-        (self != Protocol::Dot).then_some(0)
+        matches!(self, Protocol::Doh | Protocol::Quic(_)).then_some(0)
     }
 }
 
@@ -90,16 +101,22 @@ struct Peer {
     scope: TlsCacheScope,
 }
 
+impl Peer {
+    fn is_at(&self, addr: SocketAddr, protocol: Protocol, name: &str) -> bool {
+        self.addr == addr && self.protocol == protocol && *self.name == *name
+    }
+}
+
 enum Conn {
     Quic(QuicConn),
-    Tls(TlsConn),
+    Stream(StreamConn),
 }
 
 impl Conn {
     fn handshaking(&self) -> bool {
         match self {
             Conn::Quic(quic) => quic.handshaking(),
-            Conn::Tls(tls) => tls.handshaking(),
+            Conn::Stream(stream) => stream.handshaking(),
         }
     }
 
@@ -107,65 +124,110 @@ impl Conn {
     fn checking(&self) -> Option<&Pipe> {
         match self {
             Conn::Quic(quic) => quic.checking(),
-            Conn::Tls(tls) => tls.checking(),
+            Conn::Stream(stream) => stream.checking(),
         }
     }
 
     fn is_up(&self) -> bool {
         match self {
             Conn::Quic(quic) => quic.is_up(),
-            Conn::Tls(tls) => tls.is_up(),
+            Conn::Stream(stream) => stream.is_up(),
         }
     }
 
     fn takes_queries(&self) -> bool {
         match self {
             Conn::Quic(quic) => quic.takes_queries(),
-            Conn::Tls(tls) => tls.takes_queries(),
+            Conn::Stream(stream) => stream.takes_queries(),
+        }
+    }
+
+    fn has_room(&self, len: usize, in_flight: usize) -> bool {
+        match self {
+            Conn::Quic(_) => true,
+            Conn::Stream(stream) => stream.has_room(len, in_flight),
         }
     }
 
     fn socket(&self) -> &dyn AsSocket {
         match self {
             Conn::Quic(quic) => quic.socket(),
-            Conn::Tls(tls) => tls.socket(),
+            Conn::Stream(stream) => stream.socket(),
         }
     }
 
     fn polled(&self) -> (&dyn AsSocket, Interest) {
         match self {
             Conn::Quic(quic) => (quic.socket(), Interest::Read),
-            Conn::Tls(tls) => tls.polled(),
+            Conn::Stream(stream) => stream.polled(),
         }
     }
 }
 
 struct Link {
     peer: Peer,
+    stat: Arc<UpstreamStat>,
     conn: Result<Conn, ForwardError>,
     /// As long as a query has across its upstreams, so the next can use the connection.
     connect_by: Instant,
+    /// Silence until then on a link that was idle is taken for a dead one.
+    check_by: Option<Instant>,
+    heard: Instant,
+    answered: bool,
+    streams: HashMap<u64, Stream>,
+    pace: Pace,
     watch: Watch,
     check: Watch,
-    streams: HashMap<u64, Stream>,
     noted_connect_failure: bool,
+    touched: bool,
+}
+
+#[derive(Default)]
+struct Pace {
+    timed: Option<Instant>,
+    last_sent: Option<Instant>,
+}
+
+impl Pace {
+    fn sent(&mut self, now: Instant) {
+        self.timed.get_or_insert(now);
+        self.last_sent = Some(now);
+    }
+
+    fn answered(&mut self, sent: Instant) {
+        if self.timed.is_some_and(|timed| timed <= sent) {
+            self.timed = self.last_sent.filter(|&last| sent < last);
+        }
+    }
+
+    fn is_behind(&self, now: Instant, patience: Duration) -> bool {
+        self.timed
+            .is_some_and(|sent| now.saturating_duration_since(sent) > patience)
+    }
 }
 
 struct Stream {
     exchange: usize,
+    sent: Instant,
     reply: Option<Reply>,
+}
+
+struct Sent {
+    stream: u64,
+    reused: bool,
+    waited: Waited,
 }
 
 impl Link {
     fn open(
         server: LinkServer<'_>,
+        stat: &Arc<UpstreamStat>,
         scope: TlsCacheScope,
         ask: &Ask,
         now: Instant,
     ) -> Result<Self, ForwardError> {
         let trust = ask.forwarder.trust_store();
         let conn = match server.protocol {
-            Protocol::Dot | Protocol::Doh => Conn::Tls(TlsConn::open(server, scope, trust, now)?),
             Protocol::Quic(protocol) => {
                 let key = quic::Key {
                     addr: server.addr,
@@ -175,6 +237,7 @@ impl Link {
                 };
                 Conn::Quic(QuicConn::open(key, trust, now)?)
             }
+            _ => Conn::Stream(StreamConn::open(server, scope, trust)?),
         };
         Ok(Link {
             peer: Peer {
@@ -183,51 +246,46 @@ impl Link {
                 protocol: server.protocol,
                 scope,
             },
+            stat: stat.clone(),
             conn: Ok(conn),
             connect_by: instant_after(now, ask.forwarder.timeout()),
+            check_by: None,
+            heard: now,
+            answered: false,
+            streams: HashMap::new(),
+            pace: Pace::default(),
             watch: Watch::default(),
             check: Watch::default(),
-            streams: HashMap::new(),
             noted_connect_failure: false,
+            touched: false,
         })
-    }
-
-    fn reaches(&self, server: LinkServer<'_>) -> bool {
-        let peer = &self.peer;
-        peer.addr == server.addr && peer.protocol == server.protocol && *peer.name == *server.name
     }
 
     fn is_up(&self) -> bool {
         self.conn.as_ref().is_ok_and(Conn::is_up)
     }
 
-    fn takes(&self, len: usize) -> bool {
-        match &self.conn {
-            Ok(Conn::Tls(tls)) => tls.takes_queries() && tls.has_room(len),
-            Ok(Conn::Quic(quic)) => quic.takes_queries(),
-            Err(_) => false,
-        }
-    }
-
-    fn probe(&mut self, deadline: Instant) -> Option<Instant> {
-        match &mut self.conn {
-            Ok(Conn::Tls(tls)) => Some(tls.probe(deadline)),
-            _ => None,
-        }
-    }
-
-    fn worth_keeping(&self) -> bool {
+    /// Some TCP servers answer one query a connection, so those that answer more have to show it.
+    fn takes_more(&self) -> bool {
         self.conn.as_ref().is_ok_and(Conn::takes_queries)
+            && (self.peer.protocol != Protocol::Tcp
+                || self.stat.keeps_answering()
+                || self.streams.is_empty() && !self.stat.answers_once())
+    }
+
+    /// A server may answer the queries of one connection in turn, each waiting for the last.
+    fn is_behind(&self, now: Instant, patience: Duration) -> bool {
+        self.answered && self.pace.is_behind(now, patience)
     }
 
     fn wake_by(&self) -> Option<Instant> {
         let conn = self.conn.as_ref().ok()?;
-        let timers = match conn {
+        let timer = match conn {
             Conn::Quic(quic) => quic.wake_by(),
-            Conn::Tls(_) => None,
+            Conn::Stream(_) => None,
         };
         let connect = conn.handshaking().then_some(self.connect_by);
-        timers.into_iter().chain(connect).min()
+        [timer, connect, self.check_by].into_iter().flatten().min()
     }
 
     fn follow(&mut self, poller: &Poller, tag: u32, woken: &mut Vec<usize>) {
@@ -252,33 +310,48 @@ impl Link {
         ask: &Ask,
         server: LinkServer<'_>,
         now: Instant,
-        woken: &mut Vec<usize>,
-    ) -> Result<u64, ForwardError> {
-        let sent = match self.conn.as_mut().map_err(|error| error.clone())? {
+    ) -> Result<Sent, ForwardError> {
+        let reused = self.is_up();
+        let alone = reused && self.streams.is_empty();
+        let stream = match self.conn.as_mut().map_err(|error| error.clone())? {
             Conn::Quic(quic) => quic.send(&ask.query.wire, server.name, server.path),
-            Conn::Tls(tls) => {
+            Conn::Stream(stream) => {
+                if alone {
+                    self.check_by = Some(instant_after(now, stream.probe()));
+                }
                 let streams = &self.streams;
-                tls.send(&ask.query.wire, server, |id| {
+                stream.send(&ask.query.wire, server, |id| {
                     streams.contains_key(&u64::from(id))
                 })
             }
-        };
-        let stream = sent.inspect_err(|error| self.fail(error.clone(), woken))?;
+        }?;
         self.streams.insert(
             stream,
             Stream {
                 exchange: ask.slot,
+                sent: now,
                 reply: None,
             },
         );
-        self.flush(now, woken);
-        Ok(stream)
+        self.pace.sent(now);
+        Ok(Sent {
+            stream,
+            reused,
+            waited: if alone { Waited::Alone } else { Waited::Behind },
+        })
+    }
+
+    fn end(&mut self, stream: u64) {
+        self.streams.remove(&stream);
+        if self.streams.is_empty() {
+            self.pace = Pace::default();
+        }
     }
 
     fn flush(&mut self, now: Instant, woken: &mut Vec<usize>) {
         let flushed = match &mut self.conn {
             Ok(Conn::Quic(quic)) => quic.flush(now),
-            Ok(Conn::Tls(tls)) => tls.flush(),
+            Ok(Conn::Stream(stream)) => stream.flush(),
             Err(_) => return,
         };
         if let Err(error) = flushed {
@@ -290,22 +363,55 @@ impl Link {
         let Ok(conn) = &mut self.conn else {
             return;
         };
-        let streams = &mut self.streams;
         let arrived = |stream: u64, reply: Reply| {
-            if let Some(entry) = streams.get_mut(&stream) {
-                entry.reply = Some(reply);
-                woken.push(entry.exchange);
+            if matches!(reply, Reply::Dns { .. }) {
+                if self.answered {
+                    self.stat.note_second_answer();
+                }
+                self.answered = true;
             }
+            let Some(entry) = self.streams.get_mut(&stream) else {
+                return;
+            };
+            self.pace.answered(entry.sent);
+            entry.reply = Some(reply);
+            woken.push(entry.exchange);
         };
         let driven = match conn {
-            Conn::Quic(quic) => quic.drive(now, arrived),
-            Conn::Tls(tls) => tls.drive(now, arrived),
+            Conn::Quic(quic) => quic.drive(now, arrived).map(|()| true),
+            Conn::Stream(stream) => stream.drive(arrived),
         };
         let late = conn.handshaking() && self.connect_by <= now;
-        let failed = driven.err().or(late.then_some(ForwardError::Timeout));
-        if let Some(error) = failed {
-            self.fail(error, woken);
+        match driven {
+            Err(error) => self.fail(error, woken),
+            Ok(_) if late => self.fail(ForwardError::Timeout, woken),
+            Ok(true) => {
+                self.heard = now;
+                self.check_by = None;
+            }
+            Ok(false) if self.check_by.is_some_and(|at| at <= now) => {
+                if self.answered {
+                    self.stat.note_no_second_answer();
+                }
+                self.fail_as_silent(woken);
+            }
+            Ok(false) => {}
         }
+    }
+
+    fn time_out(&mut self, stream: u64, woken: &mut Vec<usize>) {
+        self.note_connect_failure(&ForwardError::Timeout);
+        let sent = self.streams.get(&stream).map(|stream| stream.sent);
+        let judged = matches!(&self.conn, Ok(Conn::Stream(stream)) if stream.is_up());
+        if judged && sent.is_some_and(|sent| self.heard <= sent) {
+            self.fail_as_silent(woken);
+        }
+    }
+
+    fn fail_as_silent(&mut self, woken: &mut Vec<usize>) {
+        let name = self.peer.protocol.name();
+        let error = format!("No response on the {name} connection");
+        self.fail(ForwardError::Io(error), woken);
     }
 
     fn fail(&mut self, error: ForwardError, woken: &mut Vec<usize>) {
@@ -327,125 +433,126 @@ impl Link {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Links {
+pub(super) struct Links<'a> {
+    poller: &'a Poller,
     links: Vec<Option<Link>>,
+    free: Vec<usize>,
+    taking: Vec<usize>,
+    timers: Timers,
+    touched: Vec<usize>,
     woken: Vec<usize>,
 }
 
-struct Sent {
-    link: usize,
-    stream: u64,
-    reused: bool,
-    check_by: Option<Instant>,
-}
+impl<'a> Links<'a> {
+    pub(super) fn new(poller: &'a Poller) -> Self {
+        Links {
+            poller,
+            links: Vec::new(),
+            free: Vec::new(),
+            taking: Vec::new(),
+            timers: Timers::default(),
+            touched: Vec::new(),
+            woken: Vec::new(),
+        }
+    }
 
-impl Links {
+    fn link_for(
+        &mut self,
+        server: LinkServer<'_>,
+        stat: &Arc<UpstreamStat>,
+        ask: &Ask,
+        now: Instant,
+        avoid: Option<usize>,
+    ) -> Result<usize, ForwardError> {
+        let scope = tls_cache_scope(ask.forwarder.trust_store());
+        let patience = stat.patience();
+        let len = ask.query.wire.len();
+        let taking = self.taking.iter().filter(|&&index| avoid != Some(index));
+        let found = taking.filter_map(|&index| {
+            let link = self.links[index].as_ref()?;
+            let waiting = link.streams.len();
+            let fits = link.peer.scope == scope
+                && link.peer.is_at(server.addr, server.protocol, server.name)
+                && link.takes_more()
+                && link
+                    .conn
+                    .as_ref()
+                    .is_ok_and(|conn| conn.has_room(len, waiting));
+            fits.then(|| (link.is_behind(now, patience), waiting, index))
+        });
+        let best = found.min();
+        if let Some((false, _, index)) = best {
+            return Ok(index);
+        }
+        let link = match (Link::open(server, stat, scope, ask, now), best) {
+            (Ok(link), _) => link,
+            (Err(ForwardError::Busy), Some((_, _, index))) => return Ok(index),
+            (Err(error), _) => return Err(error),
+        };
+        let index = self.free.pop().unwrap_or_else(|| {
+            self.links.push(None);
+            self.links.len() - 1
+        });
+        self.links[index] = Some(link);
+        self.taking.push(index);
+        Ok(index)
+    }
+
     fn send(
         &mut self,
         server: LinkServer<'_>,
+        stat: &Arc<UpstreamStat>,
         ask: &Ask,
         now: Instant,
-        deadline: Instant,
         avoid: Option<usize>,
-    ) -> Result<Sent, ForwardError> {
-        let scope = tls_cache_scope(ask.forwarder.trust_store());
-        for index in (0..self.links.len()).filter(|&index| avoid != Some(index)) {
-            let Some(link) = self.links[index].as_mut().filter(|link| {
-                link.peer.scope == scope && link.reaches(server) && link.takes(ask.query.wire.len())
-            }) else {
-                continue;
-            };
-            let reused = link.is_up();
-            // An idle link may have died; a busy one may only be slow, so it is not checked.
-            let check_by = if reused && link.streams.is_empty() {
-                link.probe(deadline)
-            } else {
-                None
-            };
-            let stream = link.send(ask, server, now, &mut self.woken)?;
-            return Ok(Sent {
-                link: index,
-                stream,
-                reused,
-                check_by,
-            });
-        }
-        // It will not take the next one either, unless it is the one avoided.
-        for (index, slot) in self.links.iter_mut().enumerate() {
-            if avoid != Some(index)
-                && slot
-                    .as_ref()
-                    .is_some_and(|link| link.streams.is_empty() && link.reaches(server))
-            {
-                *slot = None;
-            }
-        }
-        let mut link = Link::open(server, scope, ask, now)?;
-        let stream = link.send(ask, server, now, &mut self.woken)?;
-        let index = match self.links.iter().position(Option::is_none) {
-            Some(index) => index,
-            None => {
-                self.links.push(None);
-                self.links.len() - 1
-            }
-        };
-        self.links[index] = Some(link);
-        Ok(Sent {
-            link: index,
-            stream,
-            reused: false,
-            check_by: None,
-        })
+    ) -> Result<(usize, Sent), ForwardError> {
+        let index = self.link_for(server, stat, ask, now, avoid)?;
+        let (link, _) = self.touch(index).ok_or(ForwardError::NoUpstream)?;
+        Ok((index, link.send(ask, server, now)?))
     }
 
-    fn take(&mut self, link: usize, stream: u64) -> Option<Result<Reply, ForwardError>> {
-        let link = self.links.get_mut(link)?.as_mut()?;
-        let entry = link.streams.get_mut(&stream)?;
-        let taken = match entry.reply.take() {
+    fn touch(&mut self, index: usize) -> Option<(&mut Link, &mut Vec<usize>)> {
+        let link = self.links.get_mut(index)?.as_mut()?;
+        if !std::mem::replace(&mut link.touched, true) {
+            self.touched.push(index);
+        }
+        Some((link, &mut self.woken))
+    }
+
+    fn take(&mut self, link: usize, stream: u64) -> Option<Result<Reply, LinkLost>> {
+        let held = self.links.get_mut(link)?.as_mut()?;
+        let taken = match held.streams.get_mut(&stream)?.reply.take() {
             Some(reply) => Ok(reply),
-            None => Err(link.conn.as_ref().err()?.clone()),
+            None => Err(LinkLost {
+                error: held.conn.as_ref().err()?.clone(),
+                answered: held.answered,
+            }),
         };
-        link.streams.remove(&stream);
+        held.end(stream);
+        self.touch(link);
         Some(taken)
     }
 
-    fn time_out(&mut self, link: usize, sent: Instant) {
-        if let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) {
-            link.note_connect_failure(&ForwardError::Timeout);
-        }
-        self.fail_if_silent(link, sent);
-    }
-
-    fn fail_if_silent(&mut self, link: usize, since: Instant) {
-        let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
-            return;
-        };
-        if matches!(&link.conn, Ok(Conn::Tls(tls)) if !tls.heard_since(since)) {
-            let name = link.peer.protocol.name();
-            let error = ForwardError::Io(format!("No response on the {name} connection"));
-            link.fail(error, &mut self.woken);
+    fn time_out(&mut self, link: usize, stream: u64) {
+        if let Some((link, woken)) = self.touch(link) {
+            link.time_out(stream, woken);
         }
     }
 
-    /// A DoT query cannot be called back; its answer is dropped when it comes.
-    fn leave(&mut self, link: usize, stream: u64, now: Instant) {
-        let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
+    fn leave(&mut self, link: usize, stream: u64) {
+        let Some((link, _)) = self.touch(link) else {
             return;
         };
-        if link.streams.remove(&stream).is_none() {
-            return;
-        }
+        link.end(stream);
         match &mut link.conn {
             Ok(Conn::Quic(quic)) => quic.cancel(stream),
-            Ok(Conn::Tls(tls)) => tls.cancel(stream),
-            Err(_) => return,
+            Ok(Conn::Stream(conn)) => conn.cancel(stream),
+            Err(_) => {}
         }
-        link.flush(now, &mut self.woken);
     }
 
     fn reject(&mut self, link: usize) {
-        let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
+        let Some((link, woken)) = self.touch(link) else {
             return;
         };
         if let Ok(Conn::Quic(quic)) = &mut link.conn {
@@ -453,25 +560,27 @@ impl Links {
         }
         let name = link.peer.protocol.name();
         let error = ForwardError::Io(format!("{name} server sent an invalid response"));
-        link.fail(error, &mut self.woken);
+        link.fail(error, woken);
     }
 
     pub(super) fn drive(&mut self, link: usize, now: Instant) {
-        if let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) {
-            link.drive(now, &mut self.woken);
+        if let Some((link, woken)) = self.touch(link) {
+            link.drive(now, woken);
         }
     }
 
     pub(super) fn on_tick(&mut self, now: Instant) {
-        for link in self.links.iter_mut().flatten() {
-            if link.wake_by().is_some_and(|at| at <= now) {
-                link.drive(now, &mut self.woken);
+        while let Some(index) = self.timers.due(now) {
+            if let Some((link, woken)) = self.touch(index) {
+                if link.wake_by().is_some_and(|at| at <= now) {
+                    link.drive(now, woken);
+                }
             }
         }
     }
 
     pub(super) fn next_wake(&self) -> Option<Instant> {
-        self.links.iter().flatten().filter_map(Link::wake_by).min()
+        self.timers.next_due()
     }
 
     pub(super) fn next_woken(&mut self) -> Option<usize> {
@@ -483,15 +592,73 @@ impl Links {
     }
 
     /// Idle links stay watched, so they hear their server close them.
-    pub(super) fn settle(&mut self, poller: &Poller) {
-        for (index, slot) in self.links.iter_mut().enumerate() {
-            match slot {
-                Some(link) if link.streams.is_empty() && !link.worth_keeping() => *slot = None,
-                Some(link) => link.follow(poller, LINK | index as u32, &mut self.woken),
-                None => {}
+    pub(super) fn settle(&mut self, now: Instant) {
+        while let Some(index) = self.touched.pop() {
+            let Some(link) = self.links[index].as_mut() else {
+                continue;
+            };
+            link.touched = false;
+            link.flush(now, &mut self.woken);
+            link.follow(self.poller, LINK | index as u32, &mut self.woken);
+            let (idle, takes) = (link.streams.is_empty(), link.takes_more());
+            if idle && (!takes || left() == 0) {
+                self.close(index);
+                continue;
+            }
+            if let Some(at) = link.wake_by() {
+                self.timers.arm(index, at);
+            }
+            self.list(index, takes);
+            if idle {
+                self.close_other_idle(index);
             }
         }
     }
+
+    fn list(&mut self, index: usize, takes: bool) {
+        let at = self.taking.iter().position(|&taking| taking == index);
+        match at {
+            None if takes => self.taking.push(index),
+            Some(at) if !takes => {
+                self.taking.swap_remove(at);
+            }
+            _ => {}
+        }
+    }
+
+    fn close(&mut self, index: usize) {
+        self.list(index, false);
+        self.links[index] = None;
+        self.free.push(index);
+    }
+
+    pub(super) fn close_idle(&mut self) -> bool {
+        let is_idle =
+            |link: &Option<Link>| link.as_ref().is_some_and(|link| link.streams.is_empty());
+        let idle = self.links.iter().position(is_idle);
+        idle.map(|index| self.close(index)).is_some()
+    }
+
+    fn close_other_idle(&mut self, index: usize) {
+        let link = |index: usize| self.links[index].as_ref();
+        let Some(kept) = link(index).map(|link| &link.peer) else {
+            return;
+        };
+        let other = self.taking.iter().copied().find(|&other| {
+            other != index
+                && link(other).is_some_and(|link| {
+                    link.streams.is_empty() && link.peer.is_at(kept.addr, kept.protocol, &kept.name)
+                })
+        });
+        if let Some(other) = other {
+            self.close(other);
+        }
+    }
+}
+
+struct LinkLost {
+    error: ForwardError,
+    answered: bool,
 }
 
 pub(super) struct LinkTry {
@@ -501,101 +668,102 @@ pub(super) struct LinkTry {
     /// A kept connection may have died unnoticed, so one failure asks again on a new one.
     reused: bool,
     retried: bool,
-    sent: Instant,
-    /// Silence until then on a link that was idle is taken for a dead one.
-    check_by: Option<Instant>,
+    pub(super) waited: Waited,
 }
 
 impl LinkTry {
     pub(super) fn start(
-        upstream: &Upstream,
         ask: &Ask,
-        deadline: Instant,
+        upstream: usize,
+        avoid: Option<usize>,
         links: &mut Links,
         now: Instant,
     ) -> Result<Self, ForwardError> {
-        let server = LinkServer::of(upstream).ok_or(ForwardError::NoUpstream)?;
-        let sent = links.send(server, ask, now, deadline, None)?;
+        let server = LinkServer::of(&ask.forwarder.upstreams()[upstream]);
+        let server = server.ok_or(ForwardError::NoUpstream)?;
+        let stat = ask.forwarder.stat(upstream);
+        let (link, sent) = links.send(server, stat, ask, now, avoid)?;
         Ok(LinkTry {
-            link: sent.link,
+            link,
             stream: Some(sent.stream),
             protocol: server.protocol,
             reused: sent.reused,
             retried: false,
-            sent: now,
-            check_by: sent.check_by,
+            waited: sent.waited,
         })
     }
 
-    pub(super) fn wake_by(&self, deadline: Instant) -> Instant {
-        self.check_by.map_or(deadline, |at| at.min(deadline))
+    pub(super) fn after_another(self) -> Self {
+        LinkTry {
+            waited: Waited::Behind,
+            ..self
+        }
     }
 
     pub(super) fn advance(
         &mut self,
-        upstream: &Upstream,
         ask: &Ask,
+        upstream: usize,
         deadline: Instant,
         links: &mut Links,
         now: Instant,
     ) -> Option<Result<Message, ForwardError>> {
-        if self.check_by.is_some_and(|at| at <= now) {
-            self.check_by = None;
-            links.fail_if_silent(self.link, self.sent);
-        }
-        let Some(taken) = self.stream.and_then(|stream| links.take(self.link, stream)) else {
+        let stream = self.stream?;
+        let Some(taken) = links.take(self.link, stream) else {
             if now < deadline {
                 return None;
             }
-            links.time_out(self.link, self.sent);
-            self.leave(links, now);
+            links.time_out(self.link, stream);
             return Some(Err(ForwardError::Timeout));
         };
         self.stream = None;
-        let answer = taken.map_err(Lost::from).and_then(|reply| {
-            let protocol = self.protocol;
-            reply.read(&ask.request, protocol.answer_id(), protocol.name())
-        });
-        let lost = match answer {
-            Ok(answer) => {
-                if matches!(answer, Err(ForwardError::BadResponse)) {
-                    links.reject(self.link);
+        let protocol = self.protocol;
+        let lost = match taken {
+            Ok(reply) => match reply.read(&ask.request, protocol.answer_id(), protocol.name()) {
+                Ok(answer) => {
+                    if matches!(answer, Err(ForwardError::BadResponse)) {
+                        links.reject(self.link);
+                    }
+                    return Some(answer);
                 }
-                return Some(answer);
+                Err(lost) => lost,
+            },
+            Err(LinkLost { error, answered }) => {
+                // A server may end a connection after some answers, so each such loss is progress.
+                if answered {
+                    (self.reused, self.retried) = (true, false);
+                }
+                Lost::from(error)
             }
-            Err(lost) => lost,
         };
-        let retry = lost.asks_again(self.reused) && !self.retried && now < deadline;
-        let Some(server) = LinkServer::of(upstream).filter(|_| retry) else {
+        if self.retried || !lost.asks_again(self.reused) || deadline <= now {
             return Some(Err(lost.error));
-        };
+        }
         onetdns_core::debug!(event = "forward.conn_retry",
-            transport = server.protocol.label(),
-            addr = %server.addr,
+            transport = protocol.label(),
+            addr = %ask.forwarder.label(upstream),
             reason = ?lost.error,
             "Could not reuse the existing connection; retrying on a new one"
         );
-        self.retried = true;
-        match links.send(server, ask, now, deadline, Some(self.link)) {
-            Ok(sent) => {
-                self.link = sent.link;
-                self.stream = Some(sent.stream);
-                self.reused = sent.reused;
-                self.sent = now;
-                self.check_by = sent.check_by;
+        match Self::start(ask, upstream, Some(self.link), links, now) {
+            Ok(again) => {
+                *self = LinkTry {
+                    retried: true,
+                    ..again.after_another()
+                };
                 None
             }
             Err(error) => Some(Err(error)),
         }
     }
 
-    pub(super) fn leave(&mut self, links: &mut Links, now: Instant) {
+    pub(super) fn leave(&mut self, links: &mut Links) {
         if let Some(stream) = self.stream.take() {
-            links.leave(self.link, stream, now);
+            links.leave(self.link, stream);
         }
     }
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/reactor/link.rs"]
+#[path = "../../tests/unit/reactor/link/mod.rs"]
 mod tests;

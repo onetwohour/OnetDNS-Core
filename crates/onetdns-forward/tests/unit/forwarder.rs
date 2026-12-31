@@ -5,12 +5,14 @@ use std::sync::atomic::Ordering;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Name, RData, Record, ResponseCode};
 
+use crate::deadline::INITIAL_RTO;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
+use crate::stats::Waited;
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream, wait_until};
 
 impl Forwarder {
     pub(crate) fn record_upstream_result(&self, index: usize, elapsed: Duration, success: bool) {
-        self.stats[index].record(elapsed, success);
+        self.stats[index].record(elapsed, Waited::Alone, success);
     }
 }
 
@@ -29,6 +31,45 @@ fn malformed_in_memory_query_is_never_sent_as_servfail_wire() {
         crate::ConnectionExchange::tcp(server, &request, Duration::from_secs(1)),
         Err(ForwardError::BadResponse)
     ));
+}
+
+#[test]
+fn a_lost_query_goes_out_again_by_what_the_upstream_took_before() {
+    let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let address = upstream.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut buffer = [0; 512];
+        for lost in [false, true, false] {
+            let (n, from) = upstream.recv_from(&mut buffer).unwrap();
+            if !lost {
+                let request = Message::parse(&buffer[..n]).unwrap();
+                let reply = answer_for(&request, Ipv4Addr::new(10, 0, 0, 2));
+                upstream
+                    .send_to(&reply.try_encode().unwrap(), from)
+                    .unwrap();
+            }
+        }
+    });
+    let forwarder = Forwarder::new(vec![address], Duration::from_secs(5));
+    forwarder.resolve(&query("answered.test")).unwrap();
+    assert!(forwarder.stat(0).patience() < INITIAL_RTO);
+    let started = Instant::now();
+    forwarder.resolve(&query("lost.test")).unwrap();
+    assert!(
+        started.elapsed() < INITIAL_RTO,
+        "{:?}",
+        forwarder.stat(0).patience()
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn a_failure_does_not_show_how_long_an_answer_takes() {
+    let refusing = onetdns_core::test_sockets::free_addr();
+    let forwarder =
+        Forwarder::with_upstreams(vec![Upstream::tcp(refusing)], Duration::from_secs(5));
+    assert!(forwarder.resolve(&query("refused.test")).is_err());
+    assert_eq!(forwarder.stat(0).patience(), INITIAL_RTO);
 }
 
 #[test]
@@ -292,6 +333,7 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
         &forwarder,
         0,
         Duration::ZERO,
+        Waited::Alone,
         Err(ForwardError::Busy),
         &request,
     );
@@ -320,8 +362,17 @@ fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
         (ForwardError::Timeout, ForwardError::Busy),
     ] {
         let mut walk = Walk::start(&forwarder);
-        walk.settle(&forwarder, 0, Duration::ZERO, Err(first), &request);
-        walk.settle(&forwarder, 1, Duration::ZERO, Err(second), &request);
+        for (upstream, error) in [first, second].into_iter().enumerate() {
+            let result = Err(error);
+            walk.settle(
+                &forwarder,
+                upstream,
+                Duration::ZERO,
+                Waited::Alone,
+                result,
+                &request,
+            );
+        }
         assert!(
             matches!(walk.finish(), Err(ForwardError::Busy)),
             "묻지 못한 상위 서버가 있는데 다른 실패로 끝냈습니다"

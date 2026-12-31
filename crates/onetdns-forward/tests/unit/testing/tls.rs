@@ -101,6 +101,7 @@ pub(crate) enum Script {
     FirstOnly,
     Drops,
     Ends,
+    EndsAfter(usize),
     Forges,
 }
 
@@ -277,7 +278,7 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
         };
         let answer = answer_for(&query, ip);
         match script {
-            Script::Each => held.push(answer),
+            Script::Each | Script::EndsAfter(_) => held.push(answer),
             Script::Reversed(count) => {
                 held.insert(0, answer);
                 if held.len() < count {
@@ -306,6 +307,9 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
                 return;
             }
             answered += 1;
+        }
+        if matches!(script, Script::EndsAfter(count) if count == answered) {
+            return end_idle(stream);
         }
     }
 }

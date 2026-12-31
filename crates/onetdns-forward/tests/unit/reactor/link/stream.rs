@@ -21,21 +21,43 @@ fn dot(addr: SocketAddr) -> LinkServer<'static> {
     }
 }
 
-fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> TlsConn {
+fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> StreamConn {
     let scope = tls_cache_scope(trust);
-    TlsConn::open(dot(addr), scope, trust, Instant::now()).unwrap()
+    StreamConn::open(dot(addr), scope, trust).unwrap()
 }
 
-fn turn(conn: &mut TlsConn) -> Vec<u64> {
+fn turn(conn: &mut StreamConn) -> (bool, Vec<u64>) {
     let polled = match conn.checking() {
         Some(check) => (check as &dyn AsSocket, Interest::Read),
         None => conn.polled(),
     };
     assert!(any_ready([polled], LIMIT).unwrap());
     let mut answered = Vec::new();
-    conn.drive(Instant::now(), |stream, _| answered.push(stream))
-        .unwrap();
-    answered
+    let heard = conn.drive(|stream, _| answered.push(stream)).unwrap();
+    (heard, answered)
+}
+
+#[test]
+fn the_first_id_of_a_connection_is_random() {
+    let ids: std::collections::HashSet<_> = (0..4)
+        .map(|_| match App::of(Protocol::Tcp) {
+            App::Framed { next_id, .. } => next_id,
+            App::Doh(_) => unreachable!(),
+        })
+        .collect();
+    assert!(ids.len() > 1);
+}
+
+#[test]
+fn a_framed_connection_takes_a_query_while_a_dns_id_is_free() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let conn = connect(
+        listener.local_addr().unwrap(),
+        &Arc::new(TrustStore::empty()),
+    );
+    let ids = 1 << 16;
+    assert!(conn.has_room(40, ids - 1));
+    assert!(!conn.has_room(40, ids));
 }
 
 fn framed(message: &[u8]) -> Vec<u8> {
@@ -99,7 +121,7 @@ fn a_query_given_up_while_the_connection_is_made_never_reaches_the_server() {
     let mut send = || conn.send(&wire, dot(upstream.addr), |_| false).unwrap();
     let (given_up, asked) = (send(), send());
     conn.cancel(given_up);
-    let answered = std::iter::from_fn(|| Some(turn(&mut conn)));
+    let answered = std::iter::from_fn(|| Some(turn(&mut conn).1));
     let first = answered.flatten().next();
     assert_eq!(first, Some(asked));
 }
@@ -118,10 +140,9 @@ fn a_server_is_not_taken_for_silent_while_it_is_checked() {
     while conn.checking().is_none() {
         turn(&mut conn);
     }
-    let asked = Instant::now();
     drop(pass);
-    turn(&mut conn);
-    assert!(conn.is_up() && conn.heard_since(asked));
+    let (heard, _) = turn(&mut conn);
+    assert!(heard && conn.is_up());
 }
 
 #[test]

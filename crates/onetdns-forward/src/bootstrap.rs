@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use onetdns_proto::alias::{next_alias, MAX_ALIASES};
 use onetdns_proto::Message;
 
-use crate::deadline::deadline_after;
+use crate::deadline::{deadline_after, INITIAL_RTO};
 use crate::udp::udp_exchange;
 use crate::{next_id, with_query_wire};
 
@@ -49,7 +49,7 @@ fn resolve_via(
                 let share = remaining / u32::try_from(tries_left).unwrap_or(u32::MAX);
                 q.header.id = next_id();
                 let asked = with_query_wire(&q, |wire| {
-                    udp_exchange(server, wire, q.header.id, &q, share)
+                    udp_exchange(server, wire, q.header.id, &q, share, INITIAL_RTO)
                 });
                 let Ok(Ok(resp)) = asked else {
                     continue;

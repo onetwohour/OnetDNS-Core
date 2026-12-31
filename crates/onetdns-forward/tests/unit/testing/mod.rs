@@ -102,42 +102,77 @@ pub(crate) enum AfterAnswer {
 }
 
 pub(crate) fn spawn_tcp_answerer(after: AfterAnswer) -> (SocketAddr, Arc<AtomicUsize>) {
+    tcp_upstream(move |asked, query| {
+        let mut answer = answer_for(query, Ipv4Addr::LOCALHOST);
+        answer.answers.clear();
+        match after {
+            AfterAnswer::Ignore if asked.earlier > 0 => TcpReply::Silence,
+            AfterAnswer::Close => TcpReply::LastAnswer(answer),
+            _ => TcpReply::Answer(answer),
+        }
+    })
+}
+
+pub(crate) enum TcpReply {
+    Answer(Message),
+    LastAnswer(Message),
+    Silence,
+}
+
+pub(crate) struct Asked {
+    pub(crate) connection: usize,
+    pub(crate) earlier: usize,
+}
+
+pub(crate) fn tcp_upstream(
+    reply: impl Fn(Asked, &Message) -> TcpReply + Send + Sync + 'static,
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    (addr, serve_tcp(listener, reply))
+}
+
+fn serve_tcp(
+    listener: TcpListener,
+    reply: impl Fn(Asked, &Message) -> TcpReply + Send + Sync + 'static,
+) -> Arc<AtomicUsize> {
     let accepted = Arc::new(AtomicUsize::new(0));
-    let counter = accepted.clone();
+    let (counter, reply) = (accepted.clone(), Arc::new(reply));
     std::thread::spawn(move || {
         for mut stream in listener.incoming().map_while(Result::ok) {
-            counter.fetch_add(1, Ordering::SeqCst);
-            let mut answered = false;
-            std::thread::spawn(move || loop {
-                let mut len = [0u8; 2];
-                if stream.read_exact(&mut len).is_err() {
-                    return;
+            let connection = counter.fetch_add(1, Ordering::SeqCst);
+            let reply = reply.clone();
+            std::thread::spawn(move || {
+                let mut earlier = 0;
+                while let Some(query) = read_framed(&mut stream) {
+                    let asked = Asked {
+                        connection,
+                        earlier,
+                    };
+                    earlier += 1;
+                    let (answer, last) = match reply(asked, &query) {
+                        TcpReply::Answer(answer) => (answer, false),
+                        TcpReply::LastAnswer(answer) => (answer, true),
+                        TcpReply::Silence => continue,
+                    };
+                    let wire = answer.try_encode().unwrap();
+                    let len = u16::try_from(wire.len()).unwrap().to_be_bytes();
+                    if stream.write_all(&[&len[..], &wire].concat()).is_err() || last {
+                        return;
+                    }
                 }
-                let mut wire = vec![0; u16::from_be_bytes(len) as usize];
-                if stream.read_exact(&mut wire).is_err() {
-                    return;
-                }
-                if answered && after == AfterAnswer::Ignore {
-                    continue;
-                }
-                let request = Message::parse(&wire).unwrap();
-                let mut response = Message::default();
-                response.header.id = request.header.id;
-                response.header.response = true;
-                response.questions = request.questions.clone();
-                let wire = response.try_encode().unwrap();
-                let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
-                framed.extend_from_slice(&wire);
-                if stream.write_all(&framed).is_err() || after == AfterAnswer::Close {
-                    return;
-                }
-                answered = true;
             });
         }
     });
-    (addr, accepted)
+    accepted
+}
+
+pub(crate) fn read_framed(stream: &mut impl Read) -> Option<Message> {
+    let mut len = [0; 2];
+    stream.read_exact(&mut len).ok()?;
+    let mut wire = vec![0; usize::from(u16::from_be_bytes(len))];
+    stream.read_exact(&mut wire).ok()?;
+    Message::parse(&wire).ok()
 }
 
 pub(crate) fn answer_for(req: &Message, ip: Ipv4Addr) -> Message {
@@ -192,28 +227,10 @@ pub(crate) fn spawn_udp_tcp_upstream(udp_reply: fn(&Message) -> Vec<u8>) -> Sock
             }
         }
     });
-    std::thread::spawn(move || {
-        for stream in tcp.incoming() {
-            let mut s = match stream {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let mut lenb = [0u8; 2];
-            if s.read_exact(&mut lenb).is_err() {
-                continue;
-            }
-            let len = u16::from_be_bytes(lenb) as usize;
-            let mut mbuf = vec![0u8; len];
-            if s.read_exact(&mut mbuf).is_err() {
-                continue;
-            }
-            let req = Message::parse(&mbuf).unwrap();
-            let mut answer = answer_for(&req, Ipv4Addr::new(9, 9, 9, 9));
-            answer.header.truncated = true;
-            let out = answer.try_encode().unwrap();
-            let _ = s.write_all(&(out.len() as u16).to_be_bytes());
-            let _ = s.write_all(&out);
-        }
+    serve_tcp(tcp, |_, query| {
+        let mut answer = answer_for(query, Ipv4Addr::new(9, 9, 9, 9));
+        answer.header.truncated = true;
+        TcpReply::Answer(answer)
     });
     addr
 }

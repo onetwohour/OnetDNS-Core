@@ -19,10 +19,11 @@ pub(crate) fn udp_exchange(
     wire_id: u16,
     request: &Message,
     timeout: Duration,
+    patience: Duration,
 ) -> Result<Message, ForwardError> {
     // Opening a socket counts too, as it can take long.
     let deadline = deadline_after(timeout);
-    let resp = udp_roundtrip(upstream, wire, deadline, |bytes| {
+    let resp = udp_roundtrip(upstream, wire, deadline, patience, |bytes| {
         let resp = Message::parse_udp_reply(bytes)?;
         validate_response(request, &resp, Some(wire_id)).ok()?;
         Some(resp)
@@ -42,11 +43,12 @@ pub(crate) fn udp_roundtrip<T>(
     dest: SocketAddr,
     packet: &[u8],
     deadline: Instant,
+    patience: Duration,
     mut accept: impl FnMut(&[u8]) -> Option<T>,
 ) -> Result<T, ForwardError> {
     let socket = upstream::udp(outgoing_bind(dest))?;
     socket.send_to(packet, dest)?;
-    let mut resend = Resend::new(None, Instant::now());
+    let mut resend = Resend::new(Some(patience), Instant::now());
     loop {
         let now = Instant::now();
         if deadline <= now {

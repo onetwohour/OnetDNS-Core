@@ -217,10 +217,8 @@ impl Stream {
 
 impl State {
     fn connecting(socket: &TcpStream, tls: Option<ClientConfig>) -> Self {
-        if tls.is_some() {
-            // With Nagle on, a query sent while another is unacknowledged waits for a delayed ACK.
-            let _ = socket.set_nodelay(true);
-        }
+        // With Nagle on, a query sent while another is unacknowledged waits for a delayed ACK.
+        let _ = socket.set_nodelay(true);
         State::Connecting {
             since: Instant::now(),
             tls: tls.map(Box::new),

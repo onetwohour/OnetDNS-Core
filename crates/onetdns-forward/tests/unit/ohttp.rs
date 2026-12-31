@@ -250,6 +250,7 @@ mod client {
                 id,
                 &request,
                 Duration::from_secs(5),
+                Duration::from_secs(1),
                 &trust,
             )
         };

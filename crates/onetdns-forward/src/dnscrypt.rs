@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetdns_core::flight::{FlightTable, Joined};
 use onetdns_core::{Snapshot, SnapshotCell};
@@ -11,7 +11,7 @@ use onetdns_dnscrypt::client::{best_certificate, Certificate, Session, QUERY_OVE
 use onetdns_dnscrypt::relay;
 use onetdns_proto::{Edns, Message, Name, RData, RecordType};
 
-use crate::deadline::deadline_after;
+use crate::deadline::{deadline_after, INITIAL_RTO};
 use crate::udp::udp_roundtrip;
 use crate::{validate_response, ForwardError};
 
@@ -198,7 +198,8 @@ pub(crate) fn exchange(
     wire: &[u8],
     wire_id: u16,
     request: &Message,
-    timeout: std::time::Duration,
+    timeout: Duration,
+    patience: Duration,
 ) -> Result<Message, ForwardError> {
     let deadline = deadline_after(timeout);
     let active = state.session(&server, deadline)?;
@@ -211,7 +212,7 @@ pub(crate) fn exchange(
     let udp_len = state.udp_query_len();
     let (packet, nonce) = active.session.seal(wire, udp_len);
     let (dest, packet) = server.route(&packet);
-    let response = udp_roundtrip(dest, &packet, deadline, |bytes| {
+    let response = udp_roundtrip(dest, &packet, deadline, patience, |bytes| {
         active.session.open(bytes, &nonce).and_then(answer)
     })?;
     if !response.header.truncated {
@@ -263,7 +264,8 @@ fn fetch_certificate(server: &Server<'_>, deadline: Instant) -> Result<Certifica
     let over_udp = udp_roundtrip(
         dest,
         &wire,
-        crate::deadline::deadline_after(crate::deadline::INITIAL_RTO).min(deadline),
+        deadline_after(INITIAL_RTO).min(deadline),
+        INITIAL_RTO,
         |bytes| Message::parse_udp_reply(bytes).and_then(valid),
     );
     let response = match over_udp {

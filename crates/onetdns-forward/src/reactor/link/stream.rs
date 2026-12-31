@@ -1,32 +1,31 @@
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use onetdns_core::poll::{AsSocket, Interest, Pipe};
 use onetdns_http2::{H2Connection, H2Error, H2Response};
-use onetdns_tls::{ClientConfig, TlsConnection, TrustStore};
+use onetdns_tls::{TlsConnection, TrustStore};
 
 use super::{LinkServer, Protocol};
 use crate::connect::{outgoing_bind, TlsKey};
-use crate::deadline::kept_try_until;
+use crate::deadline::silence_limit;
 use crate::framing::{carry, messages};
 use crate::reply::Reply;
 use crate::stream::Stream;
 use crate::trust::{Clearance, TlsCacheScope};
 use crate::upstream::Endpoint;
-use crate::{doh, dot, ForwardError};
+use crate::{doh, dot, next_id, ForwardError};
 
-pub(super) struct TlsConn {
+pub(super) struct StreamConn {
     key: TlsKey,
     app: App,
     stream: Stream,
     clearance: Clearance,
     plain: Vec<u8>,
-    heard: Instant,
 }
 
 enum App {
-    Dot {
+    Framed {
         /// Counts up, so the ID of a query that left is not reused before the late answer comes.
         next_id: u16,
         queued: Vec<u8>,
@@ -34,23 +33,24 @@ enum App {
     Doh(Box<H2Connection>),
 }
 
-impl TlsConn {
+impl StreamConn {
     pub(super) fn open(
         server: LinkServer<'_>,
         scope: TlsCacheScope,
         trust: &Arc<TrustStore>,
-        now: Instant,
     ) -> Result<Self, ForwardError> {
         let key: TlsKey = (Endpoint::Direct(server.addr), server.name.into(), scope);
-        let app = App::of(server.protocol);
-        let cfg = app.client_config(&key, trust);
-        Ok(TlsConn {
-            app,
-            stream: Stream::connect(server.addr, outgoing_bind(server.addr), Some(cfg))?,
-            clearance: scope.clearance(),
+        let (cfg, clearance) = match server.protocol {
+            Protocol::Dot => (Some(dot::client_config(&key, trust)), scope.clearance()),
+            Protocol::Doh => (Some(doh::client_config(&key, trust)), scope.clearance()),
+            _ => (None, Clearance::Given),
+        };
+        Ok(StreamConn {
+            app: App::of(server.protocol),
+            stream: Stream::connect(server.addr, outgoing_bind(server.addr), cfg)?,
+            clearance,
             key,
             plain: Vec::new(),
-            heard: now,
         })
     }
 
@@ -70,26 +70,19 @@ impl TlsConn {
         !matches!(&self.app, App::Doh(h2) if h2.is_going_away())
     }
 
-    pub(super) fn has_room(&self, len: usize) -> bool {
+    pub(super) fn has_room(&self, len: usize, in_flight: usize) -> bool {
         match &self.app {
-            App::Dot { .. } => true,
+            App::Framed { .. } => in_flight <= usize::from(u16::MAX),
             App::Doh(h2) => h2.can_send(len),
         }
     }
 
-    pub(super) fn heard_since(&self, since: Instant) -> bool {
-        !self.is_up() || self.heard > since
-    }
-
     /// An HTTP/2 server acknowledges a PING before it works on the query.
-    pub(super) fn probe(&mut self, deadline: Instant) -> Instant {
+    pub(super) fn probe(&mut self) -> Duration {
         if let App::Doh(h2) = &mut self.app {
-            // The acknowledgement of a PING still unanswered comes after the query too.
-            if !h2.awaits_ping() {
-                h2.ping();
-            }
+            h2.ping();
         }
-        kept_try_until(self.stream.rtt(), deadline)
+        silence_limit(self.stream.rtt())
     }
 
     pub(super) fn socket(&self) -> &TcpStream {
@@ -107,11 +100,11 @@ impl TlsConn {
         in_flight: impl Fn(u16) -> bool,
     ) -> Result<u64, ForwardError> {
         match &mut self.app {
-            App::Dot { next_id, queued } => {
+            App::Framed { next_id, queued } => {
                 let len = u16::try_from(query.len()).map_err(|_| ForwardError::BadResponse)?;
                 let rest = query.get(2..).ok_or(ForwardError::BadResponse)?;
                 let id = free_id(*next_id, in_flight).ok_or_else(|| {
-                    ForwardError::Io("Every DNS ID is in use on the DoT connection".into())
+                    ForwardError::Io("Every DNS ID is in use on the connection".into())
                 })?;
                 *next_id = id.wrapping_add(1);
                 queued.extend_from_slice(&len.to_be_bytes());
@@ -133,7 +126,7 @@ impl TlsConn {
 
     pub(super) fn cancel(&mut self, stream: u64) {
         match &mut self.app {
-            App::Dot { queued, .. } => {
+            App::Framed { queued, .. } => {
                 if let Ok(id) = u16::try_from(stream) {
                     unqueue(queued, id);
                 }
@@ -156,32 +149,26 @@ impl TlsConn {
         Ok(())
     }
 
+    /// No one listens during the check, so its end counts as hearing the server.
     pub(super) fn drive(
         &mut self,
-        now: Instant,
         mut arrived: impl FnMut(u64, Reply),
-    ) -> Result<(), ForwardError> {
-        if self.checking().is_some() {
-            if !self.cleared()? {
-                return Ok(());
-            }
-            // No one listened to the server meanwhile.
-            self.heard = now;
+    ) -> Result<bool, ForwardError> {
+        let checked = self.checking().is_some();
+        if checked && !self.cleared()? {
+            return Ok(false);
         }
         let (app, plain) = (&mut self.app, &mut self.plain);
         let read = self
             .stream
             .drive(&mut |data| app.take(plain, data, &mut arrived));
-        if matches!(read, Ok(true)) {
-            self.heard = now;
-        }
-        // A connection that failed needs no check.
         let up = self.is_up() || read.is_ok() && self.cleared()?;
         let flushed = self.flush();
         if let Some(tls) = self.stream.tls_mut().filter(|_| up) {
             self.app.keep_session(&self.key, tls);
         }
-        read.and(flushed)
+        let heard = read?;
+        flushed.map(|()| heard || checked)
     }
 
     fn cleared(&mut self) -> Result<bool, ForwardError> {
@@ -199,30 +186,23 @@ impl App {
         if protocol == Protocol::Doh {
             App::Doh(Box::default())
         } else {
-            App::Dot {
-                next_id: 0,
+            App::Framed {
+                next_id: next_id(),
                 queued: Vec::new(),
             }
         }
     }
 
-    fn client_config(&self, key: &TlsKey, trust: &Arc<TrustStore>) -> ClientConfig {
-        match self {
-            App::Dot { .. } => dot::client_config(key, trust),
-            App::Doh(_) => doh::client_config(key, trust),
-        }
-    }
-
     fn keep_session(&self, key: &TlsKey, tls: &mut TlsConnection) {
         match self {
-            App::Dot { .. } => dot::keep_session(key, tls),
+            App::Framed { .. } => dot::keep_session(key, tls),
             App::Doh(_) => doh::keep_session(key, tls),
         }
     }
 
     fn output(&mut self) -> &mut Vec<u8> {
         match self {
-            App::Dot { queued, .. } => queued,
+            App::Framed { queued, .. } => queued,
             App::Doh(h2) => h2.output(),
         }
     }
@@ -234,7 +214,7 @@ impl App {
         arrived: &mut impl FnMut(u64, Reply),
     ) -> Result<(), ForwardError> {
         carry(plain, data, |bytes| match self {
-            App::Dot { .. } => messages(bytes, |message| {
+            App::Framed { .. } => messages(bytes, |message| {
                 // Too short to carry an ID, so no query can take it.
                 let id = *message.first_chunk().ok_or(ForwardError::BadResponse)?;
                 let message = message.to_vec();
@@ -282,5 +262,5 @@ fn unqueue(queued: &mut Vec<u8>, id: u16) {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/reactor/link/tls.rs"]
+#[path = "../../../tests/unit/reactor/link/stream.rs"]
 mod tests;

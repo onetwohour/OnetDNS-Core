@@ -1,3 +1,5 @@
+mod sharing;
+
 use super::*;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,7 +17,9 @@ use crate::testing::reactor::{answer, forwarder, run};
 use crate::testing::tls::{
     doh_upstream, dot_upstream, stream_refusing_doh_upstream, DohReply, Script, TlsUpstream,
 };
-use crate::testing::{answer_for, mock_udp, query};
+use crate::testing::{
+    answer_for, mock_udp, query, spawn_tcp_answerer, tcp_upstream, AfterAnswer, TcpReply,
+};
 
 fn encrypted_forwarder(
     upstream: Upstream,
@@ -226,7 +230,7 @@ fn a_query_refused_by_goaway_is_asked_again_at_once() {
 fn a_query_that_times_out_is_called_back_and_leaves_the_link_up() {
     let address = Ipv4Addr::new(10, 0, 1, 5);
     let upstream = quic_upstream(b"doq", "dns.test", move |query, arrival| {
-        if asks_for(query, "held") && arrival.queries < 3 {
+        if asks_for(query, "held") && arrival.queries < 4 {
             Act::Hold
         } else {
             Act::Answer(answer_for(query, address))
@@ -237,12 +241,14 @@ fn a_query_that_times_out_is_called_back_and_leaves_the_link_up() {
     let hasty = encrypted_forwarder(doq(), &upstream.trust, Duration::from_millis(400));
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
-    reactor.submit(&patient, &query("warm.test"), 1, Instant::now());
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(2));
-    assert_eq!(
-        done.iter().map(answer).collect::<Vec<_>>(),
-        [(1, Some(address), 0)]
-    );
+    for warm in ["warm.test", "measured.test"] {
+        reactor.submit(&patient, &query(warm), 1, Instant::now());
+        let done = run(&poller, &mut reactor, 1, Duration::from_secs(2));
+        assert_eq!(
+            done.iter().map(answer).collect::<Vec<_>>(),
+            [(1, Some(address), 0)]
+        );
+    }
 
     reactor.submit(&hasty, &query("held.test"), 2, Instant::now());
     let done = run(&poller, &mut reactor, 1, Duration::from_secs(2));
@@ -357,26 +363,32 @@ fn a_request_a_doh3_server_fails_leaves_the_link_up() {
 
 #[test]
 fn a_wrong_answer_closes_the_link_with_a_protocol_error() {
-    let upstream = quic_upstream(b"doq", "dns.test", |query, _| {
-        let mut answer = answer_for(query, Ipv4Addr::new(10, 0, 1, 6));
-        answer.questions = crate::testing::query("other.test").questions;
-        Act::Answer(answer)
-    });
-    let forwarder = encrypted_forwarder(
-        Upstream::doq(upstream.addr, "dns.test"),
-        &upstream.trust,
-        Duration::from_secs(2),
-    );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    reactor.submit(&forwarder, &query("asked.test"), 1, Instant::now());
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(2));
-    assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
-    let close = upstream
-        .closes
-        .recv_timeout(Duration::from_secs(5))
-        .expect("클라이언트가 종료를 알리지 않았습니다");
-    assert_eq!((close.error_code, close.frame_type), (0x2, None));
+    let spoiled: [fn(&mut Message); 2] = [
+        |answer| answer.questions = query("other.test").questions,
+        |answer| answer.header.id = 7,
+    ];
+    for spoil in spoiled {
+        let upstream = quic_upstream(b"doq", "dns.test", move |query, _| {
+            let mut answer = answer_for(query, Ipv4Addr::new(10, 0, 1, 6));
+            spoil(&mut answer);
+            Act::Answer(answer)
+        });
+        let forwarder = encrypted_forwarder(
+            Upstream::doq(upstream.addr, "dns.test"),
+            &upstream.trust,
+            Duration::from_secs(2),
+        );
+        let poller = Poller::new().unwrap();
+        let mut reactor = ForwardReactor::new(&poller);
+        reactor.submit(&forwarder, &query("asked.test"), 1, Instant::now());
+        let done = run(&poller, &mut reactor, 1, Duration::from_secs(2));
+        assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+        let close = upstream
+            .closes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("클라이언트가 종료를 알리지 않았습니다");
+        assert_eq!((close.error_code, close.frame_type), (0x2, None));
+    }
 }
 
 #[test]
@@ -675,7 +687,8 @@ fn queries_wait_for_the_check_off_the_reactor_thread(
         Ok(())
     }));
     let plain = Ipv4Addr::new(10, 0, 4, 1);
-    let other = forwarder(vec![Upstream::udp(mock_udp(plain))], Strategy::Sequential);
+    let (tcp, _) = tcp_upstream(move |_, query| TcpReply::Answer(answer_for(query, plain)));
+    let other = forwarder(vec![Upstream::tcp(tcp)], Strategy::Sequential);
     let forwarder = encrypted_forwarder(upstream, trust, LIMIT);
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);

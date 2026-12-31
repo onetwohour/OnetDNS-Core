@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::poll::Poller;
 use onetdns_core::test_sockets::{alone, every_upstream_place, tcp_udp_pair};
+use onetdns_core::upstream::{left, limit};
 use onetdns_forward::reactor::{Completion, ForwardReactor, Submit};
-use onetdns_forward::{Forwarder, Upstream};
+use onetdns_forward::{Forwarder, Upstream, MIN_PATIENCE};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 const PATIENCE: Duration = Duration::from_secs(30);
+const SLOW: u16 = 500;
 
 fn answer(query: &[u8]) -> Vec<u8> {
     let mut answer = Message::parse(query).unwrap();
@@ -32,19 +34,26 @@ fn cut_short(query: &[u8]) -> Vec<u8> {
     answer.try_encode().unwrap()
 }
 
+fn name(id: u16) -> Name {
+    Name::from_str(&format!("q{id}.test.")).unwrap()
+}
+
 fn upstream() -> (UdpSocket, SocketAddr) {
     let (listener, server, address) = tcp_udp_pair();
     server.set_read_timeout(Some(PATIENCE)).unwrap();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut len = [0; 2];
-        stream.read_exact(&mut len).unwrap();
-        let mut query = vec![0; usize::from(u16::from_be_bytes(len))];
-        stream.read_exact(&mut query).unwrap();
-        let answer = answer(&query);
-        let len = u16::try_from(answer.len()).unwrap().to_be_bytes();
-        stream.write_all(&[&len[..], &answer].concat()).unwrap();
-        let _ = stream.read(&mut [0]);
+        while stream.read_exact(&mut len).is_ok() {
+            let mut query = vec![0; usize::from(u16::from_be_bytes(len))];
+            stream.read_exact(&mut query).unwrap();
+            if Message::parse(&query).unwrap().questions[0].name == name(SLOW) {
+                std::thread::sleep(5 * MIN_PATIENCE);
+            }
+            let answer = answer(&query);
+            let len = u16::try_from(answer.len()).unwrap().to_be_bytes();
+            stream.write_all(&[&len[..], &answer].concat()).unwrap();
+        }
     });
     (server, address)
 }
@@ -55,11 +64,13 @@ fn asked(server: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     (buf[..n].to_vec(), from)
 }
 
-fn submit(reactor: &mut ForwardReactor, upstream: Upstream, id: u16) {
-    let forwarder = Arc::new(Forwarder::with_upstreams(vec![upstream], PATIENCE));
-    let name = Name::from_str(&format!("q{id}.test.")).unwrap();
-    let request = Message::query(id, name, RecordType::A);
-    let submitted = reactor.submit(&forwarder, &request, u64::from(id), Instant::now());
+fn forwarder(upstream: Upstream) -> Arc<Forwarder> {
+    Arc::new(Forwarder::with_upstreams(vec![upstream], PATIENCE))
+}
+
+fn submit(reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>, id: u16) {
+    let request = Message::query(id, name(id), RecordType::A);
+    let submitted = reactor.submit(forwarder, &request, u64::from(id), Instant::now());
     assert!(matches!(submitted, Submit::Accepted));
 }
 
@@ -91,7 +102,7 @@ fn an_answer_cut_short_is_asked_for_over_tcp_without_a_second_socket() {
     let (server, address) = upstream();
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
-    submit(&mut reactor, Upstream::udp(address), 0);
+    submit(&mut reactor, &forwarder(Upstream::udp(address)), 0);
     let _held = every_upstream_place();
     let (query, from) = asked(&server);
     server.send_to(&cut_short(&query), from).unwrap();
@@ -101,18 +112,59 @@ fn an_answer_cut_short_is_asked_for_over_tcp_without_a_second_socket() {
 #[test]
 fn a_kept_connection_gives_up_its_place() {
     let _alone = alone();
-    let before = onetdns_core::upstream::left();
+    let before = left();
     let (_, address) = upstream();
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    submit(&mut reactor, Upstream::tcp(address), 0);
-    all_answered(&mut reactor, &poller, 1);
-    assert_eq!(onetdns_core::upstream::left(), before - 1);
+    let request = Message::query(0, name(0), RecordType::A);
+    forwarder(Upstream::tcp(address)).resolve(&request).unwrap();
+    assert_eq!(left(), before - 1);
     assert_eq!(
         every_upstream_place().len(),
-        onetdns_core::upstream::limit(),
+        limit(),
         "질의가 없는 연결이 자리를 쥐고 있습니다"
     );
+}
+
+#[test]
+fn an_idle_link_gives_up_its_place() {
+    let _alone = alone();
+    let (server, address) = upstream();
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    submit(&mut reactor, &forwarder(Upstream::tcp(address)), 0);
+    all_answered(&mut reactor, &poller, 1);
+    let mut held = every_upstream_place();
+    assert_eq!(held.len(), limit() - 1, "답한 연결을 남기지 않았습니다");
+
+    submit(&mut reactor, &forwarder(Upstream::udp(address)), 1);
+    let (query, from) = asked(&server);
+    server.send_to(&answer(&query), from).unwrap();
+    all_answered(&mut reactor, &poller, 1);
+
+    let (_, address) = upstream();
+    held.extend(every_upstream_place());
+    held.pop();
+    submit(&mut reactor, &forwarder(Upstream::tcp(address)), 2);
+    all_answered(&mut reactor, &poller, 1);
+    assert_eq!(left(), 1, "질의가 없는 연결이 마지막 자리를 쥐고 있습니다");
+}
+
+#[test]
+fn a_query_waits_on_a_connection_that_is_behind_when_no_other_can_open() {
+    let _alone = alone();
+    let (_, address) = upstream();
+    let forwarder = forwarder(Upstream::tcp(address));
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    for id in 0..2 {
+        submit(&mut reactor, &forwarder, id);
+        all_answered(&mut reactor, &poller, 1);
+    }
+    let _held = every_upstream_place();
+    submit(&mut reactor, &forwarder, SLOW);
+    reactor.advance(&[], Instant::now());
+    std::thread::sleep(2 * MIN_PATIENCE);
+    submit(&mut reactor, &forwarder, 2);
+    all_answered(&mut reactor, &poller, 2);
 }
 
 #[test]
@@ -124,8 +176,9 @@ fn idle_sockets_give_up_their_places() {
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
 
+    let over_udp = forwarder(Upstream::udp(address));
     for id in 0..BURST {
-        submit(&mut reactor, Upstream::udp(address), id);
+        submit(&mut reactor, &over_udp, id);
     }
     let asked: Vec<_> = (0..BURST).map(|_| asked(&server)).collect();
     for (query, from) in asked {
@@ -134,10 +187,10 @@ fn idle_sockets_give_up_their_places() {
     all_answered(&mut reactor, &poller, usize::from(BURST));
     let taken = every_upstream_place();
     assert!(
-        taken.len() > onetdns_core::upstream::limit() / 2,
+        taken.len() > limit() / 2,
         "몰린 질의가 끝난 뒤에도 소켓이 자리를 쥐고 있습니다"
     );
 
-    submit(&mut reactor, Upstream::tcp(address), BURST);
+    submit(&mut reactor, &forwarder(Upstream::tcp(address)), BURST);
     all_answered(&mut reactor, &poller, 1);
 }
