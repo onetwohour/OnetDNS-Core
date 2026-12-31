@@ -79,7 +79,9 @@ fn schema_omits_removed_keys_and_lifecycle_metadata() {
 #[test]
 fn every_text_is_published_in_every_language() {
     let schema = onetdns_core::json::parse(&schema_json()).unwrap();
-    for (field, key) in schema.as_array().unwrap().iter().zip(KEYS) {
+    let fields = schema.as_array().unwrap();
+    assert_eq!(fields.len(), KEYS.len());
+    for (field, key) in fields.iter().zip(KEYS) {
         for column in [
             "group_i18n",
             "label_i18n",

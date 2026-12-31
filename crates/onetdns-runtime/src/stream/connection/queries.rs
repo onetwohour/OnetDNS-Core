@@ -8,7 +8,7 @@ use onetdns_proto::Writer;
 
 use crate::stream::inbox::Promise;
 use crate::stream::spare::{Spares, Task, Transfer};
-use crate::{Lane, LaneDisposition, Now, RequestCtx, Tag};
+use crate::{Lane, LaneDisposition, Now, Relay, RequestCtx, Tag};
 
 #[derive(Clone, Copy)]
 pub(in crate::stream) struct Turn {
@@ -141,41 +141,61 @@ impl Queries<'_> {
     }
 
     pub fn ask(&mut self, stream: u32, packet: &[u8], ctx: &RequestCtx<'_>) -> Asked<'_> {
-        if self.turn.queries == 0 {
+        let Some(tag) = self.tag_for(stream) else {
             return Asked::Full;
-        }
-        *self.used = Use::at(self.now.instant);
-        let tag = Tag { stream, ..self.tag };
+        };
         let received = self.received;
-        self.writer.clear();
         self.writer.limit_to(ctx.transport.longest_stream_answer());
         let lane = &mut self.lane;
-        match lane.submit(packet, ctx, tag, received, self.now, self.writer) {
-            LaneDisposition::Respond if self.writer.buf.is_empty() => return Asked::Silent,
-            LaneDisposition::Respond => return Asked::Answer(&self.writer.buf),
-            LaneDisposition::Full => return Asked::Full,
-            LaneDisposition::Submitted => {}
-            LaneDisposition::Transfer => {
-                let make = |paid| {
-                    Task::Transfer(Transfer {
-                        packet: packet.into(),
-                        client: ctx.src,
-                        transport: ctx.transport,
-                        identity: ctx.auth_identity.map(Box::from),
-                        received,
-                        tag,
-                        paid,
-                    })
-                };
-                let in_flight = &mut self.in_flight;
-                if !in_flight.leave(self.connections, self.spares, packet.len(), make) {
-                    return Asked::Silent;
-                }
+        let taken = lane.submit(packet, ctx, tag, received, self.now, self.writer);
+        if taken == LaneDisposition::Transfer {
+            let make = |paid| {
+                Task::Transfer(Transfer {
+                    packet: packet.into(),
+                    client: ctx.src,
+                    transport: ctx.transport,
+                    identity: ctx.auth_identity.map(Box::from),
+                    received,
+                    tag,
+                    paid,
+                })
+            };
+            let in_flight = &mut self.in_flight;
+            if !in_flight.leave(self.connections, self.spares, packet.len(), make) {
+                return Asked::Silent;
             }
         }
-        self.turn.queries -= 1;
-        self.in_flight.count += 1;
-        Asked::Later
+        self.asked(taken)
+    }
+
+    pub fn relay(&mut self, stream: u32, relay: Relay<'_>, ctx: &RequestCtx<'_>) -> Asked<'_> {
+        let Some(tag) = self.tag_for(stream) else {
+            return Asked::Full;
+        };
+        let taken = self.lane.relay(relay, ctx, tag, self.now, self.writer);
+        self.asked(taken)
+    }
+
+    fn tag_for(&mut self, stream: u32) -> Option<Tag> {
+        if self.turn.queries == 0 {
+            return None;
+        }
+        *self.used = Use::at(self.now.instant);
+        self.writer.clear();
+        Some(Tag { stream, ..self.tag })
+    }
+
+    fn asked(&mut self, taken: LaneDisposition) -> Asked<'_> {
+        match taken {
+            LaneDisposition::Respond if self.writer.buf.is_empty() => Asked::Silent,
+            LaneDisposition::Respond => Asked::Answer(&self.writer.buf),
+            LaneDisposition::Full => Asked::Full,
+            LaneDisposition::Submitted | LaneDisposition::Transfer => {
+                self.turn.queries -= 1;
+                self.in_flight.count += 1;
+                Asked::Later
+            }
+        }
     }
 
     pub fn run(

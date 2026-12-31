@@ -1,32 +1,25 @@
-pub(crate) mod relay;
-
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use onetdns_forward::odoh::{self, OdohError, TargetKey};
 use onetdns_forward::ohttp::{self, GatewayError, GatewayKey};
 use onetdns_http2::{bhttp, AppResponse, HttpReply, Oblivious, ObliviousMedia};
 use onetdns_proto::{Message, ResponseCode};
-use onetdns_runtime::observe;
+use onetdns_runtime::{observe, Relay, RelayTo};
 use zeroize::Zeroizing;
 
-use self::relay::{Destination, Forwarder};
 use super::http::http_freshness_secs;
-use crate::native::error_resp;
-use crate::resolver::upstream::split_authority;
+use crate::native::{error_resp, Relays};
 
-pub(crate) struct ObliviousDoh {
-    pub(crate) target: Option<TargetKey>,
-    pub(crate) gateway: Option<GatewayKey>,
-    pub(crate) odoh_targets: Vec<Arc<Destination>>,
-    pub(crate) ohttp_relays: Vec<(String, Arc<Destination>)>,
-    pub(crate) forwarder: Arc<Forwarder>,
+#[derive(Default)]
+pub(super) struct ObliviousDoh {
+    pub target: Option<TargetKey>,
+    pub gateway: Option<GatewayKey>,
 }
 
 pub(super) enum Route<'a> {
     Here(AppResponse<'static>),
     Open(Sealed<'a>),
-    Relay(&'a Arc<Destination>, ObliviousMedia, &'a [u8]),
+    Relay(Relay<'a>),
 }
 
 impl Route<'_> {
@@ -40,20 +33,10 @@ impl Route<'_> {
 }
 
 impl ObliviousDoh {
-    pub(crate) fn serves(&self) -> bool {
-        self.serves_odoh() || self.serves_ohttp()
-    }
-
-    fn serves_odoh(&self) -> bool {
-        self.target.is_some() || !self.odoh_targets.is_empty()
-    }
-
-    fn serves_ohttp(&self) -> bool {
-        self.gateway.is_some() || !self.ohttp_relays.is_empty()
-    }
-
-    pub(super) fn route<'a>(&'a self, request: Oblivious<'a>) -> Route<'a> {
+    pub(super) fn route<'a>(&'a self, relays: &Relays, request: &'a Oblivious<'a>) -> Route<'a> {
         let (target, gateway) = (self.target.as_ref(), self.gateway.as_ref());
+        let odoh = target.is_some() || relays.proxies_odoh();
+        let ohttp = gateway.is_some() || relays.relays_ohttp();
         match request {
             Oblivious::OdohConfigs => target.map_or(Route::status("404"), |target| {
                 Route::reply(HttpReply::odoh_configs(target.configs()))
@@ -61,12 +44,8 @@ impl ObliviousDoh {
             Oblivious::OhttpKeys => gateway.map_or(Route::status("404"), |gateway| {
                 Route::reply(HttpReply::ohttp_keys(gateway.keys().to_vec()))
             }),
-            Oblivious::Odoh(_) | Oblivious::OdohProxied { .. } if !self.serves_odoh() => {
-                Route::status("415")
-            }
-            Oblivious::Ohttp(_) | Oblivious::OhttpRelayed { .. } if !self.serves_ohttp() => {
-                Route::status("415")
-            }
+            Oblivious::Odoh(_) | Oblivious::OdohProxied { .. } if !odoh => Route::status("415"),
+            Oblivious::Ohttp(_) | Oblivious::OhttpRelayed { .. } if !ohttp => Route::status("415"),
             Oblivious::Odoh(message) => match target {
                 Some(target) => Route::Open(Sealed::Odoh(target, message)),
                 // Only a proxy here, and the request did not say where to relay.
@@ -76,38 +55,20 @@ impl ObliviousDoh {
                 host,
                 path,
                 message,
-            } => match self.proxies_to(&host, &path) {
-                Some(to) => Route::Relay(to, ObliviousMedia::Odoh, message),
-                None => Route::Here(denied()),
-            },
+            } => Route::Relay(Relay {
+                to: RelayTo::Target { host, path },
+                message,
+            }),
             Oblivious::Ohttp(message) => match gateway {
                 Some(gateway) => Route::Open(Sealed::Ohttp(gateway, message)),
                 None => Route::status("404"),
             },
-            Oblivious::OhttpRelayed { path, message } => match self.relays_to(path) {
-                Some(to) => Route::Relay(to, ObliviousMedia::Ohttp, message),
-                None => Route::status("404"),
-            },
+            Oblivious::OhttpRelayed { path, message } => Route::Relay(Relay {
+                to: RelayTo::GatewayOf { relay: path },
+                message,
+            }),
         }
     }
-
-    /// `targethost` may carry the port; 443 may be left out.
-    fn proxies_to(&self, host: &str, path: &str) -> Option<&Arc<Destination>> {
-        let (host, port) = split_authority(host)?;
-        let port = port.unwrap_or(443);
-        let mut targets = self.odoh_targets.iter();
-        targets.find(|target| target.is(host, port, path))
-    }
-
-    pub(super) fn relays_to(&self, path: &[u8]) -> Option<&Arc<Destination>> {
-        let mut relays = self.ohttp_relays.iter();
-        let found = relays.find(|(relay, _)| relay.as_bytes() == path);
-        found.map(|(_, gateway)| gateway)
-    }
-}
-
-pub(super) fn denied() -> AppResponse<'static> {
-    AppResponse::Http(HttpReply::proxy_error("403", "http_request_denied"))
 }
 
 pub(super) enum Sealed<'a> {

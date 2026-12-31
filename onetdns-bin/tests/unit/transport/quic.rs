@@ -57,7 +57,7 @@ fn doq_service(reset: &ResetKey) -> QuicService<Doq> {
     service(Doq, b"doq", reset)
 }
 
-fn doh3_service(oblivious: Option<Arc<ObliviousDoh>>) -> QuicService<Doh3> {
+fn doh3_service(oblivious: ObliviousDoh) -> QuicService<Doh3> {
     service(
         Doh3(http_service(handler(), oblivious)),
         b"h3",
@@ -257,10 +257,10 @@ impl Link<Doq> {
 
 impl Link<Doh3> {
     fn doh3(lane: Taking, memory: usize) -> Self {
-        Self::serving(None, lane, memory)
+        Self::serving(ObliviousDoh::default(), lane, memory)
     }
 
-    fn serving(oblivious: Option<Arc<ObliviousDoh>>, lane: Taking, memory: usize) -> Self {
+    fn serving(oblivious: ObliviousDoh, lane: Taking, memory: usize) -> Self {
         let mut client = quic_client(b"h3", b"CLIENTID", client_config());
         client.read_streams_as_they_arrive();
         Self::new(doh3_service(oblivious), client, lane, memory).met()
@@ -269,8 +269,10 @@ impl Link<Doh3> {
     fn target(lane: Taking) -> (Self, PublicConfig) {
         let key = TargetKey::new(PrivateKey::generate());
         let config = PublicConfig::from_configs(&key.configs()).unwrap();
-        let service = Arc::new(ObliviousDoh::target(key));
-        (Self::serving(Some(service), lane, PLENTY), config)
+        (
+            Self::serving(ObliviousDoh::target(key), lane, PLENTY),
+            config,
+        )
     }
 
     fn post(&mut self, stream: u64, media: &str, body: &[u8]) {
@@ -999,7 +1001,12 @@ fn a_stopping_doh3_connection_refuses_new_requests() {
 #[test]
 fn a_doh3_connection_stopped_in_its_handshake_closes() {
     let client = quic_client(b"h3", b"CLIENTID", client_config());
-    let mut link = Link::new(doh3_service(None), client, taking(false), PLENTY);
+    let mut link = Link::new(
+        doh3_service(ObliviousDoh::default()),
+        client,
+        taking(false),
+        PLENTY,
+    );
     link.queries.turn = false;
     // The first round proves its address.
     link.exchange();

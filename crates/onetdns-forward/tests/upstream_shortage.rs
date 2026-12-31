@@ -1,17 +1,22 @@
-//! A binary of its own, as these tests take every upstream socket in the process.
+//! A binary of its own, as these tests use up what the whole process shares.
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::{Holder, Share};
 use onetdns_core::poll::Poller;
 use onetdns_core::test_sockets::{alone, every_upstream_place, tcp_udp_pair};
 use onetdns_core::upstream::{left, limit};
-use onetdns_forward::reactor::{Completion, ForwardReactor, Submit};
+use onetdns_forward::reactor::{
+    Completion, ForwardReactor, RelayError, RelayRequest, RelayServer, Relayed, Submit,
+};
 use onetdns_forward::{ConnectionExchange, Forwarder, Upstream, MIN_PATIENCE};
+use onetdns_http2::{AppResponse, HttpReply, ObliviousMedia, TestServer};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
+use onetdns_tls::{server_handshake, ServerConfig, TlsStream, TrustStore};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 const SLOW: u16 = 500;
@@ -75,6 +80,15 @@ fn submit(reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>, id: u16) {
 }
 
 fn all_answered(reactor: &mut ForwardReactor, poller: &Poller, count: usize) {
+    wait_for(reactor, poller, count);
+    for completion in reactor.done.drain(..) {
+        if let Completion::Fail(id, error) = completion {
+            panic!("질의 {id}이 실패했습니다: {error}");
+        }
+    }
+}
+
+fn wait_for(reactor: &mut ForwardReactor, poller: &Poller, count: usize) {
     let mut ready = Vec::new();
     loop {
         let now = Instant::now();
@@ -87,12 +101,6 @@ fn all_answered(reactor: &mut ForwardReactor, poller: &Poller, count: usize) {
             .expect("질의가 끝나지 않은 채 멈췄습니다");
         let left = wake.saturating_duration_since(now);
         poller.wait(&mut ready, Some(left)).unwrap();
-    }
-    for completion in reactor.done.drain(..) {
-        match completion {
-            Completion::Answer(..) => {}
-            Completion::Fail(id, error) => panic!("질의 {id}이 실패했습니다: {error}"),
-        }
     }
 }
 
@@ -147,6 +155,95 @@ fn an_idle_link_gives_up_its_place() {
     submit(&mut reactor, &forwarder(Upstream::tcp(address)), 2);
     all_answered(&mut reactor, &poller, 1);
     assert_eq!(left(), 1, "질의가 없는 연결이 마지막 자리를 쥐고 있습니다");
+}
+
+fn odoh_target(answer: Vec<u8>) -> (SocketAddr, Arc<RelayServer>) {
+    let pair = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
+    let certificate = pair.cert.der().to_vec();
+    let trust = TrustStore::from_ders([certificate.as_slice()]);
+    let tls = ServerConfig::from_pkcs8(certificate, &pair.key_pair.serialize_der()).unwrap();
+    let tls = Arc::new(tls.with_alpn(vec![b"h2".to_vec()]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let conn = server_handshake(&mut stream, tls).unwrap();
+        let _ = TestServer::new("/", |_, _| Err("404"))
+            .oblivious_by(&|_| {
+                AppResponse::Http(HttpReply::sealed(ObliviousMedia::Odoh, answer.clone()))
+            })
+            .h2(&mut TlsStream::new(conn, stream));
+    });
+    let (name, path) = ("dns.test".into(), "/".into());
+    let server = RelayServer::new(name, path, ObliviousMedia::Odoh, Arc::new(trust));
+    (addr, Arc::new(server))
+}
+
+fn relay(
+    reactor: &mut ForwardReactor,
+    poller: &Poller,
+    (addr, to): &(SocketAddr, Arc<RelayServer>),
+) -> Result<Relayed, RelayError> {
+    let request = RelayRequest {
+        to: to.clone(),
+        addr: *addr,
+        message: b"sealed".to_vec(),
+        timeout: PATIENCE,
+    };
+    let submitted = reactor.relay(&Arc::new(request), 1, Instant::now());
+    assert!(matches!(submitted, Submit::Accepted));
+    wait_for(reactor, poller, 1);
+    match reactor.done.pop() {
+        Some(Completion::Relayed(1, relayed)) => relayed,
+        _ => panic!("릴레이가 끝나지 않았습니다"),
+    }
+}
+
+#[test]
+fn a_relay_and_a_query_take_the_places_of_each_others_idle_connections() {
+    let _alone = alone();
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let (_, address) = upstream();
+    submit(&mut reactor, &forwarder(Upstream::tcp(address)), 0);
+    all_answered(&mut reactor, &poller, 1);
+    let _held = every_upstream_place();
+
+    let target = odoh_target(b"opened".to_vec());
+    assert_eq!(
+        relay(&mut reactor, &poller, &target),
+        Ok(Relayed::Message(b"opened".to_vec())),
+        "릴레이가 쉬는 연결의 자리를 얻지 못했습니다"
+    );
+
+    let (_, address) = upstream();
+    submit(&mut reactor, &forwarder(Upstream::tcp(address)), 1);
+    all_answered(&mut reactor, &poller, 1);
+}
+
+#[test]
+fn a_relay_without_memory_for_its_answer_keeps_the_connection() {
+    const FRAMES: usize = 2 * 16_384;
+    let _alone = alone();
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let target = odoh_target(vec![7; FRAMES]);
+    let budget = Holder::UpstreamResponses.budget();
+    let taken = [budget.limit(), 1].map(|bytes| {
+        let share = Share::new(budget.clone());
+        assert!(share.resize(0, bytes));
+        share
+    });
+    assert_eq!(
+        relay(&mut reactor, &poller, &target),
+        Err(RelayError::ProxyInternal)
+    );
+    drop(taken);
+    assert_eq!(
+        relay(&mut reactor, &poller, &target),
+        Ok(Relayed::Message(vec![7; FRAMES])),
+        "연결을 다시 쓰지 못했습니다"
+    );
 }
 
 #[test]

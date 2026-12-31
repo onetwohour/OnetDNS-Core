@@ -14,8 +14,10 @@ use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{Room, EXCHANGE_BYTES};
 use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::{MutexExt, SnapshotCell};
-use onetdns_forward::reactor::{Completion, ForwardReactor, Submit};
-use onetdns_forward::{ForwardError, Forwarder};
+use onetdns_forward::reactor::{
+    Completion, ForwardReactor, RelayError, RelayRequest, Relayed, Submit,
+};
+use onetdns_forward::ForwardError;
 use onetdns_proto::{Message, Writer};
 use onetdns_recurse::reactor::{Reactor, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Resolved};
@@ -97,6 +99,7 @@ struct Wait {
 pub(super) enum Arrival {
     Forwarded(Result<(Message, usize), ForwardError>),
     Recursed(Result<Resolved, RecurseError>),
+    Relayed(Result<Relayed, RelayError>),
     Mail,
     Lost,
 }
@@ -181,21 +184,21 @@ impl<'p> State<'p> {
 
     /// The request must have a question.
     fn submit(&mut self, base: &Base, request: &Message) -> Option<Submit> {
-        let ticket = self.waits.ticket(self.running);
-        self.submitted = true;
         match base {
-            Base::Forward(forwarder) => self.submit_forward(forwarder, request, ticket),
-            Base::Recurse(recursion) => self.submit_recursion(recursion, request, ticket),
+            Base::Forward(forwarder) => {
+                self.forward(|reactor, ticket, now| reactor.submit(forwarder, request, ticket, now))
+            }
+            Base::Recurse(recursion) => self.submit_recursion(recursion, request),
         }
     }
 
-    fn submit_forward(
+    fn forward(
         &mut self,
-        forwarder: &Arc<Forwarder>,
-        request: &Message,
-        ticket: u64,
+        submit: impl FnOnce(&mut ForwardReactor<'p>, u64, Instant) -> Submit,
     ) -> Option<Submit> {
-        let submit = || self.forward.submit(forwarder, request, ticket, self.now);
+        let ticket = self.waits.ticket(self.running);
+        self.submitted = true;
+        let submit = || submit(&mut self.forward, ticket, self.now);
         let submitted = self.waits.outlive(submit);
         if submitted.is_none() {
             self.forward = ForwardReactor::new(self.poller);
@@ -207,8 +210,9 @@ impl<'p> State<'p> {
         &mut self,
         recursion: &Arc<Recursion>,
         request: &Message,
-        ticket: u64,
     ) -> Option<Submit> {
+        let ticket = self.waits.ticket(self.running);
+        self.submitted = true;
         let mut recursing = self.recursing.iter();
         let at = recursing.position(|running| Arc::ptr_eq(&running.recursion, recursion));
         let at = at.unwrap_or_else(|| {
@@ -258,11 +262,14 @@ impl<'p> State<'p> {
 
     fn arrival(&mut self) -> Option<(u64, Option<Arrival>)> {
         if let Some(ended) = self.forward.done.pop() {
-            let (ticket, result) = match ended {
-                Completion::Answer(ticket, answer, upstream) => (ticket, Ok((answer, upstream))),
-                Completion::Fail(ticket, error) => (ticket, Err(error)),
+            let (ticket, arrival) = match ended {
+                Completion::Answer(ticket, answer, upstream) => {
+                    (ticket, Arrival::Forwarded(Ok((answer, upstream))))
+                }
+                Completion::Fail(ticket, error) => (ticket, Arrival::Forwarded(Err(error))),
+                Completion::Relayed(ticket, result) => (ticket, Arrival::Relayed(result)),
             };
-            return Some((ticket, Some(Arrival::Forwarded(result))));
+            return Some((ticket, Some(arrival)));
         }
         for running in &mut self.recursing {
             let done = &mut running.reactor.done;
@@ -483,15 +490,42 @@ impl<'p> LaneNet<'p> {
         let give_up = onetdns_core::instant_after(self.now(), base.timeout());
         let mut lost = false;
         loop {
-            let submitted = self.state.borrow_mut().submit(base, request);
-            match submitted {
+            let submit = |state: &mut State<'p>| state.submit(base, request);
+            match self.submitted(give_up, submit).await {
                 Some(Submit::Accepted | Submit::Merged) => match self.arrival().await {
                     Arrival::Lost if !lost => lost = true,
                     arrival => return arrival,
                 },
                 Some(Submit::Rejected) => return Arrival::Forwarded(Err(ForwardError::NoUpstream)),
-                Some(Submit::Full) if self.pause(give_up).await => {}
                 Some(Submit::Full) | None => return Arrival::Lost,
+            }
+        }
+    }
+
+    /// Lost to a panic, it is not sent again: the server may have seen it.
+    pub(super) async fn relay(&self, request: &Arc<RelayRequest>) -> Result<Relayed, RelayError> {
+        let give_up = onetdns_core::instant_after(self.now(), request.timeout);
+        let submit = |state: &mut State<'p>| {
+            state.forward(|reactor, ticket, now| reactor.relay(request, ticket, now))
+        };
+        if let Some(Submit::Accepted) = self.submitted(give_up, submit).await {
+            if let Arrival::Relayed(result) = self.arrival().await {
+                return result;
+            }
+        }
+        Err(RelayError::ProxyInternal)
+    }
+
+    async fn submitted(
+        &self,
+        give_up: Instant,
+        submit: impl Fn(&mut State<'p>) -> Option<Submit>,
+    ) -> Option<Submit> {
+        loop {
+            let submitted = submit(&mut self.state.borrow_mut());
+            match submitted {
+                Some(Submit::Full) if self.pause(give_up).await => {}
+                submitted => return submitted,
             }
         }
     }

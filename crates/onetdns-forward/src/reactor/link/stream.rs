@@ -6,7 +6,7 @@ use onetdns_core::poll::{AsSocket, Interest, Pipe};
 use onetdns_http2::{H2Connection, H2Error, Payload};
 use onetdns_tls::{TlsConnection, TrustStore};
 
-use super::{LinkServer, Protocol};
+use super::{LinkServer, Protocol, Reached};
 use crate::connect::{outgoing_bind, TlsKey};
 use crate::deadline::silence_limit;
 use crate::framing::{carry, framed, messages};
@@ -23,6 +23,7 @@ pub(super) struct StreamConn {
     stream: Stream,
     clearance: Clearance,
     plain: Vec<u8>,
+    resumes: bool,
 }
 
 enum App {
@@ -46,6 +47,7 @@ impl StreamConn {
         server: LinkServer<'_>,
         scope: TlsCacheScope,
         trust: &Arc<TrustStore>,
+        resumes: bool,
     ) -> Result<Self, ForwardError> {
         let key: TlsKey = (server.endpoint.clone(), server.name.into(), scope);
         let cfg = match server.protocol {
@@ -68,7 +70,17 @@ impl StreamConn {
             clearance,
             key,
             plain: Vec::new(),
+            resumes,
         })
+    }
+
+    pub(super) fn rest(&mut self) -> bool {
+        drop(self.stream.tls_mut().and_then(TlsConnection::take_session));
+        self.plain = Vec::new();
+        if let App::Http(h2, _) = &mut self.app {
+            h2.rest();
+        }
+        self.stream.rest()
     }
 
     pub(super) fn handshaking(&self) -> bool {
@@ -79,7 +91,17 @@ impl StreamConn {
         self.clearance.checking()
     }
 
-    pub(super) fn is_up(&self) -> bool {
+    pub(super) fn reached(&self) -> Reached {
+        if self.is_up() {
+            Reached::Service
+        } else if self.stream.is_connecting() {
+            Reached::Nothing
+        } else {
+            Reached::Host
+        }
+    }
+
+    fn is_up(&self) -> bool {
         self.stream.is_up() && self.clearance.is_given()
     }
 
@@ -196,7 +218,7 @@ impl StreamConn {
             .drive(&mut |data| app.take(plain, data, &mut arrived));
         let up = self.is_up() || read.is_ok() && self.cleared()?;
         let flushed = self.flush();
-        if let Some(tls) = self.stream.tls_mut().filter(|_| up) {
+        if let Some(tls) = self.stream.tls_mut().filter(|_| up && self.resumes) {
             self.app.keep_session(&self.key, tls);
         }
         let heard = read?;

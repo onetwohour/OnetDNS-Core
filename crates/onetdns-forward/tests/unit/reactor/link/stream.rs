@@ -19,7 +19,7 @@ fn dot(addr: SocketAddr) -> Upstream {
 
 fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> StreamConn {
     let scope = tls_cache_scope(trust);
-    StreamConn::open((&dot(addr)).into(), scope, trust).unwrap()
+    StreamConn::open((&dot(addr)).into(), scope, trust, true).unwrap()
 }
 
 fn turn(conn: &mut StreamConn) -> (bool, Vec<u64>) {
@@ -96,7 +96,8 @@ fn a_dnscrypt_connection_takes_one_packet() {
     let addr = listener.local_addr().unwrap();
     let server = Upstream::dnscrypt(addr, "2.dnscrypt-cert.test", [0; 32], None);
     let trust = Arc::new(TrustStore::empty());
-    let mut conn = StreamConn::open((&server).into(), tls_cache_scope(&trust), &trust).unwrap();
+    let mut conn =
+        StreamConn::open((&server).into(), tls_cache_scope(&trust), &trust, true).unwrap();
     assert!(conn.takes_queries() && conn.has_room(1, 0));
     let sent = conn.send(&[7], (&server).into(), |_| false).unwrap();
     assert!(!conn.takes_queries() && !conn.has_room(1, 1));

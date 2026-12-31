@@ -13,20 +13,17 @@ use super::super::testing::{
     memory_per_connection, self_signed_alpn, session_with, tls_service, Taking, LONGER_SECRETS,
 };
 
-fn serve(
-    tls: ServerConfig,
-    handler: Arc<NativeServer>,
-    oblivious: Option<Arc<ObliviousDoh>>,
-) -> StreamListener {
+fn serve(tls: ServerConfig, handler: Arc<NativeServer>, oblivious: ObliviousDoh) -> StreamListener {
     listen_with(tls, |handler| doh_serving(handler, oblivious), handler)
 }
 
 use std::io::{Read, Write};
 
+use onetdns_config::{Config, OhttpRelay};
 use onetdns_core::BlockResponse;
 use onetdns_core::SnapshotCell;
 use onetdns_filter::build_from_str;
-use onetdns_forward::odoh::{proxy_request_path, PublicConfig, Relay, TargetKey};
+use onetdns_forward::odoh::{proxy_request_path, PublicConfig, TargetKey};
 use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
 use onetdns_forward::{Forwarder, HttpServer, HttpVersion};
 use onetdns_http2::frame::{self, flags, frame_type, FrameHeader};
@@ -41,7 +38,6 @@ use crate::native::testing::AlwaysThrottle;
 use crate::native::Base;
 use crate::native::NativeServer;
 use crate::testing::{upstream_answering, CertifiedClient, CertifiedClients, PathTokens};
-use crate::transport::oblivious::relay::Destination;
 use crate::transport::oblivious::ObliviousDoh;
 
 fn native_handler() -> Arc<NativeServer> {
@@ -150,7 +146,7 @@ fn doh_post(
 #[test]
 fn a_path_token_names_the_doh_client_only_while_a_client_entry_lists_it() {
     let (tls, trust) = self_signed();
-    let l = serve(tls, PathTokens::server(), None);
+    let l = serve(tls, PathTokens::server(), ObliviousDoh::default());
     let query = crate::testing::query(0, PathTokens::BLOCKED);
     PathTokens::assert_checked(|path| {
         let (status, body) = doh_post(l.addr(), trust.clone(), path, None, &query);
@@ -165,7 +161,7 @@ fn a_path_token_names_the_doh_client_only_while_a_client_entry_lists_it() {
 fn doh_h2_over_self_tls_resolves() {
     let (tls, trust) = self_signed();
     let handler = native_handler();
-    let l = serve(tls, handler, None);
+    let l = serve(tls, handler, ObliviousDoh::default());
 
     let query = Message::query(
         0x7777,
@@ -197,7 +193,7 @@ fn a_client_certificate_identifies_the_doh_client() {
     let clients = CertifiedClients::new();
     let (tls, trust) = self_signed();
     let tls = tls.with_client_ca(clients.ca.clone());
-    let l = serve(tls, clients.server(), None);
+    let l = serve(tls, clients.server(), ObliviousDoh::default());
     let post = |path: &str, name: &str, client: &CertifiedClient| {
         let query = Message::query(0, ApName::from_str(name).unwrap(), RecordType::A);
         let query = query.try_encode().unwrap();
@@ -255,9 +251,8 @@ fn https_post_path_h1(
     https_h1(addr, trust, &req)
 }
 
-fn odoh_target() -> Arc<ObliviousDoh> {
-    let key = TargetKey::new(PrivateKey::generate());
-    Arc::new(ObliviousDoh::target(key))
+fn odoh_target() -> ObliviousDoh {
+    ObliviousDoh::target(TargetKey::new(PrivateKey::generate()))
 }
 
 fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Vec<u8>) {
@@ -308,7 +303,7 @@ fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Ve
 /// RFC 8446: only close_notify tells the response was not cut.
 fn a_doh_connection_ends_with_close_notify() {
     let (tls, trust) = self_signed_alpn(vec![b"http/1.1".to_vec()]);
-    let l = serve(tls, native_handler(), None);
+    let l = serve(tls, native_handler(), ObliviousDoh::default());
     let query = Message::query(7, ApName::from_str("allowed.test").unwrap(), RecordType::A)
         .try_encode()
         .unwrap();
@@ -342,7 +337,7 @@ fn a_doh_connection_ends_with_close_notify() {
 #[test]
 fn odoh_queries_resolve_through_the_doh_listener() {
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let l = serve(tls, native_handler(), Some(odoh_target()));
+    let l = serve(tls, native_handler(), odoh_target());
 
     let get =
         b"GET /.well-known/odohconfigs HTTP/1.1\r\nHost: dns.test\r\nConnection: close\r\n\r\n";
@@ -390,7 +385,7 @@ fn odoh_queries_resolve_through_the_doh_listener() {
 fn ohttp_requests_resolve_through_the_doh_listener() {
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let gateway = ObliviousDoh::gateway(GatewayKey::new(PrivateKey::generate()));
-    let l = serve(tls, native_handler(), Some(Arc::new(gateway)));
+    let l = serve(tls, native_handler(), gateway);
 
     let get = b"GET /.well-known/ohttp-gateway HTTP/1.1\r\nHost: dns.test\r\nAccept: application/ohttp-keys\r\nConnection: close\r\n\r\n";
     let (head, keys) = https_h1(l.addr(), trust.clone(), get);
@@ -496,17 +491,15 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
 #[test]
 fn odoh_proxy_relays_only_to_listed_targets() {
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let target = serve(tls.clone(), native_handler(), Some(odoh_target()));
-    let listed = format!("https://{}/dns-query#dns.test", target.addr());
+    let target = serve(tls.clone(), native_handler(), odoh_target());
+    let cfg = Config {
+        odoh_proxy_targets: vec![format!("https://{}/dns-query#dns.test", target.addr())],
+        ..Config::default()
+    };
     let serve_proxy = |acl: IpAcl| {
-        serve(
-            tls.clone(),
-            native_handler_with(acl),
-            Some(Arc::new(ObliviousDoh::proxy(
-                Relay::with_trust(trust.clone()),
-                &[&listed],
-            ))),
-        )
+        let handler = native_handler_with(acl);
+        handler.relay_to(&cfg, &trust);
+        serve(tls.clone(), handler, ObliviousDoh::default())
     };
     let proxy = serve_proxy(IpAcl::allow_all());
 
@@ -610,22 +603,23 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let key = GatewayKey::new(PrivateKey::generate());
     let keys = key.keys().to_vec();
-    let service = Some(Arc::new(ObliviousDoh::gateway(key)));
-    let gateway = serve(tls.clone(), native_handler(), service);
+    let gateway = serve(tls.clone(), native_handler(), ObliviousDoh::gateway(key));
     let resource = format!(
         "https://{}{}#dns.test",
         gateway.addr(),
         onetdns_http2::OHTTP_GATEWAY_PATH
     );
+    let cfg = Config {
+        ohttp_relays: vec![OhttpRelay {
+            path: "/relay".into(),
+            gateway: resource,
+        }],
+        ..Config::default()
+    };
     let serve_relay = |acl: IpAcl| {
-        serve(
-            tls.clone(),
-            native_handler_with(acl),
-            Some(Arc::new(ObliviousDoh {
-                ohttp_relays: vec![("/relay".into(), Destination::new(&resource).unwrap())],
-                ..ObliviousDoh::relaying_by(Relay::with_trust(trust.clone()))
-            })),
-        )
+        let handler = native_handler_with(acl);
+        handler.relay_to(&cfg, &trust);
+        serve(tls.clone(), handler, ObliviousDoh::default())
     };
     let relay = serve_relay(IpAcl::allow_all());
 
@@ -716,7 +710,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
 fn doh_h1_over_self_tls_resolves() {
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let handler = native_handler();
-    let l = serve(tls, handler, None);
+    let l = serve(tls, handler, ObliviousDoh::default());
 
     let query = Message::query(
         0x4242,
@@ -734,7 +728,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
     let dropping = || IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]);
     let handler = native_handler_with(dropping());
     let (tls, trust) = self_signed();
-    let l = serve(tls, handler.clone(), None);
+    let l = serve(tls, handler.clone(), ObliviousDoh::default());
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
@@ -801,7 +795,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
 fn what_has_no_answer_in_dns_is_a_bad_request_and_the_rest_a_dns_error() {
     let _alone = counting();
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let l = serve(tls, native_handler(), None);
+    let l = serve(tls, native_handler(), ObliviousDoh::default());
     let query = crate::testing::query(7, "allowed.test");
     let mut response = query.clone();
     response[2] |= 0x80;
@@ -830,10 +824,10 @@ fn what_has_no_answer_in_dns_is_a_bad_request_and_the_rest_a_dns_error() {
 }
 
 fn doh(handler: Arc<NativeServer>) -> Doh {
-    doh_serving(handler, None)
+    doh_serving(handler, ObliviousDoh::default())
 }
 
-fn doh_serving(handler: Arc<NativeServer>, oblivious: Option<Arc<ObliviousDoh>>) -> Doh {
+fn doh_serving(handler: Arc<NativeServer>, oblivious: ObliviousDoh) -> Doh {
     Doh {
         service: http_service(handler, oblivious),
         dashboard: None,
@@ -976,8 +970,7 @@ fn an_http1_query_without_an_answer_ends_its_connection() {
 fn target_session(lane: Arc<dyn Handler>) -> (TlsStream<TestSession>, PublicConfig) {
     let key = TargetKey::new(PrivateKey::generate());
     let config = PublicConfig::from_configs(&key.configs()).unwrap();
-    let service = Arc::new(ObliviousDoh::target(key));
-    let protocol = |handler| doh_serving(handler, Some(service));
+    let protocol = |handler| doh_serving(handler, ObliviousDoh::target(key));
     let (tls, agreed) = agreed(b"h2");
     let mut session = session_with(tls, protocol, lane);
     let client = client_handshake(&mut session, agreed).unwrap();
@@ -1064,6 +1057,39 @@ fn a_transfer_behind_a_proxy_is_refused() {
     assert_eq!((answer.header.id, answer.header.rcode), (7, 5));
 }
 
+const RELAYED: &[u8] = b"POST /dns-query?targethost=odoh.example&targetpath=/q HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/oblivious-dns-message\r\nContent-Length: 6\r\n\r\nsealed";
+
+fn relaying_handler() -> Arc<NativeServer> {
+    let handler = native_handler();
+    let cfg = Config {
+        odoh_proxy_targets: vec!["https://odoh.example/q".into()],
+        ..Config::default()
+    };
+    handler.relay_to(&cfg, TrustStore::system());
+    handler
+}
+
+#[test]
+fn a_relay_the_lane_has_no_room_for_waits_on_its_connection() {
+    let lane = Arc::new(Taking {
+        later: true,
+        ..Taking::default()
+    });
+    let (tls, agreed) = agreed(b"http/1.1");
+    let mut session = session_with(tls, |_| doh(relaying_handler()), lane.clone());
+    let mut client = client_handshake(&mut session, agreed).unwrap();
+    session.out.clear();
+    client.write_app(&mut session, RELAYED).unwrap();
+    assert_eq!((session.next, session.out.len()), (Next::Room, 0));
+    lane.room.store(1, std::sync::atomic::Ordering::Relaxed);
+    session.receive(b"");
+    assert_eq!(lane.room.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let relayed = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nopened";
+    session.session.answer(0, relayed, &mut session.out);
+    let answer = client.read_app(&mut session).unwrap();
+    assert!(answer.ends_with(b"\r\n\r\nopened"));
+}
+
 #[test]
 fn relays_pass_admission_before_anything_is_sent() {
     let here = || vec!["127.0.0.0/8".parse().unwrap()];
@@ -1076,16 +1102,13 @@ fn relays_pass_admission_before_anything_is_sent() {
         (&throttling, Some("429")),
     ];
     for (change, told) in changes {
-        let handler = native_handler();
-        let proxy = ObliviousDoh::proxy(Relay::default(), &["https://odoh.example/q"]);
-        let protocol = |_| doh_serving(handler.clone(), Some(Arc::new(proxy)));
+        let handler = relaying_handler();
         let (tls, agreed) = agreed(b"http/1.1");
-        let mut session = session_with(tls, protocol, Arc::new(Taking::default()));
+        let mut session = session_with(tls, |_| doh(handler.clone()), handler.clone());
         let mut client = client_handshake(&mut session, agreed).unwrap();
         change(&handler);
         session.out.clear();
-        let request = b"POST /dns-query?targethost=odoh.example&targetpath=/q HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/oblivious-dns-message\r\nContent-Length: 6\r\n\r\nsealed";
-        client.write_app(&mut session, request).unwrap();
+        client.write_app(&mut session, RELAYED).unwrap();
         assert_eq!(session.next, Next::End);
         let status = (!session.out.is_empty()).then(|| {
             let answer = client.read_app(&mut session).unwrap();
@@ -1093,29 +1116,7 @@ fn relays_pass_admission_before_anything_is_sent() {
             answer.split(' ').nth(1).unwrap().to_string()
         });
         assert_eq!(status.as_deref(), told);
-        session.out.clear();
-        let relayed = b"HTTP/1.1 200 OK\r\n\r\n";
-        session.session.answer(0, relayed, &mut session.out);
-        assert!(session.out.is_empty(), "relayed anyway: {told:?}");
     }
-}
-
-#[test]
-fn a_message_being_relayed_counts_against_its_connection() {
-    let proxy = ObliviousDoh::proxy(Relay::default(), &["https://127.0.0.1:1/q"]);
-    let protocol = |_| doh_serving(native_handler(), Some(Arc::new(proxy)));
-    let (tls, agreed) = agreed(b"http/1.1");
-    let mut session = session_with(tls, protocol, Arc::new(Taking::default()));
-    let mut client = client_handshake(&mut session, agreed).unwrap();
-    let sealed = [0; 4096];
-    let head = format!(
-        "POST /dns-query?targethost=127.0.0.1:1&targetpath=/q HTTP/1.1\r\nHost: dns.test\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
-        onetdns_http2::ODOH_MEDIA_TYPE,
-        sealed.len()
-    );
-    let request = [head.as_bytes(), &sealed].concat();
-    client.write_app(&mut session, &request).unwrap();
-    assert!(session.queries.in_flight() >= sealed.len());
 }
 
 #[test]
@@ -1174,7 +1175,7 @@ fn a_turn_opens_only_one_sealed_query() {
 #[test]
 fn a_stopped_listener_sends_its_h2_clients_away_before_it_closes() {
     let (tls, trust) = self_signed();
-    let mut l = serve(tls, native_handler(), None);
+    let mut l = serve(tls, native_handler(), ObliviousDoh::default());
     let mut tcp = TcpStream::connect(l.addr()).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let config = ClientConfig {

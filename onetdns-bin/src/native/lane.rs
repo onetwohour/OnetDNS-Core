@@ -8,11 +8,12 @@ use onetdns_core::isolation::catch_request;
 use onetdns_core::memory::{queue_room, shrink, shrink_after};
 use onetdns_core::poll::Ready;
 use onetdns_proto::{Message, RecordType, Writer};
-use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag};
+use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, Relay, RequestCtx, Tag};
 
 use crate::native::handler::{asks_transfer, is_signed};
 use crate::native::net::{aside, Cx, LaneNet};
 use crate::native::observe::{tap, QueryLog};
+use crate::native::relay::relay;
 use crate::native::wire::Conditions;
 use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
@@ -24,19 +25,22 @@ struct ServerLane<'a, S, F> {
     tasks: Vec<Option<Task<'a, F>>>,
     /// May still name slots cut off the end of `tasks`.
     free: Vec<usize>,
-    waiting_queries: usize,
+    waiting: usize,
     spare: Vec<Work<F>>,
 }
 
 type Work<F> = Pin<Box<Option<F>>>;
+type Aside<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
 enum Task<'a, F> {
     Query(Asker, Work<F>),
-    Renewal(Pin<Box<dyn Future<Output = ()> + 'a>>),
+    Relay(Asker, Aside<'a>),
+    Renewal(Aside<'a>),
 }
 
 struct LaneQuery {
     asker: Asker,
+    limit: u16,
     identity: Option<Box<str>>,
     received: Instant,
     /// Kept for what looks at more than the message says: its length, or a signature over it.
@@ -55,7 +59,7 @@ pub(super) fn open<'a>(server: &'a NativeServer, net: Rc<LaneNet<'a>>) -> impl L
         start: move |query| serve(server, &shared, query),
         tasks: Vec::new(),
         free: Vec::new(),
-        waiting_queries: 0,
+        waiting: 0,
         spare: Vec::new(),
     }
 }
@@ -88,6 +92,7 @@ fn serve<'a>(
             return;
         };
         let mut out = net.out.borrow_mut();
+        out.limit_to(query.limit.into());
         let transport = ctx.transport;
         let wire = server.write_reply(request, transport, &reply, under.tag(), &mut out);
         log.sent(wire);
@@ -150,11 +155,11 @@ where
         let asker = Asker {
             src: ctx.src,
             transport: ctx.transport,
-            limit: out.limit() as u16,
             tag,
         };
         let query = LaneQuery {
             asker,
+            limit: out.limit() as u16,
             identity: ctx.auth_identity.map(Box::from),
             received,
             raw: keep_what_answers(&mut request, packet, &under.features),
@@ -168,7 +173,7 @@ where
         work.set(Some((self.start)(query)));
         let disposition = if !self.net.writing(out, || run_query(&self.net, &mut work)) {
             self.tasks[slot] = Some(Task::Query(asker, work));
-            self.waiting_queries += 1;
+            self.waiting += 1;
             LaneDisposition::Submitted
         } else {
             let refused = out.buf.is_empty() && self.net.refused();
@@ -179,6 +184,54 @@ where
             } else {
                 LaneDisposition::Respond
             }
+        };
+        self.renew(now.instant);
+        disposition
+    }
+
+    fn relay(
+        &mut self,
+        asked: Relay<'_>,
+        ctx: &RequestCtx<'_>,
+        tag: Tag,
+        now: Now,
+        out: &mut Writer,
+    ) -> LaneDisposition {
+        let under = self.under.get_or_insert_with(|| self.server.conditions());
+        let features = under.features.clone();
+        let to = match features.relays.find(asked.to) {
+            Ok(to) => to.clone(),
+            Err(refused) => {
+                refused.write_http1(&mut out.buf);
+                return LaneDisposition::Respond;
+            }
+        };
+        let slot = self.slot();
+        self.net.start(slot, now.instant, asked.message.len());
+        if !self.net.admit(None) {
+            self.release(slot);
+            return LaneDisposition::Full;
+        }
+        if let Err(refused) = self.server.admit_relay(&features, ctx) {
+            self.release(slot);
+            refused.write_http1(&mut out.buf);
+            return LaneDisposition::Respond;
+        }
+        let (net, message) = (self.net.clone(), asked.message.to_vec());
+        let mut work: Aside<'a> = Box::pin(relay(net, features, to, message));
+        let ended = self.net.writing(out, || run(&self.net, work.as_mut()));
+        let disposition = if ended {
+            self.release(slot);
+            LaneDisposition::Respond
+        } else {
+            let asker = Asker {
+                src: ctx.src,
+                transport: ctx.transport,
+                tag,
+            };
+            self.tasks[slot] = Some(Task::Relay(asker, work));
+            self.waiting += 1;
+            LaneDisposition::Submitted
         };
         self.renew(now.instant);
         disposition
@@ -200,7 +253,7 @@ where
         sink: &mut dyn LaneSink,
     ) {
         let net = self.net.clone();
-        let busiest = self.waiting_queries;
+        let busiest = self.waiting;
         net.advance(ready, now);
         net.writing(out, || loop {
             while let Some(slot) = net.next_woken() {
@@ -229,21 +282,24 @@ impl<'a, S, F: Future<Output = ()>> ServerLane<'a, S, F> {
 
     fn resume(&mut self, slot: usize, sink: &mut dyn LaneSink) {
         let ended = match self.tasks.get_mut(slot).and_then(Option::as_mut) {
-            Some(Task::Query(asker, work)) => {
-                let limit = usize::from(asker.limit);
-                self.net.out.borrow_mut().limit_to(limit);
-                run_query(&self.net, work)
-            }
-            Some(Task::Renewal(work)) => run(&self.net, work.as_mut()),
+            Some(Task::Query(_, work)) => run_query(&self.net, work),
+            Some(Task::Relay(_, work) | Task::Renewal(work)) => run(&self.net, work.as_mut()),
             None => false,
         };
         if !ended {
             return;
         }
-        if let Some(Task::Query(asker, work)) = self.tasks[slot].take() {
+        let asker = match self.tasks[slot].take() {
+            Some(Task::Query(asker, work)) => {
+                self.spare.push(work);
+                Some(asker)
+            }
+            Some(Task::Relay(asker, _)) => Some(asker),
+            _ => None,
+        };
+        if let Some(asker) = asker {
             sink.answer(&asker, &mut self.net.out.borrow_mut().buf);
-            self.spare.push(work);
-            self.waiting_queries -= 1;
+            self.waiting -= 1;
         }
         self.release(slot);
     }
@@ -275,9 +331,8 @@ impl<'a, S, F: Future<Output = ()>> ServerLane<'a, S, F> {
         if slots == 0 {
             self.free.clear();
         }
-        if let Some(room) = queue_room(busiest, self.waiting_queries + self.spare.len()) {
-            self.spare
-                .truncate(room.saturating_sub(self.waiting_queries));
+        if let Some(room) = queue_room(busiest, self.waiting + self.spare.len()) {
+            self.spare.truncate(room.saturating_sub(self.waiting));
         }
         shrink(&mut self.spare);
         shrink_after(&mut self.tasks, busiest);

@@ -5,7 +5,7 @@ use std::sync::mpsc;
 
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::upstream::Pool as Rooms;
-use onetdns_forward::Strategy;
+use onetdns_forward::{Forwarder, Strategy};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use onetdns_recurse::Recursor;
 use onetdns_runtime::{LaneDisposition, RequestCtx, Transport};

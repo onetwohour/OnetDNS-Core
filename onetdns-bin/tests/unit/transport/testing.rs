@@ -20,7 +20,7 @@ use onetdns_quic::{h3, qpack, varint, Connection};
 use onetdns_runtime::stream::{
     PlainDns, QueryService, Service, StreamConfig, StreamListener, Streams, TestSession,
 };
-use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag};
+use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, Relay, RequestCtx, Tag};
 use onetdns_security::IpAcl;
 use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, ServerConfig, TlsConnection, TlsError,
@@ -94,6 +94,21 @@ impl Handler for Taking {
 
 struct TakingLane<'a>(&'a Taking);
 
+impl TakingLane<'_> {
+    fn take(&self, message: &[u8], out: &mut Writer) -> LaneDisposition {
+        let room = self.0.room.load(Ordering::Relaxed);
+        if room == 0 {
+            return LaneDisposition::Full;
+        }
+        self.0.room.store(room - 1, Ordering::Relaxed);
+        if self.0.later {
+            return LaneDisposition::Submitted;
+        }
+        out.buf.extend_from_slice(message);
+        LaneDisposition::Respond
+    }
+}
+
 impl Lane for TakingLane<'_> {
     fn submit(
         &mut self,
@@ -104,16 +119,18 @@ impl Lane for TakingLane<'_> {
         _: Now,
         out: &mut Writer,
     ) -> LaneDisposition {
-        let room = self.0.room.load(Ordering::Relaxed);
-        if room == 0 {
-            return LaneDisposition::Full;
-        }
-        self.0.room.store(room - 1, Ordering::Relaxed);
-        if self.0.later {
-            return LaneDisposition::Submitted;
-        }
-        out.buf.extend_from_slice(packet);
-        LaneDisposition::Respond
+        self.take(packet, out)
+    }
+
+    fn relay(
+        &mut self,
+        relay: Relay<'_>,
+        _: &RequestCtx<'_>,
+        _: Tag,
+        _: Now,
+        out: &mut Writer,
+    ) -> LaneDisposition {
+        self.take(relay.message, out)
     }
 }
 
@@ -306,14 +323,11 @@ pub(super) fn self_signed_alpn(alpn: Vec<Vec<u8>>) -> (ServerConfig, Arc<TrustSt
     (cfg, trust)
 }
 
-pub(super) fn http_service(
-    handler: Arc<NativeServer>,
-    oblivious: Option<Arc<ObliviousDoh>>,
-) -> HttpService {
+pub(super) fn http_service(handler: Arc<NativeServer>, oblivious: ObliviousDoh) -> HttpService {
     HttpService {
         handler,
         path: "/dns-query".into(),
-        oblivious,
+        oblivious: Arc::new(oblivious),
     }
 }
 

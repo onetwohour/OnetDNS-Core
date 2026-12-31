@@ -24,6 +24,7 @@ mod lane;
 mod net;
 mod observe;
 mod query;
+mod relay;
 mod response;
 mod views;
 mod wire;
@@ -37,7 +38,7 @@ pub(crate) use backend::{
 pub use backend::{Base, ForwardSlot, Recursion, ResolveFailure, ResolveOutcome};
 pub(crate) use net::{aside, Cx, LaneNet};
 pub(crate) use observe::{AnsweredBy, QueryLog};
-pub(crate) use query::RelayAdmission;
+pub(crate) use relay::Relays;
 pub(crate) use response::{
     block_rcode, error_resp, local_only_negative_response, minimize, negative_soa, rcode_str,
     retarget,
@@ -158,6 +159,7 @@ pub struct NativeFeatures {
     pub(crate) recursion_offered: bool,
 
     pub(crate) admission: Admission,
+    pub(crate) relays: Arc<Relays>,
     pub(crate) chain: Arc<Chain>,
     pub(crate) wire: wire::Gates,
 }

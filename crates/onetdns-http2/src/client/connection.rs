@@ -94,7 +94,7 @@ impl H2Connection {
             && len <= self.stream_window
     }
 
-    pub(crate) fn rest(&mut self) {
+    pub fn rest(&mut self) {
         self.out.shrink_to_fit();
         self.fields = Fields::default();
     }

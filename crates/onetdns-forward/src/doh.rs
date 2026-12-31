@@ -2,45 +2,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_http2::{H2Client, H2Error};
-use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore};
+use onetdns_tls::{
+    client_handshake, ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore,
+};
 
-use crate::connect::{connect_tls, TlsFailure, TlsKey, UpstreamTcp};
-use crate::trust::TlsCacheScope;
+use crate::connect::{connect_upstream, TlsKey};
+use crate::trust::{RevocationCheck, TlsCacheScope};
 use crate::ForwardError;
-
-pub(crate) struct DohConn {
-    pub(crate) client: H2Client<TlsStream<UpstreamTcp>>,
-
-    pub(crate) rtt_hint: Duration,
-}
-
-impl DohConn {
-    pub(crate) fn rest(&mut self) {
-        drop(self.client.stream_mut().take_session());
-        self.client.stream_mut().rest();
-        self.client.rest();
-    }
-}
-
-pub(crate) enum ConnectError {
-    Tcp(ForwardError),
-    Tls(onetdns_tls::TlsError),
-    Revoked(ForwardError),
-    Preface,
-}
-
-impl From<TlsFailure> for ConnectError {
-    fn from(failure: TlsFailure) -> Self {
-        match failure {
-            TlsFailure::Tcp(error) => ConnectError::Tcp(error),
-            TlsFailure::Handshake(error) => ConnectError::Tls(error),
-            TlsFailure::Revoked(error) => ConnectError::Revoked(error),
-        }
-    }
-}
 
 thread_local! {
     static SESSIONS: RefCell<HashMap<TlsKey, TlsSession>> = RefCell::new(HashMap::new());
@@ -52,18 +23,6 @@ pub(crate) fn keep_session(key: &TlsKey, tls: &mut onetdns_tls::TlsConnection) {
     }
 }
 
-pub(crate) fn connect_h2(
-    (addr, server_name): (SocketAddr, &str),
-    deadline: Instant,
-    trust: &Arc<TrustStore>,
-    scope: TlsCacheScope,
-) -> Result<DohConn, ConnectError> {
-    let cfg = h2_config(server_name, trust, scope.key_exchange(), None);
-    let (tcp, tls, rtt_hint) = connect_tls(addr, cfg, deadline)?;
-    let client = H2Client::connect(TlsStream::new(tls, tcp)).map_err(|_| ConnectError::Preface)?;
-    Ok(DohConn { client, rtt_hint })
-}
-
 /// Without a session, so the server cannot tell one fetch from another client's.
 pub(crate) fn key_configs(
     (addr, server_name): (SocketAddr, &str),
@@ -72,13 +31,14 @@ pub(crate) fn key_configs(
     scope: TlsCacheScope,
     deadline: Instant,
 ) -> Result<Vec<u8>, ForwardError> {
-    let mut conn =
-        connect_h2((addr, server_name), deadline, trust, scope).map_err(|error| match error {
-            ConnectError::Tcp(error) | ConnectError::Revoked(error) => error,
-            ConnectError::Tls(error) => ForwardError::Io(format!("TLS handshake failed: {error}")),
-            ConnectError::Preface => ForwardError::Io("HTTP/2 preface".into()),
-        })?;
-    let configs = conn.client.key_configs(server_name, path);
+    let cfg = h2_config(server_name, trust, scope.key_exchange(), None);
+    let mut tcp = connect_upstream(addr, deadline)?;
+    let mut tls = client_handshake(&mut tcp, cfg).map_err(ForwardError::Tls)?;
+    RevocationCheck::current()
+        .run(tls.verified_chain(), server_name)
+        .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))?;
+    let configs = H2Client::connect(TlsStream::new(tls, tcp))
+        .and_then(|mut client| client.key_configs(server_name, path));
     configs.map_err(|error| match error {
         H2Error::BadStatus(status) => ForwardError::Io(format!("Key config status {status}")),
         H2Error::NoRoom => ForwardError::Busy,
@@ -107,14 +67,6 @@ fn h2_config(
         key_exchange,
         ..Default::default()
     }
-}
-
-pub(crate) fn arm_probe(conn: &mut DohConn, deadline: Instant) {
-    let probe_deadline = crate::deadline::kept_try_until(conn.rtt_hint, deadline);
-    conn.client
-        .stream_mut()
-        .inner_mut()
-        .set_deadline(probe_deadline);
 }
 
 #[cfg(test)]

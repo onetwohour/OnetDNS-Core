@@ -148,7 +148,6 @@ impl Lane for Taken<'_> {
         let asker = Asker {
             src: ctx.src,
             transport: ctx.transport,
-            limit: u16::MAX,
             tag,
         };
         self.queries.push((asker, packet.into()));

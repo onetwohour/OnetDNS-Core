@@ -149,9 +149,9 @@ fn a_query_kept_whole_is_counted_whole() {
             asker: Asker {
                 src: ctx.src,
                 transport: ctx.transport,
-                limit: 0,
                 tag: Tag::default(),
             },
+            limit: 0,
             identity: None,
             received: Instant::now(),
             raw: keep_what_answers(&mut request, &wire, &under.features),
@@ -1269,7 +1269,7 @@ fn what_held_a_burst_of_queries_is_given_back_after_it() {
         start: |_: LaneQuery| std::future::ready(()),
         tasks: Vec::with_capacity(BURST),
         free: Vec::with_capacity(BURST),
-        waiting_queries: 0,
+        waiting: 0,
         spare: (0..BURST)
             .map(|_| Box::pin(None::<std::future::Ready<()>>))
             .collect(),

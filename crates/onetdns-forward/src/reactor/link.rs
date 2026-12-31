@@ -2,17 +2,18 @@ mod stream;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use onetdns_core::instant_after;
 use onetdns_core::poll::{AsSocket, Interest, Pipe, Poller, Watch, WAITER};
 use onetdns_core::timers::Timers;
-use onetdns_core::upstream::left;
+use onetdns_core::upstream::{self, left};
 use onetdns_http2::ObliviousMedia;
+use onetdns_tls::TrustStore;
 
-use super::Ask;
 use crate::connect::outgoing_bind;
+use crate::idle::{self, Idle, SharedIdle};
 use crate::quic::{self, QuicConn};
 use crate::reply::Reply;
 use crate::stats::{UpstreamStat, Waited};
@@ -25,11 +26,20 @@ use stream::StreamConn;
 pub(super) const LINK: u32 = WAITER >> 1;
 
 #[derive(Clone, Copy)]
-struct LinkServer<'a> {
-    endpoint: &'a Endpoint,
-    name: &'a str,
-    path: &'a str,
-    protocol: Protocol,
+pub(super) struct LinkServer<'a> {
+    pub endpoint: &'a Endpoint,
+    pub name: &'a str,
+    pub path: &'a str,
+    pub protocol: Protocol,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Destination<'a> {
+    pub server: LinkServer<'a>,
+    pub stat: &'a Arc<UpstreamStat>,
+    pub trust: &'a Arc<TrustStore>,
+    pub timeout: Duration,
+    pub shared: bool,
 }
 
 impl<'a> From<&'a Upstream> for LinkServer<'a> {
@@ -65,8 +75,8 @@ impl<'a> From<&'a Upstream> for LinkServer<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Protocol {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Protocol {
     Tcp,
     Dot,
     Http2(Option<ObliviousMedia>),
@@ -106,10 +116,11 @@ impl Protocol {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Peer {
     source: SocketAddr,
     endpoint: Endpoint,
-    name: Box<str>,
+    name: Arc<str>,
     protocol: Protocol,
     scope: TlsCacheScope,
 }
@@ -141,10 +152,11 @@ impl Conn {
         }
     }
 
-    fn is_up(&self) -> bool {
+    fn reached(&self) -> Reached {
         match self {
-            Conn::Quic(quic) => quic.is_up(),
-            Conn::Stream(stream) => stream.is_up(),
+            Conn::Quic(quic) if quic.is_up() => Reached::Service,
+            Conn::Quic(_) => Reached::Nothing,
+            Conn::Stream(stream) => stream.reached(),
         }
     }
 
@@ -177,10 +189,17 @@ impl Conn {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reached {
+    Nothing,
+    Host,
+    Service,
+}
+
 struct Link {
     peer: Peer,
     stat: Arc<UpstreamStat>,
-    conn: Result<Conn, ForwardError>,
+    conn: Result<Conn, (ForwardError, Reached)>,
     /// As long as a query has across its upstreams, so the next can use the connection.
     connect_by: Instant,
     /// Silence until then on a link that was idle is taken for a dead one.
@@ -193,6 +212,7 @@ struct Link {
     check: Watch,
     noted_connect_failure: bool,
     touched: bool,
+    shared: bool,
 }
 
 #[derive(Default)]
@@ -232,15 +252,9 @@ struct Sent {
 }
 
 impl Link {
-    fn open(
-        server: LinkServer<'_>,
-        stat: &Arc<UpstreamStat>,
-        scope: TlsCacheScope,
-        ask: &Ask,
-        now: Instant,
-    ) -> Result<Self, ForwardError> {
-        let trust = ask.forwarder.trust_store();
-        let source = outgoing_bind(server.endpoint.addr());
+    fn open(to: Destination<'_>, peer: Peer, now: Instant) -> Result<Self, ForwardError> {
+        let Destination { server, trust, .. } = to;
+        let scope = peer.scope;
         let conn = match (server.endpoint, server.protocol) {
             (&Endpoint::Direct(addr), Protocol::Quic(protocol)) => {
                 let key = quic::Key {
@@ -252,7 +266,7 @@ impl Link {
                 Conn::Quic(QuicConn::open(key, trust, now)?)
             }
             (Endpoint::Direct(_), _) | (_, Protocol::Dot | Protocol::Http2(None)) => {
-                Conn::Stream(StreamConn::open(server, scope, trust)?)
+                Conn::Stream(StreamConn::open(server, scope, trust, !to.shared)?)
             }
             // Sending these directly would go around the proxy the operator chose.
             (Endpoint::Socks5 { .. }, _) => {
@@ -262,16 +276,10 @@ impl Link {
             }
         };
         Ok(Link {
-            peer: Peer {
-                source,
-                endpoint: server.endpoint.clone(),
-                name: server.name.into(),
-                protocol: server.protocol,
-                scope,
-            },
-            stat: stat.clone(),
+            peer,
+            stat: to.stat.clone(),
             conn: Ok(conn),
-            connect_by: instant_after(now, ask.forwarder.timeout()),
+            connect_by: instant_after(now, to.timeout),
             check_by: None,
             heard: now,
             answered: false,
@@ -281,11 +289,34 @@ impl Link {
             check: Watch::default(),
             noted_connect_failure: false,
             touched: false,
+            shared: to.shared,
         })
     }
 
+    fn reached(&self) -> Reached {
+        self.conn
+            .as_ref()
+            .map_or_else(|(_, reached)| *reached, Conn::reached)
+    }
+
     fn is_up(&self) -> bool {
-        self.conn.as_ref().is_ok_and(Conn::is_up)
+        self.conn.is_ok() && self.reached() == Reached::Service
+    }
+
+    fn rests(&mut self) -> bool {
+        let settled = self.streams.is_empty() && self.is_up();
+        settled
+            && match &mut self.conn {
+                Ok(Conn::Stream(stream)) => stream.rest(),
+                Ok(Conn::Quic(_)) | Err(_) => false,
+            }
+    }
+
+    fn unfollow(&mut self, poller: &Poller) -> bool {
+        let Ok(conn) = &self.conn else {
+            return false;
+        };
+        self.watch.end(poller, conn.socket()).is_ok()
     }
 
     /// Some TCP servers answer one query a connection, so those that answer more have to show it.
@@ -337,7 +368,7 @@ impl Link {
     ) -> Result<Sent, ForwardError> {
         let reused = self.is_up();
         let alone = reused && self.streams.is_empty();
-        let stream = match self.conn.as_mut().map_err(|error| error.clone())? {
+        let stream = match self.conn.as_mut().map_err(|(error, _)| error.clone())? {
             Conn::Quic(quic) => quic.send(packet, server.name, server.path),
             Conn::Stream(stream) => {
                 if alone {
@@ -424,7 +455,7 @@ impl Link {
     fn time_out(&mut self, stream: u64, woken: &mut Vec<usize>) {
         self.note_connect_failure(&ForwardError::Timeout);
         let sent = self.streams.get(&stream).map(|stream| stream.sent);
-        let judged = matches!(&self.conn, Ok(Conn::Stream(stream)) if stream.is_up());
+        let judged = matches!(self.conn, Ok(Conn::Stream(_))) && self.is_up();
         if judged && sent.is_some_and(|sent| self.heard <= sent) {
             self.fail_as_silent(woken);
         }
@@ -442,7 +473,7 @@ impl Link {
         }
         self.note_connect_failure(&error);
         woken.extend(self.streams.values().map(|stream| stream.exchange));
-        self.conn = Err(error);
+        self.conn = Err((error, self.reached()));
     }
 
     fn note_connect_failure(&mut self, error: &ForwardError) {
@@ -454,6 +485,26 @@ impl Link {
         let label = peer.protocol.label();
         note_upstream_connect_failure(label, &peer.endpoint, &peer.name, error);
     }
+}
+
+impl Idle<Peer> for Link {
+    fn still_open(&mut self, _: &Peer) -> bool {
+        self.drive(Instant::now(), &mut Vec::new());
+        self.takes_more()
+    }
+}
+
+/// RFC 9230: shared by all clients, so a target cannot group queries by connection.
+fn pool() -> &'static SharedIdle<Peer, Link> {
+    static POOL: OnceLock<SharedIdle<Peer, Link>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        upstream::on_shortage(idle::close_one);
+        SharedIdle::new()
+    })
+}
+
+pub(crate) fn close_shared() -> bool {
+    pool().close_one()
 }
 
 pub(super) struct Links<'a> {
@@ -481,15 +532,13 @@ impl<'a> Links<'a> {
 
     fn link_for(
         &mut self,
-        ask: &Ask,
-        upstream: usize,
+        to: Destination<'_>,
         len: usize,
         avoid: Option<usize>,
         now: Instant,
     ) -> Result<usize, ForwardError> {
-        let server = LinkServer::from(&ask.forwarder.upstreams()[upstream]);
-        let stat = ask.forwarder.stat(upstream);
-        let scope = tls_cache_scope(ask.forwarder.trust_store());
+        let Destination { server, stat, .. } = to;
+        let scope = tls_cache_scope(to.trust);
         let source = outgoing_bind(server.endpoint.addr());
         let patience = stat.patience();
         let taking = self.taking.iter().filter(|&&index| avoid != Some(index));
@@ -512,7 +561,23 @@ impl<'a> Links<'a> {
         if let Some((false, _, index)) = best {
             return Ok(index);
         }
-        let link = match (Link::open(server, stat, scope, ask, now), best) {
+        let peer = Peer {
+            source,
+            endpoint: server.endpoint.clone(),
+            name: server.name.into(),
+            protocol: server.protocol,
+            scope,
+        };
+        // After one dies, the others may be as dead.
+        let rested = (to.shared && avoid.is_none()).then(|| pool().take(&peer));
+        let opened = match rested.flatten() {
+            Some(mut link) => {
+                link.stat = stat.clone();
+                Ok(link)
+            }
+            None => Link::open(to, peer, now),
+        };
+        let link = match (opened, best) {
             (Ok(link), _) => link,
             (Err(ForwardError::Busy), Some((_, _, index))) => return Ok(index),
             (Err(error), _) => return Err(error),
@@ -538,19 +603,29 @@ impl<'a> Links<'a> {
         let held = self.links.get_mut(link)?.as_mut()?;
         let taken = match held.streams.get_mut(&stream)?.reply.take() {
             Some(reply) => Ok(reply),
-            None => Err(LinkLost {
-                error: held.conn.as_ref().err()?.clone(),
-                answered: held.answered,
-            }),
+            None => {
+                let (error, reached) = held.conn.as_ref().err()?.clone();
+                Err(LinkLost {
+                    error,
+                    reached,
+                    answered: held.answered,
+                })
+            }
         };
         held.end(stream);
         self.touch(link);
         Some(taken)
     }
 
-    fn time_out(&mut self, link: usize, stream: u64) {
-        if let Some((link, woken)) = self.touch(link) {
+    fn time_out(&mut self, link: usize, stream: u64) -> LinkLost {
+        let link = self.touch(link).map(|(link, woken)| {
             link.time_out(stream, woken);
+            &*link
+        });
+        LinkLost {
+            error: ForwardError::Timeout,
+            reached: link.map_or(Reached::Nothing, Link::reached),
+            answered: false,
         }
     }
 
@@ -624,6 +699,10 @@ impl<'a> Links<'a> {
                 self.close(index);
                 continue;
             }
+            if link.shared && link.rests() {
+                self.share(index);
+                continue;
+            }
             if let Some(at) = link.wake_by() {
                 self.timers.arm(index, at);
             }
@@ -645,10 +724,18 @@ impl<'a> Links<'a> {
         }
     }
 
-    fn close(&mut self, index: usize) {
+    fn share(&mut self, index: usize) {
+        if let Some(mut link) = self.close(index) {
+            if link.unfollow(self.poller) {
+                pool().put(link.peer.clone(), link);
+            }
+        }
+    }
+
+    fn close(&mut self, index: usize) -> Option<Link> {
         self.list(index, false);
-        self.links[index] = None;
         self.free.push(index);
+        self.links[index].take()
     }
 
     pub(super) fn close_idle(&mut self) -> bool {
@@ -678,6 +765,7 @@ impl<'a> Links<'a> {
 
 struct LinkLost {
     error: ForwardError,
+    reached: Reached,
     answered: bool,
 }
 
@@ -689,28 +777,29 @@ pub(super) struct LinkTry {
     reused: bool,
     retried: bool,
     waited: Waited,
+    reached: Reached,
 }
 
 impl LinkTry {
     pub(super) fn start(
-        ask: &Ask,
-        upstream: usize,
+        to: Destination<'_>,
+        slot: usize,
         packet: &[u8],
         avoid: Option<usize>,
         links: &mut Links,
         now: Instant,
     ) -> Result<Self, ForwardError> {
-        let index = links.link_for(ask, upstream, packet.len(), avoid, now)?;
-        let server = LinkServer::from(&ask.forwarder.upstreams()[upstream]);
+        let index = links.link_for(to, packet.len(), avoid, now)?;
         let (link, _) = links.touch(index).ok_or(ForwardError::NoUpstream)?;
-        let sent = link.send(ask.slot, server, packet, now)?;
+        let sent = link.send(slot, to.server, packet, now)?;
         Ok(LinkTry {
             link: index,
             stream: Some(sent.stream),
-            protocol: server.protocol,
+            protocol: to.server.protocol,
             reused: sent.reused,
             retried: avoid.is_some(),
             waited: sent.waited,
+            reached: Reached::Service,
         })
     }
 
@@ -741,21 +830,31 @@ impl LinkTry {
             if now < deadline {
                 return None;
             }
-            links.time_out(self.link, stream);
-            return Some(Err(ForwardError::Timeout.into()));
+            let lost = links.time_out(self.link, stream);
+            self.reached = lost.reached;
+            return Some(Err(lost.error.into()));
         };
         self.stream = None;
-        Some(taken.map_err(|LinkLost { error, answered }| {
+        Some(taken.map_err(|lost| {
             // A server may end a connection after some answers, so each such loss is progress.
-            if answered {
+            if lost.answered {
                 (self.reused, self.retried) = (true, false);
             }
-            error.into()
+            self.reached = lost.reached;
+            lost.error.into()
         }))
+    }
+
+    pub(super) fn reached(&self) -> Reached {
+        self.reached
     }
 
     pub(super) fn asks_again(&self, lost: &Lost) -> bool {
         !self.retried && lost.asks_again(self.reused)
+    }
+
+    pub(super) fn asks_again_unseen(&self, lost: &Lost) -> bool {
+        !self.retried && lost.asks_again(false)
     }
 
     pub(super) fn reject(&self, links: &mut Links) {

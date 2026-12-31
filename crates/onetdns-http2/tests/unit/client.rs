@@ -1,11 +1,33 @@
 use super::*;
-use crate::frame::{error_code, flags, settings, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
+use crate::frame::{
+    error_code, flags, frame_type, settings, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN,
+};
 use crate::hpack;
 use crate::testing::{read_frame, send_frame};
 use crate::TestServer;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
+
+impl<S: Read + Write> H2Client<S> {
+    pub(crate) fn query(
+        &mut self,
+        authority: &str,
+        path: &str,
+        dns_wire: &[u8],
+    ) -> Result<Vec<u8>, H2Error> {
+        self.request(authority, path, Some(dns_wire), Payload::Dns)
+    }
+
+    pub(crate) fn sealed(
+        &mut self,
+        path: &str,
+        message: &[u8],
+        media: ObliviousMedia,
+    ) -> Result<Vec<u8>, H2Error> {
+        self.request("dns.test", path, Some(message), Some(media).into())
+    }
+}
 
 #[test]
 fn error_page_yields_bad_status() {
@@ -115,9 +137,7 @@ fn scripted_response(
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();
     let mut client = H2Client::connect(tcp).unwrap();
-    let result = client
-        .query("dns.test", "/dns-query", b"query")
-        .map(|(body, _)| body);
+    let result = client.query("dns.test", "/dns-query", b"query");
     drop(client);
     server.join().unwrap();
     result
@@ -339,7 +359,7 @@ fn error_status_cancels_only_that_stream() {
     assert!(matches!(first, Err(H2Error::BadStatus(_))), "{first:?}");
     let second = client.query("dns.test", "/dns-query", b"two");
     assert!(
-        matches!(&second, Ok((body, _)) if body == b"answer"),
+        matches!(&second, Ok(body) if body == b"answer"),
         "오류 상태를 받은 연결로 다음 질의를 주고받지 못했습니다: {second:?}"
     );
     drop(client);
@@ -417,7 +437,6 @@ fn receive_window_is_replenished_across_large_responses() {
         client
             .query("dns.test", "/dns-query", b"one")
             .unwrap()
-            .0
             .len(),
         40_000
     );
@@ -425,7 +444,6 @@ fn receive_window_is_replenished_across_large_responses() {
         client
             .query("dns.test", "/dns-query", b"two")
             .unwrap()
-            .0
             .len(),
         40_000
     );
@@ -504,13 +522,14 @@ fn a_request_leaves_in_one_write_with_the_window_it_owes() {
         (frame_type::DATA, flags::END_STREAM, 3, b"answer"),
     ]);
     for _ in 0..2 {
-        let answered = client.query_probed("dns.test", "/dns-query", b"query", |_| {});
+        client.conn.ping();
+        let answered = client.query("dns.test", "/dns-query", b"query");
         assert!(
-            matches!(&answered, Ok((body, _)) if body == b"answer"),
+            matches!(&answered, Ok(body) if body == b"answer"),
             "{answered:?}"
         );
     }
-    let writes = &client.stream_mut().to_server;
+    let writes = &client.stream.to_server;
     let (preface, settings) = writes[0].split_at(crate::frame::PREFACE.len());
     assert_eq!(preface, crate::frame::PREFACE);
     assert_eq!(
@@ -548,7 +567,7 @@ fn a_reset_does_not_wait_for_the_next_request() {
     let mut client = scripted_client(&[(frame_type::HEADERS, flags::END_HEADERS, 1, &head)]);
     let refused = client.query("dns.test", "/dns-query", b"query");
     assert!(matches!(refused, Err(H2Error::BadStatus(_))), "{refused:?}");
-    let last = client.stream_mut().to_server.last().unwrap();
+    let last = client.stream.to_server.last().unwrap();
     assert_eq!(frame_types(last), [frame_type::RST_STREAM]);
 }
 
@@ -568,16 +587,16 @@ fn goaway_ends_only_the_streams_after_the_one_it_names() {
     ]);
     let answered = client.query("dns.test", "/dns-query", b"query");
     assert!(
-        matches!(&answered, Ok((body, _)) if body == b"answer"),
+        matches!(&answered, Ok(body) if body == b"answer"),
         "GOAWAY 가 처리한다고 한 스트림의 답을 받지 못했습니다: {answered:?}"
     );
-    let written = client.stream_mut().to_server.len();
+    let written = client.stream.to_server.len();
     assert!(matches!(
         client.query("dns.test", "/dns-query", b"query"),
         Err(H2Error::Refused)
     ));
     assert_eq!(
-        client.stream_mut().to_server.len(),
+        client.stream.to_server.len(),
         written,
         "GOAWAY 를 받은 연결에 새 요청을 보냈습니다"
     );
@@ -592,8 +611,8 @@ fn goaway_ends_only_the_streams_after_the_one_it_names() {
 
 #[test]
 fn client_preface_disables_unsupported_server_push() {
-    let mut client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
-    let bytes = client.stream_mut().get_ref().clone();
+    let client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
+    let bytes = client.stream.get_ref().clone();
     assert_eq!(&bytes[..crate::frame::PREFACE.len()], crate::frame::PREFACE);
     let mut frame = std::io::Cursor::new(&bytes[crate::frame::PREFACE.len()..]);
     let (header, payload) = read_frame(&mut frame).unwrap();
@@ -640,11 +659,11 @@ fn doh_post_roundtrip_against_serve_doh() {
     let tcp = deadline_connect(addr);
     let mut client = H2Client::connect(tcp).unwrap();
 
-    let (r1, _) = client
+    let r1 = client
         .query("dns.test", "/dns-query", &[0xAB, 0xCD, 0x01, 0x02])
         .unwrap();
     assert_eq!(r1, [0x02, 0x01, 0x00, 0x00]);
-    let (r2, _) = client
+    let r2 = client
         .query("dns.test", "/dns-query", &[0x11, 0x22, 0x33, 0x44, 0x55])
         .unwrap();
     assert_eq!(r2, [0x55, 0x44, 0x33, 0x00, 0x00]);
@@ -672,13 +691,20 @@ fn a_probe_is_answered_before_the_query_it_goes_with() {
 
     let tcp = deadline_connect(addr);
     let mut client = H2Client::connect(tcp).unwrap();
-    let answered = client.query_probed("dns.test", "/dns-query", b"query", |_| {
-        alive.send(()).unwrap();
-    });
-    assert!(
-        matches!(&answered, Ok((body, _)) if body == b"\0\0ery"),
-        "{answered:?}"
-    );
+    client.conn.ping();
+    let asked = client
+        .conn
+        .request("dns.test", "/dns-query", Some(b"query"), Payload::Dns);
+    client.send().unwrap();
+    while client.conn.awaits_ping() {
+        let header = read_frame_into(&mut client.stream, &mut client.frame).unwrap();
+        let taken = client
+            .conn
+            .receive(header, &client.frame, |_, early| panic!("{early:?}"));
+        taken.unwrap();
+    }
+    alive.send(()).unwrap();
+    assert_eq!(client.response(asked.unwrap()).unwrap(), b"\0\0ery");
     drop(client);
     server.join().ok();
 }
@@ -720,7 +746,7 @@ fn doh_large_body_chunked() {
     let tcp = deadline_connect(addr);
     let mut client = H2Client::connect(tcp).unwrap();
     let big = vec![0x5A; DEFAULT_MAX_FRAME * 2 + 7];
-    let (r, _) = client.query("dns.test", "/dns-query", &big).unwrap();
+    let r = client.query("dns.test", "/dns-query", &big).unwrap();
     assert_eq!(r, (big.len() as u32).to_be_bytes().to_vec());
     drop(client);
     server.join().ok();

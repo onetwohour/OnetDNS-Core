@@ -109,13 +109,6 @@ impl TestQueries {
         self.spares.close(None);
     }
 
-    pub fn in_flight(&self) -> usize {
-        self.in_flight
-            .share
-            .as_ref()
-            .map_or(0, |share| share.held())
-    }
-
     pub fn idle(&self) -> (bool, Instant) {
         (self.used.fresh, self.used.last)
     }

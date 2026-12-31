@@ -24,6 +24,7 @@ fn stored_record_packs_tag_and_value_without_losing_either() {
         Record::new(owner.clone(), 400, RData::Txt(vec![b"x".to_vec()])),
     ];
     let (stored, data) = stored(&records, data_bytes(&records).unwrap());
+    assert_eq!(stored.len(), records.len());
     for (held, record) in stored.iter().zip(&records) {
         assert_eq!(held.rtype(), record.rtype);
         let ttl = match record.rtype {

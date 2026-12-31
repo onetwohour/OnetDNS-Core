@@ -228,22 +228,22 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
     );
 }
 
-fn slow_upstream(delay: Duration) -> SocketAddr {
-    let socket = Arc::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
+fn upstream_answering_together(count: usize) -> SocketAddr {
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut asked = std::collections::HashMap::new();
         while let Ok((len, from)) = socket.recv_from(&mut buf) {
             let Ok(mut answer) = Message::parse(&buf[..len]) else {
                 continue;
             };
-            let socket = socket.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                answer.header.response = true;
-                answer.additionals.clear();
+            answer.header.response = true;
+            answer.additionals.clear();
+            asked.insert(answer.questions[0].name.clone(), (answer, from));
+            for (answer, from) in asked.values().filter(|_| asked.len() == count) {
                 let _ = socket.send_to(&answer.try_encode().unwrap(), from);
-            });
+            }
         }
     });
     addr
@@ -251,16 +251,15 @@ fn slow_upstream(delay: Duration) -> SocketAddr {
 
 #[test]
 fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
-    const DELAY: Duration = Duration::from_millis(200);
     const CLIENTS: u16 = 8;
-    let handler = native_handler(onetdns_security::IpAcl::allow_all(), slow_upstream(DELAY));
+    let upstream = upstream_answering_together(CLIENTS.into());
+    let handler = native_handler(onetdns_security::IpAcl::allow_all(), upstream);
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let served = listen_udp(socket, &handler, &provider, None);
     let addr = served.addr();
 
     let key = provider.provider_public_key();
-    let started = std::time::Instant::now();
     let clients: Vec<_> = (0..CLIENTS)
         .map(|index| {
             std::thread::spawn(move || {
@@ -278,10 +277,10 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
                     onetdns_proto::Name::from_str(&format!("slow{index}.test")).unwrap(),
                     onetdns_proto::RecordType::A,
                 );
-                client
-                    .resolve(&query)
-                    .err()
-                    .map(|error| format!("{error:?} after {:?}", started.elapsed()))
+                match client.resolve(&query) {
+                    Ok(answer) if answer.header.rcode == 0 => None,
+                    failed => Some(format!("{failed:?}")),
+                }
             })
         })
         .collect();
@@ -289,13 +288,8 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
         .into_iter()
         .filter_map(|client| client.join().unwrap())
         .collect();
-    let elapsed = started.elapsed();
     assert!(
         failed.is_empty(),
-        "답을 받지 못한 질의가 있습니다: {failed:?}"
-    );
-    assert!(
-        elapsed < DELAY * 4,
-        "업스트림을 기다리는 질의 {CLIENTS}개가 차례로 처리됐습니다: {elapsed:?}"
+        "업스트림을 기다리는 질의 {CLIENTS}개가 차례로 처리됐습니다: {failed:?}"
     );
 }

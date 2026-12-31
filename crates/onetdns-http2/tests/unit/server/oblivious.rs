@@ -488,50 +488,26 @@ fn h2_client_fetches_configs_and_sends_oblivious_messages() {
     );
     assert_eq!(
         client
-            .oblivious_probed(
-                "dns.test",
-                "/dns-query",
-                b"abc",
-                ObliviousMedia::Odoh,
-                |_| {}
-            )
+            .sealed("/dns-query", b"abc", ObliviousMedia::Odoh)
             .unwrap(),
         b"cba"
     );
     assert!(matches!(
-        client.oblivious_probed(
-            "dns.test",
-            "/dns-query",
-            b"unknown",
-            ObliviousMedia::Odoh,
-            |_| {}
-        ),
+        client.sealed("/dns-query", b"unknown", ObliviousMedia::Odoh),
         Err(H2Error::BadStatus(401))
     ));
     assert_eq!(
         client
-            .oblivious_probed(
-                "dns.test",
-                OHTTP_GATEWAY_PATH,
-                b"abc",
-                ObliviousMedia::Ohttp,
-                |_| {}
-            )
+            .sealed(OHTTP_GATEWAY_PATH, b"abc", ObliviousMedia::Ohttp)
             .unwrap(),
         b"cba"
     );
     assert!(matches!(
-        client.oblivious_probed(
-            "dns.test",
-            OHTTP_GATEWAY_PATH,
-            b"unknown",
-            ObliviousMedia::Ohttp,
-            |_| {}
-        ),
+        client.sealed(OHTTP_GATEWAY_PATH, b"unknown", ObliviousMedia::Ohttp),
         Err(H2Error::BadStatus(422))
     ));
     assert_eq!(
-        client.query("dns.test", "/dns-query", b"dns").unwrap().0,
+        client.query("dns.test", "/dns-query", b"dns").unwrap(),
         b"\0\0s",
         "the connection stays usable after an error status"
     );

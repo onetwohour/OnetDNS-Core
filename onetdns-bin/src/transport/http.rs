@@ -4,17 +4,14 @@ use std::sync::Arc;
 use onetdns_control::ControlServer;
 use onetdns_core::memory::Budget;
 use onetdns_core::token::TokenIdentity;
-use onetdns_http2::{AppResponse, Oblivious, ObliviousMedia, Refusal, Reply, Request, Site, Web};
+use onetdns_http2::{AppResponse, Oblivious, Refusal, Reply, Request, Site, Web};
 use onetdns_proto::walk::{record_at, skip_questions};
 use onetdns_proto::RecordType;
 use onetdns_runtime::stream::{refusal, Asked, Promise, Queries};
-use onetdns_runtime::{observe, RequestCtx, Transport};
+use onetdns_runtime::{observe, Relay, RequestCtx, Transport};
 
-use super::oblivious::relay::Destination;
-use super::oblivious::{
-    denied, refused_unless_query, AnswerKey, ObliviousDoh, Opened, Route, Sealed,
-};
-use crate::native::{NativeServer, RelayAdmission};
+use super::oblivious::{refused_unless_query, AnswerKey, ObliviousDoh, Opened, Route, Sealed};
+use crate::native::NativeServer;
 
 /// RFC 8484. Without it, caches would guess a lifetime past the TTL.
 pub(super) fn http_freshness_secs(wire: &[u8]) -> u32 {
@@ -55,7 +52,7 @@ fn dns_answer(wire: &[u8]) -> AppResponse<'_> {
 pub(super) struct HttpService {
     pub handler: Arc<NativeServer>,
     pub path: String,
-    pub oblivious: Option<Arc<ObliviousDoh>>,
+    pub oblivious: Arc<ObliviousDoh>,
 }
 
 #[derive(Clone)]
@@ -187,8 +184,8 @@ impl Site for Visit<'_, '_> {
     }
 
     fn relays(&self, path: &[u8]) -> bool {
-        let service = self.client.service.oblivious.as_ref();
-        service.is_some_and(|service| service.relays_to(path).is_some())
+        let features = self.client.service.handler.features.load();
+        features.relays.takes(path)
     }
 
     fn ask(&mut self, stream: u32, request: Request<'_>) -> Reply<'_, Envelope> {
@@ -199,10 +196,15 @@ impl Site for Visit<'_, '_> {
                 let Some(dashboard) = self.client.dashboard.cloned() else {
                     return status("404");
                 };
-                self.leave(stream, 0, move || {
+                let answer = move |promise: Promise| {
                     let Dashboard { web, peer, local } = dashboard;
-                    web.answer(request, peer, local.port())
-                })
+                    promise.keep(web.answer(request, peer, local.port()));
+                };
+                if self.queries.run(stream, 0, answer) {
+                    Reply::Later(Envelope::Http)
+                } else {
+                    status("503")
+                }
             }
         }
     }
@@ -213,20 +215,6 @@ fn status<'a>(status: &'static str) -> Reply<'a, Envelope> {
 }
 
 impl Visit<'_, '_> {
-    fn leave(
-        &mut self,
-        stream: u32,
-        held: usize,
-        job: impl FnOnce() -> Vec<u8> + Send + 'static,
-    ) -> Reply<'_, Envelope> {
-        let job = move |promise: Promise| promise.keep(job());
-        if self.queries.run(stream, held, job) {
-            Reply::Later(Envelope::Http)
-        } else {
-            status("503")
-        }
-    }
-
     fn resolve(&mut self, stream: u32, query: &[u8], token: Option<&str>) -> Reply<'_, Envelope> {
         let client = self.client;
         let token = match client.admit(query, token) {
@@ -243,16 +231,13 @@ impl Visit<'_, '_> {
     }
 
     fn route(&mut self, stream: u32, request: Oblivious<'_>) -> Reply<'_, Envelope> {
-        let Some(service) = &self.client.service.oblivious else {
-            return status(match request {
-                Oblivious::OdohConfigs | Oblivious::OhttpKeys => "404",
-                _ => "415",
-            });
-        };
-        match service.route(request) {
+        let HttpService {
+            handler, oblivious, ..
+        } = self.client.service;
+        match oblivious.route(&handler.features.load().relays, &request) {
             Route::Here(response) => Reply::Now(response),
             Route::Open(sealed) => self.open(stream, sealed),
-            Route::Relay(to, media, message) => self.relay(stream, service, (to, media), message),
+            Route::Relay(relay) => self.relay(stream, relay),
         }
     }
 
@@ -288,25 +273,14 @@ impl Visit<'_, '_> {
         }
     }
 
-    fn relay(
-        &mut self,
-        stream: u32,
-        service: &ObliviousDoh,
-        (to, media): (&Arc<Destination>, ObliviousMedia),
-        message: &[u8],
-    ) -> Reply<'_, Envelope> {
-        let client = self.client;
-        match client.service.handler.admit_relay(&client.ctx(None, None)) {
-            RelayAdmission::Allow => {}
-            RelayAdmission::Drop => return Reply::Now(AppResponse::Reset),
-            RelayAdmission::Deny => return Reply::Now(denied()),
-            RelayAdmission::Throttle => return status("429"),
+    fn relay(&mut self, stream: u32, relay: Relay<'_>) -> Reply<'_, Envelope> {
+        let ctx = self.client.ctx(None, None);
+        match self.queries.relay(stream, relay, &ctx) {
+            Asked::Answer(response) => Reply::Now(AppResponse::of_http1(response)),
+            Asked::Later => Reply::Later(Envelope::Http),
+            Asked::Full => Reply::Full,
+            Asked::Silent => Reply::Now(AppResponse::Reset),
         }
-        let (forwarder, to) = (service.forwarder.clone(), to.clone());
-        let message = message.to_vec();
-        self.leave(stream, message.len(), move || {
-            AppResponse::Http(forwarder.send(&to, media, &message)).into_http1()
-        })
     }
 }
 

@@ -37,7 +37,6 @@ impl Generation {
             &Arc::new(Mutex::new(None)),
             &Arc::new(Mutex::new(Vec::new())),
             None,
-            &TargetLookup::fixed(cfg.clone()),
         )
         .expect("수신 주소 열기");
         self.set.drop_unclaimed();
@@ -547,7 +546,6 @@ fn listeners_that_fail_together_leave_no_entry() {
             &Arc::new(Mutex::new(None)),
             &registry,
             Some(&dir.join(CONFIG_FILE_NAME)),
-            &TargetLookup::fixed(cfg.clone()),
         );
         assert!(opened.is_err(), "쓰이는 주소를 열었습니다");
         assert!(
@@ -593,7 +591,6 @@ fn a_port_moves_between_protocols_in_one_change() {
             &tls,
             &registry,
             Some(&config_path),
-            &TargetLookup::fixed(cfg.clone()),
         )
         .unwrap_or_else(|error| panic!("{https}: {error}"));
         let mut kinds: Vec<&str> = registry.lock().unwrap().iter().map(|e| e.0).collect();
@@ -821,7 +818,6 @@ fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -
             &tls,
             &Arc::new(Mutex::new(Vec::new())),
             Some(&config_path),
-            &TargetLookup::fixed(cfg.clone()),
         )
     };
     reconcile(&plain).expect("DoH 리스너 열기");

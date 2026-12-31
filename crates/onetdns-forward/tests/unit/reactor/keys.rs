@@ -7,7 +7,7 @@ use onetdns_core::MutexExt;
 use onetdns_tls::TrustStore;
 
 use crate::forwarder::{Strategy, UpstreamQuery};
-use crate::reactor::{Completion, ForwardReactor, Io};
+use crate::reactor::{Completion, ForwardReactor, Io, Slot};
 use crate::sealed::{Keeper, Sealed};
 use crate::testing::reactor::{answer, run};
 use crate::testing::sealing::{landed, KeyServer, ANSWER};
@@ -87,11 +87,9 @@ fn a_late_query_that_got_its_key_is_still_the_only_one_waited_for() {
     assert_eq!(answer(&ask(&poller, &mut reactor, &forwarder)).2, 1);
     let late = |reactor: &ForwardReactor| Some(*reactor.late.first()?);
     let waits_for_key = |reactor: &ForwardReactor| {
-        let attempts = &reactor.exchanges[late(reactor).unwrap()]
-            .as_ref()
-            .unwrap()
-            .attempts;
-        matches!(attempts[0].io, Io::Key(_))
+        let late = reactor.slots[late(reactor).unwrap()].as_ref();
+        let late = late.and_then(Slot::as_query).unwrap();
+        matches!(late.attempts[0].io, Io::Key(_))
     };
     assert!(waits_for_key(&reactor));
     drop(going);

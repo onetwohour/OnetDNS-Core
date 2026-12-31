@@ -114,7 +114,7 @@ impl RevocationCheck {
     pub(crate) fn run(&self, verified_chain: &[X509], host: &str) -> Result<(), ForwardError> {
         if let Some(hook) = &self.0 {
             hook(verified_chain, host).map_err(|e| {
-                ForwardError::Io(format!("Certificate revocation check failed: {e}"))
+                ForwardError::Certificate(format!("Certificate revocation check failed: {e}"))
             })?;
         }
         Ok(())
@@ -155,7 +155,7 @@ impl Clearance {
         verified_chain: &[X509],
         host: &str,
     ) -> Result<bool, ForwardError> {
-        let refused = |why: &str| Err(ForwardError::Io(why.into()));
+        let refused = |why: &str| Err(ForwardError::Certificate(why.into()));
         *self = match std::mem::replace(self, Clearance::Refused) {
             Clearance::Owed(check) if !resumed => {
                 Clearance::Checking(check.start(verified_chain, host)?)

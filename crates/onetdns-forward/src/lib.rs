@@ -46,6 +46,7 @@ use std::cell::RefCell;
 use std::io::ErrorKind;
 
 use onetdns_proto::{Question, RecordType, Writer};
+use onetdns_tls::TlsError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardError {
@@ -54,6 +55,10 @@ pub enum ForwardError {
     Timeout,
 
     Io(String),
+
+    Tls(TlsError),
+
+    Certificate(String),
 
     BadResponse,
 
@@ -66,7 +71,13 @@ impl std::fmt::Display for ForwardError {
         match self {
             ForwardError::NoUpstream => write!(f, "No upstream DNS server available"),
             ForwardError::Timeout => write!(f, "Upstream DNS server timed out"),
-            ForwardError::Io(s) => write!(f, "I/O error talking to the upstream DNS server: {s}"),
+            ForwardError::Io(s) | ForwardError::Certificate(s) => {
+                write!(f, "I/O error talking to the upstream DNS server: {s}")
+            }
+            ForwardError::Tls(error) => write!(
+                f,
+                "I/O error talking to the upstream DNS server: TLS handshake failed: {error}"
+            ),
             ForwardError::BadResponse => {
                 write!(
                     f,

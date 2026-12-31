@@ -100,7 +100,7 @@ thread_local! {
 }
 
 impl ForwardReactor<'_> {
-    fn set_sockets(&mut self, sockets: usize) {
+    pub(crate) fn set_sockets(&mut self, sockets: usize) {
         SOCKETS.set(sockets);
         self.left = || SOCKETS.get();
     }
@@ -669,7 +669,7 @@ fn an_upstream_that_answers_later_is_measured_too() {
         run_late(&poller, &mut reactor);
         assert_eq!(counted(&forwarder, 1), (1, 0));
         assert!(forwarder.stats()[1].ewma_ms >= DELAY.as_secs_f64() * 1_000.0);
-        assert_eq!(reactor.free.len(), reactor.exchanges.len());
+        assert_eq!(reactor.free.len(), reactor.slots.len());
         assert!(forwarder.stat(1).await_late().is_some());
     }
 }
@@ -686,7 +686,10 @@ fn a_silent_upstream_is_waited_for_once_and_counted_as_failing() {
         let name = format!("silent{at}.test");
         ask_one(&poller, &mut reactor, &forwarder, &name);
         assert_eq!((reactor.live(), reactor.late.len()), (0, 1));
-        let late = reactor.exchanges[reactor.late[0]].as_ref().unwrap();
+        let late = reactor.slots[reactor.late[0]]
+            .as_ref()
+            .and_then(Slot::as_query)
+            .unwrap();
         late_since.push(late.attempts[0].started);
     }
     late_since.dedup();
@@ -750,7 +753,7 @@ fn a_query_goes_before_an_answer_nobody_waits_for() {
         "소켓이 모자란데 진 시도를 새로 남겼습니다"
     );
     assert_eq!(counted(&forwarder, 1), (0, 0));
-    assert_eq!(reactor.free.len(), reactor.exchanges.len());
+    assert_eq!(reactor.free.len(), reactor.slots.len());
 }
 
 #[test]

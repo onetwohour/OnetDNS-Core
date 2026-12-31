@@ -1,189 +1,129 @@
 use super::*;
-use onetdns_config::Config;
-use onetdns_forward::odoh::{PublicConfig, Relay};
+use onetdns_config::{Config, OhttpRelay};
+use onetdns_forward::odoh::PublicConfig;
 use onetdns_forward::ohttp::KeyConfig;
 use onetdns_proto::{Name, RecordType};
 use onetdns_tls::hpke::PrivateKey;
+use onetdns_tls::TrustStore;
 
-use super::relay::TargetLookup;
 use crate::transport::testing::{answer_in_bhttp, doh_in_bhttp};
 
 const PEER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 9);
 
 impl ObliviousDoh {
-    pub(crate) fn relaying_by(relay: Relay) -> Self {
-        Self {
-            target: None,
-            gateway: None,
-            odoh_targets: Vec::new(),
-            ohttp_relays: Vec::new(),
-            forwarder: Arc::new(Forwarder {
-                lookup: TargetLookup::fixed(Config::default()),
-                relay,
-            }),
-        }
-    }
-
-    pub(crate) fn proxy(relay: Relay, targets: &[&str]) -> Self {
-        let targets = targets.iter().map(|url| Destination::new(url).unwrap());
-        Self {
-            odoh_targets: targets.collect(),
-            ..Self::relaying_by(relay)
-        }
-    }
-
     pub(crate) fn target(key: TargetKey) -> Self {
         Self {
             target: Some(key),
-            ..Self::relaying_by(Relay::default())
+            ..Self::default()
         }
     }
 
     pub(crate) fn gateway(key: GatewayKey) -> Self {
         Self {
             gateway: Some(key),
-            ..Self::relaying_by(Relay::default())
+            ..Self::default()
         }
     }
 }
 
-fn relays_at(path: &str) -> ObliviousDoh {
-    let gateway = Destination::new("https://gateway.example/q").unwrap();
-    ObliviousDoh {
-        ohttp_relays: vec![(path.to_string(), gateway)],
-        ..ObliviousDoh::relaying_by(Relay::default())
-    }
-}
-
 fn text(response: AppResponse<'_>) -> String {
-    String::from_utf8_lossy(&response.into_http1()).into_owned()
+    String::from_utf8_lossy(&http1(response)).into_owned()
 }
 
-fn told(service: &ObliviousDoh, request: Oblivious<'_>) -> &'static str {
-    let (relayed, response) = match service.route(request) {
+fn http1(response: AppResponse<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    response.write_http1(&mut out);
+    out
+}
+
+fn told(service: &ObliviousDoh, relays: &Relays, request: Oblivious<'_>) -> &'static str {
+    let (relayed, response) = match service.route(relays, &request) {
         Route::Open(_) => return "opened",
-        Route::Relay(_, ObliviousMedia::Odoh, _) => return "relayed to a target",
-        Route::Relay(_, ObliviousMedia::Ohttp, _) => return "relayed to a gateway",
+        Route::Relay(relay) => {
+            assert_eq!(relay.message, b"sealed");
+            return match relay.to {
+                RelayTo::Target { host, path } => {
+                    assert_eq!((host, path), ("odoh.example", "/q"));
+                    "for a target"
+                }
+                RelayTo::GatewayOf { relay } => {
+                    assert_eq!(relay, b"/relay");
+                    "for a gateway"
+                }
+            };
+        }
         Route::Here(response) => {
             let text = text(response);
             (text.contains("proxy-status: OnetDNS; error="), text)
         }
     };
     let status = response.split(' ').nth(1).unwrap();
-    let statuses = ["200", "400", "403", "404", "415"];
+    let statuses = ["200", "400", "404", "415"];
     let status = statuses.into_iter().find(|known| *known == status);
     match (status.expect("모르는 상태입니다"), relayed) {
         ("400", true) => "400 of a proxy",
-        ("403", true) => "403 of a proxy",
         (status, _) => status,
     }
 }
 
 #[test]
-fn a_request_is_answered_by_the_service_it_names() {
+fn a_request_goes_to_the_service_it_names() {
+    let nothing = ObliviousDoh::default();
     let target = ObliviousDoh::target(TargetKey::new(PrivateKey::generate()));
-    let proxy = ObliviousDoh::proxy(Relay::default(), &["https://odoh.example/q"]);
     let gateway = ObliviousDoh::gateway(GatewayKey::new(PrivateKey::generate()));
-    let relays = relays_at("/relay");
-    let to = |host: &str| Oblivious::OdohProxied {
-        host: host.to_string(),
-        path: "/q".to_string(),
-        message: b"sealed",
-    };
-    let at = |path| Oblivious::OhttpRelayed {
-        path,
-        message: b"sealed",
-    };
-    for (service, expected) in [
+    let relays = |cfg: &Config| Relays::new(cfg, TrustStore::system);
+    let none = relays(&Config::default());
+    let proxy = relays(&Config {
+        odoh_proxy_targets: vec!["https://odoh.example/q".into()],
+        ..Config::default()
+    });
+    let relay = relays(&Config {
+        ohttp_relays: vec![OhttpRelay {
+            path: "/relay".into(),
+            gateway: "https://gateway.example/q".into(),
+        }],
+        ..Config::default()
+    });
+    for (service, relays, expected) in [
+        (&nothing, &none, ["404", "404", "415", "415", "415", "415"]),
         (
             &target,
-            [
-                "200",
-                "404",
-                "opened",
-                "403 of a proxy",
-                "403 of a proxy",
-                "415",
-                "415",
-                "415",
-            ],
+            &none,
+            ["200", "404", "opened", "for a target", "415", "415"],
         ),
         (
+            &nothing,
             &proxy,
-            [
-                "404",
-                "404",
-                "400 of a proxy",
-                "relayed to a target",
-                "403 of a proxy",
-                "415",
-                "415",
-                "415",
-            ],
+            ["404", "404", "400 of a proxy", "for a target", "415", "415"],
         ),
         (
             &gateway,
-            ["404", "200", "415", "415", "415", "opened", "404", "404"],
+            &none,
+            ["404", "200", "415", "415", "opened", "for a gateway"],
         ),
         (
-            &relays,
-            [
-                "404",
-                "404",
-                "415",
-                "415",
-                "415",
-                "404",
-                "relayed to a gateway",
-                "404",
-            ],
+            &nothing,
+            &relay,
+            ["404", "404", "415", "415", "404", "for a gateway"],
         ),
     ] {
         let requests = [
             Oblivious::OdohConfigs,
             Oblivious::OhttpKeys,
             Oblivious::Odoh(b"sealed"),
-            to("odoh.example"),
-            to("elsewhere.example"),
+            Oblivious::OdohProxied {
+                host: "odoh.example".into(),
+                path: "/q".into(),
+                message: b"sealed",
+            },
             Oblivious::Ohttp(b"sealed"),
-            at(b"/relay"),
-            at(b"/other"),
+            Oblivious::OhttpRelayed {
+                path: b"/relay",
+                message: b"sealed",
+            },
         ];
-        assert_eq!(requests.map(|request| told(service, request)), expected);
-        assert!(service.serves());
-    }
-    assert!(!ObliviousDoh::relaying_by(Relay::default()).serves());
-}
-
-#[test]
-fn proxy_targets_match_by_host_port_and_exact_path() {
-    let proxy = ObliviousDoh::proxy(
-        Relay::default(),
-        &[
-            "https://Odoh.Example/dns-query",
-            "https://192.0.2.1:8443/q#odoh.example",
-            "https://[2001:db8::1]/q",
-        ],
-    );
-    let found = |host: &str, path: &str| {
-        let to = proxy.proxies_to(host, path)?;
-        proxy.odoh_targets.iter().position(|at| Arc::ptr_eq(at, to))
-    };
-    assert_eq!(found("odoh.example", "/dns-query"), Some(0));
-    assert_eq!(found("ODOH.EXAMPLE:443", "/dns-query"), Some(0));
-    assert_eq!(found("192.0.2.1:8443", "/q"), Some(1));
-    assert_eq!(found("[2001:db8::1]", "/q"), Some(2));
-    assert_eq!(found("[2001:db8::1]:443", "/q"), Some(2));
-    for (host, path) in [
-        ("odoh.example:8443", "/dns-query"),
-        ("odoh.example", "/dns-query/"),
-        ("odoh.example", "/DNS-QUERY"),
-        ("other.example", "/dns-query"),
-        ("192.0.2.1", "/q"),
-        ("[2001:db8::1", "/q"),
-        ("odoh.example:0", "/dns-query"),
-    ] {
-        assert_eq!(found(host, path), None, "{host} {path}");
+        let told = requests.map(|request| told(service, relays, request));
+        assert_eq!(told, expected);
     }
 }
 
@@ -247,7 +187,7 @@ fn a_gateway_says_inside_the_encapsulation_what_a_target_says_outside() {
             }
             Err(refused) => refused,
         };
-        let response = response.into_http1();
+        let response = http1(response);
         assert!(response.starts_with(b"HTTP/1.1 200 "));
         let body = response.windows(4).position(|at| at == b"\r\n\r\n");
         let sealed = &response[body.unwrap() + 4..];

@@ -21,7 +21,7 @@ use onetdns_proto::{
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::cache::{CacheHandle, Ticket};
-use crate::native::observe::{note_dropped, note_rejection, QueryLog};
+use crate::native::observe::{note_dropped, QueryLog};
 use crate::native::response::{
     answer_ips, base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text,
     edns_error_resp, error_resp, finalize, finalize_answer, is_unproven_nodata, rdata_in_nets,
@@ -34,14 +34,6 @@ use crate::native::{
 };
 use crate::resolver::chain::Chain;
 use crate::resolver::layers::authority_message;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RelayAdmission {
-    Allow,
-    Deny,
-    Drop,
-    Throttle,
-}
 
 impl NativeServer {
     fn view_local_answer(
@@ -154,28 +146,6 @@ impl NativeServer {
             }
             decision => Some((client, decision)),
         }
-    }
-
-    /// The query inside is sealed, so nothing else applies.
-    pub(crate) fn admit_relay(&self, ctx: &RequestCtx) -> RelayAdmission {
-        let admission = &self.features.load().admission;
-        let client = self.identify(ctx, None);
-        match admission.acl.check(&client) {
-            AclDecision::Drop(reason) => {
-                note_dropped(client.source_ip, reason);
-                return RelayAdmission::Drop;
-            }
-            AclDecision::Deny => {
-                note_rejection(Action::Denied, &client);
-                return RelayAdmission::Deny;
-            }
-            AclDecision::Allow => {}
-        }
-        if admission.limiters.check(&client) == RateDecision::Throttle {
-            note_rejection(Action::Throttled, &client);
-            return RelayAdmission::Throttle;
-        }
-        RelayAdmission::Allow
     }
 
     /// Breaks with the replies that no cache holds.

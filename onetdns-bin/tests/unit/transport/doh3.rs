@@ -2,7 +2,8 @@ use super::*;
 use std::net::UdpSocket;
 use std::sync::Arc;
 
-use onetdns_forward::odoh::{proxy_request_path, PublicConfig, Relay, TargetKey};
+use onetdns_config::{Config, OhttpRelay};
+use onetdns_forward::odoh::{proxy_request_path, PublicConfig, TargetKey};
 use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
 use onetdns_forward::{Forwarder, HttpServer, HttpVersion, Upstream};
 use onetdns_http2::{OHTTP_GATEWAY_PATH, OHTTP_REQUEST_MEDIA_TYPE};
@@ -14,7 +15,6 @@ use onetdns_tls::{ClientConfig, ServerConfig};
 use crate::native::NativeServer;
 use crate::testing::{error_count, query, CertifiedClient, CertifiedClients, PathTokens, WAIT};
 use crate::transport::doh::Doh;
-use crate::transport::oblivious::relay::Destination;
 use crate::transport::oblivious::{ObliviousDoh, Sealed};
 use crate::transport::testing::{
     answer_in_bhttp, certificate, client_config, counting, doh_in_bhttp, h3_parts, h3_post,
@@ -27,12 +27,7 @@ fn doh3_tls() -> ServerConfig {
 }
 
 fn listen(tls: ServerConfig, handler: Arc<NativeServer>) -> StreamListener<UdpSocket> {
-    listen_quic(Doh3(http_service(handler.clone(), None)), tls, handler)
-}
-
-fn oblivious(service: ObliviousDoh, tls: &ServerConfig) -> StreamListener<UdpSocket> {
-    let (tls, handler) = (tls.clone(), handler());
-    let service = http_service(handler.clone(), Some(Arc::new(service)));
+    let service = http_service(handler.clone(), ObliviousDoh::default());
     listen_quic(Doh3(service), tls, handler)
 }
 
@@ -85,7 +80,9 @@ fn ask(
 fn a_gateway_publishes_its_keys_and_answers_over_http3() {
     let key = GatewayKey::new(PrivateKey::generate());
     let keys = key.keys().to_vec();
-    let listener = oblivious(ObliviousDoh::gateway(key), &doh3_tls());
+    let handler = handler();
+    let service = http_service(handler.clone(), ObliviousDoh::gateway(key));
+    let listener = listen_quic(Doh3(service), doh3_tls(), handler);
     let get = h3_request("GET", OHTTP_GATEWAY_PATH, "", b"");
     let (fields, published) = h3_parts(&exchange(&listener, &get, client_config()));
     let kind = fields.get(b"content-type");
@@ -119,20 +116,24 @@ fn oblivious_upstreams_go_through_a_relay_over_http3() {
         target: Some(TargetKey::new(PrivateKey::generate())),
         ..ObliviousDoh::gateway(GatewayKey::new(PrivateKey::generate()))
     };
-    let service = Arc::new(service);
     let doh = |handler| Doh {
-        service: http_service(handler, Some(service)),
+        service: http_service(handler, service),
         dashboard: None,
     };
     let behind = listen_with(tls.clone(), doh, handler());
     let target = behind.addr();
     let gateway = format!("https://{target}{OHTTP_GATEWAY_PATH}#dns.test");
-    let relay = Relay::with_trust(trust.clone());
-    let relays = ObliviousDoh {
-        ohttp_relays: vec![("/relay".into(), Destination::new(&gateway).unwrap())],
-        ..ObliviousDoh::proxy(relay, &[&format!("https://{target}/dns-query#dns.test")])
+    let cfg = Config {
+        odoh_proxy_targets: vec![format!("https://{target}/dns-query#dns.test")],
+        ohttp_relays: vec![OhttpRelay {
+            path: "/relay".into(),
+            gateway,
+        }],
+        ..Config::default()
     };
-    let front = oblivious(relays, &tls);
+    let relaying = handler();
+    relaying.relay_to(&cfg, &trust);
+    let front = listen(tls, relaying);
     let by_h3 = |path: String| HttpServer::new(HttpVersion::Three, "dns.test", path);
     let proxied = proxy_request_path("/dns-query", &target.to_string(), "/dns-query");
     let odoh = Upstream::odoh(front.addr(), by_h3(proxied), "dns.test", target);

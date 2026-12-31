@@ -165,6 +165,7 @@ fn sql_source_credentials_are_redacted_and_change_source_identity() {
         assert!(!text.contains("old-secret"), "{text}");
     }
     assert_eq!(names, new_names);
+    assert_eq!((keys.len(), new_keys.len()), (2, 2));
     for (old, new) in keys.iter().zip(&new_keys) {
         assert_ne!(old, new, "자격증명을 바꿔도 예전 연결로 계속 읽습니다");
     }

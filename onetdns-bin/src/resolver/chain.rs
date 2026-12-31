@@ -349,6 +349,10 @@ impl Chain {
         self.cached.cache.as_ref().map(CacheLayer::handle)
     }
 
+    pub(crate) fn cached(&self) -> &Arc<Cached> {
+        &self.cached
+    }
+
     pub(crate) fn recursion(&self) -> Option<&Arc<Recursion>> {
         self.cached.source.backend.recursion()
     }

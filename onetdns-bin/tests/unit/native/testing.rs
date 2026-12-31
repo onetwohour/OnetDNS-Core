@@ -6,6 +6,7 @@ use crate::native::response::base_response;
 use crate::resolver::testing::Resolver;
 use crate::resolver::testing::{over, Over};
 use crate::testing::upstream_answering;
+use onetdns_config::Config;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::{BlockResponse, RateDecision, RateLimiter};
 use onetdns_filter::BlockEngine;
@@ -14,9 +15,10 @@ use onetdns_proto::Record as ApRecord;
 use onetdns_proto::{Edns, RData as ApRData, RecordType, ResponseCode, Writer};
 use onetdns_recurse::Recursor;
 use onetdns_runtime::{
-    Asker, LaneDisposition, LaneSink, Now, RequestCtx, Tag, Transport as RtTransport,
+    Asker, LaneDisposition, LaneSink, Now, Relay, RequestCtx, Tag, Transport as RtTransport,
 };
 use onetdns_security::IpAcl;
+use onetdns_tls::TrustStore;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -88,6 +90,11 @@ impl NativeServer {
 
     pub(crate) fn set_limiters(&self, limiters: Vec<Arc<dyn RateLimiter>>) {
         update_features(self, |features| features.admission.limiters = limiters);
+    }
+
+    pub(crate) fn relay_to(&self, cfg: &Config, trust: &Arc<TrustStore>) {
+        let relays = Relays::new(cfg, || trust);
+        update_features(self, |features| features.relays = Arc::new(relays));
     }
 
     pub(crate) fn behind(self, acl: IpAcl) -> Self {
@@ -249,6 +256,7 @@ pub(crate) struct TestLane<'a> {
 #[derive(Default)]
 pub(crate) struct Outbox {
     pub(crate) sent: Vec<Message>,
+    pub(super) relayed: Vec<String>,
     pub(super) silent: usize,
     pub(super) waiting: usize,
 }
@@ -264,10 +272,12 @@ impl Outbox {
     fn keep(&mut self, wire: &[u8]) {
         if wire.is_empty() {
             self.silent += 1;
-            return;
+        } else if wire.starts_with(b"HTTP/1.1 ") {
+            self.relayed.push(String::from_utf8_lossy(wire).into());
+        } else {
+            self.sent
+                .push(Message::parse(wire).expect("레인이 보낸 답"));
         }
-        self.sent
-            .push(Message::parse(wire).expect("레인이 보낸 답"));
     }
 }
 
@@ -293,11 +303,21 @@ impl<'a> TestLane<'a> {
 
     pub(super) fn submit_packet(&mut self, packet: &[u8], ctx: &RequestCtx) -> LaneDisposition {
         let (now, tag) = (Now::read(), Tag::default());
+        self.round(|lane, out| lane.submit(packet, ctx, tag, now.instant, now, out))
+    }
+
+    pub(super) fn relay(&mut self, relay: Relay<'_>, ctx: &RequestCtx) -> LaneDisposition {
+        let (now, tag) = (Now::read(), Tag::default());
+        self.round(|lane, out| lane.relay(relay, ctx, tag, now, out))
+    }
+
+    fn round(
+        &mut self,
+        ask: impl FnOnce(&mut dyn onetdns_runtime::Lane, &mut Writer) -> LaneDisposition,
+    ) -> LaneDisposition {
         self.writer.clear();
         self.lane.begin_round();
-        let disposition = self
-            .lane
-            .submit(packet, ctx, tag, now.instant, now, &mut self.writer);
+        let disposition = ask(&mut *self.lane, &mut self.writer);
         self.lane.end_round();
         match disposition {
             LaneDisposition::Respond => self.out.keep(&self.writer.buf),

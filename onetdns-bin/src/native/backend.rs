@@ -227,7 +227,9 @@ fn recurse_failure(error: &onetdns_recurse::RecurseError) -> ResolveFailure {
 pub(crate) fn forward_failure(error: &onetdns_forward::ForwardError) -> ResolveFailure {
     use onetdns_forward::ForwardError as E;
     match error {
-        E::Timeout | E::Io(_) | E::BadResponse => ResolveFailure::TransportExhausted,
+        E::Timeout | E::Io(_) | E::Tls(_) | E::Certificate(_) | E::BadResponse => {
+            ResolveFailure::TransportExhausted
+        }
         E::NoUpstream => ResolveFailure::Permanent(None),
         E::Busy => ResolveFailure::Busy,
     }

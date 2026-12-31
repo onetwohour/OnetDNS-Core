@@ -386,6 +386,25 @@ fn encrypted_listener_change_rebuilds_ddr_chain_only_when_needed() {
 }
 
 #[test]
+fn a_relay_list_change_leaves_the_listeners_open() {
+    let plain = Config::default();
+    let next = Config {
+        odoh_proxy_targets: vec!["https://odoh.example/q".into()],
+        ohttp_relays: vec![onetdns_config::OhttpRelay {
+            path: "/relay".into(),
+            gateway: "https://gateway.example/q".into(),
+        }],
+        ..plain.clone()
+    };
+    let keys = config_changed_keys(&plain, &next);
+    assert_eq!(keys, ["odoh_proxy_targets", "ohttp_relays"]);
+    assert_eq!(
+        hot_reload_groups(&plain, &next, &keys),
+        vec![ApplyGroup::Native]
+    );
+}
+
+#[test]
 fn a_bootstrap_change_rebuilds_the_forwarder() {
     let plain = Config::default();
     let mut moved = plain.clone();

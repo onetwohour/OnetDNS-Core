@@ -2,18 +2,21 @@ use super::*;
 
 mod client {
     use super::*;
-    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::thread;
+    use std::time::Duration;
 
     use onetdns_core::MutexExt;
-    use onetdns_http2::{AppResponse, HttpReply, Oblivious, TestServer};
+    use onetdns_http2::{AppResponse, HttpReply, Oblivious, ObliviousMedia, TestServer};
     use onetdns_proto::{Message, Name, RData, Record, RecordType};
     use onetdns_tls::{server_handshake, TlsStream};
 
     use crate::forwarder::Forwarder;
+    use crate::reactor::{RelayServer, Relayed};
     use crate::testing::reactor::Lane;
+    use crate::testing::relay::relays;
     use crate::testing::tls::server_config;
     use crate::upstream::{HttpServer, HttpVersion, Upstream};
 
@@ -26,7 +29,7 @@ mod client {
     struct ProxyAndTarget {
         key: Mutex<TargetKey>,
         addr: SocketAddr,
-        relay: Relay,
+        relay: Arc<RelayServer>,
         config_fetches: AtomicUsize,
         relayed_to: Mutex<Vec<(String, String)>>,
         connections: AtomicUsize,
@@ -77,10 +80,8 @@ mod client {
             if self.spoils.load(Ordering::Relaxed) {
                 return HttpReply::sealed(media, message.to_vec());
             }
-            let timeout = Duration::from_secs(5);
-            let relayed = self
-                .relay
-                .send(self.addr, "dns.test", &path, message, media, timeout);
+            assert_eq!(path, self.relay.path());
+            let relayed = self.relay.ask(self.addr, message, LIMIT);
             self.relayed_to.lock_recover().push((host, path));
             match relayed {
                 Ok(Relayed::Message(message)) => HttpReply::sealed(media, message),
@@ -97,7 +98,7 @@ mod client {
         let server = Arc::new(ProxyAndTarget {
             key: Mutex::new(TargetKey::new(PrivateKey::generate())),
             addr: listener.local_addr().unwrap(),
-            relay: Relay::with_trust(trust.clone()),
+            relay: relays(ObliviousMedia::Odoh, "/dns-query", &trust),
             config_fetches: AtomicUsize::new(0),
             relayed_to: Mutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
@@ -197,137 +198,6 @@ mod client {
         assert_eq!(server.relayed_to.lock_recover().len(), 4);
     }
 
-    fn answer_once(
-        answered: &AtomicBool,
-        connection: &TcpStream,
-        request: Oblivious<'_>,
-    ) -> AppResponse<'static> {
-        let (media, message) = match request {
-            Oblivious::Odoh(message) => (ObliviousMedia::Odoh, message),
-            Oblivious::OhttpRelayed { message, .. } => (ObliviousMedia::Ohttp, message),
-            other => unreachable!("{other:?}"),
-        };
-        if answered.swap(true, Ordering::Relaxed) {
-            connection.shutdown(Shutdown::Both).unwrap();
-            return AppResponse::Reset;
-        }
-        let reversed = message.iter().rev().copied().collect();
-        AppResponse::Http(HttpReply::sealed(media, reversed))
-    }
-
-    fn serve_answering_once() -> (SocketAddr, Arc<TrustStore>, Arc<AtomicUsize>) {
-        let (tls, trust) = server_config(b"h2");
-        let tls = Arc::new(tls);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counted = requests.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut tcp) = stream else { continue };
-                let connection = tcp.try_clone().unwrap();
-                let (tls, requests) = (tls.clone(), counted.clone());
-                thread::spawn(move || {
-                    let Ok(conn) = server_handshake(&mut tcp, tls) else {
-                        return;
-                    };
-                    let mut stream = TlsStream::new(conn, tcp);
-                    let answered = AtomicBool::new(false);
-                    let _ = TestServer::new("/dns-query", |_, _| Err("404"))
-                        .oblivious_by(&|request| {
-                            requests.fetch_add(1, Ordering::Relaxed);
-                            answer_once(&answered, &connection, request)
-                        })
-                        .h2(&mut stream);
-                });
-            }
-        });
-        (addr, trust, requests)
-    }
-
-    #[test]
-    /// RFC 9458 forbids sending an Encapsulated Request again; an ODoH message may go again.
-    fn only_odoh_messages_are_sent_again_after_a_pooled_connection_ends() {
-        let (addr, trust, requests) = serve_answering_once();
-        let relay = Relay::with_trust(trust);
-        let send = |path, media| {
-            relay.send(
-                addr,
-                "dns.test",
-                path,
-                b"abc",
-                media,
-                Duration::from_secs(5),
-            )
-        };
-        let answered = Ok(Relayed::Message(b"cba".to_vec()));
-
-        assert_eq!(send("/relay", ObliviousMedia::Ohttp), answered);
-        assert_eq!(
-            send("/relay", ObliviousMedia::Ohttp),
-            Err(RelayError::ConnectionTerminated)
-        );
-        assert_eq!(requests.load(Ordering::Relaxed), 2);
-
-        assert_eq!(send("/dns-query", ObliviousMedia::Odoh), answered);
-        assert_eq!(send("/dns-query", ObliviousMedia::Odoh), answered);
-        assert_eq!(
-            requests.load(Ordering::Relaxed),
-            5,
-            "the second ODoH message went on the pooled connection, then on a new one"
-        );
-    }
-
-    fn ask(conn: &mut DohConn) -> bool {
-        let media = ObliviousMedia::Odoh;
-        let client = &mut conn.client;
-        client
-            .oblivious_probed("dns.test", "/dns-query", b"abc", media, |_| {})
-            .is_ok()
-    }
-
-    fn answered(addr: SocketAddr, trust: &Arc<TrustStore>) -> (Destination, DohConn) {
-        let scope = crate::trust::tls_cache_scope(trust);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let Ok(mut conn) = doh::connect_h2((addr, "dns.test"), deadline, trust, scope) else {
-            panic!("테스트 서버에 연결하지 못했습니다");
-        };
-        assert!(ask(&mut conn), "연결마다 첫 요청에는 답합니다");
-        ((addr, "dns.test".to_string(), scope), conn)
-    }
-
-    #[test]
-    fn a_connection_its_server_closed_is_not_open() {
-        let (addr, trust, _) = serve_answering_once();
-        let (target, mut conn) = answered(addr, &trust);
-        assert!(conn.still_open(&target));
-        assert!(!ask(&mut conn));
-        assert!(!conn.still_open(&target));
-    }
-
-    #[test]
-    fn the_retry_after_a_dead_pooled_connection_connects_anew() {
-        let (addr, trust, requests) = serve_answering_once();
-        let relay = Relay::with_trust(trust.clone());
-        for _ in 0..2 {
-            let (target, conn) = answered(addr, &trust);
-            pool().put(target, conn);
-        }
-        assert_eq!(
-            relay.send(
-                addr,
-                "dns.test",
-                "/dns-query",
-                b"abc",
-                ObliviousMedia::Odoh,
-                Duration::from_secs(5),
-            ),
-            Ok(Relayed::Message(b"cba".to_vec())),
-            "두 번째 죽은 연결이 아니라 새 연결로 보내야 합니다"
-        );
-        assert_eq!(requests.load(Ordering::Relaxed), 4);
-    }
-
     #[test]
     fn proxy_request_paths_encode_the_target_as_the_uri_template_does() {
         assert_eq!(
@@ -339,41 +209,6 @@ mod client {
             "/p?targethost=%5B2001%3Adb8%3A%3A1%5D&targetpath=%2Fa~b_c.d-e"
         );
     }
-}
-
-#[test]
-fn relay_reports_a_target_it_cannot_reach() {
-    assert_eq!(
-        Relay::default().send(
-            onetdns_core::test_sockets::free_addr(),
-            "odoh.test",
-            "/q",
-            b"sealed",
-            ObliviousMedia::Ohttp,
-            Duration::from_secs(10)
-        ),
-        Err(RelayError::ConnectionRefused)
-    );
-    assert_eq!(
-        RelayError::ConnectionRefused.proxy_status(),
-        "connection_refused"
-    );
-}
-
-#[test]
-fn a_target_silent_or_gone_in_the_handshake_is_no_tls_error() {
-    let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = target.local_addr().unwrap();
-    let send = |timeout| {
-        let media = ObliviousMedia::Ohttp;
-        Relay::default().send(addr, "odoh.test", "/q", b"sealed", media, timeout)
-    };
-    let silent = send(Duration::from_millis(100));
-    assert_eq!(silent, Err(RelayError::ConnectionTimeout));
-    let hang_up = std::thread::spawn(move || [(); 2].map(|()| drop(target.accept())));
-    let gone = send(Duration::from_secs(10));
-    assert_eq!(gone, Err(RelayError::ConnectionTerminated));
-    hang_up.join().unwrap();
 }
 
 fn target() -> TargetKey {

@@ -12,7 +12,7 @@ pub(crate) fn server_table_bytes() -> usize {
 }
 
 pub(crate) fn close_one() -> bool {
-    crate::exchange::close_idle() || crate::odoh::close_idle()
+    crate::exchange::close_idle() || crate::reactor::close_shared()
 }
 
 /// A part here and as much in the kernel.

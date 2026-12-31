@@ -9,11 +9,8 @@ fn every_byte_is_two_lowercase_digits() {
     assert_eq!(out, "mac:0abc");
     let every: Vec<u8> = (0..=255).collect();
     let text = to_hex(&every);
-    for (byte, pair) in every.iter().zip(text.as_bytes().chunks(2)) {
-        let pair = std::str::from_utf8(pair).unwrap();
-        assert_eq!(u8::from_str_radix(pair, 16), Ok(*byte));
-        assert_eq!(pair, pair.to_ascii_lowercase());
-    }
+    let expected: String = every.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(text, expected);
     assert_eq!(from_hex(&text), Some(every));
 }
 

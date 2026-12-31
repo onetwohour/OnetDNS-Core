@@ -525,7 +525,8 @@ fn an_http1_response_that_comes_later_keeps_its_status_and_fields() {
     let mut out = Vec::new();
     let need = h1.receive(get, &mut site, Instant::now(), &mut out);
     assert_eq!((need, site.asked, out.len()), (Need::End, 1, 0));
-    let refused = AppResponse::Http(HttpReply::proxy_error("403", "denied")).into_http1();
+    let mut refused = Vec::new();
+    AppResponse::Http(HttpReply::proxy_error("403", "denied")).write_http1(&mut refused);
     h1.answer(|_| AppResponse::of_http1(&refused), &mut out);
     assert_eq!(out, refused);
     assert!(out.starts_with(b"HTTP/1.1 403 "));

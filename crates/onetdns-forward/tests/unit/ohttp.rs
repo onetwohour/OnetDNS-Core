@@ -148,7 +148,8 @@ mod client {
     use onetdns_tls::{server_handshake, TlsStream};
 
     use crate::forwarder::Forwarder;
-    use crate::odoh::{Relay, Relayed};
+    use crate::reactor::{RelayServer, Relayed};
+    use crate::testing::relay::relays;
     use crate::testing::tls::server_config;
     use crate::upstream::{HttpServer, HttpVersion, Upstream};
 
@@ -161,7 +162,7 @@ mod client {
     struct RelayAndGateway {
         key: Mutex<GatewayKey>,
         addr: SocketAddr,
-        relay: Relay,
+        relay: Arc<RelayServer>,
         key_fetches: AtomicUsize,
         relayed: AtomicUsize,
         authorities: Mutex<Vec<Vec<u8>>>,
@@ -220,14 +221,7 @@ mod client {
 
         fn relay(&self, encapsulated: &[u8]) -> HttpReply {
             self.relayed.fetch_add(1, Ordering::Relaxed);
-            match self.relay.send(
-                self.addr,
-                "dns.test",
-                onetdns_http2::OHTTP_GATEWAY_PATH,
-                encapsulated,
-                ObliviousMedia::Ohttp,
-                Duration::from_secs(5),
-            ) {
+            match self.relay.ask(self.addr, encapsulated, LIMIT) {
                 Ok(Relayed::Message(message)) => HttpReply::sealed(ObliviousMedia::Ohttp, message),
                 Ok(Relayed::Status(status)) => HttpReply::received_status(status),
                 Err(error) => HttpReply::proxy_error("502", error.proxy_status()),
@@ -242,7 +236,11 @@ mod client {
         let server = Arc::new(RelayAndGateway {
             key: Mutex::new(GatewayKey::new(PrivateKey::generate())),
             addr: listener.local_addr().unwrap(),
-            relay: Relay::with_trust(trust.clone()),
+            relay: relays(
+                ObliviousMedia::Ohttp,
+                onetdns_http2::OHTTP_GATEWAY_PATH,
+                &trust,
+            ),
             key_fetches: AtomicUsize::new(0),
             relayed: AtomicUsize::new(0),
             authorities: Mutex::new(Vec::new()),

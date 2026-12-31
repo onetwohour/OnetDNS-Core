@@ -3,27 +3,17 @@ use std::marker::PhantomData;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{upstream, MutexExt};
-use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsError};
 
-use crate::trust::{RevocationCheck, TlsCacheScope};
+use crate::trust::TlsCacheScope;
 use crate::upstream::Endpoint;
-use crate::ForwardError;
 
 pub(crate) type TlsKey = (Endpoint, String, TlsCacheScope);
 
 pub(crate) type UpstreamTcp = DeadlineTcp<upstream::Socket<TcpStream>>;
-
-pub(crate) type Connected = (UpstreamTcp, TlsConnection, Duration);
-
-pub(crate) enum TlsFailure {
-    Tcp(ForwardError),
-    Handshake(TlsError),
-    Revoked(ForwardError),
-}
 
 type QuerySource = (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>);
 
@@ -99,27 +89,6 @@ pub(crate) fn connect_upstream(
     // With Nagle on, a query written while another is unacknowledged waits for a delayed ACK.
     let _ = stream.set_nodelay(true);
     DeadlineTcp::connecting(stream, deadline)
-}
-
-/// The revocation check runs before anything is sent. The time is TCP's, about a round trip.
-pub(crate) fn connect_tls(
-    addr: SocketAddr,
-    cfg: ClientConfig,
-    deadline: Instant,
-) -> Result<Connected, TlsFailure> {
-    let started = Instant::now();
-    let mut tcp =
-        connect_upstream(addr, deadline).map_err(|error| TlsFailure::Tcp(error.into()))?;
-    let rtt = started.elapsed();
-    let server_name = cfg.server_name.clone();
-    let mut tls = client_handshake(&mut tcp, cfg).map_err(TlsFailure::Handshake)?;
-    if !tls.is_resumed() {
-        RevocationCheck::current()
-            .run(tls.verified_chain(), &server_name)
-            .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))
-            .map_err(TlsFailure::Revoked)?;
-    }
-    Ok((tcp, tls, rtt))
 }
 
 #[cfg(test)]

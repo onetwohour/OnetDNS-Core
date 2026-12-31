@@ -1,18 +1,15 @@
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
-use onetdns_core::upstream;
 use onetdns_http2::server::ODOH_CONFIGS_PATH;
-use onetdns_http2::{H2Error, ObliviousMedia};
 use onetdns_tls::hpke::{
     self, HpkeError, PrivateKey, SenderContext, N_ENC, N_H, N_K, N_N, N_PK, N_T,
 };
-use onetdns_tls::{TlsError, TrustStore};
+use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
 
-use crate::doh::{self, ConnectError, DohConn};
-use crate::idle::{self, Idle, SharedIdle};
+use crate::doh;
 use crate::sealed::{Fetched, Sealing};
 use crate::trust::TlsCacheScope;
 use crate::ForwardError;
@@ -388,168 +385,6 @@ impl Sealing for Target {
 
     fn shows_another_key(status: u16) -> bool {
         status == 401
-    }
-}
-
-type Destination = (SocketAddr, String, TlsCacheScope);
-
-impl Idle<Destination> for DohConn {
-    fn still_open(&mut self, _: &Destination) -> bool {
-        match self
-            .client
-            .stream_mut()
-            .inner_mut()
-            .get_ref()
-            .peek(&mut [0])
-        {
-            Ok(waiting) => waiting > 0,
-            Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
-        }
-    }
-}
-
-/// RFC 9230: shared by all clients, so a target cannot group queries by connection.
-fn pool() -> &'static SharedIdle<Destination, DohConn> {
-    static POOL: OnceLock<SharedIdle<Destination, DohConn>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        upstream::on_shortage(idle::close_one);
-        SharedIdle::new()
-    })
-}
-
-pub(crate) fn close_idle() -> bool {
-    pool().close_one()
-}
-
-pub struct Relay {
-    trust: Arc<TrustStore>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Relayed {
-    Message(Vec<u8>),
-    Status(u16),
-}
-
-/// Named as the error types of RFC 9209.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelayError {
-    ConnectionRefused,
-    ConnectionTimeout,
-    ConnectionTerminated,
-    TlsCertificate,
-    TlsProtocol,
-    HttpProtocol,
-    HttpResponseBodySize,
-    HttpResponseTimeout,
-}
-
-impl RelayError {
-    pub fn proxy_status(self) -> &'static str {
-        match self {
-            RelayError::ConnectionRefused => "connection_refused",
-            RelayError::ConnectionTimeout => "connection_timeout",
-            RelayError::ConnectionTerminated => "connection_terminated",
-            RelayError::TlsCertificate => "tls_certificate_error",
-            RelayError::TlsProtocol => "tls_protocol_error",
-            RelayError::HttpProtocol => "http_protocol_error",
-            RelayError::HttpResponseBodySize => "http_response_body_size",
-            RelayError::HttpResponseTimeout => "http_response_timeout",
-        }
-    }
-}
-
-impl std::fmt::Display for RelayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.proxy_status())
-    }
-}
-
-impl Default for Relay {
-    fn default() -> Self {
-        Self::with_trust(TrustStore::system().clone())
-    }
-}
-
-impl Relay {
-    pub fn with_trust(trust: Arc<TrustStore>) -> Self {
-        Self { trust }
-    }
-
-    /// RFC 9458 forbids retrying a request the gateway may have seen.
-    pub fn send(
-        &self,
-        addr: SocketAddr,
-        server_name: &str,
-        path: &str,
-        message: &[u8],
-        media: ObliviousMedia,
-        timeout: Duration,
-    ) -> Result<Relayed, RelayError> {
-        let deadline = crate::deadline::deadline_after(timeout);
-        let scope = crate::trust::tls_cache_scope(&self.trust);
-        let key = (addr, server_name.to_string(), scope);
-        let mut retried = false;
-        loop {
-            // The other idle connections sat as long and may be as dead.
-            let pooled = (!retried).then(|| pool().take(&key)).flatten();
-            let reused = pooled.is_some();
-            let mut conn = match pooled {
-                Some(conn) => conn,
-                None => doh::connect_h2((addr, server_name), deadline, &self.trust, scope)
-                    .map_err(relay_connect_error)?,
-            };
-            doh::arm_probe(&mut conn, deadline);
-            let result =
-                conn.client
-                    .oblivious_probed(server_name, path, message, media, |stream| {
-                        stream.inner_mut().set_deadline(deadline)
-                    });
-            let relayed = match result {
-                Ok(body) => Ok(Relayed::Message(body)),
-                Err(H2Error::BadStatus(status)) => Ok(Relayed::Status(status)),
-                Err(H2Error::NoRoom) => Err(RelayError::HttpResponseBodySize),
-                Err(error)
-                    if reused
-                        && !retried
-                        && Instant::now() < deadline
-                        && (media == ObliviousMedia::Odoh || matches!(error, H2Error::Refused)) =>
-                {
-                    retried = true;
-                    continue;
-                }
-                Err(H2Error::Io) if Instant::now() >= deadline => {
-                    return Err(RelayError::HttpResponseTimeout)
-                }
-                Err(H2Error::Io | H2Error::Closed | H2Error::Refused) => {
-                    return Err(RelayError::ConnectionTerminated)
-                }
-                Err(H2Error::Protocol) => return Err(RelayError::HttpProtocol),
-            };
-            conn.rest();
-            pool().put(key, conn);
-            return relayed;
-        }
-    }
-}
-
-fn relay_connect_error(error: ConnectError) -> RelayError {
-    match error {
-        ConnectError::Tcp(ForwardError::Timeout)
-        | ConnectError::Tls(TlsError::Io(std::io::ErrorKind::TimedOut)) => {
-            RelayError::ConnectionTimeout
-        }
-        ConnectError::Tcp(_) => RelayError::ConnectionRefused,
-        ConnectError::Tls(
-            TlsError::BadCert
-            | TlsError::UnknownCa
-            | TlsError::CertificateExpired
-            | TlsError::CertificateUnknown,
-        )
-        | ConnectError::Revoked(_) => RelayError::TlsCertificate,
-        ConnectError::Tls(TlsError::Io(_) | TlsError::Eof) => RelayError::ConnectionTerminated,
-        ConnectError::Tls(_) => RelayError::TlsProtocol,
-        ConnectError::Preface => RelayError::HttpProtocol,
     }
 }
 

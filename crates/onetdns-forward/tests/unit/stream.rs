@@ -249,7 +249,7 @@ fn a_server_whose_certificate_does_not_verify_is_told_and_given_up() {
         stream.flush().unwrap();
         assert!(!stream.is_up());
     };
-    assert!(matches!(error, ForwardError::Io(why) if why.starts_with("TLS handshake failed")));
+    assert_eq!(error, ForwardError::Tls(TlsError::UnknownCa));
     drop(stream);
     // unknown_ca.
     let alert = TlsError::PeerAlert {

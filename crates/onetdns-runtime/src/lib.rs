@@ -119,7 +119,6 @@ pub struct Tag {
 pub struct Asker {
     pub src: SocketAddr,
     pub transport: Transport,
-    pub limit: u16,
     pub tag: Tag,
 }
 
@@ -133,6 +132,18 @@ pub enum LaneDisposition {
     Full,
 
     Transfer,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RelayTo<'a> {
+    Target { host: &'a str, path: &'a str },
+    GatewayOf { relay: &'a [u8] },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Relay<'a> {
+    pub to: RelayTo<'a>,
+    pub message: &'a [u8],
 }
 
 /// Its sockets' tags leave `onetdns_core::poll::WAITER` clear.
@@ -153,6 +164,18 @@ pub trait Lane {
         _ctx: &RequestCtx<'_>,
         _tag: Tag,
         _received: Instant,
+        _now: Now,
+        _out: &mut Writer,
+    ) -> LaneDisposition {
+        LaneDisposition::Respond
+    }
+
+    /// The answer is an HTTP/1 response.
+    fn relay(
+        &mut self,
+        _relay: Relay<'_>,
+        _ctx: &RequestCtx<'_>,
+        _tag: Tag,
         _now: Now,
         _out: &mut Writer,
     ) -> LaneDisposition {

@@ -7,7 +7,7 @@ mod doh3;
 mod doq;
 mod dot;
 mod http;
-pub(crate) mod oblivious;
+mod oblivious;
 mod plain;
 mod quic;
 #[cfg(test)]
@@ -23,7 +23,7 @@ use onetdns_config::Config;
 use onetdns_core::fs::{read_regular, read_regular_text};
 use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
-use onetdns_forward::odoh::{Relay, TargetKey};
+use onetdns_forward::odoh::TargetKey;
 use onetdns_forward::ohttp::GatewayKey;
 use onetdns_runtime::stream::{StreamConfig, StreamListener, Streams};
 use onetdns_runtime::{bind_tcp, bind_udp, worker_count};
@@ -34,7 +34,6 @@ use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native;
 use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
 use http::HttpService;
-use oblivious::relay::{Destination, Forwarder, TargetLookup};
 use oblivious::ObliviousDoh;
 use plain::PlainListener;
 use quic::QuicService;
@@ -100,8 +99,7 @@ fn load_or_create_ohttp_gateway(
 fn open_oblivious(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
-    lookup: &TargetLookup,
-) -> Result<Option<Arc<ObliviousDoh>>, String> {
+) -> Result<ObliviousDoh, String> {
     let target = if cfg.odoh_target {
         Some(load_or_create_odoh_target(config_path)?)
     } else {
@@ -112,23 +110,7 @@ fn open_oblivious(
     } else {
         None
     };
-    let odoh_targets = cfg.odoh_proxy_targets.iter();
-    let ohttp_relays = cfg.ohttp_relays.iter();
-    let service = ObliviousDoh {
-        target,
-        gateway,
-        odoh_targets: odoh_targets
-            .filter_map(|url| Destination::new(url))
-            .collect(),
-        ohttp_relays: ohttp_relays
-            .filter_map(|relay| Some((relay.path.clone(), Destination::new(&relay.gateway)?)))
-            .collect(),
-        forwarder: Arc::new(Forwarder {
-            lookup: lookup.clone(),
-            relay: Relay::default(),
-        }),
-    };
-    Ok(service.serves().then(|| Arc::new(service)))
+    Ok(ObliviousDoh { target, gateway })
 }
 
 fn http_listener_variant(cfg: &Config, loops: usize) -> String {
@@ -138,13 +120,6 @@ fn http_listener_variant(cfg: &Config, loops: usize) -> String {
     }
     if cfg.ohttp_gateway {
         variant.push_str("|ohttp");
-    }
-    if !cfg.odoh_proxy_targets.is_empty() {
-        variant.push_str("|odoh-proxy=");
-        variant.push_str(&cfg.odoh_proxy_targets.join(","));
-    }
-    for relay in &cfg.ohttp_relays {
-        variant.push_str(&format!("|ohttp-relay={}>{}", relay.path, relay.gateway));
     }
     variant.push_str(&format!("|{loops}"));
     variant
@@ -820,7 +795,6 @@ pub(crate) fn reconcile_listeners(
     tls: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
-    lookup: &TargetLookup,
 ) -> Result<(), String> {
     let workers = worker_count(cfg.workers);
     free_taken_ports(cfg, set, registry);
@@ -879,7 +853,7 @@ pub(crate) fn reconcile_listeners(
     drop(entries);
     drop(plain);
 
-    reconcile_encrypted(cfg, set, handler, tls, registry, config_path, lookup)?;
+    reconcile_encrypted(cfg, set, handler, tls, registry, config_path)?;
     set.release_streams();
     Ok(())
 }
@@ -892,7 +866,6 @@ fn reconcile_encrypted(
     tls: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
-    lookup: &TargetLookup,
 ) -> Result<(), String> {
     const NEED_TLS: &str = "Encrypted DNS needs queries to be forwarded to upstream servers or resolved recursively, plus an ECDSA P-256 or ML-DSA certificate and private key";
     let self_signed_file = crate::tls_material::self_signed_file(config_path);
@@ -906,11 +879,11 @@ fn reconcile_encrypted(
         handler: handler.clone(),
         path: cfg.doh_path.clone(),
         // Before any listener closes, so a bad key file leaves the old ones up.
-        oblivious: if http_open {
-            None
+        oblivious: Arc::new(if http_open {
+            ObliviousDoh::default()
         } else {
-            open_oblivious(cfg, config_path, lookup)?
-        },
+            open_oblivious(cfg, config_path)?
+        }),
     };
 
     // What is fixed when a listener opens is part of its key.

@@ -5,6 +5,7 @@ use onetdns_config::{BackendKind, BlockResponseKind, Config, EcsMode, PolicyRule
 use onetdns_core::fs::read_regular;
 use onetdns_core::{to_hex, BlockResponse};
 use onetdns_security::CookieKeeper;
+use onetdns_tls::TrustStore;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -490,6 +491,7 @@ pub(crate) fn build_native_features(
             ..Default::default()
         },
         admission: native::Admission::default(),
+        relays: Arc::new(native::Relays::new(cfg, TrustStore::system)),
         chain: Arc::default(),
     })
 }

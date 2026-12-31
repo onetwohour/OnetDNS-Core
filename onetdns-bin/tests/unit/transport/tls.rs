@@ -335,7 +335,6 @@ fn stopping_closes_open_connections_with_close_notify() {
     halfway.send(&[0]);
     thread::sleep(Duration::from_millis(100));
     listener.stop_reading();
-    resting.ask(2, "blocked.test");
     resting.assert_closed_with_notice();
     halfway.assert_closed_with_notice();
     listener.drain();

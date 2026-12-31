@@ -12,6 +12,7 @@ use onetdns_proto::{Message, Name, RData, Record, RecordType};
 pub(crate) mod proxy;
 pub(crate) mod quic;
 pub(crate) mod reactor;
+pub(crate) mod relay;
 pub(crate) mod sealing;
 pub(crate) mod tls;
 

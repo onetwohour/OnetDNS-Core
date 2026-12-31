@@ -33,7 +33,6 @@ use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources
 use crate::threads::ServiceCleanup;
 use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::dnscrypt::{reconcile_dnscrypt, DnscryptIdentitySlot};
-use crate::transport::oblivious::relay::TargetLookup;
 use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots};
 use crate::zones::signing::rollover_restart;
 use crate::zones::{spawn_zone_watch, ZoneState};
@@ -805,7 +804,7 @@ impl Generation {
         } = control;
         let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
         let _ = self.slots.listeners.set(Arc::downgrade(&listeners));
-        let listeners_restart = self.listeners_restart(&listeners, native_handler, parts);
+        let listeners_restart = self.listeners_restart(&listeners, native_handler);
         let handover = handoff::Handoff {
             listeners: listeners.clone(),
             listeners_slot: self.restarts.listeners.clone(),
@@ -861,7 +860,6 @@ impl Generation {
         &self,
         listeners: &Arc<ListenerSet>,
         handler: Arc<native::NativeServer>,
-        parts: &Parts,
     ) -> RestartHook {
         let set = listeners.clone();
         let slots = self.slots.tls.clone();
@@ -869,20 +867,8 @@ impl Generation {
         let path = self.config_path.clone();
         let tracker = self.service_cleanup.tracker();
         let identity = self.slots.dnscrypt_identity.clone();
-        let lookup = TargetLookup {
-            runtime_cfg: self.runtime_cfg.clone(),
-            resolver: slot_host_resolver(&parts.blocklist_resolver_slot),
-        };
         Arc::new(move |next: &Config| -> Result<(), String> {
-            reconcile_listeners(
-                next,
-                &set,
-                &handler,
-                &slots,
-                &registry,
-                path.as_deref(),
-                &lookup,
-            )?;
+            reconcile_listeners(next, &set, &handler, &slots, &registry, path.as_deref())?;
             reconcile_dnscrypt(next, &set, &handler, &path, &tracker, &registry, &identity)
         })
     }

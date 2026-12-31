@@ -1,5 +1,6 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::time::Duration;
 
 #[test]
 fn upstream_connections_send_without_waiting_for_acks() {

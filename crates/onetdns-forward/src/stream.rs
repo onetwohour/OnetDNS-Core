@@ -106,13 +106,17 @@ impl Stream {
 
     /// Nothing is read while bytes wait, or a server could have answers queued without end.
     pub(crate) fn polled(&self) -> (&dyn AsSocket, Interest) {
-        let writes = matches!(self.state, State::Connecting { .. }) || !self.out.is_empty();
+        let writes = self.is_connecting() || !self.out.is_empty();
         let interest = if writes {
             Interest::Write
         } else {
             Interest::Read
         };
         (&*self.socket, interest)
+    }
+
+    pub(crate) fn is_connecting(&self) -> bool {
+        matches!(self.state, State::Connecting { .. })
     }
 
     pub(crate) fn is_up(&self) -> bool {
@@ -271,7 +275,7 @@ impl State {
         let Some(cfg) = tls else {
             return Ok(State::Plain);
         };
-        let handshake = TlsHandshake::client(*cfg, out).map_err(refused)?;
+        let handshake = TlsHandshake::client(*cfg, out).map_err(ForwardError::Tls)?;
         Ok(State::Tls(Tls {
             records: RecordReader::new(),
             session: Session::Handshake(Box::new(handshake)),
@@ -307,7 +311,7 @@ impl Tls {
                             Err(error)
                         }
                     };
-                    if let Some(tls) = read.map_err(refused)? {
+                    if let Some(tls) = read.map_err(ForwardError::Tls)? {
                         self.session = Session::Up(Box::new(tls));
                     }
                 }
@@ -341,10 +345,6 @@ fn write(mut socket: &TcpStream, bytes: &[u8]) -> Result<usize, ForwardError> {
 
 fn closed() -> ForwardError {
     ForwardError::Io("The server closed the connection".into())
-}
-
-fn refused(error: TlsError) -> ForwardError {
-    ForwardError::Io(format!("TLS handshake failed: {error}"))
 }
 
 /// Which check failed would be an oracle for the peer.

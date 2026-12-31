@@ -1,5 +1,6 @@
 mod keys;
 mod link;
+mod relay;
 
 use std::collections::hash_map::{Entry, RandomState};
 use std::io::ErrorKind;
@@ -22,7 +23,10 @@ use crate::sealed::{KeyWait, Sealed};
 use crate::stats::{Late, Waited};
 use crate::{answers, ForwardError, Lost};
 use keys::{Keys, KEYS};
-use link::{LinkTry, Links, LINK};
+pub(crate) use link::close_shared;
+use link::{Destination, LinkServer, LinkTry, Links, LINK};
+use relay::Relay;
+pub use relay::{RelayError, RelayRequest, RelayServer, Relayed};
 
 pub type Token = u64;
 
@@ -31,6 +35,8 @@ pub enum Completion {
     Answer(Token, Message, usize),
 
     Fail(Token, ForwardError),
+
+    Relayed(Token, Result<Relayed, RelayError>),
 }
 
 pub enum Submit {
@@ -46,7 +52,7 @@ pub enum Submit {
 pub struct ForwardReactor<'a> {
     poller: &'a Poller,
     left: fn() -> usize,
-    exchanges: Vec<Option<Box<Exchange>>>,
+    slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     late: Vec<usize>,
     asking: HashedMap<Key, usize>,
@@ -81,6 +87,34 @@ impl Key {
             recursion_desired: request.header.recursion_desired,
             checking_disabled: request.header.checking_disabled,
             dnssec_ok: request.dnssec_ok(),
+        }
+    }
+}
+
+enum Slot {
+    Query(Box<Exchange>),
+    Relay(Box<Relay>),
+}
+
+impl Slot {
+    fn query(self) -> Option<Box<Exchange>> {
+        match self {
+            Slot::Query(exchange) => Some(exchange),
+            Slot::Relay(_) => None,
+        }
+    }
+
+    fn as_query(&self) -> Option<&Exchange> {
+        match self {
+            Slot::Query(exchange) => Some(exchange),
+            Slot::Relay(_) => None,
+        }
+    }
+
+    fn as_query_mut(&mut self) -> Option<&mut Exchange> {
+        match self {
+            Slot::Query(exchange) => Some(exchange),
+            Slot::Relay(_) => None,
         }
     }
 }
@@ -133,7 +167,7 @@ impl<'a> ForwardReactor<'a> {
         Self {
             poller,
             left: upstream::left,
-            exchanges: Vec::new(),
+            slots: Vec::new(),
             free: Vec::new(),
             late: Vec::new(),
             asking: HashedMap::default(),
@@ -149,16 +183,34 @@ impl<'a> ForwardReactor<'a> {
     }
 
     fn live(&self) -> usize {
-        self.exchanges.len() - self.free.len() - self.late.len()
+        self.slots.len() - self.free.len() - self.late.len()
     }
 
-    fn has_sockets(&self, forwarder: &Forwarder) -> bool {
-        (self.live() + 1).saturating_mul(forwarder.sockets()) <= (self.left)()
+    fn has_sockets(&self, each: usize) -> bool {
+        (self.live() + 1).saturating_mul(each) <= (self.left)()
     }
 
     /// One always fits, or with few sockets left nothing would ever resolve.
     pub fn has_capacity(&self, forwarder: &Forwarder) -> bool {
-        self.live() == 0 || self.has_sockets(forwarder)
+        self.fits(forwarder.sockets())
+    }
+
+    fn fits(&self, sockets: usize) -> bool {
+        self.live() == 0 || self.has_sockets(sockets)
+    }
+
+    fn makes_room(&mut self, sockets: usize) -> bool {
+        if !self.late.is_empty() && !self.has_sockets(sockets) {
+            self.leave_late();
+        }
+        self.fits(sockets)
+    }
+
+    fn slot(&mut self) -> usize {
+        self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        })
     }
 
     fn fit_spares(&mut self, forwarder: &Forwarder) {
@@ -183,26 +235,20 @@ impl<'a> ForwardReactor<'a> {
         if let Some(exchange) = self
             .asking
             .get(&key)
-            .and_then(|&slot| self.exchanges[slot].as_mut())
+            .and_then(|&slot| self.slots[slot].as_mut()?.as_query_mut())
             .filter(|exchange| Arc::ptr_eq(&exchange.ask.forwarder, forwarder))
             .and_then(|exchange| exchange.waiting.as_mut())
         {
             exchange.joined.push(token);
             return Submit::Merged;
         }
-        if !self.late.is_empty() && !self.has_sockets(forwarder) {
-            self.leave_late();
-        }
-        if !self.has_capacity(forwarder) {
+        if !self.makes_room(forwarder.sockets()) {
             return Submit::Full;
         }
         let Ok(query) = UpstreamQuery::of(request) else {
             return Submit::Rejected;
         };
-        let slot = self.free.pop().unwrap_or_else(|| {
-            self.exchanges.push(None);
-            self.exchanges.len() - 1
-        });
+        let slot = self.slot();
         self.fit_spares(forwarder);
         let mut exchange = Exchange {
             ask: Ask {
@@ -220,12 +266,31 @@ impl<'a> ForwardReactor<'a> {
             attempts: Vec::with_capacity(forwarder.batch()),
         };
         let asked = exchange.ask_next(&mut self.sockets, now);
-        let exchange = self.exchanges[slot].insert(Box::new(exchange));
-        if asked {
+        let wake_by = asked.then(|| exchange.wake_by());
+        self.slots[slot] = Some(Slot::Query(Box::new(exchange)));
+        if let Some(wake_by) = wake_by {
             self.asking.insert(key, slot);
-            self.timers.arm(slot, exchange.wake_by());
+            self.timers.arm(slot, wake_by);
         } else {
             self.finish(slot, None);
+        }
+        Submit::Accepted
+    }
+
+    pub fn relay(&mut self, request: &Arc<RelayRequest>, token: Token, now: Instant) -> Submit {
+        if !self.makes_room(request.to.sockets()) {
+            return Submit::Full;
+        }
+        let slot = self.slot();
+        match Relay::start(request, token, slot, &mut self.sockets.links, now) {
+            Ok(relay) => {
+                self.timers.arm(slot, relay.deadline);
+                self.slots[slot] = Some(Slot::Relay(Box::new(relay)));
+            }
+            Err(error) => {
+                self.free.push(slot);
+                self.done.push(Completion::Relayed(token, Err(error)));
+            }
         }
         Submit::Accepted
     }
@@ -249,7 +314,7 @@ impl<'a> ForwardReactor<'a> {
                     return Ok((answer, upstream));
                 }
                 Some(Completion::Fail(_, error)) => return Err(error),
-                None => {}
+                Some(Completion::Relayed(..)) | None => {}
             }
             let now = Instant::now();
             let wait = self.next_wake().map(|at| at.saturating_duration_since(now));
@@ -292,8 +357,8 @@ impl<'a> ForwardReactor<'a> {
     }
 
     fn waits_on(&self, slot: usize, socket: Handle) -> bool {
-        let exchange = self.exchanges.get(slot).and_then(Option::as_ref);
-        exchange.is_some_and(|exchange| {
+        let taken = self.slots.get(slot).and_then(Option::as_ref);
+        taken.and_then(Slot::as_query).is_some_and(|exchange| {
             let mut tries = exchange.attempts.iter();
             tries.any(|attempt| attempt.waits_on(socket))
         })
@@ -314,8 +379,17 @@ impl<'a> ForwardReactor<'a> {
     }
 
     fn drive(&mut self, slot: usize, socket: Option<Handle>, now: Instant) {
-        let Some(exchange) = self.exchanges.get_mut(slot).and_then(Option::as_mut) else {
-            return;
+        let exchange = match self.slots.get_mut(slot) {
+            Some(Some(Slot::Query(exchange))) => exchange,
+            Some(Some(Slot::Relay(relay))) => {
+                if let Some(result) = relay.advance(&mut self.sockets.links, now) {
+                    self.done.push(Completion::Relayed(relay.token, result));
+                    self.slots[slot] = None;
+                    self.free.push(slot);
+                }
+                return;
+            }
+            _ => return,
         };
         let mut position = 0;
         while position < exchange.attempts.len() {
@@ -362,7 +436,7 @@ impl<'a> ForwardReactor<'a> {
     }
 
     fn finish(&mut self, slot: usize, answer: Option<(Message, usize)>) {
-        let Some(mut exchange) = self.exchanges[slot].take() else {
+        let Some(mut exchange) = self.slots[slot].take().and_then(Slot::query) else {
             return;
         };
         if let Some(waiting) = exchange.waiting.take() {
@@ -383,13 +457,13 @@ impl<'a> ForwardReactor<'a> {
         } else {
             self.late.push(slot);
             self.timers.arm(slot, exchange.wake_by());
-            self.exchanges[slot] = Some(exchange);
+            self.slots[slot] = Some(Slot::Query(exchange));
         }
     }
 
     fn close_beaten(&mut self, exchange: &mut Exchange) {
         let (forwarder, attempts) = (&exchange.ask.forwarder, &mut exchange.attempts);
-        let may_run_on = !attempts.is_empty() && self.has_sockets(forwarder);
+        let may_run_on = !attempts.is_empty() && self.has_sockets(forwarder.sockets());
         for beaten in attempts.extract_if(.., |attempt| !may_run_on || !attempt.runs_on(forwarder))
         {
             beaten.close(&mut self.sockets);
@@ -399,8 +473,8 @@ impl<'a> ForwardReactor<'a> {
     fn leave_late(&mut self) {
         for slot in self.late.drain(..) {
             self.free.push(slot);
-            let attempts = self.exchanges[slot].take().map(|late| late.attempts);
-            for attempt in attempts.into_iter().flatten() {
+            let late = self.slots[slot].take().and_then(Slot::query);
+            for attempt in late.into_iter().flat_map(|late| late.attempts) {
                 attempt.close(&mut self.sockets);
             }
         }
@@ -458,6 +532,17 @@ impl Exchange {
 }
 
 impl Ask {
+    fn destination(&self, upstream: usize) -> Destination<'_> {
+        let forwarder = &self.forwarder;
+        Destination {
+            server: LinkServer::from(&forwarder.upstreams()[upstream]),
+            stat: forwarder.stat(upstream),
+            trust: forwarder.trust_store(),
+            timeout: forwarder.timeout(),
+            shared: false,
+        }
+    }
+
     fn packet<'a>(&'a self, sealed: Option<&'a dyn Sealed>) -> &'a [u8] {
         sealed.map_or(&self.query.wire, Sealed::packet)
     }
@@ -509,7 +594,8 @@ impl Ask {
     ) -> Result<Io, ForwardError> {
         match route {
             Route::Link { avoid } => {
-                LinkTry::start(self, upstream, packet, avoid, &mut sockets.links, now).map(Io::Link)
+                let (to, links) = (self.destination(upstream), &mut sockets.links);
+                LinkTry::start(to, self.slot, packet, avoid, links, now).map(Io::Link)
             }
             Route::Udp(to) => {
                 let udp = sockets.udp.open(outgoing_bind(to), self.slot as u32)?;

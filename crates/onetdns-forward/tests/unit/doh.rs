@@ -1,6 +1,7 @@
 use super::*;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use onetdns_proto::{Message, Name, RData, RecordType};
 

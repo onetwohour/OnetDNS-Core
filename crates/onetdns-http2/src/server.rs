@@ -56,10 +56,8 @@ pub trait Framing {
 }
 
 impl AppResponse<'_> {
-    pub fn into_http1(self) -> Vec<u8> {
-        let mut out = Vec::new();
-        h1::write_app_response(&mut out, self);
-        out
+    pub fn write_http1(self, out: &mut Vec<u8>) {
+        h1::write_app_response(out, self);
     }
 
     pub fn send<F: Framing>(self, framing: F) -> F::Sent {

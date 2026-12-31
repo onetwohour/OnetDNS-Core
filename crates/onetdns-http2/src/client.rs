@@ -3,7 +3,6 @@ mod response;
 
 use std::io::{Read, Write};
 
-use crate::frame::frame_type;
 use crate::wire::read_frame_into;
 use crate::H2Error;
 pub use connection::H2Connection;
@@ -26,64 +25,8 @@ impl<S: Read + Write> H2Client<S> {
         Ok(client)
     }
 
-    pub fn stream_mut(&mut self) -> &mut S {
-        &mut self.stream
-    }
-
-    pub fn rest(&mut self) {
-        self.frame = Vec::new();
-        self.conn.rest();
-    }
-
-    pub fn query(
-        &mut self,
-        authority: &str,
-        path: &str,
-        dns_wire: &[u8],
-    ) -> Result<(Vec<u8>, u32), H2Error> {
-        self.request(authority, path, Some(dns_wire), Payload::Dns, false, |_| {})
-    }
-
-    /// A server acknowledges a PING before it works on the query, so silence means it is gone.
-    pub fn query_probed(
-        &mut self,
-        authority: &str,
-        path: &str,
-        dns_wire: &[u8],
-        on_alive: impl FnOnce(&mut S),
-    ) -> Result<(Vec<u8>, u32), H2Error> {
-        self.request(
-            authority,
-            path,
-            Some(dns_wire),
-            Payload::Dns,
-            true,
-            on_alive,
-        )
-    }
-
-    pub fn oblivious_probed(
-        &mut self,
-        authority: &str,
-        path: &str,
-        message: &[u8],
-        media: ObliviousMedia,
-        on_alive: impl FnOnce(&mut S),
-    ) -> Result<Vec<u8>, H2Error> {
-        self.request(
-            authority,
-            path,
-            Some(message),
-            Some(media).into(),
-            true,
-            on_alive,
-        )
-        .map(|(body, _)| body)
-    }
-
     pub fn key_configs(&mut self, authority: &str, path: &str) -> Result<Vec<u8>, H2Error> {
-        self.request(authority, path, None, Payload::KeyConfigs, false, |_| {})
-            .map(|(body, _)| body)
+        self.request(authority, path, None, Payload::KeyConfigs)
     }
 
     fn request(
@@ -92,14 +35,9 @@ impl<S: Read + Write> H2Client<S> {
         path: &str,
         body: Option<&[u8]>,
         payload: Payload,
-        probe: bool,
-        on_alive: impl FnOnce(&mut S),
-    ) -> Result<(Vec<u8>, u32), H2Error> {
-        if probe {
-            self.conn.ping();
-        }
+    ) -> Result<Vec<u8>, H2Error> {
         let stream = self.conn.request(authority, path, body, payload)?;
-        self.response(stream, probe, on_alive)
+        self.response(stream)
     }
 
     /// A write that failed may have sent part of a frame, so nothing is sent again.
@@ -117,42 +55,28 @@ impl<S: Read + Write> H2Client<S> {
     }
 
     /// The reset goes out at once, or the server keeps sending a body nobody reads.
-    fn response(
-        &mut self,
-        stream: u32,
-        probe: bool,
-        on_alive: impl FnOnce(&mut S),
-    ) -> Result<(Vec<u8>, u32), H2Error> {
-        let mut on_alive = Some(on_alive);
+    fn response(&mut self, stream: u32) -> Result<Vec<u8>, H2Error> {
         let mut ended = None;
         loop {
             self.send()?;
             if let Some(response) = ended {
                 return answer(response);
             }
-            let h = read_frame_into(&mut self.stream, &mut self.frame)?;
-            let started = h.stream_id == stream
-                && matches!(h.frame_type, frame_type::HEADERS | frame_type::DATA);
-            self.conn.receive(h, &self.frame, |id, response| {
+            let header = read_frame_into(&mut self.stream, &mut self.frame)?;
+            self.conn.receive(header, &self.frame, |id, response| {
                 if id == stream {
                     ended = Some(response);
                 }
             })?;
-            if started || (probe && !self.conn.awaits_ping()) {
-                if let Some(alive) = on_alive.take() {
-                    alive(&mut self.stream);
-                }
-            }
         }
     }
 }
 
-fn answer(response: HttpResponse) -> Result<(Vec<u8>, u32), H2Error> {
+fn answer(response: HttpResponse) -> Result<Vec<u8>, H2Error> {
     match response {
-        HttpResponse::Body { body, age } => Ok((body, age)),
+        HttpResponse::Body { body, .. } => Ok(body),
         HttpResponse::NoRoom => Err(H2Error::NoRoom),
         HttpResponse::Refused => Err(H2Error::Refused),
-        // The connection is replaced rather than trusted after its server reset a request.
         HttpResponse::Status(200) | HttpResponse::Reset => Err(H2Error::Protocol),
         HttpResponse::Status(status) => Err(H2Error::BadStatus(status)),
     }

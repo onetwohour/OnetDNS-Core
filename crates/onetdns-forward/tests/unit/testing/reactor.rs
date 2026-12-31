@@ -82,6 +82,7 @@ pub(crate) fn answer(completion: &Completion) -> (Token, Option<Ipv4Addr>, usize
             (*token, address, *upstream)
         }
         Completion::Fail(token, error) => panic!("질의 {token} 실패: {error}"),
+        Completion::Relayed(token, _) => panic!("질의 {token}이 릴레이로 끝났습니다"),
     }
 }
 
