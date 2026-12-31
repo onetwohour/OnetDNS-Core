@@ -4,7 +4,7 @@ pub mod proxy;
 pub mod stream;
 mod sys;
 
-pub use encode::{answer_limit, encode_for, max_udp, NON_EDNS_UDP_MAX, SERVER_UDP_MAX};
+pub use encode::{answer_limit, encode_for, NON_EDNS_UDP_MAX, SERVER_UDP_MAX};
 pub use stream::{recv_batch_counters, MAX_UDP_REQUEST};
 pub use sys::{bind_tcp, bind_udp, worker_count};
 

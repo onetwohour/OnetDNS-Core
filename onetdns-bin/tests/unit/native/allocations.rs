@@ -11,7 +11,7 @@ const CLIENT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(12
 /// A doubling buffer grows on at most log2(RUN) + 1 queries, so the fewest is the cost.
 const RUN: usize = 64;
 
-const FORWARDED_MISS: usize = 16;
+const FORWARDED_MISS: usize = 14;
 
 struct Sent(usize);
 
@@ -47,7 +47,7 @@ fn each_answer_path_allocates_as_often_as_pinned() {
         [
             ("wire hit", 0),
             ("wire block", 0),
-            ("forward miss", 22),
+            ("forward miss", 19),
             ("structured hit", 4),
         ],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
@@ -65,7 +65,7 @@ fn a_miss_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 19), ("forwarding", FORWARDED_MISS as u64)],
+        [("recursion", 17), ("forwarding", FORWARDED_MISS as u64)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }

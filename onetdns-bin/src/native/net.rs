@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::flight::Follower;
 use onetdns_core::isolation::catch_request;
 use onetdns_core::listen::ACCEPT_RETRY;
-use onetdns_core::memory::shrink;
+use onetdns_core::memory::shrink_after;
 use onetdns_core::poll::{Interest, Mailbox, Poller, Ready, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{Room, EXCHANGE_BYTES};
@@ -385,11 +385,11 @@ impl<'p> LaneNet<'p> {
         state.held -= ended.held;
     }
 
-    pub(super) fn shrink(&self, slots: usize) {
+    pub(super) fn shrink(&self, slots: usize, busiest: usize) {
         let state = &mut *self.state.borrow_mut();
         state.waits.list.truncate(slots);
-        shrink(&mut state.waits.list);
-        shrink(&mut state.waits.woken);
+        shrink_after(&mut state.waits.list, busiest);
+        shrink_after(&mut state.waits.woken, busiest);
         if slots == 0 {
             state.timers = Timers::default();
         }

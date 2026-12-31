@@ -151,6 +151,16 @@ fn stats_record_failures_on_unreachable_upstream() {
 }
 
 #[test]
+fn an_upstream_that_cannot_be_asked_is_counted_as_failing() {
+    let broadcast = (Ipv4Addr::BROADCAST, 53).into();
+    let healthy = mock_udp(Ipv4Addr::new(10, 0, 2, 1));
+    let fwd = Forwarder::new(vec![broadcast, healthy], Duration::from_secs(2)).on_a_lane();
+    assert_eq!(fwd.resolve_from(&query("sent.test")).unwrap().1, 1);
+    let counted = fwd.stats();
+    assert_eq!((counted[0].ok, counted[0].fail), (0, 1));
+}
+
+#[test]
 fn an_unmeasured_upstream_ranks_first_however_many_there_are() {
     let upstreams = 1 << 20;
     let measured = UpstreamStat::default();

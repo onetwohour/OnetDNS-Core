@@ -523,7 +523,9 @@ fn an_empty_lane_lets_go_of_what_a_burst_took() {
         assert_eq!(lane.submit(&request), LaneDisposition::Submitted, "{i}");
     }
     lane.finish();
+    assert_eq!(lane.submit(&q("after.")), LaneDisposition::Submitted);
+    lane.finish();
     let state = lane.net.state.borrow();
-    assert!(state.waits.list.is_empty() && state.waits.list.capacity() <= 4);
+    assert!(state.waits.list.is_empty() && state.waits.list.capacity() <= 8);
     assert_eq!((state.held, state.timers.next_due()), (0, None));
 }

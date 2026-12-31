@@ -19,7 +19,7 @@ use onetdns_security::{CookieKeeper, IpAcl};
 
 use crate::cache::testing::{address, keep, new_address, Upstream, OLD};
 use crate::cache::wire::WireEntryFactory;
-use crate::cache::{CacheHandle, CacheLayer, StaleRules};
+use crate::cache::{CacheHandle, CacheLayer, NormalizedRequestKey, StaleRules};
 use crate::native::testing::*;
 use crate::native::{Base, CookiePolicy, OPT_COOKIE, OPT_NSID};
 use crate::resolver::chain::Chain;
@@ -418,7 +418,9 @@ fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
         let server = server_over("", layer).with_wire_fast_path(Some(wire));
 
         let features = server.features.load();
-        let stamp = cache.wire_stamp(features.wire_tag(&server.filter.load()));
+        let key = NormalizedRequestKey::from_request(&request).unwrap();
+        let tag = features.wire_tag(&server.filter.load());
+        let stamp = cache.wire_stamp(cache.hashed(key.as_slice()), tag);
         let log = QueryLog::off();
         let reply = wait(async |net| {
             let cx = Cx { net, log: &log };
@@ -1103,7 +1105,7 @@ fn each_answer_is_cut_to_what_its_own_query_takes() {
 }
 
 #[test]
-fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
+fn a_lane_keeps_an_answer_in_full_and_sends_a_datagram_what_fits() {
     let (server, _) = lane_server(wide_authority(), no_rules());
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
@@ -1111,7 +1113,7 @@ fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
         transport: Transport::Do53Tcp,
         ..ctx()
     };
-    for (name, records, kept) in [("short.", 1, true), ("wide.", 40, false)] {
+    for (name, records, fits) in [("short.", 1, true), ("wide.", 40, false)] {
         let request = q(name);
         assert_eq!(
             lane.submit_from(&request, &tcp),
@@ -1119,13 +1121,13 @@ fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
             "{name}"
         );
         lane.finish();
-        assert_eq!(on_wire(&server, &request), kept, "{name}");
+        assert_eq!(on_wire(&server, &request), fits, "{name}");
         assert_eq!(
             lane.submit_from(&request, &tcp),
             LaneDisposition::Respond,
             "{name}"
         );
-        assert_eq!(on_wire(&server, &request), kept, "{name}");
+        assert_eq!(on_wire(&server, &request), fits, "{name}");
         let answers = std::mem::take(&mut lane.out.sent);
         let shapes: Vec<_> = answers
             .iter()
@@ -1138,6 +1140,45 @@ fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
         lane.out.sent[0].header.truncated,
         "512바이트를 넘는 답을 EDNS 없는 UDP 로 그대로 내보냈습니다"
     );
+}
+
+#[test]
+fn clients_of_every_udp_size_share_one_answer() {
+    let sizes = [512, SERVER_UDP_MAX as u16, 4096];
+    let asking = |size| {
+        let mut request = q("wide.");
+        let edns = Edns {
+            udp_payload: size,
+            ..Edns::default()
+        };
+        request.additionals.push(edns.try_to_record().unwrap());
+        request
+    };
+    let check = |answer: Message, size| {
+        let whole = size != 512;
+        assert_eq!(answer.header.truncated, !whole, "{size}");
+        assert_eq!(answer.answers.len() == 40, whole, "{size}");
+    };
+    for first in sizes {
+        let (server, _) = lane_server(wide_authority(), no_rules());
+        let poller = Poller::new().unwrap();
+        let mut lane = TestLane::new(&server, &poller);
+        assert_eq!(lane.submit(&asking(first)), LaneDisposition::Submitted);
+        lane.finish();
+        check(lane.out.sent.pop().unwrap(), first);
+        for size in sizes {
+            assert_eq!(lane.submit(&asking(size)), LaneDisposition::Respond);
+            check(lane.out.sent.pop().unwrap(), size);
+        }
+    }
+
+    let (server, _) = lane_server(SILENT, no_rules());
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    for size in sizes {
+        assert_eq!(lane.submit(&asking(size)), LaneDisposition::Submitted);
+    }
+    assert_eq!(resolutions(&server), 1);
 }
 
 fn spawn_cloaking_authority() -> SocketAddr {
@@ -1223,8 +1264,8 @@ fn what_held_a_burst_of_queries_is_given_back_after_it() {
         server: &server,
         net: Rc::new(LaneNet::new(&poller, &server.blocking)),
         start: |_: LaneQuery| std::future::ready(()),
-        tasks: Vec::new(),
-        free: Vec::new(),
+        tasks: Vec::with_capacity(BURST),
+        free: Vec::with_capacity(BURST),
         waiting_queries: 0,
         spare: (0..BURST)
             .map(|_| Box::pin(None::<std::future::Ready<()>>))
@@ -1236,7 +1277,10 @@ fn what_held_a_burst_of_queries_is_given_back_after_it() {
         BURST,
         "다음 라운드가 쓸 것을 돌려줬습니다"
     );
+    let kept = |lane: &ServerLane<_, _>| lane.tasks.capacity().min(lane.free.capacity());
+    assert_eq!(kept(&lane), BURST);
     lane.trim(1);
+    assert!(lane.tasks.capacity().max(lane.free.capacity()) <= 8);
     assert!(
         lane.spare.len() <= 4,
         "{}개를 쥐고 있습니다",

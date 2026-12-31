@@ -83,15 +83,11 @@ impl DsEvidence {
         let signatures = self.rrsigs.iter().map(onetdns_dnssec::Rrsig::footprint);
         let parsed = self.parsed.iter().map(onetdns_dnssec::Ds::footprint);
         let records = [&self.records, &self.nsec, &self.nsec3, &self.denial_rrsigs];
-        let records = records.into_iter().map(records_bytes);
+        let records = records
+            .into_iter()
+            .map(|list| Record::footprint_with_spare(list, None));
         records.chain(signatures).chain(parsed).sum()
     }
-}
-
-pub(crate) fn records_bytes(records: &Vec<Record>) -> usize {
-    let spare = records.capacity() - records.len();
-    let used = records.iter().map(Record::footprint);
-    spare * std::mem::size_of::<Record>() + used.sum::<usize>()
 }
 
 impl FetchedKeys {
@@ -103,7 +99,7 @@ impl FetchedKeys {
 
 fn key_set_bytes((records, signatures): &KeySet) -> usize {
     let signatures = signatures.iter().map(onetdns_dnssec::Rrsig::footprint);
-    records_bytes(records) + signatures.sum::<usize>()
+    Record::footprint_with_spare(records, None) + signatures.sum::<usize>()
 }
 
 pub(crate) struct DnskeyEntry {

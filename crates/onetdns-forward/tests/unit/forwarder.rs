@@ -15,6 +15,11 @@ impl Forwarder {
         self.stats[index].record(elapsed, Waited::Alone, success);
     }
 
+    fn fail(&self, walk: &mut Walk, upstream: usize, error: ForwardError) {
+        let failed = account(self, upstream, Duration::ZERO, Waited::Alone, Err(error));
+        assert!(walk.choose(upstream, failed).is_none());
+    }
+
     pub(crate) fn with_sealer(mut self, upstream: usize, sealer: Arc<dyn Sealer>) -> Self {
         self.sealers[upstream] = Some(sealer);
         self
@@ -228,14 +233,14 @@ fn tcp_fallback_on_reply_cut_without_tc() {
 }
 
 #[test]
-fn a_larger_client_udp_size_is_not_passed_upstream() {
+fn the_upstream_is_told_our_udp_size_and_not_the_clients() {
     let (sizes, seen) = std::sync::mpsc::channel();
     let addr = udp_server(([127, 0, 0, 1], 0), move |req| {
-        let _ = sizes.send(req.opt().map(|opt| opt.class.0));
+        let _ = sizes.send(req.udp_size());
         answer_for(req, Ipv4Addr::new(1, 2, 3, 4))
     });
     let fwd = Forwarder::new(vec![addr], Duration::from_secs(2)).on_a_lane();
-    for (client, upstream) in [(4096, 1232), (1232, 1232), (512, 512)] {
+    for client in [4096, 1232, 512] {
         let mut request = query("size.example.com");
         let edns = onetdns_proto::Edns {
             udp_payload: client,
@@ -244,7 +249,7 @@ fn a_larger_client_udp_size_is_not_passed_upstream() {
         request.additionals.push(edns.try_to_record().unwrap());
         fwd.resolve(&request).unwrap();
         let sent = seen.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(sent, Some(upstream), "client {client}");
+        assert_eq!(sent, Some(1232), "client {client}");
     }
 }
 
@@ -334,14 +339,7 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
         Duration::from_secs(2),
     );
     let mut walk = Walk::start(&forwarder);
-    let settled = walk.settle(
-        &forwarder,
-        0,
-        Duration::ZERO,
-        Waited::Alone,
-        Err(ForwardError::Busy),
-    );
-    assert!(settled.is_none());
+    forwarder.fail(&mut walk, 0, ForwardError::Busy);
     let stat = &forwarder.stats[0];
     assert!(
         stat.unmeasured(),
@@ -366,8 +364,7 @@ fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
     ] {
         let mut walk = Walk::start(&forwarder);
         for (upstream, error) in [first, second].into_iter().enumerate() {
-            let result = Err(error);
-            walk.settle(&forwarder, upstream, Duration::ZERO, Waited::Alone, result);
+            forwarder.fail(&mut walk, upstream, error);
         }
         assert!(
             matches!(walk.finish(), Err(ForwardError::Busy)),
@@ -391,6 +388,28 @@ fn a_ranked_walk_asks_the_fastest_first_and_the_rest_by_rank() {
         .map(|position| walk.upstream(&forwarder, position))
         .collect();
     assert_eq!(order, [1, 3, 2, 0], "빠른 상위 서버부터 묻지 않았습니다");
+}
+
+#[test]
+fn a_limited_parallel_batch_asks_the_fastest_and_leaves_out_a_failing_one() {
+    let upstreams = (1..=4)
+        .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+        .collect();
+    let forwarder = Forwarder::new(upstreams, Duration::from_secs(2))
+        .with_strategy(Strategy::Parallel)
+        .with_parallel_limit(2);
+    for (index, ms, success) in [(0, 5, false), (1, 40, true), (2, 10, true), (3, 20, true)] {
+        forwarder.record_upstream_result(index, Duration::from_millis(ms), success);
+    }
+    for _ in 0..4 {
+        let mut walk = Walk::start(&forwarder);
+        let batch = [0, 1].map(|position| walk.upstream(&forwarder, position));
+        assert_eq!(
+            batch,
+            [2, 3],
+            "동시에 묻는 수를 줄이면 빠른 상위 서버를 골라야 합니다"
+        );
+    }
 }
 
 #[test]
@@ -476,6 +495,16 @@ fn every_strategy_names_the_upstream_that_answered() {
         let (_, upstream) = fwd.resolve_from(&query("source.example.com")).unwrap();
         assert_eq!(fwd.label(upstream), healthy.to_string(), "{strategy:?}");
     }
+}
+
+#[test]
+fn round_robin_begins_each_query_with_the_next_upstream() {
+    let upstreams = [1, 2, 3].map(|last| mock_udp(Ipv4Addr::new(10, 0, 1, last)));
+    let fwd = Forwarder::new(upstreams.to_vec(), Duration::from_secs(2))
+        .with_strategy(Strategy::RoundRobin)
+        .on_a_lane();
+    let asked = [(); 4].map(|()| fwd.resolve_from(&query("turn.example.com")).unwrap().1);
+    assert_eq!(asked, [0, 1, 2, 0]);
 }
 
 #[test]

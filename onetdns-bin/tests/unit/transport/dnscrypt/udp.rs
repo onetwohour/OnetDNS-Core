@@ -231,7 +231,7 @@ fn the_second_client_to_ask_is_answered_from_the_cache() {
 }
 
 #[test]
-fn an_answer_too_long_for_do53_is_sent_whole_but_not_cached() {
+fn an_answer_too_long_for_do53_is_sent_whole_over_dnscrypt() {
     let upstream = udp_server(([127, 0, 0, 1], 0), |request: &Message| {
         let address = |last| RData::A(Ipv4Addr::new(192, 0, 2, last));
         let mut response = answer_for(request, address(0));
@@ -254,7 +254,7 @@ fn an_answer_too_long_for_do53_is_sent_whole_but_not_cached() {
     assert_eq!(
         handler.handle_wire_local(&query, &ctx, &mut out, Now::read()),
         WireDisposition::Fallback,
-        "Do53 클라이언트가 받을 수 없는 답을 wire 캐시에 담았습니다"
+        "Do53 클라이언트가 받을 수 없는 답을 wire 경로로 내보냈습니다"
     );
 
     let answer = Client::of(&provider, &listener).ask(&query, 256);

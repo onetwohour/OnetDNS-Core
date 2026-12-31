@@ -70,6 +70,7 @@ impl WireHit<'_> {
 pub(crate) struct WireStamp {
     epoch: CacheEpoch,
     filter_tag: u64,
+    slot: Hashed<()>,
 }
 
 pub(crate) struct WirePromotionCandidate {
@@ -99,14 +100,19 @@ impl CacheHandle {
         self.cache.epoch()
     }
 
-    pub(super) fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
+    pub(crate) fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
         self.cache.hashed(key)
     }
 
     /// Entries of another filter generation are not used, or new blocks would come late.
-    pub(crate) fn wire_get(&self, key: &[u8], filter_tag: u64, now: Uptime) -> Option<WireHit<'_>> {
+    pub(crate) fn wire_get(
+        &self,
+        key: KeyRef<'_>,
+        filter_tag: u64,
+        now: Uptime,
+    ) -> Option<WireHit<'_>> {
         let mut elapsed_secs = 0;
-        let wire = self.cache.find(self.hashed(key))?.filter_map(|slot| {
+        let wire = self.cache.find(key)?.filter_map(|slot| {
             let wire = match &slot.entry {
                 Entry::Wire(wire) => {
                     elapsed_secs = wire.elapsed_secs(now);
@@ -200,7 +206,6 @@ impl CacheHandle {
             }
         } else if let Some((response, rule)) = outcome.answer_mut() {
             if self.positive {
-                cache.clamp_outgoing_ttls(request, response);
                 cache.store(epoch, key, request, response, rule, minimums_applied);
             } else {
                 cache.forget_failure(key);
@@ -208,10 +213,11 @@ impl CacheHandle {
         }
     }
 
-    pub(crate) fn wire_stamp(&self, filter_tag: u64) -> WireStamp {
+    pub(crate) fn wire_stamp(&self, key: KeyRef<'_>, filter_tag: u64) -> WireStamp {
         WireStamp {
             epoch: self.epoch(),
             filter_tag,
+            slot: key.map(|_| ()),
         }
     }
 
@@ -219,15 +225,18 @@ impl CacheHandle {
         &self,
         factory: &WireEntryFactory,
         stamp: WireStamp,
-        key: &[u8],
+        request: &Message,
         wire: &[u8],
         logged: Option<&[Record]>,
     ) {
         if !keepable(wire) {
             return;
         }
+        let Some(key) = NormalizedRequestKey::from_request(request) else {
+            return;
+        };
         let now = Uptime::now();
-        let key = self.hashed(key);
+        let key = stamp.slot.map(|()| key.as_slice());
         let Some(candidate) = self.wire_candidate(key, now) else {
             return;
         };

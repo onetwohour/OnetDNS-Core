@@ -10,10 +10,10 @@ use onetdns_filter::{BlockEngine, NameKey};
 use onetdns_proto::{
     DnsClass, Labels, Message, ProtoError, RecordType as ApRt, ResponseCode, Writer,
 };
-use onetdns_runtime::{encode_for, max_udp, observe, Handler, Now, RequestCtx, Transport};
+use onetdns_runtime::{answer_limit, encode_for, observe, Handler, Now, RequestCtx, Transport};
 
 use crate::cache::wire::{scan_query, ScannedQuery};
-use crate::cache::{NormalizedRequestKey, WireHit, WireStamp};
+use crate::cache::{WireHit, WireStamp};
 use crate::native::authority::{write_signed, TsigContext};
 use crate::native::net::{aside, LaneNet};
 use crate::native::observe::{
@@ -106,7 +106,7 @@ pub(crate) struct WirePacket<'a> {
     swap: &'a NativeFeatureSwap,
     scanned: OnceCell<Option<ScannedQuery<'a>>>,
     features: OnceCell<Snapshot<NativeFeatures>>,
-    allowed: OnceCell<Snapshot<BlockEngine>>,
+    missed: OnceCell<WireStamp>,
 }
 
 impl<'a> WirePacket<'a> {
@@ -116,7 +116,7 @@ impl<'a> WirePacket<'a> {
             swap,
             scanned: OnceCell::new(),
             features: OnceCell::new(),
-            allowed: OnceCell::new(),
+            missed: OnceCell::new(),
         }
     }
 
@@ -129,10 +129,7 @@ impl<'a> WirePacket<'a> {
     }
 
     pub(super) fn stamp(&self) -> Option<WireStamp> {
-        let filter = self.allowed.get()?;
-        let features = self.features();
-        let (_, cache) = features.wire.as_ref()?;
-        Some(cache.wire_stamp(features.wire_tag(filter)))
+        self.missed.get().copied()
     }
 }
 
@@ -270,13 +267,10 @@ impl NativeServer {
             return write_signed(transport, request, &reply.message, signer, out);
         }
         let wire = encode_for(transport, request, &reply.message, out);
-        // Datagrams hit what is stored, so it must fit the size they negotiate.
-        let kept = stamp.filter(|_| reply.whole && wire.len() <= max_udp(request));
+        let kept = stamp.filter(|_| reply.whole);
         if let (Some(stamp), Some((factory, cache))) = (kept, &features.wire) {
-            if let Some(key) = NormalizedRequestKey::from_request(request) {
-                let logged = self.events().map(|_| reply.message.answers.as_slice());
-                cache.store_wire(factory, stamp, key.as_slice(), wire, logged);
-            }
+            let logged = self.events().map(|_| reply.message.answers.as_slice());
+            cache.store_wire(factory, stamp, request, wire, logged);
         }
         wire
     }
@@ -331,7 +325,8 @@ impl NativeServer {
 
         let filter = self.filter.load();
         let filter_tag = f.wire_tag(filter.as_arc());
-        if let Some(hit) = cache.wire_get(scanned.key(), filter_tag, now.uptime) {
+        let key = cache.hashed(scanned.key());
+        if let Some(hit) = cache.wire_get(key, filter_tag, now.uptime) {
             return self.answer_wire_hit(&filter, scanned, hit, ctx, out, now.instant);
         }
         if !filter.is_trivially_allow() {
@@ -341,7 +336,7 @@ impl NativeServer {
                 return sent;
             }
         }
-        let _ = packet.allowed.set(filter);
+        let _ = packet.missed.set(cache.wire_stamp(key, filter_tag));
         false
     }
 
@@ -355,7 +350,8 @@ impl NativeServer {
         now: Instant,
     ) -> bool {
         // The structured path truncates; decided first, no limiter is charged.
-        if hit.entry().wire_len() > out.limit() {
+        let udp_size = scanned.edns.map(|edns| edns.udp_payload);
+        if hit.entry().wire_len() > answer_limit(ctx.transport, udp_size, out) {
             return false;
         }
         let client = self.identify(ctx, None);

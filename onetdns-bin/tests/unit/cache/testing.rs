@@ -202,8 +202,8 @@ impl NativeCache {
             return;
         };
         let sections = [answers.to_vec(), authorities.to_vec(), additionals.to_vec()];
-        let response = reply(request, rcode, authentic, sections);
+        let mut response = reply(request, rcode, authentic, sections);
         let key = self.hashed(key.as_slice());
-        self.store(self.epoch(), key, request, &response, None, false);
+        self.store(self.epoch(), key, request, &mut response, None, false);
     }
 }

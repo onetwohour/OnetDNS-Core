@@ -18,7 +18,7 @@ use crate::native::{AnsweredBy, Cx, ResolveOutcome};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Bump the version when the key derivation or the value format changes.
-pub const SHARED_KEY_PREFIX: &str = "onetdns:v5:";
+pub const SHARED_KEY_PREFIX: &str = "onetdns:v6:";
 /// 128 bits.
 const NAMESPACE_HEX: usize = 32;
 const MAC_LEN: usize = 32;

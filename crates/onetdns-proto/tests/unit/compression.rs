@@ -113,6 +113,39 @@ fn a_name_out_of_reach_of_a_pointer_is_not_kept() {
     writer.push_bytes(&vec![0; REACH]);
     name.encode(&mut writer);
     assert!(writer.names.is_empty());
+
+    let [near, far, farther] =
+        ["near.test", "far.test", "farther.test"].map(|name| Name::from_str(name).unwrap());
+    let mut writer = Writer::new();
+    near.encode(&mut writer);
+    writer.push_bytes(&vec![0; REACH]);
+    far.encode(&mut writer);
+    farther.encode(&mut writer);
+    assert!(is_recent(&mut writer, &near));
+}
+
+fn is_recent(writer: &mut Writer, name: &Name) -> bool {
+    let name = name.as_uncompressed_wire();
+    writer.names.again(name, &writer.buf).is_some()
+}
+
+#[test]
+fn the_two_names_written_last_are_found_unhashed() {
+    let [a, b, c] = ["a.test", "b.test", "c.test"].map(|name| Name::from_str(name).unwrap());
+    let mut writer = Writer::new();
+    a.encode(&mut writer);
+    assert!(is_recent(&mut writer, &a));
+    b.encode(&mut writer);
+    assert!(is_recent(&mut writer, &a));
+    c.encode(&mut writer);
+    let held = [&a, &b, &c].map(|name| is_recent(&mut writer, name));
+    assert_eq!(held, [true, false, true]);
+
+    b.encode(&mut writer);
+    assert!(is_recent(&mut writer, &b));
+
+    writer.names.clear();
+    assert!(!is_recent(&mut writer, &b));
 }
 
 #[test]
@@ -127,7 +160,9 @@ fn clearing_gives_back_what_a_hostile_message_grew() {
     writer.clear();
     assert_eq!(writer.names.slots.capacity(), 0);
 
-    Name::from_str("a.example").unwrap().encode(&mut writer);
+    for name in ["a.example", "b.example"] {
+        Name::from_str(name).unwrap().encode(&mut writer);
+    }
     let kept = writer.names.slots.len();
     assert!(kept > 0);
     writer.clear();

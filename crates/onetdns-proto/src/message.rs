@@ -132,8 +132,10 @@ impl Message {
             ));
         }
 
-        let mut questions = Vec::with_capacity(qd.min(64));
+        let mut questions: Vec<Question> = Vec::with_capacity(qd.min(64));
+        let mut question_at = 0;
         for _ in 0..qd {
+            question_at = r.pos;
             let name = Name::parse(&mut r)?;
             let qtype = RecordType(r.u16()?);
             let qclass = DnsClass(r.u16()?);
@@ -143,21 +145,26 @@ impl Message {
                 qclass,
             });
         }
-        let read_n =
-            |r: &mut Reader, n: usize, update_section: u8| -> Result<Vec<Record>, ProtoError> {
-                let mut v = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    v.push(match update_section {
-                        1 => Record::parse_update_empty(r)?,
-                        2 => Record::parse_update_operation(r)?,
-                        _ => Record::parse(r)?,
-                    });
-                }
-                Ok(v)
-            };
-        let is_update = header.opcode == 5 && !header.response;
-        let answers = read_n(&mut r, an, u8::from(is_update))?;
-        let authorities = read_n(&mut r, ns, if is_update { 2 } else { 0 })?;
+        let asked = questions.last().map(|question| &question.name);
+        let read_n = |r: &mut Reader, n: usize, empty_rdata_classes: &[u16]| {
+            let mut records: Vec<Record> = Vec::with_capacity(n.min(64));
+            let mut at = question_at;
+            for _ in 0..n {
+                let above = records.last().map(|record| &record.name).or(asked);
+                let (name, starts) = Name::parse_below(r, above.map(|above| (above, at)))?;
+                at = starts;
+                records.push(Record::parse_after_name(r, name, empty_rdata_classes)?);
+            }
+            Ok::<_, ProtoError>(records)
+        };
+        // RFC 2136: a prerequisite of class NONE or ANY and a deletion of class ANY have no RDATA.
+        let (prerequisites, updates): (&[u16], &[u16]) = if header.opcode == 5 && !header.response {
+            (&[254, 255], &[255])
+        } else {
+            (&[], &[])
+        };
+        let answers = read_n(&mut r, an, prerequisites)?;
+        let authorities = read_n(&mut r, ns, updates)?;
         if answers
             .iter()
             .chain(&authorities)
@@ -167,7 +174,7 @@ impl Message {
                 "OPT record is only allowed in the Additional section".into(),
             ));
         }
-        let additionals = read_n(&mut r, ar, 0)?;
+        let additionals = read_n(&mut r, ar, &[])?;
         if r.remaining() != 0 {
             return Err(ProtoError::Message(
                 "Unparsed bytes after the DNS message".into(),
@@ -238,21 +245,33 @@ impl Message {
 
     pub fn try_encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut w = Writer::new();
-        self.encode_checked_into(&mut w)?;
+        self.encode_checked_into(&mut w, None)?;
         w.finish()
     }
 
     pub fn try_encode_into(&self, w: &mut Writer) -> Result<(), ProtoError> {
+        self.encode_with_udp_size(w, None)
+    }
+
+    pub fn try_encode_query_into(&self, w: &mut Writer, udp_size: u16) -> Result<(), ProtoError> {
+        self.encode_with_udp_size(w, Some(udp_size))
+    }
+
+    fn encode_with_udp_size(
+        &self,
+        w: &mut Writer,
+        udp_size: Option<u16>,
+    ) -> Result<(), ProtoError> {
         if !w.buf.is_empty() || !w.names.is_empty() || w.is_failed() {
             return Err(ProtoError::Message(
                 "Encoding a DNS message in place needs an empty output buffer".into(),
             ));
         }
-        self.encode_checked_into(w)
+        self.encode_checked_into(w, udp_size)
     }
 
     #[expect(clippy::too_many_lines)]
-    fn encode_checked_into(&self, w: &mut Writer) -> Result<(), ProtoError> {
+    fn encode_checked_into(&self, w: &mut Writer, udp_size: Option<u16>) -> Result<(), ProtoError> {
         if self.header.opcode > 0x0f {
             return Err(ProtoError::Message(
                 "DNS opcode does not fit in 4 bits".into(),
@@ -323,17 +342,16 @@ impl Message {
         let ar = u16::try_from(ar_len)
             .map_err(|_| ProtoError::Message("More than 65,535 DNS additional records".into()))?;
 
-        w.push_u16(self.header.id);
-        w.push_u16(self.header.flags());
-        w.push_u16(qd);
-        w.push_u16(an);
-        w.push_u16(ns);
-        w.push_u16(ar);
+        let mut header = [0; 12];
+        let fields = [self.header.id, self.header.flags(), qd, an, ns, ar];
+        for (bytes, field) in header.as_chunks_mut().0.iter_mut().zip(fields) {
+            *bytes = field.to_be_bytes();
+        }
+        w.push_array(header);
         Self::stop_on_writer_error(w)?;
         for q in &self.questions {
             q.name.encode(w);
-            w.push_u16(q.qtype.0);
-            w.push_u16(q.qclass.0);
+            w.push_u32(u32::from(q.qtype.0) << 16 | u32::from(q.qclass.0));
             Self::stop_on_writer_error(w)?;
         }
         for record in &self.answers {
@@ -348,7 +366,7 @@ impl Message {
             if record.rtype == RecordType::OPT {
                 let ttl = (record.ttl & 0x00ff_ffff)
                     | (u32::from(((self.header.rcode >> 4) & 0xff) as u8) << 24);
-                record.encode_with_ttl(w, ttl);
+                record.encode_as(w, udp_size.unwrap_or(record.class.0), ttl);
             } else {
                 record.encode(w);
             }
@@ -390,6 +408,10 @@ impl Message {
         self.additionals.iter().find(|r| r.rtype == RecordType::OPT)
     }
 
+    pub fn udp_size(&self) -> Option<u16> {
+        self.opt().map(|opt| opt.class.0)
+    }
+
     pub fn dnssec_ok(&self) -> bool {
         self.opt().is_some_and(|opt| opt.ttl & 0x0000_8000 != 0)
     }
@@ -399,10 +421,10 @@ impl Message {
             .questions
             .iter()
             .map(|question| std::mem::size_of::<Question>() + question.name.heap_bytes());
+        let asked = self.questions.last().map(|question| &question.name);
         let records = [&self.answers, &self.authorities, &self.additionals]
             .into_iter()
-            .flatten()
-            .map(Record::footprint);
+            .map(|section| Record::footprint_with_spare(section, asked));
         std::mem::size_of::<Self>() + questions.sum::<usize>() + records.sum::<usize>()
     }
 

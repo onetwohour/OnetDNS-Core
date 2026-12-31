@@ -115,7 +115,7 @@ Controls the order and concurrency used when querying multiple upstream DNS serv
 upstream_concurrency = 0
 ```
 
-Number of upstream servers queried concurrently for one request in parallel modes.
+Number of upstream servers queried concurrently for one request in parallel modes (0 queries all of them, a smaller number the fastest ones).
 
 ### `upstream_tls_key_exchange`
 

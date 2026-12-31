@@ -286,7 +286,7 @@ fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
     }
 }
 
-fn spawn_signed(root: &str, test: &str, port: u16) -> (SocketAddr, onetdns_dnssec::Ds) {
+fn signed_zones(test: &str) -> Arc<SignedZones> {
     let mut records = vec![
         alias("alias.test", "host.test"),
         Record::new(name("host.test"), 300, RData::A(TARGET)),
@@ -295,10 +295,17 @@ fn spawn_signed(root: &str, test: &str, port: u16) -> (SocketAddr, onetdns_dnsse
         let address = RData::A(Ipv4Addr::new(192, 0, 2, host));
         Record::new(name("wide.test"), 300, address)
     }));
-    let zones = SignedZones::new(test, SignAlgorithm::default(), &records, &[]);
-    let anchor = zones.anchor.clone();
-    let zones = Arc::new(zones);
-    let answers = zones.clone();
+    Arc::new(SignedZones::new(
+        test,
+        SignAlgorithm::default(),
+        &records,
+        &[],
+    ))
+}
+
+fn spawn_signed(root: &str, test: &str, port: u16) -> (SocketAddr, onetdns_dnssec::Ds) {
+    let zones = signed_zones(test);
+    let (anchor, answers) = (zones.anchor.clone(), zones.clone());
     spawn_authority(test, port, move |req| answers.test_answer(req));
     let root = spawn_authority(root, port, move |req| zones.root_answer(req));
     (root, anchor)

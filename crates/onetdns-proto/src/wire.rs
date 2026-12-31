@@ -129,20 +129,20 @@ impl Writer {
     }
 
     pub fn push_u8(&mut self, v: u8) {
-        if self.reserve_append(1) {
-            self.buf.push(v);
-        }
+        self.push_array([v]);
     }
 
     pub fn push_u16(&mut self, v: u16) {
-        if self.reserve_append(2) {
-            self.buf.extend_from_slice(&v.to_be_bytes());
-        }
+        self.push_array(v.to_be_bytes());
     }
 
     pub fn push_u32(&mut self, v: u32) {
-        if self.reserve_append(4) {
-            self.buf.extend_from_slice(&v.to_be_bytes());
+        self.push_array(v.to_be_bytes());
+    }
+
+    pub(crate) fn push_array<const N: usize>(&mut self, bytes: [u8; N]) {
+        if self.reserve_append(N) {
+            self.buf.extend_from_slice(&bytes);
         }
     }
 

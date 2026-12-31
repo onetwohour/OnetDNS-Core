@@ -140,14 +140,18 @@ fn a_server_that_never_answered_is_not_taken_for_one_that_answers_once() {
     );
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
-    for token in 0..2 {
+    for token in 0..3 {
         ask_together(&mut reactor, &forwarder, token..token + 1);
         let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
         assert_eq!(tokens(&done), [token]);
         assert!(run(&poller, &mut reactor, 1, Duration::from_millis(200)).is_empty());
     }
-    assert_eq!(open_links(&reactor), 1);
-    assert!(run(&poller, &mut reactor, 1, Duration::from_millis(1_500)).is_empty());
+    assert_eq!(
+        open_links(&reactor),
+        2,
+        "첫 질의가 기다리는 연결 말고는 하나를 이어 써야 합니다"
+    );
+    assert!(run(&poller, &mut reactor, 1, Duration::from_millis(2_500)).is_empty());
     assert_eq!(open_links(&reactor), 0);
     assert!(!forwarder.stat(0).answers_once());
 }

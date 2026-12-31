@@ -195,6 +195,45 @@ mod hardening {
     }
 
     #[test]
+    fn records_that_point_to_the_name_above_share_it() {
+        let [asked, other] = ["Asked.test", "other.test"].map(|name| Name::from_str(name).unwrap());
+        let address = |owner: &Name| {
+            let data = crate::RData::A([192, 0, 2, 1].into());
+            Record::new(owner.clone(), 60, data)
+        };
+        let mut reply = Message::query(1, asked.clone(), RecordType::A);
+        reply.header.response = true;
+        let owners = [&asked, &asked, &other, &other, &asked];
+        reply.answers.extend(owners.map(address));
+        reply.authorities.extend([&other, &other].map(address));
+        reply.additionals.extend([&asked, &other].map(address));
+        let parsed = Message::parse(&reply.try_encode().unwrap()).unwrap();
+
+        let names = |records: &[Record]| {
+            let names = records.iter().map(|record| record.name.clone());
+            names.collect::<Vec<_>>()
+        };
+        let [answers, authorities, additionals] =
+            [&parsed.answers, &parsed.authorities, &parsed.additionals].map(|list| names(list));
+        assert_eq!(answers, owners.map(Name::clone));
+        assert_eq!(authorities, [&other, &other].map(Name::clone));
+        assert_eq!(additionals, [&asked, &other].map(Name::clone));
+        let same =
+            |a: &Name, b: &Name| std::ptr::eq(a.as_uncompressed_wire(), b.as_uncompressed_wire());
+        assert!(same(&answers[0], &parsed.questions[0].name));
+        assert!(same(&answers[1], &answers[0]));
+        assert!(same(&answers[3], &answers[2]));
+        assert!(same(&authorities[1], &authorities[0]));
+        assert!(same(&additionals[0], &parsed.questions[0].name));
+
+        let sections = [&parsed.answers, &parsed.authorities, &parsed.additionals];
+        let records: usize = sections.into_iter().flatten().map(Record::footprint).sum();
+        let empty = Message::query(1, asked.clone(), RecordType::A).footprint();
+        let shared = 3 * asked.heap_bytes() + 2 * other.heap_bytes();
+        assert_eq!(parsed.footprint(), empty + records - shared);
+    }
+
+    #[test]
     fn a_message_full_of_small_records_parses() {
         let owner = Name::from_str("example").unwrap();
         let mut reply = Message::query(1, owner.clone(), RecordType::NS);
@@ -259,8 +298,20 @@ mod hardening {
             crate::RData::Unknown(1, bytes) if bytes.is_empty()
         ));
 
+        let accepts = |message: &Message| Message::parse(&message.try_encode().unwrap()).is_ok();
+        let mut reply = update.clone();
+        reply.header.response = true;
+        assert!(!accepts(&reply));
+
         update.answers[0].class = DnsClass::IN;
-        assert!(Message::parse(&update.try_encode().unwrap()).is_err());
+        assert!(!accepts(&update));
+
+        let mut change = update.answers.remove(0);
+        for (class, deletes) in [(255, true), (254, false)] {
+            change.class = DnsClass(class);
+            update.authorities = vec![change.clone()];
+            assert_eq!(accepts(&update), deletes, "{class}");
+        }
     }
 
     #[test]

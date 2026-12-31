@@ -151,6 +151,7 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
 #[test]
 fn edns_request_gets_an_opt_back_and_a_plain_one_does_not() {
     let srv = server("");
+    update_features(&srv, |features| features.edns_buffer = EdnsBuffer(700));
     let ctx = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Udp,
@@ -167,10 +168,9 @@ fn edns_request_gets_an_opt_back_and_a_plain_one_does_not() {
     let opt = response.opt().expect("EDNS 질의인데 응답에 OPT가 없습니다");
     let echoed = Edns::from_record(opt).expect("OPT를 읽지 못했습니다");
     assert_eq!(echoed.version, 0, "응답 OPT의 버전 번호는 0이어야 합니다");
-    assert!(
-        echoed.udp_payload >= 512,
-        "이 서버의 UDP 크기를 알려야 합니다: {}",
-        echoed.udp_payload
+    assert_eq!(
+        echoed.udp_payload, 700,
+        "이 서버의 UDP 크기를 알려야 합니다"
     );
 
     let plain = Message::query(2, name, ApRt::A);

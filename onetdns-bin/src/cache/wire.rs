@@ -7,7 +7,10 @@ use std::sync::atomic::{fence, AtomicU32, Ordering};
 use onetdns_core::Uptime;
 use onetdns_proto::{Message, RecordType, Writer, EDNS_PADDING};
 
-const INLINE_KEY_CAPACITY: usize = super::key::INLINE_REQUEST_KEY_CAPACITY;
+use super::key::{key_flags, INLINE_REQUEST_KEY_CAPACITY as INLINE_KEY_CAPACITY};
+
+const QTYPE_AND_QCLASS: usize = 4;
+const TTL_OFFSET_LEN: usize = 2;
 
 pub struct ScannedQuery<'a> {
     pub id: [u8; 2],
@@ -34,10 +37,10 @@ struct KeyBuf {
 }
 
 impl KeyBuf {
-    fn new() -> Self {
+    fn after_flags() -> Self {
         Self {
             bytes: [0; INLINE_KEY_CAPACITY],
-            len: 0,
+            len: 1,
         }
     }
 
@@ -68,7 +71,7 @@ impl ScannedQuery<'_> {
     }
 
     pub fn canonical_qname(&self) -> &[u8] {
-        &self.key.as_slice()[3..3 + self.qname.len()]
+        &self.key.as_slice()[1..1 + self.qname.len()]
     }
 }
 
@@ -103,21 +106,12 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
     let rd = flags2 & 0x01 != 0;
     let ad = flags3 & 0x20 != 0;
     let cd = flags3 & 0x10 != 0;
-    let semantic_flags = (u16::from(rd) << 8) | (u16::from(ad) << 5) | (u16::from(cd) << 4);
-    let mut key = KeyBuf::new();
-    key.push(1);
-    key.push_array(semantic_flags.to_be_bytes());
-    let name_start = key.len;
-    // Reserves the tail, so the pushes below stay in bounds in release builds.
-    let key_suffix_len = if arcount == 1 { 11 } else { 5 };
+    let mut key = KeyBuf::after_flags();
 
     let mut pos = 12usize;
     loop {
         let len = *packet.get(pos)? as usize;
         if len == 0 {
-            if key.len + 1 + key_suffix_len > INLINE_KEY_CAPACITY {
-                return None;
-            }
             pos += 1;
             key.push(0);
             break;
@@ -128,10 +122,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
         let start = pos + 1;
         let end = start.checked_add(len)?;
         let label = packet.get(start..end)?;
-        if key.len - name_start + len + 2 > 255 {
-            return None;
-        }
-        if key.len + 1 + len + 1 + key_suffix_len > INLINE_KEY_CAPACITY {
+        if key.len + 1 + len + 1 + QTYPE_AND_QCLASS > INLINE_KEY_CAPACITY {
             return None;
         }
         key.push(len as u8);
@@ -195,17 +186,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
 
     key.push_array(qtype.to_be_bytes());
     key.push_array(qclass.to_be_bytes());
-    match edns {
-        Some((payload, do_bit, _)) => {
-            // Must match the structured key byte for byte, or promotion never finds the slot.
-            key.push(1);
-            key.push_array(payload.to_be_bytes());
-            key.push(0);
-            key.push(u8::from(do_bit));
-            key.push_array(0u16.to_be_bytes());
-        }
-        None => key.push(0),
-    }
+    key.bytes[0] = key_flags(rd, ad, cd, edns.map(|(_, do_bit, _)| do_bit));
 
     Some(ScannedQuery {
         id: [packet[0], packet[1]],
@@ -223,7 +204,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
 }
 
 #[repr(C)]
-/// Followed in the same block by the response bytes, the TTL table and logged answers.
+/// Followed in the same block by the response bytes, where its TTLs are, and logged answers.
 struct WireAllocation {
     inserted: Uptime,
 
@@ -363,11 +344,12 @@ impl WireEntry {
     }
 
     fn ttl_metadata_end(&self) -> usize {
-        self.header().wire_len as usize + usize::from(self.header().ttl_count) * 8
+        self.header().wire_len as usize + usize::from(self.header().ttl_count) * TTL_OFFSET_LEN
     }
 
-    fn ttl_metadata(&self) -> &[u8] {
-        &self.storage()[self.header().wire_len as usize..self.ttl_metadata_end()]
+    fn ttl_offsets(&self) -> &[[u8; TTL_OFFSET_LEN]] {
+        let offsets = &self.storage()[self.header().wire_len as usize..self.ttl_metadata_end()];
+        offsets.as_chunks().0
     }
 
     pub(crate) fn log_answers(&self) -> &[u8] {
@@ -387,16 +369,16 @@ impl WireEntry {
         self.header().filter_tag == filter_tag
     }
 
-    /// Never below 1: a client given 0 does not cache and asks again at once.
     fn age_ttls(&self, elapsed: u32, wire: &mut [u8]) {
         if elapsed == 0 {
             return;
         }
-        for pair in self.ttl_metadata().chunks_exact(8) {
-            let offset = u32::from_ne_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
-            let original = u32::from_ne_bytes([pair[4], pair[5], pair[6], pair[7]]);
-            let remaining = original.saturating_sub(elapsed).max(1);
-            wire[offset..offset + 4].copy_from_slice(&remaining.to_be_bytes());
+        for offset in self.ttl_offsets() {
+            let from = usize::from(u16::from_ne_bytes(*offset));
+            if let Some(ttl) = wire[from..].first_chunk_mut() {
+                let remaining = u32::from_be_bytes(*ttl).saturating_sub(elapsed);
+                *ttl = remaining.to_be_bytes();
+            }
         }
     }
 
@@ -456,29 +438,21 @@ impl WireEntryFactory {
         now: Uptime,
         lifetime_cap: u32,
     ) -> Option<WireEntry> {
-        if self.min_ttl != 0 {
+        if self.min_ttl != 0 || !keepable(response_wire) {
             return None;
         }
-
-        if !keepable(response_wire) {
+        let ttl_cap = self.max_ttl.min(lifetime_cap);
+        let (mut ttl_count, mut lifetime) = (0u16, ttl_cap);
+        for_each_ttl(response_wire, |_, ttl| {
+            ttl_count += 1;
+            lifetime = lifetime.min(ttl);
+        })?;
+        if ttl_count == 0 || lifetime == 0 {
             return None;
         }
-        let (mut ttl_offsets, min_ttl) = walk_response(response_wire)?;
-        if min_ttl == 0 {
-            return None;
-        }
-        let lifetime = min_ttl.min(self.max_ttl).min(lifetime_cap);
-        if lifetime == 0 {
-            return None;
-        }
-        let record_ttl_cap = self.max_ttl.min(lifetime_cap);
         let wire_len = u16::try_from(response_wire.len()).ok()?;
-        let ttl_count = u16::try_from(ttl_offsets.len()).ok()?;
-        let metadata_len = ttl_offsets.len().checked_mul(8)?;
-        let storage_len = response_wire
-            .len()
-            .checked_add(metadata_len)?
-            .checked_add(log_answers.len())?;
+        let offsets_len = usize::from(ttl_count) * TTL_OFFSET_LEN;
+        let storage_len = response_wire.len() + offsets_len + log_answers.len();
         WireEntry::allocate_with(
             storage_len,
             now,
@@ -487,20 +461,18 @@ impl WireEntryFactory {
             wire_len,
             ttl_count,
             |storage| {
-                storage[..response_wire.len()].copy_from_slice(response_wire);
-                let mut metadata_at = response_wire.len();
-                for (offset, original) in &mut ttl_offsets {
-                    *original = (*original).min(record_ttl_cap);
-                    let offset_usize = *offset as usize;
-                    storage[offset_usize..offset_usize + 4]
-                        .copy_from_slice(&original.to_be_bytes());
-                    storage[metadata_at..metadata_at + 4].copy_from_slice(&offset.to_ne_bytes());
-                    storage[metadata_at + 4..metadata_at + 8]
-                        .copy_from_slice(&original.to_ne_bytes());
-                    metadata_at += 8;
-                }
-                storage[metadata_at..].copy_from_slice(log_answers);
-                debug_assert_eq!(metadata_at + log_answers.len(), storage_len);
+                let (wire, rest) = storage.split_at_mut(response_wire.len());
+                let (offsets, log) = rest.split_at_mut(offsets_len);
+                wire.copy_from_slice(response_wire);
+                log.copy_from_slice(log_answers);
+                let mut offsets = offsets.as_chunks_mut().0.iter_mut();
+                let written = for_each_ttl(response_wire, |at, ttl| {
+                    wire[at..at + 4].copy_from_slice(&ttl.min(ttl_cap).to_be_bytes());
+                    if let Some(offset) = offsets.next() {
+                        *offset = (at as u16).to_ne_bytes();
+                    }
+                });
+                debug_assert!(written.is_some() && offsets.next().is_none());
             },
         )
     }
@@ -542,49 +514,21 @@ pub(crate) fn keepable(response_wire: &[u8]) -> bool {
         if high & 0x02 == 0 && low & 0x0f == 0)
 }
 
-/// The shortest TTL ends the entry, as no expired record may go out.
-fn walk_response(wire: &[u8]) -> Option<(Vec<(u32, u32)>, u32)> {
-    let qdcount = u16::from_be_bytes([*wire.get(4)?, *wire.get(5)?]);
-    let ancount = u16::from_be_bytes([*wire.get(6)?, *wire.get(7)?]);
-    let nscount = u16::from_be_bytes([*wire.get(8)?, *wire.get(9)?]);
-    let arcount = u16::from_be_bytes([*wire.get(10)?, *wire.get(11)?]);
-    if qdcount != 1 || ancount == 0 {
+fn for_each_ttl(wire: &[u8], mut each: impl FnMut(usize, u32)) -> Option<()> {
+    let count = |at: usize| Some(u16::from_be_bytes([*wire.get(at)?, *wire.get(at + 1)?]));
+    if count(4)? != 1 || count(6)? == 0 {
         return None;
     }
-
-    let mut pos = 12usize;
-    pos = skip_name(wire, pos)?;
-    pos = pos.checked_add(4)?;
-
-    let records = usize::from(ancount) + usize::from(nscount) + usize::from(arcount);
-    let mut ttl_offsets = Vec::with_capacity(records);
-    let mut min_ttl = u32::MAX;
+    let records = usize::from(count(6)?) + usize::from(count(8)?) + usize::from(count(10)?);
+    let mut pos = skip_name(wire, 12)?.checked_add(4)?;
     for _ in 0..records {
-        pos = skip_name(wire, pos)?;
-        let rtype = u16::from_be_bytes([*wire.get(pos)?, *wire.get(pos + 1)?]);
-        let ttl_at = pos + 4;
-        let ttl = u32::from_be_bytes([
-            *wire.get(ttl_at)?,
-            *wire.get(ttl_at + 1)?,
-            *wire.get(ttl_at + 2)?,
-            *wire.get(ttl_at + 3)?,
-        ]);
-        let rdlen = u16::from_be_bytes([*wire.get(pos + 8)?, *wire.get(pos + 9)?]) as usize;
-        pos = pos.checked_add(10)?.checked_add(rdlen)?;
-        if pos > wire.len() {
-            return None;
+        let record = record_at(wire, pos)?;
+        if record.rtype != RecordType::OPT {
+            each(record.end - record.rdata.len() - 6, record.ttl);
         }
-
-        if rtype == RecordType::OPT.0 {
-            continue;
-        }
-        ttl_offsets.push((ttl_at as u32, ttl));
-        min_ttl = min_ttl.min(ttl);
+        pos = record.end;
     }
-    if pos != wire.len() || ttl_offsets.is_empty() {
-        return None;
-    }
-    Some((ttl_offsets, min_ttl))
+    Some(())
 }
 
 pub(crate) fn skip_questions(wire: &[u8]) -> Option<usize> {

@@ -197,7 +197,8 @@ pub(crate) fn write_signed<'o>(
     out: &'o mut Writer,
 ) -> &'o [u8] {
     let longest = out.limit();
-    let room = answer_limit(transport, request, out).saturating_sub(key.signature_bytes());
+    let room =
+        answer_limit(transport, request.udp_size(), out).saturating_sub(key.signature_bytes());
     out.clear();
     if room >= 12 {
         out.limit_to(room);

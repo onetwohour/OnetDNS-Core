@@ -193,7 +193,7 @@ pub(crate) fn with_query_wire<R>(
 ) -> Result<R, ForwardError> {
     QUERY_WRITER.with_borrow_mut(|w| {
         w.clear();
-        match query.try_encode_into(w) {
+        match query.try_encode_query_into(w, UPSTREAM_UDP_PAYLOAD) {
             Ok(()) => Ok(use_wire(&w.buf)),
             Err(_) => Err(ForwardError::BadResponse),
         }

@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::compression::POINTER;
 use crate::wire::{Reader, Writer};
 use crate::ProtoError;
 
@@ -210,6 +211,10 @@ impl Name {
 
     pub fn heap_bytes(&self) -> usize {
         crate::heap_block(2 * std::mem::size_of::<usize>() + self.wire.len())
+    }
+
+    pub(crate) fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.wire, &other.wire)
     }
 
     pub fn labels(&self) -> Labels<'_> {
@@ -456,6 +461,24 @@ impl Name {
         &self.wire
     }
 
+    /// Also says where a pointer to the name leads. One to `above` shares its allocation.
+    pub(crate) fn parse_below(
+        r: &mut Reader,
+        above: Option<(&Self, usize)>,
+    ) -> Result<(Self, usize), ProtoError> {
+        let start = r.pos;
+        let pointer = r.buf[start..r.limit]
+            .first_chunk()
+            .map(|two| u16::from_be_bytes(*two));
+        let pointed = pointer.filter(|pointer| *pointer >= POINTER);
+        let at = pointed.map_or(start, |pointer| usize::from(pointer & !POINTER));
+        if let Some((name, _)) = above.filter(|(_, held)| *held == at) {
+            r.pos = start + 2;
+            return Ok((name.clone(), at));
+        }
+        Ok((Self::parse(r)?, at))
+    }
+
     pub fn parse(r: &mut Reader) -> Result<Self, ProtoError> {
         let buf = r.buf;
         let mut pos = r.pos;
@@ -556,25 +579,32 @@ impl Name {
     }
 
     pub fn encode(&self, w: &mut Writer) {
-        let mut lower = [0u8; MAX_NAME_LEN];
-        let lower = &mut lower[..self.wire.len()];
-        lower.copy_from_slice(&self.wire);
-        lower.make_ascii_lowercase();
-        let suffixes = w.names.suffixes(lower);
+        if self.is_root() {
+            return w.push_u8(0);
+        }
+        if let Some(pointer) = w.names.again(&self.wire, &w.buf) {
+            return w.push_u16(pointer);
+        }
         let offset = w.buf.len();
-        let new = match w.names.find(&suffixes, lower, &w.buf) {
-            Some((held, pointer)) => {
-                w.push_bytes(&self.wire[..suffixes.start(held)]);
+        if w.names.is_empty() {
+            w.push_bytes(&self.wire);
+            if !w.is_failed() {
+                w.names.add_first(offset);
+            }
+            return;
+        }
+        w.names.hash_first(&w.buf);
+        let suffixes = w.names.suffixes(&self.wire);
+        let held = w.names.find(&suffixes, &self.wire, &w.buf);
+        match held {
+            Some((at, pointer)) => {
+                w.push_bytes(&self.wire[..suffixes.start(at)]);
                 w.push_u16(pointer);
-                held
             }
-            None => {
-                w.push_bytes(&self.wire);
-                MAX_LABELS
-            }
-        };
+            None => w.push_bytes(&self.wire),
+        }
         if !w.is_failed() {
-            w.names.add(&suffixes, new, offset);
+            w.names.add(&suffixes, held, offset);
         }
     }
 

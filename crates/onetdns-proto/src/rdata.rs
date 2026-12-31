@@ -750,25 +750,30 @@ impl Record {
         std::mem::size_of::<Record>() + self.name.heap_bytes() + self.rdata.heap_bytes()
     }
 
+    pub fn footprint_with_spare<'a>(records: &'a Vec<Record>, above: Option<&'a Name>) -> usize {
+        let spare = records.capacity() - records.len();
+        spare * std::mem::size_of::<Record>() + Self::footprint_of(records, above)
+    }
+
+    pub fn footprint_of<'a>(records: &'a [Record], mut above: Option<&'a Name>) -> usize {
+        let sizes = records.iter().map(|record| {
+            let above = above.replace(&record.name);
+            let shared = above.filter(|above| above.shares(&record.name));
+            record.footprint() - shared.map_or(0, Name::heap_bytes)
+        });
+        sizes.sum()
+    }
+
     pub fn parse(r: &mut Reader) -> Result<Record, ProtoError> {
-        Self::parse_inner(r, None)
-    }
-
-    /// RFC 2136: classes NONE and ANY ask whether a name exists, with empty RDATA.
-    pub(crate) fn parse_update_empty(r: &mut Reader) -> Result<Record, ProtoError> {
-        Self::parse_inner(r, Some(&[254, 255]))
-    }
-
-    /// RFC 2136: class ANY deletes with empty RDATA; NONE names the data to delete.
-    pub(crate) fn parse_update_operation(r: &mut Reader) -> Result<Record, ProtoError> {
-        Self::parse_inner(r, Some(&[255]))
-    }
-
-    fn parse_inner(
-        r: &mut Reader,
-        empty_rdata_classes: Option<&[u16]>,
-    ) -> Result<Record, ProtoError> {
         let name = Name::parse(r)?;
+        Self::parse_after_name(r, name, &[])
+    }
+
+    pub(crate) fn parse_after_name(
+        r: &mut Reader,
+        name: Name,
+        empty_rdata_classes: &[u16],
+    ) -> Result<Record, ProtoError> {
         let rtype = RecordType(r.u16()?);
         let class = DnsClass(r.u16()?);
         let ttl = r.u32()?;
@@ -780,9 +785,7 @@ impl Record {
         }
         let previous_limit = r.limit;
         r.limit = end;
-        let parsed = if rdlen == 0
-            && empty_rdata_classes.is_some_and(|classes| classes.contains(&class.0))
-        {
+        let parsed = if rdlen == 0 && empty_rdata_classes.contains(&class.0) {
             Ok(RData::Unknown(rtype.0, Vec::new()))
         } else {
             RData::parse(rtype, r, rdlen)
@@ -802,18 +805,20 @@ impl Record {
     }
 
     pub fn encode(&self, w: &mut Writer) {
-        self.encode_with_ttl(w, self.ttl);
+        self.encode_as(w, self.class.0, self.ttl);
     }
 
-    /// OPT keeps the extended rcode in its TTL field.
-    pub(crate) fn encode_with_ttl(&self, w: &mut Writer, ttl: u32) {
+    /// OPT keeps the UDP size in its class and the extended rcode in its TTL.
+    pub(crate) fn encode_as(&self, w: &mut Writer, class: u16, ttl: u32) {
         self.name.encode(w);
-        w.push_u16(self.rtype.0);
-        w.push_u16(self.class.0);
-        w.push_u32(ttl);
-        let at = w.placeholder_u16();
+        let mut fixed = [0; 10];
+        fixed[..2].copy_from_slice(&self.rtype.0.to_be_bytes());
+        fixed[2..4].copy_from_slice(&class.to_be_bytes());
+        fixed[4..8].copy_from_slice(&ttl.to_be_bytes());
+        let length_at = w.buf.len() + 8;
+        w.push_array(fixed);
         self.rdata.encode(w);
-        w.backpatch_len(at);
+        w.backpatch_len(length_at);
     }
 }
 

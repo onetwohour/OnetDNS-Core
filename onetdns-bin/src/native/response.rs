@@ -3,7 +3,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
-use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, MatchStage, RewriteTarget};
+use onetdns_core::{
+    BlockResponse, CnameTarget, FilterExplanation, FilterVerdict, IpNet, MatchStage, RewriteTarget,
+};
 use onetdns_dnssec::tsig::TSIG_TYPE;
 use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
@@ -17,17 +19,19 @@ use crate::native::{Cx, EdnsBuffer, NativeFeatures, NativeServer};
 
 impl NativeServer {
     /// Checking only the end would let a name slip through behind an alias.
-    pub(crate) fn cname_uncloak(
-        client: &FilterClient,
+    pub(crate) fn cname_uncloak<'e>(
+        client: &FilterClient<'e, '_>,
         answers: &[ApRecord],
-    ) -> Option<CloakedBlock> {
-        for rec in answers {
-            if let ApRData::Cname(cn) = &rec.rdata {
-                match client.verdict(cn, ApRt::CNAME) {
-                    FilterVerdict::Block(br) => return Some(CloakedBlock::Respond(br)),
-                    FilterVerdict::Drop => return Some(CloakedBlock::Drop),
-                    FilterVerdict::Allow | FilterVerdict::Rewrite(_) => {}
+    ) -> Option<FilterExplanation<'e>> {
+        for record in answers {
+            let ApRData::Cname(name) = &record.rdata else {
+                continue;
+            };
+            match client.verdict(name, ApRt::CNAME) {
+                FilterVerdict::Block(_) | FilterVerdict::Drop => {
+                    return Some(client.explain(name, ApRt::CNAME));
                 }
+                FilterVerdict::Allow | FilterVerdict::Rewrite(_) => {}
             }
         }
         None
@@ -142,11 +146,6 @@ impl NativeServer {
         }
         ControlFlow::Continue(response)
     }
-}
-
-pub(crate) enum CloakedBlock {
-    Respond(BlockResponse),
-    Drop,
 }
 
 /// RFC 7871. SCOPE is 0, since every client gets the same answer.
@@ -442,21 +441,29 @@ pub(crate) fn normalize_recursive_response(response: &mut Message, request: &Mes
     }
 }
 
-pub(crate) fn has_negative_soa(response: &Message) -> bool {
+fn has_negative_soa(response: &Message) -> bool {
     response
         .authorities
         .iter()
         .any(|record| record.rtype == ApRt::SOA)
 }
 
-pub(crate) fn has_alias_answer(response: &Message) -> bool {
+pub(crate) fn is_unproven_nodata(request: &Message, response: &Message) -> bool {
+    response.header.rcode == ResponseCode::NoError.0
+        && !onetdns_proto::alias::answers_question(request, &response.answers)
+        && !has_negative_soa(response)
+        && !is_delegation_referral(response)
+        && !has_alias_answer(response)
+}
+
+fn has_alias_answer(response: &Message) -> bool {
     response
         .answers
         .iter()
         .any(|record| matches!(&record.rdata, ApRData::Cname(_) | ApRData::Dname(_)))
 }
 
-pub(crate) fn is_delegation_referral(response: &Message) -> bool {
+fn is_delegation_referral(response: &Message) -> bool {
     !response.header.authoritative
         && response.answers.is_empty()
         && response

@@ -158,14 +158,22 @@ fn wire_lookup_uses_filter_generation_without_a_second_lru() {
         wire
     ));
 
-    assert!(handle.wire_get(scanned.key(), 7, now).is_some());
-    assert!(handle.wire_get(scanned.key(), 8, now).is_none());
+    assert!(handle
+        .wire_get(handle.hashed(scanned.key()), 7, now)
+        .is_some());
+    assert!(handle
+        .wire_get(handle.hashed(scanned.key()), 8, now)
+        .is_none());
     assert!(
         native.get(&request).is_some(),
         "필터 세대 미스는 일반 응답 항목을 버리면 안 됩니다"
     );
     assert!(handle
-        .wire_get(scanned.key(), 7, now + Duration::from_secs(5))
+        .wire_get(
+            handle.hashed(scanned.key()),
+            7,
+            now + Duration::from_secs(5)
+        )
         .is_none());
 }
 
@@ -318,10 +326,13 @@ fn the_wire_of_an_answer_leaves_it_to_be_asked_for_again() {
         handle.backdate(&request, Duration::from_secs(60));
         let key = NormalizedRequestKey::from_request(&request).unwrap();
         let factory = WireEntryFactory::new(0, 86_400);
-        handle.store_wire(&factory, handle.wire_stamp(7), key.as_slice(), &wire, None);
+        let stamp = handle.wire_stamp(handle.hashed(key.as_slice()), 7);
+        handle.store_wire(&factory, stamp, &request, &wire, None);
         let hit = |secs| {
             let now = Uptime::now() + Duration::from_secs(secs);
-            handle.wire_get(key.as_slice(), 7, now).is_some()
+            handle
+                .wire_get(handle.hashed(key.as_slice()), 7, now)
+                .is_some()
         };
         assert_eq!(
             [hit(ends - 2), hit(ends)],

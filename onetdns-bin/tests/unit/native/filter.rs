@@ -430,51 +430,36 @@ fn filter_block_records_the_subscription_list() {
         &[],
     )
     .expect("구독 규칙");
-    let (recorder, stats) = onetdns_control::channel(
-        64,
-        64,
-        3600,
-        onetdns_control::RecorderOpts {
-            querylog: true,
-            anonymize: None,
-            ignored: vec![],
-            stats_retention_secs: 3600,
-        },
-        onetdns_control::PersistOpts::default(),
-    );
+    let (recorder, stats) = querylog_recorder();
+    let upstream = udp_server(([127, 0, 0, 1], 0), |request| {
+        let listed = ApName::from_str("listed.test").unwrap();
+        crate::testing::answer_for(request, ApRData::Cname(listed))
+    });
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain),
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Base::from(Forwarder::new(
-            vec![mock_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(upstream),
         60,
     )
     .with_recorder(Some(recorder));
 
-    for (name, list) in [
-        ("listed.test", "https://lists.example/ads.txt"),
-        ("typed.test", ""),
+    for (name, rule, list) in [
+        (
+            "listed.test",
+            "listed.test",
+            "https://lists.example/ads.txt",
+        ),
+        ("alias.test", "listed.test", "https://lists.example/ads.txt"),
+        ("typed.test", "typed.test", ""),
     ] {
         let response = server.handle(&q(name), &ctx()).unwrap();
         assert_eq!(response.header.rcode, ResponseCode::NXDomain.0, "{name}");
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let event = loop {
-            let found = stats.recent(8).into_iter().find(|event| {
-                event.name.as_ref().map(ApName::to_string).as_deref() == Some(&format!("{name}."))
-            });
-            if let Some(event) = found {
-                break event;
-            }
-            assert!(std::time::Instant::now() < deadline, "{name}: 기록이 없다");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let event = wait_for_event(&stats, &format!("{name}."));
         assert_eq!(event.action, "blocked", "{name}");
-        assert_eq!(event.rule, name, "{name}");
+        assert_eq!(event.rule, rule, "{name}");
         assert_eq!(event.list, list, "{name}");
     }
 }

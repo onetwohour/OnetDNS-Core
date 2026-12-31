@@ -238,7 +238,6 @@ impl<'a> QueryLog<'a> {
         let rcode = match action {
             Action::ServFail => Rcode::Code(ResponseCode::ServFail.0),
             Action::Refused | Action::Denied => Rcode::Code(ResponseCode::Refused.0),
-            Action::Blocked => Rcode::Code(ResponseCode::NXDomain.0),
             Action::Throttled => Rcode::Dropped,
             _ => Rcode::Code(ResponseCode::NoError.0),
         };
@@ -323,8 +322,6 @@ impl<'a> QueryLog<'a> {
                 "rewrite",
                 || "Resolving the rewrite target did not produce a valid response".to_string(),
             );
-        } else if rcode == ResponseCode::Refused {
-            self.rec_rc(client, Action::Refused, Some(name), Some(qtype), rcode);
         } else if self.is_on() {
             let detail = rewrite_target_summary(target);
             self.record(
@@ -384,6 +381,7 @@ impl<'a> QueryLog<'a> {
         };
         let (log, stat) = client.log_stat();
         let rule = rule.into();
+        debug_assert!(!matches!(action, Action::Blocked) || !rule.rule.is_empty());
         let diag = EventDiag {
             rule: rule.rule,
             list: rule.list,

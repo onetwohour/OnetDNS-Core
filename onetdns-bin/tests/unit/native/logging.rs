@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::udp_server;
 
 #[test]
 fn filter_noresponse_answers_nothing_and_logs_the_drop() {
@@ -271,4 +272,134 @@ fn a_cache_lookup_is_counted_once_whether_it_hits_or_not() {
     }
     let counted = stats.metrics.snapshot();
     assert_eq!((counted.cache_lookups, counted.cache_hits), (2, 1));
+}
+
+fn withholding_upstream() -> SocketAddr {
+    udp_server(([127, 0, 0, 1], 0), |request| {
+        let hidden = ApName::from_str("hidden.test").unwrap();
+        let rdata = match request.questions[0].name.to_ascii_lower().as_str() {
+            "alias.test" => ApRData::Cname(hidden),
+            "private.test" => ApRData::A(Ipv4Addr::new(10, 0, 0, 1)),
+            _ => ApRData::A(Ipv4Addr::new(7, 7, 7, 7)),
+        };
+        crate::testing::answer_for(request, rdata)
+    })
+}
+
+fn decide_on_answer(server: &NativeServer, code: u32) {
+    let hook = format!(
+        "(module (memory (export \"memory\") 1)
+            (func (export \"alloc\") (param i32) (result i32) (i32.const 1024))
+            (func (export \"evaluate\") (param i32 i32) (result i32) (i32.const 0))
+            (func (export \"on_response\") (param i32 i32) (result i32) (i32.const {code})))"
+    );
+    let plugin = onetdns_policy::WasmPolicy::from_wasm(&wat::parse_str(hook).unwrap()).unwrap();
+    let rules = onetdns_policy::RuleEngine::default();
+    let engine = onetdns_policy::PolicyEngine::new(rules, vec![plugin]);
+    server.policy.store(Arc::new(engine));
+}
+
+#[test]
+fn every_answer_kept_from_a_client_is_logged_with_what_kept_it() {
+    type Setup = fn(&NativeServer);
+    let oversized = [0u8; MAX_LARGE_QUERY_BYTES + 1];
+    let cases: [(&str, RecordType, Setup, [&str; 3]); 12] = [
+        (
+            "large.test.",
+            RecordType::A,
+            |server| update_features(server, |features| features.harden_large_queries = true),
+            ["denied", "DROPPED", "harden_large_queries"],
+        ),
+        (
+            "sixth.test.",
+            RecordType::AAAA,
+            |server| update_features(server, |features| features.block_aaaa = true),
+            ["blocked", "NOERROR", "block_aaaa"],
+        ),
+        (
+            "ruled.test.",
+            RecordType::A,
+            |server| decide(server, onetdns_policy::Action::Block),
+            ["blocked", "NXDOMAIN", "policy"],
+        ),
+        (
+            "refused.test.",
+            RecordType::A,
+            |server| decide(server, onetdns_policy::Action::Refuse),
+            ["refused", "REFUSED", "policy"],
+        ),
+        (
+            "listed.test.",
+            RecordType::A,
+            |_| {},
+            ["blocked", "NXDOMAIN", "listed.test"],
+        ),
+        (
+            "private.test.",
+            RecordType::A,
+            |server| update_features(server, |features| features.rebind_protection = true),
+            ["blocked", "NXDOMAIN", "rebind_protection"],
+        ),
+        (
+            "bogus.test.",
+            RecordType::A,
+            |server| {
+                update_features(server, |features| {
+                    features.bogus_nxdomain = vec!["7.7.7.0/24".parse().unwrap()];
+                });
+            },
+            ["blocked", "NXDOMAIN", "bogus_nxdomain"],
+        ),
+        (
+            "unwanted.test.",
+            RecordType::A,
+            |server| {
+                update_features(server, |features| {
+                    features.recurse_deny_answers = vec!["7.7.7.0/24".parse().unwrap()];
+                });
+            },
+            ["blocked", "NXDOMAIN", "recurse_deny_answers"],
+        ),
+        (
+            "alias.test.",
+            RecordType::A,
+            |_| {},
+            ["blocked", "NXDOMAIN", "hidden.test"],
+        ),
+        (
+            "judged.test.",
+            RecordType::A,
+            |server| decide_on_answer(server, 2),
+            ["blocked", "NXDOMAIN", "response-policy"],
+        ),
+        (
+            "denied.test.",
+            RecordType::A,
+            |server| decide_on_answer(server, 3),
+            ["refused", "REFUSED", "response-policy"],
+        ),
+        (
+            "answered.test.",
+            RecordType::A,
+            |_| {},
+            ["resolved", "NOERROR", ""],
+        ),
+    ];
+    let upstream = withholding_upstream();
+    for (name, qtype, setup, expected) in cases {
+        let (recorder, stats) = querylog_recorder();
+        let rules = "||hidden.test^\n||listed.test^\n";
+        let server = server_over(rules, forwarding_to(upstream)).with_recorder(Some(recorder));
+        setup(&server);
+        let mut request = q(name);
+        request.questions[0].qtype = qtype;
+        let raw = (name == "large.test.").then_some(&oversized[..]);
+        let answer = server.handle(&request, &RequestCtx { raw, ..ctx() });
+
+        let event = wait_for_event(&stats, name);
+        let logged = [event.action, event.rcode.as_str(), event.rule.as_str()];
+        assert_eq!(logged, expected, "{name}");
+        let rcode = answer.map(|answer| rcode_str(ResponseCode(answer.header.rcode)));
+        assert_eq!(rcode.as_deref().unwrap_or("DROPPED"), event.rcode, "{name}");
+    }
 }

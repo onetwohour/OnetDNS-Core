@@ -16,10 +16,10 @@ use onetdns_proto::{DnsClass, Message, Question, RecordType};
 
 use crate::connect::outgoing_bind;
 use crate::deadline::Resend;
-use crate::forwarder::{Forwarder, UpstreamQuery, Walk};
+use crate::forwarder::{account, Forwarder, UpstreamQuery, Walk};
 use crate::reply::Reply;
 use crate::sealed::{KeyWait, Sealed};
-use crate::stats::Waited;
+use crate::stats::{Late, Waited};
 use crate::{answers, ForwardError, Lost};
 use keys::{Keys, KEYS};
 use link::{LinkTry, Links, LINK};
@@ -48,6 +48,7 @@ pub struct ForwardReactor<'a> {
     left: fn() -> usize,
     exchanges: Vec<Option<Box<Exchange>>>,
     free: Vec<usize>,
+    late: Vec<usize>,
     asking: HashedMap<Key, usize>,
     hasher: RandomState,
     timers: Timers,
@@ -86,11 +87,15 @@ impl Key {
 
 struct Exchange {
     ask: Ask,
+    waiting: Option<Waiting>,
+    attempts: Vec<Attempt>,
+}
+
+struct Waiting {
     walk: Walk,
     key: Hashed<Key>,
     first: Token,
     joined: Vec<Token>,
-    attempts: Vec<Attempt>,
 }
 
 struct Ask {
@@ -108,6 +113,7 @@ struct Attempt {
     again: bool,
     sealed: Option<Box<dyn Sealed>>,
     io: Io,
+    late: Option<Late>,
 }
 
 enum Io {
@@ -129,6 +135,7 @@ impl<'a> ForwardReactor<'a> {
             left: upstream::left,
             exchanges: Vec::new(),
             free: Vec::new(),
+            late: Vec::new(),
             asking: HashedMap::default(),
             hasher: RandomState::new(),
             timers: Timers::default(),
@@ -142,13 +149,16 @@ impl<'a> ForwardReactor<'a> {
     }
 
     fn live(&self) -> usize {
-        self.exchanges.len() - self.free.len()
+        self.exchanges.len() - self.free.len() - self.late.len()
+    }
+
+    fn has_sockets(&self, forwarder: &Forwarder) -> bool {
+        (self.live() + 1).saturating_mul(forwarder.sockets()) <= (self.left)()
     }
 
     /// One always fits, or with few sockets left nothing would ever resolve.
     pub fn has_capacity(&self, forwarder: &Forwarder) -> bool {
-        let live = self.live();
-        live == 0 || (live + 1).saturating_mul(forwarder.sockets()) <= (self.left)()
+        self.live() == 0 || self.has_sockets(forwarder)
     }
 
     fn fit_spares(&mut self, forwarder: &Forwarder) {
@@ -175,9 +185,13 @@ impl<'a> ForwardReactor<'a> {
             .get(&key)
             .and_then(|&slot| self.exchanges[slot].as_mut())
             .filter(|exchange| Arc::ptr_eq(&exchange.ask.forwarder, forwarder))
+            .and_then(|exchange| exchange.waiting.as_mut())
         {
             exchange.joined.push(token);
             return Submit::Merged;
+        }
+        if !self.late.is_empty() && !self.has_sockets(forwarder) {
+            self.leave_late();
         }
         if !self.has_capacity(forwarder) {
             return Submit::Full;
@@ -197,19 +211,21 @@ impl<'a> ForwardReactor<'a> {
                 query,
                 slot,
             },
-            walk: Walk::start(forwarder),
-            key,
-            first: token,
-            joined: Vec::new(),
+            waiting: Some(Waiting {
+                walk: Walk::start(forwarder),
+                key: key.clone(),
+                first: token,
+                joined: Vec::new(),
+            }),
             attempts: Vec::with_capacity(forwarder.batch()),
         };
-        if exchange.ask_next(&mut self.sockets, now) {
-            self.asking.insert(exchange.key.clone(), slot);
+        let asked = exchange.ask_next(&mut self.sockets, now);
+        let exchange = self.exchanges[slot].insert(Box::new(exchange));
+        if asked {
+            self.asking.insert(key, slot);
             self.timers.arm(slot, exchange.wake_by());
-            self.exchanges[slot] = Some(Box::new(exchange));
         } else {
-            self.free.push(slot);
-            self.deliver(token, &[], exchange.walk.finish());
+            self.finish(slot, None);
         }
         Submit::Accepted
     }
@@ -331,8 +347,11 @@ impl<'a> ForwardReactor<'a> {
                 }
             };
             let elapsed = now.saturating_duration_since(started);
-            let walk = &mut exchange.walk;
-            if let Some(answer) = walk.settle(&ask.forwarder, upstream, elapsed, waited, result) {
+            let result = account(&ask.forwarder, upstream, elapsed, waited, result);
+            let Some(waiting) = &mut exchange.waiting else {
+                continue;
+            };
+            if let Some(answer) = waiting.walk.choose(upstream, result) {
                 return self.finish(slot, Some((answer, upstream)));
             }
         }
@@ -343,21 +362,48 @@ impl<'a> ForwardReactor<'a> {
     }
 
     fn finish(&mut self, slot: usize, answer: Option<(Message, usize)>) {
-        let Some(exchange) = self.exchanges[slot].take().map(|exchange| *exchange) else {
+        let Some(mut exchange) = self.exchanges[slot].take() else {
             return;
         };
-        self.free.push(slot);
-        if let Entry::Occupied(asking) = self.asking.entry(exchange.key) {
-            if *asking.get() == slot {
-                asking.remove();
+        if let Some(waiting) = exchange.waiting.take() {
+            if let Entry::Occupied(asking) = self.asking.entry(waiting.key) {
+                if *asking.get() == slot {
+                    asking.remove();
+                }
+            }
+            let outcome = answer.map_or_else(|| waiting.walk.finish(), Ok);
+            self.deliver(waiting.first, &waiting.joined, outcome);
+            self.close_beaten(&mut exchange);
+        } else {
+            self.late.retain(|&late| late != slot);
+        }
+        if exchange.attempts.is_empty() {
+            self.free.push(slot);
+            self.fit_spares(&exchange.ask.forwarder);
+        } else {
+            self.late.push(slot);
+            self.timers.arm(slot, exchange.wake_by());
+            self.exchanges[slot] = Some(exchange);
+        }
+    }
+
+    fn close_beaten(&mut self, exchange: &mut Exchange) {
+        let (forwarder, attempts) = (&exchange.ask.forwarder, &mut exchange.attempts);
+        let may_run_on = !attempts.is_empty() && self.has_sockets(forwarder);
+        for beaten in attempts.extract_if(.., |attempt| !may_run_on || !attempt.runs_on(forwarder))
+        {
+            beaten.close(&mut self.sockets);
+        }
+    }
+
+    fn leave_late(&mut self) {
+        for slot in self.late.drain(..) {
+            self.free.push(slot);
+            let attempts = self.exchanges[slot].take().map(|late| late.attempts);
+            for attempt in attempts.into_iter().flatten() {
+                attempt.close(&mut self.sockets);
             }
         }
-        for attempt in exchange.attempts {
-            attempt.close(&mut self.sockets);
-        }
-        self.fit_spares(&exchange.ask.forwarder);
-        let outcome = answer.map_or_else(|| exchange.walk.finish(), Ok);
-        self.deliver(exchange.first, &exchange.joined, outcome);
     }
 
     fn deliver(
@@ -379,22 +425,22 @@ impl<'a> ForwardReactor<'a> {
 
 impl Exchange {
     fn ask_next(&mut self, sockets: &mut Sockets, now: Instant) -> bool {
-        let batch = self.ask.forwarder.batch();
-        while let Some((positions, timeout)) = self.walk.take(batch, batch) {
+        let Some(Waiting { walk, .. }) = &mut self.waiting else {
+            return false;
+        };
+        let forwarder = &self.ask.forwarder;
+        let batch = forwarder.batch();
+        while let Some((positions, timeout)) = walk.take(batch, batch) {
             let deadline = now.checked_add(timeout).unwrap_or(now);
             for position in positions {
-                let upstream = self.walk.upstream(&self.ask.forwarder, position);
+                let upstream = walk.upstream(forwarder, position);
                 match Attempt::start(&self.ask, upstream, deadline, sockets, now) {
                     Ok(attempt) => self.attempts.push(attempt),
                     // A failure is never final, so it only moves the walk on.
                     Err(error) => {
-                        let _ = self.walk.settle(
-                            &self.ask.forwarder,
-                            upstream,
-                            Duration::ZERO,
-                            Waited::Behind,
-                            Err(error),
-                        );
+                        let (at_once, behind) = (Duration::ZERO, Waited::Behind);
+                        let failed = account(forwarder, upstream, at_once, behind, Err(error));
+                        let _ = walk.choose(upstream, failed);
                     }
                 }
             }
@@ -518,7 +564,13 @@ impl Attempt {
             again: false,
             sealed,
             io,
+            late: None,
         })
+    }
+
+    fn runs_on(&mut self, forwarder: &Forwarder) -> bool {
+        self.late = forwarder.stat(self.upstream).await_late();
+        self.late.is_some()
     }
 
     fn is_due(&self, ready: Option<Handle>, now: Instant) -> bool {
@@ -580,7 +632,10 @@ impl Attempt {
                 };
                 landed
                     .and_then(|()| Self::start(ask, self.upstream, self.deadline, sockets, now))
-                    .map(|started| *self = started)
+                    .map(|started| {
+                        let late = self.late.take();
+                        *self = Attempt { late, ..started };
+                    })
                     .err()
                     .map(Err)
             }

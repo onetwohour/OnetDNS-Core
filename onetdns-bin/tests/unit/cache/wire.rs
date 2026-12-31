@@ -105,28 +105,18 @@ fn scan_normalizes_case_but_preserves_original_span() {
 
 #[test]
 fn scan_inline_key_boundary_falls_back_without_rejecting_dns() {
-    let plain_edge = "a".repeat(54);
-    let plain_edge_wire = query_wire(&plain_edge, RecordType::A, false);
-    let plain = scan_query(&plain_edge_wire).expect("64바이트 일반 키");
-    assert_eq!(plain.key().len(), INLINE_KEY_CAPACITY);
+    for edns in [false, true] {
+        let edge = query_wire(&"a".repeat(57), RecordType::A, edns);
+        let scanned = scan_query(&edge).expect("64바이트 키");
+        assert_eq!(scanned.key().len(), INLINE_KEY_CAPACITY, "EDNS {edns}");
 
-    let plain_long_wire = query_wire(&"a".repeat(55), RecordType::A, false);
-    assert!(Message::parse(&plain_long_wire).is_ok(), "정상 DNS 질의");
-    assert!(
-        scan_query(&plain_long_wire).is_none(),
-        "인라인 상한을 넘으면 구조화 경로"
-    );
-
-    let edns_edge_wire = query_wire(&"a".repeat(48), RecordType::A, true);
-    let edns = scan_query(&edns_edge_wire).expect("64바이트 EDNS 키");
-    assert_eq!(edns.key().len(), INLINE_KEY_CAPACITY);
-
-    let edns_long_wire = query_wire(&"a".repeat(49), RecordType::A, true);
-    assert!(Message::parse(&edns_long_wire).is_ok(), "정상 EDNS 질의");
-    assert!(
-        scan_query(&edns_long_wire).is_none(),
-        "EDNS 뒷부분까지 포함해 구조화 경로"
-    );
+        let long = query_wire(&"a".repeat(58), RecordType::A, edns);
+        assert!(Message::parse(&long).is_ok(), "정상 DNS 질의, EDNS {edns}");
+        assert!(
+            scan_query(&long).is_none(),
+            "인라인 상한을 넘으면 구조화 경로, EDNS {edns}"
+        );
+    }
 }
 
 #[test]
@@ -279,6 +269,32 @@ fn wire_entry_caps_ttl_visible_to_clients() {
 }
 
 #[test]
+fn the_opt_of_an_answer_does_not_age() {
+    let mut request = Message::query(7, Name::from_str("host.example").unwrap(), RecordType::A);
+    let edns = Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    };
+    request.additionals.push(edns.try_to_record().unwrap());
+    let request_wire = request.try_encode().unwrap();
+    let entry = WireEntryFactory::new(0, 300)
+        .prepare(
+            &response_wire(&request, 300),
+            0,
+            &[],
+            Uptime::now(),
+            u32::MAX,
+        )
+        .unwrap();
+    let mut output = Writer::new();
+    entry.emit_at_age(&scan_query(&request_wire).unwrap(), 10, &mut output);
+
+    let response = Message::parse(&output.buf).unwrap();
+    assert_eq!(response.answers[0].ttl, 290);
+    assert_eq!(response.opt().unwrap().ttl, request.opt().unwrap().ttl);
+}
+
+#[test]
 fn structured_cache_lifetime_caps_shared_wire_entry() {
     let request = Message::query(7, Name::from_str("signed.example").unwrap(), RecordType::A);
     let request_wire = request.try_encode().unwrap();
@@ -387,7 +403,7 @@ fn bench_wire_fast_path_hit() {
     let warmup = 100_000u128;
     for _ in 0..warmup {
         let s = scan_query(&request_wire).unwrap();
-        if let Some(hit) = cache.wire_get(s.key(), 1, now) {
+        if let Some(hit) = cache.wire_get(cache.hashed(s.key()), 1, now) {
             hit.entry().emit_at_age(&s, hit.elapsed_secs(), &mut out);
         }
     }
@@ -398,7 +414,7 @@ fn bench_wire_fast_path_hit() {
     let t = Instant::now();
     for _ in 0..iters {
         let s = scan_query(black_box(&request_wire)).unwrap();
-        if let Some(hit) = cache.wire_get(s.key(), 1, now) {
+        if let Some(hit) = cache.wire_get(cache.hashed(s.key()), 1, now) {
             hit.entry().emit_at_age(&s, hit.elapsed_secs(), &mut out);
             sink = sink.wrapping_add(out.buf.len() as u64);
         }
@@ -415,7 +431,7 @@ fn bench_wire_fast_path_hit() {
     let t = Instant::now();
     for _ in 0..iters {
         let s = scan_query(black_box(&request_wire)).unwrap();
-        let hit = cache.wire_get(s.key(), 1, now).unwrap();
+        let hit = cache.wire_get(cache.hashed(s.key()), 1, now).unwrap();
         sink = sink.wrapping_add(black_box(hit.entry().log_answers().len()) as u64);
     }
     let scan_get = t.elapsed().as_nanos() as f64 / iters as f64;
@@ -496,7 +512,7 @@ fn bench_hits_on_one_name_from_many_threads() {
     };
     run("wire hit", &|out| {
         let s = scan_query(black_box(&request_wire)).unwrap();
-        let hit = wire.wire_get(s.key(), 1, now).unwrap();
+        let hit = wire.wire_get(wire.hashed(s.key()), 1, now).unwrap();
         hit.entry().emit_at_age(&s, hit.elapsed_secs(), out);
         black_box(&out.buf);
     });

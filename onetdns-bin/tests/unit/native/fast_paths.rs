@@ -255,7 +255,7 @@ fn wire_answers_are_timed_from_the_datagram_arrival() {
 #[test]
 fn wire_lane_long_key_falls_back_to_structured_response() {
     let server = shaped_server(true);
-    let name = ApName::from_str(&"a".repeat(55)).expect("정상 55바이트 라벨");
+    let name = ApName::from_str(&"a".repeat(58)).expect("정상 58바이트 라벨");
     let request = Message::query(0x5151, name.clone(), ApRt::A);
     let packet = request.try_encode().expect("정상 DNS 질의");
     let mut output = onetdns_proto::Writer::with_limit(1232);
@@ -323,9 +323,10 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
             .load()
             .wire_tag(server.filter.load().as_arc());
         let scanned = crate::cache::wire::scan_query(&packet).unwrap();
+        let key = cache.hashed(scanned.key());
         assert!(
             cache
-                .wire_get(scanned.key(), tag, onetdns_core::Uptime::now())
+                .wire_get(key, tag, onetdns_core::Uptime::now())
                 .is_none(),
             "{response:?}: CNAME 뒤에서 막힌 답이 빠른 경로 캐시에 담겼습니다"
         );
@@ -770,8 +771,9 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
 
     let filter = server.filter.load();
     let filter_tag = server.features.load().wire_tag(filter.as_arc());
+    let key = response_cache.hashed(scanned.key());
     let wire_entry = response_cache
-        .wire_get(scanned.key(), filter_tag, onetdns_core::Uptime::now())
+        .wire_get(key, filter_tag, onetdns_core::Uptime::now())
         .expect("응답 캐시의 wire 항목")
         .entry()
         .clone();

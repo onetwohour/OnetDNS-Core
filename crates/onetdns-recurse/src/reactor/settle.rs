@@ -7,7 +7,7 @@ use onetdns_proto::{ede_code, Message, Record, RecordType, ResponseCode};
 
 use super::{Call, Completion, Key, Reactor, Root, Session, SessionEnd, Slot, SlotKind, Wait};
 use crate::alias::{alias_hop, AliasHop};
-use crate::keys::{records_bytes, FetchedKeys};
+use crate::keys::FetchedKeys;
 use crate::resolve::{NameServers, Resolved};
 use crate::response::{sanitize_terminal_response, Terminal};
 use crate::trace::rtrace;
@@ -157,7 +157,8 @@ impl Reactor<'_> {
             return;
         };
         root.aliases += 1;
-        root.kept += records_bytes(&hop.records) + records_bytes(&proofs);
+        let bytes = |records| Record::footprint_with_spare(records, None);
+        root.kept += bytes(&hop.records) + bytes(&proofs);
         root.answers.extend(hop.records);
         root.proofs.extend(proofs);
         let qtype = session.walk.qtype;

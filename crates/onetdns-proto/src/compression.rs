@@ -1,9 +1,9 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
-use crate::name::{eq_ignore_case, MAX_LABELS};
+use crate::name::{eq_ignore_case, MAX_LABELS, MAX_NAME_LEN};
 
-const POINTER: u16 = 0xC000;
+pub(crate) const POINTER: u16 = 0xC000;
 
 /// Pointers have 14 bits.
 const REACH: usize = 0x4000;
@@ -17,6 +17,8 @@ pub(crate) struct Compression {
     slots: Vec<Slot>,
     used: usize,
     hasher: RandomState,
+    unhashed: Option<u16>,
+    recent: [u16; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -40,7 +42,40 @@ impl Suffixes {
 }
 
 impl Compression {
-    pub(crate) fn suffixes(&self, lower: &[u8]) -> Suffixes {
+    pub(crate) fn again(&mut self, name: &[u8], message: &[u8]) -> Option<u16> {
+        let written =
+            |&pointer: &u16| pointer != 0 && holds(message, usize::from(pointer & !POINTER), name);
+        let at = self.recent.iter().position(written)?;
+        self.recent[..=at].rotate_right(1);
+        Some(self.recent[0])
+    }
+
+    pub(crate) fn add_first(&mut self, offset: usize) {
+        if offset < REACH {
+            self.unhashed = Some(offset as u16);
+            self.wrote(POINTER | offset as u16);
+        }
+    }
+
+    fn wrote(&mut self, pointer: u16) {
+        self.recent = [pointer, self.recent[0]];
+    }
+
+    pub(crate) fn hash_first(&mut self, message: &[u8]) {
+        let Some(offset) = self.unhashed.take().map(usize::from) else {
+            return;
+        };
+        if let Some(name) = uncompressed(message, offset) {
+            let suffixes = self.suffixes(name);
+            self.index(&suffixes, suffixes.count, offset);
+        }
+    }
+
+    pub(crate) fn suffixes(&self, name: &[u8]) -> Suffixes {
+        let mut lower = [0; MAX_NAME_LEN];
+        let lower = &mut lower[..name.len()];
+        lower.copy_from_slice(name);
+        lower.make_ascii_lowercase();
         let mut suffixes = Suffixes {
             starts: [0; MAX_LABELS],
             hashes: [0; MAX_LABELS],
@@ -66,11 +101,11 @@ impl Compression {
     pub(crate) fn find(
         &self,
         suffixes: &Suffixes,
-        lower: &[u8],
+        name: &[u8],
         message: &[u8],
     ) -> Option<(usize, u16)> {
         (0..suffixes.count).find_map(|at| {
-            let name = &lower[suffixes.start(at)..];
+            let name = &name[suffixes.start(at)..];
             let pointer = self.pointer_to(suffixes.hashes[at], name, message)?;
             Some((at, pointer))
         })
@@ -92,9 +127,17 @@ impl Compression {
         }
     }
 
-    /// Adds the first `count` suffixes of the name written at `offset`.
-    pub(crate) fn add(&mut self, suffixes: &Suffixes, count: usize, offset: usize) {
-        for at in 0..count.min(suffixes.count) {
+    pub(crate) fn add(&mut self, suffixes: &Suffixes, held: Option<(usize, u16)>, offset: usize) {
+        self.index(suffixes, held.map_or(suffixes.count, |(at, _)| at), offset);
+        match held {
+            Some((0, pointer)) => self.wrote(pointer),
+            _ if offset < REACH => self.wrote(POINTER | offset as u16),
+            _ => {}
+        }
+    }
+
+    fn index(&mut self, suffixes: &Suffixes, count: usize, offset: usize) {
+        for at in 0..count {
             let offset = offset + suffixes.start(at);
             if offset >= REACH {
                 return;
@@ -135,10 +178,27 @@ impl Compression {
             self.slots.fill(Slot::default());
         }
         self.used = 0;
+        self.unhashed = None;
+        self.recent = [0; 2];
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.used == 0
+        self.used == 0 && self.unhashed.is_none()
+    }
+}
+
+fn uncompressed(message: &[u8], at: usize) -> Option<&[u8]> {
+    let from = message.get(at..)?;
+    let from = &from[..from.len().min(MAX_NAME_LEN)];
+    let mut end = 0;
+    loop {
+        let len = *from.get(end)?;
+        end += usize::from(len) + 1;
+        match len {
+            0 => return Some(&from[..end]),
+            1..=63 => {}
+            _ => return None,
+        }
     }
 }
 

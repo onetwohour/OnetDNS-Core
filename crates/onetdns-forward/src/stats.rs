@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::classify::RespClass;
@@ -16,6 +17,15 @@ pub(crate) struct UpstreamStat {
     retryable: AtomicU64,
     keeps_answering: AtomicBool,
     answers_once: AtomicBool,
+    awaited_late: AtomicBool,
+}
+
+pub(crate) struct Late(Arc<UpstreamStat>);
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        self.0.awaited_late.store(false, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,6 +193,12 @@ impl UpstreamStat {
                 MIN_PATIENCE.max(2 * Duration::from_micros(longest.into()))
             }
         }
+    }
+
+    pub(crate) fn await_late(self: &Arc<Self>) -> Option<Late> {
+        let taken = self.awaited_late.load(Ordering::Relaxed)
+            || self.awaited_late.swap(true, Ordering::Relaxed);
+        (!taken).then(|| Late(self.clone()))
     }
 
     pub(crate) fn keeps_answering(&self) -> bool {

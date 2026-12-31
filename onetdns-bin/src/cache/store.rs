@@ -74,27 +74,16 @@ impl NativeCache {
         }
     }
 
-    /// The first client would otherwise get a TTL beyond the config.
-    pub(super) fn clamp_outgoing_ttls(&self, request: &Message, response: &mut Message) {
-        // NODATA needs an SOA; an empty answer section alone may be a referral.
-        let negative = response.header.rcode == ResponseCode::NXDomain.0
-            || (response.header.rcode == ResponseCode::NoError.0
-                && !answers_question(request, &response.answers)
-                && negative_soa_minimum(request, &response.answers, &response.authorities)
-                    .is_some());
+    fn cap_ttls(&self, response: &mut Message, negative: bool) {
         let section_cap = if negative { self.neg_max } else { self.max_ttl };
         for record in &mut response.answers {
             record.ttl = record.ttl.min(self.max_ttl);
         }
-        for record in response
-            .authorities
-            .iter_mut()
-            .chain(response.additionals.iter_mut())
-        {
-            if record.rtype == RecordType::OPT {
-                continue;
+        let sections = response.authorities.iter_mut();
+        for record in sections.chain(&mut response.additionals) {
+            if record.rtype != RecordType::OPT {
+                record.ttl = record.ttl.min(section_cap);
             }
-            record.ttl = record.ttl.min(section_cap);
         }
     }
 
@@ -193,16 +182,33 @@ impl NativeCache {
         self.epoch.load(Ordering::Acquire) == epoch.0
     }
 
+    /// Caps the TTLs of the response too, or the first client would get longer ones than the rest.
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
         key: KeyRef<'_>,
         request: &Message,
-        response: &Message,
+        response: &mut Message,
         rule: Option<&FilterVerdict>,
         minimums_applied: bool,
     ) {
-        match self.entry(request, response, rule, minimums_applied) {
+        let rcode = response.header.rcode;
+        let nxdomain = rcode == ResponseCode::NXDomain.0;
+        let decided = nxdomain || rcode == ResponseCode::NoError.0;
+        let answered = decided && answers_question(request, &response.answers);
+        // NODATA needs an SOA; an empty answer section alone may be a referral.
+        let denied_for = if decided && !answered {
+            negative_soa_minimum(request, &response.answers, &response.authorities)
+        } else {
+            None
+        };
+        self.cap_ttls(response, nxdomain || denied_for.is_some());
+        let entry = if denied_for.is_some() || answered && !nxdomain {
+            self.entry(request, response, denied_for, rule, minimums_applied)
+        } else {
+            None
+        };
+        match entry {
             Some((entry, marks)) => self.table.write(key, |slot| {
                 if self.is_current(epoch) {
                     slot.put(entry, marks);
@@ -220,6 +226,7 @@ impl NativeCache {
         &self,
         request: &Message,
         response: &Message,
+        denied_for: Option<u32>,
         rule: Option<&FilterVerdict>,
         minimums_applied: bool,
     ) -> Option<(Entry, Marks)> {
@@ -228,51 +235,30 @@ impl NativeCache {
         } else {
             (self.min_ttl, self.neg_min)
         };
-        let rcode = response.header.rcode;
-        let nxdomain = rcode == ResponseCode::NXDomain.0;
-        if rcode != ResponseCode::NoError.0 && !nxdomain {
-            return None;
-        }
         let question = request.questions.first()?;
-        let in_class = |records: &[Record]| -> Vec<Record> {
-            records
-                .iter()
-                .filter(|record| record.class == question.qclass && record.rtype != RecordType::OPT)
-                .cloned()
-                .collect()
+        let in_class = |records: &[Record]| -> Box<[Record]> {
+            let kept = records.iter().filter(|record| {
+                record.class == question.qclass && record.rtype != RecordType::OPT
+            });
+            let mut own = Vec::with_capacity(kept.clone().count());
+            own.extend(kept.cloned());
+            own.into_boxed_slice()
         };
         let mut answers = in_class(&response.answers);
         let mut authorities = in_class(&response.authorities);
         let mut additionals = in_class(&response.additionals);
         let authentic = response.header.authentic_data;
         let dnssec_cap = cache_dnssec_ttl_cap(authentic, &answers, &authorities, &additionals)?;
-        let answered = answers_question(request, &answers);
-        if nxdomain && answered {
-            return None;
+        let negative = denied_for.is_some();
+        for record in &mut answers {
+            record.ttl = record.ttl.max(min_ttl).min(dnssec_cap);
         }
-        let negative = nxdomain || !answered;
-        let negative_ttl = if negative {
-            let minimum = negative_soa_minimum(request, &answers, &authorities)?;
-            Some(minimum.clamp(neg_min, self.neg_max))
-        } else {
-            None
-        };
-        let answer_ttl = answers
-            .iter()
-            .map(|record| record.ttl)
-            .min()
-            .map(|ttl| ttl.clamp(min_ttl, self.max_ttl));
-        let ttl = answer_ttl
-            .into_iter()
-            .chain(negative_ttl)
-            .min()
-            .unwrap_or(0)
-            .min(dnssec_cap);
+        let negative_ttl =
+            denied_for.map(|minimum| minimum.clamp(neg_min, self.neg_max).min(dnssec_cap));
+        let ttls = answers.iter().map(|record| record.ttl);
+        let ttl = ttls.chain(negative_ttl).min()?;
         if ttl == 0 {
             return None;
-        }
-        for record in &mut answers {
-            record.ttl = record.ttl.clamp(min_ttl, self.max_ttl).min(dnssec_cap);
         }
         if negative {
             for record in &mut authorities {
@@ -281,19 +267,19 @@ impl NativeCache {
                 }
             }
         }
-        let section_cap = if negative { self.neg_max } else { self.max_ttl };
-        for record in authorities.iter_mut().chain(additionals.iter_mut()) {
-            record.ttl = record.ttl.min(section_cap).min(dnssec_cap);
+        for record in authorities.iter_mut().chain(&mut additionals) {
+            record.ttl = record.ttl.min(dnssec_cap);
         }
+        let nxdomain = response.header.rcode == ResponseCode::NXDomain.0;
         let renewed = rule.is_none() && !nxdomain && !answers.is_empty();
         let pct = self.prefetch_pct.filter(|_| renewed).unwrap_or(100);
         let due = (u64::from(ttl) * u64::from(pct) / 100).max(1) as u32;
         let stale_ok = self.stale.is_some() && rule.is_none() && !negative;
         let answer = StructuredEntry {
-            rcode,
-            answers: answers.into_boxed_slice(),
-            authorities: authorities.into_boxed_slice(),
-            additionals: additionals.into_boxed_slice(),
+            rcode: response.header.rcode,
+            answers,
+            authorities,
+            additionals,
             authentic,
             inserted: Uptime::now(),
             lifetime_secs: ttl,

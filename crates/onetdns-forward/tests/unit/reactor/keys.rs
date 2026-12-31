@@ -6,8 +6,8 @@ use std::time::Duration;
 use onetdns_core::MutexExt;
 use onetdns_tls::TrustStore;
 
-use crate::forwarder::UpstreamQuery;
-use crate::reactor::{Completion, ForwardReactor};
+use crate::forwarder::{Strategy, UpstreamQuery};
+use crate::reactor::{Completion, ForwardReactor, Io};
 use crate::sealed::{Keeper, Sealed};
 use crate::testing::reactor::{answer, run};
 use crate::testing::sealing::{landed, KeyServer, ANSWER};
@@ -30,10 +30,14 @@ fn ask(poller: &Poller, reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>
     done.remove(0)
 }
 
-fn run_until(poller: &Poller, reactor: &mut ForwardReactor, done: impl Fn() -> bool) {
+fn run_until(
+    poller: &Poller,
+    reactor: &mut ForwardReactor,
+    done: impl Fn(&ForwardReactor) -> bool,
+) {
     let until = Instant::now() + LIMIT;
     let mut ready = Vec::new();
-    while !done() {
+    while !done(reactor) {
         assert!(Instant::now() < until);
         let wake = reactor.next_wake().map_or(until, |at| at.min(until));
         let left = wake.saturating_duration_since(Instant::now());
@@ -69,6 +73,32 @@ fn a_query_waits_for_its_key_while_others_go_on() {
     );
     assert_eq!(answer(&ask(&poller, &mut reactor, &sealed)).1, Some(ANSWER));
     assert_eq!(server.fetched(), 1);
+}
+
+#[test]
+fn a_late_query_that_got_its_key_is_still_the_only_one_waited_for() {
+    let server = KeyServer::renewed_in(DAY);
+    let plain = Upstream::udp(mock_udp(Ipv4Addr::new(10, 0, 0, 9)));
+    let forwarder = sealing(&server, &[plain]).with_strategy(Strategy::Parallel);
+    let forwarder = Arc::new(forwarder);
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let going = server.fetching.lock_recover();
+    assert_eq!(answer(&ask(&poller, &mut reactor, &forwarder)).2, 1);
+    let late = |reactor: &ForwardReactor| Some(*reactor.late.first()?);
+    let waits_for_key = |reactor: &ForwardReactor| {
+        let attempts = &reactor.exchanges[late(reactor).unwrap()]
+            .as_ref()
+            .unwrap()
+            .attempts;
+        matches!(attempts[0].io, Io::Key(_))
+    };
+    assert!(waits_for_key(&reactor));
+    drop(going);
+    run_until(&poller, &mut reactor, |reactor| !waits_for_key(reactor));
+    assert!(forwarder.stat(0).await_late().is_none());
+    run_until(&poller, &mut reactor, |reactor| late(reactor).is_none());
+    assert_eq!(forwarder.stats()[0].ok, 1);
 }
 
 struct LandsAtOnce(Arc<Keeper<Arc<KeyServer>>>);
@@ -149,7 +179,7 @@ fn a_key_that_was_used_is_renewed_once_without_another_query() {
     let mut reactor = ForwardReactor::new(&poller);
     ask(&poller, &mut reactor, &forwarder);
     assert_eq!(server.fetched(), 1);
-    run_until(&poller, &mut reactor, || server.fetched() == 2);
+    run_until(&poller, &mut reactor, |_| server.fetched() == 2);
     assert_eq!(reactor.next_renewal(), None);
 }
 
@@ -160,7 +190,7 @@ fn a_forwarder_that_is_gone_renews_no_key() {
     let mut reactor = ForwardReactor::new(&poller);
     ask(&poller, &mut reactor, &Arc::new(sealing(&server, &[])));
     let due = reactor.next_renewal().unwrap();
-    run_until(&poller, &mut reactor, || Instant::now() > due + SOON);
+    run_until(&poller, &mut reactor, |_| Instant::now() > due + SOON);
     assert_eq!(reactor.next_renewal(), None);
     assert_eq!(server.fetched(), 1);
 }
@@ -206,7 +236,7 @@ fn a_sealed_query_is_sent_again_as_it_was() {
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
     reactor.submit(&forwarder, &query("sealed.test"), 1, Instant::now());
-    run_until(&poller, &mut reactor, || heard.is_finished());
+    run_until(&poller, &mut reactor, |_| heard.is_finished());
     let [first, second] = heard.join().unwrap();
     assert!(!first.is_empty());
     assert_eq!(first, second);

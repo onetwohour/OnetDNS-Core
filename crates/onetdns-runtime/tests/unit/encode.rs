@@ -76,11 +76,24 @@ fn a_datagram_carries_no_more_than_its_writer_takes() {
     let mut writer = Writer::new();
     for (longest, cut) in [(1232, false), (900, true)] {
         writer.limit_to(longest);
-        let limit = answer_limit(Transport::Do53Udp, &request, &writer);
+        let limit = answer_limit(Transport::Do53Udp, request.udp_size(), &writer);
         assert_eq!(limit, longest);
         let wire = encode_for(Transport::Do53Udp, &request, &response, &mut writer);
         assert!(wire.len() <= longest);
         assert_eq!(Message::parse(wire).unwrap().header.truncated, cut);
+    }
+}
+
+#[test]
+fn a_datagram_keeps_within_the_smallest_and_largest_sizes() {
+    let writer = Writer::new();
+    for (asked, limit) in [
+        (None, NON_EDNS_UDP_MAX),
+        (Some(0), NON_EDNS_UDP_MAX),
+        (Some(1000), 1000),
+        (Some(u16::MAX), SERVER_UDP_MAX),
+    ] {
+        assert_eq!(answer_limit(Transport::Do53Udp, asked, &writer), limit);
     }
 }
 

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use onetdns_core::test_alloc::held;
 use onetdns_core::test_sockets::udp_server;
@@ -113,7 +113,15 @@ fn a_query_that_keeps_too_much_does_not_wait_for_a_server() {
 #[test]
 fn a_query_with_no_memory_to_wait_for_keys_in_leaves_no_wait_behind() {
     static NOTHING: Pool = Pool::new(|| 0);
-    let (root, anchor) = spawn_signed("127.0.0.224", "127.0.0.225", 5469);
+    let zones = signed_zones("127.0.0.225");
+    let (anchor, answers) = (zones.anchor.clone(), zones.clone());
+    let asked_for_keys = AtomicBool::new(false);
+    udp_server(([127, 0, 0, 225], 5469), move |req: &Message| {
+        let keys = req.questions[0].qtype == RecordType::DNSKEY;
+        let lost = keys && !asked_for_keys.swap(true, Ordering::SeqCst);
+        (!lost).then(|| answers.test_answer(req))
+    });
+    let root = spawn_authority("127.0.0.224", 5469, move |req| zones.root_answer(req));
     let recursor = recursor(vec![root], AMPLE).with_trust_anchors(vec![anchor]);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);

@@ -103,6 +103,18 @@ fn roundtrip_simple() {
 }
 
 #[test]
+fn a_pointer_to_the_name_above_ends_within_its_reader() {
+    let above = Name::from_str("above.test").unwrap();
+    let mut reader = Reader::new(&[0xC0, 12]);
+    reader.limit = 1;
+    assert!(Name::parse_below(&mut reader, Some((&above, 12))).is_err());
+    reader.limit = 2;
+    let (name, at) = Name::parse_below(&mut reader, Some((&above, 12))).unwrap();
+    assert!(name.shares(&above));
+    assert_eq!((at, reader.pos), (12, 2));
+}
+
+#[test]
 fn clone_shares_immutable_label_storage() {
     let name = Name::from_str("www.example.com").unwrap();
     let cloned = name.clone();

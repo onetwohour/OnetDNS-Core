@@ -5,7 +5,7 @@ use std::task::{Context, Waker};
 use std::time::Instant;
 
 use onetdns_core::isolation::catch_request;
-use onetdns_core::memory::{queue_room, shrink};
+use onetdns_core::memory::{queue_room, shrink, shrink_after};
 use onetdns_core::poll::Ready;
 use onetdns_core::Snapshot;
 use onetdns_proto::{Message, RecordType, Writer};
@@ -252,9 +252,9 @@ impl<'a, S, F: Future<Output = ()>> ServerLane<'a, S, F> {
                 .truncate(room.saturating_sub(self.waiting_queries));
         }
         shrink(&mut self.spare);
-        shrink(&mut self.tasks);
-        shrink(&mut self.free);
-        self.net.shrink(slots);
+        shrink_after(&mut self.tasks, busiest);
+        shrink_after(&mut self.free, busiest);
+        self.net.shrink(slots, busiest);
     }
 }
 

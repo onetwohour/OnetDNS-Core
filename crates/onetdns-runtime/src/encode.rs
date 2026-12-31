@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use onetdns_proto::{Edns, Message, Writer};
+use onetdns_proto::{Message, Writer};
 
 use crate::Transport;
 
@@ -15,7 +15,7 @@ pub fn encode_for<'w>(
     response: &Message,
     writer: &'w mut Writer,
 ) -> &'w [u8] {
-    let limit = answer_limit(transport, request, writer);
+    let limit = answer_limit(transport, request.udp_size(), writer);
     match transport {
         Transport::Do53Udp | Transport::DnsCryptUdp | Transport::DnsCryptTcp => {
             encode_within(request, response, writer, limit)
@@ -31,9 +31,9 @@ pub fn encode_for<'w>(
 }
 
 /// A DNSCrypt packet limits its answer; EDNS does not.
-pub fn answer_limit(transport: Transport, request: &Message, writer: &Writer) -> usize {
+pub fn answer_limit(transport: Transport, udp_size: Option<u16>, writer: &Writer) -> usize {
     match transport {
-        Transport::Do53Udp => writer.limit().min(max_udp(request)),
+        Transport::Do53Udp => writer.limit().min(max_udp(udp_size)),
         _ => writer.limit(),
     }
 }
@@ -75,11 +75,10 @@ fn encode(response: &Message, writer: &mut Writer) -> bool {
 }
 
 /// Capped, as large answers fragment, get lost and amplify.
-pub fn max_udp(req: &Message) -> usize {
-    req.opt()
-        .and_then(Edns::from_record)
-        .map(|e| usize::from(e.udp_payload.max(NON_EDNS_UDP_MAX as u16)).min(SERVER_UDP_MAX))
-        .unwrap_or(NON_EDNS_UDP_MAX)
+fn max_udp(udp_size: Option<u16>) -> usize {
+    udp_size.map_or(NON_EDNS_UDP_MAX, |size| {
+        usize::from(size).clamp(NON_EDNS_UDP_MAX, SERVER_UDP_MAX)
+    })
 }
 
 /// Keeps the flags and rcode, so the retry over TCP sees no other verdict.

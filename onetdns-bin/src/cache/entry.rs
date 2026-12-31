@@ -31,8 +31,8 @@ impl StructuredEntry {
     fn footprint(&self) -> usize {
         let records = [&self.answers, &self.authorities, &self.additionals]
             .into_iter()
-            .flat_map(|section| section.iter());
-        std::mem::size_of::<Self>() + records.map(Record::footprint).sum::<usize>()
+            .map(|section| Record::footprint_of(section, None));
+        std::mem::size_of::<Self>() + records.sum::<usize>()
     }
 }
 

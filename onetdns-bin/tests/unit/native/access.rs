@@ -474,6 +474,39 @@ fn a_trusted_relay_names_the_device_it_forwards_for() {
 }
 
 #[test]
+fn a_policy_decides_before_the_filter_and_says_why() {
+    use onetdns_policy::Action;
+    use onetdns_proto::ede_code;
+
+    for (action, rcode, code) in [
+        (Action::Allow, ResponseCode::NoError, None),
+        (
+            Action::Block,
+            ResponseCode::NXDomain,
+            Some(ede_code::BLOCKED),
+        ),
+        (
+            Action::Refuse,
+            ResponseCode::Refused,
+            Some(ede_code::PROHIBITED),
+        ),
+    ] {
+        let server = server("||listed.test^");
+        decide(&server, action);
+        let mut request = q("listed.test.");
+        let edns = onetdns_proto::Edns::default().try_to_record().unwrap();
+        request.additionals.push(edns);
+        let answer = server.handle(&request, &ctx()).unwrap();
+        let ede = answer
+            .opt()
+            .and_then(onetdns_proto::Edns::from_record)
+            .and_then(|edns| edns.ede())
+            .map(|(code, _)| code);
+        assert_eq!((answer.header.rcode, ede), (rcode.0, code));
+    }
+}
+
+#[test]
 fn harden_large_queries_drops_oversized() {
     let s = server("");
     update_features(&s, |features| features.harden_large_queries = true);

@@ -59,6 +59,13 @@ pub(super) fn client_route(
     }
 }
 
+pub(super) fn decide(server: &NativeServer, action: onetdns_policy::Action) {
+    let rules = vec![onetdns_policy::Rule::new(action)];
+    let rules = onetdns_policy::RuleEngine::new(rules).unwrap();
+    let engine = onetdns_policy::PolicyEngine::new(rules, vec![]);
+    server.policy.store(Arc::new(engine));
+}
+
 pub(super) fn recursive() -> NativeFeatures {
     NativeFeatures {
         recursion_offered: true,

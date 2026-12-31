@@ -222,7 +222,11 @@ pub fn queue_room(len: usize, capacity: usize) -> Option<usize> {
 }
 
 pub fn shrink<T>(list: &mut Vec<T>) {
-    if let Some(room) = queue_room(list.len(), list.capacity()) {
+    shrink_after(list, 0);
+}
+
+pub fn shrink_after<T>(list: &mut Vec<T>, busiest: usize) {
+    if let Some(room) = queue_room(list.len().max(busiest), list.capacity()) {
         list.shrink_to(room);
     }
 }

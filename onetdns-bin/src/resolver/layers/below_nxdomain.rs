@@ -18,7 +18,7 @@ struct BelowNxEntry {
 
 impl BelowNxEntry {
     fn footprint(&self) -> usize {
-        std::mem::size_of::<Self>() + self.proof.iter().map(Record::footprint).sum::<usize>()
+        std::mem::size_of::<Self>() + Record::footprint_of(&self.proof, None)
     }
 }
 

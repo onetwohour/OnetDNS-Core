@@ -7,8 +7,7 @@ use onetdns_proto::Message;
 use super::{Forwarder, Strategy};
 use crate::classify::{observe_non_final, response_class, RespClass};
 use crate::deadline::{attempt_timeout, deadline_after};
-use crate::stats::{UpstreamStat, Waited};
-use crate::upstream::Upstream;
+use crate::stats::Waited;
 use crate::ForwardError;
 
 enum Order {
@@ -102,15 +101,17 @@ struct Best {
 impl Walk {
     pub(crate) fn start(forwarder: &Forwarder) -> Self {
         let len = forwarder.upstreams.len();
-        let rotated = |step: usize| Order::Rotated {
-            start: forwarder.rr.fetch_add(step, Ordering::Relaxed) % len,
-            len,
-        };
         let order = match forwarder.strategy {
-            Strategy::Sequential => Order::Rotated { start: 0, len },
-            Strategy::RoundRobin => rotated(1),
-            Strategy::Parallel => rotated(forwarder.batch()),
-            Strategy::QueryStatistics => Order::ranked(forwarder),
+            Strategy::RoundRobin => Order::Rotated {
+                start: forwarder.rr.fetch_add(1, Ordering::Relaxed) % len,
+                len,
+            },
+            Strategy::QueryStatistics | Strategy::Parallel if forwarder.batch() < len => {
+                Order::ranked(forwarder)
+            }
+            Strategy::Sequential | Strategy::QueryStatistics | Strategy::Parallel => {
+                Order::Rotated { start: 0, len }
+            }
         };
         Walk {
             order,
@@ -137,25 +138,7 @@ impl Walk {
         self.order.at(forwarder, position)
     }
 
-    pub(crate) fn settle(
-        &mut self,
-        forwarder: &Forwarder,
-        upstream: usize,
-        elapsed: Duration,
-        waited: Waited,
-        result: Result<Message, ForwardError>,
-    ) -> Option<Message> {
-        let result = account(
-            &forwarder.upstreams[upstream],
-            &forwarder.stats[upstream],
-            elapsed,
-            waited,
-            result,
-        );
-        self.choose(upstream, result)
-    }
-
-    fn choose(
+    pub(crate) fn choose(
         &mut self,
         upstream: usize,
         result: Result<(Message, RespClass), ForwardError>,
@@ -192,19 +175,20 @@ impl Walk {
 }
 
 /// Counting referrals as success would keep an upstream that cannot answer on top.
-fn account(
-    upstream: &Upstream,
-    stat: &UpstreamStat,
+pub(crate) fn account(
+    forwarder: &Forwarder,
+    upstream: usize,
     elapsed: Duration,
     waited: Waited,
     result: Result<Message, ForwardError>,
 ) -> Result<(Message, RespClass), ForwardError> {
+    let stat = &forwarder.stats[upstream];
     match result {
         Ok(response) => {
             let class = response_class(&response);
             stat.record(elapsed, waited, class == RespClass::Final);
             if class != RespClass::Final {
-                observe_non_final(upstream, stat, class, &response);
+                observe_non_final(&forwarder.upstreams[upstream], stat, class, &response);
             }
             Ok((response, class))
         }

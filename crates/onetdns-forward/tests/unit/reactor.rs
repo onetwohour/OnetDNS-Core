@@ -1,7 +1,7 @@
 use super::*;
 use std::cell::Cell;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onetdns_core::test_sockets::udp_server;
@@ -12,7 +12,7 @@ use crate::forwarder::Strategy;
 use crate::testing::reactor::{answer, forwarder, run};
 use crate::testing::{
     answer_for, answer_once, assert_port_free, mock_udp, query, spawn_tcp_answerer,
-    spawn_udp_tcp_upstream, AfterAnswer,
+    spawn_udp_tcp_upstream, tcp_upstream, AfterAnswer, TcpReply,
 };
 use crate::upstream::Upstream;
 
@@ -615,6 +615,142 @@ fn a_tcp_connection_is_watched_only_for_what_its_exchange_waits_for() {
     let quiet = Duration::from_millis(100);
     poller.wait(&mut ready, Some(quiet)).unwrap();
     assert!(ready.is_empty(), "답을 받은 뒤에도 깨어납니다");
+}
+
+fn blackhole() -> (UdpSocket, SocketAddr) {
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    (socket, addr)
+}
+
+fn beaten_by(quick: Ipv4Addr, other: Upstream, timeout: Duration) -> Arc<Forwarder> {
+    let upstreams = vec![Upstream::udp(mock_udp(quick)), other];
+    Arc::new(Forwarder::with_upstreams(upstreams, timeout).with_strategy(Strategy::Parallel))
+}
+
+fn ask_one(poller: &Poller, reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>, name: &str) {
+    reactor.submit(forwarder, &query(name), 1, Instant::now());
+    let done = run(poller, reactor, 1, Duration::from_secs(5));
+    assert_eq!(answer(&done[0]).2, 0, "{name}");
+}
+
+fn counted(forwarder: &Forwarder, upstream: usize) -> (u64, u64) {
+    let report = &forwarder.stats()[upstream];
+    (report.ok, report.fail)
+}
+
+fn run_late(poller: &Poller, reactor: &mut ForwardReactor) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !reactor.late.is_empty() {
+        assert!(Instant::now() < until, "진 시도가 끝나지 않습니다");
+        assert!(run(poller, reactor, 1, Duration::from_millis(20)).is_empty());
+    }
+}
+
+#[test]
+fn an_upstream_that_answers_later_is_measured_too() {
+    const DELAY: Duration = Duration::from_millis(80);
+    let (slow, _) = scripted_upstream(DELAY, |request| {
+        answer_for(request, Ipv4Addr::new(10, 0, 0, 7))
+    });
+    let over_tcp = tcp_upstream(|_, request| {
+        std::thread::sleep(DELAY);
+        TcpReply::Answer(answer_for(request, Ipv4Addr::new(10, 0, 0, 6)))
+    });
+    for other in [Upstream::udp(slow), Upstream::tcp(over_tcp.0)] {
+        let quick = Ipv4Addr::new(10, 0, 0, 8);
+        let forwarder = beaten_by(quick, other, Duration::from_secs(5));
+        let poller = Poller::new().unwrap();
+        let mut reactor = ForwardReactor::new(&poller);
+        ask_one(&poller, &mut reactor, &forwarder, "later.test");
+        assert_eq!(counted(&forwarder, 1), (0, 0));
+        assert_eq!((reactor.live(), reactor.late.len()), (0, 1));
+
+        run_late(&poller, &mut reactor);
+        assert_eq!(counted(&forwarder, 1), (1, 0));
+        assert!(forwarder.stats()[1].ewma_ms >= DELAY.as_secs_f64() * 1_000.0);
+        assert_eq!(reactor.free.len(), reactor.exchanges.len());
+        assert!(forwarder.stat(1).await_late().is_some());
+    }
+}
+
+#[test]
+fn a_silent_upstream_is_waited_for_once_and_counted_as_failing() {
+    let (_held, silent) = blackhole();
+    let quick = Ipv4Addr::new(10, 0, 0, 8);
+    let forwarder = beaten_by(quick, Upstream::udp(silent), Duration::from_millis(600));
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let mut late_since = Vec::new();
+    for at in 0..5 {
+        let name = format!("silent{at}.test");
+        ask_one(&poller, &mut reactor, &forwarder, &name);
+        assert_eq!((reactor.live(), reactor.late.len()), (0, 1));
+        let late = reactor.exchanges[reactor.late[0]].as_ref().unwrap();
+        late_since.push(late.attempts[0].started);
+    }
+    late_since.dedup();
+    assert_eq!(late_since.len(), 1, "다음 질의가 기다리던 답을 버렸습니다");
+    run_late(&poller, &mut reactor);
+    assert_eq!(counted(&forwarder, 0), (5, 0));
+    assert_eq!(counted(&forwarder, 1), (0, 1));
+
+    ask_one(&poller, &mut reactor, &forwarder, "again.test");
+    assert_eq!(reactor.late.len(), 1);
+    drop(reactor);
+    assert!(forwarder.stat(1).await_late().is_some());
+}
+
+#[test]
+fn an_attempt_left_late_by_a_timer_gets_a_timer_of_its_own() {
+    let (_held, silent) = blackhole();
+    let quick = Ipv4Addr::new(10, 0, 0, 8);
+    let forwarder = beaten_by(quick, Upstream::udp(silent), Duration::from_secs(5));
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    reactor.submit(&forwarder, &query("timer.test"), 1, Instant::now());
+    let mut answered = Vec::new();
+    poller
+        .wait(&mut answered, Some(Duration::from_secs(5)))
+        .unwrap();
+    assert!(!answered.is_empty());
+
+    let due = reactor.next_wake().unwrap();
+    reactor.advance(&[], due);
+    assert_eq!((reactor.done.len(), reactor.late.len()), (1, 1));
+    assert!(reactor.next_wake().is_some_and(|at| at > due));
+}
+
+#[test]
+fn a_query_goes_before_an_answer_nobody_waits_for() {
+    let (_held, silent) = blackhole();
+    let quick = Ipv4Addr::new(10, 0, 0, 8);
+    let forwarder = beaten_by(quick, Upstream::udp(silent), Duration::from_secs(5));
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    reactor.set_sockets(4);
+    ask_one(&poller, &mut reactor, &forwarder, "room.test");
+    assert_eq!(reactor.late.len(), 1);
+
+    reactor.set_sockets(1);
+    assert!(matches!(
+        reactor.submit(&forwarder, &query("short.test"), 1, Instant::now()),
+        Submit::Accepted
+    ));
+    assert!(
+        reactor.late.is_empty(),
+        "소켓이 모자란데 진 시도를 남겨 두었습니다"
+    );
+    assert_eq!(
+        run(&poller, &mut reactor, 1, Duration::from_secs(5)).len(),
+        1
+    );
+    assert!(
+        reactor.late.is_empty(),
+        "소켓이 모자란데 진 시도를 새로 남겼습니다"
+    );
+    assert_eq!(counted(&forwarder, 1), (0, 0));
+    assert_eq!(reactor.free.len(), reactor.exchanges.len());
 }
 
 #[test]

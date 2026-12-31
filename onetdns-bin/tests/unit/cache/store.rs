@@ -44,10 +44,10 @@ fn each_answer_says_when_to_ask_for_it_again() {
             let mut cache = NativeCache::new(16, 1, 0, 86_400, 0, 86_400);
             cache.prefetch_pct = pct;
             let sections = [records.clone(), authorities.clone(), Vec::new()];
-            let answer = reply(&request, rcode, false, sections);
+            let mut answer = reply(&request, rcode, false, sections);
             let key = CacheKey::from_request(&request).unwrap();
             let key = cache.hashed(key.as_slice());
-            cache.store(cache.epoch(), key, &request, &answer, rule, false);
+            cache.store(cache.epoch(), key, &request, &mut answer, rule, false);
             let lifetime = cache.find(key).unwrap().entry.lifetime_secs();
             let due = if pct.is_some() { due } else { lifetime };
             assert_eq!(cache.due(&request), due, "{case}, prefetch={pct:?}");
@@ -417,7 +417,7 @@ fn a_failure_takes_the_place_of_an_answer_only_once_it_expires() {
     response.answers.push(rec("stored.test", 60));
     let key = CacheKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
-    cache.store(cache.epoch(), key, &request, &response, None, false);
+    cache.store(cache.epoch(), key, &request, &mut response, None, false);
     cache.lose(&request);
     assert_eq!(cache.get(&request).unwrap().answers.len(), 1);
 
@@ -482,6 +482,48 @@ fn min_ttl_clamp() {
         .get(&Message::query(1, name.clone(), RecordType::A))
         .unwrap();
     assert!(answers[0].ttl > 5, "min_ttl 클램프로 5보다 커야");
+
+    c.put(&request, 0, &[rec("x.test", 0)], &[], &[], false);
+    assert!(c.get(&request).is_some());
+}
+
+#[test]
+fn a_denial_lasts_no_longer_than_its_signatures() {
+    for (signed_for, kept) in [(5, 1..=5), (3600, 60..=60)] {
+        let cache = NativeCache::new(16, 1, 0, 86_400, 60, 60);
+        let name = Name::from_str("gone.example.test").unwrap();
+        let request = Message::query(1, name, RecordType::A);
+        let authority = [
+            soa("example.test", 60, 60),
+            rrsig("example.test", RecordType::SOA, 60, signed_for),
+        ];
+        let rcode = ResponseCode::NXDomain.0;
+        cache.put(&request, rcode, &[], &authority, &[], false);
+        let key = CacheKey::from_request(&request).unwrap();
+        let slot = cache.find(cache.hashed(key.as_slice())).unwrap();
+        assert!(kept.contains(&slot.entry.lifetime_secs()), "{signed_for}");
+    }
+}
+
+#[test]
+fn a_denial_goes_out_with_its_own_cap_and_the_opt_as_it_was() {
+    let cache = NativeCache::new(16, 1, 0, 600, 0, 60);
+    let name = Name::from_str("victim.example").unwrap();
+    let request = Message::query(1, name, RecordType::A);
+    let edns = onetdns_proto::Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    };
+    let opt = edns.try_to_record().unwrap();
+    let mut response = request.clone();
+    response.header.rcode = ResponseCode::NXDomain.0;
+    response.authorities.push(soa("attacker.example", 300, 300));
+    response.additionals.push(opt.clone());
+    let key = CacheKey::from_request(&request).unwrap();
+    let key = cache.hashed(key.as_slice());
+    cache.store(cache.epoch(), key, &request, &mut response, None, false);
+    assert_eq!(response.authorities[0].ttl, 60);
+    assert_eq!(response.additionals[0].ttl, opt.ttl);
 }
 
 #[test]

@@ -6,16 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::poll::Poller;
-use onetdns_proto::{Message, RecordType};
+use onetdns_proto::Message;
 use onetdns_tls::TrustStore;
 
 use crate::reactor::ForwardReactor;
 use crate::sealed::Sealer;
 use crate::stats::{UpstreamStat, UpstreamStatReport};
-use crate::udp::UPSTREAM_UDP_PAYLOAD;
 use crate::upstream::{Transport, Upstream};
 use crate::{next_id, with_query_wire, ForwardError};
-pub(crate) use walk::Walk;
+pub(crate) use walk::{account, Walk};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
@@ -181,29 +180,11 @@ pub(crate) struct UpstreamQuery {
 impl UpstreamQuery {
     /// Reusing the client's ID would make it predictable.
     pub(crate) fn of(request: &Message) -> Result<Self, ForwardError> {
-        let mut wire = upstream_wire(request)?;
+        let mut wire = with_query_wire(request, <[u8]>::to_vec)?;
         let id = next_id();
         wire[0..2].copy_from_slice(&id.to_be_bytes());
         Ok(UpstreamQuery { wire, id })
     }
-}
-
-fn upstream_wire(request: &Message) -> Result<Vec<u8>, ForwardError> {
-    let capped;
-    let request = match request.opt() {
-        Some(opt) if opt.class.0 > UPSTREAM_UDP_PAYLOAD => {
-            let mut copy = request.clone();
-            for record in &mut copy.additionals {
-                if record.rtype == RecordType::OPT {
-                    record.class.0 = UPSTREAM_UDP_PAYLOAD;
-                }
-            }
-            capped = copy;
-            &capped
-        }
-        _ => request,
-    };
-    with_query_wire(request, <[u8]>::to_vec)
 }
 
 #[cfg(test)]

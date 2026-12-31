@@ -96,6 +96,14 @@ fn flight_key_rejects_multiple_or_malformed_opt() {
         RData::Unknown(RecordType::OPT.0, vec![0, 8, 0, 4, 1]),
     ));
     assert!(FlightKey::from_request(&malformed).is_none());
+
+    let mut other = Message::query(3, Name::from_str("opt.example").unwrap(), RecordType::A);
+    other.additionals.push(Record::new(
+        Name::root(),
+        0,
+        RData::Unknown(RecordType::OPT.0 + 1, Vec::new()),
+    ));
+    assert!(FlightKey::from_request(&other).is_none());
 }
 
 #[test]
@@ -140,6 +148,54 @@ fn wire_and_structured_cache_keys_agree() {
             structured.as_slice(),
             "{label}: 두 키가 다릅니다"
         );
+    }
+}
+
+#[test]
+fn a_key_leaves_out_the_udp_size_and_refuses_an_unknown_edns_version() {
+    let key = |udp_payload, version| {
+        let name = Name::from_str("size.test").unwrap();
+        let mut request = Message::query(1, name, RecordType::A);
+        let edns = Edns {
+            udp_payload,
+            version,
+            ..Edns::default()
+        };
+        request.additionals.push(edns.try_to_record().unwrap());
+        let packet = request.try_encode().unwrap();
+        let scanned = crate::cache::wire::scan_query(&packet).map(|scan| scan.key().to_vec());
+        let structured = FlightKey::from_request(&request).map(|key| key.as_slice().to_vec());
+        assert_eq!(scanned, structured, "{udp_payload}, {version}");
+        structured
+    };
+    assert!(key(1232, 0).is_some());
+    assert_eq!(key(512, 0), key(1232, 0));
+    assert_eq!(key(1232, 1), None);
+}
+
+#[test]
+fn a_query_that_may_get_another_answer_has_another_key() {
+    let name = Name::from_str("flags.test").unwrap();
+    let key = |rd, ad, cd, dnssec_ok| {
+        let mut request = Message::query(1, name.clone(), RecordType::A);
+        request.header.recursion_desired = rd;
+        request.header.authentic_data = ad;
+        request.header.checking_disabled = cd;
+        if let Some(dnssec_ok) = dnssec_ok {
+            let edns = Edns {
+                dnssec_ok,
+                ..Edns::default()
+            };
+            request.additionals.push(edns.try_to_record().unwrap());
+        }
+        FlightKey::from_request(&request).unwrap().normalized_wire
+    };
+    let mut keys = std::collections::HashSet::new();
+    for flags in 0..8 {
+        for dnssec_ok in [None, Some(false), Some(true)] {
+            let [rd, ad, cd] = [1, 2, 4].map(|bit| flags & bit != 0);
+            assert!(keys.insert(key(rd, ad, cd, dnssec_ok)));
+        }
     }
 }
 
