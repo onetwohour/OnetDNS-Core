@@ -27,7 +27,7 @@ impl Route<'_> {
         Route::Here(AppResponse::Status(status))
     }
 
-    fn reply(reply: HttpReply) -> Self {
+    fn reply(reply: HttpReply<'static>) -> Self {
         Route::Here(AppResponse::Http(reply))
     }
 }

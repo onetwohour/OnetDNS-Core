@@ -120,7 +120,7 @@ fn deliver(
 }
 
 fn binding_json(binding: &dhcp::Binding) -> String {
-    let identity = json::escape(&binding.identity.to_text());
+    let identity = json::escape(binding.identity.to_text());
     let (expiry, changed) = (binding.expiry, binding.changed);
     let Some(held) = &binding.held else {
         return format!(

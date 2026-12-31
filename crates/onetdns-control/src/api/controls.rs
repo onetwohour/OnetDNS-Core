@@ -1,3 +1,5 @@
+use std::fmt::{self, Write};
+
 use onetdns_core::json;
 
 use super::route::result_resp;
@@ -40,7 +42,7 @@ pub fn cluster_status_without_raft(
         "{{\"self\":{{\"id\":null,\"role\":{},\"backend\":{},\"listeners\":{listeners},\"leader\":null,\"term\":null,\"commit_index\":null,\"last_applied\":null,\"last_index\":null,\"snapshot_index\":null,\"retained_log_entries\":null,\"voters\":null,\"majority_without\":null,\"fatal\":null,\"healthy\":true,\"version\":{}}},\"peers\":[{peers}]}}",
         json::escape(role),
         json::escape(backend),
-        version.map_or_else(|| "null".into(), json::escape),
+        json::nullable(version.map(json::escape)),
     )
 }
 
@@ -59,10 +61,7 @@ impl From<&str> for ChangeError {
 pub type ClusterWrite =
     dyn Fn(&str, &str, &str, &mut dyn FnMut() -> ApiResponse) -> ApiResponse + Send + Sync;
 
-pub struct SavedConfig {
-    pub json: String,
-    pub etag: Option<String>,
-}
+pub type Listing = Box<dyn Fn(&mut dyn Write) -> fmt::Result + Send + Sync>;
 
 pub struct Controls {
     pub reload: Box<dyn Fn() -> Result<ListCounts, String> + Send + Sync>,
@@ -74,7 +73,7 @@ pub struct Controls {
 
     pub safesearch_set: Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
 
-    pub export: Box<dyn Fn() -> String + Send + Sync>,
+    pub export: Listing,
 
     pub import: Box<dyn Fn(&str) -> Result<ListCounts, String> + Send + Sync>,
 
@@ -91,21 +90,21 @@ pub struct Controls {
 
     pub config_set_diff: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
-    pub config_schema: Box<dyn Fn() -> String + Send + Sync>,
+    pub config_schema: Listing,
 
     pub upstream_test: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
     pub cache_flush: Box<dyn Fn() -> String + Send + Sync>,
 
-    pub rewrites_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub rewrites_list: Listing,
 
     pub rewrite_add: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
 
     pub rewrite_delete: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
 
-    pub services_catalog: Box<dyn Fn() -> String + Send + Sync>,
+    pub services_catalog: Listing,
 
-    pub access_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub access_list: Listing,
 
     pub tls_status: Box<dyn Fn() -> String + Send + Sync>,
 
@@ -121,7 +120,7 @@ pub struct Controls {
 
     pub acme_issue: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
-    pub tokens_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub tokens_list: Listing,
 
     pub token_add: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
@@ -131,9 +130,9 @@ pub struct Controls {
 
     pub policy_simulate: Box<dyn Fn(&str) -> String + Send + Sync>,
 
-    pub zones_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub zones_list: Listing,
 
-    pub zone_get: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    pub zone_get: Box<dyn Fn(&str, &mut dyn Write) -> Result<fmt::Result, String> + Send + Sync>,
 
     pub zone_put: Box<dyn Fn(&str, &str, bool) -> Result<String, ChangeError> + Send + Sync>,
 
@@ -145,11 +144,12 @@ pub struct Controls {
 
     pub zone_dnssec: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
-    pub config_desired: Box<dyn Fn() -> SavedConfig + Send + Sync>,
+    /// Gives the ETag of the file it read.
+    pub config_desired: Box<dyn Fn(&mut dyn Write) -> Option<String> + Send + Sync>,
 
     pub config_etag: Box<dyn Fn() -> Option<String> + Send + Sync>,
 
-    pub config_effective: Box<dyn Fn() -> String + Send + Sync>,
+    pub config_effective: Listing,
 
     pub config_status: Box<dyn Fn() -> String + Send + Sync>,
 
@@ -161,9 +161,9 @@ pub struct Controls {
 
     pub filter_top_rules: Box<dyn Fn() -> String + Send + Sync>,
 
-    pub filter_sources: Box<dyn Fn() -> String + Send + Sync>,
+    pub filter_sources: Listing,
 
-    pub subscriptions_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub subscriptions_list: Listing,
 
     /// Runs without the change lock: see `requires_control_mutation_lock`.
     pub subscription_add: Box<dyn Fn(&str) -> ApiResponse + Send + Sync>,
@@ -174,18 +174,18 @@ pub struct Controls {
 
     pub subscription_refresh: Box<dyn Fn(&str, FilterApply) -> ApiResponse + Send + Sync>,
 
-    pub filter_rules_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub filter_rules_list: Listing,
 
     pub filter_rule_mutate:
         Box<dyn Fn(&str, bool, FilterApply) -> Result<String, String> + Send + Sync>,
 
     pub filter_apply_status: Box<dyn Fn() -> String + Send + Sync>,
 
-    pub clients_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub clients_list: Listing,
 
-    pub upstreams_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub upstreams_list: Listing,
 
-    pub authority_encryption: Box<dyn Fn() -> String + Send + Sync>,
+    pub authority_encryption: Listing,
 
     pub jobs_list: Box<dyn Fn() -> String + Send + Sync>,
 
@@ -193,11 +193,11 @@ pub struct Controls {
 
     pub job_refresh: Box<dyn Fn() -> ApiResponse + Send + Sync>,
 
-    pub dhcp_leases: Box<dyn Fn() -> String + Send + Sync>,
+    pub dhcp_leases: Listing,
 
     pub dhcp_lease_put: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
 
-    pub dhcp_static_list: Box<dyn Fn() -> String + Send + Sync>,
+    pub dhcp_static_list: Listing,
 
     pub dhcp_static_add: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
 
@@ -255,7 +255,7 @@ pub struct Controls {
 
     pub update_rollback: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
 
-    pub metrics_extra: Box<dyn Fn() -> String + Send + Sync>,
+    pub metrics_extra: Listing,
 }
 
 impl Controls {
@@ -268,7 +268,7 @@ impl Controls {
             allow_add: Box::new(move |_| counts()),
             service_set: Box::new(move |_, _, _| counts()),
             safesearch_set: Box::new(|_| Ok(())),
-            export: Box::new(|| "{}".to_string()),
+            export: Box::new(|out| out.write_str("{}")),
             import: Box::new(move |_| counts()),
             config_validate: Box::new(|_| Ok(())),
             config_diff: Box::new(|_| {
@@ -280,16 +280,15 @@ impl Controls {
             config_set_diff: Box::new(|_| {
                 Ok("{\"added\":[],\"removed\":[],\"changed\":[]}".to_string())
             }),
-            config_schema: Box::new(|| "{\"keys\":[]}".to_string()),
+            config_schema: Box::new(|out| out.write_str("{\"keys\":[]}")),
             upstream_test: Box::new(|_| Err("The requested feature is not available".to_string())),
             cache_flush: Box::new(|| "{\"flushed\":0}".to_string()),
-            rewrites_list: Box::new(|| "{\"rewrites\":[]}".to_string()),
+            rewrites_list: Box::new(|out| out.write_str("{\"rewrites\":[]}")),
             rewrite_add: Box::new(|_, _| Err("No config file path".to_string())),
             rewrite_delete: Box::new(|_, _| Err("No config file path".to_string())),
-            services_catalog: Box::new(|| "{\"services\":[]}".to_string()),
-            access_list: Box::new(|| {
-                "{\"allowed\":[],\"blocked\":[],\"dropped\":[],\"unlisted\":\"allow\",\"refused_domains\":[]}"
-                    .to_string()
+            services_catalog: Box::new(|out| out.write_str("{\"services\":[]}")),
+            access_list: Box::new(|out| {
+                out.write_str("{\"allowed\":[],\"blocked\":[],\"dropped\":[],\"unlisted\":\"allow\",\"refused_domains\":[]}")
             }),
             tls_status: Box::new(|| "{\"configured\":false}".to_string()),
             tls_validate: Box::new(|| Err("No TLS certificate is configured".to_string())),
@@ -302,24 +301,24 @@ impl Controls {
             acme_issue: Box::new(
                 |_| Err("ACME certificate issuance is not configured".to_string()),
             ),
-            tokens_list: Box::new(|| "{\"tokens\":[]}".to_string()),
+            tokens_list: Box::new(|out| out.write_str("{\"tokens\":[]}")),
             token_add: Box::new(|_| Err("No config file path".to_string())),
             token_delete: Box::new(|_| Err("No config file path".to_string())),
             config_rollback: Box::new(|| Err("No previous config to roll back to".to_string())),
             policy_simulate: Box::new(|_| "{\"action\":\"continue\"}".to_string()),
-            zones_list: Box::new(|| "[]".to_string()),
-            zone_get: Box::new(|_| Err("Authoritative DNS is not available".to_string())),
+            zones_list: Box::new(|out| out.write_str("[]")),
+            zone_get: Box::new(|_, _| Err("Authoritative DNS is not available".to_string())),
             zone_put: Box::new(|_, _, _| Err("Authoritative DNS is not available".into())),
             zone_delete: Box::new(|_| Err("Authoritative DNS is not available".into())),
             zone_record_add: Box::new(|_, _| Err("Authoritative DNS is not available".into())),
             zone_record_delete: Box::new(|_, _| Err("Authoritative DNS is not available".into())),
             zone_dnssec: Box::new(|_| Err("Authoritative DNS is not available".to_string())),
-            config_desired: Box::new(|| SavedConfig {
-                json: "{}".to_string(),
-                etag: None,
+            config_desired: Box::new(|out| {
+                let _ = out.write_str("{}");
+                None
             }),
             config_etag: Box::new(|| None),
-            config_effective: Box::new(|| "{}".to_string()),
+            config_effective: Box::new(|out| out.write_str("{}")),
             config_status: Box::new(|| "{\"in_sync\":true,\"changed_keys\":[]}".to_string()),
             config_reload: Box::new(|| Ok("{\"accepted\":true}".to_string())),
             plugins_metrics: Box::new(|| "[]".to_string()),
@@ -327,9 +326,11 @@ impl Controls {
                 "{\"rules_total\":0,\"rules_applied\":0,\"rules_skipped\":0}".to_string()
             }),
             filter_top_rules: Box::new(|| "{\"enabled\":false,\"top\":[]}".to_string()),
-            filter_sources: Box::new(|| "{\"hits_enabled\":false,\"sources\":[]}".to_string()),
-            subscriptions_list: Box::new(|| {
-                "{\"urls\":[],\"count\":0,\"block_domains\":0}".to_string()
+            filter_sources: Box::new(|out| {
+                out.write_str("{\"hits_enabled\":false,\"sources\":[]}")
+            }),
+            subscriptions_list: Box::new(|out| {
+                out.write_str("{\"urls\":[],\"count\":0,\"block_domains\":0}")
             }),
             subscription_add: Box::new(|_| {
                 result_resp(Err("Blocklist subscriptions are not available".to_string()))
@@ -343,22 +344,24 @@ impl Controls {
             subscription_refresh: Box::new(|_, _| {
                 result_resp(Err("Blocklist subscriptions are not available".to_string()))
             }),
-            filter_rules_list: Box::new(|| {
-                "{\"block\":[],\"allow\":[],\"refused_domains\":[]}".to_string()
+            filter_rules_list: Box::new(|out| {
+                out.write_str("{\"block\":[],\"allow\":[],\"refused_domains\":[]}")
             }),
             filter_rule_mutate: Box::new(|_, _, _| Err("Filtering is not available".to_string())),
             filter_apply_status: Box::new(|| "{\"pending\":false,\"error\":null}".to_string()),
-            clients_list: Box::new(|| "[]".to_string()),
-            upstreams_list: Box::new(|| "[]".to_string()),
-            authority_encryption: Box::new(|| "[]".to_string()),
+            clients_list: Box::new(|out| out.write_str("[]")),
+            upstreams_list: Box::new(|out| out.write_str("[]")),
+            authority_encryption: Box::new(|out| out.write_str("[]")),
             jobs_list: Box::new(|| "[]".to_string()),
             job_get: Box::new(|_| Err("Job not found".to_string())),
             job_refresh: Box::new(|| {
                 result_resp(Ok("{\"id\":0,\"status\":\"running\"}".to_string()))
             }),
-            dhcp_leases: Box::new(|| "{\"v4\":[],\"v6\":[]}".to_string()),
+            dhcp_leases: Box::new(|out| out.write_str("{\"v4\":[],\"v6\":[]}")),
             dhcp_lease_put: Box::new(|_| Err("DHCP is not configured".into())),
-            dhcp_static_list: Box::new(|| "{\"available\":false,\"reservations\":[]}".to_string()),
+            dhcp_static_list: Box::new(|out| {
+                out.write_str("{\"available\":false,\"reservations\":[]}")
+            }),
             dhcp_static_add: Box::new(|_| Err("DHCP is not configured".into())),
             dhcp_static_remove: Box::new(|_| Err("DHCP is not configured".into())),
             client_add: Box::new(|_, _| Err("No config file path".to_string())),
@@ -404,7 +407,7 @@ impl Controls {
             update_check: Box::new(|| Err("Updates are not available".to_string())),
             update_apply: Box::new(|_| Err("Updates are not available".to_string())),
             update_rollback: Box::new(|| Err("Updates are not available".to_string())),
-            metrics_extra: Box::new(String::new),
+            metrics_extra: Box::new(|_| Ok(())),
         }
     }
 }

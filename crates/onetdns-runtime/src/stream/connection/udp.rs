@@ -65,10 +65,7 @@ impl Udp {
     pub(super) fn settle(&mut self, common: &mut Common, cx: &mut Context<'_>) -> bool {
         self.session.allow(common.room_for(self.session.held()));
         self.transmit(cx);
-        if !common.pay(self.session.held(), cx) {
-            self.close(common, cx);
-            common.pay(self.session.held(), cx);
-        }
+        common.pay(self.session.held(), cx);
         let idle = common.in_flight.count == 0 && self.session.is_delivered();
         let stopped = idle && common.listener.is_stopped();
         !stopped && self.session.due().is_some()

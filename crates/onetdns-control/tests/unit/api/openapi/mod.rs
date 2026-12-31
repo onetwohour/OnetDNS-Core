@@ -28,6 +28,10 @@ fn openapi_covers_all_control_routes() {
 
     let mut implemented = BTreeSet::new();
     for line in production_source().lines() {
+        let read = line.trim_start().strip_prefix("\"/");
+        if let Some((path, _)) = read.and_then(|line| line.split_once("\" =>")) {
+            implemented.insert(("get".to_string(), format!("/{path}")));
+        }
         for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
             let marker = format!("(\"{method}\", \"");
             let Some(start) = line.find(&marker) else {

@@ -1,16 +1,19 @@
 mod admission;
 mod audit;
 mod auth;
+mod body;
 mod caller;
 mod connection;
 mod controls;
 mod failures;
 mod guesses;
+mod head;
 mod http;
 mod live;
 mod login;
 mod openapi;
 mod precondition;
+mod reads;
 mod route;
 mod serve;
 mod stats;
@@ -28,12 +31,13 @@ pub use caller::ProxyPolicy;
 pub use connection::ControlConnection;
 pub use controls::{
     cluster_status_without_raft, ChangeError, ClusterWrite, Controls, FilterApply, ListCounts,
-    SavedConfig,
+    Listing,
 };
 pub use guesses::PasswordGuesses;
+pub use http::Response;
 pub use precondition::config_etag;
 pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
-pub use serve::{control_streams, ControlServer, PlainControl};
+pub use serve::{control_streams, ControlRequest, ControlServer, PlainControl};
 
 use std::sync::Arc;
 

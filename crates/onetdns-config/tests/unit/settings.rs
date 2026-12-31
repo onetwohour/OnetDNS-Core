@@ -72,7 +72,7 @@ fn effective_json_is_valid_and_masks_secrets() {
 ",
     );
     let cfg = Config::from_toml_str(toml).unwrap();
-    let j = cfg.effective_json();
+    let j = cfg.effective_json().to_string();
 
     let parsed = onetdns_core::json::parse(&j).expect("유효한 JSON이어야");
 
@@ -113,10 +113,8 @@ fn enum_values_are_shown_as_the_file_writes_them() {
             let mut cfg = Config::default();
             let value = crate::toml::Value::String(zeroize::Zeroizing::new(name.to_string()));
             key.read(&value, &mut cfg).unwrap();
-            let mut shown = Shown::default();
-            (key.show)(&cfg, &mut shown);
             assert_eq!(
-                shown.finish(),
+                Object(|out: &mut Shown| (key.show)(&cfg, out)).to_string(),
                 format!("{{\"{}\":\"{name}\"}}", key.name),
                 "설정 파일에 쓰는 이름과 다르게 보입니다"
             );

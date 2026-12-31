@@ -215,7 +215,7 @@ fn cluster_changes_replay_to_identical_values_on_another_node() {
         "patch".to_string(),
         onetdns_core::json::Json::Obj(changes),
     )])
-    .to_text();
+    .to_string();
     let patch = decode_raft_command_patch(command.as_bytes()).unwrap();
     let mut snapshot = RaftConfigSnapshot::default();
     snapshot.merge(patch.clone());
@@ -661,7 +661,7 @@ fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
                 Json::Arr(vec![Json::Str(rule.to_string())]),
             )]),
         )])
-        .to_text()
+        .to_string()
     };
 
     let config = with_file

@@ -1,8 +1,9 @@
+use std::fmt::{Display, Write};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use onetdns_config::Config;
-use onetdns_control::SavedConfig;
+use onetdns_core::json::{escape, nullable, strings};
 use onetdns_core::{MutexExt, SecretString};
 
 use super::{
@@ -46,32 +47,34 @@ impl Deref for SavedText {
     }
 }
 
-pub(crate) fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> SavedConfig {
+pub(crate) fn write_saved_config(
+    path: Option<&std::path::Path>,
+    runtime: &Config,
+    out: &mut dyn Write,
+) -> Option<String> {
     let Some(path) = path else {
-        return SavedConfig {
-            json: runtime.effective_json(),
-            etag: None,
-        };
+        let _ = write!(out, "{}", runtime.effective_json());
+        return None;
     };
-    let invalid = |error: &str| {
-        format!(
+    let mut invalid = |error: &dyn Display| {
+        write!(
+            out,
             "{{\"_valid\":false,\"_source\":\"disk\",\"_error\":{}}}",
-            onetdns_core::json::escape(error)
+            escape(error)
         )
     };
-    match SavedText::read(path) {
-        Ok(text) => SavedConfig {
-            json: Config::from_toml_str(&text).map_or_else(
-                |error| invalid(&error.to_string()),
-                |config| config.effective_json(),
-            ),
-            etag: Some(onetdns_control::config_etag(&text)),
-        },
-        Err(error) => SavedConfig {
-            json: invalid(&error),
-            etag: None,
-        },
-    }
+    let text = match SavedText::read(path) {
+        Ok(text) => text,
+        Err(error) => {
+            let _ = invalid(&error);
+            return None;
+        }
+    };
+    let _ = match Config::from_toml_str(&text) {
+        Ok(config) => write!(out, "{}", config.effective_json()),
+        Err(error) => invalid(&error),
+    };
+    Some(onetdns_control::config_etag(&text))
 }
 
 pub(crate) fn saved_config_etag(path: Option<&std::path::Path>) -> Option<String> {
@@ -131,43 +134,40 @@ pub(crate) fn config_status_json(
     failed: &StartFailureSlot,
     memo: &StatusMemo,
 ) -> String {
-    use onetdns_core::json::escape;
-    let list = |keys: &[String]| keys.iter().map(|key| escape(key)).collect::<Vec<_>>();
-    let conditional: Vec<String> = conditional_hot_reload_keys(runtime)
-        .into_iter()
-        .map(escape)
-        .collect();
-    let mut start_error = "null".to_string();
-    let mut etag = "null".to_string();
+    let conditional = conditional_hot_reload_keys(runtime);
+    let conditional = strings(&conditional);
+    let mut start_error = None;
+    let mut etag = None;
     let (source, outcome) = match path {
         None => ("runtime", Ok((Vec::new(), Vec::new()))),
         Some(path) => (
             "disk",
             SavedText::read(path).and_then(|text| {
                 let tag = onetdns_control::config_etag(&text);
-                etag = escape(&format!("\"{tag}\""));
                 if let Some(failure) = failed.lock_recover().as_ref() {
                     if failure.text == *text {
-                        start_error = escape(&failure.error);
+                        start_error = Some(failure.error.clone());
                     }
                 }
-                memo.pending(&text, &tag, runtime)
+                let pending = memo.pending(&text, &tag, runtime);
+                etag = Some(format!("\"{tag}\""));
+                pending
             }),
         ),
     };
+    let etag = nullable(etag.map(escape));
     match outcome {
         Ok((changed, restart)) => format!(
-            "{{\"in_sync\":{},\"source\":\"{source}\",\"etag\":{etag},\"changed_keys\":[{}],\"service_restart\":[{}],\"restart_required\":{},\"conditional_hot_reload_keys\":[{}],\"start_error\":{start_error}}}",
+            "{{\"in_sync\":{},\"source\":\"{source}\",\"etag\":{etag},\"changed_keys\":{},\"service_restart\":{},\"restart_required\":{},\"conditional_hot_reload_keys\":{conditional},\"start_error\":{}}}",
             changed.is_empty(),
-            list(&changed).join(","),
-            list(&restart).join(","),
+            strings(&changed),
+            strings(&restart),
             !restart.is_empty(),
-            conditional.join(",")
+            nullable(start_error.map(escape))
         ),
         Err(error) => format!(
-            "{{\"in_sync\":false,\"source\":\"{source}\",\"etag\":{etag},\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"conditional_hot_reload_keys\":[{}],\"start_error\":null}}",
-            escape(&error),
-            conditional.join(",")
+            "{{\"in_sync\":false,\"source\":\"{source}\",\"etag\":{etag},\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"conditional_hot_reload_keys\":{conditional},\"start_error\":null}}",
+            escape(&error)
         ),
     }
 }

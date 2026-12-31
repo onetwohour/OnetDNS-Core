@@ -301,7 +301,7 @@ fn a_session_knows_what_it_may_come_to_hold() {
 }
 
 #[test]
-fn a_connection_without_memory_for_what_it_holds_says_so_until_it_is_over() {
+fn a_connection_that_alone_outgrows_the_budget_is_told_so() {
     let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
     let streams = start(Arc::new(EchoA::default()), connections.clone());
     let listener = streams.listen_udp(sockets::<1>(), Letters::default());
@@ -312,11 +312,8 @@ fn a_connection_without_memory_for_what_it_holds_says_so_until_it_is_over() {
     assert_eq!(client.hears(), "!");
     client.send(b'd', b"m");
     assert_eq!(client.hears(), "Overload");
-    assert_eq!(connections.share().room(), whole);
-    client.send(b'd', b"!");
-    assert_eq!(client.hears(), "closed");
-    assert_eq!(client.hears(), "late");
     assert!(!client.is_connected());
+    assert_eq!(connections.share().room(), whole);
 }
 
 mod limit {
@@ -441,15 +438,9 @@ mod stop {
 
     #[test]
     fn a_connection_that_is_closing_does_not_hold_up_a_stop() {
-        let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
-        let streams = start(Arc::new(EchoA::default()), connections.clone());
-        let listener = streams.listen_udp(sockets::<1>(), Letters::default());
-        let mut listener = listener.unwrap();
+        let (_letters, mut listener) = serve_letters();
         let client = Correspondent::opened(listener.addr(), 1);
-        let shares = [(); 2].map(|()| connections.share());
-        assert!(shares[0].resize(0, shares[0].room()));
-        assert!(shares[1].resize(0, 1));
-        client.send(b'd', b"k");
+        client.send(b'd', b"c");
         assert_eq!(client.hears(), "Overload");
         let started = Instant::now();
         listener.stop_reading();

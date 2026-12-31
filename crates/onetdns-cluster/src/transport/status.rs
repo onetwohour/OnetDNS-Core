@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use onetdns_core::json::escape;
+use onetdns_core::json::{array, escape, nullable};
 use onetdns_core::MutexExt;
 
 use super::RaftHandle;
@@ -15,7 +15,7 @@ impl RaftHandle {
             Role::Candidate => "candidate",
             Role::Follower => "follower",
         };
-        let fatal = node.fatal_error().map_or_else(|| "null".into(), escape);
+        let fatal = nullable(node.fatal_error().map(escape));
         let healthy = node.fatal_error().is_none();
         let leader = node.leader();
         let leading = node.is_leader();
@@ -33,40 +33,34 @@ impl RaftHandle {
         };
         let mut peers: Vec<_> = shared.peers.iter().collect();
         peers.sort_unstable_by_key(|(id, _)| **id);
-        let peers = peers
-            .into_iter()
-            .map(|(&id, peer)| {
-                let healthy = json_bool(heard(id));
-                let role = if leader == Some(id) { "leader" } else { "member" };
-                let version = shared
-                    .contacts
-                    .version(id)
-                    .map_or_else(|| "null".into(), |version| escape(&version));
-                format!(
-                    "{{\"id\":{id},\"url\":\"{}\",\"healthy\":{healthy},\"role\":\"{role}\",\"rtt_ms\":null,\"match_index\":{},\"majority_without\":{},\"version\":{version}}}",
+        let peers = array(&peers, |&(&id, peer), out| {
+            let healthy = json_bool(heard(id));
+            let role = if leader == Some(id) {
+                "leader"
+            } else {
+                "member"
+            };
+            let version = nullable(shared.contacts.version(id).map(escape));
+            write!(
+                out,
+                "{{\"id\":{id},\"url\":\"{}\",\"healthy\":{healthy},\"role\":\"{role}\",\"rtt_ms\":null,\"match_index\":{},\"majority_without\":{},\"version\":{version}}}",
                     peer.address,
-                    json_number(node.matched(id)),
+                    nullable(node.matched(id)),
                     keeps_majority(id),
                 )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        });
         format!(
-            "{{\"self\":{{\"id\":{},\"role\":\"{role}\",\"backend\":{},\"listeners\":{listeners},\"leader\":{},\"term\":{},\"commit_index\":{},\"last_applied\":{},\"last_index\":{},\"snapshot_index\":{},\"retained_log_entries\":{},\"voters\":[{}],\"majority_without\":{},\"fatal\":{fatal},\"healthy\":{healthy},\"version\":{}}},\"peers\":[{peers}]}}",
+            "{{\"self\":{{\"id\":{},\"role\":\"{role}\",\"backend\":{},\"listeners\":{listeners},\"leader\":{},\"term\":{},\"commit_index\":{},\"last_applied\":{},\"last_index\":{},\"snapshot_index\":{},\"retained_log_entries\":{},\"voters\":{},\"majority_without\":{},\"fatal\":{fatal},\"healthy\":{healthy},\"version\":{}}},\"peers\":{peers}}}",
             node.id(),
             escape(backend),
-            json_number(leader),
+            nullable(leader),
             node.term(),
             node.commit_index(),
             node.last_applied(),
             node.last_index(),
             node.snapshot_index(),
             node.retained_log_len(),
-            voters
-                .iter()
-                .map(NodeId::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
+            array(&voters, |voter, out| write!(out, "{voter}")),
             keeps_majority(node.id()),
             escape(shared.version),
         )
@@ -79,10 +73,6 @@ fn json_bool(value: Option<bool>) -> &'static str {
         Some(false) => "false",
         None => "null",
     }
-}
-
-fn json_number(value: Option<u64>) -> String {
-    value.map_or_else(|| "null".into(), |value| value.to_string())
 }
 
 fn peer_health(since: Option<Duration>, window: Duration, expected: bool) -> Option<bool> {

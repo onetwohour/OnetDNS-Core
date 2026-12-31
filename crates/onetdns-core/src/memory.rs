@@ -44,7 +44,7 @@ pub enum Holder {
     Exchanges,
     Connections,
     ControlRequests,
-    DohRequests,
+    ControlConnections,
     UpstreamResponses,
     AuthorityServers,
     HandshakeMessages,
@@ -55,10 +55,11 @@ pub enum Holder {
 }
 
 /// Those that count what they keep, so others may borrow the rest.
-const LENDERS: [Holder; 6] = [
+const LENDERS: [Holder; 7] = [
+    Holder::SharedCacheWrites,
     Holder::Connections,
     Holder::ControlRequests,
-    Holder::DohRequests,
+    Holder::ControlConnections,
     Holder::UpstreamResponses,
     Holder::HandshakeMessages,
     Holder::QueryLogWrites,
@@ -79,7 +80,7 @@ impl Holder {
             | Self::Exchanges
             | Self::Connections
             | Self::ControlRequests
-            | Self::DohRequests
+            | Self::ControlConnections
             | Self::UpstreamResponses
             | Self::AuthorityServers
             | Self::HandshakeMessages
@@ -287,13 +288,21 @@ impl Budget {
         self.limit().saturating_sub(self.used())
     }
 
+    /// What each share may keep while together they hold too much.
+    pub fn overspent(&self) -> Option<usize> {
+        (self.used() > self.limit()).then(|| self.equal_part())
+    }
+
     /// None while overspent, or new shares would add to what the others hold.
     fn part(&self, held: usize, used: usize) -> usize {
-        let limit = self.limit();
-        if held == 0 && used > limit {
+        if held == 0 && used > self.limit() {
             return 0;
         }
-        limit / self.shares.load(Ordering::Relaxed).max(1)
+        self.equal_part()
+    }
+
+    fn equal_part(&self) -> usize {
+        self.limit() / self.shares.load(Ordering::Relaxed).max(1)
     }
 }
 
@@ -345,6 +354,19 @@ impl Share {
         true
     }
 
+    pub fn budget(&self) -> &Arc<Budget> {
+        &self.budget
+    }
+
+    /// Never refused, so its owner has to look whether the budget is overspent.
+    pub fn charge(&self, current: usize, target: usize) {
+        if target > current {
+            self.overdraw(target - current);
+        } else {
+            self.resize(current, target);
+        }
+    }
+
     pub(crate) fn overdraw(&self, more: usize) {
         self.budget.used.fetch_add(more, Ordering::Relaxed);
         self.held.fetch_add(more, Ordering::Relaxed);
@@ -384,8 +406,8 @@ impl Share {
 
     /// False while the budget is overspent and this share keeps more than its part.
     pub fn fits(&self) -> bool {
-        let (used, held) = (self.budget.used(), self.held());
-        used <= self.budget.limit() || held <= self.budget.part(held, used)
+        let part = self.budget.overspent();
+        part.is_none_or(|part| self.held() <= part)
     }
 }
 
@@ -432,6 +454,21 @@ impl Buffer {
         true
     }
 
+    pub fn append(&mut self, more: &[u8]) -> bool {
+        if more.len() <= self.bytes.capacity() - self.bytes.len() {
+            self.bytes.extend_from_slice(more);
+            return true;
+        }
+        let limit = self.bytes.capacity().saturating_add(self.share.room());
+        self.extend(more, limit)
+    }
+
+    pub fn shrink(&mut self) {
+        let capacity = self.bytes.capacity();
+        self.bytes.shrink_to_fit();
+        self.share.resize(capacity, self.bytes.capacity());
+    }
+
     pub fn truncate(&mut self, len: usize) {
         self.bytes.truncate(len);
     }
@@ -457,6 +494,59 @@ impl std::ops::Deref for Buffer {
 impl std::ops::DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
+    }
+}
+
+pub enum Body<'a> {
+    Lent(&'a [u8]),
+    Fixed(&'static [u8]),
+    Owned(Vec<u8>),
+    Paid(Buffer),
+}
+
+impl Body<'_> {
+    pub fn unpaid(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.capacity(),
+            _ => 0,
+        }
+    }
+
+    pub fn pay(&mut self, budget: &Arc<Budget>) -> Result<(), usize> {
+        let Self::Owned(bytes) = self else {
+            return Ok(());
+        };
+        let adopted = Buffer::adopt(Share::new(budget.clone()), std::mem::take(bytes));
+        *self = match adopted {
+            Ok(paid) => Self::Paid(paid),
+            Err(bytes) => Self::Owned(bytes),
+        };
+        match self.unpaid() {
+            0 => Ok(()),
+            bytes => Err(bytes),
+        }
+    }
+
+    pub fn keep(self, sent: usize) -> (Body<'static>, usize) {
+        match self {
+            Self::Lent(bytes) => (Body::Owned(bytes[sent..].to_vec()), 0),
+            Self::Fixed(bytes) => (Body::Fixed(bytes), sent),
+            Self::Owned(bytes) => (Body::Owned(bytes), sent),
+            Self::Paid(bytes) => (Body::Paid(bytes), sent),
+        }
+    }
+}
+
+impl Deref for Body<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Lent(bytes) => bytes,
+            Self::Fixed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+            Self::Paid(bytes) => bytes,
+        }
     }
 }
 

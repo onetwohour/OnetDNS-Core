@@ -368,24 +368,16 @@ fn a_client_earns_time_with_the_answers_it_takes() {
 }
 
 #[test]
-fn a_connection_closes_when_there_is_no_memory_for_what_it_holds() {
-    let hit = framed(&query_wire(1, "hit.example"));
-    let miss = framed(&query_wire(1, "miss.example"));
-    let inputs = [
-        ("답한 질의", &hit[..], true),
-        ("메시지 일부", &hit[..5], false),
-        ("풀에 맡길 질의", &miss[..], false),
-    ];
-    for (held, input, stays) in inputs {
+fn a_connection_without_memory_keeps_its_input_but_hands_no_query_over() {
+    let query = framed(&query_wire(1, "miss.example"));
+    for (input, stays) in [(&query[..5], true), (&query[..], false)] {
         driven(None, |mut driven| {
             driven.script.transfers.store(true, Ordering::SeqCst);
             let shares = [(); 2].map(|()| driven.cx.connections.share());
             assert!(shares[0].resize(0, shares[0].room()));
             assert!(shares[1].resize(0, 1));
-            assert_eq!(driven.read(input, 1), stays, "{held}");
-
-            driven.tcp().out = Output::waiting(&[0; 100]);
-            assert!(!driven.connection.settle(driven.cx), "보내지 못한 답");
+            assert_eq!(driven.read(input, 1), stays);
+            assert_eq!(driven.connection.held() > 0, stays);
         });
     }
 }

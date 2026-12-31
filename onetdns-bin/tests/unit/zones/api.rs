@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::written;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -496,8 +497,10 @@ fn listed_zone_record_name_resolves_to_the_same_owner() {
             ttl: 300,
             rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, 77)),
         };
-        let json =
-            onetdns_core::json::parse(&zone_record_json(&record.on_wire(&mut Vec::new()))).unwrap();
+        let json = onetdns_core::json::parse(&written(|out| {
+            write_zone_record(&record.on_wire(&mut Vec::new()), out)
+        }))
+        .unwrap();
         let listed = json.get("name").and_then(|v| v.as_str()).unwrap();
         let resolved = onetdns_authority::parse_name(listed, &origin).unwrap();
         assert!(
@@ -517,8 +520,10 @@ fn a_listed_type_without_a_mnemonic_reads_back_as_itself() {
         ttl: 300,
         rdata: RData::Unknown(65280, vec![1, 2]),
     };
-    let json =
-        onetdns_core::json::parse(&zone_record_json(&record.on_wire(&mut Vec::new()))).unwrap();
+    let json = onetdns_core::json::parse(&written(|out| {
+        write_zone_record(&record.on_wire(&mut Vec::new()), out)
+    }))
+    .unwrap();
     let listed = json.get("type").and_then(|v| v.as_str()).unwrap();
     assert_eq!(
         record_type(listed),

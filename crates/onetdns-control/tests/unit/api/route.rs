@@ -61,7 +61,7 @@ fn the_tab_icon_is_served_without_authentication() {
         response.lines().next().unwrap_or_default()
     );
     assert!(
-        response.contains("Content-Type: image/svg+xml"),
+        response.contains("content-type: image/svg+xml"),
         "탭 아이콘 형식이 잘못됨: {response}"
     );
 }
@@ -70,7 +70,7 @@ fn the_tab_icon_is_served_without_authentication() {
 fn plain_text_answers_declare_utf8_on_the_routed_path() {
     let response = raw_control_request(b"GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(
-        response.contains("Content-Type: text/plain; charset=utf-8"),
+        response.contains("content-type: text/plain; charset=utf-8"),
         "라우팅 경로의 한국어 응답에 charset이 없음: {response}"
     );
 }
@@ -1298,7 +1298,7 @@ fn a_signed_profile_reaches_the_client_byte_for_byte() {
         + 4;
     let head = std::str::from_utf8(&response[..head_end]).unwrap();
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(head.contains("Content-Type: application/x-apple-aspen-config\r\n"));
-    assert!(head.contains("Content-Length: 4\r\n"));
+    assert!(head.contains("content-type: application/x-apple-aspen-config\r\n"));
+    assert!(head.contains("content-length: 4\r\n"));
     assert_eq!(&response[head_end..], [0x30, 0x80, 0xff, 0x00]);
 }

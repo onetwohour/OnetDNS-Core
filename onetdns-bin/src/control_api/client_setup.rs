@@ -64,36 +64,30 @@ impl ControlDeps {
     pub(super) fn client_stamps(&self, body: &str) -> Result<String, String> {
         let request = parse_body(body)?;
         let endpoints = self.endpoints(&request)?;
-        let esc = onetdns_core::json::escape;
-        let stamps: Vec<String> = endpoints
-            .stamps()?
-            .into_iter()
-            .map(|(transport, port, address, stamp)| {
-                let url = (transport == Transport::Doh)
-                    .then(|| endpoints.doh_url(port))
-                    .flatten();
-                format!(
-                    "{{\"protocol\":\"{}\",\"port\":{port},\"address\":{},\"stamp\":{},\"url\":{}}}",
-                    transport.name(),
-                    address.map_or("null".to_string(), |ip| esc(&ip.to_string())),
-                    esc(&stamp),
-                    url.map_or("null".to_string(), |url| esc(&url))
-                )
-            })
-            .collect();
-        let certificate = match endpoints.certificate_status() {
-            Some((trusted, changes_on_restart)) => {
+        let stamps = endpoints.stamps()?;
+        let stamps = array(&stamps, |&(transport, port, address, ref stamp), out| {
+            let url = (transport == Transport::Doh)
+                .then(|| endpoints.doh_url(port))
+                .flatten();
+            write!(
+                out,
+                "{{\"protocol\":\"{}\",\"port\":{port},\"address\":{},\"stamp\":{},\"url\":{}}}",
+                transport.name(),
+                nullable(address.map(escape)),
+                escape(stamp),
+                nullable(url.map(escape))
+            )
+        });
+        let certificate = endpoints
+            .certificate_status()
+            .map(|(trusted, changes_on_restart)| {
                 format!("{{\"trusted\":{trusted},\"changes_on_restart\":{changes_on_restart}}}")
-            }
-            None => "null".to_string(),
-        };
+            });
         Ok(format!(
-            "{{\"address\":{},\"hostname\":{},\"certificate\":{certificate},\"stamps\":[{}]}}",
-            endpoints
-                .address()
-                .map_or("null".to_string(), |ip| esc(&ip.to_string())),
-            endpoints.hostname().map_or("null".to_string(), esc),
-            stamps.join(",")
+            "{{\"address\":{},\"hostname\":{},\"certificate\":{},\"stamps\":{stamps}}}",
+            nullable(endpoints.address().map(escape)),
+            nullable(endpoints.hostname().map(escape)),
+            nullable(certificate)
         ))
     }
 

@@ -13,7 +13,7 @@ fn upstream_proxy_is_parsed_and_its_password_kept_secret() {
     assert_eq!(cfg.upstream_proxy, Some("[::1]:9050".parse().unwrap()));
     assert_eq!(cfg.upstream_proxy_username.as_deref(), Some("onet"));
     assert!(!format!("{cfg:?}").contains("proxy-password-secret"));
-    let json = cfg.effective_json();
+    let json = cfg.effective_json().to_string();
     assert!(!json.contains("proxy-password-secret"));
     assert!(json.contains("\"upstream_proxy\":\"socks5://[::1]:9050\""));
     assert!(json.contains("\"upstream_proxy_password_set\":true"));

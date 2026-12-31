@@ -250,7 +250,7 @@ fn zone_backend_keys_parse_and_validate() {
     );
     assert_eq!(c.zones_etcd_user.as_deref(), Some("root"));
 
-    let ej = c.effective_json();
+    let ej = c.effective_json().to_string();
     assert!(!ej.contains("hunter2"), "etcd 비밀번호 마스킹");
     assert!(ej.contains("\"zones_etcd_auth\":true"));
     assert!(Config::from_toml_str("zones_etcd = \"https://x:2379\"\n").is_err());

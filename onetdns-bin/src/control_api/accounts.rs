@@ -5,24 +5,23 @@ use crate::config::edit::{
 };
 
 impl ControlDeps {
-    pub(super) fn tokens_list(&self) -> String {
-        let c = self.runtime_cfg.load();
-        let mut items: Vec<String> = Vec::new();
-        let mut push = |tok: &str, role: &str| {
-            items.push(format!(
-                "{{\"id\":{},\"role\":{},\"masked\":{}}}",
-                onetdns_core::json::escape(&token_id(tok)),
-                onetdns_core::json::escape(role),
-                onetdns_core::json::escape(&token_mask(tok))
-            ));
-        };
-        for t in &c.control_admin_tokens {
-            push(t, "admin");
-        }
-        for t in &c.control_readonly_tokens {
-            push(t, "readonly");
-        }
-        format!("{{\"tokens\":[{}]}}", items.join(","))
+    pub(super) fn tokens_list(&self, out: &mut dyn Write) -> fmt::Result {
+        let cfg = self.runtime_cfg.load();
+        let admin = cfg
+            .control_admin_tokens
+            .iter()
+            .map(|token| (token, "admin"));
+        let readonly = cfg.control_readonly_tokens.iter();
+        let readonly = readonly.map(|token| (token, "readonly"));
+        let tokens = array(admin.chain(readonly), |(token, role), out| {
+            write!(
+                out,
+                "{{\"id\":{},\"role\":\"{role}\",\"masked\":{}}}",
+                escape(token_id(token)),
+                escape(token_mask(token))
+            )
+        });
+        write!(out, "{{\"tokens\":{tokens}}}")
     }
 
     pub(super) fn token_add(&self, body: &str) -> Result<String, String> {

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::{extend_within, queue_room, shrink, Budget, Buffer, Share};
+use super::{extend_within, queue_room, shrink, Body, Budget, Buffer, Share};
 
 #[test]
 fn appended_buffers_stop_at_their_end() {
@@ -125,6 +125,64 @@ fn a_cut_buffer_keeps_its_room_for_what_comes_next() {
         (buffer.bytes.capacity(), buffer.share().held()),
         (room, room)
     );
+}
+
+#[test]
+fn an_appended_buffer_takes_all_the_room_left_and_shrinks_to_what_it_holds() {
+    let budget = Arc::new(Budget::new(1000));
+    let other = Share::new(budget.clone());
+    assert!(other.resize(0, 300));
+    let mut buffer = Buffer::new(Share::new(budget.clone()));
+    let mut capacities = Vec::new();
+    for byte in 0..700 {
+        assert!(buffer.append(&[byte as u8]), "{byte}");
+        assert_eq!(buffer.share().held(), buffer.bytes.capacity());
+        capacities.push(buffer.bytes.capacity());
+    }
+    capacities.dedup();
+    assert_eq!(capacities[capacities.len() - 2..], [512, 700]);
+    assert!(!buffer.append(b"x"));
+    assert_eq!(buffer.len(), 700);
+    buffer.truncate(100);
+    buffer.shrink();
+    assert_eq!((buffer.share().held(), budget.used()), (100, 400));
+}
+
+#[test]
+fn only_a_body_of_its_own_memory_is_paid_for() {
+    static PAGE: [u8; 8] = [1; 8];
+    let budget = Arc::new(Budget::new(100));
+    let lent = vec![2; 8];
+    for mut free in [Body::Fixed(&PAGE), Body::Lent(&lent)] {
+        assert_eq!((free.unpaid(), free.pay(&budget)), (0, Ok(())));
+        assert_eq!(budget.used(), 0);
+    }
+    let mut bytes = Vec::with_capacity(60);
+    bytes.push(3);
+    let mut body = Body::Owned(bytes);
+    assert_eq!((body.unpaid(), body.pay(&budget)), (60, Ok(())));
+    assert_eq!((body.unpaid(), budget.used()), (0, 60));
+    let mut refused = Body::Owned(vec![4; 60]);
+    assert_eq!(refused.pay(&budget), Err(60));
+    assert_eq!((&refused[..], budget.used()), (&[4; 60][..], 60));
+    drop(body);
+    assert_eq!((refused.pay(&budget), budget.used()), (Ok(()), 60));
+}
+
+#[test]
+fn a_kept_body_copies_only_the_rest_of_what_was_lent() {
+    static PAGE: [u8; 4] = *b"page";
+    let rest = |body: Body<'_>| {
+        let (kept, start) = body.keep(1);
+        (kept.unpaid(), kept[start..].to_vec())
+    };
+    assert_eq!(rest(Body::Lent(b"lent")), (3, b"ent".to_vec()));
+    assert_eq!(rest(Body::Fixed(&PAGE)), (0, b"age".to_vec()));
+    assert_eq!(rest(Body::Owned(b"mine".to_vec())), (4, b"ine".to_vec()));
+    let budget = Arc::new(Budget::new(4));
+    let paid = Buffer::adopt(Share::new(budget.clone()), b"paid".to_vec()).unwrap();
+    assert_eq!(rest(Body::Paid(paid)), (0, b"aid".to_vec()));
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -290,6 +348,20 @@ fn a_share_within_its_part_stays_and_one_sweep_ends_an_overspend() {
 }
 
 #[test]
+fn a_charge_is_never_refused_and_shows_as_an_overspend() {
+    let budget = Arc::new(Budget::new(100));
+    let [small, large] = [(); 2].map(|()| Share::new(budget.clone()));
+    small.charge(0, 10);
+    large.charge(0, 90);
+    assert_eq!((budget.used(), budget.overspent()), (100, None));
+    large.charge(90, 91);
+    assert_eq!((budget.used(), budget.overspent()), (101, Some(50)));
+    large.charge(91, 40);
+    assert_eq!((large.held(), budget.used()), (40, 50));
+    assert_eq!(budget.overspent(), None);
+}
+
+#[test]
 fn a_share_holding_nothing_waits_out_an_overspend() {
     const LIMIT: usize = 1000;
     let budget = Arc::new(Budget::new(LIMIT));
@@ -341,7 +413,7 @@ fn the_holders_together_keep_at_most_half() {
         Exchanges,
         Connections,
         ControlRequests,
-        DohRequests,
+        ControlConnections,
         UpstreamResponses,
         AuthorityServers,
         HandshakeMessages,

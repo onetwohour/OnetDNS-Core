@@ -1,4 +1,5 @@
 use onetdns_config::{BackendKind, Config};
+use onetdns_core::json::{escape, nullable};
 
 use crate::native::config::qtype_numbers;
 use crate::{native, os::localtime};
@@ -69,14 +70,8 @@ pub(crate) fn simulate_policy(
         FilterVerdict::Rewrite(_) => "rewrite",
     };
     let stage = exp.stage.as_str();
-    let matched_json = match &exp.matched {
-        Some(m) => onetdns_core::json::escape(m),
-        None => "null".to_string(),
-    };
-    let list_json = match &exp.source {
-        Some(list) => onetdns_core::json::escape(list),
-        None => "null".to_string(),
-    };
+    let matched_json = nullable(exp.matched.as_deref().map(escape));
+    let list_json = nullable(exp.source.map(escape));
 
     let decision = if pol != "continue" {
         pol.clone()
@@ -109,7 +104,6 @@ pub(crate) fn explain_query(
     body: &str,
 ) -> String {
     use onetdns_core::{canonical_client_id, ClientId, ClientInfo, FilterVerdict, Transport};
-    let esc = onetdns_core::json::escape;
     let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
     let gets = |k: &str, d: &str| -> String {
         j.get(k)
@@ -169,12 +163,8 @@ pub(crate) fn explain_query(
         FilterVerdict::Rewrite(_) => "rewrite",
     };
     let stage = exp.stage.as_str();
-    let matched_json = exp
-        .matched
-        .as_deref()
-        .map(esc)
-        .unwrap_or_else(|| "null".to_string());
-    let list_json = exp.source.map_or_else(|| "null".to_string(), esc);
+    let matched_json = nullable(exp.matched.as_deref().map(escape));
+    let list_json = nullable(exp.source.map(escape));
     let safe_search = filter_client.safe_search();
 
     let decided = if cfg.block_aaaa && qtype == onetdns_proto::RecordType::AAAA.0 {
@@ -274,13 +264,8 @@ pub(crate) fn explain_query(
         ),
         _ => ("blocked", "blocked before resolution".to_string()),
     };
-    let ss = safe_search
-        .map(|b| b.to_string())
-        .unwrap_or_else(|| "null".to_string());
-    let cid = client_id
-        .as_deref()
-        .map(esc)
-        .unwrap_or_else(|| "null".to_string());
+    let ss = nullable(safe_search);
+    let cid = nullable(client_id.as_deref().map(escape));
 
     format!(
         "{{\"client\":{},\"client_id\":{cid},\"transport\":{transport},\"qname\":{qn},\"qtype\":{qt},\
@@ -289,19 +274,19 @@ pub(crate) fn explain_query(
 \"filter_list\":{list_json},\"client_safe_search\":{ss},\"matched\":[{matched_arr}],\
 \"backend\":{},\"route\":{},\"dnssec\":{dnssec},\"resolution\":{},\
 \"note\":{}}}",
-        esc(&client.to_string()),
-        esc(&decision),
-        esc(&rcode),
-        esc(&pol),
-        esc(flt),
-        esc(stage),
-        esc(backend),
-        esc(route),
-        esc(&resolution),
-        esc("This is a preview; the cache, upstream DNS servers, and DNSSEC validation were not consulted"),
-        transport = esc(ci.transport.name()),
-        qn = esc(&qname),
-        qt = esc(&onetdns_proto::RecordType(qtype).text()),
+        escape(client),
+        escape(&decision),
+        escape(&rcode),
+        escape(&pol),
+        escape(flt),
+        escape(stage),
+        escape(backend),
+        escape(route),
+        escape(&resolution),
+        escape("This is a preview; the cache, upstream DNS servers, and DNSSEC validation were not consulted"),
+        transport = escape(ci.transport.name()),
+        qn = escape(&qname),
+        qt = escape(onetdns_proto::RecordType(qtype).text()),
         matched_arr = stages.join(","),
         dnssec = cfg.dnssec_validation_active(),
     )
@@ -322,7 +307,6 @@ impl Decided {
         qtype: u16,
     ) -> Self {
         use onetdns_core::FilterVerdict;
-        let esc = onetdns_core::json::escape;
         let decision = match (pol, &exp.verdict) {
             ("continue", FilterVerdict::Allow) => "allow",
             ("continue", FilterVerdict::Block(_) | FilterVerdict::Drop) => "block",
@@ -350,12 +334,15 @@ impl Decided {
         };
         let mut stages = Vec::new();
         if pol != "continue" {
-            stages.push(format!("{{\"stage\":\"policy\",\"action\":{}}}", esc(pol)));
+            stages.push(format!(
+                "{{\"stage\":\"policy\",\"action\":{}}}",
+                escape(pol)
+            ));
         }
-        let rule = exp.matched.as_deref().map_or("null".to_string(), esc);
+        let rule = nullable(exp.matched.as_deref().map(escape));
         stages.push(format!(
             "{{\"stage\":{},\"rule\":{rule}}}",
-            esc(&format!("filter:{}", exp.stage.as_str()))
+            escape(format_args!("filter:{}", exp.stage.as_str()))
         ));
         Self {
             decision,

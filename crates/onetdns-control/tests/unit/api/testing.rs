@@ -1,4 +1,5 @@
-use std::io::{Read, Write};
+use std::fmt::{self, Write};
+use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use onetdns_runtime::Handler;
 use crate::api::audit::AuditLog;
 use crate::api::auth::{Auth, Refusal, Role};
 use crate::api::caller::{Caller, ProxyPolicy};
-use crate::api::controls::{ChangeError, Controls, FilterApply, ListCounts, SavedConfig};
+use crate::api::controls::{ChangeError, Controls, FilterApply, ListCounts};
 use crate::api::failures::CONTROL_ERROR_COUNTS;
 use crate::api::route::{result_resp, route, status_code};
 use crate::api::serve::{control_streams, ControlServer, PlainControl};
@@ -22,6 +23,12 @@ use crate::metrics::{channel, PersistOpts, RecorderOpts};
 pub(super) const ISSUED_TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
 pub(super) const ISSUED_ID: &str =
     "token:be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991";
+
+pub(super) fn written(write: impl FnOnce(&mut dyn Write) -> fmt::Result) -> String {
+    let mut text = String::new();
+    write(&mut text).unwrap();
+    text
+}
 
 pub(super) struct NoQueries;
 
@@ -73,15 +80,10 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         safesearch_set: Box::new(|_| Ok(())),
         export: {
             let s = store.clone();
-            Box::new(move || {
-                let g = s.lock_recover();
-                let arr = |v: &[String]| {
-                    v.iter()
-                        .map(|x| json::escape(x))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                };
-                format!("{{\"block\":[{}],\"allow\":[{}]}}", arr(&g.0), arr(&g.1))
+            Box::new(move |out| {
+                let (block, allow) = &*s.lock_recover();
+                let (block, allow) = (json::strings(block), json::strings(allow));
+                write!(out, "{{\"block\":{block},\"allow\":{allow}}}")
             })
         },
         import: Box::new(move |body: &str| {
@@ -129,7 +131,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         config_set_diff: Box::new(|_| {
             Ok("{\"added\":[],\"removed\":[],\"changed\":[]}".to_string())
         }),
-        config_schema: Box::new(|| "{\"keys\":[\"prefetch\",\"cache_size\"]}".to_string()),
+        config_schema: Box::new(|out| out.write_str("{\"keys\":[\"prefetch\",\"cache_size\"]}")),
         upstream_test: Box::new(|b| {
             if b.contains("addr") {
                 Ok("{\"ok\":true,\"latency_ms\":4}".to_string())
@@ -138,8 +140,8 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             }
         }),
         cache_flush: Box::new(|| "{\"flushed\":42}".to_string()),
-        rewrites_list: Box::new(|| {
-            "{\"rewrites\":[{\"domain\":\"router.lan\",\"answer\":\"192.168.1.1\"}]}".to_string()
+        rewrites_list: Box::new(|out| {
+            out.write_str("{\"rewrites\":[{\"domain\":\"router.lan\",\"answer\":\"192.168.1.1\"}]}")
         }),
         rewrite_add: Box::new(|b, _| {
             if b.contains("domain") {
@@ -149,12 +151,11 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             }
         }),
         rewrite_delete: Box::new(|_, _| Ok("{\"removed\":1}".to_string())),
-        services_catalog: Box::new(|| {
-            "{\"count\":1,\"services\":[{\"id\":\"youtube\",\"name\":\"YouTube\",\"group\":\"streaming\",\"rule_count\":5,\"blocked\":false}]}".to_string()
+        services_catalog: Box::new(|out| {
+            out.write_str("{\"count\":1,\"services\":[{\"id\":\"youtube\",\"name\":\"YouTube\",\"group\":\"streaming\",\"rule_count\":5,\"blocked\":false}]}")
         }),
-        access_list: Box::new(|| {
-            "{\"allowed\":[\"10.0.0.0/8\"],\"blocked\":[],\"dropped\":[],\"unlisted\":\"deny\",\"refused_domains\":[]}"
-                .to_string()
+        access_list: Box::new(|out| {
+            out.write_str("{\"allowed\":[\"10.0.0.0/8\"],\"blocked\":[],\"dropped\":[],\"unlisted\":\"deny\",\"refused_domains\":[]}")
         }),
         tls_status: Box::new(|| "{\"configured\":true,\"doh_listeners\":1}".to_string()),
         tls_validate: Box::new(|| Ok("{\"valid\":true,\"chain_len\":1}".to_string())),
@@ -189,9 +190,10 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
                 Err("ACME 디렉터리 주소를 입력해야 합니다".to_string())
             }
         }),
-        tokens_list: Box::new(|| {
-            "{\"tokens\":[{\"id\":\"ab12\",\"role\":\"admin\",\"masked\":\"abcdef…99\"}]}"
-                .to_string()
+        tokens_list: Box::new(|out| {
+            out.write_str(
+                "{\"tokens\":[{\"id\":\"ab12\",\"role\":\"admin\",\"masked\":\"abcdef…99\"}]}",
+            )
         }),
         token_add: Box::new(|b| {
             if b.contains("role") || b == "{}" {
@@ -210,15 +212,18 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         }),
         config_rollback: Box::new(|| Ok("{\"rolled_back\":true}".to_string())),
         policy_simulate: Box::new(|_| "{\"action\":\"continue\"}".to_string()),
-        zones_list: Box::new(|| "[]".to_string()),
+        zones_list: Box::new(|out| out.write_str("[]")),
 
         zone_get: {
             let z = zones.clone();
-            Box::new(move |origin: &str| {
+            Box::new(move |origin: &str, out: &mut dyn Write| {
                 z.lock()
                     .unwrap()
                     .get(origin)
-                    .map(|t| format!("{{\"origin\":\"{origin}\",\"zone\":{}}}", json::escape(t)))
+                    .map(|text| {
+                        let text = json::escape(text);
+                        write!(out, "{{\"origin\":\"{origin}\",\"zone\":{text}}}")
+                    })
                     .ok_or_else(|| format!("DNS 영역을 찾을 수 없습니다: {origin}"))
             })
         },
@@ -277,12 +282,12 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
                 "{{\"origin\":\"{origin}\",\"signed\":true,\"dnskeys\":[],\"ds\":null}}"
             ))
         }),
-        config_desired: Box::new(|| SavedConfig {
-            json: "{\"mode\":\"personal\"}".to_string(),
-            etag: None,
+        config_desired: Box::new(|out| {
+            out.write_str("{\"mode\":\"personal\"}").unwrap();
+            None
         }),
         config_etag: Box::new(|| None),
-        config_effective: Box::new(|| "{\"mode\":\"personal\"}".to_string()),
+        config_effective: Box::new(|out| out.write_str("{\"mode\":\"personal\"}")),
         config_status: Box::new(|| "{\"in_sync\":true,\"changed_keys\":[]}".to_string()),
         config_reload: Box::new(|| Ok("{\"accepted\":true}".to_string())),
         plugins_metrics: Box::new(|| "[]".to_string()),
@@ -296,12 +301,11 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             )
             .to_string()
         }),
-        filter_sources: Box::new(|| {
-            "{\"hits_enabled\":true,\"sources\":[{\"source\":\"listA\",\"rules\":1,\"hits\":2}]}"
-                .to_string()
+        filter_sources: Box::new(|out| {
+            out.write_str("{\"hits_enabled\":true,\"sources\":[{\"source\":\"listA\",\"rules\":1,\"hits\":2}]}")
         }),
-        subscriptions_list: Box::new(|| {
-            "{\"urls\":[\"https://x/list.txt\"],\"count\":1,\"block_domains\":0}".to_string()
+        subscriptions_list: Box::new(|out| {
+            out.write_str("{\"urls\":[\"https://x/list.txt\"],\"count\":1,\"block_domains\":0}")
         }),
         subscription_add: Box::new(|url: &str| {
             if url.trim().is_empty() {
@@ -313,8 +317,8 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         subscription_remove: Box::new(|_, _| Ok("{\"removed\":true}".to_string())),
         subscription_update: Box::new(|_, _| Ok("{\"updated\":true}".to_string())),
         subscription_refresh: Box::new(|_, _| result_resp(Ok("{\"id\":1}".to_string()))),
-        filter_rules_list: Box::new(|| {
-            "{\"block\":[],\"allow\":[],\"refused_domains\":[]}".to_string()
+        filter_rules_list: Box::new(|out| {
+            out.write_str("{\"block\":[],\"allow\":[],\"refused_domains\":[]}")
         }),
         filter_rule_mutate: Box::new(|_, _, apply| {
             Ok(format!(
@@ -323,9 +327,9 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             ))
         }),
         filter_apply_status: Box::new(|| "{\"pending\":true,\"error\":null}".to_string()),
-        clients_list: Box::new(|| "[]".to_string()),
-        upstreams_list: Box::new(|| "[]".to_string()),
-        authority_encryption: Box::new(|| "[]".to_string()),
+        clients_list: Box::new(|out| out.write_str("[]")),
+        upstreams_list: Box::new(|out| out.write_str("[]")),
+        authority_encryption: Box::new(|out| out.write_str("[]")),
         jobs_list: Box::new(|| "[{\"id\":1,\"status\":\"done\"}]".to_string()),
         job_get: Box::new(|id| {
             if id == 1 {
@@ -335,8 +339,8 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             }
         }),
         job_refresh: Box::new(|| result_resp(Ok("{\"id\":2,\"status\":\"running\"}".to_string()))),
-        dhcp_leases: Box::new(|| {
-            "{\"v4\":[{\"ip\":\"192.168.1.100\",\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:ff\",\"vendor\":null,\"hostname\":\"host1\",\"expires\":9999999999,\"remaining\":3600}],\"v6\":[]}".to_string()
+        dhcp_leases: Box::new(|out| {
+            out.write_str("{\"v4\":[{\"ip\":\"192.168.1.100\",\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:ff\",\"vendor\":null,\"hostname\":\"host1\",\"expires\":9999999999,\"remaining\":3600}],\"v6\":[]}")
         }),
         dhcp_lease_put: Box::new(|body| {
             if body.contains("\"identity\"") && body.contains("\"mac\"") && body.contains("\"ip\"")
@@ -346,8 +350,8 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
                 Err("`mac`과 `ip` 항목을 입력해야 합니다".into())
             }
         }),
-        dhcp_static_list: Box::new(|| {
-            "{\"available\":true,\"reservations\":[{\"identity\":\"mac:aabbccddeeff\",\"ip\":\"192.168.1.200\",\"hostname\":\"printer\"}]}".to_string()
+        dhcp_static_list: Box::new(|out| {
+            out.write_str("{\"available\":true,\"reservations\":[{\"identity\":\"mac:aabbccddeeff\",\"ip\":\"192.168.1.200\",\"hostname\":\"printer\"}]}")
         }),
         dhcp_static_add: Box::new(|body| {
             if body.contains("\"unsaved\"") {
@@ -451,8 +455,8 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             }
         }),
         update_rollback: Box::new(|| Err("There is no committed update to roll back".to_string())),
-        metrics_extra: Box::new(|| {
-            "onetdns_transport_errors_total{transport=\"doh\",stage=\"accept\"} 3\n".to_string()
+        metrics_extra: Box::new(|out| {
+            out.write_str("onetdns_transport_errors_total{transport=\"doh\",stage=\"accept\"} 3\n")
         }),
     };
     AppState {
@@ -482,7 +486,7 @@ pub(super) fn call(st: &AppState, m: &str, p: &str, tok: &str, body: &str) -> (u
     let answer = route(m, p, &auth, "", body, &Caller::direct(None), st);
     (
         status_code(answer.status),
-        String::from_utf8(answer.body.into_owned()).expect("텍스트 응답"),
+        String::from_utf8(answer.body.to_vec()).expect("텍스트 응답"),
     )
 }
 

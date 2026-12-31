@@ -4,8 +4,8 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
-/// What std's `TcpListener::bind` asks for.
-pub const LISTEN_BACKLOG: i32 = 128;
+/// Every system cuts it to the limit its operator sets, such as `net.core.somaxconn`.
+pub(crate) const BACKLOG: i32 = i32::MAX;
 
 /// The listener stays readable while descriptors are out, so the loop would spin.
 pub const ACCEPT_RETRY: Duration = Duration::from_millis(2);
@@ -43,11 +43,7 @@ pub fn is_dual_stack(addr: SocketAddr) -> bool {
 }
 
 pub fn tcp(addr: SocketAddr) -> io::Result<TcpListener> {
-    if is_dual_stack(addr) {
-        sys::dual_stack_tcp(addr)
-    } else {
-        TcpListener::bind(addr)
-    }
+    sys::tcp(addr)
 }
 
 pub fn prepare(listener: &TcpListener) -> io::Result<()> {
@@ -75,7 +71,7 @@ mod sys {
     use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    use super::{is_dual_stack, LISTEN_BACKLOG};
+    use super::{is_dual_stack, BACKLOG};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::posix::address;
     use crate::posix::{bind, check, set_option as set};
@@ -101,11 +97,12 @@ mod sys {
         if is_dual_stack(addr) {
             set(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)?;
         }
-        if shared || kind & libc::SOCK_STREAM == libc::SOCK_STREAM {
+        if kind & libc::SOCK_STREAM == libc::SOCK_STREAM {
             // std sets it on Unix listeners so a restart can rebind at once.
             set(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
         }
         if shared {
+            // Only this user can join these. SO_REUSEADDR would let any take their datagrams.
             set(&fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
         }
         bind(&fd, addr)?;
@@ -115,11 +112,11 @@ mod sys {
     fn listening(addr: SocketAddr, shared: bool) -> io::Result<TcpListener> {
         let fd = bound(addr, libc::SOCK_STREAM, shared)?;
         // SAFETY: a live, bound socket.
-        check(unsafe { libc::listen(fd.as_raw_fd(), LISTEN_BACKLOG) })?;
+        check(unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) })?;
         Ok(TcpListener::from(fd))
     }
 
-    pub(crate) fn dual_stack_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+    pub(super) fn tcp(addr: SocketAddr) -> io::Result<TcpListener> {
         listening(addr, false)
     }
 
@@ -175,13 +172,16 @@ mod sys {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
 
+    use super::is_dual_stack;
     use crate::winsock;
 
-    pub(crate) fn dual_stack_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+    pub(super) fn tcp(addr: SocketAddr) -> io::Result<TcpListener> {
         let handle = winsock::open(&addr, winsock::SOCK_STREAM, winsock::IPPROTO_TCP)?;
         // SAFETY: the socket was just opened and has no other owner; `listener` closes it.
         let listener = unsafe { TcpListener::from_raw_socket(handle as RawSocket) };
-        winsock::set_option(handle, winsock::IPPROTO_IPV6, winsock::IPV6_V6ONLY, 0)?;
+        if is_dual_stack(addr) {
+            winsock::set_option(handle, winsock::IPPROTO_IPV6, winsock::IPV6_V6ONLY, 0)?;
+        }
         winsock::bind(handle, addr)?;
         winsock::listen(handle)?;
         Ok(listener)

@@ -32,17 +32,23 @@ pub(super) struct InFlight {
 }
 
 impl InFlight {
+    fn share(&mut self, from: &ConnectionLimiter) -> &Share {
+        self.share.get_or_insert_with(|| from.share())
+    }
+
     pub(super) fn resize(
         &mut self,
         from: &ConnectionLimiter,
         current: usize,
         target: usize,
     ) -> bool {
-        current == target
-            || self
-                .share
-                .get_or_insert_with(|| from.share())
-                .resize(current, target)
+        current == target || self.share(from).resize(current, target)
+    }
+
+    pub(super) fn charge(&mut self, from: &ConnectionLimiter, current: usize, target: usize) {
+        if current != target {
+            self.share(from).charge(current, target);
+        }
     }
 
     pub(super) fn leave(
@@ -125,6 +131,10 @@ pub struct Queries<'a> {
 impl Queries<'_> {
     pub fn now(&self) -> Instant {
         self.now.instant
+    }
+
+    pub fn share(&self) -> Share {
+        self.connections.share()
     }
 
     pub fn handshake(&self) -> bool {

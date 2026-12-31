@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::isolation::catch_request;
-use onetdns_core::memory::{Budget, Buffer};
+use onetdns_core::memory::{Budget, Share};
 use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_runtime::stream::{Service, Session, StreamConfig, Streams};
 use onetdns_runtime::Handler;
 
+use super::admission::Incoming;
 use super::connection::ControlConnection;
-use super::http::{answer, overloaded, too_large, ConnInfo, Outcome, Response};
+use super::http::{answer, ConnInfo, Halt, Outcome, Response};
 use super::live::Dashboards;
 use super::AppState;
 
@@ -55,39 +56,57 @@ impl ControlServer {
         self.retired.load(Ordering::Acquire)
     }
 
-    pub fn requests(&self) -> &Arc<Budget> {
-        &self.state.requests
-    }
-
-    pub(super) fn respond(&self, received: Buffer, conn: ConnInfo) -> Outcome {
-        catch_request(|| answer(received, conn, &self.state)).unwrap_or_else(|_| {
-            Outcome::Response(Response::new(
-                "500 Internal Server Error",
-                "text/plain",
-                "",
-                b"Management request failed".as_slice(),
-            ))
-        })
-    }
-
-    pub fn answer(&self, request: Buffer, peer: SocketAddr, local_port: u16) -> Vec<u8> {
+    pub fn admit<'h>(
+        self: &Arc<Self>,
+        lines: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
+        connections: &Arc<Budget>,
+        peer: SocketAddr,
+        local_port: u16,
+    ) -> Result<ControlRequest, Response> {
         let conn = ConnInfo {
             peer,
             local_port,
             https: true,
         };
-        match self.respond(request, conn) {
-            Outcome::Response(response) => response.into_bytes(),
-            Outcome::Dashboard(_) => Vec::new(),
+        let connection = Share::new(connections.clone());
+        match Incoming::of_http2(lines, connection, conn, &self.state) {
+            Ok(request) => Ok(ControlRequest {
+                server: self.clone(),
+                request,
+            }),
+            Err(halt) => Err(halt.response()),
         }
     }
 
-    pub fn too_large(&self, bytes: usize, peer: SocketAddr) -> Vec<u8> {
-        too_large(Some(peer), bytes).response().into_bytes()
+    pub(super) fn respond(&self, request: Incoming) -> Outcome {
+        catch_request(|| answer(request, &self.state)).unwrap_or_else(|_| {
+            Outcome::Response(Response::text(
+                "500 Internal Server Error",
+                "Management request failed",
+            ))
+        })
+    }
+}
+
+pub struct ControlRequest {
+    server: Arc<ControlServer>,
+    request: Incoming,
+}
+
+impl ControlRequest {
+    pub fn paid(&self) -> usize {
+        self.request.paid()
     }
 
-    pub fn overloaded(&self, peer: SocketAddr) -> Vec<u8> {
-        overloaded(Some(peer)).response().into_bytes()
+    pub fn take(&mut self, more: &[u8]) -> Result<(), Response> {
+        self.request.take(more).map_err(Halt::response)
+    }
+
+    pub fn answer(self) -> Option<Response> {
+        match self.server.respond(self.request) {
+            Outcome::Response(response) => Some(response),
+            Outcome::Dashboard(_) => None,
+        }
     }
 }
 

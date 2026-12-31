@@ -2,11 +2,10 @@ mod answers;
 mod requests;
 mod streams;
 
-use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::time::Instant;
 
-use onetdns_core::memory::{Holder, Share};
+use onetdns_core::memory::{Body, Holder, Share};
 use onetdns_core::pace::Pace;
 
 use self::answers::Answers;
@@ -63,7 +62,7 @@ struct Continued {
 
 impl<E> Default for H2<E> {
     fn default() -> Self {
-        Self::paid_by(Share::new(Holder::DohRequests.budget().clone()))
+        Self::paid_by(Share::new(Holder::Connections.budget().clone()))
     }
 }
 
@@ -98,6 +97,10 @@ impl<E> H2<E> {
 
     pub fn held(&self) -> usize {
         self.dec.retained_bytes() + self.streams.held() + self.resets.held()
+    }
+
+    pub fn paid(&self) -> usize {
+        self.paid.held() + self.streams.paid()
     }
 
     pub fn receive(
@@ -473,13 +476,19 @@ impl<E> H2<E> {
             Ok(method) => method,
             Err(status) => return self.refuse(out, stream, AppResponse::Status(status), ended),
         };
-        let web = is_for_web(site, method, head.target(), head.media());
-        let request = if let Some(lines) = head.lines().filter(|_| web) {
+        let web = site
+            .web()
+            .filter(|_| is_for_web(site, method, head.target(), head.media()));
+        let request = if let (Some(web), Some(lines)) = (web, head.lines()) {
+            let request = match web.admit(lines, self.paid.budget()) {
+                Ok(request) => request,
+                Err(response) => return self.refuse(out, stream, response, ended),
+            };
             if ended {
-                let reply = ask_web(site, stream.id, lines, None, come);
+                let reply = ask_web(site, stream.id, request, come);
                 return self.settle(out, stream, reply);
             }
-            Arriving::web(lines, &self.paid)
+            Some(Arriving::Web(Some(request)))
         } else {
             let content = head
                 .content()
@@ -526,7 +535,7 @@ impl<E> H2<E> {
         if ended {
             return self.finish(site, out, id, Ok(data));
         }
-        match request.extend(site, data, &self.paid) {
+        match request.extend(data, &self.paid) {
             Ok(true) => return_credit(out, id, &mut stream.received, h.length),
             Ok(false) => return self.turn_away(out, id),
             Err(response) => {
@@ -618,7 +627,7 @@ impl<E> H2<E> {
         stream: Stream,
         status: &str,
         fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
-        body: Cow<'_, [u8]>,
+        body: Body<'_>,
         request_open: bool,
     ) {
         // A usize has at most 20 digits.
@@ -645,7 +654,7 @@ impl<E> H2<E> {
         out: &mut Vec<u8>,
         mut stream: Stream,
         room: usize,
-        body: Cow<'_, [u8]>,
+        body: Body<'_>,
         request_open: bool,
         head: impl FnOnce(&mut Answers, &mut Vec<u8>),
     ) {
@@ -653,8 +662,8 @@ impl<E> H2<E> {
         let waits = body.len() - sendable;
         let held = match &body {
             _ if waits == 0 => 0,
-            Cow::Borrowed(_) => waits,
-            Cow::Owned(body) => body.capacity(),
+            Body::Lent(_) => waits,
+            kept => kept.unpaid(),
         };
         if !self.paid.resize(0, held) {
             self.resets.send(out, stream.id, error_code::CANCEL);
@@ -672,10 +681,7 @@ impl<E> H2<E> {
         let window = &mut self.send_window;
         let sent = send_data(out, &mut stream, &body, window, self.peer_max_frame);
         if waits > 0 {
-            let (body, offset) = match body {
-                Cow::Borrowed(body) => (body[sent..].to_vec(), 0),
-                Cow::Owned(body) => (body, sent),
-            };
+            let (body, offset) = body.keep(sent);
             let response = Outgoing {
                 body,
                 offset,
@@ -696,7 +702,7 @@ impl<E> H2<E> {
             if response.offset < response.body.len() {
                 return true;
             }
-            self.paid.resize(response.body.capacity(), 0);
+            self.paid.resize(response.body.unpaid(), 0);
             if response.request_open {
                 self.resets.send(out, stream.id, error_code::NO_ERROR);
             }
@@ -736,7 +742,7 @@ impl<E> Framing for Answering<'_, E> {
     type Sent = ();
 
     fn answer(self, wire: &[u8], max_age: u32) {
-        let (out, body, open) = (self.out, Cow::Borrowed(wire), self.request_open);
+        let (out, body, open) = (self.out, Body::Lent(wire), self.request_open);
         let head = |answers: &mut Answers, out: &mut Vec<u8>| answers.dns(out, wire.len(), max_age);
         self.conn
             .send(out, self.stream, Answers::MAX_DNS, body, open, head);
@@ -746,7 +752,7 @@ impl<E> Framing for Answering<'_, E> {
         self,
         status: &'f str,
         fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
-        body: Cow<'_, [u8]>,
+        body: Body<'_>,
     ) {
         let (out, open) = (self.out, self.request_open);
         self.conn

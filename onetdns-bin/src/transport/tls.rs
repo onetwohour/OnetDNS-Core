@@ -156,6 +156,13 @@ impl<P: Protocol> Session for Tls<P> {
         }
     }
 
+    fn paid(&self) -> usize {
+        match &self.stage {
+            Stage::Open(open) => open.session.paid(),
+            Stage::Handshake(_) | Stage::Over => 0,
+        }
+    }
+
     fn stop(&mut self, out: &mut Vec<u8>) {
         self.stopped = true;
         if let Stage::Open(open) = &mut self.stage {

@@ -16,7 +16,7 @@ mod watch;
 mod window;
 mod zonemd;
 
-pub(crate) use api::zone_record_json;
+pub(crate) use api::write_zone_record;
 pub(crate) use build::{check_zone_files, SavedZones, ZoneBuild};
 pub(crate) use catalog::{catalog_members, CatalogSerials};
 pub(crate) use edit::{change_zone, ZoneApplyResult};

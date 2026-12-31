@@ -1,6 +1,7 @@
 mod disk;
 
 use std::collections::VecDeque;
+use std::fmt::{self, Display, Formatter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -163,9 +164,10 @@ struct AuditEntry {
     status: u16,
 }
 
-impl AuditEntry {
-    fn json(&self) -> String {
-        format!(
+impl Display for AuditEntry {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
             "{{\"ts_ms\":{},\"actor\":{},\"role\":{},\"method\":{},\"action\":{},\"path\":{},\"peer\":{},\"detail\":{},\"status\":{}}}",
             self.ts_ms,
             json::escape(&self.actor),
@@ -396,17 +398,21 @@ impl AuditLog {
             }
         }
     }
-    pub(super) fn json(&self) -> String {
-        let list = |ring: &Mutex<Ring>| {
+    pub(super) fn write_json(&self, out: &mut dyn Write) -> fmt::Result {
+        let Rings {
+            authenticated,
+            unauthenticated,
+            ..
+        } = &*self.rings;
+        for (name, ring) in [
+            ("{\"entries\":", authenticated),
+            (",\"unauthenticated\":", unauthenticated),
+        ] {
             let ring = ring.lock_recover();
-            let items: Vec<String> = ring.entries.iter().map(AuditEntry::json).collect();
-            items.join(",")
-        };
-        format!(
-            "{{\"entries\":[{}],\"unauthenticated\":[{}]}}",
-            list(&self.rings.authenticated),
-            list(&self.rings.unauthenticated)
-        )
+            let entries = json::array(&ring.entries, |entry, out| entry.fmt(out));
+            write!(out, "{name}{entries}")?;
+        }
+        out.write_char('}')
     }
 }
 

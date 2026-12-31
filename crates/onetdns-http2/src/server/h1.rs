@@ -1,6 +1,5 @@
 use std::time::Instant;
 
-use onetdns_core::memory::Holder;
 use onetdns_core::pace::Pace;
 
 use super::headers::Content;
@@ -83,12 +82,6 @@ impl<E> H1<E> {
             return Ok(Need::Input);
         }
         let end = find_sub(&input[self.searched..], END).map(|at| self.searched + at);
-        let limit = site
-            .web()
-            .map_or_else(|| Holder::DohRequests.bytes(), |web| web.requests().limit());
-        if end.map_or(input.len(), |end| end + END.len()) > limit {
-            return Err("431");
-        }
         let Some(end) = end else {
             // The end may straddle the next read.
             self.searched = input.len().saturating_sub(END.len() - 1);
@@ -270,7 +263,6 @@ fn reason(status: &str) -> &'static str {
         "415" => "Unsupported Media Type",
         "422" => "Unprocessable Content",
         "429" => "Too Many Requests",
-        "431" => "Request Header Fields Too Large",
         "502" => "Bad Gateway",
         "503" => "Service Unavailable",
         "504" => "Gateway Timeout",

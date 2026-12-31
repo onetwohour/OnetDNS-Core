@@ -1,8 +1,9 @@
-use onetdns_core::memory::queue_room;
+use onetdns_core::memory::{queue_room, Body};
 
 use super::requests::Arriving;
 use crate::frame::{frame_type, write_frame};
 use crate::reserve_within;
+use crate::server::WebRequest;
 
 /// RFC 9113 recommends no fewer; every frame may scan this many reset streams.
 pub(super) const MAX_H2_STREAMS: usize = 100;
@@ -13,6 +14,7 @@ pub(super) const INITIAL_WINDOW: i32 = 65_535;
 pub(super) struct Streams<E> {
     open: Vec<(Stream, Stage<E>)>,
     asked: usize,
+    web: usize,
     /// Counted, or opening and resetting streams could give the site any number at once.
     abandoned: usize,
 }
@@ -31,7 +33,7 @@ pub(super) enum Stage<E> {
 }
 
 pub(super) struct Outgoing {
-    pub body: Vec<u8>,
+    pub body: Body<'static>,
     pub offset: usize,
     /// RFC 9113: RST_STREAM NO_ERROR after the response stops the request.
     pub request_open: bool,
@@ -48,8 +50,12 @@ impl<E> Stage<E> {
         match self {
             Stage::Receiving(request) => request.held(),
             Stage::Asked(_) => 0,
-            Stage::Sending(response) => response.body.capacity(),
+            Stage::Sending(response) => response.body.unpaid(),
         }
+    }
+
+    fn is_web(&self) -> bool {
+        matches!(self, Stage::Receiving(Arriving::Web(_)))
     }
 }
 
@@ -58,6 +64,7 @@ impl<E> Default for Streams<E> {
         Self {
             open: Vec::new(),
             asked: 0,
+            web: 0,
             abandoned: 0,
         }
     }
@@ -80,8 +87,20 @@ impl<E> Streams<E> {
         self.open.capacity() * size_of::<(Stream, Stage<E>)>()
     }
 
+    pub(super) fn paid(&self) -> usize {
+        if self.web == 0 {
+            return 0;
+        }
+        let web = self.open.iter().filter_map(|(_, stage)| match stage {
+            Stage::Receiving(Arriving::Web(request)) => request.as_deref(),
+            _ => None,
+        });
+        web.map(WebRequest::paid).sum()
+    }
+
     pub(super) fn insert(&mut self, stream: Stream, stage: Stage<E>) {
         self.asked += usize::from(matches!(stage, Stage::Asked(_)));
+        self.web += usize::from(stage.is_web());
         let at = self.open.partition_point(|(open, _)| open.id < stream.id);
         let len = self.open.len() + 1;
         reserve_within(&mut self.open, len, MAX_H2_STREAMS);
@@ -130,6 +149,7 @@ impl<E> Streams<E> {
     fn remove(&mut self, id: u32) -> Option<(Stream, Stage<E>)> {
         let at = self.at(id)?;
         let removed = self.open.remove(at);
+        self.web -= usize::from(removed.1.is_web());
         self.shrink();
         Some(removed)
     }

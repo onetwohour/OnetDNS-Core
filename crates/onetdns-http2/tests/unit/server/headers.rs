@@ -194,7 +194,7 @@ fn a_body_may_be_as_long_as_its_type_allows() {
     for (media, most) in [
         (Media::Dns, MAX_DNS_MESSAGE),
         (Media::Oblivious, MAX_ODOH_MESSAGE),
-        (Media::OhttpRequest, Holder::DohRequests.bytes()),
+        (Media::OhttpRequest, Holder::Connections.bytes()),
     ] {
         let refused = |length| Content::of(Method::Post, Some(media), Some(length)).err();
         assert_eq!(refused(most), None, "{media:?}");

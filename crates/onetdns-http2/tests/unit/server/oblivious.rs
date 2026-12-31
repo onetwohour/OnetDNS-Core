@@ -14,7 +14,7 @@ use crate::testing::{read_frame, send_frame};
 use crate::wire::{strip_headers, strip_padding};
 use crate::{AppResponse, Fields, H2Error, HttpReply, ObliviousMedia};
 
-fn reversed(media: ObliviousMedia, message: &[u8]) -> HttpReply {
+fn reversed(media: ObliviousMedia, message: &[u8]) -> HttpReply<'static> {
     HttpReply::sealed(media, message.iter().rev().copied().collect())
 }
 

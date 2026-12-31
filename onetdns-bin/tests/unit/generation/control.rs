@@ -317,6 +317,70 @@ fn dashboards_leave_a_listener_that_serves_them_no_more() {
     assert_eq!(close_code(open), 1001, "서비스가 멈출 때");
 }
 
+const SEVERAL_ENTRIES: &str = r#"
+blocklist_urls = ["https://a.invalid/", "https://b.invalid/"]
+disabled_blocklist_urls = ["https://a.invalid/", "https://b.invalid/"]
+block_rules = ["||a.test^", "||b.test^"]
+allow_rules = ["||c.test^", "||d.test^"]
+refused_domains = ["e.test", "f.test"]
+acl_allow = ["127.0.0.0/8", "192.0.2.0/24"]
+upstream_urls = ["udp://127.0.0.1:9", "udp://127.0.0.2:9"]
+rewrites = [{ domain = "g.test", answer = "192.0.2.1" }, { domain = "h.test", answer = "192.0.2.2" }]
+clients = [{ name = "one", ids = ["192.0.2.3"] }, { name = "two", ids = ["192.0.2.4", "192.0.2.5"] }]
+"#;
+
+#[test]
+fn every_listing_is_json_whatever_it_has_to_list() {
+    for entries in ["", SEVERAL_ENTRIES] {
+        let control = free_addr();
+        let text = format!(
+            "listen = [\"{}\"]\ncontrol_listen = \"{control}\"\nworkers = 1\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n{entries}",
+            free_addr()
+        );
+        let cfg = onetdns_config::Config::from_toml_str(&text).unwrap();
+        let generation = Running::serving(cfg, None, None, ServeShared::default());
+        for path in [
+            "access",
+            "audit",
+            "backup",
+            "clients",
+            "config",
+            "config/effective",
+            "config/schema",
+            "config/status",
+            "dhcp/leases",
+            "dhcp/static",
+            "filter/report",
+            "filter/rules",
+            "filter/sources",
+            "filter/subscriptions",
+            "filter/top-rules",
+            "jobs",
+            "listeners",
+            "metrics",
+            "queries",
+            "querylog/search",
+            "rewrites",
+            "services",
+            "stats",
+            "stats/history/300",
+            "tokens",
+            "top",
+            "upstreams",
+            "upstreams/authority-encryption",
+            "zones",
+        ] {
+            let response = control_request(control, "GET", &format!("/v1/{path}"), "");
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{path}: {response}");
+            let parsed = onetdns_core::json::parse(body);
+            assert!(parsed.is_ok(), "{path}: {parsed:?} {body}");
+        }
+        generation.stop().unwrap();
+    }
+}
+
 #[test]
 fn the_management_api_answers_over_http_and_https_together() {
     let (control, https) = (free_addr(), free_addr());

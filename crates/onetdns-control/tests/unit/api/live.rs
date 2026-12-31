@@ -134,7 +134,7 @@ fn a_handshake_the_dashboard_does_not_make_is_refused() {
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
     let broken = ask("short", "onetdns.v1", "adm");
     assert!(broken.starts_with("HTTP/1.1 400 "), "{broken}");
-    assert!(broken.contains("Sec-WebSocket-Version: 13\r\n"), "{broken}");
+    assert!(broken.contains("sec-websocket-version: 13\r\n"), "{broken}");
     let carried = ask(key, "onetdns.v1, bearer64.YWRt", "adm");
     assert!(carried.starts_with("HTTP/1.1 400 "), "{carried}");
     let stranger = ask(key, "onetdns.v1", "other");
@@ -449,7 +449,9 @@ fn a_topic_is_made_once_a_period() {
         count.fetch_add(1, Ordering::Relaxed);
         "[]".to_string()
     });
-    let mut topic = Topic::new("jobs", 2, |st| (st.controls.jobs_list)());
+    let mut topic = Topic::new("jobs", 2, |st, out| {
+        out.write_str(&(st.controls.jobs_list)())
+    });
     for (now_sec, times) in [(10, 1), (10, 1), (11, 1), (12, 2), (15, 3), (9, 4)] {
         topic.renew(&st, now_sec);
         assert_eq!(made.load(Ordering::Relaxed), times, "{now_sec}초");

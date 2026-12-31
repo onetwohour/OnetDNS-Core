@@ -4,15 +4,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use onetdns_core::memory::Buffer;
-
 use super::{AppResponse, Need, Oblivious, Reply, Request, Site, Web, H1, H2};
 use crate::frame::{FrameHeader, FRAME_HEADER_LEN, PREFACE};
 use crate::H2Error;
-
-pub trait TestWeb: Web {
-    fn answer(&self, request: Buffer) -> Vec<u8>;
-}
 
 pub struct DohAnswer {
     pub body: Vec<u8>,
@@ -25,7 +19,7 @@ pub struct TestServer<'a, H> {
     path: &'a str,
     handler: H,
     oblivious: Option<ObliviousService<'a>>,
-    web: Option<&'a dyn TestWeb>,
+    web: Option<&'a dyn Web>,
     stopping: &'a AtomicBool,
     last: Vec<u8>,
 }
@@ -51,7 +45,7 @@ where
         self
     }
 
-    pub fn web_by(mut self, web: &'a dyn TestWeb) -> Self {
+    pub fn web_by(mut self, web: &'a dyn Web) -> Self {
         self.web = Some(web);
         self
     }
@@ -151,7 +145,7 @@ where
     }
 
     fn web(&self) -> Option<&dyn Web> {
-        self.web.map(|web| web as &dyn Web)
+        self.web
     }
 
     fn relays(&self, path: &[u8]) -> bool {
@@ -173,10 +167,7 @@ where
                 Some(service) => service(request),
                 None => AppResponse::Status("415"),
             },
-            Request::Web(request) => match self.web {
-                Some(web) => AppResponse::of_http1(&web.answer(request)),
-                None => return Reply::Silent,
-            },
+            Request::Web(request) => request.answer(),
         })
     }
 }

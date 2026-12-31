@@ -205,8 +205,8 @@ fn an_uploaded_certificate_without_tls_cert_goes_next_to_the_config() {
     let (cert, key) = (made.certificate_pem(), made.key_pem());
     let body = format!(
         "{{\"certificate_chain\":{},\"private_key\":{}}}",
-        onetdns_core::json::escape(&cert),
-        onetdns_core::json::escape(&key)
+        onetdns_core::json::escape(cert.as_str()),
+        onetdns_core::json::escape(key.as_str())
     );
     let reload = Signal::default();
 

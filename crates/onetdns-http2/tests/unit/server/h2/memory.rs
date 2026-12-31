@@ -1,6 +1,8 @@
+use onetdns_core::memory::Buffer;
 use onetdns_core::test_alloc;
 
 use super::*;
+use crate::HttpReply;
 
 fn assert_paid(conn: &H2<()>) {
     let streams: usize = conn.streams.stages().map(Stage::held).sum();
@@ -389,7 +391,7 @@ fn a_connection_holds_what_it_says() {
     fill(&mut driven());
     let mut conn = driven();
     let kept = test_alloc::kept(|| fill(&mut conn));
-    assert_eq!(kept, conn.held() + conn.paid.held());
+    assert_eq!(kept, conn.held() + conn.paid());
 }
 
 #[test]
@@ -401,10 +403,9 @@ fn a_page_request_is_paid_for_and_keeps_its_body_in_order() {
         drive_beside(&web, conn, frame_type::HEADERS, opening, 1, &page)
     };
     let mut conn = driven_within(0);
-    assert_eq!(
-        resets_in(&open(&mut conn)),
-        [(1, error_code::REFUSED_STREAM)]
-    );
+    let refused = open(&mut conn);
+    assert!(refused.contains(&(frame_type::DATA, 1, b"busy".to_vec())));
+    assert_eq!(resets_in(&refused), [(1, error_code::NO_ERROR)]);
     assert!(conn.streams.is_empty());
 
     let mut conn = driven();
@@ -414,8 +415,7 @@ fn a_page_request_is_paid_for_and_keeps_its_body_in_order() {
         drive_beside(&web, &mut conn, frame_type::DATA, flags, 1, part);
     }
     let seen = web.seen.lock().unwrap();
-    let request = String::from_utf8_lossy(&seen[0]);
-    assert!(request.ends_with("\r\n\r\nonetwothree"), "{request}");
+    assert_eq!(String::from_utf8_lossy(&seen[0].1), "onetwothree");
 }
 
 #[test]
@@ -447,6 +447,30 @@ fn an_answer_goes_on_where_its_window_closed() {
     let mut conn = driven();
     conn.respond(&mut Vec::new(), stream(1, 300), relayed(&http), false);
     assert_eq!(conn.paid.held(), 0, "다 보낸 답의 몫이 남았습니다");
+}
+
+#[test]
+fn a_waiting_body_is_paid_for_once() {
+    static BODY: [u8; 300] = [7; 300];
+    let budget = Arc::new(Budget::new(1024));
+    let paid = Buffer::adopt(Share::new(budget.clone()), BODY.to_vec()).unwrap();
+    for (body, held) in [
+        (Body::Fixed(&BODY), 0),
+        (Body::Paid(paid), 0),
+        (Body::Owned(BODY.to_vec()), BODY.len()),
+    ] {
+        let mut conn = driven();
+        conn.last_client_stream = 1;
+        let answer = AppResponse::Http(HttpReply::new("200", Vec::new(), body));
+        let mut out = Vec::new();
+        conn.respond(&mut out, stream(1, 100), answer, false);
+        assert_eq!(conn.paid.held(), held);
+        let more = 300u32.to_be_bytes();
+        let frames = drive(&mut conn, frame_type::WINDOW_UPDATE, 0, 1, &more);
+        let sent = [data_on(&frames_in(&out), 1), data_on(&frames, 1)].concat();
+        assert_eq!((sent, conn.paid.held()), (BODY.to_vec(), 0));
+    }
+    assert_eq!(budget.used(), 0, "다 보낸 본문의 몫이 남았습니다");
 }
 
 #[test]

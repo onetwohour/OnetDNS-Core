@@ -9,10 +9,10 @@ const BIN_REQUIRED: &[&str] = &[
     "state.audit.start_saving();",
     "self.audit.stop_saving();",
     "event = \"stats.channel_reused\"",
-    "saved_config(self.config_path.as_deref(), &self.runtime_cfg.load())",
+    "write_saved_config(self.config_path.as_deref(), &self.runtime_cfg.load(), out)",
     "self.runtime_cfg.load().effective_json()",
     "self.runtime_cfg.load().as_arc(),",
-    r#"\"effective_changed\":[{}]"#,
+    "a_change_report_tells_the_file_from_what_runs",
     "let changed = config_changed_keys(&previous_cfg, next);",
     "pending_non_hot_file_change_cannot_be_hidden_by_a_hot_edit",
     "fn stable_resource_id(namespace: &str, value: &str) -> String",
@@ -54,7 +54,7 @@ const METRICS_REQUIRED: &[&str] = &[
 ];
 
 const API_REQUIRED: &[&str] = &[
-    "st.stats.recent(2_000)",
+    "st.stats.copy_recent(RECENT)",
     "dropped_log_events",
     "dropped_stat_events",
     "dropped_stream_events",
@@ -72,10 +72,7 @@ const API_REQUIRED: &[&str] = &[
     "pub fn checkpoint(&self) -> SessionCheckpoint",
     "DNS service settings are being applied. Try again when they are ready",
     "mutations_are_rejected_until_service_is_ready",
-    "fn control_security_headers()",
-    "Content-Security-Policy:",
-    "X-Content-Type-Options: nosniff",
-    "Cache-Control: no-store",
+    "every_answer_tells_the_browser_what_to_refuse",
 ];
 
 const PERSIST_REQUIRED: &[&str] = &[
@@ -185,8 +182,8 @@ fn every_control_plane_safeguard_is_present() {
 fn an_invalid_desired_file_is_reported_rather_than_replaced() {
     let source = bin_source();
     let start = source
-        .find("fn saved_config(")
-        .expect("saved_config 를 찾지 못했습니다");
+        .find("fn write_saved_config(")
+        .expect("write_saved_config 를 찾지 못했습니다");
     let end = source[start..]
         .find("fn config_status_json(")
         .map(|offset| start + offset)

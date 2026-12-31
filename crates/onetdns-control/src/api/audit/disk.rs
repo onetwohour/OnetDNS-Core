@@ -67,9 +67,7 @@ impl AuditFile {
                     .insert(open_private(&self.path, PrivateOpen::Append)?)
             }
         };
-        let mut line = String::from(if self.torn { "\n" } else { "" });
-        line.push_str(&entry.json());
-        line.push('\n');
+        let line = format!("{}{entry}\n", if self.torn { "\n" } else { "" });
         file.write_all(line.as_bytes())?;
         (self.lines, self.torn) = (self.lines + 1, false);
         Ok(())

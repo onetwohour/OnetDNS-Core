@@ -3,13 +3,12 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use onetdns_core::memory::{Budget, Share};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::frame::{error_code, flags, frame_type};
 use crate::hpack;
 use crate::server::testing::{
-    answer, answered_on, barrier, doh_post_header_block, fixed_web, fixed_web_holding, get_block,
+    answer, answered_on, barrier, doh_post_header_block, fixed_web, fixed_web_taking, get_block,
     h2_connect, h2_connect_with, initial_window, open_stream, owned_headers, resets,
     response_headers, spawn_shared,
 };
@@ -45,12 +44,18 @@ fn a_shared_listener_passes_other_requests_to_the_web_server() {
     send_frame(&mut client, frame_type::DATA, flags::END_STREAM, 3, &query).unwrap();
     let frames = barrier(&mut client);
 
+    let page: [(&[u8], &[u8]); 7] = [
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"dns.test"),
+        (b":path", b"/"),
+        (b"accept", b"text/html"),
+        (b"cookie", b"a=1"),
+        (b"cookie", b"b=2"),
+    ];
     assert_eq!(
-        web.seen.lock().unwrap().as_slice(),
-        [
-            b"GET / HTTP/1.1\r\nhost: dns.test\r\naccept: text/html\r\ncookie: a=1; b=2\r\n\r\n"
-                .to_vec()
-        ],
+        *web.seen.lock().unwrap(),
+        [(owned_headers(&page), Vec::new())],
         "웹 서버가 받은 요청이 다릅니다"
     );
     let headers = response_headers(&frames, 1);
@@ -87,8 +92,8 @@ fn json_post(path: &str) -> Vec<u8> {
 }
 
 #[test]
-fn a_web_body_is_paid_for_as_it_arrives() {
-    let web = fixed_web_holding(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
+fn a_web_body_is_refused_as_soon_as_it_outgrows_its_limit() {
+    let web = fixed_web_taking(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
     let (addr, server) = spawn_shared(web.clone());
     let mut client = h2_connect(addr);
     open_stream(&mut client, 1, &json_post("/v1/login"));
@@ -97,7 +102,6 @@ fn a_web_body_is_paid_for_as_it_arrives() {
     send_frame(&mut client, frame_type::DATA, 0, 3, &[b' '; 257]).unwrap();
     let frames = barrier(&mut client);
 
-    assert_eq!(*web.refused.lock().unwrap(), [Refusal::TooLarge(257)]);
     assert_eq!(
         response_headers(&frames, 3).get(b":status"),
         Some(b"413".as_slice())
@@ -121,20 +125,21 @@ fn a_web_body_is_paid_for_as_it_arrives() {
         "거절한 스트림에 수신 창을 돌려주었습니다"
     );
     let seen = web.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert!(seen[0].starts_with(b"POST /v1/login "), "{seen:?}");
-    assert_eq!(web.requests.used(), 0, "요청의 메모리를 놓지 않았습니다");
+    let [(headers, body)] = &seen[..] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(headers.get(b":path"), Some(b"/v1/login".as_slice()));
+    assert_eq!(body, b"{}");
+    assert!(web.is_idle(), "거절한 요청을 놓지 않았습니다");
     drop(client);
     let _ = server.join();
 }
 
 #[test]
 fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
-    let web = fixed_web_holding(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
+    let web = fixed_web_taking(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 128);
     let (addr, server) = spawn_shared(web.clone());
     let mut client = h2_connect_with(addr, &initial_window(0));
-    open_stream(&mut client, 1, &json_post("/v1/login"));
-    send_frame(&mut client, frame_type::DATA, 0, 1, &[b' '; 150]).unwrap();
     let mut waiting = Vec::new();
     for (sid, rest, flags) in [
         (3, b"still uploading".as_slice(), 0),
@@ -145,7 +150,7 @@ fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
         let refused = barrier(&mut client);
         assert_eq!(
             response_headers(&refused, sid).get(b":status"),
-            Some(b"503".as_slice()),
+            Some(b"413".as_slice()),
             "대조군이 무효입니다. 본문의 첫 프레임에서 거절하지 않았습니다"
         );
         send_frame(&mut client, frame_type::DATA, flags, sid, rest).unwrap();
@@ -153,24 +158,14 @@ fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
     }
     waiting.extend(barrier(&mut client));
 
-    assert_eq!(
-        *web.refused.lock().unwrap(),
-        [Refusal::Overloaded, Refusal::Overloaded]
-    );
-    for sid in [3, 5] {
-        let headers = response_headers(&waiting, sid);
-        assert_eq!(headers.get(b":status"), Some(b"503".as_slice()));
-        assert_eq!(headers.get(b"retry-after"), Some(b"1".as_slice()));
-    }
     assert!(
         resets(&waiting).is_empty(),
         "창을 기다리는 거절 응답의 스트림을 끊었습니다: {:?}",
         resets(&waiting)
     );
-    assert_eq!(
-        web.requests.used(),
-        150,
-        "거절한 요청의 메모리를 응답을 보내기 전에 놓지 않았습니다"
+    assert!(
+        web.is_idle(),
+        "거절한 요청을 응답을 보내기 전에 놓지 않았습니다"
     );
 
     for sid in [3, 5] {
@@ -184,8 +179,8 @@ fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
         .unwrap();
     }
     let sent = barrier(&mut client);
-    assert_eq!(answered_on(&sent, 3), b"busy");
-    assert_eq!(answered_on(&sent, 5), b"busy");
+    assert_eq!(answered_on(&sent, 3), b"large");
+    assert_eq!(answered_on(&sent, 5), b"large");
     assert_eq!(
         resets(&sent),
         [(3, error_code::NO_ERROR)],
@@ -213,111 +208,27 @@ fn only_dns_queries_at_the_root_are_kept_from_the_web_server() {
 }
 
 #[test]
-fn web_requests_keep_the_request_line_and_header_rules() {
-    let base: [(&'static [u8], &'static [u8]); 3] = [
-        (b":method", b"POST"),
-        (b":scheme", b"https"),
-        (b":authority", b"dns.test"),
+fn a_malformed_request_never_reaches_the_web_server() {
+    let malformed: [&[(&str, &str)]; 3] = [
+        &[("connection", "close")],
+        &[("Accept", "*/*")],
+        &[("host", "other.test")],
     ];
-    let with = |extra: &[(&'static [u8], &'static [u8])]| {
-        let mut fields = base.to_vec();
-        fields.extend_from_slice(extra);
-        owned_headers(&fields)
-    };
-    assert_eq!(
-        &*web_request(
-            &with(&[
-                (b":path", b"/v1/login"),
-                (b"content-type", b"application/json")
-            ]),
-            paid(b"{}"),
-            1 << 20
-        )
-        .unwrap(),
-        b"POST /v1/login HTTP/1.1\r\nhost: dns.test\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"
-    );
-    for (fields, why) in [
-        (with(&[(b":path", b"/a b")]), "경로의 공백"),
-        (with(&[(b":path", b"v1")]), "/로 시작하지 않는 경로"),
-        (
-            with(&[(b":path", b"/"), (b"connection", b"close")]),
-            "연결 전용 헤더",
-        ),
-        (
-            with(&[(b":path", b"/"), (b"Accept", b"*/*")]),
-            "대문자 헤더 이름",
-        ),
-        (
-            with(&[(b":path", b"/"), (b"content-length", b"5")]),
-            "본문과 다른 content-length",
-        ),
-        (
-            with(&[(b":path", b"/"), (b"host", b"other.test")]),
-            ":authority와 다른 host",
-        ),
-    ] {
+    let web = fixed_web(Vec::new());
+    let (addr, server) = spawn_shared(web.clone());
+    let mut client = h2_connect(addr);
+    for (extra, sid) in malformed.into_iter().zip([1, 3, 5]) {
+        open_stream(&mut client, sid, &get_block("/", extra));
+        let frames = barrier(&mut client);
         assert_eq!(
-            web_request(&fields, paid(b""), 1 << 20).err(),
-            Some(NotRelayed::Malformed),
-            "{why}"
+            response_headers(&frames, sid).get(b":status"),
+            Some(b"400".as_slice()),
+            "{extra:?}"
         );
     }
-    assert_eq!(
-        web_request(
-            &with(&[(b":path", b"/"), (b"content-length", b"9")]),
-            paid(b"123456789"),
-            8
-        )
-        .err(),
-        Some(NotRelayed::Refused(Refusal::TooLarge(9))),
-        "요청 메모리보다 긴 본문"
-    );
-}
-
-fn paid(bytes: &[u8]) -> Buffer {
-    let mut body = Buffer::new(Share::new(Arc::new(Budget::new(1 << 20))));
-    assert!(body.extend(bytes, bytes.len()));
-    body
-}
-
-#[test]
-fn a_web_request_is_built_in_the_memory_of_its_body() {
-    let login = owned_headers(&[
-        (b":method", b"POST"),
-        (b":scheme", b"https"),
-        (b":authority", b"dns.test"),
-        (b":path", b"/v1/login"),
-    ]);
-    let head = b"POST /v1/login HTTP/1.1\r\nhost: dns.test\r\ncontent-length: 2\r\n\r\n".len();
-    let budget = Arc::new(Budget::new(head + 2));
-    let body = |budget: &Arc<Budget>| {
-        let mut body = Buffer::new(Share::new(budget.clone()));
-        assert!(body.extend(b"{}", 2));
-        body
-    };
-
-    let request = web_request(&login, body(&budget), head + 2).unwrap();
-    assert!(request.ends_with(b"\r\n\r\n{}"), "{request:?}");
-    assert_eq!(
-        budget.used(),
-        head + 2,
-        "본문 버퍼 밖에 요청을 만들었습니다"
-    );
-    drop(request);
-
-    assert_eq!(
-        web_request(&login, body(&budget), head + 1).err(),
-        Some(NotRelayed::Refused(Refusal::TooLarge(2)))
-    );
-    let other = Share::new(budget.clone());
-    assert!(other.resize(0, head));
-    assert_eq!(
-        web_request(&login, body(&budget), head + 2).err(),
-        Some(NotRelayed::Refused(Refusal::Overloaded)),
-        "다른 요청이 쥔 메모리를 기다려야 하는 요청을 거절하지 않았습니다"
-    );
-    drop(other);
-    assert_eq!(budget.used(), 0, "거절한 요청의 메모리를 놓지 않았습니다");
+    assert_eq!(*web.seen.lock().unwrap(), []);
+    drop(client);
+    let _ = server.join();
 }
 
 #[test]
@@ -331,7 +242,7 @@ fn web_replies_that_cannot_pass_as_they_are_become_502() {
     assert!(reply.fields.is_empty());
 }
 
-fn serve_shared_h1(request: &[u8], memory: usize) -> (Option<Vec<u8>>, Vec<u8>) {
+fn serve_shared_h1(request: &[u8]) -> (Option<Vec<u8>>, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
@@ -339,7 +250,7 @@ fn serve_shared_h1(request: &[u8], memory: usize) -> (Option<Vec<u8>>, Vec<u8>) 
         TestServer::new("/dns-query", |query: &[u8], _: Option<&str>| {
             answer(query.to_vec())
         })
-        .web_by(&*fixed_web_holding(Vec::new(), memory))
+        .web_by(&*fixed_web(Vec::new()))
         .h1(&mut stream)
         .unwrap()
     });
@@ -356,30 +267,12 @@ fn serve_shared_h1(request: &[u8], memory: usize) -> (Option<Vec<u8>>, Vec<u8>) 
 #[test]
 fn a_shared_http1_connection_goes_to_the_web_server_on_its_first_request() {
     let page: &[u8] = b"POST /v1/login HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    let (handed, _) = serve_shared_h1(page, 1024);
+    let (handed, _) = serve_shared_h1(page);
     assert_eq!(handed.as_deref(), Some(page));
     let (handed, response) = serve_shared_h1(
         b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 2\r\n\r\nqq",
-        1024,
     );
     assert_eq!(handed, None, "DNS 질의를 웹 서버로 넘김");
     assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
     assert!(response.ends_with(b"qq"));
-}
-
-#[test]
-fn a_shared_http1_head_may_take_the_memory_for_web_requests() {
-    let head = |len: usize| {
-        let mut head = b"GET / HTTP/1.1\r\nHost: dns.test\r\nX-Fill: ".to_vec();
-        head.resize(len - b"\r\n\r\n".len(), b'a');
-        head.extend_from_slice(b"\r\n\r\n");
-        head
-    };
-    for limit in [4 * 1024, 64 * 1024] {
-        let (handed, _) = serve_shared_h1(&head(limit), limit);
-        assert_eq!(handed.map(|request| request.len()), Some(limit));
-        let (handed, response) = serve_shared_h1(&head(limit + 1), limit);
-        assert_eq!(handed, None, "웹 서버가 담지 못할 헤드를 넘김");
-        assert!(response.starts_with(b"HTTP/1.1 431"), "{response:?}");
-    }
 }

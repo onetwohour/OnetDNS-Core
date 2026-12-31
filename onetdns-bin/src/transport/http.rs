@@ -1,10 +1,13 @@
 use std::net::SocketAddr;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
-use onetdns_control::ControlServer;
+use onetdns_control::{ControlRequest, ControlServer, Response};
 use onetdns_core::memory::Budget;
 use onetdns_core::token::TokenIdentity;
-use onetdns_http2::{AppResponse, Oblivious, Refusal, Reply, Request, Site, Web};
+use onetdns_http2::{
+    AppResponse, Fields, HttpReply, Oblivious, Reply, Request, Site, Web, WebRequest,
+};
 use onetdns_proto::walk::{record_at, skip_questions};
 use onetdns_proto::RecordType;
 use onetdns_runtime::stream::{refusal, Asked, Promise, Queries};
@@ -55,7 +58,6 @@ pub(super) struct HttpService {
     pub oblivious: Arc<ObliviousDoh>,
 }
 
-#[derive(Clone)]
 pub(super) struct Dashboard {
     pub web: Arc<ControlServer>,
     pub peer: SocketAddr,
@@ -63,27 +65,51 @@ pub(super) struct Dashboard {
 }
 
 impl Web for Dashboard {
-    fn requests(&self) -> &Arc<Budget> {
-        self.web.requests()
-    }
-
-    fn refuse(&self, refusal: Refusal) -> Vec<u8> {
-        match refusal {
-            Refusal::TooLarge(bytes) => self.web.too_large(bytes, self.peer),
-            Refusal::Overloaded => self.web.overloaded(self.peer),
+    fn admit(
+        &self,
+        headers: &Fields,
+        connections: &Arc<Budget>,
+    ) -> Result<Box<dyn WebRequest>, AppResponse<'static>> {
+        let port = self.local.port();
+        match self.web.admit(headers.iter(), connections, self.peer, port) {
+            Ok(request) => Ok(Box::new(DashboardRequest(request))),
+            Err(response) => Err(web_answer(response)),
         }
     }
+}
+
+struct DashboardRequest(ControlRequest);
+
+impl WebRequest for DashboardRequest {
+    fn paid(&self) -> usize {
+        self.0.paid()
+    }
+
+    fn take(&mut self, more: &[u8]) -> Result<(), AppResponse<'static>> {
+        self.0.take(more).map_err(web_answer)
+    }
+
+    fn answer(self: Box<Self>) -> AppResponse<'static> {
+        self.0.answer().map_or(AppResponse::Reset, web_answer)
+    }
+}
+
+fn web_answer(response: Response) -> AppResponse<'static> {
+    let (status, fields, body) = response.into_parts();
+    AppResponse::Http(HttpReply::new(status, fields, body))
 }
 
 pub(super) enum Envelope {
     Dns,
     Http,
+    Web(Receiver<AppResponse<'static>>),
     Sealed(Box<AnswerKey>),
 }
 
 impl Envelope {
     pub(super) fn seal(self, wire: &[u8], peer: SocketAddr) -> AppResponse<'_> {
         match self {
+            Envelope::Web(told) => told.try_recv().unwrap_or(AppResponse::Reset),
             _ if wire.is_empty() => AppResponse::Reset,
             Envelope::Dns => dns_answer(wire),
             Envelope::Http => AppResponse::of_http1(wire),
@@ -193,15 +219,13 @@ impl Site for Visit<'_, '_> {
             Request::Dns { query, token } => self.resolve(stream, query, token),
             Request::Oblivious(request) => self.route(stream, request),
             Request::Web(request) => {
-                let Some(dashboard) = self.client.dashboard.cloned() else {
-                    return status("404");
-                };
+                let (tell, told) = mpsc::channel();
                 let answer = move |promise: Promise| {
-                    let Dashboard { web, peer, local } = dashboard;
-                    promise.keep(web.answer(request, peer, local.port()));
+                    let _ = tell.send(request.answer());
+                    promise.keep(Vec::new());
                 };
                 if self.queries.run(stream, 0, answer) {
-                    Reply::Later(Envelope::Http)
+                    Reply::Later(Envelope::Web(told))
                 } else {
                     status("503")
                 }

@@ -98,9 +98,10 @@ fn connections_give_back_the_memory_that_others_come_to_need() {
 fn connections_borrow_what_other_holders_leave() {
     use Holder::*;
     for holder in [
+        SharedCacheWrites,
         Connections,
         ControlRequests,
-        DohRequests,
+        ControlConnections,
         UpstreamResponses,
         HandshakeMessages,
         QueryLogWrites,
@@ -111,7 +112,7 @@ fn connections_borrow_what_other_holders_leave() {
         assert_eq!(memory(), before - CONNECTION_BYTES, "{holder:?}");
     }
     let lent = memory() - OpenConnections.bytes();
-    assert_eq!(lent, 7 * OpenConnections.bytes());
+    assert_eq!(lent, 8 * OpenConnections.bytes());
 
     let contents = ConnectionLimiter::of_process().share();
     assert!(contents.resize(0, CONNECTION_BYTES));
@@ -121,7 +122,7 @@ fn connections_borrow_what_other_holders_leave() {
     let before = memory();
     let _place = managers.try_acquire(Socket::Own).unwrap();
     assert_eq!(memory(), before - 2 * CONNECTION_BYTES);
-    assert!(Arc::ptr_eq(&managers.contents, ControlRequests.budget()));
+    assert!(Arc::ptr_eq(&managers.contents, ControlConnections.budget()));
 }
 
 #[test]

@@ -83,6 +83,15 @@ fn http_freshness_never_outlives_the_dns_answer() {
 }
 
 #[test]
+fn a_web_request_that_ends_without_an_answer_ends_its_stream() {
+    let peer = SocketAddr::from(([192, 0, 2, 9], 4000));
+    let (tell, told) = mpsc::channel();
+    drop(tell);
+    let answer = Envelope::Web(told).seal(&[], peer);
+    assert!(matches!(answer, AppResponse::Reset));
+}
+
+#[test]
 fn a_kept_query_goes_only_to_the_stream_it_came_on() {
     let target = TargetKey::new(PrivateKey::generate());
     let config = PublicConfig::from_configs(&target.configs()).unwrap();

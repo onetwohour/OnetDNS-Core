@@ -2,11 +2,8 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
-use super::{handle, AsSocket, Interest, Ready};
+use super::{handle, AsSocket, Interest, Ready, EVENTS};
 use crate::posix::check;
-
-/// The wait adds a sixty-fourth to the calls the events cost anyway.
-const EVENTS: usize = 64;
 
 /// On Linux a socket stays watched while a duplicate of it is open.
 pub struct Poller {

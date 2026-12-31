@@ -19,7 +19,8 @@ pub struct RequestHead {
     media: Option<Media>,
     regular_seen: bool,
     malformed: bool,
-    lines: Option<Fields>,
+    keeps_lines: bool,
+    lines: Fields,
 }
 
 impl RequestHead {
@@ -33,7 +34,8 @@ impl RequestHead {
         media: None,
         regular_seen: false,
         malformed: false,
-        lines: None,
+        keeps_lines: false,
+        lines: Fields::new(),
     };
 
     pub fn lend<T>(with: impl FnOnce(&mut Self) -> T) -> T {
@@ -42,13 +44,14 @@ impl RequestHead {
         }
         let mut head = HEAD.replace(Self::EMPTY);
         let result = with(&mut head);
-        head.lines = None;
         if head.held() <= MAX_DNS_MESSAGE {
             head.path.clear();
             head.authority.clear();
+            head.lines.clear();
             HEAD.set(Self {
                 path: head.path,
                 authority: head.authority,
+                lines: head.lines,
                 ..Self::EMPTY
             });
         }
@@ -56,21 +59,20 @@ impl RequestHead {
     }
 
     pub(super) fn keep_lines(&mut self) {
-        self.lines = Some(Fields::default());
+        self.keeps_lines = true;
     }
 
     pub(super) fn lines(&self) -> Option<&Fields> {
-        self.lines.as_ref()
+        self.keeps_lines.then_some(&self.lines)
     }
 
     pub(super) fn held(&self) -> usize {
-        let lines = self.lines.as_ref().map_or(0, Fields::retained_bytes);
-        self.path.capacity() + self.authority.capacity() + lines
+        self.path.capacity() + self.authority.capacity() + self.lines.retained_bytes()
     }
 
     pub fn read(&mut self, line: Line<'_>) {
-        if let Some(lines) = &mut self.lines {
-            lines.push(line.name, line.value);
+        if self.keeps_lines {
+            self.lines.push(line.name, line.value);
         }
         self.malformed |= !self.takes(line);
     }
@@ -110,10 +112,6 @@ impl RequestHead {
 
     pub(super) fn media(&self) -> Option<Media> {
         self.media
-    }
-
-    pub(super) fn content_length(&self) -> Option<usize> {
-        self.content_length
     }
 
     pub fn target(&self) -> &[u8] {

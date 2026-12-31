@@ -7,45 +7,38 @@ use crate::config::edit::{
 };
 use onetdns_control::FilterApply;
 use onetdns_core::canonical_client_id;
-use onetdns_core::json::escape;
 use onetdns_core::mac::{names_device, parse_mac, MacText};
 use onetdns_core::token::{is_token_identity, new_token};
 use rotation::{rotations, Rotation};
 
 /// `routing`: removing the entry or changing its match starts a new generation.
-fn clients_json(cfg: &onetdns_config::Config, rotations: &[Vec<Rotation>]) -> String {
+fn write_clients(
+    cfg: &onetdns_config::Config,
+    rotations: &[Vec<Rotation>],
+    out: &mut dyn Write,
+) -> fmt::Result {
     let routing = cfg.routing_clients().len();
-    let items: Vec<String> = cfg
-        .clients
-        .iter()
-        .enumerate()
-        .map(|(index, c)| {
-            let ids: Vec<String> = c.ids.iter().map(|n| n.to_string()).collect();
-            let candidates: Vec<String> = rotations
-                .get(index)
-                .into_iter()
-                .flatten()
-                .map(Rotation::json)
-                .collect();
-            format!(
-                "{{\"name\":{},\"nets\":{},\"client_ids\":{},\"mac\":{},\"tags\":{},\"block_rules\":{},\"disable_filtering\":{},\"routing\":{},\"mac_candidates\":[{}]}}",
-                escape(&c.name),
-                json_str_array(&ids),
-                json_str_array(&c.client_ids),
-                json_str_array(&c.mac),
-                json_str_array(&c.tags),
-                c.block.len(),
-                c.disable_filtering,
-                index < routing,
-                candidates.join(",")
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
+    let clients = array(cfg.clients.iter().enumerate(), |(index, client), out| {
+        let candidates = rotations.get(index).into_iter().flatten();
+        write!(
+            out,
+            "{{\"name\":{},\"nets\":{},\"client_ids\":{},\"mac\":{},\"tags\":{},\"block_rules\":{},\"disable_filtering\":{},\"routing\":{},\"mac_candidates\":{}}}",
+            escape(&client.name),
+            strings(&client.ids),
+            strings(&client.client_ids),
+            strings(&client.mac),
+            strings(&client.tags),
+            client.block.len(),
+            client.disable_filtering,
+            index < routing,
+            array(candidates, |rotation, out| write!(out, "{rotation}"))
+        )
+    });
+    write!(out, "{clients}")
 }
 
 impl ControlDeps {
-    pub(super) fn clients_list(&self) -> String {
+    pub(super) fn clients_list(&self, out: &mut dyn Write) -> fmt::Result {
         let snapshot = self.runtime_cfg.load();
         let pool = self.dhcp_slot.lock_recover().clone();
         let rotations = pool.map_or_else(Vec::new, |pool| {
@@ -55,7 +48,7 @@ impl ControlDeps {
                 &self.vendor_db.load(),
             )
         });
-        clients_json(&snapshot, &rotations)
+        write_clients(&snapshot, &rotations, out)
     }
 
     pub(super) fn client_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {

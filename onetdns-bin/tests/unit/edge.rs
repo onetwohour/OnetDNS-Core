@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::written;
 use onetdns_core::test_scratch::ScratchDir;
 use std::sync::{Arc, Mutex};
 
@@ -92,10 +93,10 @@ fn the_leases_say_which_families_run() {
             .get(key)
             .and_then(onetdns_core::json::Json::as_bool)
     };
-    let v4_only = leases_json(Some(&lease_sync_pool()), None, &vendor);
+    let v4_only = written(|out| write_leases(Some(&lease_sync_pool()), None, &vendor, out));
     assert_eq!(running(&v4_only, "v4_running"), Some(true));
     assert_eq!(running(&v4_only, "v6_running"), Some(false));
-    let none = leases_json(None, None, &vendor);
+    let none = written(|out| write_leases(None, None, &vendor, out));
     assert_eq!(running(&none, "v4_running"), Some(false));
 }
 
@@ -217,7 +218,7 @@ fn a_reservation_change_that_cannot_be_saved_changes_nothing() {
         ),
         "저장하지 못한 삭제를 성공이나 거절로 답했습니다"
     );
-    let listed = static_reservations_json(Some(&pool));
+    let listed = written(|out| write_static_reservations(Some(&pool), out));
     assert!(
         listed.contains("\"ip\":\"192.168.1.90\""),
         "저장하지 못한 변경이 할당을 바꿨습니다: {listed}"
@@ -263,10 +264,10 @@ fn static_reservation_api_uses_one_identity_model() {
         "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.90\",\"hostname\":\"printer\"}"
     )
     .is_ok());
-    let listed = static_reservations_json(Some(&pool));
+    let listed = written(|out| write_static_reservations(Some(&pool), out));
     assert!(listed.contains("\"available\":true"), "{listed}");
     assert!(listed.contains("\"identity\":\"id:0102\""), "{listed}");
-    let absent = static_reservations_json(None);
+    let absent = written(|out| write_static_reservations(None, out));
     assert!(absent.contains("\"available\":false"), "{absent}");
     assert!(!listed.contains("\"mac\""), "{listed}");
     assert!(apply_static_add(

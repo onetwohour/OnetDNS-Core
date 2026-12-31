@@ -50,8 +50,13 @@ fn every_day_of_four_centuries_follows_the_one_before() {
 
 #[test]
 fn a_time_no_clock_shows_is_refused() {
-    let leap = unix_from_digits(b"20161231235960");
-    assert_eq!(leap, unix_from_digits(b"20170101000000"), "윤초");
+    for digits in [b"20161231235960", b"20170101000000"] {
+        assert_eq!(
+            unix_from_digits(digits),
+            Some(1_483_228_800),
+            "윤초와 그다음"
+        );
+    }
     for digits in [
         b"20260001000000",
         b"20261301000000",

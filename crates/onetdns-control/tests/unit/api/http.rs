@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use onetdns_core::memory::Budget;
 
-use crate::api::auth::{Role, UserCred};
+use crate::api::admission::field_bytes;
+use crate::api::auth::{Auth, Role, UserCred};
 use crate::api::route::status_code;
 use crate::api::testing::{
     control_error_count, exchange, hash_eventually, login_eventually, raw_control_request,
@@ -11,14 +12,18 @@ use crate::api::testing::{
 };
 use crate::api::Controls;
 
+fn ok(body: Vec<u8>) -> Response {
+    Response::new("200 OK", "text/plain", Body::Owned(body))
+}
+
 #[test]
 fn a_response_goes_out_in_pieces_and_whole() {
-    for body in [0, 1, MAX_DNS_WIRE_LEN, 3 * MAX_DNS_WIRE_LEN + 7] {
-        let body: Vec<u8> = (0..body).map(|at| at as u8).collect();
-        let whole = Response::new("200 OK", "text/plain", "", body.clone()).into_bytes();
-        assert!(whole.starts_with(b"HTTP/1.1 200 OK\r\n") && whole.ends_with(&body));
-
-        let mut response = Response::new("200 OK", "text/plain", "", body);
+    let mut head = Vec::new();
+    ok(Vec::new()).write_head(&mut head);
+    let fits = MAX_DNS_WIRE_LEN - (head.len() + 4);
+    for len in [0, 1, fits, fits + 1, 3 * MAX_DNS_WIRE_LEN + 7] {
+        let body: Vec<u8> = (0..len).map(|at| at as u8).collect();
+        let mut response = ok(body.clone());
         let mut sent = Vec::new();
         let mut pieces = 0;
         loop {
@@ -31,95 +36,36 @@ fn a_response_goes_out_in_pieces_and_whole() {
                 break;
             }
         }
-        assert_eq!(pieces, whole.len().div_ceil(MAX_DNS_WIRE_LEN));
-        assert!(sent == whole, "조각을 이으면 응답과 다릅니다");
-    }
-}
-
-#[test]
-fn ambiguous_http_syntax_is_rejected() {
-    for request in [
-        b"GET\t/v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
-        b"GET /v1/auth HTTP/1.1\nHost: localhost\r\n\r\n".as_slice(),
-        b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nX-Test\x01: ignored\r\n\r\n".as_slice(),
-        b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: +0\r\n\r\n".as_slice(),
-    ] {
-        let response = raw_control_request(request);
+        assert_eq!(pieces, sent.len().div_ceil(MAX_DNS_WIRE_LEN));
+        let length = format!("\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n");
+        let (head, rest) = sent.split_at(sent.len() - len);
+        let head = std::str::from_utf8(head).unwrap();
         assert!(
-            response.starts_with("HTTP/1.1 400 Bad Request"),
-            "ambiguous request was accepted: {response}"
+            head.starts_with("HTTP/1.1 200 OK\r\n") && head.ends_with(&length),
+            "{head}"
         );
-    }
-}
-
-#[test]
-fn an_unknown_method_is_not_implemented() {
-    let response = raw_control_request(b"TRACE /v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert!(
-        response.starts_with("HTTP/1.1 501 Not Implemented"),
-        "{response}"
-    );
-}
-
-#[test]
-fn a_head_is_read_until_it_outgrows_the_memory_for_requests() {
-    let status = |request: &[u8]| {
-        let response = raw_control_request(request);
-        response.lines().next().unwrap_or_default().to_string()
-    };
-    let mut long = b"GET /v1/auth?".to_vec();
-    long.resize(100_000, b'q');
-    long.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n");
-    for _ in 0..1000 {
-        long.extend_from_slice(b"X-Fill: a\r\n");
-    }
-    long.extend_from_slice(b"\r\n");
-    assert_eq!(
-        status(&long),
-        status(b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-        "긴 헤드를 받지 않았습니다"
-    );
-    let mut wide = b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
-    wide.resize(TEST_REQUEST_BYTES * 2 / 5, b'a');
-    wide.extend_from_slice(b"\r\n\r\n");
-    assert!(status(&wide).starts_with("HTTP/1.1 431"));
-    let mut endless = b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
-    endless.resize(TEST_REQUEST_BYTES, b'a');
-    assert!(status(&endless).starts_with("HTTP/1.1 431"));
-}
-
-#[test]
-fn respond_async_is_read_as_one_preference_among_others() {
-    for value in [
-        "respond-async",
-        "RESPOND-ASYNC",
-        "wait=10, respond-async",
-        "respond-async; foo=bar",
-    ] {
-        assert!(prefers_respond_async(value), "{value}");
-    }
-    for value in ["", "wait=10", "respond-asyncx", "x=respond-async"] {
-        assert!(!prefers_respond_async(value), "{value}");
+        assert!(rest == body, "조각을 이으면 본문과 다릅니다");
     }
 }
 
 #[test]
 fn every_overload_answer_says_when_to_ask_again() {
-    let head = |status: &str| {
-        let bytes = Response::new(status, "application/json", "", Vec::new()).into_bytes();
-        String::from_utf8(bytes).unwrap()
+    let retry = |status| {
+        let (_, fields, _) = Response::text(status, "").into_parts();
+        let retry = fields.into_iter().find(|(name, _)| name == "retry-after");
+        retry.map(|(_, value)| value)
     };
-    assert!(head("503 Service Unavailable").contains("\r\nRetry-After: 1\r\n"));
-    assert!(!head("500 Internal Server Error").contains("Retry-After"));
+    assert_eq!(retry("503 Service Unavailable").as_deref(), Some("1"));
+    assert_eq!(retry("500 Internal Server Error"), None);
 }
 
 #[test]
 fn text_responses_declare_utf8() {
     let declared = |ctype| {
-        let response = Response::new("200 OK", ctype, "", Vec::new());
-        let head = String::from_utf8(response.head).unwrap();
-        let line = head.lines().find(|line| line.starts_with("Content-Type: "));
-        line.unwrap()["Content-Type: ".len()..].to_string()
+        let response = Response::new("200 OK", ctype, Body::Fixed(&[]));
+        let (code, mut fields, _) = response.into_parts();
+        assert_eq!((code, fields[0].0.as_ref()), ("200", "content-type"));
+        fields.swap_remove(0).1
     };
     assert_eq!(declared("text/plain"), "text/plain; charset=utf-8");
     assert_eq!(
@@ -145,12 +91,33 @@ fn repeated_cookie_header_fields_are_accepted_by_http_parser() {
           Cookie: onetdns_session=stale\r\nConnection: close\r\n\r\n",
     );
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-    assert!(
-        response.contains("X-Content-Type-Options: nosniff"),
-        "{response}"
+}
+
+#[test]
+fn every_answer_tells_the_browser_what_to_refuse() {
+    let refused = raw_control_request(
+        b"GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
-    assert!(response.contains("Content-Security-Policy:"), "{response}");
-    assert!(response.contains("Cache-Control: no-store"), "{response}");
+    let taken = raw_control_request(
+        b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    assert!(taken.starts_with("HTTP/1.1 200"), "{taken}");
+    for response in [refused, taken] {
+        let (head, _) = response.split_once("\r\n\r\n").unwrap();
+        for field in [
+            "cache-control: no-store",
+            "x-content-type-options: nosniff",
+            "referrer-policy: no-referrer",
+            "permissions-policy: camera=(), microphone=(), geolocation=()",
+            "x-frame-options: DENY",
+            "content-security-policy: default-src 'self'; script-src 'self' 'unsafe-eval'; \
+             style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; \
+             object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        ] {
+            assert!(head.lines().any(|line| line == field), "{field}: {head}");
+        }
+    }
 }
 
 #[test]
@@ -165,12 +132,13 @@ fn pre_auth_rejections_are_recorded() {
         b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n\r\n",
     );
     let oversized = format!(
-        "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\n\
+        "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\
          Content-Length: {TEST_REQUEST_BYTES}\r\n\r\n"
     );
     let _ = raw_control_request(oversized.as_bytes());
     let _ = raw_control_request(
-        b"POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        b"POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\
+          Content-Length: 2\r\n\r\n{}",
     );
 
     assert!(
@@ -189,36 +157,6 @@ fn pre_auth_rejections_are_recorded() {
         control_error_count("content_type") > before_type,
         "Content-Type 거절이 기록되지 않았습니다"
     );
-}
-
-#[test]
-fn repeated_cookie_headers_are_combined() {
-    let mut cookie = String::new();
-    append_cookie_header(&mut cookie, "theme=dark");
-    append_cookie_header(&mut cookie, "onetdns_session=token-a; lang=ko");
-
-    assert_eq!(cookie, "theme=dark; onetdns_session=token-a; lang=ko");
-    assert!(session_cookies(&cookie, "onetdns_session").eq(["token-a"]));
-}
-
-#[test]
-fn every_session_cookie_of_a_name_is_seen() {
-    let cookie = "onetdns_session=stale; onetdns_session=active; onetdns_session=active";
-    assert!(session_cookies(cookie, "onetdns_session").eq(["stale", "active", "active"]));
-}
-
-#[test]
-fn valid_session_cookie_is_preferred_over_stale_duplicate() {
-    let auth = Auth::new(vec![], vec![]).with_users(vec![UserCred {
-        name: "alice".to_string(),
-        hash: hash_eventually("s3cret-passphrase").into(),
-        role: Role::Admin,
-    }]);
-    let Ok((active, _, _)) = login_eventually(&auth, "alice", "s3cret-passphrase") else {
-        panic!("login");
-    };
-    let candidates = ["stale", active.as_str()];
-    assert_eq!(select_session_cookie(candidates.into_iter(), &auth), active);
 }
 
 #[test]
@@ -331,10 +269,16 @@ fn only_requests_a_person_makes_restart_the_idle_time() {
     );
 }
 
-fn paid(budget: &Arc<Budget>, request: &[u8]) -> Buffer {
-    let mut received = Buffer::new(Share::new(budget.clone()));
-    assert!(received.extend(request, request.len()));
-    received
+fn read(path: &str, media: &str, text: &str, st: &AppState) -> Result<(String, Share), Halt> {
+    let head = Head {
+        method: "POST".into(),
+        target: path.into(),
+        content_type: Some(media.into()),
+        ..Head::default()
+    };
+    let mut body = Buffer::new(Share::new(st.requests.clone()));
+    assert!(body.extend(text.as_bytes(), text.len()));
+    read_body(&head, body, None, st)
 }
 
 fn state_with(bytes: usize) -> AppState {
@@ -345,45 +289,10 @@ fn state_with(bytes: usize) -> AppState {
 }
 
 #[test]
-fn a_request_without_a_body_keeps_only_its_head() {
-    let st = test_state("adm", "ro");
-    let request = b"GET /v1/dashboard/ws HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    let received = paid(&st.requests, request);
-    let Ok((head, head_len)) = read_head(&received, st.requests.limit(), None) else {
-        panic!("헤드를 읽지 못했습니다");
-    };
-    let Ok((body, share)) = take_body(&head, received, head_len, 0, None, &st) else {
-        panic!("본문 없는 요청을 거절했습니다");
-    };
-    assert!(body.is_empty());
-    assert_eq!(share.held(), head_fields(request.len()));
-    assert_eq!(
-        st.requests.used(),
-        share.held(),
-        "받은 바이트를 놓지 않았습니다"
-    );
-}
-
-#[test]
 fn a_json_body_pays_for_its_parse() {
     let body = r#"{"username":"alice","password":"s3cret-passphrase"}"#;
-    let request = format!(
-        "POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let head_len = request.len() - body.len();
-    let needed = request.len() + json::memory_bound(body);
-    let head = Head {
-        method: "POST".into(),
-        target: "/v1/login".into(),
-        content_type: Some("application/json".into()),
-        ..Head::default()
-    };
-    let take = |st: &AppState| {
-        let received = paid(&st.requests, request.as_bytes());
-        take_body(&head, received, head_len, body.len(), None, st)
-    };
+    let needed = body.len() + json::memory_bound(body);
+    let take = |st: &AppState| read("/v1/login", "application/json", body, st);
 
     let st = state_with(needed);
     let Ok((text, share)) = take(&st) else {
@@ -401,7 +310,7 @@ fn a_json_body_pays_for_its_parse() {
     assert_eq!(small.requests.used(), 0);
 
     let other = Share::new(st.requests.clone());
-    assert!(other.resize(0, request.len()));
+    assert!(other.resize(0, needed - body.len()));
     let before = control_error_count("request_budget");
     assert!(matches!(take(&st), Err(Halt::Overloaded)));
     assert!(control_error_count("request_budget") > before);
@@ -430,26 +339,13 @@ fn a_config_fragment_pays_for_its_parse() {
         ("/v1/config/apply", "text/plain; charset=utf-8", true),
         ("/v1/zones/example.test", "text/plain", false),
     ] {
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {media}\r\n\
-             Content-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let head = Head {
-            method: "POST".into(),
-            target: path.into(),
-            content_type: Some(media.into()),
-            ..Head::default()
-        };
-        let received = paid(&st.requests, request.as_bytes());
-        let head_len = request.len() - body.len();
-        let Ok((_, share)) = take_body(&head, received, head_len, body.len(), None, &st) else {
+        let Ok((_, share)) = read(path, media, body, &st) else {
             panic!("{path}: 요청 메모리에 맞는 본문을 거절했습니다");
         };
         let parsed = if pays { parse(body) } else { 0 };
         assert_eq!(
             share.held(),
-            request.len() + parsed,
+            body.len() + parsed,
             "{path}: 본문의 몫이 파싱에 치를 메모리와 맞지 않습니다"
         );
     }
@@ -458,26 +354,31 @@ fn a_config_fragment_pays_for_its_parse() {
 #[test]
 fn a_response_is_paid_for_like_a_request() {
     let st = state_with(1000);
-    let Ok(Some(paid)) = pay_for_response(&st, "GET", "/v1/backup", 1000, None) else {
-        panic!("요청 메모리에 맞는 응답을 거절했습니다");
+    let pay = |method, path, bytes| {
+        let mut body = Body::Owned(vec![0; bytes]);
+        let paid = pay_for(&mut body, method, path, None, &st);
+        assert_eq!(body.len(), bytes);
+        paid.map(|()| body)
     };
-    assert_eq!(paid.held(), 1000);
-    drop(paid);
+    let body = pay("GET", "/v1/backup", 1000).ok();
+    assert!(matches!(body, Some(Body::Paid(_))));
+    assert_eq!(st.requests.used(), 1000);
+    drop(body);
 
     let other = Share::new(st.requests.clone());
     assert!(other.resize(0, 1000));
     let before = control_error_count("request_budget");
-    let waits = pay_for_response(&st, "POST", "/v1/config/diff", 600, None);
+    let waits = pay("POST", "/v1/config/diff", 600);
     assert!(matches!(waits, Err(Halt::Overloaded)));
     assert!(control_error_count("request_budget") > before);
-    let fits_alone = pay_for_response(&st, "GET", "/v1/backup", 1000, None);
+    let fits_alone = pay("GET", "/v1/backup", 1000);
     assert!(matches!(fits_alone, Err(Halt::Overloaded)));
-    let change = pay_for_response(&st, "POST", "/v1/config/apply", 600, None);
-    assert!(matches!(change, Ok(None)));
+    let change = pay("POST", "/v1/config/apply", 600);
+    assert!(matches!(change, Ok(Body::Owned(_))));
     drop(other);
 
     let before = control_error_count("response_too_large");
-    let too_large = pay_for_response(&st, "GET", "/v1/backup", 1001, None);
+    let too_large = pay("GET", "/v1/backup", 1001);
     assert!(matches!(
         too_large,
         Err(Halt::Refused("500 Internal Server Error", _))
@@ -492,7 +393,7 @@ fn a_response_pays_for_the_memory_it_holds() {
     let st = AppState {
         requests: Arc::new(Budget::new(budget)),
         controls: Arc::new(Controls {
-            export: Box::new(move || "x".repeat(budget)),
+            export: Box::new(move |out| out.write_str(&"x".repeat(budget + 1))),
             ..Controls::noop()
         }),
         ..test_state("adm", "ro")
@@ -507,11 +408,6 @@ fn a_response_pays_for_the_memory_it_holds() {
     );
     assert!(backup.starts_with("HTTP/1.1 500 "), "{}", &backup[..64]);
     assert_eq!(st.requests.used(), 0, "응답이 메모리를 놓지 않았습니다");
-
-    let response = Response::new("200 OK", "text/html", "", [b'x'; 1000].as_slice());
-    assert_eq!(response.held(), response.head.len());
-    let response = Response::new("200 OK", "text/html", "", vec![b'x'; 1000]);
-    assert_eq!(response.held(), response.head.len() + 1000);
 }
 
 #[test]
@@ -519,8 +415,7 @@ fn a_request_lets_go_of_its_memory_before_its_response() {
     const REQUEST: &str = "POST /v1/policies/simulate HTTP/1.1\r\nHost: localhost\r\n\
          Authorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
     const LIMIT: usize = 64 * 1024;
-    let head = Response::new("200 OK", "application/json", "", vec![b'x'; LIMIT / 2]).head;
-    let room = LIMIT - head_fields(REQUEST.len() - 2) - head.len();
+    let room = LIMIT - field_bytes(REQUEST.len() - 2);
     let st = AppState {
         requests: Arc::new(Budget::new(LIMIT)),
         controls: Arc::new(Controls {

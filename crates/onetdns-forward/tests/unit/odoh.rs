@@ -75,7 +75,7 @@ mod client {
             AppResponse::Http(HttpReply::sealed(ObliviousMedia::Odoh, sealed))
         }
 
-        fn proxy(&self, host: String, path: String, message: &[u8]) -> HttpReply {
+        fn proxy(&self, host: String, path: String, message: &[u8]) -> HttpReply<'static> {
             let media = ObliviousMedia::Odoh;
             if self.spoils.load(Ordering::Relaxed) {
                 return HttpReply::sealed(media, message.to_vec());

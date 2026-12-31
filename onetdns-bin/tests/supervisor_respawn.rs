@@ -792,7 +792,7 @@ impl Handoff {
         .expect("계정을 만들지 못했습니다");
         response
             .lines()
-            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .find_map(|line| line.strip_prefix("set-cookie: "))
             .and_then(|cookie| cookie.split(';').next())
             .unwrap_or_else(|| panic!("세션 쿠키가 없습니다:\n{response}"))
             .to_string()

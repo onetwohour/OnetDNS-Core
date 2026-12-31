@@ -21,12 +21,12 @@ pub use oblivious::{
 pub use site::{ask, target_to_keep, Need, Reply, Request, Site};
 pub use target::{get_dns_param, match_doh_path};
 #[cfg(any(test, feature = "test-server"))]
-pub use test_server::{DohAnswer, TestServer, TestWeb};
-pub use web::{Refusal, Web};
+pub use test_server::{DohAnswer, TestServer};
+pub use web::{Web, WebRequest};
 
 use std::borrow::Cow;
 
-use onetdns_core::memory::Holder;
+use onetdns_core::memory::{Body, Holder};
 
 use crate::huffman::{whole_bytes, Numbered};
 use crate::line::same_text;
@@ -39,7 +39,7 @@ pub enum AppResponse<'a> {
         wire: &'a [u8],
         max_age: u32,
     },
-    Http(HttpReply),
+    Http(HttpReply<'a>),
     /// Ends the request alone, unanswered.
     Reset,
 }
@@ -53,7 +53,7 @@ pub trait Framing {
         self,
         status: &'f str,
         fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
-        body: Cow<'_, [u8]>,
+        body: Body<'_>,
     ) -> Self::Sent;
 
     fn reset(self) -> Self::Sent;
@@ -70,38 +70,50 @@ impl AppResponse<'_> {
                 // RFC 9110: a 405 lists the accepted methods.
                 let allow =
                     (status == STATUS_METHOD_NOT_ALLOWED).then_some(("allow", ALLOWED_METHODS));
-                framing.reply(status, allow.into_iter(), Cow::Borrowed(&[]))
+                framing.reply(status, allow.into_iter(), Body::Fixed(&[]))
             }
             AppResponse::Dns { wire, max_age } => framing.answer(wire, max_age),
             AppResponse::Http(http) => {
                 let fields = field_pairs(&http.fields);
-                framing.reply(&http.status, fields, Cow::Owned(http.body))
+                framing.reply(&http.status, fields, http.body)
             }
             AppResponse::Reset => framing.reset(),
         }
     }
 }
 
-impl AppResponse<'static> {
-    pub fn of_http1(response: &[u8]) -> Self {
+impl<'a> AppResponse<'a> {
+    pub fn of_http1(response: &'a [u8]) -> Self {
         web::relayed(response)
     }
 }
 
-type Field = (Cow<'static, str>, Cow<'static, str>);
+pub type Field = (Cow<'static, str>, Cow<'static, str>);
 
-pub struct HttpReply {
+pub struct HttpReply<'a> {
     status: Cow<'static, str>,
     fields: Cow<'static, [Field]>,
-    body: Vec<u8>,
+    body: Body<'a>,
 }
 
-impl HttpReply {
+impl<'a> HttpReply<'a> {
+    pub fn new(status: &'static str, fields: Vec<Field>, body: Body<'a>) -> Self {
+        let lowercase = |(name, _): &Field| !name.bytes().any(|byte| byte.is_ascii_uppercase());
+        debug_assert!(fields.iter().all(lowercase), "HTTP/2 wants lowercase names");
+        Self {
+            status: Cow::Borrowed(status),
+            fields: Cow::Owned(fields),
+            body,
+        }
+    }
+}
+
+impl HttpReply<'static> {
     fn ok(fields: &'static [Field], body: Vec<u8>) -> Self {
         Self {
             status: Cow::Borrowed("200"),
             fields: Cow::Borrowed(fields),
-            body,
+            body: Body::Owned(body),
         }
     }
 
@@ -160,7 +172,7 @@ impl HttpReply {
                 Cow::Borrowed("proxy-status"),
                 Cow::Owned(format!("OnetDNS; {parameter}")),
             )]),
-            body: Vec::new(),
+            body: Body::Fixed(&[]),
         }
     }
 
@@ -204,7 +216,7 @@ impl Media {
         match self {
             Media::Dns => MAX_DNS_MESSAGE,
             Media::Oblivious => MAX_ODOH_MESSAGE,
-            Media::OhttpRequest | Media::Other => Holder::DohRequests.bytes(),
+            Media::OhttpRequest | Media::Other => Holder::Connections.bytes(),
         }
     }
 }

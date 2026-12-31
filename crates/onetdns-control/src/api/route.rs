@@ -1,8 +1,7 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use onetdns_core::memory::Share;
+use onetdns_core::memory::Body;
 use onetdns_core::{json, MutexExt};
 
 use super::audit::{audit_actor, bearer_actor, AuditContext};
@@ -10,11 +9,8 @@ use super::caller::Caller;
 use super::controls::{ChangeError, ListCounts};
 use super::login::{auth_status_body, refusal_answer};
 use super::openapi::{openapi_json, unlisted_field};
-use super::stats::{
-    metrics_only_json, metrics_text, recent_json, stats_history_json, stats_json, top_json,
-};
+use super::reads::read;
 use super::{ApiResponse, AppState};
-use crate::metrics::GraphRange;
 
 static ACME_HTTP01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -182,30 +178,22 @@ pub(super) fn route(
     st: &AppState,
 ) -> Answer {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if let Some((status, ctype, body)) = public_route(method, path, auth, session, caller, st) {
-        return Answer::bytes(status, ctype, body);
+    if let Some(answer) = public_route(method, path, auth, session, caller, st) {
+        return answer;
     }
-    let peer_s = caller.label();
     let token = auth.strip_prefix("Bearer ").unwrap_or("");
-    let role = st.auth.resolve(token, session);
-    let actor = audit_actor(&st.auth, token, session);
-    let Some(role) = role else {
-        st.audit
-            .record_actor(None, &actor, method, path, &peer_s, 401);
-        return Answer::bytes(
-            "401 Unauthorized",
-            "text/plain",
-            "Authentication required".as_bytes(),
-        );
+    let Some(role) = st.auth.resolve(token, session) else {
+        return unauthenticated(method, path, token, session, caller, st);
     };
+    let peer_s = caller.label();
+    let actor = audit_actor(&st.auth, token, session);
 
     if !role.allows(method, path) {
         st.audit
             .record_actor(Some(role), &actor, method, path, &peer_s, 403);
-        return Answer::bytes(
+        return Answer::text(
             "403 Forbidden",
-            "text/plain",
-            "Read-only access cannot perform this action".as_bytes(),
+            "Read-only access cannot perform this action",
         );
     }
 
@@ -214,10 +202,9 @@ pub(super) fn route(
     {
         st.audit
             .record_actor(Some(role), &actor, method, path, &peer_s, 503);
-        return Answer::bytes(
+        return Answer::text(
             "503 Service Unavailable",
-            "text/plain",
-            "DNS service settings are being applied. Try again when they are ready".as_bytes(),
+            "DNS service settings are being applied. Try again when they are ready",
         );
     }
 
@@ -251,6 +238,20 @@ pub(super) fn route(
     out
 }
 
+pub(super) fn unauthenticated(
+    method: &str,
+    path: &str,
+    token: &str,
+    session: &str,
+    caller: &Caller,
+    st: &AppState,
+) -> Answer {
+    let actor = audit_actor(&st.auth, token, session);
+    st.audit
+        .record_actor(None, &actor, method, path, &caller.label(), 401);
+    Answer::text("401 Unauthorized", "Authentication required")
+}
+
 fn public_route(
     method: &str,
     path: &str,
@@ -258,26 +259,27 @@ fn public_route(
     session: &str,
     caller: &Caller,
     st: &AppState,
-) -> Option<(&'static str, &'static str, Cow<'static, [u8]>)> {
+) -> Option<Answer> {
     if method == "GET" {
         if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
             let key = acme_http01().lock_recover().get(token).cloned();
-            let (status, kind, text) =
-                key.map_or_else(not_found, |key| ("200 OK", "text/plain", key));
-            return Some((status, kind, text.into_bytes().into()));
+            let answer = key.map_or_else(not_found, |key| ("200 OK", "text/plain", key));
+            return Some(answer.into());
         }
         if let Some(&(_, kind, body)) = PAGE_FILES.iter().find(|&&(at, ..)| at == path) {
-            return Some(("200 OK", kind, body.into()));
+            return Some(Answer::new("200 OK", kind, Body::Fixed(body)));
         }
     }
-    let fixed = |status, kind, text: &'static str| Some((status, kind, text.as_bytes().into()));
-    match (method, path) {
-        ("GET", "/healthz") => fixed("200 OK", "text/plain", "ok"),
+    Some(match (method, path) {
+        ("GET", "/healthz") => Answer::text("200 OK", "ok"),
         ("GET", "/readyz") if st.readiness.load(std::sync::atomic::Ordering::Acquire) => {
-            fixed("200 OK", "text/plain", "ready")
+            Answer::text("200 OK", "ready")
         }
-        ("GET", "/readyz") => fixed("503 Service Unavailable", "text/plain", "not ready"),
-        ("GET", "/openapi.json") => fixed("200 OK", "application/json", openapi_json()),
+        ("GET", "/readyz") => Answer::text("503 Service Unavailable", "not ready"),
+        ("GET", "/openapi.json") => {
+            let document = Body::Fixed(openapi_json().as_bytes());
+            Answer::new("200 OK", "application/json", document)
+        }
         ("GET", "/v1/auth") => {
             let token = auth.strip_prefix("Bearer ").unwrap_or("");
             let body = match st.auth.resolve(token, session) {
@@ -290,47 +292,47 @@ fn public_route(
                 }
                 None => auth_status_body(st, caller, false, "none", ""),
             };
-            Some(("200 OK", "application/json", body.into_bytes().into()))
+            ok_json(body).into()
         }
-        _ => None,
-    }
+        _ => return None,
+    })
 }
 
-struct Request<'a> {
-    method: &'a str,
-    path: &'a str,
-    query: &'a str,
+pub(super) struct Request<'a> {
+    pub(super) method: &'a str,
+    pub(super) path: &'a str,
+    pub(super) query: &'a str,
     session: &'a str,
     body: &'a str,
-    caller: &'a Caller,
-    st: &'a AppState,
+    pub(super) caller: &'a Caller,
+    pub(super) st: &'a AppState,
 }
 
 pub(super) struct Answer {
     pub(super) status: &'static str,
     pub(super) ctype: &'static str,
-    pub(super) body: Cow<'static, [u8]>,
+    pub(super) body: Body<'static>,
     pub(super) etag: Option<String>,
 }
 
 impl Answer {
-    fn bytes(
-        status: &'static str,
-        ctype: &'static str,
-        body: impl Into<Cow<'static, [u8]>>,
-    ) -> Self {
+    pub(super) fn new(status: &'static str, ctype: &'static str, body: Body<'static>) -> Self {
         Self {
             status,
             ctype,
-            body: body.into(),
+            body,
             etag: None,
         }
+    }
+
+    pub(super) fn text(status: &'static str, reason: &'static str) -> Self {
+        Self::new(status, "text/plain", Body::Fixed(reason.as_bytes()))
     }
 }
 
 impl From<ApiResponse> for Answer {
     fn from((status, ctype, text): ApiResponse) -> Self {
-        Self::bytes(status, ctype, text.into_bytes())
+        Self::new(status, ctype, Body::Owned(text.into_bytes()))
     }
 }
 
@@ -341,21 +343,20 @@ fn respond(r: &Request) -> Answer {
     if let Some(refusal) = refuse_unlisted_field(r.method, r.path, r.body) {
         return refusal.into();
     }
+    if let Some(answer) = read(r) {
+        return answer;
+    }
     let controls = &r.st.controls;
     match (r.method, r.path) {
         // A signed profile is DER, the one body that is not text.
         ("POST", "/v1/client-setup/apple-profile") => {
             match (controls.client_apple_profile)(r.body) {
-                Ok(profile) => Answer::bytes("200 OK", "application/x-apple-aspen-config", profile),
+                Ok(profile) => Answer::new(
+                    "200 OK",
+                    "application/x-apple-aspen-config",
+                    Body::Owned(profile),
+                ),
                 Err(error) => result_resp(Err(error)).into(),
-            }
-        }
-        // The tag must come from the text the values were read from.
-        ("GET", "/v1/config") => {
-            let saved = (controls.config_desired)();
-            Answer {
-                etag: saved.etag,
-                ..Answer::from(ok_json(saved.json))
             }
         }
         _ if requires_control_mutation_lock(r.method, r.path) => {
@@ -397,30 +398,7 @@ fn route_dispatch(r: &Request) -> ApiResponse {
 
 fn monitoring_route(r: &Request) -> Option<ApiResponse> {
     let st = r.st;
-    if r.method == "GET" {
-        if let Some(range) = r.path.strip_prefix("/v1/stats/history/") {
-            return Some(stats_history(range, st));
-        }
-        if let Some(id) = r
-            .path
-            .strip_prefix("/v1/jobs/")
-            .filter(|id| !id.is_empty() && *id != "refresh")
-        {
-            return Some(job(id, st));
-        }
-    }
     Some(match (r.method, r.path) {
-        ("GET", "/v1/stats") => ok_json(stats_json(st)),
-        ("GET", "/v1/metrics") => ok_json(metrics_only_json(st)),
-        ("GET", "/metrics") => ("200 OK", "text/plain; version=0.0.4", metrics_text(st)),
-        ("GET", "/v1/queries") => ok_json(recent_json(st)),
-        ("GET", "/v1/querylog/search") => match crate::querylog::LogQuery::from_params(r.query) {
-            Ok((search, limit)) => {
-                let room = Share::new(st.requests.clone()).room();
-                ok_json(st.stats.search_json(&search, limit, room))
-            }
-            Err(error) => json_error("400 Bad Request", &error),
-        },
         ("POST", "/v1/querylog/clear") => match st.stats.clear_queries() {
             Ok(before) => ok_json(format!("{{\"cleared\":true,\"before\":{before}}}")),
             Err(error) => (
@@ -432,36 +410,14 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
                 ),
             ),
         },
-        ("GET", "/v1/top") => ok_json(top_json(st)),
-        ("GET", "/v1/audit") => ok_json(st.audit.json()),
-        ("GET", "/v1/plugins") => ok_json((st.controls.plugins_metrics)()),
-        ("GET", "/v1/listeners") => ok_json((st.controls.listeners_status)()),
-        ("GET", "/v1/jobs") => ok_json((st.controls.jobs_list)()),
         ("POST", "/v1/jobs/refresh") => (st.controls.job_refresh)(),
         _ => return None,
     })
 }
 
-fn stats_history(range: &str, st: &AppState) -> ApiResponse {
-    match range.parse().ok().and_then(GraphRange::of) {
-        Some(range) => ok_json(stats_history_json(st, range)),
-        None => json_error("400 Bad Request", "Unsupported stats range"),
-    }
-}
-
-fn job(id: &str, st: &AppState) -> ApiResponse {
-    match id.parse::<u64>() {
-        Ok(id) => lookup_resp((st.controls.job_get)(id)),
-        Err(_) => json_error("400 Bad Request", "Invalid job ID"),
-    }
-}
-
 fn settings_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     Some(match (r.method, r.path) {
-        ("GET", "/v1/config/effective") => ok_json((controls.config_effective)()),
-        ("GET", "/v1/config/status") => ok_json((controls.config_status)()),
-        ("GET", "/v1/config/schema") => ok_json((controls.config_schema)()),
         ("POST", "/v1/config/validate") => match (controls.config_validate)(body) {
             Ok(()) => ok_json("{\"valid\":true}".to_string()),
             Err(error) => (
@@ -478,13 +434,10 @@ fn settings_route(r: &Request) -> Option<ApiResponse> {
         ("POST", "/v1/config/set/diff") => result_resp((controls.config_set_diff)(body)),
         ("POST", "/v1/config/reload") => result_resp((controls.config_reload)()),
         ("POST", "/v1/config/rollback") => conflict_resp((controls.config_rollback)()),
-        ("GET", "/v1/backup") => ok_json((controls.export)()),
         ("POST", "/v1/restore") => counts_resp((controls.import)(body)),
-        ("GET", "/v1/tokens") => ok_json((controls.tokens_list)()),
         ("POST", "/v1/tokens") => result_resp((controls.token_add)(body)),
         ("DELETE", "/v1/tokens") => lookup_resp((controls.token_delete)(body)),
         ("POST", "/v1/password") => change_password(r),
-        ("GET", "/v1/tls") => ok_json((controls.tls_status)()),
         ("POST", "/v1/tls/validate") => result_resp((controls.tls_validate)()),
         ("POST", "/v1/tls/configure") => result_resp((controls.tls_configure)(body)),
         ("POST", "/v1/tls/revocation-check") => result_resp((controls.tls_revocation_check)(body)),
@@ -546,18 +499,12 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
         ("POST", "/v1/reload") => counts_resp((controls.reload)()),
         ("POST", "/v1/block") => counts_resp((controls.block_add)(&body_str(body, "domain"))),
         ("POST", "/v1/allow") => counts_resp((controls.allow_add)(&body_str(body, "domain"))),
-        ("GET", "/v1/filter/report") => ok_json((controls.filter_report)()),
-        ("GET", "/v1/filter/top-rules") => ok_json((controls.filter_top_rules)()),
-        ("GET", "/v1/filter/sources") => ok_json((controls.filter_sources)()),
-        ("GET", "/v1/filter/apply") => ok_json((controls.filter_apply_status)()),
-        ("GET", "/v1/filter/rules") => ok_json((controls.filter_rules_list)()),
         ("POST", "/v1/filter/rules") => {
             result_resp((controls.filter_rule_mutate)(body, true, apply))
         }
         ("DELETE", "/v1/filter/rules") => {
             result_resp((controls.filter_rule_mutate)(body, false, apply))
         }
-        ("GET", "/v1/filter/subscriptions") => ok_json((controls.subscriptions_list)()),
         ("POST", "/v1/filter/subscriptions") => (controls.subscription_add)(body),
         ("PATCH", "/v1/filter/subscriptions") => {
             result_resp((controls.subscription_update)(body, apply))
@@ -569,10 +516,8 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
         ("POST", "/v1/filter/subscriptions/refresh") => {
             (controls.subscription_refresh)(body, apply)
         }
-        ("GET", "/v1/rewrites") => ok_json((controls.rewrites_list)()),
         ("POST", "/v1/rewrites") => result_resp((controls.rewrite_add)(body, apply)),
         ("DELETE", "/v1/rewrites") => lookup_resp((controls.rewrite_delete)(body, apply)),
-        ("GET", "/v1/clients") => ok_json((controls.clients_list)()),
         ("POST", "/v1/clients") => result_resp((controls.client_add)(body, apply)),
         ("PATCH", "/v1/clients") => result_resp((controls.client_update)(body, apply)),
         ("DELETE", "/v1/clients") => {
@@ -585,7 +530,6 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
         ("DELETE", "/v1/clients/tokens") => {
             lookup_resp((controls.client_token_revoke)(&body_str(body, "id"), apply))
         }
-        ("GET", "/v1/services") => ok_json((controls.services_catalog)()),
         ("POST", "/v1/services") => counts_resp((controls.service_set)(
             &body_str(body, "service"),
             body_bool(body, "enable"),
@@ -598,7 +542,6 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
                 Err(error) => json_error("400 Bad Request", &error),
             }
         }
-        ("GET", "/v1/access") => ok_json((controls.access_list)()),
         ("POST", "/v1/policies/simulate") => ok_json((controls.policy_simulate)(body)),
         ("POST", "/v1/explain") => ok_json((controls.explain)(body)),
         _ => return None,
@@ -611,7 +554,6 @@ fn resolution_route(r: &Request) -> Option<ApiResponse> {
         return Some(zone_route(r, rest));
     }
     Some(match (r.method, r.path) {
-        ("GET", "/v1/upstreams") => ok_json((controls.upstreams_list)()),
         ("POST", "/v1/upstreams") => {
             result_resp(upstream_field(body).and_then(|addr| (controls.upstream_add)(&addr)))
         }
@@ -619,21 +561,19 @@ fn resolution_route(r: &Request) -> Option<ApiResponse> {
             result_resp(upstream_field(body).and_then(|addr| (controls.upstream_remove)(&addr)))
         }
         ("POST", "/v1/upstreams/test") => result_resp((controls.upstream_test)(body)),
-        ("GET", "/v1/upstreams/authority-encryption") => ok_json((controls.authority_encryption)()),
         ("POST", "/v1/cache/flush") => ok_json((controls.cache_flush)()),
         ("POST", "/v1/resolve") => result_resp((controls.resolve_probe)(body)),
-        ("GET", "/v1/zones") => ok_json((controls.zones_list)()),
         _ => return None,
     })
 }
 
 fn zone_route(r: &Request, rest: &str) -> ApiResponse {
     let controls = &r.st.controls;
-    if let Some(origin) = rest.strip_suffix("/dnssec").filter(|o| !o.is_empty()) {
-        return match r.method {
-            "GET" => lookup_resp((controls.zone_dnssec)(origin)),
-            _ => method_not_allowed(),
-        };
+    if rest
+        .strip_suffix("/dnssec")
+        .is_some_and(|origin| !origin.is_empty())
+    {
+        return method_not_allowed();
     }
     if let Some(origin) = rest.strip_suffix("/records").filter(|o| !o.is_empty()) {
         return match r.method {
@@ -643,7 +583,6 @@ fn zone_route(r: &Request, rest: &str) -> ApiResponse {
         };
     }
     match r.method {
-        "GET" => lookup_resp((controls.zone_get)(rest)),
         "PUT" => change_resp((controls.zone_put)(rest, r.body, r.caller.create_only)),
         "DELETE" => change_resp((controls.zone_delete)(rest)),
         _ => method_not_allowed(),
@@ -653,26 +592,20 @@ fn zone_route(r: &Request, rest: &str) -> ApiResponse {
 fn system_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     Some(match (r.method, r.path) {
-        ("GET", "/v1/system/network-adapters") => result_resp((controls.net_adapters)()),
         ("POST", "/v1/system/firewall") => result_resp((controls.firewall_set)(body)),
-        ("GET", "/v1/system/service") => ok_json((controls.boot_service_status)()),
         ("POST", "/v1/system/service") => result_resp((controls.boot_service_set)(body)),
         ("POST", "/v1/system/dns-client") => result_resp((controls.dns_client_set)(body)),
         ("POST", "/v1/system/dns-client/restore") => {
             result_resp((controls.dns_client_restore)(body))
         }
-        ("GET", "/v1/system/update") => ok_json((controls.update_status)()),
         ("POST", "/v1/system/update/check") => conflict_resp((controls.update_check)()),
         ("POST", "/v1/system/update/apply") => match update_version(body) {
             Ok(version) => conflict_resp((controls.update_apply)(&version)),
             Err(error) => result_resp(Err(error)),
         },
         ("POST", "/v1/system/update/rollback") => conflict_resp((controls.update_rollback)()),
-        ("GET", "/v1/cluster/nodes") => ok_json((controls.cluster_status)()),
         ("POST", "/v1/cluster/propose") => result_resp((controls.cluster_propose)(body)),
-        ("GET", "/v1/dhcp/leases") => ok_json((controls.dhcp_leases)()),
         ("POST", "/v1/dhcp/leases") => change_resp((controls.dhcp_lease_put)(body)),
-        ("GET", "/v1/dhcp/static") => ok_json((controls.dhcp_static_list)()),
         ("POST", "/v1/dhcp/static") => change_resp((controls.dhcp_static_add)(body)),
         ("DELETE", "/v1/dhcp/static") => {
             change_resp((controls.dhcp_static_remove)(&body_str(body, "identity")))
@@ -688,11 +621,11 @@ pub(super) fn status_code(s: &str) -> u16 {
         .unwrap_or(0)
 }
 
-fn ok_json(body: String) -> ApiResponse {
+pub(super) fn ok_json(body: String) -> ApiResponse {
     ("200 OK", "application/json", body)
 }
 
-fn json_error(status: &'static str, error: &str) -> ApiResponse {
+pub(super) fn json_error(status: &'static str, error: &str) -> ApiResponse {
     (
         status,
         "application/json",
@@ -719,7 +652,7 @@ pub(super) fn refuse_unlisted_field(method: &str, path: &str, body: &str) -> Opt
     ))))
 }
 
-fn lookup_resp(r: Result<String, String>) -> ApiResponse {
+pub(super) fn lookup_resp(r: Result<String, String>) -> ApiResponse {
     answer(r, "404 Not Found")
 }
 

@@ -377,14 +377,14 @@ fn read_upstream_proxy(value: &Value, config: &mut Config) -> Result<(), Problem
 
 fn show_upstream_proxy(config: &Config, out: &mut Shown) {
     match config.upstream_proxy {
-        Some(proxy) => out.text("upstream_proxy", &format!("socks5://{proxy}")),
+        Some(proxy) => out.text("upstream_proxy", format_args!("socks5://{proxy}")),
         None => out.raw("upstream_proxy", "null"),
     }
 }
 
 fn show_redacted_url(key: &str, url: &Option<SecretString>, out: &mut Shown) {
     match url {
-        Some(url) => out.text(key, &redact_url_credentials(url.as_str())),
+        Some(url) => out.text(key, redact_url_credentials(url.as_str())),
         None => out.raw(key, "null"),
     }
 }

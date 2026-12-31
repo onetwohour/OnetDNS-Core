@@ -20,12 +20,12 @@ pub use client::{
 pub use fields::Fields;
 pub use line::{Coded, Kind, Line, Method, Named};
 pub use server::{
-    AppResponse, DohCacheControl, HttpReply, Need, Oblivious, Refusal, Reply, Request, Site, Web,
-    H1, H2, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
+    AppResponse, DohCacheControl, Field, HttpReply, Need, Oblivious, Reply, Request, Site, Web,
+    WebRequest, H1, H2, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
     OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
 #[cfg(any(test, feature = "test-server"))]
-pub use server::{DohAnswer, TestServer, TestWeb};
+pub use server::{DohAnswer, TestServer};
 
 pub(crate) fn token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()

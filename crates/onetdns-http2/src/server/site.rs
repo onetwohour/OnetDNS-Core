@@ -1,11 +1,9 @@
-use onetdns_core::memory::Buffer;
-
 use super::oblivious::{oblivious, Oblivious};
 use super::target::{get_dns_param, match_doh_path};
-use super::web::{extend_body, relayed, serves_dns, web_request, NotRelayed, Web};
+use super::web::{serves_dns, Web, WebRequest};
 use super::{AppResponse, Media, STATUS_BAD_REQUEST};
 use crate::line::Method;
-use crate::{scratch, Fields};
+use crate::scratch;
 
 pub trait Site {
     /// What turns the answer that comes later into the response.
@@ -26,7 +24,7 @@ pub enum Request<'a> {
         token: Option<&'a str>,
     },
     Oblivious(Oblivious<'a>),
-    Web(Buffer),
+    Web(Box<dyn WebRequest>),
 }
 
 pub enum Reply<'a, E> {
@@ -105,28 +103,11 @@ pub fn ask<'s, S: Site>(
 pub(super) fn ask_web<'s, S: Site>(
     site: &'s mut S,
     stream: u32,
-    headers: &Fields,
-    body: Option<Buffer>,
+    mut request: Box<dyn WebRequest>,
     last: &[u8],
 ) -> Reply<'s, S::Envelope> {
-    let Some(web) = site.web() else {
-        return Reply::status("404");
-    };
-    let request = extend_body(web, body, last)
-        .map_err(NotRelayed::Refused)
-        .and_then(|body| web_request(headers, body, web.requests().limit()));
-    match request {
-        Ok(request) => site.ask(stream, Request::Web(request)),
-        Err(NotRelayed::Refused(refusal)) => Reply::Now(relayed(&web.refuse(refusal))),
-        Err(NotRelayed::Malformed) => Reply::status(STATUS_BAD_REQUEST),
+    match request.take(last) {
+        Ok(()) => site.ask(stream, Request::Web(request)),
+        Err(refused) => Reply::Now(refused),
     }
-}
-
-pub(super) fn extend_web(
-    site: &impl Site,
-    body: Option<Buffer>,
-    more: &[u8],
-) -> Result<Buffer, AppResponse<'static>> {
-    let web = site.web().ok_or(AppResponse::Status("404"))?;
-    extend_body(web, body, more).map_err(|refusal| relayed(&web.refuse(refusal)))
 }

@@ -407,10 +407,7 @@ impl AcmeClient {
                     .map(String::from)
                     .ok_or_else(|| "Order has no certificate download URL".to_string()),
             ),
-            _ => Some(Err(format!(
-                "ACME certificate order failed: {}",
-                order.to_text()
-            ))),
+            _ => Some(Err(format!("ACME certificate order failed: {order}"))),
         })
     }
 
@@ -551,7 +548,7 @@ fn authz_failure(authz: &Json) -> String {
         .find_map(|c| c.get("error")?.get("detail")?.as_str());
     match detail {
         Some(detail) => format!("The CA could not validate {domain}: {detail}"),
-        None => format!("The CA could not validate {domain}: {}", authz.to_text()),
+        None => format!("The CA could not validate {domain}: {authz}"),
     }
 }
 

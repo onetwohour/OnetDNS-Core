@@ -1,6 +1,6 @@
-use std::borrow::Cow;
 use std::ops::Range;
 
+use onetdns_core::memory::Body;
 use onetdns_http2::server::{Framing, DNS_MEDIA_TYPE, MAX_AGE_VALUE};
 use onetdns_http2::{scratch, AppResponse, Line};
 
@@ -240,7 +240,7 @@ impl Framing for Encoding {
         self,
         status: &'f str,
         fields: impl Iterator<Item = FieldLine<'f>> + Clone,
-        body: Cow<'_, [u8]>,
+        body: Body<'_>,
     ) -> Self::Sent {
         let fields = std::iter::once((":status", status)).chain(fields);
         let section = qpack::max_field_section_len(fields.clone());

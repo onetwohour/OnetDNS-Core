@@ -1,5 +1,6 @@
 use super::super::{AuditContext, AuditLog};
 use super::*;
+use crate::api::testing::written;
 use onetdns_core::test_scratch::ScratchDir;
 
 fn record_as(log: &AuditLog, role: Option<Role>, path: &str) {
@@ -59,7 +60,7 @@ fn a_reopened_log_shows_the_entries_it_kept() {
     let log = saving(&dir, 10);
     assert_eq!(authenticated(&log), ["/v1/block", "/v1/allow"]);
     assert_eq!(paths(&log.rings.unauthenticated), ["/v1/setup"]);
-    let shown = log.json();
+    let shown = written(|out| log.write_json(out));
     assert!(shown.contains("\"actor\":\"operator\""), "{shown}");
     assert!(shown.contains("\"action\":\"create_or_run\""), "{shown}");
 }

@@ -9,15 +9,15 @@ fn a_rule_names_the_client_it_is_for() {
             client: client.map(str::to_string),
             hits: 3,
         };
-        rule_json(&top)
+        array([&top], write_top_rule).to_string()
     };
     assert_eq!(
         json(Some("kid's \"tablet\"")),
-        r#"{"rule":"ads.example","kind":"local_zone","client":"kid's \"tablet\"","hits":3}"#
+        r#"[{"rule":"ads.example","kind":"local_zone","client":"kid's \"tablet\"","hits":3}]"#
     );
     assert_eq!(
         json(None),
-        r#"{"rule":"ads.example","kind":"local_zone","client":null,"hits":3}"#
+        r#"[{"rule":"ads.example","kind":"local_zone","client":null,"hits":3}]"#
     );
 }
 
@@ -29,12 +29,13 @@ fn a_source_tells_a_file_from_a_subscription_and_the_rules_of_no_list() {
         (Some("inline"), "file"),
         (None, "inline"),
     ] {
-        let json = source_json(&onetdns_filter::SourceStat {
+        let stats = [onetdns_filter::SourceStat {
             source: source.map(str::to_string),
             rules: 2,
             hits: 1,
-        });
-        let json = onetdns_core::json::parse(&json).unwrap();
+        }];
+        let json = onetdns_core::json::parse(&array(&stats, write_source).to_string()).unwrap();
+        let json = &json.as_array().unwrap()[0];
         let text = |key: &str| json.get(key).and_then(Json::as_str).unwrap().to_string();
         assert_eq!(text("kind"), expected);
         assert_eq!(text("source"), source.unwrap_or("inline"));

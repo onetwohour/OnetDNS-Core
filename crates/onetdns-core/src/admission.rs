@@ -83,11 +83,11 @@ impl ConnectionLimiter {
     /// Apart from the DNS clients', so those cannot keep the users out.
     pub fn of_management() -> &'static Arc<Self> {
         MANAGERS.get_or_init(|| {
-            let requests = Holder::ControlRequests.budget();
+            let connections = Holder::ControlConnections.budget();
             Arc::new(Self::paid_by(
                 || descriptors_beside(upstream::open() + sockets_of(&CLIENTS)),
-                requests.clone(),
-                requests.clone(),
+                connections.clone(),
+                connections.clone(),
             ))
         })
     }
@@ -145,6 +145,10 @@ impl ConnectionLimiter {
 
     pub fn is_over(&self) -> bool {
         !self.places.fits()
+    }
+
+    pub fn overspent(&self) -> Option<usize> {
+        self.contents.overspent()
     }
 }
 

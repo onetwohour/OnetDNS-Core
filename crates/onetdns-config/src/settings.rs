@@ -46,8 +46,9 @@ pub(crate) use upstream::{
 };
 
 use std::collections::HashSet;
+use std::fmt::Display;
 
-use crate::key::Shown;
+use crate::key::{Object, Shown};
 use crate::keys::{Config, KEYS};
 
 impl Config {
@@ -87,13 +88,13 @@ impl Config {
         Ok(())
     }
 
-    pub fn effective_json(&self) -> String {
-        let mut out = Shown::default();
-        for key in KEYS {
-            (key.show)(self, &mut out);
-        }
-        out.raw("mtls_enforced", self.tls_authenticated());
-        out.finish()
+    pub fn effective_json(&self) -> impl Display + '_ {
+        Object(|out: &mut Shown| {
+            for key in KEYS {
+                (key.show)(self, out);
+            }
+            out.raw("mtls_enforced", self.tls_authenticated());
+        })
     }
 }
 

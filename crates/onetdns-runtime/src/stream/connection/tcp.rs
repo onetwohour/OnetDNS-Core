@@ -242,9 +242,7 @@ impl Tcp {
             Next::Room | Next::Handshake | Next::End => None,
         };
         let held = self.unread.capacity() + self.out.held() + self.session.held();
-        if !common.pay(held, cx) {
-            return false;
-        }
+        common.pay(held, cx);
         let watched = match interest {
             Some(interest) => {
                 let tag = WAITER | common.tag.slot;

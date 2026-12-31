@@ -69,48 +69,42 @@ impl ControlDeps {
         }
     }
 
-    pub(super) fn upstreams_list(&self) -> String {
+    pub(super) fn upstreams_list(&self, out: &mut dyn Write) -> fmt::Result {
         let snapshot = self.runtime_cfg.load();
-        let mut ups: Vec<String> = snapshot.upstreams.iter().map(|u| u.to_string()).collect();
-        ups.extend(snapshot.upstream_urls.clone());
-
-        let stats =
-            upstreams_in_use(&self.forward_slot, snapshot.backend).filter(|s| s.len() == ups.len());
-        let items: Vec<String> = ups
-            .iter()
-            .enumerate()
-            .map(|(i, addr)| match stats.as_ref().map(|s| &s[i]) {
-                Some(s) => format!(
-                    "{{\"id\":{},\"addr\":{},\"queries\":{},\"ok\":{},\"fail\":{},\"ewma_ms\":{:.1}}}",
-                    onetdns_core::json::escape(&stable_resource_id("upstream", addr)),
-                    onetdns_core::json::escape(addr),
-                    s.queries,
-                    s.ok,
-                    s.fail,
-                    s.ewma_ms
-                ),
-                None => format!(
-                    "{{\"id\":{},\"addr\":{}}}",
-                    onetdns_core::json::escape(&stable_resource_id("upstream", addr)),
-                    onetdns_core::json::escape(addr)
-                ),
-            })
-            .collect();
-        format!("[{}]", items.join(","))
+        let mut upstreams: Vec<String> = snapshot.upstreams.iter().map(|u| u.to_string()).collect();
+        upstreams.extend(snapshot.upstream_urls.clone());
+        let stats = upstreams_in_use(&self.forward_slot, snapshot.backend)
+            .filter(|stats| stats.len() == upstreams.len());
+        let upstreams = array(upstreams.iter().enumerate(), |(at, address), out| {
+            write!(
+                out,
+                "{{\"id\":{},\"addr\":{}",
+                escape(stable_resource_id("upstream", address)),
+                escape(address)
+            )?;
+            if let Some(stats) = stats.as_ref().map(|stats| &stats[at]) {
+                write!(
+                    out,
+                    ",\"queries\":{},\"ok\":{},\"fail\":{},\"ewma_ms\":{:.1}",
+                    stats.queries, stats.ok, stats.fail, stats.ewma_ms
+                )?;
+            }
+            out.write_char('}')
+        });
+        write!(out, "{upstreams}")
     }
 
-    pub(super) fn authority_encryption(&self) -> String {
-        let items: Vec<String> = onetdns_forward::encrypted_servers()
-            .into_iter()
-            .map(|(server, encryption)| {
-                format!(
-                    "{{\"addr\":{},\"protocol\":\"{}\"}}",
-                    onetdns_core::json::escape(&server.to_string()),
-                    encryption.name()
-                )
-            })
-            .collect();
-        format!("[{}]", items.join(","))
+    pub(super) fn authority_encryption(&self, out: &mut dyn Write) -> fmt::Result {
+        let servers = onetdns_forward::encrypted_servers();
+        let servers = array(&servers, |(server, encryption), out| {
+            let protocol = encryption.name();
+            write!(
+                out,
+                "{{\"addr\":{},\"protocol\":\"{protocol}\"}}",
+                escape(server)
+            )
+        });
+        write!(out, "{servers}")
     }
 
     pub(super) fn upstream_add(&self, entry: &str) -> Result<String, String> {

@@ -1,20 +1,23 @@
-use std::net::UdpSocket;
+use std::io::{Read, Write};
+use std::net::{TcpStream, UdpSocket};
 use std::sync::mpsc::{self, TryRecvError};
+
+use onetdns_core::memory::{Holder, Share};
 
 use super::*;
 use crate::stream::inbox::ListenSocket;
-use crate::stream::{PlainUdp, StreamConfig};
-use crate::testing::{Correspondent, EchoA, Letters, LOOPBACK};
+use crate::stream::{PlainDns, PlainUdp, Queries, Received, Session, StreamConfig};
+use crate::testing::{error_count, wait_until, Correspondent, EchoA, Letters, LOOPBACK};
 
 fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
     let handler: Arc<dyn Handler> = Arc::new(EchoA::default());
-    let inbox = Arc::new(Inbox::new().unwrap());
+    let [inbox, others] = [(); 2].map(|()| Arc::new(Inbox::new().unwrap()));
     let setup = Setup {
         at: 0,
         input: StreamConfig::default().input,
-        inboxes: Arc::new([inbox.clone()]),
+        inboxes: Arc::new([inbox.clone(), others]),
         handler: handler.clone(),
-        connections: Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX)),
+        connections: Arc::new(ConnectionLimiter::new(|| usize::MAX, || usize::MAX)),
     };
     let poller = Poller::new().unwrap();
     let spare = Spare {
@@ -86,7 +89,8 @@ fn listen_on(
     socket: ListenSocket,
     reading: Sender<()>,
 ) -> (Arc<Listener>, io::Result<()>) {
-    let listener = Arc::new(Listener::new("letters", Duration::MAX, mpsc::channel().0));
+    let idle = Duration::from_secs(5);
+    let listener = Arc::new(Listener::new("letters", idle, mpsc::channel().0));
     let outcome = serving.listen(Listen {
         socket,
         listener: listener.clone(),
@@ -149,6 +153,280 @@ fn a_stopped_socket_is_left_alone_and_the_stop_is_over_once_it_is_closed() {
         serving.end_sources();
         assert_eq!(read.try_recv(), Err(TryRecvError::Disconnected));
         onetdns_core::udp::bind(addr).unwrap();
+    });
+}
+
+#[test]
+fn a_flood_of_new_connections_leaves_the_others_their_turn() {
+    const FLOOD: usize = EVENTS + 1;
+    by_hand(|serving, engine, _| {
+        let socket = listen::tcp(LOOPBACK).unwrap();
+        listen::prepare(&socket).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let socket = ListenSocket::Tcp {
+            socket: Arc::new(socket),
+            service: Arc::new(PlainDns::new(None)),
+            deal: false,
+        };
+        let (_listener, outcome) = listen_on(serving, socket, mpsc::channel().0);
+        outcome.unwrap();
+        let _clients: Vec<_> = (0..FLOOD).map(|_| TcpStream::connect(addr)).collect();
+
+        let mut open = 0;
+        for _ in 0..FLOOD {
+            if open == FLOOD {
+                break;
+            }
+            serving.turn(engine);
+            let before = std::mem::replace(&mut open, serving.slots.len() - serving.free.len());
+            assert!(open - before <= EVENTS, "한 회차에 {}개", open - before);
+        }
+        assert_eq!(open, FLOOD);
+    });
+}
+
+struct Hoards;
+
+impl Service for Hoards {
+    fn name(&self) -> &'static str {
+        "hoards"
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn open(&self, _: SocketAddr) -> Option<Box<dyn Session>> {
+        Some(Box::<Hoard>::default())
+    }
+}
+
+#[derive(Default)]
+struct Hoard {
+    held: usize,
+    own: Option<Share>,
+}
+
+impl Session for Hoard {
+    fn receive(
+        &mut self,
+        input: &mut [u8],
+        queries: &mut Queries<'_>,
+        out: &mut Vec<u8>,
+    ) -> Received {
+        let bytes = usize::from_ne_bytes(input.try_into().unwrap());
+        let own = self.own.get_or_insert_with(|| queries.share());
+        own.charge(own.held(), bytes / 2);
+        self.held = bytes - bytes / 2;
+        out.push(b'!');
+        Received {
+            used: input.len(),
+            next: Next::Input,
+        }
+    }
+
+    fn answer(&mut self, _: u32, _: &[u8], _: &mut Vec<u8>) -> Option<Next> {
+        None
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    fn held(&self) -> usize {
+        self.held
+    }
+
+    fn paid(&self) -> usize {
+        self.own.as_ref().map_or(0, Share::held)
+    }
+}
+
+fn hoarding(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &dyn Fn() -> TcpStream)) {
+    by_hand(|serving, engine, _| {
+        let socket = listen::tcp(LOOPBACK).unwrap();
+        listen::prepare(&socket).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let socket = ListenSocket::Tcp {
+            socket: Arc::new(socket),
+            service: Arc::new(Hoards),
+            deal: false,
+        };
+        let (_listener, outcome) = listen_on(serving, socket, mpsc::channel().0);
+        outcome.unwrap();
+        test(serving, engine, &|| {
+            let client = TcpStream::connect(addr).unwrap();
+            let limit = Some(Duration::from_secs(5));
+            client.set_read_timeout(limit).unwrap();
+            client
+        });
+    });
+}
+
+fn asked_to_give_way(serving: &Loop<'_>, at: usize) -> Vec<usize> {
+    let mut events = Vec::new();
+    serving.setup.inboxes[at].take(&mut events);
+    let to = |event| match event {
+        Event::GiveWay(to) => Some(to),
+        _ => None,
+    };
+    events.into_iter().filter_map(to).collect()
+}
+
+#[test]
+fn whoever_holds_the_most_makes_room_for_the_others() {
+    let tenth = Holder::Connections.bytes() / 10;
+    hoarding(|serving, engine, connect| {
+        let mut hold = |client: &mut TcpStream, tenths: usize| {
+            client.write_all(&(tenths * tenth).to_ne_bytes()).unwrap();
+            serving.turn(engine);
+            let answered = matches!(client.read(&mut [0; 2]), Ok(1));
+            (
+                answered,
+                serving
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.connection.is_some())
+                    .count(),
+            )
+        };
+        let mut clients = [(); 4].map(|()| connect());
+        for (client, tenths) in clients.iter_mut().zip([6, 3, 0]) {
+            assert_eq!(hold(client, tenths), (true, 4));
+        }
+        assert_eq!(hold(&mut clients[3], 2), (true, 3));
+        assert_eq!(
+            clients[0].read(&mut [0]).unwrap_or(0),
+            0,
+            "가장 많이 쥔 연결이 남았습니다"
+        );
+        assert_eq!(hold(&mut clients[1], 1), (true, 3));
+        let mut late = connect();
+        assert_eq!(hold(&mut late, 2), (true, 4));
+    });
+}
+
+#[test]
+fn a_loop_with_nobody_past_their_part_asks_the_others() {
+    let all = Holder::Connections.bytes();
+    hoarding(|serving, engine, connect| {
+        let elsewhere = serving.cx.connections.share();
+        assert!(elsewhere.resize(0, all));
+        let mut clients = [(); 2].map(|()| connect());
+        for client in &mut clients {
+            client.write_all(&1usize.to_ne_bytes()).unwrap();
+        }
+        for _ in 0..2 {
+            serving.turn(engine);
+            assert_eq!(asked_to_give_way(serving, 1).len(), 1);
+            assert!(matches!(clients[0].read(&mut [0; 2]), Ok(1)));
+            clients[0].write_all(&1usize.to_ne_bytes()).unwrap();
+        }
+        drop(elsewhere);
+        serving.turn(engine);
+        assert!(
+            asked_to_give_way(serving, 1).is_empty(),
+            "넘치지 않은 예산에서 자리를 달라고 했습니다"
+        );
+    });
+}
+
+#[test]
+fn a_connection_past_its_part_goes_at_once_though_the_others_were_asked() {
+    let all = Holder::Connections.bytes();
+    hoarding(|serving, engine, connect| {
+        let mut client = connect();
+        client.write_all(&0usize.to_ne_bytes()).unwrap();
+        serving.turn(engine);
+        assert!(matches!(client.read(&mut [0; 2]), Ok(1)));
+        client.write_all(&(all + 1).to_ne_bytes()).unwrap();
+        serving.asked_for_room = true;
+        let serving = std::cell::RefCell::new(serving);
+        let engine = std::cell::RefCell::new(engine);
+        wait_until("몫을 넘긴 연결이 남았습니다", || {
+            let mut serving = serving.borrow_mut();
+            serving.serve(0, &mut engine.borrow_mut(), Connection::on_ready);
+            serving.slots[0].connection.is_none()
+        });
+        assert!(asked_to_give_way(&serving.borrow(), 1).is_empty());
+    });
+}
+
+#[test]
+fn room_another_connection_makes_leaves_the_smaller_ones() {
+    let all = Holder::Connections.bytes();
+    hoarding(|serving, engine, connect| {
+        let mut clients = [(); 2].map(|()| connect());
+        for (client, held) in clients.iter_mut().zip([all / 2, all / 4]) {
+            client.write_all(&held.to_ne_bytes()).unwrap();
+            serving.turn(engine);
+            assert!(matches!(client.read(&mut [0; 2]), Ok(1)));
+        }
+        let elsewhere = serving.cx.connections.share();
+        elsewhere.charge(0, all);
+        assert!(serving.cx.connections.overspent() < Some(all / 4));
+        serving.make_room();
+        let part = serving.cx.connections.overspent().unwrap();
+        assert!(part > all / 4);
+        let held: Vec<_> = serving.holders().map(|(held, _)| held).collect();
+        assert!(held.contains(&(all / 4)), "{held:?}");
+        assert_eq!(clients[0].read(&mut [0]).unwrap_or(0), 0);
+        assert_eq!(asked_to_give_way(serving, 1), [part]);
+    });
+}
+
+#[test]
+fn a_loop_that_is_asked_for_room_makes_it() {
+    let all = Holder::Connections.bytes();
+    hoarding(|serving, engine, connect| {
+        let mut client = connect();
+        client.write_all(&all.to_ne_bytes()).unwrap();
+        serving.turn(engine);
+        assert!(matches!(client.read(&mut [0; 2]), Ok(1)));
+        let elsewhere = serving.cx.connections.share();
+        assert!(elsewhere.resize(0, 1));
+        assert!(serving.cx.connections.overspent().is_some());
+        serving.setup.inboxes[0].post(Event::GiveWay(all));
+        serving.take_events(engine);
+        assert_eq!(serving.cx.connections.overspent(), None);
+        assert_eq!(client.read(&mut [0]).unwrap_or(0), 0);
+    });
+}
+
+#[test]
+fn a_loop_gives_way_to_a_smaller_connection_of_another() {
+    let half = Holder::Connections.bytes() / 2;
+    hoarding(|serving, engine, connect| {
+        let mut client = connect();
+        client.write_all(&half.to_ne_bytes()).unwrap();
+        serving.turn(engine);
+        assert!(matches!(client.read(&mut [0; 2]), Ok(1)));
+        let mut told = |to| {
+            serving.setup.inboxes[0].post(Event::GiveWay(to));
+            serving.take_events(engine);
+            serving.holders().any(|(held, _)| held == half)
+        };
+        assert!(told(half), "더 크지 않은 연결을 닫았습니다");
+        assert!(!told(half - 1), "더 큰 연결이 남았습니다");
+        assert_eq!(client.read(&mut [0]).unwrap_or(0), 0);
+    });
+}
+
+#[test]
+fn a_loop_tells_the_others_what_it_had_to_close() {
+    let all = Holder::Connections.bytes();
+    let recorded = || error_count("letters", "connection_memory");
+    let before = recorded();
+    hoarding(|serving, engine, connect| {
+        let _elsewhere = serving.cx.connections.share();
+        let mut client = connect();
+        client.write_all(&(all + 1).to_ne_bytes()).unwrap();
+        serving.turn(engine);
+        assert!(matches!(client.read(&mut [0; 2]), Ok(1)));
+        assert_eq!(client.read(&mut [0]).unwrap_or(0), 0);
+        assert_eq!(asked_to_give_way(serving, 1), [all + 1]);
+        assert!(asked_to_give_way(serving, 0).is_empty());
+        assert!(recorded() > before);
     });
 }
 

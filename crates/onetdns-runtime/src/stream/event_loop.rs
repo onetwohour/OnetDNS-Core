@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter, Lack, Socket};
 use onetdns_core::isolation::catch_request;
-use onetdns_core::listen::{self, accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
+use onetdns_core::listen::{self, accept_may_continue, ACCEPT_RETRY};
 use onetdns_core::memory::queue_room;
-use onetdns_core::poll::{Interest, Poller, Ready, Watch, WAITER};
+use onetdns_core::poll::{Interest, Poller, Ready, Watch, EVENTS, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::workers::Pool;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
@@ -102,6 +102,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
 #[derive(Default)]
 struct Slot {
     connection: Option<Box<Connection>>,
+    held: usize,
     waits: bool,
     shakes: bool,
     answered: bool,
@@ -129,6 +130,7 @@ struct Loop<'a> {
     accept_at: Option<Instant>,
     stopping: bool,
     open: bool,
+    asked_for_room: bool,
 }
 
 impl<'a> Loop<'a> {
@@ -154,6 +156,7 @@ impl<'a> Loop<'a> {
             accept_at: None,
             stopping: false,
             open: true,
+            asked_for_room: false,
         }
     }
 
@@ -167,6 +170,7 @@ impl<'a> Loop<'a> {
         engine.lane.begin_round();
         self.cx.now = Now::read();
         self.cx.idle = engine.lane.stream_idle_timeout();
+        self.asked_for_room = false;
 
         let mut woken = false;
         ready.retain(|event| {
@@ -239,6 +243,7 @@ impl<'a> Loop<'a> {
                     let _ = outcome.send(self.listen(listen));
                 }
                 Event::Help(crew) => self.help(&crew),
+                Event::GiveWay(held) => self.give_way(held),
                 Event::Stop(listener) => self.stop(&listener),
                 Event::Connection(accepted, service) => self.open(accepted, &*service, engine),
                 Event::Answer {
@@ -363,7 +368,7 @@ impl<'a> Loop<'a> {
     }
 
     fn accept(&mut self, acceptor: &Acceptor, engine: &mut Engine<'a>) -> io::Result<()> {
-        for _ in 0..LISTEN_BACKLOG {
+        for _ in 0..EVENTS {
             let (stream, peer) = match listen::accept(&acceptor.socket) {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
@@ -558,7 +563,48 @@ impl<'a> Loop<'a> {
             self.routes.remove(&route);
         }
         self.networks.remove(slot);
+        self.slots[slot as usize].held = 0;
         self.free.push(slot);
+    }
+
+    fn make_room(&mut self) {
+        let Some(mut least) = self.cx.connections.overspent() else {
+            return;
+        };
+        let mut past: Vec<_> = self.holders().filter(|(held, _)| *held > least).collect();
+        past.sort_unstable();
+        while let Some(part) = self.cx.connections.overspent() {
+            let Some((held, slot)) = past.pop().filter(|(held, _)| *held > part) else {
+                least = part;
+                break;
+            };
+            self.evict(slot, held);
+            least = held;
+        }
+        if !std::mem::replace(&mut self.asked_for_room, true) {
+            let others = self.setup.inboxes.iter().enumerate();
+            for (_, inbox) in others.filter(|(at, _)| *at != self.setup.at) {
+                inbox.post(Event::GiveWay(least));
+            }
+        }
+    }
+
+    fn give_way(&mut self, to: usize) {
+        if let Some((held, slot)) = self.holders().max().filter(|(held, _)| *held > to) {
+            self.evict(slot, held);
+        }
+        self.make_room();
+    }
+
+    fn holders(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        (0..).zip(&self.slots).map(|(at, slot)| (slot.held, at))
+    }
+
+    fn evict(&mut self, slot: u32, held: usize) {
+        if let Some(connection) = &self.slots[slot as usize].connection {
+            connection.record_overspent(self.networks.network(slot), held);
+        }
+        self.close(slot);
     }
 
     fn accept_again(&mut self) {
@@ -652,7 +698,13 @@ impl<'a> Loop<'a> {
         if let Some(at) = connection.due(self.cx.idle) {
             self.timers.arm(slot as usize, at);
         }
+        let held = connection.held();
+        place.held = held;
         place.connection = Some(connection);
+        let overspent = self.cx.connections.overspent();
+        if overspent.is_some_and(|part| held > part || !self.asked_for_room) {
+            self.make_room();
+        }
     }
 
     fn touch(&mut self, tag: Tag, act: impl FnOnce(&mut Connection, &mut Context<'a>) -> bool) {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::written;
 use onetdns_dnssec::sign::{sign_zone_with, DenialMode, ZoneSigner};
 
 fn parsed(origin: &str) -> Zone {
@@ -13,7 +14,7 @@ fn parsed(origin: &str) -> Zone {
 fn the_zone_list_is_in_origin_order() {
     let origins: Vec<String> = (0..20).map(|index| format!("z{index:02}.test")).collect();
     let store: ZoneStore = origins.iter().map(|origin| parsed(origin)).collect();
-    let listed = zones_json(&store);
+    let listed = written(|out| write_zones(&store, out));
     let positions: Vec<usize> = origins
         .iter()
         .map(|origin| listed.find(&format!("\"origin\":\"{origin}\"")).unwrap())
@@ -22,7 +23,7 @@ fn the_zone_list_is_in_origin_order() {
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "영역 목록이 이름순이 아닙니다: {listed}"
     );
-    let listed = json::parse(&listed).unwrap();
+    let listed = parse(&listed).unwrap();
     let first = &listed.as_array().unwrap()[0];
     assert_eq!(first.get("records").and_then(Json::as_u64), Some(2));
     assert_eq!(first.get("source").and_then(Json::as_str), Some("memory"));
@@ -31,7 +32,7 @@ fn the_zone_list_is_in_origin_order() {
 #[test]
 fn a_record_delete_does_not_widen_for_a_value_it_cannot_read() {
     let named = |body: &str| {
-        let body = json::parse(body).unwrap();
+        let body = parse(body).unwrap();
         named_record(&body)
             .map(|(owner, rtype, value)| format!("{owner} {rtype} {value:?}"))
             .ok()
@@ -65,7 +66,7 @@ fn the_dnssec_status_lists_a_key_published_for_a_rollover() {
     let next = ZoneSigner::generate_split(origin.clone(), [32; 32], [33; 32]).dnskey();
     let signer = ZoneSigner::generate_split(origin, [30; 32], [31; 32])
         .with_published_keys(vec![next.clone()]);
-    let status = json::parse(&dnssec_json(&signed("signed.test", &signer, 0), true)).unwrap();
+    let status = parse(&dnssec_json(&signed("signed.test", &signer, 0), true)).unwrap();
     let mut keys: Vec<(u64, String, bool)> = status
         .get("dnskeys")
         .and_then(Json::as_array)
@@ -100,7 +101,7 @@ fn the_dnssec_status_lists_a_key_published_for_a_rollover() {
 fn the_dnssec_status_shows_a_zone_signed_elsewhere() {
     let signer = ZoneSigner::generate(Name::from_str("ext.test").unwrap(), [4; 32]);
     let status = |zone: &Zone| {
-        let status = json::parse(&dnssec_json(zone, false)).unwrap();
+        let status = parse(&dnssec_json(zone, false)).unwrap();
         let flag = |key: &str| status.get(key).and_then(Json::as_bool).unwrap();
         let ds = status
             .get("ds")

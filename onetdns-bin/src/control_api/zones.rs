@@ -1,41 +1,49 @@
+use std::fmt::{self, Write};
+
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_control::ChangeError;
-use onetdns_core::json::{self, Json};
+use onetdns_core::json::{array, escape, parse, Json};
 use onetdns_dnssec::{validate_rrset_in_zone, Dnskey, Ds, Rrsig};
 use onetdns_proto::{Name, Record, RecordType};
 
 use super::ControlDeps;
-use crate::zones::{zone_record_json, Keeper, ZoneApplyResult};
+use crate::zones::{write_zone_record, Keeper, ZoneApplyResult};
 
 /// By origin: the store keeps no order.
-fn zones_json(store: &ZoneStore) -> String {
+fn write_zones(store: &ZoneStore, out: &mut dyn Write) -> fmt::Result {
     let mut zones: Vec<(String, &Zone)> = store
         .zones()
         .map(|zone| (zone.origin().to_ascii_lower(), zone))
         .collect();
     zones.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let items: Vec<String> = zones
-        .iter()
-        .map(|(origin, zone)| {
-            let records = record_items(zone);
-            format!(
-                "{{\"origin\":{},\"source\":\"{}\",\"serial\":{},\"records\":{},\"record_items\":[{}]}}",
-                json::escape(origin),
-                Keeper::of(zone).name(),
-                zone.soa().serial,
-                records.len().saturating_sub(1),
-                records.join(",")
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
+    let zones = array(&zones, |(origin, zone), out| {
+        write!(
+            out,
+            "{{\"origin\":{},\"source\":\"{}\",\"serial\":{},\"records\":{},\"record_items\":{}}}",
+            escape(origin),
+            Keeper::of(zone).name(),
+            zone.soa().serial,
+            zone.record_count().saturating_sub(1),
+            Records(zone)
+        )
+    });
+    write!(out, "{zones}")
 }
 
-fn record_items(zone: &Zone) -> Vec<String> {
-    zone.axfr()
-        .take(zone.record_count())
-        .map(|record| zone_record_json(&record))
-        .collect()
+struct Records<'a>(&'a Zone);
+
+impl fmt::Display for Records<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let zone = self.0;
+        out.write_char('[')?;
+        for (at, record) in zone.axfr().take(zone.record_count()).enumerate() {
+            if at > 0 {
+                out.write_char(',')?;
+            }
+            write_zone_record(&record, out)?;
+        }
+        out.write_char(']')
+    }
 }
 
 fn zone_at<'s>(store: &'s ZoneStore, origin: &str) -> Result<&'s Zone, String> {
@@ -48,7 +56,7 @@ fn zone_at<'s>(store: &'s ZoneStore, origin: &str) -> Result<&'s Zone, String> {
 fn applied_fields(applied: &ZoneApplyResult) -> String {
     format!(
         "\"origin\":{},\"serial\":{},\"records\":{},\"changed\":{},\"persisted\":{},\"signed\":{}",
-        json::escape(&applied.origin.to_ascii_lower()),
+        escape(applied.origin.to_ascii_lower()),
         applied.serial,
         applied.records,
         applied.changed,
@@ -72,21 +80,25 @@ fn named_record(body: &Json) -> Result<(&str, &str, Option<&str>), ChangeError> 
 }
 
 impl ControlDeps {
-    pub(super) fn zones_list(&self) -> String {
-        zones_json(&self.zones.store.load())
+    pub(super) fn zones_list(&self, out: &mut dyn Write) -> fmt::Result {
+        write_zones(&self.zones.store.load(), out)
     }
 
-    pub(super) fn zone_get(&self, origin: &str) -> Result<String, String> {
+    pub(super) fn zone_get(
+        &self,
+        origin: &str,
+        out: &mut dyn Write,
+    ) -> Result<fmt::Result, String> {
         let store = self.zones.store.load();
         let zone = zone_at(&store, origin)?;
-        let records = record_items(zone);
-        Ok(format!(
-            "{{\"origin\":{},\"source\":\"{}\",\"serial\":{},\"record_count\":{},\"records\":[{}]}}",
-            json::escape(&zone.origin().to_ascii_lower()),
+        Ok(write!(
+            out,
+            "{{\"origin\":{},\"source\":\"{}\",\"serial\":{},\"record_count\":{},\"records\":{}}}",
+            escape(zone.origin().to_ascii_lower()),
             Keeper::of(zone).name(),
             zone.soa().serial,
-            records.len(),
-            records.join(",")
+            zone.record_count(),
+            Records(zone)
         ))
     }
 
@@ -121,15 +133,14 @@ impl ControlDeps {
         origin: &str,
         body: &str,
     ) -> Result<String, ChangeError> {
-        let body =
-            json::parse(body).map_err(|error| format!("Invalid JSON request body: {error}"))?;
+        let body = parse(body).map_err(|error| format!("Invalid JSON request body: {error}"))?;
         let (owner, rtype, value) = named_record(&body)?;
         let (deleted, applied) =
             self.zones
                 .delete_records(&self.runtime_cfg, origin, owner, rtype, value)?;
         Ok(format!(
             "{{\"deleted\":{deleted},\"origin\":{},\"serial\":{},\"persisted\":{}}}",
-            json::escape(&applied.origin.to_ascii_lower()),
+            escape(applied.origin.to_ascii_lower()),
             applied.serial,
             applied.persisted
         ))
@@ -194,7 +205,7 @@ fn dnssec_json(zone: &Zone, managed: bool) -> String {
         |rrset: &[Record]| validate_rrset_in_zone(rrset, &signatures, &keys, origin, now).is_ok();
     format!(
         "{{\"origin\":{},\"signed\":{},\"managed\":{managed},\"valid\":{},\"dnskeys\":[{}],\"ds\":{ds}}}",
-        json::escape(&origin.to_ascii_lower()),
+        escape(origin.to_ascii_lower()),
         keys.iter().any(|key| signs(&key)),
         verifies(&key_records) && verifies(&[zone.soa_record()]),
         items.join(",")

@@ -95,7 +95,7 @@ fn an_event_survives_the_record() {
         .map(|(id, record)| QueryEvent::from_record(id, &record))
         .collect();
     assert_eq!(back.len(), 2);
-    assert_eq!(back[0].to_json(), event.to_json());
+    assert_eq!(back[0].json().to_string(), event.json().to_string());
     assert_eq!(back[1].qtype, "AAAA");
     assert_eq!(back[1].rcode, "NXDOMAIN");
     assert_eq!(back[1].upstream, "");

@@ -55,21 +55,17 @@ impl ControlDeps {
 
     pub(super) fn listeners_status(&self) -> String {
         use onetdns_core::MutexExt;
-        let esc = onetdns_core::json::escape;
-        let items: Vec<String> = self
-            .listener_reg
-            .lock_recover()
-            .iter()
-            .map(|(proto, configured, bound)| {
-                format!(
-                    "{{\"protocol\":{},\"configured\":{},\"bound\":{},\"state\":\"listening\"}}",
-                    esc(proto),
-                    esc(configured),
-                    esc(bound)
-                )
-            })
-            .collect();
-        format!("[{}]", items.join(","))
+        let listeners = self.listener_reg.lock_recover();
+        let listeners = array(listeners.iter(), |(proto, configured, bound), out| {
+            write!(
+                out,
+                "{{\"protocol\":{},\"configured\":{},\"bound\":{},\"state\":\"listening\"}}",
+                escape(proto),
+                escape(configured),
+                escape(bound)
+            )
+        });
+        listeners.to_string()
     }
 
     pub(super) fn jobs_list(&self) -> String {
@@ -111,42 +107,47 @@ pub(super) fn cluster_propose(body: &str) -> Result<String, String> {
     ))
 }
 
-pub(super) fn metrics_extra() -> String {
-    let mut s = String::new();
+pub(super) fn metrics_extra(out: &mut dyn Write) -> fmt::Result {
     let failures = onetdns_runtime::observe::snapshot();
     if !failures.is_empty() {
-        s.push_str(
+        out.write_str(
             "# TYPE onetdns_transport_errors_total counter\n# HELP onetdns_transport_errors_total Total handling failures by transport stage\n",
-        );
-        for (transport, stage, count) in failures {
-            s.push_str(&format!(
-                "onetdns_transport_errors_total{{transport=\"{transport}\",stage=\"{stage}\"}} {count}\n"
-            ));
-        }
+        )?;
     }
-
+    for (transport, stage, count) in failures {
+        writeln!(
+            out,
+            "onetdns_transport_errors_total{{transport=\"{transport}\",stage=\"{stage}\"}} {count}"
+        )?;
+    }
     let bogus = native::DNSSEC_BOGUS_TOTAL.load(Ordering::Relaxed)
         + onetdns_recurse::validation_bogus_total();
-    if bogus > 0 {
-        s.push_str(
-            "# TYPE onetdns_dnssec_bogus_total counter\n# HELP onetdns_dnssec_bogus_total Responses blocked because DNSSEC validation failed\n",
-        );
-        s.push_str(&format!("onetdns_dnssec_bogus_total {bogus}\n"));
-    }
-
     let (batches, datagrams) = onetdns_runtime::recv_batch_counters();
-    if batches > 0 {
-        s.push_str(
-            "# TYPE onetdns_udp_recv_batches_total counter\n# HELP onetdns_udp_recv_batches_total UDP batch receive calls\n",
-        );
-        s.push_str(&format!("onetdns_udp_recv_batches_total {batches}\n"));
-        s.push_str(
-            "# TYPE onetdns_udp_recv_datagrams_total counter\n# HELP onetdns_udp_recv_datagrams_total Datagrams returned by those calls\n",
-        );
-        s.push_str(&format!("onetdns_udp_recv_datagrams_total {datagrams}\n"));
+    for (name, help, count) in [
+        (
+            "onetdns_dnssec_bogus_total",
+            "Responses blocked because DNSSEC validation failed",
+            bogus,
+        ),
+        (
+            "onetdns_udp_recv_batches_total",
+            "UDP batch receive calls",
+            batches,
+        ),
+        (
+            "onetdns_udp_recv_datagrams_total",
+            "Datagrams returned by those calls",
+            datagrams,
+        ),
+    ] {
+        if count > 0 {
+            write!(
+                out,
+                "# TYPE {name} counter\n# HELP {name} {help}\n{name} {count}\n"
+            )?;
+        }
     }
-
-    s
+    Ok(())
 }
 
 /// In process: what intercepts port 53, such as a VPN, also takes queries to itself.
@@ -155,7 +156,6 @@ fn resolve_probe(
     listeners: &[SocketAddr],
     body: &str,
 ) -> Result<String, String> {
-    let esc = onetdns_core::json::escape;
     let j = onetdns_core::json::parse(body)
         .map_err(|error| format!("Invalid JSON request body: {error}"))?;
     let qname = j
@@ -212,34 +212,33 @@ fn resolve_probe(
         .ok_or("This server dropped the query without answering")?;
     let elapsed_ms = started.elapsed().as_millis();
 
-    let record_json = |record: &onetdns_proto::Record| {
-        format!(
+    let write_record = |record: &onetdns_proto::Record, out: &mut fmt::Formatter<'_>| {
+        write!(
+            out,
             "{{\"name\":{},\"type\":{},\"ttl\":{},\"data\":{}}}",
-            esc(&record.name.to_string()),
-            esc(&record.rtype.text()),
+            escape(record.name.to_string()),
+            escape(record.rtype.text()),
             record.ttl,
-            esc(&onetdns_authority::rdata_text(
+            escape(onetdns_authority::rdata_text(
                 &record.on_wire(&mut Vec::new())
             ))
         )
     };
-    let answers: Vec<String> = response.answers.iter().map(record_json).collect();
-    let authorities: Vec<String> = response.authorities.iter().map(record_json).collect();
     Ok(format!(
-        "{{\"qname\":{},\"qtype\":{},\"client\":{},\"transport\":{},\"rcode\":{},\"authentic_data\":{},\"truncated\":{},\"elapsed_ms\":{},\"server\":{},\"answers\":[{}],\"authorities\":[{}]}}",
-        esc(qname),
-        esc(&qtype_text),
-        esc(&ctx.src.ip().to_string()),
-        esc(onetdns_core::Transport::Do53Tcp.name()),
-        esc(&native::rcode_str(onetdns_proto::ResponseCode(
+        "{{\"qname\":{},\"qtype\":{},\"client\":{},\"transport\":{},\"rcode\":{},\"authentic_data\":{},\"truncated\":{},\"elapsed_ms\":{},\"server\":{},\"answers\":{},\"authorities\":{}}}",
+        escape(qname),
+        escape(&qtype_text),
+        escape(ctx.src.ip()),
+        escape(onetdns_core::Transport::Do53Tcp.name()),
+        escape(native::rcode_str(onetdns_proto::ResponseCode(
             response.header.rcode
         ))),
         response.header.authentic_data,
         response.header.truncated,
         elapsed_ms,
-        esc(&target.to_string()),
-        answers.join(","),
-        authorities.join(",")
+        escape(target),
+        array(&response.answers, write_record),
+        array(&response.authorities, write_record)
     ))
 }
 

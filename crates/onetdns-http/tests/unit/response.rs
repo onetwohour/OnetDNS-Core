@@ -112,7 +112,7 @@ fn only_what_is_kept_takes_memory() {
     let json = |text: &str| read(&[b"HTTP/1.1 200 OK\r\n\r\n", text.as_bytes()].concat());
     let parsed = json("{\"a\":[1,2]}").unwrap().into_json().unwrap();
     assert_eq!(budget.used(), json::memory_bound("{\"a\":[1,2]}"));
-    assert_eq!(parsed.to_text(), "{\"a\":[1,2]}");
+    assert_eq!(parsed.to_string(), "{\"a\":[1,2]}");
     drop(parsed);
     assert!(matches!(
         json(&format!("[{}]", "{},".repeat(1000)))
@@ -131,7 +131,7 @@ fn a_long_array_takes_no_more_than_its_largest_element() {
         let stream = Box::new(Cursor::new(raw.into_bytes()));
         let mut elements = Vec::new();
         Resp::read(stream, None, Share::new(budget.clone()))?
-            .for_each_json(|element| elements.push(element.to_text()))?;
+            .for_each_json(|element| elements.push(element.to_string()))?;
         Ok::<_, HttpError>(elements)
     };
     for text in [
@@ -145,7 +145,7 @@ fn a_long_array_takes_no_more_than_its_largest_element() {
             .as_array()
             .unwrap()
             .iter()
-            .map(Json::to_text)
+            .map(Json::to_string)
             .collect();
         assert_eq!(elements(text).unwrap(), whole, "{text}");
     }

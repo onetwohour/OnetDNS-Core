@@ -6,7 +6,7 @@ mod status;
 mod write_lock;
 
 pub(crate) use status::{
-    config_status_json, file_runs, saved_config, saved_config_etag, SavedText, StatusMemo,
+    config_status_json, file_runs, saved_config_etag, write_saved_config, SavedText, StatusMemo,
 };
 pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 
@@ -185,18 +185,12 @@ pub(crate) struct ConfigApplyResult {
 
 impl ConfigApplyResult {
     pub(crate) fn json_fields(&self) -> String {
-        let changed = self
-            .changed
-            .iter()
-            .map(|key| onetdns_core::json::escape(key))
-            .collect::<Vec<_>>()
-            .join(",");
         format!(
-            "\"mode\":\"{}\",\"restart_required\":{},\"reloading\":{},\"changed\":[{}]",
+            "\"mode\":\"{}\",\"restart_required\":{},\"reloading\":{},\"changed\":{}",
             self.mode.as_str(),
             self.mode.restart_required(),
             self.mode.restart_required(),
-            changed
+            onetdns_core::json::strings(&self.changed)
         )
     }
 }

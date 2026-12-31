@@ -4,7 +4,6 @@ use std::net::TcpStream;
 use std::sync::mpsc;
 use std::sync::Mutex;
 
-use onetdns_core::memory::Share;
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::test_sockets::deadline_connect;
 use onetdns_core::{HttpsOrigin, MutexExt};
@@ -13,7 +12,9 @@ use onetdns_runtime::stream::StreamListener;
 
 use crate::api::caller::{control_caller, HostRejection, ProxyPolicy, Route};
 use crate::api::http::SECURE_SESSION_COOKIE;
-use crate::api::testing::{control_error_count, exchange, proxied_policy, serve, test_state};
+use crate::api::testing::{
+    control_error_count, exchange, proxied_policy, serve, test_state, TEST_REQUEST_BYTES,
+};
 
 const HEALTH: &[u8] = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
@@ -94,7 +95,7 @@ fn a_response_of_several_pieces_arrives_whole() {
     let mut st = test_state("adm", "ro");
     let backup = "x".repeat(3 * MAX_DNS_WIRE_LEN);
     let exported = backup.clone();
-    Arc::get_mut(&mut st.controls).unwrap().export = Box::new(move || exported.clone());
+    Arc::get_mut(&mut st.controls).unwrap().export = Box::new(move |out| out.write_str(&exported));
     let request = "GET /v1/backup HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\r\n";
     let response = exchange(&st, request);
     assert!(
@@ -107,7 +108,7 @@ fn a_response_of_several_pieces_arrives_whole() {
 #[test]
 fn a_request_whose_handling_panics_is_answered() {
     let mut st = test_state("adm", "ro");
-    Arc::get_mut(&mut st.controls).unwrap().export = Box::new(|| panic!("시험이 낸 패닉"));
+    Arc::get_mut(&mut st.controls).unwrap().export = Box::new(|_| panic!("시험이 낸 패닉"));
     let request = "GET /v1/backup HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\r\n";
     let failed = exchange(&st, request);
     assert!(failed.starts_with("HTTP/1.1 500 "), "{failed}");
@@ -124,24 +125,40 @@ fn shared() -> Arc<ControlServer> {
     ControlServer::new(state)
 }
 
+fn relayed(
+    web: &Arc<ControlServer>,
+    connections: &Arc<Budget>,
+    [host, path, length]: [&str; 3],
+    peer: &str,
+) -> (&'static str, String) {
+    let lines = [
+        (":method", "GET"),
+        (":authority", host),
+        (":path", path),
+        ("content-length", length),
+    ];
+    let lines = lines
+        .iter()
+        .map(|(name, value)| (name.as_bytes(), value.as_bytes()));
+    let response = match web.admit(lines, connections, peer.parse().unwrap(), 443) {
+        Ok(request) => request.answer().unwrap(),
+        Err(response) => response,
+    };
+    let (code, _, body) = response.into_parts();
+    (code, String::from_utf8(body.to_vec()).unwrap())
+}
+
 #[test]
 fn a_relayed_request_gets_the_https_listeners_answer() {
-    let web = shared();
-    let ask = |host: &str, peer: &str| {
-        let request = format!("GET /v1/auth HTTP/1.1\r\nhost: {host}\r\n\r\n");
-        let mut received = Buffer::new(Share::new(web.requests().clone()));
-        assert!(received.extend(request.as_bytes(), request.len()));
-        String::from_utf8(web.answer(received, peer.parse().unwrap(), 443)).unwrap()
-    };
-    let answered = ask("admin.example.com", "127.0.0.9:50000");
-    assert!(answered.starts_with("HTTP/1.1 200 OK"), "{answered}");
+    let (web, connections) = (shared(), Arc::new(Budget::new(TEST_REQUEST_BYTES)));
+    let ask = |host, peer| relayed(&web, &connections, [host, "/v1/auth", "0"], peer);
+    let (code, answered) = ask("admin.example.com", "127.0.0.9:50000");
+    assert_eq!(code, "200", "{answered}");
     assert!(answered.contains("\"route\":\"https\""), "{answered}");
-    let loopback = ask("127.0.0.1:443", "127.0.0.9:50000");
-    assert!(loopback.starts_with("HTTP/1.1 421 "), "{loopback}");
-    let outside = ask("admin.example.com", "203.0.113.5:50000");
-    assert!(outside.starts_with("HTTP/1.1 403 "), "{outside}");
+    assert_eq!(ask("127.0.0.1:443", "127.0.0.9:50000").0, "421");
+    assert_eq!(ask("admin.example.com", "203.0.113.5:50000").0, "403");
     assert_eq!(
-        web.requests().used(),
+        connections.used(),
         0,
         "답한 요청의 메모리를 놓지 않았습니다"
     );
@@ -149,20 +166,22 @@ fn a_relayed_request_gets_the_https_listeners_answer() {
 
 #[test]
 fn a_relayed_refusal_is_recorded_as_on_the_https_listener() {
-    let web = shared();
-    let peer: SocketAddr = "127.0.0.9:50000".parse().unwrap();
+    let (web, connections) = (shared(), Arc::new(Budget::new(TEST_REQUEST_BYTES)));
+    let ask = |length: &str| {
+        let line = ["admin.example.com", "/v1/auth", length];
+        relayed(&web, &connections, line, "127.0.0.9:50000").0
+    };
     let too_large = control_error_count("body_too_large");
-    let overloaded = control_error_count("request_budget");
-
-    let response = String::from_utf8(web.too_large(1 << 20, peer)).unwrap();
-    assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+    assert_eq!(ask(&TEST_REQUEST_BYTES.to_string()), "413");
     assert!(
         control_error_count("body_too_large") > too_large,
         "너무 큰 요청을 기록하지 않았습니다"
     );
-    let response = String::from_utf8(web.overloaded(peer)).unwrap();
-    assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
-    assert!(response.contains("Retry-After: 1\r\n"), "{response}");
+    let overloaded = control_error_count("request_budget");
+    let others = [(); 2].map(|()| Share::new(connections.clone()));
+    others[0].charge(0, TEST_REQUEST_BYTES);
+    others[1].charge(0, 1);
+    assert_eq!(ask("0"), "503");
     assert!(
         control_error_count("request_budget") > overloaded,
         "메모리가 모자라 거절한 요청을 기록하지 않았습니다"

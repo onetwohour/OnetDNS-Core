@@ -64,6 +64,11 @@ pub trait Session {
         0
     }
 
+    /// What it holds besides and pays for itself, out of the budget of the connections.
+    fn paid(&self) -> usize {
+        0
+    }
+
     /// The connection closes once it is idle.
     fn stop(&mut self, _out: &mut Vec<u8>) {}
 

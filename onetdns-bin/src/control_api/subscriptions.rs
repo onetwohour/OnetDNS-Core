@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use super::*;
 use crate::filters::sources::{self, Claim, Kind, Source, Status, LIST_REFRESH_BUSY};
 use onetdns_control::{ApiResponse, FilterApply};
-use onetdns_core::json::escape;
 
 const SUBSCRIPTIONS_PATH: &str = "/v1/filter/subscriptions";
 
@@ -130,36 +129,38 @@ fn response_error(response: &ApiResponse) -> String {
         .unwrap_or_else(|| response.2.clone())
 }
 
-fn list_json(
+fn write_list(
+    out: &mut dyn Write,
     url: &str,
     title: &str,
     enabled: bool,
     preset: Option<&str>,
     status: &Status,
-) -> String {
+) -> fmt::Result {
     let (own_title, rules, updated_unix) = status.saved.as_ref().map_or(("", 0, 0), |saved| {
         (saved.title.as_str(), saved.rules, saved.updated_unix)
     });
     let title = if title.is_empty() { own_title } else { title };
-    let mut json = format!(
+    write!(
+        out,
         "{{\"url\":{},\"title\":{},\"enabled\":{enabled},\"rules\":{rules},\"updated_unix\":{updated_unix}",
         escape(url),
         escape(title)
-    );
+    )?;
     if let Some(preset) = preset {
-        json.push_str(&format!(",\"preset\":{}", escape(preset)));
+        write!(out, ",\"preset\":{}", escape(preset))?;
     }
     if let Some(error) = status.left_out.as_ref().or(status.error.as_ref()) {
-        json.push_str(&format!(",\"error\":{}", escape(error)));
+        write!(out, ",\"error\":{}", escape(error))?;
     }
-    json.push('}');
-    json
+    out.write_char('}')
 }
 
 impl ControlDeps {
-    pub(super) fn subscriptions_list(&self) -> String {
+    pub(super) fn subscriptions_list(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
-        let mut rules = 0;
+        out.write_str("{\"lists\":[")?;
+        let (mut count, mut rules) = (0, 0);
         let mut row = |url: &str, title: &str, enabled: bool, preset: Option<&str>| {
             let source = Source::blocklist(url);
             self.filters.sources.adopt(std::slice::from_ref(&source));
@@ -167,9 +168,12 @@ impl ControlDeps {
             if enabled {
                 rules += status.applied_rules();
             }
-            list_json(url, title, enabled, preset, &status)
+            if count > 0 {
+                out.write_char(',')?;
+            }
+            count += 1;
+            write_list(out, url, title, enabled, preset, &status)
         };
-        let mut lists = Vec::new();
         let mut seen = HashSet::new();
         let mut enabled_urls = HashSet::new();
         let titles = cfg.blocklist_titles.iter().map(String::as_str);
@@ -185,19 +189,15 @@ impl ControlDeps {
             if enabled {
                 enabled_urls.insert(url.as_str());
             }
-            lists.push(row(url, title, enabled, None));
+            row(url, title, enabled, None)?;
         }
         for (url, preset) in sources::presets(&cfg) {
             // A subscription that is turned off does not turn the preset off.
             if enabled_urls.insert(url) {
-                lists.push(row(url, "", true, Some(preset)));
+                row(url, "", true, Some(preset))?;
             }
         }
-        format!(
-            "{{\"count\":{},\"block_domains\":{rules},\"lists\":[{}]}}",
-            lists.len(),
-            lists.join(",")
-        )
+        write!(out, "],\"count\":{count},\"block_domains\":{rules}}}")
     }
 
     /// Downloads first, so a list that cannot be downloaded is not saved.

@@ -1,14 +1,14 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use onetdns_core::memory::{Budget, Buffer};
+use onetdns_core::memory::{Budget, Buffer, Share};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::frame::{self, flags, frame_type, settings};
 use crate::hpack::{self, Decoder};
-use crate::server::{DohAnswer, Refusal, TestServer, TestWeb, Web};
+use crate::server::{AppResponse, DohAnswer, TestServer, Web, WebRequest};
 use crate::testing::{read_frame, send_frame};
 use crate::wire::{strip_headers, strip_padding};
 use crate::{Fields, H2Error};
@@ -134,49 +134,84 @@ pub(super) fn h1_request(addr: std::net::SocketAddr, raw: &[u8]) -> Vec<u8> {
     resp
 }
 
+pub(super) type Seen = Vec<(Fields, Vec<u8>)>;
+
 pub(super) struct FixedWeb {
-    pub(super) seen: std::sync::Mutex<Vec<Vec<u8>>>,
-    pub(super) refused: std::sync::Mutex<Vec<Refusal>>,
-    response: Vec<u8>,
-    pub(super) requests: Arc<Budget>,
+    pub(super) seen: Arc<Mutex<Seen>>,
+    response: &'static [u8],
+    longest: usize,
+}
+
+struct FixedRequest {
+    seen: Arc<Mutex<Seen>>,
+    response: &'static [u8],
+    longest: usize,
+    headers: Fields,
+    body: Buffer,
 }
 
 const TOO_LARGE: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 5\r\n\r\nlarge";
 const OVERLOADED: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 4\r\n\r\nbusy";
 
-impl Web for FixedWeb {
-    fn requests(&self) -> &Arc<Budget> {
-        &self.requests
-    }
-
-    fn refuse(&self, refusal: Refusal) -> Vec<u8> {
-        self.refused.lock().unwrap().push(refusal);
-        match refusal {
-            Refusal::TooLarge(_) => TOO_LARGE,
-            Refusal::Overloaded => OVERLOADED,
-        }
-        .to_vec()
+impl FixedWeb {
+    pub(super) fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.seen) == 1
     }
 }
 
-impl TestWeb for FixedWeb {
-    fn answer(&self, request: Buffer) -> Vec<u8> {
-        self.seen.lock().unwrap().push(request.into_parts().0);
-        self.response.clone()
+impl Web for FixedWeb {
+    fn admit(
+        &self,
+        headers: &Fields,
+        connections: &Arc<Budget>,
+    ) -> Result<Box<dyn WebRequest>, AppResponse<'static>> {
+        let request = FixedRequest {
+            seen: self.seen.clone(),
+            response: self.response,
+            longest: self.longest,
+            headers: headers.clone(),
+            body: Buffer::new(Share::new(connections.clone())),
+        };
+        let held = size_of::<FixedRequest>() + request.headers.retained_bytes();
+        if request.body.share().resize(0, held) {
+            Ok(Box::new(request))
+        } else {
+            Err(AppResponse::of_http1(OVERLOADED))
+        }
+    }
+}
+
+impl WebRequest for FixedRequest {
+    fn paid(&self) -> usize {
+        self.body.share().held()
+    }
+
+    fn take(&mut self, more: &[u8]) -> Result<(), AppResponse<'static>> {
+        let fits = self.body.len() + more.len() <= self.longest;
+        if fits && self.body.extend(more, self.longest) {
+            Ok(())
+        } else {
+            Err(AppResponse::of_http1(TOO_LARGE))
+        }
+    }
+
+    fn answer(self: Box<Self>) -> AppResponse<'static> {
+        let seen = (self.headers, self.body.to_vec());
+        self.seen.lock().unwrap().push(seen);
+        AppResponse::of_http1(self.response)
     }
 }
 
 pub(super) fn fixed_web(response: Vec<u8>) -> Arc<FixedWeb> {
-    fixed_web_holding(response, 1 << 20)
+    fixed_web_taking(response, 1 << 20)
 }
 
-pub(super) fn fixed_web_holding(response: Vec<u8>, request_bytes: usize) -> Arc<FixedWeb> {
+pub(super) fn fixed_web_taking(response: Vec<u8>, longest: usize) -> Arc<FixedWeb> {
     Arc::new(FixedWeb {
-        seen: std::sync::Mutex::new(Vec::new()),
-        refused: std::sync::Mutex::new(Vec::new()),
-        response,
-        requests: Arc::new(Budget::new(request_bytes)),
+        seen: Arc::default(),
+        response: response.leak(),
+        longest,
     })
 }
 

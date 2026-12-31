@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::written;
 
 fn config(text: &str) -> Config {
     Config::from_toml_str(text).unwrap()
@@ -35,7 +36,7 @@ fn a_list_there_is_no_memory_for_says_so_before_how_its_download_failed() {
         ..Status::default()
     };
     let shows = |status: &Status, error: &str| {
-        let json = list_json("https://a.example", "", true, None, status);
+        let json = written(|out| write_list(out, "https://a.example", "", true, None, status));
         json.contains(&format!("\"error\":\"{error}\""))
     };
     assert!(shows(&status, "timed out"));

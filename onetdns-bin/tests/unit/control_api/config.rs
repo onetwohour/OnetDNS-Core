@@ -5,7 +5,7 @@ use onetdns_config::Config;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::SecretString;
 
-use crate::config::{config_status_json, file_runs, saved_config, saved_config_etag};
+use crate::config::{config_status_json, file_runs, saved_config_etag, write_saved_config};
 
 #[test]
 fn requests_reading_the_config_take_turns() {
@@ -24,7 +24,7 @@ fn requests_reading_the_config_take_turns() {
             },
         ),
         ("저장된 설정", |path, runtime| {
-            let _ = saved_config(Some(path), runtime);
+            let _ = write_saved_config(Some(path), runtime, &mut String::new());
         }),
         ("저장된 설정의 태그", |path, _| {
             let _ = saved_config_etag(Some(path));
@@ -79,4 +79,18 @@ fn a_value_with_a_unit_is_saved_as_written() {
     let cfg = onetdns_config::Config::from_toml_str(&text).unwrap();
     assert_eq!(cfg.querylog_retention_secs, 90 * 86_400);
     assert_eq!(cfg.querylog_max_bytes, 512 << 20);
+}
+
+#[test]
+fn a_change_report_tells_the_file_from_what_runs() {
+    let active = Config::from_toml_str("min_ttl = 10\nmax_ttl = 60\n").unwrap();
+    let file = "min_ttl = 20\nmax_ttl = 60\n";
+    let proposed = "min_ttl = 20\nblocked_response_ttl = 7\nrun_as_user = \"nobody\"\n";
+    assert_eq!(
+        super::change_report(&active, file, proposed).unwrap(),
+        "{\"added\":[\"blocked_response_ttl\",\"run_as_user\"],\"removed\":[\"max_ttl\"],\"changed\":[],\
+          \"effective_changed\":[\"blocked_response_ttl\",\"max_ttl\",\"min_ttl\",\"run_as_user\"],\
+          \"hot_reload\":[\"blocked_response_ttl\",\"max_ttl\",\"min_ttl\"],\
+          \"service_restart\":[\"run_as_user\"],\"restart_required\":true}"
+    );
 }

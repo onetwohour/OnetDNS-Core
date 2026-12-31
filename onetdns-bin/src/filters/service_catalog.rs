@@ -116,7 +116,7 @@ fn fetch(
         return Ok(false);
     }
     if let Some(dir) = cache_dir {
-        let text = received.to_text();
+        let text = received.to_string();
         if let Err(error) = std::fs::create_dir_all(dir)
             .and_then(|()| crate::atomic_file::atomic_write(&dir.join(CACHE_FILE), text.as_bytes()))
         {

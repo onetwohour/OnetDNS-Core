@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use onetdns_core::json::escape;
+use onetdns_core::json::{array, escape};
 use onetdns_core::{IpNet, SecretString};
 
 use super::formats::{normalized_dns_name, valid_dns_name};
@@ -702,22 +702,17 @@ impl Item for WasmPluginConfig {
     }
 
     fn show(plugins: &[Self], key: &str, out: &mut Shown) {
-        let plugins: Vec<String> = plugins
-            .iter()
-            .map(|plugin| {
-                let mut object =
-                    format!("{{\"path\":{}", escape(&plugin.path.display().to_string()));
-                if let Some(name) = &plugin.name {
-                    object.push_str(&format!(",\"name\":{}", escape(name)));
-                }
-                if let Some(mode) = &plugin.fail_mode {
-                    object.push_str(&format!(",\"fail_mode\":{}", escape(mode)));
-                }
-                object.push('}');
-                object
-            })
-            .collect();
-        out.raw(key, format_args!("[{}]", plugins.join(",")));
+        let plugins = array(plugins, |plugin, out| {
+            write!(out, "{{\"path\":{}", escape(plugin.path.display()))?;
+            if let Some(name) = &plugin.name {
+                write!(out, ",\"name\":{}", escape(name))?;
+            }
+            if let Some(mode) = &plugin.fail_mode {
+                write!(out, ",\"fail_mode\":{}", escape(mode))?;
+            }
+            out.write_str("}")
+        });
+        out.raw(key, plugins);
     }
 }
 

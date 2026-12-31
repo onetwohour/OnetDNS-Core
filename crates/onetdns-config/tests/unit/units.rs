@@ -51,7 +51,7 @@ fn values_with_a_wrong_unit_are_refused() {
 
 #[test]
 fn the_schema_lists_the_units_a_field_takes() {
-    let fields = onetdns_core::json::parse(&crate::schema::schema_json()).unwrap();
+    let fields = onetdns_core::json::parse(&crate::schema::schema_json().to_string()).unwrap();
     let units = |key: &str| {
         let field = fields
             .as_array()
@@ -59,7 +59,7 @@ fn the_schema_lists_the_units_a_field_takes() {
             .iter()
             .find(|field| field.get("key").and_then(|k| k.as_str()) == Some(key))
             .unwrap_or_else(|| panic!("{key} 가 스키마에 없다"));
-        field.get("units").unwrap().to_text()
+        field.get("units").unwrap().to_string()
     };
     assert_eq!(
         units("querylog_retention_secs"),

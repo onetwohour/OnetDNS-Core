@@ -4,7 +4,7 @@ use super::*;
 fn items_marks_exactly_the_arrays_that_take_integers() {
     use crate::Config;
     use onetdns_core::json::{parse, Json};
-    let schema = parse(&schema_json()).unwrap();
+    let schema = parse(&schema_json().to_string()).unwrap();
     for field in schema.as_array().unwrap() {
         if field.get("kind").and_then(Json::as_str) != Some("array") {
             continue;
@@ -25,7 +25,7 @@ fn items_marks_exactly_the_arrays_that_take_integers() {
 #[test]
 fn nullable_marks_only_settings_without_a_default() {
     use onetdns_core::json::{parse, Json};
-    let schema = parse(&schema_json()).unwrap();
+    let schema = parse(&schema_json().to_string()).unwrap();
     let nullable = |key: &str| {
         schema
             .as_array()
@@ -67,7 +67,7 @@ fn the_unit_column_carries_only_units() {
 
 #[test]
 fn schema_omits_removed_keys_and_lifecycle_metadata() {
-    let json = schema_json();
+    let json = schema_json().to_string();
     assert!(!json.contains("recursive_auto_fallback"));
     assert!(!json.contains("recursive_probe_interval_secs"));
     assert!(!json.contains("recursive_probe_max_backoff_secs"));
@@ -78,7 +78,7 @@ fn schema_omits_removed_keys_and_lifecycle_metadata() {
 
 #[test]
 fn every_text_is_published_in_every_language() {
-    let schema = onetdns_core::json::parse(&schema_json()).unwrap();
+    let schema = onetdns_core::json::parse(&schema_json().to_string()).unwrap();
     let fields = schema.as_array().unwrap();
     assert_eq!(fields.len(), KEYS.len());
     for (field, key) in fields.iter().zip(KEYS) {

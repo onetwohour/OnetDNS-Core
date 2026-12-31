@@ -135,7 +135,7 @@ impl EtcdZoneSource {
         let body = format!(
             "{{\"name\":{},\"password\":{}}}",
             onetdns_core::json::escape(user),
-            onetdns_core::json::escape(pass)
+            onetdns_core::json::escape(pass.as_str())
         );
         let answer = self.request(AUTHENTICATE, &body)?;
         let token = answer

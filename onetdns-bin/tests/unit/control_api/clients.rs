@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::written;
 
 #[test]
 fn the_list_marks_the_entries_that_route_queries() {
@@ -8,7 +9,7 @@ fn the_list_marks_the_entries_that_route_queries() {
          [[clients]]\nname = \"c\"\nids = [\"10.0.0.3/32\"]\n",
     )
     .unwrap();
-    let list = onetdns_core::json::parse(&clients_json(&cfg, &[])).unwrap();
+    let list = onetdns_core::json::parse(&written(|out| write_clients(&cfg, &[], out))).unwrap();
     let routing: Vec<Option<bool>> = list
         .as_array()
         .unwrap()

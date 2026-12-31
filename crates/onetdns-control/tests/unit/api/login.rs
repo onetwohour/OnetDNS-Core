@@ -64,7 +64,7 @@ fn first_run_setup_creates_one_admin_and_then_closes() {
         first.lines().next().unwrap_or_default()
     );
     assert!(
-        first.contains("Set-Cookie: onetdns_session="),
+        first.contains("set-cookie: onetdns_session="),
         "계정을 만들고 로그인되지 않음: {first}"
     );
     assert_eq!(
@@ -110,7 +110,7 @@ fn call_session(st: &AppState, m: &str, p: &str, session: &str, body: &str) -> (
     let answer = route(m, p, "", session, body, &Caller::direct(None), st);
     (
         status_code(answer.status),
-        String::from_utf8(answer.body.into_owned()).expect("텍스트 응답"),
+        String::from_utf8(answer.body.to_vec()).expect("텍스트 응답"),
     )
 }
 
@@ -232,7 +232,7 @@ fn a_proxied_sign_in_gets_a_secure_host_cookie() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let cookie = response
         .lines()
-        .find_map(|line| line.strip_prefix("Set-Cookie: "))
+        .find_map(|line| line.strip_prefix("set-cookie: "))
         .expect("세션 쿠키가 없음");
     assert!(
         cookie.starts_with("__Host-onetdns_session=") && cookie.contains("Secure;"),
@@ -295,7 +295,7 @@ fn first_account_setup_through_the_proxy_needs_the_code() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(st.auth.has_users());
     assert!(
-        response.contains("Set-Cookie: __Host-onetdns_session="),
+        response.contains("set-cookie: __Host-onetdns_session="),
         "{response}"
     );
 }

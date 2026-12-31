@@ -73,6 +73,9 @@ pub struct Ready {
     pub tag: u32,
 }
 
+/// The most events of one wait, which adds a sixty-fourth to the calls they cost anyway.
+pub const EVENTS: usize = 64;
+
 /// Set for whoever waits on a poller, clear for a reactor that shares it.
 pub const WAITER: u32 = 1 << (u32::BITS - 1);
 

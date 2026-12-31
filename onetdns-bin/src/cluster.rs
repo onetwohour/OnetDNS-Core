@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use onetdns_cluster::transport::{ApplyError, Peer, RaftHandle, RaftServer, StateMachine};
 use onetdns_config::{Config, RaftPeer};
+use onetdns_core::json::{escape, nullable};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::INITIAL_TIMEOUT;
 use onetdns_core::{to_hex, MutexExt};
@@ -917,7 +918,7 @@ const MAX_RAFT_COMMAND_BYTES: usize =
 
 fn raft_command(patch: onetdns_core::json::Json) -> Vec<u8> {
     onetdns_core::json::Json::Obj(vec![("patch".to_string(), patch)])
-        .to_text()
+        .to_string()
         .into_bytes()
 }
 
@@ -1026,12 +1027,6 @@ pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
         (Some(key), Some(listen)) => Some(format!("{}@{listen}#{key}", config.cluster_node_id)),
         _ => None,
     };
-    let text = |value: Option<String>| {
-        value.map_or_else(
-            || "null".to_string(),
-            |value| onetdns_core::json::escape(&value),
-        )
-    };
     let Some(fields) = status.trim_end().strip_suffix('}') else {
         return status.to_string();
     };
@@ -1043,8 +1038,8 @@ pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
     format!(
         "{fields}{comma}\"identity\":{{\"node_id\":{},\"public_key\":{},\"peer_entry\":{}}}}}",
         config.cluster_node_id,
-        text(public_key),
-        text(peer_entry)
+        nullable(public_key.map(escape)),
+        nullable(peer_entry.map(escape))
     )
 }
 

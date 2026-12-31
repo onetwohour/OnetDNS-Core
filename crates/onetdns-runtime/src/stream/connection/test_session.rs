@@ -63,7 +63,7 @@ pub struct TestQueries {
     start: Instant,
     now: Now,
     handler: Arc<dyn Handler>,
-    connections: Arc<ConnectionLimiter>,
+    pub connections: Arc<ConnectionLimiter>,
     spares: Arc<Spares>,
     in_flight: InFlight,
     writer: Writer,

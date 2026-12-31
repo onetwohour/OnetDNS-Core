@@ -1,16 +1,16 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
-use crate::api::controls::{Controls, SavedConfig};
-use crate::api::testing::{exchange, test_state};
+use crate::api::controls::Controls;
+use crate::api::testing::{exchange, test_state, written};
 use crate::api::AppState;
 
 fn server(file: &Arc<Mutex<String>>) -> AppState {
     let mut controls = Controls::noop();
     let read = file.clone();
-    controls.config_desired = Box::new(move || SavedConfig {
-        json: "{}".to_string(),
-        etag: Some(config_etag(&read.lock().unwrap())),
+    controls.config_desired = Box::new(move |out| {
+        out.write_str("{}").unwrap();
+        Some(config_etag(&read.lock().unwrap()))
     });
     let read = file.clone();
     controls.config_etag = Box::new(move || Some(config_etag(&read.lock().unwrap())));
@@ -37,7 +37,7 @@ fn send(st: &AppState, line: &str, headers: &str, body: &str) -> String {
 }
 
 fn etag(response: &str) -> String {
-    let field = "\r\nETag: \"";
+    let field = "\r\netag: \"";
     let tag = &response[response.find(field).expect(response) + field.len()..];
     tag[..tag.find('"').unwrap()].to_string()
 }
@@ -64,7 +64,7 @@ fn a_change_made_from_a_stale_read_is_refused() {
         "낡은 태그로 보낸 변경이 저장됐습니다"
     );
     assert!(
-        st.audit.json().contains("\"status\":412"),
+        written(|out| st.audit.write_json(out)).contains("\"status\":412"),
         "412 가 감사 로그에 없습니다"
     );
 

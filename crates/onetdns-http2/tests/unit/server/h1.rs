@@ -385,7 +385,7 @@ fn post_bodies_are_read_by_their_declared_length() {
     let too_long = format!("Content-Length: {}\r\n", MAX_DNS_MESSAGE + 1);
     let past_budget = format!(
         "POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\n\r\n",
-        Holder::DohRequests.bytes() + 1
+        onetdns_core::memory::Holder::Connections.bytes() + 1
     );
     for (label, request, status) in [
         ("길이 없음", post("", "dns"), "411"),

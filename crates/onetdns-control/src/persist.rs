@@ -144,19 +144,10 @@ fn write_count(s: &mut String, name: &str, count: u64) {
 }
 
 fn write_pairs<K: std::fmt::Display>(s: &mut String, key: &str, map: &HashMap<K, u64>) {
-    s.push_str(&json::escape(key));
-    s.push_str(":[");
-    for (i, (k, v)) in map.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('[');
-        s.push_str(&json::escape(&k.to_string()));
-        s.push(',');
-        s.push_str(&json::escape(&v.to_string()));
-        s.push(']');
-    }
-    s.push(']');
+    let pairs = json::array(map, |(k, v), out| {
+        write!(out, "[{},\"{v}\"]", json::escape(k))
+    });
+    let _ = write!(s, "{}:{pairs}", json::escape(key));
 }
 
 /// Applies nothing until the whole file parses.
@@ -312,7 +303,7 @@ pub(crate) fn encode_carried(
     s.push('{');
     write_count(&mut s, "next_event_id", next_event_id);
     if let Some(unread) = unread {
-        let path = json::escape(&unread.path.to_string_lossy());
+        let path = json::escape(unread.path.display());
         let _ = write!(s, ",\"unread_stats\":{{\"path\":{path},");
         write_count(&mut s, HANDOVER, unread.handover);
         if unread.read {

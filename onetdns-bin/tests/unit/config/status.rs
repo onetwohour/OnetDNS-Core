@@ -72,13 +72,19 @@ fn an_unchanged_file_is_not_read_into_a_config_again() {
     );
 }
 
+fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> (Option<String>, String) {
+    let mut json = String::new();
+    let etag = write_saved_config(path, runtime, &mut json);
+    (etag, json)
+}
+
 #[test]
 fn desired_config_reports_invalid_disk_file_instead_of_runtime_fallback() {
     let file = ConfigFile::new("backend = [broken");
     let runtime =
         Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
 
-    let desired = saved_config(Some(&file.path), &runtime).json;
+    let (_, desired) = saved_config(Some(&file.path), &runtime);
 
     assert!(desired.contains("\"_valid\":false"));
     assert!(desired.contains("\"_source\":\"disk\""));
@@ -92,20 +98,20 @@ fn the_saved_config_is_tagged_with_the_text_it_was_read_from() {
         Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
     let tag = || saved_config_etag(Some(&file.path));
 
-    let saved = saved_config(Some(&file.path), &runtime);
-    assert!(saved.etag.is_some());
-    assert_eq!(saved.etag, tag());
+    let (saved, _) = saved_config(Some(&file.path), &runtime);
+    assert!(saved.is_some());
+    assert_eq!(saved, tag());
     file.write("cache_size = 8192\n");
-    assert_ne!(tag(), saved.etag);
+    assert_ne!(tag(), saved);
     file.write("backend = [broken");
-    let broken = saved_config(Some(&file.path), &runtime);
-    assert!(broken.json.contains("\"_valid\":false"));
+    let (broken, json) = saved_config(Some(&file.path), &runtime);
+    assert!(json.contains("\"_valid\":false"));
     assert_eq!(
-        broken.etag,
+        broken,
         tag(),
         "a file that does not parse can still be fixed in place"
     );
-    assert_eq!(saved_config(None, &runtime).etag, None);
+    assert_eq!(saved_config(None, &runtime).0, None);
     assert_eq!(saved_config_etag(None), None);
 }
 

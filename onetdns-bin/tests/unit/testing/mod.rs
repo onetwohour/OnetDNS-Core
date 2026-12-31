@@ -19,6 +19,12 @@ type Inner = std::alloc::System;
 #[global_allocator]
 static ALLOCATOR: Counting<Inner> = Counting(Inner {});
 
+pub(crate) fn written(write: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result) -> String {
+    let mut text = String::new();
+    write(&mut text).unwrap();
+    text
+}
+
 pub(crate) fn error_count(transport: &str, stage: &str) -> u64 {
     let counts = observe::snapshot();
     let found = counts

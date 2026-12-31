@@ -125,7 +125,7 @@ fn retention_cutoff_us(retention_ms: u64) -> u64 {
     onetdns_core::unix_now_us().saturating_sub(retention_ms.saturating_mul(1_000))
 }
 
-fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> {
+fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> + Clone {
     let mut at = 0;
     std::iter::from_fn(move || {
         let record = RecordView::parse(bytes.get(at..)?)?;

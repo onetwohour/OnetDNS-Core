@@ -1,15 +1,16 @@
 use super::*;
 use crate::edge::{
-    apply_lease_sync, apply_static_add, apply_static_remove, leases_json, static_reservations_json,
+    apply_lease_sync, apply_static_add, apply_static_remove, write_leases,
+    write_static_reservations,
 };
 use onetdns_control::ChangeError;
 use onetdns_edge::dhcp::LeasePool;
 
 impl ControlDeps {
-    pub(super) fn dhcp_leases(&self) -> String {
+    pub(super) fn dhcp_leases(&self, out: &mut dyn Write) -> fmt::Result {
         let v4 = self.dhcp_slot.lock_recover().clone();
         let v6 = self.dhcp6_slot.lock_recover().clone();
-        leases_json(v4.as_ref(), v6.as_ref(), &self.vendor_db.load())
+        write_leases(v4.as_ref(), v6.as_ref(), &self.vendor_db.load(), out)
     }
 
     fn dhcp_pool(&self) -> Result<Arc<Mutex<LeasePool>>, String> {
@@ -21,9 +22,9 @@ impl ControlDeps {
         apply_lease_sync(&self.dhcp_pool()?, body)
     }
 
-    pub(super) fn dhcp_static_list(&self) -> String {
+    pub(super) fn dhcp_static_list(&self, out: &mut dyn Write) -> fmt::Result {
         let pool = self.dhcp_slot.lock_recover().clone();
-        static_reservations_json(pool.as_ref())
+        write_static_reservations(pool.as_ref(), out)
     }
 
     pub(super) fn dhcp_static_add(&self, body: &str) -> Result<String, ChangeError> {

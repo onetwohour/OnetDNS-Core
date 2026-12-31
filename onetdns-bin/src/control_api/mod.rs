@@ -16,6 +16,7 @@ mod zones;
 pub(crate) use accounts::issue_setup_code;
 pub(crate) use jobs::JobRegistry;
 
+use std::fmt::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_control::FilterApply;
+use onetdns_core::json::{array, escape, nullable, strings};
 use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
@@ -139,7 +141,7 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         allow_add: bind!(deps.allow_add(rule: &str)),
         service_set: bind!(deps.service_set(svc: &str, enable: bool, apply: FilterApply)),
         safesearch_set: bind!(deps.safesearch_set(enable: bool)),
-        export: bind!(deps.export()),
+        export: bind!(deps.export(out: &mut dyn Write)),
         import: bind!(deps.import(body: &str)),
         config_validate: bind!(deps.config_validate(toml: &str)),
         config_diff: bind!(deps.config_diff(proposed: &str)),
@@ -147,14 +149,14 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         config_apply: bind!(deps.config_apply(toml: &str)),
         config_parse_memory: onetdns_config::toml::memory_bound,
         config_set: bind!(deps.config_set(body: &str, apply: FilterApply)),
-        config_schema: bind!(deps.config_schema()),
+        config_schema: bind!(deps.config_schema(out: &mut dyn Write)),
         upstream_test: bind!(deps.upstream_test(body: &str)),
         cache_flush: bind!(deps.cache_flush()),
-        rewrites_list: bind!(deps.rewrites_list()),
+        rewrites_list: bind!(deps.rewrites_list(out: &mut dyn Write)),
         rewrite_add: bind!(deps.rewrite_add(body: &str, apply: FilterApply)),
         rewrite_delete: bind!(deps.rewrite_delete(body: &str, apply: FilterApply)),
-        services_catalog: bind!(deps.services_catalog()),
-        access_list: bind!(deps.access_list()),
+        services_catalog: bind!(deps.services_catalog(out: &mut dyn Write)),
+        access_list: bind!(deps.access_list(out: &mut dyn Write)),
         tls_status: bind!(deps.tls_status()),
         tls_validate: bind!(deps.tls_validate()),
         tls_configure: bind!(deps.tls_configure(body: &str)),
@@ -162,7 +164,7 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         client_stamps: bind!(deps.client_stamps(body: &str)),
         client_apple_profile: bind!(deps.client_apple_profile(body: &str)),
         acme_issue: bind!(deps.acme_issue(body: &str)),
-        tokens_list: bind!(deps.tokens_list()),
+        tokens_list: bind!(deps.tokens_list(out: &mut dyn Write)),
         token_add: bind!(deps.token_add(body: &str)),
         token_delete: bind!(deps.token_delete(body: &str)),
         config_rollback: bind!(deps.config_rollback()),
@@ -189,24 +191,24 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         metrics_extra: Box::new(runtime::metrics_extra),
         filter_report: bind!(deps.filter_report()),
         filter_top_rules: bind!(deps.filter_top_rules()),
-        filter_sources: bind!(deps.filter_sources()),
-        subscriptions_list: bind!(deps.subscriptions_list()),
+        filter_sources: bind!(deps.filter_sources(out: &mut dyn Write)),
+        subscriptions_list: bind!(deps.subscriptions_list(out: &mut dyn Write)),
         subscription_add: bind!(deps.subscription_add(body: &str)),
         subscription_remove: bind!(deps.subscription_remove(url: &str, apply: FilterApply)),
         subscription_update: bind!(deps.subscription_update(body: &str, apply: FilterApply)),
         subscription_refresh: bind!(deps.subscription_refresh(body: &str, apply: FilterApply)),
-        filter_rules_list: bind!(deps.filter_rules_list()),
+        filter_rules_list: bind!(deps.filter_rules_list(out: &mut dyn Write)),
         filter_rule_mutate: bind!(deps.filter_rule_mutate(body: &str, add: bool, apply: FilterApply)),
         filter_apply_status: bind!(deps.filter_apply_status()),
-        clients_list: bind!(deps.clients_list()),
-        upstreams_list: bind!(deps.upstreams_list()),
-        authority_encryption: bind!(deps.authority_encryption()),
+        clients_list: bind!(deps.clients_list(out: &mut dyn Write)),
+        upstreams_list: bind!(deps.upstreams_list(out: &mut dyn Write)),
+        authority_encryption: bind!(deps.authority_encryption(out: &mut dyn Write)),
         jobs_list: bind!(deps.jobs_list()),
         job_get: bind!(deps.job_get(id: u64)),
         job_refresh: bind!(deps.job_refresh()),
-        dhcp_leases: bind!(deps.dhcp_leases()),
+        dhcp_leases: bind!(deps.dhcp_leases(out: &mut dyn Write)),
         dhcp_lease_put: bind!(deps.dhcp_lease_put(body: &str)),
-        dhcp_static_list: bind!(deps.dhcp_static_list()),
+        dhcp_static_list: bind!(deps.dhcp_static_list(out: &mut dyn Write)),
         dhcp_static_add: bind!(deps.dhcp_static_add(body: &str)),
         dhcp_static_remove: bind!(deps.dhcp_static_remove(identity: &str)),
         client_add: bind!(deps.client_add(body: &str, apply: FilterApply)),
@@ -219,25 +221,17 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         upstream_add: bind!(deps.upstream_add(entry: &str)),
         upstream_remove: bind!(deps.upstream_remove(entry: &str)),
         plugins_metrics: bind!(deps.plugins_metrics()),
-        zones_list: bind!(deps.zones_list()),
-        zone_get: bind!(deps.zone_get(origin: &str)),
+        zones_list: bind!(deps.zones_list(out: &mut dyn Write)),
+        zone_get: bind!(deps.zone_get(origin: &str, out: &mut dyn Write)),
         zone_put: bind!(deps.zone_put(origin: &str, text: &str, only_new: bool)),
         zone_delete: bind!(deps.zone_delete(origin: &str)),
         zone_record_add: bind!(deps.zone_record_add(origin: &str, text: &str)),
         zone_record_delete: bind!(deps.zone_record_delete(origin: &str, body: &str)),
         zone_dnssec: bind!(deps.zone_dnssec(origin: &str)),
-        config_desired: bind!(deps.config_desired()),
+        config_desired: bind!(deps.config_desired(out: &mut dyn Write)),
         config_etag: bind!(deps.config_etag()),
-        config_effective: bind!(deps.config_effective()),
+        config_effective: bind!(deps.config_effective(out: &mut dyn Write)),
         config_status: bind!(deps.config_status()),
         config_reload: bind!(deps.config_reload()),
     }
-}
-
-fn json_str_array(items: &[String]) -> String {
-    let parts: Vec<String> = items
-        .iter()
-        .map(|s| onetdns_core::json::escape(s))
-        .collect();
-    format!("[{}]", parts.join(","))
 }

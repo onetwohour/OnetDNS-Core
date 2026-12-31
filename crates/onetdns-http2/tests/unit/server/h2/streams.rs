@@ -40,7 +40,7 @@ impl Kind {
             }
             Kind::Asked => Stage::Asked(()),
             Kind::Sending => Stage::Sending(Outgoing {
-                body: Vec::new(),
+                body: Body::Fixed(&[]),
                 offset: 0,
                 request_open: false,
             }),

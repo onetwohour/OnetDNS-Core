@@ -1,3 +1,4 @@
+use std::fmt::{self, Display, Formatter};
 use std::net::IpAddr;
 
 use onetdns_core::{json, ClientSource};
@@ -36,42 +37,8 @@ pub struct QueryEvent {
 }
 
 impl QueryEvent {
-    pub fn to_json(&self) -> String {
-        let mut flags = String::new();
-        for (bit, name) in record::FLAG_NAMES {
-            if self.flags & bit != 0 {
-                if !flags.is_empty() {
-                    flags.push(',');
-                }
-                flags.push('"');
-                flags.push_str(name);
-                flags.push('"');
-            }
-        }
-        format!(
-            "{{\"id\":{},\"ts_ms\":{},\"client\":{},\"name\":{},\"qtype\":{},\"transport\":{},\"action\":{},\"rcode\":{},\"reason\":{},\"stage\":{},\"detail\":{},\"answers\":{},\"upstream\":{},\"rule\":{},\"list\":{},\"latency_us\":{},\"flags\":[{}],\"client_id\":{},\"profile\":{},\"profile_by\":{},\"response_size\":{}}}",
-            self.id,
-            self.ts_ms,
-            json::escape(&self.client.to_string()),
-            json::escape(&self.name.as_ref().map(Name::to_string).unwrap_or_default()),
-            json::escape(&self.qtype),
-            json::escape(self.transport),
-            json::escape(self.action),
-            json::escape(&self.rcode),
-            json::escape(&self.reason),
-            json::escape(&self.stage),
-            json::escape(&self.detail),
-            json::escape(&self.answers),
-            json::escape(&self.upstream),
-            json::escape(&self.rule),
-            json::escape(&self.list),
-            self.latency_us,
-            flags,
-            json::escape(&self.client_id),
-            json::escape(self.profile.as_ref().map_or("", |(name, _)| name)),
-            json::escape(self.profile.as_ref().map_or("", |(_, by)| by.name())),
-            self.response_size,
-        )
+    pub fn json(&self) -> EventJson<'_> {
+        EventJson(self)
     }
 
     pub(super) fn from_record(id: u64, record: &RecordView<'_>) -> Self {
@@ -108,6 +75,44 @@ impl QueryEvent {
             log: true,
             stat: record.flags() & flag::STAT != 0,
         }
+    }
+}
+
+pub struct EventJson<'a>(&'a QueryEvent);
+
+impl Display for EventJson<'_> {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        let event = self.0;
+        let name = event.name.as_ref().map(Name::to_string).unwrap_or_default();
+        let flags = record::FLAG_NAMES
+            .iter()
+            .filter(|(bit, _)| event.flags & bit != 0);
+        let flags = json::array(flags, |(_, name), out| write!(out, "\"{name}\""));
+        write!(
+            out,
+            "{{\"id\":{},\"ts_ms\":{},\"client\":{},\"name\":{},\"qtype\":{},\"transport\":{},\"action\":{},\"rcode\":{},\"reason\":{},\"stage\":{},\"detail\":{},\"answers\":{},\"upstream\":{},\"rule\":{},\"list\":{},\"latency_us\":{},\"flags\":{},\"client_id\":{},\"profile\":{},\"profile_by\":{},\"response_size\":{}}}",
+            event.id,
+            event.ts_ms,
+            json::escape(event.client),
+            json::escape(name),
+            json::escape(&event.qtype),
+            json::escape(event.transport),
+            json::escape(event.action),
+            json::escape(&event.rcode),
+            json::escape(&event.reason),
+            json::escape(&event.stage),
+            json::escape(&event.detail),
+            json::escape(&event.answers),
+            json::escape(&event.upstream),
+            json::escape(&event.rule),
+            json::escape(&event.list),
+            event.latency_us,
+            flags,
+            json::escape(&event.client_id),
+            json::escape(event.profile.as_ref().map_or("", |(name, _)| name)),
+            json::escape(event.profile.as_ref().map_or("", |(_, by)| by.name())),
+            event.response_size,
+        )
     }
 }
 

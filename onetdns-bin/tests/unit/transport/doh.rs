@@ -79,6 +79,25 @@ fn doh_post(
     identity: Option<Arc<Identity>>,
     query: &[u8],
 ) -> (String, Vec<u8>) {
+    let head = [
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "dns.test"),
+        (":path", path),
+        ("content-type", "application/dns-message"),
+    ];
+    let (fields, body) = ask_h2(addr, trust, identity, &head, query);
+    let status = fields.get(b":status").unwrap_or_default();
+    (String::from_utf8_lossy(status).into_owned(), body)
+}
+
+fn ask_h2(
+    addr: SocketAddr,
+    trust: Arc<TrustStore>,
+    identity: Option<Arc<Identity>>,
+    head: &[(&str, &str)],
+    body: &[u8],
+) -> (onetdns_http2::Fields, Vec<u8>) {
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -98,20 +117,13 @@ fn doh_post(
     frame::write_frame(&mut f, frame_type::SETTINGS, 0, 0, &[]);
     s.write_all(&f).unwrap();
 
-    let block = hpack::encode_response(&[
-        (":method", "POST"),
-        (":scheme", "https"),
-        (":authority", "dns.test"),
-        (":path", path),
-        ("content-type", "application/dns-message"),
-    ]);
+    let block = hpack::encode_response(head);
     let mut f = Vec::new();
     frame::write_frame(&mut f, frame_type::HEADERS, flags::END_HEADERS, 1, &block);
-    frame::write_frame(&mut f, frame_type::DATA, flags::END_STREAM, 1, query);
+    frame::write_frame(&mut f, frame_type::DATA, flags::END_STREAM, 1, body);
     s.write_all(&f).unwrap();
 
     let mut body = Vec::new();
-    let mut status = String::new();
     let mut dec = hpack::Decoder::new(4096);
     let mut hs = onetdns_http2::Fields::default();
     while let Some((h, payload)) = read_frame(&mut s) {
@@ -121,9 +133,6 @@ fn doh_post(
                     hs.push(line.name, line.value)
                 })
                 .unwrap();
-                if let Some(value) = hs.get(b":status") {
-                    status = String::from_utf8_lossy(value).into_owned();
-                }
                 if h.has_flag(flags::END_STREAM) {
                     break;
                 }
@@ -142,7 +151,7 @@ fn doh_post(
             _ => {}
         }
     }
-    (status, body)
+    (hs, body)
 }
 
 #[test]
@@ -839,24 +848,27 @@ fn doh_serving(handler: Arc<NativeServer>, oblivious: ObliviousDoh) -> Doh {
     }
 }
 
-#[test]
-fn a_dashboard_request_that_stalls_on_a_doh_connection_is_told_so() {
+fn beside_a_dashboard() -> impl FnOnce(Arc<NativeServer>) -> Doh {
     let addr = ([127, 0, 0, 1], 443).into();
-    let origin = "https://admin.example.com";
+    let origin = onetdns_core::HttpsOrigin::parse("https://admin.example.com").unwrap();
     let mut generation = QueryHandler::build(onetdns_config::Config {
         control_listen_https: Some(addr),
-        control_public_origins: vec![onetdns_core::HttpsOrigin::parse(origin).unwrap()],
+        control_public_origins: vec![origin],
         listen_doh: vec![addr],
         tls_self_signed_host: Some("admin.example.com".to_string()),
         ..Default::default()
     });
     let dashboard = Some(generation.dashboard_at(addr));
-    let shared = |handler| Doh {
+    |handler| Doh {
         dashboard,
         ..doh(handler)
-    };
+    }
+}
+
+#[test]
+fn a_dashboard_request_that_stalls_on_a_doh_connection_is_told_so() {
     let (tls, config) = agreed(b"http/1.1");
-    let mut session = session_with(tls, shared, Arc::new(Taking::default()));
+    let mut session = session_with(tls, beside_a_dashboard(), Arc::new(Taking::default()));
     let mut client = client_handshake(&mut session, config).unwrap();
     let head =
         b"POST /v1/auth/login HTTP/1.1\r\nHost: admin.example.com\r\nContent-Length: 2\r\n\r\n";
@@ -867,6 +879,84 @@ fn a_dashboard_request_that_stalls_on_a_doh_connection_is_told_so() {
     session.session.close(cut, &mut session.out);
     let told = client.read_app(&mut session).unwrap();
     assert!(told.starts_with(b"HTTP/1.1 408 "));
+}
+
+#[test]
+fn the_dashboard_answers_over_http2_beside_doh() {
+    let _alone = counting();
+    let (tls, trust) = self_signed();
+    let l = listen_with(tls, beside_a_dashboard(), native_handler());
+    let get = |path| {
+        let head = [
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "admin.example.com"),
+            (":path", path),
+        ];
+        let (fields, body) = ask_h2(l.addr(), trust.clone(), None, &head, b"");
+        let field = |name: &str| {
+            let value = fields.get(name.as_bytes()).unwrap_or_default();
+            String::from_utf8(value.to_vec()).unwrap()
+        };
+        assert_eq!(field("content-length"), body.len().to_string());
+        assert_eq!(field("cache-control"), "no-store", "{path}");
+        (field(":status"), field("content-type"), body)
+    };
+    let text = "text/plain; charset=utf-8".to_string();
+    assert_eq!(
+        get("/healthz"),
+        ("200".into(), text.clone(), b"ok".to_vec())
+    );
+    let (status, kind, body) = get("/v1/auth");
+    assert_eq!(
+        (status.as_str(), kind.as_str()),
+        ("200", "application/json")
+    );
+    let answered = String::from_utf8(body).unwrap();
+    assert!(answered.contains("\"route\":\"https\""), "{answered}");
+    let refused = b"Authentication required".to_vec();
+    assert_eq!(get("/v1/zones"), ("401".into(), text, refused));
+}
+
+#[test]
+fn a_session_says_what_a_web_request_pays_for_itself() {
+    let mut h2 = frame::PREFACE.to_vec();
+    frame::write_frame(&mut h2, frame_type::SETTINGS, 0, 0, &[]);
+    let head = hpack::encode_response(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "admin.example.com"),
+        (":path", "/v1/login"),
+    ]);
+    let mut h2_head = Vec::new();
+    frame::write_frame(
+        &mut h2_head,
+        frame_type::HEADERS,
+        flags::END_HEADERS,
+        1,
+        &head,
+    );
+    let h1 =
+        b"POST /v1/login HTTP/1.1\r\nHost: admin.example.com\r\nContent-Length: 2\r\n".to_vec();
+    for (alpn, greeting, head) in [
+        (&b"http/1.1"[..], h1, b"\r\n".to_vec()),
+        (b"h2", h2, h2_head),
+    ] {
+        let (tls, config) = agreed(alpn);
+        let lane = Arc::new(Taking::default());
+        let mut session = session_with(tls, beside_a_dashboard(), lane);
+        let mut client = client_handshake(&mut session, config).unwrap();
+        client.write_app(&mut session, &greeting).unwrap();
+        let before = session.session.paid();
+        client
+            .write_app(&mut session, &head[..head.len() - 1])
+            .unwrap();
+        assert_eq!(session.session.paid(), before);
+        client
+            .write_app(&mut session, &head[head.len() - 1..])
+            .unwrap();
+        assert!(session.session.paid() > before, "{alpn:?}");
+    }
 }
 
 fn agreed(alpn: &[u8]) -> (ServerConfig, ClientConfig) {

@@ -283,18 +283,16 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
         "멈추라는 신호를 받은 새 세대는 끝나야 합니다",
         || new.is_finished(),
     );
-    let asked = Instant::now();
-    let answer = crate::testing::ask_udp(dns, 2, "q2.handover.test");
-    let waited = asked.elapsed();
+    wait_until(
+        "인계가 실패하면 이전 세대가 다시 답해야 합니다",
+        || crate::testing::ask_udp(dns, 2, "q2.handover.test") == Ok(OLD_ANSWER),
+    );
+    let drained = asking.ended();
 
     asking.close();
     assert!(new.join().is_err(), "the successor started");
     old.stop().expect("the running generation failed");
-    assert_eq!(answer, Ok(OLD_ANSWER));
-    assert!(
-        waited < onetdns_core::tcp::DRAIN_LIMIT / 2,
-        "the running generation answered only after {waited:?}"
-    );
+    assert!(!drained, "연결을 비운 뒤에야 다시 답했습니다");
 }
 
 #[test]
@@ -537,7 +535,7 @@ fn a_signed_in_session_carries_over_to_the_successor() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let cookie = response
         .lines()
-        .find_map(|line| line.strip_prefix("Set-Cookie: "))
+        .find_map(|line| line.strip_prefix("set-cookie: "))
         .and_then(|cookie| cookie.split(';').next())
         .expect("no session cookie")
         .to_string();

@@ -1,3 +1,4 @@
+use std::fmt::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use super::caller::Caller;
 use super::failures::record_control_error;
 use super::http::{Outcome, Response};
 use super::serve::ControlServer;
-use super::stats::{metrics_only_json, stats_history_json, top_json};
+use super::stats::{metrics_json, stats_history_json, top_json};
 use super::websocket::{
     close_frame, write_text, Handshake, CLOSE_GOING_AWAY, CLOSE_INTERNAL_ERROR, CLOSE_NORMAL,
     CLOSE_POLICY_VIOLATION,
@@ -44,25 +45,14 @@ pub(super) fn subscribe(
     paid: Share,
     st: &AppState,
 ) -> Outcome {
-    let refuse = |status, extra, reason: &'static str| {
-        Outcome::Response(Response::new(
-            status,
-            "text/plain",
-            extra,
-            reason.as_bytes(),
-        ))
-    };
+    let refuse = |status, reason| Outcome::Response(Response::text(status, reason));
     let Some(offered) = handshake.accepted_protocols() else {
-        return refuse(
-            "400 Bad Request",
-            "Sec-WebSocket-Version: 13\r\n",
-            "WebSocket handshake failed",
-        );
+        let refused = Response::text("400 Bad Request", "WebSocket handshake failed");
+        return Outcome::Response(refused.with("sec-websocket-version", "13"));
     };
     if offered.iter().any(|value| value.starts_with("bearer64.")) {
         return refuse(
             "400 Bad Request",
-            "",
             "WebSocket subprotocol cannot carry credentials",
         );
     }
@@ -85,7 +75,7 @@ pub(super) fn subscribe(
     };
     let Some(role) = st.auth.resolve(token, session) else {
         audit(None, 401);
-        return refuse("401 Unauthorized", "", "Authentication required");
+        return refuse("401 Unauthorized", "Authentication required");
     };
     audit(Some(role), 101);
     Outcome::Dashboard(Subscriber {
@@ -211,9 +201,11 @@ impl Default for Publisher {
         Self {
             followers: Vec::new(),
             topics: [
-                Topic::new("snapshot", 1, metrics_only_json),
+                Topic::new("snapshot", 1, metrics_json),
                 Topic::new("top", 5, top_json),
-                Topic::new("jobs", 2, |st| (st.controls.jobs_list)()),
+                Topic::new("jobs", 2, |st, out| {
+                    out.write_str(&(st.controls.jobs_list)())
+                }),
             ],
             copied: CopiedRecords::default(),
         }
@@ -257,16 +249,18 @@ impl Publisher {
     }
 }
 
+type Make = fn(&AppState, &mut dyn Write) -> fmt::Result;
+
 struct Topic {
     name: &'static str,
     secs: u64,
-    make: fn(&AppState) -> String,
+    make: Make,
     period: Option<u64>,
     frame: Vec<u8>,
 }
 
 impl Topic {
-    fn new(name: &'static str, secs: u64, make: fn(&AppState) -> String) -> Self {
+    fn new(name: &'static str, secs: u64, make: Make) -> Self {
         Self {
             name,
             secs,
@@ -279,15 +273,18 @@ impl Topic {
     fn renew(&mut self, st: &AppState, now_sec: u64) {
         let period = Some(now_sec / self.secs);
         if self.period != period {
-            let data = (self.make)(st);
             self.frame.clear();
-            write_text(
-                &mut self.frame,
-                &format!("{{\"type\":\"{}\",\"data\":{data}}}", self.name),
-            );
+            write_data(&mut self.frame, self.name, |out| (self.make)(st, out));
             self.period = period;
         }
     }
+}
+
+fn write_data(frame: &mut Vec<u8>, name: &str, data: impl FnOnce(&mut dyn Write) -> fmt::Result) {
+    let mut text = format!("{{\"type\":\"{name}\",\"data\":");
+    let _ = data(&mut text);
+    text.push('}');
+    write_text(frame, &text);
 }
 
 struct Follower {
@@ -334,8 +331,7 @@ impl Follower {
             }
         }
         if let Some(graph) = self.graph.due(now_sec) {
-            let history = stats_history_json(st, graph);
-            write_text(out, &format!("{{\"type\":\"history\",\"data\":{history}}}"));
+            write_data(out, "history", |out| stats_history_json(st, graph, out));
         }
         self.write_queries(out, "", copied)
     }
@@ -348,7 +344,7 @@ impl Follower {
     ) -> Result<(), u16> {
         let events = self.subscription.read(copied).ok_or(CLOSE_NORMAL)?;
         for event in events {
-            let event = event.to_json();
+            let event = event.json();
             write_text(
                 out,
                 &format!("{{\"type\":\"query\",{mark}\"event\":{event}}}"),

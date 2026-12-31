@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use onetdns_config::ClientConfig;
 use onetdns_core::json::escape;
@@ -16,9 +17,10 @@ pub(super) struct Rotation {
     pub(super) left_at: u64,
 }
 
-impl Rotation {
-    pub(super) fn json(&self) -> String {
-        format!(
+impl fmt::Display for Rotation {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
             "{{\"mac\":\"{}\",\"new_mac\":\"{}\",\"hostname\":{},\"left_at\":{}}}",
             MacText::new(self.from),
             MacText::new(self.to),

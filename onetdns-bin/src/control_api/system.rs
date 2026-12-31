@@ -134,18 +134,13 @@ impl ControlDeps {
 
 pub(super) fn net_adapters() -> Result<String, String> {
     let adapters = os::net::list_adapters()?;
-    let esc = onetdns_core::json::escape;
-    let items: Vec<String> = adapters
-        .iter()
-        .map(|a| {
-            let dns: Vec<String> = a.dns.iter().map(|d| esc(d)).collect();
-            format!("{{\"name\":{},\"dns\":[{}]}}", esc(&a.name), dns.join(","))
-        })
-        .collect();
+    let adapters = array(&adapters, |adapter, out| {
+        let (name, dns) = (escape(&adapter.name), strings(&adapter.dns));
+        write!(out, "{{\"name\":{name},\"dns\":{dns}}}")
+    });
+    let platform = os::net::platform();
     Ok(format!(
-        "{{\"platform\":{},\"adapters\":[{}]}}",
-        esc(os::net::platform()),
-        items.join(",")
+        "{{\"platform\":\"{platform}\",\"adapters\":{adapters}}}"
     ))
 }
 

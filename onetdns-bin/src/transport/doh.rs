@@ -195,6 +195,14 @@ impl Session for Http {
             }
     }
 
+    fn paid(&self) -> usize {
+        match &self.version {
+            Version::H1(_) => 0,
+            Version::H2(h2) => h2.paid(),
+            Version::Web(web) => web.paid(),
+        }
+    }
+
     fn stop(&mut self, out: &mut Vec<u8>) {
         match &mut self.version {
             Version::H1(_) => {}

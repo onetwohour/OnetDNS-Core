@@ -1,23 +1,17 @@
-use onetdns_core::memory::{Buffer, Share};
+use onetdns_core::memory::Share;
 
-use crate::server::site::{ask, ask_web, extend_web, Reply, Site};
-use crate::server::{AppResponse, Content};
-use crate::Fields;
+use crate::server::site::{ask, ask_web, Reply, Site};
+use crate::server::{AppResponse, Content, WebRequest};
 
 pub(super) enum Arriving {
     Doh(DohRequest),
-    Web(Box<WebRequest>),
+    Web(Option<Box<dyn WebRequest>>),
 }
 
 pub(super) struct DohRequest {
     content: Content,
     bytes: Vec<u8>,
     body_at: usize,
-}
-
-pub(super) struct WebRequest {
-    headers: Fields,
-    body: Option<Buffer>,
 }
 
 impl Arriving {
@@ -36,24 +30,15 @@ impl Arriving {
         }))
     }
 
-    pub(super) fn web(headers: &Fields, paid: &Share) -> Option<Self> {
-        let request = Arriving::Web(Box::new(WebRequest {
-            headers: headers.clone(),
-            body: None,
-        }));
-        paid.resize(0, request.held()).then_some(request)
-    }
-
     pub(super) fn held(&self) -> usize {
         match self {
             Arriving::Doh(request) => request.bytes.capacity(),
-            Arriving::Web(request) => size_of::<WebRequest>() + request.headers.retained_bytes(),
+            Arriving::Web(_) => 0,
         }
     }
 
     pub(super) fn extend(
         &mut self,
-        site: &impl Site,
         more: &[u8],
         paid: &Share,
     ) -> Result<bool, AppResponse<'static>> {
@@ -65,8 +50,8 @@ impl Arriving {
                 Ok(request.extend(more, paid))
             }
             Arriving::Web(request) => {
-                request.body = Some(extend_web(site, request.body.take(), more)?);
-                Ok(true)
+                let taken = request.as_mut().map(|request| request.take(more));
+                taken.transpose().map(|taken| taken.is_some())
             }
         }
     }
@@ -80,10 +65,7 @@ impl Arriving {
     ) -> Option<Reply<'s, S::Envelope>> {
         match self {
             Arriving::Doh(request) => request.ask(site, stream, last, paid),
-            Arriving::Web(request) => {
-                let body = request.body.take();
-                Some(ask_web(site, stream, &request.headers, body, last))
-            }
+            Arriving::Web(request) => Some(ask_web(site, stream, request.take()?, last)),
         }
     }
 }

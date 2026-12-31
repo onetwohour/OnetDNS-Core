@@ -12,7 +12,7 @@ impl RedisClient {
 
     pub(crate) fn wait_for_writes(&self) {
         wait_until("공유 캐시에 다 쓰지 못했습니다", || {
-            self.shared.state.lock_recover().held == 0
+            self.shared.queued.held() == 0
         });
     }
 
@@ -311,7 +311,10 @@ fn a_run_of_writes_goes_out_before_any_reply_is_read() {
     let run = [b"a", b"b", b"c"].map(|key| store(key, b"v"));
     {
         let mut state = client.shared.state.lock_recover();
-        state.held = run.iter().map(Store::held).sum();
+        assert!(client
+            .shared
+            .queued
+            .resize(0, run.iter().map(Store::held).sum()));
         state.stores.extend(run);
     }
     client.shared.changed.notify_one();
@@ -321,10 +324,27 @@ fn a_run_of_writes_goes_out_before_any_reply_is_read() {
 }
 
 #[test]
+fn a_queued_write_pays_for_its_request_too() {
+    let store = Store {
+        expires_at: onetdns_core::unix_now() + 86_400,
+        ..store(&[b'k'; 64], &[b'v'; 512])
+    };
+    let (paid, queued) = (store.held(), size_of::<Store>() + 64 + 512);
+    let mut request = Vec::new();
+    store.append_to(&mut request);
+    assert!(
+        paid >= queued + request.len(),
+        "{paid} < {queued} + {}",
+        request.len()
+    );
+}
+
+#[test]
 fn the_write_queue_holds_no_more_than_its_share() {
     let fake = FakeRedis::start(Behavior::default());
     let share = store(b"a", b"").held() * 2;
-    let client = RedisClient::with_share(plain(fake.addr), share).unwrap();
+    let budget = Arc::new(Budget::new(share));
+    let client = RedisClient::within(plain(fake.addr), budget).unwrap();
     client.wait_until_connected();
     let dropped = || client.shared.dropped_writes.load(Ordering::Relaxed);
     fake.hold(true);
@@ -347,7 +367,7 @@ fn writes_are_not_queued_while_the_cache_cannot_be_reached() {
     client.wait_until_failing();
     client.shared.state.lock_recover().reopen_at = Some(Instant::now() + SUSPECT_AFTER);
     client.setex(b"k".to_vec(), 60, b"v".to_vec());
-    assert_eq!(client.shared.state.lock_recover().held, 0);
+    assert_eq!(client.shared.queued.held(), 0);
 }
 
 fn with_password(fake: &FakeRedis, username: Option<String>, password: &str) -> RedisClient {
@@ -489,7 +509,7 @@ fn worker(server: RedisServer) -> Worker {
         server,
         state: Mutex::default(),
         changed: Condvar::new(),
-        share: 0,
+        queued: Share::new(Arc::new(Budget::new(0))),
         mean_resolve_nanos: AtomicU64::new(0),
         rejected: AtomicU64::new(0),
         dropped_writes: AtomicU64::new(0),

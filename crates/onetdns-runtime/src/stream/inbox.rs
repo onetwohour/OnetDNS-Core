@@ -14,9 +14,15 @@ use crate::Tag;
 pub(super) enum Event {
     Listen(Listen, Sender<io::Result<()>>),
     Help(Arc<Crew>),
+    /// A connection that held this much had to go.
+    GiveWay(usize),
     Stop(Arc<Listener>),
     Connection(Accepted, Arc<dyn Service>),
-    Answer { tag: Tag, wire: Vec<u8>, then: Then },
+    Answer {
+        tag: Tag,
+        wire: Vec<u8>,
+        then: Then,
+    },
     End,
 }
 

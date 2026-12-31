@@ -40,7 +40,7 @@ fn shared_cache_requires_secret_and_masks_credentials() {
         cfg.cachedb_redis_tls_ca.as_deref(),
         Some(std::path::Path::new("redis-ca.pem"))
     );
-    let json = cfg.effective_json();
+    let json = cfg.effective_json().to_string();
     assert!(!json.contains("shared-cache-secret"), "비밀 키 마스킹");
     assert!(!json.contains("redis-password-secret"), "비밀번호 마스킹");
     assert!(json.contains("\"cachedb_redis_secret_set\":true"));

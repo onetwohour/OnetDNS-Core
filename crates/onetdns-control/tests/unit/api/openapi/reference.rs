@@ -47,7 +47,7 @@ fn literal(value: &Json) -> String {
         Json::Str(text) => text.clone(),
         other => other
             .as_u64()
-            .map_or_else(|| other.to_text(), |number| number.to_string()),
+            .map_or_else(|| other.to_string(), |number| number.to_string()),
     }
 }
 
@@ -166,10 +166,7 @@ fn render_body(out: &mut String, body: &Json) {
             out.push('\n');
         }
         if let Some(example) = schema.get("example") {
-            out.push_str(&format!(
-                "Example:\n\n```json\n{}\n```\n\n",
-                example.to_text()
-            ));
+            out.push_str(&format!("Example:\n\n```json\n{example}\n```\n\n"));
         }
     }
 }

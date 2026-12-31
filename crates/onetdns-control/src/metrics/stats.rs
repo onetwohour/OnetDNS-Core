@@ -1,9 +1,10 @@
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::MutexExt;
+use onetdns_core::{json, MutexExt};
 
 use super::anonymize::AnonymizeState;
 use super::collector::CollectorEvent;
@@ -139,13 +140,14 @@ impl Stats {
     }
 
     pub fn recent(&self, limit: usize) -> Vec<QueryEvent> {
+        self.copy_recent(limit).events().collect()
+    }
+
+    pub(crate) fn copy_recent(&self, limit: usize) -> CopiedRecords {
         let cutoff = self.cutoff_us();
-        let copied = {
-            let recent = self.recent.lock_recover();
-            let newest = recent.newest_first().take(limit);
-            CopiedRecords::of(newest.filter(|(_, record)| record.ts_us() >= cutoff))
-        };
-        copied.events().collect()
+        let recent = self.recent.lock_recover();
+        let newest = recent.newest_first().take(limit);
+        CopiedRecords::of(newest.filter(|(_, record)| record.ts_us() >= cutoff))
     }
 
     pub(crate) fn search_json(&self, query: &LogQuery, limit: usize, room: usize) -> String {
@@ -160,7 +162,7 @@ impl Stats {
             if left < limit {
                 out.push(',');
             }
-            out.push_str(&QueryEvent::from_record(id, record).to_json());
+            let _ = write!(out, "{}", QueryEvent::from_record(id, record).json());
             left -= 1;
             // A string doubles as it grows, so past half it could outgrow the room.
             left > 0 && out.len() < room / 2
@@ -179,10 +181,11 @@ impl Stats {
                 (full.map(|(id, _)| id), 0, 0)
             }
         };
-        let next_before = next_before.map_or_else(|| "null".to_string(), |id| id.to_string());
-        out.push_str(&format!(
+        let next_before = json::nullable(next_before);
+        let _ = write!(
+            out,
             "],\"next_before\":{next_before},\"unreadable_blocks\":{unreadable},\"stored_bytes\":{stored_bytes}}}"
-        ));
+        );
         out
     }
 

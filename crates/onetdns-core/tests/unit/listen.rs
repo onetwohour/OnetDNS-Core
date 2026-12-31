@@ -49,6 +49,48 @@ fn only_a_failure_of_the_connection_itself_lets_accept_continue() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn as_many_connections_wait_as_the_system_allows() {
+    use std::os::fd::AsRawFd;
+
+    let allowed = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut listeners = vec![tcp(any).unwrap(), shared_tcp(any).unwrap()];
+    listeners.extend(tcp("[::]:0".parse().unwrap()));
+    for listener in listeners {
+        // SAFETY: all-zero bytes are a valid tcp_info.
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+        // SAFETY: a live socket, and `info` and `len`, which holds its size, outlive the call.
+        let rc = unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&mut info as *mut libc::tcp_info).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        // Of a listener this is the length its queue may reach.
+        assert_eq!(info.tcpi_sacked.to_string(), allowed.trim());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_port_the_loops_share_is_closed_to_other_programs() {
+    let first = shared_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let addr = first.local_addr().unwrap();
+    assert!(shared_udp(addr).is_ok());
+
+    let other = crate::udp::outgoing((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+    crate::posix::set_option(&other, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1).unwrap();
+    let refused = crate::posix::bind(&other, addr).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
+}
+
 #[test]
 fn unspecified_ipv6_tcp_listener_accepts_ipv4() {
     if !ipv6_available() {

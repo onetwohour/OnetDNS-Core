@@ -12,9 +12,9 @@ mod testing;
 pub use api::{
     adopt_credential_key, clear_acme_http01, cluster_status_without_raft, config_etag,
     control_streams, credential_key, request_budget, set_acme_http01, ApiResponse, AppState,
-    AuditLog, Auth, ChangeError, ClusterWrite, ControlConnection, ControlServer, Controls,
-    FilterApply, ListCounts, PasswordGuesses, PlainControl, ProxyPolicy, Role, SavedConfig,
-    SessionStore, UserCred,
+    AuditLog, Auth, ChangeError, ClusterWrite, ControlConnection, ControlRequest, ControlServer,
+    Controls, FilterApply, ListCounts, Listing, PasswordGuesses, PlainControl, ProxyPolicy,
+    Response, Role, SessionStore, UserCred,
 };
 pub use dnstap::{DnstapProtocol, DnstapWriter};
 pub use metrics::{

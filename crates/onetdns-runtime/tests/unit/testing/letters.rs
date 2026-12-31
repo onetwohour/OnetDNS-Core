@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::Holder;
+
 use super::loopback_client;
 use crate::stream::{
     Asked, DatagramService, DatagramSession, Ending, Greeting, Next, Queries, Route,
@@ -156,7 +158,8 @@ impl DatagramSession for Letter {
                 }
                 b'h' => self.say("shaken"),
                 b'k' => self.held = KEPT,
-                b'm' => self.held = usize::MAX,
+                b'm' => self.held = Holder::Connections.bytes() + 1,
+                b'c' => self.close(Ending::Overload, queries.now()),
                 b'r' => self.asks_for_room = true,
                 b't' => self.due = Some(queries.now() + Duration::from_millis(50)),
                 b'e' => self.due = None,

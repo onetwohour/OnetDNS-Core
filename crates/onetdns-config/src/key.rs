@@ -1,8 +1,8 @@
-use std::fmt::{Display, Write as _};
+use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
-use onetdns_core::json::escape;
+use onetdns_core::json::{array, escape, strings};
 use onetdns_core::{HttpsOrigin, IpNet, SecretString};
 
 use crate::settings::{
@@ -128,33 +128,44 @@ fn choose<'v>(value: &'v Value, values: &[&str]) -> Result<&'v str, Problem> {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Shown(String);
+pub(crate) struct Object<F>(pub(crate) F);
 
-impl Shown {
+impl<F: Fn(&mut Shown)> Display for Object<F> {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        let mut shown = Shown {
+            written: out.write_str("{"),
+            out,
+            before: "",
+        };
+        (self.0)(&mut shown);
+        shown.written?;
+        out.write_str("}")
+    }
+}
+
+pub(crate) struct Shown<'a, 'b> {
+    out: &'a mut Formatter<'b>,
+    before: &'static str,
+    written: fmt::Result,
+}
+
+impl Shown<'_, '_> {
     pub(crate) fn raw(&mut self, key: &str, json: impl Display) {
-        self.0.push(if self.0.is_empty() { '{' } else { ',' });
-        let _ = write!(self.0, "{}:{json}", escape(key));
+        let before = std::mem::replace(&mut self.before, ",");
+        if self.written.is_ok() {
+            self.written = write!(self.out, "{before}{}:{json}", escape(key));
+        }
     }
 
-    pub(crate) fn text(&mut self, key: &str, text: &str) {
+    pub(crate) fn text(&mut self, key: &str, text: impl Display) {
         self.raw(key, escape(text));
     }
 
-    pub(crate) fn texts<T: Display>(&mut self, key: &str, items: impl IntoIterator<Item = T>) {
-        let items: Vec<String> = items
-            .into_iter()
-            .map(|item| escape(&item.to_string()))
-            .collect();
-        self.raw(key, format_args!("[{}]", items.join(",")));
-    }
-
-    pub(crate) fn finish(mut self) -> String {
-        if self.0.is_empty() {
-            self.0.push('{');
-        }
-        self.0.push('}');
-        self.0
+    pub(crate) fn texts<I>(&mut self, key: &str, items: I)
+    where
+        I: IntoIterator<Item: Display> + Clone,
+    {
+        self.raw(key, strings(items));
     }
 }
 
@@ -266,8 +277,7 @@ impl Item for u16 {
     }
 
     fn show(items: &[Self], key: &str, out: &mut Shown) {
-        let items: Vec<String> = items.iter().map(u16::to_string).collect();
-        out.raw(key, format_args!("[{}]", items.join(",")));
+        out.raw(key, array(items, |item, out| item.fmt(out)));
     }
 }
 
@@ -309,7 +319,7 @@ impl Setting for PathBuf {
     }
 
     fn show(&self, key: &str, out: &mut Shown) {
-        out.text(key, &self.display().to_string());
+        out.text(key, self.display());
     }
 }
 

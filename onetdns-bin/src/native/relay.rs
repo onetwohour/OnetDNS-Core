@@ -136,7 +136,7 @@ impl Destination {
         net: &LaneNet<'_>,
         features: &NativeFeatures,
         message: Vec<u8>,
-    ) -> HttpReply {
+    ) -> HttpReply<'static> {
         let media = self.server.media();
         let protocol = match media {
             ObliviousMedia::Odoh => "odoh",

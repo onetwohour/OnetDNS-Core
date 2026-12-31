@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::memory::Holder;
+use onetdns_core::memory::{Budget, Holder, Share};
 use onetdns_core::tcp::{time_left, DeadlineTcp, INITIAL_TIMEOUT, SUSPECT_AFTER};
 use onetdns_core::{upstream, MutexExt, SecretString};
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore, MAX_FRAGMENT};
@@ -20,8 +20,9 @@ struct Store {
 }
 
 impl Store {
+    /// The request that sends it is built beside it.
     fn held(&self) -> usize {
-        size_of::<Self>() + self.key.len() + self.value.len()
+        2 * (size_of::<Self>() + self.key.capacity() + self.value.capacity())
     }
 
     fn append_to(self, request: &mut Vec<u8>) {
@@ -153,7 +154,6 @@ struct State {
     wanted: bool,
     reopen_at: Option<Instant>,
     stores: Vec<Store>,
-    held: usize,
     closed: bool,
 }
 
@@ -167,7 +167,7 @@ struct Shared {
     server: RedisServer,
     state: Mutex<State>,
     changed: Condvar,
-    share: usize,
+    queued: Share,
     mean_resolve_nanos: AtomicU64,
     rejected: AtomicU64,
     dropped_writes: AtomicU64,
@@ -249,10 +249,10 @@ pub struct RedisClient {
 
 impl RedisClient {
     pub fn start(options: RedisOptions) -> std::io::Result<Self> {
-        Self::with_share(options, Holder::SharedCacheWrites.bytes())
+        Self::within(options, Holder::SharedCacheWrites.budget().clone())
     }
 
-    fn with_share(options: RedisOptions, share: usize) -> std::io::Result<Self> {
+    fn within(options: RedisOptions, budget: Arc<Budget>) -> std::io::Result<Self> {
         let RedisOptions { server, tls, auth } = options;
         let shared = Arc::new(Shared {
             server,
@@ -261,7 +261,7 @@ impl RedisClient {
                 ..State::default()
             }),
             changed: Condvar::new(),
-            share,
+            queued: Share::new(budget),
             mean_resolve_nanos: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             dropped_writes: AtomicU64::new(0),
@@ -315,16 +315,14 @@ impl RedisClient {
             expires_at: onetdns_core::unix_now().saturating_add(secs.max(1)),
             value,
         };
-        let bytes = store.held();
         let mut state = self.shared.state.lock_recover();
         if state.idle.is_empty() && state.resting() {
             return;
         }
-        if bytes > self.shared.share - state.held {
+        if !self.shared.queued.resize(0, store.held()) {
             drop(state);
             return self.shared.note_write_dropped();
         }
-        state.held += bytes;
         state.stores.push(store);
         self.shared.changed.notify_one();
     }
@@ -375,12 +373,12 @@ impl Worker {
     fn send(&mut self, stores: Vec<Store>) {
         let held = stores.iter().map(Store::held).sum();
         let count = stores.len();
-        let mut request = Vec::with_capacity(held);
+        let mut request = Vec::with_capacity(held / 2);
         for store in stores {
             store.append_to(&mut request);
         }
         self.deliver(&request, count);
-        self.shared.state.lock_recover().held -= held;
+        self.shared.queued.resize(held, 0);
     }
 
     fn deliver(&mut self, stores: &[u8], count: usize) {

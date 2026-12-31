@@ -5,6 +5,7 @@ use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use onetdns_config::{Config, UpdateChannel};
+use onetdns_core::json::{escape, nullable};
 use onetdns_core::{MutexExt, Uptime};
 use onetdns_http::HostResolver;
 
@@ -215,10 +216,6 @@ pub(crate) fn describe(finding: &Finding) -> String {
     }
 }
 
-fn json_text(value: Option<&str>) -> String {
-    value.map_or_else(|| "null".to_string(), onetdns_core::json::escape)
-}
-
 /// Leaves executable hashes out, since the dashboard asks often.
 pub(crate) fn status_json(cfg: &Config) -> String {
     let channel = cfg.update_channel;
@@ -250,36 +247,33 @@ pub(crate) fn status_json(cfg: &Config) -> String {
         .ok()
         .and_then(|install| install.read_record().ok().flatten())
         .and_then(|text| Record::parse(&text))
-        .map_or_else(
-            || "null".to_string(),
-            |record| {
-                format!(
-                    "{{\"state\":\"{}\",\"from\":{},\"to\":{},\"reason\":{}}}",
-                    record.state.name(),
-                    json_text(Some(&record.from)),
-                    json_text(Some(&record.to)),
-                    json_text(record.reason.as_deref())
-                )
-            },
-        );
+        .map(|record| {
+            format!(
+                "{{\"state\":\"{}\",\"from\":{},\"to\":{},\"reason\":{}}}",
+                record.state.name(),
+                escape(&record.from),
+                escape(&record.to),
+                nullable(record.reason.as_deref().map(escape))
+            )
+        });
     format!(
         "{{\"version\":{},\"target\":{},\"participating\":{},\"reason\":{},\"launch\":\"{}\",\"handoff\":{},\"release_check\":{},\"channel\":\"{}\",\"task\":{},\"checked_at\":{},\"result\":{},\"new_version\":{},\"release_url\":{},\"detail\":{},\"record\":{},\"rollback\":{},\"clustered\":{clustered}}}",
-        json_text(Some(VERSION)),
-        json_text(RELEASE_TARGET),
+        escape(VERSION),
+        nullable(RELEASE_TARGET.map(escape)),
         reason.is_none(),
-        json_text(reason.as_deref()),
+        nullable(reason.as_deref().map(escape)),
         launch::current().name(),
         launch::current() == launch::Launch::SupervisedChild && crate::supervisor::successor_fits(),
         cfg.release_check,
         channel.as_str(),
-        json_text(task.map(Task::name)),
-        checked_at.map_or_else(|| "null".to_string(), |at| at.to_string()),
-        json_text(result),
-        json_text(new_version.as_deref()),
-        json_text(new_version.as_deref().map(release::release_page).as_deref()),
-        json_text(detail.as_deref()),
-        record,
-        json_text(apply::rollback_target().as_deref())
+        nullable(task.map(Task::name).map(escape)),
+        nullable(checked_at),
+        nullable(result.map(escape)),
+        nullable(new_version.as_deref().map(escape)),
+        nullable(new_version.as_deref().map(release::release_page).map(escape)),
+        nullable(detail.map(escape)),
+        nullable(record),
+        nullable(apply::rollback_target().map(escape))
     )
 }
 

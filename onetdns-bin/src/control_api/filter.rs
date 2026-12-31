@@ -2,7 +2,7 @@ use super::*;
 use crate::cli::ctl::counts;
 use crate::config::edit::{edit_config_keys, set_rewrite, toml_string_array};
 use onetdns_control::{FilterApply, ListCounts};
-use onetdns_core::json::{escape, Json};
+use onetdns_core::json::Json;
 
 impl ControlDeps {
     pub(super) fn edit_filter(
@@ -63,14 +63,15 @@ impl ControlDeps {
         Ok(())
     }
 
-    pub(super) fn export(&self) -> String {
+    pub(super) fn export(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
-        format!(
+        write!(
+            out,
             "{{\"block\":{},\"allow\":{},\"services\":{},\"refused_domains\":{},\"safe_search\":{}}}",
-            json_str_array(&cfg.block_rules),
-            json_str_array(&cfg.allow_rules),
-            json_str_array(&cfg.blocked_services),
-            json_str_array(&cfg.refused_domains),
+            strings(&cfg.block_rules),
+            strings(&cfg.allow_rules),
+            strings(&cfg.blocked_services),
+            strings(&cfg.refused_domains),
             cfg.safe_search
         )
     }
@@ -88,20 +89,17 @@ impl ControlDeps {
         Ok(counts(self.filters.counts()))
     }
 
-    pub(super) fn rewrites_list(&self) -> String {
+    pub(super) fn rewrites_list(&self, out: &mut dyn Write) -> fmt::Result {
         let current = self.runtime_cfg.load();
-        let items: Vec<String> = current
-            .rewrites
-            .iter()
-            .map(|r| {
-                format!(
-                    "{{\"domain\":{},\"answer\":{}}}",
-                    escape(&r.domain),
-                    escape(&r.answer)
-                )
-            })
-            .collect();
-        format!("{{\"rewrites\":[{}]}}", items.join(","))
+        let rewrites = array(&current.rewrites, |rewrite, out| {
+            write!(
+                out,
+                "{{\"domain\":{},\"answer\":{}}}",
+                escape(&rewrite.domain),
+                escape(&rewrite.answer)
+            )
+        });
+        write!(out, "{{\"rewrites\":{rewrites}}}")
     }
 
     pub(super) fn rewrite_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
@@ -137,55 +135,38 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn services_catalog(&self) -> String {
+    pub(super) fn services_catalog(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
         let catalog = onetdns_filter::services::current();
-        let all: Vec<String> = catalog
-            .services()
-            .iter()
-            .map(|service| {
-                format!(
-                    "{{\"id\":{},\"name\":{},\"group\":{},\"rule_count\":{},\"blocked\":{}}}",
-                    escape(&service.id),
-                    escape(&service.name),
-                    escape(&service.group),
-                    service.domains.len(),
-                    is_blocked(&cfg.blocked_services, &service.id)
-                )
-            })
-            .collect();
-        format!(
-            "{{\"count\":{},\"services\":[{}]}}",
-            all.len(),
-            all.join(",")
-        )
+        let services = array(catalog.services(), |service, out| {
+            write!(
+                out,
+                "{{\"id\":{},\"name\":{},\"group\":{},\"rule_count\":{},\"blocked\":{}}}",
+                escape(&service.id),
+                escape(&service.name),
+                escape(&service.group),
+                service.domains.len(),
+                is_blocked(&cfg.blocked_services, &service.id)
+            )
+        });
+        let count = catalog.services().len();
+        write!(out, "{{\"count\":{count},\"services\":{services}}}")
     }
 
-    pub(super) fn access_list(&self) -> String {
-        let c = self.runtime_cfg.load();
-        let arr = |v: &[onetdns_core::IpNet]| {
-            v.iter()
-                .map(|n| onetdns_core::json::escape(&n.to_string()))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let refused = c
-            .refused_domains
-            .iter()
-            .map(|h| onetdns_core::json::escape(h))
-            .collect::<Vec<_>>()
-            .join(",");
-        let unlisted = match c.acl_unlisted_effect() {
+    pub(super) fn access_list(&self, out: &mut dyn Write) -> fmt::Result {
+        let cfg = self.runtime_cfg.load();
+        let unlisted = match cfg.acl_unlisted_effect() {
             None => "allow",
             Some(onetdns_config::AclUnlisted::Deny) => "deny",
             Some(onetdns_config::AclUnlisted::Drop) => "drop",
         };
-        format!(
-            "{{\"allowed\":[{}],\"blocked\":[{}],\"dropped\":[{}],\"unlisted\":\"{unlisted}\",\"refused_domains\":[{}]}}",
-            arr(&c.acl_allow),
-            arr(&c.acl_deny),
-            arr(&c.acl_drop),
-            refused
+        write!(
+            out,
+            "{{\"allowed\":{},\"blocked\":{},\"dropped\":{},\"unlisted\":\"{unlisted}\",\"refused_domains\":{}}}",
+            strings(&cfg.acl_allow),
+            strings(&cfg.acl_deny),
+            strings(&cfg.acl_drop),
+            strings(&cfg.refused_domains)
         )
     }
 
@@ -194,32 +175,33 @@ impl ControlDeps {
     }
 
     pub(super) fn filter_top_rules(&self) -> String {
-        let eng = self.filters.filter.load();
-        let items: Vec<String> = eng.top_rule_hits(50).iter().map(rule_json).collect();
+        let engine = self.filters.filter.load();
         format!(
-            "{{\"enabled\":{},\"top\":[{}]}}",
-            eng.hits_enabled(),
-            items.join(",")
+            "{{\"enabled\":{},\"top\":{}}}",
+            engine.hits_enabled(),
+            array(&engine.top_rule_hits(50), write_top_rule)
         )
     }
 
-    pub(super) fn filter_sources(&self) -> String {
-        let eng = self.filters.filter.load();
-        let items: Vec<String> = eng.source_stats().iter().map(source_json).collect();
-        format!(
-            "{{\"hits_enabled\":{},\"sources\":[{}]}}",
-            eng.hits_enabled(),
-            items.join(",")
+    pub(super) fn filter_sources(&self, out: &mut dyn Write) -> fmt::Result {
+        let engine = self.filters.filter.load();
+        let stats = engine.source_stats();
+        write!(
+            out,
+            "{{\"hits_enabled\":{},\"sources\":{}}}",
+            engine.hits_enabled(),
+            array(&stats, write_source)
         )
     }
 
-    pub(super) fn filter_rules_list(&self) -> String {
+    pub(super) fn filter_rules_list(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
-        format!(
+        write!(
+            out,
             "{{\"block\":{},\"allow\":{},\"refused_domains\":{}}}",
-            json_str_array(&cfg.block_rules),
-            json_str_array(&cfg.allow_rules),
-            json_str_array(&cfg.refused_domains)
+            strings(&cfg.block_rules),
+            strings(&cfg.allow_rules),
+            strings(&cfg.refused_domains)
         )
     }
 
@@ -243,24 +225,25 @@ impl ControlDeps {
     }
 }
 
-fn rule_json(top: &onetdns_filter::RuleHits) -> String {
-    let client = top.client.as_deref().map(escape);
-    format!(
+fn write_top_rule(rule: &onetdns_filter::RuleHits, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+        out,
         "{{\"rule\":{},\"kind\":\"{}\",\"client\":{},\"hits\":{}}}",
-        escape(&top.rule),
-        top.kind.name(),
-        client.as_deref().unwrap_or("null"),
-        top.hits
+        escape(&rule.rule),
+        rule.kind.name(),
+        nullable(rule.client.as_deref().map(escape)),
+        rule.hits
     )
 }
 
-fn source_json(stat: &onetdns_filter::SourceStat) -> String {
+fn write_source(stat: &onetdns_filter::SourceStat, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     let (source, kind) = match stat.source.as_deref() {
         None => ("inline", "inline"),
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => (url, "url"),
         Some(path) => (path, "file"),
     };
-    format!(
+    write!(
+        out,
         "{{\"source\":{},\"kind\":\"{kind}\",\"rules\":{},\"hits\":{}}}",
         escape(source),
         stat.rules,

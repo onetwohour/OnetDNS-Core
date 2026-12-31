@@ -1,19 +1,20 @@
+use onetdns_core::memory::Body;
 use onetdns_core::{json, MutexExt};
 
 use super::audit::{audit_identity, bearer_actor, login_actor};
 use super::auth::{Refusal, Role, SESSION_ABSOLUTE_TTL_MS};
 use super::caller::Caller;
-use super::http::{session_cookie_header, Response};
+use super::http::{session_cookie, Response};
 use super::route::{control_mutation_lock, status_code};
 use super::AppState;
 
-fn respond(status: &str, extra: &str, body: String) -> Response {
-    Response::new(status, "application/json", extra, body.into_bytes())
+fn respond(status: &'static str, body: String) -> Response {
+    Response::new(status, "application/json", Body::Owned(body.into_bytes()))
 }
 
-fn refuse(status: &str, message: &str) -> Response {
+fn refuse(status: &'static str, message: &str) -> Response {
     let body = format!("{{\"ok\":false,\"error\":{}}}", json::escape(message));
-    respond(status, "", body)
+    respond(status, body)
 }
 
 fn refuse_second_account() -> Response {
@@ -110,13 +111,13 @@ pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Respon
 
     match st.auth.start_session_for(&name) {
         Some((token, role)) => {
-            let cookie = session_cookie_header(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
+            let cookie = session_cookie(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
             let resp = format!(
                 "{{\"ok\":true,\"user\":{},\"role\":{}}}",
                 json::escape(&name),
                 json::escape(role.as_str())
             );
-            respond("200 OK", &cookie, resp)
+            respond("200 OK", resp).with("set-cookie", cookie)
         }
         None => refuse(
             "500 Internal Server Error",
@@ -146,7 +147,7 @@ pub(super) fn handle_auth(auth: &str, session: &str, caller: &Caller, st: &AppSt
             200,
         );
         let body = auth_status_body(st, caller, true, role.as_str(), &user);
-        return respond("200 OK", "", body);
+        return respond("200 OK", body);
     }
 
     // A session cookie here would turn one leaked token into the whole console.
@@ -155,12 +156,12 @@ pub(super) fn handle_auth(auth: &str, session: &str, caller: &Caller, st: &AppSt
         st.audit
             .record_actor(Some(role), &actor, "GET", "/v1/auth", &peer_s, 200);
         let body = auth_status_body(st, caller, true, role.as_str(), &actor);
-        return respond("200 OK", "", body);
+        return respond("200 OK", body);
     }
 
     // Anyone can send these, and they would push real entries out of the audit log.
     let body = auth_status_body(st, caller, false, "none", "");
-    respond("200 OK", "", body)
+    respond("200 OK", body)
 }
 
 /// The path can contain an account name, so a public origin gets only the file name.
@@ -192,7 +193,7 @@ pub(super) fn auth_status_body(
         authenticated,
         json::escape(role),
         json::escape(user),
-        setup_code_file.map_or_else(|| "null".to_string(), |file| json::escape(&file)),
+        json::nullable(setup_code_file.map(json::escape)),
         caller.route.name()
     )
 }
@@ -226,7 +227,7 @@ pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Respon
                 &peer_s,
                 status_code(status),
             );
-            return respond(status, "", body.to_string());
+            return respond(status, body.to_string());
         }
     };
     st.audit.record_actor(
@@ -237,13 +238,13 @@ pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Respon
         &peer_s,
         200,
     );
-    let cookie = session_cookie_header(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
+    let cookie = session_cookie(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
     let resp = format!(
         "{{\"ok\":true,\"user\":{},\"role\":{}}}",
         json::escape(&name),
         json::escape(role.as_str())
     );
-    respond("200 OK", &cookie, resp)
+    respond("200 OK", resp).with("set-cookie", cookie)
 }
 
 pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, &'static str)> {
@@ -268,8 +269,8 @@ pub(super) fn handle_logout<'a>(
     for session in sessions {
         st.auth.logout(session);
     }
-    let clear = session_cookie_header(caller, "", 0);
-    respond("200 OK", &clear, "{\"ok\":true}".to_string())
+    let clear = session_cookie(caller, "", 0);
+    respond("200 OK", "{\"ok\":true}".to_string()).with("set-cookie", clear)
 }
 
 #[cfg(test)]

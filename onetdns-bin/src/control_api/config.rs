@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{
     conditional_hot_reload_keys, config_changed_keys, config_status_json,
-    normalize_config_for_comparison, saved_config, saved_config_etag, service_restart_keys,
+    normalize_config_for_comparison, saved_config_etag, service_restart_keys, write_saved_config,
     ConfigApplyMode, SavedText,
 };
 use onetdns_control::FilterApply;
@@ -51,44 +51,34 @@ impl ControlDeps {
     pub(super) fn config_set(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let pairs = config_patch(body)?;
         let result = self.edit_config_with(apply, |text| apply_config_patch(text, &pairs))?;
-        let keys: Vec<String> = pairs
-            .iter()
-            .map(|(k, _)| onetdns_core::json::escape(k))
-            .collect();
-        let changed_keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
+        let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
         onetdns_core::info!(
             event = "config.keys_applied",
             count = pairs.len(),
             mode = result.mode.as_str(),
-            keys = ?changed_keys,
+            keys = ?keys,
             "Applied configuration setting"
         );
         Ok(format!(
-            "{{\"applied\":true,{},\"keys\":[{}]}}",
+            "{{\"applied\":true,{},\"keys\":{}}}",
             result.json_fields(),
-            keys.join(",")
+            strings(&keys)
         ))
     }
 
-    pub(super) fn config_schema(&self) -> String {
+    pub(super) fn config_schema(&self, out: &mut dyn Write) -> fmt::Result {
         let keys = || onetdns_config::KEYS.iter().map(|key| key.name);
-        let list: Vec<String> = keys().map(onetdns_core::json::escape).collect();
         // The rule applying uses, or the dashboard would call a restarting key hot.
-        let conditional_keys = conditional_hot_reload_keys(&self.runtime_cfg.load());
-        let hot: Vec<String> = keys()
-            .filter(|key| keys::is_hot(key) && !conditional_keys.contains(key))
-            .map(onetdns_core::json::escape)
-            .collect();
-        let conditional: Vec<String> = conditional_keys
-            .iter()
-            .map(|key| onetdns_core::json::escape(key))
-            .collect();
-        format!(
-            "{{\"count\":{},\"keys\":[{}],\"hot_reload_keys\":[{}],\"conditional_hot_reload_keys\":[{}],\"fields\":{},\"note\":\"Settings in hot_reload_keys apply without restarting the DNS service. Settings in conditional_hot_reload_keys can restart it under the current configuration; for example, while a client has dedicated upstream DNS servers, a change that rebuilds the resolver chain restarts the service. /v1/config/diff and /v1/config/set/diff report what a specific change does.\"}}",
-            list.len(),
-            list.join(","),
-            hot.join(","),
-            conditional.join(","),
+        let conditional = conditional_hot_reload_keys(&self.runtime_cfg.load());
+        let hot = keys().filter(|key| keys::is_hot(key) && !conditional.contains(key));
+        let hot = strings(hot);
+        write!(
+            out,
+            "{{\"count\":{},\"keys\":{},\"hot_reload_keys\":{},\"conditional_hot_reload_keys\":{},\"fields\":{},\"note\":\"Settings in hot_reload_keys apply without restarting the DNS service. Settings in conditional_hot_reload_keys can restart it under the current configuration; for example, while a client has dedicated upstream DNS servers, a change that rebuilds the resolver chain restarts the service. /v1/config/diff and /v1/config/set/diff report what a specific change does.\"}}",
+            onetdns_config::KEYS.len(),
+            strings(keys()),
+            hot,
+            strings(&conditional),
             onetdns_config::schema::schema_json()
         )
     }
@@ -108,16 +98,16 @@ impl ControlDeps {
         Ok(format!("{{\"rolled_back\":true,{}}}", result.json_fields()))
     }
 
-    pub(super) fn config_desired(&self) -> onetdns_control::SavedConfig {
-        saved_config(self.config_path.as_deref(), &self.runtime_cfg.load())
+    pub(super) fn config_desired(&self, out: &mut dyn Write) -> Option<String> {
+        write_saved_config(self.config_path.as_deref(), &self.runtime_cfg.load(), out)
     }
 
     pub(super) fn config_etag(&self) -> Option<String> {
         saved_config_etag(self.config_path.as_deref())
     }
 
-    pub(super) fn config_effective(&self) -> String {
-        self.runtime_cfg.load().effective_json()
+    pub(super) fn config_effective(&self, out: &mut dyn Write) -> fmt::Result {
+        write!(out, "{}", self.runtime_cfg.load().effective_json())
     }
 
     pub(super) fn config_status(&self) -> String {
@@ -212,25 +202,15 @@ fn change_report(active: &Config, current: &str, proposed: &str) -> Result<Strin
     let proposed_cfg = normalize_config_for_comparison(active, &proposed_cfg);
     let effective = config_changed_keys(active, &proposed_cfg);
     let restart = service_restart_keys(active, &proposed_cfg, &effective);
-    let hot: Vec<String> = effective
-        .iter()
-        .filter(|key| !restart.contains(key))
-        .cloned()
-        .collect();
-    let arr = |v: &[String]| {
-        v.iter()
-            .map(|k| onetdns_core::json::escape(k))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
+    let hot = effective.iter().filter(|key| !restart.contains(key));
     Ok(format!(
-        "{{\"added\":[{}],\"removed\":[{}],\"changed\":[{}],\"effective_changed\":[{}],\"hot_reload\":[{}],\"service_restart\":[{}],\"restart_required\":{}}}",
-        arr(&added),
-        arr(&removed),
-        arr(&changed),
-        arr(&effective),
-        arr(&hot),
-        arr(&restart),
+        "{{\"added\":{},\"removed\":{},\"changed\":{},\"effective_changed\":{},\"hot_reload\":{},\"service_restart\":{},\"restart_required\":{}}}",
+        strings(&added),
+        strings(&removed),
+        strings(&changed),
+        strings(&effective),
+        strings(hot),
+        strings(&restart),
         !restart.is_empty()
     ))
 }

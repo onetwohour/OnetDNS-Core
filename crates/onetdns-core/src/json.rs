@@ -1,3 +1,5 @@
+use std::fmt::{self, Display, Formatter, Write as _};
+
 /// The largest integer an f64 holds exactly.
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -53,71 +55,135 @@ impl Json {
             _ => None,
         }
     }
+}
 
-    /// JSON has no non-finite numbers, so those become null.
-    pub fn to_text(&self) -> String {
-        let mut out = String::new();
-        self.write_text(&mut out);
-        out
-    }
-
-    fn write_text(&self, out: &mut String) {
+/// JSON has no non-finite numbers, so those become null.
+impl Display for Json {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::Num(n) if !n.is_finite() => out.push_str("null"),
-            Json::Num(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => {
-                out.push_str(&(*n as i64).to_string())
+            Json::Null => out.write_str("null"),
+            Json::Bool(value) => write!(out, "{value}"),
+            Json::Num(number) if !number.is_finite() => out.write_str("null"),
+            Json::Num(number) if number.fract() == 0.0 && number.abs() < 9.0e15 => {
+                write!(out, "{}", *number as i64)
             }
-            Json::Num(n) => out.push_str(&n.to_string()),
-            Json::Str(s) => out.push_str(&escape(s)),
-            Json::Arr(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    item.write_text(out);
-                }
-                out.push(']');
-            }
-            Json::Obj(fields) => {
-                out.push('{');
-                for (index, (key, value)) in fields.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&escape(key));
-                    out.push(':');
-                    value.write_text(out);
-                }
-                out.push('}');
-            }
+            Json::Num(number) => write!(out, "{number}"),
+            Json::Str(text) => escape(text).fmt(out),
+            Json::Arr(items) => array(items, |item, out| item.fmt(out)).fmt(out),
+            Json::Obj(fields) => object(fields, |(key, value), out| {
+                write!(out, "{}:", escape(key))?;
+                value.fmt(out)
+            })
+            .fmt(out),
         }
     }
 }
 
-pub fn escape(s: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+pub fn escape<T: Display>(value: T) -> Escaped<T> {
+    Escaped(value)
+}
+
+pub struct Escaped<T>(T);
+
+impl<T: Display> Display for Escaped<T> {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        out.write_char('"')?;
+        write!(Escaping(out), "{}", self.0)?;
+        out.write_char('"')
+    }
+}
+
+struct Escaping<'a, 'b>(&'a mut Formatter<'b>);
+
+impl fmt::Write for Escaping<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let Self(out) = self;
+        let mut written = 0;
+        for (at, byte) in text.bytes().enumerate() {
+            let escape = match byte {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                0x08 => "\\b",
+                0x0c => "\\f",
+                0x20.. => continue,
+                _ => "",
+            };
+            out.write_str(&text[written..at])?;
+            if escape.is_empty() {
+                write!(out, "\\u{byte:04x}")?;
+            } else {
+                out.write_str(escape)?;
             }
-            c => out.push(c),
+            written = at + 1;
+        }
+        out.write_str(&text[written..])
+    }
+}
+
+pub fn nullable<T: Display>(value: Option<T>) -> Nullable<T> {
+    Nullable(value)
+}
+
+pub struct Nullable<T>(Option<T>);
+
+impl<T: Display> Display for Nullable<T> {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(value) => value.fmt(out),
+            None => out.write_str("null"),
         }
     }
-    out.push('"');
-    out
+}
+
+pub fn array<I, F>(items: I, each: F) -> List<I, F>
+where
+    I: IntoIterator + Clone,
+    F: Fn(I::Item, &mut Formatter<'_>) -> fmt::Result,
+{
+    List(['[', ']'], items, each)
+}
+
+pub fn strings<I: IntoIterator<Item: Display> + Clone>(items: I) -> Strings<I> {
+    Strings(items)
+}
+
+pub struct Strings<I>(I);
+
+impl<I: IntoIterator<Item: Display> + Clone> Display for Strings<I> {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        array(self.0.clone(), |item, out| escape(item).fmt(out)).fmt(out)
+    }
+}
+
+pub fn object<I, F>(fields: I, each: F) -> List<I, F>
+where
+    I: IntoIterator + Clone,
+    F: Fn(I::Item, &mut Formatter<'_>) -> fmt::Result,
+{
+    List(['{', '}'], fields, each)
+}
+
+pub struct List<I, F>([char; 2], I, F);
+
+impl<I, F> Display for List<I, F>
+where
+    I: IntoIterator + Clone,
+    F: Fn(I::Item, &mut Formatter<'_>) -> fmt::Result,
+{
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        let Self([open, close], items, each) = self;
+        out.write_char(*open)?;
+        for (at, item) in items.clone().into_iter().enumerate() {
+            if at > 0 {
+                out.write_char(',')?;
+            }
+            each(item, out)?;
+        }
+        out.write_char(*close)
+    }
 }
 
 struct P<'a> {

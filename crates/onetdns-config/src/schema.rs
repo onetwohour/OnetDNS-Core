@@ -1,5 +1,9 @@
 mod copy;
 
+use std::fmt::{self, Display, Formatter};
+
+use onetdns_core::json::{self, array, escape, object, strings, Json};
+
 use crate::key::{Key, Kind};
 use crate::KEYS;
 use copy::{enum_labels, field_copy, group_i18n, LANGUAGES};
@@ -9,8 +13,8 @@ fn field_editable(key: &Key) -> bool {
     kind != Kind::Table && !(key.secret() && kind == Kind::Strings)
 }
 
-fn field_nullable(defaults: &onetdns_core::json::Json, key: &str) -> bool {
-    matches!(defaults.get(key), Some(onetdns_core::json::Json::Null))
+fn field_nullable(defaults: &Json, key: &str) -> bool {
+    matches!(defaults.get(key), Some(Json::Null))
 }
 
 fn field_unit(key: &Key) -> &'static str {
@@ -24,85 +28,74 @@ fn field_unit(key: &Key) -> &'static str {
     }
 }
 
-fn field_units(key: &Key) -> String {
-    let units: Vec<String> = crate::units::units(key.meta)
-        .iter()
-        .map(|(name, factor)| format!("[{},{factor}]", onetdns_core::json::escape(name)))
-        .collect();
-    format!("[{}]", units.join(","))
+fn field_units(key: &Key) -> impl Display {
+    array(crate::units::units(key.meta), |(name, factor), out| {
+        write!(out, "[{},{factor}]", escape(name))
+    })
 }
 
-fn i18n_object(values: [&str; 4]) -> String {
-    use onetdns_core::json;
-    let pairs: Vec<String> = LANGUAGES
-        .iter()
-        .zip(values)
-        .map(|(lang, value)| format!("\"{lang}\":{}", json::escape(value)))
-        .collect();
-    format!("{{{}}}", pairs.join(","))
+fn in_every_language(texts: [&str; 4]) -> impl Display + '_ {
+    let texts = LANGUAGES.into_iter().zip(texts);
+    object(texts, |(lang, text), out| {
+        write!(out, "\"{lang}\":{}", escape(text))
+    })
 }
 
-pub fn schema_json() -> String {
-    use onetdns_core::json;
-    let defaults = json::parse(&crate::Config::default().effective_json())
+fn labels_in_every_language<'a>(key: &'a Key, values: &'a [&str]) -> impl Display + 'a {
+    object(LANGUAGES.into_iter().enumerate(), move |(at, lang), out| {
+        let labels = object(values, |value, out| {
+            let label = enum_labels(key.name, value)[at];
+            write!(out, "{}:{}", escape(value), escape(label))
+        });
+        write!(out, "\"{lang}\":{labels}")
+    })
+}
+
+fn write_field(key: &Key, defaults: &Json, out: &mut Formatter<'_>) -> fmt::Result {
+    let copy = field_copy(key.name);
+    let kind = key.kind();
+    let values: &[&str] = match kind {
+        Kind::Enum(values) => values,
+        _ => &[],
+    };
+    let choices = values.join("|");
+    let meta = if values.is_empty() {
+        key.meta
+    } else {
+        &choices
+    };
+    write!(
+        out,
+        "{{\"key\":{},\"kind\":{},\"group\":{},\"label\":{},\"meta\":{},\"unit\":{},\"units\":{},\"items\":{},\"sensitive\":{},\"write_only\":{},\"editable\":{},\"nullable\":{},\"enum_values\":{},\"enum_labels_i18n\":{},\"group_i18n\":{},\"label_i18n\":{},\"description_i18n\":{}}}",
+        escape(key.name),
+        escape(kind.name()),
+        escape(key.group),
+        escape(copy.label_en),
+        escape(meta),
+        escape(field_unit(key)),
+        field_units(key),
+        escape(if kind == Kind::Ints { "int" } else { "" }),
+        key.sensitive(),
+        key.secret(),
+        field_editable(key),
+        field_nullable(defaults, key.name),
+        strings(values),
+        labels_in_every_language(key, values),
+        in_every_language(group_i18n(key.group)),
+        in_every_language([copy.label_ko, copy.label_en, copy.label_ja, copy.label_zh]),
+        in_every_language([
+            copy.description_ko,
+            copy.description_en,
+            copy.description_ja,
+            copy.description_zh
+        ]),
+    )
+}
+
+pub fn schema_json() -> impl Display {
+    let defaults = json::parse(&crate::Config::default().effective_json().to_string())
         .expect("the default configuration serializes to valid JSON");
-    let mut out = String::from("[");
-    for (i, key) in KEYS.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let copy = field_copy(key.name);
-        let kind = key.kind();
-        let values: &[&str] = match kind {
-            Kind::Enum(values) => values,
-            _ => &[],
-        };
-        let meta = if values.is_empty() {
-            key.meta.to_string()
-        } else {
-            values.join("|")
-        };
-        let enum_values: Vec<String> = values.iter().map(|value| json::escape(value)).collect();
-        let mut enum_columns: [Vec<String>; 4] = Default::default();
-        for value in values {
-            let labels = enum_labels(key.name, value);
-            for (column, label) in enum_columns.iter_mut().zip(labels) {
-                column.push(format!("{}:{}", json::escape(value), json::escape(label)));
-            }
-        }
-        let enum_i18n: Vec<String> = LANGUAGES
-            .iter()
-            .zip(&enum_columns)
-            .map(|(lang, column)| format!("\"{lang}\":{{{}}}", column.join(",")))
-            .collect();
-        out.push_str(&format!(
-            "{{\"key\":{},\"kind\":{},\"group\":{},\"label\":{},\"meta\":{},\"unit\":{},\"units\":{},\"items\":{},\"sensitive\":{},\"write_only\":{},\"editable\":{},\"nullable\":{},\"enum_values\":[{}],\"enum_labels_i18n\":{{{}}},\"group_i18n\":{},\"label_i18n\":{},\"description_i18n\":{}}}",
-            json::escape(key.name),
-            json::escape(kind.name()),
-            json::escape(key.group),
-            json::escape(copy.label_en),
-            json::escape(&meta),
-            json::escape(field_unit(key)),
-            field_units(key),
-            json::escape(if kind == Kind::Ints { "int" } else { "" }),
-            key.sensitive(),
-            key.secret(),
-            field_editable(key),
-            field_nullable(&defaults, key.name),
-            enum_values.join(","),
-            enum_i18n.join(","),
-            i18n_object(group_i18n(key.group)),
-            i18n_object([copy.label_ko, copy.label_en, copy.label_ja, copy.label_zh]),
-            i18n_object([
-                copy.description_ko,
-                copy.description_en,
-                copy.description_ja,
-                copy.description_zh
-            ]),
-        ));
-    }
-    out.push(']');
-    out
+    array(KEYS, move |key, out| write_field(key, &defaults, out))
 }
 
 #[cfg(test)]

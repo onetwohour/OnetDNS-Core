@@ -103,12 +103,9 @@ impl Common {
         }
     }
 
-    fn pay(&mut self, held: usize, cx: &Context<'_>) -> bool {
-        let paid = self.in_flight.resize(cx.connections, self.paid, held);
-        if paid {
-            self.paid = held;
-        }
-        paid
+    fn pay(&mut self, held: usize, cx: &Context<'_>) {
+        self.in_flight.charge(cx.connections, self.paid, held);
+        self.paid = held;
     }
 
     fn room_for(&self, held: usize) -> usize {
@@ -180,6 +177,24 @@ impl Connection {
             None,
             format_args!("closed one of {count} connections from {address} for a new one"),
         );
+    }
+
+    pub(super) fn record_overspent(&self, network: &Network, held: usize) {
+        let address = network.address;
+        self.common.listener.record(
+            "connection_memory",
+            None,
+            format_args!("closed a connection from {address} that held {held} bytes, more than its part of a full budget"),
+        );
+    }
+
+    pub(super) fn held(&self) -> usize {
+        let share = self.common.in_flight.share.as_ref();
+        let itself = match &self.link {
+            Link::Tcp(tcp) => tcp.session.paid(),
+            Link::Udp(_) => 0,
+        };
+        share.map_or(0, Share::held) + itself
     }
 
     pub(super) fn waits_for(&self, next: Next) -> bool {

@@ -219,7 +219,7 @@ mod client {
             AppResponse::Http(HttpReply::sealed(ObliviousMedia::Ohttp, sealed))
         }
 
-        fn relay(&self, encapsulated: &[u8]) -> HttpReply {
+        fn relay(&self, encapsulated: &[u8]) -> HttpReply<'static> {
             self.relayed.fetch_add(1, Ordering::Relaxed);
             match self.relay.ask(self.addr, encapsulated, LIMIT) {
                 Ok(Relayed::Message(message)) => HttpReply::sealed(ObliviousMedia::Ohttp, message),

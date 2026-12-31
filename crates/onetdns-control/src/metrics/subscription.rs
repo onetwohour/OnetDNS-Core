@@ -148,11 +148,11 @@ impl CopiedRecords {
         self.ids.len()
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, RecordView<'_>)> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, RecordView<'_>)> + Clone {
         self.ids.iter().copied().zip(records(&self.bytes))
     }
 
-    pub(super) fn events(&self) -> impl Iterator<Item = QueryEvent> + '_ {
+    pub(crate) fn events(&self) -> impl Iterator<Item = QueryEvent> + Clone + '_ {
         self.iter()
             .map(|(id, record)| QueryEvent::from_record(id, &record))
     }

@@ -6,6 +6,7 @@ fn dhcp6_interface_index_is_bounded_and_visible() {
     assert_eq!(config.dhcp6_interface_index, 17);
     assert!(config
         .effective_json()
+        .to_string()
         .contains("\"dhcp6_interface_index\":17"));
     assert!(Config::from_toml_str("dhcp6_interface_index = 4294967296\n").is_err());
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::testing::{call, test_state, ISSUED_ID, ISSUED_TOKEN};
+use crate::api::testing::{call, test_state, written, ISSUED_ID, ISSUED_TOKEN};
 
 impl AuditLog {
     pub(in crate::api) fn failures(&self) -> &RequestFailures {
@@ -121,7 +121,7 @@ fn audit_detail_names_what_a_change_created_by_its_id_and_never_by_its_secret() 
 }
 
 fn shown(log: &AuditLog, list: &str) -> Vec<(String, u64)> {
-    let shown = json::parse(&log.json()).unwrap();
+    let shown = json::parse(&written(|out| log.write_json(out))).unwrap();
     let entries = shown.get(list).and_then(json::Json::as_array).unwrap();
     entries
         .iter()
@@ -178,7 +178,7 @@ fn a_ring_of_the_longest_entries_holds_no_more_than_requests_may() {
             status: 200,
         };
         log.record_request_actor(context, body, b"");
-        let shown = json::parse(&log.json()).unwrap();
+        let shown = json::parse(&written(|out| log.write_json(out))).unwrap();
         let entries = shown.get("entries").and_then(json::Json::as_array).unwrap();
         let detail = entries.last().unwrap().get("detail").unwrap();
         detail.as_str().unwrap().to_string()

@@ -1,3 +1,5 @@
+use std::fmt::{self, Write};
+
 use onetdns_authority::budget::Records;
 use onetdns_authority::source::ZoneHome;
 use onetdns_authority::{Zone, ZoneStore};
@@ -16,17 +18,18 @@ use super::{remove_zones, serial_gt, ZoneApplyResult, ZoneLedger, ZoneState};
 use crate::config::config_write_lock;
 
 /// The name is absolute, as the record delete API reads one without the dot as relative.
-pub(crate) fn zone_record_json(record: &WireRecord) -> String {
+pub(crate) fn write_zone_record(record: &WireRecord, out: &mut dyn Write) -> fmt::Result {
     let mut name = String::new();
     if let Some(labels) = Labels::from_uncompressed_wire(record.owner) {
         let _ = labels.write_text(&mut name);
     }
-    format!(
+    write!(
+        out,
         "{{\"name\":{},\"type\":{},\"ttl\":{},\"value\":{}}}",
-        onetdns_core::json::escape(&name),
-        onetdns_core::json::escape(&record.rtype.text()),
+        onetdns_core::json::escape(name),
+        onetdns_core::json::escape(record.rtype.text()),
         record.ttl,
-        onetdns_core::json::escape(&onetdns_authority::rdata_text(record))
+        onetdns_core::json::escape(onetdns_authority::rdata_text(record))
     )
 }
 

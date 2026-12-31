@@ -10,18 +10,76 @@ fn parse_object_array() {
 }
 
 #[test]
-fn to_text_round_trips_through_parse() {
+fn a_value_round_trips_through_its_text() {
     let source = r#"{"a":[1,2.5,-3,true,false,null],"b":{"c":"x\"y\n\u0001"},"d":[]}"#;
     let value = parse(source).unwrap();
-    assert_eq!(parse(&value.to_text()).unwrap(), value);
-    assert_eq!(Json::Num(f64::NAN).to_text(), "null");
+    assert_eq!(parse(&value.to_string()).unwrap(), value);
+    assert_eq!(Json::Num(f64::NAN).to_string(), "null");
+    assert_eq!(Json::Num(1e19).to_string().parse(), Ok(1e19));
 }
 
 #[test]
 fn escape_quotes() {
-    assert_eq!(escape("a\"b"), "\"a\\\"b\"");
-    assert_eq!(escape("a\\c\n\u{1}"), "\"a\\\\c\\n\\u0001\"");
-    assert_eq!(escape("\u{8}\u{c}"), "\"\\b\\f\"");
+    assert_eq!(escape("a\"b").to_string(), "\"a\\\"b\"");
+    assert_eq!(escape("a\\c\n\u{1}").to_string(), "\"a\\\\c\\n\\u0001\"");
+    assert_eq!(escape("\u{8}\u{c}").to_string(), "\"\\b\\f\"");
+}
+
+#[test]
+fn every_control_character_is_escaped() {
+    for control in (0..0x20).map(char::from) {
+        let text = escape(control).to_string();
+        assert!(text.bytes().all(|byte| byte >= 0x20), "{control:?}");
+        assert_eq!(parse(&text), Ok(Json::Str(control.to_string())));
+    }
+}
+
+#[test]
+fn text_made_in_pieces_is_escaped_as_one_string() {
+    let pieces = format_args!("{}\"{}\n", 'é', 1).to_string();
+    assert_eq!(
+        escape(format_args!("{}\"{}\n", 'é', 1)).to_string(),
+        escape(pieces).to_string()
+    );
+    assert_eq!(
+        escape(format_args!("{}\"{}\n", 'é', 1)).to_string(),
+        "\"é\\\"1\\n\""
+    );
+}
+
+#[test]
+fn lists_and_objects_are_written_an_item_at_a_time() {
+    let none: [&str; 0] = [];
+    assert_eq!(strings(none).to_string(), "[]");
+    assert_eq!(strings(["a", "b\""]).to_string(), "[\"a\",\"b\\\"\"]");
+    let squares = array(1..=3, |n, out| write!(out, "{}", n * n));
+    assert_eq!(squares.to_string(), "[1,4,9]");
+    let fields = object([("a", 1), ("b", 2)], |(key, value), out| {
+        write!(out, "{}:{value}", escape(key))
+    });
+    assert_eq!(fields.to_string(), "{\"a\":1,\"b\":2}");
+    assert_eq!(nullable(Some(escape("x"))).to_string(), "\"x\"");
+    assert_eq!(nullable(None::<u8>).to_string(), "null");
+}
+
+#[test]
+fn a_list_stops_at_the_item_that_does_not_fit() {
+    struct Room(usize);
+
+    impl fmt::Write for Room {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.checked_sub(text.len()).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+
+    let asked = std::cell::Cell::new(0);
+    let endless = array(0.., |_, out| {
+        asked.set(asked.get() + 1);
+        out.write_char('7')
+    });
+    assert!(write!(Room(10), "{endless}").is_err());
+    assert_eq!(asked.get(), 5);
 }
 
 #[test]
@@ -69,7 +127,7 @@ fn a_comma_comes_only_between_items() {
     assert_eq!(
         parse(r#"{ "a" : [ 1 , 2 ] , "b" : { } }"#)
             .unwrap()
-            .to_text(),
+            .to_string(),
         r#"{"a":[1,2],"b":{}}"#
     );
 }
@@ -100,7 +158,7 @@ fn the_deepest_value_takes_a_quarter_of_the_smallest_stack_at_most() {
     let run = move || {
         let value = parse(&deepest).unwrap();
         assert_eq!(value.clone(), value);
-        assert_eq!(value.to_text(), deepest);
+        assert_eq!(value.to_string(), deepest);
         assert!(!format!("{value:?}").is_empty());
     };
     let thread = std::thread::Builder::new().stack_size((1 << 20) / 4);

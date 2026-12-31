@@ -13,9 +13,9 @@ impl ControlDeps {
         format!(
             "{{\"configured\":{},\"source\":{},\"cert\":{},\"key\":{},\"doh_listeners\":{},\"dot_listeners\":{}}}",
             source.is_some(),
-            source.map_or_else(|| "null".to_string(), onetdns_core::json::escape),
-            cert.as_ref().map(|p| onetdns_core::json::escape(&p.display().to_string())).unwrap_or_else(|| "null".into()),
-            key.as_ref().map(|p| onetdns_core::json::escape(&p.display().to_string())).unwrap_or_else(|| "null".into()),
+            nullable(source.map(escape)),
+            nullable(cert.as_ref().map(|path| escape(path.display()))),
+            nullable(key.as_ref().map(|path| escape(path.display()))),
             listen_doh, listen_dot
         )
     }
@@ -63,7 +63,7 @@ impl ControlDeps {
             "{{\"valid\":{valid},\"material_valid\":{material_valid},\"key_matches\":true,\"chain_links_valid\":{chain_links_valid},\"chain_constraints_valid\":{chain_constraints_valid},\"all_times_valid\":{all_times_valid},\"self_signed\":{self_signed},\"trusted\":{trusted},\"hostname_checked\":{hostname_checked},\"validation_scope\":\"material_only\",\"chain_len\":{chain_len},\"subject\":{},\"issuer\":{},\"sans\":{},\"not_before\":{},\"not_after\":{},\"days_left\":{days_left}}}",
             onetdns_core::json::escape(&subject),
             onetdns_core::json::escape(&issuer),
-            json_str_array(&leaf.san_dns),
+            strings(&leaf.san_dns),
             leaf.not_before,
             leaf.not_after,
         ))
@@ -117,18 +117,11 @@ impl ControlDeps {
                 )
             })?;
         }
-        let file = |path: &std::path::Path| {
-            if issued {
-                onetdns_core::json::escape(&path.display().to_string())
-            } else {
-                "null".to_string()
-            }
-        };
         Ok(format!(
             "{{\"account\":{},\"issued\":{issued},\"cert_file\":{},\"key_file\":{}}}",
             onetdns_core::json::escape(&account),
-            file(&files.cert),
-            file(&files.key),
+            nullable(issued.then(|| escape(files.cert.display()))),
+            nullable(issued.then(|| escape(files.key.display()))),
         ))
     }
 }
