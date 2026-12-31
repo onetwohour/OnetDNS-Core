@@ -9,6 +9,7 @@ use super::install::{self, Install, UpdateLock};
 use super::record::{Record, StartupAction, State};
 use super::VERSION;
 
+/// Antivirus may scan a new executable before it first runs.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Long enough to connect to zone source databases.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);

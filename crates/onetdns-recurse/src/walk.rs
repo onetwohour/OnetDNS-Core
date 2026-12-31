@@ -389,14 +389,6 @@ impl Recursor {
     }
 
     pub(crate) fn finish_referral(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
-        // The chain holds the start and one step for each delegation followed.
-        if walk.chain.len() > self.max_referrals {
-            rtrace!(
-                "Delegation limit exceeded: name={}",
-                walk.qname.to_ascii_lower()
-            );
-            return StepOutcome::Failed(RecurseError::TooManyReferrals);
-        }
         let PendingReferral {
             zone: nz,
             resp,

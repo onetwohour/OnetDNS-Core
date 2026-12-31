@@ -9,9 +9,9 @@ struct Bucket {
     last: Instant,
 }
 
-/// The limiters per source and per subnet each take half.
-fn capacity<K>() -> usize {
-    Holder::RateLimitBuckets.bytes() / 2 / BoundedMap::<K, Bucket>::ENTRY_BYTES
+/// The limiters per source, per subnet and per name each take a third.
+pub fn limiter_bytes() -> usize {
+    Holder::RateLimitBuckets.bytes() / 3
 }
 
 pub struct TokenBucket<K> {
@@ -22,7 +22,8 @@ pub struct TokenBucket<K> {
 
 impl<K: Hash + Eq + Clone> TokenBucket<K> {
     pub fn new(per_second: u32, burst: u32) -> Option<Self> {
-        Self::with_capacity(per_second, burst, capacity::<K>())
+        let capacity = limiter_bytes() / BoundedMap::<K, Bucket>::ENTRY_BYTES;
+        Self::with_capacity(per_second, burst, capacity)
     }
 
     fn with_capacity(per_second: u32, burst: u32, capacity: usize) -> Option<Self> {

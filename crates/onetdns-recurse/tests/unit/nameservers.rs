@@ -7,6 +7,7 @@ use onetdns_proto::Record;
 
 use crate::infra::InfraKey;
 use crate::keys::ZoneTrust;
+use crate::resolve::MAX_NS_DEPTH;
 use crate::testing::{a_answer, base, name_key, ns_addr_key, referral, spawn_server, AMPLE};
 
 fn addrs_cached(rec: &Recursor, name: &Name) -> Option<Vec<IpAddr>> {
@@ -595,17 +596,19 @@ fn a_name_server_with_only_an_ipv6_address_is_found() {
 #[test]
 fn the_names_of_one_referral_share_one_lookup_depth() {
     const PORT: u16 = 5442;
+    const WITHOUT_ADDRESS: usize = MAX_NS_DEPTH + 1;
     let server = Ipv4Addr::new(127, 0, 0, 171);
     let root = spawn_server("127.0.0.170", PORT, move |req| {
         let q = req.questions.first().unwrap().clone();
         let asked = q.name.to_ascii_lower();
         let mut m = base(req);
         if asked.ends_with("target.test") {
-            for ns in ["ns1.a.test", "ns2.b.test"] {
+            let without = (0..WITHOUT_ADDRESS).map(|at| format!("ns{at}.a.test"));
+            for ns in without.chain(["ns2.b.test".into()]) {
                 m.authorities.push(Record::new(
                     Name::from_str("target.test").unwrap(),
                     3600,
-                    RData::Ns(Name::from_str(ns).unwrap()),
+                    RData::Ns(Name::from_str(&ns).unwrap()),
                 ));
             }
             return m;
@@ -621,11 +624,10 @@ fn the_names_of_one_referral_share_one_lookup_depth() {
     });
     let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
-        .with_test_loopback()
-        .with_ns_lookup_depth(1);
+        .with_test_loopback();
     let resp = rec
         .resolve(&Name::from_str("host.target.test").unwrap(), RecordType::A)
-        .expect("주소 없는 첫 이름 뒤의 이름도 같은 깊이에서 풀어야 합니다");
+        .expect("주소 없는 이름들 뒤의 이름도 같은 깊이에서 풀어야 합니다");
     assert!(has_glueless_target(&resp), "{resp:?}");
 }
 

@@ -33,11 +33,7 @@ use nameservers::{DelegationEntry, NsAddrEntry};
 pub enum RecurseError {
     NoResponse,
 
-    TooManyReferrals,
-
-    TooManyCnames,
-
-    TooManyDnames,
+    TooManyAliases,
 
     TooManyQueries,
 
@@ -57,10 +53,8 @@ impl std::fmt::Display for RecurseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             RecurseError::NoResponse => "The queried server did not respond",
-            RecurseError::TooManyReferrals => "Followed too many delegations",
             RecurseError::TooManyQueries => "Query needs too many upstream queries",
-            RecurseError::TooManyCnames => "Followed too many CNAMEs",
-            RecurseError::TooManyDnames => "Followed too many DNAMEs",
+            RecurseError::TooManyAliases => "Followed too many CNAMEs and DNAMEs",
             RecurseError::NoReachableNs => "No reachable name server",
             RecurseError::Busy => "No socket was free to ask the authoritative servers",
         };
@@ -76,12 +70,6 @@ pub struct Recursor {
     timeout: Duration,
 
     port: u16,
-    max_referrals: usize,
-    max_cnames: usize,
-    max_dnames: usize,
-
-    max_ns_depth: usize,
-
     trust_anchors: std::sync::Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
 
     strict: bool,

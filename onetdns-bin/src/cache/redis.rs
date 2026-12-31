@@ -1,23 +1,16 @@
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Error, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::Holder;
-use onetdns_core::tcp::{time_left, DeadlineTcp};
+use onetdns_core::tcp::{time_left, DeadlineTcp, INITIAL_TIMEOUT, SUSPECT_AFTER};
 use onetdns_core::{upstream, MutexExt, SecretString};
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore, MAX_FRAGMENT};
 use zeroize::Zeroizing;
 
-const MAX_RESP_LINE: usize = 4 * 1024;
-/// No value this server stores is longer.
-const MAX_BULK_REPLY: usize = crate::resolver::layers::LONGEST_SHARED_VALUE;
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
-/// Far shorter than a connect: the cache only helps if faster than asking upstream.
-const ROUNDTRIP_TIMEOUT: Duration = Duration::from_millis(100);
-/// Trying a dead cache on every query is slower than skipping it.
-const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+use crate::resolver::layers::{LONGEST_SHARED_VALUE, SHARED_KEY_PREFIX};
 
 struct Store {
     key: Vec<u8>,
@@ -26,11 +19,9 @@ struct Store {
     value: Vec<u8>,
 }
 
-type Queued = (Arc<RedisClient>, Store);
-
 impl Store {
     fn held(&self) -> usize {
-        size_of::<Queued>() + self.key.len() + self.value.len()
+        size_of::<Self>() + self.key.len() + self.value.len()
     }
 
     fn append_to(self, request: &mut Vec<u8>) {
@@ -47,87 +38,6 @@ impl Store {
                 &self.value,
             ],
         );
-    }
-}
-
-struct WriteQueue {
-    sender: mpsc::Sender<Queued>,
-    held: Arc<AtomicUsize>,
-    share: usize,
-}
-
-impl WriteQueue {
-    fn start(share: usize) -> std::io::Result<Self> {
-        let (sender, waiting) = mpsc::channel();
-        let held = Arc::new(AtomicUsize::new(0));
-        let sent = Arc::clone(&held);
-        std::thread::Builder::new()
-            .name("onetdns-cachedb-write".into())
-            .spawn(move || send_in_order(&waiting, &sent))?;
-        Ok(WriteQueue {
-            sender,
-            held,
-            share,
-        })
-    }
-
-    fn push(&self, client: &Arc<RedisClient>, store: Store) -> bool {
-        let bytes = store.held();
-        let fits = self
-            .held
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                held.checked_add(bytes).filter(|held| *held <= self.share)
-            })
-            .is_ok();
-        if !fits {
-            return false;
-        }
-        #[cfg(test)]
-        client.pending_writes.fetch_add(1, Ordering::AcqRel);
-        if self.sender.send((Arc::clone(client), store)).is_ok() {
-            return true;
-        }
-        self.held.fetch_sub(bytes, Ordering::Relaxed);
-        #[cfg(test)]
-        client.pending_writes.fetch_sub(1, Ordering::AcqRel);
-        false
-    }
-}
-
-fn write_queue() -> Option<&'static WriteQueue> {
-    static QUEUE: OnceLock<Option<WriteQueue>> = OnceLock::new();
-    QUEUE
-        .get_or_init(|| match WriteQueue::start(Holder::SharedCacheWrites.bytes()) {
-            Ok(queue) => Some(queue),
-            Err(error) => {
-                onetdns_core::warn!(event = "cachedb.write_worker_start_failed", %error, "Could not start the shared cache write thread; answers this server resolves will not reach the shared cache");
-                None
-            }
-        })
-        .as_ref()
-}
-
-fn send_in_order(waiting: &mpsc::Receiver<Queued>, held: &AtomicUsize) {
-    let mut next = waiting.recv().ok();
-    while let Some((client, command)) = next.take() {
-        let mut run = vec![command];
-        while let Ok((other, command)) = waiting.try_recv() {
-            if !Arc::ptr_eq(&other, &client) {
-                next = Some((other, command));
-                break;
-            }
-            run.push(command);
-        }
-        let bytes = run.iter().map(Store::held).sum::<usize>();
-        #[cfg(test)]
-        let count = run.len();
-        client.send_writes(run);
-        held.fetch_sub(bytes, Ordering::Relaxed);
-        #[cfg(test)]
-        client.pending_writes.fetch_sub(count, Ordering::AcqRel);
-        if next.is_none() {
-            next = waiting.recv().ok();
-        }
     }
 }
 
@@ -237,81 +147,205 @@ pub struct RedisOptions {
     pub auth: Option<RedisAuth>,
 }
 
-/// One command probes after the cooldown, or all would pay a dead cache's timeout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Circuit {
-    Closed,
-    Open(Instant),
-    Probing,
+#[derive(Default)]
+struct State {
+    idle: Vec<Connection>,
+    wanted: bool,
+    reopen_at: Option<Instant>,
+    stores: Vec<Store>,
+    held: usize,
+    closed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Admission {
-    Normal,
-    Probe,
+impl State {
+    fn resting(&self) -> bool {
+        self.reopen_at.is_some_and(|at| Instant::now() < at)
+    }
 }
 
-enum Exchange {
-    Busy,
-    Failed(std::io::Error),
-}
-
-pub struct RedisClient {
+struct Shared {
     server: RedisServer,
-    found: Mutex<Option<SocketAddr>>,
-    tls: Option<ClientConfig>,
-    auth: Option<RedisAuth>,
-    idle: Mutex<Vec<Connection>>,
-    circuit: Mutex<Circuit>,
+    state: Mutex<State>,
+    changed: Condvar,
+    share: usize,
+    mean_resolve_nanos: AtomicU64,
     rejected: AtomicU64,
     dropped_writes: AtomicU64,
-    #[cfg(test)]
-    pending_writes: std::sync::atomic::AtomicUsize,
 }
 
-/// Unsettled counts as a failure, or a lost probe would leave the circuit probing forever.
-struct Outcome<'a> {
-    client: &'a RedisClient,
-    admission: Admission,
-    settled: bool,
-}
-
-impl Outcome<'_> {
-    fn succeeded(mut self, rejected: bool) {
-        self.settled = true;
-        self.client.on_success(self.admission, rejected);
+impl Shared {
+    fn patience(&self) -> Duration {
+        match self.mean_resolve_nanos.load(Ordering::Relaxed) {
+            0 => INITIAL_TIMEOUT,
+            mean => Duration::from_nanos(mean),
+        }
     }
 
-    fn skipped(mut self) {
-        self.settled = true;
-        self.client.on_skip(self.admission);
+    fn idle(&self) -> Option<Connection> {
+        self.state.lock_recover().idle.pop()
     }
 
-    fn failed(mut self, error: &std::io::Error) {
-        self.settled = true;
-        self.client.on_failure(self.admission, error);
+    fn idle_or_wanted(&self) -> Option<Connection> {
+        let mut state = self.state.lock_recover();
+        let idle = state.idle.pop();
+        if idle.is_none() && !state.wanted && !state.resting() {
+            state.wanted = true;
+            self.changed.notify_one();
+        }
+        idle
     }
-}
 
-impl Drop for Outcome<'_> {
-    fn drop(&mut self) {
-        if !self.settled {
-            self.client.on_failure(
-                self.admission,
-                &std::io::Error::other("The shared cache command did not finish"),
-            );
+    fn keep(&self, connection: Connection) {
+        self.state.lock_recover().idle.push(connection);
+    }
+
+    fn next_work(&self) -> Option<(bool, Vec<Store>)> {
+        let mut state = self.state.lock_recover();
+        while !state.wanted && state.stores.is_empty() {
+            if state.closed {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        Some((
+            std::mem::take(&mut state.wanted),
+            std::mem::take(&mut state.stores),
+        ))
+    }
+
+    /// The only sign of a cache that answers but stores nothing, as when out of memory.
+    fn note_reply(&self, command: &str, reply: &Reply) {
+        let Reply::Error(message) = reply else {
+            return;
+        };
+        let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            onetdns_core::warn!(event = "cachedb.command_rejected", addr = %self.server, command = command, count = count, reply = %message, "Shared cache server rejected a command; the cache is not being shared");
+        }
+    }
+
+    fn note_unavailable(&self, error: &Error) {
+        if error.kind() == ErrorKind::PermissionDenied {
+            onetdns_core::warn!(event = "cachedb.credentials_rejected", addr = %self.server, error = %error, "Shared cache rejected the configured user name or password; skipping it for now. Queries are still answered but the cache is not shared");
+        } else {
+            onetdns_core::warn!(event = "cachedb.unavailable", addr = %self.server, error = %error, "Cannot use the shared cache; skipping it for now. Queries are still answered but the cache is not shared");
+        }
+    }
+
+    fn note_write_dropped(&self) {
+        let count = self.dropped_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            onetdns_core::warn!(event = "cachedb.write_dropped", addr = %self.server, count = count, "Shared cache write queue is full, so an answer was not shared; the shared cache accepts writes more slowly than this server produces them");
         }
     }
 }
 
+pub struct RedisClient {
+    shared: Arc<Shared>,
+}
+
 impl RedisClient {
-    pub fn new(options: RedisOptions) -> Self {
+    pub fn start(options: RedisOptions) -> std::io::Result<Self> {
+        Self::with_share(options, Holder::SharedCacheWrites.bytes())
+    }
+
+    fn with_share(options: RedisOptions, share: usize) -> std::io::Result<Self> {
         let RedisOptions { server, tls, auth } = options;
-        let found = server.address();
-        let circuit = match found {
-            Some(_) => Circuit::Closed,
-            None => Circuit::Open(Instant::now()),
+        let shared = Arc::new(Shared {
+            server,
+            state: Mutex::new(State {
+                wanted: true,
+                ..State::default()
+            }),
+            changed: Condvar::new(),
+            share,
+            mean_resolve_nanos: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            dropped_writes: AtomicU64::new(0),
+        });
+        let worker = Worker::new(Arc::clone(&shared), tls, auth);
+        std::thread::Builder::new()
+            .name("onetdns-cachedb".into())
+            .spawn(move || worker.run())?;
+        Ok(RedisClient { shared })
+    }
+
+    pub fn server(&self) -> &RedisServer {
+        &self.shared.server
+    }
+
+    /// Smoothed as RFC 6298 does a round trip.
+    pub fn note_resolved(&self, took: Duration) {
+        let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let mean = match self.shared.mean_resolve_nanos.load(Ordering::Relaxed) {
+            0 => took,
+            mean => mean - mean / 8 + took / 8,
         };
+        self.shared
+            .mean_resolve_nanos
+            .store(mean, Ordering::Relaxed);
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + self.shared.patience();
+        while let Some(mut connection) = self.shared.idle_or_wanted() {
+            connection.set_deadline(deadline);
+            match ask(&mut connection, &[b"GET", key]) {
+                Ok(reply) => {
+                    self.shared.keep(connection);
+                    self.shared.note_reply("GET", &reply);
+                    return match reply {
+                        Reply::Value(value) => Some(value),
+                        _ => None,
+                    };
+                }
+                Err(error) if error.kind() == ErrorKind::TimedOut => return None,
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    pub fn setex(&self, key: Vec<u8>, secs: u64, value: Vec<u8>) {
+        let store = Store {
+            key,
+            expires_at: onetdns_core::unix_now().saturating_add(secs.max(1)),
+            value,
+        };
+        let bytes = store.held();
+        let mut state = self.shared.state.lock_recover();
+        if state.idle.is_empty() && state.resting() {
+            return;
+        }
+        if bytes > self.shared.share - state.held {
+            drop(state);
+            return self.shared.note_write_dropped();
+        }
+        state.held += bytes;
+        state.stores.push(store);
+        self.shared.changed.notify_one();
+    }
+}
+
+impl Drop for RedisClient {
+    fn drop(&mut self) {
+        self.shared.state.lock_recover().closed = true;
+        self.shared.changed.notify_one();
+    }
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    tls: Option<ClientConfig>,
+    auth: Option<RedisAuth>,
+    found: Option<SocketAddr>,
+}
+
+impl Worker {
+    fn new(shared: Arc<Shared>, tls: Option<RedisTls>, auth: Option<RedisAuth>) -> Self {
         let tls = tls.map(|tls| ClientConfig {
             server_name: tls.server_name,
             verify_name: true,
@@ -324,86 +358,99 @@ impl RedisClient {
             send_key_share: true,
             key_exchange: onetdns_tls::KeyExchangePolicy::PreferHybrid,
         });
-        RedisClient {
-            server,
-            found: Mutex::new(found),
+        Worker {
+            found: shared.server.address(),
+            shared,
             tls,
             auth,
-            idle: Mutex::new(Vec::new()),
-            circuit: Mutex::new(circuit),
-            rejected: AtomicU64::new(0),
-            dropped_writes: AtomicU64::new(0),
-            #[cfg(test)]
-            pending_writes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    pub fn server(&self) -> &RedisServer {
-        &self.server
-    }
-
-    fn admit(&self) -> Option<Admission> {
-        let mut circuit = self.circuit.lock_recover();
-        match *circuit {
-            Circuit::Closed => Some(Admission::Normal),
-            Circuit::Open(until) if Instant::now() < until => None,
-            Circuit::Open(_) => {
-                *circuit = Circuit::Probing;
-                Some(Admission::Probe)
+    fn run(mut self) {
+        while let Some((wanted, stores)) = self.shared.next_work() {
+            if wanted {
+                if let Some(connection) = self.open() {
+                    self.shared.keep(connection);
+                }
             }
-            Circuit::Probing => None,
+            if !stores.is_empty() {
+                self.send(stores);
+            }
         }
     }
 
-    /// A cache that rejects commands is reachable without being shared.
-    fn on_success(&self, admission: Admission, rejected: bool) {
-        if admission != Admission::Probe {
-            return;
+    fn send(&mut self, stores: Vec<Store>) {
+        let held = stores.iter().map(Store::held).sum();
+        let count = stores.len();
+        let mut request = Vec::with_capacity(held);
+        for store in stores {
+            store.append_to(&mut request);
         }
-        *self.circuit.lock_recover() = Circuit::Closed;
-        if rejected {
-            onetdns_core::warn!(event = "cachedb.reachable", addr = %self.server, "Shared cache is reachable again but rejects commands; the cache is not being shared");
-        } else {
-            onetdns_core::info!(event = "cachedb.recovered", addr = %self.server, "Shared cache is answering again; resumed using it");
+        self.deliver(&request, count);
+        self.shared.state.lock_recover().held -= held;
+    }
+
+    fn deliver(&mut self, stores: &[u8], count: usize) {
+        while let Some(mut connection) = self.shared.idle() {
+            match self.exchange(&mut connection, stores, count) {
+                Ok(()) => return self.shared.keep(connection),
+                Err(error) if error.kind() == ErrorKind::TimedOut => return,
+                Err(_) => {}
+            }
+        }
+        if let Some(mut connection) = self.open() {
+            if self.exchange(&mut connection, stores, count).is_ok() {
+                self.shared.keep(connection);
+            }
         }
     }
 
-    fn on_skip(&self, admission: Admission) {
-        if admission == Admission::Probe {
-            *self.circuit.lock_recover() = Circuit::Open(Instant::now());
+    fn exchange(
+        &self,
+        connection: &mut Connection,
+        stores: &[u8],
+        count: usize,
+    ) -> std::io::Result<()> {
+        for record in stores.chunks(MAX_FRAGMENT) {
+            connection.set_deadline(Instant::now() + SUSPECT_AFTER);
+            connection.write_all(record)?;
         }
+        connection.flush()?;
+        for _ in 0..count {
+            connection.set_deadline(Instant::now() + SUSPECT_AFTER);
+            self.shared.note_reply("SETEX", &read_reply(connection)?);
+        }
+        Ok(())
     }
 
-    /// A command sent before the circuit opened does not hold off the probe.
-    fn on_failure(&self, admission: Admission, error: &std::io::Error) {
-        let opened = {
-            let mut circuit = self.circuit.lock_recover();
-            let opened = match (admission, *circuit) {
-                (Admission::Probe, _) => false,
-                (Admission::Normal, Circuit::Closed) => true,
-                (Admission::Normal, _) => return,
-            };
-            *circuit = Circuit::Open(Instant::now() + FAILURE_COOLDOWN);
-            opened
+    fn open(&mut self) -> Option<Connection> {
+        if self.shared.state.lock_recover().resting() {
+            return None;
+        }
+        let error = match self.connect() {
+            Ok(connection) => {
+                if self.shared.state.lock_recover().reopen_at.take().is_some() {
+                    onetdns_core::info!(event = "cachedb.recovered", addr = %self.shared.server, "Shared cache is answering again; resumed using it");
+                }
+                return Some(connection);
+            }
+            Err(error) if error.kind() == ErrorKind::QuotaExceeded => return None,
+            Err(error) => error,
         };
-        drop(std::mem::take(&mut *self.idle.lock_recover()));
-        if self.server.address().is_none() {
-            *self.found.lock_recover() = None;
+        self.found = self.shared.server.address();
+        let reopen_at = Instant::now() + INITIAL_TIMEOUT;
+        let failed_before = {
+            let mut state = self.shared.state.lock_recover();
+            state.reopen_at.replace(reopen_at).is_some()
+        };
+        if !failed_before {
+            self.shared.note_unavailable(&error);
         }
-        if opened {
-            self.note_unavailable(error);
-        }
+        None
     }
 
-    fn note_unavailable(&self, error: &std::io::Error) {
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            onetdns_core::warn!(event = "cachedb.credentials_rejected", addr = %self.server, error = %error, cooldown_secs = FAILURE_COOLDOWN.as_secs(), "Shared cache rejected the configured user name or password; skipping it for now. Queries are still answered but the cache is not shared");
-        } else {
-            onetdns_core::warn!(event = "cachedb.unavailable", addr = %self.server, error = %error, cooldown_secs = FAILURE_COOLDOWN.as_secs(), "Cannot reach the shared cache; skipping it for now. Queries are still answered but the cache is not shared");
-        }
-    }
-
-    fn connect(&self, deadline: Instant) -> std::io::Result<Connection> {
+    fn connect(&mut self) -> std::io::Result<Connection> {
+        let deadline = Instant::now() + SUSPECT_AFTER;
         let addr = self.locate(deadline)?;
         let any = if addr.is_ipv4() {
             IpAddr::from(Ipv4Addr::UNSPECIFIED)
@@ -418,8 +465,8 @@ impl RedisClient {
             None => Connection::Plain(BufReader::new(tcp)),
             Some(config) => {
                 let session = client_handshake(&mut tcp, config.clone()).map_err(|error| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
+                    Error::new(
+                        ErrorKind::InvalidData,
                         format!("TLS handshake with the shared cache failed: {error}"),
                     )
                 })?;
@@ -429,22 +476,38 @@ impl RedisClient {
         if let Some(auth) = &self.auth {
             authenticate(&mut connection, auth)?;
         }
+        self.try_out(&mut connection)?;
         Ok(connection)
     }
 
-    fn locate(&self, deadline: Instant) -> std::io::Result<SocketAddr> {
-        if let Some(addr) = *self.found.lock_recover() {
+    fn try_out(&self, connection: &mut Connection) -> std::io::Result<()> {
+        connection.set_deadline(Instant::now() + self.shared.patience());
+        match ask(connection, &[b"GET", SHARED_KEY_PREFIX.as_bytes()]) {
+            Ok(Reply::Error(message)) => Err(Error::other(format!(
+                "The shared cache rejected a lookup: {message}"
+            ))),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::TimedOut => Err(Error::new(
+                ErrorKind::TimedOut,
+                "The shared cache takes longer to answer than resolving does",
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn locate(&mut self, deadline: Instant) -> std::io::Result<SocketAddr> {
+        if let Some(addr) = self.found {
             return Ok(addr);
         }
-        let server = &self.server;
+        let server = &self.shared.server;
         let (ip, _ttl) = onetdns_forward::resolve_via_bootstrap(
             &server.host,
             &server.bootstrap,
             time_left(deadline)?,
         )
         .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+            Error::new(
+                ErrorKind::NotFound,
                 format!(
                     "Could not resolve {} through the bootstrap servers",
                     server.host
@@ -452,191 +515,36 @@ impl RedisClient {
             )
         })?;
         let addr = SocketAddr::new(ip, server.port);
-        *self.found.lock_recover() = Some(addr);
+        self.found = Some(addr);
         Ok(addr)
-    }
-
-    fn checkout(&self, deadline: Instant, fresh: bool) -> Result<(Connection, bool), Exchange> {
-        if !fresh {
-            if let Some(connection) = self.idle.lock_recover().pop() {
-                return Ok((connection, true));
-            }
-        }
-        match self.connect(deadline) {
-            Ok(connection) => Ok((connection, false)),
-            Err(error) if error.kind() == std::io::ErrorKind::QuotaExceeded => Err(Exchange::Busy),
-            Err(error) => Err(Exchange::Failed(error)),
-        }
-    }
-
-    /// Resent once: the peer may have closed an idle connection. Resending is safe here.
-    fn exchange(
-        &self,
-        request: &[u8],
-        replies: usize,
-        deadline: Option<Instant>,
-        read: &mut dyn FnMut(usize, RespValue),
-    ) -> Result<(), Exchange> {
-        let connect_by = || deadline.unwrap_or_else(|| Instant::now() + COMMAND_TIMEOUT);
-        let (mut connection, reused) = self.checkout(connect_by(), false)?;
-        match pipeline(&mut connection, request, replies, deadline, read) {
-            Ok(()) => {
-                self.idle.lock_recover().push(connection);
-                return Ok(());
-            }
-            Err(error) if !reused => return Err(Exchange::Failed(error)),
-            // Closing it first frees its socket place for the new connection.
-            Err(_) => drop(connection),
-        }
-        let (mut connection, _) = self.checkout(connect_by(), true)?;
-        pipeline(&mut connection, request, replies, deadline, read).map_err(Exchange::Failed)?;
-        self.idle.lock_recover().push(connection);
-        Ok(())
-    }
-
-    fn command(
-        &self,
-        request: impl FnOnce() -> Vec<u8>,
-        replies: usize,
-        deadline: Option<Instant>,
-        read: &mut dyn FnMut(usize, RespValue),
-    ) {
-        let Some(admission) = self.admit() else {
-            return;
-        };
-        let outcome = Outcome {
-            client: self,
-            admission,
-            settled: false,
-        };
-        let mut rejected = false;
-        let mut tally = |index, reply: RespValue| {
-            rejected |= matches!(reply, RespValue::Error(_));
-            read(index, reply);
-        };
-        match self.exchange(&request(), replies, deadline, &mut tally) {
-            Ok(()) => outcome.succeeded(rejected),
-            Err(Exchange::Busy) => outcome.skipped(),
-            Err(Exchange::Failed(error)) => outcome.failed(&error),
-        }
-    }
-
-    /// The only sign of a cache that answers but stores nothing, as when out of memory.
-    fn note_reply(&self, command: &str, value: &RespValue) {
-        let RespValue::Error(message) = value else {
-            return;
-        };
-        let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
-        if count.is_power_of_two() {
-            onetdns_core::warn!(event = "cachedb.command_rejected", addr = %self.server, command = command, count = count, reply = %message, "Shared cache server rejected a command; the cache is not being shared");
-        }
-    }
-
-    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let request = || {
-            let mut request = Vec::new();
-            encode(&mut request, &[b"GET", key]);
-            request
-        };
-        let mut value = None;
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        self.command(request, 1, Some(deadline), &mut |_, reply| {
-            value = Some(reply)
-        });
-        let value = value?;
-        self.note_reply("GET", &value);
-        match value {
-            RespValue::Bulk(b) => Some(b),
-            _ => None,
-        }
-    }
-
-    pub fn setex(self: &Arc<Self>, key: Vec<u8>, secs: u64, value: Vec<u8>) {
-        let Some(queue) = write_queue() else {
-            return;
-        };
-        let expires_at = onetdns_core::unix_now().saturating_add(secs.max(1));
-        let store = Store {
-            key,
-            expires_at,
-            value,
-        };
-        if !queue.push(self, store) {
-            self.note_write_dropped();
-        }
-    }
-
-    fn send_writes(&self, stores: Vec<Store>) {
-        let count = stores.len();
-        let request = || {
-            let mut request = Vec::new();
-            for store in stores {
-                store.append_to(&mut request);
-            }
-            request
-        };
-        self.command(request, count, None, &mut |_, reply| {
-            self.note_reply("SETEX", &reply);
-        });
-    }
-
-    fn note_write_dropped(&self) {
-        let count = self.dropped_writes.fetch_add(1, Ordering::Relaxed) + 1;
-        if count.is_power_of_two() {
-            onetdns_core::warn!(event = "cachedb.write_dropped", addr = %self.server, count = count, "Shared cache write queue is full, so an answer was not shared; the shared cache accepts writes more slowly than this server produces them");
-        }
     }
 }
 
 fn authenticate(connection: &mut Connection, auth: &RedisAuth) -> std::io::Result<()> {
     let password = auth.password.as_bytes();
     let reply = match &auth.username {
-        Some(username) => write_and_read(connection, &[b"AUTH", username.as_bytes(), password]),
-        None => write_and_read(connection, &[b"AUTH", password]),
+        Some(username) => ask(connection, &[b"AUTH", username.as_bytes(), password]),
+        None => ask(connection, &[b"AUTH", password]),
     }?;
     match reply {
-        RespValue::Simple(_) => Ok(()),
-        RespValue::Error(message) => Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
+        Reply::Done => Ok(()),
+        Reply::Error(message) => Err(Error::new(
+            ErrorKind::PermissionDenied,
             format!("The shared cache rejected the credentials: {message}"),
         )),
-        _ => Err(std::io::ErrorKind::InvalidData.into()),
+        _ => Err(ErrorKind::InvalidData.into()),
     }
 }
 
-enum RespValue {
-    Simple(#[allow(dead_code)] String),
-    Bulk(Vec<u8>),
-    Nil,
-    Int(#[allow(dead_code)] i64),
+enum Reply {
+    Done,
+    Value(Vec<u8>),
+    Missing,
     Error(String),
 }
 
-fn pipeline(
-    connection: &mut Connection,
-    request: &[u8],
-    replies: usize,
-    deadline: Option<Instant>,
-    read: &mut dyn FnMut(usize, RespValue),
-) -> std::io::Result<()> {
-    let step = || {
-        let step = Instant::now() + ROUNDTRIP_TIMEOUT;
-        deadline.map_or(step, |deadline| deadline.min(step))
-    };
-    for record in request.chunks(MAX_FRAGMENT) {
-        connection.set_deadline(step());
-        connection.write_all(record)?;
-    }
-    connection.flush()?;
-    for index in 0..replies {
-        connection.set_deadline(step());
-        read(index, read_reply(connection)?);
-    }
-    Ok(())
-}
-
 /// Sized up front: a growing buffer would leave unwiped copies of the password.
-fn write_and_read<S: Read + Write>(stream: &mut S, args: &[&[u8]]) -> std::io::Result<RespValue> {
+fn ask<S: Read + Write>(stream: &mut S, args: &[&[u8]]) -> std::io::Result<Reply> {
     let capacity = 32 + args.iter().map(|a| a.len() + 32).sum::<usize>();
     let mut req = Zeroizing::new(Vec::with_capacity(capacity));
     encode(&mut req, args);
@@ -655,78 +563,44 @@ fn encode(request: &mut Vec<u8>, args: &[&[u8]]) {
 }
 
 fn read_line<R: Read>(stream: &mut R) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut b = [0u8; 1];
-    loop {
-        if stream.read(&mut b)? == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        if b[0] == b'\r' {
-            stream.read_exact(&mut b)?;
-            if b[0] != b'\n' {
-                return Err(std::io::ErrorKind::InvalidData.into());
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < LONGEST_SHARED_VALUE {
+        stream.read_exact(&mut byte)?;
+        match (byte[0], line.last()) {
+            (b'\n', Some(b'\r')) => {
+                line.pop();
+                return Ok(line);
             }
-            break;
-        }
-        out.push(b[0]);
-        if out.len() > MAX_RESP_LINE {
-            return Err(std::io::ErrorKind::InvalidData.into());
+            (byte, _) => line.push(byte),
         }
     }
-    Ok(out)
+    Err(ErrorKind::InvalidData.into())
 }
 
-/// Consumes arrays to the end, or the rest would read as the next reply.
-fn read_reply<R: Read>(stream: &mut R) -> std::io::Result<RespValue> {
+fn read_reply<R: Read>(stream: &mut R) -> std::io::Result<Reply> {
     let line = read_line(stream)?;
-    if line.is_empty() {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    let rest = &line[1..];
-    match line[0] {
-        b'+' => Ok(RespValue::Simple(
-            String::from_utf8_lossy(rest).into_owned(),
-        )),
-        b'-' => Ok(RespValue::Error(String::from_utf8_lossy(rest).into_owned())),
-        b':' => Ok(RespValue::Int(parse_i64(rest)?)),
-        b'$' => {
-            let len = parse_i64(rest)?;
-            if len == -1 {
-                return Ok(RespValue::Nil);
+    match line.split_first() {
+        Some((b'+', _)) => Ok(Reply::Done),
+        Some((b'-', text)) => Ok(Reply::Error(String::from_utf8_lossy(text).into_owned())),
+        Some((b'$', b"-1")) => Ok(Reply::Missing),
+        Some((b'$', length)) => {
+            let length = std::str::from_utf8(length)
+                .ok()
+                .and_then(|length| length.parse::<usize>().ok())
+                .filter(|length| *length <= LONGEST_SHARED_VALUE)
+                .ok_or(ErrorKind::InvalidData)?;
+            let mut value = vec![0u8; length];
+            stream.read_exact(&mut value)?;
+            let mut end = [0u8; 2];
+            stream.read_exact(&mut end)?;
+            if end != *b"\r\n" {
+                return Err(ErrorKind::InvalidData.into());
             }
-            if len < 0 {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            let len = usize::try_from(len).map_err(|_| std::io::ErrorKind::InvalidData)?;
-            if len > MAX_BULK_REPLY {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            let mut buf = vec![0u8; len];
-            stream.read_exact(&mut buf)?;
-            let mut crlf = [0u8; 2];
-            stream.read_exact(&mut crlf)?;
-            if crlf != *b"\r\n" {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            Ok(RespValue::Bulk(buf))
+            Ok(Reply::Value(value))
         }
-        b'*' => {
-            let count = parse_i64(rest)?;
-            if count == -1 {
-                Ok(RespValue::Nil)
-            } else {
-                Err(std::io::ErrorKind::InvalidData.into())
-            }
-        }
-        _ => Err(std::io::ErrorKind::InvalidData.into()),
+        _ => Err(ErrorKind::InvalidData.into()),
     }
-}
-
-fn parse_i64(b: &[u8]) -> std::io::Result<i64> {
-    std::str::from_utf8(b)
-        .map_err(|_| std::io::ErrorKind::InvalidData)?
-        .parse()
-        .map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+use onetdns_proto::alias::MAX_ALIASES;
 use onetdns_proto::{ede_code, Message, Record, RecordType, ResponseCode};
 
 use super::{
@@ -17,14 +18,6 @@ use crate::walk::{Walk, WalkStart};
 use crate::{RecurseError, Recursor};
 
 impl Root {
-    fn past_limit(&self, r: &Recursor, atype: RecordType) -> Option<RecurseError> {
-        let (followed, limit, error) = match atype {
-            RecordType::DNAME => (self.dnames, r.max_dnames, RecurseError::TooManyDnames),
-            _ => (self.cnames, r.max_cnames, RecurseError::TooManyCnames),
-        };
-        (followed >= limit).then_some(error)
-    }
-
     fn complete(&mut self, end: &mut Message) {
         end.answers.splice(..0, std::mem::take(&mut self.answers));
         end.authorities
@@ -90,8 +83,8 @@ impl Reactor<'_> {
             ..
         } = &session.walk;
         let hop = alias_hop(&reply, qname, *qtype);
-        if let Some(error) = hop.as_ref().and_then(|hop| root.past_limit(r, hop.atype)) {
-            return self.deliver(r, idx, Err(error));
+        if hop.is_some() && root.aliases == MAX_ALIASES {
+            return self.deliver(r, idx, Err(RecurseError::TooManyAliases));
         }
         let (owner, rtype, terminal) = match &hop {
             Some(hop) => (&hop.owner, hop.atype, Terminal::Answer),
@@ -157,10 +150,7 @@ impl Reactor<'_> {
         else {
             return;
         };
-        match hop.atype {
-            RecordType::DNAME => root.dnames += 1,
-            _ => root.cnames += 1,
-        }
+        root.aliases += 1;
         root.answers.extend(hop.records);
         root.proofs.extend(proofs);
         let qtype = session.walk.qtype;

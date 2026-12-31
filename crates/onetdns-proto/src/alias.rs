@@ -1,5 +1,6 @@
 use crate::{DnsClass, Message, Name, RData, Record, RecordType};
 
+/// PowerDNS and systemd-resolved follow this many and others fewer, so no name in use needs more.
 pub const MAX_ALIASES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

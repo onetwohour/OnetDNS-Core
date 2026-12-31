@@ -37,6 +37,7 @@ impl<P: Protocol> Service for TlsService<P> {
     }
 
     fn idle_timeout(&self) -> Duration {
+        // Android closes after 20 seconds, and the side that closes first keeps the TIME_WAIT.
         Duration::from_secs(30)
     }
 

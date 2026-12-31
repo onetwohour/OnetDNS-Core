@@ -60,6 +60,46 @@ fn name_ratelimit_includes_response_cache_hits() {
 }
 
 #[test]
+fn a_flood_of_names_does_not_use_up_another_names_limit() {
+    const PER_SEC: u32 = 20;
+    let layer = NameRateLimitLayer {
+        counters: new_counters(PER_SEC, 1, usize::MAX),
+        ..NameRateLimitLayer::new(Mock::new(1, 0), PER_SEC, 2)
+    };
+    let name = |at: usize| Name::from_str(&format!("n{at}.example")).unwrap();
+    let flood = COUNTS_PER_CORE / 2;
+    for at in 0..flood {
+        layer.allow_in(&name(at), 7);
+    }
+    let refused = (flood..flood + 1_000)
+        .filter(|at| !layer.allow_in(&name(*at), 7))
+        .count();
+    assert_eq!(refused, 0, "다른 이름의 질의가 한도를 써 버렸습니다");
+}
+
+#[test]
+fn one_full_counter_refuses_no_name() {
+    const PER_SEC: u32 = 10_000;
+    let layer = NameRateLimitLayer {
+        counters: new_counters(PER_SEC, 1, 64 * size_of::<AtomicU64>()),
+        ..NameRateLimitLayer::new(Mock::new(1, 0), PER_SEC, 2)
+    };
+    layer.counters[0].store(7 << 32 | u64::from(PER_SEC), Ordering::Relaxed);
+    let refused = (0..1_000)
+        .map(|at| Name::from_str(&format!("n{at}.example")).unwrap())
+        .filter(|name| !layer.allow_in(name, 7))
+        .count();
+    assert_eq!(refused, 0);
+}
+
+#[test]
+fn the_counters_stay_within_their_memory() {
+    assert_eq!(new_counters(1, 64, 100 * size_of::<AtomicU64>()).len(), 64);
+    assert_eq!(new_counters(1, 64, 0).len(), 2);
+    assert_eq!(new_counters(u32::MAX >> 1, 1, usize::MAX).len(), 2);
+}
+
+#[test]
 fn a_flooded_name_stops_writing_its_counters_and_recovers_next_second() {
     let layer = NameRateLimitLayer::new(Mock::new(1, ResponseCode::NoError.0), 2, 2);
     let name = Name::from_str("x.flood.example").unwrap();

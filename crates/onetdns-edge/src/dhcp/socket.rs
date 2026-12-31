@@ -133,9 +133,10 @@ fn gives_lease(reply: &DhcpMessage) -> bool {
     reply.msg_type() == Some(ACK) && reply.yiaddr != Ipv4Addr::UNSPECIFIED
 }
 
-/// Replies wait for one lease file write; handling a request takes microseconds.
+/// About what a default receive buffer holds. Replies wait for one lease file write.
 pub(crate) const MAX_REQUEST_BATCH: usize = 256;
 
+/// RFC 2131 clients ask again after four seconds.
 pub(crate) const LEASE_FILE_RETRY: Duration = Duration::from_millis(500);
 
 pub(crate) fn recv_queued(

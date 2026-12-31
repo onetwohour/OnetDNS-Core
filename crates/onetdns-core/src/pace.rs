@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
-pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
+use crate::tcp::SUSPECT_AFTER;
+
+pub const MESSAGE_DEADLINE: Duration = SUSPECT_AFTER;
 
 #[derive(Default)]
 pub struct Pace(Option<Instant>);

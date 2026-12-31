@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::bytes::{put_bytes, put_entries, put_u64, read_later_values, skip_later_values, Reader};
-use super::{follows, LogEntry, NodeId, RaftNode, Snapshot, MAX_SNAPSHOT_BYTES};
+use super::{follows, Config, LogEntry, NodeId, RaftNode, Snapshot, MAX_SNAPSHOT_BYTES};
 
 /// The last byte versions the fixed fields.
 const STATE_MAGIC: &[u8; 12] = b"ONETRAFT\0\0\0\x01";
@@ -26,11 +26,6 @@ const MIN_WAL_FRAME_BODY: usize = PROGRESS_LEN + 8 + 4;
 
 pub(super) const STATE_OVERHEAD: usize =
     STATE_MAGIC.len() + PROGRESS_LEN + (8 + 8 + 4) + 4 + DIGEST_LEN;
-
-const MAX_WAL_BYTES: usize = 4 * 1024 * 1024;
-
-/// The writer refuses more, so a damaged file cannot force a larger allocation.
-pub(super) const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct StableState {
@@ -56,7 +51,7 @@ pub(super) struct LoadedState {
 impl RaftNode {
     pub(super) fn log_has_room(&self, entry: &LogEntry) -> bool {
         let voters = 8 + 4 + 8 * (self.peers.len() + 1);
-        self.log.has_room(entry, self.cfg.max_entry_bytes, voters)
+        self.log.has_room(entry, &self.cfg, voters)
     }
 
     pub(super) fn persist(&mut self) -> Result<(), String> {
@@ -75,7 +70,7 @@ impl RaftNode {
             Some(_) if !self.rewrite_state => Some(self.encode_wal_frame()?),
             _ => None,
         };
-        let room = (MAX_WAL_BYTES as u64).saturating_sub(self.wal_len);
+        let room = (self.cfg.max_state_bytes() as u64).saturating_sub(self.wal_len);
         match frame.filter(|frame| frame.len() as u64 <= room) {
             Some(frame) => self.append_wal_frame(path, &frame)?,
             None => {
@@ -156,7 +151,7 @@ impl RaftNode {
         let mut bytes = self.encode_state()?;
         let digest: [u8; DIGEST_LEN] = Sha256::digest(&bytes).into();
         bytes.extend_from_slice(&digest);
-        if bytes.len() > MAX_STATE_BYTES {
+        if bytes.len() > self.cfg.max_state_bytes() {
             return Err("Raft state file exceeds the size limit".into());
         }
         write_state_file_atomic(path, &bytes)?;
@@ -371,14 +366,15 @@ fn load_wal(
     path: &Path,
     base_digest: &[u8; DIGEST_LEN],
     state: &mut StableState,
-    max_entry_bytes: usize,
+    cfg: &Config,
 ) -> Result<u64, String> {
+    let limit = cfg.max_state_bytes();
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
     };
-    let bytes = onetdns_core::fs::read_limited(file, MAX_WAL_BYTES as u64).map_err(|error| {
+    let bytes = onetdns_core::fs::read_limited(file, limit as u64).map_err(|error| {
         if error.kind() == std::io::ErrorKind::FileTooLarge {
             "Raft WAL file is too large".to_string()
         } else {
@@ -397,7 +393,7 @@ fn load_wal(
             break;
         }
         let length = u32::from_be_bytes(*length) as usize;
-        if !(MIN_WAL_FRAME_BODY..=MAX_WAL_BYTES).contains(&length) {
+        if !(MIN_WAL_FRAME_BODY..=limit).contains(&length) {
             return Err("Invalid Raft WAL frame length".into());
         }
         let Some((body, rest)) = rest.split_at_checked(length) else {
@@ -412,13 +408,13 @@ fn load_wal(
             }
             return Err("Checksum mismatch in a middle Raft WAL frame".into());
         }
-        apply_wal_frame(state, body, max_entry_bytes)?;
+        apply_wal_frame(state, body, cfg.max_entry_bytes)?;
         frames = rest;
     }
     Ok((bytes.len() - frames.len()) as u64)
 }
 
-pub(super) fn load_state(path: &Path, max_entry_bytes: usize) -> Result<LoadedState, String> {
+pub(super) fn load_state(path: &Path, cfg: &Config) -> Result<LoadedState, String> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -430,15 +426,16 @@ pub(super) fn load_state(path: &Path, max_entry_bytes: usize) -> Result<LoadedSt
         }
         Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
     };
-    let bytes = onetdns_core::fs::read_limited(file, MAX_STATE_BYTES as u64).map_err(|error| {
+    let limit = cfg.max_state_bytes() as u64;
+    let bytes = onetdns_core::fs::read_limited(file, limit).map_err(|error| {
         if error.kind() == std::io::ErrorKind::FileTooLarge {
             "Raft state file exceeds the size limit".to_string()
         } else {
             format!("Could not read the Raft state file: {error}")
         }
     })?;
-    let (mut state, base_digest) = decode_state(&bytes, max_entry_bytes)?;
-    let wal_len = load_wal(&wal_path(path), &base_digest, &mut state, max_entry_bytes)?;
+    let (mut state, base_digest) = decode_state(&bytes, cfg.max_entry_bytes)?;
+    let wal_len = load_wal(&wal_path(path), &base_digest, &mut state, cfg)?;
     Ok(LoadedState {
         state,
         base_digest: Some(base_digest),

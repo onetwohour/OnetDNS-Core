@@ -628,7 +628,7 @@ fn recurse_failure(error: &onetdns_recurse::RecurseError) -> ResolveFailure {
         E::NoReachableNs => {
             ResolveFailure::Permanent(Some(onetdns_proto::ede_code::NO_REACHABLE_AUTHORITY))
         }
-        E::TooManyReferrals | E::TooManyCnames | E::TooManyDnames | E::TooManyQueries => {
+        E::TooManyAliases | E::TooManyQueries => {
             ResolveFailure::Permanent(Some(onetdns_proto::ede_code::OTHER))
         }
         E::Busy => ResolveFailure::Busy,

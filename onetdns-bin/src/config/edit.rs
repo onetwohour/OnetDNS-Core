@@ -522,7 +522,7 @@ pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<Strin
     })
 }
 
-/// The config lines one change through the cluster is sized to carry.
+/// The config lines one change through the cluster may carry. Heartbeats wait behind its frame.
 pub(crate) const MAX_CHANGE_BYTES: usize = 1024 * 1024;
 
 /// A `key = value` line is never shorter than the `"key":value,` of the patch.

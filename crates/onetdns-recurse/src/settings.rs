@@ -30,11 +30,6 @@ impl Recursor {
             roots,
             timeout,
             port: 53,
-            max_referrals: 16,
-            max_cnames: 8,
-            max_dnames: 8,
-
-            max_ns_depth: 64,
             trust_anchors: std::sync::Arc::new(onetdns_core::SnapshotCell::new(
                 std::sync::Arc::new(Vec::new()),
             )),
@@ -102,13 +97,6 @@ impl Recursor {
 
     pub fn with_recursive_cache_ttl_max(mut self, max: u32) -> Self {
         self.recursive_cache_ttl_max = max;
-        self
-    }
-
-    pub fn with_ns_lookup_depth(mut self, limit: usize) -> Self {
-        if limit > 0 {
-            self.max_ns_depth = limit;
-        }
         self
     }
 
@@ -271,27 +259,6 @@ impl Recursor {
 
     pub fn with_dnssec(self) -> Self {
         self.with_trust_anchors(onetdns_dnssec::anchor::root_trust_anchors())
-    }
-
-    pub fn with_recursion_limit(mut self, limit: u8) -> Self {
-        if limit > 0 {
-            self.max_referrals = limit as usize;
-        }
-        self
-    }
-
-    pub fn with_cname_limit(mut self, limit: u8) -> Self {
-        if limit > 0 {
-            self.max_cnames = limit as usize;
-        }
-        self
-    }
-
-    pub fn with_dname_limit(mut self, limit: u8) -> Self {
-        if limit > 0 {
-            self.max_dnames = limit as usize;
-        }
-        self
     }
 
     pub fn validates(&self, cd: bool) -> bool {

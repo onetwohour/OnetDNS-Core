@@ -129,8 +129,6 @@ pub(super) struct Session {
     pub(super) validate: bool,
     from_cache: bool,
     pub(super) budget: QueryBudget,
-    steps: usize,
-    step_cap: usize,
     plan: NextQuery,
     ds_of: Option<Box<PendingReferral>>,
     left: Vec<Rung>,
@@ -156,7 +154,6 @@ impl Session {
             None => r.cached_walk_start(&qname, qtype, validate),
         };
         let from_cache = cached.is_some();
-        let step_cap = r.max_referrals + qname.num_labels() + 2;
         let start = start
             .or(cached)
             .unwrap_or_else(|| WalkStart::root(r.roots.clone()));
@@ -167,8 +164,6 @@ impl Session {
             validate,
             from_cache,
             budget,
-            steps: 1,
-            step_cap,
             ds_of: None,
             left: Vec::new(),
             per_server: Duration::ZERO,
@@ -207,10 +202,6 @@ impl Session {
         place: &mut Place<'_, '_>,
         now: Instant,
     ) -> Option<SessionEnd> {
-        self.steps += 1;
-        if self.steps > self.step_cap {
-            return Some(SessionEnd::Failed(RecurseError::TooManyReferrals));
-        }
         self.plan = self.walk.next_query();
         self.ask(r, place, now)
     }
@@ -236,7 +227,6 @@ impl Session {
         );
         self.from_cache = false;
         self.ds_of = None;
-        self.steps = 1;
         self.plan = self.walk.next_query();
         self.ask(r, place, now)
     }

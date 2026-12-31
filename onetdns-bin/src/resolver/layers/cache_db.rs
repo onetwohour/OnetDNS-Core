@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use onetdns_core::{SecretString, Snapshot, SnapshotCell};
@@ -17,7 +18,7 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Bump the version when the key derivation or the value format changes.
-const KEY_PREFIX: &str = "onetdns:v5:";
+pub const SHARED_KEY_PREFIX: &str = "onetdns:v5:";
 /// 128 bits.
 const NAMESPACE_HEX: usize = 32;
 const MAC_LEN: usize = 32;
@@ -110,7 +111,7 @@ fn derive_namespace(
         }
     }
     let digest = format!("{:x}", mac.finalize().into_bytes());
-    let mut prefix = KEY_PREFIX.as_bytes().to_vec();
+    let mut prefix = SHARED_KEY_PREFIX.as_bytes().to_vec();
     prefix.extend_from_slice(&digest.as_bytes()[..NAMESPACE_HEX]);
     prefix.push(b':');
     Namespace { anchors, prefix }
@@ -273,15 +274,25 @@ impl CacheDbLayer {
     }
 
     /// Whoever reads an answer with a name server rule would not apply the rule.
-    fn keep(&self, req: &Message, namespace: &Namespace, key: &[u8], outcome: &ResolveOutcome) {
-        if let ResolveOutcome::Response(resp) = outcome {
+    /// Not stored when the anchors change meanwhile: which ones validated it is unknown.
+    fn resolve_and_store(
+        &self,
+        req: &Message,
+        namespace: &Namespace,
+        key: &[u8],
+        resolve: impl FnOnce() -> ResolveOutcome,
+    ) -> ResolveOutcome {
+        let started = Instant::now();
+        let outcome = resolve();
+        if let ResolveOutcome::Response(resp) = &outcome {
             if namespace.is_current(&self.anchors) {
-                self.store(req, key, resp);
+                self.store(req, key, resp, started.elapsed());
             }
         }
+        outcome
     }
 
-    fn store(&self, req: &Message, key: &[u8], resp: &Message) {
+    fn store(&self, req: &Message, key: &[u8], resp: &Message, took: Duration) {
         if resp.header.rcode != ResponseCode::NoError.0
             || resp.answers.is_empty()
             || response_not_cacheable(req, resp)
@@ -332,6 +343,7 @@ impl CacheDbLayer {
         let Ok(wire) = stored.try_encode() else {
             return;
         };
+        self.redis.note_resolved(took);
         self.redis
             .setex(key.to_vec(), ttl, self.seal(key, stored_at, &wire));
     }
@@ -342,7 +354,6 @@ impl Resolver for CacheDbLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// Not stored when the anchors change meanwhile: which ones validated it is unknown.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if req.questions.is_empty() {
             return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
@@ -363,9 +374,7 @@ impl Resolver for CacheDbLayer {
                 None => self.note_rejected(),
             }
         }
-        let outcome = self.inner.resolve_outcome(req);
-        self.keep(req, &namespace, &key, &outcome);
-        outcome
+        self.resolve_and_store(req, &namespace, &key, || self.inner.resolve_outcome(req))
     }
 
     fn refresh(&self, req: &Message) -> ResolveOutcome {
@@ -373,9 +382,7 @@ impl Resolver for CacheDbLayer {
         let Some(key) = namespace.key(req) else {
             return self.inner.refresh(req);
         };
-        let outcome = self.inner.refresh(req);
-        self.keep(req, &namespace, &key, &outcome);
-        outcome
+        self.resolve_and_store(req, &namespace, &key, || self.inner.refresh(req))
     }
 }
 

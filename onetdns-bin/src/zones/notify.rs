@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
 use onetdns_core::signal::Signal;
+use onetdns_core::tcp::INITIAL_TIMEOUT;
 use onetdns_core::MutexExt;
 
 use super::tsig::TsigKeys;
-use super::window::{Window, INITIAL_TIMEOUT};
+use super::window::Window;
 
 #[derive(Clone)]
 struct NotifyRuntimeTarget {

@@ -6,9 +6,10 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::log::sampled;
+use onetdns_core::tcp::{INITIAL_TIMEOUT, SUSPECT_AFTER};
 use onetdns_core::upstream::Socket;
 
 use super::disk::Disk;
@@ -16,8 +17,8 @@ use super::{
     error_packet, Op, RootHandle, TempUpload, BLOCK, MAX_WRITE, OP_ACK, OP_DATA, OP_ERROR,
 };
 
-const SENDS: u8 = 5;
-pub(super) const RETRANSMIT: Duration = Duration::from_secs(2);
+/// Waiting twice as long after each, as RFC 1123 asks, ends at `SUSPECT_AFTER`.
+const SENDS: u8 = 4;
 
 static READ_REJECTED: AtomicU64 = AtomicU64::new(0);
 static READ_ABORTED: AtomicU64 = AtomicU64::new(0);
@@ -339,8 +340,11 @@ impl<'s> Transfer<'s> {
             }
             return self.end();
         }
+        self.due = Some(match self.stage {
+            Stage::Closing => now + SUSPECT_AFTER,
+            _ => now + INITIAL_TIMEOUT * (1 << self.sends),
+        });
         self.sends += 1;
-        self.due = Some(now + RETRANSMIT);
         true
     }
 

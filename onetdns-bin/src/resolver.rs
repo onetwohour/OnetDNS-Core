@@ -84,10 +84,6 @@ pub(crate) struct RecursivePlan {
     do_ip4: bool,
     do_ip6: bool,
     domain_insecure: Vec<String>,
-    recursion_limit: u8,
-    cname_limit: u8,
-    dname_limit: u8,
-    ns_recursion_limit: u8,
     recurse_deny_server: Vec<onetdns_core::IpNet>,
     recurse_allow_server: Vec<onetdns_core::IpNet>,
     recurse_opportunistic_encryption: bool,
@@ -157,7 +153,7 @@ struct CacheDbPlan {
 }
 
 impl CacheDbPlan {
-    fn redis_options(&self) -> Result<redis::RedisOptions, String> {
+    fn start_client(&self) -> Result<redis::RedisClient, String> {
         let server = redis::RedisServer::new(self.host.clone(), self.port, self.bootstrap.clone())?;
         let tls = if self.tls {
             Some(redis::RedisTls {
@@ -171,7 +167,8 @@ impl CacheDbPlan {
             username: self.username.clone(),
             password: password.clone(),
         });
-        Ok(redis::RedisOptions { server, tls, auth })
+        redis::RedisClient::start(redis::RedisOptions { server, tls, auth })
+            .map_err(|error| format!("Could not start the shared cache thread: {error}"))
     }
 }
 
@@ -482,9 +479,6 @@ fn recursion_context(plan: &RecursivePlan) -> String {
     let RecursivePlan {
         roots,
         domain_insecure,
-        recursion_limit,
-        cname_limit,
-        dname_limit,
         recurse_deny_server,
         recurse_allow_server,
         qname_minimisation_strict,
@@ -503,7 +497,6 @@ fn recursion_context(plan: &RecursivePlan) -> String {
         prefer_ip6: _,
         do_ip4: _,
         do_ip6: _,
-        ns_recursion_limit: _,
         ns_cache_size: _,
         use_caps_for_id: _,
         lowercase_outgoing: _,
@@ -516,8 +509,7 @@ fn recursion_context(plan: &RecursivePlan) -> String {
         neg_max_ttl: _,
     } = plan;
     format!(
-        "roots={:?};insecure={:?};recursion_limit={recursion_limit};cname_limit={cname_limit};\
-         dname_limit={dname_limit};deny={:?};allow={:?};qname_min_strict={qname_minimisation_strict};\
+        "roots={:?};insecure={:?};deny={:?};allow={:?};qname_min_strict={qname_minimisation_strict};\
          harden_referral={harden_referral_path};sentinel={root_key_sentinel};\
          nsec3_iterations={val_nsec3_max_iterations};dnssec={dnssec};strict={dnssec_strict};\
          permissive={val_permissive_mode};ignore_cd={ignore_cd_flag};\
@@ -615,10 +607,6 @@ impl RecursivePlan {
             do_ip4: cfg.do_ip4,
             do_ip6: cfg.do_ip6,
             domain_insecure: cfg.domain_insecure.clone(),
-            recursion_limit: cfg.recursion_limit,
-            cname_limit: cfg.cname_limit,
-            dname_limit: cfg.dname_limit,
-            ns_recursion_limit: cfg.ns_recursion_limit,
             recurse_deny_server: cfg.recurse_deny_server.clone(),
             recurse_allow_server: cfg.recurse_allow_server.clone(),
             recurse_opportunistic_encryption: cfg.recurse_opportunistic_encryption,
@@ -694,9 +682,6 @@ impl RecursivePlan {
             .collect::<BoxResult<_>>()?;
         let (deny, allow) = self.server_acl();
         let recursor = new_recursor(self.roots(), self.timeout())
-            .with_recursion_limit(self.recursion_limit)
-            .with_cname_limit(self.cname_limit)
-            .with_dname_limit(self.dname_limit)
             .with_server_acl(deny, allow)
             .with_ip_family(self.do_ip4, self.do_ip6, self.prefer())
             .with_qname_min_strict(self.qname_minimisation_strict)
@@ -710,7 +695,6 @@ impl RecursivePlan {
             .with_nsec3_max_iterations(self.val_nsec3_max_iterations)
             .with_ns_cache_max(self.ns_cache_size)
             .with_recursive_cache_ttl_max(self.max_ttl())
-            .with_ns_lookup_depth(self.ns_recursion_limit as usize)
             .with_caps_for_id(self.use_caps_for_id)
             .with_lowercase_outgoing(self.lowercase_outgoing);
         Ok(if self.dnssec {
@@ -987,7 +971,7 @@ impl DefaultChain {
             anchors,
         } = self.base.build(plan).map_err(|error| error.to_string())?;
         let shared_cache = match &plan.cachedb {
-            Some(cachedb) => Some(Arc::new(redis::RedisClient::new(cachedb.redis_options()?))),
+            Some(cachedb) => Some(Arc::new(cachedb.start_client()?)),
             None => None,
         };
         let (resolver, cache) = self.layers.wrap_common_layers(

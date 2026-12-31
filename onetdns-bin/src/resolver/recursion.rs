@@ -1,9 +1,14 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
+use onetdns_core::poll::{AsSocket, Interest, PollSet};
 use onetdns_core::signal::Signal;
+use onetdns_core::tcp::time_left;
+use onetdns_core::udp;
+use onetdns_proto::{Message, Name, RData, RecordType};
 
 /// One family, so a host with a broken IPv6 path does not wait on IPv6 roots.
 pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
@@ -22,123 +27,33 @@ pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
 }
 
 /// One a process: interception is a property of the host's network.
-fn authority_tcp_switch() -> Arc<std::sync::atomic::AtomicBool> {
-    static SWITCH: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> =
-        std::sync::OnceLock::new();
-    SWITCH
-        .get_or_init(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
-        .clone()
+fn authority_tcp_switch() -> Arc<AtomicBool> {
+    static SWITCH: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    SWITCH.get_or_init(Arc::default).clone()
 }
 
 pub(crate) fn new_recursor(roots: Vec<SocketAddr>, timeout: Duration) -> onetdns_recurse::Recursor {
     onetdns_recurse::Recursor::new(roots, timeout).with_authority_tcp(authority_tcp_switch())
 }
 
-/// Roots answer with referrals only, so an address means something on the path answered.
-#[expect(clippy::too_many_lines)]
 pub(crate) fn detect_dns53_interception(
     roots: Vec<SocketAddr>,
     timeout: Duration,
     shutdown: Arc<Signal>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     static PROBED: AtomicBool = AtomicBool::new(false);
     if roots.is_empty() || PROBED.swap(true, Ordering::Relaxed) {
         return None;
     }
-    // RFC 1035 puts the shortest retransmission interval at 2 to 5 s.
-    let probe_timeout = timeout.min(Duration::from_secs(2));
+    let check = RootCheck {
+        roots,
+        // RFC 1035 puts the shortest retransmission interval at 2 to 5 s.
+        timeout: timeout.min(Duration::from_secs(2)),
+        shutdown,
+    };
     match std::thread::Builder::new()
         .name("dns53-hijack-probe".into())
-        .spawn(move || {
-            use onetdns_proto::{DnsClass, Header, Message, Question, RecordType};
-            let Ok(name) = onetdns_proto::Name::from_str("example.com") else {
-                return;
-            };
-            let probe = Message {
-                header: Header {
-                    id: 0x5454,
-                    recursion_desired: false,
-                    ..Default::default()
-                },
-                questions: vec![Question {
-                    name,
-                    qtype: RecordType::A,
-                    qclass: DnsClass::IN,
-                }],
-                ..Default::default()
-            };
-            let Ok(wire) = probe.try_encode() else {
-                return;
-            };
-            let tcp_gives_referral = |root: SocketAddr| {
-                onetdns_forward::ConnectionExchange::tcp(root, &probe, probe_timeout)
-                    .and_then(|exchange| exchange.run(&probe))
-                    .is_ok_and(|tcp| !is_forged_root_answer(&tcp))
-            };
-            let mut silent_root = None;
-            'roots: for root in roots.iter().take(3) {
-                if shutdown.is_raised() {
-                    return;
-                }
-                let Ok(sock) = onetdns_core::udp::connect(*root) else {
-                    continue;
-                };
-                if sock.set_nonblocking(true).is_err() || sock.send(&wire).is_err() {
-                    continue;
-                }
-                let mut buf = [0u8; 1500];
-                let deadline = std::time::Instant::now() + probe_timeout;
-                let n = loop {
-                    if shutdown.is_raised() {
-                        return;
-                    }
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    match sock.recv(&mut buf) {
-                        Ok(n) => break n,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && !left.is_zero() =>
-                        {
-                            shutdown.wait_readable(&sock, left);
-                        }
-                        Err(_) => {
-                            silent_root.get_or_insert(*root);
-                            continue 'roots;
-                        }
-                    }
-                };
-                let Ok(resp) = Message::parse(&buf[..n]) else {
-                    continue;
-                };
-
-                if !is_forged_root_answer(&resp) {
-                    return;
-                }
-                if tcp_gives_referral(*root) {
-                    authority_tcp_switch().store(true, Ordering::Relaxed);
-                    onetdns_core::warn!(event = "net.port53_udp_intercepted",
-                        root = %root,
-                        "Outgoing UDP port 53 is intercepted; sending recursive queries to authoritative servers over TCP"
-                    );
-                } else {
-                    onetdns_core::warn!(event = "net.port53_intercepted",
-                        root = %root,
-                        "Outgoing port 53 is intercepted, so direct recursion is unavailable; use an encrypted upstream DNS server instead"
-                    );
-                }
-                return;
-            }
-            if let Some(root) = silent_root {
-                if !shutdown.is_raised() && tcp_gives_referral(root) {
-                    authority_tcp_switch().store(true, Ordering::Relaxed);
-                    onetdns_core::warn!(event = "net.port53_udp_blocked",
-                        root = %root,
-                        "Root servers do not answer on UDP port 53; sending recursive queries to authoritative servers over TCP"
-                    );
-                }
-            }
-        })
+        .spawn(move || heed(check.run()))
     {
         Ok(thread) => Some(thread),
         Err(error) => {
@@ -149,10 +64,109 @@ pub(crate) fn detect_dns53_interception(
     }
 }
 
-fn is_forged_root_answer(resp: &onetdns_proto::Message) -> bool {
+fn heed(port53: Option<Port53>) {
+    match port53 {
+        None | Some(Port53::Open) => {}
+        Some(Port53::UdpIntercepted(root)) => {
+            authority_tcp_switch().store(true, Ordering::Relaxed);
+            onetdns_core::warn!(event = "net.port53_udp_intercepted", root = %root, "Outgoing UDP port 53 is intercepted; sending recursive queries to authoritative servers over TCP");
+        }
+        Some(Port53::Intercepted(root)) => {
+            onetdns_core::warn!(event = "net.port53_intercepted", root = %root, "Outgoing port 53 is intercepted, so direct recursion is unavailable; use an encrypted upstream DNS server instead");
+        }
+        Some(Port53::UdpBlocked(root)) => {
+            authority_tcp_switch().store(true, Ordering::Relaxed);
+            onetdns_core::warn!(event = "net.port53_udp_blocked", root = %root, "Root servers do not answer on UDP port 53; sending recursive queries to authoritative servers over TCP");
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Port53 {
+    Open,
+    UdpIntercepted(SocketAddr),
+    Intercepted(SocketAddr),
+    UdpBlocked(SocketAddr),
+}
+
+struct RootCheck {
+    roots: Vec<SocketAddr>,
+    timeout: Duration,
+    shutdown: Arc<Signal>,
+}
+
+impl RootCheck {
+    fn run(&self) -> Option<Port53> {
+        let name = Name::from_str("example.com").ok()?;
+        let mut probe = Message::query(
+            u16::from_ne_bytes(onetdns_core::random_array()),
+            name,
+            RecordType::A,
+        );
+        probe.header.recursion_desired = false;
+        let by_udp = self.first_udp_answer(&probe);
+        if by_udp.is_some_and(|(_, forged)| !forged) {
+            return Some(Port53::Open);
+        }
+        let mut roots = self.roots.iter().copied();
+        let by_tcp =
+            roots.find(|root| !self.shutdown.is_raised() && self.refers_by_tcp(*root, &probe));
+        match (by_udp, by_tcp) {
+            (Some((root, _)), Some(_)) => Some(Port53::UdpIntercepted(root)),
+            (Some((root, _)), None) => Some(Port53::Intercepted(root)),
+            (None, Some(root)) => Some(Port53::UdpBlocked(root)),
+            (None, None) => None,
+        }
+    }
+
+    fn first_udp_answer(&self, probe: &Message) -> Option<(SocketAddr, bool)> {
+        let wire = probe.try_encode().ok()?;
+        let asked: Vec<_> = self
+            .roots
+            .iter()
+            .filter_map(|root| {
+                let socket = udp::connect(*root).ok()?;
+                socket.set_nonblocking(true).ok()?;
+                socket.send(&wire).ok()?;
+                Some((*root, socket))
+            })
+            .collect();
+        let deadline = Instant::now() + self.timeout;
+        let mut poll = PollSet::default();
+        while let Ok(left) = time_left(deadline) {
+            let sockets = asked.iter().map(|(_, socket)| socket as &dyn AsSocket);
+            let sockets = sockets.chain([self.shutdown.socket().ok()?]);
+            poll.wait(sockets.map(|socket| (socket, Interest::Read)), left)
+                .ok()?;
+            if self.shutdown.is_raised() {
+                return None;
+            }
+            for (index, (root, socket)) in asked.iter().enumerate() {
+                if !poll.ready(index) {
+                    continue;
+                }
+                let answer = udp::receive(socket, |wire, _| Message::parse(wire).ok());
+                let answer = answer.ok().flatten();
+                if let Some(answer) = answer.filter(|answer| answer.header.id == probe.header.id) {
+                    return Some((*root, is_forged_root_answer(&answer)));
+                }
+            }
+        }
+        None
+    }
+
+    fn refers_by_tcp(&self, root: SocketAddr, probe: &Message) -> bool {
+        onetdns_forward::ConnectionExchange::tcp(root, probe, self.timeout)
+            .and_then(|exchange| exchange.run(probe))
+            .is_ok_and(|answer| !is_forged_root_answer(&answer))
+    }
+}
+
+/// Roots answer with referrals only, so an address means something on the path answered.
+fn is_forged_root_answer(resp: &Message) -> bool {
     resp.answers
         .iter()
-        .any(|r| matches!(r.rdata, onetdns_proto::RData::A(_)))
+        .any(|record| matches!(record.rdata, RData::A(_)))
 }
 
 #[cfg(test)]

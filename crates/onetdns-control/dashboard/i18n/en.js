@@ -560,7 +560,6 @@ I18N.en = {
   "밀리초": "milliseconds",
   "항목": "entries",
   "적중": "hits",
-  "단계": "hops",
   "스레드": "threads",
   "초당 건수": "queries/sec",
   "리더": "Leader",

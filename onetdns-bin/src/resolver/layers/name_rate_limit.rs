@@ -4,12 +4,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, ResponseCode};
+use onetdns_security::bucket::limiter_bytes;
 
 use super::{answer_message, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
 
-/// Fixed, so a flood of new names costs no memory.
-const COUNTERS: usize = 1 << 18;
+/// More than a core answers in a second with the fast paths closed, each counted twice.
+const COUNTS_PER_CORE: usize = 1 << 18;
+
+fn new_counters(per_sec: u32, cores: usize, bytes: usize) -> Box<[AtomicU64]> {
+    let wanted = (4 * COUNTS_PER_CORE * cores / per_sec as usize).next_power_of_two();
+    let room = (bytes / size_of::<AtomicU64>()).max(2);
+    let counters = wanted.clamp(2, 1 << room.ilog2());
+    (0..counters).map(|_| AtomicU64::new(0)).collect()
+}
 
 /// By the end of the name, which random-subdomain floods share.
 pub struct NameRateLimitLayer {
@@ -23,12 +31,13 @@ pub struct NameRateLimitLayer {
 
 impl NameRateLimitLayer {
     pub fn new(inner: Arc<dyn Resolver>, per_sec: u32, labels: usize) -> Self {
+        // Room for racing adds, so a count never carries into the second.
+        let per_sec = per_sec.clamp(1, u32::MAX >> 1);
         NameRateLimitLayer {
             inner,
-            // Room for racing adds, so a count never carries into the second.
-            per_sec: per_sec.clamp(1, u32::MAX >> 1),
+            per_sec,
             labels: labels.max(1),
-            counters: (0..COUNTERS).map(|_| AtomicU64::new(0)).collect(),
+            counters: new_counters(per_sec, onetdns_runtime::worker_count(0), limiter_bytes()),
             hasher: RandomState::new(),
         }
     }
@@ -43,8 +52,9 @@ impl NameRateLimitLayer {
             .canonical_suffix_key_into(self.labels, &mut key)
             .unwrap_or_default();
         let hash = self.hasher.hash_one(key);
-        let first = hash as usize & (COUNTERS - 1);
-        let mut second_counter = (hash >> 32) as usize & (COUNTERS - 1);
+        let mask = self.counters.len() - 1;
+        let first = hash as usize & mask;
+        let mut second_counter = (hash >> 32) as usize & mask;
         if second_counter == first {
             second_counter ^= 1;
         }

@@ -58,7 +58,7 @@ fn nullable_marks_only_settings_without_a_default() {
 #[test]
 fn the_unit_column_carries_only_units() {
     const UNITS: &[&str] = &[
-        "", "seconds", "ms", "bytes", "entries", "hits", "hops", "threads", "qps", "%",
+        "", "seconds", "ms", "bytes", "entries", "hits", "threads", "qps", "%",
     ];
     for key in KEYS {
         assert!(UNITS.contains(&field_unit(key)), "{}", key.name);

@@ -40,8 +40,7 @@ struct Root {
     qname: Name,
     answers: Vec<Record>,
     proofs: Vec<Record>,
-    cnames: usize,
-    dnames: usize,
+    aliases: usize,
     status: SecurityStatus,
     chain: Option<Vec<ZoneStep>>,
     ahead: Option<usize>,
@@ -77,7 +76,7 @@ struct Slot {
     session: Session,
     kind: SlotKind,
     wait: Option<Wait>,
-    ns_budget: usize,
+    depth: usize,
 }
 
 enum Call {
@@ -158,8 +157,7 @@ impl<'a> Reactor<'a> {
             qname: qname.clone(),
             answers: Vec::new(),
             proofs: Vec::new(),
-            cnames: 0,
-            dnames: 0,
+            aliases: 0,
             status: SecurityStatus::Secure,
             chain: None,
             ahead: None,
@@ -168,7 +166,7 @@ impl<'a> Reactor<'a> {
             session: Session::new(r, qname, qtype, validate, None, budget),
             kind: SlotKind::Root(root),
             wait: None,
-            ns_budget: r.max_ns_depth,
+            depth: 0,
         });
         self.inflight.insert(key.to_vec(), idx);
         self.run(r, idx, Call::Ask, now);

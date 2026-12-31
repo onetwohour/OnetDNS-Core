@@ -1,11 +1,13 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+use onetdns_proto::alias::MAX_ALIASES;
 use onetdns_proto::{Message, RecordType};
 
 use super::{Call, KeyWait, Reactor, Root, Session, SessionEnd, Slot, SlotKind, Wait};
 use crate::alias::alias_hop;
 use crate::keys::FetchedKeys;
+use crate::resolve::MAX_NS_DEPTH;
 use crate::walk::{Walk, WalkStart};
 use crate::{RecurseError, Recursor};
 
@@ -21,8 +23,8 @@ impl Slot {
                 wait.add(r, walk, &addrs, ttl);
                 continue;
             }
-            return Some(Slot {
-                ns_budget: self.ns_budget.checked_sub(1)?,
+            return (self.depth < MAX_NS_DEPTH).then(|| Slot {
+                depth: self.depth + 1,
                 session: Session::new(r, name.clone(), rtype, false, None, budget.clone()),
                 kind: SlotKind::NsAddr {
                     parent: idx,
@@ -60,7 +62,7 @@ impl Reactor<'_> {
             return;
         };
         let Walk { qname, qtype, .. } = &session.walk;
-        if let Some(hop) = alias_hop(reply, qname, *qtype).filter(|_| *aliases < r.max_cnames) {
+        if let Some(hop) = alias_hop(reply, qname, *qtype).filter(|_| *aliases < MAX_ALIASES) {
             *aliases += 1;
             *ttl = hop
                 .records
@@ -137,7 +139,7 @@ impl Reactor<'_> {
                 waiting: 0,
             },
             wait: None,
-            ns_budget: slot.ns_budget,
+            depth: 0,
         };
         let fetch = self.fill(fetch);
         self.key_fetches.insert(key, fetch);

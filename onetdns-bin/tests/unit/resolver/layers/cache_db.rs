@@ -2,7 +2,7 @@ use super::*;
 use crate::cache::redis::testing::{Behavior, FakeRedis};
 use crate::cache::redis::RedisOptions;
 use crate::resolver::layers::testing::*;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +13,7 @@ use crate::native::Resolver;
 use crate::resolver::layers::answer_message;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
+const OFFLINE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
 
 fn ds(key_tag: u16) -> Ds {
     Ds {
@@ -34,13 +35,18 @@ fn cachedb_layer(
     context: &str,
     handles: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
 ) -> CacheDbLayer {
+    let client = RedisClient::start(RedisOptions {
+        server: redis.into(),
+        tls: None,
+        auth: None,
+    })
+    .unwrap();
+    if redis != OFFLINE {
+        client.wait_until_connected();
+    }
     CacheDbLayer::new(
         inner,
-        Arc::new(RedisClient::new(RedisOptions {
-            server: redis.into(),
-            tls: None,
-            auth: None,
-        })),
+        Arc::new(client),
         CacheDbScope {
             secret: secret.into(),
             context: context.to_string(),
@@ -53,13 +59,7 @@ fn cachedb_layer(
 }
 
 fn offline(context: &str) -> CacheDbLayer {
-    cachedb_layer(
-        EmptyMock::new(false),
-        SocketAddr::from(([127, 0, 0, 1], 1)),
-        SECRET,
-        context,
-        Vec::new(),
-    )
+    cachedb_layer(EmptyMock::new(false), OFFLINE, SECRET, context, Vec::new())
 }
 
 fn key_of(layer: &CacheDbLayer, request: &Message) -> Vec<u8> {
@@ -79,10 +79,9 @@ fn cachedb_key_normalizes() {
     let upper = key_of(&layer, &query("Example.COM", RecordType::A));
     let lower = key_of(&layer, &query("example.com", RecordType::A));
     assert_eq!(upper, lower, "0x20 대소문자는 동일 키로 정규화되어야 함");
-    assert!(upper.starts_with(KEY_PREFIX.as_bytes()));
-    let namespace = &upper[KEY_PREFIX.len()..KEY_PREFIX.len() + NAMESPACE_HEX];
-    assert!(namespace.iter().all(u8::is_ascii_hexdigit));
-    assert_eq!(upper[KEY_PREFIX.len() + NAMESPACE_HEX], b':');
+    let scoped = upper.strip_prefix(SHARED_KEY_PREFIX.as_bytes()).unwrap();
+    assert!(scoped[..NAMESPACE_HEX].iter().all(u8::is_ascii_hexdigit));
+    assert_eq!(scoped[NAMESPACE_HEX], b':');
     let aaaa = key_of(&layer, &query("example.com", RecordType::AAAA));
     assert_ne!(lower, aaaa, "qtype가 다르면 키가 분리되어야 함");
 }
@@ -90,12 +89,11 @@ fn cachedb_key_normalizes() {
 #[test]
 fn cachedb_key_separates_contexts_secrets_and_anchors() {
     let request = query("example.com", RecordType::A);
-    let redis = SocketAddr::from(([127, 0, 0, 1], 1));
     let key = |secret: &str, context: &str, set: Vec<Ds>| {
         key_of(
             &cachedb_layer(
                 EmptyMock::new(false),
-                redis,
+                OFFLINE,
                 secret,
                 context,
                 vec![anchors(set)],
@@ -440,6 +438,17 @@ fn genuine_value_moved_to_another_context_is_rejected() {
 }
 
 #[test]
+fn a_resolved_answer_sets_how_long_a_lookup_may_take() {
+    let fake = FakeRedis::start(Behavior::default());
+    let layer = cachedb_layer(Mock::new(60, 0), fake.addr, SECRET, "ctx", Vec::new());
+    let before = layer.redis.patience();
+    assert!(layer
+        .resolve(&query("timed.example", RecordType::A))
+        .is_some());
+    assert!(layer.redis.patience() < before);
+}
+
+#[test]
 fn anchor_update_moves_to_a_new_namespace() {
     let fake = FakeRedis::start(Behavior::default());
     let request = query("anchored.example", RecordType::A);
@@ -454,6 +463,7 @@ fn anchor_update_moves_to_a_new_namespace() {
     );
     assert!(layer.resolve(&request).is_some());
     layer.redis.wait_for_writes();
+    layer.redis.forget_resolving_time();
     let before = key_of(&layer, &request);
     assert!(fake.value(&before).is_some());
 

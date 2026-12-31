@@ -130,33 +130,32 @@ fn harden_referral_path_allows_empty_non_terminals() {
 }
 
 #[test]
-fn recursion_limit_bounds_followed_delegations() {
+fn a_name_delegated_at_every_label_is_followed_to_its_zone() {
     const PORT: u16 = 5407;
-    let root_server = spawn_server("127.0.0.80", PORT, |req| {
-        referral(req, "test", "ns.test", Ipv4Addr::new(127, 0, 0, 81))
-    });
-    spawn_server("127.0.0.81", PORT, |req| {
-        referral(req, "a.test", "ns.a.test", Ipv4Addr::new(127, 0, 0, 82))
-    });
-    spawn_server("127.0.0.82", PORT, |req| {
+    const ZONES: u8 = 32;
+    let server = |zone: u8| Ipv4Addr::new(127, 0, 7, zone + 1);
+    let zone_name = |zone: u8| {
+        let labels: Vec<_> = (1..=zone).rev().map(|label| format!("d{label}")).collect();
+        labels.join(".")
+    };
+    for zone in 0..ZONES {
+        let child = zone_name(zone + 1);
+        let ns = format!("ns.{child}");
+        spawn_server(&server(zone).to_string(), PORT, move |req| {
+            referral(req, &child, &ns, server(zone + 1))
+        });
+    }
+    spawn_server(&server(ZONES).to_string(), PORT, |req| {
         a_answer(req, Ipv4Addr::new(10, 0, 0, 80))
     });
-
-    let recursor = |limit| {
-        Recursor::new(vec![root_server], AMPLE)
-            .with_port(PORT)
-            .with_test_loopback()
-            .with_recursion_limit(limit)
-    };
-    let name = Name::from_str("host.a.test").unwrap();
+    let recursor = Recursor::new(vec![SocketAddr::new(server(0).into(), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
+    let name = Name::from_str(&format!("host.{}", zone_name(ZONES))).unwrap();
+    let found = recursor.resolve(&name, RecordType::A);
     assert!(
-        recursor(2).resolve(&name, RecordType::A).is_ok(),
-        "위임 두 번은 상한 2 안에 든다"
-    );
-    assert_eq!(
-        recursor(1).resolve(&name, RecordType::A).err(),
-        Some(RecurseError::TooManyReferrals),
-        "상한 1로는 두 번째 위임을 따라가지 않는다"
+        found.is_ok_and(|message| !message.answers.is_empty()),
+        "위임 {ZONES}번 뒤의 이름을 풀지 못했습니다"
     );
 }
 

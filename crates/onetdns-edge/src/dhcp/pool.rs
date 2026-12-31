@@ -32,6 +32,7 @@ fn lease_expiry(now: u64, lease: u32) -> u64 {
     }
 }
 
+/// RFC 2131 has a client request what it was offered for this long before starting over.
 pub(crate) const OFFER_SECS: u64 = 60;
 
 fn range_len(cfg: &DhcpConfig) -> usize {

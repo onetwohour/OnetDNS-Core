@@ -251,14 +251,3 @@ fn caps_for_id_is_enabled_by_default_and_can_be_disabled() {
             .caps_for_id
     );
 }
-
-#[test]
-fn with_recursion_limit_overrides_default() {
-    let r = Recursor::with_default_roots(Duration::from_secs(1));
-    assert_eq!(r.max_referrals, 16, "기본 위임 추적 상한");
-    let r = r.with_recursion_limit(4);
-    assert_eq!(r.max_referrals, 4);
-
-    let r = Recursor::with_default_roots(Duration::from_secs(1)).with_recursion_limit(0);
-    assert_eq!(r.max_referrals, 16);
-}

@@ -217,9 +217,9 @@ fn parse_link_layer_address(text: &str) -> Option<[u8; 6]> {
 
 #[cfg(target_os = "linux")]
 fn read_sysfs_entry(path: &std::path::Path) -> Option<String> {
-    const MAX_SYSFS_ENTRY: u64 = 128;
+    const MAX_ADDR_LEN: usize = 32;
 
-    onetdns_core::fs::read_text_limited(path, MAX_SYSFS_ENTRY).ok()
+    onetdns_core::fs::read_text_limited(path, (MAX_ADDR_LEN * "ff:".len()) as u64).ok()
 }
 
 #[cfg(target_os = "linux")]

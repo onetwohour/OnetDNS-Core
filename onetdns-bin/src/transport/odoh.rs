@@ -14,8 +14,7 @@ use crate::native::RelayAdmission;
 use crate::resolver::upstream::{parse_upstream_url, split_authority};
 use onetdns_runtime::observe;
 
-/// A failed lookup keeps the old address this long before trying again.
-const MIN_TARGET_ADDR_LIFETIME: Duration = Duration::from_secs(60);
+const SHORTEST_TTL: Duration = Duration::from_secs(1);
 
 pub(crate) struct ObliviousDoh {
     pub(crate) target: Option<Arc<OdohTarget>>,
@@ -162,39 +161,36 @@ impl Forwarder {
         protocol: &'static str,
         cfg: &Config,
     ) -> Option<SocketAddr> {
-        let cached = *to.addr.lock_recover();
-        if let Some((addr, expires)) = cached {
-            if expires.is_none_or(|at| Uptime::now() < at) {
-                return Some(addr);
-            }
-        }
         let timeout = Duration::from_secs(cfg.query_timeout_secs);
+        let mut known = to.addr.lock_recover();
+        if let Some((addr, expires)) = &mut *known {
+            let now = Uptime::now();
+            if expires.is_none_or(|at| now < at) {
+                return Some(*addr);
+            }
+            *expires = now.checked_add(timeout);
+        }
+        let stale = known.map(|(addr, _)| addr);
+        drop(known);
         let resolved = if cfg.bootstrap.is_empty() {
             (self.lookup.resolver)(&to.host, timeout)
                 .ok()
                 .and_then(|addresses| addresses.first().copied())
-                .map(|ip| (ip, MIN_TARGET_ADDR_LIFETIME))
+                .map(|ip| (ip, SHORTEST_TTL))
         } else {
-            onetdns_forward::resolve_via_bootstrap(&to.host, &cfg.bootstrap, timeout).map(
-                |(ip, ttl)| {
-                    let lifetime = Duration::from_secs(ttl.into()).max(MIN_TARGET_ADDR_LIFETIME);
-                    (ip, lifetime)
-                },
-            )
-        }
-        .map(|(ip, lifetime)| (SocketAddr::new(ip, to.port), lifetime));
-        let (addr, lifetime) = match (resolved, cached) {
-            (Some(fresh), _) => fresh,
-            (None, stale) => {
-                observe::record_error(
-                    protocol,
-                    "target_lookup",
-                    None,
-                    format_args!("Could not look up {}", to.host),
-                );
-                (stale?.0, MIN_TARGET_ADDR_LIFETIME)
-            }
+            onetdns_forward::resolve_via_bootstrap(&to.host, &cfg.bootstrap, timeout)
+                .map(|(ip, ttl)| (ip, Duration::from_secs(ttl.into()).max(SHORTEST_TTL)))
         };
+        let Some((ip, lifetime)) = resolved else {
+            observe::record_error(
+                protocol,
+                "target_lookup",
+                None,
+                format_args!("Could not look up {}", to.host),
+            );
+            return stale;
+        };
+        let addr = SocketAddr::new(ip, to.port);
         *to.addr.lock_recover() = Some((addr, Uptime::now().checked_add(lifetime)));
         Some(addr)
     }

@@ -28,7 +28,7 @@ use crate::raft::{NodeId, Output, RaftNode};
 use contact::Contacts;
 use frame::{product_version_valid, FrameKeys, FrameSealer, MAX_VERSION_LEN};
 use listener::Inbound;
-use proposal::{Proposals, PROPOSAL_TIMEOUT};
+use proposal::Proposals;
 use sender::Outbox;
 use threads::{Progress, Threads};
 
@@ -214,27 +214,19 @@ impl Shared {
         self.progress.signal();
     }
 
+    /// A leader steps down by then unless a majority still agrees with it.
     fn drain(&self) {
-        let deadline = Instant::now() + PROPOSAL_TIMEOUT;
+        let deadline = Instant::now() + 2 * self.contact_window;
         loop {
             let seen = self.progress.count();
             let pending = self.proposals.pending();
-            let node = self.node.lock_recover();
-            let (id, applied, last) = (node.id(), node.last_applied(), node.last_index());
-            if self.stopped.is_raised()
-                || node.fatal_error().is_some()
-                || (pending == 0 && applied >= last)
-            {
+            if pending == 0 {
                 return;
             }
-            drop(node);
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 onetdns_core::warn!(
                     event = "raft.shutdown_drain_timeout",
-                    node = id,
                     pending,
-                    applied,
-                    last,
                     "Timed out waiting for pending proposals to apply before Raft shutdown"
                 );
                 return;

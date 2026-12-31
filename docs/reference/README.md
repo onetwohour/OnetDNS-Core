@@ -90,7 +90,6 @@ Top-level keys are indexed alphabetically below.
 [`cluster_raft_node_key`](cluster.md#cluster_raft_node_key)
 [`cluster_raft_peers`](cluster.md#cluster_raft_peers)
 [`cluster_raft_secret`](cluster.md#cluster_raft_secret)
-[`cname_limit`](upstreams.md#cname_limit)
 [`control_admin_tokens`](administration.md#control_admin_tokens)
 [`control_allow`](administration.md#control_allow)
 [`control_listen`](administration.md#control_listen)
@@ -126,7 +125,6 @@ Top-level keys are indexed alphabetically below.
 [`dhcp_subnet_mask`](network.md#dhcp_subnet_mask)
 [`dhcp_tftp_server`](network.md#dhcp_tftp_server)
 [`disabled_blocklist_urls`](filtering.md#disabled_blocklist_urls)
-[`dname_limit`](upstreams.md#dname_limit)
 [`dns64_prefix`](core.md#dns64_prefix)
 [`dns64_synthall`](core.md#dns64_synthall)
 [`dnscrypt_provider_name`](core.md#dnscrypt_provider_name)
@@ -213,7 +211,6 @@ Top-level keys are indexed alphabetically below.
 [`neg_min_ttl`](core.md#neg_min_ttl)
 [`notify`](authority.md#notify)
 [`ns_cache_size`](upstreams.md#ns_cache_size)
-[`ns_recursion_limit`](upstreams.md#ns_recursion_limit)
 [`nsid`](access-and-tls.md#nsid)
 
 ### O
@@ -271,7 +268,6 @@ Top-level keys are indexed alphabetically below.
 [`recurse_deny_answers`](upstreams.md#recurse_deny_answers)
 [`recurse_deny_server`](upstreams.md#recurse_deny_server)
 [`recurse_opportunistic_encryption`](upstreams.md#recurse_opportunistic_encryption)
-[`recursion_limit`](upstreams.md#recursion_limit)
 [`refused_domains`](filtering.md#refused_domains)
 [`release_check`](administration.md#release_check)
 [`rewrites`](filtering.md#rewrites)

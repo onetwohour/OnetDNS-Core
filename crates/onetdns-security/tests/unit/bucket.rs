@@ -42,18 +42,15 @@ fn unique_keys_remain_bounded() {
 }
 
 #[test]
-fn two_full_limiters_fill_their_share_and_no_more() {
+fn a_full_limiter_fills_its_share_and_no_more() {
     let tb: TokenBucket<IpAddr> = TokenBucket::new(1, 1).unwrap();
     let entry = BoundedMap::<IpAddr, Bucket>::ENTRY_BYTES;
-    let held = 2 * entry * tb.buckets.each().map(|map| map.cap()).sum::<usize>();
-    let share = Holder::RateLimitBuckets.bytes();
+    let held = entry * tb.buckets.each().map(|map| map.cap()).sum::<usize>();
+    let share = limiter_bytes();
+    assert!(held <= share, "제한기가 몫을 넘었습니다: {held} > {share}");
     assert!(
-        held <= share,
-        "두 제한기가 몫을 넘었습니다: {held} > {share}"
-    );
-    assert!(
-        held + 2 * entry >= share,
-        "두 제한기가 몫을 다 쓰지 않습니다: {held} / {share}"
+        held + entry >= share,
+        "제한기가 몫을 다 쓰지 않습니다: {held} / {share}"
     );
 }
 

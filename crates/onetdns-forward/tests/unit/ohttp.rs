@@ -126,7 +126,7 @@ mod client {
     use onetdns_proto::{Name, RData, Record, RecordType};
     use onetdns_tls::{server_handshake, TlsStream};
 
-    use crate::odoh::{refresh_due, Relay, Relayed, REFETCH_AFTER_UNKNOWN_KEY};
+    use crate::odoh::{refresh_due, Relay, Relayed, REFETCH_WITHIN};
     use crate::testing::tls::server_config;
 
     struct RelayAndGateway {
@@ -275,11 +275,7 @@ mod client {
             1,
             "a fetch right after the 422 would tie this server's address to the query"
         );
-        refresh_due(
-            Uptime::now() + REFETCH_AFTER_UNKNOWN_KEY.1,
-            Some(server.addr),
-        );
-        assert_eq!(server.key_fetches.load(Ordering::Relaxed), 2);
+        refresh_due(Uptime::now() + REFETCH_WITHIN, Some(server.addr));
         ask(4).expect("the refreshed keys carry the new one");
         assert_eq!(server.relayed.load(Ordering::Relaxed), 4);
     }

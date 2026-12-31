@@ -31,6 +31,7 @@ mod tcp;
 
 use tcp::{DnscryptTcp, Server};
 
+/// The protocol intends a certificate to last a day.
 const CERT_VALID_SECS: u32 = 24 * 60 * 60;
 
 #[derive(Clone)]

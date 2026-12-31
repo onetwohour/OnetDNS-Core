@@ -3,9 +3,13 @@ use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
 use onetdns_core::memory::Buffer;
+use onetdns_core::tcp::{GIVE_UP_AFTER, INITIAL_TIMEOUT};
 use onetdns_http::{HttpError, Req};
 use onetdns_tls::revoke::{build_ocsp_request, check_ocsp_response, Crl, RevocationStatus};
 use onetdns_tls::X509;
+
+/// Outlasts one lost packet: its second copy goes out after the first third.
+const SILENCE: Duration = INITIAL_TIMEOUT.saturating_mul(3);
 
 /// Warned at powers of two.
 static SOFT_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -33,17 +37,14 @@ impl RevocationMode {
 pub struct RevocationChecker {
     pub mode: RevocationMode,
     pub soft_fail: bool,
-    /// For OCSP and for CRLs each, so Auto can take twice this.
-    pub timeout: Duration,
     resolver: Option<onetdns_http::HostResolver>,
 }
 
 impl RevocationChecker {
-    pub fn new(mode: RevocationMode, soft_fail: bool, timeout: Duration) -> Self {
+    pub fn new(mode: RevocationMode, soft_fail: bool) -> Self {
         RevocationChecker {
             mode,
             soft_fail,
-            timeout,
             resolver: None,
         }
     }
@@ -105,7 +106,8 @@ impl RevocationChecker {
         if let Some(resolver) = &self.resolver {
             request = request.resolver(resolver.clone());
         }
-        let body = request.deny_private_targets().call().and_then(|response| {
+        let request = request.silent_for(SILENCE).deny_private_targets();
+        let body = request.call().and_then(|response| {
             let status = response.status;
             match status {
                 200 => response.into_bytes(),
@@ -119,7 +121,7 @@ impl RevocationChecker {
     }
 
     fn via_ocsp(&self, leaf: &X509, issuer: &X509) -> Option<RevocationStatus> {
-        first_definitive(&leaf.ocsp_urls, self.timeout, |url, remaining| {
+        first_definitive(&leaf.ocsp_urls, GIVE_UP_AFTER, |url, remaining| {
             self.ocsp_once(url, remaining, leaf, issuer)
         })
     }
@@ -148,7 +150,7 @@ impl RevocationChecker {
     }
 
     fn via_crl(&self, leaf: &X509, issuer: &X509) -> Option<RevocationStatus> {
-        first_definitive(&leaf.crl_urls, self.timeout, |url, remaining| {
+        first_definitive(&leaf.crl_urls, GIVE_UP_AFTER, |url, remaining| {
             self.crl_once(url, remaining, leaf, issuer)
         })
     }
@@ -249,7 +251,6 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 pub fn check_pem_chain_json(
     pem: &str,
-    timeout: Duration,
     resolver: onetdns_http::HostResolver,
 ) -> Result<String, String> {
     let ders = pem_chain_to_ders(pem);
@@ -265,9 +266,8 @@ pub fn check_pem_chain_json(
         X509::parse(&ders[1]).map_err(|_| "Could not parse the issuer certificate".to_string())?;
 
     let ocsp_checker =
-        RevocationChecker::new(RevocationMode::Ocsp, true, timeout).with_resolver(resolver.clone());
-    let crl_checker =
-        RevocationChecker::new(RevocationMode::Crl, true, timeout).with_resolver(resolver);
+        RevocationChecker::new(RevocationMode::Ocsp, true).with_resolver(resolver.clone());
+    let crl_checker = RevocationChecker::new(RevocationMode::Crl, true).with_resolver(resolver);
     let ocsp = ocsp_checker.via_ocsp(&leaf, &issuer);
     let crl = crl_checker.via_crl(&leaf, &issuer);
 
@@ -298,9 +298,7 @@ pub(crate) fn install_revocation_policy(cfg: &Config, resolver: onetdns_http::Ho
         onetdns_forward::clear_revocation_hook();
         return;
     }
-    let checker =
-        RevocationChecker::new(mode, cfg.tls_revocation_softfail, Duration::from_secs(10))
-            .with_resolver(resolver);
+    let checker = RevocationChecker::new(mode, cfg.tls_revocation_softfail).with_resolver(resolver);
     onetdns_forward::set_revocation_hook(Box::new(move |chain, _host| {
         checker.check_chain(chain).map(|_| ())
     }));

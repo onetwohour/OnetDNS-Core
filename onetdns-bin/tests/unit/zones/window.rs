@@ -1,5 +1,7 @@
 use super::*;
 
+use onetdns_core::tcp::INITIAL_TIMEOUT;
+
 impl Window {
     pub(crate) fn round_trip(&self) -> Option<Duration> {
         self.round_trip

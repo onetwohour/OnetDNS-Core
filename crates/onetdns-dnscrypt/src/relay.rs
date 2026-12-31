@@ -32,8 +32,6 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A target flooding its socket cannot hold the thread.
 const READS_PER_WAKE: usize = 8;
 
-const RELAY_STACK_BYTES: usize = 128 * 1024;
-
 pub fn is_anonymized(packet: &[u8]) -> bool {
     packet.starts_with(&ANON_MAGIC)
 }
@@ -127,7 +125,6 @@ impl Relay {
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("dnscrypt-relay".into())
-            .stack_size(RELAY_STACK_BYTES)
             .spawn(move || wait_for_answers(&queries, &thread_shared, &started))?;
         start.recv().map_err(io::Error::other)??;
         Ok(Relay {

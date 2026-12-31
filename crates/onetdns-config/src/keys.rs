@@ -94,9 +94,6 @@ keys! {
         dns64_synthall: bool = false;
     }
     recursion {
-        recursion_limit: u8 = 0, meta: "hops";
-        cname_limit: u8 = 8, meta: "hops";
-        dname_limit: u8 = 8, meta: "hops";
         do_ip4: bool = true;
         do_ip6: bool = true;
         prefer_ip4: bool = false;
@@ -113,7 +110,6 @@ keys! {
         recurse_opportunistic_encryption: bool = false;
         recurse_deny_answers: Vec<IpNet> = vec![];
         recurse_allow_answers: Vec<IpNet> = vec![];
-        ns_recursion_limit: u8 = 0;
         ns_cache_size: usize = 0, meta: "entries";
         split_default: SplitTarget = SplitTarget::Forward;
         split_recurse: Vec<String> = vec![];

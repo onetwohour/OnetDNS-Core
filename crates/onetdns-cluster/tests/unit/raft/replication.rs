@@ -514,6 +514,22 @@ fn a_full_log_refuses_changes_and_takes_the_no_op() {
 }
 
 #[test]
+fn a_full_log_takes_the_no_ops_of_repeated_elections() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    fill(&mut node, 1);
+    let mut no_op = LogEntry {
+        term: 1,
+        index: node.last_index() + 1,
+        data: Vec::new(),
+    };
+    for _ in 0..1_000 {
+        assert!(node.log_has_room(&no_op));
+        node.log.push(no_op.clone());
+        no_op.index += 1;
+    }
+}
+
+#[test]
 fn a_follower_takes_what_its_log_has_room_for() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     fill(&mut node, MAX_ENTRY_BYTES);

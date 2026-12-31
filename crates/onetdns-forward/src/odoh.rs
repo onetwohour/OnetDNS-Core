@@ -545,15 +545,11 @@ pub(crate) enum TargetKeys {
     Ohttp(crate::ohttp::KeyConfig),
 }
 
-/// Fetched again at a random point between half and nine tenths of this.
+/// Targets ask clients to fetch their keys once a day.
 const CONFIG_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Never at once: a fetch and then the question would tie the two together for the target.
-pub(crate) const REFETCH_AFTER_UNKNOWN_KEY: (Duration, Duration) =
-    (Duration::from_secs(30), Duration::from_secs(300));
-
-const RETRY_FAILED_FETCH: (Duration, Duration) =
-    (Duration::from_secs(60), Duration::from_secs(600));
+/// A fetch at once would show the target who sent the query it refused.
+pub(crate) const REFETCH_WITHIN: Duration = Duration::from_secs(300);
 
 type ConfigKey = (KeySource, String, SocketAddr, crate::trust::TlsCacheScope);
 
@@ -570,14 +566,13 @@ fn config_cache() -> &'static Mutex<HashMap<ConfigKey, CachedConfig>> {
     CONFIGS.get_or_init(Mutex::default)
 }
 
-fn random_between((low, high): (Duration, Duration)) -> Duration {
-    let span = high.saturating_sub(low).as_millis().max(1) as u64;
-    let draw = u64::from_le_bytes(onetdns_core::rng::random_array());
-    low + Duration::from_millis(draw % span)
+fn random_within(span: Duration) -> Duration {
+    let draw = u32::from_le_bytes(onetdns_core::rng::random_array());
+    span.mul_f64(f64::from(draw) / f64::from(u32::MAX))
 }
 
 fn next_refresh(now: Uptime) -> Uptime {
-    now + random_between((CONFIG_LIFETIME / 2, CONFIG_LIFETIME / 10 * 9))
+    now + CONFIG_LIFETIME / 2 + random_within(CONFIG_LIFETIME / 2)
 }
 
 /// In the background, so no query times a fetch.
@@ -635,7 +630,7 @@ pub(crate) fn refresh_due(now: Uptime, target: Option<SocketAddr>) -> Option<Upt
             }
             Err(error) => {
                 onetdns_core::debug!(event = "forward.oblivious_keys_refresh_failed", kind = key.0.name(), target = %key.1, %error, "Could not refresh a target's key config; keeping the cached one");
-                cached.refresh_at = Uptime::now() + random_between(RETRY_FAILED_FETCH);
+                cached.refresh_at = Uptime::now() + random_within(REFETCH_WITHIN);
             }
         }
     }
@@ -800,8 +795,8 @@ pub(crate) fn refetch_later(
         return;
     };
     let now = Uptime::now();
-    if cached.refresh_at > now + REFETCH_AFTER_UNKNOWN_KEY.1 {
-        cached.refresh_at = now + random_between(REFETCH_AFTER_UNKNOWN_KEY);
+    if cached.refresh_at > now + REFETCH_WITHIN {
+        cached.refresh_at = now + random_within(REFETCH_WITHIN);
         drop(cache);
         wake_refresher();
     }

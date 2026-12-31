@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use onetdns_authority::budget;
 use onetdns_core::memory::{map_entry_bytes, queue_room, tree_bytes, Share};
 use onetdns_core::poll::{Interest, Poller, Watch};
+use onetdns_core::tcp::INITIAL_TIMEOUT;
 use onetdns_core::{shrink_if_sparse, unix_now};
 use onetdns_dnssec::tsig::TsigKey;
 
 use super::{SecondaryRefreshJob, XferEntry};
 use crate::zones::tsig::TsigKeys;
-use crate::zones::window::{Window, INITIAL_TIMEOUT};
+use crate::zones::window::Window;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct SecondarySoaProbeKey {

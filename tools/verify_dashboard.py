@@ -854,9 +854,9 @@ def main() -> None:
     if unknown_homes:
         fail(f"DEDICATED_HOME points at screens that do not exist: {unknown_homes}")
     # Pinned on purpose: a setting left out here disappears from the search.
-    if len(dedicated_home) != 57:
+    if len(dedicated_home) != 54:
         fail(
-            f"DEDICATED_HOME has {len(dedicated_home)} keys, pinned at 57; "
+            f"DEDICATED_HOME has {len(dedicated_home)} keys, pinned at 54; "
             "update the map and this pin together"
         )
 

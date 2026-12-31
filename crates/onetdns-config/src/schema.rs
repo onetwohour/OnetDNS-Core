@@ -19,9 +19,7 @@ fn field_unit(key: &Key) -> &'static str {
     }
     match key.meta {
         "size" => "bytes",
-        "seconds" | "ms" | "bytes" | "entries" | "hits" | "hops" | "threads" | "qps" | "%" => {
-            key.meta
-        }
+        "seconds" | "ms" | "bytes" | "entries" | "hits" | "threads" | "qps" | "%" => key.meta,
         _ => "",
     }
 }

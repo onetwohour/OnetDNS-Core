@@ -11,6 +11,9 @@ use crate::{RecurseError, Recursor};
 /// Against NXNSAttack, about twice the normal worst case.
 pub const MAX_TOTAL_QUERIES: usize = 256;
 
+/// Each keeps the ones above it waiting. PowerDNS looks this deep and BIND less.
+pub(crate) const MAX_NS_DEPTH: usize = 16;
+
 pub struct Resolved {
     pub message: Message,
     pub servers: NameServers,

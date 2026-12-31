@@ -24,6 +24,7 @@ pub(crate) use voters::majority_without;
 
 pub type NodeId = u64;
 
+/// Room for a change as large as one may be beside as much that stays.
 pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +136,15 @@ impl Config {
     pub(crate) fn max_append_bytes(&self) -> usize {
         bytes::ENTRY_HEADER_LEN + self.max_entry_bytes
     }
+
+    /// The change that makes a snapshot due, another during it, and a new leader's entry.
+    fn max_log_bytes(&self) -> usize {
+        self.snapshot_log_bytes + 3 * self.max_append_bytes()
+    }
+
+    fn max_state_bytes(&self) -> usize {
+        storage::STATE_OVERHEAD + MAX_SNAPSHOT_BYTES + self.max_log_bytes()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -202,7 +212,7 @@ impl RaftNode {
         cfg: Config,
         storage_path: PathBuf,
     ) -> Result<Self, String> {
-        let mut loaded = load_state(&storage_path, cfg.max_entry_bytes)?;
+        let mut loaded = load_state(&storage_path, &cfg)?;
         let recorded = loaded.state.voters.take();
         let mut node = Self::from_stable(id, peers, cfg, Some(storage_path), loaded.state);
         node.base_digest = loaded.base_digest;

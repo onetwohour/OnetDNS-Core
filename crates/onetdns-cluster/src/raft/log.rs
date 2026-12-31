@@ -1,10 +1,7 @@
 use std::ops::Deref;
 
 use super::bytes::encoded_len;
-use super::storage::{MAX_STATE_BYTES, STATE_OVERHEAD};
-use super::{LogEntry, MAX_SNAPSHOT_BYTES};
-
-const MAX_LOG_BYTES: usize = MAX_STATE_BYTES - STATE_OVERHEAD - MAX_SNAPSHOT_BYTES;
+use super::{Config, LogEntry};
 
 #[derive(Default)]
 pub(super) struct Log {
@@ -35,13 +32,13 @@ impl Log {
     }
 
     /// Room stays for a new leader's empty entry: nothing commits without it.
-    pub(super) fn has_room(&self, entry: &LogEntry, max_entry_bytes: usize, beside: usize) -> bool {
+    pub(super) fn has_room(&self, entry: &LogEntry, cfg: &Config, beside: usize) -> bool {
         let reserved = if entry.data.is_empty() {
             0
         } else {
-            max_entry_bytes
+            cfg.max_entry_bytes
         };
-        self.bytes + entry.encoded_len() + reserved + beside <= MAX_LOG_BYTES
+        self.bytes + entry.encoded_len() + reserved + beside <= cfg.max_log_bytes()
     }
 
     pub(super) fn push(&mut self, entry: LogEntry) {

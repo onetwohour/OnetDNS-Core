@@ -21,6 +21,7 @@ use onetdns_tls::ServerConfig;
 use super::doh::auth_identity;
 use crate::native::NativeServer;
 
+/// By RFC 9000, most middleboxes forget a UDP flow idle for longer.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Short header packets do not carry it.

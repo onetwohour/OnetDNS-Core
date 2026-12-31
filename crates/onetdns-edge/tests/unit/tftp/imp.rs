@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::tcp::INITIAL_TIMEOUT;
 use onetdns_core::test_scratch::ScratchDir;
 use std::io::{Read, Write};
 
@@ -165,9 +166,7 @@ fn a_late_ack_brings_the_block_again_and_a_repeated_one_does_not() {
     client.send_to(&ack, from).unwrap();
     client.send_to(&ack, from).unwrap();
     assert_eq!(header(&client), Some((OP_DATA, 2)));
-    client
-        .set_read_timeout(Some(transfer::RETRANSMIT / 2))
-        .unwrap();
+    client.set_read_timeout(Some(INITIAL_TIMEOUT / 2)).unwrap();
     assert_eq!(header(&client), None, "되풀이한 ACK 에 블록을 또 보냈다");
 }
 

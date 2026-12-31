@@ -80,7 +80,6 @@ fn removed_response_cache_size_is_rejected() {
 
 #[test]
 fn strict_rejects_narrow_integer_overflow() {
-    assert!(Config::from_toml_str("recursion_limit = 256\n").is_err());
     assert!(Config::from_toml_str("cachedb_redis_port = 70000\n").is_err());
     assert!(Config::from_toml_str("rate_limit_per_sec = 4294967296\n").is_err());
     assert!(Config::from_toml_str("proxy_protocol_ports = [53, 70000]\n").is_err());
@@ -88,7 +87,6 @@ fn strict_rejects_narrow_integer_overflow() {
         "zones = [{ origin = \"example.\", dnssec_nsec3_iterations = 70000 }]\n"
     )
     .is_err());
-    assert!(Config::from_toml_str("recursion_limit = 255\n").is_ok());
     assert!(Config::from_toml_str("cachedb_redis_port = 65535\n").is_ok());
 }
 

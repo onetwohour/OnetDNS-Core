@@ -203,51 +203,6 @@ Password sent to the SOCKS5 proxy. SOCKS5 sends it in plain text, so keep the pr
 
 ## Recursive and split resolution
 
-### `recursion_limit`
-
-**Type:** integer  
-**Default:** `0`
-
-**TOML:**
-
-```toml
-recursion_limit = 0
-```
-
-Maximum number of delegation steps followed during iterative resolution.
-
-**Unit:** hops.
-
-### `cname_limit`
-
-**Type:** integer  
-**Default:** `8`
-
-**TOML:**
-
-```toml
-cname_limit = 8
-```
-
-Maximum CNAME chain length followed for one query.
-
-**Unit:** hops.
-
-### `dname_limit`
-
-**Type:** integer  
-**Default:** `8`
-
-**TOML:**
-
-```toml
-dname_limit = 8
-```
-
-Maximum number of DNAME substitutions applied to one query.
-
-**Unit:** hops.
-
 ### `do_ip4`
 
 **Type:** boolean  
@@ -452,19 +407,6 @@ recurse_allow_answers = ["192.168.1.0/24"]
 ```
 
 Exceptions to the rejected recursive answer addresses. Has no effect when the reject list is empty.
-
-### `ns_recursion_limit`
-
-**Type:** integer  
-**Default:** `0`
-
-**TOML:**
-
-```toml
-ns_recursion_limit = 0
-```
-
-Maximum depth used when resolving nameserver addresses required by referrals.
 
 ### `ns_cache_size`
 

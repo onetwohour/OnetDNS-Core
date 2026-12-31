@@ -1,12 +1,13 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use onetdns_core::tcp::SUSPECT_AFTER;
 use onetdns_core::MutexExt;
 
 use super::threads::Progress;
 use super::RaftHandle;
 
-pub(super) const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const PROPOSAL_TIMEOUT: Duration = SUSPECT_AFTER;
 
 /// SeqCst on both: a caller sees the node closed, or the node sees the caller.
 pub(super) struct Proposals {
@@ -133,6 +134,9 @@ impl RaftHandle {
                 if !node.is_leader() {
                     return undetermined("Lost leadership before the proposal was committed");
                 }
+            }
+            if shared.stopped.is_raised() {
+                return undetermined("The Raft node stopped before the change was applied");
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return undetermined("The Raft change request was not agreed and applied in time");

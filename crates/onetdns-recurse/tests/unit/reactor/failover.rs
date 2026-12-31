@@ -334,7 +334,6 @@ fn only_the_addresses_of_the_name_server_itself_are_asked() {
 #[test]
 fn a_name_server_behind_endless_aliases_is_passed_over() {
     const PORT: u16 = 5465;
-    const LIMIT: u8 = 3;
     let count = Arc::new(AtomicUsize::new(0));
     let asks = count.clone();
     let root = serve(233, PORT, move |req| match asked(req).as_str() {
@@ -352,9 +351,9 @@ fn a_name_server_behind_endless_aliases_is_passed_over() {
         _ => nodata(req),
     });
     serve(234, PORT, |req| a_answer(req, TARGET));
-    let recursor = recursor(vec![root], AMPLE).with_cname_limit(LIMIT);
+    let recursor = recursor(vec![root], AMPLE);
     assert!(finds_target(&recursor, "www.zone.test"));
-    assert_eq!(count.load(Ordering::SeqCst), 1 + usize::from(LIMIT));
+    assert_eq!(count.load(Ordering::SeqCst), 1 + MAX_ALIASES);
 }
 
 #[test]

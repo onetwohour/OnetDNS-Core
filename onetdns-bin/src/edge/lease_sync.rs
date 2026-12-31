@@ -6,6 +6,7 @@ use onetdns_control::ChangeError;
 use onetdns_core::json::{self, Json};
 use onetdns_core::mac::{parse_mac, MacText};
 use onetdns_core::signal::Signal;
+use onetdns_core::tcp::SUSPECT_AFTER;
 use onetdns_core::MutexExt;
 use onetdns_edge::dhcp;
 
@@ -39,7 +40,7 @@ fn spawn_lease_sync(
             }
             for peer in &peers {
                 let url = format!("{}/v1/dhcp/leases", peer.trim_end_matches('/'));
-                let mut post = |body: &str| send(&url, token.as_str(), &resolver, body);
+                let mut post = |body: &str| send(&url, token.as_str(), &resolver, &shutdown, body);
                 match deliver(&items, &mut post) {
                     Ok(requests) => onetdns_core::debug!(
                         event = "dhcp.lease_sync_sent",
@@ -65,9 +66,12 @@ fn send(
     url: &str,
     token: &str,
     resolver: &onetdns_http::HostResolver,
+    stop: &Arc<Signal>,
     body: &str,
 ) -> Result<Answer, String> {
-    let response = onetdns_http::post(url, Some(Duration::from_secs(3)))
+    let response = onetdns_http::post(url, None)
+        .silent_for(SUSPECT_AFTER)
+        .stop_on(stop.clone())
         .header("Authorization", &format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .resolver(resolver.clone())

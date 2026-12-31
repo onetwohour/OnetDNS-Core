@@ -14,8 +14,11 @@ pub const DRAIN_IDLE: Duration = Duration::from_secs(1);
 
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
-/// RFC 9293 suspects a path after three retransmissions; RFC 6298 starts at one second and doubles.
-pub const SUSPECT_AFTER: Duration = Duration::from_secs(1 + 2 + 4 + 8);
+/// RFC 6298 waits this long for an answer before it has measured a round trip.
+pub const INITIAL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// RFC 9293 suspects a path after three retransmissions, each waiting twice as long.
+pub const SUSPECT_AFTER: Duration = INITIAL_TIMEOUT.saturating_mul(1 + 2 + 4 + 8);
 
 /// RFC 9293 gives a silent connection at least this long.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(100);

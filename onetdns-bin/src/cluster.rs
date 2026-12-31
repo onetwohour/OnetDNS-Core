@@ -7,6 +7,7 @@ use std::time::Duration;
 use onetdns_cluster::transport::{ApplyError, Peer, RaftHandle, RaftServer, StateMachine};
 use onetdns_config::{Config, RaftPeer};
 use onetdns_core::signal::Signal;
+use onetdns_core::tcp::INITIAL_TIMEOUT;
 use onetdns_core::{to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
@@ -1074,7 +1075,7 @@ pub(crate) fn peer_cluster_status_json(
                     let base = probe_url.trim_end_matches('/');
                     let started = std::time::Instant::now();
                     let url = format!("{base}/healthz");
-                    let healthy = onetdns_http::get(&url, Some(Duration::from_secs(2)))
+                    let healthy = onetdns_http::get(&url, Some(2 * INITIAL_TIMEOUT))
                         .resolver(resolver)
                         .call()
                         .is_ok_and(|response| {

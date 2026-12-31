@@ -360,6 +360,7 @@ fn routes_share_the_default_chain_shared_cache_client() {
         .shared_cache
         .clone()
         .expect("the plan uses the shared cache");
+    shared.wait_until_connected();
     let (route, _) = chain
         .layers
         .wrap_common_layers(

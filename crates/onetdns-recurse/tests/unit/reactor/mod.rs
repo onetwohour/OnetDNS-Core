@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_dnssec::sign::SignAlgorithm;
+use onetdns_proto::alias::{answers_question, MAX_ALIASES};
 use onetdns_proto::{RData, ResponseCode};
 
+use crate::resolve::MAX_NS_DEPTH;
 use crate::testing::{a_answer, base, referral, spawn_authority, spawn_server, SignedZones, AMPLE};
 
 mod failover;
@@ -347,15 +349,12 @@ fn nested_name_server_lookups_need_one_socket() {
 
 #[test]
 fn name_server_lookups_nest_no_deeper_than_the_limit() {
-    const DEPTH: usize = 5;
     let serial = AtomicUsize::new(0);
     let root = spawn_server("127.0.0.1", 0, move |req| {
         let serial = serial.fetch_add(1, Ordering::SeqCst);
         glueless(req, "chain", &[format!("ns{serial}.chain")])
     });
-    let recursor = recursor(vec![root], AMPLE)
-        .with_ns_lookup_depth(DEPTH)
-        .with_test_ipv6_route(false);
+    let recursor = recursor(vec![root], AMPLE).with_test_ipv6_route(false);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     start(&mut reactor, &recursor, "victim.chain");
@@ -367,7 +366,7 @@ fn name_server_lookups_nest_no_deeper_than_the_limit() {
             ..
         }]
     ));
-    assert_eq!(reactor.slots.len(), 1 + DEPTH);
+    assert_eq!(reactor.slots.len(), 1 + MAX_NS_DEPTH);
 }
 
 #[test]
@@ -489,39 +488,39 @@ fn aliases_share_the_time_of_the_query() {
 }
 
 #[test]
-fn dname_links_count_against_a_limit_of_their_own() {
-    const LINKS: u8 = 3;
+fn cnames_and_dnames_count_together_up_to_what_an_answer_may_hold() {
+    const LAST: usize = MAX_ALIASES + 1;
     let root = spawn_server("127.0.0.1", 0, |req| {
         let qname = asked(req);
         let link = qname.strip_prefix("www.d").and_then(|at| at.parse().ok());
         match link {
-            Some(link @ 0..LINKS) => {
+            Some(link @ 0..LAST) => {
                 let mut m = nodata(req);
-                let target = RData::Dname(name(&format!("d{}", link + 1)));
-                m.answers
-                    .push(Record::new(name(&format!("d{link}")), 60, target));
+                let (at, next) = (format!("d{link}"), format!("d{}", link + 1));
+                m.answers.push(if link % 2 == 0 {
+                    alias(&qname, &format!("www.{next}"))
+                } else {
+                    Record::new(name(&at), 60, RData::Dname(name(&next)))
+                });
                 m
             }
-            Some(LINKS) => a_answer(req, TARGET),
+            Some(LAST) => a_answer(req, TARGET),
             _ => nodata(req),
         }
     });
-    for (limit, expected) in [
-        (LINKS, None),
-        (LINKS - 1, Some(RecurseError::TooManyDnames)),
-    ] {
-        let recursor = recursor(vec![root], AMPLE)
-            .with_cname_limit(1)
-            .with_dname_limit(limit);
-        let found = recursor.resolve(&name("www.d0"), RecordType::A);
-        assert_eq!(found.as_ref().err(), expected.as_ref(), "한도 {limit}");
-        if let Ok(msg) = found {
-            assert!(answers_target(&msg));
-            let dnames = msg.answers.iter();
-            let dnames = dnames.filter(|record| record.rtype == RecordType::DNAME);
-            assert_eq!(dnames.count(), usize::from(LINKS));
-        }
-    }
+    let resolve = |start: usize| {
+        recursor(vec![root], AMPLE).resolve(&name(&format!("www.d{start}")), RecordType::A)
+    };
+    let found = resolve(LAST - MAX_ALIASES).expect("별칭을 한도까지 따라가지 않습니다");
+    assert!(answers_target(&found));
+    assert!(
+        answers_question(&found, &found.answers),
+        "캐시와 검증이 버리는 답을 냅니다"
+    );
+    assert_eq!(
+        resolve(LAST - MAX_ALIASES - 1).err(),
+        Some(RecurseError::TooManyAliases)
+    );
 }
 
 fn waiting_for_keys(reactor: &Reactor) -> usize {

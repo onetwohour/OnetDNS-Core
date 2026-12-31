@@ -203,26 +203,45 @@ fn wal_replays_conflict_truncation() {
 }
 
 #[test]
-fn wal_compacts_when_over_budget() {
+fn a_full_wal_starts_over_from_a_new_state_file() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
         node.tick();
     }
-    let big = vec![0xAB_u8; 200 * 1024];
-    for _ in 0..25 {
-        node.propose(big.clone()).unwrap();
-    }
-    let wal_len = fs::metadata(wal_path(&path)).unwrap().len();
-    assert!(
-        wal_len <= MAX_WAL_BYTES as u64,
-        "컴팩션이 WAL을 상한 아래로 유지해야 한다: {wal_len}"
-    );
+    let wal_len = || fs::metadata(wal_path(&path)).unwrap().len();
+    node.propose(b"first".to_vec()).unwrap();
+    assert!(wal_len() > WAL_HEADER_LEN as u64);
+    node.wal_len = node.cfg.max_state_bytes() as u64;
+    node.propose(b"second".to_vec()).unwrap();
+    assert_eq!(wal_len(), WAL_HEADER_LEN as u64);
     drop(node);
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
-    assert_eq!(restored.last_index(), 26);
-    assert_eq!(restored.commit_index(), 26);
+    assert_eq!(restored.last_index(), 3);
+    assert_eq!(restored.commit_index(), 3);
+}
+
+#[test]
+fn a_state_too_long_to_read_back_is_not_written() {
+    let dir = ScratchDir::new();
+    let path = dir.join("node.state");
+    let mut node = RaftNode::new(1, vec![1], Config::default());
+    let entries = node.cfg.max_state_bytes() / MAX_ENTRY_BYTES + 1;
+    node.log = Log::stored(
+        (1..=entries as u64)
+            .map(|index| LogEntry {
+                term: 0,
+                index,
+                data: vec![0; MAX_ENTRY_BYTES],
+            })
+            .collect(),
+    );
+    assert_eq!(
+        node.store_state(&path),
+        Err("Raft state file exceeds the size limit".to_string())
+    );
+    assert!(!path.exists());
 }
 
 #[test]

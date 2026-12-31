@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::WAIT;
 
 impl TargetLookup {
     pub(crate) fn fixed(cfg: Config) -> Self {
@@ -137,6 +138,51 @@ fn proxy_target_addresses_come_from_the_url_or_a_lookup() {
         resolved.forwarder.address(named, "odoh", &cfg),
         Some("192.0.2.9:443".parse().unwrap())
     );
+}
+
+#[test]
+fn one_request_looks_an_expired_address_up_while_the_others_keep_it() {
+    let (started, starts) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<Vec<IpAddr>>();
+    let finished = Mutex::new(finished);
+    let resolver: onetdns_http::HostResolver = Arc::new(move |_: &str, _| {
+        started.send(()).unwrap();
+        let found = finished.lock_recover().recv_timeout(WAIT).unwrap();
+        (!found.is_empty())
+            .then_some(found)
+            .ok_or("not found".into())
+    });
+    let lookup = TargetLookup {
+        resolver,
+        ..TargetLookup::fixed(Config::default())
+    };
+    let proxy = proxy_looking_up(&["https://odoh.example/q"], lookup);
+    let named = proxy.find("odoh.example", "/q").unwrap();
+    let cfg = Config::default();
+    let address = || proxy.forwarder.address(named, "odoh", &cfg);
+    let old: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let expire = || *named.addr.lock_recover() = Some((old, Some(Uptime::now())));
+
+    std::thread::scope(|scope| {
+        expire();
+        let looking = scope.spawn(address);
+        starts.recv_timeout(WAIT).unwrap();
+        assert_eq!(address(), Some(old));
+        finish.send(vec![IpAddr::from([192, 0, 2, 9])]).unwrap();
+        let new = Some("192.0.2.9:443".parse().unwrap());
+        assert_eq!(looking.join().unwrap(), new);
+        assert_eq!(address(), new);
+
+        expire();
+        finish.send(Vec::new()).unwrap();
+        assert_eq!(address(), Some(old), "찾지 못하면 옛 주소를 써야 합니다");
+        starts.recv_timeout(WAIT).unwrap();
+        assert_eq!(address(), Some(old));
+        assert!(
+            starts.try_recv().is_err(),
+            "실패한 조회를 바로 되풀이합니다"
+        );
+    });
 }
 
 #[test]

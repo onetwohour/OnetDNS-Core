@@ -6,6 +6,7 @@ use std::sync::Barrier;
 use super::*;
 use crate::raft::testing::MAX_ENTRY_BYTES;
 use crate::raft::Config;
+use crate::transport::proposal::PROPOSAL_TIMEOUT;
 use crate::transport::testing::{peer, seed, TEST_VERSION};
 
 const QUICK_ELECTION: Config = Config {
@@ -13,6 +14,11 @@ const QUICK_ELECTION: Config = Config {
     heartbeat: 1,
     max_entry_bytes: MAX_ENTRY_BYTES,
     snapshot_log_bytes: 256,
+};
+
+const SLOW_ELECTION: Config = Config {
+    election_base: 100,
+    ..QUICK_ELECTION
 };
 
 /// Every listener is bound up front, so no other socket takes a late node's address.
@@ -195,11 +201,14 @@ fn propose_together(
 fn shutdown_drains_an_already_appended_proposal() {
     let applied = Arc::new(AtomicBool::new(false));
     let applied_in_machine = applied.clone();
-    let cluster = Cluster::single(OnApply(move |_: &[u8]| {
+    let mut cluster = Cluster::new(1, SLOW_ELECTION);
+    let machine = OnApply(move |_: &[u8]| {
         std::thread::sleep(Duration::from_millis(200));
         applied_in_machine.store(true, Ordering::Release);
         Ok(())
-    }));
+    });
+    cluster.start(1, TEST_VERSION, machine).unwrap();
+    cluster.elect(&[1]);
     let node = cluster.node(1);
 
     let proposer = node.clone();
@@ -225,11 +234,11 @@ fn shutdown_does_not_wait_for_an_entry_the_machine_gives_up() {
     let started = Instant::now();
     node.shutdown();
 
+    assert!(proposal.join().unwrap().is_err());
     assert!(
         started.elapsed() < PROPOSAL_TIMEOUT,
         "포기한 항목을 기다렸습니다"
     );
-    assert!(proposal.join().unwrap().is_err());
     let state = node.shared.node.lock_recover();
     assert_eq!(state.fatal_error(), None, "포기를 실패로 다뤘습니다");
     assert_eq!(
@@ -237,6 +246,33 @@ fn shutdown_does_not_wait_for_an_entry_the_machine_gives_up() {
         1,
         "포기한 항목을 적용했다고 적었습니다"
     );
+}
+
+#[test]
+fn a_stop_does_not_wait_out_a_slow_apply() {
+    let released = Arc::new(AtomicBool::new(false));
+    let released_in_machine = released.clone();
+    let cluster = Cluster::single(OnApply(move |_: &[u8]| {
+        assert!(wait_until(|| released_in_machine.load(Ordering::Acquire)));
+        Ok(())
+    }));
+    let node = cluster.node(1);
+
+    let proposer = node.clone();
+    let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec(), |_| Ok(())));
+    assert!(wait_until(
+        || node.shared.node.lock_recover().last_index() == 2
+    ));
+    let started = Instant::now();
+    node.shared.drain();
+    node.shared.halt();
+    let proposed = proposal.join().unwrap();
+    let waited = started.elapsed();
+    released.store(true, Ordering::Release);
+
+    let stopped = "The Raft node stopped before the change was applied";
+    assert_eq!(proposed, Err(ProposalError::Undetermined(stopped.into())));
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
 }
 
 #[test]
@@ -538,7 +574,7 @@ fn held(stream: &mut TcpStream) -> bool {
 
 #[test]
 fn an_address_holds_two_connections_for_each_peer_there() {
-    let mut cluster = Cluster::new(3, QUICK_ELECTION);
+    let mut cluster = Cluster::new(3, SLOW_ELECTION);
     let address = cluster.address(1);
     cluster.start(1, TEST_VERSION, Record::default()).unwrap();
     let connect = || TcpStream::connect(address).unwrap();
@@ -555,7 +591,7 @@ fn an_address_holds_two_connections_for_each_peer_there() {
 
 #[test]
 fn a_silent_connection_gives_its_place_back() {
-    let mut cluster = Cluster::new(2, QUICK_ELECTION);
+    let mut cluster = Cluster::new(2, SLOW_ELECTION);
     let address = cluster.address(1);
     cluster.start(1, TEST_VERSION, Record::default()).unwrap();
     let connect = || TcpStream::connect(address).unwrap();
@@ -571,7 +607,7 @@ fn a_silent_connection_gives_its_place_back() {
 
 #[test]
 fn a_silent_connection_does_not_hold_the_stop_up() {
-    let mut cluster = Cluster::new(2, QUICK_ELECTION);
+    let mut cluster = Cluster::new(2, SLOW_ELECTION);
     cluster.start(1, TEST_VERSION, Record::default()).unwrap();
     let mut silent = TcpStream::connect(cluster.address(1)).unwrap();
     assert!(held(&mut silent));
@@ -608,7 +644,7 @@ fn an_ipv4_peer_may_connect_to_an_ipv6_listener() {
         return;
     };
     let port = listener.local_addr().unwrap().port();
-    let mut cluster = Cluster::new(2, QUICK_ELECTION);
+    let mut cluster = Cluster::new(2, SLOW_ELECTION);
     cluster.listeners.insert(1, listener);
     cluster.start(1, TEST_VERSION, Record::default()).unwrap();
 

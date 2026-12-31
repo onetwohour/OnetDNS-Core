@@ -1,124 +1,140 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_core::MutexExt;
 
+use crate::resolver::layers::SHARED_KEY_PREFIX;
+
 #[derive(Clone, Default)]
 pub(crate) struct Behavior {
     pub(crate) delay: Duration,
     pub(crate) credentials: Option<(Option<String>, String)>,
     pub(crate) tls: Option<Arc<onetdns_tls::ServerConfig>>,
-    pub(crate) close_after_reply: bool,
-    pub(crate) hold: Option<Arc<AtomicBool>>,
     pub(crate) replies_after: usize,
+}
+
+#[derive(Default)]
+struct Served {
+    behavior: Behavior,
+    store: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    commands: Arc<AtomicUsize>,
+    held: AtomicBool,
+    refusing: AtomicBool,
+    stop: AtomicBool,
+    sockets: Mutex<Vec<TcpStream>>,
 }
 
 pub(crate) struct FakeRedis {
     pub(crate) addr: SocketAddr,
-    pub(crate) store: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
     pub(crate) connections: Arc<AtomicUsize>,
     pub(crate) commands: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
+    served: Arc<Served>,
 }
 
 impl FakeRedis {
     pub(crate) fn start(behavior: Behavior) -> FakeRedis {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let store = Arc::new(Mutex::new(HashMap::new()));
         let connections = Arc::new(AtomicUsize::new(0));
-        let commands = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
+        let served = Arc::new(Served {
+            behavior,
+            ..Served::default()
+        });
         {
-            let store = store.clone();
             let connections = connections.clone();
-            let commands = commands.clone();
-            let stop = stop.clone();
+            let served = served.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
-                    if stop.load(Ordering::Acquire) {
+                    if served.stop.load(Ordering::Acquire) {
                         break;
                     }
                     let Ok(stream) = stream else {
                         continue;
                     };
                     connections.fetch_add(1, Ordering::AcqRel);
-                    let store = store.clone();
-                    let commands = commands.clone();
-                    let behavior = behavior.clone();
-                    std::thread::spawn(move || serve(stream, &store, &commands, &behavior));
+                    let socket = stream.try_clone().unwrap();
+                    served.sockets.lock_recover().push(socket);
+                    let served = served.clone();
+                    std::thread::spawn(move || serve(stream, &served));
                 }
             });
         }
         FakeRedis {
             addr,
-            store,
             connections,
-            commands,
-            stop,
+            commands: served.commands.clone(),
+            served,
         }
     }
 
     pub(crate) fn value(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.store.lock_recover().get(key).cloned()
+        self.served.store.lock_recover().get(key).cloned()
     }
 
     pub(crate) fn keys(&self) -> Vec<Vec<u8>> {
-        self.store.lock_recover().keys().cloned().collect()
+        self.served.store.lock_recover().keys().cloned().collect()
     }
 
     pub(crate) fn insert(&self, key: Vec<u8>, value: Vec<u8>) {
-        self.store.lock_recover().insert(key, value);
+        self.served.store.lock_recover().insert(key, value);
+    }
+
+    pub(crate) fn hold(&self, held: bool) {
+        self.served.held.store(held, Ordering::Release);
+    }
+
+    pub(crate) fn refuse(&self, refusing: bool) {
+        self.served.refusing.store(refusing, Ordering::Release);
+    }
+
+    pub(crate) fn close_connections(&self) {
+        for socket in self.served.sockets.lock_recover().drain(..) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
 }
 
 impl Drop for FakeRedis {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.served.stop.store(true, Ordering::Release);
+        self.hold(false);
         let _ = TcpStream::connect(self.addr);
     }
 }
 
-fn serve(
-    mut stream: TcpStream,
-    store: &Mutex<HashMap<Vec<u8>, Vec<u8>>>,
-    commands: &AtomicUsize,
-    behavior: &Behavior,
-) {
-    match &behavior.tls {
-        None => handle(&mut stream, store, commands, behavior),
+fn serve(mut stream: TcpStream, served: &Served) {
+    match &served.behavior.tls {
+        None => handle(&mut stream, served),
         Some(config) => {
             let Ok(session) = onetdns_tls::server_handshake(&mut stream, config.clone()) else {
                 return;
             };
             let mut tls = onetdns_tls::TlsStream::new(session, stream);
-            handle(&mut tls, store, commands, behavior);
+            handle(&mut tls, served);
         }
     }
 }
 
-fn handle<S: Read + Write>(
-    stream: &mut S,
-    store: &Mutex<HashMap<Vec<u8>, Vec<u8>>>,
-    commands: &AtomicUsize,
-    behavior: &Behavior,
-) {
+fn handle<S: Read + Write>(stream: &mut S, served: &Served) {
+    let Served {
+        behavior, store, ..
+    } = served;
     let mut authenticated = behavior.credentials.is_none();
     let mut owed = Vec::new();
     let mut owed_replies = 0;
     while let Some(args) = read_command(stream) {
         std::thread::sleep(behavior.delay);
         let name = args[0].to_ascii_uppercase();
-        if let Some(release) = behavior.hold.as_ref().filter(|_| name != b"AUTH") {
-            while !release.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        while name != b"AUTH" && served.held.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        let reply = if name == b"AUTH" {
+        let reply = if served.refusing.load(Ordering::Acquire) {
+            b"-LOADING Redis is loading the dataset in memory\r\n".to_vec()
+        } else if name == b"AUTH" {
             let (username, password) = match args.as_slice() {
                 [_, password] => (None, password.clone()),
                 [_, username, password] => (Some(username.clone()), password.clone()),
@@ -137,7 +153,9 @@ fn handle<S: Read + Write>(
         } else if !authenticated {
             b"-NOAUTH Authentication required.\r\n".to_vec()
         } else {
-            commands.fetch_add(1, Ordering::AcqRel);
+            if args.get(1).map(Vec::as_slice) != Some(SHARED_KEY_PREFIX.as_bytes()) {
+                served.commands.fetch_add(1, Ordering::AcqRel);
+            }
             match (name.as_slice(), args.as_slice()) {
                 (b"GET", [_, key]) => match store.lock_recover().get(key) {
                     Some(value) => {
@@ -157,10 +175,10 @@ fn handle<S: Read + Write>(
         };
         owed.extend_from_slice(&reply);
         owed_replies += 1;
-        if owed_replies < behavior.replies_after {
+        if name == b"SETEX" && owed_replies < behavior.replies_after {
             continue;
         }
-        if stream.write_all(&owed).is_err() || behavior.close_after_reply {
+        if stream.write_all(&owed).is_err() {
             return;
         }
         owed.clear();

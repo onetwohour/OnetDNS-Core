@@ -11,7 +11,7 @@ fn mode_parse() {
 
 #[test]
 fn off_mode_passes() {
-    let c = RevocationChecker::new(RevocationMode::Off, false, Duration::from_secs(1));
+    let c = RevocationChecker::new(RevocationMode::Off, false);
     assert_eq!(c.check_chain(&[]).unwrap(), RevocationStatus::Good);
 }
 
@@ -19,12 +19,12 @@ fn off_mode_passes() {
 fn missing_issuer_softfails_or_hardfails() {
     let (certs, _key) = onetdns_transport::self_signed_material("leaf.test").unwrap();
     let leaf = X509::parse(&certs[0]).unwrap();
-    let soft = RevocationChecker::new(RevocationMode::Ocsp, true, Duration::from_secs(1));
+    let soft = RevocationChecker::new(RevocationMode::Ocsp, true);
     assert_eq!(
         soft.check_chain(std::slice::from_ref(&leaf)).unwrap(),
         RevocationStatus::Unknown
     );
-    let hard = RevocationChecker::new(RevocationMode::Ocsp, false, Duration::from_secs(1));
+    let hard = RevocationChecker::new(RevocationMode::Ocsp, false);
     assert!(hard.check_chain(std::slice::from_ref(&leaf)).is_err());
 }
 

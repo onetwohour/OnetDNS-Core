@@ -149,13 +149,8 @@ mod client {
             1,
             "a fetch right after the 401 would tie this server's address to the query"
         );
-        refresh_due(
-            Uptime::now() + REFETCH_AFTER_UNKNOWN_KEY.1,
-            Some(server.addr),
-        );
-        assert_eq!(server.config_fetches.load(Ordering::Relaxed), 2);
+        refresh_due(Uptime::now() + REFETCH_WITHIN, Some(server.addr));
         ask(4).expect("the refreshed config carries the new key");
-        assert_eq!(server.config_fetches.load(Ordering::Relaxed), 2);
         assert_eq!(server.relayed_to.lock_recover().len(), 4);
     }
 
@@ -359,31 +354,60 @@ fn relay_reports_a_target_it_cannot_reach() {
     );
 }
 
-#[test]
-fn a_refresh_waits_as_long_as_the_queries_using_the_keys() {
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = silent.local_addr().unwrap();
+fn cache_keys(name: &str, addr: SocketAddr, refresh_at: Uptime) -> ConfigKey {
     let trust = TrustStore::system().clone();
     let scope = crate::trust::tls_cache_scope(&trust);
-    let key = (KeySource::Odoh, "silent.test".to_string(), addr, scope);
-    let now = Uptime::now();
+    let key = (KeySource::Odoh, name.to_string(), addr, scope);
     let cached = CachedConfig {
         keys: TargetKeys::Odoh(client_config(&target())),
         trust,
         timeout: Duration::from_millis(200),
-        refresh_at: now,
-        used_at: now,
+        refresh_at,
+        used_at: Uptime::now(),
     };
     config_cache().lock_recover().insert(key.clone(), cached);
+    key
+}
+
+#[test]
+fn keys_are_refreshed_in_the_second_half_of_their_lifetime() {
+    let now = Uptime::now();
+    for _ in 0..1_000 {
+        let after = next_refresh(now).saturating_duration_since(now);
+        assert!((CONFIG_LIFETIME / 2..=CONFIG_LIFETIME).contains(&after));
+    }
+}
+
+#[test]
+fn a_refused_query_does_not_put_a_near_refresh_off() {
+    let addr = "192.0.2.1:443".parse().unwrap();
+    let near = Uptime::now() + REFETCH_WITHIN / 2;
+    let key = cache_keys("near.test", addr, near);
+    refetch_later(key.0, ("near.test", addr), TrustStore::system());
+    let cached = config_cache().lock_recover().remove(&key).unwrap();
+    assert!(cached.refresh_at == near);
+}
+
+#[test]
+fn a_refresh_waits_as_long_as_the_queries_using_the_keys() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let now = Uptime::now();
+    let key = cache_keys("silent.test", addr, now);
     let started = Instant::now();
     refresh_due(now, Some(addr));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "키 갱신이 그 키를 쓰는 질의의 시간 제한을 넘겨 기다렸습니다"
     );
+    let ended = Uptime::now();
+    let cached = config_cache().lock_recover().remove(&key);
+    let retry_at = cached
+        .expect("갱신하지 못한 대상의 설정을 버렸습니다")
+        .refresh_at;
     assert!(
-        config_cache().lock_recover().remove(&key).is_some(),
-        "갱신하지 못한 대상의 설정을 버렸습니다"
+        retry_at > ended && retry_at <= ended + REFETCH_WITHIN,
+        "실패한 갱신을 바로 되풀이합니다"
     );
 }
 

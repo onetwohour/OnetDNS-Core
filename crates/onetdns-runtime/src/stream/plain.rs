@@ -25,6 +25,7 @@ impl Service for PlainDns {
     }
 
     fn idle_timeout(&self) -> Duration {
+        // RFC 7766 recommends a few seconds.
         Duration::from_secs(10)
     }
 

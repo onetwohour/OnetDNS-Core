@@ -17,8 +17,6 @@ use crate::raft::NodeId;
 /// A peer may open the next connection before this end saw the last one close.
 const CONNECTIONS_PER_PEER: usize = 2;
 
-const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub(super) struct Inbound {
     shared: Arc<Shared>,
     keys: Arc<FrameKeys>,
@@ -100,7 +98,7 @@ impl Slot {
         };
         let mut stream = stream.stop_on(shared.stopped.clone());
         loop {
-            stream.set_deadline(Instant::now() + FRAME_TIMEOUT);
+            stream.set_deadline(Instant::now() + 2 * shared.contact_window);
             let mut buffer = Vec::new();
             let frame = match keys.read(&mut stream, &mut buffer) {
                 Ok(frame) => frame,

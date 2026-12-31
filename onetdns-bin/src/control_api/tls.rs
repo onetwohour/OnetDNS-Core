@@ -95,11 +95,7 @@ impl ControlDeps {
             .get("certificate_chain")
             .and_then(|v| v.as_str())
             .ok_or("`certificate_chain` is required")?;
-        revoke::check_pem_chain_json(
-            pem,
-            Duration::from_secs(10),
-            self.blocklist_resolver.clone(),
-        )
+        revoke::check_pem_chain_json(pem, self.blocklist_resolver.clone())
     }
 
     /// Reads the live config, as the ACME settings may have changed since startup.

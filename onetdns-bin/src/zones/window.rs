@@ -3,9 +3,6 @@ use std::time::{Duration, Instant};
 /// Requests to one peer that a 16-bit message ID can tell apart.
 pub(super) const MESSAGE_IDS: usize = 1 << 16;
 
-/// RFC 6298.
-pub(super) const INITIAL_TIMEOUT: Duration = Duration::from_secs(1);
-
 /// RFC 6298 rounds a measured timeout up to this.
 const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 
