@@ -10,7 +10,7 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_core::fs::unnamed_copy;
 use onetdns_core::signal::Signal;
-use onetdns_core::{memory, unix_now, MutexExt, SnapshotCell, Uptime};
+use onetdns_core::{unix_now, MutexExt, SnapshotCell, Uptime};
 use onetdns_filter::max_list_bytes;
 use onetdns_filter::presets::{PARENTAL_LISTS, SAFE_BROWSING_LISTS};
 
@@ -202,7 +202,6 @@ impl ListCopy {
 pub(crate) struct SourceStore {
     dir: Option<PathBuf>,
     resolver: onetdns_http::HostResolver,
-    room: usize,
     entries: Mutex<HashMap<Source, Entry>>,
 }
 
@@ -211,13 +210,8 @@ impl SourceStore {
         Arc::new(Self {
             dir,
             resolver,
-            room: memory::configured(),
             entries: Mutex::default(),
         })
-    }
-
-    pub(super) fn room(&self) -> usize {
-        self.room
     }
 
     pub(super) fn dir(&self) -> Option<&Path> {

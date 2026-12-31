@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use onetdns_core::fuzz::Rng;
-use onetdns_core::test_alloc::{held, peak};
+use onetdns_core::test_alloc::{held, kept, peak};
 
 use super::*;
 
@@ -46,7 +46,7 @@ fn module_with_bodies(bodies: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn parse(wat: &str) -> Arc<Module> {
-    Arc::new(Module::parse(&wat::parse_str(wat).unwrap()).unwrap())
+    Arc::new(Module::parse(&wat::parse_str(wat).unwrap(), usize::MAX).unwrap())
 }
 
 fn run(wat: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
@@ -68,7 +68,7 @@ fn func(image: &Image, name: &str) -> u32 {
 }
 
 fn kind(bytes: &[u8]) -> Option<ErrorKind> {
-    Module::parse(bytes).err().map(|e| e.kind())
+    Module::parse(bytes, usize::MAX).err().map(|e| e.kind())
 }
 
 #[test]
@@ -190,10 +190,13 @@ fn a_type_with_two_supertypes_is_rejected() {
         m
     };
     assert!(
-        Module::parse(&sub(&[0])).is_ok(),
+        Module::parse(&sub(&[0]), usize::MAX).is_ok(),
         "상위 타입 하나는 유효합니다"
     );
-    assert!(Module::parse(&sub(&[0, 1])).is_err(), "상위 타입 두 개");
+    assert!(
+        Module::parse(&sub(&[0, 1]), usize::MAX).is_err(),
+        "상위 타입 두 개"
+    );
 }
 
 #[test]
@@ -202,13 +205,148 @@ fn a_translated_module_stays_within_its_memory() {
     let one = module_with_bodies(&[body.clone()]);
     let two = module_with_bodies(&[body.clone(), body]);
     let room = 2 * 20_000 * std::mem::size_of::<op::Op>() * 3 / 4;
-    assert!(Module::parse_within(&one, room).is_ok());
+    assert!(Module::parse(&one, room).is_ok());
     assert_eq!(
-        Module::parse_within(&two, room).err().map(|e| e.kind()),
+        Module::parse(&two, room).err().map(|e| e.kind()),
         Some(ErrorKind::Limit),
         "함수 둘의 합이 메모리를 넘습니다"
     );
-    assert!(Module::parse(&two).is_ok());
+    assert!(Module::parse(&two, usize::MAX).is_ok());
+}
+
+#[test]
+fn a_loaded_module_counts_what_it_holds() {
+    const ITEMS: usize = 5_000;
+    let many = |item: &dyn Fn(usize) -> String| -> String {
+        let items: String = (0..ITEMS).map(item).collect();
+        format!("(module (memory 200) (func $f) {items})")
+    };
+    let wats = [
+        many(&|_| "(func)".into()),
+        many(&|_| "(func (drop (i32.const 1)))".into()),
+        many(&|i| format!(r#"(export "e{i}" (func $f))"#)),
+        many(&|_| "(global i64 (i64.const 1))".into()),
+        many(&|_| "(table 2 funcref)".into()),
+        many(&|_| "(elem funcref (ref.func $f) (ref.func $f))".into()),
+        many(&|_| "(elem func $f $f $f $f)".into()),
+        many(&|i| format!(r#"(data (i32.const {}) "0123456789")"#, i * 2_000)),
+        many(&|_| "(memory 1)".into()),
+        many(&|_| "(tag)".into()),
+        "(module (type $s (struct (field i64 i64))) (type $a (array i8))".to_string()
+            + &r#"(global (ref $s) (struct.new $s (i64.const 1) (i64.const 2)))
+                  (global (ref $a) (array.new_fixed $a 2 (i32.const 1) (i32.const 2)))"#
+                .repeat(ITEMS)
+            + ")",
+    ];
+    for wat in wats {
+        let wasm = wat::parse_str(&wat).unwrap();
+        let shown = &wat[..60];
+        Module::parse(&wasm, usize::MAX).unwrap();
+        let parsed = kept(|| Module::parse(&wasm, usize::MAX).unwrap());
+        let module = Arc::new(Module::parse(&wasm, usize::MAX).unwrap());
+        let counted = module.bytes();
+        assert!((parsed..=2 * parsed).contains(&counted), "{shown}");
+        assert!(Module::parse(&wasm, counted).is_ok(), "{shown}");
+        assert!(Module::parse(&wasm, counted - 1).is_err(), "{shown}");
+        assert_eq!(module.funcs.capacity(), module.funcs.len(), "{shown}");
+
+        let made = kept(|| Image::new(&module, 10_000_000).unwrap());
+        let image = Image::new(&module, 10_000_000).unwrap();
+        assert_eq!(image.bytes(), made, "{shown}");
+        let copied = kept(|| image.guest());
+        assert_eq!(image.guest().bytes(), copied, "{shown}");
+    }
+}
+
+#[test]
+fn a_module_pays_for_its_types_before_it_defines_them() {
+    for (first, body) in [
+        (1, "(type (struct (field F)))"),
+        (10, "(type (func (param F)))"),
+    ] {
+        let types: String = (first..first + 9)
+            .map(|seed| {
+                let mut rng = Rng::new(seed);
+                let members = (0..1_000).map(|_| ["i32 ", "i64 ", "f32 ", "f64 "][rng.below(4)]);
+                body.replace('F', &members.collect::<String>())
+            })
+            .collect();
+        let wasm = wat::parse_str(format!("(module {types})")).unwrap();
+        let parse = |room| Module::parse(&wasm, room);
+        let first_kept = kept(|| parse(usize::MAX).unwrap());
+        let counted = parse(usize::MAX).unwrap().bytes();
+        assert!(first_kept <= counted, "{body}: {first_kept} > {counted}");
+        assert!(parse(counted).is_ok(), "{body}");
+        assert!(parse(counted - 1).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn a_type_pays_for_each_of_its_supertypes() {
+    const DEEP: usize = 60;
+    let below = |parent: usize| {
+        let chain: String = (0..DEEP)
+            .map(|above| format!("(type (sub {above} (func)))"))
+            .collect();
+        let types = format!("(type (sub {parent} (func)))").repeat(1_000);
+        parse(&format!("(module (type (sub (func))) {chain} {types})")).bytes()
+    };
+    let link = size_of::<types::TypeId>();
+    assert_eq!(below(DEEP) - below(DEEP - 50), 1_000 * 50 * link);
+}
+
+#[test]
+fn a_count_that_the_file_cannot_hold_is_refused_before_it_is_paid_for() {
+    let mut m = HEADER.to_vec();
+    section(&mut m, 1, &[1, 0x60, 0, 0]);
+    let mut funcs = Vec::new();
+    leb(&mut funcs, 4_000);
+    funcs.push(0);
+    section(&mut m, 3, &funcs);
+    let refused = Module::parse(&m, 8_000).err().map(|error| error.kind());
+    assert_eq!(refused, Some(ErrorKind::Malformed));
+}
+
+#[test]
+fn a_guest_counts_the_room_that_a_call_grew() {
+    let module = parse(
+        r#"(module (type $a (array i8)) (type $s (struct (field i64))) (memory 4)
+            (func $deep (param i32)
+              (if (local.get 0)
+                (then (call $deep (i32.sub (local.get 0) (i32.const 1))))))
+            (func (export "f")
+              (i32.store (i32.const 5000) (i32.const 1))
+              (drop (array.new_default $a (i32.const 1000)))
+              (drop (struct.new $s (i64.const 1)))
+              (call $deep (i32.const 100))))"#,
+    );
+    let image = Image::new(&module, 10_000).unwrap();
+    let used = || {
+        let mut guest = image.guest();
+        let mut call = image.call(&mut guest, 10_000).unwrap();
+        call.invoke(func(&image, "f"), &[]).unwrap();
+        drop(call);
+        guest
+    };
+    assert_eq!(used().bytes(), kept(used));
+}
+
+#[test]
+fn each_instance_exports_its_own() {
+    let mut store = Store::new(1_000);
+    for n in [1, 2] {
+        let module = parse(&format!(
+            r#"(module (global (export "g") i32 (i32.const {n}))
+                (func (export "f") (result i32) (global.get 0)))"#
+        ));
+        let instance = store.instantiate(&module, &[]).unwrap();
+        let exports = ["f", "g"].map(|name| store.export(instance, name));
+        let [Some(Extern::Func(f)), Some(Extern::Global(g))] = exports else {
+            panic!("{exports:?}");
+        };
+        assert_eq!(store.invoke(f, &[]).unwrap(), [Value::I32(n)]);
+        assert_eq!(store.global_value(g), Value::I32(n));
+    }
 }
 
 #[test]
@@ -221,7 +359,7 @@ fn deep_nesting_does_not_use_the_host_stack() {
     let depth = 200_000;
     let mut body = [0x02, 0x40].repeat(depth);
     body.resize(body.len() + depth, 0x0b);
-    let module = Arc::new(Module::parse(&module_with_bodies(&[body])).unwrap());
+    let module = Arc::new(Module::parse(&module_with_bodies(&[body]), usize::MAX).unwrap());
     assert_eq!(call(&module, &[]).unwrap(), vec![]);
 }
 
@@ -240,8 +378,8 @@ fn locals_per_function_are_bounded() {
         section(&mut m, 10, &code);
         m
     };
-    assert!(Module::parse(&module(50_000)).is_ok());
-    assert!(Module::parse(&module(50_001)).is_err());
+    assert!(Module::parse(&module(50_000), usize::MAX).is_ok());
+    assert!(Module::parse(&module(50_001), usize::MAX).is_err());
 }
 
 #[test]
@@ -696,6 +834,7 @@ fn call_indirect_reads_the_table_index_as_leb128() {
     wasm.extend_from_slice(&[9, 7, 1, 0, 0x41, 0, 0x0b, 1, 0]);
     wasm.extend_from_slice(&[10, 15, 2, 4, 0, 0x41, 7, 0x0b]);
     wasm.extend_from_slice(&[8, 0, 0x41, 0, 0x11, 0, 0x80, 0, 0x0b]);
-    let module = Arc::new(Module::parse(&wasm).expect("두 바이트 테이블 번호도 0 입니다"));
+    let module =
+        Arc::new(Module::parse(&wasm, usize::MAX).expect("두 바이트 테이블 번호도 0 입니다"));
     assert_eq!(call(&module, &[]).unwrap(), vec![Value::I32(7)]);
 }

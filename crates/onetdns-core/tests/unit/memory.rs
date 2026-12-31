@@ -264,6 +264,68 @@ fn a_share_past_the_room_left_grows_only_within_its_part() {
 }
 
 #[test]
+fn a_firm_budget_never_passes_its_limit() {
+    let budget = Arc::new(Budget::firm(100));
+    let [first, second, third] = [0, 1, 2].map(|_| Share::new(budget.clone()));
+    assert!(first.resize(0, 60) && second.resize(0, 40));
+    for share in [&first, &second, &third] {
+        assert_eq!(share.room(), 0);
+        assert!(!share.resize(share.held(), share.held() + 1));
+        assert!(share.fits(), "돌려줄 것이 없는 몫에게 놓으라고 했습니다");
+    }
+    assert_eq!(budget.used(), 100);
+    drop(first);
+    assert_eq!(third.room(), 60);
+    assert!(third.resize(0, 60));
+}
+
+#[test]
+fn what_replaces_a_share_fits_beside_it_every_time() {
+    let budget = Arc::new(Budget::firm(1000));
+    let others = Share::new(budget.clone());
+    assert!(others.resize(0, 100));
+    let mut running = Share::beside(budget.clone(), 0);
+    assert_eq!(running.held(), 450);
+    for _ in 0..3 {
+        running = Share::beside(budget.clone(), running.held());
+        assert_eq!(running.held(), 450, "바꿀 때마다 자리가 달라집니다");
+    }
+    assert!(running.resize(450, 50));
+    running = Share::beside(budget.clone(), running.held());
+    assert_eq!(running.held(), 450);
+    assert!(others.resize(100, 500));
+    running = Share::beside(budget.clone(), running.held());
+    assert_eq!(running.held(), 50, "남은 자리보다 많이 잡았습니다");
+    drop((others, running));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn shares_taken_at_once_each_get_half_of_what_is_left() {
+    const TAKERS: usize = 4;
+    const LIMIT: usize = 1 << 20;
+    let budget = Arc::new(Budget::firm(LIMIT));
+    let together = std::sync::Barrier::new(TAKERS);
+    let take = || {
+        let mut uneven = 0;
+        for _ in 0..10_000 {
+            together.wait();
+            let share = Share::beside(budget.clone(), 0);
+            together.wait();
+            uneven += usize::from(budget.unused() != LIMIT >> TAKERS);
+            together.wait();
+            drop(share);
+        }
+        uneven
+    };
+    let uneven = std::thread::scope(|scope| {
+        let takers = [(); TAKERS].map(|()| scope.spawn(take));
+        takers.map(|taker| taker.join().unwrap())
+    });
+    assert_eq!(uneven, [0; TAKERS]);
+}
+
+#[test]
 fn a_share_grows_by_its_room_and_no_more() {
     let budget = Arc::new(Budget::new(1000));
     let first = Share::new(budget.clone());
@@ -425,8 +487,17 @@ fn the_holders_together_keep_at_most_half() {
     ];
     assert_eq!(holders.len(), super::Holder::COUNT);
     assert!(holders.iter().all(|holder| holder.bytes() > 0));
+    let together = holders.iter().map(|holder| holder.bytes()).sum::<usize>();
     assert!(
-        holders.iter().map(|holder| holder.bytes()).sum::<usize>() <= super::limit() / 2,
+        together + super::settings().limit() <= super::limit(),
         "외부 입력이 채우는 몫의 합이 운영자 몫을 침범했다"
     );
+}
+
+#[test]
+fn settings_cannot_hold_more_than_their_budget() {
+    let settings = super::settings();
+    let [first, second] = [0, 1].map(|_| Share::new(settings.clone()));
+    assert!(first.resize(0, settings.limit()));
+    assert!(!second.resize(0, 1));
 }

@@ -1,3 +1,7 @@
+use std::cmp::Ordering;
+
+use onetdns_core::memory::Budget;
+
 use super::*;
 
 const POLICY_WAT: &str = r#"
@@ -283,6 +287,83 @@ fn every_call_starts_from_the_same_memory() {
             "{i}번째 평가에서 이전 평가 상태가 잔존"
         );
     }
+}
+
+const PAGES_WAT: &str = r#"
+        (module
+          (memory (export "memory") 40)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "evaluate") (param $ptr i32) (param $len i32) (result i32)
+            (local $left i32)
+            (local.set $left (i32.load16_u (i32.add (local.get $ptr) (i32.const 2))))
+            (loop $next
+              (i32.store (i32.mul (local.get $left) (i32.const 4096)) (i32.const 1))
+              (br_if $next (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+            (i32.const 2)))
+    "#;
+
+#[test]
+fn a_plugin_pays_for_what_it_and_its_guests_hold() {
+    let wasm = wat::parse_str(PAGES_WAT).unwrap();
+    let budget = Arc::new(Budget::firm(1 << 20));
+    let policy = WasmPolicy::within(&wasm, Share::beside(budget.clone(), 0)).unwrap();
+    let loaded = budget.used();
+    let guest = |policy: &WasmPolicy| {
+        let seats = policy.seats.iter();
+        let guests = seats.map(|seat| seat.0.lock_recover().guest.as_ref().map_or(0, Guest::bytes));
+        guests.sum::<usize>()
+    };
+    let mut before = 0;
+    for pages in [1, 10, 100] {
+        assert_eq!(policy.evaluate(&input("a.com", pages)), Action::Block);
+        let held = guest(&policy);
+        assert!(held >= before + usize::from(pages) * 4096 / 2, "{held}");
+        assert_eq!(budget.used(), loaded + held);
+        before = held;
+    }
+    assert_eq!(policy.evaluate(&input("a.com", 1)), Action::Block);
+    assert_eq!(budget.used(), loaded + before);
+
+    let others = Share::new(budget.clone());
+    assert!(others.resize(0, budget.unused()));
+    assert_eq!(policy.evaluate(&input("a.com", 500)), Action::Block);
+    assert_eq!(guest(&policy), 0, "치를 수 없는 게스트를 계속 쥐었습니다");
+    assert_eq!(budget.used(), loaded + others.held());
+    assert_eq!(policy.evaluate(&input("a.com", 1)), Action::Block);
+    drop((policy, others));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn a_plugin_fits_when_its_module_and_what_its_start_fills_do() {
+    let wats = ["", "(table 10000 funcref)"].map(|more| {
+        format!(
+            r#"(module (memory (export "memory") 1) {more}
+                (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+                (func (export "evaluate") (param i32 i32) (result i32) (i32.const 0)))"#
+        )
+    });
+    let filled = wats.map(|wat| {
+        let wasm = wat::parse_str(wat).unwrap();
+        let module = Arc::new(Module::parse(&wasm, usize::MAX).unwrap());
+        let image = Image::new(&module, u64::MAX).unwrap().bytes();
+        let fuel = (0..).find(|&fuel| Image::new(&module, fuel).is_ok());
+        let filled = fuel.unwrap() as usize * BYTES_PER_FUEL;
+
+        let load = |room| {
+            let budget = Arc::new(Budget::firm(2 * room));
+            let share = Share::beside(budget.clone(), 0);
+            let others = Share::new(budget.clone());
+            assert!(others.resize(0, budget.unused()));
+            WasmPolicy::within(&wasm, share)
+        };
+        let least = module.bytes() + image.max(filled);
+        let policy = load(least).unwrap();
+        assert_eq!(policy.room.held(), module.bytes() + image);
+        assert!(load(least - 1).is_err());
+        filled.cmp(&image)
+    });
+    assert_eq!(filled, [Ordering::Less, Ordering::Greater]);
 }
 
 const CONTEXT_WAT: &str = r#"

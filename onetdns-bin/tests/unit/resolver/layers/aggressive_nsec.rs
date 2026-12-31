@@ -6,6 +6,7 @@ use onetdns_proto::Edns;
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_alloc::{kept, kept_blocks};
 use onetdns_core::FilterVerdict;
 use onetdns_proto::{DnsClass, Name, RData};
 
@@ -14,6 +15,58 @@ fn zone_key(zone: &str) -> Vec<u8> {
     name_class_key(&Name::from_str(zone).unwrap(), DnsClass::IN, &mut key)
         .unwrap()
         .to_vec()
+}
+
+fn denial(zone: &str) -> Message {
+    let mut message = answer_message(
+        1,
+        Name::from_str(&format!("missing.{zone}")).unwrap(),
+        RecordType::A,
+        vec![],
+    );
+    message.header.rcode = ResponseCode::NXDomain.0;
+    message.header.authentic_data = true;
+    message.authorities = with_rrsigs(vec![
+        soa_record(zone),
+        nsec_record(zone, &format!("a.{zone}"), &[6, 47]),
+        nsec_record(&format!("a.{zone}"), &format!("z.{zone}"), &[1, 47]),
+    ]);
+    message
+}
+
+fn holding(bytes: usize) -> AggressiveNsecLayer {
+    let mut layer = AggressiveNsecLayer::new(1 << 12, 0, 86_400);
+    assert!(bytes <= layer.bytes);
+    layer.bytes = bytes;
+    layer.store = Mutex::new(NsecStore::within(bytes));
+    layer
+}
+
+fn bytes_of(responses: &[Message]) -> usize {
+    let layer = AggressiveNsecLayer::new(1 << 12, 0, 86_400);
+    responses.iter().for_each(|response| layer.learn(response));
+    held(&layer)
+}
+
+fn held(layer: &AggressiveNsecLayer) -> usize {
+    let store = layer.store.lock_recover();
+    let zones = store.order.iter().map(|(name, counted)| {
+        let zone = layer.zones.get(name).expect("순서에 있는 영역이 없습니다");
+        assert_eq!(*counted, zone_bytes(name, zone.entry.held()));
+        *counted
+    });
+    assert_eq!(store.held, zones.sum::<usize>());
+    assert_eq!(layer.zones.len(), store.order.len());
+    store.held
+}
+
+fn knows(layer: &AggressiveNsecLayer, zone: &str) -> bool {
+    layer.zones.get(&zone_key(zone)).is_some()
+}
+
+fn stored(layer: &AggressiveNsecLayer, zone: &str) -> usize {
+    let zone = layer.zones.get(&zone_key(zone)).unwrap();
+    zone.entry.stored().count()
 }
 
 fn nsec3_nodata_record(name: &str, zone: &str, salt: &[u8]) -> Record {
@@ -331,48 +384,141 @@ fn aggressive_nsec_never_caches_zero_ttl_proof_records() {
     response.authorities = with_rrsigs(vec![soa_record("example.com"), nsec]);
 
     layer.learn(&response);
-
-    let store = layer.store.lock_recover();
-    assert_eq!(store.records, 0);
-    assert_eq!(layer.zones.len(), 0);
+    assert_eq!((held(&layer), layer.zones.len()), (0, 0));
 }
 
 #[test]
-fn aggressive_nsec_store_keeps_exact_record_cap_and_evicts_whole_lru_zone() {
-    let layer = recursing(Mock::new(1, 0), AggressiveNsecLayer::new(6, 0, 86_400));
-    let response = |zone: &str| {
-        let mut message = answer_message(
-            1,
-            Name::from_str(&format!("missing.{zone}")).unwrap(),
-            RecordType::A,
-            vec![],
-        );
-        message.header.rcode = ResponseCode::NXDomain.0;
-        message.header.authentic_data = true;
-        message.authorities = with_rrsigs(vec![
-            soa_record(zone),
-            nsec_record(zone, &format!("a.{zone}"), &[6, 47]),
-            nsec_record(&format!("a.{zone}"), &format!("z.{zone}"), &[1, 47]),
-        ]);
+fn the_store_holds_its_bytes_exactly_and_evicts_whole_zones() {
+    let zones = [denial("first.test"), denial("second.test")];
+    let both = bytes_of(&zones);
+    for (bytes, kept) in [(both, both), (both - 1, bytes_of(&zones[1..]))] {
+        let layer = holding(bytes);
+        zones.iter().for_each(|zone| layer.learn(zone));
+        assert_eq!(held(&layer), kept);
+        assert_eq!(knows(&layer, "first.test"), kept == both);
+        assert_eq!(stored(&layer, "second.test"), 6);
+    }
+}
+
+#[test]
+fn the_store_counts_the_most_that_its_zones_hold() {
+    fn nsec3(index: u32) -> Message {
+        let (zone, name) = ("three.test", format!("x{index}.three.test"));
+        let owned = nsec3_nodata_record(&name, zone, &[7; 200]);
+        let denial = vec![soa_record(zone), owned];
+        denied_by_nsec3(&name, RecordType::AAAA, ResponseCode::NoError, denial)
+    }
+    fn nsec(index: u32) -> Message {
+        let (zone, name) = ("one.test", format!("x{index:04}"));
+        let owner = nsec_record(&format!("{name}.{zone}"), &format!("{name}z.{zone}"), &[1]);
+        let mut message = denial(zone);
+        message.questions[0].name = Name::from_str(&format!("{name}a.{zone}")).unwrap();
+        message.authorities.extend(with_rrsigs(vec![owner]));
         message
+    }
+    let kinds: [(&str, fn(u32) -> Message); 3] = [
+        ("영역", |index| denial(&format!("zone{index}.test"))),
+        ("NSEC", nsec),
+        ("NSEC3", nsec3),
+    ];
+    for (kind, message) in kinds {
+        for messages in [1, 2_000] {
+            let mut counted = 0;
+            let really = kept(|| {
+                let layer = AggressiveNsecLayer::new(1 << 15, 0, 86_400);
+                (0..messages).for_each(|index| layer.learn(&message(index)));
+                counted = layer.zones.capacity_bytes() + layer.store.lock_recover().held;
+                assert!(held(&layer) >= messages as usize * 400);
+                layer
+            });
+            assert!(counted >= really, "{kind} {messages}: {counted} < {really}");
+        }
+    }
+}
+
+#[test]
+fn a_store_follows_what_its_claim_leaves() {
+    use onetdns_core::memory::{Budget, Leftover, Share};
+    let zones: Vec<Message> = (0..60)
+        .map(|n| denial(&format!("zone{n:02}.test")))
+        .collect();
+    let one = bytes_of(&zones[..1]);
+    let budget = Arc::new(Budget::firm(40 * one));
+    let mut layer = holding(40 * one);
+    layer.claim = Leftover::of(budget.clone()).claim(40 * one);
+    zones[..40].iter().for_each(|zone| layer.learn(zone));
+    assert_eq!(held(&layer), 40 * one);
+
+    let settings = Share::new(budget);
+    assert!(settings.resize(0, 30 * one));
+    let mut after = Vec::new();
+    for zone in &zones[40..43] {
+        layer.learn(zone);
+        after.push(held(&layer) / one);
+    }
+    assert_eq!(
+        after,
+        [24, 10, 10],
+        "줄어든 몫은 다음 저장들에 나누어 돌려줘야 합니다"
+    );
+}
+
+#[test]
+fn a_zone_counts_what_it_holds() {
+    let nsec3 = |salt: &[u8]| {
+        let denied = "x.three.test";
+        let owned = nsec3_nodata_record(denied, "three.test", salt);
+        let denial = vec![soa_record("three.test"), owned];
+        denied_by_nsec3(denied, RecordType::AAAA, ResponseCode::NoError, denial)
     };
+    let now = Uptime::now();
+    let zone = |denial: Message| {
+        let mut zone = NsecZoneEntry::default();
+        let mut records = denial.authorities;
+        for record in &mut records {
+            record.name = Name::from_str(&record.name.to_string()).unwrap();
+        }
+        for proof in signed_proofs(records, now).unwrap() {
+            zone.put(proof, now);
+        }
+        zone
+    };
+    let denials: [&dyn Fn() -> Message; 3] =
+        [&|| denial("one.test"), &|| nsec3(&[]), &|| nsec3(&[7; 200])];
+    for denial in denials {
+        assert_eq!(zone(denial()).held(), kept_blocks(|| zone(denial())));
+    }
+}
 
-    layer.learn(&response("first.test"));
-    layer.learn(&response("second.test"));
+#[test]
+fn an_empty_store_leaves_the_rest_of_its_allowance_to_zones() {
+    for cap in [1, 256, 1 << 14] {
+        let layer = AggressiveNsecLayer::new(cap, 0, 86_400);
+        let whole = layer.bytes + layer.zones.capacity_bytes();
+        assert_eq!(whole, cap * ENTRY_ALLOWANCE);
+    }
+}
 
-    let store = layer.store.lock_recover();
-    assert_eq!(store.records, 6);
-    assert_eq!(layer.zones.len(), 1);
-    assert!(layer.zones.get(zone_key("first.test").as_slice()).is_none());
-    assert!(layer
-        .zones
-        .get(zone_key("second.test").as_slice())
-        .is_some());
+#[test]
+fn nothing_is_learned_once_the_settings_take_all_the_memory() {
+    if !crate::testing::in_child() {
+        return crate::testing::run_alone(
+            "resolver::layers::aggressive_nsec::tests::nothing_is_learned_once_the_settings_take_all_the_memory",
+        );
+    }
+    let layer = AggressiveNsecLayer::new(1 << 12, 0, 86_400);
+    let learn = || {
+        layer.learn(&denial("zone.test"));
+        knows(&layer, "zone.test")
+    };
+    assert!(learn());
+    let _taken = crate::testing::settings_that_take_all_the_memory();
+    assert!(!learn());
 }
 
 #[test]
 fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
-    let layer = recursing(Mock::new(1, 0), AggressiveNsecLayer::new(15, 0, 86_400));
+    let mut layer = holding(1 << 20);
     let response = |qname: &str, zone: &str, owner: &str, next: &str| {
         let mut message = answer_message(1, Name::from_str(qname).unwrap(), RecordType::A, vec![]);
         message.header.rcode = ResponseCode::NXDomain.0;
@@ -396,30 +542,36 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
         Arc::new(Proof::new(vec![(nsec3, past)], vec![(signature, past)]).unwrap()),
         Uptime::now(),
     );
+    let key: Arc<[u8]> = key.into();
+    let counted = zone_bytes(&key, entry.held());
     {
         let mut store = layer.store.lock_recover();
-        store.records += 2;
-        store.order.put(key.as_slice().into(), entry.records());
+        store.held += counted - store.order.peek(&key).unwrap();
+        store.order.put(key.clone(), counted);
     }
-    layer.zones.insert(
-        key.as_slice(),
-        Arc::new(NsecZone {
-            entry,
-            used: AtomicBool::new(false),
-        }),
+    let used = AtomicBool::new(false);
+    layer.zones.insert(key, Arc::new(NsecZone { entry, used }));
+
+    let before = stored(&layer, "b.test");
+    layer.learn(&response("m.b.test", "b.test", "a.b.test", "z.b.test"));
+    assert_eq!(
+        stored(&layer, "b.test"),
+        before,
+        "자리가 남아 있는데 만료된 증명을 찾느라 영역을 훑었습니다"
     );
+    layer.bytes = held(&layer);
 
     layer.learn(&response("zz.b.test", "b.test", "z.b.test", "b.test"));
+    assert_eq!(stored(&layer, "b.test"), 8);
     assert!(
-        layer.zones.get(zone_key("a.test").as_slice()).is_some(),
+        knows(&layer, "a.test"),
         "만료된 증명이 상한을 차지해서 살아 있는 다른 영역을 밀어내면 안 됩니다"
     );
-    assert_eq!(layer.store.lock_recover().records, 14);
+    assert!(held(&layer) <= layer.bytes);
 }
 
 #[test]
 fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
-    let layer = recursing(Mock::new(1, 0), AggressiveNsecLayer::new(8, 0, 86_400));
     let response = |span: u32| {
         let mut message = answer_message(
             1,
@@ -444,6 +596,8 @@ fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
         message.authorities = with_rrsigs(records);
         message
     };
+    let two = bytes_of(&[response(0), response(1)]);
+    let layer = holding(two);
     for span in 0..10 {
         layer.learn(&response(span));
     }
@@ -461,7 +615,7 @@ fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
         !synthesized(0),
         "가장 먼저 만료하는 증명부터 내보내야 합니다"
     );
-    assert_eq!(layer.store.lock_recover().records, 8);
+    assert_eq!((held(&layer), stored(&layer, "example")), (two, 8));
 }
 
 #[test]
@@ -495,13 +649,20 @@ fn a_trimmed_zone_gives_up_the_next_expiring_proof_of_either_kind_and_keeps_its_
             .collect()
     };
 
-    entry.trim_to(6);
+    let room = |proofs: &[&Record]| {
+        let mut entry = NsecZoneEntry::default();
+        for record in proofs {
+            entry.put(signed((*record).clone(), 50), now);
+        }
+        entry.held()
+    };
+    entry.trim_to(room(&[&soa, &nsec, &nsec3]));
     assert_eq!(
         kept(&entry),
         [&soa, &nsec, &nsec3].map(|record| record.name.clone()),
         "NSEC 과 NSEC3 를 가리지 않고 가장 먼저 만료하는 증명부터 내보내야 합니다"
     );
-    entry.trim_to(4);
+    entry.trim_to(room(&[&soa, &nsec3]));
     assert_eq!(
         kept(&entry),
         [&soa, &nsec3].map(|record| record.name.clone())
@@ -511,31 +672,22 @@ fn a_trimmed_zone_gives_up_the_next_expiring_proof_of_either_kind_and_keeps_its_
 }
 
 #[test]
-fn a_response_with_more_proof_records_than_the_store_holds_is_not_stored() {
-    let layer = recursing(Mock::new(1, 0), AggressiveNsecLayer::new(7, 0, 86_400));
-    let mut response = answer_message(
-        1,
-        Name::from_str("b.example.com").unwrap(),
-        RecordType::A,
-        vec![],
-    );
-    response.header.rcode = ResponseCode::NXDomain.0;
-    response.header.authentic_data = true;
-    response.authorities = with_rrsigs(vec![
-        soa_record("example.com"),
-        nsec_record("example.com", "a.example.com", &[6, 47]),
-        nsec_record("a.example.com", "c.example.com", &[1, 47]),
-        nsec_record("x.example.com", "y.example.com", &[1, 47]),
-    ]);
-    layer.learn(&response);
+fn a_zone_too_large_for_the_store_leaves_it_and_the_others_stay() {
+    let zones = [denial("other.test"), denial("large.test")];
+    let layer = holding(bytes_of(&zones));
+    zones.iter().for_each(|zone| layer.learn(zone));
+    let mut large = denial("large.test");
+    let signature = rrsig_record(&soa_record("large.test"));
+    let signatures = layer.bytes / signature.footprint();
+    large
+        .authorities
+        .extend(std::iter::repeat_n(signature, signatures));
+    layer.learn(&large);
     assert!(
-        layer
-            .zones
-            .get(zone_key("example.com").as_slice())
-            .is_none(),
-        "저장소 전체보다 많은 증명 레코드를 실은 응답은 저장하지 않아야 합니다"
+        !knows(&layer, "large.test"),
+        "SOA 만으로 저장소보다 큰 영역은 저장하지 않아야 합니다"
     );
-    assert_eq!(layer.store.lock_recover().records, 0);
+    assert_eq!(held(&layer), bytes_of(&zones[..1]));
 }
 
 #[test]
@@ -579,35 +731,18 @@ fn concurrent_writes_to_one_zone_lose_no_proof() {
         }
     });
 
-    let expected = 4 + 2 * threads * spans;
-    let zone = layer.zones.get(zone_key("example").as_slice()).unwrap();
     assert_eq!(
-        zone.entry.records(),
-        expected,
+        stored(&layer, "example"),
+        4 + 2 * threads * spans,
         "동시에 쓴 증명 가운데 사라진 것이 있습니다"
     );
-    assert_eq!(layer.store.lock_recover().records, expected);
+    held(&layer);
 }
 
 #[test]
 fn a_used_zone_keeps_its_place_when_it_is_updated() {
-    let layer = recursing(Mock::new(1, 0), AggressiveNsecLayer::new(18, 0, 86_400));
-    let response = |zone: &str| {
-        let mut message = answer_message(
-            1,
-            Name::from_str(&format!("missing.{zone}")).unwrap(),
-            RecordType::A,
-            vec![],
-        );
-        message.header.rcode = ResponseCode::NXDomain.0;
-        message.header.authentic_data = true;
-        message.authorities = with_rrsigs(vec![
-            soa_record(zone),
-            nsec_record(zone, &format!("a.{zone}"), &[6, 47]),
-            nsec_record(&format!("a.{zone}"), &format!("z.{zone}"), &[1, 47]),
-        ]);
-        message
-    };
+    let three = 3 * bytes_of(&[denial("a.test")]);
+    let layer = holding(three);
     let mark_used = |zone: &str| {
         layer
             .zones
@@ -618,21 +753,46 @@ fn a_used_zone_keeps_its_place_when_it_is_updated() {
     };
 
     for zone in ["a.test", "b.test", "c.test"] {
-        layer.learn(&response(zone));
+        layer.learn(&denial(zone));
     }
     mark_used("a.test");
-    layer.learn(&response("d.test"));
-    assert!(layer.zones.get(zone_key("b.test").as_slice()).is_none());
+    layer.learn(&denial("d.test"));
+    assert!(!knows(&layer, "b.test"));
 
-    layer.learn(&response("a.test"));
+    layer.learn(&denial("a.test"));
     for zone in ["e.test", "f.test", "g.test"] {
-        layer.learn(&response(zone));
+        layer.learn(&denial(zone));
     }
     assert!(
-        layer.zones.get(zone_key("a.test").as_slice()).is_some(),
+        knows(&layer, "a.test"),
         "쓰이다가 갱신된 영역이 한 번도 쓰이지 않은 영역보다 먼저 밀려나면 안 됩니다"
     );
-    assert_eq!(layer.store.lock_recover().records, 18);
+    assert_eq!(held(&layer), three);
+}
+
+#[test]
+fn heavy_zones_seen_once_do_not_push_out_a_zone_used_before() {
+    let heavy = |n: usize| {
+        let mut message = denial(&format!("zone{n:02}.test"));
+        for record in &mut message.authorities {
+            if let RData::Unknown(46, signature) = &mut record.rdata {
+                signature.resize(4_096, 0);
+            }
+        }
+        message
+    };
+    let layer = holding(20 * bytes_of(&[heavy(0)]));
+    layer.learn(&heavy(0));
+    layer
+        .zones
+        .with(&zone_key("zone00.test"), |zone| {
+            zone.used.store(true, Ordering::Relaxed)
+        })
+        .unwrap();
+    for n in 1..80 {
+        layer.learn(&heavy(n));
+        assert!(knows(&layer, "zone00.test"), "{n}");
+    }
 }
 
 #[test]
@@ -661,13 +821,7 @@ fn aggressive_nsec_selects_proof_from_large_zone_cache() {
     response.authorities = with_rrsigs(denial);
     layer.learn(&response);
 
-    {
-        let store = layer.store.lock_recover();
-        assert!(
-            store.records > 16,
-            "fixture must cross the former synthesis cliff"
-        );
-    }
+    assert_eq!(stored(&layer, "example.com"), 18);
 
     let mut request = query("b2.example.com", RecordType::A);
     request.additionals.push(
@@ -761,8 +915,7 @@ fn aggressive_nsec_replaces_changed_rrset_atomically() {
     layer.learn(&response("c.example.com"));
     layer.learn(&response("d.example.com"));
 
-    let store = layer.store.lock_recover();
-    let zone = layer.zones.get(zone_key("example.com").as_slice()).unwrap();
+    let zone = layer.zones.get(&zone_key("example.com")).unwrap();
     let owner = Name::from_str("a.example.com").unwrap();
     let cached: Vec<&Record> = zone
         .entry
@@ -774,7 +927,7 @@ fn aggressive_nsec_replaces_changed_rrset_atomically() {
         onetdns_dnssec::Nsec::from_record(cached[0]).unwrap().next,
         Name::from_str("d.example.com").unwrap()
     );
-    assert_eq!(store.records, 6);
+    assert_eq!(stored(&layer, "example.com"), 6);
 }
 
 struct Fixed {
@@ -804,7 +957,7 @@ fn denied_by_nsec3(
     resp
 }
 
-fn synthesized_from(resp: Message, stored: usize) -> Message {
+fn synthesized_from(resp: Message, records: usize) -> Message {
     let (question, rcode) = (resp.questions[0].clone(), resp.header.rcode);
     let inner = Arc::new(Fixed {
         resp,
@@ -816,7 +969,7 @@ fn synthesized_from(resp: Message, stored: usize) -> Message {
     assert_eq!(first.header.rcode, rcode);
     let calls = || inner.calls.load(Ordering::SeqCst);
     assert_eq!(calls(), 1, "첫 질의는 업스트림에 물어야 합니다");
-    assert_eq!(layer.store.lock_recover().records, stored);
+    assert_eq!(stored(&layer, "example"), records);
 
     let edns = Edns {
         dnssec_ok: true,
@@ -864,8 +1017,7 @@ fn aggressive_nsec3_rollover_discards_previous_parameters() {
     }
 
     {
-        let store = layer.store.lock_recover();
-        let zone = layer.zones.get(zone_key("example").as_slice()).unwrap();
+        let zone = layer.zones.get(&zone_key("example")).unwrap();
         let nsec3: Vec<onetdns_dnssec::Nsec3> = zone
             .entry
             .stored()
@@ -873,7 +1025,7 @@ fn aggressive_nsec3_rollover_discards_previous_parameters() {
             .collect();
         assert_eq!(nsec3.len(), 1);
         assert_eq!(nsec3[0].salt, vec![1]);
-        assert_eq!(store.records, 4);
+        assert_eq!(stored(&layer, "example"), 4);
     }
 
     let synthesized = layer

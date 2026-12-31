@@ -46,6 +46,10 @@ impl Image {
         self.linked.export(0, name)
     }
 
+    pub fn bytes(&self) -> usize {
+        self.linked.bytes() + self.state.settled.bytes() + self.state.bytes()
+    }
+
     pub fn guest(&self) -> Guest {
         Guest(self.state.clone())
     }
@@ -56,6 +60,12 @@ impl Image {
         state.charge_for::<Value>(state.globals.len())?;
         state.charge_for::<MemInst>(state.mems.len())?;
         Ok(Call { image: self, state })
+    }
+}
+
+impl Guest {
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
     }
 }
 

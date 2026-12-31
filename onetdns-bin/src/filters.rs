@@ -7,5 +7,5 @@ pub(crate) mod service_catalog;
 pub(crate) mod sources;
 mod worker;
 
-pub(crate) use build::{build_filter, validate_filter_config, BuiltFilter};
+pub(crate) use build::{validate_filter_config, BuiltFilter};
 pub(crate) use config_rules::same_rewrite;

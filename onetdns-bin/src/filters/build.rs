@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
 use onetdns_config::{parse_hhmm, Config};
+use onetdns_core::memory::Share;
 use onetdns_filter::services::{self, Catalog, Service};
 use onetdns_filter::{
     BlockEngine, ClientPolicy, EngineParts, FilterSources, LoadError, ParsedListStore, Subscription,
@@ -55,6 +56,7 @@ pub(crate) struct BuiltFilter {
 pub(crate) fn build_filter(
     config: &Config,
     store: &SourceStore,
+    room: Share,
     stop: &dyn Fn() -> bool,
 ) -> Result<BuiltFilter, String> {
     let services_paused = service_blocking_paused(config, SystemTime::now());
@@ -68,10 +70,13 @@ pub(crate) fn build_filter(
             .collect()
     };
     let policies = client_policies(config, &catalog, services_paused)?;
+    let held: usize = policies.iter().map(ClientPolicy::held).sum();
+    let rules_room = room.held().checked_sub(held);
+    let rules_room = rules_room.ok_or("Not enough memory is left for the rules of clients")?;
     let mut lists = store.copies(sources::active(config));
     let mut left_out = Vec::new();
     let parts = loop {
-        match compiled_parts(config, &service_rules, &lists, store, stop) {
+        match compiled_parts(config, &service_rules, &lists, store, rules_room, stop) {
             Ok(parts) => break parts,
             Err(LoadError {
                 error,
@@ -80,9 +85,8 @@ pub(crate) fn build_filter(
             Err(failed) => return Err(failed.error.to_string()),
         }
     };
-    let engine = BlockEngine::new(parts, map_block(config))
-        .with_clients(policies)
-        .with_hit_tracking(config.track_rule_hits);
+    let track_hits = config.track_rule_hits;
+    let engine = BlockEngine::within(room, parts, policies, track_hits, map_block(config));
     Ok(BuiltFilter {
         engine,
         services_paused,
@@ -95,17 +99,18 @@ fn compiled_parts(
     service_rules: &[String],
     lists: &[ListCopy],
     store: &SourceStore,
+    room: usize,
     stop: &dyn Fn() -> bool,
 ) -> Result<EngineParts, LoadError> {
     let compile = |parsed: Option<&mut dyn ParsedListStore>| {
-        compile(config, service_rules, lists, store.room(), parsed, stop)
+        compile(config, service_rules, lists, room, parsed, stop)
     };
     let Some(dir) = store.dir() else {
         return compile(None);
     };
     let cache = dir.join("compiled-filter.bin");
     let fingerprint = compiled_filter_fingerprint(config, service_rules, lists);
-    if let Some(parts) = load_compiled_filter_cache(&cache, fingerprint) {
+    if let Some(parts) = load_compiled_filter_cache(&cache, fingerprint, room) {
         onetdns_core::debug!(event = "filter.cache_loaded", "Loaded prebuilt blocklist");
         return Ok(parts);
     }
@@ -143,6 +148,9 @@ fn compile(
     };
     let mut parts = onetdns_filter::load_parts(&sources, room, parsed_lists, stop)?;
     merge_config_filters(config, &mut parts).map_err(std::io::Error::other)?;
+    if parts.held() > room {
+        return Err(sources.too_large(room));
+    }
     Ok(parts)
 }
 

@@ -230,16 +230,6 @@ impl BlockEngine {
             + p.rpz_qnames.block_count()
     }
 
-    pub fn domain_storage_bytes(&self) -> usize {
-        let rpz = [
-            self.parts.rpz_qnames.names(),
-            self.parts.rpz_nsdnames.names(),
-        ];
-        let clients = self.clients.rule_sets().map(|(_, _, set)| set);
-        let sets = rpz.into_iter().chain(clients);
-        self.parts.name_bytes() + sets.map(DomainSet::storage_bytes).sum::<usize>()
-    }
-
     pub fn allow_count(&self) -> usize {
         let p = &self.parts;
         p.allow_sets()

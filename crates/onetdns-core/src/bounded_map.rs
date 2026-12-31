@@ -4,7 +4,9 @@ use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
+use crate::memory::{queue_room, Claim};
 use crate::order::{Digest, Order, Place, Places};
 
 pub const MAX_CAPACITY: usize = u32::MAX as usize - 1;
@@ -104,6 +106,10 @@ impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
         Self::ordered(Order::weighted(cap, budget), hasher)
     }
 
+    pub fn claim(&mut self, claim: Arc<Claim>) {
+        self.order.claim(claim);
+    }
+
     fn ordered(order: Order<NodeId>, hash_builder: S) -> Self {
         assert!(
             order.cap() <= MAX_CAPACITY,
@@ -130,6 +136,10 @@ impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
 
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    pub fn heaviest(&self) -> usize {
+        self.order.heaviest()
     }
 
     pub fn contains_key<Q>(&self, key: &Q) -> bool
@@ -238,6 +248,18 @@ impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
         mut used: impl FnMut(&K, &V) -> bool,
         mut gone: impl FnMut(K, V),
     ) {
+        self.store(key, val, bytes, &mut used, &mut gone);
+        self.give_back();
+    }
+
+    fn store(
+        &mut self,
+        key: K,
+        val: V,
+        bytes: usize,
+        used: &mut impl FnMut(&K, &V) -> bool,
+        gone: &mut impl FnMut(K, V),
+    ) {
         let digest = self.digest(&key);
         let held = self.nodes.find(digest, &key);
         let Some(weight) = self.order.weigh(bytes) else {
@@ -245,6 +267,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
                 let old = self.remove(id);
                 gone(old.key, old.val);
             }
+            while self.order.is_over() && self.give_up(used, gone) {}
             return gone(key, val);
         };
         if let Some(id) = held {
@@ -254,19 +277,44 @@ impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
             let old_val = std::mem::replace(&mut node.val, val);
             gone(old_key, old_val);
             self.order.reweigh(&mut self.nodes, id, weight);
-            while self.order.is_over() && self.give_up(&mut used, &mut gone) {}
+            while self.order.is_over() && self.give_up(used, gone) {}
             return;
         }
         let main = self.order.recall(digest);
-        while !self.order.has_room(weight) && self.give_up(&mut used, &mut gone) {}
-        if !self.nodes.make_room(self.order.cap()) {
-            self.give_up(&mut used, &mut gone);
-            if !self.nodes.make_room(self.order.cap()) {
+        while !self.order.has_room(weight) && self.give_up(used, gone) {}
+        if !self.nodes.make_room(self.order.most_entries()) {
+            self.give_up(used, gone);
+            if !self.nodes.make_room(self.order.most_entries()) {
                 return gone(key, val);
             }
         }
         let id = self.nodes.add(key, val, digest);
         self.order.push(&mut self.nodes, id, weight, main);
+    }
+
+    /// Compacting past an eighth too many keeps its cost to a few moves for each entry gone.
+    fn give_back(&mut self) {
+        let (live, held) = (self.order.len(), self.nodes.slots.capacity());
+        if held <= live + live / 8 {
+            return;
+        }
+        let room = queue_room(live, held)
+            .unwrap_or(held)
+            .min(self.order.most_entries());
+        if held <= room + room / 8 {
+            return;
+        }
+        let mut free = 0;
+        for index in live..self.nodes.slots.len() {
+            if let Slot::Node(_) = self.nodes.slots[index] {
+                while let Slot::Node(_) = self.nodes.slots[free] {
+                    free += 1;
+                }
+                self.nodes.slots.swap(free, index);
+                self.order.relink(&mut self.nodes, NodeId::of(free));
+            }
+        }
+        self.nodes.keep_first(live, room);
     }
 
     fn give_up(
@@ -370,13 +418,13 @@ impl<K, V> Nodes<K, V> {
         None
     }
 
-    fn make_room(&mut self, cap: usize) -> bool {
+    fn make_room(&mut self, most: usize) -> bool {
         if self.free.is_some() {
             return true;
         }
         let len = self.slots.len();
         if len == self.slots.capacity() {
-            let more = len.max(1).min(cap - len);
+            let more = len.max(1).min(most - len);
             if self.slots.try_reserve_exact(more).is_err() {
                 return false;
             }
@@ -392,13 +440,28 @@ impl<K, V> Nodes<K, V> {
         }
         heads.resize(len, None);
         self.heads = heads.into_boxed_slice();
+        self.chain();
+        true
+    }
+
+    fn keep_first(&mut self, live: usize, room: usize) {
+        self.slots.truncate(live);
+        self.slots.shrink_to(room);
+        self.free = None;
+        let mut heads = std::mem::take(&mut self.heads).into_vec();
+        heads.truncate(room.next_power_of_two());
+        self.heads = heads.into_boxed_slice();
+        self.chain();
+    }
+
+    fn chain(&mut self) {
+        self.heads.fill(None);
         for index in 0..self.slots.len() {
             if let Slot::Node(node) = &mut self.slots[index] {
-                let head = &mut self.heads[node.digest as usize & (len - 1)];
-                node.chained = head.replace(NodeId::of(index));
+                let head = node.digest as usize & (self.heads.len() - 1);
+                node.chained = self.heads[head].replace(NodeId::of(index));
             }
         }
-        true
     }
 
     fn add(&mut self, key: K, val: V, digest: Digest) -> NodeId {

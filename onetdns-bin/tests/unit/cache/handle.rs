@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::order::Digest;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use crate::native::ResolveFailure;
 const FAILED: ResolveOutcome = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
 
 impl CacheSlot {
-    pub(crate) fn kept(&self) -> Vec<CacheHandle> {
+    pub(crate) fn kept(&self) -> Option<CacheHandle> {
         self.0.lock_recover().clone()
     }
 }
@@ -21,13 +22,6 @@ impl CacheSlot {
 impl CacheHandle {
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.cache, &other.cache)
-    }
-
-    fn of(cache: NativeCache) -> Self {
-        Self {
-            cache: Arc::new(cache),
-            positive: true,
-        }
     }
 
     pub(crate) fn remembers_failure(&self, request: &Message) -> bool {
@@ -63,7 +57,7 @@ impl CacheHandle {
 }
 
 fn capped(max: u32) -> CacheHandle {
-    CacheHandle::of(NativeCache::with_ttls(16, 1, [0, max, 0, 60]))
+    CacheHandle::new(NativeCache::with_ttls(16, 1, [0, max, 0, 60]))
 }
 
 fn handle() -> CacheHandle {
@@ -219,7 +213,7 @@ fn the_wire_path_leaves_an_answer_to_be_asked_for_again() {
     for (prefetch_pct, ends) in [(Some(90), 30), (None, 40)] {
         let mut cache = NativeCache::with_ttls(16, 1, [0, 86_400, 0, 60]);
         cache.prefetch_pct = prefetch_pct;
-        let handle = CacheHandle::of(cache);
+        let handle = CacheHandle::new(cache);
         let request = query("due.example");
         let kept = handle.keep(handle.epoch(), &request, answered(&request, 100));
         handle.vouch(&kept, 7);
@@ -279,7 +273,7 @@ fn a_hit_offers_the_recursion_of_this_server_not_of_its_upstream() {
 fn a_cache_of_minimal_answers_trims_them_but_leaves_denials_their_soa() {
     let mut cache = NativeCache::with_ttls(16, 1, [0, 86_400, 0, 60]);
     cache.minimal = true;
-    let handle = CacheHandle::of(cache);
+    let handle = CacheHandle::new(cache);
     for (name, answered, left) in [("some.example", true, 0), ("none.example", false, 1)] {
         let request = query(name);
         let mut answer = address(&request, 300, OLD);
@@ -462,4 +456,36 @@ fn a_shared_entry_is_not_made_anew_for_each_hit() {
     let at = |ticket| std::ptr::from_ref::<Entry>(&handle.cache.find_again(ticket).unwrap());
     let stored = handle.stored_outcome(&request).unwrap();
     assert_eq!(at(kept.ticket().unwrap()), at(stored.ticket().unwrap()));
+}
+
+#[test]
+fn a_space_sees_only_what_was_stored_in_it() {
+    let first = handle();
+    let second = first.apart();
+    let spaces = [&first, &second, &second.apart()];
+    let request = query("same.example");
+    let lifetimes = || spaces.map(|space| space.remaining_secs(&request));
+    assert_eq!(lifetimes(), [None; 3]);
+    for (ttl, space) in (10..).zip(spaces) {
+        let kept = space.keep(space.epoch(), &request, answered(&request, ttl));
+        space.vouch(&kept, 7);
+    }
+    assert_eq!(lifetimes(), [Some(10), Some(11), Some(12)]);
+    assert_eq!(second.clone().remaining_secs(&request), Some(11));
+    let sent = |space: &CacheHandle| space.sent(&request, 7, Duration::ZERO);
+    assert_eq!(
+        spaces.map(|space| sent(space).unwrap().answers[0].ttl),
+        [10, 11, 12]
+    );
+    assert_eq!(second.clear(), 3, "비우기는 모든 공간의 답을 지워야 합니다");
+    assert_eq!(lifetimes(), [None; 3]);
+}
+
+#[test]
+fn equal_keys_of_different_spaces_never_share_a_digest() {
+    let first = handle();
+    let digests: std::collections::HashSet<Digest> = (0..100_000)
+        .map(|_| first.apart().hashed([0u8; 16]).hash_value() as Digest)
+        .collect();
+    assert_eq!(digests.len(), 100_000);
 }

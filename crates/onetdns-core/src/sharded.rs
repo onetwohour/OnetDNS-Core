@@ -4,9 +4,10 @@ use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::bounded_map::Prehashed;
+use crate::memory::Leftover;
 use crate::{BoundedMap, MutexExt};
 
 /// Past this, more shards only spread the same work over more cache lines.
@@ -42,6 +43,13 @@ impl<K> Hashed<K> {
         Self {
             hash: state.finish(),
             key,
+        }
+    }
+
+    pub fn salted(self, salt: u64) -> Self {
+        Self {
+            hash: self.hash ^ salt,
+            key: self.key,
         }
     }
 
@@ -106,6 +114,14 @@ impl<K: Hash + Eq, V> Sharded<BoundedMap<K, V>> {
         Self::with_hasher(capacity, |part, hasher| {
             BoundedMap::weighted(part, part.saturating_mul(allowance), hasher.clone())
         })
+    }
+
+    pub fn claiming(self, leftover: &Arc<Leftover>, bytes: usize) -> Self {
+        let claim = leftover.claim(bytes);
+        for shard in &self.shards {
+            shard.lock_recover().claim(claim.clone());
+        }
+        self
     }
 }
 

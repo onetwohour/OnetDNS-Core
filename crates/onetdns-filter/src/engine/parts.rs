@@ -1,4 +1,6 @@
-use super::client_rule::ClientRule;
+use onetdns_proto::heap_block;
+
+use super::client_rule::{list_bytes, ClientRule};
 use super::domain_set::DomainSet;
 use super::local_zone::LocalZoneSet;
 use super::pattern::RegexRule;
@@ -84,12 +86,31 @@ impl EngineParts {
         sets.any(|set| !set.is_empty())
     }
 
-    pub(super) fn name_bytes(&self) -> usize {
+    pub fn held(&self) -> usize {
         let [block @ .., _] = self.block_sets();
         let [allow @ .., _] = self.allow_sets();
         let plain = block.into_iter().chain(allow).map(DomainSet::storage_bytes);
         let typed = [&self.typed_block, &self.typed_allow].map(TypedNames::storage_bytes);
-        plain.chain(typed).sum()
+        let triggers = [&self.rpz_qnames, &self.rpz_nsdnames].map(RpzNames::storage_bytes);
+        let nets = [&self.rpz_client_ip, &self.rpz_ip, &self.rpz_nsip];
+        let rules = nets.map(|nets| list_bytes(nets, RpzIpRule::heap_bytes));
+        let rules = rules.into_iter();
+        let rules = rules.chain(self.regexes.iter().map(RegexRule::held));
+        let rules = rules.chain(self.client_rules.iter().map(ClientRule::held));
+        let rules = rules.chain(self.rewrite_exceptions.iter().map(RewriteException::held));
+        let others = [
+            self.rewrites.held(),
+            self.local_zones.held(),
+            self.report.held(),
+            list_bytes(&self.sources, |name| heap_block(name.capacity())),
+        ];
+        let names = plain.chain(typed).chain(triggers);
+        names.chain(rules).chain(others).sum()
+    }
+
+    pub(super) fn names(&self) -> usize {
+        let sets = self.block_sets().into_iter().chain(self.allow_sets());
+        sets.map(DomainSet::len).sum::<usize>() + self.rpz_qnames.names().len()
     }
 
     pub(super) fn enable_hits(&mut self) {

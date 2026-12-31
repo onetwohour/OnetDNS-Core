@@ -26,9 +26,15 @@ impl RegexRule {
         }
     }
 
-    /// Its automaton has a share of memory of its own.
     pub(crate) fn rule_bytes(pattern: &str, action: &RegexAction) -> usize {
-        queue_entry_bytes::<Self>() + heap_block(pattern.len()) + action.heap_bytes()
+        queue_entry_bytes::<Self>()
+            + size_of::<AtomicU64>()
+            + heap_block(pattern.len())
+            + action.heap_bytes()
+    }
+
+    pub(super) fn held(&self) -> usize {
+        Self::rule_bytes(&self.pattern, &self.action)
     }
 }
 
@@ -72,13 +78,13 @@ pub(super) struct Regexes {
 }
 
 impl Regexes {
-    pub(super) fn new(rules: &[RegexRule], client_rules: &[ClientRule]) -> Self {
+    pub(super) fn new(rules: &[RegexRule], client_rules: &[ClientRule], memory: usize) -> Self {
         let clients = client_rules.iter().map(|rule| rule.regex.as_deref());
         let patterns = rules.iter().map(|rule| Some(rule.pattern.as_str()));
         let patterns = patterns.chain(clients).zip(0..);
         let patterns = patterns.filter_map(|(pattern, number)| Some((pattern?, number)));
         let mut refused = Vec::new();
-        let set = RegexSet::new(patterns.collect(), |pattern, number, error| {
+        let set = RegexSet::new(patterns.collect(), memory, |pattern, number, error| {
             onetdns_core::debug!(event = "filter.regex_rule_invalid", pattern, %error, "Excluded a regex rule");
             refused.push(number);
         });
@@ -96,6 +102,10 @@ impl Regexes {
             refused,
             hits: rules.iter().map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    pub(super) fn held(&self) -> usize {
+        self.set.held()
     }
 
     pub(super) fn refused(&self) -> u64 {

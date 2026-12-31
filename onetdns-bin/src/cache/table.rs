@@ -3,8 +3,9 @@ use std::collections::hash_map::RandomState;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use onetdns_core::memory::Claim;
 use onetdns_core::order::{Digest, Order, Place, Places};
 use onetdns_core::{Hashed, MutexExt, Readers, Reading};
 
@@ -27,7 +28,6 @@ struct State {
     order: Order<EntryRef>,
     next_id: u32,
     retired: Retired,
-    retired_cap: usize,
 }
 
 struct Cells(Box<[AtomicPtr<Head>]>);
@@ -88,6 +88,12 @@ impl Table {
         }
     }
 
+    pub(super) fn claim(&self, claim: &Arc<Claim>) {
+        for shard in &*self.shards {
+            shard.state.lock_recover().order.claim(claim.clone());
+        }
+    }
+
     pub(super) fn hashed<K: Borrow<[u8]>>(&self, key: K) -> Hashed<K> {
         Hashed::by_bytes(&self.hasher, key)
     }
@@ -130,7 +136,7 @@ impl Table {
                 state: &mut state,
             });
             let due = state.retired.count >= self.readers.slots()
-                || state.retired.bytes >= state.retired_cap;
+                || state.retired.bytes >= state.order.limit() / 10;
             (result, due.then(|| std::mem::take(&mut state.retired)))
         };
         if let Some(retired) = retired {
@@ -197,7 +203,6 @@ impl Shard {
                 order: Order::weighted(cap, budget),
                 next_id: 0,
                 retired: Retired::default(),
-                retired_cap: budget / 10,
             }),
         }
     }
@@ -235,6 +240,8 @@ impl Places<EntryRef> for Links {
 
 impl Cells {
     const MIN: usize = 2;
+
+    const MOST_AN_ENTRY: usize = 8;
 
     fn new(len: usize) -> Box<Self> {
         Box::new(Self(
@@ -383,11 +390,16 @@ impl Writer<'_> {
     }
 
     fn put(&mut self, old: Option<EntryRef>, mut entry: Box<Entry>) -> Option<u32> {
-        let Some(weight) = self.state.order.weigh(entry.footprint()) else {
+        let Some(weight) = self
+            .state
+            .order
+            .weigh(entry.footprint() + Cells::MOST_AN_ENTRY * size_of::<AtomicPtr<Head>>())
+        else {
             if let Some(old) = old {
                 self.state.order.remove(&mut Links, old);
                 self.retire(old);
             }
+            self.settle();
             return None;
         };
         let id = self.state.next_id;
@@ -403,10 +415,17 @@ impl Writer<'_> {
             let main = self.state.order.recall(Links.digest(new));
             while !self.state.order.has_room(weight) && self.evict() {}
             self.state.order.push(&mut Links, new, weight, main);
-            self.insert(new);
+            self.fit();
+            // SAFETY: the lock this writer holds, and the table is at most half full.
+            unsafe { self.cells().insert(new) };
         }
-        while self.state.order.is_over() && self.evict() {}
+        self.settle();
         Some(id)
+    }
+
+    fn settle(&mut self) {
+        while self.state.order.is_over() && self.evict() {}
+        self.fit();
     }
 
     fn evict(&mut self) -> bool {
@@ -425,22 +444,21 @@ impl Writer<'_> {
         self.state.retired.push(gone);
     }
 
-    fn insert(&mut self, entry: EntryRef) {
+    fn fit(&mut self) {
         let live = self.state.order.len();
-        if live > self.cells().0.len() / 2 {
+        let len = self.cells().0.len();
+        if live > len / 2 || live < len / Cells::MOST_AN_ENTRY {
             let old = self.cells.load(Ordering::Relaxed);
-            let grown = Cells::new((live * 2).next_power_of_two());
+            let fitted = Cells::new((live * 2).next_power_of_two());
             for cell in &*self.cells().0 {
                 if let Some(held) = EntryRef::from_ptr(cell.load(Ordering::Relaxed)) {
-                    // SAFETY: the lock this writer holds, and `grown` is at most half full.
-                    unsafe { grown.insert(held) };
+                    // SAFETY: the lock this writer holds, and `fitted` is at most half full.
+                    unsafe { fitted.insert(held) };
                 }
             }
-            self.cells.store(Box::into_raw(grown), Ordering::Release);
+            self.cells.store(Box::into_raw(fitted), Ordering::Release);
             self.state.retired.push_cells(old);
         }
-        // SAFETY: the lock this writer holds, and the table is at most half full.
-        unsafe { self.cells().insert(entry) };
     }
 }
 

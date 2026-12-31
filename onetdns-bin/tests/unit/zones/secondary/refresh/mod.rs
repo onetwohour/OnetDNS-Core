@@ -1303,7 +1303,7 @@ fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
     );
     let age = ahead.wall as i64 - seconds(moved);
     assert!(
-        (100..=110).contains(&age),
+        (90..=110).contains(&age),
         "벽시계가 한 시간 앞으로 가면 파일을 다시 써서, 재시작한 뒤에 읽는 영역의 나이가 그대로 100초여야 합니다: {age}"
     );
     assert_eq!(

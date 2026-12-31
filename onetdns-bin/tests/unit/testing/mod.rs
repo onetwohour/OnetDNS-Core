@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::{Budget, Share};
 use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::{MutexExt, Uptime};
@@ -18,6 +19,12 @@ type Inner = std::alloc::System;
 
 #[global_allocator]
 static ALLOCATOR: Counting<Inner> = Counting(Inner {});
+
+pub(crate) fn room(bytes: usize) -> Share {
+    let room = Share::new(Arc::new(Budget::firm(bytes)));
+    assert!(room.resize(0, bytes));
+    room
+}
 
 pub(crate) fn written(write: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result) -> String {
     let mut text = String::new();
@@ -325,11 +332,9 @@ pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
     }
 }
 
-#[cfg(unix)]
 const CHILD: &str = "ONETDNS_TEST_CHILD";
 
 /// For a test that takes what the whole process shares, such as every descriptor.
-#[cfg(unix)]
 pub(crate) fn run_alone(name: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name])
@@ -344,9 +349,19 @@ pub(crate) fn run_alone(name: &str) {
     );
 }
 
-#[cfg(unix)]
 pub(crate) fn in_child() -> bool {
     std::env::var_os(CHILD).is_some()
+}
+
+pub(crate) fn settings_that_take_all_the_memory() -> Share {
+    assert!(
+        in_child(),
+        "자식 프로세스 밖에서 메모리 예산을 다 쓰려 했습니다"
+    );
+    let budget = onetdns_core::memory::settings();
+    let taken = Share::new(budget.clone());
+    assert!(taken.resize(0, budget.unused()));
+    taken
 }
 
 /// Only for a test `run_alone` started, as the limit is the whole process's.

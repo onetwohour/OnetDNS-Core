@@ -274,7 +274,7 @@ impl Name {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        crate::heap_block(2 * std::mem::size_of::<usize>() + self.wire.len())
+        crate::arc_block(self.wire.len())
     }
 
     pub(crate) fn shares(&self, other: &Self) -> bool {

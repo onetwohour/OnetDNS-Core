@@ -1,8 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::memory::caches;
 use onetdns_core::Uptime;
-use onetdns_proto::{DnsClass, Message, Name, Record, RecordType, ResponseCode};
+use onetdns_proto::{arc_block, DnsClass, Message, Name, Record, RecordType, ResponseCode};
 
 use super::{
     answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
@@ -17,8 +18,8 @@ struct BelowNxEntry {
 }
 
 impl BelowNxEntry {
-    fn footprint(&self) -> usize {
-        std::mem::size_of::<Self>() + Record::footprint_of(&self.proof, None)
+    fn heap_bytes(&self) -> usize {
+        arc_block(Record::footprint_of(&self.proof, None))
     }
 }
 
@@ -33,7 +34,7 @@ pub struct BelowNxdomainLayer {
 impl BelowNxdomainLayer {
     pub fn new(cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
         BelowNxdomainLayer {
-            nx: BoundedReadMostly::new(cap),
+            nx: BoundedReadMostly::new(cap).claiming(caches(), cap),
             neg_min_ttl,
             neg_max_ttl,
         }
@@ -191,8 +192,8 @@ impl BelowNxdomainLayer {
                     expiry: Uptime::now() + Duration::from_secs(u64::from(ttl)),
                     proof: proof.into(),
                 };
-                let bytes = entry.footprint();
-                self.nx.insert(key, entry, bytes);
+                let heap = entry.heap_bytes();
+                self.nx.insert(key, entry, heap);
             }
         }
     }

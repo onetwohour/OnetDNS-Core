@@ -737,7 +737,10 @@ fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
 
 #[test]
 fn failure_guard_keeps_successful_answer_ttls() {
-    let layer = over(Arc::new(LongTtlAnswer), CacheLayer::failure_guard(64));
+    let layer = over(
+        Arc::new(LongTtlAnswer),
+        CacheLayer::new(64, 1, 0, 1, 0, 1).with_positive_cache(false),
+    );
     let request = Message::query(
         11,
         Name::from_str("stub.long.example").unwrap(),

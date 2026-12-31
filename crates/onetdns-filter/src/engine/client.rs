@@ -1,5 +1,8 @@
-use onetdns_core::{ClientIndex, ClientInfo, ClientSource, IpNet};
+use onetdns_core::memory::queue_entry_bytes;
+use onetdns_core::{ClientIndex, ClientInfo, ClientSource, IpNet, NetIndex};
+use onetdns_proto::heap_block;
 
+use super::client_rule::list_bytes;
 use super::domain_set::DomainSet;
 use super::report::RuleKind;
 use super::BlockEngine;
@@ -72,6 +75,23 @@ impl ClientPolicy {
         self
     }
 
+    fn sets(&self) -> [&DomainSet; 2] {
+        [&self.block, &self.allow]
+    }
+
+    pub fn held(&self) -> usize {
+        let text = |text: &String| heap_block(text.capacity());
+        let sets = self.sets().map(DomainSet::storage_bytes);
+        queue_entry_bytes::<Self>()
+            + text(&self.name)
+            + list_bytes(&self.nets, |_| NetIndex::MOST_BYTES_A_NET)
+            + list_bytes(&self.ids, |id| {
+                queue_entry_bytes::<(Box<str>, usize)>() + 2 * text(id)
+            })
+            + list_bytes(&self.tags, text)
+            + sets.iter().sum::<usize>()
+    }
+
     pub(super) fn enable_hits(&mut self) {
         self.block.enable_hits();
         self.allow.enable_hits();
@@ -114,6 +134,15 @@ impl ClientPolicies {
 
     pub(super) fn affects_verdict(&self) -> bool {
         self.affects_verdict
+    }
+
+    pub(super) fn held(&self) -> usize {
+        self.list.iter().map(ClientPolicy::held).sum()
+    }
+
+    pub(super) fn names(&self) -> usize {
+        let sets = self.list.iter().flat_map(ClientPolicy::sets);
+        sets.map(DomainSet::len).sum()
     }
 
     pub(super) fn rule_sets(&self) -> impl Iterator<Item = (&str, RuleKind, &DomainSet)> {

@@ -2,8 +2,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
+use onetdns_core::memory::{settings, Share};
 use onetdns_core::snapshot::{slot_count, thread_slot};
-use onetdns_core::{memory, MutexExt};
+use onetdns_core::MutexExt;
 use onetdns_proto::name::write_lower_labels;
 use onetdns_proto::Name;
 
@@ -71,6 +72,7 @@ pub struct WasmPolicy {
     name: String,
     fail_mode: FailureMode,
     seats: Box<[Seat]>,
+    room: Share,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +88,7 @@ struct Seat(Mutex<Worker>);
 #[derive(Default)]
 struct Worker {
     guest: Option<Guest>,
+    guest_bytes: usize,
     context: Vec<u8>,
     metrics: PluginMetrics,
 }
@@ -93,10 +96,17 @@ struct Worker {
 impl WasmPolicy {
     /// Types are checked at load: a mismatch would trap only in a query.
     pub fn from_wasm(bytes: &[u8]) -> Result<Self, PolicyError> {
+        Self::within(bytes, Share::beside(settings().clone(), 0))
+    }
+
+    fn within(bytes: &[u8], room: Share) -> Result<Self, PolicyError> {
         let error = |error: Error| PolicyError::Wasm(error.to_string());
-        let module = Arc::new(Module::parse(bytes).map_err(error)?);
-        let fuel = memory::configured() / BYTES_PER_FUEL;
+        let module = Arc::new(Module::parse(bytes, room.held()).map_err(error)?);
+        let fuel = (room.held() - module.bytes()) / BYTES_PER_FUEL;
         let image = Image::new(&module, fuel as u64).map_err(error)?;
+        if !room.resize(room.held(), module.bytes() + image.bytes()) {
+            return Err(error(Error::limit("module does not fit in memory")));
+        }
         let Some(Extern::Memory(memory)) = image.export("memory") else {
             return Err(PolicyError::Wasm(
                 "memory export is missing or invalid".into(),
@@ -125,6 +135,7 @@ impl WasmPolicy {
             name: "wasm".to_string(),
             fail_mode: FailureMode::ClosedRefuse,
             seats: (0..slot_count()).map(|_| Seat::default()).collect(),
+            room,
         })
     }
 
@@ -199,6 +210,7 @@ impl WasmPolicy {
         let mut worker = self.worker();
         worker.context.clear();
         let decided = write(&mut worker.context).and_then(|()| self.run(&mut worker, hook, fuel));
+        self.settle(&mut worker);
         let action = *decided.as_ref().unwrap_or(&self.fail_mode.action());
         let metrics = &mut worker.metrics;
         metrics.eval_total += 1;
@@ -215,6 +227,19 @@ impl WasmPolicy {
             }
         }
         action
+    }
+
+    fn settle(&self, worker: &mut Worker) {
+        let held = worker.guest.as_ref().map_or(0, Guest::bytes);
+        if held == worker.guest_bytes {
+            return;
+        }
+        if self.room.resize(worker.guest_bytes, held) {
+            worker.guest_bytes = held;
+        } else {
+            worker.guest = None;
+            self.room.resize(std::mem::take(&mut worker.guest_bytes), 0);
+        }
     }
 
     fn worker(&self) -> MutexGuard<'_, Worker> {

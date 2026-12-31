@@ -3,7 +3,8 @@ use std::net::Ipv4Addr;
 
 use onetdns_proto::{RData, Record};
 
-use crate::testing::asking_order;
+use crate::keys::ZoneTrust;
+use crate::testing::{asking_order, trusted};
 
 impl Recursor {
     pub(crate) fn with_test_ipv6_route(mut self, route: bool) -> Self {
@@ -18,13 +19,17 @@ impl Recursor {
     }
 }
 
+fn held<K: std::hash::Hash + Eq, V>(cache: &Sharded<BoundedMap<K, V>>) -> usize {
+    cache.each().map(|map| map.len()).sum()
+}
+
 fn entries<K: std::hash::Hash + Eq, V>(cache: &Sharded<BoundedMap<K, V>>) -> usize {
     cache.each().map(|map| map.cap()).sum()
 }
 
 #[test]
 fn default_caches_fill_the_recursion_share_and_no_more() {
-    let r = Recursor::new(Vec::new(), Duration::from_secs(1));
+    let r = Recursor::new(Vec::new(), Duration::from_secs(1)).with_ns_cache_max(0);
     let zone_entries = entries(&r.ns_addr_cache)
         + entries(&r.deleg_cache)
         + entries(&r.dnskey_cache)
@@ -41,6 +46,48 @@ fn default_caches_fill_the_recursion_share_and_no_more() {
         held > share - share / 100,
         "재귀 캐시가 몫을 다 쓰지 않습니다: {held} / {share}"
     );
+}
+
+#[test]
+fn caches_of_a_configured_size_shrink_with_the_memory_left() {
+    use onetdns_core::memory::{Budget, Share};
+    const MAX: usize = 64;
+    let wanted = MAX * (INFRA_ENTRY_BYTES + RTT_ENTRY_BYTES + 4 * ZONE_ENTRY_ALLOWANCE);
+    let caches = |bytes: usize| {
+        let budget = Arc::new(Budget::firm(bytes));
+        let left = Leftover::of(budget.clone());
+        let rec = Recursor::new(vec![], Duration::from_secs(1)).with_caches(MAX, &left);
+        (rec, left, Share::new(budget))
+    };
+    for (bytes, whole) in [(wanted + 1, 1), (wanted, 0)] {
+        let (_rec, left, _) = caches(bytes);
+        assert_eq!(left.claim(1).room(1, 0, 0), whole);
+    }
+
+    let (rec, _, settings) = caches(wanted);
+    let fill = || {
+        for index in 0..4 * MAX as u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(index));
+            let zone = Name::from_str(&format!("z{index}.example")).unwrap();
+            rec.infra_fail(ip, &zone);
+            rec.record_rtt(ip, Duration::from_millis(1));
+            rec.ns_addr_store(&zone, RecordType::A, &[ip], 300);
+            rec.deleg_store(&zone, &[SocketAddr::new(ip, 53)], 300);
+            rec.dnskey_store(zone.canonical_key(), Arc::default(), 300);
+            rec.learn(&zone, trusted(ZoneTrust::Insecure, &Arc::default(), 300));
+        }
+        [
+            held(&rec.infra),
+            held(&rec.rtt),
+            held(&rec.ns_addr_cache),
+            held(&rec.deleg_cache),
+            held(&rec.dnskey_cache),
+            held(&rec.validated_keys),
+        ]
+    };
+    assert_eq!(fill(), [MAX; 6]);
+    assert!(settings.resize(0, wanted));
+    assert_eq!(fill(), [0; 6]);
 }
 
 #[test]

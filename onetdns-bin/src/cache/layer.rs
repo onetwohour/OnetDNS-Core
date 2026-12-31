@@ -27,21 +27,19 @@ impl CacheLayer {
         neg_min: u32,
         neg_max: u32,
     ) -> Self {
+        let ttls = TtlBounds {
+            min: min_ttl,
+            max: max_ttl,
+            neg_min,
+            neg_max,
+        };
+        Self::over(CacheHandle::new(NativeCache::new(capacity, shards, ttls)))
+    }
+
+    pub(crate) fn over(cache: CacheHandle) -> Self {
         let abandoned = || ResolveOutcome::Failure(ResolveFailure::Permanent(None));
         CacheLayer {
-            cache: CacheHandle {
-                cache: Arc::new(NativeCache::new(
-                    capacity,
-                    shards,
-                    TtlBounds {
-                        min: min_ttl,
-                        max: max_ttl,
-                        neg_min,
-                        neg_max,
-                    },
-                )),
-                positive: true,
-            },
+            cache,
             flights: Arc::new(FlightTable::new(abandoned)),
         }
     }
@@ -69,11 +67,6 @@ impl CacheLayer {
 
     fn unshared(&mut self) -> &mut NativeCache {
         Arc::get_mut(&mut self.cache.cache).expect("no handle is out yet")
-    }
-
-    /// Stores no answers: this layer's short cap would lower their TTLs.
-    pub fn failure_guard(capacity: usize) -> Self {
-        Self::new(capacity.max(1), 1, 0, 1, 0, 1).with_positive_cache(false)
     }
 
     pub fn handle(&self) -> &CacheHandle {

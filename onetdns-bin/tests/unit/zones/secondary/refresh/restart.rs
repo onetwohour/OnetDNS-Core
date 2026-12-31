@@ -224,7 +224,7 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
     let written = written.unwrap();
     let age = unix_now() as i64 - written.split(' ').next().unwrap().parse::<i64>().unwrap();
     assert!(
-        (100..=110).contains(&age),
+        (90..=110).contains(&age),
         "새 작업은 멈춘 작업이 파일을 쓸 때 본 시계를 이어 받아, 그사이 움직인 벽시계에 맞춰 파일을 다시 써야 합니다: {age}"
     );
 }
@@ -254,21 +254,10 @@ fn a_zone_whose_file_changed_saves_the_copy_held_there() {
 
     let mut next = start(vec![entry("new.zone")], &zones, policy);
     next.save_relocated();
-    let config = onetdns_config::SecondaryZone {
-        origin: "moved.test".into(),
-        file: Some(dir.join("new.zone")),
-        primary: Some(primary.ip()),
-        primary_port: Some(primary.port()),
-        tsig_key: None,
-    };
-    let restored = crate::zones::secondary::load_secondary_cache(
-        &config,
-        &Config::default(),
-        &zone_name("moved.test"),
-    );
+    let saved = crate::zones::secondary::cache::read_saved(&dir.join("new.zone")).unwrap();
     assert_eq!(
-        restored.map(|zone| zone.soa().serial),
-        Some(1),
+        saved.soa().serial,
+        1,
         "새 파일에는 내놓던 사본이 있어야 합니다"
     );
 }

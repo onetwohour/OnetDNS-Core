@@ -14,18 +14,19 @@ use crate::native::{retarget, ResolveOutcome};
 pub struct CacheHandle {
     pub(super) cache: Arc<NativeCache>,
     pub(super) positive: bool,
+    space: u64,
 }
 
 #[derive(Default)]
-pub(crate) struct CacheSlot(Mutex<Vec<CacheHandle>>);
+pub(crate) struct CacheSlot(Mutex<Option<CacheHandle>>);
 
 impl CacheSlot {
-    pub(crate) fn set(&self, caches: Vec<CacheHandle>) {
-        *self.0.lock_recover() = caches;
+    pub(crate) fn set(&self, cache: Option<CacheHandle>) {
+        *self.0.lock_recover() = cache;
     }
 
     pub(crate) fn clear(&self) -> usize {
-        self.0.lock_recover().iter().map(CacheHandle::clear).sum()
+        self.0.lock_recover().as_ref().map_or(0, CacheHandle::clear)
     }
 }
 
@@ -57,6 +58,21 @@ impl WireHit<'_> {
 }
 
 impl CacheHandle {
+    pub(super) fn new(cache: NativeCache) -> Self {
+        Self {
+            space: cache.new_space(),
+            cache: Arc::new(cache),
+            positive: true,
+        }
+    }
+
+    pub(crate) fn apart(&self) -> Self {
+        Self {
+            space: self.cache.new_space(),
+            ..self.clone()
+        }
+    }
+
     pub fn clear(&self) -> usize {
         self.cache.clear()
     }
@@ -67,7 +83,7 @@ impl CacheHandle {
     }
 
     pub(crate) fn hashed<K: Borrow<[u8]>>(&self, key: K) -> Hashed<K> {
-        self.cache.hashed(key)
+        self.cache.hashed(key).salted(self.space)
     }
 
     /// One vouched for under another filter is not used, or new blocks would come late.

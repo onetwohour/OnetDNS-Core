@@ -7,10 +7,9 @@ mod instantiate;
 mod memory;
 mod table;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::module::{GlobalType, Module};
+use super::module::{ExportKind, GlobalType, Module};
 use super::op::Op;
 use super::types::TypeInfo;
 use super::value::{Ref, Value};
@@ -41,7 +40,6 @@ struct InstData {
     tags: Box<[u32]>,
     elems: usize,
     datas: usize,
-    exports: HashMap<String, Extern>,
 }
 
 enum FuncKind {
@@ -109,6 +107,10 @@ fn units_for<T>(items: usize) -> u64 {
     (items as u64).saturating_mul(size_of::<T>() as u64) / 64
 }
 
+fn room<T>(items: &Vec<T>) -> usize {
+    items.capacity() * size_of::<T>()
+}
+
 enum Flow {
     Next,
     Switch,
@@ -161,7 +163,46 @@ impl Store {
 impl Linked {
     fn export(&self, instance: u32, name: &str) -> Option<Extern> {
         let instance = &self.instances[instance as usize];
-        instance.exports.get(name).copied()
+        let export = instance.module.export(name)?;
+        let index = export.index as usize;
+        Some(match export.kind {
+            ExportKind::Func => Extern::Func(instance.funcs[index]),
+            ExportKind::Table => Extern::Table(instance.tables[index]),
+            ExportKind::Memory => Extern::Memory(instance.mems[index]),
+            ExportKind::Global => Extern::Global(instance.globals[index]),
+            ExportKind::Tag => Extern::Tag(instance.tags[index]),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        room(&self.funcs)
+            + room(&self.tags)
+            + room(&self.globals)
+            + room(&self.elems)
+            + room(&self.instances)
+            + self
+                .elems
+                .iter()
+                .map(|elem| size_of_val(&**elem))
+                .sum::<usize>()
+            + self.instances.iter().map(InstData::bytes).sum::<usize>()
+            + room(&self.pages)
+    }
+}
+
+impl InstData {
+    fn bytes(&self) -> usize {
+        let indices = [
+            &self.funcs,
+            &self.tables,
+            &self.mems,
+            &self.globals,
+            &self.tags,
+        ];
+        indices
+            .iter()
+            .map(|index| size_of_val(&***index))
+            .sum::<usize>()
     }
 }
 
@@ -175,9 +216,31 @@ impl Settled {
             + units_for::<bool>(self.dropped_elems.len() + self.dropped_datas.len())
             + self.objects.units()
     }
+
+    fn bytes(&self) -> usize {
+        let tables = self.tables.iter();
+        2 * size_of::<usize>()
+            + size_of::<Self>()
+            + tables.map(|table| room(&table.elems)).sum::<usize>()
+            + room(&self.tables)
+            + room(&self.dropped_elems)
+            + room(&self.dropped_datas)
+            + self.objects.bytes()
+    }
 }
 
 impl State {
+    fn bytes(&self) -> usize {
+        self.mems.iter().map(|mem| room(&mem.map)).sum::<usize>()
+            + room(&self.mems)
+            + room(&self.pages)
+            + room(&self.taken)
+            + room(&self.globals)
+            + self.heap.bytes()
+            + room(&self.stack)
+            + room(&self.frames)
+    }
+
     fn charge(&mut self, units: u64) -> Result<(), Error> {
         if units > self.fuel {
             self.fuel = 0;

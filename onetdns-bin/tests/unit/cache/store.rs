@@ -126,6 +126,24 @@ fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
 }
 
 #[test]
+fn a_cache_holds_nothing_once_the_settings_take_all_the_memory() {
+    if !crate::testing::in_child() {
+        return crate::testing::run_alone(
+            "cache::store::tests::a_cache_holds_nothing_once_the_settings_take_all_the_memory",
+        );
+    }
+    let cache = NativeCache::with_ttls(64, 1, [0, 86400, 0, 60]);
+    let request = Message::query(1, Name::from_str("a.test").unwrap(), RecordType::A);
+    let holds = || {
+        cache.put(&request, 0, &[rec("a.test", 300)], &[], &[], false);
+        cache.get(&request).is_some()
+    };
+    assert!(holds());
+    let _taken = crate::testing::settings_that_take_all_the_memory();
+    assert!(!holds());
+}
+
+#[test]
 fn a_cache_of_one_entry_still_holds_an_answer() {
     let cache = NativeCache::with_ttls(1, 16, [0, 86400, 0, 60]);
     let request = Message::query(1, Name::from_str("one.weight.test").unwrap(), RecordType::A);

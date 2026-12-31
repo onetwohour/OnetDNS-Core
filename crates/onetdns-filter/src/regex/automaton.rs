@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use onetdns_proto::heap_block;
+
 use super::parse::{Inst, Look, Program, CODE_BYTES};
 use super::{ByteSet, Rule};
 
@@ -35,7 +37,16 @@ impl Automaton {
             builder.fill(state)?;
             state += 1;
         }
-        Some(builder.finish(start))
+        let automaton = builder.finish(start);
+        *work = work.checked_sub(automaton.held())?;
+        Some(automaton)
+    }
+
+    pub(super) fn held(&self) -> usize {
+        let lists = heap_block(size_of_val(&*self.next))
+            + heap_block(size_of_val(&*self.reports))
+            + heap_block(size_of_val(&*self.report_ends));
+        size_of::<Self>() + heap_block(size_of_val(&*self.classes)) + lists
     }
 
     pub(super) fn scan<'a>(&'a self, text: &[u8], mut found: impl FnMut(&'a [u32])) {

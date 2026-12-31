@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use onetdns_core::fs::open_regular;
-use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, NetIndex, RewriteTarget};
+use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
 use onetdns_proto::master_file::split_line;
 use onetdns_proto::{heap_block, Name};
 
@@ -58,8 +58,8 @@ impl RpzZones {
 
     fn nets_held(&self) -> usize {
         let rules = [&self.client_ip, &self.ip, &self.nsip].map(Vec::capacity);
-        let rule = size_of::<RpzIpRule>() + NetIndex::MOST_BYTES_A_NET;
-        rules.iter().sum::<usize>() * rule + self.nets_heap
+        let lists = rules.map(|rules| heap_block(rules * size_of::<RpzIpRule>()));
+        lists.iter().sum::<usize>() + self.nets_heap
     }
 
     pub(super) fn held(&self) -> usize {
@@ -284,7 +284,7 @@ fn alias(target: &str, origin: &str) -> Option<FilterVerdict> {
 fn add_net(rules: &mut Vec<RpzIpRule>, heap: &mut usize, encoded: &str, action: RpzAction) {
     if let Some(net) = rpz_ip_to_net(encoded) {
         let rule = RpzIpRule::new(net, action.verdict, action.zone);
-        *heap += heap_block(rule.display.len()) + rule.verdict.heap_bytes();
+        *heap += rule.heap_bytes();
         rules.push(rule);
     }
 }

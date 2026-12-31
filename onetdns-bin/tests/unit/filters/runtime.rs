@@ -3,6 +3,7 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{ClientInfo, FilterVerdict, Transport};
 
 use crate::filters::sources::Source;
+use crate::testing::{in_child, run_alone};
 
 const URL: &str = "https://lists.example/ads.txt";
 
@@ -41,6 +42,28 @@ fn blocks(state: &FilterState, name: &str) -> bool {
 }
 
 #[test]
+fn a_filter_is_replaced_within_what_the_zones_leave() {
+    if !in_child() {
+        return run_alone(
+            "filters::runtime::tests::a_filter_is_replaced_within_what_the_zones_leave",
+        );
+    }
+    let dir = ScratchDir::new();
+    let (state, cleanup) = started(&dir, "refused_domains = [\"own.example\"]\n");
+    let paid = state.filter.load().paid();
+    let settings = memory::settings();
+    assert_eq!(settings.used(), paid);
+
+    let zones = onetdns_authority::budget::share();
+    let rebuild = || state.build(&state.runtime_cfg.load(), &|| false);
+    assert!(zones.resize(0, settings.unused() - paid));
+    assert_eq!(rebuild().unwrap().engine.paid(), paid);
+    assert!(zones.resize(zones.held(), zones.held() + 1));
+    assert!(rebuild().is_err());
+    cleanup.shutdown_and_join();
+}
+
+#[test]
 fn the_server_starts_without_a_list_whose_copy_is_unusable() {
     let dir = ScratchDir::new();
     let config = format!("blocklist_urls = [\"{URL}\"]\nblock_rules = [\"||own.example^\"]\n");
@@ -68,7 +91,7 @@ fn the_status_of_a_list_follows_the_engine_in_use() {
     let dir = ScratchDir::new();
     let (state, cleanup) = started(&dir, "");
     let source = Source::blocklist(URL);
-    let mut built = build_filter(&Config::default(), &state.sources, &|| false).unwrap();
+    let mut built = state.build(&Config::default(), &|| false).unwrap();
     built.left_out.push((source.clone(), "no room".to_string()));
     state.install(built);
     let status = state.sources.status(&source);

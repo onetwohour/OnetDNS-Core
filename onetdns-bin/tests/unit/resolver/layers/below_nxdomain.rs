@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::test_alloc::kept_blocks;
 use onetdns_core::FilterVerdict;
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
@@ -403,6 +404,49 @@ fn below_nxdomain_charges_what_a_proof_holds() {
         held * 3 * SIGNATURE <= cap * crate::cache::ENTRY_ALLOWANCE,
         "무거운 증명이 예산을 넘게 남았습니다: {held}"
     );
+}
+
+#[test]
+fn a_proof_counts_what_it_holds() {
+    for records in 0..3 {
+        let entry = || BelowNxEntry {
+            expiry: Uptime::now(),
+            proof: std::iter::repeat_with(|| soa_record("example"))
+                .take(records)
+                .collect(),
+        };
+        assert_eq!(entry().heap_bytes(), kept_blocks(entry), "{records}");
+    }
+}
+
+#[test]
+fn nothing_is_learned_once_the_settings_take_all_the_memory() {
+    if !crate::testing::in_child() {
+        return crate::testing::run_alone(
+            "resolver::layers::below_nxdomain::tests::nothing_is_learned_once_the_settings_take_all_the_memory",
+        );
+    }
+    let layer = BelowNxdomainLayer::new(64, 0, 86_400);
+    let learn = || {
+        let mut response = answer_message(
+            1,
+            Name::from_str("missing.example").unwrap(),
+            RecordType::A,
+            vec![],
+        );
+        response.header.rcode = ResponseCode::NXDomain.0;
+        response.header.authentic_data = true;
+        response.authorities = with_rrsigs(vec![
+            soa_record("example"),
+            nsec_record("example", "a.example", &[6, 46, 47]),
+            nsec_record("a.example", "z.example", &[6, 46, 47]),
+        ]);
+        layer.learn(&query("missing.example", RecordType::A), &response);
+        layer.nx.len()
+    };
+    assert_eq!(learn(), 1);
+    let _taken = crate::testing::settings_that_take_all_the_memory();
+    assert_eq!(learn(), 0);
 }
 
 #[test]

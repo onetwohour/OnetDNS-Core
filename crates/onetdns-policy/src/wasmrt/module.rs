@@ -1,11 +1,9 @@
 use std::collections::HashSet;
 
-use onetdns_core::memory;
-
 use super::op::{Code, Op};
 use super::reader::Reader;
 use super::types::{
-    self, CompType, FieldType, FuncType, HeapType, RefType, StorageType, SubType, ValType,
+    self, CompType, FieldType, FuncType, HeapType, RefType, StorageType, SubType, TypeInfo, ValType,
 };
 use super::validate::{self, Ctx, TypeMap};
 use super::Error;
@@ -125,6 +123,7 @@ pub struct Module {
     pub(crate) elems: Vec<Elem>,
     pub(crate) datas: Vec<Data>,
     pub(crate) imported: Counts,
+    pub(crate) bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -347,6 +346,19 @@ struct Builder {
 }
 
 impl Builder {
+    fn pay(&mut self, bytes: usize) -> Result<(), Error> {
+        self.m.bytes = self.m.bytes.saturating_add(bytes);
+        (self.m.bytes <= self.room)
+            .then_some(())
+            .ok_or_else(|| Error::limit("module does not fit in memory"))
+    }
+
+    fn count<T>(&mut self, r: &mut Reader<'_>, max: u32, what: &str) -> Result<u32, Error> {
+        let n = r.count(max, what)?;
+        self.pay((n as usize).saturating_mul(size_of::<T>()))?;
+        Ok(n)
+    }
+
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             types: &self.m.types,
@@ -367,8 +379,9 @@ impl Builder {
         expected: ValType,
         globals: usize,
     ) -> Result<Code, Error> {
-        let code = validate::constant(&self.ctx(), r, expected, globals, self.room)?;
-        self.room -= code.bytes;
+        let room = self.room - self.m.bytes;
+        let code = validate::constant(&self.ctx(), r, expected, globals, room)?;
+        self.m.bytes += code.bytes;
         if self.refs.len() < self.m.funcs.len() {
             self.refs.resize(self.m.funcs.len(), false);
         }
@@ -401,12 +414,13 @@ impl Builder {
     }
 
     fn types(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_TYPES, "types")?;
+        self.pay(2 * r.left() * size_of::<FieldType>())?;
+        let n = self.count::<(TypeInfo, SubType)>(r, MAX_TYPES, "types")?;
         for _ in 0..n {
             let start = self.m.types.len() as u32;
             let len = if r.peek()? == 0x4e {
                 r.byte()?;
-                r.count(MAX_TYPES, "types")?
+                self.count::<(TypeInfo, SubType)>(r, MAX_TYPES, "types")?
             } else {
                 1
             };
@@ -427,6 +441,7 @@ impl Builder {
                 .map(|_| sub_type(r, &resolve))
                 .collect::<Result<Vec<_>, _>>()?;
             for info in types::define_group(group).map_err(Error::invalid)? {
+                self.pay(size_of_val(&*info.chain))?;
                 self.m.types.push(info);
             }
         }
@@ -434,7 +449,8 @@ impl Builder {
     }
 
     fn imports(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_IMPORTS, "imports")?;
+        let n = self.count::<(Import, GlobalType)>(r, MAX_IMPORTS, "imports")?;
+        self.m.imports.reserve_exact(n as usize);
         for _ in 0..n {
             let module = r.name()?;
             let name = r.name()?;
@@ -477,7 +493,8 @@ impl Builder {
     }
 
     fn functions(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_FUNCS, "functions")?;
+        let n = self.count::<u32>(r, MAX_FUNCS, "functions")?;
+        self.m.funcs.reserve_exact(n as usize);
         for _ in 0..n {
             let t = self.func_type_index(r)?;
             self.m.funcs.push(t);
@@ -490,7 +507,9 @@ impl Builder {
     }
 
     fn tables(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_TABLES, "tables")?;
+        let n = self.count::<(TableType, Option<Code>)>(r, MAX_TABLES, "tables")?;
+        self.m.tables.reserve_exact(n as usize);
+        self.m.table_inits.reserve_exact(n as usize);
         for _ in 0..n {
             let explicit = r.peek()? == 0x40;
             if explicit {
@@ -517,7 +536,8 @@ impl Builder {
     }
 
     fn memories(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_MEMORIES, "memories")?;
+        let n = self.count::<MemType>(r, MAX_MEMORIES, "memories")?;
+        self.m.mems.reserve_exact(n as usize);
         for _ in 0..n {
             let t = mem_type(r)?;
             self.m.mems.push(t);
@@ -526,7 +546,8 @@ impl Builder {
     }
 
     fn tag_section(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_TAGS, "tags")?;
+        let n = self.count::<u32>(r, MAX_TAGS, "tags")?;
+        self.m.tags.reserve_exact(n as usize);
         for _ in 0..n {
             let t = self.tag_type_index(r)?;
             self.m.tags.push(t);
@@ -535,7 +556,9 @@ impl Builder {
     }
 
     fn globals(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_GLOBALS, "globals")?;
+        let n = self.count::<GlobalType>(r, MAX_GLOBALS, "globals")?;
+        self.m.globals.reserve_exact(n as usize);
+        self.m.global_inits.reserve_exact(n as usize);
         for _ in 0..n {
             let t = global_type(r, &self.m.types)?;
             let globals = self.m.globals.len();
@@ -547,7 +570,8 @@ impl Builder {
     }
 
     fn exports(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_EXPORTS, "exports")?;
+        let n = self.count::<Export>(r, MAX_EXPORTS, "exports")?;
+        self.m.exports.reserve_exact(n as usize);
         let mut names = HashSet::new();
         for _ in 0..n {
             let name = r.name()?;
@@ -599,7 +623,8 @@ impl Builder {
     }
 
     fn elems(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_SEGMENTS, "element segments")?;
+        let n = self.count::<Elem>(r, MAX_SEGMENTS, "element segments")?;
+        self.m.elems.reserve_exact(n as usize);
         let all_globals = self.m.globals.len();
         for _ in 0..n {
             let flags = r.u32()?;
@@ -641,15 +666,15 @@ impl Builder {
                 }
                 RefType::non_null(HeapType::Func)
             };
-            let count = r.count(MAX_SEGMENT_ITEMS, "elements")?;
+            let count = self.count::<u32>(r, MAX_SEGMENT_ITEMS, "elements")?;
             let items = if exprs {
-                let mut out = Vec::with_capacity(count.min(4096) as usize);
+                let mut out = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     out.push(self.constant(r, ValType::Ref(ty), all_globals)?);
                 }
                 ElemItems::Exprs(out.into())
             } else {
-                let mut out = Vec::with_capacity(count.min(4096) as usize);
+                let mut out = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     let f = r.u32()?;
                     if f as usize >= self.m.funcs.len() {
@@ -682,6 +707,7 @@ impl Builder {
                 "function and code section have inconsistent lengths",
             ));
         }
+        self.m.code.reserve_exact(defined);
         let elem_types: Vec<RefType> = self.m.elems.iter().map(|e| e.ty).collect();
         for i in 0..defined {
             let size = r.u32()? as usize;
@@ -692,15 +718,16 @@ impl Builder {
             let ty = self.m.funcs[self.m.imported.funcs as usize + i];
             let mut ctx = self.ctx();
             ctx.elems = &elem_types;
-            let code = validate::function(&ctx, ty, body, self.room)?;
-            self.room -= code.bytes;
+            let code = validate::function(&ctx, ty, body, self.room - self.m.bytes)?;
+            self.m.bytes += code.bytes;
             self.m.code.push(code);
         }
         Ok(())
     }
 
     fn data(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
-        let n = r.count(MAX_SEGMENTS, "data segments")?;
+        let n = self.count::<Data>(r, MAX_SEGMENTS, "data segments")?;
+        self.m.datas.reserve_exact(n as usize);
         if self.data_count.is_some_and(|c| c != n) {
             return Err(Error::malformed(
                 "data count and data section have inconsistent lengths",
@@ -733,11 +760,7 @@ impl Builder {
 }
 
 impl Module {
-    pub fn parse(bytes: &[u8]) -> Result<Module, Error> {
-        Self::parse_within(bytes, memory::configured())
-    }
-
-    pub(crate) fn parse_within(bytes: &[u8], room: usize) -> Result<Module, Error> {
+    pub fn parse(bytes: &[u8], room: usize) -> Result<Module, Error> {
         let mut r = Reader::new(bytes);
         if r.bytes(4).ok() != Some(b"\0asm".as_slice()) {
             return Err(Error::malformed("magic header not detected"));
@@ -762,12 +785,14 @@ impl Module {
                 elems: Vec::new(),
                 datas: Vec::new(),
                 imported: Counts::default(),
+                bytes: 0,
             },
             refs: Vec::new(),
             data_count: None,
             code_seen: false,
             room,
         };
+        b.pay(bytes.len())?;
         let mut data_seen = false;
         let mut last_rank = 0;
         while !r.done() {
@@ -827,6 +852,10 @@ impl Module {
             ));
         }
         Ok(b.m)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn imports(&self) -> &[Import] {

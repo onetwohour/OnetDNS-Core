@@ -16,7 +16,7 @@ use crate::config::{
 use crate::config::{RestartHook, RestartHooks, Start};
 use crate::edge::{reconcile_edge_services, EdgeRollback};
 use crate::filters::runtime::FilterState;
-use crate::filters::{build_filter, validate_filter_config, BuiltFilter};
+use crate::filters::{validate_filter_config, BuiltFilter};
 use crate::native::config::{
     build_authority_settings, build_native_features, build_policy_engine, build_views,
     telemetry_consumed, NativeHotState,
@@ -543,7 +543,7 @@ impl HotApplyDeps {
         if !groups.contains(&ApplyGroup::Filter) {
             return Ok(None);
         }
-        build_filter(next, &self.filters.sources, &|| false).map(Some)
+        self.filters.build(next, &|| false).map(Some)
     }
 
     fn prepare_forward(

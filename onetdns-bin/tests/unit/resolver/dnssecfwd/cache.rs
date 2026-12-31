@@ -1,3 +1,5 @@
+use onetdns_core::test_alloc::kept_blocks;
+
 use super::*;
 use crate::resolver::testing::{over, wait};
 
@@ -24,6 +26,23 @@ impl SignedTree {
             budget: layer.budget(),
         };
         wait(async |_| validation.chain_to(&name(to)).await)
+    }
+}
+
+#[test]
+fn a_kept_chain_counts_what_it_holds() {
+    for keys in 0..3 {
+        let chain = || CachedChain {
+            verdict: ChainVerdict::Secure {
+                keys: (0..keys)
+                    .map(|_| Dnskey::parse(&[0; 68]).unwrap())
+                    .collect(),
+                apex: name("signed.com"),
+            },
+            expires: 0,
+            anchor_tag: 0,
+        };
+        assert_eq!(chain().heap_bytes(), kept_blocks(chain), "{keys}");
     }
 }
 

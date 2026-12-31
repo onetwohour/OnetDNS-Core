@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use onetdns_core::json::Json;
-use onetdns_core::memory::{Buffer, Paid};
+use onetdns_core::memory::{settings, Buffer, Paid};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::SUSPECT_AFTER;
 use onetdns_core::{read_base64, to_base64};
@@ -12,7 +12,7 @@ use onetdns_http::json_of;
 use onetdns_tls::TrustStore;
 use sha2::{Digest, Sha256};
 
-use crate::budget::{budget, no_room, share};
+use crate::budget::{no_room, share};
 use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
@@ -178,7 +178,7 @@ impl EtcdZoneSource {
     fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<Buffer, HttpError> {
         let mut req = onetdns_http::post(url, None)
             .silent_for(SUSPECT_AFTER)
-            .budget(budget().clone())
+            .budget(settings().clone())
             .header("Content-Type", "application/json")
             .body_string(body)
             .no_redirects();

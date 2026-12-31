@@ -3,6 +3,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
 
+use crate::memory::{Budget, Leftover, Share};
 use crate::BoundedMap;
 
 /// The same policy over plain collections.
@@ -280,7 +281,15 @@ fn randomized_operations_match_reference_model() {
                     }
                 }
                 14 if step % 7 == 0 => {
-                    let keep = |key: u16| (u32::from(key) ^ step) % 4 != 0;
+                    let few = step % 2 == 0;
+                    let keep = |key: u16| {
+                        let part = u32::from(key) ^ step;
+                        if few {
+                            part % 8 == 0
+                        } else {
+                            part % 4 != 0
+                        }
+                    };
                     map.retain(|key, value| {
                         *value = value.wrapping_add(1);
                         keep(*key)
@@ -329,7 +338,7 @@ fn a_budget_smaller_than_one_unit_holds_nothing() {
 
 #[test]
 fn an_entry_weighs_at_least_a_unit_and_the_smallest_budget_takes_one() {
-    let order = Order::<u32>::weighted(10, 5 * UNIT);
+    let mut order = Order::<u32>::weighted(10, 5 * UNIT);
     let weights = [0, 1, UNIT, UNIT + 1].map(|bytes| order.weigh(bytes));
     assert_eq!(weights, [Some(1), Some(1), Some(1), None]);
 }
@@ -370,6 +379,86 @@ fn a_value_heavier_than_the_small_share_is_refused_without_evicting() {
         [(1001, 0), (1001, 1)],
         "지운 옛 값과 거절한 새 값을 모두 알려야 합니다"
     );
+}
+
+#[test]
+fn a_shrunk_claim_is_given_back_over_the_next_stores() {
+    const ENTRIES: usize = 1000;
+    let budget = Arc::new(Budget::firm(ENTRIES * UNIT));
+    let leftover = Leftover::of(budget.clone());
+    let claim = leftover.claim(ENTRIES * UNIT);
+    let mut map = BoundedMap::new(ENTRIES);
+    map.claim(claim.clone());
+    let settings = Share::new(budget);
+    let mut key = 0u32;
+    for left in [ENTRIES, 100, 0, ENTRIES] {
+        assert!(settings.resize(settings.held(), (ENTRIES - left) * UNIT));
+        for _ in 0..ENTRIES + 10 {
+            let room = claim.room(ENTRIES, map.len(), 1);
+            let expected = room.min(map.len() + 1);
+            key += 1;
+            map.put_weighted(key, (), UNIT);
+            assert_eq!(map.len(), expected);
+        }
+        assert_eq!(map.len(), left, "몫이 바뀐 뒤 그 몫에 맞지 않습니다");
+    }
+}
+
+#[test]
+fn a_heavy_entry_makes_a_shrunk_store_give_back_many_times_its_weight() {
+    let budget = Arc::new(Budget::firm(1_000 * UNIT));
+    let leftover = Leftover::of(budget.clone());
+    let claim = leftover.claim(1_000 * UNIT);
+    let mut map = BoundedMap::new(1_000);
+    map.claim(claim.clone());
+    (0..1_000).for_each(|key| map.put(key, ()));
+    let settings = Share::new(budget);
+    assert!(settings.resize(0, 1_000 * UNIT));
+    for weight in [1, 5] {
+        let room = claim.room(1_000, map.len(), weight);
+        map.put_weighted(1_000, (), weight * UNIT);
+        assert_eq!(map.len(), room + 1 - weight);
+        map.pop(&1_000);
+    }
+}
+
+#[test]
+fn a_store_tells_its_limit_in_bytes() {
+    for budget in [0, 1, 100] {
+        let order = Order::<u32>::weighted(10, budget * UNIT);
+        assert_eq!(order.limit(), budget * UNIT);
+    }
+}
+
+#[test]
+fn a_store_remembers_no_more_than_its_budget_admits() {
+    for (cap, budget) in [(1_000_000, 100), (100, 1_000_000)] {
+        let mut order: Order<u32> = Order::weighted(cap, budget * UNIT);
+        order.remember(1);
+        assert!(order.recall(1) && !order.recall(1));
+        assert_eq!(order.ghost.len(), (cap - cap / 10).min(budget));
+    }
+    let mut order: Order<u32> = Order::counted(1_000);
+    let mut left = |units| {
+        order.set_budget(units);
+        order.remember(1);
+        order.ghost.len()
+    };
+    assert_eq!(
+        [900, 450, 449, 224, 223, 0, 100, 200, 201].map(&mut left),
+        [900, 900, 449, 449, 223, 0, 100, 100, 201]
+    );
+}
+
+#[test]
+fn the_heaviest_entry_is_kept_and_a_heavier_one_is_not() {
+    for budget in [1, 9, 100, 1 << 20] {
+        let mut map = BoundedMap::weighted(1_000, budget * UNIT, RandomState::new());
+        map.put_weighted(1, (), map.heaviest() + 1);
+        assert_eq!(map.len(), 0, "{budget}");
+        map.put_weighted(1, (), map.heaviest());
+        assert_eq!(map.len(), 1, "{budget}");
+    }
 }
 
 #[test]

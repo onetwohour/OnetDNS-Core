@@ -61,7 +61,7 @@ pub(super) fn save_secondary_cache(path: &Path, zone: &Zone, checked: u64) -> st
     })
 }
 
-fn read_saved(path: &Path) -> std::io::Result<Zone> {
+pub(super) fn read_saved(path: &Path) -> std::io::Result<Zone> {
     let invalid = |error: String| std::io::Error::new(ErrorKind::InvalidData, error);
     let mut file = BufReader::new(File::open(path)?);
     let (serial, _) = read_head(&mut file)?;

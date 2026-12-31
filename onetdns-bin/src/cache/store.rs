@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use onetdns_core::memory::caches;
 use onetdns_core::{FilterVerdict, Hashed, Uptime};
 use onetdns_proto::alias::answers_question;
 use onetdns_proto::name::MAX_NAME_LEN;
@@ -49,6 +50,7 @@ pub(super) struct NativeCache {
     table: Table,
     /// Bumped before the table is emptied; stores recheck it under the target's lock.
     epoch: AtomicU64,
+    spaces: AtomicU64,
     ttls: TtlBounds,
     pub(super) minimal: bool,
     pub(super) prefetch_pct: Option<u32>,
@@ -74,14 +76,23 @@ thread_local! {
 
 impl NativeCache {
     pub(super) fn new(capacity: usize, shards: usize, ttls: TtlBounds) -> Self {
+        let table = Table::new(capacity, shards, ENTRY_ALLOWANCE);
+        table.claim(&caches().claim(capacity.saturating_mul(ENTRY_ALLOWANCE)));
         Self {
-            table: Table::new(capacity, shards, ENTRY_ALLOWANCE),
+            table,
             epoch: AtomicU64::new(0),
+            spaces: AtomicU64::new(0),
             ttls,
             minimal: false,
             prefetch_pct: None,
             stale: None,
         }
+    }
+
+    /// A salt for the keys of one space; an odd factor makes the low halves all differ.
+    pub(super) fn new_space(&self) -> u64 {
+        let space = self.spaces.fetch_add(1, Ordering::Relaxed);
+        space.wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
 
     pub(super) fn hashed<K: Borrow<[u8]>>(&self, key: K) -> Hashed<K> {

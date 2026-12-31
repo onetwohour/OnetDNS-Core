@@ -9,7 +9,7 @@ use super::rule::is_rule_line;
 
 /// A one-line list doubles its buffer.
 pub fn max_list_bytes() -> u64 {
-    memory::configured() as u64 / 2
+    memory::settings().limit() as u64 / 2
 }
 
 pub fn read_list(list: impl BufRead, on_line: impl FnMut(&str)) -> io::Result<()> {

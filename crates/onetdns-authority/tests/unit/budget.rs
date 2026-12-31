@@ -1,4 +1,7 @@
 use super::*;
+use std::sync::Arc;
+
+use onetdns_core::memory::Budget;
 use onetdns_core::test_alloc::{kept, peak};
 use onetdns_proto::{Name, RData, RecordType};
 

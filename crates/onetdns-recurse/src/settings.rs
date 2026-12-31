@@ -1,7 +1,8 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_core::memory::Holder;
+use onetdns_core::memory::{caches, Holder, Leftover};
 use onetdns_core::{is_globally_routable, BoundedMap, IpNet, Sharded};
 use onetdns_proto::{Message, Name, RecordType, ResponseCode};
 
@@ -12,6 +13,9 @@ use crate::Recursor;
 
 /// One datagram's largest answer.
 const ZONE_ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
+
+const INFRA_ENTRY_BYTES: usize = BoundedMap::<InfraKey, InfraStat>::ENTRY_BYTES + INFRA_KEY_MAX;
+const RTT_ENTRY_BYTES: usize = BoundedMap::<IpAddr, u32>::ENTRY_BYTES;
 
 fn zone_cache<V>(entries: usize) -> Sharded<BoundedMap<Vec<u8>, V>> {
     Sharded::weighted_maps(entries, ZONE_ENTRY_ALLOWANCE)
@@ -30,13 +34,11 @@ impl Recursor {
             roots,
             timeout,
             port: 53,
-            trust_anchors: std::sync::Arc::new(onetdns_core::SnapshotCell::new(
-                std::sync::Arc::new(Vec::new()),
-            )),
+            trust_anchors: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
             strict: false,
             permissive: false,
             caps_for_id: true,
-            authority_tcp: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            authority_tcp: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lowercase_outgoing: false,
             opportunistic: None,
             ignore_cd: true,
@@ -52,10 +54,8 @@ impl Recursor {
             root_key_sentinel: true,
             nsec3_max_iterations: DEFAULT_NSEC3_MAX_ITERATIONS,
             recursive_cache_ttl_max: u32::MAX,
-            infra: Sharded::maps(
-                cache_part() / (BoundedMap::<InfraKey, InfraStat>::ENTRY_BYTES + INFRA_KEY_MAX),
-            ),
-            rtt: Sharded::maps(cache_part() / BoundedMap::<IpAddr, u32>::ENTRY_BYTES),
+            infra: Sharded::maps(cache_part() / INFRA_ENTRY_BYTES),
+            rtt: Sharded::maps(cache_part() / RTT_ENTRY_BYTES),
             ns_addr_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
             deleg_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
             dnskey_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
@@ -65,10 +65,7 @@ impl Recursor {
         }
     }
 
-    pub fn with_authority_tcp(
-        mut self,
-        switch: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    pub fn with_authority_tcp(mut self, switch: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.authority_tcp = switch;
         self
     }
@@ -83,15 +80,21 @@ impl Recursor {
         self
     }
 
-    pub fn with_ns_cache_max(mut self, max: usize) -> Self {
-        if max > 0 {
-            self.infra = Sharded::maps(max);
-            self.rtt = Sharded::maps(max);
-            self.ns_addr_cache = zone_cache(max);
-            self.deleg_cache = zone_cache(max);
-            self.dnskey_cache = zone_cache(max);
-            self.validated_keys = zone_cache(max);
+    pub fn with_ns_cache_max(self, max: usize) -> Self {
+        match max {
+            0 => self,
+            _ => self.with_caches(max, caches()),
         }
+    }
+
+    fn with_caches(mut self, max: usize, left: &Arc<Leftover>) -> Self {
+        let zones = max.saturating_mul(ZONE_ENTRY_ALLOWANCE);
+        self.infra = Sharded::maps(max).claiming(left, max.saturating_mul(INFRA_ENTRY_BYTES));
+        self.rtt = Sharded::maps(max).claiming(left, max.saturating_mul(RTT_ENTRY_BYTES));
+        self.ns_addr_cache = zone_cache(max).claiming(left, zones);
+        self.deleg_cache = zone_cache(max).claiming(left, zones);
+        self.dnskey_cache = zone_cache(max).claiming(left, zones);
+        self.validated_keys = zone_cache(max).claiming(left, zones);
         self
     }
 
@@ -206,13 +209,11 @@ impl Recursor {
     }
 
     pub fn with_trust_anchors(self, anchors: Vec<onetdns_dnssec::Ds>) -> Self {
-        self.trust_anchors.store(std::sync::Arc::new(anchors));
+        self.trust_anchors.store(Arc::new(anchors));
         self
     }
 
-    pub fn anchors_handle(
-        &self,
-    ) -> std::sync::Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>> {
+    pub fn anchors_handle(&self) -> Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>> {
         self.trust_anchors.clone()
     }
 

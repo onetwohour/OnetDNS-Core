@@ -25,6 +25,10 @@ pub fn heap_block(bytes: usize) -> usize {
     }
 }
 
+pub fn arc_block(bytes: usize) -> usize {
+    heap_block(2 * size_of::<usize>() + bytes)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtoError {
     Eof,

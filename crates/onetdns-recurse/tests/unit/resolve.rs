@@ -26,10 +26,13 @@ fn a_question_asked_again_goes_on_from_the_delegations_found() {
         .with_port(PORT)
         .with_test_loopback();
     let qname = Name::from_str("host.found.test").unwrap();
-    assert_eq!(
-        rec.resolve(&qname, RecordType::A).err(),
-        Some(RecurseError::NoResponse)
-    );
+    let zone = Name::from_str("found.test").unwrap();
+    let found = (0..20).any(|_| {
+        let outcome = rec.resolve(&qname, RecordType::A);
+        assert_eq!(outcome.err(), Some(RecurseError::NoResponse));
+        rec.deleg_cached(&zone).is_some()
+    });
+    assert!(found, "루트가 준 위임을 담지 않았습니다");
     let asked = root_asked.load(Ordering::SeqCst);
     spawn_server(&child.to_string(), PORT, move |req| a_answer(req, child));
     rec.resolve(&qname, RecordType::A)

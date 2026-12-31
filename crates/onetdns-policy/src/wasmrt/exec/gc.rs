@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use super::memory::{oob_memory, span};
 use super::table::oob_table;
-use super::{units_for, InstData, Linked, Settled, State};
+use super::{room, units_for, InstData, Linked, Settled, State};
 use crate::wasmrt::op::{Cast, Extend, Op};
 use crate::wasmrt::types::{HeapType, StorageType, TypeInfo, ValType};
 use crate::wasmrt::value::{Ref, Value};
@@ -127,6 +127,15 @@ impl Objects {
             + units_for::<Value>(self.values.len())
             + units_for::<Ref>(self.refs.len())
             + units_for::<u8>(self.bytes.len())
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        room(&self.structs)
+            + room(&self.arrays)
+            + room(&self.exns)
+            + room(&self.values)
+            + room(&self.refs)
+            + room(&self.bytes)
     }
 
     pub(super) fn clear(&mut self) {

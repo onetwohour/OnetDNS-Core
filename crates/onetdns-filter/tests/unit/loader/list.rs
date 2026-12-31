@@ -847,6 +847,17 @@ fn a_file_that_the_ones_before_it_leave_no_room_for_ends_the_build() {
 }
 
 #[test]
+fn a_filter_without_rules_needs_no_room() {
+    let parts = combine(vec![], &[], &[], 0, &|| false).unwrap();
+    assert_eq!(
+        parts.map(|(parts, held)| (parts.held(), held)),
+        Some((0, 0))
+    );
+    let parts = load_parts(&FilterSources::default(), 0, None, &|| false);
+    assert_eq!(parts.unwrap().held(), 0);
+}
+
+#[test]
 fn zones_take_only_the_room_the_lists_leave() {
     let files = ListFiles::new();
     let names = branching_names(1 << 12).map(|name| format!("||{name}.example^\n"));

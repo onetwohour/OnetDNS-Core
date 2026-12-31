@@ -563,7 +563,7 @@ mod opportunistic_encryption {
         assert_eq!(address(&response), ANSWER);
         assert!(elapsed >= patience, "{elapsed:?} < {patience:?}");
         assert_eq!(plain_asked.load(Ordering::SeqCst), plain_before + 1);
-        assert!(dot.asked() > dot_before);
+        assert!(wait_until(AMPLE, || dot.asked() > dot_before));
         assert_eq!(
             encryption.route(server.ip()),
             None,

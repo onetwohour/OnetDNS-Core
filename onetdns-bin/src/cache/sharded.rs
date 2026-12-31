@@ -5,7 +5,9 @@ use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use onetdns_core::memory::Leftover;
 use onetdns_core::{BoundedMap, KeyCounts, Sharded, SnapshotCell};
+use onetdns_proto::arc_block;
 
 use super::store::ENTRY_ALLOWANCE;
 
@@ -75,7 +77,7 @@ impl<V> Node<V> {
         level: u32,
         depth: u32,
         hash: u64,
-        key: &[u8],
+        key: &Arc<[u8]>,
         value: Arc<V>,
     ) -> (Self, bool) {
         if level == depth {
@@ -84,9 +86,9 @@ impl<V> Node<V> {
                 _ => &[],
             };
             let mut entries = Vec::with_capacity(old.len() + 1);
-            entries.extend(old.iter().filter(|(stored, _)| **stored != *key).cloned());
+            entries.extend(old.iter().filter(|(stored, _)| stored != key).cloned());
             let added = entries.len() == old.len();
-            entries.push((key.into(), value));
+            entries.push((key.clone(), value));
             return (Node::Leaf(entries.into()), added);
         }
         let mut children: [Option<Self>; BRANCH] = match node {
@@ -175,15 +177,26 @@ impl<V> ReadMostly<V> {
         root.as_ref()?.get(hash, key).cloned()
     }
 
-    pub(crate) fn insert(&self, key: &[u8], value: Arc<V>) {
-        let (hash, shard) = self.place(key);
+    pub(crate) fn insert(&self, key: Arc<[u8]>, value: Arc<V>) {
+        let (hash, shard) = self.place(&key);
         shard.update(|root| {
-            let (root, added) = Node::inserted(root.as_ref(), 0, self.depth, hash, key, value);
+            let (root, added) = Node::inserted(root.as_ref(), 0, self.depth, hash, &key, value);
             if added {
-                self.present.add(key);
+                self.present.add(&key);
             }
             Some(root)
         });
+    }
+
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        let branches: usize = (0..self.depth).map(|level| BRANCH.pow(level)).sum();
+        let branch = arc_block(size_of::<[Option<Node<V>>; BRANCH]>());
+        self.present.bytes() + self.shards.len() * branches * branch
+    }
+
+    pub(crate) fn entry_bytes(key: &[u8]) -> usize {
+        let leaf = arc_block(size_of::<(Arc<[u8]>, Arc<V>)>());
+        leaf + arc_block(key.len()) + arc_block(size_of::<V>())
     }
 
     pub(crate) fn remove(&self, key: &[u8]) {
@@ -209,7 +222,7 @@ impl<V> ReadMostly<V> {
 
 pub(crate) struct BoundedReadMostly<V> {
     map: ReadMostly<Marked<V>>,
-    order: Sharded<BoundedMap<Box<[u8]>, ()>>,
+    order: Sharded<BoundedMap<Arc<[u8]>, ()>>,
 }
 
 struct Marked<V> {
@@ -220,9 +233,19 @@ struct Marked<V> {
 impl<V> BoundedReadMostly<V> {
     pub(crate) fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
+        let map: ReadMostly<Marked<V>> = ReadMostly::new(capacity);
+        let empty = map.capacity_bytes().div_ceil(capacity);
         Self {
-            map: ReadMostly::new(capacity),
-            order: Sharded::weighted_maps(capacity, ENTRY_ALLOWANCE),
+            map,
+            order: Sharded::weighted_maps(capacity, ENTRY_ALLOWANCE - empty),
+        }
+    }
+
+    pub(crate) fn claiming(self, leftover: &Arc<Leftover>, capacity: usize) -> Self {
+        let bytes = capacity.saturating_mul(ENTRY_ALLOWANCE);
+        Self {
+            map: self.map,
+            order: self.order.claiming(leftover, bytes),
         }
     }
 
@@ -235,21 +258,23 @@ impl<V> BoundedReadMostly<V> {
         })
     }
 
-    pub(crate) fn insert(&self, key: &[u8], value: V, bytes: usize) {
+    pub(crate) fn insert(&self, key: &[u8], value: V, heap: usize) {
         let mut order = self.order.lock(key);
         let map = &self.map;
         let existed = order.contains_key(key);
+        let key: Arc<[u8]> = key.into();
+        let place = BoundedMap::<Arc<[u8]>, ()>::ENTRY_BYTES;
         let mut left = 0;
         order.put_weighted_with(
-            key.into(),
+            key.clone(),
             (),
-            key.len() + bytes,
+            place + ReadMostly::<Marked<V>>::entry_bytes(&key) + heap,
             |held, ()| {
                 map.with(held, |entry| entry.used.swap(false, Ordering::Relaxed))
                     .unwrap_or(false)
             },
             |gone, ()| {
-                if *gone == *key {
+                if gone == key {
                     left += 1;
                 } else {
                     map.remove(&gone);
@@ -260,7 +285,7 @@ impl<V> BoundedReadMostly<V> {
             let used = AtomicBool::new(false);
             map.insert(key, Arc::new(Marked { value, used }));
         } else {
-            map.remove(key);
+            map.remove(&key);
         }
     }
 }

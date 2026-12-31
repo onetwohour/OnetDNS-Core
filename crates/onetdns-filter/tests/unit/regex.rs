@@ -1,14 +1,14 @@
 use std::collections::BTreeSet;
 
 use onetdns_core::fuzz::Rng;
-use onetdns_core::test_alloc::allocations;
+use onetdns_core::test_alloc::{allocations, kept};
 
 use super::*;
 
 fn set(patterns: &[impl AsRef<str>]) -> (RegexSet, BTreeSet<u32>) {
     let mut refused = BTreeSet::new();
     let numbered = patterns.iter().map(AsRef::as_ref).zip(0..).collect();
-    let set = RegexSet::new(numbered, |_, number, _| {
+    let set = RegexSet::new(numbered, 1 << 30, |_, number, _| {
         refused.insert(number);
     });
     (set, refused)
@@ -256,16 +256,59 @@ fn a_repeat_keeps_only_the_start_with_the_most_left() {
 }
 
 #[test]
-fn the_shares_of_all_rules_fit_in_memory() {
+fn all_that_the_rules_may_keep_fits_in_memory() {
     let patterns: Vec<(&str, u32)> = ["ads", "^trk[0-9]+", ""].into_iter().zip(0..).collect();
     for memory in [1 << 16, SPARE_WORK, 1 << 40] {
         let shares = Shares::new(&patterns, memory);
         let sum: usize = patterns.iter().map(|(pattern, _)| shares.of(pattern)).sum();
+        let most = BUILDS_KEPT * sum;
         assert!(
-            sum <= memory,
-            "{sum} 바이트를 {memory} 바이트에서 나눴습니다"
+            most <= memory,
+            "{most} 바이트를 {memory} 바이트에서 나눴습니다"
         );
-        assert!(sum > memory.min(SPARE_WORK) / 2);
+        assert!(sum > (memory / BUILDS_KEPT).min(SPARE_WORK) / 2);
+    }
+}
+
+#[test]
+fn a_set_counts_what_it_holds_and_stays_within_its_memory() {
+    let patterns: Vec<String> = (0..300)
+        .map(|n| match n % 3 {
+            0 => format!("^ad{n}\\."),
+            1 => format!("^trk.*[0-9]x{n}$"),
+            _ => format!("(a|b){{{}}}c{n}", n % 7),
+        })
+        .collect();
+    let built = |memory| {
+        let numbered = patterns.iter().map(String::as_str).zip(0..).collect();
+        RegexSet::new(numbered, memory, |_, _, _| {})
+    };
+    assert_eq!(built(0).held(), 0);
+    for shift in 12..28 {
+        let memory = 1usize << shift;
+        let (held, kept) = (built(memory).held(), kept(|| built(memory)));
+        assert!(
+            kept <= held && held <= memory && held <= kept + kept / 4,
+            "{memory} 바이트에 {held} 바이트로 센 {kept} 바이트를 쥡니다"
+        );
+    }
+}
+
+#[test]
+fn a_build_spends_at_least_what_its_automaton_holds() {
+    for pattern in [".*", "ads", "^trk[0-9]+\\.", "(a|b){40}c", "a.{12}b"] {
+        let mut program = Program::default();
+        let code = program.add(pattern, 0, usize::MAX).unwrap();
+        let rule = Rule {
+            number: 0,
+            code,
+            share: 0,
+            hint: None,
+        };
+        let mut left = usize::MAX;
+        let built = Automaton::build(&program, &[rule], usize::MAX, &mut left).unwrap();
+        let (spent, held) = (usize::MAX - left, built.held());
+        assert!(held <= spent, "{pattern}: {held} > {spent}");
     }
 }
 

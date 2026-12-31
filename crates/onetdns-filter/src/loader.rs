@@ -73,6 +73,21 @@ impl FilterSources<'_> {
         let file = |at: &usize| std::fs::metadata(self.subscriptions[*at].path);
         (0..self.subscriptions.len()).max_by_key(|at| file(at).map_or(0, |file| file.len()))
     }
+
+    pub fn too_large(&self, room: usize) -> LoadError {
+        LoadError {
+            subscription: self.largest_subscription(),
+            ..no_room(room)
+        }
+    }
+}
+
+fn no_room(room: usize) -> LoadError {
+    let error = format!(
+        "Not enough memory is left for filter lists, which may take {} MiB together",
+        room >> 20
+    );
+    io::Error::new(io::ErrorKind::OutOfMemory, error).into()
 }
 
 pub fn load_parts(
@@ -81,17 +96,7 @@ pub fn load_parts(
     mut store: Option<&mut dyn ParsedListStore>,
     stop: &dyn Fn() -> bool,
 ) -> Result<EngineParts, LoadError> {
-    let no_room = |subscription| LoadError {
-        error: io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!(
-                "Not enough memory is left for filter lists, which may take {} MiB together",
-                room >> 20
-            ),
-        ),
-        subscription,
-    };
-    let one_too_many = || no_room(sources.largest_subscription());
+    let one_too_many = || sources.too_large(room);
     let of_kind = |is_rpz| {
         let subscriptions = sources.subscriptions.iter().enumerate();
         subscriptions.filter(move |(_, subscription)| subscription.is_rpz == is_rpz)
@@ -108,7 +113,7 @@ pub fn load_parts(
         checkpoint(stop)?;
         let label = if allow { "allowlist" } else { "blocklist" };
         let list = load_list(path, allow, label, left, &mut store)?;
-        let list = list.ok_or_else(|| no_room(None))?;
+        let list = list.ok_or_else(|| no_room(room))?;
         left = left.saturating_sub(list.held());
         lists.push((path.display().to_string(), allow, list));
     }

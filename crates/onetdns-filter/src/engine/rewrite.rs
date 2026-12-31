@@ -78,6 +78,12 @@ impl RewriteSet {
             + target.heap_bytes()
     }
 
+    pub(super) fn held(&self) -> usize {
+        let rules = self.entries();
+        let rules = rules.map(|(name, rewrite)| Self::rule_bytes(name, &rewrite.target));
+        rules.sum()
+    }
+
     pub(crate) fn retain(&mut self, keep: impl Fn(&str, bool, &RewriteTarget) -> bool) {
         self.exact
             .retain(|name, rewrite| keep(name, true, &rewrite.target));

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{Extern, FuncInst, FuncKind, InstData, Linked, State, Store};
-use crate::wasmrt::module::{ElemItems, ExportKind, ImportKind, Mode, Module};
+use crate::wasmrt::module::{ElemItems, ImportKind, Mode, Module};
 use crate::wasmrt::op::{Code, Op};
 use crate::wasmrt::types;
 use crate::wasmrt::value::{Ref, Value};
@@ -93,21 +93,6 @@ impl Store {
         mems.extend(next(state.mems.len(), module.mems.len() - mems.len()));
         globals.extend(next(linked.globals.len(), module.global_inits.len()));
         tags.extend(next(linked.tags.len(), module.tags.len() - tags.len()));
-        let exports = module
-            .exports
-            .iter()
-            .map(|e| {
-                let i = e.index as usize;
-                let ext = match e.kind {
-                    ExportKind::Func => Extern::Func(funcs[i]),
-                    ExportKind::Table => Extern::Table(tables[i]),
-                    ExportKind::Memory => Extern::Memory(mems[i]),
-                    ExportKind::Global => Extern::Global(globals[i]),
-                    ExportKind::Tag => Extern::Tag(tags[i]),
-                };
-                (e.name.clone(), ext)
-            })
-            .collect();
         Ok(InstData {
             module: module.clone(),
             funcs: funcs.into(),
@@ -117,7 +102,6 @@ impl Store {
             tags: tags.into(),
             elems: linked.elems.len(),
             datas: state.settled.dropped_datas.len(),
-            exports,
         })
     }
 

@@ -104,10 +104,14 @@ fn fingerprint_content(digest: &mut Sha256, file: std::io::Result<impl Read>) {
 pub(super) fn load_compiled_filter_cache(
     path: &Path,
     fingerprint: [u8; 32],
+    room: usize,
 ) -> Option<EngineParts> {
     let mut file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > room as u64 {
+        return None;
+    }
     match onetdns_filter::read_engine_cache(&mut file, fingerprint) {
-        Ok(parts) => Some(parts),
+        Ok(parts) => Some(parts).filter(|parts| parts.held() <= room),
         Err(error) => {
             onetdns_core::debug!(event = "filter.cache_unusable", path = %path.display(), %error, "Compiled filter cache is unusable; reprocessing the source rules");
             None

@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::net::IpAddr;
 
 use onetdns_core::{FilterVerdict, IpNet, NetIndex};
-use onetdns_proto::Name;
+use onetdns_proto::{heap_block, Name};
 
 use super::client::FilterClient;
 use super::name::NameKey;
@@ -36,6 +36,10 @@ impl RpzIpRule {
             display,
             zone,
         }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        NetIndex::MOST_BYTES_A_NET + heap_block(self.display.len()) + self.verdict.heap_bytes()
     }
 }
 

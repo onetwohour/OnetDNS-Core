@@ -64,6 +64,9 @@ struct Rule {
 const WORK_PER_BYTE: usize = 4096;
 const SPARE_WORK: usize = 1 << 26;
 
+/// With its hint and without, a rule may be built alone and then joined to others.
+const BUILDS_KEPT: usize = 4;
+
 struct Shares {
     spare: usize,
     shrink: usize,
@@ -76,7 +79,7 @@ impl Shares {
         });
         Self {
             spare: SPARE_WORK / patterns.len().max(1),
-            shrink: whole.div_ceil(memory),
+            shrink: whole.div_ceil((memory / BUILDS_KEPT).max(1)),
         }
     }
 
@@ -94,15 +97,19 @@ const MAX_WALKS: usize = 96;
 
 #[derive(Debug, Default)]
 pub struct RegexSet {
-    always: Vec<Automaton>,
-    hinted: Vec<Automaton>,
+    always: Box<[Automaton]>,
+    hinted: Box<[Automaton]>,
     first_hint: u32,
 }
 
 impl RegexSet {
-    pub fn new(mut patterns: Vec<(&str, u32)>, mut refused: impl FnMut(&str, u32, Error)) -> Self {
+    pub fn new(
+        mut patterns: Vec<(&str, u32)>,
+        memory: usize,
+        mut refused: impl FnMut(&str, u32, Error),
+    ) -> Self {
         patterns.sort_unstable();
-        let shares = Shares::new(&patterns, memory::configured());
+        let shares = Shares::new(&patterns, memory);
         let first_hint = patterns.iter().map(|&(_, number)| number + 1).max();
         let first_hint = first_hint.unwrap_or(0);
         let mut program = Program::default();
@@ -168,8 +175,14 @@ impl RegexSet {
 
     pub fn check(pattern: &str) -> Result<(), Error> {
         let mut found = Ok(());
-        Self::new(vec![(pattern, 0)], |_, _, error| found = Err(error));
+        let memory = memory::settings().limit();
+        Self::new(vec![(pattern, 0)], memory, |_, _, error| found = Err(error));
         found
+    }
+
+    pub fn held(&self) -> usize {
+        let automata = self.always.iter().chain(&self.hinted);
+        automata.map(Automaton::held).sum()
     }
 
     pub fn is_empty(&self) -> bool {

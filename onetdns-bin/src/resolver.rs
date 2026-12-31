@@ -941,6 +941,7 @@ pub(crate) struct PreparedChains {
 
 struct Common<'a> {
     plan: &'a ChainPlan,
+    answers: cache::CacheHandle,
     front: Arc<Front>,
     validation: Option<(TrustAnchors, Arc<dnssecfwd::ForwardValidationPolicy>)>,
     fallback: Option<Arc<onetdns_forward::Forwarder>>,
@@ -978,7 +979,7 @@ impl ChainBuilder {
 
     pub(crate) fn install(&self, prepared: PreparedChains) -> Chains {
         let PreparedChains { chains, jobs } = prepared;
-        self.cache_slot.set(chains.caches().cloned().collect());
+        self.cache_slot.set(chains.default_chain().cache().cloned());
         jobs.adopt(&self.recursor_jobs);
         chains
     }
@@ -1019,9 +1020,11 @@ impl ChainLayers {
             onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
             Ok::<_, String>((cachedb, redis))
         });
+        let answers = response_cache(plan).handle().clone();
         Ok(Common {
             plan,
-            front: Arc::new(self.front(plan)?),
+            front: Arc::new(self.front(plan, &answers)?),
+            answers,
             validation: validation.transpose()?,
             fallback: fallback.transpose()?,
             shared_cache: shared_cache.transpose()?,
@@ -1035,10 +1038,9 @@ impl ChainLayers {
         kind: ChainBase<'_>,
     ) -> Result<Chain, String> {
         let plan = common.plan;
-        let cache = response_cache(plan);
-        let answers = cache.handle().clone();
+        let answers = common.answers.apart();
         let cached = Arc::new(Cached {
-            cache: Some(cache),
+            cache: Some(cache::CacheLayer::over(answers.clone())),
             source: self.source(common, backend, kind),
         });
         Ok(Chain {
@@ -1052,7 +1054,7 @@ impl ChainLayers {
         })
     }
 
-    fn front(&self, plan: &ChainPlan) -> Result<Front, String> {
+    fn front(&self, plan: &ChainPlan, answers: &cache::CacheHandle) -> Result<Front, String> {
         let ipset = plan.ipset.as_ref().map(|ipset| {
             let (v4, v6) = (ipset.name_v4.clone(), ipset.name_v6.clone());
             layers::IpsetLayer::new(v4, v6, &ipset.domains)
@@ -1066,7 +1068,7 @@ impl ChainLayers {
                 .then(|| layers::AuthorityLayer::new(self.zone_store.clone())),
             ipset: ipset.transpose()?,
             dhcp: self.lease_names(plan),
-            stubs: stub_zones(plan)?,
+            stubs: stub_zones(plan, answers)?,
             name_rate: (plan.name_ratelimit_per_sec > 0).then(|| {
                 layers::NameRateLimitLayer::new(
                     plan.name_ratelimit_per_sec,
@@ -1209,7 +1211,10 @@ fn stale_rules(plan: &ChainPlan) -> Option<cache::StaleRules> {
     })
 }
 
-fn stub_zones(plan: &ChainPlan) -> Result<Option<layers::StubLayer>, String> {
+fn stub_zones(
+    plan: &ChainPlan,
+    answers: &cache::CacheHandle,
+) -> Result<Option<layers::StubLayer>, String> {
     if plan.stub_zones.is_empty() {
         return Ok(None);
     }
@@ -1221,7 +1226,7 @@ fn stub_zones(plan: &ChainPlan) -> Result<Option<layers::StubLayer>, String> {
             ));
         }
         let mut resolver = Cached::from(Backend::One(zone.forwarder(ups).into()));
-        resolver.cache = Some(cache::CacheLayer::failure_guard(plan.cache_size));
+        resolver.cache = Some(cache::CacheLayer::over(answers.apart()).with_positive_cache(false));
         Ok((suffix.clone(), resolver))
     });
     layers::StubLayer::new(zones.collect::<Result<_, String>>()?).map(Some)

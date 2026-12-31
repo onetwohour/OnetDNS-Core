@@ -267,7 +267,7 @@ const WASM3_SEED: &str = r#"(module
 
 fn run_wasm_exports(bytes: &[u8]) {
     use onetdns_policy::wasmrt::{Extern, Module, Store, ValType, Value};
-    let Ok(module) = Module::parse(bytes) else {
+    let Ok(module) = Module::parse(bytes, usize::MAX) else {
         return;
     };
     if !module.imports().is_empty() {
@@ -332,7 +332,7 @@ fn parsers_never_panic_on_malformed_input() {
     let (q_seed, r_seed) = (dns_query_seed(), dns_response_seed());
     let wasm3_seed = wat::parse_str(WASM3_SEED).unwrap();
     assert!(
-        onetdns_policy::wasmrt::Module::parse(&wasm3_seed).is_ok(),
+        onetdns_policy::wasmrt::Module::parse(&wasm3_seed, usize::MAX).is_ok(),
         "WASM 3.0 시드가 유효해야 변이가 깊은 경로까지 닿습니다"
     );
     let provider =

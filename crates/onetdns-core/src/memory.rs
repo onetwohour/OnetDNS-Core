@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod cgroup;
+mod leftover;
 
 use std::borrow::Borrow;
 use std::collections::hash_map::{self, HashMap};
@@ -7,6 +8,8 @@ use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+
+pub use leftover::{caches, Claim, Leftover};
 
 /// Zero when the system does not say, so what is budgeted from it is refused.
 pub fn limit() -> usize {
@@ -28,8 +31,9 @@ pub fn limit() -> usize {
     })
 }
 
-pub fn configured() -> usize {
-    limit() / 2
+pub fn settings() -> &'static Arc<Budget> {
+    static SETTINGS: OnceLock<Arc<Budget>> = OnceLock::new();
+    SETTINGS.get_or_init(|| Arc::new(Budget::firm(limit() / 2)))
 }
 
 /// An attacker can fill all at once, so each gets an equal part.
@@ -245,7 +249,6 @@ pub fn extend_within(buf: &mut Vec<u8>, data: &[u8], end: usize) {
     buf.extend_from_slice(data);
 }
 
-/// A few large shares cannot get the others refused.
 #[derive(Debug)]
 pub struct Budget {
     used: AtomicUsize,
@@ -255,13 +258,19 @@ pub struct Budget {
 
 #[derive(Debug)]
 enum Limit {
+    Firm(usize),
     Fixed(usize),
     Now(fn() -> usize),
 }
 
 impl Budget {
+    /// A few large shares cannot get the others refused, so together they may pass the limit.
     pub fn new(limit: usize) -> Self {
         Self::limited(Limit::Fixed(limit))
+    }
+
+    pub fn firm(limit: usize) -> Self {
+        Self::limited(Limit::Firm(limit))
     }
 
     pub fn following(limit: fn() -> usize) -> Self {
@@ -282,7 +291,7 @@ impl Budget {
 
     pub fn limit(&self) -> usize {
         match self.limit {
-            Limit::Fixed(limit) => limit,
+            Limit::Firm(limit) | Limit::Fixed(limit) => limit,
             Limit::Now(limit) => limit(),
         }
     }
@@ -298,7 +307,8 @@ impl Budget {
 
     /// None while overspent, or new shares would add to what the others hold.
     fn part(&self, held: usize, used: usize) -> usize {
-        if held == 0 && used > self.limit() {
+        let firm = matches!(self.limit, Limit::Firm(_));
+        if firm || held == 0 && used > self.limit() {
             return 0;
         }
         self.equal_part()
@@ -322,6 +332,23 @@ impl Share {
             budget,
             held: AtomicUsize::new(0),
         }
+    }
+
+    pub fn beside(budget: Arc<Budget>, replaced: usize) -> Self {
+        let mut share = Self::new(budget);
+        let limit = share.budget.limit();
+        let half = |used| {
+            let left = limit.saturating_sub(used);
+            (left.saturating_add(replaced) / 2).min(left)
+        };
+        let before = share
+            .budget
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(used + half(used))
+            });
+        *share.held.get_mut() = before.map_or(0, half);
+        share
     }
 
     pub fn held(&self) -> usize {

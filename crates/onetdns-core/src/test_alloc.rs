@@ -2,10 +2,14 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
+use std::thread::LocalKey;
+
+use onetdns_proto::heap_block;
 
 thread_local! {
     /// Blocks from other threads can make it negative.
     static HELD: Cell<isize> = const { Cell::new(0) };
+    static IN_BLOCKS: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
@@ -14,12 +18,14 @@ thread_local! {
 fn hold(bytes: usize) {
     let held = HELD.get() + bytes as isize;
     HELD.set(held);
+    IN_BLOCKS.set(IN_BLOCKS.get() + heap_block(bytes) as isize);
     PEAK.set(PEAK.get().max(held));
     ALLOCATIONS.set(ALLOCATIONS.get() + 1);
 }
 
 fn release(bytes: usize) {
     HELD.set(HELD.get() - bytes as isize);
+    IN_BLOCKS.set(IN_BLOCKS.get() - heap_block(bytes) as isize);
 }
 
 pub struct Counting<A>(pub A);
@@ -79,9 +85,17 @@ pub fn peak<T>(run: impl FnOnce() -> T) -> usize {
 }
 
 pub fn kept<T>(run: impl FnOnce() -> T) -> usize {
-    let before = HELD.get();
+    grown(&HELD, run)
+}
+
+pub fn kept_blocks<T>(run: impl FnOnce() -> T) -> usize {
+    grown(&IN_BLOCKS, run)
+}
+
+fn grown<T>(held: &'static LocalKey<Cell<isize>>, run: impl FnOnce() -> T) -> usize {
+    let before = held.get();
     let result = run();
-    let kept = HELD.get() - before;
+    let kept = held.get() - before;
     drop(result);
     usize::try_from(kept).unwrap_or(0)
 }

@@ -2,9 +2,13 @@ mod proof;
 mod tree;
 mod zone;
 
+use std::collections::hash_map::RandomState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use onetdns_core::bounded_map::MAX_CAPACITY;
+use onetdns_core::memory::{caches, Claim};
+use onetdns_core::order::UNIT;
 use onetdns_core::{BoundedMap, MutexExt, Uptime};
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
@@ -12,36 +16,51 @@ use super::{
     answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
     suffix_starts,
 };
-use crate::cache::ReadMostly;
+use crate::cache::{ReadMostly, ENTRY_ALLOWANCE};
 use proof::{signed_proofs, Proof};
 use zone::{NsecZone, NsecZoneEntry};
 
 /// Written only with the store lock held.
 struct NsecStore {
-    order: BoundedMap<Box<[u8]>, usize>,
-    records: usize,
+    order: BoundedMap<Arc<[u8]>, usize>,
+    held: usize,
+}
+
+impl NsecStore {
+    fn within(bytes: usize) -> Self {
+        let most_zones = (bytes / zone_bytes(&[], 0)).min(MAX_CAPACITY);
+        Self {
+            order: BoundedMap::weighted(most_zones, bytes, RandomState::new()),
+            held: 0,
+        }
+    }
 }
 
 /// RFC 8198. Validated proofs only, or a planted denial would spread.
 pub struct AggressiveNsecLayer {
     zones: ReadMostly<NsecZone>,
     store: Mutex<NsecStore>,
-
-    cap: usize,
+    claim: Arc<Claim>,
+    bytes: usize,
     neg_min_ttl: u32,
     neg_max_ttl: u32,
+}
+
+fn zone_bytes(name: &[u8], proofs: usize) -> usize {
+    let place = BoundedMap::<Arc<[u8]>, usize>::ENTRY_BYTES;
+    (place + ReadMostly::<NsecZone>::entry_bytes(name) + proofs).next_multiple_of(UNIT)
 }
 
 impl AggressiveNsecLayer {
     pub fn new(cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
         let cap = cap.max(1);
+        let zones = ReadMostly::new(cap);
+        let bytes = cap.saturating_mul(ENTRY_ALLOWANCE) - zones.capacity_bytes();
         Self {
-            zones: ReadMostly::new(cap),
-            store: Mutex::new(NsecStore {
-                order: BoundedMap::new(cap),
-                records: 0,
-            }),
-            cap,
+            zones,
+            store: Mutex::new(NsecStore::within(bytes)),
+            claim: caches().claim(bytes),
+            bytes,
             neg_min_ttl,
             neg_max_ttl,
         }
@@ -131,10 +150,7 @@ impl AggressiveNsecLayer {
                 record
             })
             .collect();
-        if eligible.is_empty()
-            || eligible.len() > self.cap
-            || eligible.iter().any(|record| record.ttl == 0)
-        {
+        if eligible.is_empty() || eligible.iter().any(|record| record.ttl == 0) {
             return None;
         }
         let denied_name = onetdns_proto::alias::chain_end(response, &response.answers)?;
@@ -162,13 +178,17 @@ impl AggressiveNsecLayer {
 
     /// Evicts other zones whole, then this one's proofs that expire first.
     fn add_proofs(&self, zone_name: &[u8], proofs: &[Arc<Proof>], now: Uptime) {
+        let added = zone_bytes(zone_name, proofs.iter().map(|proof| proof.held).sum());
+        let held = self.store.lock_recover().held;
+        let limit = self.claim.room(self.bytes, held, added);
+        let room = limit.saturating_sub(zone_bytes(zone_name, 0));
         let build = |stored: Option<&NsecZone>| {
             let mut zone =
                 stored.map_or_else(NsecZoneEntry::default, |stored| stored.entry.clone());
             for proof in proofs {
                 zone.put(proof.clone(), now);
             }
-            zone.trim_to(self.cap);
+            zone.trim_to(room);
             zone
         };
         // Built outside the lock; rebuilt under it only when another write replaced the zone.
@@ -179,28 +199,34 @@ impl AggressiveNsecLayer {
         if latest.as_ref().map(Arc::as_ptr) != stored.as_ref().map(Arc::as_ptr) {
             zone = build(latest.as_deref());
         }
-        let held = store.order.peek(zone_name).copied().unwrap_or(0);
-        store.records = store.records.saturating_sub(held);
-        if store.records.saturating_add(zone.records()) > self.cap {
+        store.held -= store.order.peek(zone_name).copied().unwrap_or(0);
+        if store.held + zone_bytes(zone_name, zone.held()) > limit {
             zone.purge(now);
         }
-        while store.records.saturating_add(zone.records()) > self.cap {
+        let held = zone_bytes(zone_name, zone.held());
+        if held > limit {
+            store.order.pop(zone_name);
+            self.zones.remove(zone_name);
+            return;
+        }
+        while store.held + held > limit {
             let zones = &self.zones;
             let Some((evicted, size)) = store.order.evict_with(|key, _| {
                 zones
                     .with(key, |zone| zone.used.swap(false, Ordering::Relaxed))
                     .unwrap_or(false)
             }) else {
-                self.zones.remove(zone_name);
-                return;
+                break;
             };
             if *evicted != *zone_name {
-                store.records = store.records.saturating_sub(size);
+                store.held -= size;
             }
             self.zones.remove(&evicted);
         }
-        store.records += zone.records();
-        store.order.put(zone_name.into(), zone.records());
+        store.held += held;
+        let zone_name: Arc<[u8]> = zone_name.into();
+        let weight = held.min(store.order.heaviest());
+        store.order.put_weighted(zone_name.clone(), held, weight);
         self.zones.insert(
             zone_name,
             Arc::new(NsecZone {

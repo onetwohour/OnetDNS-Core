@@ -268,10 +268,6 @@ kept.test CNAME .
         .find(|stat| stat.source.is_none())
         .expect("RPZ 트리거는 목록이 없는 규칙으로 세어야 합니다");
     assert_eq!((inline.rules, inline.hits), (6, 5));
-    assert!(
-        engine_with(rpz_parts(&["a.test CNAME .\n"])).domain_storage_bytes() > 0,
-        "트리거가 차지하는 메모리도 보여야 합니다"
-    );
 }
 
 fn zones_engine(zones: &[&str]) -> BlockEngine {

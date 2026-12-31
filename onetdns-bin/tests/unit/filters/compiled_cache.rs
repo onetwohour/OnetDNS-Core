@@ -1,10 +1,13 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
+use onetdns_core::test_alloc::peak;
+use onetdns_core::RewriteTarget;
 use onetdns_filter::BlockEngine;
 
-use crate::filters::build_filter;
+use crate::filters::build::build_filter;
 use crate::filters::sources::SourceStore;
+use crate::testing::room;
 
 const CLIENT: onetdns_core::ClientInfo<'static> = onetdns_core::ClientInfo {
     source_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -21,9 +24,20 @@ fn compiled_filter_cache_streams_atomically_and_loads() {
     let fingerprint = [0x5a; 32];
     let mut parts = EngineParts::default();
     parts.block = onetdns_filter::DomainSet::of_domains(["blocked.example"]);
+    let address = RewriteTarget::ip(CLIENT.source_ip);
+    for n in 0..5_000 {
+        let name = format!("host{n}.example");
+        parts.rewrites.add_exact(&name, address.clone());
+    }
 
     save_compiled_filter_cache(&path, &parts, fingerprint);
-    let restored = load_compiled_filter_cache(&path, fingerprint).unwrap();
+    let load = |fingerprint, room| load_compiled_filter_cache(&path, fingerprint, room);
+    let held = parts.held();
+    assert!(load(fingerprint, held).is_some() && load(fingerprint, held - 1).is_none());
+    let len = std::fs::metadata(&path).unwrap().len() as usize;
+    let too_long = peak(|| drop(load(fingerprint, len - 1)));
+    assert!(too_long < len / 8, "{too_long} 바이트를 할당했습니다");
+    let restored = load(fingerprint, usize::MAX).unwrap();
     let restored = BlockEngine::new(restored, onetdns_core::BlockResponse::NxDomain);
     let blocked = |name| {
         let name = onetdns_proto::Name::from_str(name).unwrap();
@@ -32,7 +46,7 @@ fn compiled_filter_cache_streams_atomically_and_loads() {
     };
     assert!(blocked("child.blocked.example"));
     assert!(!blocked("allowed.example"));
-    assert!(load_compiled_filter_cache(&path, [0xa5; 32]).is_none());
+    assert!(load([0xa5; 32], usize::MAX).is_none());
 }
 
 #[test]
@@ -48,7 +62,10 @@ fn parsed_lists_are_repaired_and_pruned() {
         ..Config::default()
     };
     let store = SourceStore::offline(&dir.join("cache"));
-    let build = || build_filter(&config, &store, &|| false).unwrap().engine;
+    let build = || {
+        let built = build_filter(&config, &store, room(1 << 30), &|| false);
+        built.unwrap().engine
+    };
     let entries = || {
         let mut entries: Vec<(PathBuf, Vec<u8>)> =
             std::fs::read_dir(dir.join("cache").join("parsed-lists"))

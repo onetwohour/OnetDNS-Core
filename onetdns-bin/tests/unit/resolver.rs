@@ -115,8 +115,11 @@ fn preparing_chains_leaves_the_running_ones_alone() {
     drop(prepared(&cfg).unwrap());
 
     let serves = |chains: &Chains| {
-        let (kept, own) = (builder.cache_slot.kept(), chains.caches());
-        kept.len() == 2 && kept.iter().zip(own).all(|(kept, own)| kept.ptr_eq(own))
+        let kept = builder.cache_slot.kept().unwrap();
+        ["192.0.2.1", "198.51.100.1"].iter().all(|source| {
+            let chain = chains.of(&from(source, None));
+            chain.cache().unwrap().ptr_eq(&kept)
+        })
     };
     assert!(serves(&running));
     assert!(!old_jobs.is_raised());
@@ -182,7 +185,6 @@ fn clients_with_the_same_upstreams_share_a_chain() {
     let chain = |source: &str| chains.of(&from(source, None));
     assert!(std::ptr::eq(chain("192.0.2.1"), chain("192.0.2.3")));
     assert!(!std::ptr::eq(chain("192.0.2.1"), chain("192.0.2.2")));
-    assert_eq!(chains.caches().count(), 3);
 }
 
 #[test]
@@ -540,6 +542,66 @@ fn every_chain_asks_the_fallback_upstreams_when_its_own_fail() {
         let response = outcome.into_response().unwrap();
         assert_eq!(response.answers[0].rdata, onetdns_proto::RData::A(answer));
     }
+}
+
+#[test]
+fn every_chain_and_stub_zone_keeps_its_answers_in_one_cache() {
+    use crate::testing::upstream_answering;
+    use onetdns_core::test_sockets::refusing_port;
+    use onetdns_proto::Message;
+    let answers = [[7, 7, 7, 7], [9, 9, 9, 9]].map(std::net::Ipv4Addr::from);
+    let upstreams = answers.map(|answer| upstream_answering(answer).to_string());
+    let refused = refusing_port();
+    let mut cfg = forward_config();
+    cfg.clients = vec![
+        client("192.0.2.1/32", &[&upstreams[0]]),
+        client("198.51.100.1/32", &[&upstreams[1]]),
+    ];
+    cfg.stub_zones = vec![onetdns_config::StubZone {
+        suffix: "corp.test".to_string(),
+        servers: vec![format!("tcp://{}", refused.addr)],
+    }];
+    let builder = builder();
+    let chains = builder.install(builder.prepare(&ChainPlan::new(&cfg)).unwrap());
+    let request = query("same.onetdns.net");
+    let ask = |source: &str, request: &Message| {
+        let outcome = chains.of(&from(source, None)).resolve_outcome(request);
+        outcome.into_response()
+    };
+    for _ in 0..2 {
+        for (source, expected) in [("192.0.2.1", answers[0]), ("198.51.100.1", answers[1])] {
+            let answer = ask(source, &request).unwrap();
+            assert_eq!(crate::cache::testing::addresses(&answer), [expected]);
+        }
+    }
+    assert_eq!(builder.cache_slot.clear(), 2);
+    let stubbed = query("host.corp.test");
+    assert!(ask("192.0.2.1", &stubbed).is_none());
+    let default = builder.cache_slot.kept().unwrap();
+    assert!(default.stored_outcome(&stubbed).is_none());
+    assert_eq!(
+        builder.cache_slot.clear(),
+        1,
+        "스텁 영역의 실패도 같은 캐시가 기억해야 합니다"
+    );
+}
+
+#[test]
+fn an_answer_from_a_stub_zone_is_not_kept() {
+    let answer = Ipv4Addr::new(192, 0, 2, 77);
+    let mut cfg = forward_config();
+    cfg.stub_zones = vec![onetdns_config::StubZone {
+        suffix: "corp.test".to_string(),
+        servers: vec![crate::testing::upstream_answering(answer).to_string()],
+    }];
+    let builder = builder();
+    let chains = builder.install(builder.prepare(&ChainPlan::new(&cfg)).unwrap());
+    let outcome = chains
+        .of(&from("198.51.100.1", None))
+        .resolve_outcome(&query("host.corp.test"));
+    let response = outcome.into_response().unwrap();
+    assert_eq!(response.answers[0].rdata, onetdns_proto::RData::A(answer));
+    assert_eq!(builder.cache_slot.clear(), 0);
 }
 
 fn with_shared_cache(redis: &crate::cache::redis::testing::FakeRedis) -> Config {

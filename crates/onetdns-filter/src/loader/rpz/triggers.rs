@@ -171,9 +171,11 @@ impl Actions {
     }
 
     fn held(&self) -> usize {
-        self.all.capacity() * size_of::<RpzAction>()
-            + self.numbers.capacity().next_power_of_two() * (size_of::<(u64, u32)>() + 1)
-            + self.heap
+        let numbers = match self.numbers.capacity() {
+            0 => 0,
+            entries => entries.next_power_of_two() * (size_of::<(u64, u32)>() + 1),
+        };
+        self.all.capacity() * size_of::<RpzAction>() + numbers + self.heap
     }
 }
 

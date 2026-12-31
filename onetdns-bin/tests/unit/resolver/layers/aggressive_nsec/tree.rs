@@ -29,9 +29,10 @@ fn proof(key: u16, records: usize, expiry: Uptime) -> Arc<Proof> {
         owner,
         rtype: RecordType::NSEC3,
         hash: key.to_be_bytes().into(),
-        records: vec![(record, expiry); records],
-        signatures: Vec::new(),
+        records: vec![(record, expiry); records].into(),
+        signatures: Box::default(),
         expiry,
+        held: 1_000 * records,
     })
 }
 
@@ -44,23 +45,23 @@ fn key_of(kept: &Proof) -> u16 {
 }
 
 fn checked(tree: &ProofTree) -> (Vec<&Proof>, usize) {
-    fn walk<'a>(subtree: &'a Subtree, proofs: &mut Vec<&'a Proof>) -> usize {
+    fn walk<'a>(subtree: &'a Subtree, proofs: &mut Vec<&'a Proof>) -> (usize, usize) {
         let start = proofs.len();
-        let (entries, depth) = match &subtree.node {
+        let (entries, depth, nodes) = match &subtree.node {
             Node::Leaf(leaf) => {
                 proofs.extend(leaf.iter().map(|proof| &**proof));
-                (leaf.len(), 1)
+                (leaf.len(), 1, arc_block(size_of_val(&**leaf)))
             }
             Node::Branch(children) => {
                 assert!(
                     children.len() >= 2,
                     "자식이 하나만 남은 내부 노드는 그 자식으로 바뀌어야 합니다"
                 );
-                let depth = children
-                    .iter()
-                    .map(|child| walk(child, proofs))
-                    .fold(0, usize::max);
-                (children.len(), depth + 1)
+                let below = children.iter().map(|child| walk(child, proofs));
+                let (depth, nodes) =
+                    below.fold((0, 0), |sum, child| (sum.0.max(child.0), sum.1 + child.1));
+                let node = arc_block(size_of_val(&**children));
+                (children.len(), depth + 1, node + nodes)
             }
         };
         assert!(
@@ -73,17 +74,18 @@ fn checked(tree: &ProofTree) -> (Vec<&Proof>, usize) {
             "노드가 기억한 마지막 증명은 실제로 그 노드의 마지막 증명이어야 합니다"
         );
         assert_eq!(
-            subtree.records,
-            held.iter().map(|proof| proof.len()).sum::<usize>()
+            subtree.held,
+            nodes + held.iter().map(|proof| proof.held).sum::<usize>()
         );
         assert_eq!(
             Some(subtree.next_expiry),
             held.iter().map(|proof| proof.expiry).min()
         );
-        depth
+        (depth, nodes)
     }
     let mut proofs = Vec::new();
-    let depth = tree.root.as_ref().map_or(0, |root| walk(root, &mut proofs));
+    let root = tree.root.as_ref();
+    let (depth, _) = root.map_or((0, 0), |root| walk(root, &mut proofs));
     (proofs, depth)
 }
 
@@ -101,14 +103,9 @@ fn assert_holds(
     let (stored, _) = checked(tree);
     let held: Vec<(u16, usize)> = stored
         .iter()
-        .map(|kept| (key_of(kept), kept.len()))
+        .map(|kept| (key_of(kept), kept.records.len()))
         .collect();
     assert_eq!(held, expected, "남은 증명은 정렬 맵과 같아야 합니다");
-    assert_eq!(
-        tree.records(),
-        expected.iter().map(|(_, records)| records).sum::<usize>()
-    );
-
     let keys: Vec<u16> = expected.iter().map(|(key, _)| *key).collect();
     let edges = [0, u16::MAX]
         .into_iter()
@@ -187,7 +184,7 @@ fn proofs_match_a_sorted_map_through_writes_and_removals() {
     );
 
     tree.drop_expiring(last);
-    assert!(tree.is_empty() && tree.records() == 0 && tree.next_expiry().is_none());
+    assert!(tree.is_empty() && tree.held() == 0 && tree.next_expiry().is_none());
 }
 
 #[test]
@@ -202,7 +199,6 @@ fn a_write_drops_the_expired_proofs_of_the_leaf_it_lands_in() {
         [2],
         "쓰기가 내려앉은 리프의 만료된 증명은 함께 지워야 합니다"
     );
-    assert_eq!(tree.records(), 1);
 }
 
 fn nodes(tree: &ProofTree) -> Vec<*const ()> {
@@ -243,5 +239,5 @@ fn a_write_copies_one_path_and_shares_every_other_node() {
         copied, depth,
         "쓰기 한 번은 루트에서 리프까지 한 경로만 복사해야 합니다"
     );
-    assert_eq!(next.records(), tree.records() + 1);
+    assert_eq!(next.held(), tree.held() + 1_000);
 }

@@ -11,12 +11,6 @@ impl SourceStore {
         Self::new(Some(dir.to_path_buf()), Arc::new(|_, _| Ok(Vec::new())))
     }
 
-    pub(crate) fn offline_within(dir: &Path, room: usize) -> Arc<Self> {
-        let mut store = Self::offline(dir);
-        Arc::get_mut(&mut store).unwrap().room = room;
-        store
-    }
-
     pub(crate) fn save(self: &Arc<Self>, source: &Source, list: &str) {
         let claim = self.claim(source).unwrap();
         receive(&claim, &ok("\"1\"", list)).unwrap();

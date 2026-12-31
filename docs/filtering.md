@@ -122,7 +122,9 @@ When a client matches a `[[clients]]` profile, `disable_filtering`, `allow`, `bl
 
 Domain rules are compiled into a compact read-only index. During a refresh, the previous index and the new build may coexist, raising peak memory usage. For small VMs, monitor both steady memory and peak consumption during list updates.
 
-`track_rule_hits = true` retains additional per-rule metadata and counters. Account for the extra memory when sizing large lists.
+Zones, filters and policies together use at most half of the memory available to the process. A new filter gets half of what the others leave, so that it fits beside the one it replaces. When it does not fit, the largest subscription is left out and the log names it; the rules written in the configuration are kept.
+
+`track_rule_hits = true` retains additional per-rule metadata and counters. Account for the extra memory when sizing large lists. When no memory is left for the counters, the rules still apply and the log says that hits are not counted.
 
 ## Diagnose an unexpected block
 

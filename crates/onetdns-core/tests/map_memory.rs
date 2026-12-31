@@ -1,11 +1,12 @@
 use std::alloc::System;
-use std::collections::hash_map::Entry;
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{BTreeMap, HashMap};
 
 use onetdns_core::bounded_map::BoundedMap;
 use onetdns_core::memory::{map_entry_bytes, tree_bytes, CountedMap};
-use onetdns_core::shrink_if_sparse;
+use onetdns_core::order::UNIT;
 use onetdns_core::test_alloc::{self, Counting};
+use onetdns_core::{shrink_if_sparse, KeyCounts};
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
@@ -135,4 +136,24 @@ fn full_tables_keep_no_more_than_counted() {
             "항목 {size}개인 BTreeMap 이 {kept}바이트를 쥐었습니다. 셈은 {counted}바이트입니다"
         );
     }
+}
+
+#[test]
+fn a_map_grows_straight_to_the_most_that_its_budget_admits() {
+    let peak = |cap, budget: usize| {
+        test_alloc::peak(|| {
+            let hasher = RandomState::new();
+            let mut map = BoundedMap::weighted(cap, budget * UNIT, hasher);
+            (0..10).for_each(|key: u32| map.put(key, key));
+            assert_eq!(map.len(), 10);
+            map
+        })
+    };
+    assert_eq!(peak(10_000, 10), peak(10, 10));
+}
+
+#[test]
+fn counters_tell_the_bytes_they_hold() {
+    let bytes = KeyCounts::new(1_000).bytes();
+    assert_eq!(bytes, test_alloc::kept(|| KeyCounts::new(1_000)));
 }

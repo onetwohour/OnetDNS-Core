@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use onetdns_core::Uptime;
-use onetdns_proto::{Name, Record, RecordType, ResponseCode};
+use onetdns_proto::{heap_block, Name, Record, RecordType, ResponseCode};
 
 use super::proof::{aged, Proof};
 use super::tree::ProofTree;
@@ -17,8 +17,11 @@ pub(super) struct NsecZoneEntry {
 }
 
 impl NsecZoneEntry {
-    pub(super) fn records(&self) -> usize {
-        self.soa.as_ref().map_or(0, |soa| soa.len()) + self.nsec.records() + self.nsec3.records()
+    pub(super) fn held(&self) -> usize {
+        let soa = self.soa.as_ref().map_or(0, |soa| soa.held);
+        let parameters = self.nsec3_parameters.as_ref();
+        let salt = parameters.map_or(0, |(_, _, salt)| heap_block(salt.capacity()));
+        soa + salt + self.nsec.held() + self.nsec3.held()
     }
 
     pub(super) fn put(&mut self, proof: Arc<Proof>, now: Uptime) {
@@ -55,7 +58,7 @@ impl NsecZoneEntry {
     }
 
     pub(super) fn trim_to(&mut self, room: usize) {
-        while self.records() > room {
+        while self.held() > room {
             let tree = match (self.nsec.next_expiry(), self.nsec3.next_expiry()) {
                 (Some(nsec), Some(nsec3)) if nsec3 < nsec => &mut self.nsec3,
                 (Some(_), _) => &mut self.nsec,

@@ -50,11 +50,6 @@ impl Chains {
     pub(crate) fn default_chain(&self) -> &Chain {
         &self.default
     }
-
-    pub(crate) fn caches(&self) -> impl Iterator<Item = &CacheHandle> {
-        let all = std::iter::once(&self.default).chain(&self.own);
-        all.filter_map(Chain::cache)
-    }
 }
 
 #[derive(Default)]

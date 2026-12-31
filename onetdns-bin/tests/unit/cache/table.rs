@@ -392,3 +392,38 @@ fn reads_racing_writes_see_only_their_own_keys() {
         "읽기가 한 번도 맞지 않았습니다"
     );
 }
+
+#[test]
+fn a_table_gives_back_entries_and_cells_when_its_claim_shrinks() {
+    use onetdns_core::memory::{Budget, Leftover, Share};
+    const ENTRIES: usize = if cfg!(miri) { 256 } else { 4_096 };
+    let entry = {
+        let table = Table::new(1, 1, ENTRY_ALLOWANCE);
+        put(&table, 1, 1);
+        table.charged()[0][0] + Cells::MOST_AN_ENTRY * size_of::<usize>()
+    };
+    let budget = Arc::new(Budget::firm(ENTRIES * entry));
+    let table = Table::new(ENTRIES, 1, entry.next_multiple_of(64));
+    table.claim(&Leftover::of(budget.clone()).claim(ENTRIES * entry));
+    let settings = Share::new(budget);
+    let mut next = 0;
+    let mut fill = || {
+        for _ in 0..ENTRIES {
+            next += 1;
+            put(&table, next % (2 * ENTRIES), 1);
+            assert!(table.cells() <= Cells::MOST_AN_ENTRY * table.len().max(1));
+        }
+        table.len()
+    };
+    let whole = fill();
+    assert!(whole > ENTRIES * 9 / 10, "{whole}");
+    let mut left_of = |sixteenths: usize| {
+        let taken = ENTRIES * entry / 16 * (16 - sixteenths);
+        assert!(settings.resize(settings.held(), taken));
+        fill()
+    };
+    let left = left_of(1);
+    assert!((1..=ENTRIES / 16).contains(&left), "{left}");
+    assert_eq!(left_of(0), 0);
+    assert_eq!(left_of(16), whole);
+}

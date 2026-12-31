@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use onetdns_config::Config;
+use onetdns_core::memory::{self, Share};
 use onetdns_core::signal::Signal;
 use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::{MutexExt, SnapshotCell, Uptime};
@@ -112,10 +113,7 @@ impl FilterState {
             let Some(turn) = self.builds.rebuild_turn(request) else {
                 return Ok(self.counts());
             };
-            let built = build_filter(&self.runtime_cfg.load(), &self.sources, &|| {
-                turn.superseded()
-            });
-            match built {
+            match self.build(&self.runtime_cfg.load(), &|| turn.superseded()) {
                 Ok(built) => {
                     self.install(built);
                     turn.installed();
@@ -126,6 +124,15 @@ impl FilterState {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    pub(crate) fn build(
+        &self,
+        config: &Config,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<BuiltFilter, String> {
+        let room = Share::beside(memory::settings().clone(), self.filter.load().paid());
+        build_filter(config, &self.sources, room, stop)
     }
 
     pub(crate) fn counts(&self) -> (usize, usize) {

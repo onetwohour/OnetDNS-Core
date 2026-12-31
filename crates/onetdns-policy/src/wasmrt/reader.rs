@@ -14,6 +14,10 @@ impl<'a> Reader<'a> {
         self.pos >= self.data.len()
     }
 
+    pub(crate) fn left(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
     pub(crate) fn byte(&mut self) -> Result<u8, Error> {
         let b = *self
             .data
@@ -136,6 +140,9 @@ impl<'a> Reader<'a> {
         let n = self.u32()?;
         if n > max {
             return Err(Error::limit(format!("too many {what}")));
+        }
+        if n as usize > self.left() {
+            return Err(Error::malformed("unexpected end"));
         }
         Ok(n)
     }

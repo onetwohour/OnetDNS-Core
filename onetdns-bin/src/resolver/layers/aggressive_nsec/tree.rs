@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use onetdns_core::Uptime;
+use onetdns_proto::arc_block;
 
 use super::proof::Proof;
 
@@ -18,8 +19,7 @@ pub(super) struct ProofTree {
 struct Subtree {
     node: Node,
     last: Arc<Proof>,
-    /// Expired ones included until they are dropped.
-    records: usize,
+    held: usize,
     next_expiry: Uptime,
 }
 
@@ -30,8 +30,8 @@ enum Node {
 }
 
 impl ProofTree {
-    pub(super) fn records(&self) -> usize {
-        self.root.as_ref().map_or(0, |root| root.records)
+    pub(super) fn held(&self) -> usize {
+        self.root.as_ref().map_or(0, |root| root.held)
     }
 
     pub(super) fn next_expiry(&self) -> Option<Uptime> {
@@ -112,7 +112,8 @@ impl Subtree {
     fn leaf(proofs: Vec<Arc<Proof>>) -> Option<Self> {
         Some(Subtree {
             last: proofs.last()?.clone(),
-            records: proofs.iter().map(|proof| proof.len()).sum(),
+            held: arc_block(size_of_val(&*proofs))
+                + proofs.iter().map(|proof| proof.held).sum::<usize>(),
             next_expiry: proofs.iter().map(|proof| proof.expiry).min()?,
             node: Node::Leaf(proofs.into()),
         })
@@ -124,7 +125,8 @@ impl Subtree {
         }
         Some(Subtree {
             last: children.last()?.last.clone(),
-            records: children.iter().map(|child| child.records).sum(),
+            held: arc_block(size_of_val(&*children))
+                + children.iter().map(|child| child.held).sum::<usize>(),
             next_expiry: children.iter().map(|child| child.next_expiry).min()?,
             node: Node::Branch(children.into()),
         })

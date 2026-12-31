@@ -1,22 +1,16 @@
 use std::ops::Deref;
-use std::sync::{Arc, OnceLock};
 
-use onetdns_core::memory::{self, Budget, Share};
+use onetdns_core::memory::{settings, Share};
 use onetdns_proto::Record;
 
-pub fn budget() -> &'static Arc<Budget> {
-    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET.get_or_init(|| Arc::new(Budget::new(memory::configured())))
-}
-
 pub fn share() -> Share {
-    Share::new(budget().clone())
+    Share::new(settings().clone())
 }
 
 pub fn no_room() -> String {
     format!(
-        "Not enough memory is left for zones, which may take {} MiB together",
-        budget().limit() >> 20
+        "Not enough memory is left: zones, filter lists and policies may take {} MiB together",
+        settings().limit() >> 20
     )
 }
 

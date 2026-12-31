@@ -78,7 +78,7 @@ pub struct ClientRule {
     pub denyallow: Vec<String>,
 }
 
-fn list_bytes<T>(list: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
+pub(super) fn list_bytes<T>(list: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
     heap_block(list.capacity() * size_of::<T>()) + list.iter().map(heap).sum::<usize>()
 }
 

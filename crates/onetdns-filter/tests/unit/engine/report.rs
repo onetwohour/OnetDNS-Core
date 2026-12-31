@@ -1,10 +1,19 @@
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
+use onetdns_core::memory::{Budget, Share};
 use onetdns_core::test_alloc::kept;
-use onetdns_core::{BlockResponse, ClientInfo};
-use onetdns_proto::RecordType;
+use onetdns_core::{BlockResponse, ClientInfo, RewriteTarget};
+use onetdns_proto::{RData, RecordType};
 
 use super::{RuleHits, RuleKind};
-use crate::engine::testing::{branching_names, client, count, engine_with, name, rule_hits};
-use crate::engine::{BlockEngine, ClientPolicy, EngineParts};
+use crate::engine::testing::{
+    branching_names, client, count, engine_with, least_room, name, rpz_parts, rule_hits,
+};
+use crate::engine::{
+    BlockEngine, ClientPolicy, DomainSet, EngineParts, LocalZoneAction, RegexAction, RegexRule,
+    StaticZone,
+};
 
 #[test]
 fn counts_include_rules_limited_to_record_types() {
@@ -53,40 +62,185 @@ fn rules_limited_to_record_types_count_their_hits() {
     assert_eq!(stats, [(Some("ads.txt".to_string()), 2, 3), (None, 1, 1)]);
 }
 
-#[test]
-fn the_names_of_every_rule_count_what_they_hold() {
-    let named = |rule: &str| {
-        let names = branching_names(1 << 10);
-        names
-            .map(|name| rule.replace("NAME", &format!("{name}.test")))
-            .collect::<Vec<_>>()
-    };
-    let with_rules = |block: &str, allow: &str| {
-        let [block, allow] = [block, allow].map(|rule| named(rule).join("\n"));
-        crate::build_from_str(&block, &allow, BlockResponse::NxDomain)
-    };
-    let with_client = |block: &str, allow: &str| {
-        let net = vec!["10.0.0.0/8".parse().unwrap()];
-        let policy = ClientPolicy::new(net, &named(block), &named(allow), false);
-        BlockEngine::empty(BlockResponse::NxDomain).with_clients(vec![policy])
-    };
-    type Build<'a> = &'a dyn Fn(&str, &str) -> BlockEngine;
-    let cases: [(Build, &str); 3] = [
-        (&with_rules, "||NAME^"),
-        (&with_rules, "||NAME^$dnstype=A"),
-        (&with_client, "NAME"),
-    ];
-    for (build, rule) in cases {
-        let empty = kept(|| build("", ""));
-        for (block, allow) in [(rule, ""), ("", rule), (rule, rule)] {
-            let counted = build(block, allow).domain_storage_bytes();
-            let kept = kept(|| build(block, allow)) - empty;
+type Build = fn(&[String]) -> BlockEngine;
+
+fn assert_counts_the_most_it_holds(cases: &[(Build, &str, f64)]) {
+    for (build, rule, most) in cases {
+        let empty = kept(|| build(&[]));
+        for count in [1, 1 << 10] {
+            let names = branching_names(count).zip(0..);
+            let rules = names.map(|(name, n)| {
+                let rule = rule.replace("HOST", &format!("{name}.test"));
+                rule.replace("BYTES", &format!("{}.{}", n % 256, n / 256))
+            });
+            let rules: Vec<_> = rules.collect();
+            let counted = build(&rules).held();
+            let kept = kept(|| build(&rules)) - empty;
             assert!(
-                kept.abs_diff(counted) < kept / 8,
-                "{block:?} {allow:?}: {counted} 바이트로 셌지만 {kept} 바이트를 쥡니다"
+                kept <= counted && (count == 1 || counted as f64 <= most * kept as f64),
+                "{rule:?} {count}: {counted} 바이트로 셌지만 {kept} 바이트를 쥡니다"
             );
         }
     }
+}
+
+#[test]
+fn an_engine_counts_the_most_that_its_rules_hold() {
+    let list: Build = |rules| crate::build_from_str(&rules.join("\n"), "", BlockResponse::NxDomain);
+    let rpz: Build = |rules| engine_with(rpz_parts(&[&rules.join("\n")]));
+    let sources: Build = |names| {
+        let mut parts = EngineParts::default();
+        for name in names {
+            parts.sources.push(name.clone());
+        }
+        engine_with(parts)
+    };
+    let modifiers: Build = |names| {
+        let mut parts = EngineParts::default();
+        parts.report.skip_unsupported("first");
+        for name in names {
+            parts.report.skip_unsupported(name);
+        }
+        engine_with(parts)
+    };
+    assert_counts_the_most_it_holds(&[
+        (list, "||HOST^", 1.1),
+        (list, "@@||HOST^$important", 1.1),
+        (list, "||HOST^$dnstype=A", 1.1),
+        (list, "||HOST^$client=192.0.2.1", 4.0),
+        (list, "/^x?HOST$/$client=~kids", 3.0),
+        (list, "||HOST^$dnsrewrite=192.0.2.1", 1.6),
+        (list, "@@||HOST^$dnsrewrite=192.0.2.1", 2.0),
+        (list, "/^x?HOST$/", 2.1),
+        (rpz, "HOST CNAME .", 1.1),
+        (rpz, "HOST CNAME walled.HOST.", 1.4),
+        (rpz, "HOST.rpz-nsdname CNAME .", 1.1),
+        (rpz, "32.BYTES.0.10.rpz-ip CNAME .", 1.7),
+        (rpz, "32.BYTES.0.10.rpz-nsip CNAME .", 1.7),
+        (rpz, "32.BYTES.0.10.rpz-client-ip CNAME .", 1.7),
+        (sources, "HOST", 1.5),
+        (modifiers, "HOST", 1.5),
+    ]);
+}
+
+#[test]
+fn an_engine_counts_the_most_that_its_clients_hold() {
+    fn one(nets: &[String], ids: &[String], tags: &[String], block: &[String]) -> BlockEngine {
+        let nets = nets.iter().map(|net| net.parse().unwrap()).collect();
+        let (ids, tags) = (ids.to_vec(), tags.to_vec());
+        let policy = ClientPolicy::with_options(nets, ids, tags, block, &[], false, None);
+        BlockEngine::empty(BlockResponse::NxDomain).with_clients(vec![policy])
+    }
+    let many: Build = |names| {
+        let policies = names.iter().map(|id| {
+            let ids = vec![id.clone(), format!("more.{id}")];
+            let block = [format!("block.{id}")];
+            ClientPolicy::with_options(vec![], ids, vec![], &block, &[], false, None).named(id)
+        });
+        BlockEngine::empty(BlockResponse::NxDomain).with_clients(policies.collect())
+    };
+    assert_counts_the_most_it_holds(&[
+        (|nets| one(nets, &[], &[], &[]), "10.0.BYTES/32", 2.8),
+        (|ids| one(&[], ids, &[], &[]), "HOST", 2.5),
+        (|tags| one(&[], &[], tags, &[]), "HOST", 1.6),
+        (|names| one(&[], &[], &[], names), "HOST", 1.1),
+        (many, "HOST", 2.5),
+    ]);
+}
+
+#[test]
+fn an_engine_counts_the_most_that_its_local_zones_hold() {
+    fn acting(names: &[String], action: &LocalZoneAction) -> BlockEngine {
+        let mut parts = EngineParts::default();
+        for name in names {
+            parts.local_zones.insert(name, action.clone()).unwrap();
+        }
+        engine_with(parts)
+    }
+    fn listing(names: &[String], target: &RewriteTarget) -> BlockEngine {
+        let mut zone = StaticZone::new("test");
+        for name in names {
+            zone.insert(name, target.clone()).unwrap();
+        }
+        acting(&["test".to_string()], &LocalZoneAction::Static(zone))
+    }
+    fn address() -> RewriteTarget {
+        RewriteTarget::ip("192.0.2.1".parse().unwrap())
+    }
+    fn long_text() -> RewriteTarget {
+        RewriteTarget::Records(vec![RData::Txt(vec![vec![b'x'; 255]; 4])])
+    }
+    assert_counts_the_most_it_holds(&[
+        (|names| acting(names, &LocalZoneAction::Refuse), "HOST", 2.4),
+        (
+            |names| acting(names, &LocalZoneAction::Rewrite(long_text())),
+            "HOST",
+            1.5,
+        ),
+        (|names| listing(names, &address()), "www.HOST", 2.2),
+        (|names| listing(names, &long_text()), "www.HOST", 1.3),
+        (
+            |names| listing(names, &address()),
+            "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.HOST",
+            2.2,
+        ),
+    ]);
+}
+
+#[test]
+fn an_engine_keeps_of_its_room_only_what_it_takes() {
+    let parts = || {
+        let mut parts = rpz_parts(&["rpz.example CNAME ."]);
+        parts.block = DomainSet::of_domains(branching_names(1 << 10).collect::<Vec<_>>());
+        parts.allow.add_suffix("allowed.example");
+        parts.regexes = vec![RegexRule::new("^ads[0-9]", RegexAction::Block)];
+        parts
+    };
+    let policies = || {
+        let rules = ["kids.example", "ok.kids.example"].map(String::from);
+        let (block, allow) = rules.split_at(1);
+        vec![ClientPolicy::new(vec![], block, allow, false)]
+    };
+    let built = |bytes: usize, track_hits| {
+        let budget = Arc::new(Budget::firm(bytes));
+        let room = Share::new(budget.clone());
+        assert!(room.resize(0, bytes));
+        let answer = BlockResponse::NxDomain;
+        let engine = BlockEngine::within(room, parts(), policies(), track_hits, answer);
+        assert_eq!(
+            (budget.used(), engine.paid()),
+            (engine.held(), engine.held())
+        );
+        let (held, tracked) = (engine.held(), engine.hits_enabled());
+        drop(engine);
+        assert_eq!(budget.used(), 0);
+        (held, tracked)
+    };
+    let (untracked, tracked) = (built(1 << 26, false), built(1 << 26, true));
+    let counters = ((1 << 10) + 4) * size_of::<AtomicU64>();
+    assert_eq!(tracked, (untracked.0 + counters, true));
+    let least = least_room(|room| built(room, true).1);
+    assert_eq!(least, tracked.0);
+    assert_eq!(built(least - 1, true), (untracked.0, false));
+}
+
+#[test]
+fn regexes_take_only_the_room_that_the_rules_leave() {
+    let parts = || EngineParts {
+        regexes: vec![RegexRule::new("a.{9}b", RegexAction::Block)],
+        ..EngineParts::default()
+    };
+    let rules = parts().held();
+    let built = [0, 1 << 10, 1 << 14, 1 << 18, 1 << 26].map(|left| {
+        let budget = Arc::new(Budget::firm(rules + left));
+        let room = Share::new(budget);
+        assert!(room.resize(0, rules + left));
+        let answer = BlockResponse::NxDomain;
+        let engine = BlockEngine::within(room, parts(), vec![], false, answer);
+        assert_eq!(engine.paid(), engine.held(), "{left}");
+        !engine.regexes.is_empty()
+    });
+    assert_eq!(built, [false, false, false, false, true]);
 }
 
 #[test]

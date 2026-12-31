@@ -44,6 +44,10 @@ impl KeyCounts {
         }
     }
 
+    pub fn bytes(&self) -> usize {
+        size_of_val(&*self.counters)
+    }
+
     #[inline]
     fn counter(&self, key: &[u8]) -> &AtomicU32 {
         let hash = counter_hash(key, self.hash_keys);

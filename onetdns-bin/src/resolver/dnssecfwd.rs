@@ -6,7 +6,9 @@ use crate::native::{ResolveFailure, ResolveOutcome};
 use onetdns_dnssec::{Denial, Dnskey, VerificationBudget, ZoneKeys};
 use onetdns_proto::alias::{next_alias, Alias, MAX_ALIASES};
 use onetdns_proto::suffix_map::SuffixSet;
-use onetdns_proto::{ede_code, DnsClass, Edns, Message, Name, Record, RecordType, ResponseCode};
+use onetdns_proto::{
+    arc_block, ede_code, DnsClass, Edns, Message, Name, Record, RecordType, ResponseCode,
+};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,14 +34,14 @@ struct CachedChain {
 }
 
 impl CachedChain {
-    fn footprint(&self) -> usize {
-        let verdict = match &self.verdict {
+    fn heap_bytes(&self) -> usize {
+        match &self.verdict {
             ChainVerdict::Secure { keys, apex } => {
-                keys.iter().map(Dnskey::footprint).sum::<usize>() + apex.heap_bytes()
+                let keys: usize = keys.iter().map(Dnskey::footprint).sum();
+                arc_block(keys) + apex.heap_bytes()
             }
             ChainVerdict::Insecure => 0,
-        };
-        std::mem::size_of::<Self>() + verdict
+        }
     }
 }
 
@@ -388,8 +390,8 @@ impl ForwardValidateLayer {
             expires,
             anchor_tag,
         };
-        let bytes = entry.footprint();
-        self.chains.insert(key, entry, bytes);
+        let heap = entry.heap_bytes();
+        self.chains.insert(key, entry, heap);
     }
 
     fn expiry(&self, now: u32, lifetime: u32) -> u32 {

@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use onetdns_core::memory::map_entry_bytes;
 use onetdns_core::RewriteTarget;
+use onetdns_proto::heap_block;
 
 use super::name::{covers, normalize_str, suffixes};
 
@@ -12,6 +14,16 @@ pub enum LocalZoneAction {
     Rewrite(RewriteTarget),
     Static(StaticZone),
     Transparent,
+}
+
+impl LocalZoneAction {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Rewrite(target) => target.heap_bytes(),
+            Self::Static(zone) => zone.heap_bytes(),
+            Self::Deny | Self::Refuse | Self::Transparent => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +74,17 @@ impl StaticZone {
         }
     }
 
+    fn heap_bytes(&self) -> usize {
+        let targets = self.names.iter().map(|(name, target)| {
+            map_entry_bytes::<(Box<str>, RewriteTarget)>()
+                + heap_block(name.len())
+                + target.heap_bytes()
+        });
+        let above = self.interior.iter();
+        let above = above.map(|name| map_entry_bytes::<Box<str>>() + heap_block(name.len()));
+        heap_block(self.zone.len()) + targets.chain(above).sum::<usize>()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &RewriteTarget)> {
         self.names
             .iter()
@@ -109,6 +132,15 @@ impl LocalZoneSet {
         self.zones
             .iter()
             .map(|(zone, entry)| (zone.as_ref(), &entry.action))
+    }
+
+    pub(super) fn held(&self) -> usize {
+        let zones = self.zones.iter().map(|(name, entry)| {
+            map_entry_bytes::<(Box<str>, LocalZoneEntry)>()
+                + heap_block(name.len())
+                + entry.action.heap_bytes()
+        });
+        zones.sum()
     }
 
     /// The root zone has the empty key and comes last.

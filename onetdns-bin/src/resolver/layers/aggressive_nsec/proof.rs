@@ -2,15 +2,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::Uptime;
-use onetdns_proto::{Name, Record, RecordType};
+use onetdns_proto::{arc_block, heap_block, Name, Record, RecordType};
 
 pub(super) struct Proof {
     pub(super) owner: Name,
     pub(super) rtype: RecordType,
     pub(super) hash: Box<[u8]>,
-    pub(super) records: Vec<(Record, Uptime)>,
-    pub(super) signatures: Vec<(Record, Uptime)>,
+    pub(super) records: Box<[(Record, Uptime)]>,
+    pub(super) signatures: Box<[(Record, Uptime)]>,
     pub(super) expiry: Uptime,
+    pub(super) held: usize,
 }
 
 impl Proof {
@@ -19,29 +20,37 @@ impl Proof {
         signatures: Vec<(Record, Uptime)>,
     ) -> Option<Self> {
         let first = &records.first()?.0;
-        let hash = if first.rtype == RecordType::NSEC3 {
+        let hash: Box<[u8]> = if first.rtype == RecordType::NSEC3 {
             onetdns_core::from_base32hex(first.name.labels().next()?)?.into()
         } else {
             Box::default()
         };
         let expiry = records.iter().map(|(_, expiry)| *expiry).max()?;
+        let held = arc_block(size_of::<Self>())
+            + heap_block(hash.len())
+            + held_by(&records)
+            + held_by(&signatures);
         Some(Self {
             owner: first.name.clone(),
             rtype: first.rtype,
             hash,
-            records,
-            signatures,
+            records: records.into(),
+            signatures: signatures.into(),
             expiry,
+            held,
         })
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.records.len() + self.signatures.len()
     }
 
     pub(super) fn expired(&self, now: Uptime) -> bool {
         self.expiry <= now
     }
+}
+
+fn held_by(records: &[(Record, Uptime)]) -> usize {
+    let heaps = records
+        .iter()
+        .map(|(record, _)| record.name.heap_bytes() + record.rdata.heap_bytes());
+    heap_block(size_of_val(records)) + heaps.sum::<usize>()
 }
 
 pub(super) fn aged(records: &[(Record, Uptime)], now: Uptime) -> impl Iterator<Item = Record> + '_ {

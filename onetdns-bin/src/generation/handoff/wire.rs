@@ -66,7 +66,7 @@ impl Frame {
 }
 
 fn max_frame() -> usize {
-    memory::configured().min(u32::MAX as usize)
+    memory::settings().limit().min(u32::MAX as usize)
 }
 
 fn fits(payload: usize, sockets: usize) -> bool {

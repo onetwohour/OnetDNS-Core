@@ -49,7 +49,8 @@ impl Runner {
     fn new() -> Runner {
         let mut store = Store::new(DIRECTIVE_FUEL);
         let bytes = wat::parse_str(SPECTEST).expect("spectest 모듈을 만들지 못했습니다");
-        let module = Arc::new(Module::parse(&bytes).expect("spectest 모듈이 검증되지 않습니다"));
+        let module =
+            Arc::new(Module::parse(&bytes, usize::MAX).expect("spectest 모듈이 검증되지 않습니다"));
         let inst = store
             .instantiate(&module, &[])
             .expect("spectest 모듈을 인스턴스로 만들지 못했습니다");
@@ -103,7 +104,7 @@ impl Runner {
     }
 
     fn compile(bytes: &[u8]) -> Outcome<Arc<Module>> {
-        Module::parse(bytes)
+        Module::parse(bytes, usize::MAX)
             .map(Arc::new)
             .map_err(|e| (e.kind(), e.to_string()))
     }

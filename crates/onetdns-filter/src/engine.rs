@@ -32,6 +32,7 @@ pub use typed::{TypeSet, TypedNames};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use onetdns_core::memory::Share;
 use onetdns_core::{BlockResponse, NetIndex};
 
 use client::ClientPolicies;
@@ -60,10 +61,49 @@ pub struct BlockEngine {
     clients: ClientPolicies,
 
     track_hits: bool,
+
+    paid: Option<Share>,
 }
 
 impl BlockEngine {
-    pub fn new(mut parts: EngineParts, default_block: BlockResponse) -> Self {
+    pub fn new(parts: EngineParts, default_block: BlockResponse) -> Self {
+        Self::build(parts, default_block, usize::MAX)
+    }
+
+    pub fn within(
+        room: Share,
+        parts: EngineParts,
+        clients: Vec<ClientPolicy>,
+        track_hits: bool,
+        default_block: BlockResponse,
+    ) -> Self {
+        let policies: usize = clients.iter().map(ClientPolicy::held).sum();
+        let left = room.held().saturating_sub(parts.held() + policies);
+        let mut engine = Self::build(parts, default_block, left).with_clients(clients);
+        let counters = (engine.parts.names() + engine.clients.names()) * size_of::<AtomicU64>();
+        if track_hits && counters > left.saturating_sub(engine.regexes.held()) {
+            onetdns_core::warn!(
+                event = "filter.hits_not_counted",
+                bytes = counters,
+                "Not enough memory is left to count the hits of each rule"
+            );
+        } else {
+            engine = engine.with_hit_tracking(track_hits);
+        }
+        room.resize(room.held(), engine.held());
+        engine.paid = Some(room);
+        engine
+    }
+
+    fn held(&self) -> usize {
+        self.parts.held() + self.clients.held() + self.regexes.held()
+    }
+
+    pub fn paid(&self) -> usize {
+        self.paid.as_ref().map_or(0, Share::held)
+    }
+
+    fn build(mut parts: EngineParts, default_block: BlockResponse, regex_memory: usize) -> Self {
         parts.client_rules.sort_by_key(ClientRule::rank);
         let has_verdict_rules = parts.has_names()
             || !parts.regexes.is_empty()
@@ -72,7 +112,7 @@ impl BlockEngine {
             || !parts.client_rules.is_empty()
             || !parts.rpz_qnames.is_empty()
             || !parts.rpz_client_ip.is_empty();
-        let regexes = Regexes::new(&parts.regexes, &parts.client_rules);
+        let regexes = Regexes::new(&parts.regexes, &parts.client_rules, regex_memory);
         parts.report.rules_skipped += regexes.refused();
         parts.report.invalid_regex += regexes.refused();
         let rewrite_exceptions = RewriteExceptions::new(&parts.rewrite_exceptions);
@@ -94,6 +134,7 @@ impl BlockEngine {
             default_block,
             clients: ClientPolicies::default(),
             track_hits: false,
+            paid: None,
         }
     }
 

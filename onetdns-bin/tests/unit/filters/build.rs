@@ -4,10 +4,12 @@ use onetdns_core::mac::MacText;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{ClientId, ClientInfo, FilterVerdict, Transport};
 
+use crate::testing::room;
+
 fn engine_for(config: &Config) -> Result<BlockEngine, String> {
     let dir = ScratchDir::new();
     let store = SourceStore::offline(&dir.join("lists"));
-    build_filter(config, &store, &|| false).map(|built| built.engine)
+    build_filter(config, &store, room(1 << 30), &|| false).map(|built| built.engine)
 }
 
 #[test]
@@ -252,7 +254,7 @@ fn of_downloaded_lists_that_do_not_fit_together_the_largest_is_left_out() {
         kind: Kind::Rpz,
         url: "https://zones.example/policy.rpz".to_string(),
     };
-    let store = SourceStore::offline_within(&dir.join("lists"), 64 * 1024);
+    let store = SourceStore::offline(&dir.join("lists"));
     store.save(&Source::blocklist(&first), "||first.example^\n");
     let names = (0..5000).map(|i| format!("||large{i}.example^\n"));
     store.save(&Source::blocklist(&large), &names.collect::<String>());
@@ -263,7 +265,7 @@ fn of_downloaded_lists_that_do_not_fit_together_the_largest_is_left_out() {
         rpz_urls: vec![feed.url],
         ..Config::default()
     };
-    let built = build_filter(&config, &store, &|| false).unwrap();
+    let built = build_filter(&config, &store, room(64 << 10), &|| false).unwrap();
     let client = from_address("192.0.2.1");
     let blocks = |name| {
         matches!(
@@ -297,12 +299,54 @@ fn a_downloaded_list_whose_copy_is_damaged_is_left_out() {
         blocklist_urls: vec![damaged.clone(), kept],
         ..Config::default()
     };
-    let built = build_filter(&config, &store, &|| false).unwrap();
+    let built = build_filter(&config, &store, room(1 << 30), &|| false).unwrap();
     let client = from_address("192.0.2.1");
     let verdict = verdict_for(&built.engine, "kept.example", &client);
     assert!(matches!(verdict, FilterVerdict::Block(_)));
     let left_out: Vec<_> = built.left_out.iter().map(|(source, _)| source).collect();
     assert_eq!(left_out, [&Source::blocklist(&damaged)]);
+}
+
+#[test]
+fn lists_take_only_the_room_that_the_config_leaves() {
+    let dir = ScratchDir::new();
+    let url = "https://lists.example/list.txt".to_string();
+    let store = SourceStore::offline(&dir.join("lists"));
+    store.save(&Source::blocklist(&url), "||listed.example^\n");
+    let names = || (0..5000).map(|n| format!("www{n}.own.example"));
+    let listed = Config {
+        blocklist_urls: vec![url],
+        ..Config::default()
+    };
+    let refusing = Config {
+        refused_domains: names().collect(),
+        ..listed.clone()
+    };
+    let client = onetdns_config::ClientConfig {
+        name: "kids".to_string(),
+        block: names().collect(),
+        ..Default::default()
+    };
+    let limiting = Config {
+        clients: vec![client],
+        ..listed.clone()
+    };
+    let build = |config: &Config, bytes| build_filter(config, &store, room(bytes), &|| false);
+    let paid = |config: &Config| build(config, 1 << 30).unwrap().engine.paid();
+    assert!(paid(&listed) < 1 << 10);
+    for config in [&refusing, &limiting] {
+        let alone = Config {
+            blocklist_urls: vec![],
+            ..config.clone()
+        };
+        let built = build(config, paid(&alone)).unwrap();
+        assert_eq!(
+            (built.left_out.len(), built.engine.paid()),
+            (1, paid(&alone))
+        );
+        assert!(build(config, paid(&alone) - 1).is_err());
+        assert!(build(config, 1 << 20).unwrap().left_out.is_empty());
+    }
 }
 
 #[test]
@@ -321,7 +365,8 @@ fn an_rpz_file_ranks_before_a_downloaded_zone() {
     };
     let store = SourceStore::offline(&dir.join("lists"));
     store.save(&feed, "kept.test CNAME .\nfetched.test CNAME .\n");
-    let engine = build_filter(&config, &store, &|| false).unwrap().engine;
+    let built = build_filter(&config, &store, room(1 << 30), &|| false);
+    let engine = built.unwrap().engine;
     let client = from_address("192.0.2.1");
     assert!(
         matches!(

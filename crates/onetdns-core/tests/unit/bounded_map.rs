@@ -2,6 +2,9 @@ use super::*;
 use std::collections::HashSet;
 use std::hash::Hasher;
 
+use crate::memory::{Budget, Leftover, Share};
+use crate::order::UNIT;
+
 #[derive(Debug, PartialEq, Eq)]
 struct NonCloneKey(u32);
 
@@ -250,4 +253,68 @@ fn put_weighted_with_counts_the_callers_uses() {
         [2],
         "쓰인 항목 대신 쓰이지 않은 항목을 내보내야 합니다"
     );
+}
+
+#[test]
+fn a_map_gives_back_the_places_it_may_no_longer_fill() {
+    const ENTRIES: usize = 4_000;
+    let budget = Arc::new(Budget::firm(ENTRIES * UNIT));
+    let mut map = BoundedMap::new(ENTRIES);
+    map.claim(Leftover::of(budget.clone()).claim(ENTRIES * UNIT));
+    let settings = Share::new(budget);
+    let mut next = 0;
+    for left in [ENTRIES, ENTRIES / 2, ENTRIES / 100, 0, ENTRIES] {
+        assert!(settings.resize(settings.held(), (ENTRIES - left) * UNIT));
+        for _ in 0..2 * ENTRIES {
+            next += 1;
+            map.put(next, next);
+        }
+        let (places, heads) = (map.nodes.slots.capacity(), map.nodes.heads.len());
+        assert!(
+            (left..=left + left / 8).contains(&places),
+            "{left}: {places}"
+        );
+        assert!(heads <= places.next_power_of_two(), "{places}: {heads}");
+        let found = |key: &u32| map.peek(key) == Some(key);
+        assert_eq!(map.iter().filter(|(key, _)| found(key)).count(), left);
+    }
+}
+
+#[test]
+fn a_map_emptied_of_most_entries_gives_their_places_back() {
+    let mut map = BoundedMap::new(1_000);
+    (0..1_000).for_each(|key| map.put(key, key));
+    map.retain(|key, _| key % 100 == 99);
+    map.put(1_000, 1_000);
+    assert_eq!(map.nodes.slots.capacity(), 22);
+    let evicted = std::iter::from_fn(|| map.evict());
+    let expected = (99..1_000).step_by(100).chain([1_000]);
+    assert!(evicted.eq(expected.map(|key| (key, key))));
+}
+
+#[test]
+fn a_full_map_has_a_place_for_each_entry_and_no_more() {
+    for (cap, budget) in [(10, 10_000), (10_000, 10)] {
+        let mut map = BoundedMap::weighted(cap, budget * UNIT, RandomState::new());
+        (0..100).for_each(|key| map.put(key, key));
+        assert_eq!((map.len(), map.nodes.slots.capacity()), (10, 10));
+    }
+}
+
+#[test]
+fn a_map_keeps_places_it_cannot_fill_until_they_are_an_eighth_too_many() {
+    for entries in [1_000, 700] {
+        let budget = Arc::new(Budget::firm(1_000 * UNIT));
+        let mut map = BoundedMap::new(1_000);
+        map.claim(Leftover::of(budget.clone()).claim(1_000 * UNIT));
+        (0..1_000).for_each(|key| map.put(key, ()));
+        map.retain(|key, _| *key < entries);
+        let settings = Share::new(budget);
+        for (left, places) in [(1_000, 1_000), (889, 1_000), (888, 888), (800, 888)] {
+            assert!(settings.resize(settings.held(), (1_000 - left) * UNIT));
+            (0..1_000).for_each(|_| map.put(0, ()));
+            let held = (map.len(), map.nodes.slots.capacity());
+            assert_eq!(held, (left.min(entries), places));
+        }
+    }
 }
